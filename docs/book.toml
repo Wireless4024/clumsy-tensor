@@ -1,0 +1,18 @@
+[book]
+title = "Clumsy's Tensor"
+description = "Tensors, models, device execution, and kernel development in Rust."
+language = "en"
+src = "src"
+
+[rust]
+edition = "2024"
+
+[build]
+build-dir = "../target/book"
+create-missing = false
+
+[output.html]
+no-section-label = true
+
+[output.html.playground]
+runnable = false

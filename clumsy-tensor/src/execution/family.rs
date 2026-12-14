@@ -1,0 +1,639 @@
+//! One kernel-family entry over dense inputs on their owner, into a fresh
+//! dense allocation: the shared backend switch for reference entries whose
+//! argument record is built by the caller.
+use crate::storage::Allocation;
+use crate::{
+    Result,
+    Tensor,
+    TensorError,
+};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use anyhow::Context;
+use clumsy_compute::{
+    Passes,
+    TypedKernel,
+};
+
+/// The built-in family whose image holds the entry on a GPU backend.
+#[derive(Clone, Copy)]
+pub(crate) enum Family {
+    Nn,
+    Ternary,
+    Data,
+    Reduce,
+    Indexing,
+    Conv,
+}
+#[cfg(any(feature = "cuda", feature = "hip"))]
+impl Family {
+    fn module(self) -> &'static clumsy_kernels::Module {
+        match self {
+            Family::Nn => &clumsy_kernels::NN,
+            Family::Ternary => &clumsy_kernels::TERNARY,
+            Family::Data => &clumsy_kernels::DATA,
+            Family::Reduce => &clumsy_kernels::REDUCE,
+            Family::Indexing => &clumsy_kernels::INDEXING,
+            Family::Conv => &clumsy_kernels::CONV,
+        }
+    }
+}
+
+/// Validate differentiable value operands before a family forward is recorded.
+/// Integer masks/indices are not value operands and must not be included here.
+pub(crate) fn track_values(inputs: &[&Tensor], operation: &'static str) -> Result<bool> {
+    let tracked = crate::autograd::recording() && inputs.iter().any(|t| t.requires_grad());
+    if tracked {
+        for input in inputs {
+            check_same_dtype(input, operation)?;
+        }
+    }
+    Ok(tracked)
+}
+/// Opt-in signature adapter for existing same-dtype F32/F64/Decimal512 numerical rules.
+/// Frozen value operands still need readable supported values, not gradient slots.
+pub(crate) fn check_same_dtype(tensor: &Tensor, operation: &'static str) -> Result<()> {
+    tensor.storage().require_dense(operation)?;
+    float_gradient(tensor.dtype(), operation)?;
+    if let Some(node) = tensor.backprop()
+        && node.gradient.dtype != tensor.dtype()
+    {
+        return Err(TensorError::UnsupportedGradient {
+            operation,
+            expected: tensor.dtype(),
+            actual: node.gradient.dtype,
+        }
+        .into());
+    }
+    Ok(())
+}
+/// Explicit F32/F64/Decimal512 cotangent policy for the dense reference operations,
+/// not an autograd admission rule. Other operation signatures use their own services.
+pub(crate) fn float_gradient(
+    dtype: crate::DType,
+    operation: &'static str,
+) -> Result<&'static crate::spec::GradientServices> {
+    crate::capabilities::working_services(dtype)
+        .ok_or_else(|| TensorError::UnsupportedOperation { operation, dtype }.into())
+}
+/// Opt-in first-order BF16 signatures. Explicit BF16 leaves keep BF16 boundaries;
+/// the existing default-F32 leaf policy propagates F32 cotangents instead.
+pub(crate) fn bf16_gradient(
+    inputs: &[&Tensor],
+    operation: &'static str,
+) -> Result<&'static crate::spec::GradientServices> {
+    let mut wide = false;
+    for input in inputs {
+        input.storage().require_dense(operation)?;
+        anyhow::ensure!(input.dtype() == crate::DType::BF16, "{operation} requires BF16 values");
+        if let Some(gradient) = input.gradient_spec() {
+            anyhow::ensure!(
+                matches!(gradient.dtype(), crate::DType::BF16 | crate::DType::F32),
+                "{operation} requires BF16 or F32 cotangents"
+            );
+            wide |= gradient.dtype() == crate::DType::F32;
+        }
+    }
+    Ok(if wide {
+        crate::spec::services::<f32>()
+    } else {
+        crate::spec::services::<crate::BF16>()
+    })
+}
+pub(crate) fn output_bytes(count: usize, width: usize) -> Result<usize> {
+    count
+        .checked_mul(width)
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| TensorError::Layout(crate::LayoutError::ArithmeticOverflow).into())
+}
+/// Metadata was checked by the caller. Resolve the selected numerical entry
+/// before copying any incompatible inputs, then re-enter its ordinary same-owner
+/// path using these prepared graph values. No work/allocation on a compatible call.
+pub(crate) async fn prepare<A>(
+    family: Family,
+    target: &Tensor,
+    inputs: &[&Tensor],
+    bytes: usize,
+    kernel: TypedKernel<A>,
+    operation: &'static str,
+) -> Result<Option<Vec<Tensor>>> {
+    prepare_entries(family, target, inputs, bytes, &[kernel], operation).await
+}
+pub(crate) async fn prepare_entries<A>(
+    family: Family,
+    target: &Tensor,
+    inputs: &[&Tensor],
+    bytes: usize,
+    kernels: &[TypedKernel<A>],
+    operation: &'static str,
+) -> Result<Option<Vec<Tensor>>> {
+    if inputs.iter().all(|value| value.device().same_device(&target.device())) {
+        return Ok(None);
+    }
+    crate::transfer::check_implicit_inputs(operation, target, inputs)?;
+    match target.device() {
+        crate::DeviceRef::Cpu => {}
+        #[cfg(feature = "cuda")]
+        crate::DeviceRef::Cuda(device) => {
+            if bytes != 0 {
+                for kernel in kernels {
+                    device.modules().borrow_mut().resources(family.module(), kernel)?;
+                }
+            }
+        }
+        #[cfg(feature = "hip")]
+        crate::DeviceRef::Hip(device) => {
+            if bytes != 0 {
+                for kernel in kernels {
+                    device.modules().borrow_mut().resources(family.module(), kernel)?;
+                }
+            }
+        }
+        #[cfg(feature = "dynamic")]
+        crate::DeviceRef::Dynamic(device) => {
+            return Err(clumsy_kernels::backend::UnsupportedOperation {
+                backend: device.erased().backend(),
+                operation,
+            }
+            .into());
+        }
+    }
+    #[cfg(not(any(feature = "cuda", feature = "hip")))]
+    let _ = (family, bytes, kernels);
+    let mut prepared = Vec::with_capacity(inputs.len());
+    for value in inputs {
+        prepared.push(
+            crate::transfer::prepare_input(value, target.device())
+                .await?
+                .into_owned(),
+        );
+    }
+    Ok(Some(prepared))
+}
+/// `bind` receives the inputs' element addresses (start offsets applied), the
+/// output address and the uploaded metadata address; `metadata` is uploaded when
+/// it is not empty.
+pub(crate) fn launch<A>(
+    family: Family,
+    inputs: &[&Tensor],
+    bytes: usize,
+    metadata: &[u64],
+    kernel: TypedKernel<A>,
+    operation: &'static str,
+    bind: impl Fn(&[usize], usize, usize) -> A,
+) -> Result<Allocation> {
+    launch_fallible(family, inputs, bytes, metadata, kernel, operation, |p, out, axes| {
+        Ok(bind(p, out, axes))
+    })
+}
+/// Fallible binding permits RNG reservation after allocation, before submission.
+/// The ordinary wrapper above retains the same statically dispatched fast path.
+pub(crate) fn launch_fallible<A>(
+    family: Family,
+    inputs: &[&Tensor],
+    bytes: usize,
+    metadata: &[u64],
+    kernel: TypedKernel<A>,
+    operation: &'static str,
+    bind: impl Fn(&[usize], usize, usize) -> Result<A>,
+) -> Result<Allocation> {
+    launch_dispatches(family, inputs, bytes, metadata, 0, operation, |p, out, axes, _| {
+        Ok(Passes::new((kernel, bind(p, out, axes)?), None))
+    })
+}
+fn required_passes<P>(passes: impl IntoIterator<Item = P>) -> Result<impl Iterator<Item = P>> {
+    let mut passes = passes.into_iter();
+    let first = passes
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("output initialization has no bound dispatch"))?;
+    Ok(core::iter::once(first).chain(passes))
+}
+
+/// Submit every pass bound for a nonempty native output, in order. A first pass
+/// may only initialize scratch or copy a base; its success cannot stand in for
+/// a second pass. A skipped prerequisite must not be followed by another pass.
+#[cfg(any(feature = "cuda", feature = "hip", test))]
+fn submit_required<P>(
+    passes: impl IntoIterator<Item = P>,
+    mut submit: impl FnMut(P) -> Result<clumsy_compute::launch::LaunchDecision>,
+) -> Result<()> {
+    for pass in required_passes(passes)? {
+        anyhow::ensure!(
+            matches!(submit(pass)?, clumsy_compute::launch::LaunchDecision::Run(_)),
+            "nonempty output kernel skipped initialization"
+        );
+    }
+    Ok(())
+}
+
+/// One or more typed entries share the output, metadata and scratch
+/// lifetime. Binding sees logical origins; every bound dispatch is required.
+pub(crate) fn launch_dispatches<A, P: IntoIterator<Item = (TypedKernel<A>, A)>>(
+    family: Family,
+    inputs: &[&Tensor],
+    bytes: usize,
+    metadata: &[u64],
+    scratch_bytes: usize,
+    operation: &'static str,
+    bind: impl Fn(&[usize], usize, usize, usize) -> Result<P>,
+) -> Result<Allocation> {
+    launch_dispatches_retained(family, inputs, bytes, metadata, scratch_bytes, operation, bind)
+        .map(|(output, _)| output)
+}
+
+/// Retain the scratch owner for operation-managed numerical saves. The caller
+/// must establish which scratch elements the dispatches initialize before
+/// publishing them as a Tensor. Empty native outputs have no scratch owner.
+pub(crate) fn launch_dispatches_retained<A, P: IntoIterator<Item = (TypedKernel<A>, A)>>(
+    family: Family,
+    inputs: &[&Tensor],
+    bytes: usize,
+    metadata: &[u64],
+    scratch_bytes: usize,
+    operation: &'static str,
+    bind: impl Fn(&[usize], usize, usize, usize) -> Result<P>,
+) -> Result<(Allocation, Option<Allocation>)> {
+    for input in &inputs[1..] {
+        if !input.device().same_device(&inputs[0].device()) {
+            return Err(anyhow::Error::new(TensorError::BackendMismatch).context(operation));
+        }
+    }
+    let storages = inputs
+        .iter()
+        .map(|input| input.storage().read())
+        .collect::<Result<Vec<_>>>()?;
+    let offsets: Vec<usize> = inputs
+        .iter()
+        .map(|input| input.start_offset() * input.dtype().size_in_bytes())
+        .collect();
+    #[cfg(not(any(feature = "cuda", feature = "hip")))]
+    let _ = family;
+    let result = match &*storages[0] {
+        Allocation::Cpu(_) => {
+            let addresses = storages
+                .iter()
+                .zip(&offsets)
+                .map(|(storage, offset)| match &**storage {
+                    Allocation::Cpu(data) => Ok(data.as_ptr() as usize + offset),
+                    #[allow(unreachable_patterns)]
+                    _ => Err(TensorError::BackendMismatch),
+                })
+                .collect::<core::result::Result<Vec<_>, _>>()?;
+            let mut output = crate::CpuAllocation::new(bytes, 64)?;
+            let mut scratch = if scratch_bytes == 0 {
+                None
+            } else {
+                Some(crate::CpuAllocation::new(scratch_bytes, 64)?)
+            };
+            let passes = required_passes(bind(
+                &addresses,
+                output.as_mut_ptr() as usize,
+                metadata.as_ptr() as usize,
+                scratch.as_mut().map_or(0, |v| v.as_mut_ptr() as usize),
+            )?)?;
+            // SAFETY: the dispatched arguments are whatever `bind` built from the inputs' guarded element
+            // addresses, the fresh `bytes`-sized output, the metadata and the scratch; the entries stay in
+            // bounds only if the caller derived extents and strides from the validated layouts and the sizes
+            // it passed here, which every caller of `launch_dispatches` does (`launch_fallible`, hence
+            // `launch` and dropout; the reduce extremes and row normalization; indexing). The guards
+            // outlive the dispatch.
+            unsafe {
+                for (entry, args) in passes {
+                    entry.dispatch(args);
+                }
+            }
+            Ok((Allocation::Cpu(output), scratch.map(Allocation::Cpu)))
+        }
+        #[cfg(feature = "cuda")]
+        Allocation::Cuda(first) => {
+            use clumsy_kernels::cuda::UseGuard;
+            let device = &first.device;
+            let stream = device.stream();
+            let mut output = crate::CudaAllocation::new(bytes, device)?;
+            if bytes == 0 {
+                return Ok((Allocation::Cuda(output), None));
+            }
+            let mut scratch = if scratch_bytes == 0 {
+                None
+            } else {
+                Some(crate::CudaAllocation::new(scratch_bytes, device)?)
+            };
+            device.context().bind_to_thread()?;
+            let uploaded = if metadata.is_empty() {
+                None
+            } else if matches!(family, Family::Data) {
+                Some(device.layout_axes(metadata).context("prepare data layout metadata")?)
+            } else {
+                Some(stream.clone_htod(metadata).context("upload kernel metadata")?)
+            };
+            {
+                let mut guards = Vec::new();
+                let mut addresses = Vec::new();
+                for (storage, offset) in storages.iter().zip(&offsets) {
+                    let Allocation::Cuda(data) = &**storage else {
+                        return Err(TensorError::BackendMismatch.into());
+                    };
+                    let (address, guard) = data.read();
+                    addresses.push(address as usize + offset);
+                    guards.push(guard);
+                }
+                let (destination, _output_guard) = output.write();
+                let (axes, _axes_guard) = match &uploaded {
+                    Some(data) => data.device_ptr(stream)?,
+                    None => (0, UseGuard::empty()),
+                };
+                let (scratch_address, _scratch_guard) = match &mut scratch {
+                    Some(data) => data.write(),
+                    None => (0, UseGuard::empty()),
+                };
+                let passes = bind(
+                    &addresses,
+                    destination as usize,
+                    axes as usize,
+                    scratch_address as usize,
+                )?;
+                // SAFETY: the same caller-built arguments as the CPU path, bound to this device's guarded
+                // addresses; the entries read and write within the validated input spans, the fresh output and
+                // the scratch only if the caller sized them from its layouts, and the guards outlive the launch.
+                submit_required(passes, |(entry, args)| unsafe {
+                    device.launch(family.module(), &entry, &args, &())
+                })?;
+            }
+            device.context().check_err()?;
+            Ok((Allocation::Cuda(output), scratch.map(Allocation::Cuda)))
+        }
+        #[cfg(feature = "hip")]
+        Allocation::Hip(first) => {
+            use clumsy_kernels::hip::UseGuard;
+            let device = &first.device;
+            let stream = device.stream();
+            let mut output = crate::HipAllocation::new(bytes, device)?;
+            if bytes == 0 {
+                return Ok((Allocation::Hip(output), None));
+            }
+            let mut scratch = if scratch_bytes == 0 {
+                None
+            } else {
+                Some(crate::HipAllocation::new(scratch_bytes, device)?)
+            };
+            device.context().bind_to_thread()?;
+            let uploaded = if metadata.is_empty() {
+                None
+            } else {
+                Some(device.upload(metadata).context("upload kernel metadata")?)
+            };
+            {
+                let mut guards = Vec::new();
+                let mut addresses = Vec::new();
+                for (storage, offset) in storages.iter().zip(&offsets) {
+                    let Allocation::Hip(data) = &**storage else {
+                        return Err(TensorError::BackendMismatch.into());
+                    };
+                    let (address, guard) = data.read();
+                    addresses.push(address as usize + offset);
+                    guards.push(guard);
+                }
+                let (destination, _output_guard) = output.write();
+                let (axes, _axes_guard) = match &uploaded {
+                    Some(data) => data.device_ptr(stream)?,
+                    None => (0, UseGuard::empty()),
+                };
+                let (scratch_address, _scratch_guard) = match &mut scratch {
+                    Some(data) => data.write(),
+                    None => (0, UseGuard::empty()),
+                };
+                let passes = bind(
+                    &addresses,
+                    destination as usize,
+                    axes as usize,
+                    scratch_address as usize,
+                )?;
+                // SAFETY: the same caller-built arguments as the CPU path, bound to this device's guarded
+                // addresses; the entries read and write within the validated input spans, the fresh output and
+                // the scratch only if the caller sized them from its layouts, and the guards outlive the launch.
+                submit_required(passes, |(entry, args)| unsafe {
+                    device.launch(family.module(), &entry, &args, &())
+                })?;
+            }
+            device.context().check_err()?;
+            Ok((Allocation::Hip(output), scratch.map(Allocation::Hip)))
+        }
+        #[cfg(feature = "dynamic")]
+        Allocation::Dynamic(value) => Err(clumsy_kernels::backend::UnsupportedOperation {
+            backend: value.device().erased().backend(),
+            operation,
+        }
+        .into()),
+    };
+    if result.is_ok() {
+        match family {
+            Family::Reduce => crate::tuning::unenrolled(crate::tuning::ProfileFamily::Reduce),
+            Family::Data => crate::tuning::unenrolled(crate::tuning::ProfileFamily::Data),
+            _ => {}
+        }
+    }
+    result
+}
+
+/// One source and two independently owned outputs, used by one-pass checked
+/// conversion. The caller validates both initialized extents before publication.
+pub(crate) fn launch_pair<A>(
+    family: Family,
+    source: &Tensor,
+    bytes: [usize; 2],
+    metadata: &[u64],
+    kernel: TypedKernel<A>,
+    bind: impl Fn(usize, [usize; 2], usize) -> A,
+) -> Result<[Allocation; 2]> {
+    let storage = source.storage().read()?;
+    let offset = source.start_offset() * source.dtype().size_in_bytes();
+    #[cfg(not(any(feature = "cuda", feature = "hip")))]
+    let _ = family;
+    match &*storage {
+        Allocation::Cpu(input) => {
+            let mut output = crate::CpuAllocation::new(bytes[0], 64)?;
+            let mut status = crate::CpuAllocation::new(bytes[1], 64)?;
+            let args = bind(
+                input.as_ptr() as usize + offset,
+                [output.as_mut_ptr() as usize, status.as_mut_ptr() as usize],
+                metadata.as_ptr() as usize,
+            );
+            // SAFETY: `args` binds the source's guarded element address, both fresh outputs sized by
+            // `bytes` and the metadata; the kernel stays within them only if the caller (checked conversion
+            // in cast.rs) derived every extent from the validated layouts, which it does.
+            unsafe {
+                kernel.dispatch(args);
+            }
+            Ok([Allocation::Cpu(output), Allocation::Cpu(status)])
+        }
+        #[cfg(feature = "cuda")]
+        Allocation::Cuda(input) => {
+            use clumsy_kernels::cuda::UseGuard;
+            let device = &input.device;
+            let stream = device.stream();
+            let mut output = crate::CudaAllocation::new(bytes[0], device)?;
+            let mut status = crate::CudaAllocation::new(bytes[1], device)?;
+            if bytes == [0, 0] {
+                return Ok([Allocation::Cuda(output), Allocation::Cuda(status)]);
+            }
+            device.context().bind_to_thread()?;
+            let uploaded = if metadata.is_empty() {
+                None
+            } else {
+                Some(stream.clone_htod(metadata).context("upload checked cast metadata")?)
+            };
+            {
+                let (source, _source_guard) = input.read();
+                let (destination, _output_guard) = output.write();
+                let (flags, _status_guard) = status.write();
+                let (axes, _axes_guard) = match &uploaded {
+                    Some(data) => data.device_ptr(stream)?,
+                    None => (0, UseGuard::empty()),
+                };
+                let args = bind(
+                    source as usize + offset,
+                    [destination as usize, flags as usize],
+                    axes as usize,
+                );
+                // SAFETY: `args` binds the source's guarded element address, both fresh outputs sized by
+                // `bytes` and the metadata; the kernel stays within them only if the caller (checked conversion
+                // in cast.rs) derived every extent from the validated layouts, which it does.
+                submit_required(Passes::new(args, None), |args| unsafe {
+                    device.launch(family.module(), &kernel, &args, &())
+                })?;
+            }
+            device.context().check_err()?;
+            Ok([Allocation::Cuda(output), Allocation::Cuda(status)])
+        }
+        #[cfg(feature = "hip")]
+        Allocation::Hip(input) => {
+            use clumsy_kernels::hip::UseGuard;
+            let device = &input.device;
+            let stream = device.stream();
+            let mut output = crate::HipAllocation::new(bytes[0], device)?;
+            let mut status = crate::HipAllocation::new(bytes[1], device)?;
+            if bytes == [0, 0] {
+                return Ok([Allocation::Hip(output), Allocation::Hip(status)]);
+            }
+            device.context().bind_to_thread()?;
+            let uploaded = if metadata.is_empty() {
+                None
+            } else {
+                Some(device.upload(metadata).context("upload checked cast metadata")?)
+            };
+            {
+                let (source, _source_guard) = input.read();
+                let (destination, _output_guard) = output.write();
+                let (flags, _status_guard) = status.write();
+                let (axes, _axes_guard) = match &uploaded {
+                    Some(data) => data.device_ptr(stream)?,
+                    None => (0, UseGuard::empty()),
+                };
+                let args = bind(
+                    source as usize + offset,
+                    [destination as usize, flags as usize],
+                    axes as usize,
+                );
+                // SAFETY: `args` binds the source's guarded element address, both fresh outputs sized by
+                // `bytes` and the metadata; the kernel stays within them only if the caller (checked conversion
+                // in cast.rs) derived every extent from the validated layouts, which it does.
+                submit_required(Passes::new(args, None), |args| unsafe {
+                    device.launch(family.module(), &kernel, &args, &())
+                })?;
+            }
+            device.context().check_err()?;
+            Ok([Allocation::Hip(output), Allocation::Hip(status)])
+        }
+        #[cfg(feature = "dynamic")]
+        Allocation::Dynamic(value) => Err(clumsy_kernels::backend::UnsupportedOperation {
+            backend: value.device().erased().backend(),
+            operation: kernel.name(),
+        }
+        .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::submit_required;
+    use clumsy_compute::Passes;
+    use clumsy_compute::launch::{
+        LaunchConfig,
+        LaunchDecision,
+        LaunchPlan,
+    };
+
+    #[test]
+    fn nonempty_output_requires_each_bound_pass() {
+        let run = LaunchDecision::Run(LaunchPlan {
+            config: LaunchConfig {
+                workgroup_count: [1; 3],
+                workgroup_size: [1; 3],
+                dynamic_shared_bytes: 0,
+                cooperative: false,
+            },
+            work_items: 1,
+        });
+        let skip = LaunchDecision::Skip;
+        for (first, second, expected_calls, ok) in [
+            (skip, None, 1, false),
+            (skip, Some(run), 1, false),
+            (run, Some(skip), 2, false),
+            (run, Some(run), 2, true),
+        ] {
+            let mut calls = Vec::new();
+            let passes = Passes::new((0, first), second.map(|decision| (1, decision)));
+            let result = submit_required(passes, |(label, decision)| {
+                calls.push(label);
+                Ok(decision)
+            });
+            assert_eq!(calls, [0, 1][..expected_calls]);
+            assert_eq!(result.is_ok(), ok);
+        }
+        let mut calls = Vec::new();
+        let error = submit_required(Passes::new(0, Some(1)), |label| {
+            calls.push(label);
+            anyhow::bail!("first pass failed")
+        })
+        .unwrap_err();
+        assert_eq!(calls, [0]);
+        assert_eq!(error.to_string(), "first pass failed");
+
+        for (decisions, expected_calls, ok) in [
+            (&[][..], 0, false),
+            (&[run, run, run][..], 3, true),
+            (&[run, skip, run][..], 2, false),
+        ] {
+            let mut calls = 0;
+            let result = submit_required(decisions.iter().copied(), |decision| {
+                calls += 1;
+                Ok(decision)
+            });
+            assert_eq!(calls, expected_calls);
+            assert_eq!(result.is_ok(), ok);
+        }
+        let mut calls = Vec::new();
+        let result = submit_required(0..3, |index| {
+            calls.push(index);
+            anyhow::ensure!(index != 1, "middle pass failed");
+            Ok(run)
+        });
+        assert_eq!(calls, [0, 1]);
+        assert_eq!(result.unwrap_err().to_string(), "middle pass failed");
+    }
+
+    #[clumsy_compute_macros::test]
+    async fn cpu_rejects_an_empty_dispatch_sequence() -> crate::Result<()> {
+        let source = crate::Tensor::from_slice_on(&[1f32], &[1], &crate::Device::Cpu).await?;
+        let result = super::launch_dispatches::<clumsy_kernels::data::row_sort::RowSortArgs<f32, u32>, _>(
+            super::Family::Data,
+            &[&source],
+            4,
+            &[],
+            0,
+            "empty_dispatch_test",
+            |_, _, _, _| Ok(core::iter::empty()),
+        );
+        assert!(result.is_err());
+        Ok(())
+    }
+}

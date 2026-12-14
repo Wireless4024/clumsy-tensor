@@ -1,0 +1,21 @@
+[package]
+name = "clumsy-backend-example"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Separately linked local backend demonstrating selected semantic operations"
+
+[features]
+default = []
+autotune = ["clumsy-kernels/autotune", "dep:serde"]
+fastrace = ["clumsy-kernels/fastrace"]
+
+[dependencies]
+anyhow.workspace = true
+clumsy-compute = { workspace = true, features = ["std"] }
+clumsy-kernels = { workspace = true, features = ["backend"] }
+serde = { workspace = true, optional = true }
+
+[lints]
+workspace = true

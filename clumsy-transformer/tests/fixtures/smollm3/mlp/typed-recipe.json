@@ -1,0 +1,9 @@
+{
+  "kind": "transformers.models.smollm3.modeling_smollm3.SmolLM3MLP",
+  "version": 2,
+  "config": {
+    "hidden_size": 16,
+    "intermediate_size": 24,
+    "hidden_act": "clumsy.silu.native"
+  }
+}

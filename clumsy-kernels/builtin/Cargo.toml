@@ -1,0 +1,124 @@
+[package]
+name = "clumsy-kernels-builtin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Optional build-time carrier for Clumsy's built-in CUDA images, with no runtime"
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+# Workspace aliases carry the full CUDA artifact configuration.
+clumsy_kernels_unary = { workspace = true, optional = true }
+clumsy_kernels_binary = { workspace = true, optional = true }
+clumsy_kernels_ternary = { workspace = true, optional = true }
+clumsy_kernels_data = { workspace = true, optional = true }
+clumsy_kernels_nn = { workspace = true, optional = true }
+clumsy_kernels_transformer = { workspace = true, optional = true }
+clumsy_kernels_ggml = { workspace = true, optional = true }
+clumsy_kernels_optim = { workspace = true, optional = true }
+clumsy_kernels_reduce = { workspace = true, optional = true }
+clumsy_kernels_indexing = { workspace = true, optional = true }
+clumsy_kernels_conv = { workspace = true, optional = true }
+
+[features]
+# GGML block codecs and quantized matmul.
+ggml = ["clumsy_kernels_nn?/ggml", "clumsy_kernels_ggml?/ggml"]
+default = []
+vendor-math = ["clumsy_kernels_unary?/vendor-math", "clumsy_kernels_binary?/vendor-math", "clumsy_kernels_ternary?/vendor-math", "clumsy_kernels_data?/vendor-math", "clumsy_kernels_nn?/vendor-math", "clumsy_kernels_transformer?/vendor-math", "clumsy_kernels_ggml?/vendor-math", "clumsy_kernels_optim?/vendor-math", "clumsy_kernels_reduce?/vendor-math", "clumsy_kernels_indexing?/vendor-math", "clumsy_kernels_conv?/vendor-math"]
+all-dtypes = ["clumsy_kernels_unary?/all-dtypes", "clumsy_kernels_binary?/all-dtypes", "clumsy_kernels_ternary?/all-dtypes"]
+kernel-unary = ["dep:clumsy_kernels_unary", "clumsy_kernels_unary/all-kernels"]
+kernel-binary = ["dep:clumsy_kernels_binary", "clumsy_kernels_binary/all-kernels"]
+kernel-ternary = ["dep:clumsy_kernels_ternary", "clumsy_kernels_ternary/all-kernels"]
+kernel-data = ["dep:clumsy_kernels_data"]
+kernel-nn = ["dep:clumsy_kernels_nn"]
+kernel-transformer = ["dep:clumsy_kernels_transformer"]
+kernel-ggml = ["dep:clumsy_kernels_ggml"]
+kernel-optim = ["dep:clumsy_kernels_optim"]
+kernel-reduce = ["dep:clumsy_kernels_reduce"]
+kernel-indexing = ["dep:clumsy_kernels_indexing"]
+kernel-conv = ["dep:clumsy_kernels_conv"]
+kernel-abs = ["clumsy_kernels_unary/kernel-abs"]
+kernel-add = ["clumsy_kernels_binary/kernel-add"]
+kernel-affine = ["clumsy_kernels_unary/kernel-affine"]
+kernel-bitand = ["clumsy_kernels_binary/kernel-bitand"]
+kernel-bitor = ["clumsy_kernels_binary/kernel-bitor"]
+kernel-ceil = ["clumsy_kernels_unary/kernel-ceil"]
+kernel-clamp = ["clumsy_kernels_unary/kernel-clamp"]
+kernel-clamp-tensor = ["clumsy_kernels_ternary/kernel-clamp-tensor"]
+kernel-cos = ["clumsy_kernels_unary/kernel-cos"]
+kernel-cube = ["clumsy_kernels_unary/kernel-cube"]
+kernel-derivative-exp = ["clumsy_kernels_unary/kernel-derivative-exp"]
+kernel-derivative-sign = ["clumsy_kernels_unary/kernel-derivative-sign"]
+kernel-div = ["clumsy_kernels_binary/kernel-div"]
+kernel-elu = ["clumsy_kernels_unary/kernel-elu"]
+kernel-equal = ["clumsy_kernels_binary/kernel-equal"]
+kernel-erf = ["clumsy_kernels_unary/kernel-erf"]
+kernel-exp = ["clumsy_kernels_unary/kernel-exp"]
+kernel-expm1 = ["clumsy_kernels_unary/kernel-expm1"]
+kernel-floor = ["clumsy_kernels_unary/kernel-floor"]
+kernel-fma = ["clumsy_kernels_ternary/kernel-fma"]
+kernel-gelu = ["clumsy_kernels_unary/kernel-gelu"]
+kernel-greater = ["clumsy_kernels_binary/kernel-greater"]
+kernel-greater-equal = ["clumsy_kernels_binary/kernel-greater-equal"]
+kernel-identity = ["clumsy_kernels_unary/kernel-identity"]
+kernel-less = ["clumsy_kernels_binary/kernel-less"]
+kernel-less-equal = ["clumsy_kernels_binary/kernel-less-equal"]
+kernel-log = ["clumsy_kernels_unary/kernel-log"]
+kernel-log1p = ["clumsy_kernels_unary/kernel-log1p"]
+kernel-log2 = ["clumsy_kernels_unary/kernel-log2"]
+kernel-exp2 = ["clumsy_kernels_unary/kernel-exp2"]
+kernel-gamma = ["clumsy_kernels_unary/kernel-gamma"]
+kernel-log-gamma-coefficient = ["clumsy_kernels_unary/kernel-log-gamma-coefficient"]
+kernel-polygamma = ["clumsy_kernels_unary/kernel-polygamma"]
+kernel-zeta-coefficient = ["clumsy_kernels_unary/kernel-zeta-coefficient"]
+kernel-cbrt = ["clumsy_kernels_unary/kernel-cbrt"]
+kernel-log10 = ["clumsy_kernels_unary/kernel-log10"]
+kernel-maximum = ["clumsy_kernels_binary/kernel-maximum"]
+kernel-minimum = ["clumsy_kernels_binary/kernel-minimum"]
+kernel-mul = ["clumsy_kernels_binary/kernel-mul"]
+kernel-neg = ["clumsy_kernels_unary/kernel-neg"]
+kernel-normcdf = ["clumsy_kernels_unary/kernel-normcdf"]
+kernel-not-equal = ["clumsy_kernels_binary/kernel-not-equal"]
+kernel-powf = ["clumsy_kernels_unary/kernel-powf"]
+kernel-powi = ["clumsy_kernels_unary/kernel-powi"]
+kernel-recip = ["clumsy_kernels_unary/kernel-recip"]
+kernel-relu = ["clumsy_kernels_unary/kernel-relu"]
+kernel-round = ["clumsy_kernels_unary/kernel-round"]
+kernel-rsqrt = ["clumsy_kernels_unary/kernel-rsqrt"]
+kernel-sigmoid = ["clumsy_kernels_unary/kernel-sigmoid"]
+kernel-sign = ["clumsy_kernels_unary/kernel-sign"]
+kernel-silu = ["clumsy_kernels_unary/kernel-silu"]
+kernel-sin = ["clumsy_kernels_unary/kernel-sin"]
+kernel-sqr = ["clumsy_kernels_unary/kernel-sqr"]
+kernel-sqrt = ["clumsy_kernels_unary/kernel-sqrt"]
+kernel-sub = ["clumsy_kernels_binary/kernel-sub"]
+kernel-tanh = ["clumsy_kernels_unary/kernel-tanh"]
+kernel-tanh-slope = ["clumsy_kernels_unary/kernel-tanh-slope"]
+kernel-uadd = ["clumsy_kernels_unary/kernel-uadd"]
+kernel-udiv = ["clumsy_kernels_unary/kernel-udiv"]
+kernel-umul = ["clumsy_kernels_unary/kernel-umul"]
+kernel-usub = ["clumsy_kernels_unary/kernel-usub"]
+kernel-where-i64 = ["clumsy_kernels_ternary/kernel-where-i64"]
+kernel-where-u16 = ["clumsy_kernels_ternary/kernel-where-u16"]
+kernel-where-u32 = ["clumsy_kernels_ternary/kernel-where-u32"]
+kernel-where-u8 = ["clumsy_kernels_ternary/kernel-where-u8"]
+dtype-bf16 = ["clumsy_kernels_unary?/dtype-bf16", "clumsy_kernels_binary?/dtype-bf16", "clumsy_kernels_ternary?/dtype-bf16"]
+dtype-f16 = ["clumsy_kernels_unary?/dtype-f16", "clumsy_kernels_binary?/dtype-f16", "clumsy_kernels_ternary?/dtype-f16"]
+dtype-f32 = ["clumsy_kernels_unary?/dtype-f32", "clumsy_kernels_binary?/dtype-f32", "clumsy_kernels_ternary?/dtype-f32"]
+dtype-f64 = ["clumsy_kernels_unary?/dtype-f64", "clumsy_kernels_binary?/dtype-f64", "clumsy_kernels_ternary?/dtype-f64"]
+dtype-f8e4m3 = ["clumsy_kernels_unary?/dtype-f8e4m3", "clumsy_kernels_binary?/dtype-f8e4m3", "clumsy_kernels_ternary?/dtype-f8e4m3"]
+dtype-f8e4m3fn = ["clumsy_kernels_unary?/dtype-f8e4m3fn", "clumsy_kernels_binary?/dtype-f8e4m3fn", "clumsy_kernels_ternary?/dtype-f8e4m3fn"]
+dtype-f8e5m2 = ["clumsy_kernels_unary?/dtype-f8e5m2", "clumsy_kernels_binary?/dtype-f8e5m2", "clumsy_kernels_ternary?/dtype-f8e5m2"]
+dtype-i16 = ["clumsy_kernels_unary?/dtype-i16", "clumsy_kernels_binary?/dtype-i16", "clumsy_kernels_ternary?/dtype-i16"]
+dtype-i32 = ["clumsy_kernels_unary?/dtype-i32", "clumsy_kernels_binary?/dtype-i32", "clumsy_kernels_ternary?/dtype-i32"]
+dtype-i64 = ["clumsy_kernels_unary?/dtype-i64", "clumsy_kernels_binary?/dtype-i64", "clumsy_kernels_ternary?/dtype-i64"]
+dtype-i8 = ["clumsy_kernels_unary?/dtype-i8", "clumsy_kernels_binary?/dtype-i8", "clumsy_kernels_ternary?/dtype-i8"]
+dtype-u16 = ["clumsy_kernels_unary?/dtype-u16", "clumsy_kernels_binary?/dtype-u16", "clumsy_kernels_ternary?/dtype-u16"]
+dtype-u32 = ["clumsy_kernels_unary?/dtype-u32", "clumsy_kernels_binary?/dtype-u32", "clumsy_kernels_ternary?/dtype-u32"]
+dtype-u64 = ["clumsy_kernels_unary?/dtype-u64", "clumsy_kernels_binary?/dtype-u64", "clumsy_kernels_ternary?/dtype-u64"]
+dtype-u8 = ["clumsy_kernels_unary?/dtype-u8", "clumsy_kernels_binary?/dtype-u8", "clumsy_kernels_ternary?/dtype-u8"]
+panic-messages = ["clumsy_kernels_unary?/panic-messages", "clumsy_kernels_binary?/panic-messages", "clumsy_kernels_ternary?/panic-messages", "clumsy_kernels_data?/panic-messages", "clumsy_kernels_nn?/panic-messages", "clumsy_kernels_transformer?/panic-messages", "clumsy_kernels_ggml?/panic-messages", "clumsy_kernels_optim?/panic-messages", "clumsy_kernels_reduce?/panic-messages", "clumsy_kernels_indexing?/panic-messages", "clumsy_kernels_conv?/panic-messages"]
+
+[lints]
+workspace = true

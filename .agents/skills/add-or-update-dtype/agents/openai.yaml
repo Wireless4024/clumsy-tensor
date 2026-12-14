@@ -1,0 +1,4 @@
+interface:
+  display_name: "Add or Update a Datatype"
+  short_description: "Connect numeric storage, kernels, and precision"
+  default_prompt: "Use $add-or-update-dtype to map and implement the supported surfaces of a new numeric type."

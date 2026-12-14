@@ -1,0 +1,173 @@
+# Status
+
+**Alpha.** The owner has eyeballed part of this workspace. Most of the rest
+was written unsupervised and is a prototype that happens to work. This page says which is which,
+what is not supported and what is planned, so nobody has to find out by
+tripping over it.
+
+## How settled each crate is
+
+| Label | What it means |
+| --- | --- |
+| Eyeballed | The owner has looked it over. That is a look, not a formal audit, but it is more than the prototype crates got. |
+| Tracks upstream | A binding to, or a packaging of, someone else's interface. It moves when LLVM, NVIDIA or AMD move, and there is little of Clumsy's own left to redesign. |
+| Prototype | Written unsupervised by Clumsy, the agent, and checked by its tests and by agent review, not by a human reading it. It works for the documented workloads. Expect refactoring, usually because a problem turned out to be better solved one layer down. |
+| Smoke test | It answers one question: does this thing still work? It runs the layers below end to end, gives someone learning machine learning something small to run, and is where the API gets polished by being used. |
+
+No label is an API promise.
+[Every API may change before 1.0](CONTRIBUTING.md#api-stability), the eyeballed
+ones included.
+
+| Crates | Label | Notes |
+| --- | --- | --- |
+| `clumsy-compute` | Eyeballed | Element types, scalar and packet math, layouts, memory access and the cooperative primitives. The [capability tables](docs/src/features/index.md) list what exists. |
+| `clumsy-kernels` and its kernel families | Eyeballed | One algorithm shared by CPU, CUDA and HIP. The provider SDK behind its `backend` feature is the exception, listed below. |
+| `clumsy-gpu-intrinsics` | Tracks upstream | LLVM's NVVM and AMDGPU intrinsics, generated from pinned LLVM 23 definitions. |
+| `clumsy-vendor` | Tracks upstream | Optional acquisition of NVIDIA and AMD SDK components. |
+| `clumsy-gpu-driver`, the bindings | Tracks upstream | The bound CUDA, HIP and hipBLASLt declarations. cuBLASLt bindings are generated at build time from the SDK header. |
+| `clumsy-gpu-driver`, everything above the bindings | Prototype | Resource ownership, transfers, completion and profiling. On Linux, HIP buffers can be exported as DMA-BUFs. |
+| `clumsy-compute-macros`, `clumsy-simd`, `clumsy-rustflags` | Prototype | Kernel attributes and build-time configuration, SIMD text utilities, and the target facts of a device compilation. |
+| `clumsy-tensor` | Prototype | Storage, views, dispatch and autograd. |
+| `clumsy-nn`, `clumsy-nn-macros` | Prototype | Modules, named state, optimizers and checkpoints. |
+| `clumsy-transformer` | Prototype | Model integration and decoder state. |
+| `clumsy-inference` | Prototype | Serving with [optional HTTP bearer auth](docs/src/inference/serving.md#optional-http-bearer-key), sessions and the command line. |
+| `clumsy-runtime` | Prototype | The local cooperative runtime, owned-buffer I/O, [Linux DMA-BUF reads](docs/src/runtime/file-io.md#linux-dma-buf-reads) and [tagged messages](docs/src/runtime/index.md#tagged-host-messages) over libfabric (OFI) or framed TCP. |
+| `clumsy-wgpu-backend` and the [backend SDK](docs/src/backends/dynamic.md) | Prototype | Registered execution providers, and WGPU as the first one. |
+| `clumsy-data-loader` | Prototype | Dataset readers. |
+| `clumsy-gymnasium`, `clumsy-reinforcement-learning` | Smoke test | Environments, policies and trainers small enough to learn from. Reinforcement learning may grow later, toward language models for one. |
+| `clumsy-misc` | Smoke test | Non-tensor work on the same device runtime, such as Zstandard compression. |
+
+`xtask`, `tools/` and `clumsy-tensor-benchmark` are development tooling and
+examples. They carry no label.
+
+A prototype is not a polite word for broken. Several of those crates are
+usable today, and the book documents the workloads that were checked. The
+label says what happens next: when a defect is better fixed at its root in a
+lower layer, the layer above gets rewritten around the fix instead of patched
+over it.
+
+## Backends
+
+| Backend | State |
+| --- | --- |
+| CUDA | The main optimization target. |
+| HIP | Works for the supported operations, with less performance tuning. |
+| CPU | An unoptimized correctness oracle. It runs the same algorithms the devices do. |
+| WGPU | A prototype provider with its own narrower [shader profile](docs/src/backends/spirv.md#current-profile-and-numerical-policy). |
+
+Support depends on the operation, the element type and the differentiation
+mode, so check the operation before assuming a backend has it.
+
+## Ground rules
+
+- **Dependency use may not work out of the box yet.** The workspace uses local
+  dependency overrides and is not published. Start from a
+  [local checkout](README.md#develop-in-a-local-devcontainer) or a
+  [Codespace](README.md#try-in-github-codespaces).
+- **Nightly Rust, permanently.** The checked-in `nightly-2026-11-13` is the last
+  known working toolchain. Each release updates the pin after validating a
+  newer nightly. Newer nightlies are intended to work; the date is a
+  reproducible baseline. AMDGPU needs LLVM 23, and the current lowering plugin
+  supports that LLVM major. See the
+  [toolchain policy](docs/src/getting-started/installation.md#rust-toolchain).
+- **All APIs may change before 1.0.0**, including breaking changes and removal
+  without a formal deprecation cycle. From 1.0.0 a formal
+  [deprecation policy](CONTRIBUTING.md#api-stability) will apply.
+- **No security promise before 1.0.** [SECURITY.md](SECURITY.md) says how to
+  report a problem and what not to expect.
+- **Errors are `anyhow`.** `Result` and `Error` compose with `?` and print
+  their context chain with `{:?}`. `RUST_LIB_BACKTRACE=1` adds a backtrace, and
+  `downcast_ref::<TensorError>()` recovers the typed cause. See
+  [errors](docs/src/getting-started/first-tensor.md#errors).
+- **Numerical Tensor operations are async, and `Tensor` is thread-local.**
+  Keep tensors on their owning thread. An async call does not make a running CPU
+  kernel preemptible. See [async execution and transfers](docs/src/design/async-execution.md).
+- **Dense matrix multiplication depends on the target, dtype and layout.** See
+  [built-in coverage and fallbacks](docs/src/kernels/alu-gemm.md#built-in-coverage-and-scalar-fallbacks)
+  and the optional [cuBLASLt and hipBLASLt paths](docs/src/kernels/alu-gemm.md).
+
+## Not supported
+
+A missing kernel is an error. Nothing moves to the CPU behind your back: the
+one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
+[turn implicit transfers on](docs/src/features/clumsy-tensor.md#reading-this-page).
+
+- **Decimal Tensor arithmetic on a GPU.** The CUDA and HIP kernel catalogues
+  have no decimal entries. Use the CPU; no feature flag is needed. See the
+  [decimal Li example](clumsy-tensor/examples/decimal_li.rs).
+- **Tensor WGPU random fills, dropout and FP8 encoding.** Their
+  [low-level shader artifacts](docs/src/features/clumsy-kernels.md#data-shader-entries)
+  exist, but the operations have no Dynamic admission. Some FP8 entries also
+  lack WGSL translation; the capability page distinguishes that from SPIR-V support.
+- **Automatic Tensor access to every compiled shader.** Building a
+  [pointwise](docs/src/features/clumsy-kernels.md#additional-pointwise-shader-builds)
+  or [shared-execution shader](docs/src/features/clumsy-kernels.md#shared-execution-shader-builds)
+  does not enable a WGPU operation. Tensor dispatch and device support are separate
+  requirements. In particular, Int64 support does not imply Float64 support.
+- **Arbitrary Rust value graphs in shaders.** Escaping local pointers, selections
+  between local pointers and unresolved helper calls remain outside the
+  [shader storage and arithmetic profile](docs/src/features/clumsy-kernels.md#shader-storage).
+- **A compiler or fusion layer.** Operations run as written.
+- **`vmap` over an arbitrary closure.** [`vmap`](docs/src/development/vmap.md)
+  lifts a batch axis through an explicit callback and the supported
+  operations.
+- **Every derivative for every operation.** Some operations lack Taylor rules.
+  The [Tensor capability page](docs/src/features/clumsy-tensor.md#differentiation)
+  has the table. See also [backward coverage](docs/src/tensors/backward-coverage.md),
+  [derivative support](docs/src/tensors/derivative-transforms.md) and
+  [precision contracts](docs/src/tensors/precision-contracts.md).
+- **Every model feature on every architecture.** The
+  [inference limitations](docs/src/inference/limitations.md) page keeps the
+  table by model.
+- **End-to-end multi-node execution.** Two processes on one host have exchanged
+  data over OFI using host staging for CUDA and HIP. Separately, `io_uring`
+  can read from a supported local block device into a HIP DMA-BUF without a
+  host staging buffer. The runtime can request [GPU memory registration with
+  libfabric](docs/src/runtime/index.md#tagged-device-messages), but neither
+  native registration nor hardware RDMA has been verified.
+- **Everything else that no table lists.** The
+  [capability tables](docs/src/features/index.md) cover `clumsy-compute`, the GPU
+  intrinsics, the GPU driver, Tensor and two kernel families so far. Anything missing from them is undocumented, which is
+  not the same as unsupported.
+
+## Planned
+
+Intent, not a schedule. The live list is the
+[Roadmap milestone](https://github.com/Wireless4024/clumsy-tensor/milestone/5), and today it holds:
+
+- Graph capture and replay in training ([#24](https://github.com/Wireless4024/clumsy-tensor/issues/24)).
+- Splitting the transformer kernels, `clumsy-transformer` and
+  `clumsy-inference` into their own repository after 1.0, so they can evolve
+  independently ([#22](https://github.com/Wireless4024/clumsy-tensor/issues/22)).
+- CPU execution of the same SIMT kernel code ([#21](https://github.com/Wireless4024/clumsy-tensor/issues/21)).
+- TMEM, WGMMA, NVFP4 and their relatives for Hopper and Blackwell
+  ([#20](https://github.com/Wireless4024/clumsy-tensor/issues/20)).
+- Faster dense GEMM, measured against cuBLASLt and hipBLASLt
+  ([#18](https://github.com/Wireless4024/clumsy-tensor/issues/18)).
+- Backends beyond CUDA and HIP through the dynamic backend
+  ([#13](https://github.com/Wireless4024/clumsy-tensor/issues/13)).
+- Faster TurboQuant decode ([#10](https://github.com/Wireless4024/clumsy-tensor/issues/10)).
+
+Smaller and nearer items sit in the [other milestones](https://github.com/Wireless4024/clumsy-tensor/milestones). Also
+intended, without an issue yet:
+
+- Make Clumsy easy to add to another project without cloning this repository.
+- Refactor the prototype crates as the layers under them settle.
+- Capability tables for the remaining kernel families.
+- A formal deprecation policy, starting with 1.0.0.
+- Data parallelism and tensor parallelism across several cards, beyond today's
+  [layer placement](docs/src/models/placement.md).
+- Sharding of parameters, gradients, optimizer state and experts.
+- Pipeline parallelism with less waiting. A stage in a plain pipeline idles
+  while its neighbours work. A two-way schedule in the style of DualPipe, from
+  DeepSeek-V3, sends batches through the stages in both directions, so that
+  idle time goes to another batch and the transfers hide behind compute.
+- Whatever optimizations those three invite once they exist.
+
+For multi-node execution, the next step is to [connect workers over OFI and
+verify transfers between hosts](https://github.com/Wireless4024/clumsy-tensor/issues/27).
+[Verifying DMA-BUF registration with libfabric](https://github.com/Wireless4024/clumsy-tensor/issues/30)
+is separate work. Staged transfers do not require it.
+
+The integrations left for later on the serving side are listed with the
+[inference limitations](docs/src/inference/limitations.md).

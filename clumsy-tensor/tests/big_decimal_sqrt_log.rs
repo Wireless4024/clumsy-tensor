@@ -1,0 +1,157 @@
+use clumsy_compute::{
+    BigDecimal,
+    BigInteger,
+    ops::{
+        Policy,
+        Sqrt,
+    },
+};
+use clumsy_tensor::autograd::{
+    self,
+    ConstantOutputs,
+};
+use clumsy_tensor::{
+    DType,
+    Device,
+    DynLayout,
+    Result,
+    Tensor,
+    vmap,
+};
+const REJECT: ConstantOutputs = ConstantOutputs::Reject;
+#[path = "common/decimal_fixture.rs"]
+mod decimal_fixture;
+use decimal_fixture::value;
+macro_rules! width {($module:ident,$n:literal,$forward:literal,$ad:literal) => {mod $module {
+use super::*;
+type Decimal=BigDecimal<$n>;
+fn integer(n:i64)->Decimal {Decimal::from(BigInteger::from(n))}
+async fn host(x:&Tensor)->Result<Vec<Decimal>> {
+    Ok(x.detach().contiguous().await?.to_device(&Device::Cpu).await?.as_slice::<Decimal>()?.to_vec())
+}
+async fn scalar(x:Decimal,device:&Device)->Result<Tensor> {Tensor::from_slice_on(&[x],&[],device).await?.with_grad()}
+async fn forward(device:&Device)->Result<()> {
+    let fixture:serde_json::Value=serde_json::from_str(include_str!($forward))?;
+    for operation in ["sqrt","log"] {
+        let cases=fixture["cases"].as_array().unwrap().iter().filter(|c|c["function"]==operation &&
+            c["rounding"]=="HalfEven" && c["precision"]==Decimal::max_precision()).collect::<Vec<_>>();
+        let inputs=cases.iter().map(|c|value::<$n>(&c["input"])).collect::<Vec<_>>();
+        let expected=cases.iter().map(|c|value::<$n>(&c["expected"])).collect::<Vec<_>>();
+        for strided in [false,true] {
+            let input=if strided {
+                let mut backing=vec![integer(99);2*inputs.len()+1];
+                for (i,&x) in inputs.iter().enumerate() {backing[1+2*i]=x;}
+                Tensor::from_slice_on(&backing,&[backing.len()],device).await?.view(DynLayout::strided(&[inputs.len()],&[2])?,1)?
+            }else{Tensor::from_slice_on(&inputs,&[inputs.len()],device).await?};
+            let output=if operation=="sqrt" {input.apply(Sqrt(Policy::Full)).await?}else{input.log().await?};
+            assert_eq!(output.dtype(),if $n==3 {DType::DECIMAL128}else{DType::DECIMAL512});
+            assert!(output.device().same_device(&device.as_ref()));
+            assert_eq!(host(&output).await?,expected);
+            if operation=="sqrt" {assert_eq!(host(&input.apply(Sqrt(Policy::Approx)).await?).await?,expected);}
+        }
+    }
+    let empty=Tensor::from_slice_on(&[] as &[Decimal],&[0],device).await?;
+    assert_eq!(empty.sqrt().await?.numel(),0);assert_eq!(empty.log().await?.numel(),0);
+    Ok(())
+}
+async fn observe(x:&Tensor,expected:Decimal,name:&str,case:&str,device:&Device,records:&mut Vec<serde_json::Value>)->Result<()> {
+    assert_eq!(x.dtype(),if $n==3 {DType::DECIMAL128}else{DType::DECIMAL512});
+    assert!(x.device().same_device(&device.as_ref()));assert_eq!(x.numel(),1);
+    let actual=host(x).await?[0];
+    let tolerance=Decimal::from_parts(BigInteger::ONE,Decimal::max_precision() as i32-5);
+    assert!((actual-expected).abs()<=tolerance*expected.abs().max(Decimal::ONE),"{case} {name}: {actual:e} != {expected:e}");
+    records.push(serde_json::json!({"case":case,"name":name,"actual":[actual.coefficient().to_string(),actual.scale()],
+        "expected":[expected.coefficient().to_string(),expected.scale()]}));
+    Ok(())
+}
+async fn derivatives(device:&Device)->Result<()> {
+    let fixture:serde_json::Value=serde_json::from_str(include_str!($ad))?;
+    let mut records=Vec::new();
+    for case in fixture["cases"].as_array().unwrap() {
+        let label=case["label"].as_str().unwrap();
+        let x=scalar(value::<$n>(&case["input"]),device).await?;
+        let a=scalar(value::<$n>(&case["parameters"][0]),device).await?;
+        let b=scalar(value::<$n>(&case["parameters"][1]),device).await?;
+        let c=scalar(value::<$n>(&case["parameters"][2]),device).await?;
+        let direction=a.sqr().await?;let third=c.sqr().await?;
+        let output=if case["function"]=="sqrt" {x.apply(Sqrt(Policy::Full)).await?}else{x.log().await?};
+        macro_rules! check {($tensor:expr,$name:expr) => {
+            observe($tensor,value::<$n>(&case["expected"][$name]),$name,label,device,&mut records).await?
+        };}
+        check!(&output,"forward");
+        let mut derivative=output.clone();
+        for name in ["d1","d2","d3","d4"] {
+            derivative=autograd::grad_graph(&derivative,&[&x]).await?.remove(0);
+            check!(&derivative,name);
+        }
+        let vjp=autograd::vjp_graph(&[(&output,&direction)],&[&x],REJECT).await?;
+        check!(&vjp[0],"vjp");
+        check!(&autograd::vjp(&[(&output,&direction)],&[&x],REJECT).await?[0],"vjp");
+        check!(&autograd::grad(&vjp[0],&[&a]).await?[0],"seed_history");
+        let jvp=autograd::jvp_graph(&[&output],&[&x],&[&direction],REJECT).await?;
+        check!(&jvp[0],"jvp");
+        check!(&autograd::grad(&jvp[0],&[&a]).await?[0],"direction_history");
+        let hvp=autograd::hvp_graph(&output,&[&x],&[&direction]).await?;
+        check!(&hvp[0],"hvp");
+        check!(&autograd::grad(&hvp[0],&[&a]).await?[0],"hvp_history");
+        let coefficients=[&direction,&b,&third];
+        let series=autograd::taylor_graph(&[&output],&[&x],&[&coefficients],REJECT).await?;
+        for (k,name) in ["t1","t2","t3"].into_iter().enumerate() {check!(&series[k+1][0],name);}
+        let retained=autograd::grad(&series[3][0],&[&a,&b,&c]).await?;
+        for (i,name) in ["t3_a","t3_b","t3_c"].into_iter().enumerate() {check!(&retained[i],name);}
+        if case["function"]=="sqrt" {
+            let approximate=x.apply(Sqrt(Policy::Approx)).await?;
+            let admitted=autograd::taylor(&[&approximate],&[&x],&[&coefficients],REJECT).await?;
+            assert_eq!(host(&admitted[3][0]).await?,host(&series[3][0]).await?);
+        }
+    }
+    println!("DECIMAL_SQRT_LOG_VALUES {}",serde_json::json!({"storage_bits":32*($n+1),"device":format!("{device:?}"),"records":records}));
+    Ok(())
+}
+async fn mapped(device:&Device)->Result<()> {
+    let inputs=[1,4,9,16,25,36].map(integer);
+    let x=Tensor::from_slice_on(&inputs,&[2,3],device).await?.with_grad()?;
+    let calls=std::cell::Cell::new(0);
+    let [output]=vmap([&x],[Some(1)],[Some(0)],async |[x]| {
+        calls.set(calls.get()+1);Ok([x.sqrt().await?.log().await?.mean_all().await?])
+    }).await?;
+    assert_eq!(calls.get(),1);assert!(output.layout().dims().eq([3]));
+    let gradient=autograd::grad_graph(&output.sum_all().await?,&[&x]).await?;
+    let second=autograd::grad(&gradient[0].sum_all().await?,&[&x]).await?;
+    let tolerance=Decimal::from_parts(BigInteger::ONE,Decimal::max_precision() as i32-5);
+    for (i,(g,h)) in host(&gradient[0]).await?.into_iter().zip(host(&second[0]).await?).enumerate() {
+        assert!((g-Decimal::ONE/(integer(4)*inputs[i])).abs()<=tolerance);
+        assert!((h+Decimal::ONE/(integer(4)*inputs[i]*inputs[i])).abs()<=tolerance);
+    }
+    Ok(())
+}
+pub async fn run(device:&Device)->Result<()> {
+    forward(device).await?;derivatives(device).await?;mapped(device).await?;
+    println!("DECIMAL_SQRT_LOG_PASS width={} device={device:?}",32*($n+1));Ok(())
+}
+}};}
+width!(
+    decimal128,
+    3,
+    "../../clumsy-compute/tests/fixtures/big_decimal_sqrt_log_128.json",
+    "fixtures/big_decimal_sqrt_log_ad_128.json"
+);
+width!(
+    decimal512,
+    15,
+    "../../clumsy-compute/tests/fixtures/big_decimal_sqrt_log_512.json",
+    "fixtures/big_decimal_sqrt_log_ad_512.json"
+);
+#[clumsy_compute_macros::test]
+async fn cpu() -> Result<()> {
+    decimal128::run(&Device::Cpu).await?;
+    decimal512::run(&Device::Cpu).await
+}
+#[clumsy_compute_macros::test]
+async fn primitive_approx_sqrt_remains_rejected() -> Result<()> {
+    let x = Tensor::from_slice_on(&[4f64], &[], &Device::Cpu).await?.with_grad()?;
+    let one = x.ones_like().await?;
+    let output = x.apply(Sqrt(Policy::Approx)).await?;
+    assert!(autograd::taylor(&[&output], &[&x], &[&[&one]], REJECT).await.is_err());
+    Ok(())
+}

@@ -1,0 +1,153 @@
+# Datatypes and precision
+
+`clumsy-compute::DType` describes storage identity. `Scalar` supplies value traits;
+`TensorElement` combines scalar identity with the initialized, padding-free byte
+contract required by Tensor storage. Storing a datatype does not guarantee that
+every kernel supports it.
+
+| Family | Storage |
+| --- | --- |
+| Unsigned/signed integers | U8/I8, U16/I16, U32/I32, U64/I64, and the three-byte unsigned U24 |
+| Fixed-width big integers | `UBigInteger { limbs }` / `BigInteger { limbs }`, least-significant-first U32 limbs |
+| Fixed-capacity decimals | `BigDecimal { limbs }`; DECIMAL128 and DECIMAL512 include coefficient limbs and an I32 decimal scale |
+| Ordinary floating point | F32 and F64 |
+| Float expansions | `FloatExpansion32 { limbs }` / `FloatExpansion64 { limbs }`: one real value stored as that many F32 or F64 components |
+| Narrow floating point | F16, BF16, F8E4M3FN, F8E5M2 |
+| Scale representation | F8E8M0FNU, with explicit scale/bit operations |
+| Padded FP4 | F4E2M1FN uses one byte per ordinary Tensor element |
+
+Packed values are explicit compute types, not implicit Tensor packing. Three
+ordinary FP4 Tensor values occupy three bytes. Do not export that representation
+as a packed safetensors F4 value. E8M0 is a scale representation and does not provide
+ordinary floating arithmetic or an all-zero initializer.
+
+The runtime descriptors for BigInteger, UBigInteger, BigDecimal and both float
+expansion families store their limb count as `core::num::NonZeroU32`. Zero cannot
+be constructed through the safe API and is rejected in serialized metadata.
+For example, `DType::BigDecimal { limbs: NonZeroU32::new(3).unwrap() }` is
+`DType::DECIMAL128` after importing `core::num::NonZeroU32`. Valid wire metadata
+still stores a numeric count such as `"limbs": 3`. Scalar type parameters such
+as `BigDecimal<3>` remain compile-time `usize` counts.
+
+## BigInteger and UBigInteger
+
+The capacity is fixed at compile time: `N` limbs store `32 * N` bits and do not
+grow automatically. `BigInteger<N>` is signed; `UBigInteger<N>` is unsigned.
+
+`UBigInteger<N>` and signed two's-complement `BigInteger<N>` have transparent
+`[u32; N]` storage and distinct dtype identities. Tensor storage and views preserve
+their limbs; casts, composite byte codecs and Tensor arithmetic kernels are not
+enabled, and a dense copy (so `contiguous` too), a fill and byte import or
+export refuse them. The [capability page](../features/clumsy-tensor.md#element-types)
+has the row for every stored type. Both bigint types support wrapping scalar `+`/`-`/`*`, quotient/remainder,
+bitwise operations and shifts with `u32`/`u64` counts. `BigInteger<N>` also supports
+wrapping negation and sign-extending right shifts; unsigned shifts zero-fill. Compute operations
+forward these traits except remainder, which has no named compute operation. These operate on
+whole values in one thread. Compute's `big_integer` module separately provides allocation-free
+cooperative unsigned add/sub with carry/borrow and comparison over caller-owned
+memory. This does not make Tensor allocation itself allocation-free.
+
+Signed division truncates toward zero, and a nonzero remainder has the dividend's
+sign. Division by zero panics; the signed minimum divided by `-1` wraps to the
+signed minimum. Primitive `From` conversions truncate or extend to the fixed
+capacity, so they are not range checks. For signed integers, use
+`"-2147483648".parse::<BigInteger<1>>()` to read decimal digits with a range
+check instead. `Display` prints the decimal value; `Debug` exposes the limbs.
+
+## BigDecimal
+
+The concrete scalar and its arithmetic are always part of `clumsy-compute`.
+Decimal Tensor kernels are host-only; CUDA/HIP catalogues omit them. See
+[kernel selection](../kernels/build-configuration.md#selecting-device-kernels-for-iteration).
+The `DType` decimal descriptors are format metadata independent of the arithmetic.
+
+`BigDecimal<N>` represents the finite value `coefficient * 10^(-scale)`, using a
+signed `BigInteger<N>` coefficient and an I32 scale. For example, coefficient
+`123` and scale `2` represent `1.23`; negative scales represent integer multiples
+of powers of ten. The coefficient capacity is fixed, while the scale determines
+where the decimal point lies.
+
+| Tensor dtype | Rust scalar | Coefficient bits | Scale bits | Total storage | Default significant digits |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `DECIMAL128` | `BigDecimal<3>` | 96 | 32 | 16 bytes | 28 |
+| `DECIMAL512` | `BigDecimal<15>` | 480 | 32 | 64 bytes | 144 |
+
+The dtype names count total storage bits, including scale. They do not denote
+IEEE decimal formats or a number of decimal digits. Other limb counts support
+generic scalar arithmetic; CPU Tensor arithmetic requires explicit
+registration. `BigDecimal<N, i64>` is a standalone numeric value with a wider
+scale, without the I32 form's Scalar/MemoryValue registrations.
+
+### Precision and rounding
+
+`MathContext` selects significant digits and a rounding mode for an operation.
+It is not stored in each value and does not specify fractional decimal places.
+Precision must be positive and no greater than that width's `max_precision()`.
+Use `rescale` when the requested contract concerns decimal places.
+
+Ordinary `+`, `-`, `*`, `/`, their assignment forms, negation and absolute value
+use the maximum significant precision with half-even rounding. Use `try_add`,
+`try_sub`, `try_mul`, `try_div` and `try_neg` for the corresponding operator's
+result without panicking on failure. `exact_*` arithmetic instead preserves an
+exact representable result or returns an error; `*_with_context` methods use
+the caller's precision and rounding mode.
+
+`from_parts` preserves the supplied coefficient and scale. A raw coefficient can
+contain more digits than the default arithmetic precision, so even adding zero
+can round an explicitly constructed value. Arithmetic removes redundant trailing
+coefficient zeros when the scale permits and canonicalizes zero to scale zero; explicit rescaling
+preserves the requested scale. Read plain decimal text directly with
+`"0.125".parse::<BigDecimal<3>>()`: like `Display`, this is exact and does not
+use a `MathContext`. Exponents and whitespace are not accepted. To specify
+the stored scale explicitly, construct from [coefficient and scale](custom-operations.md#scientific-workloads-and-decimal-inputs).
+Converting a binary float preserves only the information in that float.
+
+### Errors and differentiation
+
+The type has no NaN, infinity or unlimited-precision mode. Fallible operations
+report division by zero, coefficient/scale overflow, inexact results where exact
+arithmetic was requested, or an unsupported finite real domain. Ordinary scalar
+operators panic/trap on arithmetic failure instead of wrapping the decimal
+coefficient. Certified elementary functions can also report `RoundingUncertain`
+when their finite guard capacity cannot certify the requested rounding.
+
+Registered decimal derivatives use same-width decimal cotangents and differentiate
+the named real operation at the stored values. They do not differentiate the
+representation's rounding map. Each reachable operation still needs its own
+admitted derivative/Taylor rule and backend implementation. Per-operation
+rounding does not guarantee that every digit survives a composed calculation.
+
+Decimal scientific recipes use CPU. Requesting an unavailable CUDA/HIP decimal
+kernel fails through the existing native lookup; it does not fall back to CPU. See the
+[BigDecimal numerical and execution contracts](../development/bigdecimal-scientific.md),
+[special functions](special-functions.md), and [Taylor examples](taylor.md#decimal-li-example)
+for operation coverage, numerical contracts and current limits.
+
+## Conversion is explicit
+
+`Cast`/`CastImpl` define rounding and supported source/destination pairs. Operations
+can use wider intermediates without changing their storage dtype. Per-view Q8
+reconstruction is different again: the encoded allocation remains unchanged.
+
+Plain `F8E4M3FN` and `F8E5M2` are unscaled dense dtypes. Per-tensor scaled FP8 is
+an encoded `QuantizedFormat` with a fixed header and a separate F32/F16/BF16
+reconstruction policy. It does not change the meaning of plain FP8 values.
+See [scaled FP8](scaled-fp8.md) for import, quantization and gradient boundaries.
+
+See [conversions](../kernels/conversions.md),
+[narrow arithmetic](../kernels/narrow-arithmetic.md),
+[packed values](../kernels/packed-values.md), and
+[quantized weights](quantization.md) for precise contracts.
+
+## Support and reproducibility
+
+CPU/native specialization, image features, and device capability determine which
+operation signatures can execute. Unsupported combinations fail instead of
+silently changing dtype. Floating-point tolerances must follow the selected
+operation's policy; ordinary portability is not a universal bit-identity guarantee.
+
+Source: [dtype identity](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/dtype.rs),
+[BigInteger](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/dtype/big_integer.rs),
+[BigDecimal](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/dtype/big_decimal.rs),
+[Tensor storage](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/storage.rs), and the operation/family
+descriptors.

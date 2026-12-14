@@ -1,0 +1,60 @@
+{
+  "release_label": "13.3.1",
+  "release_date": "2026-06-29",
+  "cuda_cudart": {
+    "name": "CUDA Runtime (cudart)",
+    "version": "13.3.29",
+    "license": "CUDA Toolkit",
+    "linux-x86_64": {
+      "relative_path": "cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-13.3.29-archive.tar.xz",
+      "sha256": "1e59c4888267d27ba1a9bd0f3669a6439db1334a96e754cd9013c7c73e18dc9d",
+      "md5": "a6f87957617815446daa9a4af727c92c",
+      "size": "1573744"
+    }
+  },
+  "cuda_crt": {
+    "name": "CUDA CRT",
+    "version": "13.3.73",
+    "license": "CUDA Toolkit",
+    "linux-x86_64": {
+      "relative_path": "cuda_crt/linux-x86_64/cuda_crt-linux-x86_64-13.3.73-archive.tar.xz",
+      "sha256": "1251aa9d668c607a103489cd2250773701e83a313e355578044622cf36713a9d",
+      "md5": "10b4bfd6be22e8fec9e78636f32bed0d",
+      "size": "99152"
+    }
+  },
+  "cccl": {
+    "name": "CXX Core Compute Libraries",
+    "version": "13.3.3.4.1",
+    "license": "CCCL EULA",
+    "linux-x86_64": {
+      "relative_path": "cccl/linux-x86_64/cccl-linux-x86_64-13.3.3.4.1-archive.tar.xz",
+      "sha256": "26957cede74f9341174ecaf0372f3f886e7c46ceccb98d6dc775fe2b68d19268",
+      "md5": "b654700dab977b61fedc6b543af37b69",
+      "size": "1262552"
+    }
+  },
+  "libcublas": {
+    "name": "CUDA cuBLAS",
+    "version": "13.6.0.2",
+    "license": "CUDA Toolkit",
+    "linux-x86_64": {
+      "relative_path": "libcublas/linux-x86_64/libcublas-linux-x86_64-13.6.0.2-archive.tar.xz",
+      "sha256": "1794edb653adf48f5fa02d86bb738ed75888dd355aa39dadb6202d84d554c0dc",
+      "md5": "194d348b08f4713f46b95f5921789bcc",
+      "size": "817981368"
+    }
+  },
+  "cuda_nvtx": {
+    "name": "CUDA NVTX",
+    "version": "13.3.29",
+    "license": "CUDA Toolkit",
+    "linux-x86_64": {
+      "relative_path": "cuda_nvtx/linux-x86_64/cuda_nvtx-linux-x86_64-13.3.29-archive.tar.xz",
+      "sha256": "7c7c2567e35de98b5bf92bef06b97ccc90cd472ca44b9b1558b25812a54df64e",
+      "md5": "79c48db5a2faec2d676832651a0262b2",
+      "size": "97672"
+    }
+  },
+  "_source_sha256": "a93703b6d7b8e4847c6640918904c5e7b96726d3eab8fbf8c9a9fce527a65bd0"
+}

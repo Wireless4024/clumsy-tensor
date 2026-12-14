@@ -1,0 +1,17 @@
+[unstable]
+bindeps = true
+
+[target.nvptx64-nvidia-cuda]
+rustflags = [
+    "-C", "target-cpu=sm_89",
+    "-C", "target-feature=+ptx88",
+    "-C", "unsafe-allow-abi-mismatch=target-cpu",
+    "-C", "opt-level=3",
+    "-C", "panic=abort",
+    "-C", "codegen-units=1",
+    "-C", "overflow-checks=off",
+    "-C", "debug-assertions=off",
+    # Full debug data is PTX text and outgrows the host link of embedded images.
+    "-C", "debuginfo=line-directives-only",
+    "-Z", "unstable-options",
+]

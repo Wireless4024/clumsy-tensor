@@ -1,0 +1,320 @@
+[workspace]
+members = [
+    "./clumsy-tensor",
+    "./clumsy-tensor-benchmark",
+    "./clumsy-nn",
+    "./clumsy-data-loader",
+    "./clumsy-gymnasium",
+    "./clumsy-reinforcement-learning",
+    "./clumsy-transformer",
+    "./clumsy-inference",
+    "./clumsy-nn-macros",
+    "./clumsy-compute",
+    "./clumsy-runtime",
+    "./clumsy-simd",
+    "./clumsy-compute-macros",
+    "./clumsy-gpu-intrinsics",
+    "./clumsy-rustflags",
+    "./clumsy-gpu-driver",
+    "./clumsy-wgpu-backend",
+    "./clumsy-vendor",
+    "./clumsy-kernels/unary",
+    "./clumsy-kernels/binary",
+    "./clumsy-kernels/ternary",
+    "./clumsy-kernels/data",
+    "./clumsy-kernels/nn",
+    "./clumsy-kernels/ggml",
+    "./clumsy-kernels/optim",
+    "./clumsy-kernels/reduce",
+    "./clumsy-kernels/indexing",
+    "./clumsy-kernels/conv",
+    "./clumsy-kernels/transformer",
+    "./clumsy-kernels/artifact",
+    "./clumsy-kernels/images",
+    "./clumsy-kernels/builtin",
+    "./clumsy-kernels",
+    "./clumsy-misc",
+    "./clumsy-misc/kernels",
+    "./tools/clumsy-ggml",
+    "./tools/spirv-kernel-example",
+    "./tools/backend-sdk-example",
+    "./tools/wgpu-backend-example",
+    "./xtask"
+]
+exclude = ["vendor/tblgen", "vendor/cudaforge", "vendor/hf-hub", "vendor/dirs-sys", "vendor/terminal-color"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+description = "Inference-first tensor runtime; design-stage foundation"
+keywords = ["tensor", "inference", "machine-learning"]
+categories = ["science"]
+license = "MIT OR Apache-2.0"
+publish = false
+# Toolchain selection belongs in rust-toolchain.toml. No MSRV is promised yet.
+
+[workspace.dependencies]
+base64 = "0.22.1"
+# Registry versions live here; member-specific features and optionality stay with the consumer.
+# A requirement names the lowest acceptable release: the oldest known to work,
+# or the first with a needed fix. Pin with `=` only where another release would
+# be wrong, and say why beside it.
+anyhow = "1.0.104"
+thiserror = { version = "2.0", default-features = false }
+cfg-if = "1.0.5"
+linkme = "0.3.38"
+paste = "1.0.15"
+proc-macro2 = "1.0"
+quote = "1.0"
+syn = { version = "3.0", features = ["full"] }
+# Exact: `[patch.crates-io]` substitutes a fork of this release.
+tblgen = "=0.10.0"
+clumsy-compute = { version = "0.1.0", default-features = false }
+clumsy-runtime = { version = "0.1.0", default-features = false }
+clumsy-simd = "0.1.0"
+clumsy-tensor = { version = "0.1.0", default-features = false }
+clumsy-backend-example = { path = "tools/backend-sdk-example" }
+clumsy-wgpu-backend = { version = "0.1.0", default-features = false }
+clumsy-nn = { version = "0.1.0", default-features = false }
+clumsy-data-loader = { version = "0.1.0", default-features = false }
+clumsy-gymnasium = { version = "0.1.0", default-features = false }
+clumsy-transformer = { version = "0.1.0", default-features = false }
+clumsy-nn-macros = "0.1.0"
+clumsy-compute-macros = "0.1.0"
+clumsy-gpu-intrinsics = "0.1.0"
+clumsy-rustflags = "0.1.0"
+clumsy-vendor = "0.1.0"
+clumsy-kernels-artifact = "0.1.0"
+clumsy-kernels-builtin = { version = "0.1.0", default-features = false }
+clumsy-kernels-unary = { version = "0.1.0", default-features = false }
+clumsy-kernels-binary = { version = "0.1.0", default-features = false }
+clumsy-kernels-ternary = { version = "0.1.0", default-features = false }
+clumsy-kernels-data = { version = "0.1.0", default-features = false }
+clumsy-kernels-nn = { version = "0.1.0", default-features = false }
+clumsy-kernels-transformer = { version = "0.1.0", default-features = false }
+clumsy-kernels-ggml = { version = "0.1.0", default-features = false }
+clumsy-kernels-optim = { version = "0.1.0", default-features = false }
+clumsy-kernels-reduce = { version = "0.1.0", default-features = false }
+clumsy-kernels-indexing = { version = "0.1.0", default-features = false }
+clumsy-kernels-conv = { version = "0.1.0", default-features = false }
+clumsy-kernels = { version = "0.1.0", default-features = false }
+clumsy-misc-kernels = { version = "0.1.0", default-features = false }
+# Artifact settings must be part of the inherited dependency definition.
+# Underscore aliases keep host libraries free of device artifact edges while
+# preserving Cargo's normalized Rust and build-script environment names.
+clumsy_kernels_unary = { package = "clumsy-kernels-unary", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_kernels_binary = { package = "clumsy-kernels-binary", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_kernels_ternary = { package = "clumsy-kernels-ternary", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_kernels_data = { package = "clumsy-kernels-data", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_kernels_nn = { package = "clumsy-kernels-nn", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_kernels_transformer = { package = "clumsy-kernels-transformer", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_kernels_ggml = { package = "clumsy-kernels-ggml", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_kernels_optim = { package = "clumsy-kernels-optim", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_kernels_reduce = { package = "clumsy-kernels-reduce", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_kernels_indexing = { package = "clumsy-kernels-indexing", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_kernels_conv = { package = "clumsy-kernels-conv", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+clumsy_misc_kernels = { package = "clumsy-misc-kernels", version = "0.1.0", default-features = false, artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+# Standalone image builds inherit the device target of the Cargo invocation.
+image-unary = { package = "clumsy-kernels-unary", version = "0.1.0", default-features = false, artifact = "cdylib" }
+image-binary = { package = "clumsy-kernels-binary", version = "0.1.0", default-features = false, artifact = "cdylib" }
+image-ternary = { package = "clumsy-kernels-ternary", version = "0.1.0", default-features = false, artifact = "cdylib" }
+image-data = { package = "clumsy-kernels-data", version = "0.1.0", default-features = false, artifact = "cdylib" }
+image-nn = { package = "clumsy-kernels-nn", version = "0.1.0", default-features = false, artifact = "cdylib" }
+image-transformer = { package = "clumsy-kernels-transformer", version = "0.1.0", default-features = false, artifact = "cdylib" }
+image-ggml = { package = "clumsy-kernels-ggml", version = "0.1.0", default-features = false, artifact = "cdylib" }
+image-optim = { package = "clumsy-kernels-optim", version = "0.1.0", default-features = false, artifact = "cdylib" }
+image-reduce = { package = "clumsy-kernels-reduce", version = "0.1.0", default-features = false, artifact = "cdylib" }
+image-indexing = { package = "clumsy-kernels-indexing", version = "0.1.0", default-features = false, artifact = "cdylib" }
+image-conv = { package = "clumsy-kernels-conv", version = "0.1.0", default-features = false, artifact = "cdylib" }
+# Keep the host driver separate from kernel compilation and optional libraries.
+# Keep allocation/free synchronous on HIP; capability reporting and async copies stay intact.
+# RX 9070 XT/ROCm 7.2.4 pool-copy fault: docs/src/development/troubleshooting.md#hip-allocation-policy
+clumsy-gpu-driver = { version = "0.1.0", default-features = false }
+libloading = "0.9"
+tokio = { version = "1.53.3", default-features = false }
+hyper = { version = "1.12.0", default-features = false }
+io-uring = "0.7.16"
+polling = "3.11.0"
+quanta = { version = "0.12.6", default-features = false }
+socket2 = "0.6.5"
+signal-hook-registry = "1.4.8"
+http-body-util = "0.1.5"
+time = { version = "0.3.55", default-features = false, features = ["std"] }
+log = { version = "0.4.34", features = ["std"] }
+logforth = { version = "0.30.1", default-features = false, features = ["starter-log"] }
+fastrace = { version = "0.7.19", default-features = false }
+futures-util = { version = "0.3.34", default-features = false }
+futures-channel = { version = "0.3.34", default-features = false }
+rayon = "1.11.0"
+rand = { version = "0.10.3", default-features = false }
+rand_core = { version = "0.10.1", default-features = false }
+kanal = "0.1.1"
+smallvec = { version = "1.16.2", default-features = false }
+# Exact: `[patch.crates-io]` substitutes a fork of this release.
+cudaforge = { version = "=0.1.6", default-features = false }
+sha2 = "0.11"
+serde_json = "1.0.157"
+async-openai = { version = "0.43.0", default-features = false }
+schemars = "1.2.3"
+simd-json = { version = "0.19.0", default-features = false, features = ["serde_impl", "runtime-detection"] }
+simdutf8 = { version = "0.1.5", default-features = false, features = ["aarch64_neon"] }
+json5 = "1.3.3"
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+safetensors = "0.8.0"
+tokenizers = { version = "0.22.1", default-features = false, features = ["onig"] }
+minijinja = "2.14.0"
+image = { version = "0.25.10", default-features = false }
+multer = { version = "3.1.0", default-features = false }
+opus = { version = "0.4.0", default-features = false }
+webm-iterable = { version = "0.7.1", default-features = false }
+memmap2 = "0.9"
+memchr = { version = "2.8.3", default-features = false }
+clap = { version = "4.6", features = ["derive"] }
+# Exact: `[patch.crates-io]` substitutes a fork of this release.
+hf-hub = { version = "=1.0.0", features = ["rustls-tls"] }
+cc = "1.5"
+bindgen = { version = "0.73.2", default-features = false }
+flate2 = "1.1"
+libc = "0.2.189"
+errno = "0.3.14"
+libm = { version = "0.2.15", default-features = false }
+libzstd = { package = "zstd", version = "0.13.5" }
+lzma-rust2 = { version = "0.25", default-features = false }
+matchit = "0.9.2"
+nom = "7.1.3"
+object = { version = "0.41", default-features = false }
+parquet = { version = "60.2.0", default-features = false }
+rmp-serde = "1.3"
+shlex = "2"
+naga = "30.0.2"
+wgpu = { version = "30.0.1", default-features = false }
+# The Vulkan bindings WGPU's own backend links, at its version.
+ash = "0.38.0"
+tar = "0.4.46"
+ureq = { version = "3.5", default-features = false }
+
+[patch.crates-io]
+# Local development uses workspace sources and forks; downstream workspaces resolve published crates.
+clumsy-compute = { path = "clumsy-compute" }
+clumsy-runtime = { path = "clumsy-runtime" }
+clumsy-simd = { path = "clumsy-simd" }
+clumsy-tensor = { path = "clumsy-tensor" }
+clumsy-nn = { path = "clumsy-nn" }
+clumsy-data-loader = { path = "clumsy-data-loader" }
+clumsy-gymnasium = { path = "clumsy-gymnasium" }
+clumsy-transformer = { path = "clumsy-transformer" }
+clumsy-nn-macros = { path = "clumsy-nn-macros" }
+clumsy-compute-macros = { path = "clumsy-compute-macros" }
+clumsy-gpu-intrinsics = { path = "clumsy-gpu-intrinsics" }
+clumsy-rustflags = { path = "clumsy-rustflags" }
+clumsy-vendor = { path = "clumsy-vendor" }
+clumsy-kernels-artifact = { path = "clumsy-kernels/artifact" }
+clumsy-kernels-builtin = { path = "clumsy-kernels/builtin" }
+clumsy-kernels-unary = { path = "clumsy-kernels/unary" }
+clumsy-kernels-binary = { path = "clumsy-kernels/binary" }
+clumsy-kernels-ternary = { path = "clumsy-kernels/ternary" }
+clumsy-kernels-data = { path = "clumsy-kernels/data" }
+clumsy-kernels-nn = { path = "clumsy-kernels/nn" }
+clumsy-kernels-transformer = { path = "clumsy-kernels/transformer" }
+clumsy-kernels-ggml = { path = "clumsy-kernels/ggml" }
+clumsy-kernels-optim = { path = "clumsy-kernels/optim" }
+clumsy-kernels-reduce = { path = "clumsy-kernels/reduce" }
+clumsy-kernels-indexing = { path = "clumsy-kernels/indexing" }
+clumsy-kernels-conv = { path = "clumsy-kernels/conv" }
+clumsy-kernels = { path = "clumsy-kernels" }
+clumsy-misc-kernels = { path = "clumsy-misc/kernels" }
+clumsy-gpu-driver = { path = "clumsy-gpu-driver" }
+clumsy-wgpu-backend = { path = "clumsy-wgpu-backend" }
+cudaforge = { path = "vendor/cudaforge" }
+tblgen = { path = "vendor/tblgen" }
+hf-hub = { path = "vendor/hf-hub" }
+dirs-sys = { path = "vendor/dirs-sys" }
+# Independently implemented formatter for the locked Logforth and Xet callers.
+colored = { path = "vendor/terminal-color" }
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(clumsy_amdgpu_wave, values("32", "64"))', 'cfg(clumsy_amdgpu_plugin)', 'cfg(clumsy_spirv)'] }
+unsafe_op_in_unsafe_fn = "allow"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# Do not add an async state machine just to await an already constructed future.
+redundant_async_block = "deny"
+# Argument count alone does not justify parameter wrappers in numerical APIs.
+too_many_arguments = "allow"
+# Shape APIs accept both arrays and slices; keep borrowed shapes consistent across callers.
+needless_borrows_for_generic_args = "allow"
+# Callback and kernel types may spell out their bounds without single-use aliases.
+type_complexity = "allow"
+# Indexed loops expose lane/fragment mapping and accumulator order in numerical code.
+needless_range_loop = "allow"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+
+# Keep optimized example builds practical during workspace development.
+[profile.release]
+opt-level = 2
+# Cargo's default `false` still runs local ThinLTO across codegen units.
+lto = "off"
+
+# Dev builds describe functions and lines but no types or variables, and split
+# most of that out of the binary where the target can: every test and example
+# binary links the whole dependency graph, and full DWARF is most of such a binary's
+# size and a good part of its build time. Backtraces and breakpoints keep
+# function, file and line; a debugger shows no variables or types.
+# `CARGO_PROFILE_DEV_DEBUG=full` brings them back for one build.
+# `line-tables-only` would cost the function its path: a backtrace then names
+# an async frame `{async_fn#0}` and nothing more. Split debug information stays
+# beside the build's objects, which every binary that links them shares; Cargo
+# passes the setting only where the target supports `unpacked`, and other
+# targets keep their default.
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+# Third-party crates build without debuginfo under dev. The NVPTX block in
+# `.cargo/config.toml` sets the level for device code.
+[profile.dev.package."*"]
+debug = false
+
+# Big-decimal arithmetic in the compute crate is interpreted limb by limb; its
+# reference suites take minutes at opt-level 0 and well under two minutes at 2,
+# for a few extra seconds of compile. CPU dev builds of every consumer benefit.
+[profile.dev.package.clumsy-compute]
+opt-level = 2
+# The kernel families instantiate compute's generic algorithms, so the CPU kernels the
+# Tensor, NN and transformer suites run live in these crates; at opt-level 0 those
+# suites run about ten times slower.
+[profile.dev.package.clumsy-kernels-unary]
+opt-level = 2
+[profile.dev.package.clumsy-kernels-binary]
+opt-level = 2
+[profile.dev.package.clumsy-kernels-ternary]
+opt-level = 2
+[profile.dev.package.clumsy-kernels-data]
+opt-level = 2
+[profile.dev.package.clumsy-kernels-nn]
+opt-level = 2
+[profile.dev.package.clumsy-kernels-ggml]
+opt-level = 2
+[profile.dev.package.clumsy-kernels-optim]
+opt-level = 2
+[profile.dev.package.clumsy-kernels-reduce]
+opt-level = 2
+[profile.dev.package.clumsy-kernels-indexing]
+opt-level = 2
+[profile.dev.package.clumsy-kernels-conv]
+opt-level = 2
+[profile.dev.package.clumsy-kernels-transformer]
+opt-level = 2
+
+# The build scripts that embed the catalogue parse every family's PTX through this
+# crate. Unoptimized, that parsing takes longer than compiling the families.
+[profile.dev.package.clumsy-kernels-artifact]
+opt-level = 3
+# A release build compiles build-script dependencies unoptimized by default (Cargo's
+# `build-override`), so those scripts get the same optimization there.
+[profile.release.package.clumsy-kernels-artifact]
+opt-level = 3

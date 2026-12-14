@@ -1,0 +1,28 @@
+[package]
+name = "clumsy-compute-macros"
+version.workspace = true
+edition.workspace = true
+# Original code is dual-licensed; the expression rewriter includes reassoc's 0BSD code.
+license = "(MIT OR Apache-2.0) AND 0BSD"
+publish.workspace = true
+description = "Shared CPU and GPU kernel attributes and build-time configuration"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { workspace = true, features = ["visit-mut"] }
+serde_json.workspace = true
+
+[build-dependencies]
+json5.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+clumsy-simd = { workspace = true, features = ["std"] }
+clumsy-runtime.workspace = true
+
+[lints]
+workspace = true

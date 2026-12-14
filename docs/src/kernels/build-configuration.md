@@ -1,0 +1,583 @@
+# Build-time configuration
+
+Use configuration to select an existing implementation or numerical default.
+Settings are baked into compiled code; changing the environment of an existing
+executable does not change its arithmetic. Rebuild affected host and native
+artifacts with matching settings.
+
+[Configuration macros][macros] define syntax and resolution, and each consuming
+type or function defines the meaning of its keys. Unused settings are accepted:
+a successful build alone does not prove that a key was consumed.
+
+The [SPIR-V artifact path](../backends/spirv.md) sets `cfg(clumsy_spirv)` across a
+WASM32 LLVM donor graph. It is separate from Cargo dtype selection and Rust's
+`target_arch`. Its supported F32 transcendental leaves use native shader math
+independently of Full/Approx, `vendor-math` and `strict-math`; the current baseline
+profile rejects live native F16/F64/wide-integer operations rather than enabling
+them through a dtype selector. No wider opt-in shader profile exists yet.
+
+## Device debug assertions
+
+CUDA and HIP images compile with debug assertions **off**, regardless of the
+Cargo profile. `clumsy-rustflags::Codegen` owns this choice; both Cargo device
+target blocks mirror the default. Enable checks explicitly with
+`cargo xtask cuda --debug-assertions`, `cargo xtask amdgpu --debug-assertions`,
+or the installed HSA builder's `--debug-assertions` switch. Supply the usual
+target arguments as well. Checked images from xtask are isolated from the
+default image store; use `--out-dir` to select their published store.
+
+This choice controls optional `device_assert!`, `device_assume!` checks and
+Rust debug assertions. It is independent of source debug information,
+optimization, and the `panic-messages` reporter. The named exception is the
+AMD workgroup-size assertion in `clumsy-compute/src/workgroup.rs::check_launch`:
+it remains unconditional and can abort in every image.
+
+## Device compiler flags
+
+`clumsy-rustflags` writes the common CUDA and HIP flags. The standalone builders
+set `CARGO_ENCODED_RUSTFLAGS` from that policy, so Cargo does not read their
+`[target.*].rustflags` blocks. Those blocks remain checked mirrors for direct
+target builds and CUDA artifact dependencies that use the installed core.
+The root HIP mirror keeps its own explicit `gfx1036`/wave64 target; it does not
+select the target of a standalone build. Package-specific plugin flags belong
+to the builder, not the mirrors.
+
+Build the query executable once, then ask for JSON argv without compiling a
+device image or inspecting a toolchain or GPU:
+
+```sh
+cargo build --locked -p xtask --target-dir target
+target/debug/xtask rustflags cuda --sm 89 --ptx 8.8 --core installed \
+  --debuginfo line-directives-only
+target/debug/xtask rustflags hip --gpu gfx1201 --wave 32
+```
+
+The installed `clumsy-kernels-artifact rustflags` command provides the same
+query. `--format encoded` joins the same arguments with U+001F and adds no
+newline, for `CARGO_ENCODED_RUSTFLAGS`. Query output contains no compiler-plugin
+path, pass or promise. It is a common flag recipe, not a receipt of a particular
+package build; scripts append their intentional fixture and diagnostic options.
+
+Repository diagnostics load `tools/device_rustflags.py` and query the prebuilt
+`target/debug/xtask` (`xtask.exe` on Windows). Prepare it once before running a
+fixture script. `CLUMSY_XTASK` selects another prebuilt executable; a relative
+path is resolved from the checkout root, without a PATH search. The helper
+reports a missing executable and never starts Cargo itself.
+
+CUDA requires an explicit core policy: installed core uses `abort` and its
+target-CPU ABI allowance; rebuilt core defaults to `immediate-abort` and can
+request `--panic abort`. Debuginfo and stripping are explicit optional values.
+HIP requires an explicit wave width; `--wave unresolved --link lto` emits a
+compiler-probe prefix without claiming a wave ABI. It cannot emit complete
+image-link flags until a width is supplied. The query never resolves `auto`.
+
+Check the root and downstream-example Cargo mirrors against each block's own
+target after changing the central policy or either configuration:
+
+```sh
+python3 -I tools/test-rustflags.py --xtask target/debug/xtask --smoke
+```
+
+The test retains option order and repetitions while accepting equivalent split
+and joined spellings. It names the installed-core, Cargo-profile stripping and
+plugin-free mirror policies. Its smoke check also queries from an empty working
+directory with compiler tools unavailable.
+
+## Inline build-time overrides
+
+`CLUMSY_CONFIG_SET` accepts comma-separated `dotted.path=value` assignments:
+
+```sh
+CLUMSY_CONFIG_SET='clumsy.gemm.mode=Alu' \
+  cargo test --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --test gemm_policy -- --nocapture
+```
+
+Bare enum choices are strings. Values can also be JSON5 scalars, but cannot
+contain commas. Duplicate or malformed paths and attempts to traverse a scalar
+prefix are errors. Choice names are case-sensitive.
+
+For reusable settings, save a JSON5 or JSON file such as:
+
+```json5
+{
+  clumsy: {
+    math: { policy: "Full", sqrt: { policy: "Approx" } },
+    numerical: { policy: "Accuracy" }
+  }
+}
+```
+
+Select it explicitly with an absolute path:
+
+```sh
+CLUMSY_CONFIG="$PWD/clumsy-config.json5" \
+  cargo check --locked -p clumsy-compute
+```
+
+An unset `CLUMSY_CONFIG` uses source defaults; neighboring files are not
+discovered automatically. Inline assignments override matching file paths and
+preserve unrelated settings. Dots traverse nested objects, so a literal JSON
+key containing dots is a different key.
+
+## GEMM implementation
+
+`clumsy.gemm.mode` selects the custom dense GEMM implementation:
+
+| Value | Selection |
+| --- | --- |
+| `Mma` (default) | Prefer a supported native matrix kernel, with an ALU fallback |
+| `Alu` | Select the dtype-specific ALU implementation |
+
+Precision remains a separate choice: TF32 requires the appropriate explicit
+permission. F32/F64 GEMM uses fused multiply-add accumulation, with no
+separate reference-rounding mode. [GEMM configuration][nn] owns these choices;
+[dispatch][gemm-selection] owns dtype, target and geometry admission.
+
+Optional `cublaslt` / `hipblaslt` features independently prefer qualified
+vendor paths. Build without them to compare custom Alu/Mma implementations.
+See [vendor GEMM][vendor] and [arithmetic policy](arithmetic-policy.md).
+
+## Numerical algorithm policy
+
+`clumsy.numerical.policy` selects the build-time
+[`NumericalPolicy`][ops] consumed by participating operations:
+
+| Value | Objective |
+| --- | --- |
+| `Pytorch` (default) | Prefer the pinned PyTorch CUDA operation sequence where implemented |
+| `Accuracy` | Prefer the operation's documented accuracy-oriented algorithm |
+| `Fast` | Prefer a dedicated fast path where available, otherwise fall back to `Pytorch` |
+
+This does not change dtype or the independent Full/Approx arithmetic policy.
+`Accuracy` is an operation-specific objective, not a universal rounding
+guarantee. An operation without a participating consumer is unchanged.
+
+A current consumer is [F64 scalar `UDiv`][bound]. Its source owns the algorithm
+choices and reference contract. [BF16 attention backward](../tensors/paged-attention.md#inference-and-differentiation)
+uses a tiled matrix algorithm under `Fast` for head dimensions up to 128 when
+saved query tiles and their group ranges are available. Its BF16 operand boundaries
+remain unchanged, but F32 reductions and scaled dQ partial accumulation can change
+rounding order. Other policies and unsupported dimensions
+retain the scalar algorithm. Build the host and kernel images with the same
+configuration: this choice changes the backward launch plan and shared storage.
+[LayerNorm statistics][rows] always use the
+shared one-pass Welford algorithm, independently of this setting. Use independent
+accuracy checks as well as any operation-specific reference comparisons.
+
+## Scalar S8 encoding
+
+`clumsy.quantization.strategy` selects the scale fit for the private
+[scalar S8 codecs](encoding.md#private-scalar-s8-codecs). It does not select an
+export format or change scaled FP8 or GGML `Q8_0` encoding.
+
+## CPU fork threshold
+
+`clumsy.cpu.parallel.min_elements` is the output element count from which
+CPU binary arithmetic is
+[forked across Rayon](../design/async-execution.md#forked-cpu-arithmetic)
+instead of mapped inline. Smaller work never pays for a submission or a wake.
+The default is 262144. The count ignores both the width and the cost of one
+element: an expensive element function profits from a much lower value, and
+one-byte elements from a higher one. A value no tensor reaches keeps every
+mapping inline. Each share of a forked mapping stands for at least half the
+threshold; [the owner][cpu-fork] defines both.
+
+## Resolution and scopes
+
+A consumer declares its own ordered fallback paths. The first present,
+non-null value wins; missing/null values inherit. An invalid selected value
+or non-object prefix is an error. If all paths are absent, the declared source
+default applies; without a declared default, the setting is required. JSON
+nesting does not invent fallback paths.
+
+`Off` is an explicit choice where declared. A reserved `#[default] Default`
+arm handles absent configuration; it does not automatically make
+`"Default"` a valid setting. Inspect the consumer before selecting a value.
+
+Policy, execution and FTZ are separate controls. For example, Sqrt's Full/Approx
+policy selects an arithmetic contract, its F64 execution setting selects an
+implementation, and its FTZ setting grants qualified approximate leaves
+permission to flush subnormals. Explicit execution has its own precedence.
+The [Sqrt owner][sqrt] defines the exact hierarchy and target limits.
+
+| Need | Canonical source |
+| --- | --- |
+| Enum defaults, ordered selection, literals and conditional items/attributes | [Configuration macro API][macros] |
+| Baked lookup, path parsing and catalog records | [Configuration implementation][config] |
+| Common `FAST_MATH`, `FTZ` and `ALGEBRAIC_ON_ACCURATE` constants | [Math settings][math] |
+| Root execution, FTZ and operation-specific fallbacks | [Sqrt][sqrt] |
+| Per-operation policy and algebraic permissions | [Arithmetic policy](arithmetic-policy.md) |
+
+Document a key, its supported choices and fallback order at the consuming
+selector. The catalog records those declarations; it does not register future
+or unused settings.
+
+## Generate a configuration catalog
+
+Collect the consumers expanded for one package/features/target scope in a
+fresh directory:
+
+```sh
+mkdir -p target
+config_catalog=$(mktemp -d "$PWD/target/clumsy-config.XXXXXX")
+CLUMSY_CONFIG_GENERATE="$config_catalog" \
+  cargo check --locked -j 2 -p clumsy-compute --features alloc
+```
+
+After a successful build, export the collection:
+
+```sh
+python3 clumsy-compute-macros/export-config.py "$config_catalog" \
+  --scope 'clumsy-compute; features=alloc; host target; successful build' \
+  --csv "$config_catalog/settings.csv" \
+  --template "$config_catalog/settings.example.json5"
+```
+
+`CLUMSY_CONFIG_GENERATE` must be an absolute directory. Use a new directory
+for each collection: deleting fragments while keeping identical build inputs
+does not force Cargo to expand macros again. A failed build yields a partial
+catalog, and even a successful collection covers only expanded consumers.
+
+Entries describe source defaults, choices and fallbacks, not configured
+overrides. The generated template comments out settings and activates nothing
+until edited. CSV/template destinations are create-only; export beside an
+edited input rather than replacing it. [The exporter][exporter] owns CLI and
+record-validation details.
+
+## Selecting device kernels for iteration
+
+Use `--no-default-features` with a real operation/dtype selection to reduce
+native build scope:
+
+```sh
+cargo build --locked -p clumsy-tensor-benchmark --no-default-features \
+  --features cuda,clumsy-kernels/kernel-udiv,clumsy-kernels/dtype-f64
+```
+
+This selects the unary F64 scalar-division entries, including their layout and
+backward partners. Add other operations and dtypes explicitly. Omitting a dtype
+filter retains the selected operation's supported non-decimal dtypes.
+
+`clumsy-kernels`' `spirv` feature embeds each family's published shader
+archives as its WGPU variant, and `spirv-wgsl` adds the WGSL translations; the
+[WGPU provider](../backends/wgpu.md#shader-ownership-and-extension) enables
+the first and forwards the second. Neither selects kernels:
+[`cargo xtask spirv`](../backends/spirv.md#build-the-existing-kernel-example)
+discovers eligible entries from generated source registrations across all
+families. Source declarations own fixed workgroup sizes and exclusion reasons;
+entries without a fixed shape use 64 invocations. Family metadata may activate
+subsystem features such as `ggml`, but does not list publication symbols or
+workgroup sizes. The build inventory records packet gaps and lowering failures
+before publication.
+
+Cargo features are additive. Another dependency enabling `built-in` restores
+the ordinary catalogue. Whole-family selectors include `kernel-unary`,
+`kernel-binary`, `kernel-ternary`, `kernel-data`, `kernel-nn`, `kernel-ggml`,
+`kernel-optim`, `kernel-reduce`, `kernel-indexing`, `kernel-conv` and `kernel-transformer`.
+Dtype selectors cannot create signatures absent from the owning catalogue.
+`kernel-ggml` selects GGML codecs and packed products. With `built-in`, enable
+`ggml` to include them and the nn family's `paged::q8` entries. With supplied-only images,
+`ggml` enables host dispatch without requesting a CUDA artifact.
+
+Decimal Tensor kernels are CPU-only. No selector, including `built-in` or
+`all-dtypes`, exports their CUDA/HIP entries. Compute arithmetic is always
+available and CPU Tensor decimal APIs need no decimal feature. An absent
+native entry returns a lookup error; it does not cause an implicit CPU fallback.
+See [scientific workloads](../development/bigdecimal-scientific.md) for CPU use.
+
+After editing an operation export table or its selection features, check the
+three pointwise families and their forwarding through the artifact carrier and
+host catalogue:
+
+```sh
+cargo xtask features --check
+```
+
+The check reads the source tables and Cargo manifests without changing them.
+It includes host-only decimal operations and explicit selection aliases, and
+checks the distinction between strong artifact edges and weak forwarding.
+Advertised dtype selectors may exceed a family's actual signatures; the check
+does not imply that every operation supports every dtype.
+
+For direct native builds, select the owning family:
+
+```sh
+cargo run --locked -p xtask -- cuda --family unary --sm 89 --ptx 8.8 --release \
+  --features kernel-uadd,dtype-f64
+cargo run --locked -p xtask -- amdgpu --family unary --gfx gfx1201 --wave 64 \
+  --features kernel-udiv,dtype-f64
+```
+
+Use `--family nn,ggml --ggml` or `--all-families --ggml` to build multiple
+families. The [image build package](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-kernels/images)
+requests each selected device library as a separate artifact in one Cargo
+graph. CUDA then assembles each emitted PTX into its own cubin.
+
+For CUDA, use `--module NAME=PATH` to produce standalone cubin files from a
+downstream **device crate** (its directory or `Cargo.toml`) or from existing PTX.
+Paths can be absolute. From the Clumsy root, this builds one selected family,
+one independent Rust library, and one supplied PTX module:
+
+```sh
+kernels="$PWD/tools/downstream-kernel-example/kernels"
+cargo xtask cuda --sm 89 --ptx 8.8 --release \
+  --family binary --features kernel-add,dtype-f32 \
+  --module "external=$kernels" --module "explicit=$kernels/write_value.ptx"
+```
+
+Omit `--family` to build only the named downstream modules. Rust inputs need a
+resolved Cargo lockfile and an NVPTX-compatible library; the host application
+is not scanned for registrations. In a mixed build the Cargo feature flags
+apply to the built-in family; without a family they apply to all selected Rust
+crates.
+
+Both author builders read module names and package-specific compiler policy from
+`[package.metadata.clumsy.image]`. The [package image policy](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/README.md#package-image-policy)
+defines the accepted keys, explicit override precedence, and panic-feature mapping.
+Unknown keys in that table are errors before image compilation.
+
+For a downstream host that embeds CUDA through a Cargo artifact dependency,
+`clumsy-kernels-artifact print-config --sm 89 --ptx 8.8` prints its Cargo
+configuration with explicit device flags. Choose the processor and PTX level
+for your compiler and device, then merge the printed tables into the host
+workspace's `.cargo/config.toml`. Copy the checkout's dated `rust-toolchain.toml`
+too. See [generated CUDA configuration](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/README.md#generate-downstream-cuda-configuration)
+for installation, environment-override precedence and the installed-core panic policy.
+
+A downstream device crate whose build script needs the compiled processor, wave
+size or PTX level takes [`clumsy-rustflags`](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-rustflags)
+as a build-dependency. `clumsy-compute` and `clumsy-gpu-intrinsics` read the
+rustflags through the same crate, so all three parse them with one grammar.
+
+**CUDA instruction scheduling.** `xtask cuda` prepares and selects the workspace's
+native NVPTX linker wrapper for Rust inputs on Linux, Windows and macOS. Its
+standalone [Rust source](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/nvptx-linker.rs)
+uses only `std`; it needs neither Bash nor another interpreter. The selected
+toolchain's `llvm-bitcode-linker` still links and optimizes the bitcode. Its single
+`llc` call uses `list-ilp` and top-down machine scheduling, with register-pressure
+tracking left at the pinned LLVM default (enabled). Execution-time effects
+depend on the kernel, shape and GPU. Prebuilt PTX is not rescheduled.
+
+The builder compiles the native wrapper with the selected `RUSTC` and prepares
+its native `llc` and `opt` copies before launching Cargo. A preparation lock and
+source/host freshness checks let concurrent builds reuse the complete executables.
+They live under `target/nvptx-linker/`, using `.exe` on Windows. LLVM tools are
+resolved at link time from rustc's selected-toolchain PATH, before the shim is
+prepended for the child process. Setting
+`CARGO_TARGET_NVPTX64_NVIDIA_CUDA_LINKER` suppresses automatic wrapper selection.
+For a linker selected only in Cargo configuration, use `--no-scheduler-overrides`:
+xtask constructs its own rustflags and does not inspect Cargo configuration when
+choosing the scheduler.
+
+To prepare the executables separately and print the linker path:
+
+```sh
+cargo xtask nvptx-linker
+```
+
+The standard `cargo xtask cuda` path also prepares the optional LLVM-23 native
+pass and loads it into `opt`; it requires the matching SDK and C++ compiler.
+`cargo xtask amdgpu` enables the same NoAlias capability with its selected AMD
+plugin. `--noalias=false` disables this optimization on either builder. A custom
+CUDA linker, `--no-scheduler-overrides`, or HIP's `--plugin off` also leaves
+NoAlias loads ordinary. The capability flag is set only when the builder supplies
+the pass. Plain Cargo needs no flag or plugin; sourcing `tools/cuda-env.sh`
+explicitly enables both for subsequent CUDA builds. Neither mode changes the
+handle's caller contract.
+
+`cargo xtask nvptx-linker --noalias` prepares the wrapper and plugin separately,
+printing the linker path followed by the plugin path. The Bash setup uses this
+command and exports `CLUMSY_NVPTX_OPT_PLUGIN` and `CLUMSY_NATIVE_PLUGIN` together
+with the target-specific `--cfg=clumsy_noalias_plugin`. The latter environment
+variable also makes device compilation notice a rebuilt plugin at the same path.
+Custom build pipelines must supply both the pass and its capability flag.
+
+The [scheduler setup guide](../development/cuda-debugging.md#cuda-scheduler)
+includes ordinary-rustc preparation, PowerShell/Bash use and Cargo paths with
+spaces. Windows builds needing response-file support can select the existing
+[vendored delegate](../getting-started/windows.md#larger-cuda-builds-on-windows)
+through `CLUMSY_NVPTX_BITCODE_LINKER`; the wrapper forwards its arguments intact.
+
+Host portability does not provide a CUDA toolkit on every OS. A macOS host can
+compile the wrapper and generate PTX with suitable Rust LLVM tools; assembling
+that PTX or running CUDA kernels requires a supported CUDA environment. NVIDIA
+[dropped native macOS CUDA development/runtime support in CUDA 11](https://docs.nvidia.com/cuda/archive/11.0_GA/cuda-toolkit-release-notes/index.html).
+
+For stock scheduling, add `--no-scheduler-overrides` and rebuild:
+
+```sh
+cargo xtask cuda --family nn --ggml --sm 89 --ptx 8.8 --release --no-scheduler-overrides
+```
+
+Both modes write to the same image path. This opt-out suppresses automatic
+wrapper selection; it leaves the environment or Cargo-configured linker in control.
+For ordinary Cargo builds, use the [scheduler setup guide](../development/cuda-debugging.md#cuda-scheduler).
+Plain Cargo without that configuration keeps the toolchain default.
+
+Raw PTX is assembled unchanged, using its own ISA and debug information
+and the requested `--sm`. The command writes one `.cubin` per input:
+`target/kernels/<family>/` for built-ins and `target/kernels/downstream/<name>/`
+for downstream code, with the architecture, PTX version and variant beneath.
+Supplying those cubins to a consumer is a separate step.
+
+Selected HIP images live under
+`target/kernels/unary/gfx1201/release/selected/`; they do not replace the
+complete image in `target/kernels/images`. Both `xtask cuda` and `xtask amdgpu`
+accept `--out-dir <dir>` to publish loader-shaped images and receipts directly
+to an explicit store, including selections. A CUDA image for a suffixed
+architecture such as `sm_90a` is published only this way, because a runtime
+directory load rejects a store that holds one. Supply the store through the
+consumer's image-loading option. Required support operations, such as DATA
+copies, need their own selected or separately supplied images.
+
+Each Clumsy device package records Cargo's resolved feature names in its image
+manifest. Before embedding a known built-in HIP image, the host checks that the
+image covers its required operation and dtype selections and any GGML entries.
+`built-in` requests all pointwise operations and dtypes, so a selected image
+cannot replace a full image through a per-family override. An image with a
+broader selection can cover a narrower request. Missing package-selection
+metadata requires a rebuild. This check applies to every HIP image the host
+build embeds, from the store or an override; runtime-supplied images continue
+to be checked by their actual entries.
+
+Keep selective HIP building separate from suite execution: `--features`
+cannot be combined with `--test`. A pointwise HIP `--test` builds all three
+pointwise families before running the Tensor suite, whose host build embeds every
+family: the others must already be published.
+
+The project nightly and backend prerequisites still apply. See
+[CUDA](../backends/cuda.md), [HIP](../backends/hip.md), [GPU CLI][xtask] and
+[HIP builder][amdgpu] for panic diagnostics, optimization level, line tables and
+bounded all-family builds. The builders own exhaustive flags and cleanup rules.
+
+### Distribution archives
+
+Both native builders accept comma-separated targets. `--distribution` compiles
+each target independently and writes one compressed archive per module and
+backend. Start independent backend builds together, for example:
+
+```sh
+cargo xtask cuda --family binary --sm 80,89,120 --ptx 8.8 --release --distribution &
+cuda_build=$!
+cargo xtask amdgpu --family binary --gfx gfx1036,gfx1201 --distribution &
+hip_build=$!
+wait "$cuda_build"
+wait "$hip_build"
+```
+
+Each command starts its requested target builds concurrently. CUDA invokes
+Cargo for each SM. `--sm sm70:ptx70,sm89:ptx88,120 --ptx 8.7` builds the three
+targets at PTX 7.0, 8.8 and 8.7 respectively; `--ptx` supplies the level for
+bare SMs. One SM cannot occur twice, and the Rust builder checks the actual
+PTX header against the requested pair. Ordinary builds then run ptxas on each
+SM's own PTX. A distribution build packages all requested
+cubins and only the highest numeric SM's PTX, regardless of list order. There
+is no rewrite of a PTX target and no reuse of another target's compilation.
+Multi-target CUDA distribution requires Rust inputs; a single prebuilt PTX
+must already declare the requested target. Suffixed architectures such as
+`sm_90a` remain available for loose builds, but are not numeric runtime archive
+targets.
+
+**PTX-only CUDA distribution.** Set `CLUMSY_CUDA_PORTABLE=1` on the publisher
+and the consuming Cargo build. `xtask cuda --distribution` then accepts Rust
+inputs, builds each requested numeric SM with Rust/LLVM, and puts its raw PTX
+in the archive instead of invoking `ptxas`. At load, the driver JIT receives
+the highest PTX target not newer than the device. A card older than every
+member is unsupported; no PTX target is relabeled.
+
+```sh
+export CLUMSY_CUDA_PORTABLE=1 CLUMSY_BUNDLE_SMS=80,89
+cargo xtask cuda --all-families --ggml --sm "$CLUMSY_BUNDLE_SMS" --ptx 8.8 \
+  --release --distribution --out-dir target/portable-cuda
+CLUMSY_KERNEL_BUNDLE="$PWD/target/portable-cuda" \
+  cargo build --release -p clumsy-kernels --features cuda,bundle,built-in,ggml
+```
+
+Use a fresh output store. For a single SM matching Cargo's actual PTX target,
+the host build can package that PTX directly without the publication step.
+For multiple SMs, supply the per-SM archives; a single Cargo artifact cannot
+represent two independent target compilations. Ordinary CUDA and HIP archive
+formats are unchanged.
+
+| Mode | Native output | Shader compression |
+| --- | --- | --- |
+| Development | Loose cubins or code objects in `target/kernels/images` | Default zstd level; long-distance matching off |
+| `--distribution` | `<module>.cuda.tar.zst` and/or `<module>.hip.tar.zst` in `target/kernels/distribution` | zstd level 22; long-distance matching on; window log 27 |
+
+Native distribution archives use the same level 22 policy. The vendor-math
+stores live under `target/kernels/vendor-math`. `--out-dir` selects an explicit
+store; selected or debug-assertion distribution builds require it. A publisher
+packages only the current build's outputs, not old files in a store. Keep loose
+and archived files for one module/backend in separate stores.
+
+`cargo xtask spirv --distribution` applies this compression policy to each
+module's shader archives. Without the flag, shader publication retains default
+compression. SPIR-V and WGSL retain their existing separate archive names.
+
+The native tar begins with a manifest and groups its images by target. At load,
+the runtime keeps the exact card's cubin or code object. If CUDA has no exact
+cubin, it compiles the archived PTX when the card meets that PTX target. For the
+example above, a missing SM below 120 gets an error describing the available
+targets and the PTX floor. HIP requires an exact gfx member. A solid zstd stream
+decodes preceding members to reach the selected image, then stops; those
+preceding images are not retained.
+
+Supply the store at runtime through `Image::from_directory` or
+`CLUMSY_KERNEL_IMAGES`. To embed it, set `CLUMSY_KERNEL_BUNDLE` to the store
+when building the host. Keep each `<module>.<backend>.receipt.json` beside its
+archive: it provides the verified symbol metadata without build-time decoding.
+The compressed bytes enter the executable and decoding occurs at module load.
+Explicit native archives embed without the `built-in` feature or CUDA's
+`bundle` feature. The [kernel catalogue guide](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/README.md#compressed-distribution-and-embedding)
+describes selection features and per-family HIP overrides.
+
+### Diagnose assembly cost entry by entry
+
+[`ptxas-entries.py`][ptxas] runs `ptxas --entry` serially on saved PTX.
+It requires Linux, Python with `os.pidfd_open`, CUDA `ptxas` and GNU
+`readelf`. It does not rebuild Rust or execute GPU kernels.
+
+Choose a matching architecture and a new output directory. Start with one entry:
+
+```sh
+python3 tools/ptxas-entries.py path/to/unary.ptx --arch sm_89 \
+  --output-dir target/ptxas-entry-pilot \
+  --entry clumsy_uadd_f64_contiguous
+```
+
+The default wall timeout is 60 seconds per entry. Repeat `--entry` for a
+bounded set; omitting it sweeps all discovered entries and can take hours.
+The tool owns output schemas, timeout cleanup and isolation checks.
+Each attempt reparses the module, so isolated times cannot simply be added
+to predict full-module assembly time or peak memory.
+
+### Pointwise crate ownership
+
+| Family | Owner |
+| --- | --- |
+| `unary` | One-input operations, scalar-bound arithmetic and unary backward partners |
+| `binary` | Two-input arithmetic, extrema and comparisons |
+| `ternary` | FMA, conditional selection and tensor-bound clamp |
+
+The leaf APIs are reexported as `clumsy_kernels::{unary,binary,ternary}`.
+Images and environment overrides use those family names. Use the matching
+[typed module declarations][modules] when supplying positional images; do not
+infer slots from an obsolete combined-family layout.
+
+[macros]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute-macros/src/lib.rs
+[config]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute-macros/src/build_config.rs
+[exporter]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute-macros/export-config.py
+[ops]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops.rs
+[nn]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/nn.rs
+[gemm-selection]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/matmul/selection.rs
+[rows]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/reduce/src/rows.rs
+[cpu-fork]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/execution/parallel.rs
+[bound]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/bound.rs
+[math]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/math.rs
+[sqrt]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/sqrt.rs
+[vendor]: https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/vendor-gemm.md
+[xtask]: https://github.com/Wireless4024/clumsy-tensor/blob/main/xtask/src/main.rs
+[amdgpu]: https://github.com/Wireless4024/clumsy-tensor/blob/main/xtask/src/amdgpu.rs
+[ptxas]: https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/ptxas-entries.py
+[modules]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/src/lib.rs

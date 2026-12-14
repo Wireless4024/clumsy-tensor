@@ -1,0 +1,171 @@
+use clumsy_compute::{
+    BF16,
+    memory::Global,
+};
+use clumsy_kernels::nn::rotary::{
+    Rotary64Args,
+    clumsy_rotary64_head256_bf16,
+};
+use clumsy_tensor::{
+    Device,
+    Result,
+    Tensor,
+};
+
+fn input(heads: usize) -> Vec<BF16> {
+    let mut seed = 123u32;
+    (0..heads * 256)
+        .map(|i| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            match i % 256 {
+                0 | 32 => BF16::from_bits(0x8000),
+                1 => BF16::from_bits(1),
+                65 => BF16::from_bits(0xff89), // Payload bits in the unrotated suffix.
+                _ => BF16::from_f32((seed as i32) as f32 / 2147483648.),
+            }
+        })
+        .collect()
+}
+
+async fn eager(x: &Tensor, c: &Tensor, s: &Tensor) -> Result<Tensor> {
+    let l = x.narrow(2, 0, 32)?;
+    let r = x.narrow(2, 32, 32)?;
+    let a = l.mul(c).await?.add(&r.neg().await?.mul(s).await?).await?;
+    let b = r.mul(c).await?.add(&l.mul(s).await?).await?;
+    Tensor::cat(&[&a, &b, &x.narrow(2, 64, 192)?], 2).await
+}
+
+async fn check(device: Device, native: bool) -> Result<()> {
+    let angles: Vec<_> = (0..33).map(|i| i as f32 * 0.37).collect();
+    let cos: Vec<_> = angles.iter().map(|v| BF16::from_f32(v.cos())).collect();
+    let sin: Vec<_> = angles.iter().map(|v| BF16::from_f32(v.sin())).collect();
+    let c = Tensor::from_slice_on(&cos, &[1, 1, 33], &device)
+        .await?
+        .narrow(2, 1, 32)?;
+    let s = Tensor::from_slice_on(&sin, &[1, 1, 33], &device)
+        .await?
+        .narrow(2, 1, 32)?;
+    for heads in [3, 4, 16] {
+        let values = input(heads + 1);
+        let x = Tensor::from_slice_on(&values, &[1, heads + 1, 256], &device)
+            .await?
+            .narrow(1, 1, heads)?;
+        let fused = x.try_cached_rotary64(&c, &s).await?;
+        assert_eq!(fused.is_some(), native);
+        let actual = if let Some(y) = fused {
+            assert!(y.layout().is_contiguous() && y.layout().dims().eq([1, heads, 256]));
+            y.to_le_bytes().await?
+        } else if matches!(device, Device::Cpu) {
+            let mut y = vec![BF16::ZERO; heads * 256];
+            // SAFETY: subranges at the specified origins cover all initialized
+            // operands, and y exclusively owns space for every output.
+            unsafe {
+                clumsy_rotary64_head256_bf16::TYPED.dispatch(Rotary64Args {
+                    input: Global::new(values[256..].as_ptr()),
+                    cos: Global::new(cos[1..].as_ptr()),
+                    sin: Global::new(sin[1..].as_ptr()),
+                    output: Global::new_mut(y.as_mut_ptr()),
+                    heads: heads as u32,
+                });
+            }
+            y.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect()
+        } else {
+            continue;
+        };
+        assert_eq!(actual, eager(&x, &c, &s).await?.to_le_bytes().await?);
+        assert!(x.try_cached_rotary64(&c.with_grad()?, &s).await?.is_none());
+        assert!(x.narrow(2, 0, 128)?.try_cached_rotary64(&c, &s).await?.is_none());
+        let strided = x.reshape(&[1, 256, heads])?.permute(&[0, 2, 1])?;
+        assert!(strided.try_cached_rotary64(&c, &s).await?.is_none());
+        clumsy_tensor::capture::with_capture(async {
+            clumsy_tensor::capture::input("x", &x)?;
+            assert!(x.try_cached_rotary64(&c, &s).await?.is_none());
+            Ok(x.clone())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn host_entry_matches_eager_bf16_and_cpu_declines() -> Result<()> {
+    check(Device::Cpu, false).await
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "set CLUMSY_DEVICE and CLUMSY_KERNEL_IMAGES with the fused NN entry"]
+async fn native_cached_rotary_matches_eager() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(!matches!(device, Device::Cpu));
+    check(device, true).await
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "set CLUMSY_DEVICE and CLUMSY_KERNEL_IMAGES with an NN image omitting the fused entry"]
+async fn native_cached_rotary_declines_missing_entry() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(!matches!(device, Device::Cpu));
+    check(device, false).await
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "set CLUMSY_DEVICE and CLUMSY_KERNEL_IMAGES with an NN image for that device"]
+async fn native_cached_rotary_rejects_invalid_image() -> Result<()> {
+    let selector = std::env::var("CLUMSY_DEVICE")?.parse::<clumsy_tensor::DeviceSelector>()?;
+    let directory = std::env::var("CLUMSY_KERNEL_IMAGES")?;
+    let mut images = clumsy_kernels::Image::from_directory(std::path::Path::new(&directory))?;
+    assert!(
+        images
+            .iter()
+            .any(|image| image.module().as_ref() == clumsy_kernels::NN.name())
+    );
+    for image in &mut images {
+        if image.module().as_ref() == clumsy_kernels::NN.name() {
+            let (clumsy_kernels::Image::Raw { bytes, .. } | clumsy_kernels::Image::Archive { bytes, .. }) = image;
+            *bytes = b"not an ELF image".as_slice().into();
+        }
+    }
+    for error in nn_image_errors(selector.open_with_images(images)?).await? {
+        let diagnostic = format!("{error:#}");
+        assert!(
+            !error.is::<clumsy_kernels::MissingImage>() && diagnostic.contains("nn") && diagnostic.contains("ELF"),
+            "{diagnostic}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "set a native CLUMSY_DEVICE and build without embedded NN images"]
+async fn native_cached_rotary_rejects_missing_module() -> Result<()> {
+    let selector = std::env::var("CLUMSY_DEVICE")?.parse::<clumsy_tensor::DeviceSelector>()?;
+    let device = selector.open_with_images(Vec::new())?;
+    assert!(!matches!(device, Device::Cpu));
+    for error in nn_image_errors(device).await? {
+        assert_eq!(
+            error.downcast_ref::<clumsy_kernels::MissingImage>().map(|e| e.0),
+            Some(clumsy_kernels::NN.name()),
+            "{error:#}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+async fn nn_image_errors(device: Device) -> Result<[clumsy_tensor::Error; 2]> {
+    let x = Tensor::from_slice_on(&input(4), &[1, 4, 256], &device).await?;
+    let table = Tensor::from_slice_on(&[BF16::ZERO; 32], &[1, 1, 32], &device).await?;
+    Ok([
+        x.try_cached_rotary64(&table, &table)
+            .await
+            .expect_err("no usable NN image"),
+        x.with_grad()?
+            .try_cached_rotary64(&table, &table)
+            .await
+            .expect_err("no usable NN image for tracked input"),
+    ])
+}

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Pre-commit gate for this workspace. Opt in once per clone:
+#   git config core.hooksPath tools/githooks
+# Checks the staged diff for whitespace errors and the working tree for
+# formatting. Run the affected packages' Clippy and tests directly.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+git diff --cached --check
+exec cargo fmt --all --check

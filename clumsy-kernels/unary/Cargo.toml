@@ -1,0 +1,104 @@
+[package]
+name = "clumsy-kernels-unary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Independent unary kernel family with shared CPU and device algorithms"
+
+[package.metadata.clumsy.image]
+module = "unary"
+flat-work-group-size = 256
+panic-messages = "panic-messages"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+clumsy-compute.workspace = true
+cfg-if.workspace = true
+thiserror.workspace = true
+paste.workspace = true
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+clumsy-rustflags.workspace = true
+
+[features]
+fast-cpu-compile = []
+default = []
+bigdecimal = []
+# Device export selection does not remove host algorithms or typed descriptors.
+# No selectors retains ordinary exports; decimal kernels are host-only.
+selected-kernels = []
+selected-dtypes = []
+all-kernels = []
+all-dtypes = []
+kernel-abs = ["selected-kernels"]
+kernel-affine = ["selected-kernels"]
+kernel-ceil = ["selected-kernels"]
+kernel-clamp = ["selected-kernels"]
+kernel-cos = ["selected-kernels"]
+kernel-cube = ["selected-kernels"]
+kernel-derivative-exp = ["selected-kernels"]
+kernel-derivative-sign = ["selected-kernels"]
+kernel-elu = ["selected-kernels"]
+kernel-erf = ["selected-kernels"]
+kernel-exp = ["selected-kernels"]
+kernel-expm1 = ["selected-kernels"]
+kernel-floor = ["selected-kernels"]
+kernel-gelu = ["selected-kernels"]
+kernel-identity = ["selected-kernels"]
+kernel-log = ["selected-kernels"]
+kernel-log1p = ["selected-kernels"]
+kernel-log2 = ["selected-kernels"]
+kernel-exp2 = ["selected-kernels"]
+kernel-gamma = ["selected-kernels"]
+kernel-log-gamma-coefficient = ["selected-kernels"]
+kernel-polygamma = ["selected-kernels"]
+kernel-zeta-coefficient = ["selected-kernels"]
+kernel-cbrt = ["selected-kernels"]
+kernel-log10 = ["selected-kernels"]
+kernel-neg = ["selected-kernels"]
+kernel-normcdf = ["selected-kernels"]
+kernel-powf = ["selected-kernels"]
+kernel-powi = ["selected-kernels"]
+kernel-recip = ["selected-kernels"]
+kernel-relu = ["selected-kernels"]
+kernel-round = ["selected-kernels"]
+kernel-rsqrt = ["selected-kernels"]
+kernel-sigmoid = ["selected-kernels"]
+kernel-sign = ["selected-kernels"]
+kernel-silu = ["selected-kernels"]
+kernel-sin = ["selected-kernels"]
+kernel-sqr = ["selected-kernels"]
+kernel-sqrt = ["selected-kernels"]
+kernel-tanh = ["selected-kernels"]
+kernel-tanh-slope = ["selected-kernels"]
+kernel-uadd = ["selected-kernels"]
+kernel-udiv = ["selected-kernels"]
+kernel-umul = ["selected-kernels"]
+kernel-usub = ["selected-kernels"]
+dtype-bf16 = ["selected-dtypes"]
+dtype-f16 = ["selected-dtypes"]
+dtype-f32 = ["selected-dtypes"]
+dtype-f64 = ["selected-dtypes"]
+dtype-f8e4m3 = ["selected-dtypes"]
+dtype-f8e4m3fn = ["selected-dtypes"]
+dtype-f8e5m2 = ["selected-dtypes"]
+dtype-i16 = ["selected-dtypes"]
+dtype-i32 = ["selected-dtypes"]
+dtype-i64 = ["selected-dtypes"]
+dtype-i8 = ["selected-dtypes"]
+dtype-u16 = ["selected-dtypes"]
+dtype-u32 = ["selected-dtypes"]
+dtype-u64 = ["selected-dtypes"]
+dtype-u8 = ["selected-dtypes"]
+# Forward host runtime linkage; keep alloc independent and no_std imports enforced.
+std = ["clumsy-compute/std"]
+alloc = ["clumsy-compute/alloc"]
+vendor-math = ["clumsy-compute/vendor-math"]
+panic-messages = ["clumsy-compute/panic-messages"]
+
+[lints]
+workspace = true

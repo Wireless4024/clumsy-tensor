@@ -1,0 +1,31 @@
+[package]
+name = "clumsy-data-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Asynchronous datasets and portable training records"
+readme = "README.md"
+
+[dependencies]
+clumsy-simd = { workspace = true, features = ["std"] }
+anyhow.workspace = true
+clumsy-runtime.workspace = true
+futures-util = { workspace = true, features = ["std", "async-await"] }
+serde.workspace = true
+serde_json.workspace = true
+simd-json.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+parquet = { workspace = true, features = ["snap", "zstd"], optional = true }
+
+[features]
+default = []
+parquet = ["dep:parquet"]
+
+[[example]]
+name = "mnist_image_row"
+required-features = ["parquet"]
+
+[lints]
+workspace = true

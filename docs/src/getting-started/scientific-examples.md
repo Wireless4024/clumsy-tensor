@@ -1,0 +1,233 @@
+# Run the scientific examples
+
+Run these Bash commands from the repository root. Cargo builds each selected
+example before running it. The CPU entry needs the repository's nightly Rust
+toolchain; native builds additionally need the host and device SDKs below.
+See [installation](installation.md) for host setup and local path dependencies.
+Windows users should start with the [Windows installation guide](windows.md).
+
+## First CPU run
+
+Open [parameter_sensitivity.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/parameter_sensitivity.rs) while the example builds:
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --example parameter_sensitivity -- \
+  --dtype f64
+```
+
+The example checks its results against an analytic polynomial: loss JVP `11`,
+joint curvature `vᵀHv = 41`, Taylor coefficients `[2.5, 11, 21.5, -3, 2]`, and
+retained quadratic-seed gradient `[2, -2]`. The same command accepts `--dtype f32`,
+`--dtype decimal128` or `--dtype decimal512`.
+
+For a dynamics workload shared by CPU, CUDA and HIP, run
+[scientific.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/scientific.rs).
+Its verification workload is in [common/hamiltonian.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/common/hamiltonian.rs):
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --example scientific -- \
+  hamiltonian-verify --dtype f64
+```
+
+It checks oscillator refinement and reversal, a 1,000-step energy bound, a
+coupled symplectic Jacobian and pendulum sensitivities. Repeat with `--dtype f32`
+for the other floating dtype. Decimal Hamiltonian verification instead uses an
+exact polynomial-history fixture; see [the workload and its checks](../tensors/autograd.md#shared-example-and-checks).
+
+The `--no-default-features` recipes select CPU arithmetic
+without requesting native kernel images. Setting `CLUMSY_DEVICE` chooses the
+execution owner; Cargo features enable backend support. Both matter.
+
+## Native build prerequisites
+
+Complete the [LLVM 23 host setup](installation.md#llvm-23-build-host): LLVM
+23 development libraries, libclang and a C++20 compiler. With the documented
+Ubuntu installation layout:
+
+```sh
+export TABLEGEN_230_PREFIX=/usr/lib/llvm-23
+export LIBCLANG_PATH="$TABLEGEN_230_PREFIX/lib"
+export LLVM_CONFIG="$TABLEGEN_230_PREFIX/bin/llvm-config"
+export PATH="$TABLEGEN_230_PREFIX/bin:$PATH"
+
+rustup component add rust-src llvm-tools llvm-bitcode-linker
+rustup target add nvptx64-nvidia-cuda
+```
+
+The NVPTX target is needed for CUDA. HIP's builder requires rustc and the host
+SDK to use LLVM major version 23. Check `rustc --version --verbose` and
+`"$LLVM_CONFIG" --version`; follow the installation guide for a different SDK
+location. These are build-host dependencies, not requirements of the CPU example.
+
+CUDA also needs a compatible NVIDIA driver and CUDA toolkit assembler. The
+configured PTX version is 8.8; the SM helper below selects the GPU architecture,
+not a different PTX version. `PTXAS` can select an explicit assembler.
+
+HIP needs the compatible ROCm runtime and SDK, including OCML/OCKL device
+bitcode. The first nonempty [ROCm SDK root alias](environment.md#visibility-and-sdk-roots)
+selects its root (default `/opt/rocm`), or
+`CLUMSY_ROCM_BITCODE` selects the device-bitcode directory. See the
+[CUDA](../backends/cuda.md) and [HIP](../backends/hip.md) backend guides for these
+runtime and toolchain boundaries.
+
+Keep build and temporary files in the checkout. The shared assembler cache follows
+the configured Cargo home, independently of the target directory:
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+unset CUDAFORGE_HOME
+mkdir -p "$PWD/target/tmp"
+export TMPDIR="$PWD/target/tmp"
+```
+
+## CUDA
+
+Identify the NVIDIA GPU and select its compile target. The helper checks that
+rustc supports the requested architecture:
+
+```sh
+nvidia-smi --query-gpu=index,uuid,name,compute_cap --format=csv,noheader
+source tools/cuda-env.sh --gpu 0
+unset CLUMSY_KERNEL_IMAGES
+```
+
+`CLUMSY_KERNEL_IMAGES` is unset here so a prior external image directory cannot
+replace the selected embedded CUDA images. If visibility settings remap device
+ordinals, select the corresponding physical build target and runtime ordinal.
+
+Source: [scientific.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/scientific.rs).
+
+```sh
+CLUMSY_DEVICE='cuda(0)' cargo run --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --features cuda,hamiltonian-kernels \
+  --example scientific -- hamiltonian-verify --dtype f64
+
+CLUMSY_DEVICE='cuda(0)' cargo run --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --features cuda,hamiltonian-kernels \
+  --example scientific -- hamiltonian-verify --dtype f32
+```
+
+`hamiltonian-kernels` enables autograd and the UNARY, BINARY, DATA and REDUCE
+operations needed by this workload. The build embeds selected PTX; first use
+assembles each required family and stores the result under `CARGO_HOME/cudaforge`
+(or `HOME/.cargo/cudaforge` when CARGO_HOME is absent).
+A first run therefore includes compilation and assembly. Subsequent runs can
+reuse those artifacts.
+
+## HIP
+
+Identify the actual AMD processor:
+
+```sh
+rocminfo
+```
+
+For an RX 9070 XT, select `gfx1201` and wave32. Set these values for the GPU you selected; `--wave auto` can instead
+probe the compiler's native width on another supported processor.
+
+```sh
+hamiltonian_gpu=gfx1201
+hamiltonian_wave=32
+```
+
+Build the four required image families serially. The selected UNARY/BINARY
+builds include both floating dtypes. DATA and REDUCE currently use whole-family
+selection; their decimal entries are host-only.
+
+```sh
+CARGO_BUILD_JOBS=2 cargo run --release --locked -p xtask -- amdgpu \
+  --family unary --gfx "$hamiltonian_gpu" --wave "$hamiltonian_wave" \
+  --features kernel-sin,kernel-cos,kernel-sqr,kernel-neg,kernel-uadd,kernel-usub,kernel-umul,kernel-udiv,kernel-identity,dtype-f32,dtype-f64
+
+CARGO_BUILD_JOBS=2 cargo run --release --locked -p xtask -- amdgpu \
+  --family binary --gfx "$hamiltonian_gpu" --wave "$hamiltonian_wave" \
+  --features kernel-add,kernel-sub,kernel-mul,dtype-f32,dtype-f64
+
+CARGO_BUILD_JOBS=2 cargo run --release --locked -p xtask -- amdgpu \
+  --family data --gfx "$hamiltonian_gpu" --wave "$hamiltonian_wave"
+
+CARGO_BUILD_JOBS=2 cargo run --release --locked -p xtask -- amdgpu \
+  --family reduce --gfx "$hamiltonian_gpu" --wave "$hamiltonian_wave"
+```
+
+Collect the newly built code objects in one immediate directory. The links point
+to outputs generated by the commands above:
+
+```sh
+mkdir -p target/hamiltonian/hip-images
+for family in unary binary; do
+  ln -sf "$PWD/target/kernels/$family/$hamiltonian_gpu/release/selected/$family.$hamiltonian_gpu.hsaco" \
+    "target/hamiltonian/hip-images/$family.$hamiltonian_gpu.hsaco"
+done
+for family in data reduce; do
+  ln -sf "$PWD/target/kernels/$family/$hamiltonian_gpu/release/$family.$hamiltonian_gpu.hsaco" \
+    "target/hamiltonian/hip-images/$family.$hamiltonian_gpu.hsaco"
+done
+```
+
+Then build and run the [scientific.rs HIP host example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/scientific.rs) against that directory:
+
+```sh
+CLUMSY_DEVICE='hip(0)' \
+CLUMSY_KERNEL_IMAGES="$PWD/target/hamiltonian/hip-images" \
+cargo run --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --features hip,hamiltonian-kernels \
+  --example scientific -- hamiltonian-verify --dtype f64
+
+CLUMSY_DEVICE='hip(0)' \
+CLUMSY_KERNEL_IMAGES="$PWD/target/hamiltonian/hip-images" \
+cargo run --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --features hip,hamiltonian-kernels \
+  --example scientific -- hamiltonian-verify --dtype f32
+```
+
+This default-disabled HIP consumer loads the explicit directory; it does not
+embed the published HIP images. Enabling `hip` alone does not build these device
+images. A selected GPU or required image that is unavailable produces an error.
+The result identifies the actual owner and dtype; reporting stages values back
+to CPU after the GPU computation.
+
+## Reproduce a clean build
+
+A fresh checkout already has no local build artifacts. To repeat the walkthrough
+from an existing checkout, first preserve any reports you want from `target/`,
+then remove the build directory and recreate the temporary directory:
+
+```sh
+CARGO_TARGET_DIR="$PWD/target" cargo clean
+mkdir -p "$PWD/target/tmp"
+```
+
+Repeat the CPU command, CUDA setup/run commands, and HIP image builds/run commands
+above. Cleaning removes files under `target/`, including generated HIP images.
+A shared CUDA assembler cache or Cargo dependency cache outside `target/` is
+retained, as are installed Rust/SDK toolchains. The public commands allow
+dependency downloads; `--offline` is useful only after those dependencies have
+been fetched.
+
+The GPU recipes above cover F32 and F64. The decimal examples in this
+walkthrough run on CPU.
+
+## Choose another workload or precision
+
+The [autograd example index](../tensors/autograd.md#higher-order-derivatives-and-examples),
+[Taylor examples](../tensors/taylor.md#runnable-examples), and
+[optimizer applications](../training/optimizers.md#neural-ode-application) give the
+other runnable workloads. Newton–CG and Gauss–Newton currently use CPU; native
+Hamiltonian fitting uses SGD.
+
+Read [datatype behavior](../tensors/datatypes.md) before changing precision.
+`parameter_sensitivity` uses named `--dtype` arguments.
+[decimal_li.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/decimal_li.rs) has its own
+positional width and backend arguments, for example:
+
+```sh
+cargo run --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --example decimal_li -- \
+  128 cpu 20 full
+```
+
+For a new scientific expression, reuse Tensor composition and the public
+[custom-operation hooks](../tensors/custom-operations.md#scientific-workloads-and-decimal-inputs).

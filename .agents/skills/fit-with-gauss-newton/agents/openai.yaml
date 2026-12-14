@@ -1,0 +1,4 @@
+interface:
+  display_name: "Fit with Gauss–Newton"
+  short_description: "Fit residual blocks with matrix-free CPU curvature"
+  default_prompt: "Use $fit-with-gauss-newton to formulate residuals and run a verified CPU Gauss–Newton fit with the existing solver."

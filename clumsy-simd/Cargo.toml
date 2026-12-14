@@ -1,0 +1,22 @@
+[package]
+name = "clumsy-simd"
+version.workspace = true
+edition.workspace = true
+description = "Shared SIMD utilities with portable scalar fallbacks"
+repository = "https://github.com/Wireless4024/clumsy-tensor"
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["simd"]
+simd = ["dep:simdutf8", "dep:memchr"]
+alloc = []
+# Enable host CPU detection without requiring this crate to link std on devices.
+std = ["alloc", "simdutf8?/std", "memchr?/std"]
+
+[target.'cfg(not(any(target_arch = "nvptx64", target_arch = "amdgpu")))'.dependencies]
+simdutf8 = { workspace = true, optional = true }
+memchr = { workspace = true, optional = true }
+
+[lints]
+workspace = true

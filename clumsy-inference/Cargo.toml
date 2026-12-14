@@ -1,0 +1,68 @@
+[package]
+name = "clumsy-inference"
+version.workspace = true
+edition.workspace = true
+license = "(MIT OR Apache-2.0) AND MIT AND MIT-CMU AND Apache-2.0 AND BSD-2-Clause"
+publish.workspace = true
+description = "Single-thread transformer serving and device/weight diagnostics"
+
+[dependencies]
+clumsy-simd = { workspace = true, features = ["std"] }
+clumsy-transformer.workspace = true
+clumsy-runtime.workspace = true
+clumsy-nn = { workspace = true, features = ["schema"] }
+clumsy-tensor.workspace = true
+anyhow.workspace = true
+log.workspace = true
+logforth = { workspace = true, optional = true }
+fastrace = { workspace = true, optional = true }
+clap.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync"] }
+futures-util = { workspace = true, features = ["std", "async-await", "async-await-macro"] }
+hyper = { workspace = true, features = ["server", "http1"] }
+http-body-util.workspace = true
+matchit.workspace = true
+hf-hub = { workspace = true, optional = true }
+time.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+sha2.workspace = true
+schemars.workspace = true
+simd-json.workspace = true
+base64 = { workspace = true, optional = true }
+image = { workspace = true, optional = true, features = ["png"] }
+multer = { workspace = true, optional = true }
+opus = { workspace = true, optional = true }
+webm-iterable = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+async-openai = { workspace = true, features = ["rustls", "model", "responses", "chat-completion", "image", "audio"] }
+clumsy-compute-macros.workspace = true
+tokenizers.workspace = true
+
+[features]
+openai-client = ["dep:base64"]
+audio-io = ["dep:base64", "dep:multer", "dep:opus", "dep:webm-iterable"]
+image-io = ["clumsy-transformer/image-io", "dep:base64", "dep:image", "dep:multer"]
+fast-cpu-compile = ["clumsy-transformer/fast-cpu-compile"]
+default = ["hf-hub", "logforth", "ggml", "audio-io"]
+ggml = ["clumsy-transformer/ggml"]
+hf-hub = ["dep:hf-hub", "clumsy-transformer/hf-hub"]
+logforth = ["dep:logforth"]
+fastrace = ["dep:fastrace", "fastrace/enable", "clumsy-transformer/fastrace", "logforth?/append-fastrace", "logforth?/diagnostic-fastrace"]
+cuda = ["clumsy-transformer/cuda"]
+vendor-math = ["clumsy-transformer/vendor-math"]
+hip = ["clumsy-transformer/hip"]
+built-in = ["clumsy-transformer/built-in"]
+bundle = ["built-in", "clumsy-tensor/bundle"]
+unpacked-weights = ["clumsy-transformer/unpacked-weights"]
+
+[lints]
+workspace = true
+
+[[example]]
+name = "openai_client"
+required-features = ["openai-client"]

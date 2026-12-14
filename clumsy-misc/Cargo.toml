@@ -1,0 +1,64 @@
+[package]
+name = "clumsy-misc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Non-tensor compute showcases on the clumsy device runtime: library pipelines and a reference command line"
+
+[dependencies]
+anyhow.workspace = true
+cfg-if.workspace = true
+clumsy-compute = { workspace = true, features = ["std"] }
+clumsy-kernels.workspace = true
+clumsy-tensor.workspace = true
+clumsy-misc-kernels = { workspace = true, features = ["std", "alloc"] }
+clap = { workspace = true, optional = true }
+# The reference implementation, for verifying frames and comparing sizes.
+libzstd = { workspace = true, optional = true }
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+# Keep the CUDA artifact separate from the host library dependency.
+clumsy_misc_kernels = { workspace = true, optional = true }
+
+[features]
+default = []
+# The zstd showcase: its host pipeline, tests and `zstd` command, with libzstd to verify against.
+zstd = ["dep:libzstd"]
+# The byte-pair encoding showcase: training, encoding and decoding, its tests and `bpe` commands.
+bpe = []
+# The reference command line; the `clumsy-misc` binary needs it.
+cli = ["dep:clap"]
+cuda = ["clumsy-tensor/cuda", "dep:clumsy_misc_kernels"]
+hip = ["clumsy-tensor/hip", "clumsy-kernels-artifact/hsaco"]
+# `cargo xtask amdgpu --vendor-math --test` builds the host suite with this.
+vendor-math = ["clumsy-tensor/vendor-math"]
+
+[[bin]]
+name = "clumsy-misc"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "zstd"
+required-features = ["zstd"]
+
+[[test]]
+name = "sort"
+
+[[test]]
+name = "lz"
+
+[[test]]
+name = "clock"
+
+[[test]]
+name = "bpe"
+required-features = ["bpe"]
+
+[dev-dependencies]
+clumsy-simd = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

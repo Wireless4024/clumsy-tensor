@@ -1,0 +1,13 @@
+.version 8.8
+.target sm_89
+.address_size 64
+
+.visible .entry write_value(.param .u32 value, .param .u64 .ptr .global .align 4 dst)
+{
+    .reg .b32 %r;
+    .reg .b64 %p;
+    ld.param.u32 %r, [value];
+    ld.param.u64 %p, [dst];
+    st.global.u32 [%p], %r;
+    ret;
+}

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Extend Clumsy Autograd"
+  short_description: "Add VJP, JVP, and Taylor rules with graph checks"
+  default_prompt: "Use $extend-autograd to add derivative support while preserving higher-order dependencies."

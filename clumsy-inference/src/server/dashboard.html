@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Clumsy · Local inference</title>
+    <link rel="stylesheet" href="/dashboard.css">
+    <link rel="stylesheet" href="/manager.css">
+    <script src="/dashboard.js" defer></script>
+    <script src="/source-picker.js" defer></script>
+    <script src="/schema-form.js" defer></script>
+    <script src="/manager.js" defer></script>
+    <script src="/vendor/alpine-csp-3.17.5.min.js" defer></script>
+  </head>
+  <body x-data="modelManager">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Clumsy dashboard"><span class="brand-mark">c</span> clumsy<span class="brand-detail">inference</span></a>
+      <div class="running-context" aria-label="Current chat model" x-cloak><span class="running-name" x-text="runningName"></span><span class="running-state" x-text="runningState"></span><span class="running-device" :hidden="!runningDevice" x-text="runningDevice"></span></div>
+      <div class="connection" :title="serverOrigin"><span id="status-dot" class="dot"></span><span id="stage">Connecting</span><span class="connection-origin" x-text="serverOrigin"></span></div>
+    </header>
+    <div class="activity-notices" x-cloak>
+      <aside class="download-notice" role="status" :hidden="!notification"><div><strong x-text="notification && notification.title"></strong><p x-text="notification && notification.detail"></p></div><button class="button subtle small" @click="showManagement('downloads')">View downloads</button><button class="icon-button" aria-label="Dismiss download notification" @click="notification = null">×</button></aside>
+      <aside class="download-notice" role="status" :hidden="!exportNotice"><div><strong x-text="exportNotice && exportNotice.title"></strong><p x-text="exportNotice && exportNotice.detail"></p></div><button class="button subtle small" @click="showModels">View library</button><button class="icon-button" aria-label="Dismiss export notification" @click="exportNotice = null">×</button></aside>
+    </div>
+    <div class="workbench-shell">
+    <nav class="workbench-nav" role="tablist" aria-label="Workspace" aria-orientation="vertical" @keydown="moveTab" x-cloak>
+      <span class="nav-heading">Workspace</span>
+      <button id="chat-tab" role="tab" :aria-selected="page === 'playground' && playground === 'chat'" :tabindex="page === 'playground' && playground === 'chat' ? 0 : -1" aria-controls="chat-panel" @click="openPlayground('chat')">Chat</button>
+      <button id="image-playground-tab" role="tab" :aria-selected="page === 'playground' && playground === 'images'" :tabindex="page === 'playground' && playground === 'images' ? 0 : -1" aria-controls="image-playground-host" @click="openPlayground('images')">Images</button>
+      <button id="speech-playground-tab" role="tab" :aria-selected="page === 'playground' && playground === 'speech'" :tabindex="page === 'playground' && playground === 'speech' ? 0 : -1" aria-controls="speech-playground-host" @click="openPlayground('speech')">Speech</button>
+      <span class="nav-heading">Manage</span>
+      <button id="management-tab" role="tab" :aria-selected="modelNavigationSelected" :tabindex="modelNavigationSelected ? 0 : -1" aria-controls="management-page" @click="showModels">Models</button>
+      <button id="downloads-tab" role="tab" :aria-selected="page === 'management' && tab === 'downloads'" :tabindex="page === 'management' && tab === 'downloads' ? 0 : -1" aria-controls="downloads-panel" @click="showManagement('downloads')">Downloads <span class="nav-count" :hidden="jobs.length === 0" x-text="jobs.length"></span></button>
+      <button id="runtime-tab" role="tab" :aria-selected="page === 'management' && tab === 'runtime'" :tabindex="page === 'management' && tab === 'runtime' ? 0 : -1" aria-controls="runtime-panel" @click="showManagement('runtime')">Runtime</button>
+      <p class="nav-note">Conversations are stored on your server.</p>
+    </nav>
+    <main>
+      <section id="management-page" class="management-page" :hidden="page !== 'management'" x-cloak>
+        <div class="page-heading"><div><h1 x-text="managementTitle">Models</h1><p x-text="managementDescription"></p></div></div>
+        <nav class="section-tabs model-tabs" role="tablist" aria-label="Model type" @keydown="moveTab" :hidden="!modelNavigationSelected">
+          <button id="library-tab" role="tab" :aria-selected="tab === 'library'" :tabindex="tab === 'library' ? 0 : -1" aria-controls="library-panel" @click="tab = 'library'">Library</button>
+          <button id="model-tab" role="tab" :aria-selected="tab === 'model'" :tabindex="tab === 'model' ? 0 : -1" aria-controls="model-panel" @click="tab = 'model'">Text models</button>
+          <button id="images-tab" role="tab" :aria-selected="tab === 'images'" :tabindex="tab === 'images' ? 0 : -1" aria-controls="images-panel" @click="tab = 'images'">Image models</button>
+          <button id="speech-tab" role="tab" :aria-selected="tab === 'speech'" :tabindex="tab === 'speech' ? 0 : -1" aria-controls="speech-panel" @click="tab = 'speech'">Speech models</button>
+          <button id="families-tab" role="tab" :aria-selected="tab === 'families'" :tabindex="tab === 'families' ? 0 : -1" aria-controls="families-panel" @click="tab = 'families'">Supported families</button>
+        </nav>
+        <p class="manager-feedback error" role="alert" :hidden="!error" x-text="error"></p>
+        <section class="load-failure" :hidden="!status || !status.load || !status.load.error" aria-label="Model load failure"><h2>Model could not load</h2><p id="model-load-error" role="alert" x-text="status && status.load && status.load.error"></p><p>Check the model source and settings, then retry. You can also choose another model.</p><div class="settings-actions"><button class="button subtle" @click="showModels">Choose model</button><button class="button subtle" @click="openSettings" :disabled="!preview">Review settings</button><button class="button primary" @click="loadModel" :disabled="!!loadDisabledReason">Retry selected model</button></div></section>
+        <p class="manager-feedback" role="status" :hidden="!message" x-text="message"></p>
+        <p class="manager-feedback error" :hidden="connected">Waiting for the server connection.</p>
+        <section id="library-panel" role="tabpanel" tabindex="0" aria-labelledby="library-tab" :hidden="tab !== 'library'">
+          <div class="library-heading"><div><h2>Your model library</h2><p class="footnote">Download or register a source once. Use its @alias in text, image, speech and adapter settings.</p></div><div class="settings-actions"><button class="button subtle" @click="refreshLibrary" :disabled="libraryLoading">Refresh</button><button class="button primary" @click="showAdd" :disabled="pending === 'library'">Add model</button></div></div>
+          <label for="library-search">Find a saved model<input id="library-search" type="search" x-model="libraryQuery" placeholder="Search aliases or sources…"></label>
+          <p class="manager-feedback error" :hidden="!libraryError" x-text="libraryError"></p>
+          <div class="library-empty management-card" :hidden="library.length > 0 || libraryLoading"><h2>Add your first model</h2><p>Search Hugging Face, choose a particular file, or register a model already on the server.</p><div class="settings-actions"><button class="button primary" @click="showAdd" :disabled="pending === 'library'">Add model</button><button class="button subtle" @click="showFamilies('all')">Browse supported families</button></div></div>
+          <div class="library-grid"><template x-for="item in filteredLibrary" :key="item.id">
+            <article class="management-card library-card">
+              <div class="section-heading"><h2 x-text="item.id"></h2><span class="badge" x-text="libraryState(item)"></span></div>
+              <span class="eyebrow" x-text="libraryAssetLabel(item)"></span><p class="source-path" x-text="item.source"></p><p class="footnote" :hidden="!item.description" x-text="item.description"></p>
+              <p class="library-alias">Use as <code x-text="'@' + item.id"></code></p><p class="footnote" :hidden="!libraryAliasHint(item)" x-text="libraryAliasHint(item)"></p>
+              <details class="library-files" :hidden="!item.files || !item.files.length"><summary x-text="item.files && item.files.length + ' selected files'"></summary><ul><template x-for="file in item.files" :key="file"><li><code x-text="file"></code></li></template></ul></details>
+              <progress max="1" :value="libraryProgress(item)" :hidden="!libraryActive(item)" aria-label="Library operation progress"></progress><p class="footnote" :hidden="!libraryProgressText(item)" x-text="libraryProgressText(item)"></p>
+              <div class="settings-actions"><button class="button primary small" @click="useLibrary(item, 'text')" :disabled="!!pending || !libraryReady(item)">Use for text</button><button class="button subtle small" @click="useLibrary(item, 'image')" :disabled="!libraryReady(item)">Image setup</button><button class="button subtle small" @click="useLibrary(item, 'speech')" :disabled="!libraryReady(item)">Speech setup</button><button class="button subtle small" @click="downloadLibrary(item)" :hidden="libraryReady(item) || libraryActive(item) || libraryConversion(item)" :disabled="downloadBusy">Download files</button></div>
+              <div class="library-secondary-actions"><button class="button subtle small" @click="showExport(item)" :disabled="!!pending || !libraryReady(item) || exportBusy">Quantize…</button><button class="button subtle small" @click="showRemove(item)" :disabled="!!pending || libraryActive(item)">Remove…</button></div>
+            </article>
+          </template></div>
+          <p class="footnote" :hidden="!library.length || filteredLibrary.length > 0">No library sources match this search.</p>
+          <section class="library-exports" :hidden="!exportJobs.length" aria-labelledby="library-exports-title">
+            <h2 id="library-exports-title">Quantization jobs</h2><p class="footnote">Each job creates a new native safetensors bundle. Cancellation waits for the current work to reach a safe boundary.</p>
+            <div class="export-job-list"><template x-for="job in exportJobs" :key="job.id"><article class="management-card export-job">
+              <div class="section-heading"><h3 x-text="job.alias"></h3><span class="badge" x-text="exportState(job)"></span></div><p class="source-path" x-text="job.source"></p><p class="footnote" x-text="exportJobRecipe(job)"></p>
+              <progress max="1" :value="exportProgress(job)" :hidden="!jobActive(job)" aria-label="Quantization progress"></progress><p class="footnote" x-text="exportProgressText(job)"></p>
+              <div class="settings-actions"><button class="button subtle small" @click="showExportDetail(job)">Tensor plan and details</button><button class="button subtle small" @click="cancelExport(job)" :hidden="!jobActive(job)" :disabled="!!pending || job.state === 'cancelling'" x-text="job.state === 'cancelling' ? 'Cancelling…' : 'Cancel job'"></button></div>
+            </article></template></div>
+          </section>
+          <section class="retained-library" :hidden="!retained.length" aria-labelledby="retained-library-title"><h2 id="retained-library-title">Files kept without an alias</h2><p class="footnote">These managed files were kept when their last alias was removed. Restore an alias to use them or remove their unused files.</p>
+            <div class="export-job-list"><template x-for="item in retained" :key="item.key"><article class="management-card"><h3 x-text="item.alias"></h3><p class="source-path" x-text="item.local_path || item.source"></p><button class="button subtle small" @click="showRestore(item)" :disabled="!!pending">Restore alias…</button></article></template></div>
+          </section>
+        </section>
+        <section id="families-panel" role="tabpanel" tabindex="0" aria-labelledby="families-tab" :hidden="tab !== 'families'">
+          <div class="library-heading"><div><h2>Supported model families</h2><p class="footnote">Capabilities and source requirements come from the transformer registry in this build. Files and device admission are checked when used.</p></div></div>
+          <div class="catalog-filters"><label for="family-search">Search families<input id="family-search" type="search" x-model="familyQuery" placeholder="Architecture, task or model family…"></label><label for="family-task">Task<select id="family-task" x-model="familyTask"><option value="all">All tasks</option><template x-for="task in familyTasks" :key="task"><option :value="task" x-text="taskLabel(task)"></option></template></select></label></div>
+          <p class="manager-feedback error" :hidden="!discoveryError" x-text="discoveryError"></p>
+          <details class="management-card format-catalog"><summary>Quantized weight formats</summary><p class="footnote">These formats come from clumsy-compute’s format registry. BF16 tensor decoding, GGUF import and model-family support are separate capabilities. A filename preset can mix tensor formats; its name alone does not prove that a checkpoint will load.</p><label for="format-search">Find a format<input id="format-search" type="search" x-model="formatQuery" placeholder="Search format or grid policy…"></label><div class="format-table-wrap"><table class="format-table"><thead><tr><th>Format</th><th>BF16 decoder</th><th>GGUF import</th><th>Block geometry</th></tr></thead><tbody><template x-for="format in filteredFormats" :key="format.id"><tr><td><strong x-text="format.label || format.name"></strong><small x-text="format.name"></small><small :hidden="!format.grid_policy" x-text="format.grid_policy"></small></td><td x-text="format.decoder_available ? 'Available' : 'Not in this build'"></td><td x-text="formatImport(format)"></td><td><span x-text="format.block_values + ' values · ' + format.block_bytes + ' bytes'"></span><small :hidden="!format.header_bytes" x-text="format.header_bytes + '-byte header'"></small></td></tr></template></tbody></table></div><p class="footnote">Availability describes this server build. A BF16 decoder does not guarantee support for every model, shape or device. Grid formats can also require scales and padding, so block geometry is not a model memory estimate.</p><p class="footnote" :hidden="filteredFormats.length > 0">No registry formats match this search.</p></details>
+          <div class="library-grid"><template x-for="family in filteredFamilies" :key="family.id"><article class="management-card family-card"><div class="section-heading"><h2 x-text="family.label"></h2><span class="badge" x-text="family.available ? 'Available in this build' : 'Build support unavailable'"></span></div><p class="footnote" x-text="family.tasks.map(taskLabel).join(' · ')"></p><p class="source-path family-architectures" x-text="family.architectures.join(', ')"></p><p class="manager-feedback" :hidden="!family.unavailable_reason" x-text="family.unavailable_reason"></p><ul class="family-requirements"><template x-for="requirement in family.requirements" :key="requirement"><li x-text="requirement"></li></template></ul><template x-for="role in family.roles" :key="role.id"><section class="family-role"><h3 x-text="role.label"></h3><p class="footnote" x-text="role.description"></p><p class="footnote" :hidden="!role.requires.length" x-text="'Requires: ' + role.requires.join(', ')"></p><div class="family-examples"><template x-for="source in role.examples" :key="source"><button class="button subtle small source-path" @click="addExample(source)" x-text="source"></button></template></div></section></template><div class="family-examples"><template x-for="source in family.examples" :key="source"><button class="button subtle small source-path" @click="addExample(source)" x-text="source"></button></template></div></article></template></div>
+          <p class="footnote" :hidden="filteredFamilies.length > 0">No registered families match this filter.</p>
+        </section>
+        <section id="model-panel" role="tabpanel" tabindex="0" aria-labelledby="model-tab" :hidden="tab !== 'model'">
+          <div class="management-grid">
+            <aside class="management-card source-card" aria-label="Text model source">
+              <div class="section-heading"><h2>Choose a model</h2><button class="icon-button" @click="refreshCatalog" title="Refresh models" aria-label="Refresh models">↻</button></div>
+              <div class="model-toolbar">
+                <div class="model-choice"><label for="model-picker">Model source</label><input id="model-picker" x-ref="modelInput" x-model="modelInput" :disabled="!!pending" placeholder="@alias, repository or server path"><button class="button subtle small" @click="useTypedModel" :disabled="!!pending || !modelInput.trim()">Use source</button></div>
+                <button class="button subtle add-model-button" @click="showAdd" :disabled="!!pending">Add model</button>
+              </div>
+              <p class="footnote" :hidden="!!draft.model">Find a model on Hugging Face or use files already on your server.</p>
+              <button class="button subtle small" @click="showFamilies('text')">Supported text families</button>
+              <p class="source-path" x-text="draft.model"></p>
+              <div class="availability-row" :hidden="!draft.model"><span x-text="availability"></span><button class="button subtle small" @click="inspect" :disabled="inspecting || pending || !connected">Check files</button></div>
+              <details class="diagnostic" :hidden="!inspectionError"><summary>Availability details</summary><p x-text="inspectionError"></p></details>
+              <div class="model-operation" :hidden="!draft.model" aria-live="polite"><h3 x-text="operationTitle"></h3><p class="source-path" x-text="operationDetail"></p><progress :hidden="!selectedDownload && !selectedLoading" max="1" :value="operationDeterminate ? operationProgress : null" aria-label="Current model operation"></progress></div>
+              <div class="model-primary-actions" :hidden="!draft.model"><button id="open-chat" class="button primary" @click="openPlayground('chat')" :hidden="!canOpenSelectedChat">Open chat →</button><button id="load-model" :class="canOpenSelectedChat ? 'button subtle' : 'button primary'" @click="loadModel" :disabled="!!loadDisabledReason" x-text="loadLabel"></button></div>
+              <p id="model-action-reason" class="action-reason" :hidden="!loadDisabledReason || !draft.model" x-text="loadDisabledReason"></p>
+              <div class="model-secondary-actions" :hidden="!draft.model"><button id="download-model" class="button subtle small" @click="download" :hidden="canRetrySelectedDownload" :disabled="downloadBusy || !draft.model">Download files</button><button id="retry-model-download" class="button subtle small" @click="jobAction(selectedDownloadJob, 'retry')" :hidden="!canRetrySelectedDownload" :disabled="downloadBusy">Retry download</button><button id="unload-model" class="button subtle small" @click="unloadModel" :disabled="modelBusy || !status || status.instance_id == null">Unload current model</button></div>
+              <details class="diagnostic" :hidden="!draft.model"><summary>Model support and details</summary><p x-text="capabilityNote"></p></details>
+            </aside>
+            <div class="configuration-column">
+              <section id="text-configuration" class="management-card configuration-editor" aria-label="Text model configuration" :hidden="!preview">
+                <div class="section-heading"><h2>Load settings</h2><button id="edit-model-settings" class="button subtle small" @click="openSettings" :disabled="!preview || resolving" :hidden="settingsOpen">Customize</button><button class="button subtle small" @click="settingsOpen = false" :hidden="!settingsOpen">Collapse</button></div>
+                <dl class="settings-summary" :hidden="settingsOpen"><div><dt>Device</dt><dd x-text="selectedDevice"></dd></div><div><dt>Context length</dt><dd x-text="selectedContext"></dd></div></dl>
+                <p class="draft-status" x-text="applyHint"></p>
+                <form x-ref="settings" @submit.prevent="loadModel" :hidden="!settingsOpen">
+                  <p class="footnote">Inherited values are ready to use. Clear a setting’s checkbox to customize it. Saving affects future loads; the current model changes only when you reload.</p>
+                  <fieldset :disabled="pending || resolving"><div x-ref="schema" class="schema-form"></div></fieldset>
+                  <div class="settings-actions"><button type="button" class="button subtle" @click="resolveDraft" :disabled="pending || resolving || !connected">Check settings</button><button id="save-defaults" type="button" class="button primary" @click="saveDefaults" :disabled="!canSave || resolving">Save defaults</button></div>
+                  <p class="footnote" :hidden="!preview || !!preview.profile_directory">Profile saving is disabled for this server.</p>
+                </form>
+              </section>
+              <section class="configuration-empty" :hidden="!!preview"><span class="eyebrow">GET STARTED</span><h2>Your next conversation starts here.</h2><p>Choose one of your models or add a Hugging Face repository. Clumsy will check its files and use the saved settings. You can adjust them before loading.</p><p class="footnote">Downloading gets the files. Loading prepares the model. When it is ready, open Chat.</p></section>
+              <section class="management-card adapter-card" :hidden="!preview" aria-label="Text model adapter"><h2>Adapter</h2><label class="checkbox"><input id="use-text-adapter" type="checkbox" :checked="adapterEnabled" @change="toggleAdapter">Attach a PEFT LoRA adapter</label><div :hidden="!adapterEnabled"><label for="text-adapter-source">Adapter source<input id="text-adapter-source" x-ref="adapterInput" x-model="adapterInput" @input="editAdapterSource" placeholder="@alias, PEFT directory or Hub repository"></label><label for="text-adapter-revision">Revision<input id="text-adapter-revision" x-model="adapterRevision" @input="adapterRevisionTouched = true; editAdapter()" placeholder="URL revision or main"></label><p class="footnote">Use a PEFT checkpoint compatible with the selected base model. Compatibility is checked during loading.</p></div><p class="footnote">A full fine-tuned model exported by clumsy-transformer is a complete checkpoint. Choose it as the model source.</p><button class="button subtle small" @click="focusModelSource">Choose a full checkpoint</button></section>
+              <details class="settings-group" :hidden="!preview || !settingsOpen"><summary>Configuration details</summary><h3>Saved preferences</h3><pre class="configuration-json" x-text="savedText"></pre><h3>Last checked settings</h3><pre class="configuration-json" x-text="requestedText"></pre></details>
+              <p class="manager-feedback error" :hidden="!catalogError" x-text="catalogError"></p>
+              <template x-for="diagnostic in profileErrors" :key="diagnostic"><p class="manager-feedback error" x-text="diagnostic"></p></template>
+            </div>
+          </div>
+        </section>
+        <section id="runtime-panel" role="tabpanel" tabindex="0" aria-labelledby="runtime-tab" :hidden="tab !== 'runtime'">
+          <p class="footnote" x-text="loadedSummary"></p>
+          <div class="section-heading"><h2>Runtime</h2><span class="live-label">LIVE</span></div>
+          <div class="runtime-grid">
+            <section class="panel"><div class="panel-heading">Execution <span id="device" class="badge">—</span></div><div class="stat-line"><span>Active lanes</span><strong id="lanes">—</strong></div><div class="stat-line"><span>Queued requests</span><strong id="queued">0</strong></div><div class="stat-line"><span>Context capacity</span><strong id="context">—</strong></div></section>
+            <section class="panel"><div class="panel-heading">Device memory</div><div id="memory-main" class="large-stat">— <small>available after device opens</small></div><progress id="memory-bar" max="1" value="0" aria-label="Device memory used"></progress><p class="footnote">Device totals include other processes and driver allocations.</p><div class="stat-line"><span>Weight backing</span><strong id="weight-bytes">—</strong></div><div class="stat-line"><span>Reserved KV</span><strong id="kv-bytes">—</strong></div><div class="stat-line"><span>Live / cached blocks</span><strong id="kv-blocks">—</strong></div><div class="stat-line"><span>Host snapshots</span><strong id="host-bytes">—</strong></div></section>
+            <section class="panel"><div class="panel-heading">Latest generation</div><div class="metric-grid"><div><strong id="tps">—</strong><span>decode tokens / s</span></div><div><strong id="ttft">—</strong><span>time to first token</span></div></div><div class="stat-line"><span>Input / output</span><strong id="token-count">—</strong></div><div class="stat-line"><span>Cached input</span><strong id="cached">—</strong></div><div class="stat-line"><span>Total time</span><strong id="elapsed">—</strong></div><span id="phase" class="phase">Waiting for a request</span></section>
+            <details class="panel" open><summary>Model loading <span id="load-count">—</span></summary><progress id="load-bar" max="1" value="0" aria-label="Weight groups loaded"></progress><div id="assets" class="inventory"></div><details class="weight-details"><summary>Weight groups</summary><div id="weights" class="inventory"></div></details></details>
+            <details id="memory-admission" class="panel"><summary>Memory admission <span x-text="memorySummary"></span></summary><p class="footnote">A capacity snapshot for declared allocations. Other GPU clients can change availability. Host figures describe managed backing, not total process memory.</p><pre class="configuration-json" x-text="memoryText"></pre></details>
+            <details class="panel"><summary>Admitted configuration</summary><pre class="configuration-json" x-text="effectiveText"></pre></details>
+          </div>
+          <p class="inspector-note">Compaction creates a lossy handover. Unused KV blocks are recycled; shared pages remain available.</p>
+        </section>
+        <section id="images-panel" role="tabpanel" tabindex="0" aria-labelledby="images-tab" :hidden="tab !== 'images'" x-data="imageGenerator">
+          <p class="manager-feedback error" role="alert" :hidden="!error" x-text="error"></p>
+          <div class="management-grid">
+            <aside class="management-card source-card" aria-label="Image model source">
+              <div class="section-heading"><h2>Image model</h2><span class="live-label">QWEN IMAGE 2.1</span></div>
+              <div class="settings-actions"><button class="button primary small" @click="openLibraryAdd">Add model</button><button class="button subtle small" @click="browseFamilies">Supported image families</button></div><p class="footnote">Downloaded @aliases and server paths are available in the component fields.</p>
+              <label>Built-in model<select id="image-preset" x-model="presetChoice" @change="choosePreset" :disabled="resolving || !!pending">
+                  <option value="">Local component paths</option>
+                  <template x-for="item in presets" :key="item.recipe.id"><option :value="item.recipe.id" x-text="presetLabel(item)"></option></template>
+              </select></label>
+              <label>Saved image profile<select id="image-profile-choice" x-model="profileChoice" @change="chooseProfile" :disabled="resolving || !!pending">
+                  <option value="">Choose a saved profile</option>
+                  <template x-for="item in profiles" :key="item.profile"><option :value="item.profile" x-text="item.profile"></option></template>
+              </select></label>
+              <div class="image-setup" role="group" aria-label="Prepare image model" :aria-busy="inspecting || pending === 'configure'">
+                <p id="image-cache-status" class="manager-feedback" role="status" :hidden="!recipe" x-text="acquisitionStatus"></p>
+                <p id="image-setup-hint" class="footnote" x-text="setupHint"></p>
+                <div class="image-device"><span>Selected device</span><strong id="image-selected-device" x-text="selectedDevice || 'Choose in Configuration'"></strong></div>
+                <button id="generation-open" class="button primary" @click="useModel" :disabled="!canConfigure" x-text="pending === 'configure' ? 'Preparing model…' : 'Use this model'"></button>
+                <p class="footnote">Model components load when you generate an image.</p>
+                <div class="settings-actions" :hidden="!recipe">
+                  <button id="download-preset" class="button" :class="missingFiles ? 'primary' : 'subtle'" @click="downloadPreset" :disabled="downloadBusy || resolving || inspecting">Download model files</button>
+                  <button id="inspect-image-files" class="button subtle" @click="inspectPreset" :disabled="downloadActive || inspecting || resolving || !!pending" x-text="inspecting ? 'Checking files…' : 'Check files again'"></button>
+                </div>
+                <p id="image-setup-message" class="manager-feedback" role="status" :hidden="!message" x-text="message"></p>
+                <p class="diagnostic" :hidden="!inspectionProblem" x-text="inspectionProblem"></p>
+              </div>
+              <div class="settings-actions"><button id="edit-image-settings" class="button subtle" @click="openSettings" :disabled="!preview || resolving">Edit configuration</button><button id="generation-close" class="button subtle small" @click="clear" :disabled="busy || blocked || !configured">Clear active</button><button class="button subtle" @click="openPlayground('images')" :disabled="!configured">Open active playground →</button></div>
+              <label>Profile ID<input id="image-profile-id" x-model="profileInput" maxlength="80"></label>
+              <button class="button subtle small" @click="useProfileId" :disabled="resolving || !!pending">Open / create profile</button>
+              <p class="footnote source-path" x-text="profileLocation"></p>
+              <div :hidden="!recipe">
+                <p class="footnote" x-text="readiness"></p>
+                <p class="footnote" x-text="recipe && recipe.license"></p>
+                <button class="button subtle" @click="showDownloads">View downloads</button>
+                <details class="settings-group"><summary>Repositories and required files</summary><pre class="configuration-json" x-text="recipeText"></pre></details>
+              </div>
+            </aside>
+            <section id="image-configuration" class="management-card configuration-editor" aria-label="Image model configuration">
+              <div class="editor-heading"><div><h2>Configuration</h2><p class="footnote">Inherit keeps saved values. Memory policies replace the policy as a whole. Paths refer to the server.</p></div><div class="settings-actions"><button id="save-image-defaults" class="button primary" @click="saveDefaults" :disabled="busy || !preview || !preview.profile_directory">Save defaults</button></div></div>
+              <details class="image-component-guide"><summary>Where do my ComfyUI files go?</summary>
+                <p class="footnote">Start with a built-in Qwen Image 2.1 recipe for matching components. To reuse your own files, add them to the Library and select an <code>@alias</code> or <code>@collection/path</code> in the fields below.</p>
+                <div class="component-guide-table"><table><thead><tr><th scope="col">ComfyUI folder</th><th scope="col">Clumsy field</th><th scope="col">Also needed</th></tr></thead><tbody>
+                  <tr><td><code>diffusion_models/</code><br><small>Older setups: unet/</small></td><td>Denoiser weights</td><td>Matching transformer configuration</td></tr>
+                  <tr><td><code>text_encoders/</code><br><small>Older setups: clip/</small></td><td>Text encoder weights</td><td>Matching Qwen3-VL configuration</td></tr>
+                  <tr><td><code>vae/</code></td><td>VAE weights</td><td>Dense BF16 VAE and decoder configuration, or a prepared native decoder</td></tr>
+                  <tr><td><code>loras/</code></td><td>Denoiser LoRA file</td><td>A compatible denoiser LoRA</td></tr>
+                </tbody></table></div><p class="footnote">Processor/tokenizer and scheduler files are separate components. Folder names describe roles; they do not guarantee format compatibility. ComfyUI ConvRot weights are not supported by this loader.</p>
+              </details>
+              <fieldset id="generation-components" :disabled="busy"><div x-ref="imageSchema" class="schema-form"></div></fieldset>
+            </section>
+          </div>
+          <!-- Keep the request and result in this profile's controller across both pages. -->
+          <template x-teleport="#image-playground-host">
+            <div class="image-playground-grid">
+              <section class="management-card image-request">
+                <div class="section-heading"><h2>Generate an image</h2><span class="live-label">QWEN IMAGE 2.1</span></div>
+                <p class="footnote" x-text="hint"></p>
+                <div class="active-image"><span class="eyebrow">ACTIVE IMAGE PROFILE</span><p x-text="activeProfile"></p><button class="button subtle" @click="showManagement">Manage image models</button></div>
+                <p class="manager-feedback error" role="alert" :hidden="!error" x-text="error"></p>
+                <form id="generation-form" @submit.prevent="generate">
+                  <label for="generation-prompt">Image prompt</label>
+                  <textarea id="generation-prompt" rows="4" maxlength="32000" x-model="prompt" placeholder="Describe the image you want to create…" required></textarea>
+                  <div class="field-grid">
+                    <label>Width<input id="generation-width" type="number" min="32" max="2752" step="32" x-model="width" required></label>
+                    <label>Height<input id="generation-height" type="number" min="32" max="2752" step="32" x-model="height" required></label>
+                    <label>Steps<input id="generation-steps" type="number" min="2" max="1000" x-model="steps" required></label>
+                    <label>Seed <span class="optional">optional</span><input id="generation-seed" type="number" min="0" max="9007199254740991" x-model="seed" placeholder="Random"></label>
+                  </div>
+                  <div class="settings-actions"><button id="generation-cancel" type="button" class="button danger small" @click="cancel" :hidden="!imageBusy && pending !== 'generate'" :disabled="!canCancel">Cancel</button><button id="generation-start" class="button primary" :disabled="!canGenerate">Generate PNG</button></div>
+                </form>
+                <p id="generation-status" class="footnote" role="status" x-text="progress"></p>
+                <progress id="generation-progress" :max="totalSteps" :value="completedSteps" :hidden="!imageBusy" aria-label="Denoising steps"></progress>
+              </section>
+              <section class="image-output" aria-label="Image output">
+                <div class="image-output-empty" :hidden="!!result"><span class="empty-mark">c</span><h2>Your image appears here</h2><p>Enter a prompt and generate a PNG with the active image profile.</p></div>
+                <template x-if="result">
+                  <figure id="generation-result" class="generation-result">
+                    <img id="generation-preview" :src="resultSource" alt="Generated image">
+                    <figcaption x-text="resultSummary"></figcaption>
+                    <a id="generation-download" class="button subtle small" :href="resultSource" :download="resultName">Download PNG</a>
+                  </figure>
+                </template>
+              </section>
+            </div>
+          </template>
+        </section>
+        <section id="speech-panel" role="tabpanel" tabindex="0" aria-labelledby="speech-tab" :hidden="tab !== 'speech'" x-data="speechGenerator">
+          <p class="manager-feedback error" role="alert" :hidden="!error" x-text="error"></p>
+          <p class="manager-feedback" role="status" :hidden="!message" x-text="message"></p>
+          <div class="management-grid">
+            <aside class="management-card source-card" aria-label="Speech model profile">
+              <div class="section-heading"><h2>Speech profile</h2><button class="icon-button" @click="refreshProfiles" title="Refresh speech profiles" aria-label="Refresh speech profiles">↻</button></div>
+              <div class="settings-actions"><button class="button primary small" @click="openLibraryAdd">Add speech model</button><button class="button subtle small" @click="browseFamilies">Supported speech families</button></div><p class="footnote">Choose a speech source below, then Use this profile. The model opens when you generate speech.</p>
+              <label for="speech-profile-picker">Saved profile<select id="speech-profile-picker" x-model="profileChoice" @change="chooseProfile" :disabled="busy"><option value="">Choose a profile…</option><template x-for="item in profiles" :key="item.profile"><option :value="item.profile" :disabled="!!item.error" x-text="item.profile"></option></template></select></label>
+              <label for="speech-profile-id">Profile ID<input id="speech-profile-id" x-model="profileInput" @input="profileTouched = true" maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="qwen-voices"></label>
+              <button class="button subtle small" @click="useProfileId" :disabled="busy">Open / create profile</button>
+              <p class="footnote source-path" x-text="profileLocation"></p>
+              <div class="speech-sources"><span class="eyebrow">SPEECH SOURCE</span><p class="source-path" x-text="sourceSummary"></p><span class="eyebrow">VOICE DESIGN SOURCE</span><p class="source-path" x-text="designerSummary"></p></div>
+              <p class="footnote">Choose an explicit Base source for saved voices or a CustomVoice source for stock speakers. Add a VoiceDesign source to design a new voice.</p>
+              <div class="settings-actions"><button id="speech-configure" class="button primary" @click="configure" :disabled="!canConfigure">Use this profile</button><button class="button subtle" @click="openSettings" :disabled="!preview || resolving">Edit configuration</button></div>
+              <div class="settings-actions"><button id="speech-clear" class="button subtle small" @click="clear" :disabled="busy || blocked || !configured">Clear active</button><button class="button subtle" @click="openPlayground('speech')" :disabled="!configured">Open speech playground →</button></div>
+              <p class="footnote" x-text="activeProfile"></p>
+              <p class="footnote" role="status" :hidden="pending !== 'configure'" x-text="progress"></p>
+            </aside>
+            <section id="speech-configuration" class="management-card configuration-editor" aria-label="Speech model configuration">
+              <details class="speech-role-guide" open><summary>Choose a speech workflow</summary><p class="footnote">Download the required sources in the Library, then select their aliases below. A VoiceDesign checkpoint has a different role from the model that speaks with a saved voice.</p><div class="speech-role-grid"><template x-for="role in sourceRoles" :key="role.key"><article><h3 x-text="role.label"></h3><p class="footnote" x-text="role.description"></p><p class="footnote" :hidden="!role.requires.length" x-text="'Requires: ' + role.requires.join(', ')"></p><template x-for="source in role.examples" :key="source"><button class="button subtle small source-path" @click="useRoleSource(role, source)" :disabled="busy" x-text="source"></button></template></article></template></div></details>
+              <div class="editor-heading"><div><h2>Configuration</h2><p class="footnote">Sources and model aliases stay explicit. Inherit uses the saved profile; Save defaults updates its configuration on disk.</p></div><div class="settings-actions"><button id="save-speech-defaults" class="button primary" @click="saveDefaults" :disabled="busy || !preview || !preview.profile_directory">Save defaults</button></div></div>
+              <fieldset :disabled="busy"><div x-ref="speechSchema" class="schema-form"></div></fieldset>
+              <p class="footnote">For voice design, use <code>Qwen/Qwen3-TTS-12Hz-0.6B-Base</code> as the speech source and <code>Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign</code> as the designer source. Set the served alias, for example <code>qwen3-tts-base</code>, to use in ordinary speech requests.</p>
+            </section>
+          </div>
+          <template x-teleport="#speech-playground-host">
+            <div class="speech-workspace">
+              <div class="active-speech"><div><span class="eyebrow">ACTIVE SPEECH PROFILE</span><p x-text="activeProfile"></p><p class="footnote" x-text="hint"></p></div><button class="button subtle" @click="showManagement">Manage speech models</button></div>
+              <p class="manager-feedback error" role="alert" :hidden="!error" x-text="error"></p>
+              <p class="manager-feedback" role="status" :hidden="!message" x-text="message"></p>
+              <div class="speech-common-controls field-grid">
+                <label for="speech-language">Language<select id="speech-language" x-model="language"><template x-for="item in languages" :key="item"><option :value="item" x-text="item"></option></template></select></label>
+                <label for="speech-seed">Seed <span class="optional">optional</span><input id="speech-seed" type="number" min="0" max="9007199254740991" x-model="seed" placeholder="Random"></label>
+              </div>
+              <div class="speech-playground-grid">
+                <section class="management-card speech-design" aria-label="Voice design">
+                  <div class="section-heading"><h2>Design a voice</h2><span class="live-label">QWEN VOICEDESIGN</span></div>
+                  <form id="voice-design-form" @submit.prevent="design">
+                    <label for="voice-description">Voice description<textarea id="voice-description" rows="4" maxlength="4096" x-model="instructions" placeholder="A warm, clear narrator with a relaxed pace…" required></textarea></label>
+                    <label for="voice-preview-input">Preview text<textarea id="voice-preview-input" rows="3" maxlength="16384" x-model="designInput" required></textarea></label>
+                    <div class="settings-actions"><button id="voice-design-start" class="button primary" :disabled="!canDesign">Generate preview</button></div>
+                  </form>
+                  <p class="footnote" :hidden="capabilities.voice_design">Configure Base and VoiceDesign sources to enable voice design.</p>
+                  <template x-if="designed">
+                    <div class="speech-preview">
+                      <h3>Voice preview</h3>
+                      <audio id="voice-design-audio" controls preload="none" :src="designed.url" aria-label="Designed voice preview"></audio>
+                      <p class="footnote" x-text="designSummary"></p>
+                      <p class="speech-preview-description" x-text="designed.description"></p>
+                      <p class="footnote" x-text="designed.input"></p>
+                      <a class="button subtle small" :href="designed.url" download="voice-preview.wav">Download preview WAV</a>
+                      <form id="voice-save-form" @submit.prevent="saveVoice">
+                        <div class="field-grid"><label for="voice-name">Voice name<input id="voice-name" x-model="voiceName" maxlength="128" placeholder="Warm narrator" required></label><label for="voice-id">Voice ID<input id="voice-id" x-model="voiceId" maxlength="64" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="warm-narrator" required></label></div>
+                        <p class="footnote">Save keeps this preview and its description beside the speech profile. This first mode reuses a speaker embedding (<code>x_vector_only</code>).</p>
+                        <p class="footnote" :hidden="!!speech.profile_directory">Voice saving is disabled because this server has no profile directory.</p>
+                        <div class="settings-actions"><button id="voice-save" class="button primary" :disabled="!canSaveVoice">Save voice</button></div>
+                      </form>
+                    </div>
+                  </template>
+                </section>
+                <section class="management-card speech-synthesis" aria-label="Speech synthesis">
+                  <div class="section-heading"><h2>Speak with a voice</h2><button class="icon-button" @click="refreshVoices" title="Refresh saved voices" aria-label="Refresh saved voices">↻</button></div>
+                  <form id="speech-form" @submit.prevent="speak">
+                    <label for="speech-voice">Voice<select id="speech-voice" x-model="voiceChoice" required><option value="">Choose a voice…</option><template x-for="voice in voiceOptions" :key="voice.id"><option :value="voice.id" :disabled="!voice.compatible" x-text="voiceLabel(voice)"></option></template></select></label>
+                    <p class="footnote" x-text="chosenVoiceInfo"></p>
+                    <label for="speech-input">Text<textarea id="speech-input" rows="6" maxlength="16384" x-model="input" placeholder="Enter new text to speak…" required></textarea></label>
+                    <div class="settings-actions"><button id="speech-start" class="button primary" :disabled="!canSpeak">Generate speech</button></div>
+                  </form>
+                  <template x-if="spoken">
+                    <div class="speech-preview">
+                      <h3>Speech output</h3>
+                      <audio id="speech-audio" controls preload="none" :src="spoken.url" aria-label="Generated speech"></audio>
+                      <p class="footnote" x-text="speechSummary"></p>
+                      <a class="button subtle small" :href="spoken.url" download="speech.wav">Download WAV</a>
+                    </div>
+                  </template>
+                  <details class="settings-group" :hidden="!configured || !voiceChoice"><summary>Call this voice from a client</summary><p class="footnote">Send these ordinary fields to <code>/v1/audio/speech</code>. Use this exact model alias and voice ID in Open WebUI’s speech settings.</p><pre class="configuration-json" x-text="apiExample"></pre></details>
+                  <details class="settings-group" :hidden="voices.length === 0"><summary>Saved voice compatibility</summary><ul class="speech-voice-list"><template x-for="voice in voices" :key="voice.id"><li><strong x-text="voice.name || voice.id"></strong><span class="footnote" x-text="voice.error || voice.reason || 'Ready with this Base model'"></span></li></template></ul></details>
+                </section>
+              </div>
+              <div class="speech-progress"><p id="speech-status" class="footnote" role="status" x-text="progress"></p><button id="speech-cancel" class="button danger small" @click="cancel" :hidden="!speechBusy && !abortPending && abortRequestedAt === null" :disabled="!canCancel">Cancel</button></div>
+            </div>
+          </template>
+        </section>
+        <section id="downloads-panel" role="tabpanel" tabindex="0" aria-labelledby="downloads-tab" :hidden="tab !== 'downloads'" x-cloak>
+          <div class="section-heading"><h2>Downloads</h2><span class="live-label">FILES ONLY</span></div>
+          <p class="footnote">One download at a time; up to 32 attempts are kept until server restart. Preparing files does not load a model or allocate its KV cache.</p>
+          <p class="footnote" :hidden="jobs.length > 0">No downloads in this server session.</p>
+          <div class="download-grid">
+            <template x-for="job in jobs" :key="job.id"><article class="panel download-job">
+                <h3 class="source-path" x-text="jobName(job)"></h3><div class="stat-line"><span x-text="job.state"></span><strong x-text="job.progress.stage"></strong></div>
+                <progress max="1" :value="jobProgress(job)" aria-label="Downloaded asset bytes"></progress>
+                <p class="footnote" :hidden="!job.result" x-text="job.result && acquisitionSummary(job.result)"></p>
+                <p class="manager-feedback error" :hidden="!job.error" x-text="job.error"></p>
+                <details class="download-assets"><summary>Assets</summary><template x-for="asset in job.progress.assets" :key="asset.name"><div class="inventory-row"><span class="inventory-name" x-text="asset.name"></span><div class="inventory-detail"><span x-text="asset.state"></span><span x-text="formatBytes(asset.completed_bytes)"></span></div></div></template></details>
+                <div class="settings-actions"><button class="button danger small" @click="jobAction(job, 'cancel')" :hidden="!jobActive(job)" :disabled="pending || job.state === 'cancelling' || !connected">Cancel</button><button class="button subtle small" @click="jobAction(job, 'retry')" :hidden="jobActive(job)" :disabled="downloadBusy">Retry download</button></div>
+            </article></template>
+          </div>
+        </section>
+        <footer class="management-footer"><a href="/vendor/licenses.txt" target="_blank" rel="noopener">Third-party licenses</a></footer>
+      </section>
+      <section id="playground-page" class="playground-page" :hidden="page !== 'playground'" x-cloak>
+        <div class="playground-heading"><h1 x-text="playgroundTitle">Chat</h1><button class="button subtle" @click="openManagement">Model setup</button></div>
+        <div id="chat-panel" class="layout" role="tabpanel" aria-labelledby="chat-tab" :hidden="playground !== 'chat'">
+          <nav class="sidebar" aria-label="Conversations">
+            <div class="section-heading"><h2>Conversations</h2><button id="new-session" class="icon-button" title="New conversation" aria-label="New conversation">+</button></div>
+            <div id="sessions" class="session-list"></div>
+            <div class="sidebar-bottom">
+              <span class="eyebrow">SHARED CONVERSATIONS</span>
+              <p>Browser and terminal share these sessions. History lives in memory.</p>
+              <details><summary>Terminal controls</summary><code>/use SESSION_ID<br>/compact<br>/stop<br>/status</code><p>Start with <code>--stdin</code> or <code>--stdin-json</code>.</p></details>
+            </div>
+          </nav>
+          <section class="workspace" aria-label="Chat">
+            <div class="chat-header"><div><span class="eyebrow">CURRENT MODEL</span><h1 id="model">No chat model loaded</h1></div><details class="conversation-tools"><summary>Conversation tools</summary><button id="compact" class="button subtle" disabled>Compact context</button></details></div>
+            <div id="notice" class="notice" role="status" hidden></div>
+            <div id="chat" class="chat" aria-live="polite" aria-relevant="additions text">
+              <div id="empty" class="empty-state"><span class="empty-mark">c</span><h2>A conversation, on your hardware.</h2><p>Send a message to start a conversation.<br>Your selected model and its state are always shown above.</p><button id="chat-choose-model" class="button primary" @click="showModels" :hidden="status && (status.ready || status.state === 'loading' || status.state === 'released' || status.state === 'reloading' || status.state === 'releasing')">Choose a model</button></div>
+            </div>
+            <div class="composer-wrap">
+              <div id="handover" class="handover" hidden></div>
+              <p id="chat-action-reason" class="action-reason" role="status">Load a chat model to send a message.</p>
+              <details id="artifacts" class="artifact-panel" hidden><summary>Created artifacts</summary><div id="artifact-list"></div></details>
+              <form id="composer" class="composer">
+                <label class="sr-only" for="prompt">Message</label><textarea id="prompt" rows="3" placeholder="Send a message…" maxlength="1048576"></textarea>
+                <input id="image-file" type="file" accept="image/png,image/jpeg,image/webp" aria-label="Image attachment" hidden disabled><span id="image-support" class="sr-only">Load a model with image input to attach an image.</span>
+                <div id="image-preview" class="attachment-preview" role="group" aria-label="Selected image" hidden><img id="image-thumbnail" alt="Selected attachment" hidden><div class="attachment-details"><span id="image-name"></span><span id="image-size" role="status"></span></div><button id="remove-image" type="button" class="button subtle">Remove image</button></div>
+                <dialog id="reply-settings-dialog" class="reply-settings" aria-labelledby="reply-settings-title"><span class="eyebrow">NEXT REPLY</span><h2 id="reply-settings-title">Advanced settings</h2><div class="field-grid"><label>Temperature<input id="reply-temperature" type="number" min="0" step="any" placeholder="Model default"></label><label>Top p<input id="reply-top-p" type="number" min="0" max="1" step="any" placeholder="Model default"></label><label>Seed<input id="reply-seed" type="number" min="0" max="9007199254740991" step="1" placeholder="Random"></label><label for="output-limit">Maximum output tokens<input id="output-limit" type="number" min="16" max="65536" value="128"></label></div><p class="footnote">Blank sampling values use the model’s defaults. These settings affect the next reply only.</p>
+                <div class="tool-settings"><label><input id="allow-artifacts" type="checkbox" disabled> Allow text artifacts</label><label>Maximum calls <input id="tool-limit" type="number" min="1" max="8" value="2" disabled></label><label title="Release model memory while the tool runs, then reload and replay the conversation. This takes longer."><input id="release-model" type="checkbox" disabled> Release model during tools</label><span id="tool-support">Load a compatible model to create text artifacts.</span></div>
+                <div class="dialog-actions"><button id="close-reply-settings" type="button" class="button primary">Done</button></div></dialog>
+                <div class="composer-actions"><span id="session-caption">New conversation</span><div class="send-controls"><button id="open-reply-settings" type="button" class="button subtle" aria-haspopup="dialog" aria-controls="reply-settings-dialog">Advanced settings</button><button id="attach-image" type="button" class="button subtle" aria-describedby="image-support" disabled>Attach image</button><button id="stop" type="button" class="button danger" hidden>Stop</button><button id="send" class="button primary" disabled>Send <span aria-hidden="true">↑</span></button></div></div>
+              </form>
+              <div class="composer-footer"><span>Enter to send · Shift + Enter for a new line</span><span id="auto-label">Automatic handover on</span></div>
+            </div>
+          </section>
+        </div>
+        <section id="image-playground-host" role="tabpanel" tabindex="0" aria-labelledby="image-playground-tab" :hidden="playground !== 'images'"></section>
+        <section id="speech-playground-host" role="tabpanel" tabindex="0" aria-labelledby="speech-playground-tab" :hidden="playground !== 'speech'"></section>
+      </section>
+    </main>
+    </div>
+    <dialog id="new-dialog"><form id="new-form"><span class="eyebrow">CONVERSATIONS</span><h2>New chat</h2><label for="instructions">Instructions <span class="optional">optional</span></label><textarea id="instructions" rows="5" maxlength="1048576" placeholder="How should the assistant respond?"></textarea><label class="checkbox"><input id="auto-compact" type="checkbox" checked> Automatically summarize when the context fills</label><p class="footnote">A summary keeps the conversation going within the model’s context limit. Some earlier detail may be lost.</p><div class="dialog-actions"><button type="button" id="close-dialog" class="button subtle">Cancel</button><button class="button primary">Create chat</button></div></form></dialog>
+    <dialog id="add-model-dialog" x-ref="addDialog" aria-labelledby="add-model-title" @cancel="cancelAdd($event)" @close="resetSourceReview">
+      <form @submit.prevent="addSource"><span class="eyebrow">MODEL LIBRARY</span><h2 id="add-model-title">Add a model</h2>
+        <fieldset id="add-model-fields" :disabled="pending === 'library'">
+        <div class="source-kind" role="group" aria-label="Model location"><button type="button" :aria-pressed="sourceKind === 'hub'" @click="setSourceKind('hub')">Hugging Face</button><button type="button" :aria-pressed="sourceKind === 'local'" @click="setSourceKind('local')">Server path</button></div>
+        <label for="model-source" x-text="sourceKind === 'hub' ? 'Repository, file or Hugging Face URL' : 'Path on the server'"></label><input id="model-source" x-ref="sourceInput" x-model="sourceInput" required autofocus autocomplete="off" spellcheck="false" :placeholder="sourceKind === 'hub' ? 'org/repo or https://huggingface.co/org/repo' : '/models/checkpoint'">
+        <p class="footnote" :hidden="sourceKind !== 'hub'">Paste a repository, folder or file URL, or type to search. Add / after org/repo to browse files.</p><p class="footnote" :hidden="sourceKind !== 'local'">Suggestions refer to the server filesystem.</p>
+        <label for="model-alias">Library alias<input id="model-alias" x-model="aliasInput" @input="aliasTouched = true" required placeholder="A name you will recognize"></label><p class="footnote">Use this source later as <code x-text="'@' + (aliasInput || 'alias')"></code>. Choose the served API name in the task configuration if needed.</p>
+        <label for="source-revision" :hidden="sourceKind !== 'hub'">Revision <span class="optional">optional</span><input id="source-revision" x-model="sourceRevision" @input="sourceRevisionEdited" placeholder="From URL, or main"></label>
+        <label for="source-binding">Alias type<select id="source-binding" x-model="sourceBinding" @change="changeSourceBinding"><option value="auto">Detect checkpoint or file</option><option value="file">Asset — open one file</option><option value="directory">Asset collection — browse selected files</option><option value="model">Checkpoint — open a model directory</option></select></label>
+        <p class="footnote" :hidden="sourceBinding !== 'directory'">A collection keeps the selected files under one name. Use <code x-text="'@' + (aliasInput || 'alias') + '/path/to/file'"></code> to select a single component. Acquiring assets does not imply model support.</p>
+        <section class="file-inspector" :hidden="!currentInspection" aria-labelledby="file-review-title">
+          <h3 id="file-review-title" x-ref="fileReview" tabindex="-1">Choose files</h3><p class="footnote" x-text="currentInspection && currentInspection.reason"></p>
+          <p class="footnote inspection-revision">Revision pinned to <code x-text="currentInspection && currentInspection.revision"></code></p>
+          <p class="manager-feedback" role="status" :hidden="!currentInspection || !currentInspection.truncated">This listing is incomplete. Enter a more specific folder or file to review all of its required files.</p>
+          <div class="file-groups" role="group" aria-label="Checkpoint and component selections"><template x-for="group in sourceFileGroups" :key="group.id"><button type="button" class="button subtle small" :aria-pressed="fileGroupSelected(group)" @click="selectFileGroup(group)"><strong x-text="group.label"></strong><span x-text="group.files.length + ' file' + (group.files.length === 1 ? '' : 's') + (group.suggested ? ' · suggested' : '')"></span></button></template></div>
+          <label for="file-search">Filter files<input id="file-search" type="search" x-model="fileQuery" placeholder="Search path, folder or file type…"></label>
+          <div class="inspection-files"><table><thead><tr><th scope="col">Files to acquire</th><th scope="col">Size</th><th scope="col">Cache</th></tr></thead><tbody><template x-for="file in visibleInspectedFiles" :key="file.path"><tr><td><label class="file-choice"><input type="checkbox" :checked="selectedFiles.includes(file.path)" @change="toggleInspectedFile(file, $event.target.checked)"><span><strong x-text="file.path"></strong><small x-text="file.kind + (file.group ? ' · ' + file.group : '')"></small></span></label></td><td x-text="file.bytes == null ? 'Unknown' : formatBytes(file.bytes)"></td><td x-text="file.cached ? 'Cached' : 'Not cached'"></td></tr></template></tbody></table></div>
+          <p class="footnote" :hidden="visibleInspectedFiles.length > 0">No files match this filter.</p>
+          <label for="source-entrypoint" :hidden="sourceBinding === 'directory'">Alias opens<select id="source-entrypoint" x-model="sourceEntrypoint"><option value="__choose__" disabled>Choose a checkpoint or component…</option><template x-for="entry in entrypointChoices" :key="entry.value"><option :value="entry.value" x-text="entry.label"></option></template></select></label>
+          <p class="footnote" :hidden="sourceBinding === 'directory'">The alias opens one checkpoint or file. Required companion files are acquired alongside it. Choose Asset collection to access different components as child paths.</p>
+        </section>
+        <label class="checkbox" :hidden="sourceKind !== 'hub'"><input id="download-on-add" type="checkbox" x-model="downloadNow">Download now</label>
+        </fieldset>
+        <p id="add-download-scope" class="footnote" x-text="addScope"></p>
+        <p class="manager-feedback error" role="alert" :hidden="!addError" x-text="addError"></p><p class="footnote" :hidden="pending === 'library' || sourceKind !== 'hub' || !downloadNow || !downloadBusy">Another download is active. Wait for it to finish, or uncheck Download now to register this source.</p>
+        <div class="dialog-actions"><button type="button" class="button subtle" @click="closeAdd" :disabled="pending === 'library'">Cancel</button><button id="add-model-submit" class="button primary" :disabled="!!pending || inspectingSource || currentInspection && !selectionReady || sourceKind === 'hub' && downloadNow && downloadBusy && (currentInspection || exactGguf)" x-text="pending === 'library' ? 'Adding…' : addLabel"></button></div>
+      </form>
+    </dialog>
+    <dialog id="library-export-dialog" class="library-dialog" x-ref="exportDialog" aria-labelledby="library-export-title" @cancel="cancelExportDialog($event)">
+      <form @submit.prevent="startExport"><span class="eyebrow">MODEL LIBRARY</span><h2 id="library-export-title" x-ref="exportHeading" tabindex="-1">Quantize a new copy</h2>
+        <p class="footnote">Create a native safetensors bundle under a new alias. The current source and unselected layers stay intact.</p>
+        <p class="manager-feedback" role="status" :hidden="!encodingLoading">Checking available encoders…</p><p class="manager-feedback error" role="alert" :hidden="!encodingError" x-text="encodingError"></p>
+        <button type="button" class="button subtle small" :hidden="!encodingError" @click="refreshEncoding" :disabled="encodingLoading">Retry encoder discovery</button>
+        <p class="manager-feedback" :hidden="!encoding || encoding.enabled" x-text="encoding && encoding.disabled_reason"></p>
+        <fieldset :disabled="pending === 'export' || encodingLoading || !encoding || !encoding.enabled">
+          <label for="export-source">Source alias<input id="export-source" x-ref="exportSource" x-model="exportSource" required autocomplete="off" spellcheck="false" placeholder="@model or @assets/checkpoint"></label>
+          <p class="footnote">Dense BF16 projections in SmolLM3, Qwen3.5 text and Gemma4 text are supported. Choose the checkpoint inside a collection when needed. Already encoded tensors cannot be requantized.</p>
+          <div class="field-grid"><label for="export-format">Base encoding<select id="export-format" x-model="exportFormat" @change="changeExportFormat"><template x-for="format in exportFormats" :key="format.id"><option :value="format.id" x-text="format.label"></option></template></select></label>
+            <label for="export-policy">Tensor policy<select id="export-policy" x-model="exportPreset" @change="changeExportPreset"><template x-for="preset in encoding && encoding.presets || []" :key="preset.id"><option :value="preset.id" :disabled="preset.id === 'balanced' && !exportBalancedAvailable" x-text="preset.label"></option></template></select></label></div>
+          <p class="encoding-summary" x-text="exportRecipeSummary"></p><p class="footnote" x-text="selectedExportPreset && selectedExportPreset.description"></p>
+          <details class="encoding-advanced" x-ref="exportAdvanced" :hidden="exportPreset !== 'balanced'"><summary>Advanced tier encodings</summary><p class="footnote">Each third uses its original layer position, even when only some layers are selected. Protected embeddings, output heads and other excluded tensors keep their source encoding.</p>
+            <label class="checkbox"><input id="export-custom-tiers" type="checkbox" x-model="exportCustomTiers">Choose tier encodings</label>
+            <div class="tier-fields" :hidden="!exportCustomTiers"><label>Early third<input :value="encodingLabel(exportFormat)" disabled></label><label for="export-middle">Middle third<select id="export-middle" x-model="exportMiddle"><template x-for="format in exportFormats" :key="format.id"><option :value="format.id" x-text="format.label"></option></template></select></label><label for="export-late">Final third<select id="export-late" x-model="exportLate"><template x-for="format in exportFormats" :key="format.id"><option :value="format.id" x-text="format.label"></option></template></select></label></div>
+            <p class="footnote" :hidden="!exportCustomTiers">The early tier uses the base encoding. Precision must stay the same or increase toward later tiers.</p>
+          </details>
+          <label class="checkbox"><input id="export-all-layers" type="checkbox" x-model="exportAllLayers">Encode all layers</label><label for="export-layers" :hidden="exportAllLayers">Layers to encode<input id="export-layers" x-model="exportLayers" placeholder="0-7, 12, 16-23" :required="!exportAllLayers" :disabled="exportAllLayers"></label><p class="footnote" :hidden="exportAllLayers">Layer numbers start at zero. Ranges include both ends. Other layers remain in the output without changes.</p>
+          <label for="export-alias">New output alias<input id="export-alias" x-model="exportAlias" @input="exportAliasTouched = true" required autocomplete="off" spellcheck="false"></label>
+        </fieldset>
+        <p class="footnote" x-text="encoding && encoding.memory_note"></p><p class="footnote">This changes tensor encodings inside safetensors. It does not write GGUF. Quality depends on the model and selected policy.</p>
+        <p class="manager-feedback" :hidden="!exportBusy">Another quantization job is active. Wait for it to finish or cancel it first.</p><p class="manager-feedback error" role="alert" :hidden="!exportError" x-text="exportError"></p>
+        <div class="dialog-actions"><button type="button" class="button subtle" @click="closeExport" :disabled="pending === 'export'">Cancel</button><button id="start-library-export" class="button primary" :disabled="!!pending || exportBusy || encodingLoading || !encoding || !encoding.enabled" x-text="pending === 'export' ? 'Starting…' : 'Quantize new copy'"></button></div>
+      </form>
+    </dialog>
+    <dialog id="library-export-details" class="library-dialog export-details-dialog" x-ref="exportDetailDialog" aria-labelledby="library-export-details-title" @close="exportDetailId = ''">
+      <span class="eyebrow">QUANTIZATION JOB</span><h2 id="library-export-details-title" x-text="exportDetail && exportDetail.alias || 'Tensor plan'"></h2><p class="source-path" x-text="exportDetail && exportDetail.source"></p>
+      <p class="encoding-summary" x-text="exportJobRecipe(exportDetail)"></p><p class="manager-feedback" role="status" x-text="exportProgressText(exportDetail)"></p><p class="manager-feedback error" role="alert" :hidden="!exportDetailError" x-text="exportDetailError"></p>
+      <p class="footnote" x-text="exportPlanSummary"></p><label for="export-plan-search">Find a tensor<input id="export-plan-search" type="search" x-model="exportPlanQuery" placeholder="Name, role, layer or encoding…"></label>
+      <div class="export-plan-table" :hidden="!exportDetail || !exportDetail.progress || !exportDetail.progress.plan"><table><thead><tr><th scope="col">Tensor / role</th><th scope="col">Layer</th><th scope="col">Encoding</th><th scope="col">Decision</th></tr></thead><tbody><template x-for="tensor in visibleExportPlan" :key="tensor.name"><tr><td><code x-text="tensor.name"></code><small x-text="tensor.role || 'Protected / other'"></small></td><td x-text="tensor.layer == null ? '—' : tensor.layer"></td><td x-text="tensor.target_encoding || tensor.source_encoding || tensor.dtype"></td><td x-text="tensor.reason"></td></tr></template></tbody></table></div>
+      <div class="dialog-actions"><button type="button" class="button subtle" @click="refreshExportDetail" :disabled="exportDetailLoading" x-text="exportDetailLoading ? 'Refreshing…' : 'Refresh'"></button><button type="button" class="button subtle" @click="cancelExport(exportDetail)" :hidden="!exportDetail || !jobActive(exportDetail)" :disabled="!!pending || exportDetail && exportDetail.state === 'cancelling'">Cancel job</button><button type="button" class="button primary" @click="closeExportDetail">Close</button></div>
+    </dialog>
+    <dialog id="library-remove-dialog" class="library-dialog compact-dialog" x-ref="removeDialog" aria-labelledby="library-remove-title" @cancel="cancelRemove($event)" @close="removalClosed">
+      <form @submit.prevent="removeLibrary"><span class="eyebrow">MODEL LIBRARY</span><h2 id="library-remove-title">Remove alias</h2><p>Remove <strong x-text="removeItem && removeItem.id"></strong> from the Library?</p><p class="source-path" x-text="removeItem && removeItem.local_path || removeItem && removeItem.source"></p>
+        <label class="checkbox"><input id="remove-library-files" type="checkbox" x-model="removeFiles" :disabled="pending === 'remove-library' || !canRemoveFiles">Also remove unused files</label>
+        <p class="footnote" role="status" x-text="removalSummary"></p><p class="footnote" :hidden="!removePlan">Reclaimable storage: <strong x-text="formatBytes(removePlan && removePlan.reclaimable_bytes || 0)"></strong> · Shared files kept: <strong x-text="removePlan && removePlan.shared_files || 0"></strong></p>
+        <p class="manager-feedback error" :hidden="!removePlanError" x-text="removePlanError"></p><button type="button" class="button subtle small" :hidden="!removePlanError" @click="refreshRemovalPlan" :disabled="removePlanLoading || !!pending">Check references again</button>
+        <details class="removal-plan" :hidden="!removePlan || !removePlan.files || !removePlan.files.length"><summary>Files and references</summary><div class="export-plan-table"><table><thead><tr><th scope="col">File</th><th scope="col">Action</th></tr></thead><tbody><template x-for="file in removePlan && removePlan.files || []" :key="file.path"><tr><td><code x-text="file.path"></code><small x-text="formatBytes(file.bytes)"></small></td><td><strong x-text="file.action === 'remove' ? 'Remove if checked' : 'Keep'"></strong><small x-text="file.reason"></small></td></tr></template></tbody></table></div></details>
+        <p class="footnote" :hidden="removeFiles">Files stay on disk. Managed files without another alias appear under Files kept without an alias.</p><p class="manager-feedback error" role="alert" :hidden="!removeError" x-text="removeError"></p>
+        <div class="dialog-actions"><button type="button" class="button subtle" @click="closeRemove" :disabled="pending === 'remove-library'">Cancel</button><button id="confirm-library-remove" class="button primary" :disabled="!!pending" x-text="pending === 'remove-library' ? 'Removing…' : removeFiles ? 'Remove alias and unused files' : 'Remove alias'"></button></div>
+      </form>
+    </dialog>
+    <dialog id="library-restore-dialog" class="library-dialog compact-dialog" x-ref="restoreDialog" aria-labelledby="library-restore-title" @cancel="cancelRestore($event)">
+      <form @submit.prevent="restoreLibrary"><span class="eyebrow">FILES ON SERVER</span><h2 id="library-restore-title">Restore a Library alias</h2><p class="source-path" x-text="restoreItem && restoreItem.local_path || restoreItem && restoreItem.source"></p><label for="restore-library-alias">Alias<input id="restore-library-alias" x-model="restoreAlias" required :disabled="pending === 'restore-library'"></label><p class="manager-feedback error" role="alert" :hidden="!restoreError" x-text="restoreError"></p><div class="dialog-actions"><button type="button" class="button subtle" @click="closeRestore" :disabled="pending === 'restore-library'">Cancel</button><button class="button primary" :disabled="!!pending" x-text="pending === 'restore-library' ? 'Restoring…' : 'Restore alias'"></button></div></form>
+    </dialog>
+    <dialog id="management-error" aria-labelledby="management-error-title"><form method="dialog"><h2 id="management-error-title">Action could not finish</h2><p role="alert"></p><div class="dialog-actions"><button class="button primary">Close</button></div></form></dialog>
+  </body>
+</html>

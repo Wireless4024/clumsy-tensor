@@ -1,0 +1,4 @@
+interface:
+  display_name: "Clumsy Release Procedure"
+  short_description: "Qualify a release commit before manual tagging"
+  default_prompt: "Use $release-procedure to check the Clumsy release candidate and report whether its exact commit is ready for me to tag manually."

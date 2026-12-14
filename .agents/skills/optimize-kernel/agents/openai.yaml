@@ -1,0 +1,4 @@
+interface:
+  display_name: "Optimize a Clumsy Kernel"
+  short_description: "Port and tune shared kernels with measured evidence"
+  default_prompt: "Use $optimize-kernel to port or improve a shared kernel and report numerical and performance evidence."

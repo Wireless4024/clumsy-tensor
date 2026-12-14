@@ -1,0 +1,4 @@
+interface:
+  display_name: "Add GPU Intrinsic Lowering"
+  short_description: "Extend intrinsic bindings and backend lowering"
+  default_prompt: "Use $add-gpu-intrinsic-lowering to trace the right owner and add a reviewed GPU intrinsic."

@@ -1,0 +1,20 @@
+[package]
+name = "clumsy-vendor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Optional, reproducible acquisition of vendor-owned GPU SDK components"
+
+[dependencies]
+anyhow.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+sha2.workspace = true
+ureq = { workspace = true, features = ["rustls"] }
+tar.workspace = true
+flate2.workspace = true
+lzma-rust2 = { workspace = true, features = ["std", "xz"] }
+
+[lints]
+workspace = true

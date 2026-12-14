@@ -1,0 +1,27 @@
+[package]
+name = "custom-mlp-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+anyhow = "1"
+clumsy-tensor = { path = "../../clumsy-tensor", default-features = false }
+clumsy-compute = { path = "../../clumsy-compute", default-features = false, features = ["alloc"] }
+clumsy-runtime = { path = "../../clumsy-runtime", default-features = false }
+
+[dev-dependencies]
+clumsy-compute-macros = { path = "../../clumsy-compute-macros" }
+
+[features]
+default = ["built-in"]
+built-in = ["clumsy-tensor/built-in"]
+cuda = ["clumsy-tensor/cuda"]
+hip = ["clumsy-tensor/hip"]
+
+[lints.rust]
+unsafe_code = "forbid"

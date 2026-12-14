@@ -1,0 +1,23 @@
+[package]
+name = "clumsy-gpu-intrinsics"
+version.workspace = true
+edition.workspace = true
+description = "Generated, target-gated GPU intrinsics for LLVM NVVM and AMDGPU backends"
+# The bundled TableGen snapshot retains LLVM's license and exception.
+license = "(MIT OR Apache-2.0) AND (Apache-2.0 WITH LLVM-exception)"
+publish.workspace = true
+readme = "README.md"
+
+[dependencies]
+cfg-if.workspace = true
+
+[build-dependencies]
+clumsy-rustflags.workspace = true
+tblgen.workspace = true
+
+[dev-dependencies]
+clumsy-rustflags.workspace = true
+tblgen.workspace = true
+
+[lints]
+workspace = true

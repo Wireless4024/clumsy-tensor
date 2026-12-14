@@ -1,0 +1,4 @@
+interface:
+  display_name: "Prepare Clumsy Training Data"
+  short_description: "Load async datasets and prepare correct training labels"
+  default_prompt: "Use $prepare-training-data to load my dataset, choose the right loss masks, and run a small verified training pipeline."

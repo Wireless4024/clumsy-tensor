@@ -1,0 +1,41 @@
+[package]
+name = "clumsy-wgpu-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Registered local WGPU execution provider for Clumsy's backend SDK"
+readme = "README.md"
+
+[dependencies]
+anyhow.workspace = true
+clumsy-compute = { workspace = true, features = ["std"] }
+clumsy-kernels = { workspace = true, features = ["backend", "spirv"] }
+clumsy-gpu-driver.workspace = true
+clumsy-runtime.workspace = true
+wgpu = { workspace = true, features = ["std", "vulkan", "metal", "wgsl"] }
+# WGPU keeps neither the float-controls nor the subgroup properties of a
+# Vulkan device; a record that declares such an execution mode or operation
+# is granted from the driver's own answer.
+ash.workspace = true
+futures-channel = { workspace = true, features = ["std"] }
+# Native and shader archives use the same zstd implementation at module load.
+libzstd.workspace = true
+tar.workspace = true
+
+# WGPU builds its Vulkan backend for Apple targets only on request. With it, a
+# Mac that has MoltenVK loads the entries' SPIR-V as a Vulkan device does.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { workspace = true, features = ["vulkan-portability"] }
+
+[features]
+# Also embed the entries' WGSL translations, for adapters that cannot load
+# SPIR-V directly. Apple targets embed it without this feature, since Metal
+# takes no SPIR-V; Vulkan 1.2 adapters keep using the SPIR-V.
+spirv-wgsl = ["clumsy-kernels/spirv-wgsl"]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[lints]
+workspace = true

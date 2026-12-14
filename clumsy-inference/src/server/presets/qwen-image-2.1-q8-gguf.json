@@ -1,0 +1,130 @@
+{
+  "id": "qwen-image-2.1-q8-gguf",
+  "name": "Qwen Image 2.1 \u00b7 Q8 GGUF",
+  "description": "Direct Q8_0 GGUF encoder and denoiser, BF16 VAE, and original Qwen processor/configuration assets. Components load one at a time from the Hub cache, without conversion.",
+  "license": "Qwen Image: qwen-research; text encoder: Apache-2.0. See the downloaded LICENSE and model cards.",
+  "loader": "qwen-image-2.1-gguf",
+  "repositories": [
+    {
+      "repository": "Qwen/Qwen-Image-2.1",
+      "revision": "d26bb61231c349cf6b7896fa83353113880e1ba3",
+      "files": [
+        {
+          "path": "LICENSE",
+          "role": "license",
+          "bytes": 7831
+        },
+        {
+          "path": "README.md",
+          "role": "documentation",
+          "bytes": 5707
+        },
+        {
+          "path": "model_index.json",
+          "role": "pipeline",
+          "bytes": 447
+        },
+        {
+          "path": "processor/tokenizer.json",
+          "role": "processor",
+          "bytes": 11422654
+        },
+        {
+          "path": "processor/tokenizer_config.json",
+          "role": "processor",
+          "bytes": 5445
+        },
+        {
+          "path": "processor/chat_template.jinja",
+          "role": "processor",
+          "bytes": 5292
+        },
+        {
+          "path": "processor/preprocessor_config.json",
+          "role": "processor",
+          "bytes": 782
+        },
+        {
+          "path": "text_encoder/config.json",
+          "role": "text_encoder_config",
+          "bytes": 1517
+        },
+        {
+          "path": "transformer/config.json",
+          "role": "transformer_config",
+          "bytes": 370
+        },
+        {
+          "path": "vae/config.json",
+          "role": "decoder_config",
+          "bytes": 2079
+        },
+        {
+          "path": "scheduler/scheduler_config.json",
+          "role": "scheduler",
+          "bytes": 485
+        }
+      ]
+    },
+    {
+      "repository": "unsloth/Qwen-Image-2.1-GGUF",
+      "revision": "2c31ccd392b367a6637841a143813320a02dff55",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "documentation",
+          "bytes": 8965
+        },
+        {
+          "path": "qwen-image-2.1-Q8_0.gguf",
+          "role": "transformer_weights",
+          "bytes": 7640860384
+        }
+      ]
+    },
+    {
+      "repository": "unsloth/Qwen3-VL-8B-Instruct-GGUF",
+      "revision": "b93a7ee713758252c555be4210c00540df954dc2",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "documentation",
+          "bytes": 9037
+        },
+        {
+          "path": "Qwen3-VL-8B-Instruct-Q8_0.gguf",
+          "role": "text_encoder_weights",
+          "bytes": 8709520224
+        }
+      ]
+    },
+    {
+      "repository": "unsloth/Qwen-Image-2.1-FP8",
+      "revision": "bb21a8ba7f0371c19ad1f72c82a5e8fc10f39939",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "documentation",
+          "bytes": 8718
+        },
+        {
+          "path": "vae/qwen_image_2.1_vae_bf16.safetensors",
+          "role": "decoder_weights",
+          "bytes": 675508656
+        }
+      ]
+    }
+  ],
+  "defaults": {
+    "model": "qwen-image-2.1",
+    "max_pixels": 4300800,
+    "max_steps": 40,
+    "max_tokens": 128,
+    "max_prefix_cache_bytes": 134217728,
+    "workspace_bytes": 67108864,
+    "max_attention_score_bytes": 67108864,
+    "phase_memory": {
+      "device_headroom_bytes": 134217728
+    }
+  }
+}

@@ -1,0 +1,38 @@
+[package]
+name = "clumsy-kernels-reduce"
+version.workspace = true
+edition.workspace = true
+# Original code plus ATen, CUB and Candle adaptations identified in THIRD_PARTY_NOTICES.md.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+publish.workspace = true
+description = "Reference reduction kernel family"
+
+[package.metadata.clumsy.image]
+module = "reduce"
+flat-work-group-size = 1024
+panic-messages = "panic-messages"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+clumsy-compute.workspace = true
+cfg-if.workspace = true
+thiserror.workspace = true
+paste.workspace = true
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+clumsy-rustflags.workspace = true
+
+[features]
+fast-cpu-compile = []
+default = []
+bigdecimal = []
+std = ["clumsy-compute/std"]
+alloc = ["clumsy-compute/alloc"]
+vendor-math = ["clumsy-compute/vendor-math"]
+panic-messages = ["clumsy-compute/panic-messages"]
+
+[lints]
+workspace = true

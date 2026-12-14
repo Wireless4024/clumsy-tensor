@@ -1,0 +1,294 @@
+# Optimizers and parameter selection
+
+`clumsy_nn` provides AdamW, fixed-momentum NAdamW, SGD and Muon over named
+parameter selections. Build a fresh forward graph, finish backward, then update
+the existing parameter owners. Keep the optimizer across minibatches so its
+history and schedule clock survive.
+
+## Start with ordinary training
+
+To see one [explicit weight update](../tensors/autograd.md#run-the-training-example),
+start with `training_bootstrap`. To train a layer with AdamW, run
+[train_linear.rs][train-linear] from the workspace root:
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --locked --release -p clumsy-nn \
+  --no-default-features --example train_linear
+```
+
+Look for `updates 300`, a lower loss, weights near `[2, -3]` and a bias near
+`0.5`. The example constructs its model and optimizer together:
+
+```rust,ignore
+{{#include ../../../clumsy-nn/examples/train_linear.rs:optimizer_setup}}
+```
+
+Each accumulation window follows the same loop:
+
+```rust,ignore
+{{#include ../../../clumsy-nn/examples/train_linear.rs:optimizer_step}}
+```
+
+Optimizers do not clear gradients. Reset once per intended
+[accumulation window](../tensors/autograd.md#accumulation-windows-and-failure),
+and finish every backward that needs the old parameter values before updating.
+Use `step_with` when gradients come from an explicit callback instead of a
+`GradStore`; see [AdamW's update contract][adamw].
+
+Append `-- --bf16-amp` to use [BF16 projection autocast](../tensors/precision-contracts.md#opt-in-bf16-projection-autocast)
+for the forward pass. For a loop that reads examples from files, see
+[load, prepare, train](datasets.md#load-prepare-train).
+
+### Global gradient norm clipping
+
+Call `optim::clip_grad_norm(optimizer.parameters(), gradients, max_norm).await?`,
+then pass the prepared view to `step_with(async |parameter| clipped.get(parameter))`.
+Its `norm()` is the global norm before clipping. Missing gradients stay missing;
+the source gradients are unchanged.
+
+The view borrows the accumulation window. Complete the step and drop the view
+before resetting the window. Supported dtypes, device reductions, finite-value
+checks and a complete example live with [`clip_grad_norm`][clipping].
+
+### Reusable minibatch inputs
+
+Use [`BatchBuffer<T>`][batch] when minibatches have a known maximum capacity:
+fill `rows_mut(rows)`, then await `upload(rows)` for the active tensor view.
+A later upload changes earlier views, so finish their consumers before refilling
+the buffer. Keep separate buffers for batches that must remain live together.
+
+For detached intermediate gradient backing across fresh graphs, use
+[`GradStore::with_pool`](../tensors/pools.md). Input buffers, leaf gradients and
+idle scratch have different reuse boundaries.
+
+## AdamW, NAdamW and SGD
+
+| Choice | Use and owner |
+| --- | --- |
+| `AdamW` | Adaptive first/second moments with decoupled weight decay. [State and updates][adamw]. |
+| `AdamWConfig { nesterov: true, .. }` | Fixed-momentum NAdamW. [Exact direction and bias corrections][adamw-config]. |
+| `Sgd` | Ordinary momentum with coupled weight decay; zero momentum gives plain SGD. [Supported options][sgd]. |
+
+NAdamW here uses constant momentum; it does not claim parity with a
+time-varying momentum implementation. SGD exposes neither dampening nor Nesterov
+momentum. Numerical formulas and rounding choices are documented beside
+[`AdamWConfig` and its scalar update][adamw-config] and
+[`SgdUpdate`][typed-updates].
+
+## Dtype capabilities and working precision
+
+Parameter storage, declared gradient dtype, optimizer arithmetic, moment storage
+and master weights are separate choices. Query [`DTypeCapabilities`][capabilities]
+for admission rather than inferring it from the parameter's element size.
+A supported dtype does not guarantee every operation or native image exists;
+decimal Tensor execution is CPU-only.
+
+`new` uses F32 configuration. `new_typed` supports F64 and registered decimal
+working types; its state builder must match that dtype and the parameter's
+execution owner. Construct decimal coefficients from exact integer
+coefficients/scales. Operations round individually in the working type.
+
+An explicit BF16 gradient does not select BF16 optimizer arithmetic. Encoded
+weights having a gradient contract does not make their storage writable by an
+optimizer. The [capability owner][capabilities] and [typed update owner][typed-updates]
+define the admitted combinations.
+
+## BNB8 moments and master weights
+
+[`AdamWOptions`, `MomentPolicy` and `MasterWeights`][state-policy] choose the
+retained representation independently of the update coefficients.
+
+- `MomentPolicy::Auto` uses BNB8 whenever supported, with **no size threshold**.
+- `Dense` keeps both moments in the working dtype.
+- `Bnb8 { min_elements }` explicitly keeps smaller tensors dense; parameters
+  meeting the threshold must support BNB8.
+
+Use dense moments for an inspectable baseline; consider BNB8 when optimizer
+state materially affects the memory budget. Measure training quality and the
+complete update time. The [MLP lesson](../learn/supervised-learning/mlp.md) and
+[PPO lesson](../learn/reinforcement-learning/ppo-design.md) explain their own
+optimizer choices.
+
+`MasterWeights::Working` retains an authoritative working-precision parameter
+and publishes a rounded model copy. The default `Parameter` uses the model
+parameter directly. SGD and Muon do not expose this option.
+
+For physical byte accounting, block layout and explicit inspection, see
+[`Bnb8Moments`][bnb8]. The policy's supported dtypes and strict resume rules
+belong to [`MomentPolicy`][state-policy]. Changing the policy does not convert a
+live checkpoint. Restore model and optimizer state together to continue a run;
+start fresh optimizer state when comparing different storage policies.
+
+Within each block of 256 elements, AdamW reserves the unsigned zero code for
+an exactly zero second moment. A positive second moment below the first
+positive code rounds **up** to that code instead. This keeps a small variance
+from being discarded while momentum survives: at the next zero gradient,
+AdamW would otherwise divide that momentum by epsilon alone. The tradeoff is
+a potentially smaller update for that lane than with dense moments. This
+changes rounding, not the codebook or state size; it cannot recover a variance
+already stored as zero.
+
+BNB8 status checks synchronize, and an error can follow partial writes.
+Kernel timing alone is not complete optimizer-step timing. Writable quantized
+model weights, stochastic shadow rounding and optimizer mutation during capture
+are outside this interface.
+
+## Learning-rate and weight-decay schedules
+
+[`StepSchedules<T>`][schedules] holds independent absolute learning-rate and
+weight-decay curves. Choose `Constant`, `Linear`, `Cosine` or `Piecewise`,
+and use `new_scheduled` or AdamW's `new_with_options`.
+
+The clock counts completed updates with at least one present gradient, starting
+at zero. Missing gradients and present zeros differ. `next_controls().await`
+previews the next controls; `last_controls()` reports the last completed update.
+Replace curves with `set_schedules()`; direct rate setters reject changes while
+that field has an active schedule.
+
+Endpoint semantics, exact step boundaries and typed interpolation live with
+[`Schedule::value_at`][schedules]. Schedules do not run backward or control
+gradient accumulation.
+
+## Muon and parameter geometry
+
+[`Muon`][muon] selects parameters explicitly declared
+`ParameterGeometry::DenseMatrix`; a rank-two shape alone does not select them.
+Declare the geometry before taking the parameter snapshot. Standard-geometry
+parameters remain available to AdamW or SGD.
+
+Its momentum and Newton–Schulz arithmetic stay in the working dtype. See
+[`MuonConfig`][muon] for normalization, coefficients and limits. This is a typed
+variant, with no implicit BF16 conversion or upstream BF16 bit-parity promise.
+[Source attribution][nn-notices] remains with the crate.
+
+## Canonical selections and local options
+
+Construct modules and declare policies before calling `store.parameters()`.
+The resulting [`Parameters`][parameters] is a snapshot of membership and local
+options whose handles share the original values. Use named/prefix selections,
+partitions or exclusions to assign optimizers.
+
+Exclusion skips optimizer writes, decay and state allocation; it does not stop
+autograd. A selection also does not turn an inference tensor into a tracked leaf.
+[`ParameterOptions` and `ParameterDecay`][parameters] document local overrides,
+alias handling and exact decay multipliers. Linear biases disable decay by
+default; an explicit `Inherit` override can use global decay.
+
+## Update and failure contracts
+
+A missing gradient skips that parameter. A present zero still performs an update.
+An all-missing call does not advance the schedule clock. The source API documents
+preflight validation and per-parameter counters: [AdamW][adamw], [SGD][sgd],
+[Muon][muon].
+
+A poisoned `GradStore` must be reset and its complete accumulation window rerun.
+Dense updates do not generally scan tensor values for finiteness. A backend
+failure after mutation can leave partial state; the incomplete-update marker
+blocks continuation until a complete checkpoint is restored. Device recovery
+still follows the backend's own error contract.
+
+## Named state and strict resume
+
+Use a stable state-builder prefix such as `optimizer`. Save model and optimizer
+state from the same completed update. Reconstruct modules and selections first,
+then load the saved configuration and schedules with a strict builder.
+
+Default AdamW constructors retain saved storage options; `new_with_options`
+requires an exact match. Live restore retains storage owners. The versioned
+binding, counter and incomplete-update checks are documented and enforced in
+[AdamW's state owner][adamw], with corresponding owners for [SGD][sgd] and
+[Muon][muon]. Old state schemas are not migrated.
+
+See [model loading](../models/loading.md) and [LoRA training](lora.md) for checkpoint
+workflows. Cross-backend bitwise continuation and differentiation through mutable
+optimizer updates are not promised.
+
+## Matrix-free Newton–CG on CPU
+
+`clumsy_tensor::optim::newton_cg` provides functional CPU solvers
+for F32, F64, DECIMAL128 and DECIMAL512. `newton_cg_step` uses JVPs of the recorded
+gradient to approximately solve `(H + lambda*I)p = -g`. Parameter values remain
+fixed during CG; returned parameters are detached.
+
+`conjugate_gradient` also accepts an async fixed symmetric operator.
+`CgConfig<T>` controls residual tolerances and iteration limits.
+`NewtonCgConfig<T>` adds damping, gradient tolerance and Armijo backtracking.
+Nonpositive curvature or a non-descent direction falls back to negative gradient.
+A failed search returns unchanged values with `LineSearchFailed`; convergence
+indicates stationarity, not proof of a minimum.
+
+Keep objectives deterministic, observations fixed and every trainable dependency
+in the supplied parameter blocks. The exact-Hessian route requires JVP support
+through the objective's gradient. See [Hessian-free optimization](https://icml.cc/2010/papers/458.pdf)
+for the distinction between Hessian and Gauss–Newton curvature.
+
+### Custom curvature and Gauss–Newton
+
+`newton_cg_step_with_curvature` accepts a preparation callback returning
+`PreparedCurvature { gradients, operator }`. `CurvatureOperator::apply`, also
+implementable by an async closure, returns undamped products with matching block
+shapes, dtype and owner. Preparation happens once per outer step; the driver adds
+damping, runs CG and line search, and releases prepared state before trial evaluations.
+
+### Residual-based Gauss–Newton
+
+`gauss_newton_step<T>` accepts residual blocks and uses `Jᵀ(Jv)`.
+`least_squares_loss<T>` defines the matching objective `0.5*sum(r²)`.
+The driver is CPU-only; the loss helper works on supported native owners too.
+No dense Jacobian is formed. The initial residual graph supplies both gradients
+and curvature products, and each residual callback counts as an objective evaluation.
+
+Put projections, weighting and normalization inside the residual callback:
+a squared-error weight `w >= 0` belongs in its residual as `sqrt(w)`.
+Keep observations fixed throughout the step. See the
+[Hamiltonian fit](../tensors/autograd.md#position-only-observations) and
+[least-squares formulation](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.least_squares.html).
+
+### Neural ODE application
+
+The [scientific trainer](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/scientific.rs) fits a neural vector field through a differentiable
+Taylor rollout. Select its CPU Newton–CG path with:
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --example scientific -- \
+  neural-ode --optimizer newton-cg --newton-damping 0.1 \
+  --coefficient-engine recurrence \
+  --width 4 --batch 8 --steps 2 --order 2 --iterations 8 \
+  --step-size 0.1 --seed 73
+```
+
+`graph-jvp` selects the alternative coefficient engine. Newton–CG uses
+backtracking rather than SGD's `--learning-rate`; `--cg-iterations`,
+`--cg-tolerance`, `--newton-damping` and `--newton-backtracks` configure it.
+Only accepted updates advance the training checkpoint boundary.
+
+### Beam PINN application
+
+The [Taylor PINN](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/taylor_pinn.rs) uses one beam objective for AdamW and CPU Newton–CG:
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --example taylor_pinn -- \
+  8 4 32 1 --optimizer newton-cg --newton-damping 32
+```
+
+The positional arguments select training steps, interior points, network width
+and coefficient-cost batch size. Damping is part of this example configuration.
+`--output PATH` saves parameter blocks and grid predictions. A few updates show
+optimizer composition; final PDE solution accuracy requires its own assessment.
+
+[train-linear]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/train_linear.rs
+[adamw]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim.rs
+[adamw-config]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/optim/src/scalar.rs
+[sgd]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/sgd.rs
+[typed-updates]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/optim/typed.rs
+[capabilities]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/capabilities.rs
+[clipping]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/gradients.rs
+[batch]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/batch.rs
+[state-policy]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/policy.rs
+[bnb8]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/optim/bnb8.rs
+[schedules]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/schedule.rs
+[muon]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/muon.rs
+[parameters]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/parameters.rs
+[nn-notices]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/THIRD_PARTY_NOTICES.md

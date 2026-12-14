@@ -1,0 +1,501 @@
+//! Parameter-explicit normalization through the ordinary extensible operation boundary.
+//! Convenience functions prepare mixed owners before invoking the typed operation;
+//! direct `operation::invoke` requires inputs on one owner. Both preserve the shared
+//! F32/F64 kernels, dtype boundaries, VJP and forward-mode rules.
+use super::*;
+use crate::operation::{
+    self,
+    Forward,
+    ForwardContext,
+    Operation,
+    Saved,
+    TensorOperation,
+    Vjp,
+};
+use crate::operation::{
+    BackwardContext,
+    Contribution,
+};
+use crate::{
+    GradientSpec,
+    OutputSpec,
+    StorageFormat,
+    ValueSpec,
+};
+use anyhow::{
+    Context,
+    ensure,
+};
+
+/// Reuse the scalar configuration encoding so JSON never replaces epsilon with null.
+pub mod epsilon {
+    use serde::{
+        Deserialize,
+        Serialize,
+    };
+    pub fn serialize<S: serde::Serializer>(eps: &f64, serializer: S) -> core::result::Result<S::Ok, S::Error> {
+        clumsy_compute::Literal::f64(*eps).serialize(serializer)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> core::result::Result<f64, D::Error> {
+        clumsy_compute::Literal::deserialize(deserializer)?
+            .get()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Layer normalization over the last dimension. The affine multiply-add is fused.
+/// Every execution schedule uses one-pass Welford statistics.
+/// BF16 inputs and affine parameters use F32 working values,
+/// then round once to BF16. BF16 supports first-order reverse differentiation
+/// with BF16 or F32 cotangents.
+/// Empty inputs preserve shape and dtype and retain no normalization statistics.
+pub async fn layer_norm(input: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
+    let attempt = async {
+        let inputs = prepare_inputs([input, weight, bias], "layer_norm").await?;
+        operation::invoke(LayerNorm { eps }, &inputs).await
+    }
+    .await;
+    crate::execution::or_last_resort(input, attempt, [input, weight, bias], async |[input, weight, bias]| {
+        Box::pin(layer_norm(&input, &weight, &bias, eps)).await
+    })
+    .await
+}
+/// RMS normalization: `x * rsqrt(mean(x * x) + eps) * weight` over the last dimension.
+/// BF16 uses F32 working values and rounds to BF16 before the weight multiply.
+/// Its first-order VJP retains that rounding boundary and the declared BF16/F32 cotangents.
+pub async fn rms_norm(input: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    let attempt = async {
+        let inputs = prepare_inputs([input, weight], "rms_norm").await?;
+        operation::invoke(RmsNorm { eps }, &inputs).await
+    }
+    .await;
+    crate::execution::or_last_resort(input, attempt, [input, weight], async |[input, weight]| {
+        Box::pin(rms_norm(&input, &weight, eps)).await
+    })
+    .await
+}
+
+fn validate<const N: usize>(inputs: &[ValueSpec; N]) -> Result<()> {
+    let input = &inputs[0];
+    if !matches!(input.dtype, DType::BF16 | DType::F32 | DType::F64) {
+        return Err(TensorError::UnsupportedOperation {
+            operation: if N == 3 { "layer_norm" } else { "rms_norm" },
+            dtype: input.dtype,
+        }
+        .into());
+    }
+    if input.layout.rank() == 0 {
+        return Err(TensorError::Layout(LayoutError::RankMismatch).into());
+    }
+    let cols = input.layout.dim(input.layout.rank() - 1);
+    for (i, value) in inputs.iter().enumerate() {
+        ensure!(
+            value.format == StorageFormat::Dense(value.dtype),
+            "normalization input {i} must remain dense"
+        );
+        if value.dtype != input.dtype {
+            return Err(TensorError::DType {
+                expected: input.dtype,
+                actual: value.dtype,
+            }
+            .into());
+        }
+        if i != 0 && !value.layout.dims().eq([cols]) {
+            return Err(TensorError::ShapeMismatch.into());
+        }
+    }
+    Ok(())
+}
+async fn prepare_inputs<const N: usize>(inputs: [&Tensor; N], name: &'static str) -> Result<[Tensor; N]> {
+    validate(&inputs.map(ValueSpec::of))?;
+    if inputs[0].dtype() == DType::BF16 && crate::autograd::recording() && inputs.iter().any(|v| v.requires_grad()) {
+        family::bf16_gradient(&inputs, name)?;
+    } else {
+        family::track_values(&inputs, name)?;
+    }
+    let input = inputs[0];
+    macro_rules! prepare_parameters {
+        ($T:ty) => {{
+            if N == 3 {
+                let vector = <$T as RowKernel>::LAYERNORM_VECTOR;
+                let entries = [
+                    <$T as RowKernel>::LAYERNORM_MOMENTS,
+                    <$T as RowKernel>::LAYERNORM_AFFINE,
+                    vector.unwrap_or(<$T as RowKernel>::LAYERNORM_MOMENTS),
+                ];
+                family::prepare_entries(
+                    family::Family::Reduce,
+                    input,
+                    &inputs,
+                    output_bytes(input.numel(), size_of::<$T>())?,
+                    &entries[..2 + usize::from(vector.is_some())],
+                    name,
+                )
+                .await?
+            } else {
+                family::prepare(
+                    family::Family::Reduce,
+                    input,
+                    &inputs,
+                    output_bytes(input.numel(), size_of::<$T>())?,
+                    <$T as RowKernel>::RMSNORM,
+                    name,
+                )
+                .await?
+            }
+        }};
+    }
+    let moved = match input.dtype() {
+        DType::F32 => prepare_parameters!(f32),
+        DType::F64 => prepare_parameters!(f64),
+        DType::BF16 if N == 3 => prepare_parameters!(f32),
+        DType::BF16 => {
+            family::prepare(
+                family::Family::Reduce,
+                input,
+                &inputs,
+                output_bytes(input.numel(), size_of::<clumsy_compute::BF16>())?,
+                clumsy_kernels::reduce::exports::clumsy_rmsnorm_bf16::TYPED,
+                name,
+            )
+            .await?
+        }
+        _ => unreachable!(),
+    };
+    match moved {
+        Some(values) => values
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("normalization preparation changed input count")),
+        None => Ok(inputs.map(Tensor::clone)),
+    }
+}
+fn resolve<const N: usize>(inputs: &[ValueSpec; N], gradients: &[Option<GradientSpec>; N]) -> Result<[OutputSpec; 1]> {
+    validate(inputs)?;
+    let input = &inputs[0];
+    let dims = input.layout.dims().collect::<Vec<_>>();
+    for (value, gradient) in inputs.iter().zip(gradients) {
+        ensure!(
+            value.owner.same_device(&input.owner),
+            "normalization owner mismatch; prepare inputs before invoke"
+        );
+        ensure!(
+            gradient
+                .as_ref()
+                .is_none_or(|g| g.dtype() == input.dtype || (input.dtype == DType::BF16 && g.dtype() == DType::F32)),
+            "normalization requires matching cotangents or BF16 values with F32 cotangents"
+        );
+    }
+    // The backward of a normalization has no entry on a dynamic device, so a
+    // tracked input is refused when the value is asked for and not when its
+    // gradient is.
+    #[cfg(feature = "dynamic")]
+    if let crate::Device::Dynamic(device) = &input.owner
+        && gradients.iter().any(Option::is_some)
+    {
+        return Err(crate::execution::dynamic::unsupported(
+            device,
+            "normalization of a tracked input, whose backward has no entry",
+        ));
+    }
+    if input.dtype == DType::BF16 {
+        let gradient = if gradients.iter().flatten().any(|g| g.dtype() == DType::F32) {
+            GradientSpec::dense::<f32>(&dims, input.owner.clone())?
+        } else {
+            GradientSpec::dense::<crate::BF16>(&dims, input.owner.clone())?
+        };
+        return Ok([OutputSpec {
+            value: ValueSpec::dense::<clumsy_compute::BF16>(&dims, input.owner.clone())?,
+            cotangent: Some(gradient),
+        }]);
+    }
+    let (value, gradient) = match input.dtype {
+        DType::F32 => (
+            ValueSpec::dense::<f32>(&dims, input.owner.clone())?,
+            GradientSpec::dense::<f32>(&dims, input.owner.clone())?,
+        ),
+        DType::F64 => (
+            ValueSpec::dense::<f64>(&dims, input.owner.clone())?,
+            GradientSpec::dense::<f64>(&dims, input.owner.clone())?,
+        ),
+        _ => unreachable!(),
+    };
+    Ok([OutputSpec {
+        value,
+        cotangent: Some(gradient),
+    }])
+}
+async fn forward<const N: usize>(
+    inputs: &[Tensor; N],
+    eps: f64,
+    name: &'static str,
+) -> Result<(Tensor, Option<Tensor>)> {
+    let output_dtype = inputs[0].dtype();
+    let dtype = if N == 3 && output_dtype == DType::BF16 {
+        DType::F32
+    } else {
+        output_dtype
+    };
+    let source = inputs[0].to_dtype(dtype).await?.contiguous().await?;
+    let weight = inputs[1].to_dtype(dtype).await?.contiguous().await?;
+    let bias = if N == 3 {
+        Some(inputs[2].to_dtype(dtype).await?.contiguous().await?)
+    } else {
+        None
+    };
+    let (rows, cols) = rows_and_cols(&source);
+    let mut inputs = vec![&source, &weight];
+    if let Some(bias) = &bias {
+        inputs.push(bias);
+    }
+    let (allocation, statistics) = match source.dtype() {
+        #[cfg(feature = "dynamic")]
+        dtype @ (DType::F32 | DType::BF16) if N == 2 && matches!(source.device(), crate::DeviceRef::Dynamic(_)) => {
+            let crate::DeviceRef::Dynamic(device) = source.device() else {
+                unreachable!("the guard matched a dynamic device")
+            };
+            let allocation = if dtype == DType::F32 {
+                rms_norm_dynamic_f32(device, &source, &weight, rows, cols, eps as f32).await?
+            } else {
+                rms_norm_dynamic_bf16(device, &source, &weight, rows, cols, eps as f32).await?
+            };
+            (allocation, None)
+        }
+        DType::F32 => launch_norm::<f32>(&inputs, rows, cols, eps, N == 3, name)?,
+        DType::F64 => launch_norm::<f64>(&inputs, rows, cols, eps, N == 3, name)?,
+        DType::BF16 => launch_norm_native(
+            &inputs,
+            rows,
+            cols,
+            eps as f32,
+            clumsy_kernels::reduce::exports::clumsy_rmsnorm_bf16::TYPED,
+            name,
+        )
+        .map(|output| (output, None))?,
+        _ => unreachable!(),
+    };
+    let output = Tensor::from_storage(
+        // SAFETY: every launch path returns a fresh allocation of source numel values; the layer/RMS norm
+        // entries (row, moments+affine or BF16) write all rows*cols outputs of the contiguous source, inline
+        // on CPU, enqueued on the source owner's stream or submitted to its dynamic device.
+        unsafe { Storage::initialized(source.dtype(), allocation) },
+        source.layout().clone(),
+        0,
+    )?;
+    let statistics = statistics
+        .map(|allocation| {
+            Tensor::from_storage(
+                // SAFETY: nonempty LayerNormPlan dispatches initialize both
+                // planar arrays with the exact statistics used by forward.
+                unsafe { Storage::initialized(source.dtype(), allocation) },
+                crate::DynLayout::contiguous(&[2, rows])?,
+                0,
+            )
+        })
+        .transpose()?;
+    Ok((output.to_dtype(output_dtype).await?, statistics))
+}
+
+/// Managed primal saves shared by the two normalization signatures.
+pub struct Backward {
+    input: Saved,
+    weight: Saved,
+    bias: Option<Saved>,
+    statistics: Option<Saved>,
+    eps: f64,
+    narrow: bool,
+}
+macro_rules! normalization {
+    ($op:ident,$arity:literal,$key:literal,$name:literal,$ports:expr) => {
+        #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $op {
+            #[serde(with = "epsilon")]
+            pub eps: f64,
+        }
+        impl Operation for $op {
+            const KEY: &'static str = $key;
+            const INPUTS: &'static [&'static str] = $ports;
+        }
+        impl clumsy_compute::ops::OperationConfig for $op {
+            type Config = Self;
+            type Error = core::convert::Infallible;
+            fn config(&self) -> Self {
+                *self
+            }
+            fn from_config(config: Self) -> core::result::Result<Self, Self::Error> {
+                Ok(config)
+            }
+        }
+        impl TensorOperation<$arity, 1> for $op {
+            type Output = Tensor;
+            type Backward = Backward;
+            fn shape_rule(&self) -> crate::capture::ShapeRule {
+                crate::capture::ShapeRule::Normalize
+            }
+            fn resolve(
+                &self,
+                inputs: &[ValueSpec; $arity],
+                gradients: &[Option<GradientSpec>; $arity],
+            ) -> Result<[OutputSpec; 1]> {
+                resolve(inputs, gradients)
+            }
+            async fn forward(
+                self,
+                inputs: &[Tensor; $arity],
+                cx: ForwardContext<'_>,
+            ) -> Result<Forward<Tensor, Backward>> {
+                let (output, statistics) = forward(inputs, self.eps, $name).await?;
+                cx.finish(output, |save| {
+                    Ok(Backward {
+                        input: save.input(0)?,
+                        weight: save.input(1)?,
+                        bias: if $arity == 3 { Some(save.input(2)?) } else { None },
+                        statistics: statistics.as_ref().map(|value| save.auxiliary(value)),
+                        eps: self.eps,
+                        narrow: inputs[0].dtype() == DType::BF16,
+                    })
+                })
+            }
+        }
+    };
+}
+normalization!(RmsNorm, 2, "clumsy.function.rms_norm", "rms_norm", &["input", "weight"]);
+normalization!(
+    LayerNorm,
+    3,
+    "clumsy.function.layer_norm",
+    "layer_norm",
+    &["input", "weight", "bias"]
+);
+
+impl<const N: usize> Vjp<N, 1> for Backward {
+    fn supports_graph(&self) -> bool {
+        !self.narrow
+    }
+    async fn gradients(
+        &self,
+        cx: &BackwardContext<'_>,
+        [grad]: &[Option<&Tensor>; 1],
+        needed: [bool; N],
+    ) -> Result<[Contribution; N]> {
+        let mut result = core::array::from_fn(|i| {
+            if needed[i] {
+                Contribution::Zero
+            } else {
+                Contribution::Unrequested
+            }
+        });
+        let Some(grad) = grad else {
+            return Ok(result);
+        };
+        let input = cx.value(&self.input)?;
+        let weight = cx.value(&self.weight)?;
+        let statistics = if needed[0] || needed[1] {
+            self.statistics
+                .as_ref()
+                .map(|value| cx.auxiliary_primal(value))
+                .transpose()?
+        } else {
+            None
+        };
+        // LayerNorm shares its F32 cotangent across all requested adjoints.
+        // BF16 RMSNorm retains the incoming dtype for its rounding boundaries.
+        let widened = if self.narrow && N == 3 && needed.iter().any(|&needed| needed) {
+            Some(grad.to_dtype(DType::F32).await?)
+        } else {
+            None
+        };
+        let grad = widened.as_ref().unwrap_or(grad);
+        let (dx, dw) = if !needed[0] && !needed[1] {
+            (None, None)
+        } else if self.narrow && N == 3 {
+            let input_f32 = input.to_dtype(DType::F32).await?;
+            let weight_f32 = weight.to_dtype(DType::F32).await?;
+            let (dx, dw) = backward::normalise(
+                &input_f32,
+                &weight_f32,
+                grad,
+                statistics.as_ref(),
+                self.eps,
+                true,
+                needed[0],
+                needed[1],
+            )
+            .await?;
+            let dx = match dx {
+                Some(value) => Some(
+                    value
+                        .to_dtype(input.gradient_spec().context("LayerNorm input cotangent")?.dtype())
+                        .await?,
+                ),
+                None => None,
+            };
+            let dw = match dw {
+                Some(value) => Some(
+                    value
+                        .to_dtype(weight.gradient_spec().context("LayerNorm weight cotangent")?.dtype())
+                        .await?,
+                ),
+                None => None,
+            };
+            (dx, dw)
+        } else if self.narrow {
+            backward::rms_bf16(&input, &weight, grad, self.eps, needed[0], needed[1]).await?
+        } else {
+            backward::normalise(
+                &input,
+                &weight,
+                grad,
+                statistics.as_ref(),
+                self.eps,
+                N == 3,
+                needed[0],
+                needed[1],
+            )
+            .await?
+        };
+        result[0] = dx.map_or(Contribution::Unrequested, Contribution::Value);
+        result[1] = dw.map_or(Contribution::Unrequested, Contribution::Value);
+        if N == 3 && needed[2] {
+            let bias = cx.value(self.bias.as_ref().context("LayerNorm bias save")?)?;
+            result[2] = Contribution::Value(
+                grad.sum_to_shape(&weight.shape())
+                    .await?
+                    .to_dtype(bias.gradient_spec().context("LayerNorm bias cotangent")?.dtype())
+                    .await?,
+            );
+        }
+        Ok(result)
+    }
+}
+impl<const N: usize> crate::operation::Jvp<N, 1> for Backward {
+    fn supports_graph(&self) -> bool {
+        !self.narrow
+    }
+    async fn tangents(
+        &self,
+        cx: &crate::operation::DerivativeContext<'_>,
+        tangents: &[Option<&Tensor>; N],
+    ) -> Result<[Option<Tensor>; 1]> {
+        ensure!(
+            !self.narrow,
+            "BF16 normalization supports first-order reverse differentiation only"
+        );
+        let statistics = if tangents[0].is_some() || tangents[1].is_some() {
+            self.statistics
+                .as_ref()
+                .map(|value| cx.auxiliary_primal(value))
+                .transpose()?
+        } else {
+            None
+        };
+        Ok([backward::normalise_tangent(
+            &cx.value(&self.input)?,
+            &cx.value(&self.weight)?,
+            tangents,
+            statistics.as_ref(),
+            self.eps,
+        )
+        .await?])
+    }
+}

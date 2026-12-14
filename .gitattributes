@@ -1,0 +1,6 @@
+# Preserve the byte-for-byte LLVM oracle snapshot across checkout platforms.
+clumsy-gpu-intrinsics/tablegen/** -text whitespace=-blank-at-eol,-blank-at-eof
+# Preserve the upstream license, including its final blank line.
+clumsy-gpu-intrinsics/LICENSE-LLVM -text whitespace=-blank-at-eof
+# Preserve third-party source bytes; local build changes are recorded in UPSTREAM.json.
+vendor/tblgen/** -text whitespace=-blank-at-eol,-blank-at-eof

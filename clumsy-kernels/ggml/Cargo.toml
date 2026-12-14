@@ -1,0 +1,46 @@
+[package]
+name = "clumsy-kernels-ggml"
+version.workspace = true
+edition.workspace = true
+license = "(MIT OR Apache-2.0) AND MIT"
+publish.workspace = true
+description = "Packed GGML activation and quantized matrix product kernels"
+
+[package.metadata.clumsy.image]
+module = "ggml"
+flat-work-group-size = 256
+panic-messages = "panic-messages"
+
+# Activate the GGML subsystem; entries are discovered from source.
+[package.metadata.clumsy.spirv]
+features = ["ggml"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+clumsy-compute.workspace = true
+paste.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+clumsy-kernels-nn = { workspace = true, features = ["std", "alloc"] }
+clumsy-gpu-driver.workspace = true
+clumsy-kernels-artifact.workspace = true
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+clumsy-rustflags.workspace = true
+
+[features]
+default = ["ggml"]
+ggml = []
+std = ["clumsy-compute/std"]
+cuda = ["clumsy-gpu-driver/cuda"]
+hip = ["clumsy-gpu-driver/hip", "clumsy-kernels-artifact/hsaco"]
+serde = ["dep:serde"]
+vendor-math = ["clumsy-compute/vendor-math"]
+panic-messages = ["clumsy-compute/panic-messages"]
+
+[lints]
+workspace = true

@@ -1,0 +1,47 @@
+name: Something isn't working
+description: Something broke, surprised you, or just doesn't make sense yet.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Not sure if it's a bug? That's okay. Tell us what you tried and what happened,
+        and we'll figure it out together.
+
+        Share what you can. All the prompts below are optional.
+  - type: textarea
+    id: goal
+    attributes:
+      label: What were you trying to do?
+      description: A sentence or two about your goal is plenty.
+    validations:
+      required: false
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: Tell us what you saw and what you expected.
+    validations:
+      required: false
+  - type: textarea
+    id: details
+    attributes:
+      label: Anything that might help?
+      description: A command, small example, error message, or something you already tried. Whatever you have is useful.
+    validations:
+      required: false
+  - type: textarea
+    id: setup
+    attributes:
+      label: Your setup, if it seems relevant
+      description: For example, the version or commit, the Rust toolchain (`rustc -vV`, or `rustc +<toolchain> -vV` if you built with one), OS, and whether you were using CPU, CUDA, or HIP. It's okay if you don't know.
+    validations:
+      required: false
+  - type: markdown
+    attributes:
+      value: |
+        Review depends on available time. Opening an issue starts a conversation;
+        it doesn't promise a fix or a timeline. The maintainer may close it if there
+        isn't capacity to investigate.
+
+        Before sharing logs or examples, remove tokens, passwords, and private information.
+        For a conduct concern, use the [reporting options](https://github.com/Wireless4024/clumsy-tensor/blob/main/CODE_OF_CONDUCT.md#something-wrong).

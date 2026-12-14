@@ -1,0 +1,34 @@
+[package]
+name = "clumsy-misc-kernels"
+version.workspace = true
+edition.workspace = true
+# Modified Zstandard adaptations under BSD-3-Clause; see LICENSE-ZSTD and THIRD_PARTY_NOTICES.md.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+publish.workspace = true
+description = "Device entries for the non-tensor compute showcases; one module outside the tensor catalogue"
+
+[package.metadata.clumsy.image]
+module = "misc"
+flat-work-group-size = 256
+panic-messages = "panic-messages"
+unroll-threshold-private = 300
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+clumsy-compute.workspace = true
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+clumsy-rustflags.workspace = true
+
+[features]
+default = []
+std = ["clumsy-compute/std"]
+alloc = ["clumsy-compute/alloc"]
+panic-messages = ["clumsy-compute/panic-messages"]
+vendor-math = ["clumsy-compute/vendor-math"]
+
+[lints]
+workspace = true

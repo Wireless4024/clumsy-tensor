@@ -1,0 +1,407 @@
+//! Dtype conversion through the data family's cast entries.
+use crate::execution::family;
+use crate::storage::Allocation;
+use crate::{
+    DType,
+    DynLayout,
+    Result,
+    Storage,
+    Tensor,
+    TensorElement,
+    TensorError,
+};
+use clumsy_compute::Scalar;
+use clumsy_kernels::data::cast::{
+    CastArgs,
+    CastKernel,
+};
+use clumsy_kernels::data::checked_cast::{
+    CheckedCastArgs,
+    CheckedCastKernel,
+};
+
+impl Tensor {
+    /// Numerically convert values to `dtype`; use [`Self::reinterpret`] for a
+    /// zero-copy bitcast. Dense copy with compute's `Cast` rules: round to nearest
+    /// even into narrower floats, saturating FP8 and FP4 encodings, and Rust `as`
+    /// semantics between primitives, so float to integer saturates. The same dtype
+    /// returns the existing handle. Supported tracked casts to F32/F64/BF16 return a
+    /// first-order contribution in the input's declared cotangent dtype, including
+    /// widening narrow floating inputs. Other tracked target dtypes require an
+    /// explicit derivative policy; no integer/encoding surrogate is inferred.
+    /// F32/F64 inputs with matching cotangents also support graph VJP and JVP:
+    /// these differentiate the real cast, with converted actual seeds/directions.
+    ///
+    /// FE32x2/x4 and FE64x2/x4 convert to F32/F64 by rounding the exact limb sum
+    /// once, nearest/even. Their nonidentity expansion conversions and F32/F64
+    /// imports extract each component from the exact residual, nearest/even.
+    /// Nonfinite input or leading-component overflow returns the first failing
+    /// logical index; ordinary precision loss/underflow is allowed. Checked GPU
+    /// conversion synchronizes to inspect status before returning a value.
+    /// Expansion conversion is forward-only on CPU/CUDA/HIP; detach tracked
+    /// inputs explicitly. Expansion conversions during capture are unsupported.
+    /// Decimal128/512 import the actual finite F32/F64 value and round once to
+    /// 28/144 decimal digits, half-even. NaN/infinity imports return an indexed
+    /// error; negative zero becomes canonical decimal zero. Decimal exports
+    /// round directly to F32/F64 nearest/even, including subnormals, signed
+    /// underflow zero and overflow infinity. These casts support graph VJP/JVP
+    /// and coefficientwise Taylor under the real-cast derivative convention.
+    pub async fn to_dtype(&self, dtype: DType) -> Result<Self> {
+        let attempt = self.to_dtype_on_owner(dtype).await;
+        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
+            Box::pin(input.to_dtype(dtype)).await
+        })
+        .await
+    }
+    async fn to_dtype_on_owner(&self, dtype: DType) -> Result<Self> {
+        if dtype == self.dtype() {
+            return Ok(self.clone());
+        }
+        self.storage().require_dense("to_dtype")?;
+        let expansion = expansion_dtype(self.dtype()) || expansion_dtype(dtype);
+        let decimal = matches!(self.dtype(), DType::DECIMAL128 | DType::DECIMAL512)
+            || matches!(dtype, DType::DECIMAL128 | DType::DECIMAL512);
+        if decimal {
+            crate::capture::reject("decimal numerical conversion inside forward capture")?;
+        }
+        if expansion {
+            if self.requires_grad() {
+                return Err(TensorError::BackwardNotSupported {
+                    operation: "expansion to_dtype",
+                }
+                .into());
+            }
+            crate::capture::reject("expansion numerical conversion inside forward capture")?;
+        }
+        if crate::autograd::recording()
+            && self.requires_grad()
+            && !matches!(dtype, DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512)
+            && !(dtype == DType::BF16 && self.dtype() == DType::F32)
+        {
+            return Err(TensorError::BackwardNotSupported { operation: "to_dtype" }.into());
+        }
+        let allocation = if decimal {
+            dispatch_decimal(self, dtype).await?
+        } else if expansion {
+            dispatch_expansion(self, dtype).await?
+        } else {
+            match self.device() {
+                #[cfg(feature = "dynamic")]
+                crate::DeviceRef::Dynamic(device) => dispatch_dynamic(device, self, dtype).await?,
+                _ => dispatch(self, dtype)?,
+            }
+        };
+        let layout = DynLayout::contiguous(&self.layout().dims().collect::<Vec<_>>())?;
+        // SAFETY: each dispatch path returns a fresh allocation of numel `dtype` values whose cast or checked-cast
+        // entry writes every logical element, inline on CPU or enqueued on the source owner's stream; checked
+        // casts return it only after a clean status readback.
+        let result = Tensor::from_storage(unsafe { Storage::initialized(dtype, allocation) }, layout, 0)?;
+        let result = if crate::autograd::recording() && self.requires_grad() {
+            let gradient = if dtype == DType::BF16 {
+                crate::spec::services::<crate::BF16>()
+            } else {
+                family::float_gradient(dtype, "to_dtype")?
+            };
+            let graph = matches!(
+                self.dtype(),
+                DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512
+            ) && dtype != DType::BF16
+                && self.backprop().expect("tracked cast input").gradient.dtype == self.dtype();
+            crate::operation::record::record_single(result, [self.clone()], backward::Cast { graph }, gradient)?
+        } else {
+            result
+        };
+        crate::capture::view(
+            "clumsy.view.cast",
+            || serde_json::json!({"dtype": format!("{dtype:?}")}),
+            self,
+            &result,
+            || crate::capture::ShapeRule::Preserve { input: 0 },
+        )?;
+        Ok(result)
+    }
+}
+
+mod backward {
+    use super::*;
+    use crate::operation::{
+        Contribution,
+        GradientSink,
+        record::SingleRule,
+    };
+    #[derive(Debug)]
+    pub(super) struct Cast {
+        pub(super) graph: bool,
+    }
+    impl SingleRule<1> for Cast {
+        fn key(&self) -> &'static str {
+            "to_dtype"
+        }
+        fn names(&self) -> &'static [&'static str] {
+            &["input"]
+        }
+        fn graph(&self) -> bool {
+            self.graph
+        }
+        fn supports_jvp(&self, _: bool) -> bool {
+            self.graph
+        }
+        fn supports_taylor(&self, _: bool) -> bool {
+            self.graph
+        }
+        async fn taylor(
+            &self,
+            [input]: &[crate::autograd::TaylorSeries; 1],
+            output: &Tensor,
+            order: usize,
+        ) -> Result<crate::autograd::TaylorSeries> {
+            let mut result = crate::autograd::TaylorSeries::constant(output.clone())?;
+            for k in 1..=order {
+                result.push(input.coefficient(k).await?.to_dtype(output.dtype()).await?)?;
+            }
+            Ok(result)
+        }
+        async fn tangent(
+            &self,
+            _: &[Tensor; 1],
+            output: &Tensor,
+            [tangent]: &[Option<&Tensor>; 1],
+        ) -> Result<Option<Tensor>> {
+            match tangent {
+                Some(value) => Ok(Some(value.to_dtype(output.dtype()).await?)),
+                None => Ok(None),
+            }
+        }
+        async fn backward(
+            &self,
+            [input]: &[Tensor; 1],
+            _: &Tensor,
+            grad: &Tensor,
+            sink: &mut GradientSink<'_>,
+        ) -> Result<()> {
+            if crate::autograd::recording() {
+                family::check_same_dtype(grad, "to_dtype backward")?;
+            }
+            sink.contribute(
+                0,
+                Contribution::Value(
+                    grad.to_dtype(input.backprop().expect("tracked cast input").gradient.dtype)
+                        .await?,
+                ),
+            )
+            .await
+        }
+    }
+}
+
+fn dispatch(source: &Tensor, target: DType) -> Result<Allocation> {
+    macro_rules! pairs {
+        ($($s:ident : $S:ty => [$($d:ident : $D:ty),+ $(,)?]);+ $(;)?) => {
+            match (source.dtype(), target) {
+                $($( (from, to) if from == <$S as Scalar>::DTYPE && to == <$D as Scalar>::DTYPE => cast_typed::<$S, $D>(source), )+)+
+                (from, to) => Err(TensorError::UnsupportedCast { from, to }.into()),
+            }
+        };
+    }
+    clumsy_kernels::data::cast_pairs!(pairs)
+}
+fn cast_typed<S: TensorElement + CastKernel<D>, D: TensorElement>(source: &Tensor) -> Result<Allocation> {
+    let len = source.numel();
+    let bytes = family::output_bytes(len, size_of::<D>())?;
+    let metadata: Vec<u64> = if source.layout().is_contiguous() {
+        Vec::new()
+    } else {
+        source
+            .layout()
+            .dims()
+            .chain(source.layout().strides())
+            .map(|n| n as u64)
+            .collect()
+    };
+    let rank = metadata.len() / 2;
+    family::launch(
+        family::Family::Data,
+        &[source],
+        bytes,
+        &metadata,
+        <S as CastKernel<D>>::KERNEL,
+        "to_dtype",
+        |p, output, axes| CastArgs::new(p[0] as *const S, output as *mut D, len).with_strides(axes as *const u64, rank),
+    )
+}
+
+/// The data family's cast entries on a dynamic device.
+#[cfg(feature = "dynamic")]
+async fn dispatch_dynamic(device: &crate::DynamicDevice, source: &Tensor, target: DType) -> Result<Allocation> {
+    macro_rules! pairs {
+        ($($s:ident : $S:ty => [$($d:ident : $D:ty),+ $(,)?]);+ $(;)?) => {
+            match (source.dtype(), target) {
+                $($( (from, to) if from == <$S as Scalar>::DTYPE && to == <$D as Scalar>::DTYPE => cast_dynamic::<$S, $D>(device, source).await, )+)+
+                (from, to) => Err(TensorError::UnsupportedCast { from, to }.into()),
+            }
+        };
+    }
+    clumsy_kernels::data::cast_pairs!(pairs)
+}
+/// The refusal of a cast a dynamic device is asked for from a strided source.
+#[cfg(feature = "dynamic")]
+pub(crate) const STRIDED_SOURCE: &str = "to_dtype of a source that is not contiguous";
+
+/// A cast entry's packet names a strided source through axes in host memory,
+/// which a dynamic device's packet cannot carry, so only a contiguous source
+/// is cast there. The future owns the source's read grant, which excludes
+/// aliased writes while the device prepares and submits; nothing reborrows
+/// that storage cell meanwhile.
+#[cfg(feature = "dynamic")]
+#[allow(clippy::await_holding_refcell_ref)]
+async fn cast_dynamic<S: TensorElement + CastKernel<D>, D: TensorElement>(
+    device: &crate::DynamicDevice,
+    source: &Tensor,
+) -> Result<Allocation> {
+    if !source.layout().is_contiguous() {
+        return Err(clumsy_kernels::backend::UnsupportedOperation {
+            backend: device.erased().backend(),
+            operation: STRIDED_SOURCE,
+        }
+        .into());
+    }
+    let len = source.numel();
+    family::output_bytes(len, size_of::<D>())?;
+    let owner = crate::Device::Dynamic(device.clone());
+    let destination = crate::ValueSpec {
+        layout: crate::DynLayout::contiguous(&source.layout().dims().collect::<Vec<_>>()).map_err(TensorError::from)?,
+        offset: 0,
+        format: crate::StorageFormat::Dense(D::DTYPE),
+        dtype: D::DTYPE,
+        owner: owner.clone(),
+    };
+    let read = source.storage().read()?;
+    let entry = <S as CastKernel<D>>::KERNEL;
+    // SAFETY: the read grant is held above and the output is fresh; the cast
+    // entry writes every value from the contiguous source's validated span.
+    let mut output = unsafe {
+        crate::operation::kernel::Kernel::new(&owner, &crate::data::DATA, &entry)
+            .built_in_fresh(device, &[source], &[&read], &[destination], |inputs, outputs, _| {
+                Ok(CastArgs::new(inputs[0].dense::<S>()?, outputs[0].dense::<D>()?, len))
+            })
+            .await?
+    };
+    output
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("a cast launch returns its one output"))
+}
+
+async fn dispatch_decimal(source: &Tensor, target: DType) -> Result<Allocation> {
+    use clumsy_compute::BigDecimal;
+    match (source.dtype(), target) {
+        (DType::F32, DType::DECIMAL128) => checked_typed::<f32, BigDecimal<3>>(source).await,
+        (DType::F64, DType::DECIMAL128) => checked_typed::<f64, BigDecimal<3>>(source).await,
+        (DType::DECIMAL128, DType::F32) => cast_typed::<BigDecimal<3>, f32>(source),
+        (DType::DECIMAL128, DType::F64) => cast_typed::<BigDecimal<3>, f64>(source),
+        (DType::F32, DType::DECIMAL512) => checked_typed::<f32, BigDecimal<15>>(source).await,
+        (DType::F64, DType::DECIMAL512) => checked_typed::<f64, BigDecimal<15>>(source).await,
+        (DType::DECIMAL512, DType::F32) => cast_typed::<BigDecimal<15>, f32>(source),
+        (DType::DECIMAL512, DType::F64) => cast_typed::<BigDecimal<15>, f64>(source),
+        (from, to) => Err(TensorError::UnsupportedCast { from, to }.into()),
+    }
+}
+fn expansion_dtype(dtype: DType) -> bool {
+    matches!(dtype, DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. })
+}
+async fn dispatch_expansion(source: &Tensor, target: DType) -> Result<Allocation> {
+    if expansion_dtype(target) {
+        macro_rules! pairs {
+            ($($s:ident:$S:ty=>[$($d:ident:$D:ty),+$(,)?]);+$(;)?)=>{
+                match (source.dtype(),target) {
+                    $($((from,to) if from==<$S as Scalar>::DTYPE && to==<$D as Scalar>::DTYPE=>checked_typed::<$S,$D>(source).await,)+)+
+                    (from,to)=>Err(TensorError::UnsupportedCast {from,to}.into()),
+                }
+            };
+        }
+        clumsy_kernels::data::checked_cast_pairs!(pairs)
+    } else {
+        macro_rules! pairs {
+            ($($s:ident:$S:ty=>[$($d:ident:$D:ty),+$(,)?]);+$(;)?)=>{
+                match (source.dtype(),target) {
+                    $($((from,to) if from==<$S as Scalar>::DTYPE && to==<$D as Scalar>::DTYPE=>cast_typed::<$S,$D>(source),)+)+
+                    (from,to)=>Err(TensorError::UnsupportedCast {from,to}.into()),
+                }
+            };
+        }
+        clumsy_kernels::data::expansion_scalar_pairs!(pairs)
+    }
+}
+async fn checked_typed<S: TensorElement + CheckedCastKernel<D>, D: TensorElement>(
+    source: &Tensor,
+) -> Result<Allocation> {
+    let len = source.numel();
+    let bytes = [
+        family::output_bytes(len, size_of::<D>())?,
+        family::output_bytes(len, 1)?,
+    ];
+    let metadata: Vec<u64> = if source.layout().is_contiguous() {
+        Vec::new()
+    } else {
+        source
+            .layout()
+            .dims()
+            .chain(source.layout().strides())
+            .map(|n| n as u64)
+            .collect()
+    };
+    let [output, status] = family::launch_pair(
+        family::Family::Data,
+        source,
+        bytes,
+        &metadata,
+        <S as CheckedCastKernel<D>>::KERNEL,
+        |input, [value, status], axes| {
+            CheckedCastArgs::new(
+                input as *const S,
+                value as *mut D,
+                status as *mut u8,
+                len,
+                axes as *const u64,
+                metadata.len() / 2,
+            )
+        },
+    )?;
+    // The one-pass kernel initialized every flag and output, even on failure.
+    // Keep numerical output private until its status readback succeeds.
+    let flags = Tensor::from_storage(
+        // SAFETY: the checked cast entry sets one status byte per logical element across this len-byte
+        // allocation, inline on CPU or enqueued on the source owner's stream before this readback.
+        unsafe { Storage::initialized(DType::U8, status) },
+        DynLayout::contiguous(&[len])?,
+        0,
+    )?;
+    let flags = flags.to_device(&crate::Device::Cpu).await?;
+    if let Some((index, &code)) = flags.as_slice::<u8>()?.iter().enumerate().find(|(_, code)| **code != 0) {
+        if matches!(D::DTYPE, DType::DECIMAL128 | DType::DECIMAL512) {
+            anyhow::ensure!(
+                code == 1,
+                "checked decimal conversion returned invalid status {code} at logical element {index}"
+            );
+            return Err(TensorError::DecimalCast {
+                from: S::DTYPE,
+                to: D::DTYPE,
+                index,
+                reason: clumsy_compute::DecimalCastError::NonFinite,
+            }
+            .into());
+        }
+        let reason = match code {
+            1 => clumsy_compute::ExpansionCastError::NonFinite,
+            2 => clumsy_compute::ExpansionCastError::Overflow,
+            _ => anyhow::bail!("checked to_dtype returned invalid status {code} at logical element {index}"),
+        };
+        return Err(TensorError::ExpansionCast {
+            from: S::DTYPE,
+            to: D::DTYPE,
+            index,
+            reason,
+        }
+        .into());
+    }
+    Ok(output)
+}

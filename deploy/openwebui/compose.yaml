@@ -1,0 +1,70 @@
+name: clumsy-webui-local-admin
+services:
+  openwebui:
+    # The full client supplies Chroma for document search; Clumsy embeds the text.
+    image: ghcr.io/open-webui/open-webui:v0.13.4@sha256:d5168bfbc28609eff5bea1b438dd864cf64d185cf6582c02244865e18385b901
+    # On Linux the UI can reach a loopback-only server or SSH forward on this host.
+    network_mode: host
+    environment:
+      HOST: 127.0.0.1
+      PORT: "${OPENWEBUI_PORT:-8080}"
+      # Opt in to login with WEBUI_AUTH=true on a separate account-mode volume.
+      WEBUI_AUTH: "${WEBUI_AUTH:-false}"
+      WEBUI_SECRET_KEY_FILE: /app/backend/data/.webui_secret_key
+      ENABLE_OLLAMA_API: "false"
+      OFFLINE_MODE: "true"
+      BYPASS_EMBEDDING_AND_RETRIEVAL: "false"
+      ENABLE_OPENAI_API: "true"
+      OPENAI_API_BASE_URLS: &clumsy_api "${CLUMSY_API_BASE_URL:-http://127.0.0.1:8000/v1}"
+      OPENAI_API_KEYS: &clumsy_key "${CLUMSY_INFERENCE_API_KEY:-}"
+      OPENAI_API_CONFIGS: '{"0":{"enable":true,"auth_type":"bearer","provider":"llama.cpp","api_type":"responses"}}'
+      ENABLE_RESPONSES_API_STATEFUL: "false"
+      DEFAULT_MODEL_PARAMS: '{"function_calling":"legacy"}'
+      DEFAULT_MODEL_METADATA: '{"capabilities":{"builtin_tools":false,"vision":false}}'
+      AUDIO_STT_ENGINE: openai
+      AUDIO_STT_OPENAI_API_BASE_URL: *clumsy_api
+      AUDIO_STT_OPENAI_API_KEY: *clumsy_key
+      AUDIO_STT_OPENAI_API_REQUEST_FORMAT: multipart
+      AUDIO_STT_MODEL: "${AUDIO_STT_MODEL:-whisper}"
+      AUDIO_STT_ALLOWED_EXTENSIONS: wav,webm
+      # Forward the original WAV/WebM; Clumsy decodes it, not pydub.
+      BYPASS_PYDUB_PREPROCESSING: "true"
+      AUDIO_TTS_ENGINE: openai
+      AUDIO_TTS_OPENAI_API_BASE_URL: *clumsy_api
+      AUDIO_TTS_OPENAI_API_KEY: *clumsy_key
+      AUDIO_TTS_MODEL: "${AUDIO_TTS_MODEL:-qwen3-tts}"
+      AUDIO_TTS_VOICE: "${AUDIO_TTS_VOICE:-ryan}"
+      AUDIO_TTS_OPENAI_PARAMS: '{"response_format":"wav"}'
+      AUDIO_TTS_SPLIT_ON: punctuation
+      ENABLE_IMAGE_GENERATION: "true"
+      ENABLE_IMAGE_EDIT: "true"
+      ENABLE_IMAGE_PROMPT_GENERATION: "false"
+      IMAGE_GENERATION_ENGINE: openai
+      IMAGE_EDIT_ENGINE: openai
+      IMAGES_OPENAI_API_BASE_URL: *clumsy_api
+      IMAGES_EDIT_OPENAI_API_BASE_URL: *clumsy_api
+      IMAGES_OPENAI_API_KEY: *clumsy_key
+      IMAGES_EDIT_OPENAI_API_KEY: *clumsy_key
+      IMAGE_GENERATION_MODEL: &image_model "${CLUMSY_IMAGE_MODEL:-qwen-image-2.1}"
+      IMAGE_EDIT_MODEL: *image_model
+      IMAGE_SIZE: 512x512
+      IMAGE_EDIT_SIZE: 512x512
+      IMAGE_STEPS: "40"
+      IMAGES_OPENAI_PARAMS: '{"steps":40}'
+      RAG_EMBEDDING_ENGINE: openai
+      RAG_OPENAI_API_BASE_URL: *clumsy_api
+      RAG_OPENAI_API_KEY: *clumsy_key
+      RAG_EMBEDDING_MODEL: "${RAG_EMBEDDING_MODEL:-qwen3-embedding-0.6b}"
+      RAG_EMBEDDING_QUERY_PREFIX: "Instruct: Given a question, retrieve relevant passages that answer the question\nQuery: "
+      RAG_EMBEDDING_CONTENT_PREFIX: ""
+      RAG_EMBEDDING_BATCH_SIZE: "1"
+      RAG_EMBEDDING_CONCURRENT_REQUESTS: "1"
+      RAG_FULL_CONTEXT: "false"
+      RAG_FULL_TEXT_CHAR_THRESHOLD: "0"
+      ENABLE_RAG_HYBRID_SEARCH: "false"
+      RAG_RERANKING_MODEL: ""
+    volumes:
+      - data:/app/backend/data
+
+volumes:
+  data:

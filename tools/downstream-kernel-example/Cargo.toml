@@ -1,0 +1,70 @@
+[package]
+name = "downstream-kernel-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+default-run = "downstream-kernel-example"
+
+[workspace]
+members = ["kernels"]
+resolver = "3"
+
+[workspace.dependencies]
+anyhow = "1"
+clumsy-compute = { version = "0.1.0", default-features = false }
+clumsy-gpu-driver = { version = "0.1.0", default-features = false }
+clumsy-kernels = { version = "0.1.0", default-features = false }
+clumsy-kernels-artifact = "0.1.0"
+clumsy-runtime = { version = "0.1.0", default-features = false }
+clumsy-tensor = { version = "0.1.0", default-features = false }
+# Keep the host library and CUDA artifact distinct in TOML but identical in
+# Cargo's normalized artifact environment variables (INDEPENDENT_KERNEL).
+independent_kernel = { package = "external-kernel", path = "kernels" }
+independent-kernel = { package = "external-kernel", path = "kernels", artifact = "cdylib", target = "nvptx64-nvidia-cuda" }
+
+# This workspace owns resolution for both the host and the device crate.
+# Apply checkout sources to transitive dependencies as well as direct ones.
+[patch.crates-io]
+clumsy-compute = { path = "../../clumsy-compute" }
+clumsy-compute-macros = { path = "../../clumsy-compute-macros" }
+clumsy-gpu-driver = { path = "../../clumsy-gpu-driver" }
+clumsy-gpu-intrinsics = { path = "../../clumsy-gpu-intrinsics" }
+clumsy-kernels = { path = "../../clumsy-kernels" }
+clumsy-kernels-artifact = { path = "../../clumsy-kernels/artifact" }
+clumsy-kernels-binary = { path = "../../clumsy-kernels/binary" }
+clumsy-kernels-builtin = { path = "../../clumsy-kernels/builtin" }
+clumsy-kernels-conv = { path = "../../clumsy-kernels/conv" }
+clumsy-kernels-data = { path = "../../clumsy-kernels/data" }
+clumsy-kernels-ggml = { path = "../../clumsy-kernels/ggml" }
+clumsy-kernels-indexing = { path = "../../clumsy-kernels/indexing" }
+clumsy-kernels-nn = { path = "../../clumsy-kernels/nn" }
+clumsy-kernels-optim = { path = "../../clumsy-kernels/optim" }
+clumsy-kernels-reduce = { path = "../../clumsy-kernels/reduce" }
+clumsy-kernels-ternary = { path = "../../clumsy-kernels/ternary" }
+clumsy-kernels-transformer = { path = "../../clumsy-kernels/transformer" }
+clumsy-kernels-unary = { path = "../../clumsy-kernels/unary" }
+clumsy-runtime = { path = "../../clumsy-runtime" }
+clumsy-rustflags = { path = "../../clumsy-rustflags" }
+clumsy-simd = { path = "../../clumsy-simd" }
+clumsy-tensor = { path = "../../clumsy-tensor" }
+cudaforge = { path = "../../vendor/cudaforge" }
+tblgen = { path = "../../vendor/tblgen" }
+
+[dependencies]
+anyhow.workspace = true
+clumsy-compute = { workspace = true, features = ["std"] }
+clumsy-gpu-driver.workspace = true
+clumsy-kernels.workspace = true
+clumsy-runtime.workspace = true
+clumsy-tensor.workspace = true
+independent_kernel = { workspace = true, features = ["std"] }
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+independent-kernel = { workspace = true, optional = true }
+
+[features]
+default = []
+cuda = ["clumsy-tensor/cuda", "dep:independent-kernel"]
+hip = ["clumsy-tensor/hip", "clumsy-kernels-artifact/hsaco"]

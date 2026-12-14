@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+build="$root/target/libtorch-kernel-baseline"
+if [[ ${1-} == build ]]; then
+    : "${LIBTORCH:?set LIBTORCH to the existing LibTorch or torch-package directory}"
+    cuda=${CUDA_HOME:-/usr/local/cuda}
+    cudart=${CUDART_LIBRARY:-"$cuda/lib64/libcudart.so"}
+    if [[ -z ${CUDART_LIBRARY-} && -f "$LIBTORCH/../nvidia/cu13/lib/libcudart.so.13" ]]; then
+        cudart="$LIBTORCH/../nvidia/cu13/lib/libcudart.so.13"
+    fi
+    test -f "$LIBTORCH/lib/libtorch_cuda.so"
+    test -f "$cudart"
+    mkdir -p "$build"
+    "${CXX:-c++}" -std=c++20 -O2 -g0 -fPIC -shared -Wall -Wextra \
+        -isystem "$LIBTORCH/include" -isystem "$LIBTORCH/include/torch/csrc/api/include" \
+        -isystem "$cuda/include" "$root/tools/libtorch-baseline/bridge.cpp" \
+        -L "$LIBTORCH/lib" -Wl,-rpath,"$LIBTORCH/lib" -Wl,-rpath,"$(dirname -- "$cudart")" \
+        -Wl,-z,defs -Wl,--no-as-needed -ltorch -ltorch_cpu -ltorch_cuda -Wl,--as-needed \
+        -lc10_cuda -lc10 "$cudart" -o "$build/libtorch-baseline.so"
+    cd "$root"
+    cargo build --locked -p clumsy-tensor-benchmark --bin libtorch-kernel-baseline
+    exit
+fi
+binary="$root/target/debug/libtorch-kernel-baseline"
+if [[ ! -x "$binary" ]]; then
+    printf '%s\n' 'Build first: LIBTORCH=/path/to/libtorch tools/libtorch-kernel-baseline build' >&2
+    exit 1
+fi
+export LIBTORCH_BASELINE_LIBRARY="$build/libtorch-baseline.so"
+exec "$binary" "$@"

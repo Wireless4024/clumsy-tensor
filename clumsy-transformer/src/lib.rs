@@ -1,0 +1,91 @@
+//! Architecture-specific transformer models over [`clumsy_nn`].
+//!
+//! Model configuration, checkpoint name mapping and per-request inference state
+//! belong here; tensor operations, weight loading and device ownership remain
+//! with the existing tensor and neural-network layers.
+//!
+//! [`AutoTransformerModel`] selects a supported architecture from a local HF-style
+//! directory. [`TransformerModel`] shares full-sequence inference/training forward;
+//! cached requests retain each concrete model's state. Model weights remain BF16.
+//!
+//! Concrete models live under [`gemma`], [`qwen`] and [`smollm`].
+
+mod audio;
+pub mod catalog;
+pub mod chat;
+pub mod decoder;
+pub mod denoising;
+mod draft_layer;
+pub mod dspark;
+pub mod gated_mlp;
+pub mod gemma;
+pub mod grouped_attention;
+pub mod image;
+pub mod input;
+mod mlp;
+mod model;
+pub mod pretrained;
+pub mod progress;
+pub mod qwen;
+pub mod rotary;
+pub mod smollm;
+pub mod text_config;
+pub mod training;
+mod vision;
+mod weights;
+pub mod whisper;
+pub use clumsy_nn::{
+    SamplingHints,
+    U24,
+};
+pub use image::{
+    EncodedImage,
+    ImageAssets,
+    ImageInput,
+    ImageLoadOptions,
+    ImagePromptPlan,
+    ImageRequestLimits,
+};
+pub use input::{
+    ImageFeatures,
+    PreparedInput,
+    PreparedLaneInput,
+    PreparedPrompt,
+};
+pub use model::{
+    ArchiveConfig,
+    AutoGenerator,
+    AutoSession,
+    AutoTransformerModel,
+    DraftOptions,
+    Drafter,
+    EncodingFormat,
+    EncodingFormatDescription,
+    EncodingOptions,
+    EncodingPreset,
+    EncodingPresetDescription,
+    EncodingRole,
+    Logits,
+    ModelCapabilities,
+    ModelLoadOptions,
+    ProjectionEncoding,
+    TransformerConfig,
+    TransformerModel,
+    UnsupportedArchiveFormat,
+    WeightSource,
+    WeightStreaming,
+    causal_lm_loss,
+};
+pub use pretrained::{
+    AdapterSource,
+    HubRuntime,
+    ModelLoadPlan,
+    PreparedSource,
+    PretrainedOptions,
+    PretrainedSource,
+    open_archive,
+};
+
+#[cfg(test)]
+#[path = "../tests/support/numerics.rs"]
+mod test_numerics;

@@ -1,0 +1,23 @@
+[package]
+name = "clumsy-kernel-images"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Build-only root for standalone AMD and NVIDIA kernel images"
+
+[target.'cfg(any(target_arch = "amdgpu", target_arch = "nvptx64"))'.dependencies]
+image-unary = { workspace = true, optional = true }
+image-binary = { workspace = true, optional = true }
+image-ternary = { workspace = true, optional = true }
+image-data = { workspace = true, optional = true }
+image-nn = { workspace = true, optional = true }
+image-transformer = { workspace = true, optional = true }
+image-ggml = { workspace = true, optional = true }
+image-optim = { workspace = true, optional = true }
+image-reduce = { workspace = true, optional = true }
+image-indexing = { workspace = true, optional = true }
+image-conv = { workspace = true, optional = true }
+
+[lints]
+workspace = true

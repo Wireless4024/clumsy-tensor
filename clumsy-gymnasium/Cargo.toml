@@ -1,0 +1,28 @@
+[package]
+name = "clumsy-gymnasium"
+version.workspace = true
+edition.workspace = true
+license = "(MIT OR Apache-2.0) AND MIT"
+publish.workspace = true
+description = "Typed environments, task rewards, and parallel CPU simulation"
+readme = "README.md"
+
+[dependencies]
+anyhow.workspace = true
+clumsy-compute = { workspace = true, features = ["rand"] }
+clumsy-nn.workspace = true
+kanal.workspace = true
+rayon.workspace = true
+serde = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+clumsy-tensor.workspace = true
+clumsy-runtime.workspace = true
+rand.workspace = true
+
+[features]
+default = []
+fast-cpu-compile = ["clumsy-nn/fast-cpu-compile"]
+
+[lints]
+workspace = true

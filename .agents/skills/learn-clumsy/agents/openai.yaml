@@ -1,0 +1,4 @@
+interface:
+  display_name: "Learn Clumsy's Tensor"
+  short_description: "Find the right component and run a first example"
+  default_prompt: "Use $learn-clumsy to explain the project layers and help me run a small CPU example."

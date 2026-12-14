@@ -1,0 +1,4267 @@
+{
+ "python": "3.12.3",
+ "packages": {
+  "torch": "2.13.0+cu130",
+  "transformers": "5.20.1"
+ },
+ "geometry": {
+  "smollm3": {
+   "hidden_size": 64,
+   "intermediate_size": 96,
+   "num_hidden_layers": 2,
+   "num_attention_heads": 4,
+   "num_key_value_heads": 2,
+   "head_dim": 16,
+   "max_position_embeddings": 128,
+   "vocab_size": 64
+  },
+  "qwen3_5_text": {
+   "hidden_size": 64,
+   "intermediate_size": 96,
+   "num_hidden_layers": 2,
+   "num_attention_heads": 4,
+   "num_key_value_heads": 2,
+   "head_dim": 16,
+   "max_position_embeddings": 128,
+   "vocab_size": 64
+  },
+  "qwen3_vl_text": {
+   "hidden_size": 64,
+   "intermediate_size": 96,
+   "num_hidden_layers": 2,
+   "num_attention_heads": 4,
+   "num_key_value_heads": 2,
+   "head_dim": 16,
+   "max_position_embeddings": 128,
+   "vocab_size": 64
+  },
+  "qwen3": {
+   "hidden_size": 64,
+   "intermediate_size": 96,
+   "num_hidden_layers": 2,
+   "num_attention_heads": 4,
+   "num_key_value_heads": 2,
+   "head_dim": 16,
+   "max_position_embeddings": 128,
+   "vocab_size": 64
+  },
+  "qwen3_asr": {
+   "hidden_size": 64,
+   "intermediate_size": 96,
+   "num_hidden_layers": 2,
+   "num_attention_heads": 4,
+   "num_key_value_heads": 2,
+   "head_dim": 16,
+   "max_position_embeddings": 128,
+   "vocab_size": 64,
+   "nested": "text_config"
+  },
+  "qwen3_vl_vision": {
+   "hidden_size": 64,
+   "num_heads": 4,
+   "num_attention_heads": 4,
+   "depth": 2,
+   "num_hidden_layers": 2,
+   "intermediate_size": 96
+  },
+  "qwen3_5_vision": {
+   "hidden_size": 64,
+   "num_heads": 4,
+   "num_attention_heads": 4,
+   "depth": 2,
+   "num_hidden_layers": 2,
+   "intermediate_size": 96
+  },
+  "gemma4_vision": {
+   "hidden_size": 64,
+   "num_heads": 4,
+   "num_attention_heads": 4,
+   "depth": 2,
+   "num_hidden_layers": 2,
+   "intermediate_size": 96,
+   "head_dim": 16
+  },
+  "gemma4_text": {
+   "hidden_size": 64,
+   "intermediate_size": 96,
+   "num_hidden_layers": 6,
+   "num_attention_heads": 4,
+   "num_key_value_heads": 2,
+   "head_dim": 16,
+   "max_position_embeddings": 128,
+   "vocab_size": 64,
+   "global_head_dim": 32
+  }
+ },
+ "probes": {
+  "smollm3": {
+   "none": {
+    "members": {},
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 2000000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 2000000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 2000000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1042742155,
+     1020909152,
+     999167758,
+     976837921,
+     955371790,
+     933083947,
+     911066293
+    ],
+    "attention_scaling": 1.0,
+    "warnings": [
+     "Model config: pad_token_id must be `None` or an integer within the vocabulary (between 0 and 63), got 128004. This may result in unexpected behavior.",
+     "Model config: bos_token_id must be `None` or an integer within the vocabulary (between 0 and 63), got 128000. This may result in unexpected behavior.",
+     "Model config: eos_token_id must be `None` or an integer within the vocabulary (between 0 and 63), got 128001. This may result in unexpected behavior."
+    ]
+   },
+   "stock": {
+    "members": {
+     "rope_theta": 10000.0,
+     "rope_scaling": null
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1023510243,
+     1008981770,
+     995049016,
+     981668463,
+     967166816
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "object_base_fills_rule": {
+    "members": {
+     "rope_theta": 7,
+     "rope_parameters": {
+      "rope_type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "default",
+     "rope_theta": 7
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "default",
+      "rope_theta": 7
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "default",
+     "rope_theta": 7
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1061730751,
+     1058890434,
+     1056362163,
+     1052869776,
+     1050131449,
+     1047392743,
+     1044025762
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "rule_base_wins": {
+    "members": {
+     "rope_theta": 999,
+     "rope_parameters": {
+      "rope_theta": 7
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 7,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 7,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 7,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1061730751,
+     1058890434,
+     1056362163,
+     1052869776,
+     1050131449,
+     1047392743,
+     1044025762
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "scaling_replaces_keeps_object_base": {
+    "members": {
+     "rope_theta": 7,
+     "rope_parameters": {
+      "rope_theta": 9
+     },
+     "rope_scaling": {
+      "type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "default",
+     "rope_theta": 7,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "default",
+      "rope_theta": 7,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "default",
+     "rope_theta": 7,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1061730751,
+     1058890434,
+     1056362163,
+     1052869776,
+     1050131449,
+     1047392743,
+     1044025762
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "scaling_replaces_class_base": {
+    "members": {
+     "rope_parameters": {
+      "rope_theta": 7
+     },
+     "rope_scaling": {
+      "type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "default",
+     "rope_theta": 2000000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "default",
+      "rope_theta": 2000000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "default",
+     "rope_theta": 2000000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1042742155,
+     1020909152,
+     999167758,
+     976837921,
+     955371790,
+     933083947,
+     911066293
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "empty_scaling": {
+    "members": {
+     "rope_parameters": {
+      "rope_theta": 9
+     },
+     "rope_scaling": {}
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 9,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 9,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 9,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1061323927,
+     1058262330,
+     1054907430,
+     1051372203,
+     1048686011,
+     1044713891,
+     1041612143
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "false_scaling": {
+    "members": {
+     "rope_parameters": {
+      "rope_theta": 9
+     },
+     "rope_scaling": false
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 9,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 9,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 9,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1061323927,
+     1058262330,
+     1054907430,
+     1051372203,
+     1048686011,
+     1044713891,
+     1041612143
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "rope_type_beats_type_in_scaling": {
+    "members": {
+     "rope_scaling": {
+      "type": "yarn",
+      "rope_type": "default",
+      "factor": 8
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "yarn",
+     "rope_type": "default",
+     "factor": 8,
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "yarn",
+      "rope_type": "default",
+      "factor": 8,
+      "rope_theta": 2000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "yarn",
+     "rope_type": "default",
+     "factor": 8,
+     "rope_theta": 2000000.0
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1042742155,
+     1020909152,
+     999167758,
+     976837921,
+     955371790,
+     933083947,
+     911066293
+    ],
+    "attention_scaling": 1.0,
+    "warnings": [
+     "Unrecognized keys in `rope_parameters` for 'rope_type'='default': {'factor'}"
+    ]
+   },
+   "rope_type_beats_type": {
+    "members": {
+     "rope_parameters": {
+      "type": "yarn",
+      "rope_type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "yarn",
+     "rope_type": "default",
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "yarn",
+      "rope_type": "default",
+      "rope_theta": 2000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "yarn",
+     "rope_type": "default",
+     "rope_theta": 2000000.0
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1042742155,
+     1020909152,
+     999167758,
+     976837921,
+     955371790,
+     933083947,
+     911066293
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "yarn": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "rope_theta": 10000.0
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 32,
+     "rope_theta": 10000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "rope_theta": 10000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 32,
+     "rope_theta": 10000.0
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1045062338,
+     1020054733,
+     1006733027,
+     992204554,
+     978271800,
+     964891247,
+     950389600
+    ],
+    "attention_scaling": 1.138629436111989,
+    "warnings": []
+   },
+   "yarn_legacy_trained_from_limit": {
+    "members": {
+     "rope_scaling": {
+      "type": "yarn",
+      "factor": 8
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "yarn",
+     "factor": 8,
+     "rope_theta": 2000000.0,
+     "rope_type": "yarn",
+     "original_max_position_embeddings": 128
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "yarn",
+      "factor": 8,
+      "rope_theta": 2000000.0,
+      "rope_type": "yarn",
+      "original_max_position_embeddings": 128
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "yarn",
+     "factor": 8,
+     "rope_theta": 2000000.0,
+     "rope_type": "yarn",
+     "original_max_position_embeddings": 128
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1035721468,
+     995743328,
+     974001934,
+     951672097,
+     930205966,
+     907918123,
+     885900469
+    ],
+    "attention_scaling": 1.2079441541679836,
+    "warnings": []
+   },
+   "yarn_object_trained_overrides": {
+    "members": {
+     "original_max_position_embeddings": 16,
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 8,
+      "original_max_position_embeddings": 64
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 8,
+     "original_max_position_embeddings": 64,
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 8,
+      "original_max_position_embeddings": 64,
+      "rope_theta": 2000000.0
+     },
+     "original_max_position_embeddings": 16
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 8,
+     "original_max_position_embeddings": 16,
+     "rope_theta": 2000000.0
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1017576331,
+     995743328,
+     974001934,
+     951672097,
+     930205966,
+     907918123,
+     885900469
+    ],
+    "attention_scaling": 1.2079441541679836,
+    "warnings": [
+     "The explicitly set RoPE scaling factor (config.rope_parameters['factor'] = 8) does not match the ratio implicitly set by other parameters (implicit factor = post-yarn context length / pre-yarn context length = config.max_position_embeddings / config.rope_parameters['original_max_position_embeddings'] = 2.0). Using the explicit factor (8) in YaRN. This may cause unexpected behaviour in model usage, please correct the 'original_max_position_embeddings' fields in the model config."
+    ]
+   },
+   "yarn_without_factor": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn"
+     }
+    },
+    "config": {
+     "error": "KeyError",
+     "message": "\"Missing required keys in `rope_parameters` for 'rope_type'='yarn': {'factor'}\""
+    },
+    "warnings": []
+   },
+   "yarn_null_factor": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": null,
+      "original_max_position_embeddings": 32
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": null,
+     "original_max_position_embeddings": 32,
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": null,
+      "original_max_position_embeddings": 32,
+      "rope_theta": 2000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": null,
+     "original_max_position_embeddings": 32,
+     "rope_theta": 2000000.0
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1025964939,
+     1004131936,
+     982390542,
+     960060705,
+     938594574,
+     916306731,
+     894289077
+    ],
+    "attention_scaling": 1.138629436111989,
+    "warnings": [
+     "`rope_parameters`'s factor field must be a float or int >= 1, got None",
+     "The explicitly set RoPE scaling factor (config.rope_parameters['factor'] = None) does not match the ratio implicitly set by other parameters (implicit factor = post-yarn context length / pre-yarn context length = config.max_position_embeddings / config.rope_parameters['original_max_position_embeddings'] = 4.0). Using the explicit factor (None) in YaRN. This may cause unexpected behaviour in model usage, please correct the 'original_max_position_embeddings' fields in the model config."
+    ]
+   },
+   "yarn_small_factor": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 0.5,
+      "original_max_position_embeddings": 32
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 0.5,
+     "original_max_position_embeddings": 32,
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 0.5,
+      "original_max_position_embeddings": 32,
+      "rope_theta": 2000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 0.5,
+     "original_max_position_embeddings": 32,
+     "rope_theta": 2000000.0
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1051130763,
+     1029297760,
+     1007556366,
+     985226529,
+     963760398,
+     941472555,
+     919454901
+    ],
+    "attention_scaling": 1.0,
+    "warnings": [
+     "`rope_parameters`'s factor field must be a float or int >= 1, got 0.5",
+     "The explicitly set RoPE scaling factor (config.rope_parameters['factor'] = 0.5) does not match the ratio implicitly set by other parameters (implicit factor = post-yarn context length / pre-yarn context length = config.max_position_embeddings / config.rope_parameters['original_max_position_embeddings'] = 4.0). Using the explicit factor (0.5) in YaRN. This may cause unexpected behaviour in model usage, please correct the 'original_max_position_embeddings' fields in the model config."
+    ]
+   },
+   "yarn_unit_base": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "rope_theta": 1
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 32,
+     "rope_theta": 1
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "rope_theta": 1
+     }
+    },
+    "build": {
+     "error": "ZeroDivisionError",
+     "message": "float division by zero"
+    },
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 32,
+     "rope_theta": 1
+    },
+    "warnings": []
+   },
+   "yarn_wide": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 2048,
+     "rope_theta": 10000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 2048,
+     "rope_theta": 10000.0
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1020427056,
+     1003277516,
+     984962673,
+     964891247,
+     950389600
+    ],
+    "attention_scaling": 1.138629436111989,
+    "warnings": [
+     "The explicitly set RoPE scaling factor (config.rope_parameters['factor'] = 4) does not match the ratio implicitly set by other parameters (implicit factor = post-yarn context length / pre-yarn context length = config.max_position_embeddings / config.rope_parameters['original_max_position_embeddings'] = 0.0625). Using the explicit factor (4) in YaRN. This may cause unexpected behaviour in model usage, please correct the 'original_max_position_embeddings' fields in the model config."
+    ]
+   },
+   "yarn_null_truncate": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0,
+      "truncate": null
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 2048,
+     "rope_theta": 10000.0,
+     "truncate": null
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0,
+      "truncate": null
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 2048,
+     "rope_theta": 10000.0,
+     "truncate": null
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1019448174,
+     1000715508,
+     978627784,
+     964891247,
+     950389600
+    ],
+    "attention_scaling": 1.138629436111989,
+    "warnings": []
+   },
+   "yarn_false_truncate": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0,
+      "truncate": false
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 2048,
+     "rope_theta": 10000.0,
+     "truncate": false
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0,
+      "truncate": false
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 2048,
+     "rope_theta": 10000.0,
+     "truncate": false
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1019448174,
+     1000715508,
+     978627784,
+     964891247,
+     950389600
+    ],
+    "attention_scaling": 1.138629436111989,
+    "warnings": []
+   },
+   "yarn_true_truncate": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0,
+      "truncate": true
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 2048,
+     "rope_theta": 10000.0,
+     "truncate": true
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0,
+      "truncate": true
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 2048,
+     "rope_theta": 10000.0,
+     "truncate": true
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1020427056,
+     1003277516,
+     984962673,
+     964891247,
+     950389600
+    ],
+    "attention_scaling": 1.138629436111989,
+    "warnings": []
+   },
+   "yarn_zero_beta_fast": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "beta_fast": 0
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 32,
+     "beta_fast": 0,
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "beta_fast": 0,
+      "rope_theta": 2000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 32,
+     "beta_fast": 0,
+     "rope_theta": 2000000.0
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1025964939,
+     1004131936,
+     982390542,
+     960060705,
+     938594574,
+     916306731,
+     894289077
+    ],
+    "attention_scaling": 1.138629436111989,
+    "warnings": []
+   },
+   "yarn_mscale": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "mscale": 1,
+      "mscale_all_dim": 0
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 32,
+     "mscale": 1,
+     "mscale_all_dim": 0,
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "mscale": 1,
+      "mscale_all_dim": 0,
+      "rope_theta": 2000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 32,
+     "mscale": 1,
+     "mscale_all_dim": 0,
+     "rope_theta": 2000000.0
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1025964939,
+     1004131936,
+     982390542,
+     960060705,
+     938594574,
+     916306731,
+     894289077
+    ],
+    "attention_scaling": 1.138629436111989,
+    "warnings": []
+   },
+   "yarn_attention_factor": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "attention_factor": 2.5
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 32,
+     "attention_factor": 2.5,
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "attention_factor": 2.5,
+      "rope_theta": 2000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 32,
+     "attention_factor": 2.5,
+     "rope_theta": 2000000.0
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1025964939,
+     1004131936,
+     982390542,
+     960060705,
+     938594574,
+     916306731,
+     894289077
+    ],
+    "attention_scaling": 2.5,
+    "warnings": []
+   },
+   "yarn_partial": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 2,
+      "original_max_position_embeddings": 32,
+      "partial_rotary_factor": 0.5
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 2,
+     "original_max_position_embeddings": 32,
+     "partial_rotary_factor": 0.5,
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 2,
+      "original_max_position_embeddings": 32,
+      "partial_rotary_factor": 0.5,
+      "rope_theta": 2000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 2,
+     "original_max_position_embeddings": 32,
+     "partial_rotary_factor": 0.5,
+     "rope_theta": 2000000.0
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1012520544,
+     968449313,
+     924695339
+    ],
+    "attention_scaling": 1.0693147180559945,
+    "warnings": [
+     "The explicitly set RoPE scaling factor (config.rope_parameters['factor'] = 2) does not match the ratio implicitly set by other parameters (implicit factor = post-yarn context length / pre-yarn context length = config.max_position_embeddings / config.rope_parameters['original_max_position_embeddings'] = 4.0). Using the explicit factor (2) in YaRN. This may cause unexpected behaviour in model usage, please correct the 'original_max_position_embeddings' fields in the model config."
+    ]
+   },
+   "rule_partial_ignored": {
+    "members": {
+     "rope_parameters": {
+      "partial_rotary_factor": 0.5
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "partial_rotary_factor": 0.5,
+     "rope_theta": 2000000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "partial_rotary_factor": 0.5,
+      "rope_theta": 2000000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "partial_rotary_factor": 0.5,
+     "rope_theta": 2000000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1042742155,
+     1020909152,
+     999167758,
+     976837921,
+     955371790,
+     933083947,
+     911066293
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "object_partial_ignored": {
+    "members": {
+     "partial_rotary_factor": 0.5
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 2000000.0,
+     "partial_rotary_factor": 0.5,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 2000000.0,
+      "partial_rotary_factor": 0.5,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 2000000.0,
+     "partial_rotary_factor": 0.5,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1042742155,
+     1020909152,
+     999167758,
+     976837921,
+     955371790,
+     933083947,
+     911066293
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "null_object_base": {
+    "members": {
+     "rope_theta": null
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": null,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": null,
+      "rope_type": "default"
+     }
+    },
+    "build": {
+     "error": "TypeError",
+     "message": "unsupported operand type(s) for ** or pow(): 'NoneType' and 'Tensor'"
+    },
+    "built_rope_parameters": {
+     "rope_theta": null,
+     "rope_type": "default"
+    },
+    "warnings": []
+   },
+   "null_rule_base": {
+    "members": {
+     "rope_parameters": {
+      "rope_theta": null
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": null,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": null,
+      "rope_type": "default"
+     }
+    },
+    "build": {
+     "error": "TypeError",
+     "message": "unsupported operand type(s) for ** or pow(): 'NoneType' and 'Tensor'"
+    },
+    "built_rope_parameters": {
+     "rope_theta": null,
+     "rope_type": "default"
+    },
+    "warnings": []
+   },
+   "unknown_kind": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "bogus"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "bogus",
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "bogus",
+      "rope_theta": 2000000.0
+     }
+    },
+    "build": {
+     "error": "KeyError",
+     "message": "'bogus'"
+    },
+    "built_rope_parameters": {
+     "rope_type": "bogus",
+     "rope_theta": 2000000.0
+    },
+    "warnings": [
+     "Missing validation function in 'RotaryEmbeddingConfigMixin' for 'rope_type'='bogus'"
+    ]
+   },
+   "linear": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "linear",
+      "factor": 2
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "linear",
+     "factor": 2,
+     "rope_theta": 2000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "linear",
+      "factor": 2,
+      "rope_theta": 2000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "linear",
+     "factor": 2,
+     "rope_theta": 2000000.0
+    },
+    "rope_type": "linear",
+    "inv_freq": [
+     1056964608,
+     1034353547,
+     1012520544,
+     990779150,
+     968449313,
+     946983182,
+     924695339,
+     902677685
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "llama3": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "llama3",
+      "factor": 8,
+      "original_max_position_embeddings": 32,
+      "low_freq_factor": 1,
+      "high_freq_factor": 4,
+      "rope_theta": 10000.0
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "llama3",
+     "factor": 8,
+     "original_max_position_embeddings": 32,
+     "low_freq_factor": 1,
+     "high_freq_factor": 4,
+     "rope_theta": 10000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "llama3",
+      "factor": 8,
+      "original_max_position_embeddings": 32,
+      "low_freq_factor": 1,
+      "high_freq_factor": 4,
+      "rope_theta": 10000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "llama3",
+     "factor": 8,
+     "original_max_position_embeddings": 32,
+     "low_freq_factor": 1,
+     "high_freq_factor": 4,
+     "rope_theta": 10000.0
+    },
+    "rope_type": "llama3",
+    "inv_freq": [
+     1065353216,
+     1036273600,
+     1011666125,
+     998344419,
+     983815946,
+     969883192,
+     956502639,
+     942000992
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "nested_in_flat_class": {
+    "members": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_theta": 7
+      }
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "full_attention": {
+      "rope_theta": 7,
+      "rope_type": "default"
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_theta": 7,
+       "rope_type": "default"
+      }
+     }
+    },
+    "build": {
+     "error": "KeyError",
+     "message": "'rope_type'"
+    },
+    "built_rope_parameters": {
+     "full_attention": {
+      "rope_theta": 7,
+      "rope_type": "default"
+     }
+    },
+    "warnings": []
+   }
+  },
+  "qwen3_5_text": {
+   "none": {
+    "members": {},
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 10000.0,
+     "partial_rotary_factor": 0.25,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 10000.0,
+      "partial_rotary_factor": 0.25,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 10000.0,
+     "partial_rotary_factor": 0.25,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1008981770
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     11,
+     11,
+     10
+    ],
+    "axes": [
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "null_object_partial": {
+    "members": {
+     "partial_rotary_factor": null
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1023510243,
+     1008981770,
+     995049016,
+     981668463,
+     967166816
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     11,
+     11,
+     10
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "object_partial": {
+    "members": {
+     "partial_rotary_factor": 0.5
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 10000.0,
+     "partial_rotary_factor": 0.5,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 10000.0,
+      "partial_rotary_factor": 0.5,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 10000.0,
+     "partial_rotary_factor": 0.5,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1036831949,
+     1008981770,
+     981668463
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     11,
+     11,
+     10
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0
+    ],
+    "warnings": []
+   },
+   "rule_partial_wins": {
+    "members": {
+     "partial_rotary_factor": 0.5,
+     "rope_parameters": {
+      "partial_rotary_factor": 0.75
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "partial_rotary_factor": 0.75,
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "partial_rotary_factor": 0.75,
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "partial_rotary_factor": 0.75,
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1046256949,
+     1027481237,
+     1008981770,
+     990720361,
+     972249692
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     11,
+     11,
+     10
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2
+    ],
+    "warnings": []
+   },
+   "sections_default": {
+    "members": {
+     "rope_parameters": {
+      "partial_rotary_factor": 1
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "partial_rotary_factor": 1,
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "partial_rotary_factor": 1,
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "partial_rotary_factor": 1,
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1023510243,
+     1008981770,
+     995049016,
+     981668463,
+     967166816
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     11,
+     11,
+     10
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "sections_3_2_3": {
+    "members": {
+     "rope_parameters": {
+      "partial_rotary_factor": 1,
+      "mrope_section": [
+       3,
+       2,
+       3
+      ]
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "partial_rotary_factor": 1,
+     "mrope_section": [
+      3,
+      2,
+      3
+     ],
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "partial_rotary_factor": 1,
+      "mrope_section": [
+       3,
+       2,
+       3
+      ],
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "partial_rotary_factor": 1,
+     "mrope_section": [
+      3,
+      2,
+      3
+     ],
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1023510243,
+     1008981770,
+     995049016,
+     981668463,
+     967166816
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     3,
+     2,
+     3
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     0
+    ],
+    "warnings": []
+   },
+   "sections_2_2_4": {
+    "members": {
+     "rope_parameters": {
+      "partial_rotary_factor": 1,
+      "mrope_section": [
+       2,
+       2,
+       4
+      ]
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "partial_rotary_factor": 1,
+     "mrope_section": [
+      2,
+      2,
+      4
+     ],
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "partial_rotary_factor": 1,
+      "mrope_section": [
+       2,
+       2,
+       4
+      ],
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "partial_rotary_factor": 1,
+     "mrope_section": [
+      2,
+      2,
+      4
+     ],
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1023510243,
+     1008981770,
+     995049016,
+     981668463,
+     967166816
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     2,
+     2,
+     4
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     0
+    ],
+    "warnings": []
+   },
+   "sections_24_20_20": {
+    "members": {
+     "rope_parameters": {
+      "partial_rotary_factor": 1,
+      "mrope_section": [
+       24,
+       20,
+       20
+      ]
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "partial_rotary_factor": 1,
+     "mrope_section": [
+      24,
+      20,
+      20
+     ],
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "partial_rotary_factor": 1,
+      "mrope_section": [
+       24,
+       20,
+       20
+      ],
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "partial_rotary_factor": 1,
+     "mrope_section": [
+      24,
+      20,
+      20
+     ],
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1023510243,
+     1008981770,
+     995049016,
+     981668463,
+     967166816
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     24,
+     20,
+     20
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "wide_head_sections": {
+    "members": {
+     "head_dim": 64,
+     "rope_parameters": {
+      "partial_rotary_factor": 0.5,
+      "mrope_section": [
+       3,
+       2,
+       3
+      ]
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "partial_rotary_factor": 0.5,
+     "mrope_section": [
+      3,
+      2,
+      3
+     ],
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "partial_rotary_factor": 0.5,
+      "mrope_section": [
+       3,
+       2,
+       3
+      ],
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "partial_rotary_factor": 0.5,
+     "mrope_section": [
+      3,
+      2,
+      3
+     ],
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1058010522,
+     1050798235,
+     1043732615,
+     1036831949,
+     1030116802,
+     1023510243,
+     1016180025,
+     1008981770,
+     1001931932,
+     995049016,
+     988353832,
+     981668463,
+     974350870,
+     967166816,
+     960132947
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     3,
+     2,
+     3
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     0,
+     2,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0,
+     0
+    ],
+    "warnings": []
+   },
+   "wide_head_default_sections": {
+    "members": {
+     "head_dim": 64,
+     "rope_parameters": {
+      "partial_rotary_factor": 0.25
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "partial_rotary_factor": 0.25,
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "partial_rotary_factor": 0.25,
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1023510243,
+     1008981770,
+     995049016,
+     981668463,
+     967166816
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     11,
+     11,
+     10
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "odd_rotated_width": {
+    "members": {
+     "head_dim": 6,
+     "rope_parameters": {
+      "partial_rotary_factor": 0.5
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "partial_rotary_factor": 0.5,
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "partial_rotary_factor": 0.5,
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "partial_rotary_factor": 0.5,
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     990720361
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     11,
+     11,
+     10
+    ],
+    "axes": [
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "yarn_partial": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 64,
+      "partial_rotary_factor": 0.5,
+      "rope_theta": 10000000.0
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 64,
+     "partial_rotary_factor": 0.5,
+     "rope_theta": 10000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 64,
+      "partial_rotary_factor": 0.5,
+      "rope_theta": 10000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "original_max_position_embeddings": 64,
+     "partial_rotary_factor": 0.5,
+     "rope_theta": 10000000.0
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     999402809,
+     950389600,
+     901558465
+    ],
+    "attention_scaling": 1.138629436111989,
+    "mrope_section": [
+     11,
+     11,
+     10
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0
+    ],
+    "warnings": [
+     "The explicitly set RoPE scaling factor (config.rope_parameters['factor'] = 4) does not match the ratio implicitly set by other parameters (implicit factor = post-yarn context length / pre-yarn context length = config.max_position_embeddings / config.rope_parameters['original_max_position_embeddings'] = 2.0). Using the explicit factor (4) in YaRN. This may cause unexpected behaviour in model usage, please correct the 'original_max_position_embeddings' fields in the model config."
+    ]
+   },
+   "yarn_class_partial": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "rope_theta": 10000.0,
+     "partial_rotary_factor": 0.25,
+     "original_max_position_embeddings": 128
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "rope_theta": 10000.0,
+      "partial_rotary_factor": 0.25,
+      "original_max_position_embeddings": 128
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 4,
+     "rope_theta": 10000.0,
+     "partial_rotary_factor": 0.25,
+     "original_max_position_embeddings": 128
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     992204554
+    ],
+    "attention_scaling": 1.138629436111989,
+    "mrope_section": [
+     11,
+     11,
+     10
+    ],
+    "axes": [
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "scaling_replaces": {
+    "members": {
+     "rope_parameters": {
+      "rope_theta": 5,
+      "mrope_section": [
+       2,
+       3,
+       3
+      ]
+     },
+     "rope_scaling": {
+      "type": "default",
+      "mrope_section": [
+       3,
+       2,
+       3
+      ]
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "default",
+     "mrope_section": [
+      3,
+      2,
+      3
+     ],
+     "rope_theta": 10000.0,
+     "partial_rotary_factor": 0.25,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "default",
+      "mrope_section": [
+       3,
+       2,
+       3
+      ],
+      "rope_theta": 10000.0,
+      "partial_rotary_factor": 0.25,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "default",
+     "mrope_section": [
+      3,
+      2,
+      3
+     ],
+     "rope_theta": 10000.0,
+     "partial_rotary_factor": 0.25,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1008981770
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     3,
+     2,
+     3
+    ],
+    "axes": [
+     0,
+     1
+    ],
+    "warnings": []
+   }
+  },
+  "qwen3_vl_text": {
+   "none": {
+    "members": {},
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 500000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 500000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 500000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1044812720,
+     1025116360,
+     1005516623,
+     985226529,
+     965724408,
+     945754308,
+     925697959
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     24,
+     20,
+     20
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "scaling_base_wins": {
+    "members": {
+     "rope_theta": 100,
+     "rope_scaling": {
+      "rope_theta": 50
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 50,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 50,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 50,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1058864419,
+     1052805882,
+     1047275048,
+     1041289411,
+     1035050194,
+     1029297760,
+     1023776265
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     24,
+     20,
+     20
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "scaling_takes_object_base": {
+    "members": {
+     "rope_theta": 100,
+     "rope_scaling": {
+      "type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "default",
+     "rope_theta": 100,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "default",
+      "rope_theta": 100,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "default",
+     "rope_theta": 100,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1058010522,
+     1050798235,
+     1043732615,
+     1036831949,
+     1030116802,
+     1023510243,
+     1016180025
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     24,
+     20,
+     20
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "legacy_stock": {
+    "members": {
+     "rope_scaling": {
+      "type": "default",
+      "mrope_section": [
+       2,
+       3,
+       3
+      ]
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "default",
+     "mrope_section": [
+      2,
+      3,
+      3
+     ],
+     "rope_theta": 500000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "default",
+      "mrope_section": [
+       2,
+       3,
+       3
+      ],
+      "rope_theta": 500000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "default",
+     "mrope_section": [
+      2,
+      3,
+      3
+     ],
+     "rope_theta": 500000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1044812720,
+     1025116360,
+     1005516623,
+     985226529,
+     965724408,
+     945754308,
+     925697959
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     2,
+     3,
+     3
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "scaling_replaces_with_yarn": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "default",
+      "rope_theta": 5
+     },
+     "rope_scaling": {
+      "rope_type": "yarn",
+      "factor": 2
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 2,
+     "rope_theta": 500000.0,
+     "original_max_position_embeddings": 128
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "yarn",
+      "factor": 2,
+      "rope_theta": 500000.0,
+      "original_max_position_embeddings": 128
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "yarn",
+     "factor": 2,
+     "rope_theta": 500000.0,
+     "original_max_position_embeddings": 128
+    },
+    "rope_type": "yarn",
+    "inv_freq": [
+     1065353216,
+     1041559236,
+     1016727752,
+     997128015,
+     976837921,
+     957335800,
+     937365700,
+     917309351
+    ],
+    "attention_scaling": 1.0693147180559945,
+    "mrope_section": [
+     24,
+     20,
+     20
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     1
+    ],
+    "warnings": []
+   },
+   "rule_partial_ignored": {
+    "members": {
+     "rope_parameters": {
+      "partial_rotary_factor": 0.5
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "partial_rotary_factor": 0.5,
+     "rope_theta": 500000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "partial_rotary_factor": 0.5,
+      "rope_theta": 500000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "partial_rotary_factor": 0.5,
+     "rope_theta": 500000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1044812720,
+     1025116360,
+     1005516623,
+     985226529,
+     965724408,
+     945754308,
+     925697959
+    ],
+    "attention_scaling": 1.0,
+    "mrope_section": [
+     24,
+     20,
+     20
+    ],
+    "axes": [
+     0,
+     1,
+     2,
+     0,
+     1,
+     2,
+     0,
+     1
+    ],
+    "warnings": []
+   }
+  },
+  "qwen3": {
+   "none": {
+    "members": {},
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1023510243,
+     1008981770,
+     995049016,
+     981668463,
+     967166816
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "object_base": {
+    "members": {
+     "rope_theta": 1000000.0
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 1000000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 1000000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 1000000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1043732615,
+     1023510243,
+     1001931932,
+     981668463,
+     960132947,
+     939827890,
+     918335681
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "saved_rule": {
+    "members": {
+     "rope_parameters": {
+      "rope_theta": 1000000.0,
+      "rope_type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 1000000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 1000000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 1000000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1043732615,
+     1023510243,
+     1001931932,
+     981668463,
+     960132947,
+     939827890,
+     918335681
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "three_bases": {
+    "members": {
+     "rope_theta": 100,
+     "rope_parameters": {
+      "rope_theta": 200
+     },
+     "rope_scaling": {
+      "type": "default",
+      "rope_theta": 300
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "default",
+     "rope_theta": 300,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "default",
+      "rope_theta": 300,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "default",
+     "rope_theta": 300,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1056635265,
+     1047923779,
+     1039218631,
+     1030519695,
+     1021826854,
+     1013139984,
+     1004458969
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "scaling_drops_rule_base": {
+    "members": {
+     "rope_theta": 100,
+     "rope_parameters": {
+      "rope_theta": 200
+     },
+     "rope_scaling": {
+      "type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "default",
+     "rope_theta": 100,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "default",
+      "rope_theta": 100,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "default",
+     "rope_theta": 100,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1058010522,
+     1050798235,
+     1043732615,
+     1036831949,
+     1030116802,
+     1023510243,
+     1016180025
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "stock_tts_talker": {
+    "members": {
+     "rope_theta": 1000000.0,
+     "rope_scaling": {
+      "interleaved": true,
+      "mrope_section": [
+       4,
+       2,
+       2
+      ],
+      "rope_type": "default",
+      "type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "interleaved": true,
+     "mrope_section": [
+      4,
+      2,
+      2
+     ],
+     "rope_type": "default",
+     "type": "default",
+     "rope_theta": 1000000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "interleaved": true,
+      "mrope_section": [
+       4,
+       2,
+       2
+      ],
+      "rope_type": "default",
+      "type": "default",
+      "rope_theta": 1000000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "interleaved": true,
+     "mrope_section": [
+      4,
+      2,
+      2
+     ],
+     "rope_type": "default",
+     "type": "default",
+     "rope_theta": 1000000.0
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1043732615,
+     1023510243,
+     1001931932,
+     981668463,
+     960132947,
+     939827890,
+     918335681
+    ],
+    "attention_scaling": 1.0,
+    "warnings": [
+     "Unrecognized keys in `rope_parameters` for 'rope_type'='default': {'interleaved', 'mrope_section'}"
+    ]
+   }
+  },
+  "qwen3_asr": {
+   "none": {
+    "members": {},
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1023510243,
+     1008981770,
+     995049016,
+     981668463,
+     967166816
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "null_object_base": {
+    "members": {
+     "rope_theta": null
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": null,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": null,
+      "rope_type": "default"
+     }
+    },
+    "build": {
+     "error": "TypeError",
+     "message": "unsupported operand type(s) for ** or pow(): 'NoneType' and 'Tensor'"
+    },
+    "built_rope_parameters": {
+     "rope_theta": null,
+     "rope_type": "default"
+    },
+    "warnings": []
+   },
+   "scaling_drops_rule_base": {
+    "members": {
+     "rope_theta": 100,
+     "rope_parameters": {
+      "rope_theta": 200
+     },
+     "rope_scaling": {
+      "type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "default",
+     "rope_theta": 100,
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "default",
+      "rope_theta": 100,
+      "rope_type": "default"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "default",
+     "rope_theta": 100,
+     "rope_type": "default"
+    },
+    "rope_type": "default",
+    "inv_freq": [
+     1065353216,
+     1058010522,
+     1050798235,
+     1043732615,
+     1036831949,
+     1030116802,
+     1023510243,
+     1016180025
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   }
+  },
+  "qwen3_vl_vision": {
+   "none": {
+    "members": {},
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "axial"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 10000.0,
+      "rope_type": "axial"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "axial"
+    },
+    "rope_type": "axial",
+    "inv_freq": [
+     1065353216,
+     1036831949,
+     1008981770,
+     981668463
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "default_named": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "axial",
+     "rope_theta": 10000.0
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "axial",
+      "rope_theta": 10000.0
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "axial",
+     "rope_theta": 10000.0
+    },
+    "rope_type": "axial",
+    "inv_freq": [
+     1065353216,
+     1036831949,
+     1008981770,
+     981668463
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "default_with_base": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "default",
+      "rope_theta": 50
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "axial",
+     "rope_theta": 50
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "axial",
+      "rope_theta": 50
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "axial",
+     "rope_theta": 50
+    },
+    "rope_type": "axial",
+    "inv_freq": [
+     1065353216,
+     1052805882,
+     1041289411,
+     1029297760
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "yarn": {
+    "members": {
+     "rope_parameters": {
+      "type": "yarn",
+      "factor": 2
+     }
+    },
+    "config": {
+     "error": "AttributeError",
+     "message": "'Qwen3VLVisionConfig' object has no attribute 'max_position_embeddings'"
+    },
+    "warnings": []
+   },
+   "scaling_base": {
+    "members": {
+     "rope_scaling": {
+      "rope_theta": 50
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 50,
+     "rope_type": "axial"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 50,
+      "rope_type": "axial"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 50,
+     "rope_type": "axial"
+    },
+    "rope_type": "axial",
+    "inv_freq": [
+     1065353216,
+     1052805882,
+     1041289411,
+     1029297760
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "scaling_takes_object_base": {
+    "members": {
+     "rope_theta": 50,
+     "rope_scaling": {
+      "type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "type": "default",
+     "rope_theta": 50,
+     "rope_type": "axial"
+    },
+    "saved": {
+     "rope_parameters": {
+      "type": "default",
+      "rope_theta": 50,
+      "rope_type": "axial"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "type": "default",
+     "rope_theta": 50,
+     "rope_type": "axial"
+    },
+    "rope_type": "axial",
+    "inv_freq": [
+     1065353216,
+     1052805882,
+     1041289411,
+     1029297760
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   }
+  },
+  "qwen3_5_vision": {
+   "none": {
+    "members": {},
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "axial"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 10000.0,
+      "rope_type": "axial"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 10000.0,
+     "rope_type": "axial"
+    },
+    "rope_type": "axial",
+    "inv_freq": [
+     1065353216,
+     1036831949,
+     1008981770,
+     981668463
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "default_with_base": {
+    "members": {
+     "rope_parameters": {
+      "rope_type": "default",
+      "rope_theta": 50
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "axial",
+     "rope_theta": 50
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "axial",
+      "rope_theta": 50
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "axial",
+     "rope_theta": 50
+    },
+    "rope_type": "axial",
+    "inv_freq": [
+     1065353216,
+     1052805882,
+     1041289411,
+     1029297760
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   }
+  },
+  "gemma4_vision": {
+   "none": {
+    "members": {},
+    "config": "ok",
+    "rope_parameters": {
+     "rope_theta": 100.0,
+     "rope_type": "axial"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_theta": 100.0,
+      "rope_type": "axial"
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_theta": 100.0,
+     "rope_type": "axial"
+    },
+    "rope_type": "axial",
+    "inv_freq": [
+     1065353216,
+     1050798235,
+     1036831949,
+     1023510243
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "object_base": {
+    "members": {
+     "rope_theta": 50,
+     "rope_parameters": {
+      "rope_type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "axial",
+     "rope_theta": 50
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "axial",
+      "rope_theta": 50
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "axial",
+     "rope_theta": 50
+    },
+    "rope_type": "axial",
+    "inv_freq": [
+     1065353216,
+     1052805882,
+     1041289411,
+     1029297760
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   },
+   "rule_base_wins": {
+    "members": {
+     "rope_theta": 50,
+     "rope_parameters": {
+      "rope_type": "default",
+      "rope_theta": 70
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "axial",
+     "rope_theta": 70
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "axial",
+      "rope_theta": 70
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "rope_type": "axial",
+     "rope_theta": 70
+    },
+    "rope_type": "axial",
+    "inv_freq": [
+     1065353216,
+     1051787857,
+     1039452263,
+     1026113734
+    ],
+    "attention_scaling": 1.0,
+    "warnings": []
+   }
+  },
+  "gemma4_text": {
+   "none": {
+    "members": {},
+    "config": "ok",
+    "rope_parameters": {
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     },
+     "full_attention": {
+      "rope_type": "proportional",
+      "partial_rotary_factor": 0.25,
+      "rope_theta": 1000000.0
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      },
+      "full_attention": {
+       "rope_type": "proportional",
+       "partial_rotary_factor": 0.25,
+       "rope_theta": 1000000.0
+      }
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     },
+     "full_attention": {
+      "rope_type": "proportional",
+      "partial_rotary_factor": 0.25,
+      "rope_theta": 1000000.0
+     }
+    },
+    "kinds": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "inv_freq": [
+       1065353216,
+       1054337179,
+       1043732615,
+       1033475085,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ],
+      "attention_scaling": 1.0
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "inv_freq": [
+       1065353216,
+       1050798235,
+       1036831949,
+       1023510243,
+       1008981770,
+       995049016,
+       981668463,
+       967166816
+      ],
+      "attention_scaling": 1.0
+     }
+    },
+    "warnings": []
+   },
+   "null_scaling": {
+    "members": {
+     "rope_scaling": null
+    },
+    "config": "ok",
+    "rope_parameters": null,
+    "saved": {
+     "rope_parameters": null
+    },
+    "build": {
+     "error": "TypeError",
+     "message": "'NoneType' object is not subscriptable"
+    },
+    "built_rope_parameters": null,
+    "warnings": []
+   },
+   "empty_scaling": {
+    "members": {
+     "rope_scaling": {}
+    },
+    "config": "ok",
+    "rope_parameters": {},
+    "saved": {
+     "rope_parameters": {}
+    },
+    "build": {
+     "error": "KeyError",
+     "message": "'full_attention'"
+    },
+    "built_rope_parameters": {},
+    "warnings": []
+   },
+   "flat_scaling": {
+    "members": {
+     "rope_scaling": {
+      "rope_type": "default"
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "rope_type": "default"
+    },
+    "saved": {
+     "rope_parameters": {
+      "rope_type": "default"
+     }
+    },
+    "build": {
+     "error": "KeyError",
+     "message": "'full_attention'"
+    },
+    "built_rope_parameters": {
+     "rope_type": "default"
+    },
+    "warnings": []
+   },
+   "flat_yarn_scaling": {
+    "members": {
+     "rope_scaling": {
+      "type": "yarn"
+     }
+    },
+    "config": {
+     "error": "KeyError",
+     "message": "\"Missing required keys in `rope_parameters` for 'rope_type'='yarn': {'factor', 'original_max_position_embeddings'}\""
+    },
+    "warnings": []
+   },
+   "pair_scaling": {
+    "members": {
+     "rope_scaling": {
+      "full_attention": {
+       "rope_type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "kinds": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "inv_freq": [
+       1065353216,
+       1054337179,
+       1043732615,
+       1033475085,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ],
+      "attention_scaling": 1.0
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "inv_freq": [
+       1065353216,
+       1050798235,
+       1036831949,
+       1023510243,
+       1008981770,
+       995049016,
+       981668463,
+       967166816
+      ],
+      "attention_scaling": 1.0
+     }
+    },
+    "warnings": []
+   },
+   "type_spelling": {
+    "members": {
+     "rope_parameters": {
+      "full_attention": {
+       "type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25
+      },
+      "sliding_attention": {
+       "type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "full_attention": {
+      "type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25,
+      "rope_type": "proportional"
+     },
+     "sliding_attention": {
+      "type": "default",
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "full_attention": {
+       "type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25,
+       "rope_type": "proportional"
+      },
+      "sliding_attention": {
+       "type": "default",
+       "rope_theta": 10000.0,
+       "rope_type": "default"
+      }
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "full_attention": {
+      "type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25,
+      "rope_type": "proportional"
+     },
+     "sliding_attention": {
+      "type": "default",
+      "rope_theta": 10000.0,
+      "rope_type": "default"
+     }
+    },
+    "kinds": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "inv_freq": [
+       1065353216,
+       1054337179,
+       1043732615,
+       1033475085,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ],
+      "attention_scaling": 1.0
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "inv_freq": [
+       1065353216,
+       1050798235,
+       1036831949,
+       1023510243,
+       1008981770,
+       995049016,
+       981668463,
+       967166816
+      ],
+      "attention_scaling": 1.0
+     }
+    },
+    "warnings": []
+   },
+   "empty_kind_with_object_base": {
+    "members": {
+     "rope_theta": 7,
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25
+      },
+      "sliding_attention": {}
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25
+     },
+     "sliding_attention": {
+      "rope_type": "default"
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25
+      },
+      "sliding_attention": {
+       "rope_type": "default"
+      }
+     },
+     "rope_theta": 7
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 7
+     }
+    },
+    "kinds": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "inv_freq": [
+       1065353216,
+       1054337179,
+       1043732615,
+       1033475085,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ],
+      "attention_scaling": 1.0
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "inv_freq": [
+       1065353216,
+       1061730751,
+       1058890434,
+       1056362163,
+       1052869776,
+       1050131449,
+       1047392743,
+       1044025762
+      ],
+      "attention_scaling": 1.0
+     }
+    },
+    "warnings": []
+   },
+   "empty_kind": {
+    "members": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25
+      },
+      "sliding_attention": {}
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25
+     },
+     "sliding_attention": {
+      "rope_type": "default"
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25
+      },
+      "sliding_attention": {
+       "rope_type": "default"
+      }
+     }
+    },
+    "build": {
+     "error": "TypeError",
+     "message": "unsupported operand type(s) for ** or pow(): 'NoneType' and 'Tensor'"
+    },
+    "built_rope_parameters": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": null
+     }
+    },
+    "warnings": []
+   },
+   "proportional_factor": {
+    "members": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25,
+       "factor": 2
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25,
+      "factor": 2
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25,
+       "factor": 2
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25,
+      "factor": 2
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "kinds": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "inv_freq": [
+       1056964608,
+       1045948571,
+       1035344007,
+       1025086477,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ],
+      "attention_scaling": 1.0
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "inv_freq": [
+       1065353216,
+       1050798235,
+       1036831949,
+       1023510243,
+       1008981770,
+       995049016,
+       981668463,
+       967166816
+      ],
+      "attention_scaling": 1.0
+     }
+    },
+    "warnings": [
+     "Unrecognized keys in `rope_parameters` for 'rope_type'='proportional': {'factor'}"
+    ]
+   },
+   "full_yarn": {
+    "members": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "yarn",
+       "factor": 4,
+       "original_max_position_embeddings": 2048,
+       "rope_theta": 10000.0
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "full_attention": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "yarn",
+       "factor": 4,
+       "original_max_position_embeddings": 2048,
+       "rope_theta": 10000.0
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "full_attention": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "kinds": {
+     "full_attention": {
+      "rope_type": "yarn",
+      "inv_freq": [
+       1065353216,
+       1058010522,
+       1050798235,
+       1043732615,
+       1036831949,
+       1028499455,
+       1019972307,
+       1011201083,
+       1002127079,
+       992680739,
+       982779871,
+       971576616,
+       964891247,
+       957573654,
+       950389600,
+       943355731
+      ],
+      "attention_scaling": 1.138629436111989
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "inv_freq": [
+       1065353216,
+       1050798235,
+       1036831949,
+       1023510243,
+       1008981770,
+       995049016,
+       981668463,
+       967166816
+      ],
+      "attention_scaling": 1.0
+     }
+    },
+    "warnings": []
+   },
+   "full_yarn_false_truncate": {
+    "members": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "yarn",
+       "factor": 4,
+       "original_max_position_embeddings": 2048,
+       "rope_theta": 10000.0,
+       "truncate": false
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "full_attention": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0,
+      "truncate": false
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "yarn",
+       "factor": 4,
+       "original_max_position_embeddings": 2048,
+       "rope_theta": 10000.0,
+       "truncate": false
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "full_attention": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 2048,
+      "rope_theta": 10000.0,
+      "truncate": false
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "kinds": {
+     "full_attention": {
+      "rope_type": "yarn",
+      "inv_freq": [
+       1065353216,
+       1058010522,
+       1050798235,
+       1043732615,
+       1036831949,
+       1028499455,
+       1019972307,
+       1011201083,
+       1002127079,
+       992680739,
+       982779871,
+       971576616,
+       964891247,
+       957573654,
+       950389600,
+       943355731
+      ],
+      "attention_scaling": 1.138629436111989
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "inv_freq": [
+       1065353216,
+       1050798235,
+       1036831949,
+       1023510243,
+       1008981770,
+       995049016,
+       981668463,
+       967166816
+      ],
+      "attention_scaling": 1.0
+     }
+    },
+    "warnings": []
+   },
+   "full_yarn_partial": {
+    "members": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "yarn",
+       "factor": 4,
+       "original_max_position_embeddings": 32,
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "full_attention": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "yarn",
+       "factor": 4,
+       "original_max_position_embeddings": 32,
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "full_attention": {
+      "rope_type": "yarn",
+      "factor": 4,
+      "original_max_position_embeddings": 32,
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "kinds": {
+     "full_attention": {
+      "rope_type": "yarn",
+      "inv_freq": [
+       1065353216,
+       1006733027,
+       964891247,
+       923050674
+      ],
+      "attention_scaling": 1.138629436111989
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "inv_freq": [
+       1065353216,
+       1050798235,
+       1036831949,
+       1023510243,
+       1008981770,
+       995049016,
+       981668463,
+       967166816
+      ],
+      "attention_scaling": 1.0
+     }
+    },
+    "warnings": []
+   },
+   "unknown_member": {
+    "members": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25,
+       "wobble": 3
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "config": "ok",
+    "rope_parameters": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25,
+      "wobble": 3
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "saved": {
+     "rope_parameters": {
+      "full_attention": {
+       "rope_type": "proportional",
+       "rope_theta": 1000000.0,
+       "partial_rotary_factor": 0.25,
+       "wobble": 3
+      },
+      "sliding_attention": {
+       "rope_type": "default",
+       "rope_theta": 10000.0
+      }
+     }
+    },
+    "build": "ok",
+    "built_rope_parameters": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "rope_theta": 1000000.0,
+      "partial_rotary_factor": 0.25,
+      "wobble": 3
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "rope_theta": 10000.0
+     }
+    },
+    "kinds": {
+     "full_attention": {
+      "rope_type": "proportional",
+      "inv_freq": [
+       1065353216,
+       1054337179,
+       1043732615,
+       1033475085,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ],
+      "attention_scaling": 1.0
+     },
+     "sliding_attention": {
+      "rope_type": "default",
+      "inv_freq": [
+       1065353216,
+       1050798235,
+       1036831949,
+       1023510243,
+       1008981770,
+       995049016,
+       981668463,
+       967166816
+      ],
+      "attention_scaling": 1.0
+     }
+    },
+    "warnings": [
+     "Unrecognized keys in `rope_parameters` for 'rope_type'='proportional': {'wobble'}"
+    ]
+   }
+  }
+ }
+}

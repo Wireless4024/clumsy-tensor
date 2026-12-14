@@ -1,0 +1,35 @@
+[package]
+name = "tblgen"
+version = "0.10.0"
+publish = false
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Daan Vanoverloop", "Yota Toyama", "Edgar Luque"]
+description = "Safe Rust bindings for TableGen."
+repository = "https://github.com/mlir-rs/tblgen-rs"
+keywords = ["bindings", "llvm", "tablegen", "wrapper"]
+categories = ["development-tools::ffi"]
+documentation = "https://mlir-rs.github.io/tblgen-rs/tblgen/"
+exclude = ["doc/"]
+
+[dependencies]
+paste = "1.0.15"
+thiserror = { version = "2.0.21", default-features = false }
+
+[build-dependencies]
+bindgen = { version = "0.73.2", features = ["logging", "runtime"], default-features = false }
+cc = "1.5.1"
+
+[features]
+# Keep the shared-LLVM preference local to the development fork.
+default = ["llvm23-0", "force-shared"]
+llvm16-0 = []
+llvm17-0 = []
+llvm18-0 = []
+llvm19-0 = []
+llvm20-0 = []
+llvm21-0 = []
+llvm22-0 = []
+llvm23-0 = []
+force-static = []
+force-shared = []

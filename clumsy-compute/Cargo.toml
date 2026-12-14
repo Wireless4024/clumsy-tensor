@@ -1,0 +1,71 @@
+[package]
+name = "clumsy-compute"
+version.workspace = true
+edition.workspace = true
+description = "Low-level CPU and GPU compute primitives: datatypes, layouts, SIMD, and memory access"
+# Aggregate source-package licenses; see THIRD_PARTY_NOTICES.md for file ownership.
+license = "(MIT OR Apache-2.0) AND MIT AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND SunPro AND 0BSD"
+publish.workspace = true
+
+[[example]]
+name = "check_cuda_oracle"
+path = "../tools/compute-probes/check_cuda_oracle.rs"
+
+[[example]]
+name = "float_expansion_math"
+path = "../tools/compute-probes/float_expansion_math.rs"
+
+[[example]]
+name = "float_expansion_precision"
+path = "../tools/compute-probes/float_expansion_precision.rs"
+
+[[example]]
+name = "probe"
+path = "../tools/compute-probes/probe.rs"
+
+[dependencies]
+clumsy-simd.workspace = true
+clumsy-rustflags.workspace = true
+cfg-if.workspace = true
+thiserror.workspace = true
+clumsy-compute-macros.workspace = true
+# Preserve the reference Powf algorithm and no_std configuration.
+libm.workspace = true
+serde = { workspace = true, optional = true }
+rand_core = { workspace = true, optional = true }
+
+[build-dependencies]
+clumsy-rustflags.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(any(target_arch = "nvptx64", target_arch = "amdgpu"))'.dependencies]
+clumsy-gpu-intrinsics.workspace = true
+
+[features]
+# Compile the CPU GEMM worker without optimization to shorten host builds.
+fast-cpu-compile = []
+default = []
+# Opt in to ordinary evaluation of algebraic expressions and preserve AMD F32-to-F16 boundaries.
+strict-math = []
+# Link the host standard runtime without its prelude, including allocation support.
+std = ["alloc", "clumsy-simd/std"]
+# Stable host-side descriptions without requiring std or alloc.
+serde = ["dep:serde"]
+# Standard RNG traits for the explicit Philox stream; no entropy or allocation.
+rand = ["dep:rand_core"]
+# Heap-backed layouts; GPU targets use their native device allocator.
+alloc = ["serde?/alloc"]
+# GPU F32/F64 general math via vendor bitcode; the host is unchanged.
+vendor-math = []
+# Report CUDA panics through __assertfail, AMD panics through a core-visible record; otherwise trap directly.
+panic-messages = []
+
+[lints]
+workspace = true
+
+# When Cargo resolves dev units, the nvptx64 artifact graph also activates this
+# crate's dev-dependencies; serde_json's std would then enable serde_core/std,
+# which does not build on nvptx64.
+[target.'cfg(not(any(target_arch = "nvptx64", target_arch = "amdgpu")))'.dev-dependencies]
+serde_json.workspace = true
+rand.workspace = true

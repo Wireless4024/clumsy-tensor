@@ -1,0 +1,4 @@
+interface:
+  display_name: "Trace a Compute Operation"
+  short_description: "Trace Tensor calls through compute traits to kernels"
+  default_prompt: "Use $trace-compute-operation to trace this Tensor operation through its compute abstractions, derivative rules, and CPU or GPU implementation."

@@ -1,0 +1,35 @@
+{
+  "torch": "2.13.0+cu130",
+  "transformers": "5.20.1",
+  "device": "cuda:0",
+  "dtype": "bfloat16",
+  "attention": "HF SDPA",
+  "tokens": [
+    2,
+    7,
+    13,
+    4,
+    9,
+    21,
+    3,
+    8,
+    19,
+    12,
+    1
+  ],
+  "schedules": {
+    "fresh": [
+      11
+    ],
+    "cached": [
+      6,
+      1,
+      4
+    ],
+    "single": [
+      1
+    ]
+  },
+  "tensor_file": "reference-bf16-cuda.safetensors",
+  "trace_file": "trace-bf16-cuda.safetensors"
+}

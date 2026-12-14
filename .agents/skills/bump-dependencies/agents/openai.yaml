@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bump Clumsy Dependencies"
+  short_description: "Update workspace and dependency versions without publishing"
+  default_prompt: "Use $bump-dependencies to update the Clumsy workspace or dependencies to my requested versions, preserve local patches and publication settings, and run focused checks."

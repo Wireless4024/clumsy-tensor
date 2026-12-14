@@ -1,0 +1,296 @@
+//! Fixed stable backing with exclusive, splittable owned byte regions.
+use super::{
+    IoBuf,
+    IoBufMut,
+};
+use crate::sync::pool::{
+    Lease,
+    Pool,
+};
+use std::{
+    io,
+    ops::Range,
+    rc::Rc,
+};
+
+struct Memory {
+    _mapping: memmap2::MmapMut,
+    pointer: *mut u8,
+    length: usize,
+}
+/// Retained mapping identity for registration. This handle grants no byte access
+/// and holds no slot permit; submitted I/O must also own its exclusive region.
+#[derive(Clone)]
+pub struct BufferAllocation(Rc<Memory>);
+impl BufferAllocation {
+    pub fn same_allocation(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn address(&self) -> *mut u8 {
+        self.0.pointer
+    }
+    pub fn len(&self) -> usize {
+        self.0.length
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+struct Buffers {
+    memory: Vec<Rc<Memory>>,
+    available: Pool<Rc<Memory>>,
+    bytes: usize,
+}
+/// Requested allocation accounting, not RSS, page rounding or GPU registration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReadBufferStats {
+    pub allocated_bytes: usize,
+    pub slots: usize,
+    pub checked_out: usize,
+    pub peak_checked_out: usize,
+}
+/// One fixed byte budget shared by every clone. A split lease retains its original
+/// slot until its last region is released. Allocation and registration are not
+/// repeated for each read, and exhaustion never allocates a fallback buffer.
+#[derive(Clone)]
+pub struct ReadBuffers {
+    inner: Rc<Buffers>,
+}
+impl ReadBuffers {
+    pub fn new(slot_bytes: usize, slots: usize) -> io::Result<Self> {
+        if slot_bytes == 0
+            || slots == 0
+            || slots > 1024
+            || slot_bytes.checked_mul(slots).is_none_or(|n| n > isize::MAX as usize)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read buffers require checked nonempty slots, at most 1024",
+            ));
+        }
+        let mut memory = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            let mut mapping = memmap2::MmapOptions::new().len(slot_bytes).map_anon()?;
+            let pointer = mapping.as_mut_ptr();
+            memory.push(Rc::new(Memory {
+                _mapping: mapping,
+                pointer,
+                length: slot_bytes,
+            }));
+        }
+        let available = Pool::new(memory.iter().cloned());
+        Ok(Self {
+            inner: Rc::new(Buffers {
+                memory,
+                available,
+                bytes: slot_bytes,
+            }),
+        })
+    }
+    pub fn slot_bytes(&self) -> usize {
+        self.inner.bytes
+    }
+    pub fn slots(&self) -> usize {
+        self.inner.memory.len()
+    }
+    fn check(&self, bytes: usize) -> io::Result<()> {
+        if bytes > self.slot_bytes() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read exceeds reusable slot capacity",
+            ));
+        }
+        Ok(())
+    }
+    fn leased(&self, lease: Lease<Rc<Memory>>, bytes: usize) -> ReadBuffer {
+        ReadBuffer {
+            lease: Rc::new(lease),
+            bounds: 0..self.slot_bytes(),
+            range: 0..bytes,
+        }
+    }
+    pub fn try_acquire(&self, bytes: usize) -> io::Result<Option<ReadBuffer>> {
+        self.check(bytes)?;
+        Ok(self
+            .inner
+            .available
+            .try_acquire()
+            .map(|lease| self.leased(lease, bytes)))
+    }
+    pub fn acquire(&self, bytes: usize) -> io::Result<ReadBuffer> {
+        self.try_acquire(bytes)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "read buffer capacity exhausted"))
+    }
+    pub async fn acquire_async(&self, bytes: usize) -> io::Result<ReadBuffer> {
+        self.check(bytes)?;
+        Ok(self.leased(self.inner.available.acquire().await, bytes))
+    }
+    pub fn stats(&self) -> ReadBufferStats {
+        ReadBufferStats {
+            allocated_bytes: self.slot_bytes() * self.slots(),
+            slots: self.slots(),
+            checked_out: self.inner.available.checked_out(),
+            peak_checked_out: self.inner.available.peak_checked_out(),
+        }
+    }
+    pub fn shares_memory(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+    pub fn owns(&self, buffer: &ReadBuffer) -> bool {
+        self.inner.memory.iter().any(|memory| Rc::ptr_eq(memory, &buffer.lease))
+    }
+    /// Retained mappings for external registration, independently of slot leases.
+    pub fn allocations(&self) -> impl Iterator<Item = BufferAllocation> + '_ {
+        self.inner.memory.iter().cloned().map(BufferAllocation)
+    }
+}
+
+/// An exclusive initialized region. Splitting consumes its original view and
+/// creates disjoint bounds; neither child can widen into its sibling. All regions
+/// retain the same slot permit and mapping through asynchronous I/O completion.
+/// This local owner needs no unsafe Send/Sync implementation or whole-map lock.
+pub struct ReadBuffer {
+    lease: Rc<Lease<Rc<Memory>>>,
+    bounds: Range<usize>,
+    range: Range<usize>,
+}
+pub type ReadBytes<'a> = &'a [u8];
+pub type ReadBytesMut<'a> = &'a mut [u8];
+impl ReadBuffer {
+    pub fn len(&self) -> usize {
+        self.range.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
+    pub fn range(&self) -> Range<usize> {
+        self.range.clone()
+    }
+    pub fn truncate(&mut self, bytes: usize) {
+        self.range.end = self.range.start + bytes.min(self.len());
+    }
+    pub fn set_range(&mut self, range: Range<usize>) -> io::Result<()> {
+        if range.start > range.end || range.start < self.bounds.start || range.end > self.bounds.end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read buffer window exceeds its exclusive region",
+            ));
+        }
+        self.range = range;
+        Ok(())
+    }
+    pub fn split_at(mut self, at: usize) -> io::Result<(Self, Self)> {
+        if at > self.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "split exceeds read buffer"));
+        }
+        let middle = self.range.start + at;
+        let tail = middle..self.range.end;
+        let other = Self {
+            lease: self.lease.clone(),
+            bounds: tail.clone(),
+            range: tail,
+        };
+        self.range.end = middle;
+        self.bounds = self.range.clone();
+        Ok((self, other))
+    }
+    /// Rejoin adjacent, fully restored regions from the same original lease.
+    pub fn join(mut self, other: Self) -> io::Result<Self> {
+        if !Rc::ptr_eq(&self.lease, &other.lease)
+            || self.range != self.bounds
+            || other.range != other.bounds
+            || self.bounds.end != other.bounds.start
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "join requires adjacent complete regions of one lease",
+            ));
+        }
+        self.bounds.end = other.bounds.end;
+        self.range = self.bounds.clone();
+        Ok(self)
+    }
+    pub fn allocation(&self) -> BufferAllocation {
+        BufferAllocation((**self.lease).clone())
+    }
+    pub fn as_bytes(&self) -> ReadBytes<'_> {
+        // The lease owns these initialized bytes exclusively; siblings have
+        // disjoint bounds and cannot mutate or widen into this borrowed region.
+        unsafe { std::slice::from_raw_parts(self.lease.pointer.add(self.range.start), self.len()) }
+    }
+    pub fn as_bytes_mut(&mut self) -> ReadBytesMut<'_> {
+        unsafe { std::slice::from_raw_parts_mut(self.lease.pointer.add(self.range.start), self.len()) }
+    }
+}
+impl AsRef<[u8]> for ReadBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+// Anonymous backing starts initialized and is never resized. A region owns its
+// bounds until returned by the backend or released after real I/O completion.
+unsafe impl IoBuf for ReadBuffer {
+    fn read_ptr(&self) -> *const u8 {
+        unsafe { self.lease.pointer.add(self.range.start) }
+    }
+    fn bytes_init(&self) -> usize {
+        self.len()
+    }
+}
+unsafe impl IoBufMut for ReadBuffer {
+    fn write_ptr(&mut self) -> *mut u8 {
+        unsafe { self.lease.pointer.add(self.range.start) }
+    }
+    fn bytes_total(&mut self) -> usize {
+        self.len()
+    }
+    unsafe fn set_init(&mut self, n: usize) {
+        assert!(n <= self.len(), "read initialized beyond region");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::FutureExt;
+    #[test]
+    fn split_regions_rejoin_and_hold_one_slot() -> io::Result<()> {
+        let pool = ReadBuffers::new(16, 1)?;
+        let (mut left, mut right) = pool.acquire(16)?.split_at(8)?;
+        assert_eq!(pool.stats().checked_out, 1);
+        assert!(left.set_range(0..9).is_err());
+        assert!(right.set_range(7..16).is_err());
+        left.as_bytes_mut().fill(1);
+        right.as_bytes_mut().fill(2);
+        assert!(pool.acquire_async(16).now_or_never().is_none());
+        let whole = left.join(right)?;
+        assert_eq!(whole.as_bytes(), &[1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2]);
+        assert!(pool.owns(&whole));
+        drop(whole);
+        assert!(pool.acquire_async(16).now_or_never().unwrap().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn backing_identity_outlives_splits_and_reacquisition() -> io::Result<()> {
+        let pool = ReadBuffers::new(16, 1)?;
+        let allocation = pool.allocations().next().unwrap();
+        let (left, mut last) = pool.acquire(16)?.split_at(15)?;
+        assert!(allocation.same_allocation(&left.allocation()));
+        assert!(allocation.same_allocation(&last.allocation()));
+        last.as_bytes_mut()[0] = 23;
+        drop(left);
+        assert!(pool.try_acquire(16)?.is_none());
+        drop(last);
+        let whole = pool.acquire(16)?;
+        assert!(allocation.same_allocation(&whole.allocation()));
+        assert_eq!(whole.as_bytes()[15], 23);
+        let separate = ReadBuffers::new(16, 1)?;
+        assert!(!allocation.same_allocation(&separate.allocations().next().unwrap()));
+        drop(whole);
+        drop(pool);
+        assert_eq!(allocation.len(), 16);
+        assert!(!allocation.address().is_null());
+        Ok(())
+    }
+}

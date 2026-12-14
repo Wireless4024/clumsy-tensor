@@ -1,0 +1,168 @@
+[package]
+name = "clumsy-kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Kernel-family catalogue, embedded device artifacts and optional CUDA submission"
+
+[dependencies]
+clumsy-simd = { workspace = true, features = ["std"], optional = true }
+clumsy-compute = { workspace = true }
+clumsy-compute-macros.workspace = true
+linkme.workspace = true
+clumsy-kernels-unary = { workspace = true, features = ["std", "alloc", "bigdecimal"] }
+clumsy-kernels-binary = { workspace = true, features = ["std", "alloc", "bigdecimal"] }
+clumsy-kernels-ternary = { workspace = true, features = ["std", "alloc", "bigdecimal"] }
+clumsy-kernels-data = { workspace = true, features = ["std", "alloc", "bigdecimal"] }
+clumsy-kernels-nn = { workspace = true, features = ["std", "alloc", "bigdecimal"] }
+clumsy-kernels-transformer = { workspace = true, features = ["std"] }
+clumsy-kernels-ggml = { workspace = true, features = ["std"] }
+clumsy-kernels-optim = { workspace = true, features = ["std", "bigdecimal"] }
+clumsy-kernels-reduce = { workspace = true, features = ["std", "alloc", "bigdecimal"] }
+clumsy-kernels-indexing = { workspace = true, features = ["std", "alloc"] }
+clumsy-kernels-conv = { workspace = true, features = ["std", "alloc"] }
+cfg-if.workspace = true
+anyhow = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+clumsy-gpu-driver = { workspace = true, optional = true }
+fastrace = { workspace = true, optional = true }
+serde = { workspace = true, optional = true, features = ["std"] }
+serde_json = { workspace = true, optional = true }
+smallvec = { workspace = true, optional = true, features = ["serde"] }
+cudaforge = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+# Shared by the build script and the run time: the CUDA compiler takes its ptxas flag selection
+# from it, and under hip the code-object metadata parser validates supplied images. One optional
+# dependency name serves both tables.
+clumsy-kernels-artifact = { workspace = true, optional = true }
+
+[build-dependencies]
+clumsy-simd = { workspace = true, features = ["std"], optional = true }
+# CUDA activates the carrier; selections activate only their owning artifact edges.
+clumsy-kernels-builtin = { workspace = true, optional = true }
+clumsy-kernels-artifact = { workspace = true, optional = true }
+
+[features]
+fast-cpu-compile = ["clumsy-compute/fast-cpu-compile", "clumsy-kernels-reduce/fast-cpu-compile", "clumsy-kernels-nn/fast-cpu-compile", "clumsy-kernels-unary/fast-cpu-compile"]
+# GGML block codecs and quantized matmul.
+ggml = ["clumsy-kernels-nn/ggml", "clumsy-kernels-ggml/ggml", "clumsy-kernels-builtin?/ggml"]
+vendor-header = ["clumsy-gpu-driver?/vendor-header"]
+vendor-library = ["clumsy-gpu-driver?/vendor-library"]
+default = ["built-in"]
+# Ordinary GPU catalogue convenience; decimal kernels are host-only.
+# Without selections, only supplied images are used.
+built-in = ["kernel-unary", "kernel-binary", "kernel-ternary", "kernel-data", "kernel-nn", "kernel-optim", "kernel-reduce", "kernel-indexing", "kernel-conv", "kernel-transformer", "clumsy-kernels-builtin?/kernel-ggml", "clumsy-kernels-builtin?/all-dtypes"]
+kernel-unary = ["clumsy-kernels-builtin?/kernel-unary"]
+kernel-binary = ["clumsy-kernels-builtin?/kernel-binary"]
+kernel-ternary = ["clumsy-kernels-builtin?/kernel-ternary"]
+kernel-data = ["clumsy-kernels-builtin?/kernel-data"]
+kernel-nn = ["clumsy-kernels-builtin?/kernel-nn"]
+kernel-transformer = ["clumsy-kernels-builtin?/kernel-transformer"]
+kernel-ggml = ["ggml", "clumsy-kernels-builtin?/kernel-ggml"]
+kernel-optim = ["clumsy-kernels-builtin?/kernel-optim"]
+kernel-reduce = ["clumsy-kernels-builtin?/kernel-reduce"]
+kernel-indexing = ["clumsy-kernels-builtin?/kernel-indexing"]
+kernel-conv = ["clumsy-kernels-builtin?/kernel-conv"]
+kernel-abs = ["clumsy-kernels-builtin?/kernel-abs"]
+kernel-add = ["clumsy-kernels-builtin?/kernel-add"]
+kernel-affine = ["clumsy-kernels-builtin?/kernel-affine"]
+kernel-bitand = ["clumsy-kernels-builtin?/kernel-bitand"]
+kernel-bitor = ["clumsy-kernels-builtin?/kernel-bitor"]
+kernel-ceil = ["clumsy-kernels-builtin?/kernel-ceil"]
+kernel-clamp = ["clumsy-kernels-builtin?/kernel-clamp"]
+kernel-clamp-tensor = ["clumsy-kernels-builtin?/kernel-clamp-tensor"]
+kernel-cos = ["clumsy-kernels-builtin?/kernel-cos"]
+kernel-cube = ["clumsy-kernels-builtin?/kernel-cube"]
+kernel-derivative-exp = ["clumsy-kernels-builtin?/kernel-derivative-exp"]
+kernel-derivative-sign = ["clumsy-kernels-builtin?/kernel-derivative-sign"]
+kernel-div = ["clumsy-kernels-builtin?/kernel-div"]
+kernel-elu = ["clumsy-kernels-builtin?/kernel-elu"]
+kernel-equal = ["clumsy-kernels-builtin?/kernel-equal"]
+kernel-erf = ["clumsy-kernels-builtin?/kernel-erf"]
+kernel-exp = ["clumsy-kernels-builtin?/kernel-exp"]
+kernel-expm1 = ["clumsy-kernels-builtin?/kernel-expm1"]
+kernel-floor = ["clumsy-kernels-builtin?/kernel-floor"]
+kernel-fma = ["clumsy-kernels-builtin?/kernel-fma"]
+kernel-gelu = ["clumsy-kernels-builtin?/kernel-gelu"]
+kernel-greater = ["clumsy-kernels-builtin?/kernel-greater"]
+kernel-greater-equal = ["clumsy-kernels-builtin?/kernel-greater-equal"]
+kernel-identity = ["clumsy-kernels-builtin?/kernel-identity"]
+kernel-less = ["clumsy-kernels-builtin?/kernel-less"]
+kernel-less-equal = ["clumsy-kernels-builtin?/kernel-less-equal"]
+kernel-log = ["clumsy-kernels-builtin?/kernel-log"]
+kernel-log1p = ["clumsy-kernels-builtin?/kernel-log1p"]
+kernel-log2 = ["clumsy-kernels-builtin?/kernel-log2"]
+kernel-exp2 = ["clumsy-kernels-builtin?/kernel-exp2"]
+kernel-gamma = ["clumsy-kernels-builtin?/kernel-gamma"]
+kernel-log-gamma-coefficient = ["clumsy-kernels-builtin?/kernel-log-gamma-coefficient"]
+kernel-polygamma = ["clumsy-kernels-builtin?/kernel-polygamma"]
+kernel-zeta-coefficient = ["clumsy-kernels-builtin?/kernel-zeta-coefficient"]
+kernel-cbrt = ["clumsy-kernels-builtin?/kernel-cbrt"]
+kernel-log10 = ["clumsy-kernels-builtin?/kernel-log10"]
+kernel-maximum = ["clumsy-kernels-builtin?/kernel-maximum"]
+kernel-minimum = ["clumsy-kernels-builtin?/kernel-minimum"]
+kernel-mul = ["clumsy-kernels-builtin?/kernel-mul"]
+kernel-neg = ["clumsy-kernels-builtin?/kernel-neg"]
+kernel-normcdf = ["clumsy-kernels-builtin?/kernel-normcdf"]
+kernel-not-equal = ["clumsy-kernels-builtin?/kernel-not-equal"]
+kernel-powf = ["clumsy-kernels-builtin?/kernel-powf"]
+kernel-powi = ["clumsy-kernels-builtin?/kernel-powi"]
+kernel-recip = ["clumsy-kernels-builtin?/kernel-recip"]
+kernel-relu = ["clumsy-kernels-builtin?/kernel-relu"]
+kernel-round = ["clumsy-kernels-builtin?/kernel-round"]
+kernel-rsqrt = ["clumsy-kernels-builtin?/kernel-rsqrt"]
+kernel-sigmoid = ["clumsy-kernels-builtin?/kernel-sigmoid"]
+kernel-sign = ["clumsy-kernels-builtin?/kernel-sign"]
+kernel-silu = ["clumsy-kernels-builtin?/kernel-silu"]
+kernel-sin = ["clumsy-kernels-builtin?/kernel-sin"]
+kernel-sqr = ["clumsy-kernels-builtin?/kernel-sqr"]
+kernel-sqrt = ["clumsy-kernels-builtin?/kernel-sqrt"]
+kernel-sub = ["clumsy-kernels-builtin?/kernel-sub"]
+kernel-tanh = ["clumsy-kernels-builtin?/kernel-tanh"]
+kernel-tanh-slope = ["clumsy-kernels-builtin?/kernel-tanh-slope"]
+kernel-uadd = ["clumsy-kernels-builtin?/kernel-uadd"]
+kernel-udiv = ["clumsy-kernels-builtin?/kernel-udiv"]
+kernel-umul = ["clumsy-kernels-builtin?/kernel-umul"]
+kernel-usub = ["clumsy-kernels-builtin?/kernel-usub"]
+kernel-where-i64 = ["clumsy-kernels-builtin?/kernel-where-i64"]
+kernel-where-u16 = ["clumsy-kernels-builtin?/kernel-where-u16"]
+kernel-where-u32 = ["clumsy-kernels-builtin?/kernel-where-u32"]
+kernel-where-u8 = ["clumsy-kernels-builtin?/kernel-where-u8"]
+dtype-bf16 = ["clumsy-kernels-builtin?/dtype-bf16"]
+dtype-f16 = ["clumsy-kernels-builtin?/dtype-f16"]
+dtype-f32 = ["clumsy-kernels-builtin?/dtype-f32"]
+dtype-f64 = ["clumsy-kernels-builtin?/dtype-f64"]
+dtype-f8e4m3 = ["clumsy-kernels-builtin?/dtype-f8e4m3"]
+dtype-f8e4m3fn = ["clumsy-kernels-builtin?/dtype-f8e4m3fn"]
+dtype-f8e5m2 = ["clumsy-kernels-builtin?/dtype-f8e5m2"]
+dtype-i16 = ["clumsy-kernels-builtin?/dtype-i16"]
+dtype-i32 = ["clumsy-kernels-builtin?/dtype-i32"]
+dtype-i64 = ["clumsy-kernels-builtin?/dtype-i64"]
+dtype-i8 = ["clumsy-kernels-builtin?/dtype-i8"]
+dtype-u16 = ["clumsy-kernels-builtin?/dtype-u16"]
+dtype-u32 = ["clumsy-kernels-builtin?/dtype-u32"]
+dtype-u64 = ["clumsy-kernels-builtin?/dtype-u64"]
+dtype-u8 = ["clumsy-kernels-builtin?/dtype-u8"]
+vendor-math = ["clumsy-compute/vendor-math", "clumsy-kernels-builtin?/vendor-math"]
+fastrace = ["dep:fastrace", "dep:serde", "dep:serde_json", "clumsy-gpu-driver/fastrace"]
+# Shared host selection and persistence; no native driver or SDK is required.
+autotune = ["dep:anyhow", "dep:log", "dep:sha2", "dep:serde", "dep:serde_json", "dep:smallvec", "clumsy-compute/serde", "clumsy-kernels-binary/serde", "clumsy-kernels-ggml/serde"]
+# Typed backend SDK and local erased provider registry; tuning is independently optional.
+backend = ["dep:anyhow"]
+cuda = ["autotune", "dep:clumsy-simd", "dep:clumsy-kernels-builtin", "dep:clumsy-kernels-artifact", "clumsy-kernels-artifact/archive", "dep:clumsy-gpu-driver", "clumsy-gpu-driver/cuda", "dep:cudaforge"]
+hip = ["autotune", "dep:clumsy-gpu-driver", "clumsy-gpu-driver/hip", "dep:clumsy-kernels-artifact", "clumsy-kernels-artifact/archive"]
+# Embed each family's shader archives from target/kernels/images (or
+# CLUMSY_KERNEL_BUNDLE) as its WGPU variant; `cargo xtask spirv` publishes
+# them. A family with no archive there simply has no such variant.
+spirv = ["dep:clumsy-kernels-artifact", "clumsy-kernels-artifact/shaders"]
+# Also embed the WGSL translations, for devices that cannot take SPIR-V.
+# Apple targets embed them without this feature, since Metal takes none.
+spirv-wgsl = ["spirv"]
+# Embed CUDA targets from CLUMSY_BUNDLE_SMS: normally cubins assembled by
+# ptxas; with CLUMSY_CUDA_PORTABLE=1, per-target PTX for the host driver's JIT.
+# HIP already embeds target/kernels/images (or CLUMSY_KERNEL_BUNDLE) without this feature.
+bundle = []
+
+[lints]
+workspace = true

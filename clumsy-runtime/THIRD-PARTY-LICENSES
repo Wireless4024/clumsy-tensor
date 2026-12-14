@@ -1,0 +1,205 @@
+Third-party notices for clumsy-runtime
+
+Tagged transport ABI declarations
+=================================
+
+src/tagged/abi.rs was generated with rust-bindgen 0.66.1 from the Linux
+libfabric 1.17.0 rdma/fi_cm.h, rdma/fi_tagged.h and rdma/fi_errno.h headers
+and their transitive declarations (Ubuntu package 1.17.0-3build2).
+Source: https://github.com/ofiwg/libfabric/tree/v1.17.0/include/rdma
+src/tagged/native/memory.rs and src/tagged/native.rs use hand-written Rust
+views of the local memory-registration and CQ error ABIs in rdma/fabric.h,
+rdma/fi_domain.h and rdma/fi_eq.h (1.17.0 and 1.20.0). Only the fields,
+flags and operation slots used by the runtime are represented.
+Source: https://github.com/ofiwg/libfabric/tree/v1.20.0/include/rdma
+The BSD option was selected for these declarations. libfabric itself
+is dynamically loaded, not copied or linked into the runtime.
+
+Copyright (c) 2013-2017, 2019 Intel Corporation. All rights reserved.
+Copyright (c) 2015-2016 Cisco Systems, Inc. All rights reserved.
+(C) Copyright 2020 Hewlett Packard Enterprise Development LP
+Copyright (c) 2022 DataDirect Networks, Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or
+without modification, are permitted provided that the following
+conditions are met:
+
+- Redistributions of source code must retain the above copyright notice,
+  this list of conditions and the following disclaimer.
+- Redistributions in binary form must reproduce the above copyright notice,
+  this list of conditions and the following disclaimer in the documentation
+  and/or other materials provided with the distribution.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Runtime implementation dependencies
+==================================
+
+The owned runtime uses the following separately compiled Rust crates through
+their public APIs. Their source is not vendored into this package. The dual-licensed
+entries include LICENSE-MIT and LICENSE-APACHE in their published packages;
+Quanta is MIT-licensed and includes LICENSE. The versions named are the ones
+Cargo.lock records; the manifest accepts compatible later releases.
+
+- io-uring 0.7.16
+  Source: https://crates.io/crates/io-uring/0.7.16
+  Repository: https://github.com/tokio-rs/io-uring
+  Use: Linux submission/completion queues, operation definitions and capability
+  probing.
+  Declared license: MIT OR Apache-2.0
+
+- polling 3.11.0
+  Source: https://crates.io/crates/polling/3.11.0
+  Repository: https://github.com/smol-rs/polling
+  Use: operating-system readiness polling and cross-thread notification.
+  Declared license: Apache-2.0 OR MIT
+
+- socket2 0.6.5
+  Source: https://crates.io/crates/socket2/0.6.5
+  Repository: https://github.com/rust-lang/socket2
+  Use: nonblocking socket setup and reads into uninitialized destinations.
+  Declared license: MIT OR Apache-2.0
+
+- signal-hook-registry 1.4.8
+  Source: https://crates.io/crates/signal-hook-registry/1.4.8
+  Repository: https://github.com/vorner/signal-hook
+  Use: Unix SIGINT handler registration and removal.
+  Declared license: MIT OR Apache-2.0
+
+- errno 0.3.14
+  Source: https://crates.io/crates/errno/0.3.14
+  Repository: https://github.com/lambda-fairy/rust-errno
+  Use: inspecting errno when retrying an interrupted signal-notification write.
+  Declared license: MIT OR Apache-2.0
+
+- quanta 0.12.6
+  Source: https://crates.io/crates/quanta/0.12.6
+  Repository: https://github.com/metrics-rs/quanta
+  Use: private elapsed-time budgeting for CPU cooperation; public timer deadlines
+  continue to use the standard-library clock.
+  Declared license: MIT
+
+The resolved direct and transitive versions are recorded in Cargo.lock. Distributions must account for the
+license files and applicable notices of the actual resolved dependency graph.
+This inventory identifies the runtime integration dependencies; it is not a
+complete inventory of every transitive or optional dependency.
+
+Local task storage
+==================
+
+The independently implemented local scheduler in src/task.rs takes inspiration
+from Tokio's task cell and uses its future size thresholds. Clumsy keeps the
+future on its owner thread and shares only a separate wake object across threads.
+No Tokio scheduler code is vendored.
+
+Tokio 1.53.3
+Source: https://github.com/tokio-rs/tokio/tree/a85c3f5baa298a6b554fd3700daf0342289881af/tokio
+Reference files: src/runtime/task/core.rs, src/runtime/mod.rs, src/task/spawn.rs
+License source: LICENSE at that revision
+
+MIT License
+
+Copyright (c) Tokio Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Adapted buffer interfaces
+=========================
+
+The owned-buffer interfaces in src/buf.rs and src/io.rs are adapted from
+Monoio, including its Tokio-uring-derived buffer code. The applicable
+upstream MIT notices are reproduced below.
+
+Monoio
+https://github.com/bytedance/monoio
+Source revision: 8675e9406ea7943c441d969e38c3f5fc198ef6d1
+License source: LICENSE-MIT at that revision
+
+===============================================================================
+
+Copyright (c) 2024 Monoio Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+===============================================================================
+
+Attribution preserved from monoio/src/buf/mod.rs at the same revision:
+
+// Heavily borrowed from tokio-uring.
+// Copyright (c) 2021 Tokio-uring Contributors, licensed under the MIT license.
+
+The following notice is reproduced from Monoio's LICENSE-THIRD-PARTY
+at the same revision:
+
+Tokio-Uring
+https://github.com/tokio-rs/tokio-uring/blob/master/LICENSE
+
+Copyright (c) 2021 Carl Lerche
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

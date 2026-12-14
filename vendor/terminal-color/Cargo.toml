@@ -1,0 +1,14 @@
+[package]
+# The name and major version satisfy Xet's and Logforth's dependency declarations.
+name = "colored"
+version = "3.1.1+clumsy"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Clumsy's limited terminal-color adapter for Logforth and Xet"
+publish = false
+
+[dependencies]
+anstyle = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+anstyle-query = "1.1"

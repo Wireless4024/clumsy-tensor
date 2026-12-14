@@ -1,0 +1,50 @@
+{
+  "name": "Clumsy Tensor",
+  "build": {
+    // CPU tools and LLVM 23 for editor build scripts; GPU SDKs are optional.
+    "dockerfile": "Dockerfile",
+    // "dockerfile": "Dockerfile.full",
+    // "dockerfile": "Dockerfile.nvidia",
+    // "dockerfile": "Dockerfile.amdgpu",
+    "context": "..",
+    // Optional Python fixture/reference tools; plain Docker builds default off.
+    "args": { "INSTALL_TEST_REFERENCES": "true" }
+  },
+  "remoteUser": "ubuntu",
+  // Startup only uses root to map device groups; development commands use ubuntu.
+  "containerUser": "root",
+  "updateRemoteUserUID": true,
+  "overrideCommand": false,
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
+  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+  "runArgs": [
+    // NVIDIA (Dockerfile.nvidia or Dockerfile.full):
+    // "--gpus=all",
+    // AMDGPU (Dockerfile.amdgpu or Dockerfile.full):
+    // "--device=/dev/kfd",
+    // "--device=/dev/dri",
+    // Uncomment both groups above when both GPUs are available.
+    // Optional host-local SSH port; keys/startup are described in the guide:
+    // "--publish=127.0.0.1:2222:2222",
+    // Optional debugger permissions; enable only for the relevant workflow:
+    // "--cap-add=SYS_PTRACE",
+    // "--security-opt=seccomp=unconfined",
+    // Keep this last so uncommenting any optional line needs no comma edits.
+    "--init"
+  ],
+  // SSH, host networking and profiling: ../docs/src/getting-started/devcontainers.md
+  "forwardPorts": [
+    // Uncomment after enabling the optional SSH server:
+    // 2222,
+    8000
+  ],
+  "portsAttributes": {
+    "8000": { "label": "Clumsy inference" },
+    "2222": { "label": "Optional SSH" }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer"]
+    }
+  }
+}

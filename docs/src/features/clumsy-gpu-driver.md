@@ -1,0 +1,89 @@
+# Clumsy's GPU Driver
+
+What `clumsy-gpu-driver` does on each native backend, and where CUDA and HIP
+behave differently behind the same types. Everything on this page is
+available since **0.1**. The page is written by hand.
+
+## Scope
+
+A host crate. `Device`, `Stream`, `Buffer`, `Event`, `Module` and the graph
+types are generic over a sealed backend trait with two implementations, `Cuda`
+and `Hip`. There is no CPU or WGPU backend here. Other providers share only the
+device lock (`DeviceReservation`) and the discovery types (`DeviceInfo`,
+`DeviceListing`).
+
+The crate binds the vendors' C interfaces and owns the resources created
+through them. Handles are reference-counted and stay on the host thread that
+created them.
+
+## Cargo features
+
+All off by default, and listed in the
+[feature guide](../getting-started/features.md#driver). `cuda` and `hip` each
+bring a backend with its transfers and completion. Without either, the
+common types, the file I/O policy and the completion wake-ups remain, and no
+native library is loaded.
+
+The CUDA, HIP and hipBLASLt bindings are checked in, so those builds need no
+SDK headers. The cuBLASLt bindings are not: `cublaslt` generates them from the
+`cublasLt.h` of your CUDA SDK in every build and needs libclang. The
+[driver README](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-gpu-driver/README.md#native-setup)
+says why.
+
+With `CLUMSY_CUDA_PORTABLE=1`, enabling `cuda` together with `cublaslt`,
+`vendor-header`, `vendor-library` or `profiling` is a build error. The CUDA
+driver path still loads the host's `libcuda` at run time.
+
+## CUDA and HIP
+
+| Capability | CUDA | HIP |
+| --- | --- | --- |
+| Library lookup | `CLUMSY_CUDA_LIBRARY`, else the platform loader: `libcuda.so.1`, `libcuda.so` or `nvcuda.dll`. No SDK root is searched | `CLUMSY_HIP_LIBRARY`, else the SDK roots `ROCM_HOME`, `ROCM_PATH`, `HIP_PATH` and, on Unix, `/opt/rocm`, then the loader: `libamdhip64.so.7`, `.so.6`, `.so`, or `amdhip64_7.dll`, `amdhip64.dll`. With `vendor-library` the managed bundle comes right after the override and nothing else is searched |
+| Symbols | Every bound symbol must resolve, or loading fails | The same |
+| Version check | None. A missing symbol is the only signal | None. `Context::runtime_version` reports the runtime's version on request |
+| Device listing | Name, `sm_XY` target and total device-memory capacity, without creating a context. `integrated` is always false | Name, processor (`gcnArchName`), total device-memory capacity and `integrated` from ordinal properties, without creating an execution owner |
+| Open and close | Retains the primary context and makes it current. Close releases it | `hipSetDevice`. Close does nothing: the context belongs to the process |
+| Device allocation | Stream-ordered where the device reports memory pools, synchronous otherwise | Synchronous even where pools are reported. `CLUMSY_HIP_FORCE_STREAM_ORDERED=1` opts in, and fails without pools |
+| Pool retention | The default pool keeps its memory unless `CLUMSY_MEMPOOL_RETAIN=0` | The same |
+| Pinned host memory | Registers the host mapping | The same |
+| Host to device, device to host | Asynchronous copies on a stream | The same |
+| [`TransferPool::destination`](../runtime/file-io.md#file-to-gpu) | Embedded bytes or files through one pooled host slot | The same, with automatic native DMA-BUF reads on eligible Linux targets |
+| [Tagged send and receive](../runtime/index.md#tagged-device-messages) | One pooled slot per message, or opt-in CUDA `FI_HMEM` registration on 64-bit Linux | The same staging, ROCr `FI_HMEM` or `FI_MR_DMABUF` registration on 64-bit Linux, or explicit staged receive through a writable DMA-BUF mapping |
+| `Buffer<u8>::export_dma_buf` | No | Linux only. Owned, exclusive ROCr export via `libhsa-runtime64.so.1`. Host writes require a writable CPU mapping |
+| Device to device | No native device or peer copy. `TransferPool::copy_to` goes through one registered host slot, across devices and across backends alike | The same |
+| Fill | 8-bit and 32-bit asynchronous memset | The same |
+| Events | Completion events from a per-device idle pool, with timing on request | The same |
+| Completion mode | Cooperative by default, or blocking, from `CLUMSY_GPU_COMPLETION` or `DeviceOptions` | The same |
+| Graph capture and replay | Capture, instantiate, upload and launch | The same calls. The [HIP backend](../backends/hip.md) page states where replay is qualified |
+| Module load | From caller bytes: a complete native image, such as a cubin or NUL-terminated PTX | From caller bytes |
+| Kernel launch | The launch symbols are bound here; the launch itself belongs to `clumsy-kernels` | The same |
+| Device facts | `Device::gpu()` fills the [launch facts](../kernels/launch.md#hardware-facts-versus-compiled-function-resources) from device attributes | The same fields. `compute_unit_count` counts physical CUs, from ROCr on Linux |
+| Several devices | Each `Device` owns one ordinal. Opening the same ordinal twice gives two independent owners | The same |
+| Device lock | `CLUMSY_DEVICE_LOCK` is `off`, `wait` or `fail`. The lock file is `/tmp/clumsy-cuda-<ordinal>.lock` on Unix unless `CLUMSY_DEVICE_LOCK_PATH` names one | `/tmp/clumsy-hip-<ordinal>.lock` |
+| Profiling ranges | NVTX3 through a compiled bridge | ROCTx loaded at run time. A missing library prints a warning and the ranges do nothing |
+| Vendor GEMM | cuBLASLt | hipBLASLt |
+
+The [environment variables](../getting-started/environment.md) chapter owns
+the full list of variables and their defaults.
+[Resources](../runtime/resources.md), [transfers](../runtime/transfers.md) and
+[completion](../runtime/completion.md) explain the mechanisms, and the
+[native driver design](../design/native-driver.md) the reasons.
+
+## Errors
+
+`Error::kind()` classifies a native code without loading a library.
+
+| `ErrorKind` | CUDA code | HIP code |
+| --- | --- | --- |
+| `OutOfMemory` | 2 | 2 |
+| `NoDevice` | 100 | 100 |
+| `NotFound` | 500 | 500 |
+| `NoBinaryForGpu` | 209 | Not classified: it reports as `Other` |
+| `Other` | Every other code, and every cuBLASLt code | Every other code, and every hipBLASLt and ROCr code |
+
+## Platforms
+
+The `cuda` and `hip` features build on Linux and Windows hosts. The checked-in
+ABI covers x86-64. Any other architecture needs `vendor-header` and a matching
+SDK. The crate [README](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-gpu-driver/README.md)
+records which of those combinations have been run.

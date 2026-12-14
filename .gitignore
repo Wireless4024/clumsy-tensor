@@ -1,0 +1,10 @@
+target/
+/.agents/scratchpad
+/.agents/tasks
+/data/
+.codex
+.idea
+.rocprofv3/
+__pycache__/
+/.venv-test-references/
+**/tests/fixtures/generated/

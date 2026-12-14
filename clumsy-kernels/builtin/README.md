@@ -1,0 +1,17 @@
+# Clumsy's Built-in CUDA Artifacts
+
+This package is only an optional **build dependency** of `clumsy-kernels`.
+The facade's `cuda` feature activates it, and `kernel-*` selectors weakly forward
+the chosen artifact dependencies. `built-in` selects the ordinary catalogue;
+individual selectors can choose fewer families. With the facade's defaults
+disabled, `cuda` alone selects no device artifacts. `built-in` alone does not
+activate the carrier. The [family catalogue](../families.rs) owns the module
+identities, including the optional GGML family.
+It has no GPU runtime, algorithm implementation, kernel registry or resource owner.
+The explicit artifact dependencies supply the inventory; the build script packages
+their PTX with the shared `ModuleBuilder`. Host preparation crates remain independent.
+
+Original carrier code uses MIT OR Apache-2.0. Embedded images retain the terms
+of their kernel source, linked compute code and device libraries. Their notices
+must be considered for the actual binary distribution; see the workspace
+[source and distribution inventory](https://github.com/Wireless4024/clumsy-tensor/blob/main/NOTICE.md#source-packages-and-linked-distributions).

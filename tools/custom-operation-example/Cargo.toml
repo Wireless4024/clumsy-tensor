@@ -1,0 +1,49 @@
+[package]
+name = "custom-operation-example"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+clumsy-tensor = { path = "../../clumsy-tensor", default-features = false }
+clumsy-compute = { path = "../../clumsy-compute", default-features = false, features = ["alloc"] }
+anyhow = "1.0.104"
+
+[dev-dependencies]
+clumsy-runtime = { path = "../../clumsy-runtime", default-features = false }
+clumsy-compute-macros = { path = "../../clumsy-compute-macros" }
+
+# This independent workspace does not inherit the checkout's registry patches.
+# Keep the transitive Clumsy dependencies on the same sources as the path dependencies above.
+[patch.crates-io]
+clumsy-kernels-artifact = { path = "../../clumsy-kernels/artifact" }
+clumsy-compute = { path = "../../clumsy-compute" }
+clumsy-compute-macros = { path = "../../clumsy-compute-macros" }
+clumsy-gpu-driver = { path = "../../clumsy-gpu-driver" }
+clumsy-gpu-intrinsics = { path = "../../clumsy-gpu-intrinsics" }
+clumsy-kernels = { path = "../../clumsy-kernels" }
+clumsy-kernels-binary = { path = "../../clumsy-kernels/binary" }
+clumsy-kernels-conv = { path = "../../clumsy-kernels/conv" }
+clumsy-kernels-data = { path = "../../clumsy-kernels/data" }
+clumsy-kernels-ggml = { path = "../../clumsy-kernels/ggml" }
+clumsy-kernels-indexing = { path = "../../clumsy-kernels/indexing" }
+clumsy-kernels-nn = { path = "../../clumsy-kernels/nn" }
+clumsy-kernels-optim = { path = "../../clumsy-kernels/optim" }
+clumsy-kernels-reduce = { path = "../../clumsy-kernels/reduce" }
+clumsy-kernels-ternary = { path = "../../clumsy-kernels/ternary" }
+clumsy-kernels-transformer = { path = "../../clumsy-kernels/transformer" }
+clumsy-kernels-unary = { path = "../../clumsy-kernels/unary" }
+clumsy-runtime = { path = "../../clumsy-runtime" }
+clumsy-rustflags = { path = "../../clumsy-rustflags" }
+clumsy-simd = { path = "../../clumsy-simd" }
+tblgen = { path = "../../vendor/tblgen" }
+
+[features]
+default = []
+
+[lints.rust]
+unsafe_code = "forbid"

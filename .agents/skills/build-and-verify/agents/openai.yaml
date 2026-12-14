@@ -1,0 +1,4 @@
+interface:
+  display_name: "Build and Verify Clumsy"
+  short_description: "Choose focused checks, artifacts and safe cache cleanup"
+  default_prompt: "Use $build-and-verify to validate my Clumsy change and clean build outputs that are no longer needed."

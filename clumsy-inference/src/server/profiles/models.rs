@@ -1,0 +1,860 @@
+//! Explicit model IDs retain acquisition intent without owning a second loader.
+//! Preparation metadata is a past observation, not proof that files still exist.
+//! Only allocations created here authorize removal; caller paths remain external.
+use super::super::configuration;
+use super::catalog::{
+    Selection,
+    SourceRequest,
+};
+use super::*;
+use std::collections::BTreeSet;
+
+const MODEL_FORMAT: &str = "clumsy.inference.models.v1";
+const MODEL_FILE: &str = "models.json";
+const MAX_MODELS: usize = 1024;
+pub(super) const MANAGED_DIRECTORY: &str = "model-cache";
+
+mod storage;
+pub(crate) use storage::paths_reference_storage;
+pub(crate) use storage::{
+    Removal,
+    effective_cache_dir,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnedCache {
+    pub key: String,
+    #[serde(default)]
+    pub removing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AcquisitionPhase {
+    Running,
+    Interrupted,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Acquisition {
+    pub id: String,
+    pub phase: AcquisitionPhase,
+    pub resolved_revision: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum RemovePlan {
+    AliasRemoved,
+    Cache(Removal),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LibraryKind {
+    #[default]
+    Model,
+    File,
+    Directory,
+    Adapter,
+}
+
+/// Generic library acquisitions retain their scope without claiming a text loader.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LibrarySource {
+    pub kind: LibraryKind,
+    pub file: Option<String>,
+    /// The exact acquisition set; cache readiness checks every member and size.
+    pub files: Box<[LibraryFile]>,
+    /// Repository-relative file or directory opened by this alias; empty is root.
+    pub entrypoint: String,
+    /// Keep the user's ref alongside the pinned commit used by retries.
+    pub requested_revision: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LibraryFile {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// Persisted library paths and incoming selections share one traversal boundary.
+pub(crate) fn valid_library_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 2048
+        && !path.contains(['\\', ':', '*', '?', '[', ']'])
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Record {
+    pub id: String,
+    pub source: SourceRequest,
+    #[serde(default)]
+    pub images: bool,
+    pub prepared: Option<Value>,
+    pub capabilities: Option<Value>,
+    #[serde(default)]
+    pub owned_cache: Option<OwnedCache>,
+    #[serde(default)]
+    pub acquisition: Option<Acquisition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<LibrarySource>,
+}
+impl Record {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.source.model.trim().is_empty(),
+            "registered model source must not be empty"
+        );
+        configuration::validate_model_id(&self.id)?;
+        ensure!(
+            self.source
+                .revision
+                .as_ref()
+                .is_some_and(|revision| !revision.is_empty())
+                && self.source.subfolder.is_some(),
+            "registered model source must capture revision and subfolder"
+        );
+        ensure!(
+            self.source.adapter.is_some() == self.source.adapter_revision.is_some(),
+            "a registered adapter and its revision are captured together"
+        );
+        if let Some(owned) = &self.owned_cache {
+            storage::validate_key(&owned.key)?;
+        }
+        if let Some(acquisition) = &self.acquisition {
+            configuration::validate_model_id(&acquisition.id)?;
+            ensure!(
+                acquisition
+                    .resolved_revision
+                    .as_ref()
+                    .is_none_or(|revision| !revision.is_empty()),
+                "resolved acquisition revision must not be empty"
+            );
+        }
+        if let Some(library) = &self.library {
+            ensure!(library.files.len() <= 4096, "library selection exceeds 4096 files");
+            ensure!(
+                !library.requested_revision.is_empty(),
+                "library revision must not be empty"
+            );
+            ensure!(
+                library.entrypoint.is_empty() || valid_library_path(&library.entrypoint),
+                "invalid library entrypoint"
+            );
+            let mut files = BTreeSet::new();
+            for file in library.files.iter() {
+                ensure!(
+                    valid_library_path(&file.path) && files.insert(&file.path),
+                    "invalid or duplicate library file"
+                );
+            }
+            if let Some(file) = &library.file {
+                ensure!(
+                    file == &library.entrypoint && files.contains(file),
+                    "library file entrypoint must be selected"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    format: String,
+    records: Vec<Record>,
+    /// Unaliased managed files remain discoverable and can be registered again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retained: Vec<Record>,
+}
+
+/// The controller owns one registry. Writes publish atomically before changing
+/// its in-memory view; disabling profiles keeps the same API entirely ephemeral.
+pub(crate) struct Registry {
+    root: Option<PathBuf>,
+    records: Vec<Record>,
+    retained: Vec<Record>,
+}
+impl Registry {
+    pub fn open(root: Option<&Path>) -> Result<Self> {
+        let (mut records, retained) = match root
+            .map(|root| read_optional(&root.join(MODEL_FILE)))
+            .transpose()?
+            .flatten()
+        {
+            Some(json) => {
+                let stored: Stored = serde_json::from_str(&json).context("parse registered models")?;
+                ensure!(stored.format == MODEL_FORMAT, "unsupported registered model format");
+                ensure!(
+                    stored.records.len() <= MAX_MODELS,
+                    "model registry exceeds {MAX_MODELS} records"
+                );
+                let mut ids = BTreeSet::new();
+                for record in &stored.records {
+                    record.validate()?;
+                    ensure!(ids.insert(&record.id), "duplicate registered model ID {:?}", record.id);
+                }
+                ensure!(
+                    stored.retained.len() <= MAX_MODELS,
+                    "too many retained library allocations"
+                );
+                let mut keys = BTreeSet::new();
+                for record in &stored.retained {
+                    record.validate()?;
+                    let owned = record
+                        .owned_cache
+                        .as_ref()
+                        .context("retained files require managed storage")?;
+                    ensure!(
+                        record.library.is_some() && !owned.removing && keys.insert(&owned.key),
+                        "invalid retained library allocation"
+                    );
+                    ensure!(
+                        !stored
+                            .records
+                            .iter()
+                            .any(|active| active.owned_cache.as_ref().is_some_and(|other| other.key == owned.key)),
+                        "retained storage still has a registered alias"
+                    );
+                }
+                (stored.records, stored.retained)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        for record in &mut records {
+            if let Some(acquisition) = &mut record.acquisition
+                && acquisition.phase == AcquisitionPhase::Running
+            {
+                acquisition.phase = AcquisitionPhase::Interrupted;
+            }
+        }
+        let registry = Self {
+            root: root.map(storage::projected).transpose()?,
+            records,
+            retained,
+        };
+        for record in registry.records.iter().chain(&registry.retained) {
+            registry.validate_storage(record)?;
+        }
+        Ok(registry)
+    }
+
+    pub fn list(&self) -> &[Record] {
+        &self.records
+    }
+
+    pub fn retained(&self) -> &[Record] {
+        &self.retained
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Record> {
+        self.records.iter().find(|record| record.id == id)
+    }
+
+    pub fn selection(&self, id: &str) -> Result<Selection> {
+        let record = self
+            .get(id)
+            .with_context(|| format!("unknown registered model {id:?}"))?;
+        ensure!(
+            !record.owned_cache.as_ref().is_some_and(|owned| owned.removing),
+            "model removal is pending"
+        );
+        Selection::resolve(self.root.as_deref(), &record.source)
+    }
+
+    pub fn upsert(&mut self, mut record: Record) -> Result<()> {
+        // A captured source can outlive its files (cancelled export, evicted
+        // snapshot). Updating its observation must not reopen that missing source.
+        // New or rebound identities still pass through ordinary resolution.
+        if self
+            .get(&record.id)
+            .is_none_or(|previous| previous.source != record.source)
+        {
+            let selection = Selection::resolve(self.root.as_deref(), &record.source)?;
+            record.source = selection.request()?;
+        }
+        record.validate()?;
+        self.validate_storage(&record)?;
+        if let Some(previous) = self.get(&record.id) {
+            if let Some(pending) = previous.prepared.as_ref().and_then(|value| value.get("cache_removal")) {
+                ensure!(
+                    record.prepared.as_ref().and_then(|value| value.get("cache_removal")) == Some(pending),
+                    "pending cache removal intent cannot be replaced"
+                );
+            }
+            ensure!(
+                previous.owned_cache == record.owned_cache,
+                "model cache ownership cannot be replaced"
+            );
+            if let Some(owned) = &previous.owned_cache {
+                ensure!(
+                    previous.source.model == record.source.model
+                        && previous.source.cache_dir == record.source.cache_dir,
+                    "remove the owned model before rebinding its source or cache"
+                );
+                ensure!(!owned.removing, "model removal is pending");
+            }
+        } else if let Some(owned) = &record.owned_cache {
+            ensure!(
+                self.records
+                    .iter()
+                    .any(|existing| existing.owned_cache.as_ref() == Some(owned)
+                        && existing.source.model == record.source.model
+                        && existing.source.cache_dir == record.source.cache_dir),
+                "owned cache is not registered; removed acquisitions cannot be resurrected"
+            );
+        }
+        if let Some(root) = &self.root {
+            let model = Path::new(&record.source.model);
+            ensure_separate_profile(root, model)?;
+            if model.is_dir()
+                && let Some(folder) = record.source.subfolder.as_deref().filter(|folder| !folder.is_empty())
+            {
+                ensure_separate_profile(root, &model.join(folder))?;
+            }
+        }
+        if self.get(&record.id) == Some(&record) {
+            return Ok(());
+        }
+        let mut records = self.records.clone();
+        if let Some(existing) = records.iter_mut().find(|existing| existing.id == record.id) {
+            *existing = record;
+        } else {
+            ensure!(records.len() < MAX_MODELS, "model registry has {MAX_MODELS} records");
+            records.push(record);
+        }
+        self.publish(records)
+    }
+
+    fn publish(&mut self, records: Vec<Record>) -> Result<()> {
+        self.publish_with_retained(records, self.retained.clone())
+    }
+
+    fn publish_with_retained(&mut self, records: Vec<Record>, retained: Vec<Record>) -> Result<()> {
+        if let Some(root) = &self.root {
+            let stored = Stored {
+                format: MODEL_FORMAT.into(),
+                records: records.clone(),
+                retained: retained.clone(),
+            };
+            let json = serde_json::to_string_pretty(&stored)? + "\n";
+            fs::create_dir_all(root).context("create model registry directory")?;
+            write_atomic(&root.join(MODEL_FILE), &json)?;
+        }
+        self.records = records;
+        self.retained = retained;
+        Ok(())
+    }
+
+    /// Reserve a fresh native output durably before the exporter can publish it.
+    /// A failed/interrupted export stays visible and owns only this allocation.
+    pub fn begin_export(&mut self, id: &str, attempt_id: &str, description: Value) -> Result<PathBuf> {
+        configuration::validate_model_id(id)?;
+        configuration::validate_model_id(attempt_id)?;
+        ensure!(!id.starts_with('@'), "alias names must not start with @");
+        ensure!(self.get(id).is_none(), "choose a new output alias");
+        ensure!(
+            self.records.len() < MAX_MODELS,
+            "model registry has {MAX_MODELS} records"
+        );
+        let root = self
+            .root
+            .as_deref()
+            .context("Library export requires persistent profiles")?;
+        let allocation = storage::allocate(root, &format!("export-{attempt_id}"))?;
+        let output = allocation.cache_dir().join("model.safetensors");
+        let record = Record {
+            id: id.into(),
+            source: SourceRequest {
+                model: output.to_str().context("export path is not UTF-8")?.into(),
+                revision: Some("local".into()),
+                subfolder: Some(String::new()),
+                chat_assets: None,
+                cache_dir: Some(allocation.cache_dir().to_path_buf()),
+                offline: true,
+                adapter: None,
+                adapter_revision: None,
+            },
+            images: false,
+            prepared: Some(json!({"operation":"export", "conversion":description})),
+            capabilities: None,
+            owned_cache: Some(OwnedCache {
+                key: allocation.key().into(),
+                removing: false,
+            }),
+            acquisition: Some(Acquisition {
+                id: attempt_id.into(),
+                phase: AcquisitionPhase::Running,
+                resolved_revision: None,
+                error: None,
+            }),
+            library: Some(LibrarySource {
+                kind: LibraryKind::File,
+                file: None,
+                files: Box::default(),
+                entrypoint: String::new(),
+                requested_revision: "local".into(),
+            }),
+        };
+        let registered = (|| {
+            record.validate()?;
+            self.validate_storage(&record)?;
+            let mut records = self.records.clone();
+            records.push(record);
+            self.publish(records)
+        })();
+        if let Err(error) = registered {
+            allocation.remove_files().context("rollback unused export allocation")?;
+            return Err(error);
+        }
+        Ok(output)
+    }
+
+    /// Forgetting an alias never removes files. The last reference to an owned
+    /// allocation moves to retained storage in the same durable transaction.
+    pub fn forget_library(&mut self, id: &str) -> Result<()> {
+        let record = self.get(id).context("unknown library alias")?;
+        ensure!(
+            record
+                .prepared
+                .as_ref()
+                .is_none_or(|prepared| prepared.get("cache_removal").is_none()),
+            "cache file removal is pending; retry it before removing the alias"
+        );
+        ensure!(
+            record.library.is_some(),
+            "use model management for this registered model"
+        );
+        ensure!(
+            !record.owned_cache.as_ref().is_some_and(|owned| owned.removing),
+            "file removal is pending"
+        );
+        ensure!(
+            !record
+                .acquisition
+                .as_ref()
+                .is_some_and(|attempt| attempt.phase == AcquisitionPhase::Running),
+            "wait for the active operation before removing its alias"
+        );
+        let mut retained = self.retained.clone();
+        if let Some(owned) = &record.owned_cache
+            && !self
+                .records
+                .iter()
+                .any(|other| other.id != id && other.owned_cache.as_ref().is_some_and(|cache| cache.key == owned.key))
+        {
+            ensure!(retained.len() < MAX_MODELS, "too many retained library allocations");
+            retained.push(record.clone());
+        }
+        self.publish_with_retained(
+            self.records.iter().filter(|record| record.id != id).cloned().collect(),
+            retained,
+        )
+    }
+
+    /// The caller has finished the selected shared-cache plan. Retain its intent
+    /// until this atomic publication so interrupted unlinking remains retryable.
+    pub fn finish_cache_remove(&mut self, id: &str) -> Result<()> {
+        let record = self.get(id).context("unknown library alias")?;
+        ensure!(
+            record.library.is_some()
+                && record.owned_cache.is_none()
+                && record
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|prepared| prepared.get("cache_removal").is_some()),
+            "shared-cache removal was not started"
+        );
+        self.publish(self.records.iter().filter(|record| record.id != id).cloned().collect())
+    }
+
+    pub fn restore_library(&mut self, key: &str, alias: &str) -> Result<()> {
+        configuration::validate_model_id(alias)?;
+        ensure!(!alias.starts_with('@'), "alias names must not start with @");
+        ensure!(self.get(alias).is_none(), "choose an unused alias");
+        ensure!(
+            self.records.len() < MAX_MODELS,
+            "model registry has {MAX_MODELS} records"
+        );
+        let mut retained = self.retained.clone();
+        let index = retained
+            .iter()
+            .position(|record| record.owned_cache.as_ref().is_some_and(|owned| owned.key == key))
+            .context("unknown retained storage")?;
+        let mut record = retained.remove(index);
+        record.id = alias.into();
+        record.validate()?;
+        self.validate_storage(&record)?;
+        Removal::new(self.root.as_deref().context("retained storage requires profiles")?, key)?.validate(false)?;
+        let mut records = self.records.clone();
+        records.push(record);
+        self.publish_with_retained(records, retained)
+    }
+
+    fn validate_storage(&self, record: &Record) -> Result<()> {
+        match &record.owned_cache {
+            Some(owned) => {
+                let root = self
+                    .root
+                    .as_deref()
+                    .context("owned storage requires persistent profiles")?;
+                let removal = Removal::new(root, &owned.key)?;
+                ensure!(
+                    record.source.cache_dir.as_deref() == Some(removal.cache_dir()),
+                    "owned source must use its registered cache directory"
+                );
+                self.validate_paths(&record.source, Some(removal.directory()))
+            }
+            None => self.validate_paths(&record.source, None),
+        }
+    }
+
+    fn validate_paths(&self, source: &SourceRequest, permitted: Option<&Path>) -> Result<()> {
+        let Some(root) = &self.root else { return Ok(()) };
+        let managed = root.join(MANAGED_DIRECTORY);
+        let local = Path::new(&source.model);
+        // The loader selects the subfolder beneath a local checkpoint root.
+        let local_subfolder = source
+            .subfolder
+            .as_deref()
+            .filter(|subfolder| local.is_absolute() && !subfolder.is_empty())
+            .map(|subfolder| local.join(subfolder));
+        let cache = effective_cache_dir(&source.model, source.cache_dir.as_deref());
+        // A Hub adapter is stored in the model's cache, or in the default Hub
+        // cache beside a local model; a local one is a path like the model's.
+        let adapter_cache = source
+            .adapter
+            .as_deref()
+            .and_then(|adapter| effective_cache_dir(adapter, source.cache_dir.as_deref()));
+        let adapter = source
+            .adapter
+            .as_deref()
+            .map(Path::new)
+            .filter(|adapter| adapter.is_absolute());
+        for path in cache
+            .iter()
+            .chain(adapter_cache.iter())
+            .chain(source.chat_assets.iter())
+            .map(PathBuf::as_path)
+            .chain(local.is_absolute().then_some(local))
+            .chain(local_subfolder.as_deref())
+            .chain(adapter)
+        {
+            if storage::within(path, &managed)? {
+                ensure!(
+                    permitted
+                        .map(|root| storage::within(path, root))
+                        .transpose()?
+                        .unwrap_or(false),
+                    "caller paths cannot adopt or reference unregistered managed storage"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn matching_owned(&self, source: &SourceRequest) -> Option<OwnedCache> {
+        self.records.iter().find_map(|record| {
+            (record.source.model == source.model && record.source.cache_dir == source.cache_dir)
+                .then(|| record.owned_cache.clone())
+                .flatten()
+        })
+    }
+
+    /// Record whose managed cache already holds `model`: the model's own
+    /// registration first, then any other record of it.
+    fn managed_base(&self, model: &str) -> Option<&Record> {
+        self.get(model).into_iter().chain(&self.records).find(|record| {
+            record.source.model == model && record.owned_cache.as_ref().is_some_and(|owned| !owned.removing)
+        })
+    }
+
+    /// Resolve a pure load request before retiring the current numerical owner.
+    /// An owned alias may inherit its cache, but cannot move to another source.
+    /// A new adapted ID that names no cache joins the managed cache of its base,
+    /// so the adapter is acquired beside the base's registered allocation.
+    pub fn validate_load(&self, id: &str, source: &SourceRequest) -> Result<SourceRequest> {
+        self.validate(id, source, true, false)
+    }
+
+    /// `join_base` lets a new adapted ID take its base's cache. A finished load
+    /// passes `false`: it read the cache it names, and only an owned record of
+    /// its own ID still supplies one.
+    fn validate(&self, id: &str, source: &SourceRequest, join_base: bool, library: bool) -> Result<SourceRequest> {
+        configuration::validate_model_id(id)?;
+        let mut source = Selection::resolve(self.root.as_deref(), source)?.request()?;
+        let previous = self.get(id);
+        ensure!(
+            library || previous.is_none_or(|record| record.library.is_none()),
+            "this served name belongs to a library alias; choose another served name or select the alias with @"
+        );
+        if join_base
+            && previous.is_none()
+            && source.adapter.is_some()
+            && source.cache_dir.is_none()
+            && let Some(base) = self.managed_base(&source.model)
+        {
+            source.cache_dir = base.source.cache_dir.clone();
+        }
+        let owned = if let Some(owned) = previous.and_then(|record| record.owned_cache.clone()) {
+            ensure!(!owned.removing, "model removal is pending");
+            let previous = previous.unwrap();
+            ensure!(
+                previous.source.model == source.model,
+                "remove the owned model before rebinding its source"
+            );
+            if source.cache_dir.is_none() {
+                source.cache_dir = previous.source.cache_dir.clone();
+            }
+            ensure!(
+                source.cache_dir == previous.source.cache_dir,
+                "remove the owned model before rebinding its cache"
+            );
+            Some(owned)
+        } else {
+            let owned = self.matching_owned(&source);
+            ensure!(
+                previous.is_none() || owned.is_none(),
+                "existing external models cannot adopt managed storage"
+            );
+            owned
+        };
+        let record = Record {
+            id: id.into(),
+            source: source.clone(),
+            images: false,
+            prepared: None,
+            capabilities: None,
+            owned_cache: owned.clone(),
+            acquisition: None,
+            library: None,
+        };
+        self.validate_storage(&record)?;
+        if let Some(owned) = owned {
+            ensure!(!owned.removing, "model removal is pending");
+            Removal::new(self.root.as_deref().unwrap(), &owned.key)?.validate(false)?;
+        }
+        Ok(source)
+    }
+
+    /// Register before acquisition starts. Only a new Hub ID without an explicit
+    /// cache receives a fresh allocation; retries preserve that ownership unit.
+    pub fn begin_acquisition(&mut self, id: &str, selection: Selection, attempt_id: &str) -> Result<Selection> {
+        self.begin(id, selection, attempt_id, None, true)
+    }
+
+    pub fn begin_library(
+        &mut self,
+        id: &str,
+        selection: Selection,
+        attempt_id: &str,
+        library: LibrarySource,
+        acquiring: bool,
+    ) -> Result<Selection> {
+        self.begin(id, selection, attempt_id, Some(library), acquiring)
+    }
+
+    fn begin(
+        &mut self,
+        id: &str,
+        selection: Selection,
+        attempt_id: &str,
+        library: Option<LibrarySource>,
+        acquiring: bool,
+    ) -> Result<Selection> {
+        configuration::validate_model_id(attempt_id)?;
+        let source = self.validate(id, &selection.request()?, true, library.is_some())?;
+        let mut selection = Selection::resolve(self.root.as_deref(), &source)?;
+        let previous = self.get(id).cloned();
+        ensure!(
+            previous.as_ref().is_none_or(|record| record.library == library),
+            "an existing alias cannot change its acquisition kind"
+        );
+        // Add handlers can both observe an unused alias before asynchronous
+        // inspection completes. Bind its source at this synchronous mutation.
+        ensure!(
+            library.is_none() || previous.as_ref().is_none_or(|record| record.source == source),
+            "an existing library alias cannot change its acquisition source"
+        );
+        ensure!(
+            previous.is_some() || self.records.len() < MAX_MODELS,
+            "model registry has {MAX_MODELS} records"
+        );
+        if library.is_none() {
+            selection.remember()?;
+        }
+        let allocation =
+            if previous.is_none() && !selection.is_local() && selection.cache_dir.is_none() && self.root.is_some() {
+                let removal = storage::allocate(self.root.as_deref().unwrap(), &format!("cache-{attempt_id}"))?;
+                selection.cache_dir = Some(removal.cache_dir().to_path_buf());
+                Some(removal)
+            } else {
+                None
+            };
+        let source = selection.request()?;
+        let owned_cache = allocation
+            .as_ref()
+            .map(|allocation| OwnedCache {
+                key: allocation.key().into(),
+                removing: false,
+            })
+            .or_else(|| previous.as_ref().and_then(|record| record.owned_cache.clone()))
+            .or_else(|| self.matching_owned(&source));
+        let capabilities = previous
+            .as_ref()
+            .filter(|record| record.source == source)
+            .and_then(|record| record.capabilities.clone());
+        let record = Record {
+            id: id.into(),
+            source,
+            images: previous.as_ref().is_some_and(|record| record.images),
+            prepared: None,
+            capabilities,
+            owned_cache,
+            acquisition: acquiring.then(|| Acquisition {
+                id: attempt_id.into(),
+                phase: AcquisitionPhase::Running,
+                resolved_revision: None,
+                error: None,
+            }),
+            library,
+        };
+        let registered = (|| {
+            if allocation.is_some() {
+                record.validate()?;
+                self.validate_storage(&record)?;
+                let mut records = self.records.clone();
+                records.push(record);
+                self.publish(records)
+            } else {
+                self.upsert(record)
+            }
+        })();
+        if let Err(error) = registered {
+            if let Some(allocation) = allocation {
+                allocation.remove_files().context("rollback unused cache allocation")?;
+            }
+            return Err(error);
+        }
+        Ok(selection)
+    }
+
+    /// Register the source a finished load ran with. Its cache is the one the
+    /// load read, so an allocation its base received meanwhile is not joined.
+    /// A Hub adapter is recorded at `adapter_commit`, the commit its requested
+    /// revision resolved to, so reloading the ID reads the same factors after
+    /// the adapter's branch moves. Download results stay with a record that
+    /// already held this source at that commit, which a finished download pins.
+    pub fn record_loaded(
+        &mut self,
+        id: &str,
+        source: SourceRequest,
+        adapter_commit: Option<String>,
+        images: bool,
+        capabilities: Value,
+    ) -> Result<()> {
+        let mut source = self.validate(id, &source, false, false)?;
+        if source.adapter.is_some() && adapter_commit.is_some() {
+            source.adapter_revision = adapter_commit;
+        }
+        let previous = self.get(id).cloned();
+        let matching = previous.as_ref().filter(|record| record.source == source);
+        self.upsert(Record {
+            id: id.into(),
+            owned_cache: self.matching_owned(&source),
+            source,
+            images,
+            prepared: matching.and_then(|record| record.prepared.clone()),
+            capabilities: Some(capabilities),
+            acquisition: matching
+                .and_then(|record| record.acquisition.clone())
+                .filter(|acquisition| acquisition.phase == AcquisitionPhase::Succeeded),
+            library: None,
+        })
+    }
+
+    pub fn owned_cache_path(&self, id: &str) -> Result<Option<PathBuf>> {
+        self.get(id)
+            .context("unknown registered model")?
+            .owned_cache
+            .as_ref()
+            .map(|owned| {
+                Ok(Removal::new(
+                    self.root.as_deref().context("owned storage requires profiles")?,
+                    &owned.key,
+                )?
+                .cache_dir()
+                .to_path_buf())
+            })
+            .transpose()
+    }
+
+    /// The caller excludes live owners before entering this synchronous mutation.
+    /// Final-reference removal records intent first; failures remain retryable.
+    pub fn begin_remove(&mut self, id: &str) -> Result<RemovePlan> {
+        let record = self.get(id).context("unknown registered model")?;
+        let owned = record
+            .owned_cache
+            .as_ref()
+            .context("model files are externally managed")?;
+        let removal = Removal::new(
+            self.root.as_deref().context("owned storage requires profiles")?,
+            &owned.key,
+        )?;
+        removal.validate(owned.removing)?;
+        let shared = self
+            .records
+            .iter()
+            .any(|record| record.id != id && record.owned_cache.as_ref().is_some_and(|other| other.key == owned.key));
+        ensure!(!owned.removing || !shared, "pending removal acquired another reference");
+        if shared {
+            self.publish(self.records.iter().filter(|record| record.id != id).cloned().collect())?;
+            return Ok(RemovePlan::AliasRemoved);
+        }
+        if !owned.removing {
+            let mut records = self.records.clone();
+            records
+                .iter_mut()
+                .find(|record| record.id == id)
+                .unwrap()
+                .owned_cache
+                .as_mut()
+                .unwrap()
+                .removing = true;
+            self.publish(records)?;
+        }
+        Ok(RemovePlan::Cache(removal.after_tombstone()))
+    }
+
+    pub fn finish_remove(&mut self, id: &str) -> Result<()> {
+        let record = self.get(id).context("unknown registered model")?;
+        let owned = record
+            .owned_cache
+            .as_ref()
+            .context("model files are externally managed")?;
+        ensure!(owned.removing, "model removal was not started");
+        let removal = Removal::new(
+            self.root.as_deref().context("owned storage requires profiles")?,
+            &owned.key,
+        )?;
+        ensure!(!removal.validate(true)?, "owned cache still exists");
+        self.publish(self.records.iter().filter(|record| record.id != id).cloned().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests;

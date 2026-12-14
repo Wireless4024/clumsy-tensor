@@ -1,0 +1,13 @@
+services:
+  inference:
+    image: ${CLUMSY_INFERENCE_IMAGE:-clumsy-inference:local}
+    environment:
+      # Pass through only when set; an explicitly empty key is a startup error.
+      - CLUMSY_INFERENCE_API_KEY
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - state:/var/lib/clumsy
+
+volumes:
+  state:

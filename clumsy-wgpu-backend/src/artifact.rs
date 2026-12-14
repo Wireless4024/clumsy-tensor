@@ -1,0 +1,1006 @@
+//! A module's embedded shader archives and their WGPU pipelines.
+use crate::{
+    KEY,
+    device::Device,
+};
+use anyhow::{
+    Context,
+    Result,
+    ensure,
+};
+use clumsy_kernels::{
+    ShaderEntry,
+    ShaderRecord,
+    Shaders,
+    Variant,
+    catalogue,
+};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    io::Read,
+    rc::Rc,
+};
+
+/// Shader code in the form a device accepts.
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    /// A little-endian SPIR-V module, handed to the driver as is.
+    Spirv(&'a [u8]),
+    /// WGSL, which WGPU validates and translates.
+    Wgsl(&'a str),
+}
+
+/// A compiled entry. Bindings `0..writable.len()` are the packet's views in
+/// field order; the next binding is the metadata packet.
+pub(crate) struct Pipeline {
+    pub entry: &'static str,
+    pub raw: wgpu::ComputePipeline,
+    pub workgroup: u32,
+    pub writable: Box<[bool]>,
+}
+
+/// Refuse static entry requirements before selecting a record or probing its
+/// subgroup ordering. An unsupported sibling must not poison the whole module.
+fn geometry_refusal(workgroup: u32, views: usize, limits: &wgpu::Limits) -> Option<Box<str>> {
+    if workgroup == 0
+        || workgroup > limits.max_compute_workgroup_size_x
+        || workgroup > limits.max_compute_invocations_per_workgroup
+    {
+        return Some(
+            format!(
+                "unsupported workgroup width {workgroup} (X limit {}, invocation limit {})",
+                limits.max_compute_workgroup_size_x, limits.max_compute_invocations_per_workgroup
+            )
+            .into(),
+        );
+    }
+    if views >= limits.max_storage_buffers_per_shader_stage as usize {
+        return Some(
+            format!(
+                "{} views plus the packet exceed the storage-binding limit {}",
+                views, limits.max_storage_buffers_per_shader_stage
+            )
+            .into(),
+        );
+    }
+    None
+}
+
+impl Pipeline {
+    /// Compile `source` with an explicit layout: one storage binding per view,
+    /// read-only unless `writable`, then the read-only packet. SPIR-V reaches
+    /// the driver unchecked, so the layout cannot come from reflection.
+    pub(crate) async fn create(
+        device: &Device,
+        entry: &'static str,
+        source: Source<'_>,
+        workgroup: u32,
+        writable: &[bool],
+    ) -> Result<Self> {
+        let limits = device.raw.limits();
+        if let Some(reason) = geometry_refusal(workgroup, writable.len(), &limits) {
+            anyhow::bail!("WGPU entry {entry}: {reason}");
+        }
+        let words;
+        let module = match source {
+            Source::Spirv(bytes) => {
+                ensure!(device.passthrough, "this adapter cannot load SPIR-V directly");
+                words = spirv_words(bytes).with_context(|| format!("load {entry}"))?;
+                Module::Spirv(&words)
+            }
+            Source::Wgsl(text) => Module::Wgsl(text),
+        };
+        let raw = device
+            .checked(|| {
+                let module = match module {
+                    // SAFETY: `Variant::with_shaders`' caller vouches for the module
+                    // and for the requirements its record lists, `Loaded::load`
+                    // compiles only a record whose requirements this device grants,
+                    // and the device was opened with the passthrough feature.
+                    Module::Spirv(words) => unsafe {
+                        device
+                            .raw
+                            .create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
+                                label: Some(entry),
+                                entry_points: Cow::Borrowed(&[wgpu::PassthroughShaderEntryPoint {
+                                    name: Cow::Borrowed("main"),
+                                    workgroup_size: (workgroup, 1, 1),
+                                }]),
+                                spirv: Some(Cow::Borrowed(words)),
+                                ..Default::default()
+                            })
+                    },
+                    Module::Wgsl(text) => device.raw.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(entry),
+                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(text)),
+                    }),
+                };
+                let entries: Vec<_> = bindings(writable).collect();
+                let group = device.raw.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(entry),
+                    entries: &entries,
+                });
+                let layout = device.raw.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(entry),
+                    bind_group_layouts: &[Some(&group)],
+                    immediate_size: 0,
+                });
+                device.raw.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+            .await
+            .with_context(|| format!("load {entry}"))?;
+        Ok(Self {
+            entry,
+            raw,
+            workgroup,
+            writable: writable.into(),
+        })
+    }
+}
+
+enum Module<'a> {
+    Spirv(&'a [u32]),
+    Wgsl(&'a str),
+}
+
+/// The layout entries of an entry's bind group: its views, then the packet.
+fn bindings(writable: &[bool]) -> impl Iterator<Item = wgpu::BindGroupLayoutEntry> {
+    writable
+        .iter()
+        .copied()
+        .chain([false])
+        .enumerate()
+        .map(|(binding, writable)| wgpu::BindGroupLayoutEntry {
+            binding: binding as u32,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: !writable },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        })
+}
+
+/// The module's words. Embedded bytes carry no alignment, so they are copied.
+fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>> {
+    const MAGIC: u32 = 0x0723_0203;
+    let (words, rest) = bytes.as_chunks::<4>();
+    let words: Vec<_> = words.iter().map(|&word| u32::from_le_bytes(word)).collect();
+    ensure!(
+        rest.is_empty() && words.len() > 5 && words[0] == MAGIC,
+        "shader is not a little-endian SPIR-V module"
+    );
+    Ok(words)
+}
+
+/// The members of one embedded archive, by file name without the extension:
+/// a zstd-compressed tar whose files are named `<member>.<extension>`.
+fn members(archive: &[u8], extension: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    ensure!(!archive.is_empty(), "shader archive is not a zstd frame");
+    let mut decoder = libzstd::stream::read::Decoder::new(archive).context("open shader zstd archive")?;
+    decoder.window_log_max(27)?;
+    let mut members = BTreeMap::new();
+    for member in tar::Archive::new(decoder).entries()? {
+        let mut member = member?;
+        let path = member.path()?.into_owned();
+        let name = path
+            .to_str()
+            .and_then(|path| path.strip_suffix(extension)?.strip_suffix('.'))
+            .with_context(|| format!("shader archive member {} is not a .{extension} file", path.display()))?
+            .to_owned();
+        let mut bytes = Vec::new();
+        member.read_to_end(&mut bytes)?;
+        ensure!(
+            members.insert(name, bytes).is_none(),
+            "shader archive names {} twice",
+            path.display()
+        );
+    }
+    Ok(members)
+}
+
+/// The error for a module this build embedded no shaders for. `clumsy-kernels`
+/// reads the image store when it is built, so the fix is a store and a build.
+pub(crate) fn missing(name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "WGPU module {name} has no embedded {} shaders: the image store held none for it when `clumsy-kernels` \
+         was built. `cargo xtask spirv` publishes the families that declare shader entries, and \
+         CLUMSY_KERNEL_BUNDLE names another store. Build again afterwards; if Cargo does not rebuild \
+         `clumsy-kernels` by itself, touch its `build.rs` first",
+        clumsy_kernels::SHADER_PROFILE
+    )
+}
+
+/// The optional features a shader record's SPIR-V can ask for.
+pub(crate) const OPTIONAL_SHADER_FEATURES: wgpu::Features = wgpu::Features::SHADER_F16
+    .union(wgpu::Features::SHADER_F64)
+    .union(wgpu::Features::SHADER_INT64)
+    .union(wgpu::Features::SHADER_I16);
+/// The newest SPIR-V a Vulkan 1.2 driver accepts.
+const NEWEST_SPIRV: [u8; 2] = [1, 5];
+/// SPIR-V's `Float16` and `Float64` capabilities.
+const FLOAT16: u32 = 9;
+const FLOAT64: u32 = 10;
+/// The float-controls execution modes, in enumerant order from the first:
+/// `DenormPreserve`, `DenormFlushToZero`, `SignedZeroInfNanPreserve`,
+/// `RoundingModeRTE` and `RoundingModeRTZ`. Each takes a float width, and
+/// the capability of each has the mode's name and its number plus five.
+const FLOAT_CONTROLS: [&str; 5] = [
+    "DenormPreserve",
+    "DenormFlushToZero",
+    "SignedZeroInfNanPreserve",
+    "RoundingModeRTE",
+    "RoundingModeRTZ",
+];
+const FIRST_FLOAT_CONTROL: u32 = 4459;
+/// The float widths an execution mode can name.
+const FLOAT_WIDTHS: [u32; 3] = [16, 32, 64];
+/// SPIR-V's `GroupNonUniform` capability. The six after it name the further
+/// subgroup operations of [`SUBGROUP_OPERATIONS`], in the order of Vulkan's
+/// `VkSubgroupFeatureFlagBits` from `BASIC`. The quad operations that end
+/// both lists belong to fragment shaders and are not granted.
+const FIRST_SUBGROUP_OPERATION: u32 = 61;
+const SUBGROUP_OPERATIONS: [&str; 7] = [
+    "basic",
+    "vote",
+    "arithmetic",
+    "ballot",
+    "shuffle",
+    "relative shuffle",
+    "clustered",
+];
+
+/// What a device lets the SPIR-V it is handed declare.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Grants {
+    /// The WGPU features the device was opened with.
+    pub features: wgpu::Features,
+    pub float_controls: FloatControls,
+    pub subgroups: Subgroups,
+}
+
+/// What a Vulkan driver's subgroups offer a compute shader: its
+/// `VkPhysicalDeviceSubgroupProperties`. The default offers nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Subgroups {
+    /// The supported operations as `VkSubgroupFeatureFlags`, or zero where
+    /// the compute stage has no subgroups.
+    pub operations: u32,
+    /// The fewest invocations the driver runs together as one subgroup.
+    pub smallest: u32,
+}
+impl Subgroups {
+    /// Hardware sizes are powers of two. If the smallest fits a whole number
+    /// of logical subgroups, all larger sizes do too.
+    pub(crate) fn hold_logical_subgroups(self) -> bool {
+        self.smallest != 0
+            && self
+                .smallest
+                .is_multiple_of(clumsy_kernels::SHADER_LOGICAL_SUBGROUP_SIZE)
+    }
+}
+
+/// The float-controls execution modes a Vulkan driver honors: its
+/// `VkPhysicalDeviceFloatControlsProperties`. The default honors none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FloatControls {
+    /// Whether the driver honors each mode of [`FLOAT_CONTROLS`] for each
+    /// width of [`FLOAT_WIDTHS`].
+    pub honors: [[bool; 3]; 5],
+    /// Which widths may differ in their denormal mode, and in their rounding mode.
+    pub denormals: Independence,
+    pub rounding: Independence,
+}
+
+/// The float widths a driver lets a shader set one kind of mode for separately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Independence {
+    /// Every width has the same mode.
+    #[default]
+    None,
+    /// 32-bit floats have their own mode; the other widths share one.
+    Only32,
+    /// Each width has its own mode.
+    All,
+}
+
+/// The device feature that enables a SPIR-V capability, if WGPU has one.
+fn feature(capability: u32) -> Option<wgpu::Features> {
+    Some(match capability {
+        FLOAT16 => wgpu::Features::SHADER_F16,
+        FLOAT64 => wgpu::Features::SHADER_F64,
+        11 => wgpu::Features::SHADER_INT64,
+        22 => wgpu::Features::SHADER_I16,
+        _ => return None,
+    })
+}
+
+/// Whether `record` declares a hardware subgroup operation.
+/// Any one tells: each further operation's capability implies
+/// `GroupNonUniform`, and a module need not declare what another implies.
+fn uses_hardware_subgroups(record: &ShaderRecord) -> bool {
+    record
+        .capabilities
+        .iter()
+        .any(|capability| (capability.wrapping_sub(FIRST_SUBGROUP_OPERATION) as usize) < SUBGROUP_OPERATIONS.len())
+}
+
+/// Why a device with these grants cannot run `record`'s SPIR-V.
+fn refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
+    if record.version > NEWEST_SPIRV {
+        return Some(format!(
+            "its SPIR-V is version {}.{}, newer than {}.{}",
+            record.version[0], record.version[1], NEWEST_SPIRV[0], NEWEST_SPIRV[1]
+        ));
+    }
+    let controls = FIRST_FLOAT_CONTROL..FIRST_FLOAT_CONTROL + FLOAT_CONTROLS.len() as u32;
+    for &capability in record.capabilities {
+        // A float-controls capability is the device's where it honors that
+        // mode for some width; each mode declared under it is judged below.
+        if controls.contains(&(capability.wrapping_sub(5))) {
+            let control = (capability - 5 - FIRST_FLOAT_CONTROL) as usize;
+            if !grants.float_controls.honors[control].contains(&true) {
+                return Some(format!(
+                    "this device honors {} for no float width",
+                    FLOAT_CONTROLS[control]
+                ));
+            }
+            continue;
+        }
+        // A subgroup operation is the device's where its compute shaders
+        // have it. The record then counts on complete logical subgroups.
+        let operation = capability.wrapping_sub(FIRST_SUBGROUP_OPERATION) as usize;
+        if let Some(name) = SUBGROUP_OPERATIONS.get(operation) {
+            if grants.subgroups.operations & (1 << operation) == 0 {
+                return Some(format!(
+                    "this device's compute shaders have no {name} subgroup operations"
+                ));
+            }
+            if !grants.subgroups.hold_logical_subgroups() {
+                return Some(format!(
+                    "a hardware subgroup of this device can hold {} invocations, which is no whole number of {}-lane logical subgroups",
+                    grants.subgroups.smallest,
+                    clumsy_kernels::SHADER_LOGICAL_SUBGROUP_SIZE
+                ));
+            }
+            continue;
+        }
+        match feature(capability) {
+            Some(needed) if grants.features.contains(needed) => {}
+            Some(needed) => return Some(format!("this device does not grant {needed:?}")),
+            None => return Some(format!("SPIR-V capability {capability} has no WGPU feature")),
+        }
+    }
+    if let Some(extension) = record.extensions.first() {
+        return Some(format!("SPIR-V extension {extension} is not one this provider enables"));
+    }
+    for &[mode, width] in record.modes {
+        let known = controls
+            .contains(&mode)
+            .then(|| FLOAT_WIDTHS.iter().position(|&known| known == width))
+            .flatten();
+        let Some(width_index) = known else {
+            return Some(format!(
+                "SPIR-V execution mode {mode} with operand {width} is not one this provider grants"
+            ));
+        };
+        let control = (mode - FIRST_FLOAT_CONTROL) as usize;
+        if !grants.float_controls.honors[control][width_index] {
+            return Some(format!(
+                "this device does not honor {} for {width}-bit floats",
+                FLOAT_CONTROLS[control]
+            ));
+        }
+    }
+    // A driver that ties widths together wants one mode for all of them that
+    // the module may hold. No capability announces 32-bit floats, so they
+    // count in every module; the other widths count with their capability.
+    let computes = |width: u32| match width {
+        16 => record.capabilities.contains(&FLOAT16),
+        64 => record.capabilities.contains(&FLOAT64),
+        _ => true,
+    };
+    for (kind, modes, independence) in [
+        ("denormal", 0..2, grants.float_controls.denormals),
+        ("rounding", 3..5, grants.float_controls.rounding),
+    ] {
+        let declared = |width: u32| {
+            record
+                .modes
+                .iter()
+                .find(|[mode, operand]| modes.contains(&(mode.wrapping_sub(FIRST_FLOAT_CONTROL))) && *operand == width)
+                .map(|[mode, _]| *mode)
+        };
+        let tied: &[[u32; 2]] = match independence {
+            Independence::All => &[],
+            Independence::Only32 => &[[16, 64]],
+            Independence::None => &[[16, 32], [16, 64], [32, 64]],
+        };
+        for &[one, other] in tied {
+            if computes(one) && computes(other) && declared(one) != declared(other) {
+                return Some(format!(
+                    "this device wants one {kind} mode for {one}-bit and {other}-bit floats"
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Select the first runnable record. Hardware subgroup operations also need
+/// [`crate::subgroup_order::ordered`] to confirm lane order for this workgroup size.
+pub(crate) fn granted(entry: &ShaderEntry, grants: &Grants, ordered: bool) -> Result<usize, String> {
+    let disordered = |record: &ShaderRecord| {
+        (uses_hardware_subgroups(record) && !ordered).then(|| {
+            format!(
+                "this device was not seen to run a workgroup of {} invocations as whole {}-lane logical subgroups in \
+                 invocation order",
+                entry.workgroup,
+                clumsy_kernels::SHADER_LOGICAL_SUBGROUP_SIZE
+            )
+        })
+    };
+    let mut refusals = Vec::with_capacity(entry.records.len());
+    for (index, record) in entry.records.iter().enumerate() {
+        match refusal(record, grants).or_else(|| disordered(record)) {
+            None => return Ok(index),
+            Some(reason) if entry.records.len() == 1 => return Err(reason),
+            Some(reason) => refusals.push(format!("record {index}: {reason}")),
+        }
+    }
+    Err(refusals.join("; "))
+}
+
+/// Probe lane order once per workgroup size if any record needs hardware subgroups.
+pub(crate) async fn selected(device: &Rc<Device>, entry: &ShaderEntry) -> Result<Result<usize, String>> {
+    let ordered = entry.records.iter().any(uses_hardware_subgroups)
+        && crate::subgroup_order::ordered(device, entry.workgroup).await?;
+    Ok(granted(entry, &device.grants, ordered))
+}
+
+/// The archive member of an entry's record: the entry's name for the first,
+/// with the record's index after a dot for the others.
+fn member(entry: &str, record: usize) -> Cow<'_, str> {
+    match record {
+        0 => Cow::Borrowed(entry),
+        later => Cow::Owned(format!("{entry}.{later}")),
+    }
+}
+
+/// The error for a device that needs WGSL and a module that carries none.
+fn untranslated(name: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "this adapter cannot load SPIR-V directly and module {name} carries no WGSL translation; build \
+         clumsy-wgpu-backend with the `spirv-wgsl` feature"
+    )
+}
+
+/// Whether `module` publishes `entry`, read from the embedded entry table:
+/// nothing is extracted or compiled. A module this build cannot load at all
+/// is the error its loading reports. An entry the table holds in no form the
+/// device runs is still offered, so that [`Loaded::entry`] declines it with
+/// the reason.
+pub(crate) fn offers(device: &Device, module: &clumsy_kernels::Module, entry: &str) -> Result<bool> {
+    let shaders = catalogue::with_variant(module, KEY, |_, variant| variant.and_then(Variant::shaders))
+        .ok_or_else(|| missing(module.name()))?;
+    ensure!(
+        device.passthrough || shaders.wgsl.is_some(),
+        untranslated(module.name())
+    );
+    Ok(shaders.entries.binary_search_by_key(&entry, |entry| entry.name).is_ok())
+}
+
+/// A module compiled for one device. Clones share the pipelines.
+#[derive(Clone)]
+pub(crate) struct Loaded {
+    /// Each entry's pipeline, or why this device cannot run it.
+    entries: Rc<[(&'static str, Result<Rc<Pipeline>, Box<str>>)]>,
+}
+impl Loaded {
+    /// This device's compiled form of a module. The device keeps what it
+    /// compiled, so each launch after the first shares those pipelines.
+    pub(crate) fn load(
+        device: Rc<Device>,
+        name: &'static str,
+        variant: &Variant,
+    ) -> impl std::future::Future<Output = Result<Self>> + 'static + use<> {
+        let shaders = variant.shaders();
+        async move {
+            let shaders: &'static Shaders = shaders.ok_or_else(|| missing(name))?;
+            if let Some(loaded) = device.loaded(shaders) {
+                return Ok(loaded);
+            }
+            let loaded = Self::compile(&device, name, shaders).await?;
+            // Another task may have compiled this module while this one yielded.
+            Ok(device.retain(shaders, loaded))
+        }
+    }
+    /// Extract the one form this device loads and compile every entry it
+    /// can run in that form. A device whose driver takes SPIR-V directly
+    /// runs, of each entry, the first record whose declared requirements it
+    /// grants; any other device runs the entries that have a WGSL
+    /// translation. An entry refused in the device's form does not fall back
+    /// to the other.
+    async fn compile(device: &Rc<Device>, name: &'static str, shaders: &'static Shaders) -> Result<Self> {
+        let sources = if device.passthrough {
+            members(shaders.spirv, "spv")
+        } else {
+            members(shaders.wgsl.ok_or_else(|| untranslated(name))?, "wgsl")
+        }
+        .with_context(|| format!("extract the shaders of {name}"))?;
+        let mut entries = Vec::with_capacity(shaders.entries.len());
+        for entry in shaders.entries {
+            if let Some(reason) = geometry_refusal(entry.workgroup, entry.writable.len(), &device.raw.limits()) {
+                entries.push((entry.name, Err(reason)));
+                continue;
+            }
+            let record = if device.passthrough {
+                selected(device, entry).await?
+            } else if entry.wgsl {
+                Ok(0)
+            } else {
+                Err("it has no WGSL translation and this adapter cannot load SPIR-V directly".into())
+            };
+            let member = match record {
+                Ok(record) => member(entry.name, record),
+                Err(reason) => {
+                    entries.push((entry.name, Err(reason.into_boxed_str())));
+                    continue;
+                }
+            };
+            let bytes = sources
+                .get(&*member)
+                .with_context(|| format!("the shader archive of {name} has no member {member}"))?;
+            let source = if device.passthrough {
+                Source::Spirv(bytes)
+            } else {
+                Source::Wgsl(std::str::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", entry.name))?)
+            };
+            let pipeline = Pipeline::create(device, entry.name, source, entry.workgroup, entry.writable)
+                .await
+                .with_context(|| format!("{name}::{}", entry.name))?;
+            entries.push((entry.name, Ok(Rc::new(pipeline))));
+        }
+        // `Variant::with_shaders` keeps the table sorted by name.
+        Ok(Self {
+            entries: entries.into(),
+        })
+    }
+    /// The entry's pipeline. A module that lacks the entry, or holds it in no
+    /// form this device runs, declines the launch: the error is the capability
+    /// answer, with the reason as its context.
+    pub(crate) fn entry(&self, name: &'static str) -> Result<Rc<Pipeline>> {
+        let Ok(at) = self.entries.binary_search_by_key(&name, |entry| entry.0) else {
+            return Err(crate::unsupported(name).context(format!("WGPU module has no entry {name}")));
+        };
+        self.entries[at].1.clone().map_err(|reason| {
+            crate::unsupported(name).context(format!("WGPU entry {name} cannot run on this device: {reason}"))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_uses_granted_limits_and_reserves_the_packet_binding() {
+        let mut limits = wgpu::Limits {
+            max_compute_workgroup_size_x: 128,
+            max_compute_invocations_per_workgroup: 256,
+            max_storage_buffers_per_shader_stage: 4,
+            ..Default::default()
+        };
+        assert!(geometry_refusal(128, 3, &limits).is_none());
+        assert!(geometry_refusal(0, 0, &limits).is_some());
+        assert!(geometry_refusal(256, 0, &limits).is_some());
+        assert!(geometry_refusal(128, 4, &limits).is_some());
+        limits.max_compute_workgroup_size_x = 512;
+        assert!(geometry_refusal(512, 0, &limits).is_some());
+        limits.max_compute_invocations_per_workgroup = 512;
+        assert!(geometry_refusal(512, 3, &limits).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a reserved Vulkan adapter and CLUMSY_WGPU_GEOMETRY_SHADER naming a baseline U32 map shader"]
+    fn native_geometry_refusal_keeps_compatible_siblings_and_skips_subgroup_probe() -> Result<()> {
+        let mut runtime = clumsy_runtime::Runtime::builder()
+            .backend(clumsy_runtime::Backend::Poll)
+            .build()?;
+        runtime.block_on(async {
+            let selector = std::env::var("CLUMSY_DEVICE").unwrap_or_else(|_| "wgpu".into());
+            let arguments = selector
+                .strip_prefix("wgpu")
+                .and_then(|rest| {
+                    if rest.is_empty() {
+                        Some("")
+                    } else {
+                        rest.strip_prefix('(')?.strip_suffix(')')
+                    }
+                })
+                .context("CLUMSY_DEVICE must select wgpu")?;
+            let device = Rc::new(Device::open(arguments)?);
+            ensure!(device.passthrough, "geometry fixture requires Vulkan passthrough");
+            let bytes =
+                std::fs::read(std::env::var_os("CLUMSY_WGPU_GEOMETRY_SHADER").context("set the U32 map shader path")?)?;
+            let mut tar = tar::Builder::new(libzstd::stream::write::Encoder::new(Vec::new(), 0)?);
+            let mut header = tar::Header::new_ustar();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, "compatible.spv", &bytes[..])?;
+            let archive = Box::leak(tar.into_inner()?.finish()?.into_boxed_slice());
+            const BASELINE: &[ShaderRecord] = &[ShaderRecord {
+                version: [1, 4],
+                capabilities: &[],
+                extensions: &[],
+                modes: &[],
+            }];
+            let good = ShaderEntry {
+                name: "compatible",
+                workgroup: 64,
+                writable: &[true],
+                records: BASELINE,
+                wgsl: false,
+            };
+            let limits = device.raw.limits();
+            let oversized = limits
+                .max_compute_workgroup_size_x
+                .min(limits.max_compute_invocations_per_workgroup)
+                / 32
+                * 32
+                + 32;
+            const HARDWARE: &[ShaderRecord] = &[ShaderRecord {
+                version: [1, 4],
+                capabilities: &[61, 65],
+                extensions: &[],
+                modes: &[],
+            }];
+            let mut entries = vec![
+                good,
+                ShaderEntry {
+                    name: "rejected_0_width",
+                    workgroup: oversized,
+                    records: HARDWARE,
+                    ..good
+                },
+                ShaderEntry {
+                    name: "rejected_1_bindings",
+                    writable: Box::leak(
+                        vec![false; limits.max_storage_buffers_per_shader_stage as usize].into_boxed_slice(),
+                    ),
+                    ..good
+                },
+            ];
+            entries.sort_by_key(|entry| entry.name);
+            let shaders = Box::leak(Box::new(Shaders {
+                entries: Box::leak(entries.into_boxed_slice()),
+                spirv: archive,
+                wgsl: None,
+            }));
+            // Refused entries deliberately have no archive members. Their
+            // metadata must be rejected before probing or reading their code.
+            let loaded = Loaded::compile(&device, "geometry_fixture", shaders).await?;
+            let pipeline = loaded.entry(good.name)?;
+            assert!(Rc::ptr_eq(&pipeline, &loaded.entry(good.name)?));
+            for (name, reason) in [
+                ("rejected_0_width", "workgroup width"),
+                ("rejected_1_bindings", "storage-binding limit"),
+            ] {
+                let error = loaded.entry(name).err().context("unsupported sibling was admitted")?;
+                ensure!(
+                    error.is::<clumsy_kernels::backend::UnsupportedOperation>() && error.to_string().contains(reason),
+                    "{error:#}"
+                );
+            }
+            ensure!(
+                device.subgroup_order(oversized).is_none(),
+                "refused geometry reached the subgroup probe"
+            );
+            eprintln!(
+                "WGPU_GEOMETRY_PASS {} good={} refused_width={oversized}",
+                device.raw.adapter_info().name,
+                good.name
+            );
+            device.check_error()
+        })
+    }
+
+    fn record(
+        version: [u8; 2],
+        capabilities: &'static [u32],
+        extensions: &'static [&'static str],
+        modes: &'static [[u32; 2]],
+    ) -> ShaderRecord {
+        ShaderRecord {
+            version,
+            capabilities,
+            extensions,
+            modes,
+        }
+    }
+
+    /// A record with native `half` values: the type, its bit pattern, and the
+    /// three modes that define 16-bit floats.
+    const HALF: ShaderRecord = ShaderRecord {
+        version: [1, 4],
+        capabilities: &[9, 22, 4464, 4466, 4467],
+        extensions: &[],
+        modes: &[[4459, 16], [4461, 16], [4462, 16]],
+    };
+    const HALF_FEATURES: wgpu::Features = wgpu::Features::SHADER_F16.union(wgpu::Features::SHADER_I16);
+    const EVERY_MODE: FloatControls = FloatControls {
+        honors: [[true; 3]; 5],
+        denormals: Independence::All,
+        rounding: Independence::All,
+    };
+
+    #[test]
+    fn a_record_runs_only_where_the_device_grants_what_its_spirv_declares() {
+        let grants = |features| Grants {
+            features,
+            float_controls: FloatControls::default(),
+            subgroups: Subgroups::default(),
+        };
+        let (none, all) = (grants(wgpu::Features::empty()), grants(wgpu::Features::all()));
+        assert_eq!(refusal(&record([1, 4], &[], &[], &[]), &none), None);
+        assert!(refusal(&record([1, 6], &[], &[], &[]), &all).unwrap().contains("1.6"));
+        let wide = record([1, 5], &[10, 11], &[], &[]);
+        assert!(
+            refusal(&wide, &grants(wgpu::Features::SHADER_F64))
+                .unwrap()
+                .contains("SHADER_INT64")
+        );
+        assert_eq!(
+            refusal(
+                &wide,
+                &grants(wgpu::Features::SHADER_F64 | wgpu::Features::SHADER_INT64)
+            ),
+            None
+        );
+        // Neither an 8-bit integer capability nor an extension has a WGPU switch.
+        assert!(
+            refusal(&record([1, 4], &[39], &[], &[]), &all)
+                .unwrap()
+                .contains("capability 39")
+        );
+        let extended = record([1, 4], &[], &["SPV_KHR_16bit_storage"], &[]);
+        assert!(refusal(&extended, &all).unwrap().contains("SPV_KHR_16bit_storage"));
+    }
+
+    #[test]
+    fn float_control_modes_need_a_driver_that_honors_them() {
+        let grants = |float_controls| Grants {
+            features: HALF_FEATURES,
+            float_controls,
+            subgroups: Subgroups::default(),
+        };
+        let refused = |record: &ShaderRecord, float_controls| refusal(record, &grants(float_controls)).unwrap();
+        assert_eq!(refusal(&HALF, &grants(EVERY_MODE)), None);
+        assert!(refused(&HALF, FloatControls::default()).contains("DenormPreserve for no float width"));
+        let mut controls = EVERY_MODE;
+        controls.honors[3][0] = false;
+        assert!(refused(&HALF, controls).contains("RoundingModeRTE for 16-bit"));
+        // A capability without a mode still needs a driver that honors the
+        // mode for some width; the type still needs its feature.
+        let bare = record([1, 4], &[4464, 4468], &[], &[]);
+        assert!(refused(&bare, FloatControls::default()).contains("DenormPreserve for no float width"));
+        let mut controls = FloatControls::default();
+        (controls.honors[0][2], controls.honors[4][1]) = (true, true);
+        assert_eq!(refusal(&bare, &grants(controls)), None);
+        let half_only = Grants {
+            features: wgpu::Features::SHADER_F16,
+            float_controls: EVERY_MODE,
+            subgroups: Subgroups::default(),
+        };
+        assert!(refusal(&HALF, &half_only).unwrap().contains("SHADER_I16"));
+
+        // 32-bit floats apart is enough for a record without 64-bit ones.
+        let mut controls = EVERY_MODE;
+        (controls.denormals, controls.rounding) = (Independence::Only32, Independence::Only32);
+        assert_eq!(refusal(&HALF, &grants(controls)), None);
+        controls.rounding = Independence::None;
+        assert!(refused(&HALF, controls).contains("one rounding mode for 16-bit and 32-bit"));
+        (controls.denormals, controls.rounding) = (Independence::None, Independence::All);
+        assert!(refused(&HALF, controls).contains("one denormal mode for 16-bit and 32-bit"));
+        // The same mode on every width the module computes in satisfies a
+        // driver that ties them all.
+        let uniform = record([1, 4], &[9, 22, 4467], &[], &[[4462, 16], [4462, 32]]);
+        controls.rounding = Independence::None;
+        assert_eq!(refusal(&uniform, &grants(controls)), None);
+        // With 64-bit floats in the module, a driver that only sets 32-bit
+        // ones apart ties them to the 16-bit ones.
+        let wide = Grants {
+            features: HALF_FEATURES | wgpu::Features::SHADER_F64,
+            float_controls: FloatControls {
+                rounding: Independence::Only32,
+                ..EVERY_MODE
+            },
+            subgroups: Subgroups::default(),
+        };
+        let both = record([1, 4], &[9, 10, 22, 4467], &[], &[[4462, 16]]);
+        assert!(
+            refusal(&both, &wide)
+                .unwrap()
+                .contains("one rounding mode for 16-bit and 64-bit")
+        );
+
+        // Another mode, or a width no float has, is not granted.
+        for modes in [&[[11, 0]], &[[4462, 8]]] {
+            let reason = refused(&record([1, 4], &[], &[], modes), EVERY_MODE);
+            assert!(reason.contains("execution mode"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn an_entry_runs_its_first_granted_record() {
+        let entry = |records| ShaderEntry {
+            name: "probe",
+            workgroup: 64,
+            writable: &[],
+            records,
+            wgsl: false,
+        };
+        const PORTABLE: ShaderRecord = ShaderRecord {
+            version: [1, 4],
+            capabilities: &[],
+            extensions: &[],
+            modes: &[],
+        };
+        const NEWER: ShaderRecord = ShaderRecord {
+            version: [1, 6],
+            ..PORTABLE
+        };
+        let native = Grants {
+            features: HALF_FEATURES,
+            float_controls: EVERY_MODE,
+            subgroups: Subgroups::default(),
+        };
+        let both = entry(&[HALF, PORTABLE]);
+        assert_eq!(granted(&both, &native, false), Ok(0));
+        assert_eq!(granted(&both, &Grants::default(), false), Ok(1));
+        // An entry with one record reports its reason alone.
+        let reason = granted(&entry(&[HALF]), &Grants::default(), false).unwrap_err();
+        assert!(reason.starts_with("this device does not grant"), "{reason}");
+        let reason = granted(&entry(&[HALF, NEWER]), &Grants::default(), false).unwrap_err();
+        assert!(
+            reason.starts_with("record 0: this device does not grant") && reason.contains("; record 1: its SPIR-V"),
+            "{reason}"
+        );
+        assert_eq!(member("probe", 0), "probe");
+        assert_eq!(member("probe", 2), "probe.2");
+    }
+
+    #[test]
+    fn hardware_record_requires_complete_logical_subgroups_in_order() {
+        // Subgroup basics, ballot and shuffle, as SPIR-V capabilities and as
+        // `VkSubgroupFeatureFlags`.
+        const HARDWARE: ShaderRecord = ShaderRecord {
+            version: [1, 4],
+            capabilities: &[61, 64, 65],
+            extensions: &[],
+            modes: &[],
+        };
+        const OPERATIONS: u32 = 0b1_1001;
+        let grants = |operations, smallest| Grants {
+            subgroups: Subgroups { operations, smallest },
+            ..Grants::default()
+        };
+        // A 64-lane hardware subgroup holds two logical subgroups.
+        assert_eq!(refusal(&HARDWARE, &grants(OPERATIONS, 32)), None);
+        assert_eq!(refusal(&HARDWARE, &grants(OPERATIONS, 64)), None);
+        let refused = |record: &ShaderRecord, grants| refusal(record, &grants).unwrap();
+        assert!(refused(&HARDWARE, Grants::default()).contains("no basic subgroup operations"));
+        assert!(refused(&HARDWARE, grants(0b1001, 32)).contains("no shuffle subgroup operations"));
+        for narrow in [0, 8, 16, 48] {
+            let reason = refused(&HARDWARE, grants(OPERATIONS, narrow));
+            assert!(reason.contains(&format!("can hold {narrow} invocations")), "{reason}");
+        }
+        // Each further operation has its own bit, and quad operations none.
+        let vote = record([1, 4], &[61, 62], &[], &[]);
+        assert!(refused(&vote, grants(OPERATIONS, 32)).contains("no vote subgroup operations"));
+        assert_eq!(refusal(&vote, &grants(OPERATIONS | 0b10, 32)), None);
+        let quad = record([1, 4], &[61, 68], &[], &[]);
+        assert!(refused(&quad, grants(u32::MAX, 32)).contains("capability 68"));
+
+        // The grants do not say which invocations a subgroup holds: a record
+        // using hardware operations also needs the lane order check.
+        const PORTABLE: ShaderRecord = ShaderRecord {
+            capabilities: &[],
+            ..HARDWARE
+        };
+        let entry = |records| ShaderEntry {
+            name: "probe",
+            workgroup: 64,
+            writable: &[],
+            records,
+            wgsl: false,
+        };
+        let device = grants(OPERATIONS, 32);
+        assert_eq!(granted(&entry(&[HARDWARE]), &device, true), Ok(0));
+        let reason = granted(&entry(&[HARDWARE]), &device, false).unwrap_err();
+        assert!(
+            reason.contains("a workgroup of 64 invocations as whole 32-lane logical subgroups"),
+            "{reason}"
+        );
+        assert_eq!(granted(&entry(&[HARDWARE, PORTABLE]), &device, false), Ok(1));
+        assert_eq!(granted(&entry(&[HARDWARE, PORTABLE]), &Grants::default(), true), Ok(1));
+        // A module may leave `GroupNonUniform` to the operations that imply it.
+        const IMPLIED: ShaderRecord = ShaderRecord {
+            capabilities: &[64, 65],
+            ..HARDWARE
+        };
+        assert_eq!(granted(&entry(&[IMPLIED, PORTABLE]), &device, true), Ok(0));
+        assert_eq!(granted(&entry(&[IMPLIED, PORTABLE]), &device, false), Ok(1));
+        // A record without subgroup operations asks nothing of the order.
+        assert_eq!(granted(&entry(&[PORTABLE]), &Grants::default(), false), Ok(0));
+    }
+
+    #[test]
+    fn layouts_bind_each_view_then_a_read_only_packet() {
+        let read_only: Vec<_> = bindings(&[false, true])
+            .map(|entry| match entry.ty {
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only },
+                    ..
+                } => (entry.binding, read_only),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(read_only, [(0, true), (1, false), (2, true)]);
+    }
+
+    #[test]
+    fn archives_that_are_not_zstd_tar_are_rejected() {
+        assert!(members(b"", "spv").is_err());
+        assert!(members(b"not a zstd frame", "spv").is_err());
+        // An empty zstd frame holds no tar members.
+        assert!(
+            members(&[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00], "spv")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn shader_archives_decode_default_and_distribution_frames() {
+        for distribution in [false, true] {
+            let mut encoder =
+                libzstd::stream::write::Encoder::new(Vec::new(), if distribution { 22 } else { 0 }).unwrap();
+            encoder.long_distance_matching(distribution).unwrap();
+            if distribution {
+                encoder.window_log(27).unwrap();
+            }
+            let mut tar = tar::Builder::new(encoder);
+            let payload = b"shader member bytes";
+            let mut header = tar::Header::new_ustar();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, "probe.spv", &payload[..]).unwrap();
+            let bytes = tar.into_inner().unwrap().finish().unwrap();
+            let decoded = members(&bytes, "spv").unwrap();
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(decoded["probe"], payload);
+            assert!(members(&bytes, "wgsl").is_err());
+        }
+    }
+
+    #[test]
+    fn embedded_bytes_must_be_a_whole_spirv_module() {
+        let module: Vec<u8> = [0x0723_0203u32, 0x0001_0500, 0, 1, 0, 0x0002_0011, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(spirv_words(&module).unwrap().len(), 7);
+        assert!(spirv_words(&module[..module.len() - 1]).is_err());
+        assert!(spirv_words(&module[4..]).is_err());
+    }
+}

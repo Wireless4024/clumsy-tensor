@@ -1,0 +1,20 @@
+[unstable]
+bindeps = true
+
+[target.nvptx64-nvidia-cuda]
+# Checked clumsy-rustflags mirror for this example's CUDA artifact dependency
+# and direct target builds with installed core. Standalone builders set encoded
+# flags and do not read this block. The repository's tools/test-rustflags.py
+# checks this block's own target alongside the root mirrors.
+rustflags = [
+    "-C", "target-cpu=sm_89",
+    "-C", "target-feature=+ptx88",
+    "-C", "unsafe-allow-abi-mismatch=target-cpu",
+    "-C", "opt-level=3",
+    "-C", "panic=abort",
+    "-C", "codegen-units=1",
+    "-C", "overflow-checks=off",
+    "-C", "debug-assertions=off",
+    "-C", "debuginfo=line-directives-only",
+    "-Z", "unstable-options",
+]

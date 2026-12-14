@@ -1,0 +1,123 @@
+# Devices
+
+A device is an execution owner. Clone it to share its stream/queue and retained
+resources. Reopening the same ordinal or registered provider creates another owner. Explicit transfers can
+move values between owners; matching physical hardware is not a substitute for
+matching execution identity. See [environment variables](environment.md) for SDK
+and visibility controls.
+
+## List physical devices
+
+```rust
+use clumsy_tensor::{Device,DeviceSelector,Result};
+
+fn main()->Result<()> {
+    let listing=Device::list();
+    print!("{listing}");
+    for info in &listing.devices {
+        println!("{}: {}",info.selector,info.name);
+    }
+    let device=DeviceSelector::Cpu.open()?;
+    Ok(())
+}
+```
+
+`Device::list()` always includes CPU and queries each enabled native backend.
+It returns `DeviceListing { devices, unavailable }`: one missing or failed
+driver does not hide devices found by another backend. Disabled features
+are omitted. An enabled backend returning no devices contributes an empty list.
+
+`CudaDevice::list()` and `HipDevice::list()` each return
+`Result<Vec<DeviceInfo>>` when their feature is enabled. Entries contain a
+typed selector, a name, the kernel-image target and the integrated flag the
+driver reports, preserving the driver's original ordinal order.
+CUDA/HIP discovery initializes the driver and queries device metadata; it
+does not create contexts, streams or kernel modules.
+
+## Select from the environment
+
+Applications opt in by calling `Device::from_env()?` during startup.
+
+| `CLUMSY_DEVICE` | Selection |
+| --- | --- |
+| Unset or `cpu` | CPU |
+| `cuda` or `cuda(0)` | CUDA ordinal 0 |
+| `cuda(2)` | CUDA ordinal 2 |
+| `hip` or `hip(0)` | HIP ordinal 0 |
+| `wgpu`, `wgpu(adapter=0)` or `wgpu(adapter=0,features=none)` | Native Vulkan provider, or Metal on an Apple platform without MoltenVK, when `clumsy-wgpu-backend` is linked; Tensor's `wgpu` feature supplies the anchor |
+| `name(arguments)` | Linked dynamic provider, with the `dynamic` feature |
+
+Ordinals must be nonnegative decimal integers. Unknown/malformed selectors,
+out-of-range ordinals, disabled features and construction failures return
+errors. There is no automatic fallback when an explicit GPU selection fails.
+
+`CLUMSY_KERNEL_IMAGES=<directory>` additionally supplies prebuilt images
+(`<module>.sm_<N>.cubin`, `<module>.<gfx>.hsaco`) to a selected CUDA or HIP
+owner, which then loads lazily and prefers them for its exact target. The
+directory is read only for those selections, so CPU and dynamic owners never touch it; for a
+GPU selection an unreadable directory or duplicate target is an error. See the
+kernels README for the selection and check rules.
+
+[`CLUMSY_AUTO_TRANSFER=1`](environment.md#application-and-model-settings) makes
+`from_env()` also permit [automatic input transfers](../runtime/transfers.md#automatic-input-transfers)
+on the calling thread, before it opens the owner.
+
+`DeviceSelector` parses native CPU/CUDA/HIP selections without opening a device;
+its `open()` method constructs one. Parsing directly as `Device` both selects
+and constructs, for example `"hip(0)".parse::<Device>()?`. Dynamic provider names
+are accepted by `Device` parsing and `from_env`, not by `DeviceSelector`.
+
+With `CLUMSY_DEVICE_LIST=1`, `from_env()` prints discovery and exits with
+status zero before parsing `CLUMSY_DEVICE` or constructing an execution owner.
+Printing errors are returned. This exit behavior belongs only to the explicit
+startup helper: ordinary constructors and Tensor operations do not read these
+environment variables. Each native row lists the selector, the device name and
+the kernel-image target its driver reports (`sm_89`, `gfx1201`), which is the
+value `cargo xtask cuda --sm` and `cargo xtask amdgpu --gfx` take. A HIP device
+the driver reports as integrated with the host processor is marked `integrated`.
+
+```sh
+cargo run -p clumsy-tensor --example device
+CLUMSY_DEVICE_LIST=1 cargo run -p clumsy-tensor --features cuda,hip --example device
+CLUMSY_DEVICE='cuda(0)' cargo run -p clumsy-tensor --features cuda --example device
+CLUMSY_DEVICE='hip(0)' cargo run -p clumsy-tensor --features hip --example device
+```
+
+Source: [device.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/device.rs).
+
+Backend features without `built-in` permit device discovery and custom kernels
+without embedding Tensor family images. Enabling built-ins selects their artifact
+packaging; runtime discovery itself does not load those modules. See
+[HIP](../backends/hip.md) for artifact preparation and support boundaries.
+
+## Registered providers
+
+Enable Tensor's `dynamic` feature and link a provider crate with an explicit
+anchor such as `extern crate clumsy_backend_example as _;`. A Cargo dependency
+alone may be removed by the linker. `Device::dynamic(name, arguments)?` opens the
+provider directly; `"name(arguments)".parse::<Device>()?` and `from_env()` pass
+the text inside the outer parentheses unchanged. The provider defines its own
+argument grammar and initialization errors propagate.
+
+Built-in selectors resolve before dynamic discovery. Linked provider descriptors
+are constructed once per thread; opening a selected provider initializes a fresh
+owner later. A cloned Dynamic device shares that initialized identity. Equal
+provider names or arguments do not make independent owners interchangeable.
+
+Tensor supports format-aware upload/readback, provider-admitted binary and matmul
+operations, and kernel launches through the generic interface.
+A provider can implement only selected operations. Loading it does not imply
+support for every Tensor method, autograd rule, native graph, or model placement.
+See the [dynamic backend guide](../backends/dynamic.md) and its separate provider
+example for the registration and operation contracts.
+
+The optional [WGPU provider](../backends/wgpu.md) executes the unary, binary,
+selection, fused multiply-add, cast, fill, copy, full-sum, RMSNorm, BF16
+matrix-product and GGML dequantize Tensor operations its guide lists, and its embedded family entries as kernel launches, through this interface. Its
+adapter indices belong to WGPU, so do not assume that they match CUDA/HIP
+ordinals. Use an explicit shared lock path when both select the same physical GPU.
+
+`device.selector()?` exposes a native physical selection and returns an error
+for Dynamic. Dynamic memory queries return unmeasured availability; native
+[physical allocation admission](../models/resource-preflight.md) is not inferred
+from a provider name or initialized owner.

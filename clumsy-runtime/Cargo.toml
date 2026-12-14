@@ -1,0 +1,37 @@
+[package]
+name = "clumsy-runtime"
+version.workspace = true
+edition.workspace = true
+description = "Local cooperative runtime with owned io_uring I/O and thread-affine fallback"
+# Buffer interfaces retain MIT notices; generated libfabric declarations use its BSD option.
+license = "(MIT OR Apache-2.0) AND MIT AND BSD-2-Clause"
+publish.workspace = true
+
+[features]
+default = []
+fastrace = ["dep:fastrace"]
+
+[dependencies]
+fastrace = { workspace = true, optional = true }
+futures-util = { workspace = true, features = ["std"] }
+futures-channel = { workspace = true, features = ["std"] }
+rayon.workspace = true
+smallvec = { workspace = true }
+memmap2 = { workspace = true }
+polling.workspace = true
+quanta.workspace = true
+socket2.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+signal-hook-registry.workspace = true
+errno.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "time", "net", "sync"] }
+
+[lints]
+workspace = true

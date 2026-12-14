@@ -1,0 +1,118 @@
+{
+  "kind": "clumsy.graph",
+  "version": 1,
+  "config": {
+    "inputs": [
+      {
+        "name": "input",
+        "shape": [
+          null,
+          16
+        ]
+      }
+    ],
+    "nodes": [
+      {
+        "name": "gate_proj",
+        "module": {
+          "kind": "clumsy.nn.linear",
+          "version": 1,
+          "scope": "gate_proj",
+          "config": {
+            "in_features": 16,
+            "out_features": 24,
+            "bias": false
+          }
+        },
+        "inputs": [
+          {
+            "source": "input",
+            "index": 0
+          }
+        ]
+      },
+      {
+        "name": "silu",
+        "module": {
+          "kind": "clumsy.math.silu",
+          "version": 3,
+          "config": {
+            "variant": "native"
+          }
+        },
+        "inputs": [
+          {
+            "source": "node",
+            "name": "gate_proj"
+          }
+        ]
+      },
+      {
+        "name": "up_proj",
+        "module": {
+          "kind": "clumsy.nn.linear",
+          "version": 1,
+          "scope": "up_proj",
+          "config": {
+            "in_features": 16,
+            "out_features": 24,
+            "bias": false
+          }
+        },
+        "inputs": [
+          {
+            "source": "input",
+            "index": 0
+          }
+        ]
+      },
+      {
+        "name": "mul",
+        "module": {
+          "kind": "clumsy.math.mul",
+          "version": 1,
+          "config": {}
+        },
+        "inputs": [
+          {
+            "source": "node",
+            "name": "silu"
+          },
+          {
+            "source": "node",
+            "name": "up_proj"
+          }
+        ]
+      },
+      {
+        "name": "down_proj",
+        "module": {
+          "kind": "clumsy.nn.linear",
+          "version": 1,
+          "scope": "down_proj",
+          "config": {
+            "in_features": 24,
+            "out_features": 16,
+            "bias": false
+          }
+        },
+        "inputs": [
+          {
+            "source": "node",
+            "name": "mul"
+          }
+        ]
+      }
+    ],
+    "outputs": [
+      {
+        "source": "node",
+        "name": "down_proj"
+      }
+    ],
+    "output_names": [
+      "output"
+    ],
+    "evaluation_only": true
+  }
+}

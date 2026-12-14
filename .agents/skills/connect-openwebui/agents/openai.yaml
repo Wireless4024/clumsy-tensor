@@ -1,0 +1,4 @@
+interface:
+  display_name: "Connect Open WebUI"
+  short_description: "Connect Open WebUI chat, vision and image editing"
+  default_prompt: "Use $connect-openwebui to install an isolated Open WebUI environment, connect it to my Clumsy server, and verify text, uploaded-image chat, generation and ordered-reference editing."

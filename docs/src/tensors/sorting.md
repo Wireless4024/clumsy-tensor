@@ -1,0 +1,140 @@
+# Sorting tensor rows
+
+Sort along the last dimension with explicit direction and stability. The input
+is unchanged, and results are independent, contiguous tensors on the same owner.
+
+| Method | Result |
+| --- | --- |
+| `x.arg_sort_last_dim(options)` | U32 column indices with the same shape as `x`. |
+| `x.sort_keys_last_dim(options)` | Sorted values only; untracked execution allocates no index tensor. |
+| `x.sort_last_dim(options)` | `(sorted_values, indices)`, using argsort followed by checked gather. |
+
+```rust
+use clumsy_tensor::{Result, Sort, SortOrder, SortStability, Tensor};
+
+fn main() -> Result<()> {clumsy_runtime::block_on(run())}
+async fn run() -> Result<()> {
+    let x = Tensor::from_slice(&[3.0f32, 1.0, 3.0], &[3])?;
+    let (values, indices) = x.sort_last_dim(Sort::default()).await?;
+    assert_eq!(values.as_slice::<f32>()?, [1.0, 3.0, 3.0]);
+    assert_eq!(indices.as_slice::<u32>()?, [1, 0, 2]);
+
+    let descending = Sort {
+        order: SortOrder::Desc,
+        stability: SortStability::Stable,
+    };
+    assert_eq!(x.arg_sort_last_dim(descending).await?.as_slice::<u32>()?, [0, 2, 1]);
+    assert_eq!(x.sort_keys_last_dim(descending).await?.as_slice::<f32>()?, [3.0, 3.0, 1.0]);
+    Ok(())
+}
+```
+
+`Sort::default()` means stable ascending. `SortOrder::{Asc, Desc}` selects the
+direction. `SortStability::Stable` preserves original column order among equal
+keys, including in descending mode. `Unstable` makes no tie-order guarantee; do
+not rely on the current reference implementation's particular permutation.
+
+## Datatypes and ordering
+
+CPU, CUDA and HIP support U8, U16, U32, I64, F16, BF16, F32 and F64 values.
+Integer comparison is exact, including I64 values outside F64's exact-integer
+range. Floating comparison uses an injective bit-key transform equivalent to
+Rust's [total comparison](https://doc.rust-lang.org/std/primitive.f32.html#method.total_cmp),
+extended directly to the F16/BF16 encodings. No float widening, narrowing or
+arithmetic is used to compare or move a key.
+
+In ascending order, negative NaNs precede negative infinity, finite negative
+values precede negative zero, negative zero precedes positive zero, and positive
+NaNs follow positive infinity. NaN payload/signaling bits participate in the
+total order. Descending reverses key order, not the original-column tie-break.
+The output preserves every input bit pattern, including NaN payloads and zeros.
+
+Equal keys therefore have identical stored bits. A keys-only stable result needs
+no position buffer: exchanging identical keys cannot change the observable output.
+This total ordering is an explicit Clumsy contract, not a promise to reproduce
+another library's NaN handling. The [Candle API](https://docs.rs/candle-core/latest/candle_core/struct.Tensor.html#method.arg_sort_last_dim)
+is the reference for last-axis indices/value pairs, but uses a boolean direction
+and does not promise stable ties.
+
+## Layouts and execution costs
+
+At least one dimension is required; a scalar has no last axis. The last dimension
+must not exceed `u32::MAX`, so emitted indices never use indexing's reserved
+maximum sentinel. This shape limit is checked even for empty tensors.
+Nonzero input offsets are supported. Noncontiguous and broadcast views are
+materialized in logical order on their existing owner before sorting.
+Empty supported tensors preserve shape. CPU/CUDA/HIP empty execution needs no
+numerical kernel image.
+
+F32/F64 rows of 2 to 128 columns use a shared comparison network; rows of
+129 to 4096 columns use register-blocked radix tiles. Wider F32/F64 rows sort
+4096-element runs in parallel, then merge the runs in ordered passes. This path
+uses one temporary allocation the same size as the output: U32 indices for
+argsort or the original value dtype for keys-only sorting. It submits one seed
+pass plus `ceil(log2(ceil(cols / 4096)))` merge passes, at most 21 dispatches in
+total. Alternating the output and temporary buffers leaves the result in its
+final allocation without a terminal copy. Other dtypes use iterative serial
+heapsort, with the output as workspace and no additional device scratch.
+Stable argsort preserves original column order for equal keys. Unstable sorting
+permits equal-key reordering; the tile and merge paths keep column order when
+they carry indices. Keys-only sorting writes just values.
+
+For an already contiguous untracked input, argsort and keys-only sorting submit
+these numerical passes without downloading the values. Rows outside the wide
+F32/F64 path each need one kernel dispatch. The pair-returning method also
+uses [checked gather](indexing.md), including its eight-byte native bounds-status
+readback. For untracked inputs, the keys-only method avoids both the index
+allocation and that validation wait. Strided inputs can add a device copy before
+sorting. No hidden CPU sorting fallback is used: the one CPU route is a WGPU
+owner's opt-in [last resort](../runtime/transfers.md#automatic-input-transfers),
+which logs a warning.
+
+## Gradients and unsupported paths
+
+F32, F64 and BF16 sorted values support first-order reverse mode by scattering
+the cotangent through the saved permutation. This applies to both the values-only
+and the values-plus-indices APIs, including their axis-selecting variants.
+For BF16, `with_grad()` uses F32 cotangents; use `with_grad_dtype(DType::BF16)`
+for BF16 cotangents. BF16 sorted values do not support JVPs or graph-producing
+backward. F16 sorting remains forward-only.
+
+A tracked keys-only call uses argsort and checked gather, retaining an index
+tensor even though it returns only values. Stable ties use original-axis order;
+unstable ties use the actual saved permutation. Index outputs are untracked:
+the derivative reorders values without differentiating the ordering decision.
+See [backward coverage](backward-coverage.md).
+
+Matching F32/F64 graph-producing VJPs compose the existing gather graph rule,
+qualified on CPU for both value APIs, directions and stability options.
+
+Later reverse passes retain actual seed and direction histories and reuse the
+same saved permutation; they do not sort again. The fixed-permutation value map
+is linear, so its isolated Hessian is zero. Nonlinear compositions can have
+nonzero Hessians and further derivatives, including mixed blocks between inputs
+used to form the sorted values. Use `ConstantOutputs::Allow` when continuing an
+isolated constant derivative, as described in [autograd](autograd.md).
+
+Direct `jvp` and `jvp_graph` gather the direction through that same saved
+permutation for both value APIs, in matching F32/F64. They do not sort the
+direction or recompute an ordering from current primal values. Graph JVP keeps
+actual direction history and composes with the recorded gather adjoint for
+forward-over-reverse and further derivatives. CPU fixtures qualify this
+fixed-permutation behavior.
+
+These derivatives hold the discrete ordering decision fixed. At ties they use
+the declared tie convention, not a promise of a smooth function across an order
+change. Bitwise total ordering also defines forward behavior for NaNs, infinities
+and signed zeros; it does not make nonfinite keys mathematically differentiable.
+The linear adjoint can still route finite cotangents without reading key values.
+Saved tensor values are live aliases, not snapshots. Follow the ordinary
+`TensorMut` rule against updating operands needed by a still-live backward graph.
+
+Forward capture, encoded block tensors and unsupported value dtypes return
+explicit errors.
+Detaching or using `no_grad` deliberately selects an untracked result. Sorting
+does not silently discard a requested derivative.
+
+Complete device-selectable consumer: [sorting.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/sorting.rs).
+The low-level arguments and entry names are documented in
+`clumsy-kernels/data/README.md`. These row entries are separate from the existing
+multi-pass U32 radix-pair sort and do not change its behavior.

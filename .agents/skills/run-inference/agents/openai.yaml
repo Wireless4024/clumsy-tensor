@@ -1,0 +1,4 @@
+interface:
+  display_name: "Run Clumsy Inference"
+  short_description: "Start local chat and check readiness and sessions"
+  default_prompt: "Use $run-inference to choose the right backend and start a verified local chat server."

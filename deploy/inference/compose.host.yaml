@@ -1,0 +1,7 @@
+services:
+  inference:
+    # For Linux Docker engines without working bridge egress. There is no
+    # port-publishing boundary here: the server itself must bind loopback.
+    network_mode: host
+    ports: !reset []
+    command: ["serve", "--listen", "127.0.0.1:8000"]

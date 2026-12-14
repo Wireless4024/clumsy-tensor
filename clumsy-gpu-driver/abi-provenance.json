@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "scope": "Principal installed Linux x86-64 reference headers for the selected x86-64 ABI declarations; not a download or redistribution manifest",
+  "reference_date": "2026-11-02",
+  "components": [
+    {
+      "component": "CUDA driver",
+      "reference": "CUDA_VERSION=13030 (CUDA 13.3)",
+      "declarations": [
+        "src/sys/abi/cuda.rs",
+        "src/sys/abi/cuda_functions.rs"
+      ],
+      "terms": "https://docs.nvidia.com/cuda/eula/index.html"
+    },
+    {
+      "component": "HIP",
+      "reference": "hip-dev 7.2.53211.70204-93~24.04 (ROCm 7.2.4)",
+      "declarations": [
+        "src/sys/abi/hip.rs",
+        "src/sys/abi/hip_functions.rs"
+      ],
+      "license": "MIT"
+    },
+    {
+      "component": "hipBLASLt / hipBLAS-common",
+      "reference": "hipblaslt-dev 1.2.2.70204-93~24.04; hipblas-common-dev 1.4.0.70204-93~24.04",
+      "declarations": [
+        "src/sys/abi/hipblaslt.rs",
+        "src/sys/abi/hipblaslt_functions.rs"
+      ],
+      "license": "MIT"
+    }
+  ],
+  "headers": [
+    {
+      "header": "hip/hip_runtime_api.h",
+      "vendor": "AMD",
+      "sha256": "e8e8e91ffde4c13f81b41901d63f20618b4e4b82b67a626507005fc72810493e",
+      "notice": "licenses/amd-hip-runtime-api-notice.txt",
+      "notice_sha256": "5f9b028769f03b2f37ed00217405034e5e600a137bb577ab65ccfd1393dca75e"
+    },
+    {
+      "header": "hip/driver_types.h",
+      "vendor": "AMD",
+      "sha256": "d1f9df2221456c157e8dc0d8d154606276a74c32bed1ff1c74d849e1c713204f",
+      "notice": "licenses/amd-driver-types-notice.txt",
+      "notice_sha256": "bb00a1a1d8e203c74425340048462f62651e59c1ac3bbd9becfccf8300f35151"
+    },
+    {
+      "header": "hip/hip_common.h",
+      "vendor": "AMD",
+      "sha256": "41e51ddfbaf16220dde027e9e0e23c3ba4f019e1b5182df848e23ff5baa06545",
+      "notice": "licenses/amd-hip-runtime-api-notice.txt",
+      "notice_sha256": "5f9b028769f03b2f37ed00217405034e5e600a137bb577ab65ccfd1393dca75e"
+    },
+    {
+      "header": "hip/library_types.h",
+      "vendor": "AMD",
+      "sha256": "d9a86ad289e11419696f78917fb96879de2fa9963c27fbd2d41416a9ff327f11",
+      "notice": "licenses/amd-hip-runtime-api-notice.txt",
+      "notice_sha256": "5f9b028769f03b2f37ed00217405034e5e600a137bb577ab65ccfd1393dca75e"
+    },
+    {
+      "header": "hipblaslt/hipblaslt.h",
+      "vendor": "AMD",
+      "sha256": "795134b7d82887a2292c9fa26a233dd50f17c63877b1ffefa3564f6f7be84987",
+      "notice": "licenses/amd-hipblaslt-notice.txt",
+      "notice_sha256": "07050c8d2382b1699804c940ecf767802a0c519f0e294ff73f08ff25b5b63697"
+    },
+    {
+      "header": "hipblaslt/hipblaslt-types.h",
+      "vendor": "AMD",
+      "sha256": "86b28df00d16b7eea7dca8f3e7a98b4f9e1ce82af785e9e9cfc225cd918a956c",
+      "notice": "licenses/amd-hipblaslt-notice.txt",
+      "notice_sha256": "07050c8d2382b1699804c940ecf767802a0c519f0e294ff73f08ff25b5b63697"
+    },
+    {
+      "header": "hipblas-common/hipblas-common.h",
+      "vendor": "AMD",
+      "sha256": "9d92c7d9662b7030c579fcfd6b4f29db280ff9869820ebb152239b1afc173d3b",
+      "notice": "licenses/amd-hipblas-common-notice.txt",
+      "notice_sha256": "dd19c64d1dfa606c8f08afa1d377216fa11caf6faac41dcb73a002b652e42f0a"
+    },
+    {
+      "header": "cuda.h",
+      "vendor": "NVIDIA",
+      "sha256": "31df84e16179b6d97db4b3c0bae7697392a370b41983f4a8962f0e5a8069b577",
+      "notice": "licenses/nvidia-cuda-notice.txt",
+      "notice_sha256": "b9adf31191eccce02d9ebd51e4dcbf586c4cfcc4ea5af0cc95207b0b4f22f8c9"
+    }
+  ]
+}

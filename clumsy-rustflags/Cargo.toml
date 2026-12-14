@@ -1,0 +1,12 @@
+[package]
+name = "clumsy-rustflags"
+version.workspace = true
+edition.workspace = true
+description = "Target facts of a GPU device compilation, read from its rustflags the way rustc reads them"
+repository = "https://github.com/Wireless4024/clumsy-tensor"
+license.workspace = true
+publish.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true

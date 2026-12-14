@@ -1,0 +1,4 @@
+interface:
+  display_name: "Use Clumsy Tensor"
+  short_description: "Use Tensor views, operations, devices, and gradients"
+  default_prompt: "Use $use-clumsy-tensor to help me write a small Tensor workload with explicit ownership, dtype, and derivative behavior."

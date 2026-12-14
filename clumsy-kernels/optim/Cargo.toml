@@ -1,0 +1,43 @@
+[package]
+name = "clumsy-kernels-optim"
+version.workspace = true
+edition.workspace = true
+# Original code plus the PyTorch adaptations identified in THIRD_PARTY_NOTICES.md.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause AND MIT"
+publish.workspace = true
+description = "Reference optimizer kernel family"
+
+[package.metadata.clumsy.image]
+module = "optim"
+flat-work-group-size = 256
+panic-messages = "panic-messages"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+clumsy-compute.workspace = true
+thiserror.workspace = true
+libm.workspace = true
+serde = { workspace = true, optional = true }
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+clumsy-rustflags.workspace = true
+
+[features]
+default = []
+bigdecimal = []
+std = ["clumsy-compute/std"]
+serde = ["dep:serde"]
+vendor-math = ["clumsy-compute/vendor-math"]
+panic-messages = ["clumsy-compute/panic-messages"]
+
+[lints]
+workspace = true
+
+# When Cargo resolves dev units, the nvptx64 artifact graph also activates this
+# crate's dev-dependencies; serde_json's std would then enable serde_core/std,
+# which does not build on nvptx64.
+[target.'cfg(not(any(target_arch = "nvptx64", target_arch = "amdgpu")))'.dev-dependencies]
+serde_json.workspace = true

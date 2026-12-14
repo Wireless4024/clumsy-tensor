@@ -1,0 +1,60 @@
+[package]
+name = "clumsy-kernels-artifact"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Kernel-family artifact parsing: embed device images and derive their entry symbol tables"
+
+[dependencies]
+clumsy-simd = { workspace = true, features = ["std"] }
+nom.workspace = true
+clumsy-rustflags.workspace = true
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, features = ["env"], optional = true }
+serde_json = { workspace = true, optional = true }
+shlex = { workspace = true, optional = true }
+object = { workspace = true, features = ["read_core", "elf", "std"], optional = true }
+rmp-serde = { workspace = true, optional = true }
+serde = { workspace = true, features = ["std"], optional = true }
+naga = { workspace = true, features = ["spv-in", "wgsl-in", "wgsl-out"], optional = true }
+wgpu = { workspace = true, features = ["std", "vulkan", "wgsl"], optional = true }
+clumsy-runtime = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+libzstd = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The native shader tests encode the family packets they dispatch.
+clumsy-compute = { workspace = true, features = ["std"] }
+clumsy-kernels-binary.workspace = true
+clumsy-kernels-data.workspace = true
+clumsy-kernels-nn.workspace = true
+clumsy-kernels-reduce.workspace = true
+clumsy-kernels-ternary.workspace = true
+clumsy-kernels-unary.workspace = true
+
+[features]
+# Explicit author-side compiler/CLI; never enabled by a runtime or embedding helper.
+cli = ["hsaco", "dep:anyhow", "dep:clap", "dep:serde_json", "dep:shlex"]
+# AMD code objects: ELF validation, the MessagePack kernel metadata note and
+# the builder's JSON receipt.
+elf = ["dep:object"]
+hsaco = ["elf", "dep:rmp-serde", "dep:serde", "dep:serde_json"]
+# Native distribution archives and their author-produced embedding metadata.
+archive = ["hsaco", "dep:tar", "dep:libzstd", "dep:sha2"]
+# Embed a module's published shader archives: the receipt and its hashes.
+shaders = ["dep:serde_json", "dep:sha2"]
+# Explicit portable shader compiler and archive writer; never enabled by
+# runtime consumers.
+spirv = ["cli", "shaders", "archive", "dep:naga"]
+# Opt-in native validation of already-built shaders.
+spirv-tests = ["spirv", "dep:wgpu", "dep:clumsy-runtime"]
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "clumsy-kernels-artifact"
+path = "src/main.rs"
+required-features = ["cli"]

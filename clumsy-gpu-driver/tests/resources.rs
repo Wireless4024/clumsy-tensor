@@ -1,0 +1,272 @@
+#![cfg(any(feature = "cuda", feature = "hip"))]
+use clumsy_gpu_driver::{
+    AllocationKind,
+    CaptureFrame,
+    Device,
+    GpuBackend,
+    TransferPool,
+};
+use std::rc::Rc;
+
+fn resources<B: GpuBackend>() {
+    let device = Device::<B>::new(0).unwrap();
+    let stream = device.new_stream().unwrap();
+    let other = device.new_stream().unwrap();
+    for len in [0, 1, 12, 255, 256, 4097] {
+        let input: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(13).wrapping_add(7)).collect();
+        let buffer = stream.clone_htod(&input).unwrap();
+        assert_eq!(stream.clone_dtoh(&buffer).unwrap(), input);
+        assert_eq!(buffer.allocation().num_bytes(), len);
+        assert!(buffer.device_ptr(&other).is_err());
+        let mut output = vec![99; len + 1];
+        assert!(stream.memcpy_dtoh(&buffer, &mut output).is_err());
+        assert_eq!(output, vec![99; len + 1]);
+        assert!(buffer.slice(len + 1..len + 1).is_err());
+    }
+    let original = stream
+        .clone_htod(&[0x3f800000u32, 0x40000000, 0x40400000, 0x40800000])
+        .unwrap();
+    let float = unsafe { original.reinterpret::<f32>() }.unwrap();
+    assert!(original.shares_allocation(&float));
+    let tail = float.slice(1..3).unwrap();
+    let count = Rc::strong_count(original.allocation());
+    {
+        let borrowed = tail.view(0..1).unwrap();
+        assert_eq!(borrowed.len(), 1);
+        assert_eq!(Rc::strong_count(original.allocation()), count);
+        assert_eq!(
+            borrowed.device_ptr(&stream).unwrap().0,
+            tail.device_ptr(&stream).unwrap().0
+        );
+    }
+    let bytes = unsafe { original.reinterpret::<u8>() }.unwrap();
+    assert!(unsafe { bytes.slice(1..9).unwrap().reinterpret::<u32>() }.is_err());
+    assert!(unsafe { bytes.slice(0..3).unwrap().reinterpret::<u16>() }.is_err());
+    assert!(unsafe { bytes.reinterpret::<[u8; 0]>() }.is_err());
+    drop(original);
+    drop(float);
+    drop(bytes);
+    assert_eq!(stream.clone_dtoh(&tail).unwrap(), [2f32, 3.]);
+    assert!(unsafe { stream.alloc::<u32>(usize::MAX) }.is_err());
+    assert!(unsafe { stream.alloc::<[u8; 0]>(0) }.is_err());
+    let event = stream.record_event().unwrap();
+    other.wait_event(&event).unwrap();
+    event.synchronize().unwrap();
+    assert!(event.query().unwrap());
+    let alien = Device::<B>::new(0).unwrap().new_stream().unwrap();
+    assert!(alien.wait_event(&event).is_err());
+    if device.capabilities().allocation == AllocationKind::Synchronous {
+        assert!(unsafe { stream.alloc_async::<u8>(12) }.is_err());
+    }
+    drop(tail);
+    drop(alien);
+    drop(event);
+    drop(other);
+    let external = stream.clone_htod(&[11u32]).unwrap();
+    let external_weak = Rc::downgrade(external.allocation());
+    let mut frame = CaptureFrame::record(&stream).unwrap();
+    let metadata = stream.clone_htod(&[7u64, 9]).unwrap();
+    let metadata_weak = Rc::downgrade(metadata.allocation());
+    drop(metadata);
+    unsafe {
+        frame.begin_capture().unwrap();
+    }
+    let metadata = stream.clone_htod(&[7u64, 9]).unwrap();
+    assert!(Rc::ptr_eq(&metadata_weak.upgrade().unwrap(), metadata.allocation()));
+    drop(external.device_ptr(&stream).unwrap());
+    let graph = frame.finish().unwrap();
+    drop(external);
+    drop(metadata);
+    assert!(external_weak.upgrade().is_some());
+    unsafe {
+        graph.launch().unwrap();
+    }
+    drop(graph);
+    assert!(metadata_weak.upgrade().is_none());
+    assert!(external_weak.upgrade().is_none());
+    for changed in [false, true] {
+        let mut frame = CaptureFrame::record(&stream).unwrap();
+        drop(stream.clone_htod(&[5u32]).unwrap());
+        unsafe {
+            frame.begin_capture().unwrap();
+        }
+        if changed {
+            assert!(stream.clone_htod(&[6u32]).is_err());
+        }
+        // Cancellation/early failure must exit capture before releasing backing.
+        drop(frame);
+        assert!(!stream.is_capturing().unwrap());
+        stream.context().check_err().unwrap();
+    }
+    let mut frame = CaptureFrame::record(&stream).unwrap();
+    drop(unsafe { stream.alloc::<u32>(2) }.unwrap());
+    unsafe {
+        frame.begin_capture().unwrap();
+    }
+    assert!(unsafe { stream.alloc::<u32>(3) }.is_err());
+    assert!(frame.finish().is_err());
+    assert!(!stream.is_capturing().unwrap());
+    drop(stream);
+    device.synchronize().unwrap();
+    println!(
+        "RESOURCE_PASS {} allocation={:?} memory_pools={}",
+        B::BACKEND.name(),
+        device.capabilities().allocation,
+        device.capabilities().memory_pools
+    );
+}
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires an explicitly selected HIP device"]
+fn hip_resources() {
+    resources::<clumsy_gpu_driver::Hip>()
+}
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_resources() {
+    resources::<clumsy_gpu_driver::Cuda>()
+}
+
+fn async_upload_capture<B: GpuBackend>() -> clumsy_gpu_driver::Result<()> {
+    clumsy_runtime::block_on(async {
+        let device = Device::<B>::new(0)?;
+        let stream = device.new_stream()?;
+        let empty = stream.clone_htod_async::<u32>(&[]).await?;
+        assert!(empty.is_empty());
+
+        let values = [7u64, 9];
+        let mut frame = CaptureFrame::record(&stream)?;
+        let metadata = stream.clone_htod_async(&values).await?;
+        let weak = Rc::downgrade(metadata.allocation());
+        drop(metadata);
+        // SAFETY: only this task accesses the stream or its provisional outputs
+        // throughout the identical resource sequence recorded and captured here.
+        unsafe {
+            frame.begin_capture()?;
+        }
+        let metadata = stream.clone_htod_async(&values).await?;
+        assert!(Rc::ptr_eq(&weak.upgrade().unwrap(), metadata.allocation()));
+        let graph = frame.finish()?;
+        // SAFETY: the graph retains its metadata and no concurrent access occurs.
+        unsafe {
+            graph.launch()?;
+        }
+        assert_eq!(stream.clone_dtoh(&metadata)?, values);
+        drop(metadata);
+        assert!(weak.upgrade().is_some(), "graph must retain the recorded allocation");
+        drop(graph);
+        assert!(weak.upgrade().is_none());
+
+        let mut frame = CaptureFrame::record(&stream)?;
+        drop(stream.clone_htod_async(&[5u32]).await?);
+        // SAFETY: the exclusive scope is retained until the rejected replay has
+        // been dropped, so its provisional allocation cannot escape capture.
+        unsafe {
+            frame.begin_capture()?;
+        }
+        assert!(
+            stream.clone_htod_async(&[6u32]).await.is_err(),
+            "async upload must reject changed static bytes during capture"
+        );
+        drop(frame);
+        assert!(!stream.is_capturing()?);
+        stream.context().check_err()?;
+        let pool = TransferPool::new(stream.clone(), 16, 1)?;
+        let mut frame = CaptureFrame::record(&stream)?;
+        let metadata = pool.clone_htod_async(&values).await?;
+        let weak = Rc::downgrade(metadata.allocation());
+        drop(metadata);
+        let held = pool.acquire(16)?;
+        // SAFETY: this exclusive replay uses the exact recorded values and does
+        // not publish its provisional allocation before the frame is finished.
+        unsafe {
+            frame.begin_capture()?;
+        }
+        let metadata = pool.clone_htod_async(&values).await?;
+        assert!(Rc::ptr_eq(&weak.upgrade().unwrap(), metadata.allocation()));
+        assert_eq!(
+            pool.stats().checked_out,
+            1,
+            "capture replay must not acquire a staging slot"
+        );
+        let graph = frame.finish()?;
+        drop(held);
+        assert_eq!(stream.clone_dtoh(&metadata)?, values);
+        drop(metadata);
+        drop(graph);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(pool.stats().checked_out, 0);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA and pinned-memory support"]
+fn cuda_async_upload_capture() -> clumsy_gpu_driver::Result<()> {
+    async_upload_capture::<clumsy_gpu_driver::Cuda>()
+}
+
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires an explicitly selected HIP device and pinned-memory support"]
+fn hip_async_upload_capture() -> clumsy_gpu_driver::Result<()> {
+    async_upload_capture::<clumsy_gpu_driver::Hip>()
+}
+
+fn async_readback_capture<B: GpuBackend>() -> clumsy_gpu_driver::Result<()> {
+    clumsy_runtime::block_on(async {
+        let device = Device::<B>::new(0)?;
+        let stream = device.new_stream()?;
+        let source = stream.clone_htod(&[7u32, 9])?;
+        let pool = TransferPool::new(stream.clone(), 8, 1)?;
+        // SAFETY: u8 accepts every initialized byte of this same-stream source.
+        let bytes = unsafe { source.reinterpret::<u8>()? };
+        let mut frame = CaptureFrame::record(&stream)?;
+        // SAFETY: this task exclusively owns the stream scope and never exposes
+        // provisional captured outputs to another task.
+        unsafe {
+            frame.begin_capture()?;
+        }
+        let mut output = [u32::MAX; 2];
+        assert!(stream.memcpy_dtoh_async(&source, &mut output).await.is_err());
+        assert_eq!(output, [u32::MAX; 2]);
+        assert!(stream.clone_dtoh_async(&source).await.is_err());
+        let mut raw = [0xa5u8; 8];
+        // SAFETY: raw is writable for the exact eight-byte source view for the
+        // entire call, including cleanup of this rejected capture-time readback.
+        assert!(unsafe { stream.download_raw_async(bytes, raw.as_mut_ptr()).await }.is_err());
+        assert_eq!(raw, [0xa5u8; 8]);
+        // SAFETY: source contains initialized bytes and raw remains writable for
+        // its eight-byte view throughout this rejected readback.
+        assert!(
+            unsafe {
+                pool.download_raw_async(source.reinterpret::<u8>()?, raw.as_mut_ptr())
+                    .await
+            }
+            .is_err()
+        );
+        assert_eq!(raw, [0xa5u8; 8]);
+        assert_eq!(pool.stats().checked_out, 0);
+        drop(frame);
+        assert!(!stream.is_capturing()?);
+        stream.context().check_err()?;
+        assert_eq!(stream.clone_dtoh_async(&source).await?, [7, 9]);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires CUDA and pinned-memory support"]
+fn cuda_async_readback_capture() -> clumsy_gpu_driver::Result<()> {
+    async_readback_capture::<clumsy_gpu_driver::Cuda>()
+}
+
+#[cfg(feature = "hip")]
+#[test]
+#[ignore = "requires an explicitly selected HIP device and pinned-memory support"]
+fn hip_async_readback_capture() -> clumsy_gpu_driver::Result<()> {
+    async_readback_capture::<clumsy_gpu_driver::Hip>()
+}

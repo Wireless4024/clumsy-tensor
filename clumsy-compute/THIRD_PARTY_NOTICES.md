@@ -1,0 +1,493 @@
+# Licensing and third-party attribution
+
+This package contains separately licensed portions. Its source-package SPDX
+expression is:
+
+```text
+(MIT OR Apache-2.0) AND MIT AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND SunPro AND 0BSD
+```
+
+Clumsy's original code is available under either [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE), at the recipient's option. The `OR` applies to that
+code, not to the third-party portions below. The separate `AND MIT` records
+MIT-licensed libm/GGML material even when Apache-2.0 is selected for original
+code. The aggregate expression identifies the included licenses; it does not
+relicense upstream code or apply every license to every file.
+
+This inventory covers source shipped in the package, including optional-feature
+code and test material. It is not a license inventory for an entire linked
+application. Separately distributed dependencies and vendor device libraries are
+addressed under [Redistribution and external dependencies](#redistribution-and-external-dependencies).
+
+## API and layout design references
+
+The ascending quad reduction in `src/matrix/cuda.rs` and partitioned row-fold
+interface adapt the accumulation order in PyTorch's
+`aten/src/ATen/native/transformers/cuda/mem_eff_attention/gemm/mma_accum_lambda_iterator.h`
+at revision `cf30153c4c131c8164ee7798e5022d810682e2cb` (PyTorch 2.13.0).
+Copyright (c) Meta Platforms, Inc. and affiliates; BSD-3-Clause, with complete
+terms in `LICENSE-PYTORCH`. Existing matrix layouts and instruction adapters are
+unchanged; CPU/HIP implement the same partitioned-collective interface.
+
+The project author credits these API and architecture influences:
+
+- [Candle](https://github.com/huggingface/candle)'s CustomOp design inspired the
+  operation interfaces. [src/ops.rs](src/ops.rs) extends operation authoring to
+  scalar values and explicit packets, also used by Tensor execution.
+- [Rust portable SIMD](https://github.com/rust-lang/portable-simd) inspired the
+  packet API in [src/simd.rs](src/simd.rs). Clumsy supplies its own explicit-width
+  storage, project-datatype and typed-memory integration. A GPU packet groups
+  values within one work-item; it is not a subgroup value or a `std::simd` wrapper.
+- [NVIDIA CUTLASS / CuTe](https://github.com/NVIDIA/cutlass)'s
+  [layout algebra](https://docs.nvidia.com/cutlass/latest/media/docs/cpp/cute/02_layout_algebra.html)
+  and [MMA atoms](https://github.com/NVIDIA/cutlass/blob/main/media/docs/cpp/cute/0t_mma_atom.md)
+  inform the composable mappings in [src/layout.rs](src/layout.rs) and the
+  instruction-level atoms and tiled matrix operations in [src/mma.rs](src/mma.rs).
+
+These entries credit design references, not identified source imports from those
+implementations. The separately recorded source adaptations retain their own
+donor inventories and license texts below.
+
+## HF fine-grained FP8 numerical reference
+
+The block-scaled E4M3FN storage and codec in
+[src/encoding/fp8/grid.rs](src/encoding/fp8/grid.rs), and grouped scaling in
+[src/nn/fp8.rs](src/nn/fp8.rs), independently implement the supported numerical
+contract described by Hugging Face Transformers 5.3.0:
+
+- [integrations/finegrained_fp8.py](https://github.com/huggingface/transformers/blob/v5.3.0/src/transformers/integrations/finegrained_fp8.py)
+- [quantizers/quantizer_finegrained_fp8.py](https://github.com/huggingface/transformers/blob/v5.3.0/src/transformers/quantizers/quantizer_finegrained_fp8.py)
+
+These are release-pinned numerical and format references. No upstream
+implementation source is copied or translated. Clumsy owns its allocation
+layout, indexed decoding, shared row encoder and CPU/CUDA/HIP matrix traversal.
+Weight fitting evaluates `(1.0 / amax) * 448.0` and stores the reciprocal
+multiplier; activation fitting evaluates `amax / 448.0` and divides values by
+that scale. Zero groups use scale one, and invalid values or scales are rejected.
+The grouped matrix schedule folds K32 partials within K128 groups before applying
+their scales. This compatibility contract does not claim bit-identical execution
+with an untested upstream runtime or Triton kernel.
+
+The full-row activation mode independently implements the tensorwide consumer
+contract used by Transformers 5.20.1 and the
+[finegrained-fp8 kernel snapshot](https://huggingface.co/kernels-community/finegrained-fp8/tree/03ae31933313f38fae2b050dbe2731024386c369/build/torch-cuda).
+It stores one `amax * (1f32 / 448)` scale per row, including zero, matching the
+inspected SM89 helper's multiplication by the rounded reciprocal. It uses
+`max(scale, 1e-12)` as the quantization divisor, and applies scales once after
+raw matrix accumulation. Its shared F16 truncation then E4M3FN nearest-even
+conversion reproduces the inspected SM89 helper's conversion boundary; no
+upstream kernel source is copied. The existing scalar and K128 policies retain
+their separate numerical contracts. Reference fixtures are generated by calling
+the actual upstream APIs with [fp8_tensorwide.py](../clumsy-tensor/tests/fixture_generators/fp8_tensorwide.py).
+
+## libm and inherited math — MIT AND SunPro AND BSD-2-Clause
+
+Source: [rust-lang/compiler-builtins](https://github.com/rust-lang/compiler-builtins/tree/a4c748f72a1dce652cc3e41c3a8425731bd1519a/libm),
+package `libm` version `0.2.15`, revision
+`a4c748f72a1dce652cc3e41c3a8425731bd1519a`.
+
+Included implementations are `src/math/full/{exp,expf,erff,expm1,expm1f,tanh,tanhf,k_sin,k_cos,medium}.rs`.
+Additional adapters are `src/math/full/{log1pf,erf,exp2f,sincosf,k_sinf,k_cosf,rem_pio2f,rem_pio2_large,atan,atan2,ilogb,tgamma,tgammaf}.rs`.
+The donor paths are `libm/src/math/` with the same names, except `medium.rs`,
+which adapts the medium-size reduction from `rem_pio2.rs`. Discarded exception-
+forcing evaluations are removed; transitive calls use the local adapters.
+Returned-value arithmetic and x87 storage-rounding reads are retained. Portions of
+[src/math/full.rs](src/math/full.rs) retain the array-lookup macro from
+`libm/src/math/mod.rs`, its two F64 word helpers, and the Sun-attributed reduction layout. The
+`src/math/cuda_f32.rs::tanh_f32` adapter also retains libm arithmetic.
+
+The complete upstream [LICENSE-libm.txt](src/math/full/LICENSE-libm.txt)
+identifies the library as MIT-licensed and retains notices for Jorge Aparicio,
+musl contributors and the inherited math implementations. Its Apache-2.0
+contributor terms are not an Apache-only license for the entire imported library.
+The Sun Microsystems portions retain their original permission notices in the
+source; [LICENSE-SunPro.txt](src/math/full/LICENSE-SunPro.txt) collects those
+notices and the Ian Lance Taylor float-conversion credit for redistribution.
+The David Schultz Exp2 F32 implementation retains its BSD-2-Clause header;
+the complete notice is also in [LICENSE-libm-exp2f.txt](src/math/full/LICENSE-libm-exp2f.txt).
+Adaptation details are in [src/math/full/README.md](src/math/full/README.md).
+
+## SLEEF — BSL-1.0
+
+Source: [shibatch/sleef](https://github.com/shibatch/sleef/tree/7623d6cfa2712462880fa63a4d0f0b5f775d1a83),
+revision `7623d6cfa2712462880fa63a4d0f0b5f775d1a83`.
+Copyright Naoki Shibata and contributors 2010 - 2025.
+
+The scalar adaptations in `src/math/{bounded_f32,log_f32,log_f64,sincospi_f64,cuda_f32}.rs`
+use the indicated portions of `src/libm/sleefsimdsp.c`, `sleefsimddp.c` and
+supporting `src/common/{df.h,misc.h}`. Source headers identify the respective
+routines. The Juffa and libm portions of `cuda_f32.rs` are attributed separately.
+The complete Boost Software License is [LICENSE-sleef.txt](src/math/LICENSE-sleef.txt).
+
+## Norbert Juffa trigonometric reduction — BSD-2-Clause
+
+`src/math/cuda_f32.rs::trig_bounded` adapts the FMA reduction and
+`sinf_poly`/`cosf_poly` from Norbert Juffa's
+[2022 tanf implementation](https://forums.developer.nvidia.com/t/accuracy-optimized-implementation-of-tanf-without-performance-impact/219720).
+Copyright (c) 2022, Norbert Juffa. All rights reserved.
+The complete notice, two redistribution conditions and disclaimer are in
+[LICENSE-juffa.txt](src/math/LICENSE-juffa.txt).
+
+## PyTorch / ATen — BSD-3-Clause
+
+Source: [PyTorch](https://github.com/pytorch/pytorch/tree/cf30153c4c131c8164ee7798e5022d810682e2cb),
+revision `cf30153c4c131c8164ee7798e5022d810682e2cb` (the `2.13.0+cu130`
+reference used for the numerical adaptations). The complete upstream copyright
+notices, redistribution conditions and disclaimer are in
+[LICENSE-PYTORCH](LICENSE-PYTORCH).
+
+The adapted portions are:
+
+- `src/math/activation_fast.rs`, `src/ops/activation.rs`,
+  `src/ops/activation/backward.rs`, `src/ops/backward/recipe.rs`,
+  `src/ops/backward/recipe/activation.rs`, `src/ops/bound/backward.rs`
+  and `tests/activation_variants.rs`:
+  activation arithmetic and derivative/edge-case rules from
+  `aten/src/ATen/native/{cpu/Activation.cpp,cuda/ActivationGeluKernel.cu}`,
+  `torch/csrc/autograd/FunctionsManual.cpp` and `tools/autograd/derivatives.yaml`.
+- `src/ops/compare.rs`: extrema NaN and gradient/tie rules from ATen's native
+  elementwise operations and `tools/autograd/derivatives.yaml`.
+- `src/ops/rsqrt.rs` and `src/ops/backward/row.rs`: reciprocal-square-root and
+  normalization-derivative primitives from native unary/normalization kernels,
+  `FunctionsManual.cpp` and `derivatives.yaml`.
+- `src/element/offset.rs`: unsigned divider preparation, multiply-high
+  quotient/remainder arithmetic and shared prepared operand-offset projection from
+  `aten/src/ATen/cuda/detail/{IntegerDivider.cuh,OffsetCalculator.cuh}`.
+- `src/raw_tensor/mapping.rs`: vectorized packet, scalar-tail and shared prepared
+  two-value scheduling from
+  `aten/src/ATen/native/cuda/{CUDALoops.cuh,MemoryAccess.cuh}`.
+
+These are selected adaptations, not a wholesale port of PyTorch. Use of PyTorch
+as a test oracle alone is not listed as source copying or as an endorsement.
+
+## Formula-based accurate activations
+
+[src/math/activation_accurate.rs](src/math/activation_accurate.rs) implements
+logistic sigmoid and sigmoid-weighted SiLU from their mathematical definitions.
+The references are Dan Hendrycks and Kevin Gimpel, [*Gaussian Error Linear Units (GELUs)*](https://arxiv.org/abs/1606.08415),
+and Stefan Elfwing, Eiji Uchibe and Kenji Doya,
+[*Sigmoid-Weighted Linear Units for Neural Network Function Approximation in Reinforcement Learning*](https://arxiv.org/abs/1702.03118).
+The new evaluation code uses the existing attributed exponential primitives;
+the papers identify formulas, not imported software implementations.
+
+The former research evaluator had no recorded source origin. Its compensated
+high/low polynomial body, the duplicate bounded GELU body and their unused split
+coefficient tuples were retired. The replacement derives its weighted tail from
+`exp(-abs(z)) = exp(-abs(z)/2)^2`, with explicit working-precision and special-value
+rules described in [VARIANTS.md](VARIANTS.md).
+[tests/activation_reference.py](tests/activation_reference.py) independently
+evaluates the defining formulas with MPFR for sampled F32 verification.
+The selected F64 edge vectors in `tests/activation_variants.rs` were generated
+from the same definitions at 2048 and 4096 bits with MPFR 4.2.1. These are original
+reference outputs, not imported test vectors or activation code from libm.
+
+## GGML — MIT
+
+[Layout/decoder implementations](src/encoding/ggml.rs),
+[GGML block encoders](src/encoding/ggml/encode.rs) and
+[codebooks](src/encoding/ggml/tables.rs) follow
+[llama.cpp](https://github.com/ggml-org/llama.cpp/tree/4e910a86e8e8818e3619738ae372563a4e0cb42b),
+revision `4e910a86e8e8818e3619738ae372563a4e0cb42b`,
+`ggml/src/ggml-common.h` and `ggml/src/ggml-quants.c`.
+The encoders adapt the unweighted reference quantizers and their fitting helpers
+to shared CPU/CUDA/HIP Rust execution, with checked input and scale errors.
+`tests/fixtures/ggml-reference.bin` contains synthetic packed blocks and the
+pinned C decoders' expected F32 values for the thirteen tested formats.
+`tests/fixtures/ggml-encode-reference.bin` contains synthetic F32 inputs and
+the pinned C reference encoders' expected bytes for Q8_0, Q4_K, Q5_K, Q6_K and IQ4_XS.
+Both are generated by the workspace's
+[`tests/fixture.py`](tests/fixture.py) and its [`GGML helper`](tests/fixture_generators/ggml.py);
+neither fixture contains blocks sampled from pretrained model weights. The
+generator retains the MIT notice in its extracted C source and beside the
+compiled reference library.
+
+The transient activation layouts and integer dot decoders in `src/encoding/ggml/`,
+the packed vector and tiled matrix products in `src/nn/quantized/ggml.rs` and
+`src/nn/quantized/ggml/`, and
+the signed matrix fragment layouts in `src/matrix/i8.rs` adapt
+[llama.cpp b12556](https://github.com/ggml-org/llama.cpp/tree/50518b64c6f2191a116d2760042f106c4b3387d7/ggml/src/ggml-cuda),
+revision `50518b64c6f2191a116d2760042f106c4b3387d7`: `quantize.cu`,
+`quantize.cuh`, `mmvq.cu`, `vecdotq.cuh`, `mmq.cu`, `mmq.cuh`,
+`mmq-load-tiles.cuh`, `mmq-vec-dot.cuh`, `mmq-few.cu` and `mma.cuh`.
+The adaptation uses Rust memory and wave adapters, bounds source reads to
+Tensor views, and widens BF16 activations during packing.
+Copyright (c) 2023-2026 The ggml authors.
+The upstream root MIT notice is retained in
+[src/encoding/ggml/LICENSE](src/encoding/ggml/LICENSE).
+
+## Random123 known-answer vectors — BSD-3-Clause
+
+[tests/rng.rs](tests/rng.rs) includes Philox4x32 known-answer vectors from
+[Random123 tests/kat_vectors](https://github.com/DEShawResearch/random123/blob/9545ff6413f258be2f04c1d319d99aaef7521150/tests/kat_vectors),
+revision `9545ff6413f258be2f04c1d319d99aaef7521150`.
+Copyright 2010-2012, D. E. Shaw Research. All rights reserved.
+The complete upstream notice is in [LICENSE-Random123.txt](LICENSE-Random123.txt).
+This attribution identifies the included vectors, not a claim that the Rust
+Philox implementation is copied from Random123's software.
+
+## reassoc — 0BSD
+
+[src/__algebraic.rs](src/__algebraic.rs) adapts numeric dispatch from
+[northbymidwest/reassoc](https://github.com/northbymidwest/reassoc/tree/2c0a77a002c251e1bacd0da659637545327d39fe),
+revision `2c0a77a002c251e1bacd0da659637545327d39fe`,
+`reassoc/src/{__private/ops.rs,__private/traits.rs,impls/float.rs,impls/int.rs}`.
+Copyright (C) 2026 by Michael Bryniarski.
+The complete upstream notice is [LICENSE-reassoc.txt](LICENSE-reassoc.txt).
+It is retained for attribution; 0BSD does not require notice retention.
+The expression rewriter is in the separately licensed `clumsy-compute-macros`
+package, which has its own attribution document.
+
+## Packed integer arithmetic methods
+
+The guard-bit addition and subtraction in [src/swar.rs](src/swar.rs) cite
+Hank Dietz's [*Technical Summary: SWAR Technology*](https://aggregate.org/SWAR/over.html),
+February 4, 1997. Masked fields and correction bits isolate lane carries and
+borrows in a scalar integer word. This credits the method reference used by the
+packed-integer API; it does not identify an imported SWAR library or add a
+third-party source-license term.
+
+## Scalar Gamma derivative methods
+
+[src/math/gamma.rs](src/math/gamma.rs) uses the positive-real digamma recurrence
+and scaled Hurwitz-zeta tail from NIST DLMF
+[5.11.2](https://dlmf.nist.gov/5.11.E2),
+[5.15.5](https://dlmf.nist.gov/5.15.E5) and
+[25.11.43](https://dlmf.nist.gov/25.11.E43). Its Bernoulli ratios are expressed as
+rational values; Gamma and log-Gamma values call the existing libm dependency.
+[tests/float_gamma_reference.py](tests/float_gamma_reference.py) supplies an
+independent MPFR reference. These are mathematical and verification references,
+separate from the existing libm source adaptations recorded above.
+
+## Floating-expansion methods
+
+[FloatExpansion](src/dtype/float_expansion.rs) and its
+[arithmetic workspace](src/dtype/float_expansion/scratch.rs) use error-free sums,
+expansion growth/compression, FMA product residuals and remainder-correction
+division. The mathematical references are:
+
+- Jonathan Richard Shewchuk, *Adaptive Precision Floating-Point Arithmetic and
+  Fast Robust Geometric Predicates*, 1997; technical report CMU-CS-96-140, 1996.
+  The [author's paper page](https://www.cs.cmu.edu/~quake/robust.html) describes
+  the expansion arithmetic used as a method reference.
+- Yozo Hida, Xiaoye S. Li and David H. Bailey,
+  [*Algorithms for Quad-Double Precision Floating Point Arithmetic*](https://www.davidhbailey.com/dhbpapers/arith15.pdf),
+  preprint dated October 30, 2000, and
+  [*Library for Double-Double and Quad-Double Arithmetic*](https://www.davidhbailey.com/dhbpapers/qd.pdf),
+  May 8, 2008. The [local function inventory](src/dtype/float_expansion/MATH.md)
+  maps sections 3–7 of the latter report to Clumsy's scalar owners and limits.
+- Mary H. Payne and Robert N. Hanek, *Radian Reduction for Trigonometric
+  Functions*, ACM SIGNUM Newsletter 18(1), 19–24, 1983,
+  [doi:10.1145/1057600.1057602](https://doi.org/10.1145/1057600.1057602).
+  The [trigonometric evaluator](src/dtype/float_expansion/trig.rs) identifies its
+  fixed-point range reduction as Payne–Hanek-style.
+
+This credits mathematical methods for the original Clumsy implementation; it
+does not identify a QD software source import or a transcription of fixed
+four-double tables. The implementation generalizes the component count and uses
+FMA residuals, with its own documented finite-range and accuracy limitations.
+[MPFR comparisons](tests/float_expansion_mpfr.py) are independent validation.
+
+## Generated mathematical constants
+
+The checked-in [scalar math values](src/math/constants.rs),
+[expansion components](src/dtype/float_expansion/constants.rs) and
+[decimal prefixes](src/dtype/big_decimal/constants/precomputed.rs) are emitted
+by the project's `cargo xtask math-constants` generator. Its workspace sources
+are `xtask/src/math_constants.rs` and `xtask/src/math_constants/calculate.rs`;
+the generated file headers record this origin. The core identities are:
+
+| Value | Formula used by the generator |
+| --- | --- |
+| pi | Machin's identity: `16 * atan(1/5) - 4 * atan(1/239)` |
+| e | The factorial series `sum(1/k!, k = 0..infinity)` |
+| ln(2) | `2 * atanh(1/3)` |
+| ln(10) | `3 * ln(2) + 2 * atanh(1/9)` |
+
+Public mathematical references for the evaluated series are NIST DLMF
+[4.24.3](https://dlmf.nist.gov/4.24.E3) (arctangent),
+[4.6.4](https://dlmf.nist.gov/4.6.E4) (the odd-power logarithm series), and
+[4.2.19](https://dlmf.nist.gov/4.2.E19) (exponential).
+Clumsy's integer intervals bound rounding and the omitted tails before digits
+or residual components are emitted. These values are calculated from formulas;
+no external constant table, MPFR result or floating transcendental is an input
+to this generator. Existing libm, SLEEF and ATen attributions still apply to the
+adapted algorithms and split recipes using the generated values.
+
+## BigDecimal implementation and numerical references — MIT OR Apache-2.0
+
+The implementation in [src/dtype/big_decimal.rs](src/dtype/big_decimal.rs)
+was developed within Clumsy from arithmetic and rounding expressions. Its
+original code uses [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).
+
+The runtime [constant evaluator](src/dtype/big_decimal/constants.rs) uses the
+same identities described under [Generated mathematical constants](#generated-mathematical-constants),
+with integer enclosures and cached decimal prefixes. Its
+[MPFR reference generator](tests/big_decimal_constants_mpfr.py) independently
+checks rounded values; it does not supply the production constant tables.
+
+The `MathContext` and `RoundingMode` API designs are inspired by Java's
+[`java.math.MathContext`](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/math/MathContext.html)
+and [`java.math.RoundingMode`](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/math/RoundingMode.html),
+including the separation of precision and rounding policy from decimal values.
+No Java/OpenJDK implementation source was consulted. This credits API
+design, not a Java source-code port or complete behavioral compatibility.
+
+The integer cube-root implementation in [src/dtype/big_integer.rs](src/dtype/big_integer.rs)
+and decimal root rounding in [src/dtype/big_decimal/elementary.rs](src/dtype/big_decimal/elementary.rs)
+are independently written project code. Integer Newton root iteration is a
+mathematical method described by Richard P. Brent and Paul Zimmermann,
+[*Modern Computer Arithmetic* (2010)](https://members.loria.fr/PZimmermann/mca/pub226.html),
+section on integer roots. This credits the mathematical reference; no book text,
+pseudocode, or third-party source implementation was imported.
+
+Numerical validation used [MPFR](https://www.mpfr.org/mpfr-4.2.1/mpfr.html) and
+[Python's `decimal` module](https://docs.python.org/3.12/library/decimal.html)
+to generate or verify reference fixtures. These are validation tools, not
+production dependencies of BigDecimal. Shipped examples include
+[arithmetic fixture generation](tests/big_decimal_mpfr.py) and
+[conversion fixture generation](tests/big_decimal_conversion_mpfr.py).
+
+The independently written decimal gamma/zeta implementation in
+[special.rs](src/dtype/big_decimal/special.rs) follows the Stirling expansions
+and positive-real remainder bounds in [DLMF 5.11](https://dlmf.nist.gov/5.11),
+the polygamma identities in [DLMF 5.15](https://dlmf.nist.gov/5.15), and Fredrik
+Johansson's *Rigorous high-precision computation of the Hurwitz zeta function
+and its derivatives*, [author's final manuscript](https://fredrikj.net/math/hurwitz_zeta.pdf),
+equations 5–13 and Theorem 1. The gamma derivative remainder also uses the
+positive-real Hurwitz bound in G. Nemes, *Error bounds for the asymptotic
+expansion of the Hurwitz zeta function*, Theorem 1.3,
+[2017 article](https://pmc.ncbi.nlm.nih.gov/articles/PMC5549576/).
+
+[Bernoulli bootstrap](src/dtype/big_decimal/special/bootstrap.rs) derives a
+positive coefficient recurrence from the tangent differential equation and the
+tangent/Bernoulli identity in R. P. Brent and D. Harvey, *Fast Computation of
+Bernoulli, Tangent and Secant Numbers* (2013), equation 14,
+[author's manuscript](https://maths-people.anu.edu.au/~brent/pd/rpb242.pdf).
+The cached prefixes are generated by the project's
+[exact rational recurrence](tests/big_decimal_bernoulli.py), not imported tables.
+These references credit mathematical methods; no third-party implementation
+source or paper text was copied into the numerical implementation.
+
+[Gamma/zeta reference fixtures](tests/big_decimal_special_arb.py) use
+[python-flint 0.8.0](https://pypi.org/project/python-flint/0.8.0/) and its FLINT/Arb
+interval functions, with independent MPFR scalar cross-checks. The fixture
+generator and decimal rounding code are original project code. FLINT/Arb and
+MPFR are reference-only tools, not linked production dependencies or imported
+implementation code. Each fixture records its actual successful precision pair.
+
+The original [whole-Tensor Taylor reference generator](tests/big_decimal_taylor_arb.py)
+also uses FLINT/Arb series for the complete composed functions, with MPFR
+exponential cross-checks and exact rational path/history identities. It reuses
+no production Taylor recurrence. Its explicit output directory can be the
+separately shipped clumsy-tensor package's fixture directory in a workspace.
+
+The original [xi/Li generator](tests/big_decimal_li_arb.py), for orders 4, 8 and 20, also uses
+FLINT/Arb intervals. It cross-checks the deflated-zeta expansion at one with
+ordinary zeta at zero and the generating series in Johansson's manuscript,
+section 4.2. Li's derivative normalization multiplies the generating-series
+coefficient by its degree. These are reference-only calculations; no external
+implementation code is copied into the generator or production code.
+
+The shared coefficient implementation in
+[special/prefix.rs](src/dtype/big_decimal/special/prefix.rs) uses the same
+published log-Gamma and zeta recurrences with coefficientwise enclosures.
+[Prefix reference fixtures](tests/big_decimal_prefix_arb.py) independently use
+FLINT/Arb formal power series at 1024 and 2048 bits. Their decimal rounding and
+fixtures are original generated project material, not copied implementation
+code or imported numerical tables.
+
+Design and test planning consulted the Python `decimal`,
+[libmpdec arithmetic](https://www.bytereef.org/mpdecimal/doc/libmpdec/arithmetic.html)
+and [General Decimal Arithmetic](https://speleotrove.com/decimal/decarith.html)
+documentation. General Decimal Arithmetic test cases were considered during
+planning; no imported test suite is claimed here.
+
+These links identify public references, not exact historical consultation or
+source-donor revisions. The acknowledgments credit design and validation
+references without asserting that their implementation source was incorporated,
+that the underlying mathematical methods are novel, or that Clumsy completely
+conforms to those implementations or specifications.
+
+## TurboQuant method reference — MIT OR Apache-2.0
+
+[src/encoding/turboquant.rs](src/encoding/turboquant.rs) independently implements
+TurboQuant-MSE (Algorithm 1 and the finite-sphere scalar quantizer in Equation 4)
+from Amir Zandieh, Majid Daliri, Majid Hadian and Vahab Mirrokni,
+*TurboQuant: Online Vector Quantization with Near-optimal Distortion Rate*,
+[arXiv:2504.19874v1](https://arxiv.org/abs/2504.19874v1), April 28, 2025.
+The paper is published under CC BY 4.0; it is a methodological reference, not
+included source material. No upstream implementation, numerical tables or test
+vectors were copied. Codebooks and rotations are computed by this implementation;
+[tests/turboquant.rs](tests/turboquant.rs) contains independently written analytic
+and numerical checks. The original implementation and tests retain MIT OR
+Apache-2.0. Per-vector norm storage extends the paper's unit-vector formulation;
+no residual QJL or unbiased inner-product behavior is claimed.
+
+## AMD WMMA register-layout reference
+
+The independently written logical-fragment permutation in
+[src/mma/narrow.rs](src/mma/narrow.rs) maps m16n8 BF16 operands to the gfx12
+wave32 m16n16 hardware layout. Its coordinate mapping was checked against
+ROCm/composable_kernel revision `c56c6750d0fc54ed771d532cc92c316423449614`,
+[`warp_gemm_attribute_wmma_impl_base_traits.hpp`](https://github.com/ROCm/composable_kernel/blob/c56c6750d0fc54ed771d532cc92c316423449614/include/ck_tile/ops/gemm/warp/warp_gemm_attribute_wmma_impl_base_traits.hpp)
+and
+[`warp_gemm_attribute_wmma_impl_16bit_traits.hpp`](https://github.com/ROCm/composable_kernel/blob/c56c6750d0fc54ed771d532cc92c316423449614/include/ck_tile/ops/gemm/warp/warp_gemm_attribute_wmma_impl_16bit_traits.hpp).
+Those reference files carry AMD copyright and SPDX MIT notices. This is a
+hardware-layout reference, not a copied Composable Kernel implementation;
+no Composable Kernel source is included in this narrow adapter. It retains the original
+Clumsy MIT OR Apache-2.0 license. LLVM intrinsic bindings are provided by the
+separate `clumsy-gpu-intrinsics` package and documented in its own inventory.
+
+## Native matrix-engine layouts and chaining
+
+The layout interpretation and gfx11 accumulator-to-input handoff in
+[src/matrix/row.rs](src/matrix/row.rs) are adapted to Rust using `SubgroupValue` from
+[ROCm/rocm-libraries](https://github.com/ROCm/rocm-libraries/tree/eb9b307c4d56d5df63bd3bc60603d33aaa3abbc5/projects/composablekernel),
+revision `eb9b307c4d56d5df63bd3bc60603d33aaa3abbc5`. Donor files under
+`projects/composablekernel/include/ck_tile/ops/gemm/warp/` are:
+
+- `warp_gemm_attribute_wmma.hpp`
+- `warp_gemm_attribute_wmma_impl_base_traits.hpp`
+- `warp_gemm_attribute_mfma.hpp`
+- `warp_gemm_attribute_mfma_impl.hpp`
+- `warp_wmma_gemm_gfx11_utils.hpp`
+
+These files carry AMD copyright and SPDX MIT notices. The complete upstream
+package copyright, permission and disclaimer are retained in [LICENSE-CK](LICENSE-CK).
+The adaptation uses explicit coordinate functions, value-based BF16 packing and
+the existing portable shuffle interface rather than importing CK's tensor
+framework. In particular, transposed-C execution swaps operands; gfx11 then
+interleaves and replicates narrowed row values for the next product. Other
+original matrix-engine code remains MIT OR Apache-2.0. The package's existing
+aggregate SPDX expression already includes separately MIT-licensed portions.
+The project author also credits CK/CK Tile as design inspiration for the
+row-oriented matrix reductions in this owner. That design credit is broader
+than the specific layout and accumulator-handoff source adaptations listed above.
+LLVM intrinsic bindings remain in the separately licensed
+`clumsy-gpu-intrinsics` package; no AMD SDK binary is included here.
+
+## Redistribution and external dependencies
+
+Preserve the applicable source copyright notices, permission/redistribution
+conditions and disclaimers. For binaries, reproduce notices required by the
+applicable licenses in the accompanying documentation or other materials.
+A convenient notice bundle is this document plus all the linked license files,
+including `LICENSE-MIT` and `LICENSE-APACHE`. Keeping this complete bundle avoids
+having to prune notices for each feature selection; the license texts govern,
+and this recommendation does not add requirements to 0BSD or remove Boost's
+machine-executable-object-code exception.
+
+Cargo dependencies such as the separately compiled `libm` crate retain their own
+licenses. The optional `rand` feature links `rand_core` 0.10.1 (MIT OR Apache-2.0)
+for its RNG traits; host tests use `rand` 0.10.3 under the same license choice.
+The adapter in `src/rng/stream.rs` is original code over the existing shared
+Philox implementation; no Rand generator implementation is copied.
+In addition, `build.rs` can link installed CUDA libdevice or ROCm
+OCML/OCKL bitcode for device math/allocation. That SDK bitcode is not distributed
+in this source package. Distributors of linked kernels must also account for
+the exact external libraries they use and their redistribution terms/notices;
+the source-package SPDX expression is not a grant for those libraries.
+
+Algorithm/paper/API references in the source (including Shewchuk/QD expansion
+arithmetic and hardware documentation) remain credited where used. They are not
+assertions that an implementation from each referenced project was copied.

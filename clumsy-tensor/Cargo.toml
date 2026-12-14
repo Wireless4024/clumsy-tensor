@@ -1,0 +1,96 @@
+[package]
+name = "clumsy-tensor"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# Original code plus the PyTorch and Candle adaptations in THIRD_PARTY_NOTICES.md.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause AND Apache-2.0"
+publish.workspace = true
+readme = "README.md"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+clumsy-compute = { workspace = true, features = ["alloc", "serde"] }
+clumsy-kernels.workspace = true
+clumsy-runtime.workspace = true
+# Supplies the `main`/`test` entry-point attributes re-exported at the crate root.
+clumsy-compute-macros.workspace = true
+futures-util = { workspace = true, features = ["std"] }
+# Generic discovery records need no native backend, SDK or loader.
+clumsy-gpu-driver.workspace = true
+clumsy-wgpu-backend = { workspace = true, optional = true }
+cfg-if.workspace = true
+fastrace = { workspace = true, optional = true }
+# The warning a dynamic device logs when the CPU computes what it declines.
+log = { workspace = true, optional = true }
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+clumsy-kernels-data.workspace = true
+clumsy-backend-example.workspace = true
+clumsy-simd = { workspace = true, features = ["std"] }
+fastrace = { workspace = true, features = ["enable"] }
+clap.workspace = true
+safetensors.workspace = true
+
+[features]
+# Independently registered local providers; no backend implementation is linked.
+dynamic = ["clumsy-kernels/backend", "dep:log"]
+# Link the separate provider; all Tensor execution uses the generic Dynamic route.
+wgpu = ["dynamic", "dep:clumsy-wgpu-backend"]
+fast-cpu-compile = ["clumsy-kernels/fast-cpu-compile"]
+# GGML block codecs and quantized matmul.
+ggml = ["clumsy-kernels/ggml"]
+vendor-header = ["clumsy-gpu-driver/vendor-header"]
+vendor-library = ["clumsy-gpu-driver/vendor-library"]
+default = ["built-in"]
+# Disable defaults for custom-kernel/device-only consumers.
+built-in = ["clumsy-kernels/built-in"]
+bundle = ["built-in", "clumsy-kernels/bundle"]
+vendor-math = ["clumsy-kernels/vendor-math"]
+fastrace = ["dep:fastrace", "clumsy-kernels/fastrace", "clumsy-runtime/fastrace"]
+cuda = ["clumsy-kernels/cuda"]
+cublaslt = ["cuda", "clumsy-gpu-driver/cublaslt"]
+hip = ["clumsy-kernels/hip"]
+hipblaslt = ["hip", "clumsy-gpu-driver/hipblaslt"]
+# Selected F64 device closure for the Taylor-Green example and test.
+# Decimal execution is host-only; the F64 narrow adjoint also needs INDEXING.
+taylor-green-kernels = [
+    "clumsy-kernels/kernel-data", "clumsy-kernels/kernel-reduce", "clumsy-kernels/kernel-indexing",
+    "clumsy-kernels/kernel-sin", "clumsy-kernels/kernel-cos", "clumsy-kernels/kernel-exp",
+    "clumsy-kernels/kernel-add", "clumsy-kernels/kernel-sub", "clumsy-kernels/kernel-mul", "clumsy-kernels/kernel-div",
+    "clumsy-kernels/kernel-neg", "clumsy-kernels/kernel-umul", "clumsy-kernels/kernel-udiv",
+    "clumsy-kernels/kernel-sqr", "clumsy-kernels/kernel-identity",
+    "clumsy-kernels/dtype-f64",
+]
+
+# Selected floating closure for the shared symplectic Hamiltonian workload.
+# Decimal execution is host-only.
+hamiltonian-kernels = [
+    "clumsy-kernels/kernel-data", "clumsy-kernels/kernel-reduce",
+    "clumsy-kernels/kernel-add", "clumsy-kernels/kernel-sub", "clumsy-kernels/kernel-mul",
+    "clumsy-kernels/kernel-sin", "clumsy-kernels/kernel-cos", "clumsy-kernels/kernel-sqr",
+    "clumsy-kernels/kernel-neg", "clumsy-kernels/kernel-uadd", "clumsy-kernels/kernel-usub",
+    "clumsy-kernels/kernel-umul", "clumsy-kernels/kernel-udiv", "clumsy-kernels/kernel-identity",
+    "clumsy-kernels/dtype-f32", "clumsy-kernels/dtype-f64",
+]
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "check_binary_cuda"
+required-features = ["cuda"]
+
+[[example]]
+name = "trace_probe"
+required-features = ["fastrace"]
+
+[[example]]
+name = "packed_profile"
+required-features = ["ggml"]

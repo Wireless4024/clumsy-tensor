@@ -1,0 +1,22 @@
+{
+  "torch": "2.13.0+cpu",
+  "transformers": "5.20.1",
+  "checkpoint": "clumsy-transformer/tests/fixtures/smollm3",
+  "module": "model.layers.0.mlp",
+  "backend": "cpu",
+  "dtype": "float32",
+  "tokens": [
+    1,
+    7,
+    13,
+    4,
+    9,
+    2
+  ],
+  "lengths": [
+    1,
+    3,
+    6
+  ],
+  "same_input_replay_bit_identical": true
+}

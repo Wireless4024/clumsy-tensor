@@ -1,0 +1,768 @@
+//! Typed optimizers over frozen selections of canonical parameter handles.
+use crate::{
+    DType,
+    DTypeCapabilities,
+    Init,
+    NamedVar,
+    ParameterPolicy,
+    Parameters,
+    Result,
+    Tensor,
+    TensorMut,
+    VarBuilder,
+};
+use anyhow::{
+    Context,
+    ensure,
+};
+pub use clumsy_tensor::optim::{
+    AdamWConfig,
+    SgdConfig,
+};
+use clumsy_tensor::optim::{
+    Bnb8AdamWUpdate,
+    Bnb8Moments,
+    OptimizerElement,
+    TypedAdamWUpdate as AdamWUpdate,
+};
+use serde::de::DeserializeOwned;
+use serde::{
+    Deserialize,
+    Serialize,
+};
+use std::{
+    marker::PhantomData,
+    rc::Rc,
+};
+mod sgd;
+pub use sgd::Sgd;
+mod schedule;
+pub use schedule::{
+    Schedule,
+    SchedulePoint,
+    StepControls,
+    StepSchedules,
+};
+mod muon;
+pub use muon::{
+    Muon,
+    MuonConfig,
+};
+mod policy;
+pub use policy::{
+    AdamWOptions,
+    MasterWeights,
+    MomentFormat,
+    MomentPolicy,
+};
+mod gradients;
+pub use gradients::{
+    ClippedGradients,
+    clip_grad_norm,
+};
+
+const STATE: &str = "adamw";
+const ALGORITHM: &str = "clumsy.optim.adamw";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    name: Rc<str>,
+    shape: Vec<usize>,
+    dtype: DType,
+    gradient_dtype: Option<DType>,
+    policy: ParameterPolicy,
+    first_moment: Option<Rc<str>>,
+    second_moment: Option<Rc<str>>,
+    moment_format: MomentFormat,
+    first_scale: Option<Rc<str>>,
+    second_scale: Option<Rc<str>>,
+    master: Option<Rc<str>>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record<T> {
+    algorithm: String,
+    version: u32,
+    working_dtype: DType,
+    config: AdamWConfig<T>,
+    schedules: StepSchedules<T>,
+    last_controls: Option<StepControls<T>>,
+    options: AdamWOptions,
+    step: u64,
+    updates: Vec<u64>,
+    parameters: Vec<Binding>,
+    aliases: crate::StateAliases,
+    in_progress: bool,
+}
+impl<T: OptimizerElement + Serialize + DeserializeOwned> Record<T> {
+    fn validate(&self, parameters: &[Binding], aliases: &crate::StateAliases) -> Result<()> {
+        ensure!(
+            self.algorithm == ALGORITHM && self.version == 3 && self.working_dtype == T::DTYPE,
+            "unsupported AdamW state algorithm/version/working dtype"
+        );
+        ensure!(
+            !self.in_progress,
+            "AdamW state contains an incomplete update or initialization; restore a complete checkpoint"
+        );
+        self.config.validate()?;
+        self.schedules.validate()?;
+        ensure!(
+            self.last_controls.is_some() == (self.step != 0),
+            "AdamW effective-control history mismatch"
+        );
+        if let Some(value) = self.last_controls {
+            value.validate()?;
+        }
+        ensure!(
+            self.parameters == parameters && self.aliases == *aliases,
+            "AdamW parameter selection, policy or state binding mismatch"
+        );
+        ensure!(
+            self.updates.len() == parameters.len(),
+            "AdamW update counter count mismatch"
+        );
+        for (binding, &updates) in parameters.iter().zip(&self.updates) {
+            ensure!(
+                updates <= self.step && (binding.policy.enabled || updates == 0),
+                "invalid AdamW update count for {}",
+                binding.name
+            );
+            if binding.policy.enabled {
+                let mut config = self.config;
+                config.weight_decay = binding.policy.decay.resolve_typed(config.weight_decay)?;
+                config.validate()?;
+            }
+        }
+        Ok(())
+    }
+}
+enum Moments {
+    Dense { first: TensorMut, second: TensorMut },
+    Bnb8(Bnb8Moments),
+}
+struct Slot {
+    variable: NamedVar,
+    moments: Moments,
+    master: Option<TensorMut>,
+    record_index: usize,
+}
+impl Slot {
+    fn owners(&self) -> Vec<&Tensor> {
+        let mut values = vec![self.variable.tensor()];
+        match &self.moments {
+            Moments::Dense { first, second } => values.extend([first.as_tensor(), second.as_tensor()]),
+            Moments::Bnb8(value) => values.extend(value.components()),
+        }
+        if let Some(master) = &self.master {
+            values.push(master.as_tensor());
+        }
+        values
+    }
+}
+enum Prepared<T: OptimizerElement> {
+    Dense(AdamWUpdate<T>),
+    Bnb8(Bnb8AdamWUpdate),
+}
+
+/// AdamW with typed coefficients and automatic BNB8/dense moments on supported CPU/GPU owners. Gradients
+/// can come from Tensor's supported autograd operations or explicit step_with.
+///
+/// Construction consumes a selection snapshot. Excluded parameters get no
+/// moment allocations or updates. Missing gradients skip weight decay, moments
+/// and the parameter-local bias-correction counter; present zeros update normally.
+/// All-missing calls are no-ops. Nonempty successful calls advance `step` once.
+///
+/// Named moments are Buffer entries. One versioned host record is published
+/// automatically, with an in-progress marker around mutation. Shared metadata is
+/// reread before each event, so an existing optimizer observes live restoration.
+/// Backend failures can leave partial tensors; the marker rejects continuation
+/// until a complete checkpoint is restored. There is no manual metadata flush.
+///
+/// ```
+/// use clumsy_nn::*;
+/// # clumsy_runtime::block_on(async {
+/// let model = VarStore::new();
+/// model.insert_parameter("weight", TensorMut::from_slice(&[2f32], &[1])?)?;
+/// let state = VarStore::new();
+/// let mut adam = AdamW::new(model.parameters(), AdamWConfig::default(),
+///     VarBuilder::from_store(state.clone(), DType::F32, Device::Cpu).pp("optimizer")).await?;
+/// let gradient = Tensor::from_slice(&[3f32], &[1])?;
+/// adam.step_with(async |_| Ok(Some(gradient.clone()))).await?;
+/// assert_eq!(adam.parameter_update_count("weight")?, 1);
+/// let checkpoint = state.to_safetensors().await?; // No model recipe or flush needed.
+/// assert!(!checkpoint.is_empty());
+/// # Ok::<(), clumsy_nn::Error>(())
+/// # })?;
+/// # Ok::<(), clumsy_nn::Error>(())
+/// ```
+pub struct AdamW<T = f32> {
+    parameters: Parameters,
+    bindings: Vec<Binding>,
+    aliases: crate::StateAliases,
+    slots: Vec<Slot>,
+    variables: VarBuilder,
+    options: AdamWOptions,
+    scalar: PhantomData<T>,
+}
+impl AdamW<f32> {
+    /// F32 working precision with BNB8 moments for native F32/BF16 parameters,
+    /// dense moments otherwise, and no separate master weights for fresh state.
+    pub async fn new(parameters: Parameters, config: AdamWConfig, variables: VarBuilder) -> Result<Self> {
+        Self::new_typed(parameters, config, variables).await
+    }
+}
+impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
+    /// Fresh state needs an initializing builder and no partial optimizer state.
+    /// Existing metadata always forces strict moment lookup, even on an otherwise
+    /// initializing builder. Saved storage options are retained on resume.
+    /// A strict builder also requires the host record.
+    ///
+    /// Resume validates the algorithm/version, working and gradient precision,
+    /// configuration, schedules, canonical names/aliases, policies, shapes and
+    /// physical moment/master bindings. Missing or incompatible state and an
+    /// incomplete-update marker are errors; old schemas are not migrated.
+    /// Recreate the selection first and restore model and optimizer state from
+    /// the same completed update. Live restore preserves the retained owners.
+    pub async fn new_typed(parameters: Parameters, config: AdamWConfig<T>, variables: VarBuilder) -> Result<Self> {
+        Self::new_scheduled(parameters, config, StepSchedules::default(), variables).await
+    }
+    pub async fn new_scheduled(
+        parameters: Parameters,
+        config: AdamWConfig<T>,
+        schedules: StepSchedules<T>,
+        variables: VarBuilder,
+    ) -> Result<Self> {
+        let options = variables
+            .get_metadata::<Record<T>>(STATE)?
+            .map_or_else(AdamWOptions::default, |record| record.options);
+        Self::new_with_options(parameters, config, schedules, options, variables).await
+    }
+    /// Physical moments and master weights are independent of gradient precision.
+    /// BNB8 uses F32 arithmetic with native F32/BF16 weights; its exact resolved
+    /// per-parameter format, codebook identity and buffers are checkpointed.
+    pub async fn new_with_options(
+        parameters: Parameters,
+        config: AdamWConfig<T>,
+        schedules: StepSchedules<T>,
+        options: AdamWOptions,
+        variables: VarBuilder,
+    ) -> Result<Self> {
+        reject_capture()?;
+        config.validate()?;
+        schedules.validate()?;
+        parameters.validate()?;
+        ensure!(
+            parameters.active_len() != 0,
+            "AdamW requires a nonempty active parameter selection"
+        );
+        ensure!(
+            variables.dtype() == T::DTYPE,
+            "AdamW state builder must match working dtype {:?}",
+            T::DTYPE
+        );
+        let mut selected: Vec<_> = parameters.iter().collect();
+        selected.sort_by(|a, b| a.name().cmp(b.name()));
+        let mut bindings = Vec::with_capacity(selected.len());
+        for p in &selected {
+            let value = p.variable().tensor();
+            let policy = p.resolved_policy();
+            if policy.enabled {
+                ensure!(
+                    value.dtype().supports_optimizer_dtype(T::DTYPE),
+                    "AdamW parameter {} has an incompatible working dtype",
+                    p.name()
+                );
+                ensure!(
+                    value.device().same_device(&variables.device().as_ref()),
+                    "AdamW execution owner mismatch for {}",
+                    p.name()
+                );
+            }
+            if policy.enabled {
+                let mut resolved = config;
+                resolved.weight_decay = policy.decay.resolve_typed(config.weight_decay)?;
+                resolved.validate()?;
+            }
+            let bnb8_supported = value.supports_optimizer_state(T::DTYPE, clumsy_tensor::OptimizerStateFormat::Bnb8);
+            let moment_format = options.moments.resolve(value.numel(), bnb8_supported);
+            let encoded = matches!(moment_format, MomentFormat::Bnb8 { .. });
+            if policy.enabled && encoded {
+                ensure!(
+                    bnb8_supported,
+                    "BNB8 moments require F32 arithmetic and a registered native parameter kernel"
+                );
+            }
+            let (first, second) = if encoded {
+                ("first_codes", "second_codes")
+            } else {
+                ("first_moment", "second_moment")
+            };
+            bindings.push(Binding {
+                name: p.variable().shared_name(),
+                shape: value.layout().dims().collect(),
+                dtype: value.dtype(),
+                gradient_dtype: p.resolved_gradient_dtype()?,
+                policy: policy.clone(),
+                first_moment: policy
+                    .enabled
+                    .then(|| variables.resolve(&moment(p.name(), first)))
+                    .transpose()?,
+                second_moment: policy
+                    .enabled
+                    .then(|| variables.resolve(&moment(p.name(), second)))
+                    .transpose()?,
+                moment_format,
+                first_scale: (policy.enabled && encoded)
+                    .then(|| variables.resolve(&moment(p.name(), "first_scale")))
+                    .transpose()?,
+                second_scale: (policy.enabled && encoded)
+                    .then(|| variables.resolve(&moment(p.name(), "second_scale")))
+                    .transpose()?,
+                master: (policy.enabled && options.master_weights == MasterWeights::Working)
+                    .then(|| variables.resolve(&moment(p.name(), "master")))
+                    .transpose()?,
+            });
+        }
+        let aliases = parameters.aliases();
+        let existing = variables.get_metadata::<Record<T>>(STATE)?;
+        let fresh = existing.is_none();
+        let mut record = if let Some(record) = existing {
+            record.validate(&bindings, &aliases)?;
+            ensure!(
+                serde_json::to_string(&record.config)? == serde_json::to_string(&config)?,
+                "AdamW configuration differs from saved state"
+            );
+            ensure!(
+                record.options == options,
+                "AdamW storage options differ from saved state"
+            );
+            ensure!(
+                serde_json::to_string(&record.schedules)? == serde_json::to_string(&schedules)?,
+                "AdamW schedules differ from saved state"
+            );
+            record
+        } else {
+            ensure!(
+                variables.allows_initialization(),
+                "strict AdamW loading requires host metadata"
+            );
+            for binding in bindings.iter().filter(|p| p.policy.enabled) {
+                for suffix in [
+                    "first_moment",
+                    "second_moment",
+                    "first_codes",
+                    "second_codes",
+                    "first_scale",
+                    "second_scale",
+                    "master",
+                ] {
+                    ensure!(
+                        !variables.contains(&moment(&binding.name, suffix))?,
+                        "partial AdamW state exists for {}",
+                        binding.name
+                    );
+                }
+            }
+            Record {
+                algorithm: ALGORITHM.into(),
+                version: 3,
+                working_dtype: T::DTYPE,
+                config,
+                schedules,
+                options,
+                last_controls: None,
+                step: 0,
+                updates: vec![0; bindings.len()],
+                parameters: bindings.clone(),
+                aliases: aliases.clone(),
+                in_progress: true,
+            }
+        };
+        // Test write capability before creating buffers. On later failure, retain
+        // the incomplete marker instead of silently initializing a partial resume.
+        variables.set_metadata(STATE, &record)?;
+        let mut slots = Vec::with_capacity(parameters.active_len());
+        for (record_index, p) in selected.iter().enumerate().filter(|(_, p)| p.options().enabled) {
+            let shape = &bindings[record_index].shape;
+            let moments = match &bindings[record_index].moment_format {
+                MomentFormat::Dense => Moments::Dense {
+                    first: variables
+                        .request_buffer_mut(shape, &moment(p.name(), "first_moment"), fresh.then_some(Init::Zeros))
+                        .await?,
+                    second: variables
+                        .request_buffer_mut(shape, &moment(p.name(), "second_moment"), fresh.then_some(Init::Zeros))
+                        .await?,
+                },
+                MomentFormat::Bnb8 { .. } => {
+                    let numel = p.variable().tensor().numel();
+                    let blocks = numel.div_ceil(Bnb8Moments::BLOCK);
+                    let first = variables
+                        .with_dtype(DType::U8)
+                        .request_buffer_mut(&[numel], &moment(p.name(), "first_codes"), fresh.then_some(Init::Zeros))
+                        .await?;
+                    if fresh {
+                        first.clone().fill(127u8).await?;
+                    }
+                    Moments::Bnb8(Bnb8Moments {
+                        first,
+                        second: variables
+                            .with_dtype(DType::U8)
+                            .request_buffer_mut(
+                                &[numel],
+                                &moment(p.name(), "second_codes"),
+                                fresh.then_some(Init::Zeros),
+                            )
+                            .await?,
+                        first_scale: variables
+                            .with_dtype(DType::F32)
+                            .request_buffer_mut(
+                                &[blocks],
+                                &moment(p.name(), "first_scale"),
+                                fresh.then_some(Init::Zeros),
+                            )
+                            .await?,
+                        second_scale: variables
+                            .with_dtype(DType::F32)
+                            .request_buffer_mut(
+                                &[blocks],
+                                &moment(p.name(), "second_scale"),
+                                fresh.then_some(Init::Zeros),
+                            )
+                            .await?,
+                    })
+                }
+            };
+            let master = if bindings[record_index].master.is_some() {
+                let mut value = variables
+                    .request_buffer_mut(shape, &moment(p.name(), "master"), fresh.then_some(Init::Zeros))
+                    .await?;
+                if fresh {
+                    clumsy_tensor::no_grad(async {
+                        value
+                            .set(&p.variable().tensor().detach().to_dtype(T::DTYPE).await?)
+                            .await
+                    })
+                    .await?;
+                }
+                Some(value)
+            } else {
+                None
+            };
+            slots.push(Slot {
+                variable: p.variable().clone(),
+                moments,
+                master,
+                record_index,
+            });
+        }
+        let mut owners: Vec<_> = parameters.iter().map(|p| p.variable().tensor()).collect();
+        for slot in &slots {
+            for value in slot.owners().into_iter().skip(1) {
+                ensure!(
+                    !owners.iter().any(|old| old.shares_storage(value)),
+                    "AdamW moments share parameter or moment storage"
+                );
+                owners.push(value);
+            }
+        }
+        record.in_progress = false;
+        variables.set_metadata(STATE, &record)?;
+        Ok(Self {
+            parameters,
+            bindings,
+            aliases,
+            slots,
+            variables,
+            options,
+            scalar: PhantomData,
+        })
+    }
+    pub fn parameters(&self) -> &Parameters {
+        &self.parameters
+    }
+    fn record(&self) -> Result<Record<T>> {
+        let record = self
+            .variables
+            .get_metadata::<Record<T>>(STATE)?
+            .context("missing AdamW host metadata")?;
+        ensure!(
+            record.options == self.options,
+            "AdamW storage options differ from retained state owners"
+        );
+        record.validate(&self.bindings, &self.aliases)?;
+        Ok(record)
+    }
+    pub fn config(&self) -> Result<AdamWConfig<T>> {
+        Ok(self.record()?.config)
+    }
+    pub fn options(&self) -> Result<AdamWOptions> {
+        Ok(self.record()?.options)
+    }
+    pub fn schedules(&self) -> Result<StepSchedules<T>> {
+        Ok(self.record()?.schedules)
+    }
+    pub fn last_controls(&self) -> Result<Option<StepControls<T>>> {
+        Ok(self.record()?.last_controls)
+    }
+    pub async fn next_controls(&self) -> Result<StepControls<T>> {
+        let record = self.record()?;
+        record
+            .schedules
+            .value_at(
+                StepControls {
+                    learning_rate: record.config.learning_rate,
+                    weight_decay: record.config.weight_decay,
+                },
+                record.step,
+            )
+            .await
+    }
+    pub fn set_schedules(&mut self, schedules: StepSchedules<T>) -> Result<()> {
+        reject_capture()?;
+        let mut record = self.record()?;
+        record.schedules = schedules;
+        record.validate(&self.bindings, &self.aliases)?;
+        self.variables.set_metadata(STATE, &record)
+    }
+    pub fn step_count(&self) -> Result<u64> {
+        Ok(self.record()?.step)
+    }
+    pub fn parameter_update_count(&self, name: &str) -> Result<u64> {
+        let name = self.parameters.get(name)?.name();
+        let index = self
+            .bindings
+            .binary_search_by(|p| p.name.as_ref().cmp(name))
+            .expect("retained canonical parameter");
+        Ok(self.record()?.updates[index])
+    }
+    pub fn moments(&self, name: &str) -> Result<(&Tensor, &Tensor)> {
+        let name = self.parameters.get(name)?.name();
+        let slot = self
+            .slots
+            .iter()
+            .find(|s| s.variable.name() == name)
+            .context("excluded parameter has no AdamW moments")?;
+        match &slot.moments {
+            Moments::Dense { first, second } => Ok((first.as_tensor(), second.as_tensor())),
+            Moments::Bnb8(_) => {
+                anyhow::bail!("moments are encoded; use encoded_moments or decode explicitly")
+            }
+        }
+    }
+    pub fn encoded_moments(&self, name: &str) -> Result<&Bnb8Moments> {
+        let name = self.parameters.get(name)?.name();
+        let slot = self
+            .slots
+            .iter()
+            .find(|s| s.variable.name() == name)
+            .context("excluded parameter has no AdamW moments")?;
+        match &slot.moments {
+            Moments::Bnb8(value) => Ok(value),
+            Moments::Dense { .. } => anyhow::bail!("moments are dense"),
+        }
+    }
+    pub fn master_weight(&self, name: &str) -> Result<Option<&Tensor>> {
+        let name = self.parameters.get(name)?.name();
+        Ok(self
+            .slots
+            .iter()
+            .find(|s| s.variable.name() == name)
+            .context("excluded parameter has no AdamW state")?
+            .master
+            .as_ref()
+            .map(TensorMut::as_tensor))
+    }
+    pub fn moment_format(&self, name: &str) -> Result<&MomentFormat> {
+        let name = self.parameters.get(name)?.name();
+        Ok(&self
+            .bindings
+            .iter()
+            .find(|binding| binding.name.as_ref() == name)
+            .expect("retained canonical parameter")
+            .moment_format)
+    }
+    pub fn set_learning_rate(&mut self, learning_rate: T) -> Result<()> {
+        reject_capture()?;
+        let mut record = self.record()?;
+        ensure!(
+            record.schedules.learning_rate.is_none(),
+            "learning rate is scheduled; replace or clear its schedule"
+        );
+        record.config.learning_rate = learning_rate;
+        record.validate(&self.bindings, &self.aliases)?;
+        self.variables.set_metadata(STATE, &record)
+    }
+    pub fn set_weight_decay(&mut self, weight_decay: T) -> Result<()> {
+        reject_capture()?;
+        let mut record = self.record()?;
+        ensure!(
+            record.schedules.weight_decay.is_none(),
+            "weight decay is scheduled; replace or clear its schedule"
+        );
+        record.config.weight_decay = weight_decay;
+        record.validate(&self.bindings, &self.aliases)?;
+        self.variables.set_metadata(STATE, &record)
+    }
+    /// Look up gradients by the retained parameters' actual TensorIds. This does
+    /// not clear GradStore; call reset explicitly between accumulation windows.
+    pub async fn step(&mut self, gradients: &clumsy_tensor::GradStore) -> Result<usize> {
+        gradients.check_valid()?;
+        self.step_with(async |parameter| Ok(gradients.get(parameter.tensor())?.cloned()))
+            .await
+    }
+    /// Supply gradients explicitly on the selected execution owner.
+    /// The callback is called once for each active parameter during preflight.
+    /// Shape/type/device/alias/borrow/count errors precede all parameter writes.
+    /// Strided gradients are explicitly copied to dense temporary storage; dense
+    /// gradients retain their existing backing. Returns parameters updated.
+    pub async fn step_with(
+        &mut self,
+        mut gradient: impl AsyncFnMut(&NamedVar) -> Result<Option<Tensor>>,
+    ) -> Result<usize> {
+        reject_capture()?;
+        let mut record = self.record()?;
+        let mut incoming = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            incoming.push(gradient(&slot.variable).await?);
+        }
+        if incoming.iter().all(Option::is_none) {
+            return Ok(0);
+        }
+        let controls = record
+            .schedules
+            .value_at(
+                StepControls {
+                    learning_rate: record.config.learning_rate,
+                    weight_decay: record.config.weight_decay,
+                },
+                record.step,
+            )
+            .await?;
+        let mut gradients = Vec::with_capacity(self.slots.len());
+        let mut updates = Vec::with_capacity(self.slots.len());
+        for (slot, value) in self.slots.iter().zip(incoming) {
+            if let Some(value) = &value {
+                ensure!(
+                    self.bindings[slot.record_index]
+                        .gradient_dtype
+                        .is_none_or(|dtype| dtype == value.dtype()),
+                    "AdamW input gradient dtype differs from its declared policy"
+                );
+                crate::store::validate(
+                    value,
+                    &crate::Request {
+                        name: slot.variable.name(),
+                        shape: &self.bindings[slot.record_index].shape,
+                        dtype: value.dtype(),
+                        device: self.variables.device(),
+                        role: crate::Role::Buffer,
+                        policy: None,
+                    },
+                )
+                .context("AdamW gradient")?;
+                for target in &self.slots {
+                    ensure!(
+                        !target.owners().iter().any(|owner| owner.shares_storage(value)),
+                        "AdamW gradient aliases writable optimizer state"
+                    );
+                }
+            }
+            let value = match value {
+                Some(value) => Some(match &slot.moments {
+                    Moments::Dense { .. } => {
+                        clumsy_tensor::optim::prepare_gradient::<T>(slot.variable.tensor(), &value).await?
+                    }
+                    Moments::Bnb8(_) => {
+                        clumsy_tensor::no_grad(async {
+                            let value = if matches!(value.dtype(), DType::F32 | DType::BF16) {
+                                value.detach()
+                            } else {
+                                value.detach().to_dtype(DType::F32).await?
+                            };
+                            value.contiguous().await
+                        })
+                        .await?
+                    }
+                }),
+                None => None,
+            };
+            let update = if let Some(value) = &value {
+                let index = slot.record_index;
+                record.updates[index] = record.updates[index]
+                    .checked_add(1)
+                    .context("AdamW parameter update count overflow")?;
+                let mut config = record.config;
+                config.learning_rate = controls.learning_rate;
+                config.weight_decay = self.bindings[index].policy.decay.resolve_typed(controls.weight_decay)?;
+                let update = match &slot.moments {
+                    Moments::Dense { first, second } => {
+                        let update = AdamWUpdate::new(&config, record.updates[index])?;
+                        let parameter = slot.variable.mutable();
+                        if slot.master.is_some() {
+                            clumsy_tensor::optim::validate_dense_state::<T>(&parameter, &[first, second], value)?;
+                        }
+                        update.validate(slot.master.as_ref().unwrap_or(&parameter), first, second, value)?;
+                        Prepared::Dense(update)
+                    }
+                    Moments::Bnb8(moments) => {
+                        let update = Bnb8AdamWUpdate::new(&config, record.updates[index])?;
+                        update.validate(&slot.variable.mutable(), slot.master.as_ref(), moments, value)?;
+                        Prepared::Bnb8(update)
+                    }
+                };
+                Some(update)
+            } else {
+                None
+            };
+            gradients.push(value);
+            updates.push(update);
+        }
+        let count = updates.iter().filter(|update| update.is_some()).count();
+        if count == 0 {
+            return Ok(0);
+        }
+        record.step = record.step.checked_add(1).context("AdamW step count overflow")?;
+        record.last_controls = Some(controls);
+        record.in_progress = true;
+        self.variables.set_metadata(STATE, &record)?;
+        for ((slot, gradient), update) in self.slots.iter_mut().zip(&gradients).zip(updates) {
+            if let (Some(gradient), Some(update)) = (gradient, update) {
+                match (update, &mut slot.moments) {
+                    (Prepared::Dense(update), Moments::Dense { first, second }) => {
+                        if let Some(master) = &mut slot.master {
+                            update.apply(master, first, second, gradient).await?;
+                            clumsy_tensor::no_grad(async {
+                                slot.variable
+                                    .mutable()
+                                    .set(&master.to_dtype(slot.variable.tensor().dtype()).await?)
+                                    .await
+                            })
+                            .await?;
+                        } else {
+                            update
+                                .apply(&mut slot.variable.mutable(), first, second, gradient)
+                                .await?;
+                        }
+                    }
+                    (Prepared::Bnb8(update), Moments::Bnb8(moments)) => {
+                        update
+                            .apply(&mut slot.variable.mutable(), slot.master.as_mut(), moments, gradient)
+                            .await?
+                    }
+                    _ => unreachable!("prepared storage format"),
+                }
+            }
+        }
+        record.in_progress = false;
+        self.variables.set_metadata(STATE, &record)?;
+        Ok(count)
+    }
+}
+fn moment(name: &str, suffix: &str) -> String {
+    format!("parameters.{name}.{suffix}")
+}
+fn reject_capture() -> Result<()> {
+    clumsy_tensor::capture::reject("optimizer state mutation")?;
+    Ok(())
+}

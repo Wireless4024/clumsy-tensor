@@ -1,0 +1,107 @@
+[package]
+name = "clumsy-transformer"
+version.workspace = true
+edition.workspace = true
+license = "(MIT OR Apache-2.0) AND Apache-2.0 AND ISC"
+publish.workspace = true
+description = "Transformer model integration over Clumsy tensors and neural-network modules"
+readme = "README.md"
+
+[dependencies]
+clumsy-runtime.workspace = true
+clumsy-compute.workspace = true
+clumsy-nn.workspace = true
+anyhow.workspace = true
+log.workspace = true
+fastrace = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+safetensors.workspace = true
+tokenizers.workspace = true
+minijinja = { workspace = true, features = ["json", "loader", "loop_controls"] }
+hf-hub = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "net", "time", "sync"] }
+futures-util = { workspace = true, optional = true, features = ["std", "async-await"] }
+clumsy-data-loader.workspace = true
+image = { workspace = true, optional = true, features = ["png", "jpeg", "webp"] }
+
+[dev-dependencies]
+clap.workspace = true
+clumsy-simd = { workspace = true, features = ["std"] }
+# Examples and tests enter async code through `#[clumsy_tensor::main]`/`test`.
+clumsy-tensor.workspace = true
+clumsy-kernels.workspace = true
+fastrace = { workspace = true, features = ["enable"] }
+logforth.workspace = true
+clumsy-compute-macros.workspace = true
+clumsy-gpu-driver.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[[example]]
+name = "auto_ppl"
+required-features = ["parquet"]
+
+[[example]]
+name = "dspark_train"
+required-features = ["parquet"]
+
+[[example]]
+name = "smollm3_draft_train"
+required-features = ["parquet"]
+
+[[example]]
+name = "quantized_models_ppl"
+required-features = ["ggml", "parquet"]
+
+[[example]]
+name = "weight_qat"
+required-features = ["ggml", "parquet"]
+
+[[example]]
+name = "profile_mlp"
+required-features = ["ggml"]
+
+[[example]]
+name = "sparse_prefill"
+required-features = ["ggml"]
+
+[[example]]
+name = "decode_replay"
+required-features = ["ggml", "fastrace"]
+
+[[example]]
+name = "qwen_image_decode"
+required-features = ["image-io"]
+
+[[example]]
+name = "parquet_train"
+required-features = ["image-io", "parquet"]
+
+[[example]]
+name = "qwen_image_pipeline"
+required-features = ["image-io"]
+
+[features]
+fast-cpu-compile = ["clumsy-nn/fast-cpu-compile"]
+vendor-header = ["clumsy-nn/vendor-header"]
+vendor-library = ["clumsy-nn/vendor-library"]
+default = ["built-in", "ggml"]
+image-io = ["dep:image"]
+hf-hub = ["dep:hf-hub", "dep:tokio", "dep:futures-util"]
+fastrace = ["dep:fastrace", "clumsy-nn/fastrace"]
+built-in = ["clumsy-nn/built-in"]
+ggml = ["clumsy-nn/ggml"]
+parquet = ["clumsy-data-loader/parquet"]
+cuda = ["clumsy-nn/cuda"]
+vendor-math = ["clumsy-nn/vendor-math"]
+cublaslt = ["cuda", "clumsy-nn/cublaslt"]
+hip = ["clumsy-nn/hip"]
+hipblaslt = ["hip", "clumsy-nn/hipblaslt"]
+unpacked-weights = []
+
+[lints]
+workspace = true

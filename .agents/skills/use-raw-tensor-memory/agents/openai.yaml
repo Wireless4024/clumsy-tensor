@@ -1,0 +1,4 @@
+interface:
+  display_name: "Use RawTensor and Memory"
+  short_description: "Use layout-aware raw tensors and get/set memory access"
+  default_prompt: "Use $use-raw-tensor-memory to choose the correct Memory and RawTensor APIs and verify the access, layout, and ownership contracts."

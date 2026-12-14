@@ -1,0 +1,659 @@
+{
+  "reference": {
+    "transformers": "5.20.1",
+    "jinja2": "3.1.6",
+    "python": "3.12.3",
+    "entrypoint": "transformers.utils.chat_template_utils._compile_jinja_template",
+    "input_order": "Object keys are recursively sorted before both renderers, matching current Rust serde_json maps.",
+    "self_contained": "Cases with a null value build their input in the template. Unsorted map literals list their keys in minijinja's map order: none, booleans, numbers, strings.",
+    "rejected": "Each rejected template raises in HF when rendering the default_nested value."
+  },
+  "cases": [
+    {
+      "name": "default_nested",
+      "template": "{{ tools[0] | tojson }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "indent_zero",
+      "template": "{{ tools[0] | tojson(indent=0) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n\"array\": [\n1,\n1.25,\ntrue,\nfalse,\nnull,\n{},\n[]\n],\n\"empty\": {},\n\"nested\": {\n\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\n\"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"\n}\n}"
+    },
+    {
+      "name": "indent_two",
+      "template": "{{ tools[0] | tojson(indent=2) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n  \"array\": [\n    1,\n    1.25,\n    true,\n    false,\n    null,\n    {},\n    []\n  ],\n  \"empty\": {},\n  \"nested\": {\n    \"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\n    \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"\n  }\n}"
+    },
+    {
+      "name": "indent_four",
+      "template": "{{ tools[0] | tojson(indent=4) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n    \"array\": [\n        1,\n        1.25,\n        true,\n        false,\n        null,\n        {},\n        []\n    ],\n    \"empty\": {},\n    \"nested\": {\n        \"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\n        \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"\n    }\n}"
+    },
+    {
+      "name": "default_string",
+      "template": "{{ tools[0] | tojson }}",
+      "value": "<tag> & apostrophe' café Ελληνικά 日本語 😀",
+      "expected": "\"<tag> & apostrophe' café Ελληνικά 日本語 😀\""
+    },
+    {
+      "name": "empty_array",
+      "template": "{{ tools[0] | tojson }}",
+      "value": [],
+      "expected": "[]"
+    },
+    {
+      "name": "empty_object",
+      "template": "{{ tools[0] | tojson }}",
+      "value": {},
+      "expected": "{}"
+    },
+    {
+      "name": "ensure_ascii_false",
+      "template": "{{ tools[0] | tojson(ensure_ascii=false) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "ensure_ascii_none",
+      "template": "{{ tools[0] | tojson(ensure_ascii=none) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "ensure_ascii_undefined",
+      "template": "{{ tools[0] | tojson(ensure_ascii=missing) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "sort_keys_false",
+      "template": "{{ tools[0] | tojson(sort_keys=false) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "separators_none",
+      "template": "{{ tools[0] | tojson(separators=none) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "indent_none",
+      "template": "{{ tools[0] | tojson(indent=none) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "positional_false",
+      "template": "{{ tools[0] | tojson(false) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "positional_none",
+      "template": "{{ tools[0] | tojson(none) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "positional_zero",
+      "template": "{{ tools[0] | tojson(0) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "positional_indent",
+      "template": "{{ tools[0] | tojson(false, 2) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n  \"array\": [\n    1,\n    1.25,\n    true,\n    false,\n    null,\n    {},\n    []\n  ],\n  \"empty\": {},\n  \"nested\": {\n    \"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\n    \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"\n  }\n}"
+    },
+    {
+      "name": "positional_all",
+      "template": "{{ tools[0] | tojson(true, 2, [',', ': '], true) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n  \"array\": [\n    1,\n    1.25,\n    true,\n    false,\n    null,\n    {},\n    []\n  ],\n  \"empty\": {},\n  \"nested\": {\n    \"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\n    \"text\": \"<tag> & apostrophe' caf\\u00e9 \\u0395\\u03bb\\u03bb\\u03b7\\u03bd\\u03b9\\u03ba\\u03ac \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"\n  }\n}"
+    },
+    {
+      "name": "ensure_ascii_true",
+      "template": "{{ tools[0] | tojson(ensure_ascii=true) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' caf\\u00e9 \\u0395\\u03bb\\u03bb\\u03b7\\u03bd\\u03b9\\u03ba\\u03ac \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}"
+    },
+    {
+      "name": "positional_truthy_integer",
+      "template": "{{ tools[0] | tojson(2) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\": [1, 1.25, true, false, null, {}, []], \"empty\": {}, \"nested\": {\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \"text\": \"<tag> & apostrophe' caf\\u00e9 \\u0395\\u03bb\\u03bb\\u03b7\\u03bd\\u03b9\\u03ba\\u03ac \\u65e5\\u672c\\u8a9e \\ud83d\\ude00\"}}"
+    },
+    {
+      "name": "ensure_ascii_edges",
+      "template": "{{ tools[0] | tojson(true) }}",
+      "value": "del  nbsp   line separator   astral 😀",
+      "expected": "\"del \\u007f nbsp \\u00a0 line separator \\u2028 astral \\ud83d\\ude00\""
+    },
+    {
+      "name": "ensure_ascii_keys",
+      "template": "{{ tools[0] | tojson(ensure_ascii=true) }}",
+      "value": {
+        "clé": "é"
+      },
+      "expected": "{\"cl\\u00e9\": \"\\u00e9\"}"
+    },
+    {
+      "name": "literal_edges",
+      "template": "{{ tools[0] | tojson }}",
+      "value": "del  nbsp   line separator   astral 😀",
+      "expected": "\"del  nbsp   line separator   astral 😀\""
+    },
+    {
+      "name": "indent_true",
+      "template": "{{ tools[0] | tojson(indent=true) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n \"array\": [\n  1,\n  1.25,\n  true,\n  false,\n  null,\n  {},\n  []\n ],\n \"empty\": {},\n \"nested\": {\n  \"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\n  \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"\n }\n}"
+    },
+    {
+      "name": "indent_false",
+      "template": "{{ tools[0] | tojson(indent=false) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n\"array\": [\n1,\n1.25,\ntrue,\nfalse,\nnull,\n{},\n[]\n],\n\"empty\": {},\n\"nested\": {\n\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\n\"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"\n}\n}"
+    },
+    {
+      "name": "indent_negative",
+      "template": "{{ tools[0] | tojson(indent=-2) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n\"array\": [\n1,\n1.25,\ntrue,\nfalse,\nnull,\n{},\n[]\n],\n\"empty\": {},\n\"nested\": {\n\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\n\"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"\n}\n}"
+    },
+    {
+      "name": "indent_string",
+      "template": "{{ tools[0] | tojson(indent='->') }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n->\"array\": [\n->->1,\n->->1.25,\n->->true,\n->->false,\n->->null,\n->->{},\n->->[]\n->],\n->\"empty\": {},\n->\"nested\": {\n->->\"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\n->->\"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"\n->}\n}"
+    },
+    {
+      "name": "separators_compact",
+      "template": "{{ tools[0] | tojson(separators=(',', ':')) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\":[1,1.25,true,false,null,{},[]],\"empty\":{},\"nested\":{\"escaped\":\"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\"text\":\"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "separators_list_indented",
+      "template": "{{ tools[0] | tojson(indent=2, separators=[', ', ' = ']) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n  \"array\" = [\n    1, \n    1.25, \n    true, \n    false, \n    null, \n    {}, \n    []\n  ], \n  \"empty\" = {}, \n  \"nested\" = {\n    \"escaped\" = \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\", \n    \"text\" = \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"\n  }\n}"
+    },
+    {
+      "name": "separators_string",
+      "template": "{{ tools[0] | tojson(separators=',:') }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\"array\":[1,1.25,true,false,null,{},[]],\"empty\":{},\"nested\":{\"escaped\":\"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\"text\":\"<tag> & apostrophe' café Ελληνικά 日本語 😀\"}}"
+    },
+    {
+      "name": "sort_keys_true_indented",
+      "template": "{{ tools[0] | tojson(sort_keys=true, indent=2) }}",
+      "value": {
+        "array": [
+          1,
+          1.25,
+          true,
+          false,
+          null,
+          {},
+          []
+        ],
+        "empty": {},
+        "nested": {
+          "escaped": "quote \" slash \\ line\n tab\t return\r back\b form\f null\u0000",
+          "text": "<tag> & apostrophe' café Ελληνικά 日本語 😀"
+        }
+      },
+      "expected": "{\n  \"array\": [\n    1,\n    1.25,\n    true,\n    false,\n    null,\n    {},\n    []\n  ],\n  \"empty\": {},\n  \"nested\": {\n    \"escaped\": \"quote \\\" slash \\\\ line\\n tab\\t return\\r back\\b form\\f null\\u0000\",\n    \"text\": \"<tag> & apostrophe' café Ελληνικά 日本語 😀\"\n  }\n}"
+    },
+    {
+      "name": "float_spelling",
+      "template": "{{ tools[0] | tojson }}",
+      "value": [
+        0.0,
+        -0.0,
+        2.0,
+        -2.5,
+        0.1,
+        0.001234,
+        0.0001,
+        9.999e-05,
+        1e-05,
+        1.5e-07,
+        -1.5e-07,
+        1e-10,
+        123456789.123,
+        1000000000000000.0,
+        9007199254740992.0,
+        1e+16,
+        1.8014398509481984e+16,
+        1e+22
+      ],
+      "expected": "[0.0, -0.0, 2.0, -2.5, 0.1, 0.001234, 0.0001, 9.999e-05, 1e-05, 1.5e-07, -1.5e-07, 1e-10, 123456789.123, 1000000000000000.0, 9007199254740992.0, 1e+16, 1.8014398509481984e+16, 1e+22]"
+    },
+    {
+      "name": "float_literals",
+      "template": "{{ [1.00000762939453125, 5.960464477539063e-08, 544431068535091.6, 5e-324, 2.2250738585072014e-308, 1.7976931348623157e308, -0.0, 1e-05] | tojson }}",
+      "value": null,
+      "expected": "[1.0000076293945312, 5.960464477539063e-08, 544431068535091.6, 5e-324, 2.2250738585072014e-308, 1.7976931348623157e+308, -0.0, 1e-05]"
+    },
+    {
+      "name": "key_spellings",
+      "template": "{{ {none: 'n', false: 'f', 1e-05: 'e', 2: 'i', 'x': 's'} | tojson }}",
+      "value": null,
+      "expected": "{\"null\": \"n\", \"false\": \"f\", \"1e-05\": \"e\", \"2\": \"i\", \"x\": \"s\"}"
+    },
+    {
+      "name": "sort_keys_bool_number",
+      "template": "{{ {true: 'a', 0: 'b'} | tojson(sort_keys=true) }}",
+      "value": null,
+      "expected": "{\"0\": \"b\", \"true\": \"a\"}"
+    },
+    {
+      "name": "sort_keys_numbers",
+      "template": "{{ {true: 'a', 0: 'b', 1.5: 'c', -1: 'd'} | tojson(sort_keys=true) }}",
+      "value": null,
+      "expected": "{\"-1\": \"d\", \"0\": \"b\", \"true\": \"a\", \"1.5\": \"c\"}"
+    },
+    {
+      "name": "sort_keys_single_none",
+      "template": "{{ {none: 'n'} | tojson(sort_keys=true) }}",
+      "value": null,
+      "expected": "{\"null\": \"n\"}"
+    },
+    {
+      "name": "documents_none",
+      "template": "{% if documents is defined and documents is none %}none{% endif %}|{{ documents | tojson }}",
+      "value": null,
+      "expected": "none|null"
+    }
+  ],
+  "rejected": [
+    "{{ tools[0] | tojson(skipkeys=true) }}",
+    "{{ tools[0] | tojson(false, none, none, false, 1) }}",
+    "{{ tools[0] | tojson(false, ensure_ascii=true) }}",
+    "{{ tools[0] | tojson(none, ensure_ascii=false) }}",
+    "{{ tools[0] | tojson(indent=2.0) }}",
+    "{{ tools[0] | tojson(indent=[2]) }}",
+    "{{ tools[0] | tojson(indent=missing) }}",
+    "{{ tools[0] | tojson(separators=[',']) }}",
+    "{{ tools[0] | tojson(separators=[',', ':', ' ']) }}",
+    "{{ tools[0] | tojson(separators=',') }}",
+    "{{ tools[0] | tojson(separators=[1, 2]) }}",
+    "{{ tools[0] | tojson(separators=1) }}",
+    "{{ missing | tojson }}",
+    "{{ [1, missing] | tojson }}",
+    "{{ {'a': missing} | tojson }}",
+    "{{ tools[0].missing | tojson }}",
+    "{{ (1 if false) | tojson }}",
+    "{{ {1: 'a', 'b': 2} | tojson(sort_keys=true) }}",
+    "{{ {none: 1, 0: 2} | tojson(sort_keys=true) }}",
+    "{{ [{'b': 2, 1: 'a'}] | tojson(sort_keys=true) }}"
+  ]
+}

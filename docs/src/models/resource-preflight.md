@@ -1,0 +1,242 @@
+# Component and allocation admission
+
+Model loading checks known resident weight and configured decoder-state backing
+against observed GPU capacity before reading weight payloads or allocating those
+weights. An insufficient snapshot returns a structured admission error with
+requirements, availability and shortfall bytes. Detached phase checks return
+`resource::Denied`; additional-allocation checks return `MemoryShortfall`. The
+inference service reports load failures through its retryable management error
+state.
+
+The check is reusable below the service:
+
+| Owner | Responsibility |
+| --- | --- |
+| Tensor `memory::MemoryRequirements` | Compose additional allocations, aggregate physical devices and evaluate capacity |
+| Native driver `allocation_pool_memory` | Query the current pool used by stream-ordered allocations |
+| NN `Placement::resident_memory_requirements` | Exact missing resident weight backing from the resolved block plan, plus LoRA factors not yet created |
+| NN `resource::Bundle` | Detached component backing, simultaneous phase composition, host/pinned policy and per-device phase peaks |
+| NN `Placement::resource_bundle` | Full resident block geometry and declared loading backing, independent of current replica readiness |
+| Transformer `StateSpec::plan` | Configured KV, codec parameters and recurrent state, using the same plan for allocation |
+| Inference tool transaction | Serialized lease, completed release boundary, fresh child/return checks and rollback |
+
+## Combine plans before materializing
+
+After declaring model groups and resolving placement, a library caller can combine
+weights and its own state requirements:
+
+```rust
+use clumsy_nn::{Placement, Result};
+use clumsy_transformer::decoder::{DecoderConfig, StatePlan, StateSpec};
+
+fn preflight_model(
+    placement: &Placement,
+    state: StateSpec,
+    config: DecoderConfig,
+) -> Result<StatePlan> {
+    let plan = state.plan(config.cache_layout()?)?;
+    let mut requirements = placement.resident_memory_requirements()?;
+    requirements.extend(plan.requirements())?;
+    let report = requirements.preflight()?;
+    // CPU entries have no measured capacity; callers may apply a host policy.
+    for device in report.devices {
+        println!("{device:?}");
+    }
+    Ok(plan)
+}
+```
+
+The caller can then materialize weights and call `plan.allocate().await`.
+Both NN resident entry points perform their own weight check. State allocation
+checks availability again immediately before creating tensors. Auto loading uses
+the combined check after placement resolution and before resident materialization;
+the model's declaration supplies state geometry in both planning and allocation.
+
+`MemoryRequirements::add` accepts additional backing or explicit caller headroom.
+`extend` combines separately planned models or components with checked arithmetic.
+`preflight_with` accepts a caller-provided capacity policy, including host-memory
+limits; ordinary CPU checks report unmeasured availability rather than verified
+unlimited memory.
+
+## Count physical backing and additional demand
+
+NN uses allocation block capacities, including packing alignment and unused
+fixed-block tails. Canonically shared weights count once per execution owner.
+Ready weights and in-progress loads already own backing and are not charged again.
+The TensorPool planner credits each idle block at most once, only for its exact
+byte size and execution owner. This inventory is a snapshot, not a reservation;
+later imports may trim it to respect their separate local budgets.
+
+Decoder planning includes complete configured page capacity, page rounding,
+encoded layout overhead, codec parameters and double-buffered recurrent state.
+If any history pool uses FP8, every pool sharing its page table includes the extra
+provisional page per lane. Shared producer histories reuse one declaration.
+Sliding retention limits live history but does not reduce the physical slab.
+
+For a second model beside an already loaded model, check only the second model's
+additional requirements. Observed free memory already reflects the live model.
+For two models planned before either allocates, combine their requirements or
+serialize admission and materialization. Independent checks cannot reserve the
+same capacity for both callers.
+
+KV-format reset allocates its replacement before dropping the old cache. Its
+preflight therefore charges the complete new state allocation. Failure preserves
+the existing cache under the decoder's transactional replacement order.
+
+## Allocator-aware GPU capacity
+
+`Device::memory_info` remains raw device-visible telemetry. The separate
+`Device::allocation_memory` query includes current native-pool statistics when the
+owner uses stream-ordered allocation. A retained CUDA pool can have reusable
+backing even when OS-visible free memory is low. Synchronous allocation receives
+no credit from that pool; HIP's normal policy remains synchronous.
+
+Native physical identity is fallible: use `device.selector()?` and
+`resource::Arena::on(&device)?`. A Dynamic provider has an initialized execution
+identity, but no native physical selector. These APIs and native memory preflight
+reject that owner explicitly; they do not group it with CPU or with another
+instance sharing its provider name. `memory_info` and `allocation_memory` return
+`None` for Dynamic. Supporting selected Tensor operations does not imply provider
+capacity accounting or model-placement admission.
+
+Requirements are combined by backend and ordinal, independently of execution
+owner identity. The evaluator queries that physical selection once and credits
+idle pool backing once. It queries the current pool, which native interop can
+change, rather than assuming allocation uses the default pool. CUDA/HIP aliases
+of the same hardware across different backends are not identified.
+
+Counters are non-atomic snapshots. Pending frees can still be counted in use;
+the query does not synchronize the device, trim pools or change retention policy.
+Callers should complete their teardown boundary before relying on its released
+capacity. Concurrent activity, allocator granularity and fragmentation can still
+cause a later allocation to fail. Keep allocation error handling and rollback.
+
+## Detached component bundles and phases
+
+`resource::Bundle` contains allocation extents, component-to-backing IDs and
+representation metadata. It contains no Device, Placement, Tensor or pinned
+buffer. A component can reference several backing IDs; two components that share
+an allocation reference the same ID. Names and equal byte sizes do not establish
+sharing. Appending another bundle remaps its IDs as independent allocations.
+
+`Placement::resource_bundle` uses the resolved canonical blocks. A packed block
+can cross group boundaries, so selecting either group charges the whole block.
+Per-member metadata retains logical shape/dtype and the selected encoded format.
+GGML Q8_0 uses 34 bytes per 32 values: two independent `[1, 32]` weights contain
+68 payload bytes and can occupy 82 bytes after 16-byte packing alignment. Fixed
+block capacity can be larger still. BF16 interpretation does not turn that
+storage into a dense BF16 allocation. The F32 factors of a LoRA load are one
+backing per owner, `adapter/<owner>`, in the `adapters` component.
+
+A `Phase` selects simultaneously live components. Add explicit components for
+request state, intermediates, workspace or transfer overlap. `Bundle::evaluate`
+unions backing IDs within each phase, aggregates by physical device, and checks
+each phase against one captured capacity snapshot per device. Its peak is the
+maximum across phases, not their sum. To represent overlap, put both components
+in the same phase. For example, exclusive 88-byte and 128-byte phases peak at
+128 bytes; an overlapping phase needs 216 bytes.
+
+The caller supplies IDs of backing that is **still live now**. Those IDs do not
+need additional allocation, but remain charged to physical occupancy and host
+limits even when a phase omits them. Clear retired IDs only after completed
+teardown. A ready placement's additional weight requirement can be zero; its
+detached bundle still records the full fresh-load footprint. This distinction is
+essential when planning a return after destroying a worker.
+
+Detached evaluation conservatively omits execution-owner TensorPool reuse.
+Allocator-aware native pool credit still applies once per device and phase, only
+to pooled additional demand. Explicit device headroom reserves raw capacity and
+does not spend that credit. Unknown device availability remains visible in the
+report; an accepted CPU policy check is not a measurement of free host RAM.
+
+### Host and loading policy
+
+`MemoryPolicy` has three byte-valued fields:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `host_bytes` | `null` | Cap on declared live CPU and host backing |
+| `pinned_bytes` | `null` | Additional cap on the registered subset of host backing |
+| `device_headroom_bytes` | `0` | Additional raw capacity required on each used native device |
+
+Zero host/pinned caps prohibit those declared allocations; they do not mean
+unlimited. Pinned bytes count toward the host total once, then against the pinned
+sub-limit. Extent arithmetic is checked even when availability is unmeasured.
+
+The placement loading component covers configured slot capacity or ordinary
+source/upload staging, plus the selected retained-host cache ceiling. Ordinary
+staging uses populated block extents, excluding unused fixed-capacity tails.
+Ordinary native uploads use a pageable driver copy, so they add to host backing
+without consuming the pinned sub-limit. Configured loaders with retained pageable
+sources also include that copy in addition to their retained-source ceiling.
+The native resident file loader configures two 16 MiB registered slots per used
+owner. Those slots remain owned by the placement after loading and therefore
+remain in its retained plan. Synchronous staging/cache amounts are conservative
+bounds rather than observed high-water marks.
+
+These are **managed backing limits**, not process RSS limits. Executor file-worker
+buffers, OS page rounding/registration overhead, source/archive metadata and
+in-memory archive copies are outside the declaration. Model execution activations,
+graph capture and attention workspace still need owner-supplied components or
+explicit headroom. The artifact child declares bounded current JSON-serialization
+workspace and retained artifact string backing; conversation/event copies and
+container overhead keep their existing independent bounds.
+
+### Loading and tool transitions
+
+The ordinary resident transformer loader constructs its bundle after placement
+resolution, appends the actual `StateSpec::plan` geometry, and enforces policy
+before resident payload reads. `LoadProgress` exposes the detached bundle and
+admission report, including a denied report. `ModelLoadPlan::resource_bundle`
+returns the most recent declaration snapshot; it is not an allocation-free
+architecture preview before the first load attempt. Each attempt clears stale
+planning observations and constructs its own authoritative plan.
+
+The service retains the successful bundle with the captured immutable selection.
+The text-artifact tool composes its child and return-to-text phases from that
+geometry. Before release it checks feasibility conservatively while charging the
+still-live parent. After acknowledged teardown it checks the full fresh return
+and child demand before accepting/publicizing the call. Restoration checks fresh
+capacity inside the lifecycle driver, and the loader checks its declarations again
+before materialization.
+
+One process-local transaction lease follows the original request admission and
+its cleanup clones. Repeated calls under that request reuse it. Later tool
+transactions wait in the inference FIFO; no second request slot is acquired for
+a child or restoration. A post-release denial publishes nothing and attempts a
+freshly checked restoration under the same lease. A denial after publication
+keeps the artifact retrievable and leaves a retryable management error. Cancellation
+retains the lease until numerical cleanup completes.
+
+Artifact backing belongs to the process store after publication. Its charge
+survives request completion and model unload, is included in subsequent loads and
+returns, and ends on deletion. Idempotent delivery and a full-store rejection do
+not acquire another retained payload charge.
+
+See [serving configuration](../inference/serving.md#phase-memory-policy) and
+[release/replay](../inference/responses.md#release-and-replay) for the public paths.
+
+## Scope
+
+These checks are declared-allocation admission, not a total execution-memory guarantee.
+It does not plan activations, temporary initialization tensors, kernel modules,
+graph capture, attention workspace, optimizer state or later growth. Pinned host
+staging is a separate account from GPU memory. Source acquisition and metadata
+inspection precede planning; it is not a check before downloading a checkpoint.
+
+Resident materialization covers both ordinary Placement and configured
+WeightLoader entry points. Training and later deferred/group acquisitions retain
+their existing admission. Smol's budgeted loading combines its resident base with
+configured state before host/resident materialization, but does not check the full
+rolling working set against native capacity. It never charges the entire streamed
+checkpoint as if all weights were resident.
+
+The host/headroom policy and tool phase path currently require fully resident
+inference. Nondefault policies reject streamed/training loads rather than being
+ignored. The service still selects one loaded model. Generic component composition
+does not add multi-model routing, automatic placement, context reduction or a
+reservation against other GPU clients.
+
+Source contracts: [Tensor memory](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/memory.rs),
+[NN placement](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/placement/mod.rs),
+[decoder state](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/decoder/state.rs).

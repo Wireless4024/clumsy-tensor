@@ -1,0 +1,23 @@
+[package]
+name = "external-kernel"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+[package.metadata.clumsy.image]
+module = "external"
+
+[lib]
+name = "independent_kernel"
+crate-type = ["rlib", "cdylib"]
+[dependencies]
+clumsy-compute = { workspace = true, features = ["alloc"] }
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+
+[features]
+default = []
+std = ["clumsy-compute/std"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(clumsy_spirv)'] }

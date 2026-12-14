@@ -1,0 +1,246 @@
+//! Packet encoding, resource admission and retained native command submission.
+use crate::{
+    artifact::{
+        self,
+        Loaded,
+        Pipeline,
+    },
+    device::{
+        Buffer,
+        Device,
+    },
+};
+use anyhow::{
+    Context,
+    Result,
+    ensure,
+};
+use clumsy_kernels::backend::{
+    Initialization,
+    KernelOperation,
+    Operation,
+    TypedResource,
+};
+use std::rc::Rc;
+use wgpu::util::DeviceExt as _;
+
+/// A view's byte offset plus its accessed span stays below 2^31, the shader
+/// donor's `isize` limit (see `clumsy_compute::shader_arg`).
+const MAX_EXTENT: usize = i32::MAX as usize;
+/// Packets are small `repr(C)` structs; this bounds a kernel launch's upload.
+const MAX_PACKET: usize = 4096;
+
+pub(crate) struct Dispatch {
+    pipeline: Rc<Pipeline>,
+    group: wgpu::BindGroup,
+    workgroups: u32,
+}
+
+/// The provider runs kernel launches only: an entry its module's embedded
+/// shaders publish. A launch that names no module has no shaders to run.
+pub(crate) fn supports(device: &Device, operation: &Operation<'_>) -> Result<bool> {
+    match operation {
+        Operation::Kernel(call) => match call.module {
+            Some(module) => artifact::offers(device, module, call.entry),
+            None => Ok(false),
+        },
+        Operation::Binary(_) | Operation::Matmul(_) => Ok(false),
+    }
+}
+
+/// Called only after SDK owner/type/format recovery and caller access admission.
+pub(crate) async unsafe fn prepare(
+    device: &Rc<Device>,
+    operation: &Operation<'_>,
+    resources: &[TypedResource<Buffer>],
+    module: Option<&Rc<Loaded>>,
+) -> Result<Dispatch> {
+    device.check_error()?;
+    let Operation::Kernel(call) = operation else {
+        return Err(crate::unsupported(operation.name()));
+    };
+    let pipeline = module
+        .context("a WGPU kernel launch requires its loaded module")?
+        .entry(call.entry)?;
+    let (selected, packet) = kernel(resources, call)?;
+    let work_items = call.work_items;
+    ensure!(
+        selected.len() == pipeline.writable.len(),
+        "WGPU entry {} takes {} views, not {}",
+        pipeline.entry,
+        pipeline.writable.len(),
+        selected.len()
+    );
+    for (index, (resource, &writable)) in selected.iter().zip(&pipeline.writable).enumerate() {
+        if writable {
+            ensure!(resource.access.writes(), "WGPU view {index} requires write access");
+            // WebGPU forbids one buffer in a writable and another binding of a dispatch.
+            ensure!(
+                selected
+                    .iter()
+                    .enumerate()
+                    .all(|(other, peer)| other == index || !peer.allocation.same(&resource.allocation)),
+                "WGPU writable view {index} shares its root allocation with another view"
+            );
+        } else {
+            ensure!(resource.access.reads(), "WGPU view {index} requires read access");
+            ensure!(
+                resource.initialization == Initialization::Initialized || work_items == 0,
+                "WGPU input bytes must be initialized"
+            );
+        }
+    }
+    let buffers: Vec<_> = selected.iter().map(|resource| &resource.buffer.raw).collect();
+    Dispatch::new(device, pipeline, &buffers, &packet, work_items).await
+}
+
+/// The physical byte origin of a view `relative` bytes into `resource` whose
+/// kernel accesses `bytes` bytes, checked against the view and the extent limit.
+fn origin(resource: &TypedResource<Buffer>, relative: usize, bytes: usize) -> Result<usize> {
+    checked_origin(resource.offset, resource.bytes, relative, bytes)
+}
+
+fn checked_origin(offset: usize, available: usize, relative: usize, bytes: usize) -> Result<usize> {
+    ensure!(
+        relative.checked_add(bytes).is_some_and(|end| end <= available),
+        "WGPU shader byte footprint exceeds resource view"
+    );
+    let origin = offset.checked_add(relative).context("WGPU byte origin overflows")?;
+    ensure!(
+        origin.checked_add(bytes).is_some_and(|end| end <= MAX_EXTENT),
+        "WGPU view extent reaches 2^31 bytes"
+    );
+    Ok(origin)
+}
+
+/// A kernel launch's views in binding order, and its packet with each view
+/// rebased onto its physical origin in the root buffer its binding names.
+/// The provider cannot see what a kernel accesses, so a view's resource must
+/// end below the extent limit, and the rebased packet must be one the entry
+/// rebuilds.
+fn kernel<'a>(
+    resources: &'a [TypedResource<Buffer>],
+    call: &KernelOperation<'_>,
+) -> Result<(Vec<&'a TypedResource<Buffer>>, Vec<u8>)> {
+    ensure!(
+        !call.packet.is_empty() && call.packet.len() <= MAX_PACKET,
+        "WGPU kernel packet must hold 1 to {MAX_PACKET} bytes"
+    );
+    let mut selected = Vec::with_capacity(call.views.len());
+    let packet = call.rebased(|view, relative| {
+        let resource = resources
+            .get(view.resource)
+            .context("WGPU kernel view names a missing resource")?;
+        let relative = usize::try_from(relative)?;
+        let rest = resource
+            .bytes
+            .checked_sub(relative)
+            .context("WGPU kernel view starts outside its resource")?;
+        selected.push(resource);
+        Ok(origin(resource, relative, rest)? as u64)
+    })?;
+    // An entry that cannot rebuild its packet returns without running.
+    ensure!(
+        call.decodes(&packet),
+        "WGPU entry {} cannot take this packet: a view is misaligned for its element, a value is outside the \
+         shader profile's range or its axes are external metadata",
+        call.entry
+    );
+    Ok((selected, packet))
+}
+
+impl Dispatch {
+    /// Buffer handles are whole roots, bound in view order; all byte origins
+    /// live in the packet, which takes the binding after the views.
+    pub(crate) async fn new(
+        device: &Device,
+        pipeline: Rc<Pipeline>,
+        buffers: &[&wgpu::Buffer],
+        packet: &[u8],
+        work_items: u64,
+    ) -> Result<Self> {
+        ensure!(
+            buffers.len() == pipeline.writable.len() && !packet.is_empty() && packet.len() % 4 == 0,
+            "WGPU dispatch disagrees with its entry's bindings"
+        );
+        // Entries cover their work with a grid-stride loop, so a capped grid
+        // still reaches every item.
+        let limit = device.raw.limits().max_compute_workgroups_per_dimension.min(65535);
+        let workgroups = work_items.div_ceil(u64::from(pipeline.workgroup)).min(u64::from(limit)) as u32;
+        let group = device
+            .checked(|| {
+                let metadata = device.raw.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("clumsy packet"),
+                    contents: packet,
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                let mut entries: Vec<_> = buffers
+                    .iter()
+                    .enumerate()
+                    .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                        binding: binding as u32,
+                        resource: buffer.as_entire_binding(),
+                    })
+                    .collect();
+                entries.push(wgpu::BindGroupEntry {
+                    binding: buffers.len() as u32,
+                    resource: metadata.as_entire_binding(),
+                });
+                device.raw.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(pipeline.entry),
+                    layout: &pipeline.raw.get_bind_group_layout(0),
+                    entries: &entries,
+                })
+            })
+            .await?;
+        Ok(Self {
+            pipeline,
+            group,
+            workgroups,
+        })
+    }
+
+    /// Retained replay contains no catalogue lookup, downcast, encoding,
+    /// compilation, metadata upload, or completion allocation.
+    pub(crate) fn enqueue(&self, device: &Device) -> Result<Option<wgpu::SubmissionIndex>> {
+        device.check_error()?;
+        if self.workgroups == 0 {
+            return Ok(None);
+        }
+        let mut encoder = device.raw.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(self.pipeline.entry),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(self.pipeline.entry),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline.raw);
+            pass.set_bind_group(0, &self.group, &[]);
+            pass.dispatch_workgroups(self.workgroups, 1, 1);
+        }
+        let submitted = device.submit([encoder.finish()]);
+        device.check_error()?;
+        Ok(Some(submitted))
+    }
+
+    pub(crate) fn run(&self, device: &Device) -> Result<()> {
+        self.enqueue(device).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins_respect_view_bounds_and_the_extent_limit() -> Result<()> {
+        // The view begins at physical byte 7; the kernel starts 1 byte into it.
+        assert_eq!(checked_origin(7, 34, 1, 33)?, 8);
+        assert!(checked_origin(7, 33, 1, 33).is_err());
+        assert!(checked_origin(0, usize::MAX, usize::MAX, 1).is_err());
+        assert!(checked_origin(MAX_EXTENT - 4, 8, 0, 4).is_ok());
+        assert!(checked_origin(MAX_EXTENT - 4, 8, 0, 5).is_err());
+        Ok(())
+    }
+}

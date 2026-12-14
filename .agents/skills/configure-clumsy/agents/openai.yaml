@@ -1,0 +1,4 @@
+interface:
+  display_name: "Configure Clumsy"
+  short_description: "Change build-time policies and verify their consumers"
+  default_prompt: "Use $configure-clumsy to find an existing configuration key, change its setting without editing implementation code, and verify the affected behavior."

@@ -1,0 +1,568 @@
+//! Reusable host bytes with owner-thread GPU registration and exclusive leases.
+//! <https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__MEM.html>
+//! <https://rocm.docs.amd.com/projects/HIP/en/latest/reference/hip_runtime_api/modules/memory_management.html>
+use crate::{
+    Buffer,
+    Completion,
+    CompletionMode,
+    Device,
+    Error,
+    GpuBackend,
+    ReadLease,
+    Result,
+    Stream,
+    WriteLease,
+};
+use alloc::{
+    rc::Rc,
+    vec::Vec,
+};
+use clumsy_compute::memory::MemoryValue;
+use clumsy_runtime::buf::{
+    BufferAllocation,
+    ReadBuffer,
+    ReadBuffers,
+    ReadBytes,
+    ReadBytesMut,
+};
+use clumsy_runtime::{
+    IoBuf,
+    IoBufMut,
+};
+use core::cell::Cell;
+
+mod destination;
+pub use destination::DeviceDestination;
+
+pub type OwnedTransfer<B> = Completion<B, (HostSlot<B>, Buffer<B, u8>)>;
+struct Registration<B: GpuBackend> {
+    memory: BufferAllocation,
+    pointer: *mut u8,
+    device: Rc<Device<B>>,
+}
+impl<B: GpuBackend> Drop for Registration<B> {
+    fn drop(&mut self) {
+        let result = self
+            .device
+            .bind_raw()
+            .and_then(|()| unsafe { B::host_unregister(&self.device.native, self.pointer.cast()) });
+        if let Err(error) = result {
+            self.device.record_err::<()>(Err(error));
+            // The caller's original memory cannot be unmapped while registration
+            // release is uncertain. Outstanding leases independently retain bytes.
+            core::mem::forget(self.memory.clone());
+            let _ = Rc::into_raw(self.device.clone());
+        }
+    }
+}
+struct Pool<B: GpuBackend> {
+    stream: Rc<Stream<B>>,
+    memory: ReadBuffers,
+    _registrations: Vec<Registration<B>>,
+    failure: Cell<bool>,
+}
+/// Requested slot bytes, not OS page rounding or native registration overhead.
+/// Handles sharing memory report the same budget; their byte counts are not additive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransferStats {
+    pub pinned_bytes: usize,
+    pub slots: usize,
+    pub checked_out: usize,
+    pub peak_checked_out: usize,
+    pub failed: bool,
+}
+/// Allocate anonymous host mappings and register them once with CUDA/HIP.
+/// Registration and buffer owners stay local. Native io_uring reads can fill a
+/// lease directly; the asynchronous file fallback copies from worker-owned
+/// staging. DMA completion retains the host lease and its registration. No
+/// unsafe Send/Sync, additional device allocator or per-read pin/unpin is needed.
+/// Setup can block; exhaustion fails without extra allocation.
+pub struct TransferPool<B: GpuBackend> {
+    inner: Rc<Pool<B>>,
+}
+impl<B: GpuBackend> Clone for TransferPool<B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+impl<B: GpuBackend> TransferPool<B> {
+    pub fn stream(&self) -> &Rc<Stream<B>> {
+        &self.inner.stream
+    }
+    pub fn new(stream: Rc<Stream<B>>, slot_bytes: usize, slots: usize) -> Result<Self> {
+        if stream.is_capturing()? {
+            return Err(Error::Unsupported("staging setup during capture"));
+        }
+        let memory =
+            ReadBuffers::new(slot_bytes, slots).map_err(|_| Error::Invalid("invalid or unavailable staging memory"))?;
+        Self::register(stream, memory)
+    }
+    fn register(stream: Rc<Stream<B>>, memory: ReadBuffers) -> Result<Self> {
+        let mut registered = Vec::with_capacity(memory.slots());
+        for allocation in memory.allocations() {
+            let (pointer, bytes) = (allocation.address(), allocation.len());
+            stream.context().bind_to_thread()?;
+            unsafe {
+                B::host_register(&stream.context().native, pointer.cast(), bytes)?;
+            }
+            registered.push(Registration {
+                memory: allocation,
+                pointer,
+                device: stream.context().clone(),
+            });
+        }
+        Ok(Self {
+            inner: Rc::new(Pool {
+                stream,
+                memory,
+                _registrations: registered,
+                failure: Cell::new(false),
+            }),
+        })
+    }
+    /// Register the same allocations with another backend. The returned handle
+    /// shares slot availability and the byte budget, not the native registrations.
+    /// Setup can block or fail if the drivers do not support dual registration;
+    /// all slots must be idle. No alternate allocation or CPU-copy fallback.
+    pub fn share_with<C: GpuBackend>(&self, stream: Rc<Stream<C>>) -> Result<TransferPool<C>> {
+        if self.inner.failure.get() {
+            return Err(Error::Invalid("transfer pool has a failed submission"));
+        }
+        if self.inner.memory.stats().checked_out != 0 {
+            return Err(Error::Invalid("shared registration requires idle host slots"));
+        }
+        if self.stream().is_capturing()? || stream.is_capturing()? {
+            return Err(Error::Unsupported("staging setup during capture"));
+        }
+        TransferPool::register(stream, self.inner.memory.clone())
+    }
+    pub fn shares_memory<C: GpuBackend>(&self, other: &TransferPool<C>) -> bool {
+        self.inner.memory.shares_memory(&other.inner.memory)
+    }
+    /// Move an exclusive, completed host lease to another registration of its
+    /// allocation. An in-flight completion cannot expose its slot for adoption.
+    /// Dropping either pool handle does not invalidate the other's registration.
+    pub fn adopt<C: GpuBackend>(&self, host: HostSlot<C>) -> Result<HostSlot<B>> {
+        if self.inner.failure.get() {
+            return Err(Error::Invalid("transfer pool has a failed submission"));
+        }
+        if !self.inner.memory.owns(&host.buffer) {
+            return Err(Error::Invalid("host slot does not share this pool's memory"));
+        }
+        self.inner.stream.context().bind_to_thread()?;
+        let HostSlot { buffer, pool: _ } = host;
+        Ok(HostSlot {
+            buffer,
+            pool: self.inner.clone(),
+        })
+    }
+    /// Original stable mappings, without byte access or another staging budget.
+    /// These handles can also be registered for owned native file operations.
+    pub fn allocations(&self) -> impl Iterator<Item = BufferAllocation> + '_ {
+        self.inner.memory.allocations()
+    }
+    pub fn stats(&self) -> TransferStats {
+        let stats = self.inner.memory.stats();
+        TransferStats {
+            pinned_bytes: stats.allocated_bytes,
+            slots: stats.slots,
+            checked_out: stats.checked_out,
+            peak_checked_out: stats.peak_checked_out,
+            failed: self.inner.failure.get(),
+        }
+    }
+    pub fn acquire(&self, bytes: usize) -> Result<HostSlot<B>> {
+        self.try_acquire(bytes)?
+            .ok_or(Error::Unsupported("staging slots are still leased"))
+    }
+    /// Temporary slot exhaustion is separate from device/binding failures.
+    pub fn try_acquire(&self, bytes: usize) -> Result<Option<HostSlot<B>>> {
+        if self.inner.failure.get() {
+            return Err(Error::Invalid("transfer pool has a failed submission"));
+        }
+        self.inner.stream.context().bind_to_thread()?;
+        let buffer = self
+            .inner
+            .memory
+            .try_acquire(bytes)
+            .map_err(|_| Error::Invalid("staging slot exceeds capacity"))?;
+        Ok(buffer.map(|buffer| HostSlot {
+            buffer,
+            pool: self.inner.clone(),
+        }))
+    }
+    pub fn upload(&self, host: HostSlot<B>, device: Buffer<B, u8>) -> Result<OwnedTransfer<B>> {
+        drop(device.device_ptr(self.stream())?);
+        self.upload_leased(host, device.lease_write(0..device.len())?)
+    }
+    pub fn download(&self, host: HostSlot<B>, device: Buffer<B, u8>) -> Result<OwnedTransfer<B>> {
+        drop(device.device_ptr(self.stream())?);
+        self.download_leased(host, device.lease_read(core::slice::from_ref(&(0..device.len())))?)
+    }
+    /// Export an immutable range after its captured producer point, including
+    /// from a shared allocation whose home stream continues disjoint work.
+    pub fn download_leased(&self, host: HostSlot<B>, source: ReadLease<B>) -> Result<OwnedTransfer<B>> {
+        let (device, permission) = source.into_parts();
+        self.submit(host, device, permission, false, None)
+    }
+    /// Restore a private range and retain its exclusive permission through DMA.
+    pub fn upload_leased(&self, host: HostSlot<B>, destination: WriteLease<B>) -> Result<OwnedTransfer<B>> {
+        let (device, permission) = destination.into_parts();
+        self.submit(host, device, permission, true, None)
+    }
+    /// Upload borrowed values through one of this pool's registered slots.
+    /// The slot returns after completion; retaining this pool across calls avoids
+    /// per-transfer registration and unregistration. Oversized requests and slot
+    /// exhaustion fail without growing the pool. Destination allocation and
+    /// pending-drop cleanup retain their native blocking behavior.
+    /// Captured static uploads reuse their recorded allocation and bytes without
+    /// acquiring a staging slot during replay.
+    pub async fn clone_htod_async<T: MemoryValue>(&self, values: &[T]) -> Result<Buffer<B, T>> {
+        self.stream().clone_htod_staged(values, Some(self)).await
+    }
+    /// Read into uninitialized host memory through this pool's registered staging.
+    /// No DMA writes to dst; it is touched only after completion. Source and slot
+    /// owners survive cancellation or a forgotten future, and a completed slot
+    /// returns to this retained pool without unregistering its backing.
+    /// Oversized requests and slot exhaustion fail without growing the pool.
+    /// Pending-drop cleanup still drains submitted work.
+    ///
+    /// # Safety
+    /// The source must contain initialized bytes. If this future completes, dst
+    /// must be writable for source.len() bytes, and the bytes must satisfy any
+    /// subsequently exposed type. No typed reference to dst is constructed here.
+    pub async unsafe fn download_raw_async(&self, source: Buffer<B, u8>, dst: *mut u8) -> Result<()> {
+        // SAFETY: the caller supplies this source's initialization and the full
+        // writable destination required by the shared staged readback path.
+        unsafe { self.stream().download_raw_staged(source, dst, Some(self)).await }
+    }
+    /// Copy exact device extents through one shared host slot, chunking at the
+    /// fixed slot capacity. Each source DMA completes before the destination
+    /// reads the same bytes; there is no CPU payload copy between the two legs.
+    /// Each call processes one chunk at a time, without pipelining the DMA legs.
+    /// Buffers must belong to their respective pool streams. Both are retained
+    /// across cancellation/error cleanup; a partial destination is never returned.
+    pub async fn copy_to<C: GpuBackend>(
+        &self,
+        source: Buffer<B, u8>,
+        other: &TransferPool<C>,
+        destination: Buffer<C, u8>,
+    ) -> Result<(Buffer<B, u8>, Buffer<C, u8>)> {
+        if !self.shares_memory(other) {
+            return Err(Error::Invalid("transit pools must share the same host allocations"));
+        }
+        if source.len() != destination.len() {
+            return Err(Error::Invalid("transit device extents differ"));
+        }
+        drop(source.device_ptr(self.stream())?);
+        drop(destination.device_ptr(other.stream())?);
+        if self.inner.failure.get() || other.inner.failure.get() {
+            return Err(Error::Invalid("transfer pool has a failed submission"));
+        }
+        if self.stream().is_capturing()? || other.stream().is_capturing()? {
+            return Err(Error::Unsupported("owned transfer during capture"));
+        }
+        let mut done = 0;
+        while done < source.len() {
+            let count = self.inner.memory.slot_bytes().min(source.len() - done);
+            let (host, _source) = self
+                .download(self.acquire(count)?, source.slice(done..done + count)?)?
+                .await?;
+            let host = other.adopt(host)?;
+            let completed = other.upload(host, destination.slice(done..done + count)?)?.await?;
+            drop(completed);
+            done += count;
+        }
+        Ok((source, destination))
+    }
+    fn submit(
+        &self,
+        host: HostSlot<B>,
+        device: Buffer<B, u8>,
+        permission: impl core::borrow::Borrow<crate::resource::TransferPermission<B>> + 'static,
+        upload: bool,
+        completed: Option<&mut usize>,
+    ) -> Result<OwnedTransfer<B>> {
+        let stream = &self.inner.stream;
+        #[cfg(feature = "fastrace")]
+        let requested_bytes = host.len();
+        if self.inner.failure.get() {
+            return Err(Error::Invalid("transfer pool has a failed submission"));
+        }
+        if !Rc::ptr_eq(&host.pool, &self.inner) || host.len() != device.len() {
+            return Err(Error::Invalid("transfer slot owner or extent differs"));
+        }
+        if stream.is_capturing()? {
+            return Err(Error::Unsupported("owned transfer during capture"));
+        }
+        let pointer = permission.borrow().prepare(&device, stream, upload)?;
+        let mut event = match stream.context().completion_mode() {
+            CompletionMode::Cooperative => Some(stream.context().acquire_completion_event()?),
+            CompletionMode::Blocking => None,
+        };
+        let mut pending = Submitted {
+            value: Some((host, device, permission)),
+            pool: self.inner.clone(),
+            enqueued: None,
+        };
+        let result = (|| {
+            let (host, _, _) = pending.value.as_mut().expect("submitted payload");
+            if !host.is_empty() {
+                // No safe byte lease exists outside this payload. The temporary
+                // host borrow ends after enqueue; the payload survives completion.
+                let bytes = host.as_bytes_mut();
+                crate::profiling::copy(stream, upload, bytes.len(), || unsafe {
+                    if upload {
+                        B::htod(
+                            &stream.context().native,
+                            stream.raw(),
+                            pointer,
+                            bytes.as_ptr().cast(),
+                            bytes.len(),
+                        )
+                    } else {
+                        B::dtoh(
+                            &stream.context().native,
+                            stream.raw(),
+                            bytes.as_mut_ptr().cast(),
+                            pointer,
+                            bytes.len(),
+                        )
+                    }
+                })?;
+            }
+            // A failure to record the fence does not undo the copy. Count
+            // it only if resource cleanup then proves stream completion.
+            pending.enqueued = completed.map(|progress| (progress, host.len()));
+            match event.as_mut() {
+                Some(event) => event.record(stream),
+                None => stream.synchronize(),
+            }
+        })();
+        if let Err(error) = result {
+            self.inner.failure.set(true);
+            return Err(error);
+        }
+        let (host, device, permission) = pending.value.take().expect("submitted payload");
+        let payload = (host, device);
+        let completion = match event {
+            Some(event) => Completion::new(event).retain(payload),
+            None => Completion::completed(payload),
+        }
+        .keep_alive(permission);
+        #[cfg(feature = "fastrace")]
+        let completion = completion.trace_transfer(stream, if upload { "h2d" } else { "d2h" }, requested_bytes);
+        Ok(completion)
+    }
+}
+struct Submitted<'a, B: GpuBackend, T> {
+    value: Option<T>,
+    pool: Rc<Pool<B>>,
+    enqueued: Option<(&'a mut usize, usize)>,
+}
+impl<B: GpuBackend, T> Drop for Submitted<'_, B, T> {
+    fn drop(&mut self) {
+        if self.value.is_none() {
+            return;
+        }
+        if let Err(error) = self.pool.stream.synchronize_raw() {
+            self.pool.failure.set(true);
+            self.pool.stream.context().record_err::<()>(Err(error));
+            core::mem::forget(self.value.take());
+        } else if let Some((completed, bytes)) = self.enqueued.take() {
+            *completed += bytes;
+        }
+    }
+}
+/// Local GPU registration plus an exclusive runtime-owned byte region. File I/O
+/// and DMA retain the region and registration until their real completion.
+/// Splitting consumes the original lease; siblings cannot access each other's bytes.
+/// ```compile_fail
+/// use clumsy_gpu_driver::{GpuBackend,HostSlot};
+/// fn require_send<T:Send>() {}
+/// fn invalid<B:GpuBackend>() {require_send::<HostSlot<B>>();}
+/// ```
+pub struct HostSlot<B: GpuBackend> {
+    buffer: ReadBuffer,
+    pool: Rc<Pool<B>>,
+}
+impl<B: GpuBackend> HostSlot<B> {
+    pub fn allocation(&self) -> BufferAllocation {
+        self.buffer.allocation()
+    }
+    pub fn range(&self) -> core::ops::Range<usize> {
+        self.buffer.range()
+    }
+    pub fn len(&self) -> usize {
+        self.buffer.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+    /// Select a shorter transfer prefix without changing the registered allocation.
+    pub fn truncate(&mut self, bytes: usize) {
+        self.buffer.truncate(bytes);
+    }
+    pub fn as_bytes(&self) -> ReadBytes<'_> {
+        self.buffer.as_bytes()
+    }
+    pub fn as_bytes_mut(&mut self) -> ReadBytesMut<'_> {
+        self.buffer.as_bytes_mut()
+    }
+    /// Retain this exclusive slot as immutable shared upload backing. No mutable
+    /// lease can be reacquired until the final frozen owner/transfer is released.
+    pub fn freeze(self) -> PinnedHost<B> {
+        let pointer = self.as_bytes().as_ptr();
+        PinnedHost {
+            slot: Rc::new(self),
+            pointer,
+        }
+    }
+    pub fn split_at(self, at: usize) -> std::io::Result<(Self, Self)> {
+        let Self { buffer, pool } = self;
+        let (left, right) = buffer.split_at(at)?;
+        Ok((
+            Self {
+                buffer: left,
+                pool: pool.clone(),
+            },
+            Self { buffer: right, pool },
+        ))
+    }
+    pub fn join(self, other: Self) -> std::io::Result<Self> {
+        if !Rc::ptr_eq(&self.pool, &other.pool) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "host regions use different registrations",
+            ));
+        }
+        Ok(Self {
+            buffer: self.buffer.join(other.buffer)?,
+            pool: self.pool,
+        })
+    }
+}
+// All byte access is delegated to the exclusive runtime region. Keeping the
+// registration in this local owner also covers cancellation of native file I/O.
+unsafe impl<B: GpuBackend> IoBuf for HostSlot<B> {
+    fn read_ptr(&self) -> *const u8 {
+        self.buffer.read_ptr()
+    }
+    fn bytes_init(&self) -> usize {
+        self.buffer.bytes_init()
+    }
+}
+unsafe impl<B: GpuBackend> IoBufMut for HostSlot<B> {
+    fn write_ptr(&mut self) -> *mut u8 {
+        self.buffer.write_ptr()
+    }
+    fn bytes_total(&mut self) -> usize {
+        self.buffer.bytes_total()
+    }
+    unsafe fn set_init(&mut self, n: usize) {
+        unsafe {
+            self.buffer.set_init(n);
+        }
+    }
+}
+
+/// Immutable registered bytes backed by the existing transfer pool. Clones share
+/// one checked-out slot and its registration, not another allocation or payload.
+pub struct PinnedHost<B: GpuBackend> {
+    slot: Rc<HostSlot<B>>,
+    pointer: *const u8,
+}
+impl<B: GpuBackend> Clone for PinnedHost<B> {
+    fn clone(&self) -> Self {
+        Self {
+            slot: self.slot.clone(),
+            pointer: self.pointer,
+        }
+    }
+}
+impl<B: GpuBackend> PinnedHost<B> {
+    pub fn len(&self) -> usize {
+        self.slot.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.slot.is_empty()
+    }
+    pub fn is_unique(&self) -> bool {
+        Rc::strong_count(&self.slot) == 1
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        // freeze consumes the only mutable lease. The busy slot cannot be
+        // reacquired and its mapping cannot move while any frozen owner exists.
+        unsafe { core::slice::from_raw_parts(self.pointer, self.len()) }
+    }
+    /// Submit a copy on the registration's stream. The completion retains both
+    /// immutable source and destination; queue it to reclaim them asynchronously.
+    pub fn upload(&self, device: Buffer<B, u8>) -> Result<Completion<B, (Self, Buffer<B, u8>)>> {
+        let pool = &self.slot.pool;
+        let stream = &pool.stream;
+        if pool.failure.get() {
+            return Err(Error::Invalid("transfer pool has a failed submission"));
+        }
+        if self.len() != device.len() {
+            return Err(Error::Invalid("pinned upload extent differs"));
+        }
+        if stream.is_capturing()? {
+            return Err(Error::Unsupported("pinned upload during capture"));
+        }
+        let (device, permission) = device.lease_write(0..device.len())?.into_parts();
+        let pointer = permission.prepare(&device, stream, true)?;
+        let mut event = match stream.context().completion_mode() {
+            CompletionMode::Cooperative => Some(stream.context().acquire_completion_event()?),
+            CompletionMode::Blocking => None,
+        };
+        let mut pending = Submitted {
+            value: Some((self.clone(), device, permission)),
+            pool: pool.clone(),
+            enqueued: None,
+        };
+        let result = (|| {
+            let (host, _, _) = pending.value.as_mut().expect("pinned upload");
+            if !host.is_empty() {
+                crate::profiling::copy(stream, true, host.len(), || unsafe {
+                    B::htod(
+                        &stream.context().native,
+                        stream.raw(),
+                        pointer,
+                        host.pointer.cast(),
+                        host.len(),
+                    )
+                })?;
+            }
+            match event.as_mut() {
+                Some(event) => event.record(stream),
+                None => stream.synchronize(),
+            }
+        })();
+        if let Err(error) = result {
+            pool.failure.set(true);
+            return Err(error);
+        }
+        let (host, device, permission) = pending.value.take().expect("pinned upload");
+        // Existing pinned-weight consumers may enqueue immediately on the home
+        // stream. The copy is already ordered there; a later cross-stream lease
+        // records its producer after this upload. A different copy stream still
+        // needs the exclusive permission until completion is observed.
+        let permission = if Rc::ptr_eq(device.stream(), stream) {
+            drop(permission);
+            None
+        } else {
+            Some(permission)
+        };
+        let payload = (host, device);
+        let completion = match event {
+            Some(event) => Completion::new(event).retain(payload),
+            None => Completion::completed(payload),
+        }
+        .keep_alive(permission);
+        #[cfg(feature = "fastrace")]
+        let completion = completion.trace_transfer(stream, "h2d", self.len());
+        Ok(completion)
+    }
+}

@@ -1,0 +1,32 @@
+[package]
+name = "clumsy-reinforcement-learning"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typed policies, bounded rollouts, and explicit reinforcement-learning objectives"
+readme = "README.md"
+
+[dependencies]
+anyhow.workspace = true
+clumsy-gymnasium.workspace = true
+clumsy-nn.workspace = true
+clumsy-tensor.workspace = true
+rand.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+
+[dev-dependencies]
+clumsy-runtime.workspace = true
+
+[features]
+default = ["built-in"]
+built-in = ["clumsy-nn/built-in"]
+cuda = ["clumsy-nn/cuda"]
+cublaslt = ["cuda", "clumsy-nn/cublaslt"]
+hip = ["clumsy-nn/hip"]
+hipblaslt = ["hip", "clumsy-nn/hipblaslt"]
+fast-cpu-compile = ["clumsy-nn/fast-cpu-compile", "clumsy-tensor/fast-cpu-compile"]
+
+[lints]
+workspace = true

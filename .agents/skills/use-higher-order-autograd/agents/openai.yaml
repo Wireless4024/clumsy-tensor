@@ -1,0 +1,4 @@
+interface:
+  display_name: "Use Higher-Order Autograd"
+  short_description: "Choose JVP, curvature products, jets, and Taylor mode"
+  default_prompt: "Use $use-higher-order-autograd to compute and verify the derivative products or Taylor coefficients my scientific workload needs."

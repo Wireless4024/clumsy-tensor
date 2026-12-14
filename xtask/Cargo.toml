@@ -1,0 +1,20 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "GPU artifact builds, cross builds, fixture preparation, release tests and build cleanup"
+
+[dependencies]
+clumsy-rustflags.workspace = true
+clumsy-simd = { workspace = true, features = ["std"] }
+clumsy-compute.workspace = true
+clumsy-kernels-artifact = { workspace = true, features = ["cli", "spirv"] }
+anyhow.workspace = true
+serde_json.workspace = true
+proc-macro2.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

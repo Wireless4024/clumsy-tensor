@@ -1,0 +1,32 @@
+[package]
+name = "clumsy-kernels-transformer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Transformer recurrence kernels and typed launch plans"
+readme = "README.md"
+
+[package.metadata.clumsy.image]
+module = "transformer"
+flat-work-group-size = 256
+panic-messages = "panic-messages"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+clumsy-compute.workspace = true
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+
+[features]
+default = []
+std = ["clumsy-compute/std"]
+alloc = ["clumsy-compute/alloc"]
+vendor-math = ["clumsy-compute/vendor-math"]
+panic-messages = ["clumsy-compute/panic-messages"]
+
+[lints]
+workspace = true

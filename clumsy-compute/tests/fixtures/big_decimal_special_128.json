@@ -1,0 +1,3411 @@
+{
+  "precision": 28,
+  "oracle": "python-flint 0.8.0",
+  "minimum_reference_bits": 1024,
+  "ad_reference_bits": [
+    1024,
+    2048
+  ],
+  "mpfr_crosschecks": 12,
+  "mpfr_crosscheck_bits": 2048,
+  "cases": [
+    {
+      "function": "gamma",
+      "input": [
+        "25",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "3625609908221908311930685156",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1772453850905516027298167483",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "75",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1225416702465177645129098303",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "906402477055477077982671289",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "15",
+        1
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "8862269254527580136490837417",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "2",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1",
+        0
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "3",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "2",
+        0
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "10",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "36288",
+        -1
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "99999999999999999999",
+        20
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1000000000000000000005772157",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "100000000000000000001",
+        20
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "9999999999999999999942278434",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "1",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1",
+        0
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "146163",
+        5
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "8856031944128601219644470565",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "100",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "9332621544394415268169923886",
+        -128
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "101",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "9332621544394415268169923886",
+        -130
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "106",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1081396758240290900504101306",
+        -141
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "107",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1146280563734708354534347384",
+        -143
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfEven",
+      "expected": [
+        "9064025",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfUp",
+      "expected": [
+        "9064025",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfDown",
+      "expected": [
+        "9064025",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardZero",
+      "expected": [
+        "9064024",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "AwayFromZero",
+      "expected": [
+        "9064025",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardPositive",
+      "expected": [
+        "9064025",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardNegative",
+      "expected": [
+        "9064024",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "25",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "128802252469807745737061044",
+        26
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5723649429247000870717136757",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "75",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "2032809514312953714814329719",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-982718364218131614638538027",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "15",
+        1
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1207822376352452223455184458",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "2",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "0",
+        0
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "3",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "6931471805599453094172321215",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "10",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1280182748008146961120771787",
+        26
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "99999999999999999999",
+        20
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5772156649015328606147367604",
+        48
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "100000000000000000001",
+        20
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-5772156649015328605982874197",
+        48
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "1",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "0",
+        0
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "146163",
+        5
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1214862905336235302108922357",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "100",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "3591342053695753987760440105",
+        25
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfEven",
+      "expected": [
+        "-9827184",
+        8
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfUp",
+      "expected": [
+        "-9827184",
+        8
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfDown",
+      "expected": [
+        "-9827184",
+        8
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardZero",
+      "expected": [
+        "-9827183",
+        8
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "AwayFromZero",
+      "expected": [
+        "-9827184",
+        8
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardPositive",
+      "expected": [
+        "-9827183",
+        8
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardNegative",
+      "expected": [
+        "-9827184",
+        8
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "25",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-4227453533376265408089530146",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1963510026021423479440976333",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "75",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1085860879786472169626886763",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-2274535333762654080895301461",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "15",
+        1
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "36489973978576520559023667",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "2",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "4227843350984671393934879099",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "3",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "9227843350984671393934879099",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "10",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "2251752589066721107647456164",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "99999999999999999999",
+        20
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-5772156649015328606229614308",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "100000000000000000001",
+        20
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-5772156649015328605900627494",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "1",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-5772156649015328606065120901",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfEven",
+      "expected": [
+        "-2274535",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfUp",
+      "expected": [
+        "-2274535",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfDown",
+      "expected": [
+        "-2274535",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardZero",
+      "expected": [
+        "-2274535",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "AwayFromZero",
+      "expected": [
+        "-2274536",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardPositive",
+      "expected": [
+        "-2274535",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardNegative",
+      "expected": [
+        "-2274536",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "25",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-8132784052618916565214478201",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1460354508809586812889499153",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "75",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-3441285386945222894395139961",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "459511182584294338068537804",
+        26
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "15",
+        1
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "2612375348685488343348567568",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "2",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1644934066848226436472415167",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "3",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1202056903159594285399738162",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "10",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1000994575127818085337145959",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "99999999999999999999",
+        20
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-9999999999999999999942278434",
+        8
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "100000000000000000001",
+        20
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1000000000000000000005772157",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "0",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-5",
+        1
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "1000",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1",
+        0
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "1",
+        1000
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-5",
+        1
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfEven",
+      "expected": [
+        "4595112",
+        6
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfUp",
+      "expected": [
+        "4595112",
+        6
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfDown",
+      "expected": [
+        "4595112",
+        6
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardZero",
+      "expected": [
+        "4595111",
+        6
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "AwayFromZero",
+      "expected": [
+        "4595112",
+        6
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardPositive",
+      "expected": [
+        "4595112",
+        6
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardNegative",
+      "expected": [
+        "4595111",
+        6
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "25",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5200549280714416768118855133",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5396454911904131871105008475",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "75",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5587146130547771056048600393",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5951118258429433806853780397",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "15",
+        1
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "6123753486854883433485675679",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "2",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "6449340668482264364724151666",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "3",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "7020569031595942853997381615",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "10",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "8898834640167069742260348478",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "99999999999999999999",
+        20
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5772156649015328606057839316",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "100000000000000000001",
+        20
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5772156649015328606072402485",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "1",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5772156649015328606065120901",
+        28
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "0",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5",
+        1
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "1000",
+        0
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "998998998998998998998998999",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "1",
+        1000
+      ],
+      "order": 0,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "5",
+        1
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfEven",
+      "expected": [
+        "5951118",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfUp",
+      "expected": [
+        "5951118",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "HalfDown",
+      "expected": [
+        "5951118",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardZero",
+      "expected": [
+        "5951118",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "AwayFromZero",
+      "expected": [
+        "5951119",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardPositive",
+      "expected": [
+        "5951119",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "125",
+        2
+      ],
+      "order": 0,
+      "precision": 7,
+      "rounding": "TowardNegative",
+      "expected": [
+        "5951118",
+        7
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma_coefficient",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 1,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1963510026021423479440976333",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma_coefficient",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 2,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "246740110027233965470862275",
+        26
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma_coefficient",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 3,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-280479944070571999926605571",
+        26
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma_coefficient",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 4,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "4058712126416768218185013862",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma_coefficient",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 16,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "409600009517939662502587463",
+        23
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma_coefficient",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 32,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1342177280000000724318814709",
+        19
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma_coefficient",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 64,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "288230376151711744",
+        0
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma_coefficient",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 100,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1267650600228229401496703205",
+        -1
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "log_gamma_coefficient",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 128,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "2658455991569831745807614121",
+        -9
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 1,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-3922646139209151727471531447",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 2,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-8004178506964330711345653253",
+        27
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 3,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1600055154088651168289829454",
+        26
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 4,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-3199988832168530957559472103",
+        26
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 16,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1310720000000000000000065201",
+        22
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 32,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-8589934592",
+        0
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 64,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-36893488147419103232",
+        0
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 100,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-2535301200456458802993406411",
+        -3
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 128,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-6805647338418769269267492149",
+        -11
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 1,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "7735386079084827252846855329",
+        29
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 2,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-4178506964330711345653252972",
+        30
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 3,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-5515408865116828982945367826",
+        31
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 4,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1116783146904244052789741173",
+        31
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 16,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-6520053811444118452889859368",
+        45
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 32,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-2083072018797549494599644258",
+        64
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 64,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-2653803599931465022968192487",
+        110
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 100,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1421043592281195788421124194",
+        167
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 128,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-3132845855805719724699930713",
+        215
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "1",
+        0
+      ],
+      "order": 1,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "7281584548367672486058637587",
+        29
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "1",
+        0
+      ],
+      "order": 3,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-3423057367172243110266744238",
+        31
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "1",
+        0
+      ],
+      "order": 16,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-954446607636696517342499077",
+        44
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "1",
+        0
+      ],
+      "order": 32,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-9768421446893165628212213841",
+        65
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "1",
+        0
+      ],
+      "order": 64,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1027040917518136055212335243",
+        110
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "1",
+        0
+      ],
+      "order": 100,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-4557563543614181830567577238",
+        168
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "99999999999999999999",
+        20
+      ],
+      "order": 3,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1",
+        -80
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "zeta",
+      "input": [
+        "100000000000000000001",
+        20
+      ],
+      "order": 3,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1",
+        -80
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "15",
+        1
+      ],
+      "order": 3,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1656677892568663954041929743",
+        31
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "2",
+        0
+      ],
+      "order": 3,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-2430047384081094065686958964",
+        32
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "deflated_zeta",
+      "input": [
+        "1000",
+        0
+      ],
+      "order": 3,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "100401002003505608412016522",
+        38
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 1,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "49348022005446793094172455",
+        25
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 2,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-1682879664423431999559633426",
+        26
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 3,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "9740909103400243723644033269",
+        26
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 16,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-2742391937439321116043117743",
+        9
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 100,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "-2366100660490897156163428051",
+        -161
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    },
+    {
+      "function": "polygamma",
+      "input": [
+        "5",
+        1
+      ],
+      "order": 127,
+      "precision": 28,
+      "rounding": "HalfEven",
+      "expected": [
+        "1025155081808850549066360785",
+        -225
+      ],
+      "reference_bits": [
+        1024,
+        2048
+      ]
+    }
+  ],
+  "ad": [
+    {
+      "function": "gamma",
+      "order": 0,
+      "input": [
+        "5",
+        1
+      ],
+      "parameters": [
+        [
+          "3",
+          1
+        ],
+        [
+          "2",
+          1
+        ],
+        [
+          "4",
+          1
+        ]
+      ],
+      "expected": {
+        "forward": [
+          "1772453850905516027298167483",
+          27
+        ],
+        "d1": [
+          "-3480230906913262026938595198",
+          27
+        ],
+        "d2": [
+          "1558017744240625278067453129",
+          26
+        ],
+        "d3": [
+          "-9476860230921478322429769119",
+          26
+        ],
+        "d4": [
+          "7650917957078600998602214756",
+          25
+        ],
+        "vjp": [
+          "-3132207816221935824244735678",
+          28
+        ],
+        "jvp": [
+          "-3132207816221935824244735678",
+          28
+        ],
+        "seed_history": [
+          "-2088138544147957216163157119",
+          27
+        ],
+        "direction_history": [
+          "-2088138544147957216163157119",
+          27
+        ],
+        "hvp": [
+          "1402215969816562750260707816",
+          27
+        ],
+        "hvp_history": [
+          "9348106465443751668404718771",
+          27
+        ],
+        "t1": [
+          "-3132207816221935824244735678",
+          28
+        ],
+        "t2": [
+          "-6329464627409070816259871879",
+          28
+        ],
+        "t3": [
+          "-2879081363233789704197858381",
+          28
+        ],
+        "t3_a": [
+          "1639333589477358410445900365",
+          27
+        ],
+        "t3_b": [
+          "1402215969816562750260707816",
+          27
+        ],
+        "t3_c": [
+          "-2784184725530609621550876159",
+          27
+        ],
+        "t3_x": [
+          "8799522023976393490035834735",
+          28
+        ]
+      }
+    },
+    {
+      "function": "log_gamma",
+      "order": 0,
+      "input": [
+        "125",
+        2
+      ],
+      "parameters": [
+        [
+          "3",
+          1
+        ],
+        [
+          "2",
+          1
+        ],
+        [
+          "4",
+          1
+        ]
+      ],
+      "expected": {
+        "forward": [
+          "-982718364218131614638538027",
+          28
+        ],
+        "d1": [
+          "-2274535333762654080895301461",
+          28
+        ],
+        "d2": [
+          "1197329154507110739271319119",
+          27
+        ],
+        "d3": [
+          "-1327739937536920333337967179",
+          27
+        ],
+        "d4": [
+          "2782144009188396022791243829",
+          27
+        ],
+        "vjp": [
+          "-2047081800386388672805771315",
+          29
+        ],
+        "jvp": [
+          "-2047081800386388672805771315",
+          29
+        ],
+        "seed_history": [
+          "-1364721200257592448537180877",
+          28
+        ],
+        "direction_history": [
+          "-1364721200257592448537180877",
+          28
+        ],
+        "hvp": [
+          "1077596239056399665344187207",
+          28
+        ],
+        "hvp_history": [
+          "7183974927042664435627914716",
+          28
+        ],
+        "t1": [
+          "-2047081800386388672805771315",
+          29
+        ],
+        "t2": [
+          "-4064152359949928312385718679",
+          29
+        ],
+        "t3": [
+          "-1500196096148520780794164224",
+          29
+        ],
+        "t3_a": [
+          "1404530904926385723025470341",
+          28
+        ],
+        "t3_b": [
+          "1077596239056399665344187207",
+          28
+        ],
+        "t3_c": [
+          "-1819628267010123264716241169",
+          28
+        ],
+        "t3_x": [
+          "168011376342589542400096786",
+          27
+        ]
+      }
+    },
+    {
+      "function": "polygamma",
+      "order": 0,
+      "input": [
+        "75",
+        2
+      ],
+      "parameters": [
+        [
+          "3",
+          1
+        ],
+        [
+          "2",
+          1
+        ],
+        [
+          "4",
+          1
+        ]
+      ],
+      "expected": {
+        "forward": [
+          "-1085860879786472169626886763",
+          27
+        ],
+        "d1": [
+          "254187964767160649839766288",
+          26
+        ],
+        "d2": [
+          "-530263321633763963143270691",
+          26
+        ],
+        "d3": [
+          "1976331253485059976025407919",
+          26
+        ],
+        "d4": [
+          "-102800605815417472538922349",
+          24
+        ],
+        "vjp": [
+          "2287691682904445848557896592",
+          28
+        ],
+        "jvp": [
+          "2287691682904445848557896592",
+          28
+        ],
+        "seed_history": [
+          "1525127788602963899038597728",
+          27
+        ],
+        "direction_history": [
+          "1525127788602963899038597728",
+          27
+        ],
+        "hvp": [
+          "-4772369894703875668289436219",
+          28
+        ],
+        "hvp_history": [
+          "-3181579929802583778859624146",
+          27
+        ],
+        "t1": [
+          "2287691682904445848557896592",
+          28
+        ],
+        "t2": [
+          "4869002650081538591722301131",
+          28
+        ],
+        "t3": [
+          "3136545882063638742487082071",
+          28
+        ],
+        "t3_a": [
+          "-5882911365008297983545074168",
+          28
+        ],
+        "t3_b": [
+          "-4772369894703875668289436219",
+          28
+        ],
+        "t3_c": [
+          "2033503718137285198718130304",
+          27
+        ],
+        "t3_x": [
+          "-5051719625932847682581387457",
+          28
+        ]
+      }
+    },
+    {
+      "function": "polygamma",
+      "order": 2,
+      "input": [
+        "15",
+        1
+      ],
+      "parameters": [
+        [
+          "3",
+          1
+        ],
+        [
+          "2",
+          1
+        ],
+        [
+          "4",
+          1
+        ]
+      ],
+      "expected": {
+        "forward": [
+          "-8287966442343199955963342612",
+          28
+        ],
+        "d1": [
+          "1409091034002437236440332689",
+          27
+        ],
+        "d2": [
+          "-3474249826667225190535921924",
+          27
+        ],
+        "d3": [
+          "1111354860243549624175554922",
+          26
+        ],
+        "d4": [
+          "-4345792380302328623108795827",
+          26
+        ],
+        "vjp": [
+          "126818193060219351279629942",
+          27
+        ],
+        "jvp": [
+          "126818193060219351279629942",
+          27
+        ],
+        "seed_history": [
+          "8454546204014623418641996132",
+          28
+        ],
+        "direction_history": [
+          "8454546204014623418641996132",
+          28
+        ],
+        "hvp": [
+          "-3126824844000502671482329732",
+          28
+        ],
+        "hvp_history": [
+          "-2084549896000335114321553154",
+          27
+        ],
+        "t1": [
+          "126818193060219351279629942",
+          27
+        ],
+        "t2": [
+          "2677474950024851852663960539",
+          28
+        ],
+        "t3": [
+          "1642683647155758171941799348",
+          28
+        ],
+        "t3_a": [
+          "-3899040560961487669968446463",
+          28
+        ],
+        "t3_b": [
+          "-3126824844000502671482329732",
+          28
+        ],
+        "t3_c": [
+          "1127272827201949789152266151",
+          27
+        ],
+        "t3_x": [
+          "-3611162351649844274112248088",
+          28
+        ]
+      }
+    },
+    {
+      "function": "zeta",
+      "order": 0,
+      "input": [
+        "5",
+        1
+      ],
+      "parameters": [
+        [
+          "3",
+          1
+        ],
+        [
+          "2",
+          1
+        ],
+        [
+          "4",
+          1
+        ]
+      ],
+      "expected": {
+        "forward": [
+          "-1460354508809586812889499153",
+          27
+        ],
+        "d1": [
+          "-3922646139209151727471531447",
+          27
+        ],
+        "d2": [
+          "-1600835701392866142269130651",
+          26
+        ],
+        "d3": [
+          "-9600330924531907009738976722",
+          26
+        ],
+        "d4": [
+          "-7679973197204474298142733046",
+          25
+        ],
+        "vjp": [
+          "-3530381525288236554724378302",
+          28
+        ],
+        "jvp": [
+          "-3530381525288236554724378302",
+          28
+        ],
+        "seed_history": [
+          "-2353587683525491036482918868",
+          27
+        ],
+        "direction_history": [
+          "-2353587683525491036482918868",
+          27
+        ],
+        "hvp": [
+          "-1440752131253579528042217586",
+          27
+        ],
+        "hvp_history": [
+          "-9605014208357196853614783904",
+          27
+        ],
+        "t1": [
+          "-3530381525288236554724378302",
+          28
+        ],
+        "t2": [
+          "-8493630737482414242562060807",
+          28
+        ],
+        "t3": [
+          "-9274382105974864490207214053",
+          28
+        ],
+        "t3_a": [
+          "-2154290883137564711059613915",
+          27
+        ],
+        "t3_b": [
+          "-1440752131253579528042217586",
+          27
+        ],
+        "t3_c": [
+          "-3138116911367321381977225157",
+          27
+        ],
+        "t3_x": [
+          "-4382708362990363452106059057",
+          27
+        ]
+      }
+    },
+    {
+      "function": "deflated_zeta",
+      "order": 0,
+      "input": [
+        "1",
+        0
+      ],
+      "parameters": [
+        [
+          "3",
+          1
+        ],
+        [
+          "2",
+          1
+        ],
+        [
+          "4",
+          1
+        ]
+      ],
+      "expected": {
+        "forward": [
+          "5772156649015328606065120901",
+          28
+        ],
+        "d1": [
+          "7281584548367672486058637587",
+          29
+        ],
+        "d2": [
+          "-9690363192872318484530386035",
+          30
+        ],
+        "d3": [
+          "-2053834420303345866160046543",
+          30
+        ],
+        "d4": [
+          "2325370065467300057468170178",
+          30
+        ],
+        "vjp": [
+          "6553426093530905237452773829",
+          30
+        ],
+        "jvp": [
+          "6553426093530905237452773829",
+          30
+        ],
+        "seed_history": [
+          "4368950729020603491635182552",
+          29
+        ],
+        "direction_history": [
+          "4368950729020603491635182552",
+          29
+        ],
+        "hvp": [
+          "-8721326873585086636077347432",
+          31
+        ],
+        "hvp_history": [
+          "-5814217915723391090718231621",
+          30
+        ],
+        "t1": [
+          "6553426093530905237452773829",
+          30
+        ],
+        "t2": [
+          "1452392312580421208225492711",
+          29
+        ],
+        "t3": [
+          "1147585919903450738844953475",
+          29
+        ],
+        "t3_a": [
+          "-1167834400786015348598415237",
+          30
+        ],
+        "t3_b": [
+          "-8721326873585086636077347432",
+          31
+        ],
+        "t3_c": [
+          "582526763869413798884691007",
+          28
+        ],
+        "t3_x": [
+          "-1587144597962076906158760221",
+          30
+        ]
+      }
+    },
+    {
+      "function": "log_gamma_coefficient",
+      "order": 2,
+      "input": [
+        "125",
+        2
+      ],
+      "parameters": [
+        [
+          "3",
+          1
+        ],
+        [
+          "2",
+          1
+        ],
+        [
+          "4",
+          1
+        ]
+      ],
+      "expected": {
+        "forward": [
+          "5986645772535553696356595597",
+          28
+        ],
+        "d1": [
+          "-6638699687684601666689835894",
+          28
+        ],
+        "d2": [
+          "1391072004594198011395621915",
+          27
+        ],
+        "d3": [
+          "-4187694318966866779113576261",
+          27
+        ],
+        "d4": [
+          "1625688384064602293199359977",
+          26
+        ],
+        "vjp": [
+          "-5974829718916141500020852305",
+          29
+        ],
+        "jvp": [
+          "-5974829718916141500020852305",
+          29
+        ],
+        "seed_history": [
+          "-3983219812610761000013901537",
+          28
+        ],
+        "direction_history": [
+          "-3983219812610761000013901537",
+          28
+        ],
+        "hvp": [
+          "1251964804134778210256059723",
+          28
+        ],
+        "hvp_history": [
+          "8346432027565188068373731487",
+          28
+        ],
+        "t1": [
+          "-5974829718916141500020852305",
+          29
+        ],
+        "t2": [
+          "-1271401521350855313876444491",
+          28
+        ],
+        "t3": [
+          "-8168870378001253677557847936",
+          29
+        ],
+        "t3_a": [
+          "1567525433562142750942286394",
+          28
+        ],
+        "t3_b": [
+          "1251964804134778210256059723",
+          28
+        ],
+        "t3_c": [
+          "-5310959750147681333351868715",
+          28
+        ],
+        "t3_x": [
+          "149168234380306571585492356",
+          27
+        ]
+      }
+    },
+    {
+      "function": "deflated_zeta",
+      "order": 2,
+      "input": [
+        "1",
+        0
+      ],
+      "parameters": [
+        [
+          "3",
+          1
+        ],
+        [
+          "2",
+          1
+        ],
+        [
+          "4",
+          1
+        ]
+      ],
+      "expected": {
+        "forward": [
+          "-4845181596436159242265193018",
+          30
+        ],
+        "d1": [
+          "-1026917210151672933080023271",
+          30
+        ],
+        "d2": [
+          "1162685032733650028734085089",
+          30
+        ],
+        "d3": [
+          "-3966619086505313508766674387",
+          31
+        ],
+        "d4": [
+          "-119384672715099804936210921",
+          30
+        ],
+        "vjp": [
+          "-9242254891365056397720209442",
+          32
+        ],
+        "jvp": [
+          "-9242254891365056397720209442",
+          32
+        ],
+        "seed_history": [
+          "-6161503260910037598480139628",
+          31
+        ],
+        "direction_history": [
+          "-6161503260910037598480139628",
+          31
+        ],
+        "hvp": [
+          "104641652946028502586067658",
+          30
+        ],
+        "hvp_history": [
+          "6976110196401900172404510533",
+          31
+        ],
+        "t1": [
+          "-9242254891365056397720209442",
+          32
+        ],
+        "t2": [
+          "-2006745676477633039996316097",
+          31
+        ],
+        "t3": [
+          "-1434266174569630083347217069",
+          31
+        ],
+        "t3_a": [
+          "1385583154900172122654599088",
+          31
+        ],
+        "t3_b": [
+          "104641652946028502586067658",
+          30
+        ],
+        "t3_c": [
+          "-8215337681213383464640186171",
+          31
+        ],
+        "t3_x": [
+          "1788751856439395556553738507",
+          31
+        ]
+      }
+    }
+  ]
+}

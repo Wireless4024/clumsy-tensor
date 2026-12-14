@@ -1,0 +1,367 @@
+# Running Clumsy inside your application
+
+Choose the entry point by who drives the application:
+
+- **Synchronous caller:** [run the future](#start-from-synchronous-code) with
+  `clumsy_runtime::run` or `block_on`.
+- **Existing executor:** [await `clumsy_runtime::nested`](#embed-in-tokio) in
+  a root future or local task. The wrapper is `!Send`. A synchronous `block_on`
+  would occupy the thread that the outer executor needs to make progress.
+
+Both paths use the same local scheduler, timers, TCP/UDP sockets and owned file
+I/O, independent of Cargo feature unification. For other entry points, see
+the [API and source map](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/README.md#choose-the-execution-boundary).
+
+## Start from synchronous code
+
+```rust
+let result = clumsy_runtime::run(async {
+    let task = clumsy_runtime::spawn(async { 42 });
+    task.await.unwrap()
+});
+assert_eq!(result, 42);
+```
+
+`block_on` is an alias for the same owned entrypoint. The
+`clumsy_compute_macros::{main,test}` macros use `run`. A reusable `Runtime` exposes
+the selected backend, fallback diagnostics and scheduler/worker limits.
+
+Use `clumsy_runtime::spawn` when you want to await a result or cancel a task.
+For a future returning `()` that needs neither, `clumsy_runtime::spawn_detached`
+skips allocating a join handle's shared state. Both run on the owner thread,
+but their wakers work from any thread.
+
+For a polling callback that only needs local wakes, use
+`clumsy_runtime::spawn_local_detached`. It passes a `&LocalWaker`, not a
+`Context`, so a scoped thread cannot borrow the waker either. The callback
+and wake state share one allocation. Clumsy uses this for queued GPU cleanup.
+Both detached APIs cancel unfinished work when the root future returns.
+
+If polling a detached task panics, Clumsy prints where it was spawned to
+stderr. The runtime normally continues. To propagate the original panic and
+see the backtrace from the failure site, launch your program with
+`CLUMSY_RUNTIME_DETACHED_PANIC=1 RUST_BACKTRACE=1`. This does not change how
+`spawn` reports a panic through its join handle.
+
+For one independent initialization future, `clumsy_runtime::block_on_bare(future)`
+blocks without creating a scheduler, I/O driver or helper thread. It preserves
+any enclosing runtime and teardown context. It does not drive outer tasks,
+timers or I/O, so waiting for those from the blocked thread can deadlock.
+Use the full runtime for application work, and `nested(...).await` to keep an
+existing executor progressing. See the
+[bare polling contract](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/bare.rs).
+
+Tensor applications can use `clumsy_tensor::block_on(future)` at the same
+synchronous boundary. It delegates to the owned local runtime and adds no
+`Send` or `'static` requirement. With Tensor's optional `fastrace` feature,
+it creates a poll-scoped child/root span and, after runtime teardown, probes
+ready GPU intervals and flushes the application's existing reporter. It does
+not install a reporter, read tracing environment variables or actively wait
+for pending GPU timings. An explicit `profiling::drain_gpu().await` inside the
+future requests that extra wait. Without tracing it delegates directly. See
+[the tracing contract](../development/profiling.md#use-the-synchronous-tensor-entrypoint)
+for outer-parent, cancellation and unwind behavior.
+
+## Embed in Tokio
+
+Await Clumsy in the Tokio root future or a [local task](#keep-the-session-local),
+not `tokio::spawn`. Construct runtime-bound operations inside `nested`:
+
+```rust
+let result = clumsy_runtime::nested(async {
+    let local = std::rc::Rc::new(42);
+    clumsy_runtime::time::sleep(std::time::Duration::from_millis(1)).await;
+    clumsy_runtime::spawn(async move { *local }).await.unwrap()
+}).await;
+```
+
+At a synchronous entrypoint, the corresponding shape is:
+
+```rust
+let tokio_runtime = tokio::runtime::Builder::new_current_thread()
+    .enable_all()
+    .build()?;
+let result = tokio_runtime.block_on(clumsy_runtime::nested(async {
+    // Load models, access Clumsy files, or await Tensor work here.
+    clumsy_runtime::spawn(async { 42 }).await.unwrap()
+}));
+assert_eq!(result, 42);
+# Ok::<_, std::io::Error>(())
+```
+
+The outer runtime must enable the Tokio facilities its application uses. Clumsy
+does not require a public `tokio` feature: Tokio is only a development dependency
+of `clumsy-runtime`, used to check interoperability. The nested wrapper is a
+standard Rust future and has no Tokio-specific implementation.
+
+This is an **awaitable local runtime**. Each outer poll runs a bounded batch of
+Clumsy tasks, services completions and then returns control. Tokio peers, timers
+and I/O can progress while Clumsy waits. Tokio futures can also be awaited inside
+the nested root when the surrounding Tokio runtime is actively driven.
+Merely entering a Tokio handle does not drive its timers or I/O. This is why
+`clumsy_tensor::block_on` also belongs at a synchronous boundary.
+
+### Keep the session local
+
+The wrapper is `!Send`, even when its root future is `Send`. Its application
+futures, `Rc` owners, I/O buffers, permits, completion processing and destructors
+stay on the polling thread. Await it in Tokio's `Runtime::block_on` root, in an
+existing local task, or use `LocalSet` for separately scheduled work:
+
+```rust
+let local = tokio::task::LocalSet::new();
+local.run_until(async {
+    let task = tokio::task::spawn_local(clumsy_runtime::nested(async {
+        let value = std::rc::Rc::new(7);
+        clumsy_runtime::yield_now().await;
+        *value
+    }));
+    assert_eq!(task.await.unwrap(), 7);
+}).await;
+```
+
+`tokio::spawn` requires `Send` and therefore cannot accept a nested session. A
+session installs Clumsy's contexts only while polling and cleaning up its work;
+outer tasks and sibling sessions do not inherit those contexts. Construct and
+await runtime-bound Clumsy operations inside the wrapper. Keep socket readiness
+owners with the Clumsy runtime that registered them.
+
+### Configure or reuse the inner runtime
+
+```rust
+let mut clumsy = clumsy_runtime::Runtime::builder()
+    .backend(clumsy_runtime::Backend::Poll)
+    .task_budget(64)
+    .build()?;
+let first = clumsy.nested(async { 1 }).await;
+let second = clumsy.nested(async { 2 }).await;
+assert_eq!(first + second, 3);
+# Ok::<_, std::io::Error>(())
+```
+
+The exclusive borrow prevents simultaneous sessions on the same runtime.
+`Backend::Poll` selects asynchronous file workers. `Backend::Auto` tries
+io_uring on Linux and falls back to workers at construction; `Backend::IoUring`
+requires native support. Inspect `backend()` and `fallback_reason()` on the
+runtime. A failed submitted write is not replayed on another backend.
+See [file I/O](file-io.md).
+
+## How waiting and shutdown work
+
+One lazily started helper per active nested session waits in the OS poller. It
+passes event records, timer deadlines and wake notifications across the thread
+boundary. It never polls user futures or accesses their buffers. The owner
+consumes the one-shot events and retires I/O resources. An idle session sleeps;
+it does not repeatedly wake the outer executor to check for work. Regular-file
+fallback workers remain separately bounded and carry only `Send` jobs and
+staging storage.
+
+When the root finishes, remaining Clumsy tasks are cancelled. Accepted file I/O,
+finite blocking jobs and [registered native cleanup](resources.md#runtime-owned-teardown)
+then drain **asynchronously**, so outer tasks can keep progressing. Final helper
+joins can wait for thread scheduling after accepted I/O has completed.
+
+Dropping a pending wrapper, including through an outer timeout or `select!`,
+must still preserve kernel-accessed memory. Its destructor uses a **synchronous
+safety drain**, which can wait for uninterruptible file or native device work.
+When responsive cleanup matters, signal cancellation to the inner work and continue awaiting the
+wrapper. Cancellation does not roll back writes, and an aborted task can finish
+before its submitted I/O releases its buffer.
+
+CPU kernels still run synchronously within a poll. Cooperative checkpoints allow
+other tasks to run between supported operations; they cannot preempt a running
+kernel. Large CPU operations can delay both runtimes on a shared thread. See
+[CPU cooperation](../design/async-execution.md#cpu-cooperative-checkpoints).
+
+## Finite blocking preparation
+
+Use `clumsy_runtime::run_blocking(work).await` for finite synchronous readers or
+host operations on the runtime's file-worker pool. Submission starts when
+polled in a running Clumsy session. Only owned `Send + 'static` closures and
+results cross workers. The awaiting future and local
+Tensor/device owners stay on the runtime thread. `std::io::Result<T>` reports
+runtime/admission/worker errors, including closure panics; application errors
+can remain inside `T` as a separate `Result`.
+
+These jobs share `blocking_workers` and `blocking_capacity` with file metadata
+and fallback transfers. The capacity counts queued, running and completed but
+unconsumed jobs, not arbitrary input/result bytes. Avoid a worker job that waits
+for another job in the same bounded pool.
+
+Cancellation before admission prevents execution. After admission, running
+synchronous work cannot be preempted; the result may be discarded and shutdown
+still waits for the finite job. A closure that never returns can prevent shutdown
+from finishing. Keep this contract when wrapping external parsers. The
+[dataset pipeline](../training/datasets.md#pipeline-ownership-and-cancellation)
+uses it for Parquet decoding and explicit blocking transforms.
+
+## CPU preparation on Rayon
+
+Use `clumsy_runtime::spawn_rayon(work)` for one owned CPU job. It submits
+immediately to the current Rayon pool, or the global pool outside Rayon.
+`spawn_rayon_on(&pool, work)` chooses a caller-owned pool. Neither needs a
+Clumsy runtime or a file-worker slot. Bound outstanding jobs yourself: a thread
+count is not a limit on queued bytes. The `RayonTask<T>` future wakes
+the awaiting executor and returns `Result<T, RayonError>`. Application errors can
+remain inside `T`; ordinary unwinding closure panics return `Panicked`.
+
+Owned `Send + 'static` captures/results cross this boundary. Rayon's workers do
+not inherit Clumsy's task-local or driver context. Dropping an awaiter can skip a
+queued task but cannot stop running work. Rayon owns that work independently;
+Clumsy shutdown does not join it. Await when completion is required. See the
+[Rayon task contract](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/rayon_task.rs)
+and, for ordered records and bounded prefetch, the
+[dataset guide](../training/datasets.md#pipeline-ownership-and-cancellation).
+
+### Split one operation across workers
+
+`fork_rayon(len, grain, body).await` calls `body(share, shares)` once per
+share; the body divides the data. `fork_rayon_on(&pool, ..)` selects a pool.
+The fork offers up to four shares per worker, each representing at least
+`grain` units when `len` permits. On Linux, workers prefer shares in their
+last-level cache domain, without pinning threads or guaranteeing placement.
+See [fork scheduling and memory ownership](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/rayon_fork.rs)
+and [Tensor's CPU arithmetic](../design/async-execution.md#forked-cpu-arithmetic).
+
+Unlike a `RayonTask`, **dropping a `RayonFork` waits for running shares**.
+Unstarted shares are skipped on cancellation or panic. A panic returns
+`RayonError::Panicked` after running shares finish. Keep any memory owners
+the body relies on in the same value, declared after the fork.
+
+Never drop a running fork or block on it from a worker of its own pool: the
+worker can end up waiting for itself. A fork created on a worker of its own
+pool runs before the call returns.
+
+## Tagged host messages
+
+`clumsy_runtime::tagged::TaggedEndpoint::open(stream, policy)` establishes a
+message session over a connected Clumsy TCP stream. Both peers call it before
+sending or receiving messages. `Policy::Auto` attempts optional OFI transport
+through dynamically loaded libfabric on 64-bit Linux, then agrees on framed TCP
+when OFI is unavailable. `Policy::RequireOfi` refuses that fallback;
+`Policy::TcpOnly` selects framed TCP. Inspect `transport()` and `ofi_info()`
+to distinguish a libfabric provider such as `tcp;ofi_rxm` from Clumsy's TCP
+framing.
+
+Use `send_tagged(tag, bytes)` and `recv_tagged(tag, buffer)` with owned host
+buffers and exact tags in `0..=endpoint.max_tag()`. Both return `(result, buffer)`.
+Send uses the initialized prefix. Receive returns the actual byte count; it
+doesn't shrink a previously initialized slot. See
+[direct producer uploads](transfers.md#direct-producer-uploads) for receiving into
+a registered `HostBuffer<u8>`. The endpoint belongs
+to its creating runtime; keep its operations in that runtime's session. Transport
+selection happens during setup, with no live failover or replay of an ambiguous
+send on another transport.
+
+To send a file extent and upload it on the peer, agree on the tag and byte
+count. Each side needs one free slot large enough for the entire message:
+
+```rust
+// Sender: slots is a clumsy_runtime::buf::ReadBuffers.
+let sent = endpoint.send_from(7, file.region(offset, len)?, &slots).await;
+sent.result?;
+
+// Receiver: pool is a clumsy_gpu_driver::TransferPool on buffer's stream.
+let received = endpoint.recv_into(7, len, pool.destination(buffer)).await;
+received.result?;
+let buffer = received.destination.buffer;
+```
+
+Each call transfers one message, including an empty one. A failed source read
+sends nothing. A length mismatch consumes the message without uploading it.
+`received.report.staged_bytes` counts host staging, not delivery to the device.
+On Linux, `export.mapped(&slots)` instead copies from one host slot through a
+writable DMA-BUF mapping. Close `received.destination.export` before GPU use.
+Neither route registers device memory with the network provider.
+
+## Tagged device messages
+
+To try a local device registration on 64-bit Linux, open the endpoint with
+`DeviceRegistration::Hmem` for a CUDA or ROCr device address, or
+`DeviceRegistration::DmaBuf` for a HIP export (libfabric API 1.20 or later).
+Both need a tagged `FI_HMEM` provider. The peer still sends and receives
+ordinary messages. No device pointer, file descriptor or registration key
+crosses the connection.
+
+```rust
+use clumsy_runtime::tagged::{DeviceRegistration, Policy, TaggedEndpoint};
+
+let ep = TaggedEndpoint::open_with_device_memory(stream, Policy::Auto, DeviceRegistration::Hmem).await?;
+let received = ep.recv_into(7, len, pool.destination(buffer)).await;
+received.result?;
+let reply = received.destination.buffer.slice(0..len)?;
+let sent = pool.send_device(&ep, 9, reply, Default::default()).await;
+sent.result?;
+```
+
+`Policy::RequireOfi` requires OFI transport, not device registration.
+`ep.device_registration()` indicates what the provider can try. Each nonempty
+device message synchronizes its stream before registration. If setup fails,
+`IoPolicy::Auto` can use a whole-message host slot. `IoPolicy::Staged` or
+`IoProvider::Portable` skips registration. To forbid staging, pass `IoOptions`
+with `IoPolicy::DirectRequired` to `send_device` or to the destination's
+`with_io_options`; this also rejects empty messages.
+
+Once posted, a message is never replayed. A short registered receive can
+overwrite a device prefix and still fail. Check `result` before using the
+buffer. `report.completed_bytes` counts confirmed progress and
+`report.fabric_registration` identifies the local registration, not how the
+provider moved the bytes. Neither registration nor zero `staged_bytes`
+proves hardware RDMA or a copy-free network path.
+
+## Check the integration
+
+These are contributor checks, not application startup steps. For scheduler
+timing and the runtime test suite, see [runtime verification](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/README.md#verification).
+
+### Tokio nesting
+
+The [nesting smoke tests](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/tests/tokio_nesting.rs)
+exercise a current-thread Tokio peer, local Clumsy tasks, both timer APIs,
+socket readiness, local file buffers, cancellation and runtime reuse. The
+runtime's unit tests also check that normal shutdown waits for a file job that
+a Tokio peer releases, without occupying Tokio's thread.
+
+```sh
+cargo test --locked -p clumsy-runtime --test tokio_nesting
+# Explicit native qualification on Linux; fails if io_uring is unavailable.
+cargo test --locked -p clumsy-runtime --test tokio_nesting \
+  tokio_current_thread_drives_nested_native_io_uring -- --ignored --exact
+```
+
+### Tagged host loopback checks
+
+To exercise the [two-process tensor smoke](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/remote_tensor.rs)
+on 64-bit Linux without a network card, install libfabric with TCP/RxM and run:
+
+```sh
+export FI_PROVIDER='tcp;ofi_rxm' FI_TCP_IFACE=lo
+cargo test --locked -p clumsy-tensor --test remote_tensor -- --ignored --exact ofi_cpu --nocapture
+```
+
+Set `TMPDIR` to a directory on the desired filesystem. The sender reads a
+synced file, not necessarily cold storage. To test HIP ordinal 0 with a matching
+[DATA image](../backends/hip.md) in `CLUMSY_KERNEL_IMAGES`:
+
+```sh
+CLUMSY_DEVICE_LOCK=wait cargo test --locked --release -p clumsy-tensor \
+  --no-default-features --features hip --test remote_tensor -- --ignored --exact ofi_amd --nocapture
+```
+
+Both processes require OFI on `lo`. The AMD receiver tests a staged upload and
+a CPU copy through a local DMA-BUF, then checks the device copy byte for byte.
+`HipAllocation::export_dma_buf()` returns an owned `clumsy_runtime::buf::DmaBuf`.
+It keeps the selected bytes exclusively leased across `write_from_host` calls.
+Close it before publishing the tensor. The descriptor never crosses the
+connection. Neither path requires or demonstrates hardware RDMA or GPU-direct
+networking.
+
+### Device registration on loopback
+
+The [two-process device checks](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-gpu-driver/tests/tagged_transfer.rs)
+`cuda_fabric_hmem`, `hip_fabric_hmem` and `hip_fabric_dmabuf` require the
+corresponding provider and GPU on loopback. A staged transfer cannot pass
+them. Neither set of loopback checks establishes multi-node operation.
+
+For owned-buffer lifetimes and future extensions, read the
+[runtime design](../design/runtime-and-io.md).

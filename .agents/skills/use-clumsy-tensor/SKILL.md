@@ -1,0 +1,176 @@
+---
+name: use-clumsy-tensor
+description: >-
+  Use Clumsy's public Tensor API for construction, views, mutation, devices,
+  compute operations and gradients. Use for a first Tensor workload, applying a
+  clumsy-compute operation, understanding ownership, or locating API behavior.
+---
+
+# Use the Tensor surface
+
+Use the user-selected implementation checkout and its `AGENTS.md` for scope and
+link resolution. Start with the requested API or owner below, dtype, shape/strides,
+storage aliases and execution owner. Use
+[your first tensor](../../../docs/src/getting-started/first-tensor.md) for setup
+or an initial example, [ownership and views](../../../docs/src/tensors/ownership.md)
+for aliasing or mutation, and [operations](../../../docs/src/tensors/operations.md)
+for operation selection or API behavior.
+
+## Find an existing operation
+
+1. Search the checkout's generated `clumsy_tensor` rustdoc by method name or
+   path (for example, `Tensor::clamp`). Read the signature: scalar literals
+   and Tensor operands are different interfaces. To build the searchable index,
+   run `cargo doc --locked --no-deps -p clumsy-tensor --lib` with the consumer's
+   features and open `target/doc/clumsy_tensor/index.html`.
+2. For a quick terminal lookup or stale docs, search the owning sources, e.g.
+   `rg -n -i 'clamp' clumsy-tensor/src clumsy-compute/src/ops`. Check named
+   methods **and** typed operations usable through `apply` or `map_binary`
+   before proposing a wrapper or a new kernel.
+3. If the caller tracks gradients, check the method contract and
+   [backward coverage](../../../docs/src/tensors/backward-coverage.md) for
+   the required input dtype, gradient dtype, backend and derivative order.
+   A forward method in rustdoc does not establish backward support.
+
+Use [quantized storage](../../../docs/src/tensors/quantization.md) for encoded
+tensors, [scaled FP8](../../../docs/src/tensors/scaled-fp8.md) for that
+representation, and [paged attention](../../../docs/src/tensors/paged-attention.md)
+for KV-cache behavior. Plain FP8 dtype, encoded reconstruction and cache policy are distinct;
+check each operation's derivative and capture support instead of inferring it
+from a format's storage support.
+
+For an opt-in BF16 training projection over F32 parameters, use the
+[projection autocast scope](../../../docs/src/tensors/precision-contracts.md#opt-in-bf16-projection-autocast)
+around forward and loss, not backward or the optimizer step.
+
+Native eligible GGML activation products share Tensor's `do_tuning` scope with
+F32 GEMM. Follow [packed GGML selection](../../../docs/src/kernels/packed-ggml.md)
+for complete pack/compute/reduction recipes and route-specific numerical checks.
+Keep physical F32 reconstruction, format/layout admission and cotangent fallback
+explicit. `without_tuning` bypasses enrollment; effort 0 may reuse a saved winner.
+
+## Understand the handle
+
+A `Tensor` shares initialized storage and carries a logical layout and absolute
+element offset. Its storage retains the execution owner. Numerical operations
+use an async API; metadata, views and already-local CPU reads are synchronous.
+An executable enters that API with `#[clumsy_tensor::main]` or
+`clumsy_tensor::block_on`; tests use `#[clumsy_tensor::test]`.
+Awaiting a method preserves its backend completion contract, not a guarantee
+that every operation is nonblocking.
+
+| Task | API and ownership effect |
+| --- | --- |
+| Copy borrowed CPU values | `Tensor::from_slice`; the Rust element type chooses dtype |
+| Adopt CPU values | `Tensor::from_vec`; exact capacity is adopted, spare capacity takes a copy |
+| Construct on an explicit owner | `Tensor::from_slice_on(..., &device).await` |
+| Allocate constants, identity or ranges | `Tensor::zeros::<T>`, `ones::<T>`, `full`, `eye::<T>`, `arange`; `rand`/`randn` use the thread default `Rng` (`Rng::seed_thread_default`, `Rng::thread_default`) |
+| Share a logical view | `clone`, `reshape`, `permute`, `transpose`/`t`, `unsqueeze`/`squeeze`, `flatten`, `broadcast_as`, `narrow` |
+| Join or split along an axis | `Tensor::stack`/`cat` copy into fresh storage; `split`/`chunk` return `narrow` views |
+| Pack logical order | `contiguous().await`; may reuse storage when already contiguous |
+| Obtain independent dense values | `copy().await`; preserves a supported copy adjoint |
+| Remove derivative history | `detach()`; still shares numerical storage |
+| Obtain independent writable values | `TensorMut::copy(&value).await`; detached storage |
+| Read local data | `as_slice::<T>()` returns a guard for compatible contiguous CPU values |
+| Move to another owner | `to_device(&device).await`; same owner can reuse storage |
+
+Broadcast axes can have zero strides. `view(layout, offset)` is a checked raw
+storage view using an absolute element offset; tracked raw views are rejected.
+Use semantic view methods when their derivative behavior is required.
+
+Keep a CPU read guard alive while using its slice and release it before writes
+to the same storage. GPU formatting shows metadata; explicitly transfer to CPU
+to inspect values. A cross-owner transfer preserves the backing range and view;
+`copy()` first when the transfer should contain only packed logical values.
+
+## Apply compute operations through the right adapter
+
+Inside an async workload, existing operations can be used directly:
+
+```rust
+use clumsy_compute::ops::{Add, UMul};
+use clumsy_tensor::Tensor;
+
+let x = Tensor::from_slice(&[1.0f32, 2.0], &[2])?;
+let y = x.apply(UMul(2.0f32)).await?;
+let z = x.map_binary(&y, &Add).await?;
+assert_eq!(z.as_slice::<f32>()?, &[3.0, 6.0]);
+```
+
+- `apply(op)` owns one `UnaryOp`; `map_binary(&rhs, &op)` borrows a
+  `BinaryOp`. Named methods such as `add` and `div` use the same boundary.
+- Operators `&a + &b`, `&a * 2.0f32` and `-&a` return a `Pending` future that
+  runs the named method when awaited; see
+  [operator syntax](../../../docs/src/tensors/operations.md#operator-syntax-and-scalars).
+- `mul_scalar(value)` uses the bound unary operation `UMul(value)`.
+  Its scalar is per-call configuration, with no scalar Tensor allocation.
+  Make a trainable scalar an explicit Tensor operand instead.
+- Runtime capability dispatch selects supported input/output signatures.
+  Keep dtype conversion explicit. Scalar support does not guarantee a native
+  export or differentiation; opaque tracked binary operations can be rejected.
+- Use `operation::invoke` and `TensorOperation<I,O>` when authoring a custom
+  producer with explicit inputs, saves and derivative rules. That separate
+  interface does not choose an owner or infer transfers or derivatives.
+
+Follow [trace-compute-operation](../trace-compute-operation/SKILL.md) from
+these adapters into scalar rules, traversal and kernel exports.
+Use [add-new-op](../add-new-op/SKILL.md) only when the required operation is missing.
+
+## Keep ownership and differentiation explicit
+
+Reuse or clone one `Device` execution owner; physical GPU ordinal alone does not
+identify its stream/cache. Binary operations use the left owner. Mixed-owner
+operations need explicit transfer or the existing opt-in automatic-transfer
+policy. Tensor/model values are local; do not add `Send` or `Sync` requirements
+to accommodate an executor.
+
+With `dynamic`, link a provider crate explicitly and select it through
+`Device::dynamic(name, args)`, `Device` parsing, or `from_env`. `DeviceSelector`
+describes only native CPU/CUDA/HIP discovery. Provider descriptors are cached
+once per thread; each initialization creates a distinct owner. Check the actual
+provider's operation admission before claiming support: transfers and selected
+binary/matmul/custom execution do not imply every Tensor family or derivative.
+See [dynamic backends](../../../docs/src/backends/dynamic.md).
+
+Use Tensor's `wgpu` feature to link the separate WGPU provider, or retain that
+crate explicitly beside `dynamic`. Select `wgpu(adapter=N)` and verify its
+actual capability slice: native Vulkan, or Metal on an Apple platform without MoltenVK, the unary,
+binary, selection, fused multiply-add, cast, fill, copy, full-sum and BF16 matrix-product operations its guide lists and the
+embedded family entries as kernel launches. Read the [WGPU guide](../../../docs/src/backends/wgpu.md)
+before extending it; preserve the generic Tensor resource boundary and regenerate
+shaders through the existing LLVM artifact owner. Coordinate the same physical
+GPU with an explicit shared lock path when WGPU and CUDA/HIP indices differ.
+
+Dynamic transfers keep physical format/range and logical view metadata separate,
+hold Tensor storage guards, and use owned completion staging. The byte-only
+TensorPool cache and registered host upload streams remain native facilities;
+format-aware `TensorPool::load_bytes` uploads Dynamic buffers directly. Native
+physical accounting uses fallible `device.selector()?` and `Arena::on(&device)?`
+and rejects Dynamic rather than inventing a hardware identity.
+
+Use `with_grad()` before the forward expression.
+`TensorMut` supplies writable operations, not differentiable optimizer steps.
+Its clones and `to_tensor()` still share values. Finish derivative reuse before
+mutating saved storage; there is no implicit copy-on-write or saved-value
+version repair. Follow [use-higher-order-autograd](../use-higher-order-autograd/SKILL.md)
+for products and retained graphs.
+
+## Run and locate a small example
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --release --locked -j 2 -p clumsy-tensor \
+  --no-default-features --example device
+```
+
+[device.rs](../../../clumsy-tensor/examples/device.rs) adds `[1,2,3,4]` to
+itself. If it only lists devices, check for inherited `CLUMSY_DEVICE_LIST=1`.
+Use [build-and-verify](../build-and-verify/SKILL.md) before native execution.
+
+Trace public exports in [lib.rs](../../../clumsy-tensor/src/lib.rs), then the
+actual methods in [tensor.rs](../../../clumsy-tensor/src/tensor.rs),
+[tensor_mut.rs](../../../clumsy-tensor/src/tensor_mut.rs) and
+[tensor/unary.rs](../../../clumsy-tensor/src/tensor/unary.rs).
+Read [storage.rs](../../../clumsy-tensor/src/storage.rs) for access/alias rules,
+[device.rs](../../../clumsy-tensor/src/device.rs) for execution ownership and
+[capabilities.rs](../../../clumsy-tensor/src/capabilities.rs) for dtype admission.
+Report which dtype, shape, owner and derivative mode the example actually checks.

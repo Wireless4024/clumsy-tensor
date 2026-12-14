@@ -1,0 +1,4 @@
+interface:
+  display_name: "Review a Clumsy Candidate"
+  short_description: "Prepare or audit an independent committed review"
+  default_prompt: "Use $review-candidate to audit the supplied candidate, or prepare one only when committed independent review is requested or required by repository policy."

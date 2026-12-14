@@ -1,0 +1,209 @@
+# Clumsy's Tensor
+
+Clumsy's tensor API, backed by the workspace's compute, kernel and runtime
+packages. See the [crate documentation](src/lib.rs) for the API and the
+repository's documentation for backend setup and examples.
+
+**[Guide](../docs/src/index.md)** · **[First tensor](../docs/src/getting-started/first-tensor.md)** ·
+**[Paged attention](../docs/src/tensors/paged-attention.md)** ·
+**[TurboQuant/KV formats](../docs/src/tensors/turboquant.md)** ·
+**[Environment variables](../docs/src/getting-started/environment.md)**
+
+## Run a tensor example
+
+From the workspace root, using its nightly toolchain:
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor \
+  --no-default-features --example hello_tensor
+```
+
+[`hello_tensor`](examples/hello_tensor.rs) prints `HELLO_TENSOR_PASS` after
+checking a shared view, matrix product and sum. Follow
+[your first tensor](../docs/src/getting-started/first-tensor.md) to compare a
+view with a copy. Then replace `hello_tensor` with
+[`device`](examples/device.rs) to see which device was selected, or
+[`paged_kv`](examples/paged_kv.rs) to check prefill and cached decode across
+noncontiguous pages without a model.
+
+Tensor state is thread-local. Await numerical operations, but don't assume an
+individual CPU kernel can be interrupted. Long custom loops can call
+`tensor.device().cooperate().await` between chunks **after releasing storage
+guards**. See [CPU cooperative checkpoints](../docs/src/design/async-execution.md#cpu-cooperative-checkpoints)
+for the scheduling and transfer boundaries.
+Views share backing, explicit copies own independent values, and
+device selection does not imply an automatic transfer. Native execution needs
+the backend feature and matching operation images.
+
+The optional `dynamic` feature connects separately registered providers through
+one erased device/buffer/dispatch interface. Link a provider crate explicitly,
+then use `Device::dynamic(name, args)?`, `"name(args)".parse::<Device>()?`, or
+`Device::from_env()`. Clones share one initialized owner; reopening the same
+provider creates another. Upload/readback and admitted binary, matmul, and custom
+kernel calls use ordinary Tensor guards and publication rules. Providers may
+support only selected operations. Native `DeviceSelector` discovery, byte-only
+pooling, and physical memory admission do not become dynamic capabilities.
+See [dynamic backends](../docs/src/backends/dynamic.md) and
+[device selection](../docs/src/getting-started/devices.md).
+
+The optional `wgpu` feature includes `dynamic` and links the separate
+`clumsy-wgpu-backend` provider. Select `CLUMSY_DEVICE='wgpu(adapter=0)'` for native
+Vulkan, or Metal on an Apple platform without MoltenVK, execution of the unary, binary, selection, fused
+multiply-add, cast, fill, copy, full-sum and BF16 matrix-product operations the provider publishes and of its embedded family entries as kernel
+launches. An external application can instead enable only `dynamic` and anchor
+the provider itself. See [WGPU](../docs/src/backends/wgpu.md) for the supported
+slice, exact-byte transfers and runnable example.
+
+Use `clumsy_tensor::block_on(async { ... })` at a synchronous application
+boundary. It runs the owned local runtime and returns the future's output
+unchanged, without requiring `Send` or `'static`. With `fastrace`, it adds a
+poll-scoped child/root span and probes ready GPU intervals plus flushes after
+runtime teardown, including unwind cleanup. The application installs its own
+reporter; the wrapper does not select one or read tracing environment variables.
+Use its automatic trace root for bounded work; services should retain separate
+request or batch roots so unfinished traces do not accumulate for the process lifetime.
+Inside another async executor, use `clumsy_runtime::nested(...).await` for
+cooperative execution. See the [runtime guide](../docs/src/runtime/index.md).
+
+CUDA and HIP owners default to cooperative GPU completion. Set
+`CLUMSY_GPU_COMPLETION=blocking` before construction to use native waits, or pass
+immutable options explicitly:
+
+```rust
+use clumsy_tensor::{CompletionMode, Device, DeviceOptions};
+
+let device = Device::cuda_with_options(
+    0,
+    DeviceOptions { completion: CompletionMode::Blocking },
+)?;
+```
+
+Use `Device::hip_with_options` for HIP. Explicit options bypass the
+completion environment lookup. Each owner retains its selected policy, including
+its CUDA/HIP streams; CPU ignores this GPU setting. Transfer, prefetch and loading
+APIs remain available under their normal capability features
+in both modes. File reads still use the owned runtime, and the setting does not
+change packing, native context scheduling or allocation policy. See
+[GPU completion](../docs/src/runtime/completion.md) for waiting and cleanup behavior.
+
+| Task | Documentation |
+| --- | --- |
+| Create tensors and reason about aliasing | [First tensor](../docs/src/getting-started/first-tensor.md), [ownership](../docs/src/tensors/ownership.md) |
+| Use paged attention and compressed history | [Paged attention](../docs/src/tensors/paged-attention.md), [TurboQuant/KV formats](../docs/src/tensors/turboquant.md) |
+| Quantize model weights | [Weight quantization](../docs/src/tensors/quantization.md) |
+| Take gradients, JVPs or Taylor coefficients | [Derivative transforms](../docs/src/tensors/derivative-transforms.md), [Taylor mode](../docs/src/tensors/taylor.md) |
+| Load models and bound weight residency | [Transformer loading](../docs/src/models/transformers.md), [streaming](../docs/src/models/streaming.md) |
+| Preflight additional allocations on shared GPUs | [Persistent allocation preflight](../docs/src/models/resource-preflight.md), [`memory`](src/memory.rs) |
+| Inspect host and GPU operation time | [Trace client](examples/trace_probe.rs), [profiling guide](../docs/src/development/profiling.md#fastrace-host-spans-and-gpu-durations) |
+| Tune enrolled operations or bypass tuning | [Shared autotuning](../docs/src/kernels/autotune.md), [GEMM selection](../docs/src/kernels/alu-gemm.md), [packed GGML recipes](../docs/src/kernels/packed-ggml.md) |
+| Reuse sparse activation-row samples | [Shape profiles](../docs/src/kernels/autotune.md#sparse-shape-profiles), [packed profile example](examples/packed_profile.rs) |
+| Run the complete chat service | [Inference quickstart](../clumsy-inference/README.md), [current limitations](../docs/src/inference/limitations.md) |
+| Select native execution | [CUDA](../docs/src/backends/cuda.md), [HIP](../docs/src/backends/hip.md), [environment reference](../docs/src/getting-started/environment.md) |
+| Link a provider for selected operations | [Dynamic backends](../docs/src/backends/dynamic.md), [device selection](../docs/src/getting-started/devices.md) |
+
+## Trace host work and native GPU compute
+
+Source: [trace_probe.rs](examples/trace_probe.rs). This small example checks its
+Tensor results and prints bounded timing summaries without a model download:
+
+```sh
+CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor --no-default-features \
+  --features fastrace,fast-cpu-compile --example trace_probe
+```
+
+Set `CLUMSY_TRACE_FILE` to stream every reported span to a new JSON Lines file
+while keeping the bounded summary:
+
+```sh
+CLUMSY_TRACE_FILE=./trace.jsonl CLUMSY_DEVICE=cpu \
+  cargo run --locked -p clumsy-tensor --no-default-features \
+  --features fastrace,fast-cpu-compile --example trace_probe
+
+jq -c '{name, duration_ns, properties}' ./trace.jsonl
+```
+
+The parent directory must exist and the filename must be fresh. Events, links,
+hexadecimal IDs and ordered property pairs are preserved even when summary
+capacity is full. The file covers records delivered to the reporter; collector
+or native event-pool drops still make a recording partial. Library users opt in
+with `TraceProbe::from_env` or `with_json_file`; `TraceProbe::new` performs no
+environment lookup or file I/O. See the
+[JSON Lines contract](../docs/src/development/profiling.md#stream-raw-records-to-json-lines)
+for schema, file errors and sharing considerations.
+
+With a configured CUDA/HIP backend and matching operation images, add the
+backend and `built-in` features and set `CLUMSY_DEVICE` to `cuda(0)` or `hip(0)`.
+Host spans describe inclusive operation lifetimes; native `gpu.elapsed_ns`
+properties describe device-event intervals for kernels, vendor GEMM, graph
+replay and native H2D/D2H copies. JSON's top-level `duration_ns` remains the host
+span duration. No device-clock
+alignment to host wall time is implied, and tracing adds no ordinary launch
+completion wait.
+
+File operations also emit logical `storage.*` host spans, including backend,
+byte counts and caller outcome. Exact reads keep one span across short-read
+retries. A cancelled caller does not imply cancelled physical I/O or DMA; native
+owners retain their existing completion obligations. See
+[storage tracing](../docs/src/runtime/file-io.md#storage-tracing).
+
+The `fastrace` library feature forwards instrumentation without forcing
+`fastrace/enable`; downstream applications own that choice and the reporter.
+This example's dev dependency enables collection. Its application-owned
+`TraceProbe` aggregates bounded groups. `clumsy_tensor::block_on` supplies the
+span and final ready-only probe/flush. To collect every pending device interval,
+explicitly await `profiling::drain_gpu()` inside the async block after closing
+submission guards and native capture; the wrapper adds no active GPU wait.
+An inherited outer root must still close and be flushed by its caller. See the
+[profiling guide](../docs/src/development/profiling.md#fastrace-host-spans-and-gpu-durations)
+for examples, limits, native Nsight/ROCm recipes and timing exclusions.
+Omit `fast-cpu-compile` when measuring normal CPU execution performance.
+
+## Axis selection
+
+`Dim` accepts `usize`, signed `i32`/`i64`/`isize`, or `D::Minus1`, `D::Minus2`
+and `D::Minus(n)`. `Dims` also accepts arrays, slices, vectors and tuples.
+Selections resolve against the existing `DynLayout`; negative axes count from
+the end, and out-of-range or duplicate axes are errors. Scalars have no axes.
+Fixed selections resolve to arrays, unsigned slices stay borrowed, and only
+runtime-sized signed/named selections allocate normalized indices.
+
+To follow a varying input axis through a forward, use the optional
+[capture axis analysis](../docs/src/models/capture.md#infer-declared-input-axes).
+Operation-owned shape rules preserve dimensions through supported Tensor/NN
+operations; reference-based view helpers retain explicit shape dependencies.
+Ordinary dispatch does not construct or evaluate symbolic shapes.
+
+```rust
+let rows = x.sum(-1).await?;
+let columns = x.mean_keepdim((0, clumsy_tensor::D::Minus1)).await?;
+let probabilities = x.softmax(-1).await?;
+let losses = logits.cross_entropy_unreduced(&targets, -1).await?;
+```
+
+`sum`, `mean`, `min`, and `max` remove selected axes; their `_keepdim` forms retain
+them with extent one. An empty selection `()` selects no axes; `_all` reduces
+every axis. `argmin`/`argmax` retain their selected axis as before. Softmax,
+cumulative sum, sorting, indexing, `narrow`, `cat`, `stack`, `split`, `chunk`,
+`permute`, `transpose`, `unsqueeze`, `squeeze`, `flatten` and `movedim` also
+accept axis selectors. Non-last row operations reuse the row kernels and restore
+axis order; their outputs may be strided.
+
+Shape extents are separate from axis selections. `reshape` and `_to_shape`
+reductions accept the existing `Axes` interface, including `&DynLayout`, without
+turning shape metadata into a vector. Existing last-axis convenience methods
+remain available. `cross_entropy` still means last-axis **mean** loss;
+`cross_entropy_mean(targets, dim)` and `cross_entropy_unreduced(targets, dim)`
+make the reduction explicit. Ignored targets are excluded from the mean.
+
+## License and attribution
+
+Original code is available under [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE). Selected derivative and numerical rules are adapted
+from PyTorch under its BSD-3-Clause terms, retained in
+[LICENSE-PYTORCH](LICENSE-PYTORCH). The axis-selector adaptation from Candle uses
+Apache-2.0. The source-package expression is
+`(MIT OR Apache-2.0) AND BSD-3-Clause AND Apache-2.0`.
+
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) identifies those adaptations,
+Candle inspiration and redistribution guidance.
+Dependencies and embedded device code retain their own applicable notices.

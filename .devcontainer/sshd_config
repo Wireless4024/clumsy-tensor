@@ -1,0 +1,13 @@
+Port 2222
+HostKey /var/lib/clumsy-ssh/ssh_host_ed25519_key
+AuthorizedKeysFile /run/sshd/clumsy_authorized_keys
+AllowUsers ubuntu
+PermitRootLogin no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+StrictModes yes
+UsePAM yes
+Subsystem sftp internal-sftp

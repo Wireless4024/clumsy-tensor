@@ -1,0 +1,378 @@
+//! Parse copied Hub locations without performing I/O or selecting a transport.
+use anyhow::{
+    Context,
+    Result,
+    ensure,
+};
+
+/// A model repository and the location named by a public Hugging Face URL.
+/// Paths are repository-relative; a folder and a file cannot both be present.
+/// An empty folder explicitly selects the repository root at a revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubReference {
+    pub repository: Box<str>,
+    pub revision: Option<Box<str>>,
+    pub subfolder: Option<Box<str>>,
+    pub file: Option<Box<str>>,
+}
+
+impl HubReference {
+    /// Parse a copied model repository, tree, blob or resolve URL. Ordinary Hub
+    /// IDs and local paths return `None`; other URLs fail instead of becoming
+    /// arbitrary download targets. Queries and fragments do not identify files.
+    pub fn parse_url(value: &str) -> Result<Option<Self>> {
+        let value = value.trim();
+        let Some((scheme, rest)) = value.split_once("://") else {
+            return Ok(None);
+        };
+        if scheme.is_empty()
+            || !scheme.as_bytes()[0].is_ascii_alphabetic()
+            || !scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+.-".contains(&byte))
+        {
+            return Ok(None);
+        }
+        ensure!(
+            value.len() <= 4096 && !value.chars().any(char::is_control),
+            "Hub URL must be at most 4096 bytes without control characters"
+        );
+        ensure!(
+            scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"),
+            "use an HTTPS Hugging Face model URL"
+        );
+        let (host, path) = rest
+            .split_once('/')
+            .context("Hub URL must name an owner and repository")?;
+        ensure!(
+            host.eq_ignore_ascii_case("huggingface.co") || host.eq_ignore_ascii_case("hf.co"),
+            "only huggingface.co model URLs are accepted"
+        );
+        let path = path.split(['?', '#']).next().unwrap_or_default();
+        let path = path.strip_suffix('/').unwrap_or(path);
+        let mut parts: Vec<_> = path.split('/').collect();
+        if parts.first() == Some(&"models") && parts.len() > 2 {
+            parts.remove(0);
+        } else {
+            ensure!(
+                !parts.first().is_some_and(|part| matches!(
+                    *part,
+                    "models"
+                        | "datasets"
+                        | "spaces"
+                        | "kernels"
+                        | "buckets"
+                        | "collections"
+                        | "docs"
+                        | "blog"
+                        | "settings"
+                        | "organizations"
+                        | "api"
+                )),
+                "the URL must name a model repository"
+            );
+        }
+        ensure!(
+            parts.len() >= 2 && parts.iter().all(|part| !part.is_empty()),
+            "Hub URL must name an owner and repository without empty path segments"
+        );
+        let owner = decode(parts[0])?;
+        let name = decode(parts[1])?;
+        for part in [&owner, &name] {
+            ensure!(
+                !matches!(part.as_str(), "." | "..")
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)),
+                "Hub URL must name an owner and repository"
+            );
+        }
+        let mut result = Self {
+            repository: format!("{owner}/{name}").into_boxed_str(),
+            revision: None,
+            subfolder: None,
+            file: None,
+        };
+        if parts.len() == 2 {
+            return Ok(Some(result));
+        }
+        let folder = parts[2] == "tree";
+        ensure!(
+            folder || matches!(parts[2], "blob" | "resolve" | "raw" | "blame"),
+            "use a Hub repository, tree, blob or resolve URL"
+        );
+        ensure!(parts.len() >= 4, "Hub file and folder URLs must include a revision");
+        let revision_parts = if parts[3] == "refs" && parts.get(4).is_some_and(|kind| matches!(*kind, "pr" | "convert"))
+        {
+            ensure!(parts.len() >= 6, "Hub special ref is incomplete");
+            3
+        } else {
+            1
+        };
+        let revision = decode(&parts[3..3 + revision_parts].join("/"))?;
+        valid_revision(&revision)?;
+        result.revision = Some(revision.into_boxed_str());
+        let location = decode(&parts[3 + revision_parts..].join("/"))?;
+        if !location.is_empty() {
+            valid_path(&location)?;
+        }
+        if folder {
+            result.subfolder = Some(location.into_boxed_str());
+        } else {
+            ensure!(
+                !location.is_empty(),
+                "Hub file URL must include a repository-relative filename"
+            );
+            result.file = Some(location.into_boxed_str());
+        }
+        Ok(Some(result))
+    }
+
+    /// Canonical source identity. Folder selection is carried separately.
+    pub fn source(&self) -> Box<str> {
+        match &self.file {
+            Some(file) => format!("{}/{file}", self.repository).into_boxed_str(),
+            None => self.repository.clone(),
+        }
+    }
+
+    /// Canonical completion query. A copied folder URL browses its children.
+    pub fn completion_query(&self) -> Box<str> {
+        match &self.file {
+            Some(_) => self.source(),
+            None => match self.subfolder.as_deref().filter(|path| !path.is_empty()) {
+                Some(folder) => format!("{}/{folder}/", self.repository).into_boxed_str(),
+                None => format!("{}/", self.repository).into_boxed_str(),
+            },
+        }
+    }
+
+    /// An explicit API selector may agree with the URL, but cannot silently
+    /// redirect it. Pass `None` for an inherited/default selector.
+    pub fn resolve_revision<'a>(&'a self, explicit: Option<&'a str>) -> Result<Option<&'a str>> {
+        if let Some(revision) = explicit {
+            valid_revision(revision)?;
+        }
+        if let (Some(embedded), Some(explicit)) = (self.revision.as_deref(), explicit) {
+            ensure!(embedded == explicit, "revision conflicts with the Hugging Face URL");
+        }
+        Ok(self.revision.as_deref().or(explicit))
+    }
+
+    /// Exact files clear an inherited subfolder. Explicit folders may agree
+    /// with a tree URL, but cannot redirect it or be added to a file URL.
+    pub fn resolve_subfolder<'a>(&'a self, explicit: Option<&'a str>) -> Result<Option<&'a str>> {
+        if let Some(folder) = explicit.filter(|folder| !folder.is_empty()) {
+            valid_path(folder)?;
+        }
+        let embedded = if self.file.is_some() {
+            Some("")
+        } else {
+            self.subfolder.as_deref()
+        };
+        if let (Some(embedded), Some(explicit)) = (embedded, explicit) {
+            ensure!(embedded == explicit, "subfolder conflicts with the Hugging Face URL");
+        }
+        Ok(embedded.or(explicit))
+    }
+
+    pub(super) fn apply_options(&self, options: &mut super::PretrainedOptions) -> Result<()> {
+        // This API predates optional selectors: its concrete `main` and empty
+        // subfolder are defaults. Request-facing APIs retain optional selectors
+        // and reject conflicts before reaching this lower-level boundary.
+        let revision = self.resolve_revision((options.revision != "main").then_some(options.revision.as_str()))?;
+        if let Some(revision) = revision {
+            options.revision = revision.to_owned();
+        }
+        let folder = self.resolve_subfolder((!options.subfolder.is_empty()).then_some(options.subfolder.as_str()))?;
+        if let Some(folder) = folder {
+            options.subfolder = folder.to_owned();
+        }
+        Ok(())
+    }
+}
+
+fn valid_revision(value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control),
+        "use a Hub revision of 1 to 256 bytes without control characters"
+    );
+    Ok(())
+}
+
+fn valid_path(value: &str) -> Result<()> {
+    ensure!(
+        !value.contains(['\\', '*', '?'])
+            && !value.chars().any(char::is_control)
+            && value
+                .split('/')
+                .all(|part| !part.is_empty() && !matches!(part, "." | "..")),
+        "use a relative Hub path without traversal or wildcards"
+    );
+    Ok(())
+}
+
+fn decode(value: &str) -> Result<String> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let mut input = value.bytes();
+    while let Some(byte) = input.next() {
+        if byte == b'%' {
+            let high = input.next().and_then(|digit| (digit as char).to_digit(16));
+            let low = input.next().and_then(|digit| (digit as char).to_digit(16));
+            let (Some(high), Some(low)) = (high, low) else {
+                anyhow::bail!("invalid percent encoding in Hub URL");
+            };
+            bytes.push((high * 16 + low) as u8);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).context("Hub URL path must be UTF-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_hub_urls_keep_repository_revision_and_location() {
+        for (url, repository, revision, folder, file) in [
+            (
+                "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                None,
+                None,
+                None,
+            ),
+            (
+                " https://huggingface.co/org/repo/?view=files#card ",
+                "org/repo",
+                None,
+                None,
+                None,
+            ),
+            ("https://hf.co/org/repo", "org/repo", None, None, None),
+            ("https://huggingface.co/models/org/repo", "org/repo", None, None, None),
+            (
+                "https://huggingface.co/org/repo/tree/release",
+                "org/repo",
+                Some("release"),
+                Some(""),
+                None,
+            ),
+            (
+                "https://huggingface.co/org/repo/tree/release/vae/",
+                "org/repo",
+                Some("release"),
+                Some("vae"),
+                None,
+            ),
+            (
+                "https://huggingface.co/org/repo/blob/main/Q4.gguf?download=true",
+                "org/repo",
+                Some("main"),
+                None,
+                Some("Q4.gguf"),
+            ),
+            (
+                "https://huggingface.co/org/repo/resolve/v2/weights/Q8.gguf#L1",
+                "org/repo",
+                Some("v2"),
+                None,
+                Some("weights/Q8.gguf"),
+            ),
+            (
+                "https://huggingface.co/org/repo/raw/feature%2Ftest/a%20b+%23.gguf",
+                "org/repo",
+                Some("feature/test"),
+                None,
+                Some("a b+#.gguf"),
+            ),
+            (
+                "https://huggingface.co/org/repo/blob/refs/pr/42/config.json",
+                "org/repo",
+                Some("refs/pr/42"),
+                None,
+                Some("config.json"),
+            ),
+            (
+                "https://huggingface.co/org/repo/tree/refs/convert/parquet/folder",
+                "org/repo",
+                Some("refs/convert/parquet"),
+                Some("folder"),
+                None,
+            ),
+        ] {
+            let parsed = HubReference::parse_url(url).unwrap().unwrap();
+            assert_eq!(&*parsed.repository, repository, "{url}");
+            assert_eq!(parsed.revision.as_deref(), revision, "{url}");
+            assert_eq!(parsed.subfolder.as_deref(), folder, "{url}");
+            assert_eq!(parsed.file.as_deref(), file, "{url}");
+        }
+    }
+
+    #[test]
+    fn foreign_ambiguous_and_unsafe_urls_do_not_become_model_sources() {
+        for value in [
+            "org/repo",
+            "org/repo/file.gguf",
+            "/models/model",
+            "./local",
+            "@model/vae.safetensors",
+            "/models/https://local",
+        ] {
+            assert_eq!(HubReference::parse_url(value).unwrap(), None);
+        }
+        for value in [
+            "https://example.com/org/repo",
+            "https://huggingface.co.evil/org/repo",
+            "https://user@huggingface.co/org/repo",
+            "file://huggingface.co/org/repo",
+            "https://huggingface.co/org",
+            "https://huggingface.co/datasets/org/repo",
+            "https://huggingface.co/docs/transformers",
+            "https://huggingface.co/settings/tokens",
+            "https://huggingface.co/models/search",
+            "https://huggingface.co/org/repo/commit/main",
+            "https://huggingface.co/org/repo/blob/main",
+            "https://huggingface.co/org/repo/tree/refs/pr",
+            "https://huggingface.co/org/repo/blob/main/../file",
+            "https://huggingface.co/org/repo/blob/main/%2e%2e/file",
+            "https://huggingface.co/org/repo/blob/main/a%2f..%2ffile",
+            "https://huggingface.co/org/repo/blob/main/%2ffile",
+            "https://huggingface.co/org/repo/blob/main/a//file",
+            "https://huggingface.co/org/repo/blob/main/%00file",
+            "https://huggingface.co/org/repo/blob/main/%fffile",
+            "https://huggingface.co/org/repo/blob/main/%2",
+            "https://huggingface.co/org/repo/blob/main/a%5cfile",
+            "https://huggingface.co/org/repo/blob/main/*.gguf",
+        ] {
+            assert!(HubReference::parse_url(value).is_err(), "accepted {value}");
+        }
+    }
+
+    #[test]
+    fn explicit_selectors_cannot_redirect_an_embedded_url_location() {
+        let reference = HubReference::parse_url("https://huggingface.co/org/repo/tree/release/vae")
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*reference.source(), "org/repo");
+        assert_eq!(&*reference.completion_query(), "org/repo/vae/");
+        assert_eq!(reference.resolve_revision(None).unwrap(), Some("release"));
+        assert_eq!(reference.resolve_revision(Some("release")).unwrap(), Some("release"));
+        assert!(reference.resolve_revision(Some("main")).is_err());
+        assert!(reference.resolve_subfolder(Some("transformer")).is_err());
+        let mut options = super::super::PretrainedOptions::default();
+        reference.apply_options(&mut options).unwrap();
+        assert_eq!(options.revision, "release");
+        assert_eq!(options.subfolder, "vae");
+        options.revision = "different".into();
+        assert!(reference.apply_options(&mut options).is_err());
+        let file = HubReference::parse_url("https://huggingface.co/org/repo/resolve/main/Q4.gguf")
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*file.source(), "org/repo/Q4.gguf");
+        assert_eq!(file.resolve_subfolder(None).unwrap(), Some(""));
+        assert!(file.resolve_subfolder(Some("weights")).is_err());
+    }
+}

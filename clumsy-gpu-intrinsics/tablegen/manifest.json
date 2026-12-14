@@ -1,0 +1,39 @@
+{
+  "llvm_revision": "0d261d1ca552c95a8f007e061c787ac7132fbcbc",
+  "llvm_release": "llvmorg-23.1.3",
+  "llvm_major": 23,
+  "tblgen_revision": "56a9458219902e6a6a13210a637deaa292958136",
+  "tblgen_repository": "https://github.com/mlir-rs/tblgen-rs",
+  "inputs": {
+    "IntrinsicsNVVM-23.td": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/0d261d1ca552c95a8f007e061c787ac7132fbcbc/llvm/include/llvm/IR/IntrinsicsNVVM.td",
+      "sha256": "b52e0965ea776d76905296417f5d2b6b8eea078ac2d27bb97a68cfe13b5322ba",
+      "bytes": 144022
+    },
+    "IntrinsicsAMDGPU-23.td": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/0d261d1ca552c95a8f007e061c787ac7132fbcbc/llvm/include/llvm/IR/IntrinsicsAMDGPU.td",
+      "sha256": "f2ba866a3fb5b0848525eac91b9eb6b8c7e9876f9bd69914525a41f648e77b92",
+      "bytes": 212245
+    },
+    "llvm/IR/Intrinsics.td": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/0d261d1ca552c95a8f007e061c787ac7132fbcbc/llvm/include/llvm/IR/Intrinsics.td",
+      "sha256": "b5a8d57479913bdc760451288d21f594d272bb02f9853e1959f1497def9d659c",
+      "bytes": 160903
+    },
+    "llvm/CodeGen/ValueTypes.td": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/0d261d1ca552c95a8f007e061c787ac7132fbcbc/llvm/include/llvm/CodeGen/ValueTypes.td",
+      "sha256": "de2e699e0ec80a04ffe16387bc99014ed81693f3bef578d21178cb1f3fbb7020",
+      "bytes": 20911
+    },
+    "llvm/CodeGen/SDNodeProperties.td": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/0d261d1ca552c95a8f007e061c787ac7132fbcbc/llvm/include/llvm/CodeGen/SDNodeProperties.td",
+      "sha256": "ad0f08727a4b8831bb6fc92f7c0a8c8e2cbe677d186961ab22298e7f08ae7b2f",
+      "bytes": 1453
+    },
+    "../LICENSE-LLVM": {
+      "url": "https://raw.githubusercontent.com/llvm/llvm-project/0d261d1ca552c95a8f007e061c787ac7132fbcbc/llvm/LICENSE.TXT",
+      "sha256": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee",
+      "bytes": 15141
+    }
+  }
+}

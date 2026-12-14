@@ -1,0 +1,58 @@
+[
+  {
+    "packages": {"hf-hub": "1.0.0"},
+    "revision": "dcf865adacf7cbb750038d6521deb16c670ffd42",
+    "upstream_license": "https://github.com/huggingface/hf-hub/blob/dcf865adacf7cbb750038d6521deb16c670ffd42/LICENSE",
+    "license_choice": "Apache-2.0",
+    "local_text": "LICENSE-APACHE",
+    "reason": "Published crate omits the repository license. Pinned upstream text matches the workspace canonical Apache text after whitespace normalization; no separate upstream NOTICE file."
+  },
+  {
+    "packages": {"hf-xet": "1.8.0", "xet-client": "1.8.0", "xet-core-structures": "1.8.0", "xet-data": "1.8.0", "xet-runtime": "1.8.0"},
+    "revision": "de9e3170568d1405de302a7d597f64864b17a9b0",
+    "upstream_license": "https://github.com/huggingface/xet-core/blob/de9e3170568d1405de302a7d597f64864b17a9b0/LICENSE",
+    "license_choice": "Apache-2.0",
+    "local_text": "LICENSE-APACHE",
+    "reason": "Published crates omit the repository license. Pinned upstream text is identical to the workspace canonical Apache text; no separate upstream NOTICE file."
+  },
+  {
+    "packages": {"logforth": "0.30.1"},
+    "revision": "e8c7ac6f1eb047ba381201465be2d8b698aa91fe",
+    "upstream_license": "https://github.com/fast/logforth/blob/e8c7ac6f1eb047ba381201465be2d8b698aa91fe/LICENSE",
+    "license_choice": "Apache-2.0",
+    "local_text": "LICENSE-APACHE",
+    "reason": "Published crate omits the repository license. Pinned upstream text matches the workspace canonical Apache text after whitespace normalization; no separate upstream NOTICE file."
+  },
+  {
+    "packages": {"logforth-append-file": "0.4.0"},
+    "revision": "4542ccf64fa2febd761352318c4cf18e214f028c",
+    "upstream_license": "https://github.com/fast/logforth/blob/4542ccf64fa2febd761352318c4cf18e214f028c/LICENSE",
+    "license_choice": "Apache-2.0",
+    "local_text": "LICENSE-APACHE",
+    "reason": "Published crate omits the repository license. Pinned upstream text matches the workspace canonical Apache text after whitespace normalization; no separate upstream NOTICE file."
+  },
+  {
+    "packages": {"logforth-bridge-log": "0.4.1"},
+    "revision": "7dfc00c5f7b383e85a3d54085988043832bb00a0",
+    "upstream_license": "https://github.com/fast/logforth/blob/7dfc00c5f7b383e85a3d54085988043832bb00a0/LICENSE",
+    "license_choice": "Apache-2.0",
+    "local_text": "LICENSE-APACHE",
+    "reason": "Published crate omits the repository license. Pinned upstream text matches the workspace canonical Apache text after whitespace normalization; no separate upstream NOTICE file."
+  },
+  {
+    "packages": {"logforth-core": "0.4.0", "logforth-filter-rustlog": "0.4.0"},
+    "revision": "0a7276544f76a095214ffa8933e94dd855ba58b7",
+    "upstream_license": "https://github.com/fast/logforth/blob/0a7276544f76a095214ffa8933e94dd855ba58b7/LICENSE",
+    "license_choice": "Apache-2.0",
+    "local_text": "LICENSE-APACHE",
+    "reason": "Published crates omit the repository license. Pinned upstream text matches the workspace canonical Apache text after whitespace normalization; no separate upstream NOTICE file."
+  },
+  {
+    "packages": {"logforth-layout-json": "0.4.0", "logforth-layout-text": "0.4.0"},
+    "revision": "4a1c01bc65f207020d41af568a0d148831ccf3ef",
+    "upstream_license": "https://github.com/fast/logforth/blob/4a1c01bc65f207020d41af568a0d148831ccf3ef/LICENSE",
+    "license_choice": "Apache-2.0",
+    "local_text": "LICENSE-APACHE",
+    "reason": "Published crates omit the repository license. Pinned upstream text matches the workspace canonical Apache text after whitespace normalization; no separate upstream NOTICE file."
+  }
+]

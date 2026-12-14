@@ -1,0 +1,4 @@
+interface:
+  display_name: "Run Scientific Workloads"
+  short_description: "Explore fluid, PINN, and differentiable dynamics examples"
+  default_prompt: "Use $run-scientific-workloads to choose a bounded scientific example and check its equations, derivatives, and numerical limits."

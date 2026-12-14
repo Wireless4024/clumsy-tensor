@@ -1,0 +1,27 @@
+[package]
+name = "spirv-kernel-example"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Linked LLVM shader entries that reuse existing Clumsy kernel arguments and bodies"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+clumsy-compute.workspace = true
+clumsy-kernels-data.workspace = true
+clumsy-kernels-nn.workspace = true
+clumsy-kernels-reduce.workspace = true
+clumsy-kernels-ternary = { workspace = true, features = ["kernel-fma", "kernel-where-u8", "kernel-where-u32", "dtype-f32"] }
+clumsy-kernels-unary = { workspace = true, features = ["kernel-tanh", "kernel-sigmoid", "kernel-silu", "kernel-powi", "kernel-elu", "kernel-erf", "kernel-normcdf", "dtype-f32"] }
+clumsy-kernels-binary = { workspace = true, features = ["kernel-add", "dtype-f32"] }
+
+[dev-dependencies]
+# Native family cdylibs need the host panic runtime when compiling CPU tests.
+# Author-side shader `cargo rustc --lib` builds do not enable dev-dependencies.
+clumsy-compute = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

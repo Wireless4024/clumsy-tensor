@@ -1,0 +1,8 @@
+services:
+  inference:
+    devices:
+      - /dev/kfd
+      - ${CLUMSY_RENDER_DEVICE:?select the AMD render node}
+    user: "1000:${CLUMSY_KFD_GID:?set the kfd group ID}"
+    group_add:
+      - "${CLUMSY_RENDER_GID:?set the render node group ID}"

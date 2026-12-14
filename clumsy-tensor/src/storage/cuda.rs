@@ -1,0 +1,160 @@
+//! Exact byte allocation; dtype remains in Storage. No host references to device data.
+use super::CpuAllocation;
+use crate::{
+    CudaDevice,
+    Result,
+};
+use anyhow::Context;
+use clumsy_kernels::cuda::{
+    CudaSlice,
+    UseGuard,
+};
+
+/// Exact-size CUDA bytes for external kernels. Addresses are device-only and
+/// must be used on the retained execution stream while access guards remain live.
+pub struct CudaAllocation {
+    // No duplicate byte count. Empty tensors need no CUDA allocation.
+    pub(crate) data: Option<CudaSlice<u8>>,
+    pub(crate) device: CudaDevice,
+}
+impl CudaAllocation {
+    /// Allocate uninitialized bytes. Publishing typed values requires a complete
+    /// initialization enqueued before reads; this owner itself exposes no &[u8].
+    pub fn new(bytes: usize, device: &CudaDevice) -> Result<Self> {
+        let data = if bytes == 0 {
+            None
+        } else {
+            // SAFETY: u8 accepts any written bits; this owner exposes no host view, `download` requires full prior
+            // initialization, and device access goes through `read`/`write` guards on this retained stream.
+            Some(unsafe { device.stream().alloc::<u8>(bytes) }.context("allocate CUDA tensor bytes")?)
+        };
+        Ok(Self {
+            data,
+            device: device.clone(),
+        })
+    }
+    #[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::storage::cuda::copy"))]
+    pub fn copy(bytes: &[u8], device: &CudaDevice) -> Result<Self> {
+        let data = if bytes.is_empty() {
+            None
+        } else {
+            Some(device.stream().clone_htod(bytes).context("copy tensor bytes to CUDA")?)
+        };
+        Ok(Self {
+            data,
+            device: device.clone(),
+        })
+    }
+    pub(crate) async fn copy_async(bytes: &[u8], device: &CudaDevice) -> Result<Self> {
+        let data = if bytes.is_empty() {
+            None
+        } else {
+            let copied = match device.staging_pool(bytes.len())? {
+                Some(pool) => pool.clone_htod_async(bytes).await,
+                None => device.stream().clone_htod_async(bytes).await,
+            };
+            Some(copied.context("copy tensor bytes to CUDA")?)
+        };
+        Ok(Self {
+            data,
+            device: device.clone(),
+        })
+    }
+    pub fn num_bytes(&self) -> usize {
+        self.data.as_ref().map_or(0, CudaSlice::len)
+    }
+    pub fn device(&self) -> &CudaDevice {
+        &self.device
+    }
+    /// Bind only the declared initialized read ranges, in allocation bytes.
+    /// # Safety
+    /// Every access through the returned address must stay within these ranges.
+    pub unsafe fn read_ranges(&self, ranges: &[core::ops::Range<usize>]) -> Result<(u64, UseGuard<'_>)> {
+        match &self.data {
+            Some(data) => {
+                // SAFETY: the caller confines the submitted reads to ranges;
+                // the returned guard retains this allocation through enqueue.
+                Ok(unsafe { data.device_ptr_ranges(self.device.stream(), clumsy_runtime::buf::Access::Read, ranges)? })
+            }
+            None => {
+                anyhow::ensure!(
+                    ranges.iter().all(|r| r.start == 0 && r.end == 0),
+                    "range outside empty allocation"
+                );
+                Ok((0, UseGuard::empty()))
+            }
+        }
+    }
+    /// Bind only the declared writable ranges, in allocation bytes.
+    /// # Safety
+    /// Every read or write through the returned address must stay within these ranges.
+    pub unsafe fn write_ranges(&mut self, ranges: &[core::ops::Range<usize>]) -> Result<(u64, UseGuard<'_>)> {
+        match &self.data {
+            Some(data) => {
+                Ok(
+                    // SAFETY: the caller confines the submitted writes to ranges;
+                    // the returned guard retains this allocation through enqueue.
+                    unsafe {
+                        data.device_ptr_ranges(self.device.stream(), clumsy_runtime::buf::Access::Write, ranges)?
+                    },
+                )
+            }
+            None => {
+                anyhow::ensure!(
+                    ranges.iter().all(|r| r.start == 0 && r.end == 0),
+                    "range outside empty allocation"
+                );
+                Ok((0, UseGuard::empty()))
+            }
+        }
+    }
+    /// Keep the returned guard until all reads using this address are enqueued.
+    /// Empty allocations return a null address and a no-op guard; do not dereference.
+    pub fn read(&self) -> (u64, UseGuard<'_>) {
+        match &self.data {
+            Some(data) => data
+                .device_ptr(self.device.stream())
+                .expect("allocation retains its stream"),
+            None => (0, UseGuard::empty()),
+        }
+    }
+    /// Keep the returned guard until all writes using this address are enqueued.
+    /// Retains the allocation through enqueue; freeing remains stream-ordered.
+    pub fn write(&mut self) -> (u64, UseGuard<'_>) {
+        match &mut self.data {
+            Some(data) => data
+                .device_ptr_mut(self.device.stream())
+                .expect("allocation retains its stream"),
+            None => (0, UseGuard::empty()),
+        }
+    }
+    /// # Safety
+    /// The full byte extent must have a successfully enqueued initialization.
+    /// All safe callers read published, immutable Storage on its owning stream.
+    pub async unsafe fn download(&self) -> Result<CpuAllocation> {
+        let work = async {
+            super::download_native(
+                self.data.as_ref(),
+                self.device.stream(),
+                self.device.staging_pool(self.num_bytes())?,
+            )
+            .await
+            .context("copy tensor bytes from CUDA")
+        };
+        // Instrument the future directly to preserve the unsafe async signature.
+        #[cfg(feature = "fastrace")]
+        let work = fastrace::future::FutureExt::in_span(
+            work,
+            fastrace::Span::enter_with_local_parent("clumsy_tensor::storage::cuda::download"),
+        );
+        work.await
+    }
+}
+impl core::fmt::Debug for CudaAllocation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CudaAllocation")
+            .field("bytes", &self.num_bytes())
+            .field("device", &self.device)
+            .finish()
+    }
+}

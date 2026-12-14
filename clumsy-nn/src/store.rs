@@ -1,0 +1,630 @@
+//! Canonical named state. Lookups share handles; updates never replace live parameters.
+use crate::{
+    DType,
+    DTypeCapabilities,
+    Initialization,
+    NamedVar,
+    ParameterPolicy,
+    Parameters,
+    Request,
+    Result,
+    Tensor,
+    TensorMut,
+};
+use anyhow::{
+    Context,
+    bail,
+    ensure,
+};
+use serde::{
+    Deserialize,
+    Serialize,
+};
+use std::{
+    cell::{
+        Ref,
+        RefCell,
+    },
+    collections::BTreeMap,
+    rc::Rc,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Parameter,
+    Buffer,
+    Constant,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StateInfo {
+    pub name: Rc<str>,
+    pub role: Role,
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<clumsy_tensor::QuantizedFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ParameterPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient_dtype: Option<DType>,
+}
+impl StateInfo {
+    pub(crate) fn validate_gradient(&self) -> Result<()> {
+        if let Some(dtype) = self.gradient_dtype {
+            ensure!(
+                self.role == Role::Parameter,
+                "only parameters have gradient declarations: {}",
+                self.name
+            );
+            let supported = if self.encoding.is_some() {
+                matches!(dtype, DType::BF16 | DType::F32)
+            } else {
+                self.dtype.supports_gradient_dtype(dtype)
+            };
+            ensure!(
+                supported,
+                "unsupported gradient declaration for {}: {:?}",
+                self.name,
+                dtype
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Entry {
+    Parameter(TensorMut),
+    Buffer(TensorMut),
+    Constant(Tensor),
+    EncodedParameter(Tensor),
+}
+impl Entry {
+    pub(crate) fn tensor(&self) -> &Tensor {
+        match self {
+            Self::Parameter(value) | Self::Buffer(value) => value.as_tensor(),
+            Self::Constant(value) | Self::EncodedParameter(value) => value,
+        }
+    }
+    pub(crate) fn role(&self) -> Role {
+        match self {
+            Self::Parameter(_) | Self::EncodedParameter(_) => Role::Parameter,
+            Self::Buffer(_) => Role::Buffer,
+            Self::Constant(_) => Role::Constant,
+        }
+    }
+    fn mutable(&self) -> Result<TensorMut> {
+        match self {
+            Self::Parameter(value) | Self::Buffer(value) => Ok(value.clone()),
+            Self::Constant(_) => bail!("constant state is not mutable"),
+            Self::EncodedParameter(_) => {
+                bail!("encoded parameters have no mutable optimizer owner; no packed-weight update is implemented")
+            }
+        }
+    }
+}
+/// Alternate tensor names mapped directly to the canonical entry's shared name.
+pub type StateAliases = BTreeMap<Rc<str>, Rc<str>>;
+
+#[derive(Clone, Default, Debug)]
+struct State {
+    entries: BTreeMap<Rc<str>, Entry>,
+    policies: BTreeMap<Rc<str>, ParameterPolicy>,
+    gradients: BTreeMap<Rc<str>, DType>,
+    aliases: StateAliases,
+    metadata: BTreeMap<String, Rc<str>>,
+    archive_metadata: crate::ArchiveMetadata,
+}
+
+/// Names are consulted during construction, not during the model's forward loop.
+/// Cloning shares state; an alias names the same canonical parameter, never a copy.
+/// Checkpoint-loaded handles reject initialization on missing names. Existing
+/// values remain mutable; explicit insertion is not an initialization fallback.
+#[derive(Clone, Debug, Default)]
+pub struct VarStore {
+    state: Rc<RefCell<State>>,
+    track_gradients: bool,
+    lookup_only: bool,
+    groups: crate::ResidencyGroups,
+}
+impl VarStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Share existing value handles while copying their name and metadata maps.
+    /// Reconstructed modules declare their own independent residency groups.
+    pub(crate) fn clone_registry(&self) -> Result<Self> {
+        let state = self
+            .state
+            .try_borrow()
+            .context("named state is mutably borrowed")?
+            .clone();
+        Ok(Self {
+            state: Rc::new(RefCell::new(state)),
+            track_gradients: self.track_gradients,
+            lookup_only: self.lookup_only,
+            groups: crate::ResidencyGroups::new(),
+        })
+    }
+    pub(crate) fn into_existing(mut self) -> Self {
+        self.lookup_only = true;
+        self
+    }
+    pub fn for_training() -> Result<Self> {
+        Ok(Self {
+            track_gradients: true,
+            ..Self::default()
+        })
+    }
+    /// Default tracking for newly inserted parameters; selective loading may
+    /// retain untracked base parameters in a training-capable store.
+    pub fn tracks_gradients(&self) -> bool {
+        self.track_gradients
+    }
+    pub fn len(&self) -> usize {
+        self.state.borrow().entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn get(&self, name: &str) -> Result<Tensor> {
+        Ok(self.entry(name)?.tensor().clone())
+    }
+    pub fn get_mutable(&self, name: &str) -> Result<TensorMut> {
+        self.entry(name)?.mutable().with_context(|| format!("state {name}"))
+    }
+    pub fn contains(&self, name: &str) -> Result<bool> {
+        Ok(self.lookup(name)?.is_some())
+    }
+    pub async fn set(&self, name: &str, value: &Tensor) -> Result<()> {
+        self.get_mutable(name)?
+            .set(value)
+            .await
+            .with_context(|| format!("restore {name}"))
+    }
+
+    pub fn insert_parameter(&self, name: &str, value: TensorMut) -> Result<Tensor> {
+        self.insert_mutable(name.into(), value, Role::Parameter)
+    }
+    /// A first-class parameter with immutable encoded storage. It retains its
+    /// parameter role/aliases, but is excluded from mutable optimizer enumeration.
+    /// A training store can retain an explicitly tracked logical-weight leaf;
+    /// untracked encoded weights stay frozen even in a training store.
+    pub fn insert_quantized_parameter(&self, name: &str, value: Tensor) -> Result<Tensor> {
+        ensure!(value.is_quantized(), "expected an encoded weight");
+        ensure!(
+            self.track_gradients || !value.requires_grad(),
+            "tracked encoded weights require a training store"
+        );
+        self.insert(name.into(), Entry::EncodedParameter(value))
+    }
+    pub fn insert_buffer(&self, name: &str, value: TensorMut) -> Result<Tensor> {
+        self.insert_mutable(name.into(), value, Role::Buffer)
+    }
+    pub fn insert_constant(&self, name: &str, value: Tensor) -> Result<Tensor> {
+        self.insert_named_constant(name.into(), value)
+    }
+    pub(crate) fn insert_named_constant(&self, name: Rc<str>, value: Tensor) -> Result<Tensor> {
+        ensure!(
+            !value.requires_grad(),
+            "a constant must be explicitly detached before registration"
+        );
+        self.insert(name, Entry::Constant(value))
+    }
+    fn insert_mutable(&self, name: Rc<str>, value: TensorMut, role: Role) -> Result<Tensor> {
+        let value = if role == Role::Parameter && self.track_gradients {
+            value.with_grad()?
+        } else {
+            value
+        };
+        ensure!(
+            (role == Role::Parameter && self.track_gradients) || !value.requires_grad(),
+            "untracked state cannot retain a tracked value"
+        );
+        let entry = match role {
+            Role::Parameter => Entry::Parameter(value),
+            Role::Buffer => Entry::Buffer(value),
+            Role::Constant => bail!("use insert_constant"),
+        };
+        self.insert(name, entry)
+    }
+    fn insert(&self, name: Rc<str>, value: Entry) -> Result<Tensor> {
+        let gradient = value.tensor().gradient_spec().map(|spec| spec.dtype());
+        self.insert_declared(name, value, gradient, None)
+    }
+    /// Reconstruct the declaration independently of tracking. A saved None must
+    /// stay None even when training creates a default-gradient leaf.
+    pub(crate) fn insert_state(&self, info: &StateInfo, value: Entry, tracked: bool) -> Result<Tensor> {
+        info.validate_gradient()?;
+        ensure!(
+            value.role() == info.role
+                && value.tensor().dtype() == info.dtype
+                && value.tensor().layout().dims().eq(info.shape.iter().copied())
+                && value.tensor().quantization() == info.encoding,
+            "state descriptor mismatch for {}",
+            info.name
+        );
+        if let Some(policy) = &info.policy {
+            ensure!(info.role == Role::Parameter, "only parameters have policies");
+            policy.validate(&info.shape)?;
+        }
+        ensure!(
+            !tracked || (self.track_gradients && info.role == Role::Parameter),
+            "tracked state requires a training parameter"
+        );
+        let value = if tracked {
+            match value {
+                Entry::Parameter(value) => Entry::Parameter(match info.gradient_dtype {
+                    Some(dtype) => value.with_grad_dtype(dtype)?,
+                    None => value.with_grad()?,
+                }),
+                Entry::EncodedParameter(value) => Entry::EncodedParameter(match info.gradient_dtype {
+                    Some(dtype) => value.with_grad_dtype(dtype)?,
+                    None => value.with_grad()?,
+                }),
+                _ => bail!("read-only state cannot become a mutable training parameter"),
+            }
+        } else {
+            value
+        };
+        ensure!(
+            tracked || !value.tensor().requires_grad(),
+            "untracked reconstruction cannot retain a tracked value"
+        );
+        self.insert_declared(info.name.clone(), value, info.gradient_dtype, info.policy.clone())
+    }
+    fn insert_declared(
+        &self,
+        name: Rc<str>,
+        value: Entry,
+        gradient: Option<DType>,
+        policy: Option<ParameterPolicy>,
+    ) -> Result<Tensor> {
+        valid_name(&name)?;
+        let mut state = self.state.try_borrow_mut().context("named state is borrowed")?;
+        ensure!(
+            !state.entries.contains_key(&name) && !state.aliases.contains_key(&name),
+            "state {name} already exists"
+        );
+        ensure!(
+            !state
+                .entries
+                .values()
+                .any(|old| (old.role() != Role::Constant || value.role() != Role::Constant)
+                    && old.tensor().shares_storage(value.tensor())),
+            "shared mutable state must use an explicit name alias"
+        );
+        clumsy_tensor::capture::name_state(name.clone(), value.tensor())?;
+        let result = value.tensor().clone();
+        if let Some(gradient) = gradient {
+            state.gradients.insert(name.clone(), gradient);
+        }
+        if let Some(policy) = policy {
+            state.policies.insert(name.clone(), policy);
+        }
+        state.entries.insert(name, value);
+        Ok(result)
+    }
+    /// Give an existing canonical entry another name. Alias chains are flattened.
+    pub fn alias(&self, name: impl Into<Rc<str>>, target: &str) -> Result<()> {
+        let name = name.into();
+        valid_name(&name)?;
+        let mut state = self.state.try_borrow_mut().context("named state is borrowed")?;
+        ensure!(
+            !state.entries.contains_key(&name) && !state.aliases.contains_key(&name),
+            "state {name} already exists"
+        );
+        let target = state
+            .aliases
+            .get(target)
+            .or_else(|| state.entries.get_key_value(target).map(|(k, _)| k))
+            .with_context(|| format!("unknown alias target {target}"))?
+            .clone();
+        state.aliases.insert(name, target);
+        Ok(())
+    }
+    pub fn aliases(&self) -> StateAliases {
+        self.state.borrow().aliases.clone()
+    }
+    /// Completed constructor declarations, independent of current resident owners.
+    pub fn residency_groups(&self) -> Result<Vec<crate::ResidencyGroup>> {
+        let mut groups = self.groups.snapshot()?;
+        crate::groups::validate_groups(&mut groups, &self.info())?;
+        Ok(groups)
+    }
+    pub(crate) fn canonical_name(&self, name: &str) -> Result<Rc<str>> {
+        let state = self.state.try_borrow().context("named state is mutably borrowed")?;
+        let canonical = state.aliases.get(name).map_or(name, AsRef::as_ref);
+        state
+            .entries
+            .get_key_value(canonical)
+            .map(|(name, _)| name.clone())
+            .with_context(|| format!("unknown state {name}"))
+    }
+    /// Canonical mutable parameters only; encoded weights are excluded.
+    /// Aliases cannot make an optimizer update twice.
+    pub fn parameters(&self) -> Parameters {
+        let state = self.state.borrow();
+        let values = state
+            .entries
+            .iter()
+            .filter_map(|(name, value)| match value {
+                Entry::Parameter(value) => Some(NamedVar::new(
+                    name.clone(),
+                    value.clone(),
+                    state.policies.get(name).cloned().unwrap_or_default(),
+                    state.gradients.get(name).copied(),
+                )),
+                _ => None,
+            })
+            .collect();
+        Parameters::from_store(values, state.aliases.clone())
+    }
+    pub fn named_parameter(&self, name: &str) -> Result<NamedVar> {
+        let state = self.state.try_borrow().context("named state is mutably borrowed")?;
+        let canonical = state.aliases.get(name).map_or(name, AsRef::as_ref);
+        let (name, entry) = state
+            .entries
+            .get_key_value(canonical)
+            .with_context(|| format!("unknown parameter {name}"))?;
+        let Entry::Parameter(value) = entry else {
+            bail!("state {name} is not a mutable parameter")
+        };
+        Ok(NamedVar::new(
+            name.clone(),
+            value.clone(),
+            state.policies.get(name).cloned().unwrap_or_default(),
+            state.gradients.get(name).copied(),
+        ))
+    }
+    /// A raw parameter may acquire a declaration once; conflicting declarations
+    /// are errors on both fresh and loaded lookup paths, including aliases.
+    pub fn declare_parameter_policy(&self, name: &str, policy: ParameterPolicy) -> Result<()> {
+        let mut state = self.state.try_borrow_mut().context("named state is borrowed")?;
+        let canonical = state.aliases.get(name).map_or(name, AsRef::as_ref);
+        let (name, entry) = state
+            .entries
+            .get_key_value(canonical)
+            .with_context(|| format!("unknown parameter {name}"))?;
+        ensure!(entry.role() == Role::Parameter, "policy requires a parameter: {name}");
+        policy.validate(&entry.tensor().layout().dims().collect::<Vec<_>>())?;
+        ensure!(
+            state.policies.get(name).is_none_or(|old| *old == policy),
+            "conflicting parameter policy for {name}"
+        );
+        let name = name.clone();
+        state.policies.insert(name, policy);
+        Ok(())
+    }
+    pub fn info(&self) -> Vec<StateInfo> {
+        let state = self.state.borrow();
+        state
+            .entries
+            .iter()
+            .map(|(name, value)| StateInfo {
+                name: name.clone(),
+                role: value.role(),
+                dtype: value.tensor().dtype(),
+                encoding: value.tensor().quantization(),
+                shape: value.tensor().layout().dims().collect(),
+                policy: state.policies.get(name).cloned(),
+                gradient_dtype: state.gradients.get(name).copied(),
+            })
+            .collect()
+    }
+    /// Borrow metadata without copying its map or strings. Release the guard
+    /// before writes; clone an Rc value when it must outlive this short borrow.
+    pub fn metadata(&self) -> Ref<'_, BTreeMap<String, Rc<str>>> {
+        Ref::map(self.state.borrow(), |state| &state.metadata)
+    }
+    pub fn get_metadata(&self, key: &str) -> Option<Ref<'_, Rc<str>>> {
+        Ref::filter_map(self.state.borrow(), |state| state.metadata.get(key)).ok()
+    }
+    pub fn put_metadata(&self, key: impl Into<String>, value: impl Into<String>) -> Result<()> {
+        let key = key.into();
+        let value: String = value.into();
+        self.state
+            .try_borrow_mut()
+            .context("named state is borrowed")?
+            .metadata
+            .insert(key, Rc::from(value));
+        Ok(())
+    }
+    pub(crate) fn check_writable(&self) -> Result<()> {
+        drop(self.state.try_borrow_mut().context("named state is borrowed")?);
+        Ok(())
+    }
+    /// Source conventions and typed documents retained independently of opaque host state.
+    pub fn archive_metadata(&self) -> Ref<'_, crate::ArchiveMetadata> {
+        Ref::map(self.state.borrow(), |state| &state.archive_metadata)
+    }
+    /// Add a new typed document to native state and model snapshots. Unlike
+    /// `put_metadata`, this retains numeric widths and rejects overrides.
+    pub fn attach_typed_metadata(&self, name: &str, value: crate::MetadataValue) -> Result<()> {
+        let mut state = self.state.try_borrow_mut().context("named state is borrowed")?;
+        let State {
+            metadata,
+            archive_metadata,
+            ..
+        } = &mut *state;
+        Ok(archive_metadata.attach_typed(name, value, metadata)?)
+    }
+    pub(crate) fn restore_metadata(
+        &self,
+        metadata: BTreeMap<String, Rc<str>>,
+        archive: &crate::ArchiveMetadata,
+    ) -> Result<()> {
+        let mut state = self.state.try_borrow_mut().context("named state is borrowed")?;
+        state.metadata = metadata;
+        state.archive_metadata = archive.clone();
+        Ok(())
+    }
+
+    pub async fn get_or_init(&self, request: &Request<'_>, init: Initialization<'_>) -> Result<Tensor> {
+        self.get_or_init_with(request, async || {
+            init.recipe
+                .tensor(request.shape, request.dtype, request.device, init.rng)
+                .await
+        })
+        .await
+    }
+    /// Call user initialization only on a miss and outside the registry borrow.
+    /// A conflicting reentrant insertion is an error, never silently replaced.
+    pub async fn get_or_init_with(
+        &self,
+        request: &Request<'_>,
+        init: impl AsyncFnOnce() -> Result<TensorMut>,
+    ) -> Result<Tensor> {
+        valid_name(request.name)?;
+        validate_policy(request)?;
+        if let Some(entry) = self.lookup(request.name)? {
+            ensure!(entry.role() == request.role, "state role mismatch for {}", request.name);
+            validate(entry.tensor(), request)?;
+            if let Some(policy) = &request.policy {
+                self.declare_parameter_policy(request.name, policy.clone())?;
+            }
+            return Ok(entry.tensor().clone());
+        }
+        ensure!(!self.lookup_only, "missing checkpoint value {}", request.name);
+        ensure!(
+            request.role != Role::Constant,
+            "constant lookup cannot initialize a missing value"
+        );
+        let value = init().await.with_context(|| format!("initialize {}", request.name))?;
+        self.insert_requested(request.name.into(), value, request)
+    }
+    pub(crate) fn insert_requested(&self, name: Rc<str>, value: TensorMut, request: &Request<'_>) -> Result<Tensor> {
+        validate(value.as_tensor(), request)?;
+        let value = self.insert_mutable(name, value, request.role)?;
+        if let Some(policy) = &request.policy {
+            self.declare_parameter_policy(request.name, policy.clone())?;
+        }
+        Ok(value)
+    }
+    pub(crate) fn entries(&self) -> Vec<(Rc<str>, Entry)> {
+        self.state
+            .borrow()
+            .entries
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+    fn lookup(&self, name: &str) -> Result<Option<Entry>> {
+        let state = self.state.try_borrow().context("named state is mutably borrowed")?;
+        let canonical = state.aliases.get(name).map_or(name, AsRef::as_ref);
+        Ok(state.entries.get(canonical).cloned())
+    }
+    fn entry(&self, name: &str) -> Result<Entry> {
+        self.lookup(name)?.with_context(|| format!("unknown state {name}"))
+    }
+}
+
+pub(crate) fn valid_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty() && name != "__metadata__",
+        "invalid state name {name:?}"
+    );
+    Ok(())
+}
+pub(crate) fn validate_policy(request: &Request<'_>) -> Result<()> {
+    if let Some(policy) = &request.policy {
+        ensure!(
+            request.role == Role::Parameter,
+            "only parameters have optimizer policies"
+        );
+        policy.validate(request.shape)?;
+    }
+    Ok(())
+}
+pub(crate) fn validate(value: &Tensor, request: &Request<'_>) -> Result<()> {
+    ensure!(
+        value.layout().dims().eq(request.shape.iter().copied()),
+        "shape mismatch for {}",
+        request.name
+    );
+    ensure!(
+        value.dtype() == request.dtype,
+        "dtype mismatch for {}: {:?} versus {:?}",
+        request.name,
+        value.dtype(),
+        request.dtype
+    );
+    ensure!(
+        value.device().same_device(&request.device.as_ref()),
+        "execution owner mismatch for {}",
+        request.name
+    );
+    Ok(())
+}
+
+impl crate::Backend for VarStore {
+    fn weight_bindings(&self) -> Rc<crate::StateAliases> {
+        self.archive_metadata().bindings.clone()
+    }
+    fn group_registry(&self) -> crate::ResidencyGroups {
+        self.groups.clone()
+    }
+    fn group_member(&self, name: &str) -> Result<Option<Rc<str>>> {
+        let canonical = self.canonical_name(name)?;
+        Ok((self.entry(&canonical)?.role() != Role::Buffer).then_some(canonical))
+    }
+    fn allows_initialization(&self) -> bool {
+        !self.lookup_only
+    }
+    async fn get(&self, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<Tensor> {
+        if let Some(init) = init.filter(|_| !self.lookup_only) {
+            return self.get_or_init(request, init).await;
+        }
+        validate_policy(request)?;
+        let entry = self.entry(request.name)?;
+        ensure!(entry.role() == request.role, "state role mismatch for {}", request.name);
+        validate(entry.tensor(), request)?;
+        if let Some(policy) = &request.policy {
+            self.declare_parameter_policy(request.name, policy.clone())?;
+        }
+        Ok(entry.tensor().clone())
+    }
+    async fn get_existing(&self, name: &str) -> Result<Tensor> {
+        self.get(name)
+    }
+    async fn get_mutable(&self, request: &Request<'_>, init: Option<Initialization<'_>>) -> Result<TensorMut> {
+        crate::Backend::get(self, request, init).await?;
+        self.get_mutable(request.name)
+    }
+    fn contains(&self, name: &str) -> Result<bool> {
+        self.contains(name)
+    }
+    fn get_metadata(&self, key: &str) -> Result<Option<Rc<str>>> {
+        Ok(self
+            .state
+            .try_borrow()
+            .context("named state is mutably borrowed")?
+            .metadata
+            .get(key)
+            .cloned())
+    }
+    fn set_metadata(&self, key: &str, value: String) -> Result<()> {
+        self.put_metadata(key, value)
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    #[clumsy_compute_macros::test]
+    async fn a_named_weight_does_not_retain_its_registry() -> Result<()> {
+        let store = VarStore::new();
+        let weak = Rc::downgrade(&store.state);
+        let vb = crate::VarBuilder::from_store(store, DType::F32, crate::Device::Cpu);
+        let weight = vb.get_with_hints(&[], "gain", crate::Init::Const(3f32.into())).await?;
+        vb.get(&[257], "unused").await?;
+        drop(vb);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(clumsy_tensor::capture::state_name(&weight), Some("gain"));
+        assert_eq!(weight.as_slice::<f32>()?, [3.]);
+        Ok(())
+    }
+}

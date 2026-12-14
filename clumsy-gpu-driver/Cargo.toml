@@ -1,0 +1,49 @@
+[package]
+name = "clumsy-gpu-driver"
+version.workspace = true
+edition.workspace = true
+# AMD-derived interface declarations retain their MIT source notices.
+license = "(MIT OR Apache-2.0) AND MIT"
+publish.workspace = true
+description = "Local CUDA/HIP resource ownership over selected or header-generated native APIs"
+links = "clumsy_gpu_driver"
+
+[features]
+default = []
+# Optional sampled host spans and ready-only GPU event durations. Applications
+# choose fastrace/enable; a library must not activate the global collector.
+fastrace = ["dep:fastrace", "clumsy-runtime/fastrace"]
+profiling = ["dep:cc"]
+hip = ["dep:libloading"]
+cuda = ["dep:libloading"]
+# Regenerate the checked-in native ABI from installed SDK headers. No downloads.
+vendor-header = ["dep:bindgen"]
+# Acquire matching vendor-owned headers and runtimes; independent of bindgen.
+vendor-library = ["dep:clumsy-vendor"]
+# The cuBLASLt declarations are not checked in: every build generates them
+# from the `cublasLt.h` of the installed or managed SDK.
+cublaslt = ["cuda", "dep:bindgen"]
+hipblaslt = ["hip"]
+
+[dependencies]
+clumsy-runtime.workspace = true
+clumsy-compute.workspace = true
+thiserror.workspace = true
+libloading = { workspace = true, optional = true }
+fastrace = { workspace = true, optional = true }
+
+[dev-dependencies]
+clumsy-simd = { workspace = true, features = ["std"] }
+futures-util = { workspace = true, features = ["std"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[build-dependencies]
+clumsy-vendor = { workspace = true, optional = true }
+cc = { workspace = true, optional = true }
+bindgen = { workspace = true, features = ["runtime"], optional = true }
+
+[lints]
+workspace = true

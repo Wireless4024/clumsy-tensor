@@ -1,0 +1,165 @@
+# Repository Agent Instructions
+
+Work only in the checkout and on the branch assigned by the user. Confirm the root with
+`git rev-parse --show-toplevel` and the branch and working tree with `git status -sb`.
+Keep inspections, edits, Git operations, builds, tests, cleanup and delegated reviews inside
+that checkout. If work requires another checkout or branch, ask before accessing it unless
+the user has explicitly authorized that operation.
+
+**Pause on concurrent work.** If another person, agent or job is working in the same checkout,
+or if files, the index or HEAD change unexpectedly, stop. Leave the work intact, report what
+you observed and wait for the user to confirm who should proceed. Do not switch to a sibling
+checkout, merge changes or clean up to work around the overlap.
+
+Read implementation facts and repo instructions from the assigned checkout.
+Resolve shared skill links from `<checkout>/.agents/skills/<name>/SKILL.md`, not the symlink target.
+
+## Use focused skills
+
+Load the [skills](docs/src/development/ai-skills.md) that fit the task.
+
+| Task | Skill |
+| --- | --- |
+| Find a component or first example | [learn-clumsy](.agents/skills/learn-clumsy/SKILL.md) |
+| Choose checks, rebuild images or clean caches | [build-and-verify](.agents/skills/build-and-verify/SKILL.md) |
+| Port or optimize a kernel; investigate parity | [optimize-kernel](.agents/skills/optimize-kernel/SKILL.md) |
+| Reuse third-party material | [reuse-third-party-code](.agents/skills/reuse-third-party-code/SKILL.md) |
+| Prepare or audit a committed candidate | [review-candidate](.agents/skills/review-candidate/SKILL.md) |
+
+Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution and licensing rules.
+
+## Working rules
+
+- **Use the shortest check that can decide the next edit.** Start with the recorded failure if it still applies; reproduce it only when evidence is missing or stale. Test one suspected cause at its owner. Stop that experiment when the check disproves it; do not run the rest of the suite.
+  Reuse passing results while the relevant code, inputs, build settings and loaded artifact are unchanged. Widen a check only to another path the change itself reaches. Acceptance is the [pre-commit run](#candidate-review-commits-and-independent-context), not a broader one.
+- **Implement the agreed scope.** Follow the operator’s request, the approved plan and documented commitments. Existing code, tests and review findings are evidence, not authority to add requirements.
+  Fix concrete correctness or safety defects. Don’t redesign for a hypothetical caller or turn a reviewer’s proposed stronger guarantee into an acceptance gate.
+  Keep approved numerical contracts. Fix stale assertions and docs when intended behavior changes.
+- **No backward compatibility before 1.0.** When replacing an API, update its in-tree callers and remove the old API in the same change. Do not retain aliases, deprecated wrappers or fallback paths to keep the old API working.
+- **Match owned storage to its lifetime.** Store uniquely owned strings and sequences whose length is fixed at runtime as `Box<str>` and `Box<[T]>`. Build with `String` or `Vec<T>` while the length changes. When multiple owners retain the same local string, carry one `Rc<str>` downstream and clone the handle, not the text. Borrow `&str` or `&[T]` for readers that need no ownership.
+- **Share CPU/CUDA/HIP algorithms.** Put backend differences behind memory and execution adapters.
+  Exercise the shared path on CPU. Verify the loaded artifact contains the change. Report failures and untested native paths; compilation is not execution.
+- **Build kernel images in parallel.** A serial kernel build is forbidden. When a check needs more than one kernel image, build them concurrently; never one family or backend after another. There is no exception.
+  A builder may queue calls it cannot run together; start them together anyway.
+- **Inherit Cargo dependencies.** Set versions and sources in the root `Cargo.toml` under `[workspace.dependencies]`.
+  Require the lowest acceptable release: the oldest known to work, or the first with a needed fix. Pin with `=` only where another release would be wrong, and give the reason beside it.
+  Members use `workspace = true`, including for build, dev and target-specific dependencies. Set consumer features and optionality locally.
+  Inherit a separate workspace alias with the full spec for each distinct artifact/target configuration. Keep host-library dependencies separate.
+- **Bound searches.** Use `rg` in the checkout or a known dependency path. Do not recursively scan system, home or mount roots.
+
+## Durable comments and documentation
+
+Explain each contract once, beside the code that enforces it. Document rationale and safety, not task or PR history.
+Replace stale explanations. Preserve license and provenance notices. Relevant issue links are fine.
+
+Use READMEs and the book for the user journey, a short working example and limits that affect users' decisions. Lead with the action and expected result; put optional operational reference after the main flow.
+If reading one well-organized source file answers an internal question, keep its explanation beside that code and skip a parallel guide. Do not create or expand book/README documentation just to narrate an internal refactor, helper, dispatch path or implementation sequence.
+A central guide is useful when knobs, defaults, precedence, constraints or a workflow span several files. Gather those choices and their interactions in one place, link their owners, and avoid duplicating the implementation. Keep detailed single-owner invariants and rationale at the source.
+When user-facing behavior changes, update affected guides, public API docs, runnable examples and skills in the same review unit. Internal-only changes need documentation at their owner when the contract changes, not automatic book or README edits. Verify documented commands, options, defaults, capabilities and links against the source.
+Keep queues and verification logs in ignored task or scratch files.
+
+The book's [capability tables](docs/src/features/index.md) list what a crate supports. The index says which pages are written by hand and which are generated.
+When a change adds, removes or re-routes a capability, update that crate's page in the same review unit: an operation, an element type, a target gate, a math leaf.
+A new support table goes on those pages; other chapters link to it.
+
+[STATUS.md](STATUS.md) records how settled each crate is, what is not supported and what is planned.
+Update it in the same review unit when a change moves a crate's label, adds or lifts a limitation, or delivers a planned item.
+Its Planned list is public intent. The working queue stays in the ignored task files.
+
+## Numerical parity and available hardware
+
+When multiple checkouts share a GPU, run Clumsy jobs with `CLUMSY_DEVICE_LOCK=wait`.
+Submit checks immediately in the background, even if the GPU is busy, and retain the task/log handle.
+Compilation can proceed before device creation waits on the [shared device lock](docs/src/getting-started/environment.md#queue-gpu-jobs-across-checkouts).
+Do not poll for idle hardware before submitting cooperating jobs.
+If a running workload or handoff names a custom lock, set `CLUMSY_DEVICE_LOCK_PATH` to that same absolute path. Use `fail` only when an immediate busy error is requested.
+For external tools, hold the same file lock around the command. Never lock both launcher and child.
+When jobs cannot coordinate by lock, run correctness checks below 90% utilization. In either case allow enough free VRAM and report benchmark contention from nonparticipating workloads.
+
+Prefer **PyTorch CUDA** for ATen/HF comparisons. Match operation order, dtype and inputs. Report reference versions and both backends. Keep approved tolerances.
+
+For [CPU BF16 models](docs/src/development/testing.md#model-reference-comparisons), perplexity must be within **1%** of the perplexity from saved HF logits.
+Print element-wise CPU differences at the native tolerance as diagnostics, not defects. Do not loosen native gates.
+
+A faithful **ROCm-only** ATen port may be contributed even without CUDA or confirmed PyTorch ROCm parity.
+Run useful local checks, disclose mismatches and mark CUDA unverified. Memory-safety defects are not waived.
+
+## ATen-first optimization and performance targets
+
+Measure **Clumsy operation time / reference operation time**. Aim for **≤1.25**; **≤1.5** is acceptable for both contiguous and strided layouts.
+Report regressions and results by case and layout. Use `optimize-kernel` and any agreed task-specific targets.
+
+Match hardware, backend, inputs and timing boundaries. A same-device ROCm reference is valid for HIP timing. Do not compare timings across GPUs. Report missing hardware as unverified.
+
+## Per-checkout storage budget and cache cleanup
+
+Each checkout gets **60 GB (60,000,000,000 bytes)** including nested builds and scratch.
+Run `du -sx -B1 <checkout-root>` once when finishing or on a storage error.
+
+Spend time on the requested deliverable and its correctness. Delete unused build outputs and regenerable scratch by directory; do not inventory or hash their files or test that they rebuild. When the user names a directory to remove, confirm the path and remove it without asking again.
+
+If selective cleanup would take more than five steps, stop sorting files. Once no build is using the target, run `cargo clean` in the selected checkout and use `rm -r -- <dir>` on large regenerable directories unrelated to the current task. Leave source, unique inputs or results, and other sessions' active work alone. Measure once after cleanup and return to the task as soon as there is room. Do not move caches outside the checkout.
+
+## Local task state
+
+Answer **“what’s next?”** from `.agents/tasks/index.md`. Keep the sections in this order: **Execution queue → Deferred → Shelved and cancelled**.
+Under **Execution queue**, list **Active by checkout**, then **one shared numbered queue**. Only active tasks name a checkout and branch. Omit idle checkouts.
+Each active or queued row links to its note and names a first action and expected result.
+
+**“Take next”** means start shared row 1 in the current checkout if it is free. The user can select a different row.
+If this checkout already has active work, report it; do not take it over or switch to a sibling. Active work elsewhere does not block this checkout.
+
+| Outside the queue | What the index shows |
+| --- | --- |
+| Blocked | The blocker and what clears it. |
+| Deferred | Backlog for later, not cancelled. State what decision is needed. Move the item into the numbered queue when the operator selects it. |
+| Paused | Under **Shelved and cancelled**: the reason for the hold and what permits resumption. |
+| Cancelled | In that same section: the task or stage dropped and a link to the decision. No next action. |
+
+**Start:** Read the selected note and re-read the shared index before claiming the row. Move it from the queue to Active.
+Record the current checkout’s verified root and branch (exact SHA if detached) in the active row and the note for that task. A historical checkout in a note is not an assignment.
+
+**Transfer:** On user request, move active work to another free checkout. Confirm the previous owner has handed it off and preserve unfinished changes and evidence.
+Update the existing active row and note with the new checkout, branch and next action before resuming. Do not infer a handoff from a merge or symlink.
+
+**Track:** Keep scope, state, evidence and next action in `.agents/tasks/YYYY-MM-DD-slug.md` using the user’s local date when known.
+Record each distinct failed check or missed target once in the existing note: what was tried, what happened, and a pointer to the evidence. Consult it before retrying. Retry only when a specific change or new evidence could change the outcome; otherwise try a different cause or report the blocker.
+Keep unselected options under Deferred. A failed or unrun check is a limitation, not a task. Temporary files go in `.agents/scratchpad/<slug>/`.
+
+**Queue:** Re-read the index before editing. Update the affected row and note when state, owner or next action changes.
+Append selected tasks in the supplied order; reorder on request. Give each step of a selected group its own row, even if the rows share a note.
+Do not fill an empty queue from Deferred. Move only explicitly stopped work to **Shelved and cancelled** with its note and reason.
+Return it only on explicit reselection; keep the stop decision in the note. Renumber the queue or mark it Empty.
+
+**Finish:** Remove the row after its work and processes finish. Keep the note while any open row uses it.
+Archive the outcome, revision if applicable, checks and limits at `.agents/tasks/archive/YYYY-MM-DD-slug.md`. Leave other follow-ups in their actual states.
+Fix links and preserve needed evidence before removing task-owned scratch. Task state is Git-ignored; `.agents/skills/` is tracked.
+
+Stop and ask if the owner or completion is unclear, the archive destination exists, or cleanup would touch another task’s work or evidence.
+
+## Candidate-review commits and independent context
+
+Use the agreed chunk as the unit of commit and independent review. A one-line fix can be a whole chunk, or several formats can belong to one chunk. If the boundary is unclear, clarify it before splitting the work.
+Keep intermediate edits and tuning gains uncommitted. For performance work, measure the agreed workload; a faster benchmark alone does not trigger a commit or review.
+
+**Before every commit:** Run `cargo fmt --all --check`, strict Clippy for the touched packages in one feature set that compiles the change, and the [focused tests](docs/src/development/testing.md).
+Focused means the owning crate's test targets whose files changed or that call the changed code directly: on CPU always, on a native device only when a native path changed.
+
+**Test the layer that changed, not the stack above it.** Changing one thing and then testing the whole repository is forbidden. Do not run Tensor, model or sibling-family suites to see whether a lower-layer change still works.
+The one target allowed from another layer is a recorded failure the change fixes, rerun where it failed.
+Keep the run to one short pass, in proportion to the edit: a five-minute change does not earn a long verification. Rebuild only the device families the change can reach, and run on a card only what exercises a moved image or a changed host path.
+Don't rerun checks on byte-identical artifacts, check untouched docs, or add profiles, feature sets and backends the change cannot reach. A suite list inherited from an earlier task is not a requirement.
+A review follow-up re-verifies only what its fix touches. Report what was skipped instead of running it to be safe. A verification that takes hours for one change is a defect in the verification.
+
+Full-size model runs are measurements for the task note. The one broad sweep is `cargo xtask test` under [release-procedure](.agents/skills/release-procedure/SKILL.md), run at release qualification. Do not approximate it for a commit, a chunk or a task.
+**The release suite runs only on the operator's explicit request.** Do not run `cargo xtask test` for a commit, a review follow-up or a task, and do not carry permission over from an earlier run.
+A request covers one batch, reruns after a failure included, and ends the moment a run of it exits with status 0; a later run needs a new request. Record the operator's exact line of approval with the run. The operator's request for release qualification or a tag handoff under release-procedure is such a request.
+**A break that only the release suite finds is acceptable.** It is bisected and fixed there. Delivering the checked change comes before proving that nothing else moved.
+Fix findings or record a reviewed, named allowance with its rationale. The optional `tools/githooks/pre-commit` checks staged whitespace and working-tree formatting, not package checks.
+
+Start a fresh sub-agent for each new task, even if its role or checkout is unchanged. Resume an agent only for a continuation or correction of its own task. This applies to explorers and independent reviewers alike.
+
+When the chunk meets its acceptance criteria and checks pass, self-review the combined diff, make one authorized commit, and immediately use `review-candidate` for independent review of that exact commit. Do not wait for a separate review request or the rest of the task file.
+Close the chunk when review returns with no unresolved in-scope findings. If fixes are needed, group them into one follow-up and return the updated commit to the reviewer. If review is blocked, report the commit and mark review pending.
+
+A review-only request does not authorize a new candidate. Honor stop and no-commit instructions. Push only when asked.

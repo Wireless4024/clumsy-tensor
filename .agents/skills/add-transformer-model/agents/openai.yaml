@@ -1,0 +1,4 @@
+interface:
+  display_name: "Add a Transformer Model"
+  short_description: "Register model architectures, loading, and cache"
+  default_prompt: "Use $add-transformer-model to add an architecture with explicit loading and decoder capabilities."

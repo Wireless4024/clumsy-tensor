@@ -1,0 +1,65 @@
+[package]
+name = "clumsy-kernels-ternary"
+version.workspace = true
+edition.workspace = true
+# Original code plus the ATen adaptations identified in THIRD_PARTY_NOTICES.md.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+publish.workspace = true
+description = "Independent ternary kernel family with shared CPU and device algorithms"
+
+[package.metadata.clumsy.image]
+module = "ternary"
+flat-work-group-size = 256
+panic-messages = "panic-messages"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+clumsy-compute.workspace = true
+cfg-if.workspace = true
+thiserror.workspace = true
+paste.workspace = true
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+clumsy-rustflags.workspace = true
+
+[features]
+default = []
+bigdecimal = []
+# Device export selection does not remove host algorithms or typed descriptors.
+# No selectors retains ordinary exports; decimal kernels are host-only.
+selected-kernels = []
+selected-dtypes = []
+all-kernels = []
+all-dtypes = []
+kernel-clamp-tensor = ["selected-kernels"]
+kernel-fma = ["selected-kernels"]
+kernel-where-i64 = ["selected-kernels"]
+kernel-where-u16 = ["selected-kernels"]
+kernel-where-u32 = ["selected-kernels"]
+kernel-where-u8 = ["selected-kernels"]
+dtype-bf16 = ["selected-dtypes"]
+dtype-f16 = ["selected-dtypes"]
+dtype-f32 = ["selected-dtypes"]
+dtype-f64 = ["selected-dtypes"]
+dtype-f8e4m3 = ["selected-dtypes"]
+dtype-f8e4m3fn = ["selected-dtypes"]
+dtype-f8e5m2 = ["selected-dtypes"]
+dtype-i16 = ["selected-dtypes"]
+dtype-i32 = ["selected-dtypes"]
+dtype-i64 = ["selected-dtypes"]
+dtype-i8 = ["selected-dtypes"]
+dtype-u16 = ["selected-dtypes"]
+dtype-u32 = ["selected-dtypes"]
+dtype-u64 = ["selected-dtypes"]
+dtype-u8 = ["selected-dtypes"]
+# Forward host runtime linkage; keep alloc independent and no_std imports enforced.
+std = ["clumsy-compute/std"]
+alloc = ["clumsy-compute/alloc"]
+vendor-math = ["clumsy-compute/vendor-math"]
+panic-messages = ["clumsy-compute/panic-messages"]
+
+[lints]
+workspace = true

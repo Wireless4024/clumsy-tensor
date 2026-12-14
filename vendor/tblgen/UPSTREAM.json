@@ -1,0 +1,42 @@
+{
+  "repository": "https://github.com/mlir-rs/tblgen-rs",
+  "revision": "56a9458219902e6a6a13210a637deaa292958136",
+  "upstream_sha256": {
+    "COPYRIGHT": "255839b1bcbe4f08ed2962d1aea84fb38d1255655f1557740a142771ee5284d2",
+    "Cargo.toml": "58641eb287c6a7297a5a61f7d0819ffc7005e838c1ebc4a5b96323b6f51b75d3",
+    "LICENSE-APACHE": "62017676c1e8667a08177c509b24c700b2f04da5d77c2816814a38a880e5ec5d",
+    "LICENSE-MIT": "8dd0b54c99c0e8109b24307c99a5fb582edd3879e62f38378a9fa8c96ccd823c",
+    "README.md": "9dcc3e217bfab662615d8ae0a5f6d8c3bc72a9576eff669f3d69dde2aa82187f",
+    "build.rs": "fb52f873ad7fa3778c92cd46348fc7c1805263845f5430cddce492ef2df58daf",
+    "cc/include/TableGen.h": "3f1e93fa1f6d31aa6c5b24cf8745585aa504182dcf56500c60881d2087a19914",
+    "cc/include/Types.h": "f2bed9a713ba9ad9cd56650ea3acd575a612710acea5a689594a504dc23c092d",
+    "cc/lib/Record.cpp": "bb6dbce8d082125465ac083cd78941ba607a8f7284b827fa7664abbdaf0f9dba",
+    "cc/lib/RecordKeeper.cpp": "ade9e3841358ed3a4b03da2453c32211b60163afbf7665c0e343bc0d7c329be0",
+    "cc/lib/RecordVal.cpp": "75bf0d32179f4cfdcfacbdce65eed18171f82fc45fccf0f1635c60aea33511b5",
+    "cc/lib/TableGen.cpp": "3a9efe0ed6f3a4a85e2f2aef6f324c035d0bea6b0111e328a5611c49a4570cc6",
+    "cc/lib/TableGen.hpp": "3185725c97795f9da40ebfdb8fcc710d998c001b86586c5871f02a73d60a41c6",
+    "cc/lib/Utility.cpp": "ef8f587dca3a7806c7bd916bb26877d2d3921343e6ea2c33cb93b7713ebcbaa3",
+    "src/error.rs": "6f7d5d598ef627b8f6669136b07e28466b2885e19333bef237b8e007942be77b",
+    "src/init.rs": "3cdd2ce98d74d1375bfa03cb1ca62df7efb35e8c5a0f272e17aeb7aef3f0075b",
+    "src/lib.rs": "b3824d2336048e2b0f66275e1a289627e2997412853893b26805a2b99d06a96b",
+    "src/record.rs": "162c4ad9197d6d7c555c024fa3eef9d1efe84fe7b3f928a54d75b7645844077b",
+    "src/record_keeper.rs": "2f6756501538b879da9b90989ef58972cca7da6fc78b75b3a9f0cefa2038dd09",
+    "src/string_ref.rs": "40eb62be2d94a25b531717747311e9d41a80b8589bf58041c001e08920f15d64",
+    "src/util.rs": "7588cafcd66738f5e6abe7ea5e9dde957882078c1a463b38bd399f477b86df11",
+    "wrapper.h": "631b4c4701f80b8b67bdb2859200083c1e6f18225a2b4c7bd4df638d2d392d0b"
+  },
+  "modified_files": [
+    "Cargo.toml",
+    "build.rs"
+  ],
+  "changes": [
+    "Default-enabled force-shared feature selects the existing shared-LLVM path; avoids missing advertised static Polly archives.",
+    "Publishing is disabled; the workspace-root development patch does not propagate to downstream workspaces.",
+    "Resolve llvm-config-MAJOR on PATH or respect TABLEGEN_MAJOR0_PREFIX; execute directly without a shell.",
+    "Track the LLVM prefix environment variable for rebuilds.",
+    "Recognize Windows absolute system-library paths and preserve literal MSVC .lib names instead of interpreting drive letters as Rust library renames.",
+    "Link libc++ for Windows gnullvm hosts, matching their LLVM-based C++ toolchain.",
+    "Include the declared system-library dependencies of static TableGen/Support fallback archives when shared LLVM is selected."
+  ],
+  "excluded": "Examples, docs, CI and tests are not runtime/build inputs and were not copied."
+}

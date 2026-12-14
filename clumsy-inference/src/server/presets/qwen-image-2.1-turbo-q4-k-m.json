@@ -1,0 +1,151 @@
+{
+  "id": "qwen-image-2.1-turbo-q4-k-m",
+  "name": "Qwen Image 2.1 Turbo \u00b7 Q4_K_M GGUF",
+  "description": "Eight-step Turbo Q4_K_M denoiser with the Q8_0 language encoder, BF16 vision and VAE for generation and editing. Uses the checkpoint sampling schedule.",
+  "license": "Qwen Image: qwen-research; text encoder: Apache-2.0. See the downloaded LICENSE and model cards.",
+  "loader": "qwen-image-2.1-gguf",
+  "repositories": [
+    {
+      "repository": "Qwen/Qwen-Image-2.1",
+      "revision": "d26bb61231c349cf6b7896fa83353113880e1ba3",
+      "files": [
+        {
+          "path": "LICENSE",
+          "role": "license",
+          "bytes": 7831
+        },
+        {
+          "path": "README.md",
+          "role": "documentation",
+          "bytes": 5707
+        },
+        {
+          "path": "processor/tokenizer.json",
+          "role": "processor",
+          "bytes": 11422654
+        },
+        {
+          "path": "processor/tokenizer_config.json",
+          "role": "processor",
+          "bytes": 5445
+        },
+        {
+          "path": "processor/chat_template.jinja",
+          "role": "processor",
+          "bytes": 5292
+        },
+        {
+          "path": "processor/preprocessor_config.json",
+          "role": "processor",
+          "bytes": 782
+        },
+        {
+          "path": "text_encoder/config.json",
+          "role": "text_encoder_config",
+          "bytes": 1517
+        },
+        {
+          "path": "transformer/config.json",
+          "role": "transformer_config",
+          "bytes": 370
+        },
+        {
+          "path": "vae/config.json",
+          "role": "decoder_config",
+          "bytes": 2079
+        },
+        {
+          "path": "text_encoder/model-00001-of-00004.safetensors",
+          "role": "vision_encoder_weights",
+          "bytes": 4998056552
+        }
+      ]
+    },
+    {
+      "repository": "Qwen/Qwen-Image-2.1-Turbo",
+      "revision": "fc13ba1986fcb905854dc8de2f52eee395f49b5b",
+      "files": [
+        {
+          "path": "LICENSE",
+          "role": "license",
+          "bytes": 7831
+        },
+        {
+          "path": "README.md",
+          "role": "documentation",
+          "bytes": 15116
+        },
+        {
+          "path": "model_index.json",
+          "role": "pipeline",
+          "bytes": 578
+        },
+        {
+          "path": "scheduler/scheduler_config.json",
+          "role": "scheduler",
+          "bytes": 486
+        }
+      ]
+    },
+    {
+      "repository": "unsloth/Qwen-Image-2.1-Turbo-GGUF",
+      "revision": "bd53e520a64472adaff780da0b2f2d7eb1605e30",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "documentation",
+          "bytes": 23569
+        },
+        {
+          "path": "qwen-image-2.1-turbo-Q4_K_M.gguf",
+          "role": "transformer_weights",
+          "bytes": 4199565120
+        }
+      ]
+    },
+    {
+      "repository": "unsloth/Qwen3-VL-8B-Instruct-GGUF",
+      "revision": "b93a7ee713758252c555be4210c00540df954dc2",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "documentation",
+          "bytes": 9037
+        },
+        {
+          "path": "Qwen3-VL-8B-Instruct-Q8_0.gguf",
+          "role": "text_encoder_weights",
+          "bytes": 8709520224
+        }
+      ]
+    },
+    {
+      "repository": "unsloth/Qwen-Image-2.1-FP8",
+      "revision": "bb21a8ba7f0371c19ad1f72c82a5e8fc10f39939",
+      "files": [
+        {
+          "path": "README.md",
+          "role": "documentation",
+          "bytes": 8718
+        },
+        {
+          "path": "vae/qwen_image_2.1_vae_bf16.safetensors",
+          "role": "decoder_weights",
+          "bytes": 675508656
+        }
+      ]
+    }
+  ],
+  "defaults": {
+    "model": "qwen-image-2.1-turbo",
+    "max_pixels": 4300800,
+    "max_steps": 8,
+    "max_tokens": 1024,
+    "max_prefix_cache_bytes": 1610612736,
+    "workspace_bytes": 134217728,
+    "max_attention_score_bytes": 67108864,
+    "phase_memory": {
+      "device_headroom_bytes": 134217728
+    }
+  }
+}

@@ -1,0 +1,24 @@
+# Clumsy's Transformer Kernels
+
+`clumsy-kernels-transformer` is the `no_std` leaf for transformer-specific
+kernel entry points, typed arguments, launch plans and checked preparation.
+It depends on `clumsy-compute`, not on model construction or a host GPU runtime.
+The library has `rlib` and `cdylib` outputs, matching the existing kernel families.
+Host checks of the `cdylib` require `std`; the device build remains `no_std`:
+
+```sh
+cargo check --release -p clumsy-kernels-transformer --features std --offline --locked
+```
+
+The [`gated_delta`](src/gated_delta.rs) entry updates a single token's F32
+recurrent state and returns its readout. [`delta_norm`](src/delta_norm.rs)
+normalizes token-major BF16 query or key rows directly into head-major F32
+output. Select `kernel-transformer` for the
+built-in image, or build a standalone image with `--family transformer`:
+
+```sh
+cargo xtask cuda --family transformer --sm 89 --ptx 8.8 --release
+```
+
+Architecture-specific models and request state belong in
+[`clumsy-transformer`](../../clumsy-transformer/README.md).

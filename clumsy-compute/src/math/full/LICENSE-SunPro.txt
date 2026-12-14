@@ -1,0 +1,31 @@
+Sun Microsystems notices retained in the libm-derived math portions.
+The source files retain the notice applicable to each implementation.
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+------------------------------------------------------------------------------
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+------------------------------------------------------------------------------
+
+Copyright (C) 2004 by Sun Microsystems, Inc. All rights reserved.
+
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+------------------------------------------------------------------------------
+
+Additional credit retained in erff.rs, expf.rs and expm1f.rs:
+Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.

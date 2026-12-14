@@ -1,0 +1,2115 @@
+//! Author-side Rust bitcode to portable compute shaders.
+//!
+//! Rust's WASM32 layout is retained until pointer-bearing Rust objects have
+//! disappeared. Resource roots, memory legalization and representation checks
+//! use LLVM APIs in the embedded pass, never the spelling of printed Rust IR.
+mod discovery;
+
+use crate::toolchain::{
+    capture,
+    compile_plugin,
+    llvm_config,
+    llvm_flags,
+    llvm_major,
+    pooled,
+    publish_changed,
+    tool,
+};
+use anyhow::{
+    Context,
+    Result,
+    bail,
+    ensure,
+};
+use clap::{
+    Args,
+    ValueEnum,
+};
+use naga::valid::{
+    Capabilities,
+    GlobalUse,
+    ModuleInfo,
+    TypeFlags,
+    ValidationFlags,
+    Validator,
+};
+use sha2::{
+    Digest,
+    Sha256,
+};
+use std::{
+    env,
+    fs,
+    path::{
+        Path,
+        PathBuf,
+    },
+    process::Command,
+};
+
+const DONOR: &str = "wasm32-unknown-unknown";
+const SHADER: &str = "spirv-unknown-vulkan1.2-compute";
+// WebGPU's default dispatch limit; the entry enforces this profile explicitly.
+const MAX_WORKGROUPS_PER_DIMENSION: u32 = 65_535;
+/// The inline cost up to which LLVM folds a callee into its caller, far above
+/// LLVM's default. Packet decoding can be on a cold branch after admission;
+/// both call-site limits must expose resource bindings captured from the caller.
+/// Explicitly outlined or recursive helpers can still survive and be refused.
+const INLINE_THRESHOLDS: [&str; 2] = ["-inline-threshold=100000", "-inline-cold-callsite-threshold=100000"];
+
+/// How ordinary 64-bit integers are represented in published shader records.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Int64Policy {
+    /// Lower to U32 words without requiring native Int64 arithmetic.
+    #[default]
+    Software,
+    /// Allow native Int64 in the preferred record, with a software fallback when available.
+    Native,
+}
+
+impl Int64Policy {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::Native => "native",
+        }
+    }
+
+    fn preferred(self) -> &'static str {
+        match self {
+            Self::Software => "float16;subgroup;float64",
+            Self::Native => "float16;int64;subgroup;float64",
+        }
+    }
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct BuildSpirv {
+    /// Manifest containing a no_std library and zero-argument shader exports.
+    #[arg(long, default_value = "Cargo.toml")]
+    pub manifest_path: PathBuf,
+    /// Workspace package; required for a virtual workspace manifest.
+    #[arg(short = 'p', long)]
+    pub package: Option<String>,
+    /// Diagnostic export filter. By default discover every source-eligible
+    /// #[kernel] wrapper; explicit raw zero-argument exports are also accepted.
+    #[arg(long, value_delimiter = ',')]
+    pub entry: Vec<String>,
+    /// Workgroup dimensions for entries without a source-owned fixed shape,
+    /// with at most 1024 invocations.
+    /// The runtime must also admit the compiled size against the selected device.
+    #[arg(long, value_delimiter = ',', num_args = 1, default_value = "64,1,1")]
+    pub workgroup_size: Vec<u32>,
+    /// Workgroup dimensions of one export, as `ENTRY=X,Y,Z`, in place of the
+    /// shared ones. Repeat it for each such export. A source-owned fixed shape
+    /// cannot be overridden.
+    #[arg(long, value_name = "ENTRY=X,Y,Z", value_parser = EntryWorkgroup::parse)]
+    pub entry_workgroup_size: Vec<EntryWorkgroup>,
+    #[arg(long, default_value = "artifacts")]
+    pub out_dir: PathBuf,
+    /// Cargo outputs, LLVM intermediates and diagnostic logs.
+    #[arg(long)]
+    pub target_dir: Option<PathBuf>,
+    #[arg(long)]
+    pub toolchain: Option<String>,
+    /// Features of the selected device package; defaults are disabled.
+    #[arg(long, value_delimiter = ',')]
+    pub features: Vec<String>,
+    /// U64/I64 representation; floating-point and subgroup capabilities remain independent.
+    #[arg(long, value_enum, default_value = "software")]
+    pub int64: Int64Policy,
+    #[arg(long)]
+    pub locked: bool,
+    #[arg(long)]
+    pub offline: bool,
+    /// Entries lowered at once; defaults to the available parallelism.
+    #[arg(long)]
+    pub jobs: Option<usize>,
+    /// Also publish the entries in `--out-dir` as this module's SPIR-V and
+    /// WGSL archives with their receipt, the form `ModuleBuilder::shaders` embeds.
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+/// One export's own workgroup dimensions: a kernel whose workers each own a
+/// fixed part of a tile runs only in the workgroup it was written for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EntryWorkgroup {
+    pub entry: Box<str>,
+    pub size: Box<[u32]>,
+}
+impl EntryWorkgroup {
+    fn parse(text: &str) -> Result<Self> {
+        let (entry, size) = text.split_once('=').context("expected ENTRY=X,Y,Z")?;
+        Ok(Self {
+            entry: entry.into(),
+            size: size
+                .split(',')
+                .map(|dimension| dimension.parse().context("a workgroup dimension is a number"))
+                .collect::<Result<_>>()?,
+        })
+    }
+}
+
+pub struct BuiltSpirv {
+    pub entry: String,
+    /// The entry's SPIR-V modules, most native first; see [`BuiltRecord`].
+    pub records: Vec<BuiltRecord>,
+    /// The WGSL translation of the last record, when it has one.
+    pub wgsl: Option<PathBuf>,
+    pub receipt: PathBuf,
+    pub workgroup_size: [u32; 3],
+    /// Every storage binding the shader declares: its views, then the packet.
+    /// Each record declares the same ones.
+    pub bindings: Vec<ShaderBinding>,
+}
+
+/// One SPIR-V module of an entry. A shader that asks nothing optional of a
+/// device is its entry's only record. Otherwise the records run from the one
+/// that uses the most device capabilities to the one that uses the fewest,
+/// and a device runs the first whose requirements it grants.
+pub struct BuiltRecord {
+    pub spirv: PathBuf,
+    pub requirements: ShaderRequirements,
+}
+
+/// What an entry's SPIR-V asks of a device. A loader compares it with what
+/// the device grants; the builder publishes whatever LLVM's shader backend
+/// emits and SPIRV-Tools validates.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ShaderRequirements {
+    /// SPIR-V version, major then minor.
+    pub version: [u8; 2],
+    /// `OpCapability` enumerants other than `Shader`, ascending.
+    pub capabilities: Vec<u32>,
+    /// `OpExtension` names, ascending.
+    pub extensions: Vec<String>,
+    /// `OpExecutionMode` declarations other than the workgroup size,
+    /// ascending: the mode, then its first operand, or zero when it has none.
+    pub modes: Vec<[u32; 2]>,
+}
+impl ShaderRequirements {
+    /// Whether the module asks for anything a Vulkan 1.2 device may lack.
+    pub fn optional(&self) -> bool {
+        !(self.capabilities.is_empty() && self.extensions.is_empty() && self.modes.is_empty())
+    }
+}
+
+/// Lowercase hexadecimal SHA-256, as receipts record it.
+pub fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Physical storage access reflected from the emitted shader, not inferred
+/// from the logical dtype or the host's intended use of a resource.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindingAccess {
+    Read,
+    ReadWrite,
+}
+
+/// A descriptor used by the emitted portable shader. Runtime codecs must agree
+/// with these declarations; multiple read-only bindings may share one buffer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ShaderBinding {
+    pub group: u32,
+    pub binding: u32,
+    pub access: BindingAccess,
+}
+
+/// The requirements and storage bindings a SPIR-V module declares, read from
+/// its own instructions. A buffer is read-only when the module says so: its
+/// variable, or every member of its block, is `NonWritable`.
+fn reflect(bytes: &[u8]) -> Result<(ShaderRequirements, Vec<ShaderBinding>)> {
+    use std::collections::{
+        BTreeMap,
+        BTreeSet,
+    };
+    const MAGIC: u32 = 0x0723_0203;
+    const SHADER: u32 = 1;
+    const STORAGE_BUFFER: u32 = 12;
+    const BINDING: u32 = 33;
+    const DESCRIPTOR_SET: u32 = 34;
+    const NON_WRITABLE: u32 = 24;
+    const LOCAL_SIZE: u32 = 17;
+    let (words, rest) = bytes.as_chunks::<4>();
+    let word = |at: usize| u32::from_le_bytes(words[at]);
+    ensure!(
+        rest.is_empty() && words.len() >= 5 && word(0) == MAGIC,
+        "generated SPIR-V has no module header"
+    );
+    let mut requirements = ShaderRequirements {
+        version: [(word(1) >> 16) as u8, (word(1) >> 8) as u8],
+        ..Default::default()
+    };
+    let (mut sets, mut slots) = (BTreeMap::new(), BTreeMap::new());
+    let (mut read_only, mut read_only_members) = (BTreeSet::new(), BTreeMap::<u32, BTreeSet<u32>>::new());
+    let (mut members, mut pointees, mut variables) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+    let mut at = 5;
+    while at < words.len() {
+        let count = (word(at) >> 16) as usize;
+        ensure!(
+            count > 0 && at + count <= words.len(),
+            "generated SPIR-V has a truncated instruction at word {at}"
+        );
+        match (word(at) & 0xffff, count) {
+            // OpExtension: a NUL-terminated name in little-endian words.
+            (10, 2..) => {
+                let name: Vec<u8> = words[at + 1..at + count]
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .take_while(|byte| *byte != 0)
+                    .collect();
+                requirements.extensions.push(String::from_utf8(name)?);
+            }
+            // OpExecutionMode: the entry point, the mode and its operands.
+            (16, 3..) if word(at + 2) != LOCAL_SIZE => {
+                let operand = if count > 3 { word(at + 3) } else { 0 };
+                requirements.modes.push([word(at + 2), operand]);
+            }
+            // OpCapability.
+            (17, 2) if word(at + 1) != SHADER => requirements.capabilities.push(word(at + 1)),
+            // OpTypeStruct, OpTypePointer and OpVariable.
+            (30, 2..) => drop(members.insert(word(at + 1), count - 2)),
+            (32, 4) => drop(pointees.insert(word(at + 1), word(at + 3))),
+            (59, 4..) => variables.push((word(at + 2), word(at + 1), word(at + 3))),
+            // OpDecorate and OpMemberDecorate.
+            (71, 4) if word(at + 2) == BINDING => drop(slots.insert(word(at + 1), word(at + 3))),
+            (71, 4) if word(at + 2) == DESCRIPTOR_SET => drop(sets.insert(word(at + 1), word(at + 3))),
+            (71, 3) if word(at + 2) == NON_WRITABLE => drop(read_only.insert(word(at + 1))),
+            (72, 4) if word(at + 3) == NON_WRITABLE => {
+                read_only_members.entry(word(at + 1)).or_default().insert(word(at + 2));
+            }
+            _ => {}
+        }
+        at += count;
+    }
+    requirements.capabilities.sort_unstable();
+    requirements.capabilities.dedup();
+    requirements.extensions.sort_unstable();
+    requirements.extensions.dedup();
+    requirements.modes.sort_unstable();
+    requirements.modes.dedup();
+    let mut bindings = Vec::new();
+    for (variable, pointer, class) in variables {
+        let Some(&binding) = slots.get(&variable) else {
+            continue;
+        };
+        ensure!(class == STORAGE_BUFFER, "shader descriptors must be storage buffers");
+        let group = *sets
+            .get(&variable)
+            .context("a bound shader variable names no descriptor set")?;
+        let block = pointees
+            .get(&pointer)
+            .context("a bound shader variable has no pointer type")?;
+        let fields = members.get(block).copied().unwrap_or(0);
+        let frozen = read_only.contains(&variable)
+            || (fields > 0
+                && read_only_members
+                    .get(block)
+                    .is_some_and(|frozen| frozen.len() == fields));
+        bindings.push(ShaderBinding {
+            group,
+            binding,
+            access: if frozen {
+                BindingAccess::Read
+            } else {
+                BindingAccess::ReadWrite
+            },
+        });
+    }
+    bindings.sort_unstable_by_key(|binding| (binding.group, binding.binding));
+    Ok((requirements, bindings))
+}
+
+fn storage_bindings(module: &naga::Module) -> Result<Vec<ShaderBinding>> {
+    let mut bindings = Vec::new();
+    for (_, variable) in module.global_variables.iter() {
+        let Some(binding) = &variable.binding else {
+            continue;
+        };
+        let naga::AddressSpace::Storage { access } = variable.space else {
+            anyhow::bail!("portable shader descriptors must be storage buffers");
+        };
+        let access = if access == naga::StorageAccess::LOAD {
+            BindingAccess::Read
+        } else if access.contains(naga::StorageAccess::STORE) {
+            BindingAccess::ReadWrite
+        } else {
+            anyhow::bail!("unsupported portable storage access {access:?}");
+        };
+        bindings.push(ShaderBinding {
+            group: binding.group,
+            binding: binding.binding,
+            access,
+        });
+    }
+    bindings.sort_unstable_by_key(|binding| (binding.group, binding.binding));
+    Ok(bindings)
+}
+
+impl BuildSpirv {
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
+        let mut command = Command::new(program);
+        command.current_dir(root);
+        if let Some(toolchain) = &self.toolchain {
+            command.env("RUSTUP_TOOLCHAIN", toolchain);
+        }
+        command
+    }
+
+    fn cargo(&self, root: &Path) -> Command {
+        let mut command = self.command(tool("CARGO", "cargo"), root);
+        command.arg("-Zbindeps");
+        command
+    }
+
+    fn resolution(&self, command: &mut Command) {
+        if self.locked {
+            command.arg("--locked");
+        }
+        if self.offline {
+            command.arg("--offline");
+        }
+    }
+}
+
+fn symbol(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name != "main"
+}
+
+fn workgroup(dimensions: &[u32]) -> Result<[u32; 3]> {
+    let [x, y, z]: [u32; 3] = dimensions.try_into().context("a workgroup size is X,Y,Z")?;
+    ensure!(
+        x > 0 && y > 0 && z > 0 && x <= 1024 && y <= 1024 && z <= 64,
+        "workgroup dimensions exceed the shader build profile"
+    );
+    ensure!(
+        u64::from(x) * u64::from(y) * u64::from(z) <= 1024,
+        "shader workgroups allow at most 1024 invocations"
+    );
+    Ok([x, y, z])
+}
+
+fn glue(entry: &str, layout: &str, [x, y, z]: [u32; 3]) -> String {
+    format!(
+        r#"target datalayout = {layout:?}
+target triple = "{SHADER}"
+declare void @{entry}()
+declare i32 @__clumsy_spv_num_workgroups_x()
+declare i32 @__clumsy_spv_num_workgroups_y()
+declare i32 @__clumsy_spv_num_workgroups_z()
+define void @main() #0 {{
+  %groups_x = call i32 @__clumsy_spv_num_workgroups_x()
+  %groups_y = call i32 @__clumsy_spv_num_workgroups_y()
+  %groups_z = call i32 @__clumsy_spv_num_workgroups_z()
+  %x_minus_one = sub i32 %groups_x, 1
+  %y_minus_one = sub i32 %groups_y, 1
+  %z_minus_one = sub i32 %groups_z, 1
+  %valid_x = icmp ult i32 %x_minus_one, {MAX_WORKGROUPS_PER_DIMENSION}
+  %valid_y = icmp ult i32 %y_minus_one, {MAX_WORKGROUPS_PER_DIMENSION}
+  %valid_z = icmp ult i32 %z_minus_one, {MAX_WORKGROUPS_PER_DIMENSION}
+  %valid_xy = and i1 %valid_x, %valid_y
+  %valid = and i1 %valid_xy, %valid_z
+  br i1 %valid, label %work, label %done
+work:
+  call void @{entry}()
+  br label %done
+done:
+  ret void
+}}
+define i32 @__clumsy_spv_workgroup_size_x() alwaysinline {{ ret i32 {x} }}
+define i32 @__clumsy_spv_workgroup_size_y() alwaysinline {{ ret i32 {y} }}
+define i32 @__clumsy_spv_workgroup_size_z() alwaysinline {{ ret i32 {z} }}
+attributes #0 = {{ "hlsl.shader"="compute" "hlsl.numthreads"="{x},{y},{z}" }}
+"#
+    )
+}
+
+fn restrict_storage_access(module: &mut naga::Module, info: &ModuleInfo) {
+    // Naga 30 loses member NonWritable on modern Block + StorageBuffer types.
+    // Recover access from validated IR, including callees and unused functions,
+    // without relying on resource names or rewriting generated shader text.
+    for (handle, variable) in module.global_variables.iter_mut() {
+        let naga::AddressSpace::Storage { access } = &mut variable.space else {
+            continue;
+        };
+        // Atomic-containing types are not COPY and require read_write even for
+        // atomicLoad. Keep their declaration regardless of observed writes.
+        if !access.contains(naga::StorageAccess::LOAD | naga::StorageAccess::STORE)
+            || !info[variable.ty].contains(TypeFlags::COPY)
+        {
+            continue;
+        }
+        let mut usage = GlobalUse::empty();
+        for (function, _) in module.functions.iter() {
+            usage |= info[function][handle];
+        }
+        for index in 0..module.entry_points.len() {
+            usage |= info.get_entry_point(index)[handle];
+        }
+        if !usage.intersects(GlobalUse::WRITE | GlobalUse::ATOMIC) {
+            *access = naga::StorageAccess::LOAD;
+        }
+    }
+}
+
+/// SPIR-V instructions whose signed meaning Naga's frontend does not keep.
+///
+/// LLVM's shader encoder declares every integer unsigned, and Naga takes an
+/// integer operation's signedness from its types rather than its opcode, so
+/// each of these would compute its U32 meaning. The `clumsy-spirv-signed-ops`
+/// stage rewrites the LLVM operations that encode as them; this list also
+/// covers anything code generation or SPIRV-Tools forms afterwards.
+const SIGNED_INSTRUCTIONS: [(u32, &str); 10] = [
+    (110, "OpConvertFToS"),
+    (111, "OpConvertSToF"),
+    (114, "OpSConvert"),
+    (135, "OpSDiv"),
+    (138, "OpSRem"),
+    (139, "OpSMod"),
+    (195, "OpShiftRightArithmetic"),
+    (202, "OpBitFieldSExtract"),
+    (236, "OpAtomicSMin"),
+    (238, "OpAtomicSMax"),
+];
+/// GLSL.std.450 extended instructions with the same signedness problem.
+const SIGNED_GLSL_INSTRUCTIONS: [(u32, &str); 6] = [
+    (5, "SAbs"),
+    (7, "SSign"),
+    (39, "SMin"),
+    (42, "SMax"),
+    (45, "SClamp"),
+    (74, "FindSMsb"),
+];
+/// Float comparisons whose NaN result the WGPU path does not keep. Naga's
+/// frontend writes the unordered forms as the ordered WGSL operators and both
+/// not-equal forms as `!=`, which WGPU's Vulkan backend compiles back to the
+/// ordered not-equal. The `clumsy-spirv-float-compares` stage rewrites the
+/// LLVM predicates that encode as them.
+const MISREAD_COMPARISONS: [(u32, &str); 7] = [
+    (181, "OpFUnordEqual"),
+    (182, "OpFOrdNotEqual"),
+    (183, "OpFUnordNotEqual"),
+    (185, "OpFUnordLessThan"),
+    (187, "OpFUnordGreaterThan"),
+    (189, "OpFUnordLessThanEqual"),
+    (191, "OpFUnordGreaterThanEqual"),
+];
+
+fn reject_misread_instructions(bytes: &[u8]) -> Result<()> {
+    const MAGIC: u32 = 0x0723_0203;
+    const EXT_INST_IMPORT: u32 = 11;
+    const EXT_INST: u32 = 12;
+    let (chunks, rest) = bytes.as_chunks::<4>();
+    let words = chunks.iter().map(|&word| u32::from_le_bytes(word)).collect::<Vec<_>>();
+    ensure!(
+        rest.is_empty() && words.len() >= 5 && words[0] == MAGIC,
+        "generated SPIR-V has no little-endian module header"
+    );
+    let mut glsl = None;
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let opcode = words[at] & 0xffff;
+        ensure!(
+            count > 0 && at + count <= words.len(),
+            "generated SPIR-V has a truncated instruction at word {at}"
+        );
+        let operands = &words[at + 1..at + count];
+        let signed = match opcode {
+            EXT_INST_IMPORT if !operands.is_empty() => {
+                let set = operands[1..]
+                    .iter()
+                    .flat_map(|word| word.to_le_bytes())
+                    .take_while(|&byte| byte != 0)
+                    .collect::<Vec<_>>();
+                if set == b"GLSL.std.450" {
+                    glsl = Some(operands[0]);
+                }
+                None
+            }
+            EXT_INST if operands.len() >= 4 && Some(operands[2]) == glsl => {
+                SIGNED_GLSL_INSTRUCTIONS.iter().find(|&&(code, _)| code == operands[3])
+            }
+            _ => SIGNED_INSTRUCTIONS.iter().find(|&&(code, _)| code == opcode),
+        };
+        if let Some((_, name)) = signed {
+            bail!("generated SPIR-V uses {name}, which Naga would translate as the U32 operation");
+        }
+        if let Some((_, name)) = MISREAD_COMPARISONS.iter().find(|&&(code, _)| code == opcode) {
+            bail!("generated SPIR-V uses {name}, whose NaN result the WGPU path would not keep");
+        }
+        at += count;
+    }
+    Ok(())
+}
+
+/// Drop `OpCapability Int8` from a module that declares no 8-bit integer type.
+/// LLVM declares it for byte-typed IR that the lowering has already rewritten
+/// to words, and `spirv-opt --trim-capabilities` keeps it. Vulkan requires a
+/// device feature for every declared capability, used or not.
+fn without_unused_int8(bytes: &[u8]) -> Result<Vec<u8>> {
+    const CAPABILITY: u32 = 17;
+    const TYPE_INT: u32 = 21;
+    const INT8: u32 = 39;
+    let (words, rest) = bytes.as_chunks::<4>();
+    ensure!(
+        rest.is_empty() && words.len() >= 5,
+        "generated SPIR-V has no module header"
+    );
+    let word = |at: usize| u32::from_le_bytes(words[at]);
+    let (mut declared, mut used) = (None, false);
+    let mut at = 5;
+    while at < words.len() {
+        let count = (word(at) >> 16) as usize;
+        ensure!(
+            count > 0 && at + count <= words.len(),
+            "generated SPIR-V has a truncated instruction at word {at}"
+        );
+        match word(at) & 0xffff {
+            CAPABILITY if count == 2 && word(at + 1) == INT8 => declared = Some(at),
+            TYPE_INT if count == 4 && word(at + 2) == 8 => used = true,
+            _ => {}
+        }
+        at += count;
+    }
+    Ok(match declared {
+        Some(at) if !used => [&bytes[..at * 4], &bytes[(at + 2) * 4..]].concat(),
+        _ => bytes.to_vec(),
+    })
+}
+
+/// Declare the capability of every float-controls execution mode the module
+/// uses. LLVM 23 writes those modes without the `OpCapability` each one
+/// requires, and SPIRV-Tools rejects the module.
+fn with_mode_capabilities(bytes: &[u8]) -> Result<Vec<u8>> {
+    const EXECUTION_MODE: u32 = 16;
+    const CAPABILITY: u32 = 17;
+    // DenormPreserve, DenormFlushToZero, SignedZeroInfNanPreserve,
+    // RoundingModeRTE and RoundingModeRTZ. The capability of each has the
+    // mode's name and its number plus five.
+    const MODES: std::ops::RangeInclusive<u32> = 4459..=4463;
+    let (words, rest) = bytes.as_chunks::<4>();
+    ensure!(
+        rest.is_empty() && words.len() >= 5,
+        "generated SPIR-V has no module header"
+    );
+    let word = |at: usize| u32::from_le_bytes(words[at]);
+    let (mut declared, mut needed) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    // Capabilities open the module; the missing ones follow the last of them.
+    let (mut at, mut end) = (5, 5);
+    while at < words.len() {
+        let count = (word(at) >> 16) as usize;
+        ensure!(
+            count > 0 && at + count <= words.len(),
+            "generated SPIR-V has a truncated instruction at word {at}"
+        );
+        match word(at) & 0xffff {
+            CAPABILITY if count == 2 => {
+                declared.insert(word(at + 1));
+                end = at + count;
+            }
+            EXECUTION_MODE if count >= 3 && MODES.contains(&word(at + 2)) => drop(needed.insert(word(at + 2) + 5)),
+            _ => {}
+        }
+        at += count;
+    }
+    let mut module = bytes[..end * 4].to_vec();
+    for &capability in needed.difference(&declared) {
+        module.extend(
+            [(2 << 16) | CAPABILITY, capability]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
+    }
+    module.extend(&bytes[end * 4..]);
+    Ok(module)
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::{
+        BindingAccess,
+        reflect,
+        with_mode_capabilities,
+        without_unused_int8,
+    };
+
+    fn module(int_width: u32) -> Vec<u8> {
+        // Header, OpCapability Shader, OpCapability Int8, OpTypeInt %1 width 0.
+        [
+            0x0723_0203,
+            0x0001_0500,
+            0,
+            2,
+            0,
+            0x0002_0011,
+            1,
+            0x0002_0011,
+            39,
+            0x0004_0015,
+            1,
+            int_width,
+            0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect()
+    }
+
+    #[test]
+    fn an_unused_int8_capability_is_dropped_and_a_used_one_kept() {
+        let unused = module(32);
+        let stripped = without_unused_int8(&unused).unwrap();
+        assert_eq!(stripped.len(), unused.len() - 8);
+        assert_eq!(
+            [&stripped[..28], &stripped[28..]].concat(),
+            [&unused[..28], &unused[36..]].concat()
+        );
+        let used = module(8);
+        assert_eq!(without_unused_int8(&used).unwrap(), used);
+        assert!(without_unused_int8(&unused[..unused.len() - 4]).is_err());
+    }
+
+    #[test]
+    fn reflection_reads_requirements_and_binding_access_from_the_module() {
+        let (requirements, bindings) = reflect(&module(8)).unwrap();
+        assert_eq!(requirements.version, [1, 5]);
+        assert_eq!(requirements.capabilities, [39]);
+        assert!(requirements.extensions.is_empty() && requirements.modes.is_empty() && bindings.is_empty());
+        assert!(requirements.optional());
+
+        let instruction = |opcode: u32, operands: &[u32]| {
+            let mut words = vec![(operands.len() as u32 + 1) << 16 | opcode];
+            words.extend(operands);
+            words
+        };
+        // Variables 10 and 11 are storage buffers of blocks 2 and 3; block 2
+        // is wholly NonWritable. Variable 12 has no binding.
+        let words: Vec<u32> = [
+            vec![0x0723_0203, 0x0001_0400, 0, 20, 0],
+            instruction(17, &[1]),
+            instruction(17, &[11]),
+            instruction(10, &u32s(b"SPV_KHR_16bit_storage\0\0\0")),
+            // LocalSize is the workgroup, not a requirement; RoundingModeRTE
+            // for 16-bit floats and the operand-free Xfb are.
+            instruction(16, &[1, 17, 64, 1, 1]),
+            instruction(16, &[1, 4462, 16]),
+            instruction(16, &[1, 11]),
+            instruction(71, &[11, 34, 0]),
+            instruction(71, &[11, 33, 1]),
+            instruction(71, &[10, 34, 0]),
+            instruction(71, &[10, 33, 0]),
+            instruction(72, &[2, 0, 24]),
+            instruction(30, &[2, 1]),
+            instruction(30, &[3, 1]),
+            instruction(32, &[4, 12, 2]),
+            instruction(32, &[5, 12, 3]),
+            instruction(59, &[4, 10, 12]),
+            instruction(59, &[5, 11, 12]),
+            instruction(59, &[5, 12, 12]),
+        ]
+        .concat();
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let (requirements, bindings) = reflect(&bytes).unwrap();
+        assert_eq!(requirements.version, [1, 4]);
+        assert_eq!(requirements.capabilities, [11]);
+        assert_eq!(requirements.extensions, ["SPV_KHR_16bit_storage"]);
+        assert_eq!(requirements.modes, [[11, 0], [4462, 16]]);
+        let table: Vec<_> = bindings.iter().map(|b| (b.group, b.binding, b.access)).collect();
+        assert_eq!(table, [(0, 0, BindingAccess::Read), (0, 1, BindingAccess::ReadWrite)]);
+        assert!(reflect(&bytes[..bytes.len() - 4]).is_err());
+        assert!(reflect(&bytes[4..]).is_err());
+    }
+
+    #[test]
+    fn float_control_modes_get_the_capabilities_they_need() {
+        let words = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|word| word.to_le_bytes()).collect() };
+        let header = [0x0723_0203, 0x0001_0400, 0, 2, 0];
+        // OpCapability Shader and SignedZeroInfNanPreserve, then the modes
+        // DenormPreserve, SignedZeroInfNanPreserve and RoundingModeRTE.
+        let capabilities = [0x0002_0011, 1, 0x0002_0011, 4466];
+        let modes = [
+            0x0004_0010,
+            1,
+            4459,
+            16,
+            0x0004_0010,
+            1,
+            4461,
+            16,
+            0x0004_0010,
+            1,
+            4462,
+            16,
+        ];
+        let module = words(&[&header[..], &capabilities, &modes].concat());
+        let declared = with_mode_capabilities(&module).unwrap();
+        assert_eq!(
+            declared,
+            words(
+                &[
+                    &header[..],
+                    &capabilities,
+                    &[0x0002_0011, 4464, 0x0002_0011, 4467],
+                    &modes
+                ]
+                .concat()
+            )
+        );
+        assert_eq!(with_mode_capabilities(&declared).unwrap(), declared);
+        let (requirements, _) = reflect(&declared).unwrap();
+        assert_eq!(requirements.capabilities, [4464, 4466, 4467]);
+        assert_eq!(requirements.modes, [[4459, 16], [4461, 16], [4462, 16]]);
+        // A module without such a mode is left as it is.
+        let plain = words(&[&header[..], &capabilities[..2]].concat());
+        assert_eq!(with_mode_capabilities(&plain).unwrap(), plain);
+        assert!(!reflect(&plain).unwrap().0.optional());
+        assert!(with_mode_capabilities(&module[..module.len() - 4]).is_err());
+    }
+
+    fn u32s(text: &[u8]) -> Vec<u32> {
+        text.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect()
+    }
+}
+
+fn portable_shader(bytes: &[u8]) -> Result<Translation> {
+    reject_misread_instructions(bytes)?;
+    let options = naga::front::spv::Options {
+        adjust_coordinate_space: false,
+        strict_capabilities: true,
+        block_ctx_dump_prefix: None,
+    };
+    let module = naga::front::spv::parse_u8_slice(bytes, &options).context("parse generated SPIR-V")?;
+    portable_module(module)
+}
+
+/// A WGSL translation, the storage bindings it declares and, where it passes
+/// one, the limit [`past_wgsl_limits`] found it past.
+type Translation = (String, Vec<ShaderBinding>, Option<String>);
+
+fn portable_module(mut module: naga::Module) -> Result<Translation> {
+    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&module)
+        .context("validate portable shader capabilities")?;
+    restrict_storage_access(&mut module, &info);
+    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&module)
+        .context("validate portable storage access")?;
+    let text =
+        naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty()).context("write WGSL")?;
+    let parsed = naga::front::wgsl::parse_str(&text).map_err(|error| anyhow::anyhow!(error.emit_to_string(&text)))?;
+    Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&parsed)
+        .context("validate emitted WGSL")?;
+    let bindings = storage_bindings(&parsed)?;
+    Ok((text, bindings, past_wgsl_limits(&parsed)?))
+}
+
+/// The bytes of variables one function may declare before a WGSL
+/// implementation is free to refuse it.
+const WGSL_FUNCTION_VARIABLE_BYTES: u64 = 8192;
+/// The elements one array constructor may have before a WGSL implementation
+/// is free to refuse it.
+const WGSL_ARRAY_CONSTRUCTOR_ELEMENTS: usize = 2047;
+
+/// Which of two limits that WGSL guarantees only up to the translation
+/// passes, if either: the bytes of variables one function declares and the
+/// elements of one array constructor. Naga, which reads the translation for a
+/// provider, checks neither, so such a translation is published and accepted
+/// there; another implementation may refuse it. A constant table, which the
+/// translation keeps as a variable of each function that reads it with an
+/// array constructor for its initializer, can pass both. The other limits of
+/// WGSL are not asked.
+fn past_wgsl_limits(module: &naga::Module) -> Result<Option<String>> {
+    let mut layouter = naga::proc::Layouter::default();
+    layouter
+        .update(module.to_ctx())
+        .map_err(|error| anyhow::anyhow!("lay out the WGSL translation's types: {error}"))?;
+    let constructed = |expressions: &naga::Arena<naga::Expression>| {
+        expressions
+            .iter()
+            .filter_map(|(_, expression)| match expression {
+                naga::Expression::Compose { ty, components }
+                    if matches!(module.types[*ty].inner, naga::TypeInner::Array { .. }) =>
+                {
+                    Some(components.len())
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    // WGSL's byte-size. Naga lays a bool out in one byte where WGSL counts
+    // four, which is all the two disagree on for the scalars and vectors a
+    // translation declares; a composite is counted as Naga lays it out.
+    let size = |ty: naga::Handle<naga::Type>| match module.types[ty].inner {
+        naga::TypeInner::Scalar(scalar) if scalar.kind == naga::ScalarKind::Bool => 4,
+        naga::TypeInner::Vector { size, scalar } if scalar.kind == naga::ScalarKind::Bool => 4 * size as u64,
+        _ => u64::from(layouter[ty].size),
+    };
+    let (mut bytes, mut elements) = (0, constructed(&module.global_expressions));
+    let functions = module
+        .functions
+        .iter()
+        .map(|(_, function)| function)
+        .chain(module.entry_points.iter().map(|entry| &entry.function));
+    for function in functions {
+        let declared = function
+            .local_variables
+            .iter()
+            .map(|(_, variable)| size(variable.ty))
+            .sum();
+        bytes = bytes.max(declared);
+        elements = elements.max(constructed(&function.expressions));
+    }
+    let mut past = Vec::new();
+    if bytes > WGSL_FUNCTION_VARIABLE_BYTES {
+        past.push(format!(
+            "a function declares {bytes} bytes of variables and WGSL guarantees {WGSL_FUNCTION_VARIABLE_BYTES}"
+        ));
+    }
+    if elements > WGSL_ARRAY_CONSTRUCTOR_ELEMENTS {
+        past.push(format!(
+            "an array constructor has {elements} elements and WGSL guarantees {WGSL_ARRAY_CONSTRUCTOR_ELEMENTS}"
+        ));
+    }
+    Ok((!past.is_empty()).then(|| past.join("; ")))
+}
+
+#[derive(serde::Deserialize)]
+struct DeviceLibraries {
+    version: u32,
+    target: String,
+    libraries: Vec<PathBuf>,
+}
+
+// LLVM emission stops before rustc's native link step. Consume the same input
+// list that compute's build.rs uses for its device-link.rs declarations.
+fn device_libraries(cargo_output: &[u8], compute_id: &str) -> Result<Vec<PathBuf>> {
+    let mut manifests = Vec::new();
+    for line in cargo_output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let message: serde_json::Value = serde_json::from_slice(line).context("read Cargo build messages")?;
+        if message["reason"] != "build-script-executed" || message["package_id"] != compute_id {
+            continue;
+        }
+        let out_dir = message["out_dir"].as_str().context("compute build-script OUT_DIR")?;
+        let path = Path::new(out_dir).join("device-libraries.json");
+        if !path.is_file() {
+            continue;
+        } // A host-side instance has no device libraries.
+        let manifest: DeviceLibraries =
+            serde_json::from_slice(&fs::read(&path)?).with_context(|| format!("read {}", path.display()))?;
+        if manifest.target != DONOR {
+            continue;
+        }
+        ensure!(
+            manifest.version == 1,
+            "unsupported compute device-library manifest version"
+        );
+        manifests.push((path, manifest));
+    }
+    manifests.sort_by(|left, right| left.0.cmp(&right.0));
+    manifests.dedup_by(|left, right| left.0 == right.0);
+    ensure!(
+        manifests.len() == 1,
+        "expected one clumsy-compute device-library manifest for {DONOR}, found {}",
+        manifests.len()
+    );
+    let (_, manifest) = manifests.pop().expect("one manifest");
+    ensure!(
+        !manifest.libraries.is_empty(),
+        "compute declared no device bitcode libraries"
+    );
+    manifest
+        .libraries
+        .into_iter()
+        .map(|path| {
+            ensure!(path.is_absolute(), "compute device-library paths must be absolute");
+            path.canonicalize()
+                .with_context(|| format!("resolve declared device bitcode {}", path.display()))
+        })
+        .collect()
+}
+
+struct Llvm {
+    directory: PathBuf,
+    plugin: PathBuf,
+    version: String,
+}
+
+impl Llvm {
+    fn command(&self, name: &str) -> Command {
+        Command::new(self.directory.join(name))
+    }
+
+    fn opt(&self, layout: &str) -> Command {
+        let mut command = self.command("opt");
+        command
+            .arg(format!("-load-pass-plugin={}", self.plugin.display()))
+            .arg(format!("--data-layout={layout}"))
+            .arg("-S");
+        command
+    }
+}
+
+fn llvm(directory: &Path) -> Result<Llvm> {
+    let executable = tool("LLVM_CONFIG", "llvm-config-23");
+    let version = llvm_config(&executable, directory, &["--version"], "llvm-version")?;
+    ensure!(
+        llvm_major(&version, "") == Some(23),
+        "the shader pass requires LLVM 23, found {version}"
+    );
+    let bindir = PathBuf::from(llvm_config(&executable, directory, &["--bindir"], "llvm-bindir")?);
+    // This plugin is loaded by the SDK's opt, so it links that SDK's libraries.
+    let flags = llvm_flags(
+        &executable,
+        directory,
+        &[
+            "--cxxflags",
+            "--ldflags",
+            "--system-libs",
+            "--libs",
+            "core",
+            "passes",
+            "analysis",
+        ],
+        "llvm-flags",
+    )?;
+    let plugin = compile_plugin(
+        directory,
+        "lowering.cpp",
+        include_str!("spirv/lowering.cpp"),
+        &format!("clumsy-spirv{}", env::consts::DLL_SUFFIX),
+        |cxx, source| {
+            cxx.args(["-shared", "-fPIC", "-O2"]).args(flags).arg(source);
+        },
+    )?;
+    Ok(Llvm {
+        directory: bindir,
+        plugin,
+        version,
+    })
+}
+
+/// Compile the donor once, discover its generated wrappers, then lower and
+/// validate every eligible entry (or the explicit diagnostic selection).
+pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
+    ensure!(
+        env::var_os("OUT_DIR").is_none(),
+        "run build-spirv before the host build, never recursively from build.rs"
+    );
+    let dimensions = workgroup(&options.workgroup_size)?;
+    for entry in &options.entry {
+        ensure!(
+            symbol(entry),
+            "invalid shader export {entry:?}; use an unmangled identifier other than main"
+        );
+    }
+    let mut unique = options.entry.clone();
+    unique.sort();
+    unique.dedup();
+    ensure!(unique.len() == options.entry.len(), "duplicate shader exports");
+    let manifest = options
+        .manifest_path
+        .canonicalize()
+        .context("resolve shader manifest")?;
+    let root = manifest.parent().context("manifest directory")?;
+    let directory = options
+        .target_dir
+        .clone()
+        .unwrap_or_else(|| root.join("target/clumsy-spirv"));
+    fs::create_dir_all(&directory)?;
+    let directory = directory.canonicalize()?;
+    let mut metadata = options.cargo(root);
+    metadata
+        .args(["metadata", "--format-version=1", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--no-default-features")
+        // Keep dependency IDs while restricting metadata to the shader donor.
+        .args(["--filter-platform", DONOR]);
+    options.resolution(&mut metadata);
+    let metadata: serde_json::Value = serde_json::from_slice(&capture(&mut metadata, &directory, "metadata")?.stdout)?;
+    let members = metadata["workspace_members"].as_array().context("workspace members")?;
+    let selected: Vec<_> = metadata["packages"]
+        .as_array()
+        .context("packages")?
+        .iter()
+        .filter(|p| {
+            members.contains(&p["id"])
+                && match &options.package {
+                    Some(name) => p["name"] == *name,
+                    None => p["manifest_path"].as_str() == manifest.to_str(),
+                }
+        })
+        .collect();
+    ensure!(selected.len() == 1, "select exactly one shader package with --package");
+    let package = selected[0]["name"].as_str().context("package name")?;
+    let compute: Vec<_> = metadata["packages"]
+        .as_array()
+        .context("packages")?
+        .iter()
+        .filter(|p| p["name"] == "clumsy-compute")
+        .collect();
+    ensure!(
+        compute.len() == 1,
+        "shader package requires one clumsy-compute dependency"
+    );
+    let compute_id = compute[0]["id"].as_str().context("compute package ID")?;
+    let targets = selected[0]["targets"].as_array().context("package targets")?;
+    ensure!(
+        targets.iter().any(|t| t["kind"]
+            .as_array()
+            .is_some_and(|k| k.iter().any(|v| matches!(v.as_str(), Some("lib" | "rlib" | "cdylib"))))),
+        "shader package must contain a library"
+    );
+
+    let rustc = capture(
+        options.command(tool("RUSTC", "rustc"), root).arg("-vV"),
+        &directory,
+        "rustc",
+    )?;
+    let rustc = String::from_utf8(rustc.stdout)?;
+    ensure!(
+        rustc.contains("nightly") || rustc.contains("-dev"),
+        "build-spirv requires nightly Rust and rust-src"
+    );
+    ensure!(
+        llvm_major(&rustc, "LLVM version:") == Some(23),
+        "rustc and the shader SDK must both use LLVM 23"
+    );
+    let spec = capture(
+        options.command(tool("RUSTC", "rustc"), root).args([
+            "--target",
+            DONOR,
+            "-Zunstable-options",
+            "--print",
+            "target-spec-json",
+        ]),
+        &directory,
+        "donor-spec",
+    )?;
+    let spec: serde_json::Value = serde_json::from_slice(&spec.stdout)?;
+    let layout = spec["data-layout"].as_str().context("donor data layout")?;
+    ensure!(
+        spec["target-pointer-width"] == 32 || spec["target-pointer-width"] == "32",
+        "expected a 32-bit donor"
+    );
+    let llvm = llvm(&directory)?;
+    let bitcode = directory.join("rust.bc");
+    let flags = [
+        "--cfg=clumsy_spirv",
+        "--check-cfg=cfg(clumsy_spirv)",
+        "-Copt-level=3",
+        "-Ccodegen-units=1",
+        "-Cpanic=immediate-abort",
+        "-Zunstable-options",
+        "-Cno-prepopulate-passes",
+        "-Cembed-bitcode=yes",
+        // Family manifests may also request cdylibs. Their incidental WASM
+        // links must not consume shader bitcode: the final LLVM link below owns it.
+        "-Zlink-native-libraries=no",
+        // These unused cdylibs may import shader markers. The selected shader's
+        // final verifier rejects every unresolved nonintrinsic declaration.
+        "-Clink-arg=--allow-undefined",
+        "-Zmerge-functions=disabled",
+        "-Zmir-enable-passes=-JumpThreading",
+        "-Coverflow-checks=off",
+        "-Cdebug-assertions=off",
+    ];
+    let mut cargo = options.cargo(root);
+    cargo
+        .args(["rustc", "--message-format=json-render-diagnostics", "--manifest-path"])
+        .arg(&manifest)
+        .args([
+            "-p",
+            package,
+            "--lib",
+            "--release",
+            "--no-default-features",
+            "--target",
+            DONOR,
+            "-Zbuild-std=core",
+            "-Zbuild-std-features=compiler-builtins-mem",
+            "--target-dir",
+        ])
+        .arg(directory.join("cargo"));
+    options.resolution(&mut cargo);
+    for feature in &options.features {
+        cargo.arg("--features").arg(feature);
+    }
+    cargo
+        .args(["--crate-type=cdylib", "--", "-Clto=fat"])
+        .arg(format!("--emit=llvm-bc={}", bitcode.display()))
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS")
+        .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+    let cargo_output = capture(&mut cargo, &directory, "cargo")?;
+    ensure!(bitcode.is_file(), "rustc did not produce the requested bitcode");
+    let libraries = device_libraries(&cargo_output.stdout, compute_id)?;
+    let out = std::path::absolute(&options.out_dir)?;
+    let discovered = directory.join("discovered.ll");
+    let registrations = capture(
+        llvm.opt(layout)
+            .arg("-passes=clumsy-spirv-discover")
+            .arg(&bitcode)
+            .arg("-o")
+            .arg(&discovered),
+        &directory,
+        "discovery",
+    )?;
+    let source = discovery::read(&registrations.stdout)?;
+    let plan = discovery::Plan::new(&source, &options.entry, dimensions, &options.entry_workgroup_size)?;
+    let inventory = out.join("shader-inventory.json");
+    plan.save(&inventory)?;
+    eprintln!(
+        "SPIRV_DISCOVERED {} registrations, {} selected; {}",
+        source.len(),
+        plan.candidates.len(),
+        inventory.display()
+    );
+    // Everything the entries share and that decides their SPIR-V: this
+    // builder and its pass, the compiled family, the device libraries and the
+    // tools that run after LLVM. Naga is not in it; its stage always runs.
+    let mut inputs = Sha256::new();
+    for part in [
+        include_str!("spirv.rs"),
+        include_str!("spirv/discovery.rs"),
+        include_str!("spirv/lowering.cpp"),
+        include_str!("toolchain/mod.rs"),
+        include_str!("toolchain/command.rs"),
+        layout,
+        &rustc,
+        &llvm.version,
+    ] {
+        inputs.update((part.len() as u64).to_le_bytes());
+        inputs.update(part);
+    }
+    for (name, fallback) in [("SPIRV_OPT", "spirv-opt"), ("SPIRV_VAL", "spirv-val")] {
+        inputs.update(
+            capture(
+                Command::new(tool(name, fallback)).arg("--version"),
+                &directory,
+                fallback,
+            )?
+            .stdout,
+        );
+    }
+    for path in std::iter::once(&bitcode).chain(&libraries) {
+        let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        inputs.update((bytes.len() as u64).to_le_bytes());
+        inputs.update(bytes);
+    }
+    let family = Family {
+        int64: options.int64,
+        llvm: &llvm,
+        layout,
+        bitcode: &discovered,
+        libraries: &libraries,
+        directory: &directory,
+        out: &out,
+        record: serde_json::json!({"package":package,"manifest":manifest,
+            "max_workgroups_per_dimension":MAX_WORKGROUPS_PER_DIMENSION,
+            "profile":crate::SHADER_PROFILE,"math":"native-shader",
+            "donor":DONOR,"donor_layout":layout,"target":SHADER,"rustc":rustc,
+            "llvm":llvm.version,"rustflags":flags,"root_rustflags":["-Clto=fat"],"features":options.features,
+            "device_libraries":libraries,"int64":options.int64,
+            "preferred_native":options.int64.preferred()}),
+        inputs: inputs.finalize().iter().map(|byte| format!("{byte:02x}")).collect(),
+    };
+    let jobs = options
+        .jobs
+        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
+        .unwrap_or(1);
+    let results = pooled(jobs, &plan.candidates, |entry| {
+        if let Some(reason) = &entry.refusal {
+            bail!("{reason}");
+        }
+        family
+            .entry(&entry.entry, entry.dimensions)
+            .with_context(|| format!("build shader {}", entry.entry))
+    });
+    let built = plan.finish(results, &inventory)?;
+    if let Some(name) = &options.name {
+        if built.is_empty() {
+            crate::ImageStore::new(&out).withdraw_shaders(name, crate::SHADER_PROFILE)?;
+            return Ok(built);
+        }
+        let stored = crate::ImageStore::new(&out).publish_shaders(
+            name,
+            crate::SHADER_PROFILE,
+            &built,
+            crate::archive::Compression::Development,
+        )?;
+        eprintln!("SPIRV_MODULE_PASS {}", stored.path.display());
+    }
+    Ok(built)
+}
+
+/// What the entries of one build share.
+struct Family<'a> {
+    int64: Int64Policy,
+    llvm: &'a Llvm,
+    layout: &'a str,
+    bitcode: &'a Path,
+    libraries: &'a [PathBuf],
+    directory: &'a Path,
+    out: &'a Path,
+    /// The receipt fields that are the same for every entry.
+    record: serde_json::Value,
+    /// Digest of the shared inputs.
+    inputs: String,
+}
+
+impl Family<'_> {
+    /// Publish one export. Its records are lowered and validated unless the
+    /// receipt already records these inputs and the modules it names are
+    /// still the ones built. The binding table and each record's requirements
+    /// are read from the SPIR-V. The WGSL translation is attempted on every
+    /// run, since it follows the builder's own Naga, which no receipt
+    /// records; an entry that does not translate is published without one.
+    fn entry(&self, entry: &str, dimensions: [u32; 3]) -> Result<BuiltSpirv> {
+        let stage = self.directory.join(entry);
+        fs::create_dir_all(&stage)?;
+        let glue = glue(entry, self.layout, dimensions);
+        let spirv_path = |record: usize| {
+            self.out.join(match record {
+                0 => format!("{entry}.spv"),
+                later => format!("{entry}.{later}.spv"),
+            })
+        };
+        let wgsl_path = self.out.join(format!("{entry}.wgsl"));
+        let receipt = self.out.join(format!("{entry}.json"));
+        let inputs = entry_inputs(&self.inputs, entry, &glue, self.int64);
+        let (modules, status) = match current(&receipt, &inputs, spirv_path) {
+            Some(modules) => (modules, "CURRENT"),
+            None => (self.lower(entry, &stage, &glue)?, "PASS"),
+        };
+        let mut records = Vec::with_capacity(modules.len());
+        let mut bindings = None;
+        for (index, module) in modules.iter().enumerate() {
+            let (requirements, declared) = reflect(&module.bytes)?;
+            ensure!(
+                self.int64 != Int64Policy::Software || !requirements.capabilities.contains(&11),
+                "software Int64 policy rejected an Int64 requirement in {entry} record {index}"
+            );
+            // A provider builds one layout for the entry, whichever record
+            // its device takes.
+            ensure!(
+                *bindings.get_or_insert_with(|| declared.clone()) == declared,
+                "the records of {entry} declare different storage bindings"
+            );
+            records.push(BuiltRecord {
+                spirv: spirv_path(index),
+                requirements,
+            });
+        }
+        let (bindings, last) = bindings.zip(modules.last()).context("an entry has no record")?;
+        // The translation is a second product: an entry without one still
+        // publishes its SPIR-V. It has no requirements of its own to compare
+        // with a device, so only a record that asks nothing optional gets
+        // one. A translation that declares other bindings would not fit the
+        // layout a provider builds from this record.
+        let wgsl = if records.last().is_some_and(|record| record.requirements.optional()) {
+            Err(anyhow::anyhow!("every record asks for an optional device capability"))
+        } else {
+            portable_shader(&last.bytes).and_then(|(text, translated, past)| {
+                ensure!(
+                    translated == bindings,
+                    "the WGSL translation declares other storage bindings than the SPIR-V"
+                );
+                if let Some(past) = past {
+                    eprintln!("SPIRV_BUILD_WGSL_LIMIT {entry}: {past}");
+                }
+                Ok(text)
+            })
+        };
+        let wgsl = match wgsl {
+            Ok(text) => Some(text),
+            Err(error) => {
+                eprintln!("SPIRV_BUILD_NO_WGSL {entry}: {error:#}");
+                None
+            }
+        };
+        let mut record = self.record.clone();
+        let table: Vec<_> = records
+            .iter()
+            .zip(&modules)
+            .map(|(record, module)| {
+                serde_json::json!({
+                    "spirv": record.spirv,
+                    "spirv_sha256": sha256(&module.bytes),
+                    "requirements": record.requirements,
+                    "lowering": module.profile,
+                })
+            })
+            .collect();
+        for (field, value) in [
+            ("entry", serde_json::json!(entry)),
+            ("workgroup_size", serde_json::json!(dimensions)),
+            ("bindings", serde_json::json!(bindings)),
+            ("inputs_sha256", serde_json::json!(inputs)),
+            ("records", serde_json::json!(table)),
+            ("wgsl", serde_json::json!(wgsl.as_ref().map(|_| &wgsl_path))),
+            (
+                "wgsl_sha256",
+                serde_json::json!(wgsl.as_ref().map(|text| sha256(text.as_bytes()))),
+            ),
+        ] {
+            record[field] = value;
+        }
+        for (record, module) in records.iter().zip(&modules) {
+            publish_changed(&record.spirv, &module.bytes)?;
+        }
+        // Records an earlier build published beyond these are no longer the entry's.
+        for stale in (records.len()..).map(spirv_path).take_while(|path| path.exists()) {
+            fs::remove_file(stale)?;
+        }
+        match &wgsl {
+            Some(text) => publish_changed(&wgsl_path, text.as_bytes())?,
+            // A translation left by an earlier build no longer belongs to this module.
+            None if wgsl_path.exists() => fs::remove_file(&wgsl_path)?,
+            None => {}
+        }
+        publish_changed(&receipt, &serde_json::to_vec_pretty(&record)?)?;
+        let published: Vec<_> = records
+            .iter()
+            .map(|record| record.spirv.display().to_string())
+            .collect();
+        eprintln!(
+            "SPIRV_BUILD_{status} {entry}: {} int64={} lowering={}",
+            published.join(", "),
+            self.int64.name(),
+            lowering_outcome(&modules)
+        );
+        Ok(BuiltSpirv {
+            entry: entry.to_owned(),
+            records,
+            wgsl: wgsl.map(|_| wgsl_path),
+            receipt,
+            workgroup_size: dimensions,
+            bindings,
+        })
+    }
+
+    /// The validated SPIR-V of each record of the entry whose glue is `glue`,
+    /// most native first, with the intermediate files in `stage`.
+    ///
+    /// One optimized module serves every record. The first is lowered for the
+    /// capabilities selected by the Int64 policy. A shader that then asks nothing optional
+    /// is the only record: the portable lowering would produce the same
+    /// module. Otherwise the portable lowering follows as the last record, for
+    /// a device that refuses the first. Either form may be missing: an entry
+    /// with no portable form runs only where its native record is granted,
+    /// and an entry whose native form does not lower keeps the portable one.
+    fn lower(&self, entry: &str, stage: &Path, glue: &str) -> Result<Vec<LoweredRecord>> {
+        let Self {
+            llvm,
+            layout,
+            libraries,
+            ..
+        } = *self;
+        let entry_glue = stage.join("entry.ll");
+        fs::write(&entry_glue, glue)?;
+        // Bitcode: the textual form of a whole family is megabytes per entry.
+        let linked = stage.join("linked.bc");
+        capture(
+            llvm.command("llvm-link")
+                .arg(&entry_glue)
+                .arg(self.bitcode)
+                .args(libraries)
+                .arg("-o")
+                .arg(&linked),
+            stage,
+            "link",
+        )?;
+        let optimized = stage.join("optimized.ll");
+        capture(
+            llvm.opt(layout)
+                .args([
+                    "-passes=internalize,default<O3>,globaldce",
+                    "-internalize-public-api-list=main",
+                ])
+                .args(INLINE_THRESHOLDS)
+                .arg(&linked)
+                .arg("-o")
+                .arg(&optimized),
+            stage,
+            "optimize",
+        )?;
+        let preferred = self.record(&stage.join("native"), &optimized, self.int64.preferred());
+        select_records(entry, preferred, || {
+            self.record(&stage.join("portable"), &optimized, "")
+        })
+    }
+
+    /// Lower the optimized module to one validated record, for the optional
+    /// capabilities `native` names, with the intermediate files in `stage`.
+    /// No capability gives the portable record.
+    fn record(&self, stage: &Path, optimized: &Path, native: &str) -> Result<Vec<u8>> {
+        let Self {
+            llvm,
+            layout,
+            libraries,
+            ..
+        } = *self;
+        fs::create_dir_all(stage)?;
+        let native = if native.is_empty() {
+            String::new()
+        } else {
+            format!("<native={native}>")
+        };
+        let prepared = stage.join("prepared.ll");
+        capture(
+            llvm.opt(layout)
+                .arg(format!(
+                    "-passes=clumsy-spirv-prepare{native},default<O3>,\
+                     function(infer-address-spaces,instcombine<no-verify-fixpoint>),\
+                     globaldce,verify"
+                ))
+                .arg(optimized)
+                .arg("-o")
+                .arg(&prepared),
+            stage,
+            "prepare",
+        )?;
+        let accesses = stage.join("accesses.ll");
+        capture(
+            llvm.opt(layout)
+                .arg(format!(
+                    "-passes=function(clumsy-spirv-packet-copies,sroa,scalarizer<load-store>,\
+                     clumsy-spirv-private-storage,sroa,instcombine<no-verify-fixpoint>,dce,\
+                     scalarizer<load-store>,\
+                     clumsy-spirv-selected-accesses,clumsy-spirv-wide-compares,clumsy-spirv-accesses{native},\
+                     instcombine<no-verify-fixpoint>,dce),globaldce,verify"
+                ))
+                .arg(&prepared)
+                .arg("-o")
+                .arg(&accesses),
+            stage,
+            "accesses",
+        )?;
+        let leaves = stage.join("leaves.ll");
+        capture(
+            llvm.command("llvm-link")
+                .arg("-S")
+                .arg(&accesses)
+                .args(libraries)
+                .arg("-o")
+                .arg(&leaves),
+            stage,
+            "link-leaves",
+        )?;
+        let lowered = stage.join("lowered.ll");
+        // Final legalization follows normal optimization. InstCombine here would
+        // recreate funnel intrinsics whose backend expansion exports helpers.
+        // StructurizeCFG requires switches to have been lowered to branches.
+        // Word-array access chains must be finalized after EarlyCSE and helper
+        // inlining: either can fold a constant GEP back into a constant expression.
+        // `internalize` also makes workgroup variables local, so no pass that
+        // reasons about a whole program's globals may follow it.
+        capture(
+            llvm.opt(layout)
+                .arg(format!(
+                    "-passes=internalize,clumsy-spirv-inline-narrow,always-inline,clumsy-spirv-constant-tables,\
+                     function(infer-address-spaces,clumsy-spirv-atomics,\
+                     clumsy-spirv-storage-words,\
+                     clumsy-spirv-packed-vectors,scalarizer,clumsy-spirv-narrow-integers,\
+                     clumsy-spirv-signed-ops,clumsy-spirv-numeric-conversions{native},\
+                     clumsy-spirv-bit-scans,clumsy-spirv-float-extrema,clumsy-spirv-float-rounding,\
+                     clumsy-spirv-multiply-high{native},lower-switch,clumsy-spirv-word-pairs{native},dce,early-cse),\
+                     clumsy-spirv-word-divisions,always-inline,\
+                     function(clumsy-spirv-bit-scans,dce,structurizecfg,\
+                     clumsy-spirv-float-compares,clumsy-spirv-word-arrays,dce),\
+                     globaldce,clumsy-spirv-float-controls{native},\
+                     clumsy-spirv-verify{native},verify"
+                ))
+                .arg("-internalize-public-api-list=main")
+                .arg(&leaves)
+                .arg("-o")
+                .arg(&lowered),
+            stage,
+            "legalize",
+        )?;
+        let raw = stage.join("raw.spv");
+        // LLVM IR is already optimized. LLVM 23's machine scheduling can move
+        // instructions between OpSelectionMerge and its branch; encode without
+        // that scheduling, then optimize validated SPIR-V with SPIRV-Tools.
+        capture(
+            llvm.command("llc")
+                .args(["-O0", "-filetype=obj"])
+                .arg(format!("-mtriple={SHADER}"))
+                .arg(&lowered)
+                .arg("-o")
+                .arg(&raw),
+            stage,
+            "codegen",
+        )?;
+        fs::write(&raw, with_mode_capabilities(&fs::read(&raw)?)?)?;
+        let clean = stage.join("shader.spv");
+        capture(
+            Command::new(tool("SPIRV_OPT", "spirv-opt"))
+                .args(["-O", "--trim-capabilities"])
+                .arg(&raw)
+                .arg("-o")
+                .arg(&clean),
+            stage,
+            "spirv-opt",
+        )?;
+        let bytes = without_unused_int8(&fs::read(&clean)?)?;
+        fs::write(&clean, &bytes)?;
+        capture(
+            Command::new(tool("SPIRV_VAL", "spirv-val"))
+                .args(["--target-env", "vulkan1.2"])
+                .arg(&clean),
+            stage,
+            "spirv-val",
+        )?;
+        Ok(bytes)
+    }
+}
+
+/// Lowering choices are provenance, distinct from capabilities that survived optimization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum LoweringProfile {
+    Preferred,
+    Portable,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct LoweredRecord {
+    bytes: Box<[u8]>,
+    profile: LoweringProfile,
+}
+
+fn select_records(
+    entry: &str,
+    preferred: Result<Vec<u8>>,
+    portable: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Vec<LoweredRecord>> {
+    let preferred = preferred.map(|bytes| LoweredRecord {
+        bytes: bytes.into_boxed_slice(),
+        profile: LoweringProfile::Preferred,
+    });
+    if let Ok(record) = &preferred
+        && !reflect(&record.bytes)?.0.optional()
+    {
+        return Ok(vec![preferred?]);
+    }
+    let portable = portable().map(|bytes| LoweredRecord {
+        bytes: bytes.into_boxed_slice(),
+        profile: LoweringProfile::Portable,
+    });
+    match (preferred, portable) {
+        (Ok(preferred), Ok(portable)) => Ok(vec![preferred, portable]),
+        (Ok(preferred), Err(error)) => {
+            eprintln!("SPIRV_BUILD_NO_PORTABLE {entry}: {error:#}");
+            Ok(vec![preferred])
+        }
+        (Err(error), Ok(portable)) => {
+            eprintln!("SPIRV_BUILD_NO_PREFERRED {entry}: {error:#}");
+            Ok(vec![portable])
+        }
+        (Err(preferred), Err(portable)) => {
+            Err(portable).context(format!("preferred lowering also failed: {preferred:#}"))
+        }
+    }
+}
+
+fn lowering_outcome(records: &[LoweredRecord]) -> &'static str {
+    if records
+        .iter()
+        .any(|record| record.profile == LoweringProfile::Preferred)
+    {
+        "preferred"
+    } else {
+        "fallback-only"
+    }
+}
+
+fn entry_inputs(shared: &str, entry: &str, glue: &str, int64: Int64Policy) -> String {
+    sha256(format!("{shared}\n{entry}\n{}\n{glue}", int64.name()).as_bytes())
+}
+
+/// The published records of an entry whose receipt records `inputs`, while
+/// each file at `spirv(index)` still hashes to what that receipt says; `None`
+/// means lower the entry again.
+fn current(receipt: &Path, inputs: &str, spirv: impl Fn(usize) -> PathBuf) -> Option<Vec<LoweredRecord>> {
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(receipt).ok()?).ok()?;
+    let records = record["records"].as_array().filter(|records| !records.is_empty())?;
+    if record["inputs_sha256"].as_str()? != inputs {
+        return None;
+    }
+    records
+        .iter()
+        .enumerate()
+        .map(|(index, record)| {
+            let profile = serde_json::from_value(record.get("lowering")?.clone()).ok()?;
+            let bytes = fs::read(spirv(index)).ok()?;
+            (record["spirv_sha256"].as_str()? == sha256(&bytes)).then_some(LoweredRecord {
+                bytes: bytes.into_boxed_slice(),
+                profile,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn int64_cli_policy_keeps_other_capabilities_independent() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            build: BuildSpirv,
+        }
+        for (arguments, expected) in [
+            (vec!["shader", "--entry", "example"], Int64Policy::Software),
+            (
+                vec!["shader", "--entry", "example", "--int64", "software"],
+                Int64Policy::Software,
+            ),
+            (
+                vec!["shader", "--entry", "example", "--int64", "native"],
+                Int64Policy::Native,
+            ),
+        ] {
+            let policy = Cli::try_parse_from(arguments).unwrap().build.int64;
+            assert_eq!(policy, expected);
+            for capability in ["float16", "float64", "subgroup"] {
+                assert!(policy.preferred().split(';').any(|name| name == capability));
+            }
+            assert_eq!(
+                policy.preferred().split(';').any(|name| name == "int64"),
+                policy == Int64Policy::Native
+            );
+        }
+        assert!(Cli::try_parse_from(["shader", "--entry", "example", "--int64", "guess"]).is_err());
+    }
+
+    #[test]
+    fn software_policy_rejects_an_int64_cached_module_before_publication() {
+        let directory = std::env::temp_dir().join(format!("clumsy-shader-policy-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let llvm = Llvm {
+            directory: directory.clone(),
+            plugin: directory.join("unused.so"),
+            version: "fixture".into(),
+        };
+        let family = Family {
+            int64: Int64Policy::Software,
+            llvm: &llvm,
+            layout: "e-p:32:32",
+            bitcode: Path::new("unused.bc"),
+            libraries: &[],
+            directory: &directory,
+            out: &directory,
+            record: serde_json::Value::Null,
+            inputs: "shared".into(),
+        };
+        let bytes: Vec<_> = [
+            0x0723_0203u32,
+            0x0001_0400,
+            0,
+            1,
+            0,
+            (2 << 16) | 17,
+            1,
+            (2 << 16) | 17,
+            11,
+        ]
+        .iter()
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+        let inputs = entry_inputs(
+            &family.inputs,
+            "entry",
+            &glue("entry", family.layout, [64, 1, 1]),
+            family.int64,
+        );
+        let receipt = serde_json::to_vec(&serde_json::json!({"inputs_sha256":inputs,"records":[{
+            "lowering":"preferred","spirv_sha256":sha256(&bytes)
+        }]}))
+        .unwrap();
+        fs::write(directory.join("entry.spv"), bytes).unwrap();
+        fs::write(directory.join("entry.json"), &receipt).unwrap();
+        let error = family
+            .entry("entry", [64, 1, 1])
+            .err()
+            .expect("software policy must reject capability 11");
+        assert!(
+            error
+                .to_string()
+                .contains("software Int64 policy rejected an Int64 requirement")
+        );
+        assert_eq!(fs::read(directory.join("entry.json")).unwrap(), receipt);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn lowering_provenance_survives_capability_free_records_and_cache_hits() {
+        // A small reflection fixture supplies the requirements; select_records
+        // receives already validated modules in production.
+        let module = |optional: bool| {
+            let mut words = vec![0x0723_0203u32, 0x0001_0400, 0, 1, 0, (2 << 16) | 17, 1];
+            if optional {
+                words.extend([(2 << 16) | 17, 11]);
+            }
+            words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>()
+        };
+        let preferred = select_records("preferred", Ok(module(false)), || panic!("unnecessary fallback")).unwrap();
+        let fallback = select_records("fallback", Err(anyhow::anyhow!("preferred failed")), || {
+            Ok(module(false))
+        })
+        .unwrap();
+        let both = select_records("both", Ok(module(true)), || Ok(module(false))).unwrap();
+        let preferred_only = select_records("preferred-only", Ok(module(true)), || {
+            Err(anyhow::anyhow!("no portable form"))
+        })
+        .unwrap();
+        assert!(
+            select_records("neither", Err(anyhow::anyhow!("preferred failed")), || Err(
+                anyhow::anyhow!("portable failed")
+            ))
+            .is_err()
+        );
+        assert_eq!(
+            preferred[0].bytes, fallback[0].bytes,
+            "requirements do not encode provenance"
+        );
+        let directory = std::env::temp_dir().join(format!("clumsy-shader-provenance-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let receipt = directory.join("entry.json");
+        let spirv = |index: usize| directory.join(format!("entry.{index}.spv"));
+        for (records, expected) in [
+            (preferred, "preferred"),
+            (fallback, "fallback-only"),
+            (both, "preferred"),
+            (preferred_only, "preferred"),
+        ] {
+            assert_eq!(lowering_outcome(&records), expected);
+            let table: Vec<_> = records
+                .iter()
+                .enumerate()
+                .map(|(index, record)| {
+                    fs::write(spirv(index), &record.bytes).unwrap();
+                    serde_json::json!({"lowering":record.profile,"spirv_sha256":sha256(&record.bytes)})
+                })
+                .collect();
+            fs::write(
+                &receipt,
+                serde_json::to_vec(&serde_json::json!({"inputs_sha256":"inputs","records":table})).unwrap(),
+            )
+            .unwrap();
+            let cached = current(&receipt, "inputs", spirv).unwrap();
+            assert_eq!(lowering_outcome(&cached), expected);
+            assert_eq!(cached, records);
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires fresh ordinary affine/cast donors, entry receipts and the Linux LLVM 23 SDK"]
+    fn qualifies_float64_without_int64_from_ordinary_donors() {
+        qualify_float64_without_int64(&[
+            ("clumsy_affine_f16_contiguous", true),
+            ("clumsy_affine_f16_strided", true),
+            ("clumsy_cast_f32_f64", true),
+            ("clumsy_cast_f64_f32", true),
+            ("clumsy_cast_f64_f16", false),
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires fresh ordinary wide conversion donors, entry receipts and the Linux LLVM 23 SDK"]
+    fn qualifies_wide_conversions_without_int64_from_ordinary_donors() {
+        // Admission still requires Float64. A numerical bit encoder/decoder
+        // can cancel its floating bitcasts against storage transport, so the
+        // resulting module need not retain a live Double type or capability.
+        qualify_float64_without_int64(&[
+            ("clumsy_cast_u64_f64", false),
+            ("clumsy_cast_i64_f64", false),
+            ("clumsy_cast_f64_u64", false),
+            ("clumsy_cast_f64_i64", false),
+        ]);
+    }
+
+    fn qualify_float64_without_int64(entries: &[(&str, bool)]) {
+        let directory = PathBuf::from(env::var_os("CLUMSY_SPIRV_BUILD_DIR").expect("donor build directory"));
+        let artifacts = PathBuf::from(env::var_os("CLUMSY_SPIRV_ARTIFACT_DIR").expect("ordinary entry receipts"));
+        let out = PathBuf::from(env::var_os("CLUMSY_SPIRV_QUALIFICATION_DIR").expect("separate qualification output"));
+        assert_ne!(artifacts, out, "qualification must not overwrite ordinary receipts");
+        fs::create_dir_all(&out).unwrap();
+        // Compile the current embedded lowering source; a retained donor must
+        // not silently reuse the plugin from its earlier build.
+        let llvm = llvm(&directory).unwrap();
+        pooled(entries.len(), entries, |&(entry, live_float64)| {
+            let receipt: serde_json::Value =
+                serde_json::from_slice(&fs::read(artifacts.join(format!("{entry}.json"))).unwrap()).unwrap();
+            assert_eq!(receipt["entry"], entry);
+            let layout = receipt["donor_layout"].as_str().expect("matching donor layout");
+            let libraries: Vec<PathBuf> = serde_json::from_value(receipt["device_libraries"].clone()).unwrap();
+            assert!(
+                libraries.iter().all(|library| library.is_file()),
+                "retained donor libraries"
+            );
+            let optimized = directory.join(entry).join("optimized.ll");
+            let family = Family {
+                int64: Int64Policy::Software,
+                llvm: &llvm,
+                layout,
+                bitcode: &optimized,
+                libraries: &libraries,
+                directory: &directory,
+                out: &out,
+                record: serde_json::Value::Null,
+                inputs: String::new(),
+            };
+            let bytes = family.record(&out.join(entry), &optimized, "float64").unwrap();
+            let (requirements, bindings) = reflect(&bytes).unwrap();
+            assert!(!requirements.capabilities.contains(&11), "{entry}: no native Int64");
+            if live_float64 {
+                assert!(requirements.capabilities.contains(&10), "{entry}: live Float64 witness");
+            }
+            if entry.starts_with("clumsy_affine") {
+                for mode in [[4461, 64], [4462, 64]] {
+                    assert!(requirements.modes.contains(&mode));
+                }
+            }
+            assert!(!requirements.modes.contains(&[4459, 64]), "native F64 denormal policy");
+            fs::write(out.join(format!("{entry}.spv")), &bytes).unwrap();
+            // These are explicitly qualification records, not production cache
+            // receipts. Bindings and requirements come from the new bytes.
+            let record = serde_json::json!({
+                "entry": entry,
+                "workgroup_size": receipt["workgroup_size"],
+                "bindings": bindings,
+                "records": [{"requirements": requirements, "spirv_sha256": sha256(&bytes)}],
+                "qualification": {"native": "float64", "donor": optimized, "llvm": llvm.version},
+            });
+            fs::write(
+                out.join(format!("{entry}.json")),
+                serde_json::to_vec_pretty(&record).unwrap(),
+            )
+            .unwrap();
+            eprintln!("SPIRV_FLOAT64_QUALIFICATION_PASS {entry}: {}", out.display());
+        });
+    }
+
+    #[test]
+    fn published_spirv_is_reused_only_for_the_same_inputs_and_bytes() {
+        let directory = std::env::temp_dir().join(format!("clumsy-shader-current-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let receipt = directory.join("entry.json");
+        let spirv = |record: usize| directory.join(format!("entry.{record}.spv"));
+        fs::write(spirv(0), b"native").unwrap();
+        fs::write(spirv(1), b"portable").unwrap();
+        let record = serde_json::json!({"inputs_sha256": "inputs", "records": [
+            {"lowering":"preferred","spirv_sha256": sha256(b"native")},
+            {"lowering":"portable","spirv_sha256": sha256(b"portable")}]});
+        fs::write(&receipt, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert_eq!(
+            current(&receipt, "inputs", spirv),
+            Some(vec![
+                LoweredRecord {
+                    bytes: b"native".to_vec().into_boxed_slice(),
+                    profile: LoweringProfile::Preferred
+                },
+                LoweredRecord {
+                    bytes: b"portable".to_vec().into_boxed_slice(),
+                    profile: LoweringProfile::Portable
+                },
+            ])
+        );
+        assert!(current(&receipt, "other inputs", spirv).is_none());
+        fs::write(spirv(1), b"edited").unwrap();
+        assert!(current(&receipt, "inputs", spirv).is_none());
+        fs::remove_file(spirv(1)).unwrap();
+        assert!(current(&receipt, "inputs", spirv).is_none());
+        fs::write(spirv(1), b"portable").unwrap();
+        for invalid in [serde_json::Value::Null, serde_json::json!("unknown")] {
+            let mut invalid_record = record.clone();
+            invalid_record["records"][0]["lowering"] = invalid;
+            fs::write(&receipt, serde_json::to_vec(&invalid_record).unwrap()).unwrap();
+            assert!(current(&receipt, "inputs", spirv).is_none());
+        }
+        for (written, other) in [
+            (Int64Policy::Software, Int64Policy::Native),
+            (Int64Policy::Native, Int64Policy::Software),
+        ] {
+            let identity = entry_inputs("same shared inputs", "entry", "same glue", written);
+            let changed = entry_inputs("same shared inputs", "entry", "same glue", other);
+            assert_ne!(identity, changed);
+            let mut policy_record = record.clone();
+            policy_record["inputs_sha256"] = serde_json::json!(identity);
+            fs::write(&receipt, serde_json::to_vec(&policy_record).unwrap()).unwrap();
+            assert!(current(&receipt, &identity, spirv).is_some());
+            assert!(current(&receipt, &changed, spirv).is_none());
+        }
+        // A receipt without records is not a publication.
+        fs::write(&receipt, br#"{"inputs_sha256": "inputs", "records": []}"#).unwrap();
+        assert!(current(&receipt, "inputs", spirv).is_none());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn export_and_workgroup_contract() {
+        assert!(symbol("copy_u32"));
+        for name in ["main", "", "foo/bar", "a\"\n", "2copy"] {
+            assert!(!symbol(name));
+        }
+        assert_eq!(workgroup(&[8, 8, 4]).unwrap(), [8, 8, 4]);
+        assert_eq!(workgroup(&[512, 1, 1]).unwrap(), [512, 1, 1]);
+        assert_eq!(workgroup(&[32, 32, 1]).unwrap(), [32, 32, 1]);
+        for shape in [&[64, 1][..], &[0, 1, 1], &[1025, 1, 1], &[32, 32, 2], &[1, 1, 65]] {
+            assert!(workgroup(shape).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_instructions_naga_misreads() {
+        fn module(body: &[u32]) -> Vec<u8> {
+            let mut words = vec![0x0723_0203, 0x0001_0500, 0, 16, 0, (6 << 16) | 11, 1];
+            words.extend(
+                b"GLSL.std.450\0\0\0\0"
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&word| u32::from_le_bytes(word)),
+            );
+            words.extend(body);
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        }
+        let binary = |opcode: u32| vec![(5 << 16) | opcode, 2, 3, 4, 5];
+        let extended = |set: u32, instruction: u32| vec![(7 << 16) | 12, 2, 3, set, instruction, 4, 5];
+        // OpUDiv, OpUMod, OpFOrdEqual, OpFOrdGreaterThanEqual and GLSL UMin
+        // and FAbs keep their meaning; so does SMin's number in another
+        // instruction set.
+        for body in [
+            binary(134),
+            binary(137),
+            binary(180),
+            binary(190),
+            extended(1, 38),
+            extended(1, 4),
+            extended(9, 39),
+        ] {
+            reject_misread_instructions(&module(&body)).unwrap();
+        }
+        for (body, name) in [
+            (binary(135), "OpSDiv"),
+            (binary(195), "OpShiftRightArithmetic"),
+            (extended(1, 39), "SMin"),
+            (extended(1, 5), "SAbs"),
+            (binary(191), "OpFUnordGreaterThanEqual"),
+            (binary(182), "OpFOrdNotEqual"),
+            (binary(183), "OpFUnordNotEqual"),
+        ] {
+            let error = reject_misread_instructions(&module(&body)).unwrap_err().to_string();
+            assert!(error.contains(name), "{error}");
+        }
+        assert!(reject_misread_instructions(&[0; 8]).is_err());
+        assert!(reject_misread_instructions(&module(&[(5 << 16) | 134, 2])).is_err());
+    }
+
+    #[test]
+    fn receipt_reflects_storage_access_and_orders_bindings() {
+        let source = r#"
+@group(0) @binding(2) var<storage, read_write> output: array<u32>;
+@group(0) @binding(3) var<storage, read> parameters: array<u32>;
+@group(0) @binding(0) var<storage, read> input: array<u32>;
+@compute @workgroup_size(1) fn main() {
+    output[0] = input[parameters[0]];
+}
+"#;
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        Validator::new(ValidationFlags::all(), Capabilities::empty())
+            .validate(&module)
+            .unwrap();
+        let bindings = storage_bindings(&module).unwrap();
+        assert_eq!(
+            serde_json::to_value(bindings).unwrap(),
+            serde_json::json!([
+                {"group":0,"binding":0,"access":"read"},
+                {"group":0,"binding":2,"access":"read_write"},
+                {"group":0,"binding":3,"access":"read"}
+            ])
+        );
+    }
+
+    #[test]
+    fn portable_wgsl_names_a_guaranteed_limit_it_passes() {
+        let translate = |table: &str| {
+            let source = format!(
+                "@group(0) @binding(0) var<storage, read_write> output: array<u32>;\n@compute @workgroup_size(1) fn \
+                 main() {{\n    {table}\n    output[0] = table[output[1]];\n}}\n"
+            );
+            portable_module(naga::front::wgsl::parse_str(&source).unwrap())
+                .unwrap()
+                .2
+        };
+        let constructed = |count: usize| {
+            let elements: Vec<_> = (0..count).map(|at| format!("{at}u")).collect();
+            format!("var table = array<u32, {count}>({});", elements.join(", "))
+        };
+        // 2047 elements in 8188 bytes fit both limits, and so do 8192 bytes
+        // that no constructor fills. A bool is four of those bytes.
+        assert_eq!(translate(&constructed(2047)), None);
+        assert_eq!(translate("var table: array<u32, 2048>;"), None);
+        assert_eq!(translate("var table: array<u32, 2047>; var one: bool;"), None);
+        let past = translate(&constructed(2048)).unwrap();
+        assert!(past.contains("2048 elements") && !past.contains("bytes"), "{past}");
+        let past = translate("var table: array<u32, 2049>;").unwrap();
+        assert!(past.contains("8196 bytes") && !past.contains("elements"), "{past}");
+        let past = translate("var table: array<u32, 2047>; var one: bool; var two: bool;").unwrap();
+        assert!(past.contains("8196 bytes"), "{past}");
+        let past = translate(&constructed(2049)).unwrap();
+        assert!(past.contains("8196 bytes") && past.contains("2049 elements"), "{past}");
+    }
+
+    #[test]
+    fn portable_wgsl_narrows_unwritten_non_atomic_storage() {
+        // These read_write declarations reproduce the SPIR-V frontend's lost
+        // member decorations. Reads and writes both occur through callees.
+        let source = r#"
+@group(0) @binding(0) var<storage, read_write> input: array<u32>;
+@group(0) @binding(1) var<storage, read_write> parameters: array<u32>;
+@group(0) @binding(2) var<storage, read_write> output: array<u32>;
+@group(0) @binding(3) var<storage, read_write> counters: array<atomic<u32>>;
+fn read_input() -> u32 { return input[parameters[0]]; }
+fn write_output(value: u32) { output[0] = value; }
+@compute @workgroup_size(1) fn main() {
+    write_output(read_input() + atomicLoad(&counters[0]));
+}
+"#;
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let (_, bindings, _) = portable_module(module).unwrap();
+        assert_eq!(
+            serde_json::to_value(bindings).unwrap(),
+            serde_json::json!([
+                {"group":0,"binding":0,"access":"read"},
+                {"group":0,"binding":1,"access":"read"},
+                {"group":0,"binding":2,"access":"read_write"},
+                {"group":0,"binding":3,"access":"read_write"}
+            ])
+        );
+    }
+}

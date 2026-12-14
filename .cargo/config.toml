@@ -1,0 +1,101 @@
+[build]
+rustflags = ["-C", "target-cpu=native"]
+
+[env]
+# Large unoptimized model tests can exceed Rust's default thread stack.
+RUST_MIN_STACK = "16777216"
+
+[unstable]
+bindeps = true
+# Every build touches the fingerprint of each unit it reuses, so
+# `cargo xtask clean --stale-units` measures use rather than compilation.
+mtime-on-use = true
+
+[alias]
+# A builder run resolves against the committed lock file and never rewrites it.
+xtask = "run --locked --package xtask --"
+
+[target.nvptx64-nvidia-cuda]
+# Checked clumsy-rustflags mirror for direct target builds and CUDA artifact
+# dependencies. Standalone builders set encoded flags and do not read this block.
+# Verify both mirrors with tools/test-rustflags.py after building xtask once.
+rustflags = [
+    "-C", "target-cpu=sm_89",
+    "-C", "target-feature=+ptx88",
+    "-C", "unsafe-allow-abi-mismatch=target-cpu",
+    "-C", "opt-level=3",
+    # Cargo artifact dependencies use the installed target core (panic=abort).
+    # The standalone GPU builder rebuilds core and can use immediate-abort.
+    "-C", "panic=abort",
+    "-C", "codegen-units=1",
+    "-C", "overflow-checks=off",
+    "-C", "debug-assertions=off",
+    # PTX carries debug data as text, and the host embeds every family's PTX.
+    # Full debuginfo makes that text too large to link, so the device crates
+    # emit line directives only. The installed device `core` still brings full
+    # debug metadata, so an image from any profile that keeps debug information
+    # declares a debug target and is assembled at -O0. A profile without debug
+    # information strips all of it: Cargo passes `strip=debuginfo` there.
+    "-C", "debuginfo=line-directives-only",
+    "-Z", "unstable-options",
+]
+
+[target.amdgcn-amd-amdhsa]
+# Checked clumsy-rustflags mirror for direct AMD target builds. Standalone
+# builders set encoded flags and do not read this block or choose its GPU/wave.
+# AMDGCN rebuilds core/alloc; per-artifact build-std configuration is tracked at
+# https://github.com/rust-lang/cargo/issues/12375
+# Workspace-root build-std with mixed host/AMDGCN bindeps is not yet verified.
+# Override with CARGO_TARGET_AMDGCN_AMD_AMDHSA_RUSTFLAGS for another GPU.
+rustflags = [
+    "-C", "target-cpu=gfx1036",
+    "-C", "opt-level=3",
+    "-C", "panic=immediate-abort",
+    "-C", "codegen-units=1",
+    "-C", "overflow-checks=off",
+    "-C", "debug-assertions=off",
+    # Each exported entry needs its own AMD kernel descriptor; aliases lose .kd.
+    "-Z", "merge-functions=disabled",
+    "-Z", "unstable-options",
+    "-C", "link-arg=--no-undefined",
+    # Match the default native extent of AMD cooperative values.
+    "-C", "target-feature=-wavefrontsize32,+wavefrontsize64",
+    "--cfg", 'clumsy_amdgpu_wave="64"',
+    # LTO code generation needs the same wave features: linked bitcode helpers,
+    # such as Compute's atomic leaves, name none and otherwise stay calls.
+    "-C", "link-arg=-plugin-opt=-mattr=-wavefrontsize32,+wavefrontsize64",
+    # Defer machine-code generation to the LTO link, so an image only lowers what
+    # its exported entries reach: compute always carries the decimal routines, and
+    # LLVM 23.1.5 cannot lower `atanh_log<33>` for gfx1201 (see
+    # docs/src/development/hip-debugging.md). The production builder passes the
+    # same flag.
+    "-C", "linker-plugin-lto",
+    # LTO synthesizes .kd exports after LLD reads rustc's version script.
+    "-C", "link-arg=--undefined-version",
+]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-feature=-avx,-avx2"]
+
+# A target block replaces `[build]`'s `target-cpu=native`, which describes the
+# build machine and not the device. The NDK's linker and C compiler come from
+# the environment; see the Android section of the shader backend guide.
+[target.aarch64-linux-android]
+rustflags = ["-C", "target-cpu=generic"]
+
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static"]
+
+# Cargo combines this with the MSVC flags above. Windows on Arm64 does not
+# target the Cortex-A53 cores affected by erratum 843419.
+# https://developer.arm.com/documentation/epm048406/latest
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/arm64hazardfree"]
+
+[target.'cfg(all(windows, target_env = "gnu"))']
+rustflags = ["-C", "link-arg=-Wl,--stack,8388608"]
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false

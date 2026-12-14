@@ -1,0 +1,288 @@
+# Tensor operations
+
+Use the `clumsy_tensor::Tensor` rustdoc to find public method signatures and
+examples. For a tracked operation, check [backward coverage](backward-coverage.md)
+for its derivative rule and supported dtypes; this page groups common operations
+by use rather than listing every method.
+
+Ordinary `add`, `sub`, `mul`, and `div` broadcast compatible shapes. Their
+`*_same_shape` variants require identical ranks and dimensions before using the
+same arithmetic. Neither form silently casts or swaps operands. For example,
+`bf16_base.add(&f32_update)` adds in F32 and stores BF16; `f32_update.add(&bf16_base)`
+is unsupported. To keep an F32 result, widen the BF16 operand before calling `add`.
+
+```rust
+use clumsy_tensor::{Result, Tensor};
+
+fn main() -> Result<()> {clumsy_runtime::block_on(run())}
+async fn run() -> Result<()> {
+    let x = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[2, 2])?;
+    let bias = Tensor::from_slice(&[10.0f32, 20.0], &[2])?;
+    assert_eq!(x.add(&bias).await?.as_slice::<f32>()?, [11.0, 22.0, 13.0, 24.0]);
+    assert!(x.add_same_shape(&bias).await.is_err());
+    Ok(())
+}
+```
+
+## Operator syntax and scalars
+
+`&a + &b`, `&a - 2.0f32`, `2.0f32 * &a` and `-&a` build a `Pending` future that
+runs the matching named method (`add`, `sub_scalar`, `mul_scalar`, `neg`) when
+awaited. Operators clone handles, not values, and add one boxed future per
+expression; broadcasting, dtype, owner and derivative behavior are those of the
+named method. A scalar on the left of `-` or `/` becomes a same-owner scalar
+tensor so the arithmetic order is preserved. Scalar left operands exist for
+`f32` and `f64`; scalar right operands accept any element type the operation
+admits, and must match the tensor dtype. A `Pending` is itself an operand, so
+`2.0f32 * &x - 1.0f32` awaits the product and then subtracts.
+
+```rust
+use clumsy_tensor::{Result, Tensor};
+
+#[clumsy_tensor::main]
+async fn main() -> Result<()> {
+    let x = Tensor::from_slice(&[1.0f32, 2.0, 4.0, 8.0], &[2, 2])?;
+    let y = (2.0f32 * &x - 1.0f32).await?;
+    let z = (&y / &x).await?;
+    assert_eq!(z.as_slice::<f32>()?, [1.0, 1.5, 1.75, 1.875]);
+    Ok(())
+}
+```
+
+## Comparisons and selection
+
+`eq`, `ne`, `lt`, `le`, `gt`, and `ge` broadcast like binary arithmetic and
+produce U8 masks containing zero or one. Combine these with U8 `bitand` and
+`bitor` without moving masks off device. NaN compares false except for `ne`.
+`maximum` and `minimum` retain the operand dtype and return NaN if either
+operand is NaN. Equal signed zeros have no guaranteed result sign.
+
+Use `x.clamp(&lo, &hi).await?` for broadcast tensor bounds of the input dtype,
+including bounds that need gradients. It propagates NaNs and passes the full
+input gradient at either endpoint rather than splitting a tie. For fixed scalar
+bounds, use `x.apply(Clamp::new(lo, hi)?).await?` with `clumsy_tensor::Clamp`;
+this avoids allocating scalar tensors and supports unary capture.
+
+`mask.where_cond(&on_true, &on_false)` broadcasts all three shapes. U8/U16/U32/I64
+masks select false for zero and true for every other value, including negative
+I64 values. Both branches have one dtype; selection preserves their exact bits.
+Selection executes on the true branch's owner. Other inputs, including the mask,
+need explicit transfer or permission for automatic transfer.
+
+```rust
+use clumsy_tensor::{Result, Tensor};
+
+fn main() -> Result<()> {clumsy_runtime::block_on(run())}
+async fn run() -> Result<()> {
+    let x = Tensor::from_slice(&[-2.0f32, 1.0, 3.0], &[3])?;
+    let zero = Tensor::from_slice(&[0.0f32], &[])?;
+    let selected = x.gt(&zero).await?.where_cond(&x, &zero).await?;
+    assert_eq!(selected.as_slice::<f32>()?, [0.0, 1.0, 3.0]);
+    Ok(())
+}
+```
+
+CUDA/HIP exports cover F16, BF16, F32, F64, U8, U16, U32 and I64 values.
+BF16, F32 and F64 extrema and selected values support first-order gradients (see
+[backward coverage](backward-coverage.md)). For ordered operands, extrema route
+the cotangent to the winner and split it equally on a tie. If either operand is
+NaN, each tracked operand receives the full cotangent. Comparisons produce
+untracked integer masks, including when their operands are tracked. Conditional
+capture is not implemented.
+
+## Elementwise functions
+
+`erf()`, `normcdf()`, and `elu(alpha)` support F32/F64 and narrow F16/BF16 values.
+F16/BF16 use F32 working arithmetic and an F32 ELU parameter; F64 uses F64.
+Normal CDF uses `0.5 * erfc(-x / sqrt(2))`, avoiding cancellation in its negative
+tail. ELU returns x for x >= 0 and `alpha * expm1(x)` otherwise.
+
+`affine(mul, add)` takes constants matching the input dtype. Floating values use
+one full fused multiply-add; integers wrap, and CUDA and HIP export the integer
+form for U8, U16, U32 and I64 only. It is not two separately rounded
+Tensor operations. All four additions have F32/F64 first-order gradients on
+CPU/CUDA/HIP. ELU chooses derivative one at zero; affine differentiates only the
+input, not its scalar constants. See [backward coverage](backward-coverage.md).
+
+`gelu_erf()` selects the existing `GeluVariant::Full` forward and backward paths.
+It neither changes the default `gelu()` variant nor adds a duplicate kernel.
+Floating special-value behavior follows the selected operation; arithmetic does
+not promise to preserve NaN payloads. See the [Rust float contract](https://doc.rust-lang.org/std/primitive.f32.html#method.max).
+
+## Matrix multiplication
+
+`matmul` accepts `[..., M, K] @ [..., K, N]` and broadcasts batch axes, not the
+contracted axes. Dense F32/F64 paths support checked strided inputs. A Linear layer
+stores `[out_features, in_features]` and transposes its weight for forward use.
+Q8 uses a separate encoded-right operand contract described in
+[quantization](quantization.md).
+
+Zero output elements require no numerical dispatch. A zero contraction dimension
+with a nonempty output is different: each output must still be initialized to zero.
+
+### BF16 matrix product with bias
+
+`Tensor::matmul_bias(rhs, bias)` computes dense BF16
+`[..., M, K] @ [..., K, N] + bias[N]`. Matrix products accumulate in F32,
+and the final epilogue adds bias before converting the output to BF16.
+Inputs share one execution owner; matrix batch axes broadcast, and readable
+strides and offsets are supported for both matrices and the bias. A zero
+contraction dimension broadcasts the bias into the output.
+
+CUDA with `cublaslt` prefers the vendor bias epilogue, with the bias address
+rebound on every call and a 1 MiB heuristic workspace budget. As with ordinary
+BF16 matmul, the vendor may round partial reductions through BF16. CPU, HIP,
+and unsupported CUDA layouts use the shared ordered F32 fallback, which adds
+bias after its complete dot product. These reduction schedules do not promise
+identical rounding across backends. Ordinary `matmul` and `Linear` retain their
+existing behavior.
+
+First-order gradients follow configurable BF16 matrix multiplication's declared
+cotangent dtypes and reduce broadcast dimensions, including the bias gradient.
+Graph backward, JVP, Taylor propagation, and capture are unsupported. The owning
+implementation is `clumsy-tensor/src/nn/bias.rs`; focused checks are in
+`clumsy-tensor/tests/matmul_bias.rs`.
+
+### Explicit GEMM numerical policy
+
+`Tensor::matmul_with(rhs, Gemm { reduced_precision, reduced_accumulator_precision })`
+selects one numerical specialization before launch. Ordinary `matmul()` remains
+unchanged and defaults to full-precision F32/F64 reference execution. The two
+flags describe plain dense inputs and are independent.
+
+Scaled encoded FP8 weights use the separate explicit
+`Tensor::matmul_fp8(rhs, Fp8Scale)` API. It quantizes dense F32/F16/BF16
+activations to the weight's FP8 format, uses F32 matrix accumulators and keeps
+the activation dtype for the output. Its activation-scale policy is separate
+from these `Gemm` flags. See [FP8 weight computation](scaled-fp8.md#fp8-weight-computation)
+for backend selection, numerical behavior and inference boundaries.
+
+| Input | `reduced_precision` | `reduced_accumulator_precision` |
+| --- | --- | --- |
+| F32 | Enables TF32 inputs for eligible SM80+ native MMA, retaining FP32 accumulation | No effect |
+| F64 | No effect | No effect |
+| F16 | No effect | Selects F16 rather than F32 accumulation |
+| Plain E4M3FN/E5M2 FP8 | No effect | Selects F16 rather than F32 accumulation |
+| BF16 | No effect | No effect |
+
+The dense FP16/plain-FP8 `matmul_with` modes are dispatched on CPU, CUDA and HIP;
+[ALU GEMM](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning) owns the
+accumulator policy.
+Custom F32 TF32 uses `cvt.rn.tf32.f32` with `mma.sync.m16n8k8...f32` and FP32 output,
+not an IEEE-exact or TF32x3 GEMM. Vendor TF32 uses its native conversion. Eligible dense rank-two CUDA shapes are
+routed to one statically specialized 64x64 or 64x128 tiled kernel; other
+shapes/backends use the original full-F32 reference. Tile shape is chosen on
+the host from a measured SM89 policy, not inside the per-K MMA loop. The same
+MMA atom has a CPU oracle. The optimized Tensor path records a first-order
+gradient for tracked inputs; inside a capture session the product takes the
+full-F32 route instead.
+
+```rust
+use clumsy_tensor::{Gemm, Result, Tensor};
+fn main() -> Result<()> {clumsy_runtime::block_on(run())}
+async fn run() -> Result<()> {
+    let a = Tensor::from_slice(&[1f32, 2., 3., 4.], &[2, 2])?;
+    let b = Tensor::from_slice(&[5f32, 6., 7., 8.], &[2, 2])?;
+    let policy = Gemm { reduced_precision: true, reduced_accumulator_precision: false };
+    let y = a.matmul_with(&b, policy).await?;
+    assert_eq!(y.as_slice::<f32>()?, [19., 22., 43., 50.]);
+    Ok(())
+}
+```
+
+## Reductions and row access
+
+`sum_all` and `sum_to_shape` add in the input dtype along the backend's
+reduction tree, not in one fixed logical order; `sum_to_shape` contracts only
+broadcast-compatible axes. Empty reductions produce zero. These forward operations
+do not require autograd.
+
+`min_to_shape`, `max_to_shape`, `min_all` and `max_all` take the extreme with
+the same shape rules; an empty reduction gives the identity infinity and a NaN
+makes its output bucket NaN. Strict ties preserve the first winning value's
+bits, including signed zeros. `argmin(axis)` and `argmax(axis)` return the U32
+position of an extreme and keep the axis with extent one; which tied position
+they return depends on [strict math](../kernels/arithmetic-policy.md#strict-math-is-opt-in),
+as described below.
+`mean_to_shape` and `mean_all` divide the sum by the count, so an empty mean is
+NaN; their derivatives use the existing recorded operations. `softmax_last_dim`,
+`normalization::layer_norm(&x, &weight, &bias, eps)` and
+`normalization::rms_norm(&x, &weight, eps)` run over a dense copy's last
+dimension in the input dtype: F32, F64 or BF16, with per-column parameters of
+that same dtype.
+Softmax, LayerNorm and RMSNorm support first-order gradients on CPU/CUDA/HIP.
+BF16 softmax computes probabilities in F32 and stores them in BF16. Its
+first-order backward uses those stored probabilities and accepts BF16 or F32
+gradients; casting the logits to F32 before calling softmax is not equivalent
+when differentiating.
+Extreme-value reductions also support backward, sharing gradients among equal
+winners; argmin and argmax produce untracked indices. Under strict math the
+first NaN wins over other values and, without NaNs, ties select the first
+extreme's logical position, including identity infinities. The default relaxed
+build may return any tied extreme and leaves NaN selection unspecified;
+`extreme_index` takes the strictness explicitly. Empty blocks return zero. See
+[normalization and loss](../training/normalization-and-loss.md) for class-index
+cross-entropy, replayable dropout, gradient limits and examples, and
+`clumsy-kernels/reduce/README.md` for the numerical contracts.
+
+`gather_rows(indices)` makes compact independent matrix rows, preserving index
+order and duplicates. `TensorMut::set_rows` writes to an existing matrix, with
+last-write-wins semantics for repeated destination indices. It rejects shared
+source/destination backing. Row gathering has first-order F32/F64 cotangents;
+row mutation remains nondifferentiable and neither API is capturable. Semantic
+`narrow` and `Tensor::cat` are described in [slicing and joining](composition.md).
+
+## Indexing
+
+For arbitrary-axis `index_select`, `gather`, `scatter`, `scatter_add` and
+`index_add`, see [indexing tensors](indexing.md). These use device index tensors,
+apply duplicates by [each operation's rule](indexing.md#dtypes-duplicate-indices-and-sentinels),
+and return fresh output storage.
+
+## Sorting
+
+For last-axis argsort, stable/unstable ordering, and sorting values without an
+index temporary, see [sorting tensor rows](sorting.md).
+
+## Convolution
+
+For grouped/dilated `conv1d`, `conv2d` and their transposed forms, including asymmetric
+padding/cropping, see [convolution](convolution.md). These read strided input/weights directly
+through the CPU/CUDA/HIP reference family. F32/F64 first-order input/weight
+gradients are available.
+
+## Pooling
+
+For rectangular average/maximum image windows, see [pooling](pooling.md).
+Both operators use the CPU/CUDA/HIP reference family with F32/F64 first-order gradients.
+
+## Resizing
+
+Nearest, bilinear and antialiased bicubic image sampling are described in [resizing images](resizing.md).
+
+## Dtype conversion
+
+`to_dtype(dtype)` returns a dense copy converted with compute's `Cast` rules: round
+to nearest even into narrower floats, saturating FP8 and FP4 encodings, and Rust `as`
+semantics between primitives, so float to integer truncates and saturates. The same
+dtype returns the existing handle; a pair compute does not convert fails with
+`UnsupportedCast`. Supported tracked casts to F32/F64, including widening narrow
+floating inputs, return gradients in the input's declared cotangent dtype, not
+necessarily its forward storage dtype. Converting a tracked value to a different
+integer or narrow dtype still fails rather than inventing an estimator.
+
+## Configured arithmetic
+
+`apply(op)` takes an owned unary operation, including bound scalar arguments and
+numerical options. Stock shortcuts use the same operation implementations.
+`map_binary(&rhs, &op)` supports custom untracked binary operations; arbitrary
+callbacks do not automatically acquire a backward rule.
+On CPU, a large binary mapping calls a `Copy + Send + Sync + 'static`
+operation from Rayon workers; see
+[forked CPU arithmetic](../design/async-execution.md#forked-cpu-arithmetic).
+
+See [scalar operations](../kernels/scalar-operations.md),
+[unary derivatives](../kernels/unary-backward.md), and
+[numerical policy](../kernels/arithmetic-policy.md) for exact dtype, rounding,
+nonfinite, and derivative conventions. Unsupported operations fail explicitly;
+a dtype being storable is not a guarantee that every operation exists for it.

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Just want to chat?
+    url: https://github.com/Wireless4024/clumsy-tensor/discussions
+    about: Ask a question, share something you've built, or think through an idea with the community.
+  - name: Report harmful behavior
+    url: https://github.com/Wireless4024/clumsy-tensor/blob/main/CODE_OF_CONDUCT.md#something-wrong
+    about: Find GitHub and private maintainer reporting options for harassment or other conduct concerns.

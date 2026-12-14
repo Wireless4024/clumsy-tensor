@@ -1,0 +1,4 @@
+interface:
+  display_name: "Reuse Third-Party Code"
+  short_description: "Check provenance and preserve required attribution"
+  default_prompt: "Use $reuse-third-party-code to assess an upstream implementation and integrate it with the required provenance and notices."

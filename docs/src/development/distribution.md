@@ -1,0 +1,141 @@
+# Building inference archives
+
+This is the maintainer workflow for creating a Linux inference archive.
+For a first build from source, start with [installation](../getting-started/installation.md)
+and [serving a model](../inference/serving.md).
+
+## Distributing one binary for NVIDIA and AMD
+
+If your fork ships one binary for NVIDIA GPUs **and for AMD-only systems**,
+review the terms of the CUDA Toolkit version used by your builder. For example,
+the [CUDA Toolkit 13.3.1 Supplement §2.1](https://docs.nvidia.com/cuda/archive/13.3.1/eula/index.html#license-scope)
+limits use of the SDK to developing applications for systems with NVIDIA GPUs.
+[§2.2](https://docs.nvidia.com/cuda/archive/13.3.1/eula/index.html#distribution)
+separately identifies which SDK components may be distributed. Leaving `nvcc`
+out of the release does not undo use of `ptxas` to assemble a cubin or remove
+`libdevice` code already linked into a kernel.
+
+Clumsy's inference Dockerfile takes the conservative route: set
+`CLUMSY_CUDA_PORTABLE=1` when **building the CUDA kernels and the host binary**.
+It packages Rust/LLVM PTX for the user's NVIDIA driver to compile at run time;
+HIP still uses ROCm. For a non-Docker build, follow the
+[PTX-only archive instructions](../kernels/build-configuration.md#distribution-archives).
+This is Clumsy's packaging choice, not a requirement that forks ship only
+portable binaries, or a finding that any particular release is legally cleared.
+
+**Separate binaries are another option.** Publish a CUDA build intended for
+systems with NVIDIA GPUs and a HIP build made without the NVIDIA SDK. Users
+need only the build for their hardware, but the distributor ships the common
+server code twice. For scale, one stripped Linux x86-64-v3 inference executable
+was **206.81 MiB total**, including **28.39 MiB** of compressed CUDA kernels
+(eight SM targets) and **17.14 MiB** of compressed HIP kernels (four wave32
+GFX targets). Those archives are included in the total, not added to a 200 MiB
+base. Measure each single-backend build before quoting its download size.
+
+**Downloading a library at run time is a separate decision.** For example, a
+user installing `libcublasLt.so` directly from NVIDIA is different from your
+updater serving a copy from your own server. Neither changes the fact that
+Clumsy's `cublaslt` feature uses the SDK header `cublasLt.h` at build time.
+Download timing alone does not establish whether a release is permitted.
+Review the exact package terms, who supplies the file and the applicable law;
+seek qualified legal advice if your distribution depends on that distinction.
+For questions about the agreement or distribution terms that do not fit your
+release, [CUDA Toolkit 13.3.1 Supplement §2.5 (Licensing)](https://docs.nvidia.com/cuda/archive/13.3.1/eula/index.html#licensing)
+lists NVIDIA’s contact: <nvidia-compute-license-questions@nvidia.com>.
+
+## Building with `xtask dist`
+
+The GPU example below uses the vendor toolkits; it is not the portable recipe.
+
+```sh
+cargo xtask dist inference --cpu-only
+cargo xtask dist inference --features cuda,hip --cuda-sm 89 --hip-gfx gfx1201 \
+  --cuda-notices /path/to/matching/CUDA-EULA.txt \
+  --rocm-notices /path/to/matching/rocm-device-libs/LICENSE.TXT --jobs 4
+```
+
+The initial distribution target is native `x86_64-unknown-linux-gnu`. The default
+CPU baseline is `x86-64-v3`; `--avx512` selects `x86-64-v4`. Both override the
+checkout's `target-cpu=native` setting without passing host CPU flags to CUDA
+artifact dependencies. The archive name and `build.json` identify the CPU
+requirement. Model downloading and logging are enabled, including in CPU-only
+archives. Local model directories work without a Hub download.
+
+CPU, CUDA and HIP backends are selected by default;
+`--cpu-only` omits GPU backends, and `--features` chooses a subset. The initial
+GPU targets are `--cuda-sm 89 --cuda-ptx 8.8` and `--hip-gfx gfx1201`. Change these
+explicit options for another target, then qualify that target on actual hardware;
+compilation does not establish support for a wider architecture range.
+
+## Device images and prerequisites
+
+GPU archives enable the built-in catalogue. The command uses the existing image
+builders and embeds their output in the executable:
+
+- CUDA artifact dependencies supply current PTX; the bundle owner assembles a
+  cubin for the selected SM. Install the pinned toolchain's
+  `nvptx64-nvidia-cuda` target, `llvm-bitcode-linker` and `llvm-tools` components,
+  and a compatible CUDA toolkit. The [CUDA build](../backends/cuda.md#toolchain-and-images)
+  uses the toolchain's `llvm-as`; the bitcode linker uses `llvm-link`, `opt` and `llc`.
+  `--cuda-ptx` must be accepted by the compiler and assembler. The workspace
+  configuration enables its own PTX level and the compiler emits the highest one
+  left enabled, so the build turns off every higher level by name and fails if a
+  module declares another level than the one requested. Any level the processor
+  accepts builds the whole catalogue; the level decides which FP8 paths are
+  [instructions and which are software](../kernels/architecture.md#select-kernels-by-instruction-capability).
+- HIP uses `xtask amdgpu --all-families --clean` for the selected
+  processor. Rust sources, matching LLVM development tools and ROCm device
+  libraries are required. Only that processor's rebuilt images enter the archive,
+  not unrelated images left in the workspace image store.
+
+The archive uses built-in math on both GPUs; it does not link CUDA libdevice
+or HIP OCML for math. This does not remove toolkit or runtime dependencies
+(for example, HIP device allocation uses OCKL). Supply the complete
+notices from the actual selected SDK with `--cuda-notices` and `--rocm-notices`;
+these are required for the corresponding backend. For example, a Debian CUDA
+installation may provide its EULA in `/usr/share/doc/libnvvm-<version>/copyright`,
+and ROCm may provide `/opt/rocm/share/doc/rocm-device-libs/LICENSE.TXT`. Check that
+these match the selected [SDK roots](../getting-started/environment.md#visibility-and-sdk-roots)
+and any exact `CLUMSY_LIBDEVICE` or `CLUMSY_ROCM_BITCODE` overrides. The archive
+retains the files under `licenses/`.
+Source-package SPDX expressions do not license the linked SDK components.
+
+## Archive contents and verification
+
+The command uses `cargo build --locked --release`, not `cargo package`, so local
+path dependencies need not be published. It creates a `.tar.gz` and SHA-256 file
+under a new `target/dist/<run>/` directory, with host build caches in
+`target/dist-build/` and device build outputs under `target/kernels/`.
+Before reporting `DIST_PASS`, it unpacks the archive and runs its CPU checkpoint
+self-test. The build machine must support the selected CPU baseline. This gate
+checks transfers and weight save/load, **not model generation or GPU arithmetic**.
+
+For inference qualification, extract the archive and use its executable:
+
+```sh
+./bin/clumsy-inference devices
+./bin/clumsy-inference serve /path/to/model --device cpu
+./bin/clumsy-inference serve /path/to/model --device 'cuda(0)'
+./bin/clumsy-inference serve /path/to/model --device 'hip(0)'
+```
+
+Use one backend at a time. Confirm `/health` readiness and an actual generated
+response as described in [serving](../inference/serving.md); listing devices or
+loading weights is not a generation test. The model needs its tokenizer and chat
+template as well as config and weights. A Hub model ID may replace the local path.
+
+The archive contains `bin/clumsy-inference`, target/build information, ELF
+shared-library requirements, device-library and Rust runtime notices, and complete
+source/notice snapshots of the Cargo-reported build packages, including build-only
+dependencies. This deliberately larger bundle preserves nested and source-header
+notices without a license-scanning service. A few upstream crates omit license
+texts from their published packages; `xtask/dist-licenses.json` records the
+version-specific, pinned upstream supplements. The source snapshots are not a
+standalone rebuildable or publishable workspace.
+
+Packaging requires GNU `tar`, `sha256sum`, `readelf`, and the selected Rust
+sysroot's runtime copyright/license files and `rust-src`. Recipients do not need
+Rust or LLVM. They do need compatible system libraries and the drivers for their
+selected GPU backends. This is not a static binary, and no vendor host runtime
+libraries are bundled. Keep the accompanying sources and notices when
+redistributing the archive.

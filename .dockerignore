@@ -1,0 +1,23 @@
+# Development images install tools; the IDE mounts the source checkout at runtime.
+# Keep build outputs, model weights, credentials and local files out of the context.
+**
+!.devcontainer/
+# Re-exclude children: a directory exception otherwise includes all descendants.
+.devcontainer/**
+!.devcontainer/Dockerfile
+!.devcontainer/Dockerfile.nvidia
+!.devcontainer/Dockerfile.amdgpu
+!.devcontainer/Dockerfile.full
+!.devcontainer/scripts/
+.devcontainer/scripts/**
+!.devcontainer/scripts/entrypoint.sh
+!.devcontainer/scripts/install-system.sh
+!.devcontainer/scripts/install-rust.sh
+!.devcontainer/scripts/profile.sh
+!.devcontainer/scripts/start-sshd.sh
+!.devcontainer/sshd_config
+!tools/
+tools/**
+!tools/install-test-references.sh
+!tools/test-reference-requirements.txt
+!rust-toolchain.toml

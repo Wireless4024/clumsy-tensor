@@ -1,0 +1,616 @@
+{
+  "schema": "higher-order-workloads-v1",
+  "programs": {
+    "maml": {
+      "binary": "target/release/examples/maml",
+      "sources": [
+        "Cargo.lock",
+        "examples/common/experiment.rs",
+        "examples/maml.rs",
+        "examples/maml/data.rs",
+        "examples/maml/verify.rs",
+        "package/Cargo.toml",
+        "workspace/Cargo.toml"
+      ]
+    },
+    "scientific": {
+      "binary": "target/release/examples/scientific",
+      "sources": [
+        "Cargo.lock",
+        "examples/common/experiment.rs",
+        "examples/scientific.rs",
+        "examples/scientific/accuracy.rs",
+        "examples/scientific/coefficients.rs",
+        "examples/scientific/controls.rs",
+        "examples/scientific/data.rs",
+        "examples/scientific/dynamics.rs",
+        "examples/scientific/execution.rs",
+        "examples/scientific/grid.rs",
+        "examples/scientific/inverse.rs",
+        "examples/scientific/inverse_verify.rs",
+        "examples/scientific/ode.rs",
+        "examples/scientific/physics.rs",
+        "examples/scientific/rollout.rs",
+        "examples/scientific/time_grid.rs",
+        "package/Cargo.toml",
+        "workspace/Cargo.toml"
+      ]
+    }
+  },
+  "datasets": {
+    "omniglot": {
+      "root": "data/higher-order/omniglot",
+      "files": {
+        "data/higher-order/omniglot/LICENSE-Omniglot.txt": "2efb425d9850e7bce985f151dc2ee1f4485e926a3582e08fd879cd28eb0388f5",
+        "data/higher-order/omniglot/images.bin": "1420a8f0943aeb5d09a5d030a7b77adac389c7669926ebf1e6d3be7bfc88fc46",
+        "data/higher-order/omniglot/manifest.json": "a51a0a208412dad01ec72bfe8a38b01182c9a827517b3a975de562dda2862b29",
+        "data/higher-order/omniglot/manifest.sha256": "33e5c592279cdf7dc4bbef8e19bdeaa33ac351053d161b2888fc307c764dc2cc"
+      }
+    },
+    "cylinder": {
+      "root": "data/higher-order/cylinder/prepared",
+      "files": {
+        "data/higher-order/cylinder/prepared/fields.bin": "1de3108d088b1f2caa8bd68e0cc00a17e1b9ccfc6ef02752b8004446aaff7682",
+        "data/higher-order/cylinder/prepared/manifest.json": "c1c644831f89731860f6f91c972d88aa5f89d789729cd78792f2feaae57d8684",
+        "data/higher-order/cylinder/prepared/manifest.sha256": "f578b1d4ac3dc6bc658f0601ea09b42b149aee7094a2d1d7d69f487fdf5f4fc6"
+      }
+    }
+  },
+  "limits": {
+    "rss_mib": 512,
+    "address_space_mib": 2048,
+    "file_mib": 16
+  },
+  "profiles": {
+    "smoke": {
+      "case_seconds": 15,
+      "fresh_process_seconds": 60
+    },
+    "scaling": {
+      "case_seconds": 15,
+      "fresh_process_seconds": 180
+    }
+  },
+  "coverage_boundary": "CPU F64 bounded training/report/checkpoint integration. Prior mathematical, multi-step derivative and exact split/resume/replay qualifications remain separately scoped in docs/src/development/higher-order-applications.md. This suite does not rerun them or claim accuracy/recovery. Legacy reuse is optional, hash checked and explicitly lacks recorded environment/resource enforcement. Scaling step growth keeps step size fixed and extends the horizon.",
+  "deferred": [
+    "Accuracy and longer training",
+    "Float expansions and non-exhaustive DType",
+    "Native backend qualification",
+    "New solver/application research contracts"
+  ],
+  "cases": [
+    {
+      "id": "sinusoid",
+      "program": "maml",
+      "family": "maml",
+      "dataset": null,
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Exact fixed-SGD reverse-through-adaptation, two inner steps.",
+      "argv": [
+        "sinusoid",
+        "--meta-batch",
+        "2",
+        "--inner-steps",
+        "2",
+        "--queries",
+        "2",
+        "--eval-episodes",
+        "2",
+        "--seed",
+        "42",
+        "--shots",
+        "5",
+        "--iterations",
+        "5"
+      ]
+    },
+    {
+      "id": "omniglot-1shot",
+      "program": "maml",
+      "family": "maml",
+      "dataset": "omniglot",
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Exact 5-way 1-shot MAML with real Omniglot episodes.",
+      "argv": [
+        "omniglot",
+        "--meta-batch",
+        "2",
+        "--inner-steps",
+        "2",
+        "--queries",
+        "2",
+        "--eval-episodes",
+        "2",
+        "--seed",
+        "42",
+        "--channels",
+        "1",
+        "--data",
+        "{root}/data/higher-order/omniglot",
+        "--shots",
+        "1",
+        "--iterations",
+        "5"
+      ]
+    },
+    {
+      "id": "omniglot-5shot",
+      "program": "maml",
+      "family": "maml",
+      "dataset": "omniglot",
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Exact 5-way 5-shot MAML with real Omniglot episodes.",
+      "argv": [
+        "omniglot",
+        "--meta-batch",
+        "2",
+        "--inner-steps",
+        "2",
+        "--queries",
+        "2",
+        "--eval-episodes",
+        "2",
+        "--seed",
+        "42",
+        "--channels",
+        "1",
+        "--data",
+        "{root}/data/higher-order/omniglot",
+        "--shots",
+        "5",
+        "--iterations",
+        "5"
+      ]
+    },
+    {
+      "id": "omniglot-fomaml",
+      "program": "maml",
+      "family": "maml",
+      "dataset": "omniglot",
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "First-order MAML control, explicitly omitting adaptation Hessian terms.",
+      "argv": [
+        "omniglot",
+        "--meta-batch",
+        "2",
+        "--inner-steps",
+        "2",
+        "--queries",
+        "2",
+        "--eval-episodes",
+        "2",
+        "--seed",
+        "42",
+        "--channels",
+        "1",
+        "--data",
+        "{root}/data/higher-order/omniglot",
+        "--shots",
+        "1",
+        "--first-order",
+        "--iterations",
+        "5"
+      ]
+    },
+    {
+      "id": "taylor-green",
+      "program": "scientific",
+      "family": "navier-stokes",
+      "dataset": null,
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "First/second spatial derivatives, parameter training, separate known-field viscosity identification.",
+      "argv": [
+        "navier-stokes",
+        "--width",
+        "3",
+        "--batch",
+        "4",
+        "--steps",
+        "2",
+        "--seed",
+        "73",
+        "--iterations",
+        "5"
+      ]
+    },
+    {
+      "id": "cylinder",
+      "program": "scientific",
+      "family": "navier-stokes",
+      "dataset": "cylinder",
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Prepared real cylinder field/residual workload with fixed temporal split.",
+      "argv": [
+        "cylinder",
+        "--width",
+        "3",
+        "--batch",
+        "4",
+        "--steps",
+        "2",
+        "--seed",
+        "73",
+        "--data",
+        "{root}/data/higher-order/cylinder/prepared",
+        "--iterations",
+        "5"
+      ]
+    },
+    {
+      "id": "ode-graph",
+      "program": "scientific",
+      "family": "neural-ode",
+      "dataset": null,
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Graph JVP Taylor P4 rollout and parameter gradients.",
+      "argv": [
+        "neural-ode",
+        "--width",
+        "2",
+        "--batch",
+        "3",
+        "--steps",
+        "3",
+        "--seed",
+        "73",
+        "--order",
+        "4",
+        "--regularization-order",
+        "4",
+        "--coefficient-engine",
+        "graph-jvp",
+        "--iterations",
+        "2"
+      ]
+    },
+    {
+      "id": "ode-recurrence",
+      "program": "scientific",
+      "family": "neural-ode",
+      "dataset": null,
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Reusable-coefficient Taylor P4 rollout and parameter gradients.",
+      "argv": [
+        "neural-ode",
+        "--width",
+        "2",
+        "--batch",
+        "3",
+        "--steps",
+        "3",
+        "--seed",
+        "73",
+        "--order",
+        "4",
+        "--regularization-order",
+        "4",
+        "--coefficient-engine",
+        "recurrence",
+        "--iterations",
+        "2"
+      ]
+    },
+    {
+      "id": "dynamics-graph",
+      "program": "scientific",
+      "family": "neural-dynamics",
+      "dataset": null,
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Graph JVP P2 rollout with K4 total-trajectory regularization.",
+      "argv": [
+        "neural-dynamics",
+        "--width",
+        "2",
+        "--batch",
+        "3",
+        "--steps",
+        "3",
+        "--seed",
+        "73",
+        "--order",
+        "2",
+        "--regularization-order",
+        "4",
+        "--coefficient-engine",
+        "graph-jvp",
+        "--iterations",
+        "2"
+      ]
+    },
+    {
+      "id": "dynamics-recurrence",
+      "program": "scientific",
+      "family": "neural-dynamics",
+      "dataset": null,
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Reusable-coefficient P2 rollout with K4 total-trajectory regularization.",
+      "argv": [
+        "neural-dynamics",
+        "--width",
+        "2",
+        "--batch",
+        "3",
+        "--steps",
+        "3",
+        "--seed",
+        "73",
+        "--order",
+        "2",
+        "--regularization-order",
+        "4",
+        "--coefficient-engine",
+        "recurrence",
+        "--iterations",
+        "2"
+      ]
+    },
+    {
+      "id": "inverse-graph-known",
+      "program": "scientific",
+      "family": "inverse-dynamics",
+      "dataset": null,
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Constrained physical parameters, graph JVP P2, known initial state.",
+      "argv": [
+        "inverse-dynamics",
+        "--batch",
+        "3",
+        "--seed",
+        "73",
+        "--order",
+        "2",
+        "--coefficient-engine",
+        "graph-jvp",
+        "--observation-times",
+        "0.125,0.3125,0.5",
+        "--learning-rate",
+        "0.01",
+        "--damping-raw",
+        "0.6",
+        "--rotation-rate",
+        "0.7",
+        "--iterations",
+        "3"
+      ]
+    },
+    {
+      "id": "inverse-graph-learned",
+      "program": "scientific",
+      "family": "inverse-dynamics",
+      "dataset": null,
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Joint constrained physical parameters and initial-state inference, graph JVP P2.",
+      "argv": [
+        "inverse-dynamics",
+        "--batch",
+        "3",
+        "--seed",
+        "73",
+        "--order",
+        "2",
+        "--coefficient-engine",
+        "graph-jvp",
+        "--observation-times",
+        "0.125,0.3125,0.5",
+        "--learning-rate",
+        "0.01",
+        "--damping-raw",
+        "0.6",
+        "--rotation-rate",
+        "0.7",
+        "--learn-initial-state",
+        "--iterations",
+        "3"
+      ]
+    },
+    {
+      "id": "inverse-recurrence-known",
+      "program": "scientific",
+      "family": "inverse-dynamics",
+      "dataset": null,
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Constrained physical parameters, reusable-coefficient P2, known initial state.",
+      "argv": [
+        "inverse-dynamics",
+        "--batch",
+        "3",
+        "--seed",
+        "73",
+        "--order",
+        "2",
+        "--coefficient-engine",
+        "recurrence",
+        "--observation-times",
+        "0.125,0.3125,0.5",
+        "--learning-rate",
+        "0.01",
+        "--damping-raw",
+        "0.6",
+        "--rotation-rate",
+        "0.7",
+        "--iterations",
+        "3"
+      ]
+    },
+    {
+      "id": "inverse-recurrence-learned",
+      "program": "scientific",
+      "family": "inverse-dynamics",
+      "dataset": null,
+      "profiles": [
+        "smoke"
+      ],
+      "contract": "Joint constrained physical parameters and initial-state inference, reusable-coefficient P2.",
+      "argv": [
+        "inverse-dynamics",
+        "--batch",
+        "3",
+        "--seed",
+        "73",
+        "--order",
+        "2",
+        "--coefficient-engine",
+        "recurrence",
+        "--observation-times",
+        "0.125,0.3125,0.5",
+        "--learning-rate",
+        "0.01",
+        "--damping-raw",
+        "0.6",
+        "--rotation-rate",
+        "0.7",
+        "--learn-initial-state",
+        "--iterations",
+        "3"
+      ]
+    },
+    {
+      "id": "scale-maml-inner",
+      "extends": "omniglot-5shot",
+      "profiles": [
+        "scaling"
+      ],
+      "vary": {
+        "option": "--inner-steps",
+        "from": "2",
+        "to": "4"
+      }
+    },
+    {
+      "id": "scale-maml-batch",
+      "extends": "omniglot-5shot",
+      "profiles": [
+        "scaling"
+      ],
+      "vary": {
+        "option": "--meta-batch",
+        "from": "2",
+        "to": "4"
+      }
+    },
+    {
+      "id": "scale-taylor-green-batch",
+      "extends": "taylor-green",
+      "profiles": [
+        "scaling"
+      ],
+      "vary": {
+        "option": "--batch",
+        "from": "4",
+        "to": "16"
+      }
+    },
+    {
+      "id": "scale-cylinder-batch",
+      "extends": "cylinder",
+      "profiles": [
+        "scaling"
+      ],
+      "vary": {
+        "option": "--batch",
+        "from": "4",
+        "to": "16"
+      }
+    },
+    {
+      "id": "scale-ode-batch",
+      "extends": "ode-recurrence",
+      "profiles": [
+        "scaling"
+      ],
+      "vary": {
+        "option": "--batch",
+        "from": "3",
+        "to": "12"
+      }
+    },
+    {
+      "id": "scale-ode-steps",
+      "extends": "ode-recurrence",
+      "profiles": [
+        "scaling"
+      ],
+      "vary": {
+        "option": "--steps",
+        "from": "3",
+        "to": "6"
+      }
+    },
+    {
+      "id": "scale-ode-order",
+      "extends": "ode-recurrence",
+      "contract": "Reusable-coefficient Taylor P8 rollout and parameter gradients.",
+      "profiles": [
+        "scaling"
+      ],
+      "vary": {
+        "option": "--order",
+        "from": "4",
+        "to": "8"
+      }
+    },
+    {
+      "id": "scale-dynamics-steps",
+      "extends": "dynamics-recurrence",
+      "profiles": [
+        "scaling"
+      ],
+      "vary": {
+        "option": "--steps",
+        "from": "3",
+        "to": "6"
+      }
+    },
+    {
+      "id": "scale-inverse-batch",
+      "extends": "inverse-recurrence-learned",
+      "profiles": [
+        "scaling"
+      ],
+      "vary": {
+        "option": "--batch",
+        "from": "3",
+        "to": "12"
+      }
+    },
+    {
+      "id": "scale-inverse-order",
+      "extends": "inverse-recurrence-learned",
+      "contract": "Joint constrained physical parameters and initial-state inference, reusable-coefficient P4.",
+      "profiles": [
+        "scaling"
+      ],
+      "vary": {
+        "option": "--order",
+        "from": "2",
+        "to": "4"
+      }
+    }
+  ]
+}

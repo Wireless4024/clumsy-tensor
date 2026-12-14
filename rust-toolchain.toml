@@ -1,0 +1,15 @@
+[toolchain]
+# Last known working nightly; update and validate this baseline for each release.
+# Newer nightlies are expected to work; see the installation guide.
+channel = "nightly-2026-11-13"
+profile = "minimal"
+components = [
+    "rust-src",
+    "rust-analyzer",
+    "rustfmt",
+    "clippy",
+    "llvm-tools",
+    "llvm-bitcode-linker",
+]
+targets = ["nvptx64-nvidia-cuda"]
+# AMDGPU has no prebuilt rustup std target; the builder uses rust-src and build-std.

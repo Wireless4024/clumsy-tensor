@@ -1,0 +1,26 @@
+[package]
+name = "clumsy-ggml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Side-by-side kernel benchmarks for Clumsy and upstream GGML"
+publish = false
+
+[[bin]]
+name = "clumsy-ggml"
+required-features = ["cuda"]
+
+[features]
+cuda = ["dep:anyhow", "dep:clumsy-compute", "dep:clumsy-kernels", "dep:clumsy-tensor", "dep:clumsy-kernels-artifact"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+clumsy-compute = { workspace = true, features = ["std"], optional = true }
+clumsy-kernels = { workspace = true, features = ["kernel-ggml"], optional = true }
+clumsy-tensor = { workspace = true, features = ["cuda", "ggml"], optional = true }
+
+[build-dependencies]
+clumsy-kernels-artifact = { workspace = true, optional = true }
+
+[lints]
+workspace = true

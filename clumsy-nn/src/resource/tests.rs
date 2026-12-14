@@ -1,0 +1,200 @@
+use super::*;
+use clumsy_tensor::DeviceMemory;
+
+fn capacity(free: u64, idle: u64) -> memory::AllocationMemory {
+    memory::AllocationMemory {
+        device: DeviceMemory {
+            free_bytes: free,
+            total_bytes: 1024,
+        },
+        pool: Some(memory::AllocationPoolMemory {
+            reserved_bytes: idle + 100,
+            used_bytes: 100,
+        }),
+    }
+}
+fn gpu(pooled: bool) -> Arena {
+    Arena::Device {
+        device: DeviceSelector::Cuda(0),
+        pooled,
+    }
+}
+
+#[test]
+fn phase_peaks_follow_physical_device_and_overlap() -> Result<()> {
+    let mut bundle = Bundle::default();
+    let first = bundle.backing("owner_a", gpu(true), 88);
+    let second = bundle.backing("owner_b", gpu(true), 128);
+    let a = bundle.component("a", [first])?;
+    let b = bundle.component("b", [second])?;
+    let phases = [Phase::new("child", [a]), Phase::new("return", [b])];
+    let mut snapshots = 0;
+    let report = bundle.evaluate(&phases, &[], MemoryPolicy::default(), |_| {
+        snapshots += 1;
+        Ok(Some(capacity(128, 0)))
+    })?;
+    assert!(report.accepted);
+    assert_eq!(snapshots, 1);
+    assert_eq!(report.peaks[0].backing_bytes, 128);
+    let overlap = bundle.evaluate(&[Phase::new("overlap", [a, b])], &[], MemoryPolicy::default(), |_| {
+        Ok(Some(capacity(215, 0)))
+    })?;
+    assert!(!overlap.accepted);
+    assert_eq!(overlap.phases[0].devices[0].shortfall_bytes, Some(1));
+    assert!(overlap.require().unwrap_err().downcast_ref::<Denied>().is_some());
+    Ok(())
+}
+
+#[test]
+fn aliases_share_one_block_and_native_credit_is_spent_once() -> Result<()> {
+    let mut bundle = Bundle::default();
+    let shared = bundle.backing("packed_shared", gpu(true), 82);
+    let separate = bundle.backing("same_size_other_allocation", gpu(true), 82);
+    let a = bundle.component("embedding", [shared])?;
+    let b = bundle.component("head", [shared])?;
+    let c = bundle.component("other", [separate])?;
+    let phase = [Phase::new("overlap", [a, a, b, c])];
+    let report = bundle.evaluate(&phase, &[], MemoryPolicy::default(), |_| Ok(Some(capacity(81, 82))))?;
+    assert_eq!(report.phases[0].devices[0].backing_bytes, 164);
+    assert_eq!(report.phases[0].devices[0].pool_credit_bytes, 82);
+    assert_eq!(report.phases[0].devices[0].shortfall_bytes, Some(1));
+    let live = bundle.evaluate(&phase, &[shared], MemoryPolicy::default(), |_| {
+        Ok(Some(capacity(82, 0)))
+    })?;
+    assert!(live.accepted);
+    assert_eq!(live.phases[0].devices[0].additional_bytes, 82);
+    let fresh_return = bundle.evaluate(&phase, &[], MemoryPolicy::default(), |_| Ok(Some(capacity(82, 0))))?;
+    assert!(!fresh_return.accepted);
+    Ok(())
+}
+
+#[test]
+fn declared_copy_capacity_never_receives_live_allocation_credit() -> Result<()> {
+    let mut bundle = Bundle::default();
+    let allocated = bundle.backing("model", gpu(true), 100);
+    let copies = bundle.reserve("copy_capacity", gpu(true), 32);
+    let component = bundle.component("resident_with_copies", [allocated, copies])?;
+    let report = bundle.evaluate(
+        &[Phase::new("peer_admission", [component])],
+        &[allocated, copies],
+        MemoryPolicy::default(),
+        |_| Ok(Some(capacity(31, 0))),
+    )?;
+    assert!(!report.accepted);
+    assert_eq!(report.phases[0].devices[0].additional_bytes, 32);
+    assert_eq!(report.phases[0].devices[0].shortfall_bytes, Some(1));
+    let mut combined = Bundle::default();
+    combined.append("text/", &bundle)?;
+    assert!(combined.backings[copies].reservation);
+    Ok(())
+}
+
+#[test]
+fn host_union_includes_cpu_and_pinned_once_and_retains_unselected_live() -> Result<()> {
+    let mut bundle = Bundle::default();
+    let cpu = bundle.backing("parent", Arena::on(&Device::Cpu)?, 80);
+    let output = bundle.backing("output", Arena::Host { pinned: false }, 10);
+    let transfer = bundle.backing("transfer", Arena::Host { pinned: true }, 20);
+    let parent = bundle.component("parent", [cpu])?;
+    let child = bundle.component("child", [output, transfer, transfer])?;
+    let policy = MemoryPolicy {
+        host_bytes: Some(109),
+        pinned_bytes: Some(20),
+        ..Default::default()
+    };
+    let report = bundle.evaluate(&[Phase::new("child", [child])], &[cpu], policy, |_| Ok(None))?;
+    assert_eq!(report.peak_host_bytes, 110);
+    assert_eq!(report.peak_pinned_bytes, 20);
+    assert_eq!(report.phases[0].additional_host_bytes, 30);
+    assert_eq!(report.phases[0].host_shortfall_bytes, Some(1));
+    assert_eq!(report.phases[0].pinned_shortfall_bytes, Some(0));
+    assert_eq!(report.phases[0].devices[0].shortfall_bytes, None);
+    let released = bundle.evaluate(
+        &[Phase::new("child", [child]), Phase::new("return", [parent])],
+        &[],
+        policy,
+        |_| Ok(None),
+    )?;
+    assert!(released.accepted);
+    assert_eq!(released.peak_host_bytes, 80);
+    let pinned_denied = bundle.evaluate(
+        &[Phase::new("child", [child])],
+        &[],
+        MemoryPolicy {
+            pinned_bytes: Some(19),
+            ..Default::default()
+        },
+        |_| Ok(None),
+    )?;
+    assert_eq!(pinned_denied.phases[0].pinned_shortfall_bytes, Some(1));
+    Ok(())
+}
+
+#[test]
+fn headroom_and_synchronous_demand_cannot_spend_unrelated_pool_credit() -> Result<()> {
+    let mut bundle = Bundle::default();
+    let pooled = bundle.backing("pooled", gpu(true), 20);
+    let sync = bundle.backing("synchronous", gpu(false), 80);
+    let component = bundle.component("mixed", [pooled, sync])?;
+    let report = bundle.evaluate(
+        &[Phase::new("load", [component])],
+        &[],
+        MemoryPolicy {
+            device_headroom_bytes: 5,
+            ..Default::default()
+        },
+        |_| Ok(Some(capacity(84, 200))),
+    )?;
+    assert_eq!(report.phases[0].devices[0].additional_bytes, 105);
+    assert_eq!(report.phases[0].devices[0].pool_credit_bytes, 20);
+    assert_eq!(report.phases[0].devices[0].shortfall_bytes, Some(1));
+    assert!(memory::DeviceMemoryReport::evaluate(DeviceSelector::Cpu, 10, 1, None).is_err());
+    assert!(memory::DeviceMemoryReport::evaluate(DeviceSelector::Cuda(0), 10, 11, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn malformed_and_overflow_plans_do_not_mutate_geometry() -> Result<()> {
+    let mut bundle = Bundle::default();
+    let a = bundle.backing("huge", Arena::Host { pinned: false }, u64::MAX);
+    let b = bundle.backing("one", Arena::Host { pinned: false }, 1);
+    let component = bundle.component("workspace", [a, b])?;
+    let before = serde_json::to_value(&bundle)?;
+    assert!(
+        bundle
+            .evaluate(
+                &[Phase::new("overflow", [component])],
+                &[],
+                MemoryPolicy::default(),
+                |_| Ok(None)
+            )
+            .is_err()
+    );
+    assert_eq!(serde_json::to_value(&bundle)?, before);
+    assert!(bundle.component("invalid", [99]).is_err());
+    assert_eq!(serde_json::to_value(&bundle)?, before);
+    assert!(
+        bundle
+            .evaluate(
+                &[Phase::new("bad component", [99])],
+                &[],
+                MemoryPolicy::default(),
+                |_| Ok(None)
+            )
+            .is_err()
+    );
+    assert!(
+        bundle
+            .evaluate(&[Phase::new("bad live", [])], &[99], MemoryPolicy::default(), |_| Ok(
+                None
+            ))
+            .is_err()
+    );
+    let mut destination = Bundle::default();
+    destination.append("one/", &bundle)?;
+    assert!(destination.append("one/", &bundle).is_err());
+    assert_eq!(destination.backings.len(), 2);
+    destination.append("two/", &bundle)?;
+    assert_eq!(destination.components[1].backings, [2, 3]);
+    Ok(())
+}

@@ -1,0 +1,40 @@
+[package]
+name = "clumsy-kernels-nn"
+version.workspace = true
+edition.workspace = true
+# Original code and the attention adaptations in THIRD_PARTY_NOTICES.md.
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+publish.workspace = true
+description = "Reference neural-network kernel family"
+
+[package.metadata.clumsy.image]
+module = "nn"
+flat-work-group-size = 256
+panic-messages = "panic-messages"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+clumsy-compute.workspace = true
+cfg-if.workspace = true
+thiserror.workspace = true
+paste.workspace = true
+
+[build-dependencies]
+clumsy-kernels-artifact.workspace = true
+clumsy-rustflags.workspace = true
+
+[features]
+fast-cpu-compile = ["clumsy-compute/fast-cpu-compile"]
+# Q8_0 paged key and value stores: page append and flash-attention staging.
+ggml = []
+default = []
+bigdecimal = []
+std = ["clumsy-compute/std"]
+alloc = ["clumsy-compute/alloc"]
+vendor-math = ["clumsy-compute/vendor-math"]
+panic-messages = ["clumsy-compute/panic-messages"]
+
+[lints]
+workspace = true

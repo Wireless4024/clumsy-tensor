@@ -1,0 +1,161 @@
+use clumsy_tensor::{
+    Device,
+    DeviceSelector,
+};
+use std::process::{
+    Command,
+    Output,
+};
+
+#[test]
+fn selectors_are_typed_and_strict() {
+    for (text, selector) in [
+        ("cpu", DeviceSelector::Cpu),
+        ("cuda", DeviceSelector::Cuda(0)),
+        ("cuda(12)", DeviceSelector::Cuda(12)),
+        ("cuda:0", DeviceSelector::Cuda(0)),
+        (" cuda:12 ", DeviceSelector::Cuda(12)),
+        ("hip", DeviceSelector::Hip(0)),
+        ("hip(3)", DeviceSelector::Hip(3)),
+        ("hip:0", DeviceSelector::Hip(0)),
+        ("hip:3", DeviceSelector::Hip(3)),
+    ] {
+        assert_eq!(text.parse::<DeviceSelector>().unwrap(), selector);
+        assert_eq!(selector.to_string().parse::<DeviceSelector>().unwrap(), selector);
+    }
+    for text in [
+        "",
+        "gpu",
+        "CPU",
+        "cpu(0)",
+        "cpu:0",
+        "cuda:",
+        "cuda: 1",
+        "cuda:(0)",
+        "hip:1:2",
+        "hip:-1",
+        "hip:+1",
+        "cuda:99999999999999999999999999999999999999999",
+        "cuda()",
+        "cuda(-1)",
+        "hip(+1)",
+        "cuda(1x)",
+        "cuda(1))",
+        "cuda(0)(1)",
+        "hip(1",
+        "cuda(99999999999999999999999999999999999999999)",
+    ] {
+        assert!(text.parse::<DeviceSelector>().is_err(), "{text}");
+    }
+    assert_eq!("cpu".parse::<Device>().unwrap(), Device::Cpu);
+}
+#[test]
+fn discovery_retains_cpu() {
+    let listing = Device::list();
+    assert_eq!(listing.devices[0].selector, DeviceSelector::Cpu);
+    assert!(listing.to_string().contains("cpu\tCPU"));
+    #[cfg(not(any(feature = "cuda", feature = "hip")))]
+    {
+        assert_eq!(listing.devices.len(), 1);
+        assert!(listing.unavailable.is_empty());
+    }
+}
+#[test]
+fn cpu_memory_query_is_explicitly_unavailable() {
+    assert!(Device::Cpu.memory_info().unwrap().is_none());
+}
+#[test]
+#[ignore = "requires an explicitly selected native CUDA/HIP device"]
+fn native_memory_query_has_sensible_bounds() {
+    let device = Device::from_env().unwrap();
+    let memory = device.memory_info().unwrap().expect("native memory query");
+    assert!(memory.total_bytes > 0);
+    assert!(memory.free_bytes <= memory.total_bytes);
+}
+// Exercise the real startup exit in a child process; never mutate this
+// multi-threaded test process's environment.
+#[test]
+fn environment_child() {
+    let Some(mode) = std::env::var_os("CLUMSY_TEST_DEVICE_CHILD") else {
+        return;
+    };
+    if mode == "armed" {
+        clumsy_tensor::transfer::set_auto_transfer(true);
+    }
+    match Device::from_env() {
+        Ok(device) => {
+            println!("SELECTED {device:?}");
+            println!("AUTO_TRANSFER {}", clumsy_tensor::transfer::auto_transfer_enabled());
+        }
+        Err(error) => {
+            eprintln!("SELECTION_ERROR {error:#}");
+            std::process::exit(23);
+        }
+    }
+}
+fn child(selector: Option<&str>, variable: Option<(&str, &str)>) -> Output {
+    child_in("1", selector, variable)
+}
+/// `mode` "armed" permits automatic transfers before the child selects its device.
+fn child_in(mode: &str, selector: Option<&str>, variable: Option<(&str, &str)>) -> Output {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "environment_child", "--nocapture"])
+        .env("CLUMSY_TEST_DEVICE_CHILD", mode)
+        .env_remove("CLUMSY_DEVICE")
+        .env_remove("CLUMSY_DEVICE_LIST")
+        .env_remove("CLUMSY_AUTO_TRANSFER")
+        .env_remove("CLUMSY_KERNEL_IMAGES");
+    if let Some(selector) = selector {
+        command.env("CLUMSY_DEVICE", selector);
+    }
+    if let Some((name, value)) = variable {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+#[test]
+fn environment_selection_and_listing_exit() {
+    for selector in [None, Some("cpu")] {
+        let output = child(selector, None);
+        assert!(output.status.success(), "{output:?}");
+        assert!(clumsy_simd::utf8::from_utf8_lossy(&output.stdout).contains("SELECTED Cpu"));
+    }
+    let invalid = child(Some("cuda(-1)"), None);
+    assert_eq!(invalid.status.code(), Some(23));
+    assert!(clumsy_simd::utf8::from_utf8_lossy(&invalid.stderr).contains("nonnegative decimal"));
+    let output = child(Some("invalid-before-list"), Some(("CLUMSY_DEVICE_LIST", "1")));
+    assert!(output.status.success(), "{output:?}");
+    let printed = clumsy_simd::utf8::from_utf8_lossy(&output.stdout);
+    assert!(printed.contains("Available clumsy devices:"));
+    assert!(printed.contains("cpu\tCPU"));
+    assert!(!printed.contains("SELECTED"));
+    for (enabled, selector) in [(cfg!(feature = "cuda"), "cuda"), (cfg!(feature = "hip"), "hip")] {
+        if !enabled {
+            let output = child(Some(selector), None);
+            assert_eq!(output.status.code(), Some(23));
+            assert!(clumsy_simd::utf8::from_utf8_lossy(&output.stderr).contains("backend is disabled"));
+        }
+    }
+}
+#[test]
+fn environment_arms_auto_transfer_only_on_an_exact_one() {
+    for (value, armed) in [(None, false), (Some("0"), false), (Some("1"), true)] {
+        let output = child(Some("cpu"), value.map(|value| ("CLUMSY_AUTO_TRANSFER", value)));
+        assert!(output.status.success(), "{output:?}");
+        let printed = clumsy_simd::utf8::from_utf8_lossy(&output.stdout);
+        assert!(printed.contains(&format!("AUTO_TRANSFER {armed}")), "{printed}");
+    }
+    // Zero and an unset variable leave a permission the program already set.
+    for value in [None, Some("0")] {
+        let output = child_in("armed", Some("cpu"), value.map(|value| ("CLUMSY_AUTO_TRANSFER", value)));
+        assert!(output.status.success(), "{output:?}");
+        let printed = clumsy_simd::utf8::from_utf8_lossy(&output.stdout);
+        assert!(printed.contains("AUTO_TRANSFER true"), "{printed}");
+    }
+    for value in ["", "true", "01", " 1"] {
+        let invalid = child(Some("cpu"), Some(("CLUMSY_AUTO_TRANSFER", value)));
+        assert_eq!(invalid.status.code(), Some(23), "{value:?}");
+        assert!(clumsy_simd::utf8::from_utf8_lossy(&invalid.stderr).contains("expected 0 or 1"));
+    }
+}

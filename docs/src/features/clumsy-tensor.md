@@ -1,0 +1,747 @@
+# Clumsy's Tensor
+
+What `clumsy-tensor` supports today: which element types it stores and
+computes, on which backend, which operations it can differentiate and how far,
+and what the runtime around them offers. Everything on this page is available
+since **0.1**. The page is written by hand.
+
+## Reading this page
+
+Tensor support has three axes: the operation, the element type and the
+backend. A backend column answers "does this call work on a tensor that lives
+there?".
+
+| Cell | Meaning |
+| --- | --- |
+| Yes | Implemented. |
+| No | Not implemented. On CPU, CUDA and HIP the call returns an error and nothing else happens. On WGPU the device has no entry: the call returns an error unless the [last resort](../runtime/transfers.md#automatic-input-transfers) takes it. |
+| A list of element types | Implemented for those types. Any other type is a "No". |
+| Constant | The result carries no derivative, by design, and no error is raised. |
+| Records, Rejects | In a Capture column: a capture session records the forward, or refuses it. |
+| Through `apply`, through `map_binary` | In a vmap column: there is no named `BatchedTensor` method, and the generic one lifts the operation. |
+
+| Column | Device |
+| --- | --- |
+| CPU | `Device::Cpu` |
+| CUDA | `Device::cuda`, with the `cuda` feature |
+| HIP | `Device::hip`, with the `hip` feature |
+| WGPU | `Device::dynamic` with the WGPU provider, with the `wgpu` feature |
+
+Tensor has no WGPU code of its own. A dynamic device runs the entries its
+provider publishes, so the WGPU column is the WGPU provider's list seen through
+Tensor, and [another provider](../backends/dynamic.md) fills that column
+differently. The provider's own table is on the [WGPU page](../backends/wgpu.md).
+
+**A missing kernel is an error on CPU, CUDA and HIP.** Those backends never
+move work to another device. The one exception on the page is the last resort
+of a dynamic device such as WGPU, and it is off until `set_auto_transfer(true)`
+or `CLUMSY_AUTO_TRANSFER=1` turns implicit transfers on. With it on, the CPU
+computes an operation the device has no entry for and moves the result back,
+logging a warning the first time, when the [transfers chapter](../runtime/transfers.md#automatic-input-transfers)
+lists that operation. It lists most operations that return one fresh tensor and
+names the ones that keep their refusal. So a WGPU cell on this page says what
+runs on the device, and that list says which of the rest the CPU can pick up.
+The last resort never runs for a tracked input, inside a capture session, or
+for a format this build cannot decode.
+
+A cell says what the source admits. It is not a record of what was run on
+every card: the chapter that owns an operation says where it was checked, and
+several derivative modes have only been checked on the CPU. The CPU runs the
+same algorithms as the devices, as a
+[correctness oracle](https://github.com/Wireless4024/clumsy-tensor/blob/main/STATUS.md#backends),
+so "Yes" in the CPU column is not a performance claim.
+
+## Element types
+
+Two sets matter. A type is **storable** when it implements `Scalar` and
+`MemoryValue`: a tensor of it can be allocated on any device, viewed and moved.
+A type is **computable** when it is one of the 18 registered runtime scalars.
+Unary and binary dispatch match those 18 and nothing else.
+
+| Element type | Registered | Store, view, move | Copy | Fill | Compute on CPU | Compute on CUDA and HIP | Compute on WGPU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
+| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | No |
+| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | A unary subset, `add`, `sub`, `mul`, casts, `where` values, matmul, RMS norm, and as a decode target |
+| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts and `where` values |
+| F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | No |
+| F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | No |
+| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Casts (not I64). `where` for U8, U16, U32 |
+| I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | Casts for I8, I16, I32. Nothing for U64 |
+| DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
+| U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | No |
+| `FloatExpansion32`, `FloatExpansion64`, two and four components | No | Yes | Yes | No | Casts to and from F32 and F64, and between expansions | Casts to and from F32 and F64, and between expansions | No |
+| `BigInteger`, `UBigInteger` | No | Yes | No | No | No | No | No |
+| `BigDecimal` of another width | No | Yes | Yes | No | No | No | No |
+
+"Every operation" means every `clumsy-compute` operation that type implements:
+the [compute page](clumsy-compute.md) has that table. The CPU runs it without
+a kernel entry. CUDA and HIP run only the rows their kernel families export,
+and WGPU only the entries in its shader lists, so the device columns are the
+short ones. The integer unary subset is `abs`, `ceil`, `cube`, `floor`,
+`identity`, `neg`, `relu`, `round`, `sign` and `sqr`, with `affine` for U8,
+U16, U32 and I64.
+
+The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU both cover every
+dense scalar of 8, 16, 24 or 32 bits, so not F64, I64 or U64.
+
+Decimal tensors can be allocated on a GPU and moved to and from it. They
+cannot be computed there: no device image holds a decimal entry. The Tensor
+layer does not check for that first, so the call fails when the kernel entry
+is looked up. On CUDA a decimal `log` ends like this:
+
+```text
+resolve unary::clumsy_log_decimal128_contiguous
+CUDA driver error 500: CUDA_ERROR_NOT_FOUND: named symbol not found
+unary declares no entry clumsy_log_decimal128_contiguous
+```
+
+HIP takes the same lookup path. Use the CPU for decimals; no feature flag is
+needed.
+
+`BigInteger` and `UBigInteger` tensors keep their limbs in storage and views.
+A dense copy, and therefore `contiguous`, refuses them, and so do fill and byte
+import and export.
+
+## Operations by backend
+
+The CPU column is what Tensor admits. The CPU executes every admitted element
+type. CUDA and HIP share one export table per kernel family, so they share a
+column except where a row says otherwise. WGPU runs what its shader lists
+hold: its column says what runs on the device, not what the last resort adds.
+
+### Elementwise
+
+| Operation | CPU | CUDA and HIP | WGPU |
+| --- | --- | --- | --- |
+| Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above | F32 and BF16. `sin`, `cos`, `log1p`, `log10` and the derivative helpers are F32 only |
+| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs of any registered type | F16, BF16, F32, F64 | `add`, `sub`, `mul` for F32, BF16, F16. `div` for F32 |
+| `Max`, `Min`, the six comparisons | The same | F16, BF16, F32, F64, U8, U16, U32, I64 | Comparisons for F32 |
+| `BitAnd`, `BitOr` | The same | U8 | No |
+| Mixed operands | BF16 with F32 | `Add` of BF16 and F32, giving BF16 | No |
+| `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | Masks U8, U16, U32. Values U8, U16, U32, F16, BF16, F32 |
+| `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32 |
+| `clamp` with tensor bounds | BF16, F16, F32, F64 | The same | No |
+
+### Reductions and normalization
+
+| Operation | Element types on CPU, CUDA and HIP | WGPU |
+| --- | --- | --- |
+| `sum_to_shape`, `mean` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | A full F32 sum |
+| `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
+| `min_to_shape`, `max_to_shape` | F32, F64 | No |
+| `argmin`, `argmax` | F32, F64, BF16 | No |
+| `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | No |
+| `layer_norm`, `rms_norm` | BF16, F32, F64 | RMS norm for F32 and BF16 |
+| `cumsum` | F32 | No |
+
+### Sorting, indexing and loss
+
+| Operation | Element types | WGPU |
+| --- | --- | --- |
+| `sort`, `argsort` | U8, U16, U32, I64, F16, BF16, F32, F64 | No |
+| `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | Values F32, F64, F16, BF16, U8, U16, U32, I64. Indices U8, U16, U24, U32, I64 | No |
+| Cross-entropy | Logits F32, F64. Labels U8, U16, U24, U32, I64 | No |
+
+First-order vector selection backward on CPU/CUDA/HIP uses bounded membership
+bitmaps above the loaded full-list shared capacity when at least 32 off-axis
+values share each index and source/output extents fit I32. It preserves ordered
+accumulation, including BF16's F32 accumulator and final narrowing, and requires
+matching indexing images on native devices. See [value gradients](../tensors/indexing.md#value-gradients).
+
+### Matmul
+
+| Path | Element types | Backends |
+| --- | --- | --- |
+| Dense | F16, BF16, F8E4M3FN, F8E5M2, F32, F64 | CPU, CUDA, HIP |
+| Decimal | DECIMAL128, DECIMAL512 | CPU |
+| WGPU | BF16 by BF16, and a GGML weight decoded to BF16 | WGPU |
+
+### Convolution family
+
+| Operation | Forward | Backward |
+| --- | --- | --- |
+| `conv`, `conv_transpose`, columns | F32, F64, F16, BF16, U8, U16, U32, I64 | F32, F64, and the BF16 mixes |
+| Average and max pooling | The same eight | F32, F64 |
+| Nearest resize | The same eight | see differentiation |
+| Linear resize | F32, F64, F16, BF16, U8, U32 | see differentiation |
+| Bicubic resize | F32, F64, U8 | see differentiation |
+
+CPU, CUDA and HIP. WGPU has no entry. The kernel entries behind these rows are
+listed in the generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/conv/CAPABILITIES.md).
+
+### Data
+
+| Operation | Element types | WGPU |
+| --- | --- | --- |
+| Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24 or 32 bits |
+| Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24 or 32 bits |
+| `rand`, `randn`, `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | No |
+| Dropout | F32, F64, F16, BF16 | No |
+
+### Casts
+
+| Pairs | CPU | CUDA and HIP | WGPU |
+| --- | --- | --- | --- |
+| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | 72 pairs among U8, I8, U16, I16, U32, I32, F32, F16, BF16, from a contiguous source |
+| F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | No |
+| `FloatExpansion` to and from F32 and F64, and between expansions | Yes | Yes | No |
+| F32 and F64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
+| U24, `BigInteger`, `UBigInteger`, other decimal widths | No | No | No |
+
+## Differentiation
+
+There is no registry of derivative rules. Each operation decides when its
+forward is recorded, from the element type and the cotangent type, which
+transforms it can serve. The tables below are those decisions.
+
+| Column | Transforms |
+| --- | --- |
+| First order | `backward`, `grad`, `vjp` |
+| Graph and JVP | The graph-building reverse transforms (`backward_graph`, `grad_graph`, `vjp_graph`, `hvp`), and forward mode (`jvp`, `jvp_graph`, `jet`). Every rule here has both or neither |
+| Taylor | Automatic `taylor` and `taylor_graph` |
+| vmap | A `BatchedTensor` method exists |
+| Capture | Whether the forward can be recorded inside `with_capture`. Every derivative transform refuses to run under capture, whatever the operation |
+
+| Class | Values | Cotangent | Reach |
+| --- | --- | --- | --- |
+| R | F32, F64 | The value type | Every transform the rule has |
+| D | DECIMAL128, DECIMAL512 | The value type | Every transform the rule has, on the CPU |
+| BF16 | BF16 | BF16 or F32 | First order |
+| Narrow | F16, BF16, F8E4M3FN, F8E5M2 | F32 | First order, on the CPU. On CUDA and HIP the F16 and FP8 unary entries are forward only |
+
+Graph, JVP and Taylor exist only for R and D with a cotangent of the value's
+own type. Every narrow, mixed or encoded path is first order. The functional
+transforms (`grad`, `vjp`, `hvp`, `jvp`, `taylor`, `jet`, the Jacobians) take
+dense R and D inputs only, so a BF16 or narrow leaf reaches plain `backward`
+and nothing else.
+
+### Leaves
+
+| Leaf type | Default cotangent | Accepted override |
+| --- | --- | --- |
+| F32, F64 | The same type | F32, F64, BF16 |
+| DECIMAL128, DECIMAL512 | The same type | None |
+| F16, BF16, F8E4M3FN, F8E5M2 | F32 | F32, F64, BF16 |
+| Encoded or quantized storage | BF16 | BF16, F32 |
+| Integers, F8E8M0FNU, F4E2M1FN | Not a gradient leaf | |
+
+### Elementwise
+
+| Operation | First order | Graph and JVP | Taylor | vmap | Capture |
+| --- | --- | --- | --- | --- | --- |
+| `add`, `sub`, `mul`, `div` and their `_same_shape` forms, `maximum`, `minimum` | R, D, BF16. BF16 `add` with an F32 operand | R, D | R, D | Yes. The `_same_shape` forms through `map_binary` | Records |
+| `map_binary` | As the operation it carries, if that is one of the six above | The same | The same | Yes | Records |
+| Comparisons | Constant: the U8 result is never recorded | | | Yes | Records |
+| `identity`, `neg`, `abs`, `sqr`, `cube`, `exp`, `log`, the four `_scalar` forms | R, D, Narrow, BF16 | R, D | R, D | Yes. The `_scalar` forms through `apply` | Records |
+| `sqrt`, `rsqrt`, `recip` | R, D, Narrow, BF16 | R, D | D. R with the full-accuracy policy | Yes | Records |
+| `tanh` | R, D, Narrow, BF16 | R, D | D. R with the accurate variant | Yes | Records |
+| `sin`, `cos` | R, D | R, D | R, D | Yes | Records |
+| `log1p` | F32, D | F32, D | F32, D | Yes | Records |
+| `exp2`, `cbrt`, `expm1`, `log2`, `log10` | D | D | D | Yes | Records |
+| `relu`, `sign`, `ceil`, `floor`, `round` | R, Narrow, BF16 | R | No | Through `apply` | Records |
+| `gelu`, `gelu_erf`, `sigmoid`, `silu`, `powf`, `powi` | R, Narrow, BF16 | R | No | Through `apply` | Records |
+| `erf`, `normcdf`, `elu`, `affine` | R, F16, BF16 | R | No | Through `apply` | Records |
+| `gamma`, `log_gamma`, `log_gamma_coefficient`, `digamma`, `polygamma` | R, D | R, D | R, D | Yes | Records |
+| `zeta`, `deflated_zeta`, `zeta_coefficient` | D | D | D | Yes | Records |
+| `log_gamma_coefficients` | D. R on the CPU only | The same | The same | No | Rejects |
+| `zeta_coefficients` | D | D | D | No | Rejects |
+| `apply` with an operation that has no rule | No | | | Yes | Needs an `OperationConfig` |
+| `where_cond` | R, D, BF16. The mask is a constant | R, D | R, D | Yes | Rejects |
+| `clamp` with tensor bounds | R, BF16 | No | No | No | Rejects |
+| `Fma` | R. F8E4M3FN and F8E5M2 with F32 cotangents, on the CPU | R | R | No | Records |
+
+The piecewise operations use a zero gradient where they are flat, not a
+straight-through estimate. `maximum`, `minimum` and the `min` and `max`
+reductions split a tie equally. The float special functions stop at order 16
+and `polygamma` at orders 0 to 15; the decimal ones go to 128, and decimal
+`polygamma` to order 127. `exp2`, `cbrt`,
+`expm1` and `log2` exist for decimals only. `log10` also runs on F32, without
+a gradient.
+
+### Shape, movement and casts
+
+| Operation | First order | Graph and JVP | Taylor | vmap | Capture |
+| --- | --- | --- | --- | --- | --- |
+| `reshape`, `broadcast_as`, `permute`, `movedim`, `transpose`, `squeeze`, `unsqueeze`, `flatten` and the other views | Yes | Yes | Yes | `reshape`, `broadcast_as`, `permute` | Records. A strided view of a non-contiguous tensor rejects |
+| `contiguous`, `copy` | Yes | Yes | Yes | `contiguous` | Records |
+| `to_device` | Yes | Yes | Yes | No | Rejects across devices |
+| `to_dtype` | To R and D. To BF16 from F32 | R and D sources, not to BF16 | The same | Yes | Records. Decimal and expansion casts reject |
+| `narrow`, `cat`, `stack`, `split`, `chunk` | R, D, BF16 | R, D | R, D | `narrow`, `cat` | Rejects |
+| `gather_rows` | R | R | R | No | Rejects |
+| `detach`, `no_grad`, `ones_like`, `zeros_like`, `full_like` | Constant by design | | | | |
+| `view`, `reinterpret`, `with_dequant_dtype`, `set_rows` | No. A tracked input is refused | | | | |
+
+### Reductions, normalization and loss
+
+| Operation | First order | Graph and JVP | Taylor | vmap | Capture |
+| --- | --- | --- | --- | --- | --- |
+| `sum` and `mean`, every form | Yes | Yes | Yes | The `_all` and `_to_shape` forms | Records |
+| `sum_squares_f64` | As `to_dtype(F64).sqr().sum_all()` | As the composition | As the composition | As the composition | Records cast, square and sum |
+| `min` and `max`, every form | R | R | No | No | Records |
+| `argmin`, `argmax`, `arg_sort` | Constant: the index result is never recorded | | | | |
+| `softmax` | R, D, BF16 | R, D | R, D | No | Records |
+| `cumsum` | F32 | No | No | No | Rejects |
+| `layer_norm`, `rms_norm` | R, BF16 | R | No | No | Records |
+| Cross-entropy, every form | R | R | No | No | Rejects |
+| `Rng::dropout` | R. F16 and BF16 with F32 cotangents | R | No | No | Rejects |
+
+`sum_squares_f64` adds no differentiation or capture rule. Tracked inputs,
+including inside `no_grad`, and forward/native graph capture use the existing
+cast, square and full-sum composition. Its BF16 reverse-mode support and
+graph/JVP restrictions remain those of that composition.
+
+### Indexing and sorting
+
+| Operation | First order | Graph and JVP | Taylor | vmap | Capture |
+| --- | --- | --- | --- | --- | --- |
+| `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | R, BF16 | R | No | No | Rejects |
+| `sort` and its forms | R, BF16, for the values | R | No | No | Rejects |
+
+### Matrix products
+
+| Operation | First order | Graph and JVP | Taylor | vmap | Capture |
+| --- | --- | --- | --- | --- | --- |
+| `matmul` on F32, F64 and decimals | Yes | Yes | Yes | Yes | Records |
+| `matmul` on narrow types, and the narrow and device TF32 modes of `matmul_with` | BF16, F32 or F64 cotangents | No | No | Yes | The narrow modes reject. TF32 lowers to plain F32 and records |
+| `matmul` with an encoded right operand | Straight-through, BF16 or F32 cotangents. The packed weight gets no gradient | No | No | No | Records |
+| `matmul_bias`, `matmul_fp8` | Yes | No | No | No | Rejects |
+| `solve_lower_unit` | F32 | No | No | No | Rejects |
+| `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP | No | No | No | Rejects |
+| `try_delta_norm128` | BF16 input with F32 cotangents, on CUDA/HIP with the matching eager reduction plan | No | No | No | Rejects |
+| `try_cached_gated_delta_step` | F32 inputs and cotangents, on CUDA/HIP with the matching eager reduction plan | Yes | Yes | No | Rejects |
+
+`try_cached_rotary64` accepts a contiguous dense BF16 input `[1,H,256]` and
+contiguous dense BF16 cosine/sine tables `[1,1,32]` on the same native owner.
+Its first-order rule saves the rounded factors, preserves the staged BF16
+forward, and evaluates the adjoint using the full F32 cotangent. A strided
+cotangent is packed during backward. Other input contracts return `None` so
+the caller can use ordinary Tensor operations. A valid NN image missing a
+required forward or backward entry also returns `None`; missing or invalid
+modules and launch failures remain errors.
+
+`try_delta_norm128` normalizes contiguous dense BF16 `[1,N,H,128]` input into
+head-major F32 `[1,H,N,128]`. The first-order rule retains the original BF16
+input and recomputes its F32 norm with the eager reduction tree. It preserves
+the rounded scalar derivative stages for the selected arithmetic policy and
+the full F32 seed, packing strided
+seeds during backward. Tracked inputs require at least sixteen rows and the
+actual native column-reduction plan, including its device limits. A missing
+transformer image or required entry returns `None`; invalid images and launch
+errors propagate. CPU inputs and other cotangent domains use ordinary operations.
+
+`try_cached_gated_delta_step` returns fresh readout and next-state tensors for
+dense contiguous F32 state `[1,H,128,128]`, key/query `[1,H,128,1]`, value
+`[1,H,1,128]`, and exponentiated decay/beta `[1,H,1,1]` on one native owner.
+Tracked calls require F32 cotangents and the actual eager column-reduction
+plan, including its device limits. Separate producers preserve the returned
+next state as the readout's input, so it remains a selectable intermediate and
+can feed a later step. Joint output seeds, aliased input roles, graph-producing
+VJP, JVP and ordinary Taylor coefficients retain their Tensor semantics.
+Derivative rules recompute from the original input handles to preserve later
+derivatives, including histories carried by seeds, directions and coefficients.
+The helper returns `None` for unsupported inputs, capture, a missing transformer
+image or a missing entry. Invalid images and launch errors propagate.
+
+First-order dense and biased adjoints use full F32 or F64 products at the saved
+storage values. During required widening, eligible CUDA/HIP F32 adjoints with a
+contiguous working cotangent and enough useful output work transpose the saved
+operand before conversion. This gives existing tiled GEMM entries a contiguous operand
+without adding a conversion or full-tensor allocation. Genuine BF16/F16 batches
+also use this preparation for portable CUDA/HIP products, including full-row dX,
+when their output work before broadcast reduction meets the native boundary.
+On HIP, dX preparation that turns a contiguous saved operand into a strided
+cast also requires at least 64 contraction elements to amortize its layout upload.
+This batch route excludes CUDA with `cublaslt` and HIP with `hipblaslt`; the
+singleton-prefix route retains its existing vendor behavior. Smaller products,
+identity casts, F64 work and dynamic providers retain the established conversion
+order. The [preparation owner](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/nn/backward.rs)
+defines the native work boundary.
+
+Eligible first-order portable F32 activation adjoints with a shared contiguous
+weight fold their contiguous batch rows into one product, including prepared
+BF16/F16 and biased products. Folding requires fewer padded output tiles. The
+matrix owner bounds this to complete K32 panels and a partial M64 tile so
+nonbatched selection retains the same contraction sequence. Recorded backward
+keeps the batch axes, and weight adjoints retain
+their existing per-batch products and broadcast reduction.
+
+Ordinary F32 right-operand adjoints can separately allocate a contiguous copy of
+the saved left operand's transpose, including eligible genuine batches. This
+preparation applies on CUDA without `cublaslt` and HIP without `hipblaslt`, when
+the saved operand and working cotangent have row-major matrix axes and enough
+useful output work for the queried device. The activation-sized temporary opens
+the existing Shared64 route; its recorded Tensor copy preserves graph-gradient
+dependencies. Batch reductions and retained-gradient publication remain with
+their existing owners. The same preparation owner defines the layout and work
+boundary.
+
+Eligible rank-two FP8 weight adjoints decode the actual saved rounded activation
+directly into its transposed F32 layout. This portable CUDA/HIP path requires a
+contiguous F32 cotangent, complete 32-value contraction panels and enough output
+work to amortize preparation. Its local uncached heuristic uses unsplit F32
+products, preserving the scalar contraction order without dense projection
+autocast. Scale coordinates remain tied to encoded physical storage. Partial
+contraction panels, batched products and smaller work retain the established
+encoded-entry or decoded fallback and final cotangent conversion.
+
+F32 contractions whose individual batch matrices already have dense row-major
+layouts can use the native [batched Shared64 route](clumsy-kernels.md#batched-f32-policy),
+including eligible activation adjoints. Their existing batch metadata supplies
+distinct or broadcast operand origins and preserves the logical batch shape.
+
+### Spatial
+
+| Operation | First order | Graph and JVP | Taylor | vmap | Capture |
+| --- | --- | --- | --- | --- | --- |
+| `conv1d`, `conv2d`, `conv_transpose1d`, `conv_transpose2d` | R, BF16 | R | No | No | Rejects |
+| `avg_pool2d`, `max_pool2d` | R | R | No | No | Rejects |
+| `upsample_nearest2d`, `upsample_bilinear2d`, `resize_bicubic2d_aa` | R | R | No | No | Rejects |
+| `im2col` and `col2im` | R | R | No | No | Rejects |
+| `rfft`, `stft`, `magnitude`, `power` | No. Forward only, F32 | | | No | Rejects |
+
+### Quantization and attention
+
+| Operation | First order | Graph and JVP | Taylor |
+| --- | --- | --- | --- |
+| `quantize_weight_training`, the scaled FP8 `quantize_with`, the FP8 block, group and row quantizers | Straight-through | No | No |
+| `quantize` to any other format | No. Detach first | | |
+| `dequantize`, `with_fp8_scale`, `with_fp8_block_scales` | No. A tracked input is refused | | |
+| `sdpa` and its masked and non-causal forms | BF16 queries | No | No |
+| `PagedKvCache` attention | BF16 projections and cache | No | No |
+| `sdpa_fp8` and the FP8 cache | Yes | No | No |
+| Q8 and TurboQuant caches | No. A tracked input is refused | | |
+
+### Your own operations
+
+| Entry | First order | Graph and JVP | Taylor | Capture |
+| --- | --- | --- | --- | --- |
+| `operation::invoke` with a `TensorOperation` | If it implements `Vjp` | Graph if `Vjp::supports_graph`. JVP if it implements `Jvp` | If it implements `Taylor` and has one output | Needs an `OperationConfig` |
+| `checkpoint::region`, `inferred_region` | Yes | R, D | R, D | Rejects |
+| A raw kernel launch | No. A tracked input is refused: wrap the launch in an operation with a `Vjp`, or use `no_grad` | | | |
+
+In-place writes through `TensorMut` and optimizer steps record nothing. There
+is no version counter: reusing a retained gradient as a forward operand is
+caught by the aliased-mutation guard.
+
+### Backends
+
+| Path | CPU | CUDA and HIP | WGPU |
+| --- | --- | --- | --- |
+| R unary | Yes | Yes, through native backward entries | No |
+| BF16 unary | Yes | Yes, where a BF16 backward entry exists | No |
+| F16 and FP8 unary | Yes, with F32 cotangents | No. The entries are forward only | No |
+| Decimals | Yes | No | No |
+| Tracked `matmul` | Yes | Yes | No |
+| Convolution, pooling, resize, columns | R, and BF16 convolution | The same | No |
+
+BF16 unary first-order rules use direct destinations for BF16 and F32 cotangents
+on CPU, CUDA and HIP; see [gradient storage](../tensors/autograd.md#graph-and-backward-apis).
+Equal-shape multiplication also writes first-order F32/F64 and BF16/F32
+cotangents directly into gradient destinations on those backends. Each requested
+parent receives a separately rounded contribution, including repeated inputs;
+broadcast reductions and graph-producing derivatives keep their composed rules.
+Equal-shape division also writes its right-hand contribution directly on those
+backends when Full division is ordered. BF16 saved values use F32 quotient work,
+then convert to the declared destination before addition. The left-hand rule,
+relaxed Full, broadcasts and graph-producing division retain their compositions.
+
+For equal-shaped first-order `maximum`, `minimum` and `where_cond` with F32/F64
+gradient destinations, the final existing selection can overwrite the destination
+directly. BF16 primals retain their F32 preparation; BF16 destinations retain the
+selection and conversion boundary. Add still selects a contribution before
+destination addition. Ties, unordered extrema, integer mask truth, requested
+parent order and graph-producing expressions keep their existing rules.
+
+Equal-shaped tensor-bound `clamp` fuses its predicates, selection and gradient
+publication on CPU/CUDA/HIP for F32/F64 and BF16 with BF16/F32 cotangents.
+Each requested contribution converts before Add, and rejected branches publish
+positive zero. Broadcast reductions retain the composed rule. Tensor-bound
+clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
+see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
+
+A tracked unary, matmul or RMS norm input on a WGPU device is refused.
+`where_cond` and F32 `Fma` record there; `backward` then runs each of the
+gradient's operations on the device, within the limits the
+[WGPU page](../backends/wgpu.md) gives for that operation. No tracked input
+takes the CPU last resort. The derivative code makes no difference between CUDA and HIP. Whether
+a rule builds a graph, has a JVP or has a Taylor rule does not depend on the
+device either: those modes are composed from ordinary Tensor operations and run
+wherever the operations do.
+
+## Feature areas
+
+### Mixed precision
+
+| Item | State |
+| --- | --- |
+| `amp::autocast_bf16` | A task-local scope. Inside it `matmul`, `matmul_bias` and `clumsy-nn`'s `Linear` cast F32 and BF16 operands to BF16 |
+| Other element types | Keep their own path: F16, F64, FP8, decimals and quantized operands are not cast |
+| `matmul_with` | Not affected. An explicit GEMM policy keeps its precision |
+| Backends | Any. The scope adds a cast in front of the normal route |
+| Gradients | The casts are recorded operations and the leaf's cotangent type does not change. Run `backward` outside the scope |
+| Loss scaling | None. There is no gradient scaler |
+
+### Optimizers
+
+| Update | Working type | Parameter storage | State | CPU | CUDA and HIP | WGPU |
+| --- | --- | --- | --- | --- | --- | --- |
+| `AdamWUpdate` | F32 | F32 | Dense F32 moments | Yes | Yes | No |
+| `TypedAdamWUpdate`, `AdamWOptimizer` | F32, F64, DECIMAL128, DECIMAL512 | Any type whose working type is accepted | Dense moments in the working type | Yes | Yes, without decimals | F32 on F32: No. Other pairs follow the elementwise rows |
+| `SgdUpdate` | The same | The same | Dense velocity | Yes | Yes, without decimals | Follows the elementwise rows |
+| `Bnb8AdamWUpdate` | F32 | F32, BF16 | U8 codes with one F32 scale per 256 values | Yes | Yes | No |
+| Newton-CG and Gauss-Newton steps | F32, F64, DECIMAL128, DECIMAL512 | Blocks in the working type | None | Yes | No | No |
+
+F16, BF16, F8E4M3FN and F8E5M2 parameters default to an F32 working type.
+Integers, F8E8M0FNU and F4E2M1FN have none. A decimal parameter needs its own
+decimal as the working type. Only the F32 update is one fused kernel: every
+other pair is composed from Tensor operations and rounds per operation. SGD has
+momentum and coupled weight decay, without dampening or Nesterov. The
+optimizers with schedules and parameter groups live in `clumsy-nn`. The kernel
+entries are in the generated
+[optimizer entries](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/optim/CAPABILITIES.md).
+
+### Loss
+
+Cross-entropy is the only loss: `cross_entropy`, `cross_entropy_mean`,
+`cross_entropy_last_dim` and `cross_entropy_unreduced`. Logits are F32 or F64
+and labels U8, U16, U24, U32 or I64. The label type's maximum value means
+"ignore". There are no class weights, label smoothing or probability targets.
+
+### Matmul routes
+
+| Call | Element types | CPU | CUDA | HIP | WGPU |
+| --- | --- | --- | --- | --- | --- |
+| `matmul` | F32, F64. F16, BF16, F8E4M3FN and F8E5M2 through the default GEMM policy | Yes | Yes | Yes | BF16 |
+| `matmul` | DECIMAL128, DECIMAL512 | Yes | No | No | No |
+| `matmul_with` | F32 as F32 or TF32. F64. F16 accumulating in F32 or F16. BF16 accumulating in F32. FP8 accumulating in F32 or F16 | Yes | Yes. TF32 matrix instructions need `sm_80` or newer | Yes | BF16 |
+| `matmul_bias` | BF16 | Yes | Yes | Yes | No |
+| `matmul_fp8` | F32, F16 or BF16 activations on scaled FP8 weights | Yes | Yes | Yes | No |
+| `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | BF16 activations on a GGML weight |
+| `solve_lower_unit` | F32 | Yes | Yes | Yes | No |
+
+| Cargo feature | Tried for | Otherwise |
+| --- | --- | --- |
+| `cublaslt` | `matmul` on F32 and F64, the narrow `matmul_with` modes, `matmul_bias` with a packed bias, scaled FP8 | Clumsy's own kernels, also for a layout the library cannot express |
+| `hipblaslt` | The same without the bias epilogue | The same |
+
+`solve_lower_unit` has first-order F32 gradients for both inputs. Its adjoint
+reuses the unit-lower solve after reversing the row order. The reverse indices
+are generated locally with a checked integer extent, so these four internal
+selections omit device-to-host bounds readbacks. Input packing, the solve
+recurrence and the zero gradient for diagonal/upper matrix entries are preserved.
+
+### Spectral
+
+| Operation | Element type | Limits |
+| --- | --- | --- |
+| `RfftPlan::new` | F32 | `n_fft` from 2 to 1024 with no prime factor but 2 and 5 |
+| `rfft` | F32 | Rank 1 or 2. Unnormalized |
+| `stft` | F32 | Reflect or constant padding when centred |
+| `spectral::magnitude`, `spectral::power` | F32 | |
+| `spectral::hann_window` | F32 | Length up to 1024 |
+
+CPU, CUDA and HIP. WGPU refuses the transforms and has no last resort for
+them. Forward only: there is no gradient, no inverse transform and no complex
+element type.
+
+### Random numbers
+
+| Operation | Element types | CPU, CUDA, HIP | WGPU |
+| --- | --- | --- | --- |
+| `Tensor::rand`, `Rng::uniform` | F32, F64, BF16 | Yes | No |
+| `Tensor::randn`, `Rng::normal` | F32, F64, BF16 | Yes | No |
+| `Rng::dropout`, `DropoutReplay::apply` | F32, F64, F16, BF16 | Yes | No |
+
+`Rng` is not `Send`, and the default generator is per thread. There is no
+Bernoulli, integer, multinomial or permutation sampler.
+
+### Quantized storage
+
+| Formats | Encode | Decode |
+| --- | --- | --- |
+| GGML Q8_0, IQ4_XS, Q4_K, Q5_K, Q6_K | Yes | Yes |
+| GGML IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K | No | Yes |
+| ScaledF8E4M3FN, ScaledF8E5M2 | `quantize_with` and an `Fp8Scale` | Yes |
+| BlockScaledF8E4M3FN | `quantize_fp8_blockwise` | Yes |
+
+Sources and decode targets are F32, F16 and BF16. The GGML formats need the
+`ggml` feature. TurboQuant is not a Tensor format: it exists as a paged cache
+codec only.
+
+| Operation | CPU, CUDA, HIP | WGPU |
+| --- | --- | --- |
+| `quantize`, `quantize_direct`, `quantize_with`, `quantize_weight_training` | Yes | No |
+| `quantize_fp8_blockwise` | Yes | No |
+| `dequantize` | Yes | GGML to BF16 |
+| `matmul` on an encoded weight | Yes | BF16 activations on a GGML weight |
+
+### Inspecting formats and checkpoint compatibility
+
+The format list comes from
+[`QuantizedFormat::ALL`](clumsy-compute.md#quantization-catalog), also re-exported
+by Tensor. `QuantizedType::has_descriptor_decoder(descriptor, dtype)` reports
+whether the consuming Tensor build includes the codec for the requested decode
+precision. It accepts a grid policy without requiring matrix dimensions.
+`has_decoder(format, dtype)` delegates to the same check for concrete formats.
+Neither query validates a tensor shape or promises a particular device's
+packed matmul path.
+
+With `clumsy-nn/ggml`, `GgufArchive::quantization_type(format)` returns the GGML
+tensor type accepted by the GGUF reader, or `None` when there is no mapping.
+The reader supports little-endian GGUF v3 and keeps accepted encoded tensors in
+their original physical representation. It also knows the byte extents of some
+wire types without a decoder; those types still fail import. The mapping is
+owned by the [GGUF reader](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/model/archive/gguf.rs).
+
+The inference dashboard publishes these owner facts through `/api/discovery`.
+Its quantization catalog keeps codec encoding capability, compiled decoder
+availability and GGUF import availability separate. A recognized filename label,
+a downloaded file or a listed codec does not establish that a whole model can
+load: every stored tensor type, model architecture and required asset must also
+be accepted. See [model loading](../models/loading.md) and
+[quantized checkpoints](../models/quantized-models.md).
+
+### Paged attention
+
+| Entry | Element types | CPU, CUDA, HIP | WGPU | Training |
+| --- | --- | --- | --- | --- |
+| `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | No | First order, for BF16 projections |
+| `F32PagedKv` | F32 | Yes | No | No |
+| `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes | No | First order, straight-through |
+| `TurboQuantPagedKv` | BF16 projections, 1 to 8 bits each for keys and values | Yes | No | No |
+| `Q8PagedKv`, with `ggml` | BF16 projections | Yes | No | No |
+| `sdpa` and its masked and non-causal forms | BF16 keys and values, BF16 or F32 queries | Yes | No | First order. A tracked query must be BF16 |
+
+The head dimension is at most 512 for every entry except `F32PagedKv`, which
+has no such cap.
+
+BF16 attention backward prepares raw Q, K and V gradient buffers together.
+Fast tiled attention skips matrix products and publication for unrequested
+gradients, including the score derivative when only V is requested. The scalar
+numerical-policy path still computes all three raw gradients. Both paths run
+final conversion, scaling and grouped-head reduction only for inputs that
+request a gradient. Frozen inputs remain saved numerical
+dependencies, and requested K/V gradients retain the per-query-head BF16
+rounding before grouped-head reduction. On CPU, CUDA and HIP, groups below
+128 use one NN finalization pass per requested K/V gradient when the retained
+output has more than one element; a group of one also uses this pass and
+performs no reduction. Larger groups and the native single-output reduction
+keep their existing composition. Both routes round the grouped result to BF16
+before widening it for an F32 cotangent request.
+
+## Runtime
+
+### Devices
+
+| Capability | CPU | CUDA and HIP | WGPU |
+| --- | --- | --- | --- |
+| Text selector | `cpu` | `cuda`, `cuda:N`, `hip`, `hip:N` | `name(arguments)` |
+| `Device::list()` | Listed; no device-memory capacity | Name, target and total memory without opening an execution owner | Not listed |
+| Device lock | Not taken | Taken by the driver | Taken by the provider |
+| `memory_info()` | No | Free and total bytes | No |
+| Memory preflight | Reported as unmeasured | Measured, with the driver pool credited | No |
+| `preload`, raw `launch` and `plan`, `with_module` | No | Yes | No. `DynamicDevice::load_module` instead |
+| Transfer staging cache | None | 32 slots of 64 KiB per device | None |
+| Vendor GEMM | No | cuBLASLt, hipBLASLt | No |
+
+`Tensor` is neither `Send` nor `Sync`, and a device owner belongs to its
+thread. Opening the same ordinal twice gives two independent owners: tensors of
+one are foreign to the other. Every numerical operation is `async`.
+
+### Transfers
+
+`to_device` works between every pair of backends. There is no device-to-device
+or peer copy: anything that is not host to device or device to host goes
+through host memory. CUDA to HIP and back use one registered host allocation.
+
+| Capability | CPU | CUDA and HIP | WGPU |
+| --- | --- | --- | --- |
+| `to_device` | Yes | Yes | Yes |
+| Implicit transfer of a foreign operand | Off by default. `set_auto_transfer(true)` or `CLUMSY_AUTO_TRANSFER=1` | The same | The same |
+| `TransferQueue`, `UploadStream`, `HostBuffers` | Unregistered slots | Registered host slots | No |
+| [`HostBuffer<u8>` as `IoBuf` / `IoBufMut`](../runtime/transfers.md#direct-producer-uploads) | Yes | Yes, host memory only | No |
+| [`HipAllocation::export_dma_buf`](../runtime/index.md#tagged-host-messages) | No | HIP on Linux only, exclusive write lease | No |
+| `PinnedTensor`, `to_host_buffer`, `from_host_buffer` | No | Yes | No |
+| `to_device_with_buffers` | No | Between CUDA and HIP | No |
+| `upload_many` | Yes | One staged packet and one launch | One write per destination |
+
+### Pools
+
+| Capability | CPU | CUDA and HIP | WGPU |
+| --- | --- | --- | --- |
+| `TensorPool::acquire` | Yes | Yes. Refused while a native graph is being captured | No |
+| `TensorPool::scope` for unary and binary pointwise, F32/F64 sum, fill and copy outputs | Yes | Yes. Implicit selection bypasses native resource recording and capture | Direct allocation |
+| `GradStore::with_pool` for detached intermediates and ordinary derivative outputs | Yes | Yes | No pooled backing |
+| Return to the pool on release | Yes | Yes | Not pooled |
+| `load_bytes` | Pooled | Pooled | A fresh allocation |
+| File import | Little-endian hosts | The same | No |
+
+A `TensorPool` keeps at most 128 idle blocks under its byte budget, keyed by
+exact size and owner. The small header caches hold 512 slots per thread each.
+
+### Views and mutation
+
+| Capability | State |
+| --- | --- |
+| Rank | No limit in Tensor. Individual kernel families have their own |
+| Strided, broadcast and overlapping read-only views | Yes |
+| Raw `view` | Not on a tracked tensor and not inside capture |
+| `as_slice`, `get` | CPU only. `as_slice` needs a contiguous tensor |
+| `Display`, `Debug` | Values on the CPU. Metadata only on a device, with no readback |
+| `TensorMut::add_assign` | BF16/F32/F64 update initialized storage directly on CPU/CUDA/HIP; DECIMAL128/DECIMAL512 on CPU. Dynamic devices retain Add plus copy. Exact self-add is supported |
+| Overlapping source and destination | `AliasedMutation`, except exact self-assignment |
+| Version counters, copy on write | None |
+
+### Capture and replay
+
+| Mechanism | Records | CPU | CUDA and HIP | WGPU |
+| --- | --- | --- | --- | --- |
+| `capture::with_capture` | A metadata trace of the forward. `clumsy-nn` replays it | Yes | Yes | Yes |
+| `NativeGraphCapture`, `NativeGraph` | A native launch graph with fixed addresses | No | Yes | No |
+| `Prepared::time` | Repetitions of one prepared kernel, timed by device events | No | Yes | No |
+
+A capture session refuses anything it cannot replay: every derivative
+transform, every `TensorMut` write and optimizer step, random number
+generation, transfers, host reads, quantizing and dequantizing, raw views and
+raw kernel launches. It also refuses the forwards marked "Rejects" in the
+differentiation tables. A refusal poisons the session even when the error is
+caught.
+
+### vmap
+
+`vmap` lifts one batch axis through an explicit callback and lowers to ordinary
+Tensor operations, so backend, element type and derivative support are the
+underlying operation's. The differentiation tables mark the lifted operations.
+There is no nested `vmap` and no `vmap` over an arbitrary closure.
+
+### Tuning
+
+| Family | CPU | CUDA and HIP | WGPU |
+| --- | --- | --- | --- |
+| Binary maps | Not tuned | Tuned | Not tuned |
+| F32 matmul, without batch axes | Not tuned | Tuned | Not tuned |
+| Packed GGML matmul, with `ggml` | Not tuned | Tuned | Not tuned |
+| Everything else | Not tuned | Not tuned | Not tuned |
+
+The default effort is the heuristic: nothing is measured unless a `do_tuning`
+scope asks for it, and a capture session lowers any request to the heuristic.
+Records stay in memory per thread unless `CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR`
+names a directory. The [autotuning chapter](../kernels/autotune.md) has the
+levels and the cache layout.
+
+## Cargo features
+
+| Feature | Adds |
+| --- | --- |
+| `built-in`, on by default | The built-in kernel families for every enabled backend |
+| `bundle` | `built-in`, with the CUDA images assembled per target and embedded at build time |
+| `cuda`, `hip` | The native backends, pinned tensors, native graphs and tuning |
+| `cublaslt`, `hipblaslt` | The backend, and the vendor GEMM route |
+| `dynamic` | `Device::dynamic` and registered providers |
+| `wgpu` | `dynamic`, and the WGPU provider |
+| `ggml` | The GGML formats, their decoders, the packed matmul and `Q8PagedKv` |
+| `vendor-header`, `vendor-library`, `vendor-math`, `fast-cpu-compile`, `fastrace` | Passed down to the crates that own them |
+| `taylor-green-kernels`, `hamiltonian-kernels` | Narrow kernel selections for two examples, for use without `built-in` |
+
+The [feature guide](../getting-started/features.md) describes each one.

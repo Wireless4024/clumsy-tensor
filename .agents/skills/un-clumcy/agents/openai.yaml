@@ -1,0 +1,6 @@
+interface:
+  display_name: "Un-clumcy"
+  short_description: "Review one path, or inventory an area, for waste"
+  default_prompt: "Use $un-clumcy for a review: path mode for one production path, inventory mode when I ask for a crate-wide map. If my request is broad and I did not say which, offer the choices and ask first."
+policy:
+  allow_implicit_invocation: false

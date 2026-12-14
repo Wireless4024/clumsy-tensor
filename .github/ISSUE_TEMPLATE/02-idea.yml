@@ -1,0 +1,41 @@
+name: An idea or work in progress
+description: Share an idea, a rough experiment, or something you'd like help figuring out.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Incomplete ideas are welcome. Start with a goal, a sketch, or an experiment
+        that didn't work out. You don't need a finished design or implementation.
+
+        Share what you have and where you'd like another pair of eyes.
+        All the prompts below are optional.
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to explore?
+      description: Tell us the idea in your own words. Questions and rough sketches are welcome.
+    validations:
+      required: false
+  - type: textarea
+    id: usefulness
+    attributes:
+      label: What would it help you do?
+      description: A use case or the thing you're trying to make easier can help us understand it.
+    validations:
+      required: false
+  - type: textarea
+    id: progress
+    attributes:
+      label: What have you tried or thought about so far?
+      description: Code, measurements, possible approaches, or unanswered questions are all useful. It's okay if you're just getting started.
+    validations:
+      required: false
+  - type: markdown
+    attributes:
+      value: |
+        Review depends on available time. Opening an issue starts a conversation;
+        it doesn't promise an implementation or a timeline. The maintainer may close
+        it if there isn't capacity to take it further.
+
+        Before sharing logs or examples, remove tokens, passwords, and private information.
+        For a conduct concern, use the [reporting options](https://github.com/Wireless4024/clumsy-tensor/blob/main/CODE_OF_CONDUCT.md#something-wrong).

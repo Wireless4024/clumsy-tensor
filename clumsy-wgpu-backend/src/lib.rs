@@ -1,0 +1,173 @@
+//! A separately registered native WGPU provider using Clumsy's linked-LLVM shaders.
+//!
+//! This crate owns concrete device resources and runs the shader archives
+//! that `clumsy-kernels` embeds as each module's WGPU variant. Consumers use
+//! `clumsy-kernels/backend`; Tensor needs no WGPU-specific dispatch.
+mod artifact;
+mod device;
+mod dispatch;
+mod subgroup_order;
+mod transfer;
+
+use anyhow::Result;
+use clumsy_kernels::{
+    BackendKey,
+    Module,
+    Variant,
+    backend::{
+        Adapter,
+        Backend,
+        BufferSpec,
+        DynamicDevice,
+        ErasedDevice,
+        Operation,
+        PrepareOptions,
+        TypedResource,
+        UnsupportedOperation,
+    },
+};
+use std::{
+    ops::Range,
+    rc::Rc,
+};
+
+pub const KEY: BackendKey = BackendKey::WGPU;
+
+/// The binary family entries: arithmetic and comparisons.
+pub fn binary_module() -> Module {
+    Module::registered("binary")
+}
+/// The data family entries: copies, fills and casts.
+pub fn data_module() -> Module {
+    Module::registered("data")
+}
+/// The ggml family entries: GGML weights decoded to dense BF16 values.
+pub fn ggml_module() -> Module {
+    Module::registered("ggml")
+}
+/// The nn family entries: BF16 matrix products accumulated in F32, against
+/// dense BF16 values or GGML weights decoded as BF16.
+pub fn nn_module() -> Module {
+    Module::registered("nn")
+}
+/// The reduce family entries: the sum of every element of an F32 layout and
+/// workgroup RMSNorm for BF16 and F32 rows.
+pub fn reduce_module() -> Module {
+    Module::registered("reduce")
+}
+/// The ternary family entries: selection and fused multiply-add.
+pub fn ternary_module() -> Module {
+    Module::registered("ternary")
+}
+/// The unary family entries: F32 and BF16 activations.
+pub fn unary_module() -> Module {
+    Module::registered("unary")
+}
+
+/// Inspect the actual native adapter without opening another execution owner.
+pub fn adapter_info(device: &dyn ErasedDevice) -> Option<wgpu::AdapterInfo> {
+    device
+        .as_any()
+        .downcast_ref::<Adapter<Wgpu>>()
+        .map(|owner| owner.device().raw.adapter_info())
+}
+/// Loading SPIR-V without WGPU's translation, which the provider requests on
+/// a Vulkan 1.2 or newer adapter.
+pub const SHADER_PASSTHROUGH: wgpu::Features = wgpu::Features::PASSTHROUGH_SHADERS;
+/// What a shader record's SPIR-V may ask of the device. A passthrough device
+/// opens with those its adapter offers, or with none under `features=none`.
+/// An entry runs its first record that needs no other and whose float
+/// controls the driver honors, and does not load where it has no such record.
+pub const OPTIONAL_SHADER_FEATURES: wgpu::Features = artifact::OPTIONAL_SHADER_FEATURES;
+
+/// Features requested by this initialized owner: at most [`SHADER_PASSTHROUGH`]
+/// and the [`OPTIONAL_SHADER_FEATURES`] its adapter offers.
+pub fn device_features(device: &dyn ErasedDevice) -> Option<wgpu::Features> {
+    device
+        .as_any()
+        .downcast_ref::<Adapter<Wgpu>>()
+        .map(|owner| owner.device().raw.features())
+}
+
+struct Wgpu;
+
+// SAFETY: concrete handles preserve their exact declared logical extents. Queue
+// submission retains resources; owned completion and staging survive cancellation.
+// Preparation checks each view's access and root aliasing, and that all of
+// its resource from the view on stays below the extent limit. A kernel
+// launch's packet layout and its accesses inside those resources stay its
+// caller's contract under `prepare`.
+unsafe impl Backend for Wgpu {
+    const KEY: BackendKey = KEY;
+    type Device = device::Device;
+    type Buffer = device::Buffer;
+    type Module = artifact::Loaded;
+    type Dispatch = dispatch::Dispatch;
+
+    fn init(arguments: &str) -> Result<Self::Device> {
+        device::Device::open(arguments)
+    }
+    async fn allocate(device: Rc<Self::Device>, spec: BufferSpec) -> Result<Self::Buffer> {
+        device.allocate(spec).await
+    }
+    fn buffer_spec(buffer: &Self::Buffer) -> BufferSpec {
+        buffer.spec
+    }
+    async unsafe fn write(
+        device: Rc<Self::Device>,
+        buffer: Rc<Self::Buffer>,
+        offset: usize,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        // SAFETY: Adapter checked this range and caller holds its write grant.
+        unsafe { transfer::write(device, buffer, offset, bytes).await }
+    }
+    async unsafe fn read(device: Rc<Self::Device>, buffer: Rc<Self::Buffer>, range: Range<usize>) -> Result<Vec<u8>> {
+        // SAFETY: Adapter checked this range and caller holds its initialized read grant.
+        unsafe { transfer::read(device, buffer, range).await }
+    }
+    async fn synchronize(device: Rc<Self::Device>) -> Result<()> {
+        device.check_error()?;
+        device.submit([]);
+        device.complete().await
+    }
+    fn supports(device: &Self::Device, operation: &Operation<'_>) -> Result<bool> {
+        dispatch::supports(device, operation)
+    }
+    fn missing_variant(module: &Module) -> anyhow::Error {
+        artifact::missing(module.name())
+    }
+    fn load_module(
+        device: Rc<Self::Device>,
+        module: &Module,
+        variant: &Variant,
+    ) -> impl std::future::Future<Output = Result<Self::Module>> + 'static {
+        artifact::Loaded::load(device, module.name(), variant)
+    }
+    async unsafe fn prepare(
+        device: &Rc<Self::Device>,
+        operation: &Operation<'_>,
+        resources: &[TypedResource<Self::Buffer>],
+        module: Option<&Rc<Self::Module>>,
+        _: PrepareOptions,
+    ) -> Result<Self::Dispatch> {
+        // SAFETY: the caller retains grants through preparation and each replay.
+        unsafe { dispatch::prepare(device, operation, resources, module).await }
+    }
+    unsafe fn run(device: &Rc<Self::Device>, dispatch: &mut Self::Dispatch) -> Result<()> {
+        dispatch.run(device)
+    }
+}
+
+fn unsupported(operation: &'static str) -> anyhow::Error {
+    UnsupportedOperation {
+        backend: KEY,
+        operation,
+    }
+    .into()
+}
+
+#[clumsy_kernels::register_backend]
+fn provider() -> DynamicDevice {
+    DynamicDevice::of::<Wgpu>()
+}

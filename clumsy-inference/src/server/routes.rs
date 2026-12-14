@@ -1,0 +1,439 @@
+//! HTTP route declarations. Matching never owns model state or a handler future.
+use super::*;
+
+#[derive(Clone, Copy)]
+enum Endpoint {
+    Dashboard,
+    Styles,
+    ManagerStyles,
+    Script,
+    ManagerScript,
+    SchemaScript,
+    SourcePickerScript,
+    Schemas,
+    Discovery,
+    Library,
+    AddLibrarySource,
+    InspectLibrarySource,
+    NormalizeSource,
+    RemoveLibrarySource,
+    PlanLibraryRemoval,
+    RestoreLibrarySource,
+    LibraryEncoding,
+    ListExports,
+    StartExport,
+    GetExport,
+    CancelExport,
+    SourceCompletion,
+    Alpine,
+    Licenses,
+    Status,
+    ResolveModel,
+    SaveDefaults,
+    LoadModel,
+    UnloadModel,
+    ConfigureImages,
+    ResolveImages,
+    SaveImageDefaults,
+    LoadImages,
+    DownloadPreset,
+    InspectPreset,
+    ClearImages,
+    CancelImage,
+    GenerateImage,
+    EditImage,
+    ConfigureAudio,
+    ConfigureEmbeddings,
+    EmbeddingPresets,
+    ClearEmbeddings,
+    CancelEmbedding,
+    Embeddings,
+    ClearAudio,
+    CancelAudio,
+    TranscribeAudio,
+    ConfigureSpeech,
+    ResolveSpeech,
+    SaveSpeechDefaults,
+    SpeechProfiles,
+    SpeechVoices,
+    DesignVoice,
+    SaveVoice,
+    ClearSpeech,
+    CancelSpeech,
+    SynthesizeSpeech,
+    Catalog,
+    HubSearch,
+    InspectModel,
+    ListDownloads,
+    StartDownload,
+    GetDownload,
+    CancelDownload,
+    RetryDownload,
+    Health,
+    ListSessions,
+    ListArtifacts,
+    GetArtifact,
+    GetArtifactContent,
+    DeleteArtifact,
+    CreateSession,
+    GetSession,
+    DeleteSession,
+    CancelSession,
+    SessionResponse,
+    SessionCompact,
+    Models,
+    ManagedModels,
+    DownloadModel,
+    ModelEvents,
+    ExplicitLoad,
+    ExplicitUnload,
+    RemoveModel,
+    Response,
+    ChatCompletion,
+    Compact,
+}
+
+pub(super) struct Routes {
+    paths: matchit::Router<Vec<(Method, Endpoint)>>,
+}
+impl Routes {
+    pub fn new() -> Self {
+        use Endpoint::*;
+        let mut paths = matchit::Router::new();
+        for (path, methods) in [
+            ("/", vec![(Method::GET, Dashboard)]),
+            ("/dashboard.css", vec![(Method::GET, Styles)]),
+            ("/manager.css", vec![(Method::GET, ManagerStyles)]),
+            ("/dashboard.js", vec![(Method::GET, Script)]),
+            ("/manager.js", vec![(Method::GET, ManagerScript)]),
+            ("/schema-form.js", vec![(Method::GET, SchemaScript)]),
+            ("/source-picker.js", vec![(Method::GET, SourcePickerScript)]),
+            ("/api/configuration/schema", vec![(Method::GET, Schemas)]),
+            ("/api/discovery", vec![(Method::GET, Discovery)]),
+            (
+                "/api/library",
+                vec![(Method::GET, Library), (Method::POST, AddLibrarySource)],
+            ),
+            ("/api/library/inspect", vec![(Method::POST, InspectLibrarySource)]),
+            ("/api/library/remove", vec![(Method::POST, RemoveLibrarySource)]),
+            ("/api/library/removal-plan", vec![(Method::POST, PlanLibraryRemoval)]),
+            ("/api/library/restore", vec![(Method::POST, RestoreLibrarySource)]),
+            ("/api/library/encoding", vec![(Method::GET, LibraryEncoding)]),
+            (
+                "/api/library/exports",
+                vec![(Method::GET, ListExports), (Method::POST, StartExport)],
+            ),
+            ("/api/library/exports/{id}", vec![(Method::GET, GetExport)]),
+            ("/api/library/exports/{id}/cancel", vec![(Method::POST, CancelExport)]),
+            ("/api/sources/normalize", vec![(Method::POST, NormalizeSource)]),
+            ("/api/sources/complete", vec![(Method::GET, SourceCompletion)]),
+            ("/vendor/alpine-csp-3.17.5.min.js", vec![(Method::GET, Alpine)]),
+            ("/vendor/licenses.txt", vec![(Method::GET, Licenses)]),
+            ("/health", vec![(Method::GET, Health)]),
+            ("/api/status", vec![(Method::GET, Status)]),
+            (
+                "/models",
+                vec![
+                    (Method::GET, ManagedModels),
+                    (Method::POST, DownloadModel),
+                    (Method::DELETE, RemoveModel),
+                ],
+            ),
+            ("/models/load", vec![(Method::POST, ExplicitLoad)]),
+            ("/models/unload", vec![(Method::POST, ExplicitUnload)]),
+            ("/models/sse", vec![(Method::GET, ModelEvents)]),
+            ("/api/artifacts", vec![(Method::GET, ListArtifacts)]),
+            (
+                "/api/artifacts/{id}",
+                vec![(Method::GET, GetArtifact), (Method::DELETE, DeleteArtifact)],
+            ),
+            ("/api/artifacts/{id}/content", vec![(Method::GET, GetArtifactContent)]),
+            ("/api/models/resolve", vec![(Method::POST, ResolveModel)]),
+            ("/api/models/defaults", vec![(Method::POST, SaveDefaults)]),
+            ("/api/models/load", vec![(Method::POST, LoadModel)]),
+            ("/api/models/unload", vec![(Method::POST, UnloadModel)]),
+            (
+                "/api/images/configuration",
+                vec![(Method::POST, ConfigureImages), (Method::DELETE, ClearImages)],
+            ),
+            ("/api/images/{id}/cancel", vec![(Method::POST, CancelImage)]),
+            (
+                "/api/audio/configuration",
+                vec![(Method::POST, ConfigureAudio), (Method::DELETE, ClearAudio)],
+            ),
+            ("/api/audio/{id}/cancel", vec![(Method::POST, CancelAudio)]),
+            (
+                "/api/embeddings/configuration",
+                vec![(Method::POST, ConfigureEmbeddings), (Method::DELETE, ClearEmbeddings)],
+            ),
+            ("/api/embeddings/presets", vec![(Method::GET, EmbeddingPresets)]),
+            ("/api/embeddings/{id}/cancel", vec![(Method::POST, CancelEmbedding)]),
+            (
+                "/api/speech/configuration",
+                vec![(Method::POST, ConfigureSpeech), (Method::DELETE, ClearSpeech)],
+            ),
+            ("/api/speech/resolve", vec![(Method::POST, ResolveSpeech)]),
+            ("/api/speech/defaults", vec![(Method::POST, SaveSpeechDefaults)]),
+            ("/api/speech/profiles", vec![(Method::GET, SpeechProfiles)]),
+            (
+                "/api/speech/voices",
+                vec![(Method::GET, SpeechVoices), (Method::POST, SaveVoice)],
+            ),
+            ("/api/speech/design", vec![(Method::POST, DesignVoice)]),
+            ("/api/speech/{id}/cancel", vec![(Method::POST, CancelSpeech)]),
+            ("/api/images/resolve", vec![(Method::POST, ResolveImages)]),
+            ("/api/images/defaults", vec![(Method::POST, SaveImageDefaults)]),
+            ("/api/images/load", vec![(Method::POST, LoadImages)]),
+            ("/api/presets/download", vec![(Method::POST, DownloadPreset)]),
+            ("/api/presets/inspect", vec![(Method::POST, InspectPreset)]),
+            ("/api/models/catalog", vec![(Method::GET, Catalog)]),
+            ("/api/hub/models/search", vec![(Method::GET, HubSearch)]),
+            ("/api/models/inspect", vec![(Method::POST, InspectModel)]),
+            (
+                "/api/downloads",
+                vec![(Method::GET, ListDownloads), (Method::POST, StartDownload)],
+            ),
+            ("/api/downloads/{id}", vec![(Method::GET, GetDownload)]),
+            ("/api/downloads/{id}/cancel", vec![(Method::POST, CancelDownload)]),
+            ("/api/downloads/{id}/retry", vec![(Method::POST, RetryDownload)]),
+            (
+                "/api/sessions",
+                vec![(Method::GET, ListSessions), (Method::POST, CreateSession)],
+            ),
+            (
+                "/api/sessions/{id}",
+                vec![(Method::GET, GetSession), (Method::DELETE, DeleteSession)],
+            ),
+            ("/api/sessions/{id}/cancel", vec![(Method::POST, CancelSession)]),
+            ("/api/sessions/{id}/responses", vec![(Method::POST, SessionResponse)]),
+            ("/api/sessions/{id}/compact", vec![(Method::POST, SessionCompact)]),
+        ] {
+            paths.insert(path, methods).expect("unique static routes");
+        }
+        // SDKs append /responses to the complete base_url; they do not add /v1.
+        for prefix in ["/api/openai/v1", "/api/openai", "/v1"] {
+            for (path, method, endpoint) in [
+                ("models", Method::GET, Models),
+                ("responses", Method::POST, Response),
+                ("chat/completions", Method::POST, ChatCompletion),
+                ("embeddings", Method::POST, Embeddings),
+                ("responses/compact", Method::POST, Compact),
+                ("images/generations", Method::POST, GenerateImage),
+                ("images/edits", Method::POST, EditImage),
+                ("audio/transcriptions", Method::POST, TranscribeAudio),
+                ("audio/speech", Method::POST, SynthesizeSpeech),
+            ] {
+                paths
+                    .insert(format!("{prefix}/{path}"), vec![(method, endpoint)])
+                    .expect("unique OpenAI routes");
+            }
+        }
+        Self { paths }
+    }
+}
+
+pub(super) async fn handle(
+    request: Request<Incoming>,
+    service: Rc<Controller>,
+    peer: LocalSocket,
+    api_key: Option<&auth::ApiKey>,
+) -> std::result::Result<Response<ResponseBody>, ApiError> {
+    if let Some(key) = api_key {
+        key.authorize(request.headers())?;
+    }
+    super::validate_browser_request(&request)?;
+    let matched = service
+        .routes
+        .paths
+        .at(request.uri().path())
+        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "not_found", "route not found"))?;
+    let Some((_, endpoint)) = matched.value.iter().find(|(method, _)| method == request.method()) else {
+        let allow = matched
+            .value
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut response = ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "method not allowed for this route",
+        )
+        .response();
+        response
+            .headers_mut()
+            .insert(hyper::header::ALLOW, allow.parse().expect("registered HTTP methods"));
+        return Ok(response);
+    };
+    let endpoint = *endpoint;
+    let id = matched.params.get("id").map(str::to_owned);
+    use Endpoint::*;
+    match endpoint {
+        Dashboard => Ok(transport::static_response(
+            "text/html; charset=utf-8",
+            include_str!("dashboard.html"),
+        )),
+        Styles => Ok(transport::static_response(
+            "text/css; charset=utf-8",
+            include_str!("dashboard.css"),
+        )),
+        Script => Ok(transport::static_response(
+            "text/javascript; charset=utf-8",
+            include_str!("dashboard.js"),
+        )),
+        Status => Ok(json_response(StatusCode::OK, service.status())),
+        ListArtifacts => Ok(json_response(
+            StatusCode::OK,
+            json!({"artifacts":service.artifacts.borrow().list(None),"revision":service.artifacts.borrow().revision}),
+        )),
+        GetArtifact => Ok(json_response(
+            StatusCode::OK,
+            service.artifacts.borrow().get(id.as_deref().unwrap())?,
+        )),
+        GetArtifactContent => Ok(hyper::Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "image/png")
+            .header("cache-control", "no-store")
+            .header("x-content-type-options", "nosniff")
+            .body(ResponseBody::full(
+                service.artifacts.borrow().image_content(id.as_deref().unwrap())?,
+            ))
+            .expect("fixed image response headers")),
+        DeleteArtifact => {
+            service.artifacts.borrow_mut().remove(id.as_deref().unwrap())?;
+            service.changed.notify_waiters();
+            Ok(json_response(StatusCode::OK, json!({"deleted":true})))
+        }
+        ManagerScript => Ok(transport::static_response(
+            "text/javascript; charset=utf-8",
+            include_str!("manager.js"),
+        )),
+        SchemaScript => Ok(transport::static_response(
+            "text/javascript; charset=utf-8",
+            include_str!("schema-form.js"),
+        )),
+        Schemas => Ok(schema::response()),
+        SourcePickerScript => Ok(transport::static_response(
+            "text/javascript; charset=utf-8",
+            include_str!("source-picker.js"),
+        )),
+        Discovery => Ok(service.discovery.response()),
+        Library => {
+            let _permit = service.admit_transport()?;
+            library::list(&service).await
+        }
+        AddLibrarySource => library::add(request, &service).await,
+        InspectLibrarySource => library::inspect(request, &service).await,
+        NormalizeSource => library::normalize(request, &service).await,
+        RemoveLibrarySource => library::remove(request, service).await,
+        PlanLibraryRemoval => library::removal_plan(request, &service).await,
+        RestoreLibrarySource => library::restore(request, &service).await,
+        LibraryEncoding => Ok(library_exports::encoding(&service)),
+        ListExports => Ok(json_response(StatusCode::OK, service.exports.list())),
+        StartExport => library_exports::start(request, &service).await,
+        GetExport => Ok(json_response(
+            StatusCode::OK,
+            service.exports.get(id.as_deref().unwrap())?,
+        )),
+        CancelExport => library_exports::cancel(request, &service, id.as_deref().unwrap()).await,
+        SourceCompletion => {
+            let _permit = service.admit_transport()?;
+            source_completion::handle(request.uri().query(), &service, peer).await
+        }
+        ManagerStyles => Ok(transport::static_response(
+            "text/css; charset=utf-8",
+            include_str!("manager.css"),
+        )),
+        Alpine => Ok(transport::static_response(
+            "text/javascript; charset=utf-8",
+            include_str!("vendor/alpine-csp-3.17.5.min.js"),
+        )),
+        Licenses => Ok(transport::static_response(
+            "text/plain; charset=utf-8",
+            include_str!("vendor/licenses.txt"),
+        )),
+        ResolveModel => local_api::resolve_model(request, &service).await,
+        SaveDefaults => local_api::save_defaults(request, &service).await,
+        LoadModel => local_api::load_model(request, &service).await,
+        UnloadModel => local_api::unload_model(request, &service).await,
+        ConfigureImages => image_generation::configure(request, &service).await,
+        ResolveImages => image_profiles::handle(request, &service, "resolve").await,
+        SaveImageDefaults => image_profiles::handle(request, &service, "save").await,
+        LoadImages => image_profiles::handle(request, &service, "load").await,
+        DownloadPreset => presets::handle(request, &service, false).await,
+        InspectPreset => presets::handle(request, &service, true).await,
+        ClearImages => image_generation::clear(&service),
+        CancelImage => image_generation::cancel(request, &service, id.as_deref().unwrap()).await,
+        GenerateImage => image_generation::generate(request, &service, peer).await,
+        EditImage => image_generation::edit_image(request, &service, peer).await,
+        ConfigureAudio => audio_transcription::configure(request, &service).await,
+        ConfigureEmbeddings => embeddings::configure(request, &service, peer).await,
+        EmbeddingPresets => Ok(embeddings::presets()),
+        ClearEmbeddings => embeddings::clear(&service).await,
+        CancelEmbedding => embeddings::cancel(request, &service, id.as_deref().unwrap()).await,
+        Embeddings => embeddings::create(request, &service, peer).await,
+        ClearAudio => audio_transcription::clear(&service),
+        CancelAudio => audio_transcription::cancel(request, &service, id.as_deref().unwrap()).await,
+        TranscribeAudio => audio_transcription::transcribe(request, &service, peer).await,
+        ConfigureSpeech => audio_speech::configure(request, &service).await,
+        ResolveSpeech => audio_speech::profile(request, &service, false).await,
+        SaveSpeechDefaults => audio_speech::profile(request, &service, true).await,
+        SpeechProfiles => audio_speech::list_profiles(&service),
+        SpeechVoices => audio_speech::list_voices(&service),
+        DesignVoice => audio_speech::design(request, &service, peer).await,
+        SaveVoice => audio_speech::save_voice(request, &service, peer).await,
+        ClearSpeech => audio_speech::clear(&service),
+        CancelSpeech => audio_speech::cancel(request, &service, id.as_deref().unwrap()).await,
+        SynthesizeSpeech => audio_speech::synthesize(request, &service, peer).await,
+        Catalog => catalog::catalog(&service),
+        HubSearch => {
+            let _permit = service.admit_transport()?;
+            hub_search::handle(request.uri().query(), &service.hub_search, peer).await
+        }
+        InspectModel => catalog::inspect(request, &service).await,
+        ListDownloads => Ok(json_response(StatusCode::OK, service.downloads.list())),
+        StartDownload => catalog::start(request, &service).await,
+        GetDownload => Ok(json_response(
+            StatusCode::OK,
+            service.downloads.get(id.as_deref().unwrap())?,
+        )),
+        CancelDownload => catalog::action(request, &service, id.as_deref().unwrap(), false).await,
+        RetryDownload => catalog::action(request, &service, id.as_deref().unwrap(), true).await,
+        Health => Ok(local_api::health(&service)),
+        ListSessions => Ok(local_api::list_sessions(&service)),
+        CreateSession => local_api::create_session(request, &service).await,
+        GetSession => local_api::get_session(&service, id.as_deref().unwrap()),
+        DeleteSession => local_api::delete_session(&service, id.as_deref().unwrap()).await,
+        CancelSession => local_api::cancel_session(&service, id.as_deref().unwrap()),
+        SessionResponse => {
+            local_api::session_response(
+                request,
+                &service.pending_instance()?,
+                peer,
+                id.as_deref().unwrap(),
+                false,
+            )
+            .await
+        }
+        SessionCompact => {
+            local_api::session_response(
+                request,
+                &service.pending_instance()?,
+                peer,
+                id.as_deref().unwrap(),
+                true,
+            )
+            .await
+        }
+        Models => Ok(openai::models(&service)),
+        ManagedModels => Ok(models::list(&service)),
+        DownloadModel => models::download(request, &service).await,
+        ModelEvents => models::events(service, peer),
+        ExplicitLoad => models::load(request, &service).await,
+        ExplicitUnload => models::unload(request, &service).await,
+        RemoveModel => models::remove(request, service).await,
+        Response => openai::create_response(request, &service.pending_instance()?, peer).await,
+        ChatCompletion => chat_completions::create(request, &service.pending_instance()?, peer).await,
+        Compact => openai::compact(request, &service.pending_instance()?, peer).await,
+    }
+}

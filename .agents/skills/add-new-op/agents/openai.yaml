@@ -1,0 +1,4 @@
+interface:
+  display_name: "Add a Clumsy Operation"
+  short_description: "Add scalar or tensor operations at the right layer"
+  default_prompt: "Use $add-new-op to implement a focused operation with the required contracts and checks."
