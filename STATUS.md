@@ -132,8 +132,9 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
 
 ## Planned
 
-Intent, not a schedule. The live list is the
-[Roadmap milestone](https://github.com/Wireless4024/clumsy-tensor/milestone/5), and today it holds:
+Intent, not a schedule. See the
+[Roadmap milestone](https://github.com/Wireless4024/clumsy-tensor/milestone/5)
+for the live list. Examples include:
 
 - Graph capture and replay in training ([#24](https://github.com/Wireless4024/clumsy-tensor/issues/24)).
 - Splitting the transformer kernels, `clumsy-transformer` and
@@ -148,8 +149,9 @@ Intent, not a schedule. The live list is the
   ([#13](https://github.com/Wireless4024/clumsy-tensor/issues/13)).
 - Faster TurboQuant decode ([#10](https://github.com/Wireless4024/clumsy-tensor/issues/10)).
 
-Smaller and nearer items sit in the [other milestones](https://github.com/Wireless4024/clumsy-tensor/milestones). Also
-intended, without an issue yet:
+See the [other milestones](https://github.com/Wireless4024/clumsy-tensor/milestones)
+for more work. The following are directions, not assignments.
+[Find or open an issue](CONTRIBUTING.md#tracking-a-task) before taking on a task:
 
 - Make Clumsy easy to add to another project without cloning this repository.
 - Refactor the prototype crates as the layers under them settle.

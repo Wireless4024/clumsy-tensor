@@ -17,8 +17,9 @@ a new candidate, creating a commit or dispatching another review.
 
 For an existing candidate, go directly to the reviewer section. A general review
 of uncommitted changes can inspect the requested diff without candidate
-preparation. Consult [CONTRIBUTING.md](../../../CONTRIBUTING.md) when preparing
-a submission.
+preparation. A reviewed candidate need not be a pull request. For integration
+and publication, use [github-development](../github-development/SKILL.md) and
+the [contribution guide](../../../CONTRIBUTING.md#opening-a-pull-request).
 
 ## Prepare one cohesive candidate
 

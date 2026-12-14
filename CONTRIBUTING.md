@@ -5,8 +5,8 @@ to raise a concern.
 
 ## Current status
 
-**Anyone may open an early GitHub pull request**, including code, documentation
-and examples. No invitation, prior issue or advance approval is required.
+**Anyone may contribute** code, documentation and examples. No invitation is
+needed. [Coordinate on an issue](#tracking-a-task) before starting a contribution.
 Focused kernel optimizations are especially welcome. The owner decides review
 priority, design direction and acceptance case by case; opening a pull request
 does not guarantee a review timeline or merge.
@@ -22,10 +22,6 @@ redistribution. You can clone the repository, experiment and maintain your own
 fork regardless of whether a contribution is selected for review.
 
 ## Pull requests and issues
-
-Open a [pull request](https://github.com/Wireless4024/clumsy-tensor/pulls) when you
-have a focused change you can explain and relevant validation to report. You do
-not need to open an issue first.
 
 Not sure if it's a bug? That's okay. Tell us what you tried and what happened,
 and we'll figure it out together.
@@ -45,6 +41,46 @@ Review depends on available time. The owner or another contributor may choose to
 investigate or implement an idea; opening an issue doesn't promise a fix or a
 timeline. The owner may close an issue when there isn't capacity to investigate
 or take it further.
+
+### Tracking a task
+
+Every independent development task needs a GitHub issue **before implementation**,
+even a small fix. For a typo, one sentence naming the page and correction is enough.
+Questions, exploratory discussions and private experiments don't require a task.
+Use the GitHub website or any tools you prefer.
+
+1. [Search existing issues](https://github.com/Wireless4024/clumsy-tensor/issues)
+   and related pull requests. Reuse a matching issue, including a bug report or
+   idea. If none fits, [open one](https://github.com/Wireless4024/clumsy-tensor/issues/new/choose)
+   describing the goal and how we'll know it's done.
+2. Check assignees, status and recent discussion. **Don't take over assigned work**
+   or work marked **In progress** or **In review**, even if no assignee is shown.
+   Ask the owner (or a maintainer if unclear) for a separate sub-issue, agreed
+   co-ownership or a handoff. Wait for agreement before starting overlapping work.
+3. For available work, get the assignment recorded on the issue. Assign yourself
+   if permitted, otherwise ask a maintainer. Opening an issue or volunteering
+   in a comment doesn't reserve it. For shared work, agree who handles which part.
+
+GitHub issues are the source of truth for scope, ownership, status, priority and
+dependencies. For larger tasks, keep a short checklist of outcomes, open
+questions and links to related work there. Keep implementation steps together
+unless they need independent coordination. For example, someone working on
+runtime topology could split off CPU discovery for another contributor without
+giving up the whole task.
+
+### Opening a pull request
+
+Reference each tracking issue in the [pull request](https://github.com/Wireless4024/clumsy-tensor/pulls)
+description. Use `Refs #123` for partial work and parent issues, not a closing
+link. Use `Closes #123` only when merging into the default branch completes that
+issue. Say what remains.
+
+Prefer the smallest change that can be reviewed and merged on its own, especially
+when coordinating fixes or keeping up with an internal refactor would be slow.
+Larger cohesive changes are welcome when splitting would make review harder
+(for example, a new backend) or the people responsible can quickly fix and
+resync the whole change. Explain how to review a large change. Keep unrelated
+work separate regardless of who submits it.
 
 ## Preparing a contribution
 
