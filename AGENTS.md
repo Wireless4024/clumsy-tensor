@@ -24,6 +24,7 @@ Load the [skills](docs/src/development/ai-skills.md) that fit the task.
 | Choose checks, rebuild images or clean caches | [build-and-verify](.agents/skills/build-and-verify/SKILL.md) |
 | Port or optimize a kernel; investigate parity | [optimize-kernel](.agents/skills/optimize-kernel/SKILL.md) |
 | Reuse third-party material | [reuse-third-party-code](.agents/skills/reuse-third-party-code/SKILL.md) |
+| Select, claim or coordinate a task; integrate work for a PR | [github-development](.agents/skills/github-development/SKILL.md) |
 | Prepare or audit a committed candidate | [review-candidate](.agents/skills/review-candidate/SKILL.md) |
 
 Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution and licensing rules.
@@ -102,36 +103,30 @@ If selective cleanup would take more than five steps, stop sorting files. Once n
 
 ## Local task state
 
-Answer **“what’s next?”** from `.agents/tasks/index.md`. Keep the sections in this order: **Execution queue → Deferred → Shelved and cancelled**.
-Under **Execution queue**, list **Active by checkout**, then **one shared numbered queue**. Only active tasks name a checkout and branch. Omit idle checkouts.
-Each active or queued row links to its note and names a first action and expected result.
+Follow [Tracking a task](CONTRIBUTING.md#tracking-a-task) and use [github-development](.agents/skills/github-development/SKILL.md) at selection, ownership changes and publication.
+GitHub issues own the backlog, priorities, dependencies and assignments. A local entry is neither a claim nor approval to start.
 
-**“Take next”** means start shared row 1 in the current checkout if it is free. The user can select a different row.
-If this checkout already has active work, report it; do not take it over or switch to a sibling. Active work elsewhere does not block this checkout.
+**Execution index:** All checkouts share one ignored `.agents/tasks/index.md`: **Active by checkout**, then **one numbered queue** of selected implementation chunks in execution order.
+Link each row to its issue and note. Name the next action and expected result. Keep checklists, evidence and local blockers in the note, not a second backlog.
+Only active rows and their notes identify the verified checkout root and branch (exact SHA if detached). A historical checkout is not an assignment.
 
-| Outside the queue | What the index shows |
-| --- | --- |
-| Blocked | The blocker and what clears it. |
-| Deferred | Backlog for later, not cancelled. State what decision is needed. Move the item into the numbered queue when the operator selects it. |
-| Paused | Under **Shelved and cancelled**: the reason for the hold and what permits resumption. |
-| Cancelled | In that same section: the task or stage dropped and a link to the decision. No next action. |
-
-**Start:** Read the selected note and re-read the shared index before claiming the row. Move it from the queue to Active.
-Record the current checkout’s verified root and branch (exact SHA if detached) in the active row and the note for that task. A historical checkout in a note is not an assignment.
+**“What’s next?”** Report active work here and the next shared item against current GitHub state. Distinguish a local row number from an issue number.
+**“Take next”** selects row 1 unless the user names another. If this checkout is busy, report that work. A busy sibling does not block an unrelated task.
+Read the note, confirm GitHub ownership first and re-read the index before moving the chunk to Active. Stop on overlap or an unmapped task; never switch checkouts to fill a slot.
+If the queue is empty, report available issues; don't choose an order without direction.
 
 **Transfer:** On user request, move active work to another free checkout. Confirm the previous owner has handed it off and preserve unfinished changes and evidence.
 Update the existing active row and note with the new checkout, branch and next action before resuming. Do not infer a handoff from a merge or symlink.
 
-**Track:** Keep scope, state, evidence and next action in `.agents/tasks/YYYY-MM-DD-slug.md` using the user’s local date when known.
+**Track:** Link the issue in `.agents/tasks/YYYY-MM-DD-slug.md` using the user’s local date when known. Keep the implementation split, state, evidence and next action there.
 Record each distinct failed check or missed target once in the existing note: what was tried, what happened, and a pointer to the evidence. Consult it before retrying. Retry only when a specific change or new evidence could change the outcome; otherwise try a different cause or report the blocker.
-Keep unselected options under Deferred. A failed or unrun check is a limitation, not a task. Temporary files go in `.agents/scratchpad/<slug>/`.
+A failed or unrun check is a limitation, not a task. Temporary files go in `.agents/scratchpad/<slug>/`.
 
 **Queue:** Re-read the index before editing. Update the affected row and note when state, owner or next action changes.
-Append selected tasks in the supplied order; reorder on request. Give each step of a selected group its own row, even if the rows share a note.
-Do not fill an empty queue from Deferred. Move only explicitly stopped work to **Shelved and cancelled** with its note and reason.
-Return it only on explicit reselection; keep the stop decision in the note. Renumber the queue or mark it Empty.
+Append selected chunks in the supplied order; reorder on request. Preserve holds and stop decisions in the note; resume only on explicit reselection.
+Renumber the queue or mark it Empty. Retain unmapped notes and historical decisions until reconciled; never turn them into assignments.
 
-**Finish:** Remove the row after its work and processes finish. Keep the note while any open row uses it.
+**Finish:** Remove the row after its work and processes finish. Keep the note while any open row uses it. Local completion does not close the issue.
 Archive the outcome, revision if applicable, checks and limits at `.agents/tasks/archive/YYYY-MM-DD-slug.md`. Leave other follow-ups in their actual states.
 Fix links and preserve needed evidence before removing task-owned scratch. Task state is Git-ignored; `.agents/skills/` is tracked.
 

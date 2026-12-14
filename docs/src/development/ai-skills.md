@@ -79,6 +79,7 @@ not install a compiler, GPU SDK, model checkpoint or Python package.
 | [add-transformer-model](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/add-transformer-model/SKILL.md) | Architecture registration, loading, residency groups and decoder state. |
 | [optimize-kernel](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/optimize-kernel/SKILL.md) | Matched baselines, native profiling, focused changes and measured acceptance. |
 | [reuse-third-party-code](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/reuse-third-party-code/SKILL.md) | Donor provenance, applicable licenses, retained notices and package-level checks. |
+| [github-development](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/github-development/SKILL.md) | Coordinate issue ownership, split local work and integrate reviewed changes for a pull request. |
 | [review-candidate](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/review-candidate/SKILL.md) | Requested or required committed independent review; audit-only work does not prepare a new candidate. |
 | [un-clumcy](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/un-clumcy/SKILL.md) | On request, review one production path and nearby code for waste, shortcuts, needless complexity or repeated operations worth sharing, or map one crate or kernel family into an inventory the operator selects from. The inventory runs baseline checks and scratch probes, briefs read-only reviewers and keeps a task note. A broad request settles the mode before any scan. |
 
@@ -88,11 +89,9 @@ transform, model or backend combination is supported.
 
 ## Local task notes and scratch work
 
-The selected checkout's [repository instructions](https://github.com/Wireless4024/clumsy-tensor/blob/main/AGENTS.md#local-task-state)
-own task paths, ownership, evidence retention and cleanup. Follow that single
-lifecycle policy; individual skills identify the results relevant to their work.
-Maintained documentation describes current behavior and rationale, while local
-task state records the work in progress.
+Use [GitHub issues](https://github.com/Wireless4024/clumsy-tensor/issues) for tasks
+and ownership. Follow the selected checkout's [repository instructions](https://github.com/Wireless4024/clumsy-tensor/blob/main/AGENTS.md#local-task-state)
+for the local execution index, implementation notes, evidence and cleanup.
 
 ## One shared skill tree
 

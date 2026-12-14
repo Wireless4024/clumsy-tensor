@@ -9,6 +9,10 @@ body:
 
         Share what you have and where you'd like another pair of eyes.
         All the prompts below are optional.
+
+        If this becomes an implementation task, use this issue to
+        [coordinate ownership](https://github.com/Wireless4024/clumsy-tensor/blob/main/CONTRIBUTING.md#tracking-a-task)
+        rather than opening a duplicate.
   - type: textarea
     id: idea
     attributes:

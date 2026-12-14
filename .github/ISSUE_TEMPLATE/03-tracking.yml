@@ -1,0 +1,35 @@
+name: Track a development task
+description: Coordinate a fix, feature, documentation change or other implementation work.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search first](https://github.com/Wireless4024/clumsy-tensor/issues). Reuse a matching issue.
+        [Coordinate with the owner](https://github.com/Wireless4024/clumsy-tensor/blob/main/CONTRIBUTING.md#tracking-a-task)
+        before starting. Opening an issue doesn't claim it. Use assignees and status for ownership and progress.
+
+        All prompts are optional. For a small fix, a sentence can be enough.
+        Keep private information and credentials out of the report.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: What should change, and why?
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope
+      description: What belongs here? What is out of scope?
+  - type: textarea
+    id: completion
+    attributes:
+      label: Completion criteria
+      description: What result or check would demonstrate that this is done? For a large task, list the main steps.
+      placeholder: |
+        - [ ] Demonstrate the intended behavior
+        - [ ] Verify the result and document its limits
+  - type: textarea
+    id: coordination
+    attributes:
+      label: Coordination
+      description: Link dependencies, sub-issues and related PRs. Note open decisions or agreed work splits.

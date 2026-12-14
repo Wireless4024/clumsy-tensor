@@ -376,8 +376,10 @@ Be kind, build cool things, and learn together. Our
 raise a concern.
 
 **Early pull requests are welcome from anyone**, especially focused kernel
-optimizations. No invitation or advance approval is needed. The owner decides
-review priority and acceptance while the design/taste review is still in progress.
+optimizations. No invitation is needed. [Find or open a tracking issue](CONTRIBUTING.md#tracking-a-task)
+before starting each task, coordinate with its owner and reference it in your PR.
+The project owner decides review priority and acceptance while the design/taste
+review is still in progress.
 A formal contribution program is likely a few releases away, with no promised
 release or date.
 
@@ -387,8 +389,7 @@ Incomplete ideas, rough experiments, and questions are welcome too.
 
 The issue forms have optional prompts, and blank issues are welcome. Review
 depends on available time; an issue may be closed if there's no capacity to
-investigate. Opening one doesn't promise a fix or a timeline, and you don't
-need an issue before a pull request.
+investigate. Opening one doesn't promise a fix or a timeline.
 
 AI-assisted contributions are welcome, and disclosure is optional. Submit changes
 you have reviewed and understand, explain their purpose and report validation

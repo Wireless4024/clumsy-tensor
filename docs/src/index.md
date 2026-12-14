@@ -56,9 +56,10 @@ it is separate from device discovery and custom-kernel execution.
 The workspace uses nightly Rust and local path dependencies. All APIs are subject
 to change before 1.0.0, including removal without a formal deprecation cycle.
 From 1.0.0, public APIs will follow a formal deprecation policy. Anyone may open
-an early pull request, especially for focused kernel work; no invitation or prior
-issue is required. Issues are welcome for ideas and work not yet ready for a pull
-request. The owner decides review priority and acceptance while the design/taste
+an early pull request, especially for focused kernel work. Before starting a
+contribution, find or open a tracking issue, coordinate ownership and reference
+the issue in your pull request. Questions and ideas are welcome too.
+The owner decides review priority and acceptance while the design/taste
 review continues, before a formal contribution program is launched.
 See the [API and contribution policy](https://github.com/Wireless4024/clumsy-tensor/blob/main/CONTRIBUTING.md)
 for quality expectations, participation rules and licensing.
