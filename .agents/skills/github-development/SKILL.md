@@ -1,8 +1,8 @@
 ---
 name: github-development
 description: >-
-  Select or claim Clumsy work, coordinate a tracking issue, split local chunks,
-  or integrate reviewed branches for one pull request. Use for “what’s next?”
+  Find, classify or claim Clumsy issues, coordinate local work or integrate
+  reviewed branches for one pull request. Use for issue triage, “what’s next?”
   and “take next”, not every edit or local review.
 ---
 
@@ -12,20 +12,18 @@ Use the [contribution policy](../../../CONTRIBUTING.md#tracking-a-task) for
 ownership and the [checkout instructions](../../../AGENTS.md#local-task-state)
 for execution. GitHub access is not authorization to change anything. Confirm
 the target repository, intended owner and requested action before writing.
+For triage alone, [classify the issue](#classify-an-issue) without claiming it.
 
 ## Select and start
 
 1. Check the active checkout and shared execution index. For “what’s next?”,
-   compare with open issues, milestones, dependencies and recent activity;
-   report the result without claiming anything. Don't infer priority from issue
-   numbers. Search closed issues and related PRs before proposing new work.
-   Search results alone cannot establish availability.
+   report active work here and the next queued chunk without claiming either.
+   Compare with live priorities, milestones, dependencies and recent activity.
+   Search closed issues and related PRs before proposing new work.
 2. For an approved task, reuse the matching issue or, if authorized, open one
    using the [tracking prompts](../../../.github/ISSUE_TEMPLATE/03-tracking.yml).
-   Keep private notes, local paths and raw logs out. Use a sub-issue when work
-   needs its own owner or independent acceptance, not for every commit. Use
-   issue relationships for dependencies and the agreed milestone for priority
-   or release grouping when applicable.
+   Keep private notes, local paths and raw logs out. When adding metadata,
+   [classify the issue](#classify-an-issue).
 3. Check the live issue, discussion, linked PRs and parent scope. Respect
    existing claims, including active work without an assignee. For a split,
    co-ownership or transfer, record the agreement and boundaries on GitHub.
@@ -46,25 +44,51 @@ handoffs and review links, not a running log. Before publication, follow
 merge; **Done** is for completed work, **Not planned** and **Duplicate** are
 explicit decisions, not cleanup shortcuts. Identify the original for duplicates.
 
+## Classify an issue
+
+Read the goal and existing metadata first. Change only the requested fields
+and verify the result on GitHub. Leave community conversations out of task triage.
+
+- **Type:** Use **Bug** for broken behavior, **Feature** for a new capability
+  and **Task** for work such as investigation, maintenance or qualification.
+  Don't repeat the type or status as a label.
+- **Labels:** Choose relevant active labels. Use `area:*` for owning components
+  (e.g. `area:runtime`), `topic:*` for cross-cutting concerns, `target:*` for
+  platforms or backends and `needs:*` for specific outstanding requests.
+  Filter by area rather than creating a project per subsystem.
+- **Planning:** Priority ranks work; Effort estimates its size. Set only agreed
+  values. Don't infer priority from issue numbers or guess missing estimates.
+  Preserve agreed milestones for release or priority groups.
+- **Relationships:** Use **Relates to** for shared context when neither issue
+  blocks the other. Mark A **blocked by** B only if A must wait for B.
+  Use a sub-issue for separate ownership or acceptance, not for every commit.
+
 ## Optional headless route
 
-The web UI works too. To inspect the upstream repository with `gh`:
+The web UI works too. To inspect active labels and find candidates by area,
+readiness or current work with `gh`:
 
 ```sh
 repo=Wireless4024/clumsy-tensor
 gh api user --jq .login
+gh api --paginate "repos/$repo/labels?per_page=100" \
+  --jq '.[] | select(.archived_at == null) | .name'
+gh issue list -R "$repo" --state open --search 'label:"area:runtime"'
+gh issue list -R "$repo" --state open --search 'status:Todo no:assignee'
 gh issue list -R "$repo" --state open --search 'status:"In progress"'
-gh search issues --repo "$repo" --state open 'status:In progress'
 gh api "repos/$repo/planning-statuses" --jq '.[].name'
 ```
 
-The two searches are alternatives. `category:started` also includes **In review**.
+**Todo** without an assignee is a lead, not proof the work is available.
+`category:started` includes both **In progress** and **In review**.
 Check the issue directly with `n` set to its GitHub number, not a local row:
 
 ```sh
 gh issue view -R "$repo" "$n" --json title,body,comments
 gh api "repos/$repo/issues/$n" \
-  --jq '{state, status: .status.name, owners: [.assignees[].login]}'
+  --jq '{state, status: .status.name, owners: [.assignees[].login],
+         type: .type.name, labels: [.labels[].name], milestone: .milestone.title,
+         issue_field_values, issue_dependencies_summary}'
 ```
 
 For authorized writes, `gh issue edit "$n" -R "$repo" --add-assignee "$owner"`
