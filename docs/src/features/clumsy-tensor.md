@@ -637,8 +637,9 @@ before widening it for an F32 cotangent request.
 | Capability | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
 | Text selector | `cpu` | `cuda`, `cuda:N`, `hip`, `hip:N` | `name(arguments)` |
+| Ordered startup selection | Explicit `cpu` candidate | `Device::from_env()` tries a quoted semicolon-separated list until an owner opens | Provider candidates use the same ordered list |
 | `Device::list()` | Listed; no device-memory capacity | Name, target and total memory without opening an execution owner | Not listed |
-| Device lock | Not taken | Taken by the driver | Taken by the provider |
+| Development device lock | Not taken | Optional, off by default | Optional, off by default |
 | `memory_info()` | No | Free and total bytes | No |
 | Memory preflight | Reported as unmeasured | Measured, with the driver pool credited | No |
 | `preload`, raw `launch` and `plan`, `with_module` | No | Yes | No. `DynamicDevice::load_module` instead |

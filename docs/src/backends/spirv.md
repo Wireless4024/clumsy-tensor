@@ -1,6 +1,6 @@
 # SPIR-V and WGSL artifacts
 
-The author-side `build-spirv` command discovers source-eligible Clumsy compute
+The author-side `spirv` command discovers source-eligible Clumsy compute
 and kernel-family bodies into validated logical SPIR-V and, for each module
 that translates, WGSL. It preserves
 their `Global` handles, argument types and pointwise traversal while LLVM can
@@ -41,7 +41,7 @@ Run from the repository root:
 
 ```sh
 cargo run --locked -p clumsy-kernels-artifact --features spirv -- \
-  build-spirv --manifest-path tools/spirv-kernel-example/Cargo.toml \
+  spirv --manifest-path tools/spirv-kernel-example/Cargo.toml \
   --entry clumsy_copy_u32 \
   --entry clumsy_copy_u32_inline \
   --entry clumsy_copy_u8 \
@@ -127,7 +127,7 @@ agree, apart from the sign and payload of a NaN.
 The builder lowers one optimized module once per record. Compute code asks
 `spirv::native(..)` whether the record being built has an optional device
 capability, the pass answers with a constant, and the side not taken folds
-away. Both `build-spirv` and `cargo xtask spirv` accept `--int64 software|native`.
+away. Both `spirv` and `cargo xtask spirv` accept `--int64 software|native`.
 The default, `software`, lowers U64/I64 through U32 words and rejects any emitted
 record requiring Int64. The preferred record still enables `float16`, `subgroup`
 and `float64`, and declares what its floats keep as described below. Explicit

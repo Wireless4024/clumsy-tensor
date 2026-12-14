@@ -61,7 +61,6 @@ cargo run --locked --release -p clumsy-inference -- \
 To select CUDA, build its backend and matching embedded images:
 
 ```sh
-CLUMSY_DEVICE_LOCK=wait \
 cargo run --locked --release -p clumsy-inference --features cuda,built-in -- \
   transcribe --model openai/whisper-tiny.en --audio ./speech.wav \
   --device 'cuda(0)' --output json

@@ -534,7 +534,7 @@ impl Parse for KernelOptions {
 /// Optional `min_blocks = M` requests resident blocks per SM (CUDA) or workgroups
 /// per scheduling unit (AMD). It is a compiler resource hint, not a residency guarantee.
 /// Both accept integer constant expressions and do not choose the launch geometry.
-/// Bounded GPU entries require `asm_experimental_arch`; on AMD use the build-hsa plugin.
+/// Bounded GPU entries require `asm_experimental_arch`; on AMD use the amdgpu plugin.
 /// `selection = clumsy_operation_dtype` gates device bodies with `kernel-operation`
 /// and `dtype-dtype` Cargo features (underscores become hyphens). Each selector
 /// opts into filtering through `selected-kernels` or `selected-dtypes`; `all-kernels`

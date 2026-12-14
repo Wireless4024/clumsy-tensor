@@ -93,8 +93,8 @@ def build(gpu,width,bigdecimal=False):
     # The production builder validates one aggregate argument; the cooperative
     # fixture above deliberately uses the raw multi-argument HIP ABI without a plugin.
     env.pop('CARGO_ENCODED_RUSTFLAGS',None)
-    cmd=['cargo','run','--locked','--offline','-p','clumsy-kernels-artifact','--features','cli','--','build-hsa',
-        '--manifest-path',str(static_fixture/'Cargo.toml'),'--gpu',gpu,'--wave',str(width),'--name','static_shared',
+    cmd=['cargo','run','--locked','--offline','-p','clumsy-kernels-artifact','--features','cli','--','amdgpu',
+        '--manifest-path',str(static_fixture/'Cargo.toml'),'--gfx',gpu,'--wave',str(width),'--name','static_shared',
         '--out-dir',str(out),'--target-dir',str(out/'static'),'--offline','--plugin','require']
     if (static_fixture/'Cargo.lock').exists():cmd.append('--locked')
     if width==64:cmd+=['--features','wave64']

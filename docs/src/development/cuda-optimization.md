@@ -243,7 +243,7 @@ defaults change across versions. Record the effective commands at each stage.
 `rustc -C llvm-args=...` configures rustc's LLVM process; it does not itself add
 arguments to the separate final `llc` process launched by `llvm-bitcode-linker`.
 The [scheduler setup](cuda-debugging.md#cuda-scheduler) explains wrapper selection;
-[`tools/nvptx-linker.rs`](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/nvptx-linker.rs)
+[`clumsy-kernels/artifact/src/nvptx_linker/driver.rs`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/src/nvptx_linker/driver.rs)
 owns its final flags.
 
 The wrapper explicitly selects `-pre-RA-sched=list-ilp`, enables the later machine

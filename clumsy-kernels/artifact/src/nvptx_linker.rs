@@ -1,5 +1,5 @@
 //! Prepare native scheduler executables before any concurrent device linking.
-use crate::capture;
+use crate::toolchain::capture;
 use anyhow::{
     Context,
     Result,
@@ -22,7 +22,7 @@ fn fresh(path: &Path, source_time: SystemTime) -> bool {
 }
 
 /// Used by the sourced CUDA setup; ordinary wrapper preparation needs no SDK.
-pub(super) fn prepare_plugin(root: &Path, rustc: &OsStr) -> Result<PathBuf> {
+pub fn prepare_plugin(root: &Path, rustc: &OsStr) -> Result<PathBuf> {
     let root = if root.is_absolute() {
         root.to_owned()
     } else {
@@ -36,10 +36,13 @@ pub(super) fn prepare_plugin(root: &Path, rustc: &OsStr) -> Result<PathBuf> {
         "plugin-rustc",
     )?;
     let version = clumsy_simd::utf8::from_utf8_owned(version.stdout)?;
-    clumsy_kernels_artifact::native::prepare_plugin(&directory, &version, Command::new(rustc).current_dir(&root))
+    crate::native::prepare_plugin(&directory, &version, Command::new(rustc).current_dir(&root))
 }
 
-pub(super) fn prepare(root: &Path, rustc: &OsStr) -> Result<PathBuf> {
+pub fn prepare(root: &Path, rustc: &OsStr) -> Result<PathBuf> {
+    prepare_source(root, rustc, include_str!("nvptx_linker/driver.rs"))
+}
+fn prepare_source(root: &Path, rustc: &OsStr, packaged: &str) -> Result<PathBuf> {
     let root = if root.is_absolute() {
         root.to_owned()
     } else {
@@ -55,7 +58,10 @@ pub(super) fn prepare(root: &Path, rustc: &OsStr) -> Result<PathBuf> {
         .truncate(false)
         .open(directory.join("prepare.lock"))?;
     lock.lock().context("lock native NVPTX wrapper preparation")?;
-    let source = root.join("tools/nvptx-linker.rs");
+    let source = directory.join("nvptx-linker.rs");
+    if fs::read_to_string(&source).ok().as_deref() != Some(packaged) {
+        fs::write(&source, packaged)?;
+    }
     let source_time = fs::metadata(&source)?.modified()?;
     let suffix = std::env::consts::EXE_SUFFIX;
     let linker = directory.join(format!("nvptx-linker{suffix}"));
@@ -115,13 +121,10 @@ mod tests {
     #[test]
     fn concurrent_preparation_reuses_the_tools_and_repairs_missing_shims() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
             .join("target")
             .join(format!("native linker preparation {}", std::process::id()));
-        fs::create_dir_all(root.join("tools")).unwrap();
-        fs::write(root.join("tools/nvptx-linker.rs"), "fn main() {}\n").unwrap();
-        let rustc = crate::tool("RUSTC", "rustc");
+        let rustc = crate::toolchain::tool("RUSTC", "rustc");
+        let prepare = |root: &Path, rustc: &OsStr| prepare_source(root, rustc, "fn main() {}\n");
         let (first, second) = std::thread::scope(|scope| {
             let first = scope.spawn(|| prepare(&root, &rustc).unwrap());
             let second = scope.spawn(|| prepare(&root, &rustc).unwrap());

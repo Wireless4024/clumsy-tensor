@@ -243,7 +243,7 @@ impl ModuleBuilder {
     #[cfg(feature = "hsaco")]
     fn build_hint(&self, out_dir: &Path, gfx: &str) -> String {
         format!(
-            "run clumsy-kernels-artifact build-hsa --manifest-path <kernel crate>/Cargo.toml --gpu {gfx} --name {} \
+            "run clumsy-kernels-artifact amdgpu --manifest-path <kernel crate>/Cargo.toml --gfx {gfx} --name {} \
              --out-dir {} with the package's own builder flags",
             self.name,
             out_dir.display()
@@ -541,7 +541,7 @@ mod tests {
             .expect("a missing image must not leave an empty slot");
         for part in [
             "no external HIP image at",
-            "build-hsa --manifest-path <kernel crate>/Cargo.toml --gpu <gfx> --name external --out-dir",
+            "amdgpu --manifest-path <kernel crate>/Cargo.toml --gfx <gfx> --name external --out-dir",
             "CLUMSY_TEST_UNSET_HSA_OVERRIDE",
         ] {
             assert!(error.contains(part), "{error}");
@@ -551,7 +551,7 @@ mod tests {
             .hsa_from_env("CLUMSY_TEST_UNSET_HSA_OVERRIDE", "artifacts/external.gfx1201.hsaco")
             .err()
             .expect("a missing image file must not leave an empty slot");
-        for part in ["--gpu gfx1201 --name external", beside.as_str()] {
+        for part in ["--gfx gfx1201 --name external", beside.as_str()] {
             assert!(error.contains(part), "{error}");
         }
         // The builder cannot produce these file names, so the path itself is the output directory.
@@ -561,7 +561,7 @@ mod tests {
                 .err()
                 .expect("a missing image file must not leave an empty slot");
             let at = format!(
-                "--gpu <gfx> --name external --out-dir {} with",
+                "--gfx <gfx> --name external --out-dir {} with",
                 directory.join(file).display()
             );
             assert!(error.contains(&at), "{error}");

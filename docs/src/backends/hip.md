@@ -131,7 +131,7 @@ image from different operation sources.
 ## Rust allocation inside kernels
 
 A kernel crate that needs allocation enables `alloc` on its own
-`clumsy-compute` dependency. The ordinary `cargo xtask amdgpu` or `build-hsa`
+`clumsy-compute` dependency. The ordinary `cargo xtask amdgpu` or `amdgpu`
 command carries that dependency requirement into the image; downstream users
 keep selecting `hip` with no allocation-specific feature or build flag.
 The device builder links OCKL with Rust through LTO so HIP receives the native
@@ -202,7 +202,7 @@ SDK selection follows [environment variables](../getting-started/environment.md)
 The LLVM plugin supports static `shared_memory!` declarations and documented
 global-pointer/atomic/workgroup annotations when its LLVM version matches the compiler.
 Static declarations need `--plugin require`, the default for `cargo xtask amdgpu`;
-`LaunchShared` does not need the plugin. The external `build-hsa` CLI defaults to
+`LaunchShared` does not need the plugin. The external `amdgpu` CLI defaults to
 `--plugin off` so its atomic-memory promise remains opt-in. An unlowered static
 declaration fails linking with the plugin off.
 
@@ -226,7 +226,7 @@ hint. Source: `clumsy-kernels/artifact/src/hsa/amdgpu.cpp`.
 
 Compute's `Memory` atomics honor their `Scope` through linked LLVM IR leaves.
 The leaves join the module after the pass has run, so they carry the same
-marking only under `--cfg clumsy_amdgpu_plugin`. `build-hsa` and
+marking only under `--cfg clumsy_amdgpu_plugin`. `amdgpu` and
 `cargo xtask amdgpu` set it whenever the plugin is enabled. A hand-assembled
 build that loads the plugin must pass it as well. Without it, LLVM expands
 unmarked min/max and bitwise atomics into compare-swap loops wherever

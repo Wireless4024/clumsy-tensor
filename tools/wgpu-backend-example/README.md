@@ -30,17 +30,12 @@ command. Then, from the workspace root, with cached dependencies:
 ```sh
 cargo xtask spirv --locked
 CLUMSY_DEVICE='wgpu(adapter=0)' \
-CLUMSY_DEVICE_LOCK=wait \
-CLUMSY_DEVICE_LOCK_PATH=/tmp/clumsy-cuda-0.lock \
 cargo run --release --locked --offline -p wgpu-backend-example
 ```
 
-The explicit lock path above is appropriate **only when the selected WGPU adapter
-is the same physical GPU as CUDA device 0**. WGPU, CUDA and HIP ordinals need not
-match. Confirm the adapter mapping, then choose the selector and the existing
-lock path used by other jobs on that physical GPU. Sharing that path lets
-`CLUMSY_DEVICE_LOCK=wait` coordinate across backends. Do not also lock the launcher;
-the initialized provider holds its reservation through queued completion.
+Normal workloads leave the optional device lock off. For development checks
+sharing a machine, see [development device locks](../../docs/src/getting-started/environment.md#queue-gpu-jobs-across-checkouts).
+WGPU, CUDA and HIP ordinals need not identify the same physical card.
 
 The program uploads `[1, 2, 3, 4]` and `[10, 20, 30, 40]`, submits ordinary F32
 Add and checks the readback against `[11, 22, 33, 44]`. It also submits `lhs + lhs`

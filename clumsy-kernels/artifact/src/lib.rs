@@ -14,8 +14,14 @@ use std::{
     },
 };
 
+#[cfg(feature = "cli")]
+pub mod amdgpu;
 #[cfg(feature = "archive")]
 pub mod archive;
+#[cfg(feature = "cli")]
+pub mod cli;
+#[cfg(feature = "cli")]
+pub mod cuda;
 #[cfg(feature = "cli")]
 pub mod cuda_config;
 mod embed;
@@ -29,16 +35,20 @@ mod manifest;
 pub mod metadata;
 #[cfg(feature = "cli")]
 pub mod native;
+#[cfg(feature = "cli")]
+pub mod nvptx_linker;
 mod ptx;
 mod ptx_words;
 #[cfg(feature = "cli")]
 pub mod rustflags;
 mod selection;
 #[cfg(feature = "spirv")]
+pub mod shader_build;
+#[cfg(feature = "spirv")]
 pub mod spirv;
 mod store;
 #[cfg(feature = "cli")]
-mod toolchain;
+pub mod toolchain;
 pub use embed::ModuleBuilder;
 #[cfg(feature = "elf")]
 pub use manifest::image_manifest;

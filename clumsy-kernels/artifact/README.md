@@ -5,6 +5,20 @@ This package has two separate jobs. `ModuleBuilder` packages existing images in
 `clumsy-kernels-artifact`, an author-side compiler command that runs before the
 host build. Runtime consumers do not enable `cli` or acquire its CLI dependencies.
 
+The installed command and `cargo xtask` share GPU argument parsing and build
+implementation. Xtask adds repository family selection, defaults and hardware
+test commands; it is not an installable package.
+
+| Command | Inputs | Install feature |
+| --- | --- | --- |
+| `cuda` | Named Rust kernel crates or PTX files; explicit SM/PTX targets | `cli` |
+| `amdgpu` | A kernel package or workspace member; explicit gfx targets | `cli` |
+| `spirv` | A kernel package or named modules; source-discovered or selected entries | `spirv` |
+
+Independent targets and modules start concurrently. No builder selects a GPU
+from the build machine. Run `clumsy-kernels-artifact <command> --help` for the
+shared compiler options, or `cargo xtask <command> --help` for workspace options.
+
 ## Image stores
 
 `ImageStore` owns flat image names, publication and discovery. CUDA uses
@@ -74,7 +88,7 @@ consumers reject ambiguous mixed stores.
 
 ## Generate downstream CUDA configuration
 
-After [installing the author tool](#install-and-build-hsa), copy the checkout's
+After [installing the author tool](#install-the-gpu-build-tool), copy the checkout's
 dated `rust-toolchain.toml` into a new extension workspace. It includes the
 `llvm-bitcode-linker` component and `nvptx64-nvidia-cuda` standard library.
 Generate that workspace's Cargo configuration for an explicit processor and
@@ -95,7 +109,7 @@ table; unset those overrides to use it. Host flags belong in the host's own
 target table, or `build.rustflags` when there is no matching host target table.
 
 This configuration uses `panic=abort` with the installed NVPTX standard library.
-The standalone `cargo xtask cuda` builder rebuilds core and selects its panic
+The standalone `clumsy-kernels-artifact cuda` builder rebuilds core and selects its panic
 policy separately. The command does not add the host's artifact dependency or
 build script; the complete [downstream example](../../tools/downstream-kernel-example)
 shows those declarations.
@@ -118,7 +132,7 @@ flags. The [device compiler flag contract](../../docs/src/kernels/build-configur
 describes optional policy arguments and the Cargo mirror check. The builders
 use encoded flags from this shared policy instead of Cargo's target blocks.
 
-## Install and build HSA
+## Install the GPU build tool
 
 From a checkout (the package has not been published to crates.io):
 
@@ -126,16 +140,54 @@ From a checkout (the package has not been published to crates.io):
 cargo install --path clumsy-kernels/artifact --features cli --locked
 ```
 
-Then, from an independent extension project:
+Use `--features spirv` instead to include the shader compiler as well as CUDA
+and AMDGPU. Installing the tool does not build device images. Kernel projects
+need their own dated Rust toolchain and dependency resolution: Cargo does not
+inherit `[patch.crates-io]` entries from dependencies. Until the Clumsy packages
+are published together, supply matching local package overrides, as in the
+[downstream example](../../tools/downstream-kernel-example). Unpacked `.crate`
+snapshots can supply those paths; the installed builders do not need the source
+checkout. Registry publication is separate from building or installing this CLI.
+
+### Build CUDA
+
+From an independent extension project containing `kernels/Cargo.toml`:
 
 ```sh
-clumsy-kernels-artifact build-hsa --manifest-path kernels/Cargo.toml \
-    --gpu gfx1201 --name my_extension --out-dir artifacts
+clumsy-kernels-artifact cuda --module external=./kernels \
+    --sm 89 --ptx 8.8 --release
+```
+
+This compiles Rust through PTX and assembles a real cubin with `ptxas`. Working
+files, logs and `build.json` live under the caller's
+`target/kernels/downstream/external/`; published images and receipts use
+`target/kernels/images` or `--out-dir`. Repeat `--module NAME=PATH` to build
+independent crates or existing `.ptx` files together. Use comma-separated `--sm`
+targets and `--distribution` for a multi-target archive. `--locked` requires an
+existing Cargo lockfile; `--offline` restricts resolution to the local cache.
+
+Rust builds require the dated nightly's `rust-src` and `llvm-bitcode-linker`,
+plus a CUDA Toolkit whose `ptxas` supports the requested SM and PTX ISA. The
+default scheduler wrapper is embedded in the installed package and compiled
+under the caller's `target/nvptx-linker/`. Its NoAlias pass additionally requires
+the matching LLVM 23 SDK and a C++ compiler; `--noalias=false` disables that pass.
+`--no-scheduler-overrides` uses the stock linker and omits both the scheduler
+wrapper and its NoAlias pass. Prebuilt PTX bypasses Rust compilation and scheduling.
+See [CUDA build policy](../../docs/src/kernels/build-configuration.md#selecting-device-kernels-for-iteration)
+for profiles, package features and workspace family selection.
+
+### Build AMDGPU
+
+From the same independent extension project:
+
+```sh
+clumsy-kernels-artifact amdgpu --manifest-path kernels/Cargo.toml \
+    --gfx gfx1201 --name my_extension --out-dir artifacts
 ```
 
 This writes `artifacts/my_extension.gfx1201.hsaco`. `PYTORCH_ROCM_ARCH` is the
-fallback when `--gpu` is omitted; semicolon/comma/space-separated lists build
-every requested target. `--gpu` takes precedence. See
+fallback when `--gfx` is omitted; semicolon/comma/space-separated lists build
+every requested target. `--gfx` takes precedence. See
 [Environment variables](../../docs/src/getting-started/environment.md) for the complete contract. `--package` selects a workspace
 member; a direct package manifest can omit it. The actual library name is read
 from Cargo metadata, so it need not match the package name. The command does not
@@ -237,7 +289,9 @@ An entry can declare its own [launch bounds](https://github.com/Wireless4024/clu
 These options require understanding the kernel. Package metadata supplies the
 reduction family's 1024-work-item bound and misc's private unroll threshold of 300.
 The workspace `xtask amdgpu` delegates to this builder, defaults to
-`--plugin require`, and selects the hardware tests.
+`--plugin require` with NoAlias enabled, and selects the hardware tests. The
+installed command leaves both off unless requested. An explicit `--noalias`
+requires `--plugin require`.
 The plugin needs a C++ compiler and matching LLVM development installation;
 `CXX` and `LLVM_CONFIG` select them.
 
@@ -251,7 +305,7 @@ TableGen SDK. `--plugin off` keeps its existing behavior.
 
 ## Build SPIR-V and WGSL
 
-The optional `spirv` feature adds `build-spirv` to the author CLI. It compiles
+The optional `spirv` feature adds `spirv` to the author CLI. It compiles
 existing kernel bodies through a WASM32 LLVM donor and the LLVM 23 shader
 lowering pass, then emits validated logical SPIR-V and, for each entry that
 translates, WGSL. The separate
@@ -283,7 +337,15 @@ To build the example from the repository root, use the
 [SPIR-V guide's entry list and workgroup sizes](../../docs/src/backends/spirv.md#build-the-existing-kernel-example).
 Alternatively, install the CLI with `cargo install --path
 clumsy-kernels/artifact --features spirv --locked` and pass the same arguments
-to `clumsy-kernels-artifact build-spirv`.
+to `clumsy-kernels-artifact spirv`.
+
+From an independent project, `clumsy-kernels-artifact spirv --module external=./kernels`
+discovers its shader entries and publishes archives to the caller's
+`target/kernels/images`. Repeat `--module` to build independent donors
+concurrently. `--store` changes the archive destination; `--out-dir` changes the
+raw-output base, with one subdirectory per module. Without `--module`, use
+`--manifest-path` and optionally `--package`; raw output defaults to `artifacts`,
+and `--name` also publishes archives there. These selection modes are exclusive.
 
 The donor needs nightly Rust with `rust-src` and `llvm-tools`; the pass needs
 the LLVM 23 development SDK and a C++ compiler. The SDK must include SPIR-V

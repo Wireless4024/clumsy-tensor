@@ -46,10 +46,20 @@ Applications opt in by calling `Device::from_env()?` during startup.
 | `hip` or `hip(0)` | HIP ordinal 0 |
 | `wgpu`, `wgpu(adapter=0)` or `wgpu(adapter=0,features=none)` | Native Vulkan provider, or Metal on an Apple platform without MoltenVK, when `clumsy-wgpu-backend` is linked; Tensor's `wgpu` feature supplies the anchor |
 | `name(arguments)` | Linked dynamic provider, with the `dynamic` feature |
+| `cuda(0);hip(0)` | Try CUDA, then HIP; fail if neither opens |
+| `cuda(0);hip(0);cpu` | Try CUDA, then HIP, then explicitly allow CPU |
 
 Ordinals must be nonnegative decimal integers. Unknown/malformed selectors,
 out-of-range ordinals, disabled features and construction failures return
-errors. There is no automatic fallback when an explicit GPU selection fails.
+errors. A single explicit GPU selection never falls back. An ordered list tries
+only the candidates written, stops at the first successful open, and reports
+each attempted selector and its failure reason if all fail. CPU is a fallback
+only when `cpu` appears in the list. This is startup selection: later failures
+while loading a model or running operations do not retry another device.
+
+Separate candidates with semicolons outside provider parentheses; nested
+parentheses and semicolons inside provider arguments are passed through. Quote
+the whole value in a shell: an unquoted semicolon separates commands.
 
 `CLUMSY_KERNEL_IMAGES=<directory>` additionally supplies prebuilt images
 (`<module>.sm_<N>.cubin`, `<module>.<gfx>.hsaco`) to a selected CUDA or HIP
@@ -81,6 +91,8 @@ cargo run -p clumsy-tensor --example device
 CLUMSY_DEVICE_LIST=1 cargo run -p clumsy-tensor --features cuda,hip --example device
 CLUMSY_DEVICE='cuda(0)' cargo run -p clumsy-tensor --features cuda --example device
 CLUMSY_DEVICE='hip(0)' cargo run -p clumsy-tensor --features hip --example device
+CLUMSY_DEVICE='cuda(0);hip(0)' cargo run -p clumsy-tensor --features cuda,hip --example device
+CLUMSY_DEVICE='cuda(0);hip(0);cpu' cargo run -p clumsy-tensor --features cuda,hip --example device
 ```
 
 Source: [device.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/device.rs).

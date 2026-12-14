@@ -1,4 +1,4 @@
-//! Cooperative process admission before the first native call in device creation.
+//! Optional single-machine development coordination before native device creation.
 use crate::{
     Error,
     Result,
@@ -21,10 +21,11 @@ use std::{
 // Only callers opening the same key may wait behind its operating-system lock.
 type Slot = Mutex<Option<File>>;
 static SLOTS: Mutex<BTreeMap<PathBuf, Weak<Slot>>> = Mutex::new(BTreeMap::new());
-/// Cooperative process admission shared by native and independently registered
-/// execution owners. Retain this until queued work and device shutdown finish.
-/// Different backend ordinals for the same physical GPU require the same
-/// absolute `CLUMSY_DEVICE_LOCK_PATH` override.
+/// Optional single-machine development coordination shared by native and
+/// independently registered execution owners. Normal workloads leave it off.
+/// Retain this until queued work and device shutdown finish. See the
+/// [development lock guide](https://github.com/Wireless4024/clumsy-tensor/blob/main/docs/src/getting-started/environment.md#queue-gpu-jobs-across-checkouts)
+/// for configuration and multi-card limits.
 pub struct DeviceReservation {
     slot: Option<Arc<Slot>>,
 }

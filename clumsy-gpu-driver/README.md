@@ -39,15 +39,15 @@ enabled directly on this crate by the application (`clumsy-gpu-driver/profiling`
 Tensor and NN do not forward it, and without it the same calls are no-ops.
 See the [feature guide](../docs/src/getting-started/features.md).
 
-CUDA/HIP owners can [queue across processes](../docs/src/getting-started/environment.md#queue-gpu-jobs-across-checkouts)
-before native initialization with `CLUMSY_DEVICE_LOCK=wait`, or refuse a busy GPU with `fail`.
+`DeviceReservation` provides optional coordination for development jobs sharing
+GPUs on one machine. It defaults to off; normal workloads leave it off. See
+[development device locks](../docs/src/getting-started/environment.md#queue-gpu-jobs-across-checkouts)
+for configuration and multi-card limits.
 
-Independently registered GPU providers can use the public `DeviceReservation`
-without enabling a native backend feature. Acquire it before driver initialization
-and retain it until queued work and device shutdown finish. The bundled WGPU
-provider uses this contract. Backend ordinals do not establish shared hardware
-identity; set the same absolute `CLUMSY_DEVICE_LOCK_PATH` when different APIs
-select the same physical card.
+Independently registered GPU providers can use this public type without enabling
+a native backend feature. Acquire it before driver initialization and retain it
+until queued work and device shutdown finish. The bundled WGPU provider uses
+this ownership contract.
 
 GPU completion behavior is selected when an execution owner is created.
 `Device::new` reads `CLUMSY_GPU_COMPLETION=cooperative|blocking` once; unset means

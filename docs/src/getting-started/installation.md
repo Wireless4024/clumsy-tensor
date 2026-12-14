@@ -175,6 +175,29 @@ A direct `clumsy-tensor` dependency is useful when using its APIs separately.
 The first example uses `#[clumsy_tensor::main]`. Both that macro and
 `clumsy_tensor::block_on` are available without a direct runtime dependency.
 
+## GPU kernel build CLI
+
+Install the author tool from the checkout:
+
+```sh
+cargo install --path clumsy-kernels/artifact --features cli --locked
+```
+
+The executable owns `cuda` and `amdgpu` compilation for independent kernel
+projects. Use `--features spirv` to include SPIR-V/WGSL compilation. Repository
+`cargo xtask` commands share those builders and add workspace family selection
+and defaults. The installed tool includes its CUDA scheduler and LLVM plugin
+sources; device outputs are written under the calling project, without requiring
+the Clumsy checkout at build time. The independent project still needs the
+appropriate Rust/SDK prerequisites and matching dependency overrides until the
+Clumsy packages are published together.
+
+See the [author-tool guide](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/README.md#install-the-gpu-build-tool)
+for complete CUDA/AMDGPU commands, stock-linker selection and output paths, and
+the [downstream example](https://github.com/Wireless4024/clumsy-tensor/tree/main/tools/downstream-kernel-example)
+for package setup. `print-config` configures CUDA artifact dependencies; `cuda`
+is the command that explicitly builds standalone cubins.
+
 ## Inference CLI
 
 Already have an executable or container image? Follow the

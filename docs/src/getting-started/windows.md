@@ -614,7 +614,7 @@ build compiles the intrinsic generator's TableGen dependency for that host. The
 target-specific `CC`/`CXX` settings keep that host work on CLANG64 while the
 generic `CXX` selects the pass compiler.
 `xtask amdgpu --toolchain` forwards the device toolchain to the shared builder;
-the standalone `clumsy-kernels-artifact build-hsa` command has the same option.
+the standalone `clumsy-kernels-artifact amdgpu` command has the same option.
 
 The TableGen wrapper links the system libraries reported for its static
 fallback archives as well as its shared LLVM dependency. This is needed for

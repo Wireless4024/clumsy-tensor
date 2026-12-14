@@ -37,8 +37,14 @@ programmatically.
 
 ## Queue GPU jobs across checkouts
 
+The device lock is an optional development aid for checkouts and test or benchmark
+jobs sharing GPUs on one machine. It defaults to `off`. Normal workloads leave
+it off and may share a device; it is neither a deployment requirement nor a
+cluster reservation mechanism. Cluster admission belongs to the launcher.
+
+For participating development jobs,
 `CLUMSY_DEVICE=cuda:0 CLUMSY_DEVICE_LOCK=wait cargo run …` allows compilation to
-overlap. When a CUDA/HIP or bundled WGPU execution owner opens, it takes a blocking OS file lock
+overlap while device use waits. When a CUDA/HIP or bundled WGPU execution owner opens, it takes a blocking OS file lock
 **before loading or initializing the driver**. `fail` tries once and returns an
 error if another process holds it; unset or `off` does neither. No utilization
 polling or strict FIFO ordering is involved. Independent owners in the same
@@ -65,15 +71,21 @@ CPU execution and explicit device discovery are not queued. Discovery queries
 the driver, so do not run an inventory probe before opening a queued device.
 The lock cannot exclude programs that do not take it or guarantee free memory.
 
+Multi-card development jobs must open cards in the same order. Each owner takes
+one card's file lock when it opens: two processes that retain their first owner
+and then open the other's card in opposite order under `wait` can block each
+other. This is a caveat inferred from per-owner lock acquisition; it has not
+been reproduced. There is no atomic reservation of several cards.
+
 ## Application and model settings
 
 | Variable | Values/default | Reader and effect |
 | --- | --- | --- |
-| `CLUMSY_DEVICE` | Default `cpu`; native `cuda:N` / `hip:N` or parenthesized ordinals; bare native name means ordinal 0. With `dynamic`, linked `name(arguments)` | Explicit `Device::from_env()`; dynamic argument text is passed unchanged; invalid/non-Unicode values fail |
+| `CLUMSY_DEVICE` | Default `cpu`; native `cuda:N` / `hip:N` or parenthesized ordinals; bare native name means ordinal 0. With `dynamic`, linked `name(arguments)`. A quoted semicolon-separated list tries candidates in order | Explicit `Device::from_env()`; [startup selection](devices.md#select-from-the-environment) stops at the first successful open; CPU fallback must be explicit; dynamic argument text is passed unchanged |
 | `CLUMSY_DEVICE_LIST` | Exact `1` enables | That helper lists CPU and enabled native backends and exits before device construction |
 | `CLUMSY_AUTO_TRANSFER` | Exact `1` arms; unset or `0` leaves the setting as it is; any other value fails | Explicit `transfer::auto_transfer_from_env()`, which `Device::from_env()` calls before opening the owner; permits [automatic input transfers](../runtime/transfers.md#automatic-input-transfers) on the calling thread only. Other threads keep their own setting, and Tensor operations never read the variable |
-| `CLUMSY_DEVICE_LOCK` | `off` (default), `wait`, `fail` | CUDA/HIP and bundled WGPU execution-owner constructors; [process admission](#queue-gpu-jobs-across-checkouts) precedes the native open |
-| `CLUMSY_DEVICE_LOCK_PATH` | Optional absolute lock-file path | Use an agreed file for the physical GPU if jobs use different device numbering or temporary directories |
+| `CLUMSY_DEVICE_LOCK` | `off` (default), `wait`, `fail`; normal workloads leave it off | Optional [single-machine development coordination](#queue-gpu-jobs-across-checkouts) before CUDA/HIP and bundled WGPU owner initialization |
+| `CLUMSY_DEVICE_LOCK_PATH` | Optional absolute lock-file path for participating development jobs | Use an agreed file for the physical GPU if jobs use different device numbering or temporary directories |
 | `CLUMSY_KERNEL_IMAGES` | Directory of prebuilt images | Environment-aware CUDA/HIP startup; CPU/dynamic ignore it; explicit invalid selections fail |
 | `CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR` | Optional directory; unset or empty means memory only | Reuse [native autotuning winners](../kernels/autotune.md#compatibility-and-persistence) across processes with matching GPU properties and kernel images |
 | `CLUMSY_KERNEL_AUTOTUNE_EFFORT` | `0` heuristic, `1` plans, `2` parameters, `9` the longest search; unset leaves the caller's default; any other value fails | Explicit `TuningLevel::from_env()`, which the inference CLI calls for every command but `serve`; it reads the [autotuning effort](../kernels/autotune.md#scope-and-bypass) and installs no Tensor scope by itself |
@@ -274,7 +286,7 @@ See [kernel build selection](../kernels/build-configuration.md).
 | `CLUMSY_PTXAS_JOBS` | Runtime CUDA PTX assembly only. Default `4`; positive values cap either ptxas split compilation or concurrent module workers. `0` uses Rust's available parallelism (`1` if unavailable). Invalid values warn and use `4`. |
 | `LLVM_CONFIG` | LLVM tools/SDK for AMD pass plugins, the AMD wave32 intrinsic probe and SPIR-V compilation; default `llvm-config-23` |
 | `CXX` | AMD and SPIR-V pass-plugin C++ compiler; default `clang++` |
-| `PYTORCH_ROCM_ARCH` | Fallback for artifact `build-hsa --gpu`; explicit option wins |
+| `PYTORCH_ROCM_ARCH` | Fallback for artifact `amdgpu --gfx`; explicit option wins |
 | `CUDAFORGE_HOME` | Runtime PTX assembler cache-root override; rejected by the vendored global builder cache, even when empty. Leave unset for shared defaults |
 | `CARGO_HOME` | Cudaforge cache is under `CARGO_HOME/cudaforge`; without it, `HOME/.cargo/cudaforge` |
 
@@ -286,8 +298,8 @@ shared defaults under `CARGO_HOME/cudaforge`, or `HOME/.cargo/cudaforge` when
 `CARGO_HOME` is absent. The assembler cache remains separate from the NVIDIA
 driver cache controlled by `CUDA_CACHE_PATH`.
 
-`cargo xtask amdgpu` requires its own explicit `--gfx`; it does not infer that
-argument from `PYTORCH_ROCM_ARCH`. Author tools also honor their documented
+Both `cargo xtask amdgpu` and the installed `amdgpu` command accept
+`PYTORCH_ROCM_ARCH` when `--gfx` is absent. Author tools also honor their documented
 `CARGO`/`RUSTC` executables and explicit toolchain selection. Cargo-generated
 `OUT_DIR`, `TARGET`, feature and artifact-dependency variables are build
 protocol, not application knobs.

@@ -49,7 +49,7 @@ must use the same `LANES`. The latter requires `W` complete subgroups, with
 `W * LANES` at most 1024.
 
 On AMD, construction checks `subgroup::native_width()` against LANES. The query folds
-according to the compiled kernel's wave mode. `clumsy-kernels-artifact build-hsa`
+according to the compiled kernel's wave mode. `clumsy-kernels-artifact amdgpu`
 and `cargo xtask amdgpu` default to `--wave auto`: a standalone compile-only probe
 reads the selected compiler's native width from HSA metadata for each GPU target.
 The builders pair that mode with the cooperative default, or use an explicit

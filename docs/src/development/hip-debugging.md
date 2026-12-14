@@ -284,9 +284,9 @@ For the resident Zstd case, build a separate image without publishing over the
 default store's image (replace the processor and wave width with the failing build's):
 
 ```sh
-cargo run --locked --offline -p clumsy-kernels-artifact --features cli -- build-hsa \
+cargo run --locked --offline -p clumsy-kernels-artifact --features cli -- amdgpu \
   --manifest-path Cargo.toml -p clumsy-misc-kernels --name misc \
-  --gpu gfx1201 --wave 64 --features panic-messages \
+  --gfx gfx1201 --wave 64 --features panic-messages \
   --plugin require --flat-work-group-size 256 --unroll-threshold-private 300 \
   --locked --offline --out-dir target/hip-diagnostics/images \
   --target-dir target/hip-diagnostics/gfx1201

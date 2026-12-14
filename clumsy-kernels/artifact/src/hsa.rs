@@ -14,10 +14,7 @@ use anyhow::{
     Result,
     ensure,
 };
-use clap::{
-    Args,
-    ValueEnum,
-};
+use clap::ValueEnum;
 use std::{
     fs,
     path::{
@@ -60,61 +57,43 @@ fn wave_rustflags(lanes: u32) -> Result<[&'static str; 3]> {
     Ok(clumsy_rustflags::Wave::try_from(lanes)?.rustflags())
 }
 
-#[derive(Args, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub struct BuildHsa {
     /// Kernel package or workspace manifest. Device code must be no_std.
-    #[arg(long, default_value = "Cargo.toml")]
     pub manifest_path: PathBuf,
     /// Package name, required when the manifest does not identify one package.
-    #[arg(short = 'p', long)]
     pub package: Option<String>,
-    /// Exact gfx processors separated by semicolons, commas or spaces. --gpu overrides the environment.
-    #[arg(long,env="PYTORCH_ROCM_ARCH",value_parser=parse_gpus)]
+    /// Exact gfx processors separated by semicolons, commas or spaces. --gfx overrides the environment.
     pub gpu: String,
     /// Native wave width and default cooperative extent. auto probes the selected compiler and GPU target.
-    #[arg(long,value_enum,default_value_t=Wave::Auto)]
     pub wave: Wave,
     /// Optimization level for AMDGPU device code only; host and CUDA builds are unchanged.
-    #[arg(long,default_value_t=3,value_parser=clap::value_parser!(u8).range(0..=3))]
     pub opt_level: u8,
     /// Emit device line tables for source-correlated profiling without changing optimization.
-    #[arg(long)]
     pub line_info: bool,
     /// Enable device debug assertions, independently of debug information and panic messages.
-    #[arg(long)]
     pub debug_assertions: bool,
     /// Module name in `<name>.<gfx>.hsaco`. Defaults to package image metadata, then the package name.
-    #[arg(long)]
     pub name: Option<String>,
     /// Output directory relative to the invoking directory, not the Clumsy checkout.
-    #[arg(long, default_value = "artifacts")]
     pub out_dir: PathBuf,
     /// Scratch directory for compiler outputs and logs (not final packaged images).
-    #[arg(long)]
     pub target_dir: Option<PathBuf>,
     /// Select the same rustup toolchain for metadata, rustc and the device build.
-    #[arg(long)]
     pub toolchain: Option<String>,
     /// Device-package features only; default features are always disabled.
-    #[arg(long, value_delimiter = ',')]
     pub features: Vec<String>,
-    #[arg(long)]
     pub locked: bool,
-    #[arg(long)]
     pub offline: bool,
     /// LLVM-23 pass, required for AMD shared_memory! static declarations.
     /// require fails if the plugin cannot be used, and promises ALL atomics address
     /// device-local coarse-grained memory, not host-coherent or remote memory.
-    #[arg(long,value_enum,default_value_t=Plugin::Off)]
     pub plugin: Plugin,
     /// Enable invocation-scoped NoAlias loads with the selected LLVM plugin.
-    #[arg(long)]
     pub noalias: bool,
     /// Maximum workgroup size for unmarked entries; 0 leaves their compiler default.
-    #[arg(long)]
     pub flat_work_group_size: Option<u32>,
     /// Private-array loop unroll threshold; 0 leaves the compiler default.
-    #[arg(long)]
     pub unroll_threshold_private: Option<u32>,
 }
 impl BuildHsa {
@@ -212,26 +191,9 @@ pub fn parse_gpus(value: &str) -> Result<String> {
     }
     ensure!(
         !targets.is_empty(),
-        "--gpu or PYTORCH_ROCM_ARCH must name at least one gfx processor"
+        "--gfx or PYTORCH_ROCM_ARCH must name at least one gfx processor"
     );
     Ok(targets.join(";"))
-}
-/// Build every requested target; each complete image is published independently.
-/// The single-target build used by xtask remains explicit and ignores environment lists.
-pub fn build_many(options: &BuildHsa) -> Result<Vec<BuiltHsa>> {
-    let targets = parse_gpus(&options.gpu)?;
-    let multiple = targets.contains(';');
-    targets
-        .split(';')
-        .map(|gpu| {
-            let mut one = options.clone();
-            one.gpu = gpu.to_owned();
-            if multiple && let Some(directory) = &options.target_dir {
-                one.target_dir = Some(directory.join(gpu));
-            }
-            build(&one)
-        })
-        .collect()
 }
 fn artifact(stdout: &[u8], package: &str, target: &str) -> Result<PathBuf> {
     let mut paths = Vec::new();
@@ -303,24 +265,10 @@ impl PreparedHsa {
     }
 }
 
-/// Resolve workspace libraries once, before the caller takes its build lock.
-/// The frontend default applies only when neither CLI nor package specifies a bound.
-pub fn prepare_libraries(
-    options: &BuildHsa,
-    requests: &[HsaRequest],
-    default_bound: Option<u32>,
-) -> Result<PreparedHsa> {
-    ensure!(
-        !requests.is_empty() && options.target_dir.is_some(),
-        "a workspace build needs libraries and a shared target directory"
-    );
-    prepare(options, requests, default_bound)
-}
-
-fn prepare(options: &BuildHsa, requests: &[HsaRequest], default_bound: Option<u32>) -> Result<PreparedHsa> {
+pub(crate) fn prepare(options: &BuildHsa, requests: &[HsaRequest], default_bound: Option<u32>) -> Result<PreparedHsa> {
     ensure!(
         std::env::var_os("OUT_DIR").is_none(),
-        "build-hsa must run before the host build, not recursively from build.rs"
+        "amdgpu must run before the host build, not recursively from build.rs"
     );
     parse_gpu(&options.gpu)?;
     ensure!(options.opt_level <= 3, "AMD device optimization level must be 0..=3");
@@ -488,7 +436,7 @@ fn compile(prepared: PreparedHsa) -> Result<Vec<BuiltHsa>> {
     let rustc_version = clumsy_simd::utf8::from_utf8_lossy(&version.stdout).into_owned();
     ensure!(
         rustc_version.contains("nightly") || rustc_version.contains("-dev"),
-        "build-hsa requires nightly rustc with rust-src"
+        "amdgpu requires nightly rustc with rust-src"
     );
     let (plugin, plugin_note) = pass_plugin(
         &directory,
@@ -703,19 +651,19 @@ mod tests {
         #[derive(Parser)]
         struct Cli {
             #[command(flatten)]
-            build: BuildHsa,
+            build: crate::amdgpu::Options,
         }
-        let default = Cli::try_parse_from(["build", "--gpu", "gfx1201"]).unwrap().build;
+        let default = Cli::try_parse_from(["build", "--gfx", "gfx1201"]).unwrap().build;
         assert_eq!(default.opt_level, 3);
         assert_eq!(default.opt_level, BuildHsa::new("Cargo.toml", "gfx1201").opt_level);
         assert_eq!(
-            Cli::try_parse_from(["build", "--gpu", "gfx1201", "--opt-level", "2"])
+            Cli::try_parse_from(["build", "--gfx", "gfx1201", "--opt-level", "2"])
                 .unwrap()
                 .build
                 .opt_level,
             2
         );
-        assert!(Cli::try_parse_from(["build", "--gpu", "gfx1201", "--opt-level", "4"]).is_err());
+        assert!(Cli::try_parse_from(["build", "--gfx", "gfx1201", "--opt-level", "4"]).is_err());
         assert!(!default.line_info);
         assert!(!default.debug_assertions);
         assert_eq!(
@@ -723,14 +671,14 @@ mod tests {
             BuildHsa::new("Cargo.toml", "gfx1201").debug_assertions
         );
         assert!(
-            Cli::try_parse_from(["build", "--gpu", "gfx1201", "--debug-assertions"])
+            Cli::try_parse_from(["build", "--gfx", "gfx1201", "--debug-assertions"])
                 .unwrap()
                 .build
                 .debug_assertions
         );
         assert_eq!(default.line_info, BuildHsa::new("Cargo.toml", "gfx1201").line_info);
         assert!(
-            Cli::try_parse_from(["build", "--gpu", "gfx1201", "--line-info"])
+            Cli::try_parse_from(["build", "--gfx", "gfx1201", "--line-info"])
                 .unwrap()
                 .build
                 .line_info
@@ -739,22 +687,25 @@ mod tests {
         assert_eq!(default.wave, BuildHsa::new("Cargo.toml", "gfx1201").wave);
         assert_eq!(default.wave.lanes(), None);
         assert_eq!(
-            Cli::try_parse_from(["build", "--gpu", "gfx1201", "--wave", "auto"])
+            Cli::try_parse_from(["build", "--gfx", "gfx1201", "--wave", "auto"])
                 .unwrap()
                 .build
                 .wave,
             Wave::Auto
         );
-        assert_eq!(default.plugin, Plugin::Off);
-        assert_eq!(default.plugin, BuildHsa::new("Cargo.toml", "gfx1201").plugin);
+        assert_eq!(default.plugin, None);
         assert_eq!(
-            Cli::try_parse_from(["build", "--gpu", "gfx1201", "--plugin", "require"])
+            default.plugin.unwrap_or(Plugin::Off),
+            BuildHsa::new("Cargo.toml", "gfx1201").plugin
+        );
+        assert_eq!(
+            Cli::try_parse_from(["build", "--gfx", "gfx1201", "--plugin", "require"])
                 .unwrap()
                 .build
                 .plugin,
-            Plugin::Require
+            Some(Plugin::Require)
         );
-        assert!(Cli::try_parse_from(["build", "--gpu", "gfx1201", "--plugin", "auto"]).is_err());
+        assert!(Cli::try_parse_from(["build", "--gfx", "gfx1201", "--plugin", "auto"]).is_err());
         for (arg, wave, lanes, features, cfg) in [
             (
                 "32",
@@ -771,7 +722,7 @@ mod tests {
                 "--cfg=clumsy_amdgpu_wave=\"64\"",
             ),
         ] {
-            let explicit = Cli::try_parse_from(["build", "--gpu", "gfx1201", "--wave", arg])
+            let explicit = Cli::try_parse_from(["build", "--gfx", "gfx1201", "--wave", arg])
                 .unwrap()
                 .build;
             assert_eq!(explicit.wave, wave);
@@ -786,7 +737,7 @@ mod tests {
             );
         }
         assert!(wave_rustflags(16).is_err());
-        assert!(Cli::try_parse_from(["build", "--gpu", "gfx1201", "--wave", "16"]).is_err());
+        assert!(Cli::try_parse_from(["build", "--gfx", "gfx1201", "--wave", "16"]).is_err());
     }
     #[test]
     fn package_leaf_flags_preserve_bounds_and_unroll_when_the_plugin_is_off() {

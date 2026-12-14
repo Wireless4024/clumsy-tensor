@@ -8,18 +8,8 @@ use anyhow::{
     ensure,
 };
 use clap::Args;
-use clumsy_kernels_artifact::{
-    ImageStore,
-    SHADER_PROFILE,
-    spirv::{
-        self,
-        BuildSpirv,
-        Int64Policy,
-    },
-};
 use serde_json::Value;
 use std::{
-    fs,
     path::{
         Path,
         PathBuf,
@@ -28,28 +18,14 @@ use std::{
 };
 
 #[derive(Args, Debug, Clone)]
+#[group(id = "WorkspaceSpirv")]
 pub struct Options {
-    /// U64/I64 representation, independent of native floating-point and subgroup support.
-    #[arg(long, value_enum, default_value = "software")]
-    int64: Int64Policy,
-    /// Compress shader archives at zstd level 22 with a long window of 27.
-    #[arg(long)]
-    distribution: bool,
-    /// Image directory to publish into; defaults to the workspace image store.
-    #[arg(long)]
-    store: Option<PathBuf>,
-    #[arg(long)]
-    toolchain: Option<String>,
-    #[arg(long)]
-    locked: bool,
-    #[arg(long)]
-    offline: bool,
-    /// Shader entries lowered at once, divided between the families and
-    /// rounded up for each; defaults to the available parallelism.
-    #[arg(long)]
-    jobs: Option<usize>,
+    #[command(flatten)]
+    build: clumsy_kernels_artifact::shader_build::Options,
+    /// Built-in families; defaults to the complete catalogue without explicit modules.
+    #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "module")]
+    family: Vec<Family>,
 }
-
 /// One family donor. Entry eligibility and workgroups come from generated
 /// source registrations, including for families without shader metadata.
 struct Selection {
@@ -78,10 +54,10 @@ fn selections(root: &Path, options: &Options) -> Result<Vec<Selection>> {
     cargo
         .current_dir(root)
         .args(["-Zbindeps", "metadata", "--no-deps", "--format-version=1"]);
-    if options.locked {
+    if options.build.build.locked {
         cargo.arg("--locked");
     }
-    if options.offline {
+    if options.build.build.offline {
         cargo.arg("--offline");
     }
     let output = cargo.output().context("run cargo metadata for shader entries")?;
@@ -95,7 +71,12 @@ fn selections(root: &Path, options: &Options) -> Result<Vec<Selection>> {
         .as_array()
         .context("Cargo metadata has no packages")?;
     let mut selections = Vec::new();
-    for &family in Family::ALL {
+    let families = if options.family.is_empty() {
+        Family::ALL
+    } else {
+        &options.family
+    };
+    for &family in families {
         let name = family.package();
         let package = packages
             .iter()
@@ -115,83 +96,54 @@ fn selections(root: &Path, options: &Options) -> Result<Vec<Selection>> {
     Ok(selections)
 }
 
-/// Discover and build every family concurrently, each in its own target
-/// directory, then publish each module's archives and receipt.
 pub fn build(root: &Path, options: Options) -> Result<()> {
-    let store = options
-        .store
-        .clone()
-        .map(ImageStore::new)
-        .unwrap_or_else(|| ImageStore::workspace(root, false));
-    fs::create_dir_all(store.directory())?;
-    let selections = selections(root, &options)?;
-    // The families run side by side, so they share the entry jobs.
-    let jobs = options
-        .jobs
-        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
-        .unwrap_or(1)
-        .div_ceil(selections.len());
-    let built = std::thread::scope(|scope| {
-        let builds: Vec<_> = selections
-            .iter()
-            .map(|selection| {
-                let name = selection.family.name();
-                let request = BuildSpirv {
-                    int64: options.int64,
-                    manifest_path: selection.manifest.clone(),
-                    package: None,
-                    entry: Vec::new(),
-                    workgroup_size: vec![64, 1, 1],
-                    entry_workgroup_size: Vec::new(),
-                    out_dir: root.join("target/kernels/spirv").join(name).join("out"),
-                    target_dir: Some(root.join("target/kernels/spirv").join(name)),
-                    toolchain: options.toolchain.clone(),
-                    features: selection.features.clone(),
-                    locked: options.locked,
-                    offline: options.offline,
-                    jobs: Some(jobs),
-                    name: None,
-                };
-                scope.spawn(move || spirv::build(&request).with_context(|| format!("build {name} shaders")))
-            })
-            .collect();
-        builds
-            .into_iter()
-            .map(|build| build.join().expect("shader build thread panicked"))
-            .collect::<Vec<_>>()
-    });
-    let failures: Vec<_> = built
-        .iter()
-        .filter_map(|result| result.as_ref().err().map(|error| format!("{error:#}")))
-        .collect();
-    ensure!(
-        failures.is_empty(),
-        "shader publication refused:\n{}",
-        failures.join("\n")
-    );
-    let built = built.into_iter().collect::<Result<Vec<_>>>()?;
-    for (selection, entries) in selections.iter().zip(&built) {
-        if entries.is_empty() {
-            if store.withdraw_shaders(selection.family.name(), SHADER_PROFILE)? {
-                eprintln!("SPIRV_STORE_WITHDRAWN {}", selection.family.name());
-            }
-            continue;
-        }
-        let compression = if options.distribution {
-            clumsy_kernels_artifact::archive::Compression::Distribution
-        } else {
-            clumsy_kernels_artifact::archive::Compression::Development
-        };
-        let stored = store.publish_shaders(selection.family.name(), SHADER_PROFILE, entries, compression)?;
-        eprintln!("SPIRV_STORE_PASS {} ({} entries)", stored.path.display(), entries.len());
+    let common = &options.build;
+    let config = &common.build;
+    if !common.module.is_empty() || config.manifest_path.is_some() || config.package.is_some() {
+        ensure!(
+            options.family.is_empty(),
+            "--family cannot be combined with an explicit manifest or package"
+        );
+        return clumsy_kernels_artifact::shader_build::build(root, options.build);
     }
-    Ok(())
+    ensure!(
+        config.name.is_none(),
+        "--name requires an explicit --manifest-path; families keep their module names"
+    );
+    let selected = selections(root, &options)?;
+    let requests = selected
+        .into_iter()
+        .map(|selection| {
+            let name = selection.family.name();
+            let mut build = config.clone();
+            build.manifest_path = Some(selection.manifest);
+            build.features.extend(selection.features);
+            let directory = config
+                .target_dir
+                .clone()
+                .unwrap_or_else(|| root.join("target/kernels/spirv"))
+                .join(name);
+            build.out_dir = Some(
+                config
+                    .out_dir
+                    .as_ref()
+                    .map(|base| base.join(name))
+                    .unwrap_or_else(|| directory.join("out")),
+            );
+            build.target_dir = Some(directory);
+            clumsy_kernels_artifact::shader_build::Request {
+                name: name.into(),
+                build,
+            }
+        })
+        .collect();
+    clumsy_kernels_artifact::shader_build::build_requests(root, common, requests)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+    use clumsy_kernels_artifact::spirv::Int64Policy;
 
     #[test]
     fn shader_cli_uses_the_shared_int64_policy() {
@@ -201,12 +153,17 @@ mod tests {
             options: Options,
         }
         assert_eq!(
-            Cli::try_parse_from(["spirv"]).unwrap().options.int64,
+            Cli::try_parse_from(["spirv"]).unwrap().options.build.build.int64,
             Int64Policy::Software
         );
         for (value, expected) in [("software", Int64Policy::Software), ("native", Int64Policy::Native)] {
             assert_eq!(
-                Cli::try_parse_from(["spirv", "--int64", value]).unwrap().options.int64,
+                Cli::try_parse_from(["spirv", "--int64", value])
+                    .unwrap()
+                    .options
+                    .build
+                    .build
+                    .int64,
                 expected
             );
         }

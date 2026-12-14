@@ -158,7 +158,7 @@ It is WGSL on every adapter, so WGPU still translates that one shader.
 
 An external module packages its own archives the same way: its build script
 calls `clumsy_kernels_artifact::ModuleBuilder::shaders` on what
-`build-spirv --name <module>` published, and `clumsy_kernels::include_module!` yields the WGPU variant. That
+`spirv --name <module>` published, and `clumsy_kernels::include_module!` yields the WGPU variant. That
 variant is built by `unsafe Variant::with_shaders`, whose entry table gives
 each entry's one-dimensional workgroup width, one writable flag per view and,
 for each of its records, what the SPIR-V declares (version, capabilities,
@@ -226,15 +226,13 @@ Shared-device admission in `wait` mode also uses a synchronous file lock during
 opening. These cold-path limits are separate from cooperative GPU completion.
 GPU/runtime errors propagate instead of selecting another provider.
 
-## Shared GPU admission and validation
+## Development GPU coordination and validation
 
 This crate uses the same `DeviceReservation::from_env` facility as native drivers,
-acquired before adapter enumeration. `CLUMSY_DEVICE_LOCK=wait` waits for admission;
-`fail` rejects contention; unset or `off` disables it. On Unix its default key is
-`/tmp/clumsy-wgpu-<ordinal>.lock`. When another API uses the same physical GPU,
-select the same absolute `CLUMSY_DEVICE_LOCK_PATH` for both APIs. For example, a
-WGPU adapter corresponding to CUDA device zero can share
-`CLUMSY_DEVICE_LOCK_PATH=/tmp/clumsy-cuda-0.lock`.
+acquired before adapter enumeration. This is optional coordination for development
+jobs sharing a machine, defaults to off, and stays off for normal workloads.
+See [development device locks](../docs/src/getting-started/environment.md#queue-gpu-jobs-across-checkouts)
+for configuration, physical-card mapping and multi-card limits.
 
 CPU unit gates check the bind group layout built from a declaration, the
 SPIR-V module check, the built-in byte copy's workgroup width and view origin

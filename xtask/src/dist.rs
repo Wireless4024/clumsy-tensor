@@ -72,7 +72,7 @@ pub struct Options {
     #[arg(long, default_value = "89")]
     cuda_sm: u32,
     /// PTX ISA accepted by the selected compiler and CUDA toolkit.
-    #[arg(long, default_value = "8.8", value_parser = crate::parse_ptx)]
+    #[arg(long, default_value = "8.8", value_parser = clumsy_kernels_artifact::cuda_config::parse_ptx)]
     cuda_ptx: String,
     /// Exact AMD processor to build and embed.
     #[arg(long, default_value = "gfx1201", value_parser = clumsy_kernels_artifact::hsa::parse_gpu)]
@@ -275,7 +275,7 @@ fn device_images(root: &Path, options: &Options, directory: &Path, cargo: &mut C
         let advertised = capture(
             Command::new(tool("RUSTC", "rustc")).current_dir(root).args([
                 "--target",
-                crate::TARGET,
+                clumsy_kernels_artifact::cuda::TARGET,
                 "--print",
                 "target-features",
             ]),
@@ -407,7 +407,8 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
             let header = PtxHeader::parse(&module)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| path.display().to_string())?;
-            crate::ensure_ptx_level(&header, &options.cuda_ptx).with_context(|| path.display().to_string())?;
+            clumsy_kernels_artifact::cuda::ensure_ptx_level(&header, &options.cuda_ptx)
+                .with_context(|| path.display().to_string())?;
         }
     }
     let mut metadata = Command::new(tool("CARGO", "cargo"));

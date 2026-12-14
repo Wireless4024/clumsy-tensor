@@ -25,8 +25,8 @@ cargo install --path clumsy-kernels/artifact --features cli --locked
 cd tools/downstream-kernel-example
 clumsy-kernels-artifact print-config --sm 89 --ptx 8.8 > .cargo/config.toml
 cargo run -- cpu
-clumsy-kernels-artifact build-hsa --manifest-path kernels/Cargo.toml \
-    --gpu gfx1201 --out-dir artifacts
+clumsy-kernels-artifact amdgpu --manifest-path kernels/Cargo.toml \
+    --gfx gfx1201 --out-dir artifacts
 cargo run --features hip -- hip
 cargo run --features cuda -- cuda
 ```
@@ -52,10 +52,23 @@ The CUDA run also launches `write_value(u32, device pointer)` from a separate
 PTX module and reads the written word back. See `src/explicit.rs` for the
 typed parameter list and `kernels/write_value.ptx` for the device signature.
 
-To export standalone CUDA cubins instead of embedding PTX through Cargo, pass
-`--module "external=$PWD/tools/downstream-kernel-example/kernels"` to `cargo xtask cuda`
-from the Clumsy root. The [mixed CUDA build example](../../docs/src/kernels/build-configuration.md#selecting-device-kernels-for-iteration)
-builds this crate, `write_value.ptx` and a built-in family in one command.
+To export standalone CUDA cubins, run the installed builder from this directory:
+
+```sh
+clumsy-kernels-artifact cuda --module external=./kernels \
+  --module explicit=./kernels/write_value.ptx --sm 89 --ptx 8.8 --release --locked
+```
+
+Both modules start together. Working PTX/cubins and logs are under this caller's
+`target/kernels/downstream/`; loader-shaped images and receipts go to
+`target/kernels/images`, or `--out-dir`. The scheduler source is packaged with
+the CLI. `--no-scheduler-overrides` selects the stock-linker path. This command
+does not change the host's Cargo artifact dependency: the CUDA host example
+above still embeds PTX through that dependency.
+The [mixed workspace example](../../docs/src/kernels/build-configuration.md#selecting-device-kernels-for-iteration)
+uses the same builder through `cargo xtask cuda`, adding a built-in family.
+Install with `--features spirv` to also use `clumsy-kernels-artifact spirv` for
+shader-compatible kernels; see the [author tool](../../clumsy-kernels/artifact/README.md#build-spir-v-and-wgsl).
 
 `build.rs` packages the modules using `ModuleBuilder`; `include_module!` builds
 direct descriptors held in `LazyLock`s, with images and entry metadata separated
@@ -70,9 +83,11 @@ No generated images, lockfile, or benchmark output belongs in the example source
 The library target is deliberately named `independent_kernel`, differently from
 its `external-kernel` package, to exercise metadata-based artifact selection.
 The kernel's `[package.metadata.clumsy.image]` table names the module `external`.
-A manual qualification copied these sources outside the Clumsy checkout, changed
-only the dependency paths, and ran CPU/CUDA/HIP there. The artifact CLI was also
-installed from an unpacked `.crate` archive independently of the repository.
+For an isolated build, matching unpacked `.crate` snapshots can supply the
+dependency overrides instead of checkout paths. Install the artifact package
+with its `cli` feature into a separate Cargo prefix, and run its executable from
+the extension project. Neither CUDA nor AMDGPU compilation reads the original
+checkout; the caller owns its outputs and dependency configuration.
 
 The original `downstream-kernel-example` binary remains the minimal packaging
 and raw-buffer control. The separate `tensor_vjp` binary demonstrates the public
@@ -128,7 +143,7 @@ CARGO_TARGET_DIR="$PWD/target" cargo run --locked --offline \
 
 Use `hip` instead of `cuda` in the final arguments for HIP. The AMD external image
 must first be built using the earlier author-side command; from the repository it
-can also be built through `cargo run -p clumsy-kernels-artifact --features cli -- build-hsa`.
+can also be built through `cargo run -p clumsy-kernels-artifact --features cli -- amdgpu`.
 The example accepts only data-service images in this runtime directory. New contexts
 select exact matching native targets; this is not automatic architecture conversion.
 

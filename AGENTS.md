@@ -69,11 +69,13 @@ Its Planned list is public intent. The working queue stays in the ignored task f
 
 ## Numerical parity and available hardware
 
-When multiple checkouts share a GPU, run Clumsy jobs with `CLUMSY_DEVICE_LOCK=wait`.
+For development checks and timing runs sharing GPUs on one machine, run Clumsy
+jobs with `CLUMSY_DEVICE_LOCK=wait`. This coordinates development jobs; normal
+workloads leave the optional lock off.
 Submit checks immediately in the background, even if the GPU is busy, and retain the task/log handle.
 Compilation can proceed before device creation waits on the [shared device lock](docs/src/getting-started/environment.md#queue-gpu-jobs-across-checkouts).
 Do not poll for idle hardware before submitting cooperating jobs.
-If a running workload or handoff names a custom lock, set `CLUMSY_DEVICE_LOCK_PATH` to that same absolute path. Use `fail` only when an immediate busy error is requested.
+If another participating development job or handoff names a custom lock, set `CLUMSY_DEVICE_LOCK_PATH` to that same absolute path. Use `fail` only when an immediate busy error is requested.
 For external tools, hold the same file lock around the command. Never lock both launcher and child.
 When jobs cannot coordinate by lock, run correctness checks below 90% utilization. In either case allow enough free VRAM and report benchmark contention from nonparticipating workloads.
 

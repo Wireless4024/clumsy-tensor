@@ -302,7 +302,7 @@ fn main() {
             let flags = CodegenFlags::from_encoded(&encoded);
             assert!(
                 flags.linker_plugin_lto(),
-                "HIP alloc/vendor-math requires device linker LTO; use cargo xtask amdgpu or build-hsa"
+                "HIP alloc/vendor-math requires device linker LTO; use cargo xtask amdgpu or amdgpu"
             );
             let gpu = flags
                 .amdgpu_cpu()

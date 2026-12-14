@@ -44,11 +44,9 @@ Both forms also support `Device::dynamic("wgpu", "adapter=0")?`. Reuse or clone
 the initialized owner for tensors that share work. A second initialization is a
 different execution owner even when it selects the same adapter.
 
-WGPU adapter indices need not match CUDA/HIP ordinals. For cooperating jobs on
-the same card, use `CLUMSY_DEVICE_LOCK=wait` and set `CLUMSY_DEVICE_LOCK_PATH` to
-the same absolute lock file used by the other backend. The provider reserves
-before driver initialization and retains admission until queued work is drained.
-See [shared GPU admission](../getting-started/environment.md#queue-gpu-jobs-across-checkouts).
+WGPU adapter indices need not match CUDA/HIP ordinals. Development jobs sharing
+a machine can use the optional [device lock](../getting-started/environment.md#queue-gpu-jobs-across-checkouts),
+with an agreed file for the physical card. Normal workloads leave it off.
 
 ### Device limits
 
@@ -83,8 +81,9 @@ DYLD_LIBRARY_PATH=/path/to/moltenvk CLUMSY_DEVICE='wgpu(adapter=0)' ./wgpu-backe
 The provider neither ships nor installs MoltenVK, and has no selector that
 keeps Metal while MoltenVK is on that path. The adapter ordinal, and so the
 default lock key, counts Vulkan adapters in a process that finds a Vulkan 1.2
-or newer MoltenVK and Metal ones in a process that does not. On a Mac with more than one GPU, give
-cooperating jobs the same `CLUMSY_DEVICE_LOCK_PATH` or the same library path. Both routes are qualified only
+or newer MoltenVK and Metal ones in a process that does not. Development jobs
+using the optional lock must agree on the physical-card mapping across these APIs.
+Both routes are qualified only
 through binaries that
 [Cross-compiling](../getting-started/cross-compiling.md#macos) builds on Linux,
 after `cargo xtask spirv` has built the shader entries there.

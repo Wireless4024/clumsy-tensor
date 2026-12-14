@@ -90,8 +90,10 @@ static MODULE: std::sync::LazyLock<clumsy_kernels::Module> =
 ```
 
 The helper packages images and reflects their ABI together; it never recursively
-builds Cargo or probes a GPU. The installable `clumsy-kernels-artifact build-hsa`
-command builds an explicit external Rust package before its host build.
+builds Cargo or probes a GPU. The installable `clumsy-kernels-artifact` command
+builds external Rust packages through `cuda`, `amdgpu` and feature-enabled
+`spirv` before the host build. Repository `cargo xtask` shares those builders
+and adds family selection and workspace defaults.
 See [artifact/README.md](artifact/README.md) and the independent
 [example](../tools/downstream-kernel-example/README.md).
 

@@ -74,7 +74,7 @@ class NativeLinkerTests(unittest.TestCase):
         cls.child = cls.root / ('child' + SUFFIX)
         source = cls.root / 'child.rs'
         source.write_text(CHILD)
-        for src, output in [(ROOT / 'tools/nvptx-linker.rs', cls.wrapper), (source, cls.child)]:
+        for src, output in [(ROOT / 'clumsy-kernels/artifact/src/nvptx_linker/driver.rs', cls.wrapper), (source, cls.child)]:
             subprocess.run([compiler, '--edition=2024', str(src), '-o', str(output)], cwd=ROOT, check=True)
 
     def setUp(self):
