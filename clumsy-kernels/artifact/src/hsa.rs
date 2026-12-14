@@ -63,7 +63,7 @@ pub struct BuildHsa {
     pub manifest_path: PathBuf,
     /// Package name, required when the manifest does not identify one package.
     pub package: Option<String>,
-    /// Exact gfx processors separated by semicolons, commas or spaces. --gfx overrides the environment.
+    /// Exact gfx processor for this compilation.
     pub gpu: String,
     /// Native wave width and default cooperative extent. auto probes the selected compiler and GPU target.
     pub wave: Wave,

@@ -80,7 +80,8 @@ pub struct Options {
     /// LLVM support fails early. Defaults to off outside the workspace frontend.
     #[arg(long, value_enum)]
     pub plugin: Option<Plugin>,
-    /// Lower NoAlias loads when the LLVM plugin is enabled; off by default.
+    /// Lower NoAlias loads with the LLVM plugin. Defaults to off in the installed
+    /// command; xtask enables it unless --plugin off is selected.
     #[arg(long, num_args=0..=1, default_missing_value="true")]
     pub noalias: Option<bool>,
     /// Largest workgroup an unmarked entry of the package launches, declared to LLVM by

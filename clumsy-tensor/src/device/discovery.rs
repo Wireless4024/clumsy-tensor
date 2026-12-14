@@ -208,7 +208,11 @@ impl Device {
     /// provider names accept opaque parenthesized arguments, passed unchanged.
     /// A semicolon-separated list such as `cuda(0);hip(0);cpu` tries candidates
     /// in order and stops at the first successful open. Semicolons inside
-    /// provider parentheses are not separators. CPU fallback must be explicit;
+    /// balanced provider parentheses are not separators. A value with unmatched
+    /// parentheses stays one selector, preserving opaque provider arguments.
+    /// A top-level semicolon in balanced text selects list syntax, even when
+    /// direct parsing could also treat that text as one provider's arguments.
+    /// CPU fallback must be explicit;
     /// exhaustion reports every attempted candidate and its error chain.
     /// Quote lists in shell assignments. Later loading/execution failures do
     /// not trigger fallback.
@@ -245,25 +249,33 @@ impl FromStr for Device {
 }
 
 fn open_environment_selection(value: &str) -> Result<Device> {
+    // Opaque provider arguments can contain unmatched parentheses. Only balanced
+    // text uses list syntax; otherwise the ordinary opener receives it unchanged.
     let mut depth = 0usize;
-    let mut candidates = value.split(move |character| match character {
-        '(' => {
-            depth += 1;
-            false
+    let mut start = 0;
+    let mut candidates = Vec::new();
+    for (index, character) in value.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                let Some(parent) = depth.checked_sub(1) else {
+                    return open_selection(value, true);
+                };
+                depth = parent;
+            }
+            ';' if depth == 0 => {
+                candidates.push(&value[start..index]);
+                start = index + 1;
+            }
+            _ => {}
         }
-        ')' => {
-            depth = depth.saturating_sub(1);
-            false
-        }
-        ';' => depth == 0,
-        _ => false,
-    });
-    let first = candidates.next().expect("split always yields one candidate");
-    let Some(second) = candidates.next() else {
-        return open_selection(first, true);
-    };
+    }
+    if depth != 0 || candidates.is_empty() {
+        return open_selection(value, true);
+    }
+    candidates.push(&value[start..]);
     let mut failures = String::new();
-    for candidate in [first, second].into_iter().chain(candidates) {
+    for candidate in candidates {
         match open_selection(candidate, true) {
             Ok(device) => return Ok(device),
             Err(error) => {

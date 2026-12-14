@@ -57,9 +57,14 @@ each attempted selector and its failure reason if all fail. CPU is a fallback
 only when `cpu` appears in the list. This is startup selection: later failures
 while loading a model or running operations do not retry another device.
 
-Separate candidates with semicolons outside provider parentheses; nested
-parentheses and semicolons inside provider arguments are passed through. Quote
-the whole value in a shell: an unquoted semicolon separates commands.
+List syntax requires balanced parentheses: separate candidates with semicolons
+outside them. Nested parentheses and semicolons inside a candidate's arguments
+are passed through. A value with unmatched parentheses remains one selector
+and reaches the ordinary parser unchanged, so provider-owned text is not cut
+into partial arguments. In balanced text, a top-level semicolon selects list
+syntax: `name(a);name(b)` means two candidates, even though direct `Device`
+parsing can treat it as one provider with the opaque argument `a);name(b`.
+Quote the whole value in a shell: an unquoted semicolon separates commands.
 
 `CLUMSY_KERNEL_IMAGES=<directory>` additionally supplies prebuilt images
 (`<module>.sm_<N>.cubin`, `<module>.<gfx>.hsaco`) to a selected CUDA or HIP
@@ -107,9 +112,10 @@ packaging; runtime discovery itself does not load those modules. See
 Enable Tensor's `dynamic` feature and link a provider crate with an explicit
 anchor such as `extern crate clumsy_backend_example as _;`. A Cargo dependency
 alone may be removed by the linker. `Device::dynamic(name, arguments)?` opens the
-provider directly; `"name(arguments)".parse::<Device>()?` and `from_env()` pass
-the text inside the outer parentheses unchanged. The provider defines its own
-argument grammar and initialization errors propagate.
+provider directly. `"name(arguments)".parse::<Device>()?` always opens one
+selector; `from_env()` first applies the list syntax above. Each resulting
+provider selection passes the text inside its outer parentheses unchanged.
+The provider defines its own argument grammar and initialization errors propagate.
 
 Built-in selectors resolve before dynamic discovery. Linked provider descriptors
 are constructed once per thread; opening a selected provider initializes a fresh

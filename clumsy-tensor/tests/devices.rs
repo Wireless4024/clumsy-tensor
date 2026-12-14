@@ -174,6 +174,7 @@ fn environment_fallback_is_explicit_and_reports_every_failure() {
 fn environment_fallback_opens_only_through_the_first_success() {
     for (selector, initializations, cpu) in [
         ("example-dynamic;example-dynamic", 1, false),
+        ("example-dynamic();example-dynamic()", 1, false),
         ("example-dynamic(adapter=99);example-dynamic;example-dynamic", 2, false),
         ("cpu;example-dynamic", 0, true),
         ("example-dynamic(adapter=99);cpu;example-dynamic", 1, true),
@@ -205,6 +206,25 @@ fn environment_fallback_opens_only_through_the_first_success() {
         error.contains("unrecognized example arguments: \"adapter=99\""),
         "{error}"
     );
+}
+
+#[test]
+#[cfg(feature = "dynamic")]
+fn environment_keeps_unbalanced_provider_arguments_opaque() {
+    for selector in [
+        "example-dynamic();cpu(0))",
+        "example-dynamic(opaque=);tail=x)",
+        "example-dynamic(opaque=(;tail=x)",
+        "example-dynamic(quoted=\")\";tail=x)",
+        "example-dynamic();cpu)(",
+    ] {
+        let expected = format!("{:#}", selector.parse::<Device>().unwrap_err());
+        let output = child(Some(selector), None);
+        assert_eq!(output.status.code(), Some(23), "{selector}: {output:?}");
+        let error = clumsy_simd::utf8::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(&expected), "{selector}: {error}; expected {expected}");
+        assert!(!error.contains("no requested device could be opened"), "{error}");
+    }
 }
 
 #[test]
