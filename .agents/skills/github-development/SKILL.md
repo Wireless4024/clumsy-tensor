@@ -63,10 +63,10 @@ and verify the result on GitHub. Leave community conversations out of task triag
   blocks the other. Mark A **blocked by** B only if A must wait for B.
   Use a sub-issue for separate ownership or acceptance, not for every commit.
 
-## Optional headless route
+## Headless route
 
-The web UI works too. To inspect active labels and find candidates by area,
-readiness or current work with `gh`:
+An agent has no web UI, so `gh` is its only route; a person can use either.
+To inspect active labels and find candidates by area, readiness or current work:
 
 ```sh
 repo=Wireless4024/clumsy-tensor
@@ -90,6 +90,33 @@ gh api "repos/$repo/issues/$n" \
          type: .type.name, labels: [.labels[].name], milestone: .milestone.title,
          issue_field_values, issue_dependencies_summary}'
 ```
+
+To open an authorized issue, search for an existing one first. Write the body
+under the tracking template's headings (Goal, Scope, Completion criteria,
+Coordination), then create it with its type and labels:
+
+```sh
+gh issue list -R "$repo" --state all --search 'device lock in:title,body'
+url=$(gh issue create -R "$repo" --type Task --title "$title" \
+  --body-file body.md --label topic:docs --label area:runtime)
+n=${url##*/}
+```
+
+`gh` has no flag for Priority or Effort. They are issue fields, set through the
+API by field id and option name. Take the id from any issue that has the field:
+
+```sh
+field=$(gh api "repos/$repo/issues?state=all&per_page=100" --jq \
+  '[.[].issue_field_values[]? | select(.issue_field_name == "Priority")
+    | .issue_field_id] | first')
+printf '{"issue_field_values":[{"field_id":%s,"value":"High"}]}' "$field" |
+  gh api --method POST "repos/$repo/issues/$n/issue-field-values" --input -
+gh api --method PATCH "repos/$repo/issues/$n" -f status='Todo'
+```
+
+`POST` adds a value and keeps the others; `PUT` replaces them all. Priority
+takes Low, Medium or High, and Effort is set the same way. Read the issue back
+with the command above to confirm type, status, labels and fields.
 
 For authorized writes, `gh issue edit "$n" -R "$repo" --add-assignee "$owner"`
 adds an agreed owner without replacing others. Check the resulting status before
