@@ -1,4 +1,4 @@
 interface:
   display_name: "Coordinate Clumsy Development"
-  short_description: "Track issues and integrate reviewed local changes"
-  default_prompt: "Use $github-development to check task ownership and plan local work or a publication PR."
+  short_description: "Triage issues and coordinate reviewed local changes"
+  default_prompt: "Use $github-development to find and classify issues, check ownership or plan a pull request."
