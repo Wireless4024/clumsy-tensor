@@ -96,27 +96,31 @@ under the tracking template's headings (Goal, Scope, Completion criteria,
 Coordination), then create it with its type and labels:
 
 ```sh
-gh issue list -R "$repo" --state all --search 'device lock in:title,body'
+gh issue list -R "$repo" --state all --search "$terms in:title,body"
 url=$(gh issue create -R "$repo" --type Task --title "$title" \
-  --body-file body.md --label topic:docs --label area:runtime)
-n=${url##*/}
+  --body-file "$body" --label topic:docs --label area:runtime) &&
+  n=${url##*/}
 ```
 
 `gh` has no flag for Priority or Effort. They are issue fields, set through the
 API by field id and option name. Take the id from any issue that has the field:
 
 ```sh
-field=$(gh api "repos/$repo/issues?state=all&per_page=100" --jq \
-  '[.[].issue_field_values[]? | select(.issue_field_name == "Priority")
-    | .issue_field_id] | first')
-printf '{"issue_field_values":[{"field_id":%s,"value":"High"}]}' "$field" |
-  gh api --method POST "repos/$repo/issues/$n/issue-field-values" --input -
-gh api --method PATCH "repos/$repo/issues/$n" -f status='Todo'
+field=$(gh api --paginate "repos/$repo/issues?state=all&per_page=100" --jq \
+  '.[].issue_field_values[]? | select(.issue_field_name == "Priority")
+    | .issue_field_id' | head -n1)
+[ -n "$n" ] && [ -n "$field" ] &&
+  printf '{"issue_field_values":[{"field_id":%s,"value":"%s"}]}' \
+    "$field" "$priority" |
+  gh api --method POST "repos/$repo/issues/$n/issue-field-values" --input - &&
+  gh api --method PATCH "repos/$repo/issues/$n" -f status="$status"
 ```
 
-`POST` adds a value and keeps the others; `PUT` replaces them all. Priority
-takes Low, Medium or High, and Effort is set the same way. Read the issue back
-with the command above to confirm type, status, labels and fields.
+`$priority` and `$status` are the agreed values, such as High and Todo. `POST`
+adds a value and keeps the others; `PUT` replaces them all, and an empty array
+clears every value. Priority takes Low, Medium or High, and Effort is set the
+same way. Read the issue back with the command above to confirm type, status,
+labels and fields.
 
 For authorized writes, `gh issue edit "$n" -R "$repo" --add-assignee "$owner"`
 adds an agreed owner without replacing others. Check the resulting status before
