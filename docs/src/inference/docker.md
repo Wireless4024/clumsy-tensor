@@ -5,25 +5,24 @@ settings live in a persistent volume; you select models after opening the browse
 
 ## Choose an image
 
-**Public registry: TODO — fill in the published registry, image name and tag.**
-There is no public image reference supplied by this guide yet. If you have an
-image in your own registry, replace the placeholder before running:
-
-```sh
-CLUMSY_INFERENCE_IMAGE='<registry>/<image>:<tag>'
-docker pull "$CLUMSY_INFERENCE_IMAGE"
-```
-
-Until a published image is available, build locally from the repository root:
+Build locally from the repository root:
 
 ```sh
 docker build -f clumsy-inference/Dockerfile -t clumsy-inference:local .
 CLUMSY_INFERENCE_IMAGE=clumsy-inference:local
 ```
 
-The checked-in image targets Linux x86-64-v3. Its default GPU targets are CUDA
+The Dockerfile targets Linux x86-64-v3. Its default GPU targets are CUDA
 SM 89 / PTX 8.8 and AMD `gfx1201`; see [other GPU targets](#other-gpu-targets)
 before building for different hardware. Weights are downloaded separately.
+
+There is no public image reference yet. If you already have an image in your
+own registry, replace the placeholder and pull it instead of building locally:
+
+```sh
+CLUMSY_INFERENCE_IMAGE='<registry>/<image>:<tag>'
+docker pull "$CLUMSY_INFERENCE_IMAGE"
+```
 
 ## Start one container
 

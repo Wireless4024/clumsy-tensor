@@ -91,21 +91,27 @@ the kernel-image target its driver reports (`sm_89`, `gfx1201`), which is the
 value `cargo xtask cuda --sm` and `cargo xtask amdgpu --gfx` take. A HIP device
 the driver reports as integrated with the host processor is marked `integrated`.
 
+List devices without building or embedding Tensor kernel images:
+
+```sh
+CLUMSY_DEVICE_LIST=1 cargo run -p clumsy-tensor --no-default-features --features cuda,hip --example device
+```
+
+Without `CLUMSY_DEVICE_LIST=1`, the [device example](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/device.rs)
+also adds two tensors. Keep the default `built-in` feature for that operation.
+Before running the HIP example, [prepare the HIP images](../backends/hip.md)
+for the processor reported above.
+
 ```sh
 cargo run -p clumsy-tensor --example device
-CLUMSY_DEVICE_LIST=1 cargo run -p clumsy-tensor --features cuda,hip --example device
 CLUMSY_DEVICE='cuda(0)' cargo run -p clumsy-tensor --features cuda --example device
 CLUMSY_DEVICE='hip(0)' cargo run -p clumsy-tensor --features hip --example device
 CLUMSY_DEVICE='cuda(0);hip(0)' cargo run -p clumsy-tensor --features cuda,hip --example device
 CLUMSY_DEVICE='cuda(0);hip(0);cpu' cargo run -p clumsy-tensor --features cuda,hip --example device
 ```
 
-Source: [device.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/examples/device.rs).
-
-Backend features without `built-in` permit device discovery and custom kernels
-without embedding Tensor family images. Enabling built-ins selects their artifact
-packaging; runtime discovery itself does not load those modules. See
-[HIP](../backends/hip.md) for artifact preparation and support boundaries.
+Backend features without `built-in` also permit custom kernels. Runtime
+discovery itself does not load Tensor family modules.
 
 ## Registered providers
 

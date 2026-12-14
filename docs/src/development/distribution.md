@@ -45,7 +45,19 @@ lists NVIDIA’s contact: <nvidia-compute-license-questions@nvidia.com>.
 
 ## Building with `xtask dist`
 
-The GPU example below uses the vendor toolkits; it is not the portable recipe.
+Build from a clean Git checkout on native `x86_64-unknown-linux-gnu` with GNU
+`tar`, `sha256sum` and `readelf`. Install the pinned toolchain's `rust-docs`
+and `rust-src` components for the runtime notices. The archive builder reads
+workspace metadata offline, which can need dependencies beyond the selected
+binary. Prepare a cold cache from the workspace root while online:
+
+```sh
+rustup component add rust-docs rust-src
+cargo fetch --locked --target x86_64-unknown-linux-gnu
+```
+
+Choose a build below. The GPU example uses the vendor toolkits; it is not
+the portable recipe.
 
 ```sh
 cargo xtask dist inference --cpu-only
@@ -54,8 +66,7 @@ cargo xtask dist inference --features cuda,hip --cuda-sm 89 --hip-gfx gfx1201 \
   --rocm-notices /path/to/matching/rocm-device-libs/LICENSE.TXT --jobs 4
 ```
 
-The initial distribution target is native `x86_64-unknown-linux-gnu`. The default
-CPU baseline is `x86-64-v3`; `--avx512` selects `x86-64-v4`. Both override the
+The default CPU baseline is `x86-64-v3`; `--avx512` selects `x86-64-v4`. Both override the
 checkout's `target-cpu=native` setting without passing host CPU flags to CUDA
 artifact dependencies. The archive name and `build.json` identify the CPU
 requirement. Model downloading and logging are enabled, including in CPU-only
@@ -97,7 +108,9 @@ installation may provide its EULA in `/usr/share/doc/libnvvm-<version>/copyright
 and ROCm may provide `/opt/rocm/share/doc/rocm-device-libs/LICENSE.TXT`. Check that
 these match the selected [SDK roots](../getting-started/environment.md#visibility-and-sdk-roots)
 and any exact `CLUMSY_LIBDEVICE` or `CLUMSY_ROCM_BITCODE` overrides. The archive
-retains the files under `licenses/`.
+retains the files under `licenses/`. The `device_library_notice_inputs` pairs
+in `build.json` give the backend and the path relative to the archive root,
+not the builder's local SDK path.
 Source-package SPDX expressions do not license the linked SDK components.
 
 ## Archive contents and verification
@@ -125,17 +138,20 @@ loading weights is not a generation test. The model needs its tokenizer and chat
 template as well as config and weights. A Hub model ID may replace the local path.
 
 The archive contains `bin/clumsy-inference`, target/build information, ELF
-shared-library requirements, device-library and Rust runtime notices, and complete
-source/notice snapshots of the Cargo-reported build packages, including build-only
-dependencies. This deliberately larger bundle preserves nested and source-header
-notices without a license-scanning service. A few upstream crates omit license
-texts from their published packages; `xtask/dist-licenses.json` records the
-version-specific, pinned upstream supplements. The source snapshots are not a
-standalone rebuildable or publishable workspace.
+shared-library requirements, device-library and Rust runtime notices, and
+source snapshots of the Cargo-reported packages, including build-only dependencies.
+For local packages (including vendored path dependencies), `git ls-files` selects
+the paths and the checkout supplies their contents. Untracked files and ignored
+fixtures stay out. File links such as `LICENSE-MIT` must resolve to tracked files
+in the checkout and are copied as ordinary files. External packages retain their
+source trees, including nested and source-header notices.
 
-Packaging requires GNU `tar`, `sha256sum`, `readelf`, and the selected Rust
-sysroot's runtime copyright/license files and `rust-src`. Recipients do not need
-Rust or LLVM. They do need compatible system libraries and the drivers for their
-selected GPU backends. This is not a static binary, and no vendor host runtime
+A few upstream crates omit license texts from their published packages.
+`xtask/dist-licenses.json` records the version-specific, pinned upstream
+supplements. The source snapshots are not a standalone rebuildable or
+publishable workspace.
+
+Recipients do not need Rust or LLVM. They do need compatible system libraries
+and drivers for their selected GPU backends. This is not a static binary, and no vendor host runtime
 libraries are bundled. Keep the accompanying sources and notices when
 redistributing the archive.

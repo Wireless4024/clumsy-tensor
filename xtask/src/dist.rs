@@ -118,9 +118,61 @@ fn text(output: &[u8]) -> Result<&str> {
     Ok(clumsy_simd::utf8::from_utf8(output)?.trim())
 }
 
-/// Copy complete package inputs, including inline and nested copyright notices.
-/// Flatten file symlinks (notably workspace license links), never traverse a
-/// directory symlink or copy build caches into the distribution.
+/// Cargo builds local packages from the working tree, which can also contain
+/// downloaded weights and generated fixtures. Use the index for membership and
+/// the working tree for contents, including for vendored path dependencies.
+struct Checkout {
+    root: PathBuf,
+    tracked: BTreeSet<PathBuf>,
+}
+
+impl Checkout {
+    fn read(root: &Path) -> Result<Self> {
+        let root = root.canonicalize()?;
+        let files = Command::new("git")
+            .current_dir(&root)
+            .args(["ls-files", "--cached", "-z"])
+            .output()
+            .context("list tracked distribution sources")?;
+        ensure!(files.status.success(), "git ls-files failed: {}", text(&files.stderr)?);
+        let tracked = clumsy_simd::utf8::from_utf8(&files.stdout)?
+            .split_terminator('\0')
+            .map(|name| root.join(name))
+            .collect();
+        Ok(Self { root, tracked })
+    }
+
+    /// Flatten license links, but never use a tracked link to import an
+    /// untracked file or an entire directory.
+    fn copy_file(&self, source: &Path, destination: &Path) -> Result<()> {
+        let target = source
+            .canonicalize()
+            .with_context(|| format!("resolve {}", source.display()))?;
+        ensure!(
+            self.tracked.contains(&target) && target.is_file(),
+            "distribution source must resolve to a tracked file: {}",
+            source.display()
+        );
+        copy_sources(&target, destination)
+    }
+
+    fn copy_package(&self, source: &Path, destination: &Path) -> Result<()> {
+        ensure!(
+            self.tracked.contains(&source.join("Cargo.toml")),
+            "local package is not tracked in this checkout: {}",
+            source.display()
+        );
+        for file in &self.tracked {
+            if let Ok(relative) = file.strip_prefix(source) {
+                self.copy_file(file, &destination.join(relative))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Keep complete external package and toolchain notice trees, including
+/// source headers and nested notices. Never walk a directory symlink.
 fn copy_sources(source: &Path, destination: &Path) -> Result<()> {
     if source.is_file() {
         fs::create_dir_all(destination.parent().context("source destination has no parent")?)?;
@@ -154,13 +206,21 @@ fn has_license(directory: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn retain_package(root: &Path, package: &Value, destination: &Path, supplements: &Value) -> Result<()> {
+fn retain_package(checkout: &Checkout, package: &Value, destination: &Path, supplements: &Value) -> Result<()> {
     let source = Path::new(package["manifest_path"].as_str().context("package manifest missing")?)
         .parent()
         .context("package directory missing")?;
-    copy_sources(source, destination)?;
-    if let Some(file) = package["license_file"].as_str() {
-        fs::copy(source.join(file), destination.join("LICENSE-declared"))?;
+    let license = package["license_file"].as_str().map(|file| source.join(file));
+    if package["source"].is_null() {
+        checkout.copy_package(source, destination)?;
+        if let Some(file) = license {
+            checkout.copy_file(&file, &destination.join("LICENSE-declared"))?;
+        }
+    } else {
+        copy_sources(source, destination)?;
+        if let Some(file) = license {
+            fs::copy(file, destination.join("LICENSE-declared"))?;
+        }
     }
     if !has_license(destination)? {
         let name = package["name"].as_str().context("package name missing")?;
@@ -180,7 +240,10 @@ fn retain_package(root: &Path, package: &Value, destination: &Path, supplements:
         );
         // These exact upstream texts were checked against the canonical Apache
         // text, differing only in whitespace. Profiling permits this OR choice.
-        fs::copy(root.join("LICENSE-APACHE"), destination.join("LICENSE-APACHE"))?;
+        checkout.copy_file(
+            &checkout.root.join("LICENSE-APACHE"),
+            &destination.join("LICENSE-APACHE"),
+        )?;
         fs::write(
             destination.join("UPSTREAM-LICENSE.json"),
             serde_json::to_vec_pretty(supplement)?,
@@ -192,6 +255,17 @@ fn retain_package(root: &Path, package: &Value, destination: &Path, supplements:
         package["name"]
     );
     Ok(())
+}
+
+fn retain_device_notices(bundle: &Path, inputs: &[(&str, &Path)]) -> Result<Value> {
+    fs::create_dir_all(bundle.join("licenses"))?;
+    let mut notices = Vec::new();
+    for (backend, source) in inputs {
+        let relative = format!("licenses/{backend}-device-libraries.txt");
+        fs::copy(source, bundle.join(&relative))?;
+        notices.push(json!([backend, relative]));
+    }
+    Ok(Value::Array(notices))
 }
 
 struct Artifacts {
@@ -333,7 +407,7 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
     ] {
         if backends.contains(&backend) {
             let path = path
-                .as_ref()
+                .as_deref()
                 .with_context(|| format!("{backend} archives require {option}"))?;
             ensure!(
                 path.is_file(),
@@ -448,13 +522,11 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
     let bundle = staging.join(&stem);
     fs::create_dir_all(bundle.join("bin"))?;
     fs::copy(&binary, bundle.join("bin").join(package))?;
+    let checkout = Checkout::read(root)?;
     for file in ["LICENSE-MIT", "LICENSE-APACHE", "Cargo.lock"] {
-        fs::copy(root.join(file), bundle.join(file))?;
+        checkout.copy_file(&root.join(file), &bundle.join(file))?;
     }
-    fs::create_dir_all(bundle.join("licenses"))?;
-    for (backend, path) in &device_notices {
-        fs::copy(path, bundle.join(format!("licenses/{backend}-device-libraries.txt")))?;
-    }
+    let device_notices = retain_device_notices(&bundle, &device_notices)?;
     let supplements: Value = serde_json::from_str(include_str!("../dist-licenses.json"))?;
     let mut inventory = Vec::new();
     for (id, enabled) in compiled {
@@ -465,7 +537,7 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         let name = p["name"].as_str().context("package name missing")?;
         let version = p["version"].as_str().context("package version missing")?;
         let path = format!("sources/{name}-{version}");
-        retain_package(root, p, &bundle.join(&path), &supplements)?;
+        retain_package(&checkout, p, &bundle.join(&path), &supplements)?;
         inventory.push(
             json!({"name":name,"version":version,"license":p["license"],"repository":p["repository"],
             "source":p["source"],"build_feature_union":enabled,"sources_and_notices":path}),
@@ -530,9 +602,9 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         Select --device 'cuda(0)' or 'hip(0)' for a compatible GPU.\n\
         Run: ./bin/clumsy-inference self-test --output NEW-DIRECTORY\n\
         The self-test checks transfers and weight save/load, not GPU arithmetic.\n\n\
-        Keep the license texts and sources with redistributions. sources/ retains the\n\
-        exact build packages and their nested/source-header notices, including a\n\
-        conservative superset of build-only dependencies. File symlinks are flattened.\n\
+        Keep the license texts and sources with redistributions. sources/ includes\n\
+        build-only dependencies and nested notices. Local package snapshots contain\n\
+        Git-tracked files only. File symlinks are flattened.\n\
         These are notice/source snapshots, not independently publishable Cargo packages\n\
         or a promise of a standalone rebuildable workspace. build.json records inputs;\n\
         Cargo.lock is the workspace lockfile and also contains packages not in this build.\n\
@@ -629,19 +701,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn source_snapshot_preserves_inline_notices_and_flattens_license_links() {
+    fn fixture() -> PathBuf {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .join("target")
             .join(format!(
-                "dist-source-test-{}-{}",
+                "dist-test-{}-{}",
                 std::process::id(),
                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
             ));
+        fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn source_snapshot_keeps_tracked_notices_but_not_local_files() {
+        let root = fixture();
         let source = root.join("source");
         fs::create_dir_all(source.join("native")).unwrap();
+        fs::write(source.join("Cargo.toml"), "[package]\nname = 'fixture'\n").unwrap();
+        fs::write(source.join(".gitignore"), "target/\ntests/fixtures/generated/\n").unwrap();
         fs::write(
             source.join("native/source.c"),
             "/* Original inline permission notice */\n",
@@ -652,10 +732,25 @@ mod tests {
         std::os::unix::fs::symlink("../LICENSE", source.join("LICENSE")).unwrap();
         #[cfg(not(unix))]
         fs::copy(root.join("LICENSE"), source.join("LICENSE")).unwrap();
+        for args in [&["init", "--quiet"][..], &["add", "LICENSE", "source"]] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
         fs::create_dir(source.join("target")).unwrap();
         fs::write(source.join("target/not-source"), "build output").unwrap();
+        fs::create_dir_all(source.join("tests/fixtures/generated")).unwrap();
+        fs::write(source.join("tests/fixtures/generated/weights.safetensors"), "ignored").unwrap();
+        fs::write(source.join("native/local notes"), "untracked").unwrap();
+        let checkout = Checkout::read(&root).unwrap();
+        let package = json!({"manifest_path": source.join("Cargo.toml"), "source": null, "license_file": "../LICENSE"});
         let copied = root.join("copied");
-        copy_sources(&source, &copied).unwrap();
+        retain_package(&checkout, &package, &copied, &json!([])).unwrap();
         assert_eq!(
             fs::read(copied.join("native/source.c")).unwrap(),
             fs::read(source.join("native/source.c")).unwrap()
@@ -671,7 +766,53 @@ mod tests {
                 .is_symlink()
         );
         assert!(!copied.join("target").exists());
+        assert!(!copied.join("tests").exists());
+        assert!(!copied.join("native/local notes").exists());
+        assert_eq!(
+            fs::read_to_string(copied.join("LICENSE-declared")).unwrap(),
+            "Original full license\n"
+        );
         assert!(has_license(&copied).unwrap());
+        #[cfg(unix)]
+        {
+            fs::remove_file(source.join("LICENSE")).unwrap();
+            std::os::unix::fs::symlink("native/local notes", source.join("LICENSE")).unwrap();
+            assert!(retain_package(&checkout, &package, &root.join("bad-link"), &json!([])).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn registry_snapshot_retains_nested_notices_outside_the_checkout() {
+        let root = fixture();
+        let source = root.join("registry");
+        fs::create_dir_all(source.join("native")).unwrap();
+        fs::write(source.join("LICENSE"), "License\n").unwrap();
+        fs::write(source.join("native/NOTICE"), "Native notice\n").unwrap();
+        let checkout = Checkout {
+            root: root.join("checkout"),
+            tracked: BTreeSet::new(),
+        };
+        let package = json!({"manifest_path": source.join("Cargo.toml"), "source": "registry+https://example.org"});
+        let copied = root.join("copied");
+        retain_package(&checkout, &package, &copied, &json!([])).unwrap();
+        assert_eq!(
+            fs::read_to_string(copied.join("native/NOTICE")).unwrap(),
+            "Native notice\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn notice_metadata_locates_the_bundled_copy() {
+        let root = fixture();
+        let bundle = root.join("bundle");
+        let input = root.join("local-sdk-notice.txt");
+        fs::write(&input, "Device license\n").unwrap();
+        let notices = retain_device_notices(&bundle, &[("cuda", &input)]).unwrap();
+        assert_eq!(notices, json!([["cuda", "licenses/cuda-device-libraries.txt"]]));
+        let archived = bundle.join(notices[0][1].as_str().unwrap());
+        assert_eq!(fs::read(archived).unwrap(), fs::read(input).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 

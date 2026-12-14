@@ -34,7 +34,7 @@ the linked guides contain the backend-specific commands and support limits.
 | Goal | What to install | Next step |
 | --- | --- | --- |
 | Regular development in a local devcontainer | A container engine and a Dev Containers-compatible editor; host GPU drivers and device access when running on a GPU | [Development containers](devcontainers.md) |
-| CPU tensors, NN or inference on Linux | Git, a host C/C++ compiler and linker, system headers, CA certificates, and the pinned Rust nightly | [Host tools and source](#host-tools-and-source), then [CPU](#cpu) or [Inference CLI](#inference-cli) |
+| CPU tensors, NN or inference on Linux | Git, a host C/C++ compiler and linker, system headers, CA certificates, and the pinned Rust nightly. Default inference builds also need CMake 3.16 or newer. | [Host tools and source](#host-tools-and-source), then [CPU](#cpu) or [Inference CLI](#inference-cli) |
 | Build CUDA kernels on Linux | CPU tools, the LLVM 23 development SDK, Rust GPU components, and a CUDA toolkit with a compatible `ptxas` | [LLVM host setup](#llvm-23-build-host), then [native example prerequisites](scientific-examples.md#native-build-prerequisites) and [CUDA](../backends/cuda.md) |
 | Build HIP kernels on Linux | CPU tools, the LLVM 23 development SDK and Clang, Rust GPU components, and ROCm including OCML/OCKL bitcode | [LLVM host setup](#llvm-23-build-host), then [native example prerequisites](scientific-examples.md#native-build-prerequisites) and [HIP](../backends/hip.md) |
 | Build SPIR-V/WGSL kernel artifacts on Linux | Pinned nightly with `rust-src` and `llvm-tools`, LLVM 23 development SDK with the SPIR-V backend, a C++ compiler, and SPIR-V Tools | [SPIR-V artifacts](../backends/spirv.md); optional hardware tests also need a Vulkan GPU/driver |
@@ -57,8 +57,11 @@ sudo apt-get update
 sudo apt-get install --no-install-recommends build-essential ca-certificates curl git
 ```
 
-The C/C++ tools also build native dependencies used by the default inference
-CLI. CPU-only use does not require a CUDA/ROCm installation or an LLVM development
+For the default inference CLI, also install `cmake` (`sudo apt-get install cmake`
+on Ubuntu). The [audio decoder](../inference/audio-transcription.md) builds
+bundled libopus. Tensor-only builds do not need this step.
+
+CPU-only use does not require a CUDA/ROCm installation or an LLVM development
 SDK. On baseline x86-64 the target compiler runtime must supply `__truncsfbf2`
 and `__truncdfbf2` for BF16 narrowing; Ubuntu 24.04's GCC 13 `libgcc` does.
 Other Linux distributions need equivalent host packages.

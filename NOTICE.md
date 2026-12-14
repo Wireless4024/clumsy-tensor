@@ -23,11 +23,13 @@ complete dependency closure.
 | `clumsy-kernels-ternary` | [ATen scheduling adaptations](clumsy-kernels/ternary/THIRD_PARTY_NOTICES.md) |
 | `clumsy-kernels-reduce` | [ATen reduction and normalization, and Candle argmin/argmax adaptations](clumsy-kernels/reduce/THIRD_PARTY_NOTICES.md) |
 | `clumsy-kernels-conv` | [ATen pooling/interpolation and Pillow-derived cubic filtering](clumsy-kernels/conv/THIRD_PARTY_NOTICES.md) |
+| `clumsy-kernels-ggml` | [llama.cpp launch tables and vector-product scheduling](clumsy-kernels/ggml/THIRD_PARTY_NOTICES.md) |
 | `clumsy-kernels-nn` | [FlashAttention-2 forward and backward numerical adaptations](clumsy-kernels/nn/THIRD_PARTY_NOTICES.md) |
 | `clumsy-kernels-optim` | [PyTorch AdamW and bitsandbytes codebooks](clumsy-kernels/optim/THIRD_PARTY_NOTICES.md) |
 | `clumsy-tensor` | [PyTorch derivatives, Candle inspiration, decimal methods and higher-order reference tools](clumsy-tensor/THIRD_PARTY_NOTICES.md) |
 | `clumsy-nn` | [Muon adaptation, optimizer and LoRA references](clumsy-nn/THIRD_PARTY_NOTICES.md) |
 | `clumsy-data-loader` | [Optional Parquet dependency notices and runtime datasets](clumsy-data-loader/THIRD_PARTY_NOTICES.md) |
+| `clumsy-gymnasium` | [Gymnasium CartPole and Pendulum adaptations](clumsy-gymnasium/THIRD_PARTY_NOTICES.md) |
 | `clumsy-transformer` | [Hugging Face model adaptations and reference fixtures](clumsy-transformer/THIRD_PARTY_NOTICES.md) |
 | `clumsy-inference` | [Runtime/dashboard dependencies, Pillow/Diffusers image preparation and TorchAudio resampling](clumsy-inference/THIRD_PARTY_NOTICES.md) |
 | `clumsy-simd` | [UTF-8 validation, byte search dependencies, and scalar fallbacks](clumsy-simd/THIRD_PARTY_NOTICES.md) |
@@ -37,6 +39,7 @@ complete dependency closure.
 | `clumsy-gpu-intrinsics` | [LLVM intrinsic definitions, including the LLVM exception](clumsy-gpu-intrinsics/README.md#license-and-attribution) |
 | `clumsy-gpu-driver` | [AMD-derived declarations, vendor API provenance and the optional NVTX implementation](clumsy-gpu-driver/THIRD_PARTY_NOTICES.md) |
 | `vendor/cudaforge` | [CudaForge authorship, declared license and release reference](vendor/cudaforge/THIRD_PARTY_NOTICES.md) |
+| `vendor/dirs-sys` | [Upstream source, local XDG parser changes and retained licenses](vendor/dirs-sys/THIRD_PARTY_NOTICES.md) |
 | `vendor/hf-hub` | [Hugging Face Hub release source, progress-task backport and Apache-2.0 license](vendor/hf-hub/THIRD_PARTY_NOTICES.md) |
 | `vendor/tblgen` | [Vendored TableGen bindings and retained notices](vendor/tblgen/UPSTREAM.json) |
 | `vendor/llvm-bitcode-linker` | [Rust tool source, local changes and retained notices](vendor/llvm-bitcode-linker/UPSTREAM.md) |
@@ -235,8 +238,8 @@ that the referenced project's source was copied.
 
 ### Source package check
 
-Each workspace crate's `LICENSE-MIT` and `LICENSE-APACHE` are relative symlinks
-to the canonical repository texts. Package from a checkout that preserves real
+Workspace crates carry `LICENSE-MIT` and `LICENSE-APACHE` as copies of, or
+relative symlinks to, the canonical texts. Package from a checkout that preserves real
 symlinks. [Cargo packaging](https://doc.rust-lang.org/cargo/commands/cargo-package.html)
 flattens symlinks into ordinary archive files; separately licensed portions keep
 their own notice files.

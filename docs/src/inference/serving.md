@@ -13,7 +13,8 @@ nightly toolchain. Model and backend capabilities remain separate; see
 
 For a first conversation, use
 [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) on CPU with a short
-context. Run from the workspace root:
+context. Run from the workspace root on Linux. On other platforms, omit
+`--stdin` and use the dashboard or HTTP API.
 
 ```sh
 cargo run --locked --release -p clumsy-inference -- \
@@ -871,8 +872,9 @@ GPU. The first build and first assembly can take time; subsequent runs reuse
 unchanged outputs. See [CUDA images and tools](../backends/cuda.md#toolchain-and-images).
 
 A successful build is not a GPU execution qualification. Choose a context and
-lane count that fit the selected device; this slice uses the existing BF16
-weights and KV cache.
+lane count that fit the selected device. With no saved preference, this build
+uses BF16 weights and a Q8_0 KV cache because `ggml` is enabled by default.
+Pass `--kv-format bf16` to use BF16 for the cache as well.
 
 #### HIP image generation
 

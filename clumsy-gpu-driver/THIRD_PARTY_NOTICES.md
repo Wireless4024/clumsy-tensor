@@ -40,6 +40,19 @@ and `src/sys/abi/hipblaslt_functions.rs` were additionally checked against
 [`library/include/hipblaslt/hipblaslt.h` at `rocm-7.2.4`](https://github.com/ROCm/hipBLASLt/blob/rocm-7.2.4/library/include/hipblaslt/hipblaslt.h).
 The retained hipBLASLt MIT notice above covers these curated declarations.
 
+Two dynamically loaded interfaces sit outside `src/sys/abi/`:
+
+- [ROCr topology](src/sys/rocr.rs) uses HSA agent handles, attribute values
+  and query signatures from `hsa/hsa.h` and `hsa/hsa_ext_amd.h`.
+  [DMA-BUF export](src/hip/dma_buf.rs) uses the latter header's export and
+  close signatures.
+- [Profiling](src/profiling.rs) uses the mark and range signatures from the
+  ROCprofiler SDK's `roctx.h`, not the legacy ROCtracer implementation.
+
+These Rust declarations describe the interfaces used by the loader. The HSA
+runtime and ROCprofiler SDK are separate [distribution inputs](../tools/vendor-dependencies.md);
+the HIP header notices above do not cover those libraries.
+
 ## NVIDIA
 
 CUDA driver interface facts were checked against the installed CUDA 13.3
