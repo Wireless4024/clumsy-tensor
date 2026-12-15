@@ -112,16 +112,34 @@ pub(crate) mod phased {
             body(workgroup_id);
         }
     }
+    /// Flatten a nonempty grid of output groups and partitions on a shader.
+    /// The partial allocation bounds the product. All invocations finish a
+    /// partition before reusing its workgroup storage.
+    #[cfg(clumsy_spirv)]
+    #[inline(always)]
+    pub(crate) unsafe fn each_partition(groups: usize, parts: usize, mut body: impl FnMut(usize, usize)) {
+        if groups != 0 {
+            each_shader_workgroup(
+                groups * parts,
+                #[inline(always)]
+                |index| body(index % groups, index / groups),
+            );
+        }
+    }
     /// A capped shader grid owns disjoint residue classes of rows. Exact-row
     /// native callbacks may still be reading shared state at return, so all
     /// workgroup invocations finish that row before its scratch is reused.
     #[cfg(clumsy_spirv)]
     #[inline(always)]
     unsafe fn each_shader_workgroup(rows: usize, mut body: impl FnMut(usize)) {
-        each_strided_workgroup(rows, |row| {
-            body(row);
-            clumsy_compute::workgroup::shared_barrier();
-        });
+        each_strided_workgroup(
+            rows,
+            #[inline(always)]
+            |row| {
+                body(row);
+                clumsy_compute::workgroup::shared_barrier();
+            },
+        );
     }
     #[inline(always)]
     pub(crate) fn each_strided_workgroup(rows: usize, mut body: impl FnMut(usize)) {

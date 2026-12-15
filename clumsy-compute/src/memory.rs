@@ -484,7 +484,7 @@ pub const fn alignment<V: MemoryValue>() -> usize {
     }
 }
 // On AMD the only caller is the debug alignment check in the shared-memory `copy_from`.
-#[cfg(any(not(clumsy_hip), debug_assertions))]
+#[cfg(all(not(clumsy_spirv), any(not(clumsy_hip), debug_assertions)))]
 #[inline(always)]
 fn transaction_width(bytes: usize) -> usize {
     if bytes.is_multiple_of(16) {
@@ -868,7 +868,7 @@ pub trait Memory<T>: MemoryInfo + Copy {
     }
 
     /// Issue an exact copy of `elements` stored T values to a matching typed view.
-    /// CPU, AMD and CUDA without native copy support complete synchronously.
+    /// CPU, shader, AMD and CUDA without native copy support complete synchronously.
     /// Native CUDA copies only issue, not commit/wait. Every backend provides
     /// the same completion API; synchronous backends need no runtime wait.
     /// Use byte views for partial-element tails. Empty copies touch neither backing.
@@ -886,6 +886,8 @@ pub trait Memory<T>: MemoryInfo + Copy {
     /// # Safety
     /// cp_async's obligations apply; only valid_elements source values need exist.
     /// valid_elements <= elements; the complete destination extent is written.
+    /// Shader subword inputs require their complete containing physical words
+    /// to be initialized and readable; destination words need no prior initialization.
     #[inline(always)]
     unsafe fn cp_async_zfill<D: Memory<T> + AsyncCopyTarget<Self>>(
         &self,
@@ -1315,10 +1317,12 @@ cfg_if::cfg_if! {
 /// storage binding's do.
 #[cfg(clumsy_spirv)]
 pub type SharedMemory<T, A = ReadWrite> = Global<T, A>;
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(not(any(clumsy_cuda, clumsy_hip, clumsy_spirv)))]
 mod cpu_copy;
 #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
 mod cpu_scratch;
+#[cfg(any(clumsy_spirv, test))]
+mod spirv_copy;
 #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
 pub use cpu_scratch::CpuScratch;
 mod launch;
@@ -1410,8 +1414,9 @@ pub fn bounded(index: usize, count: usize) -> usize {
 /// are allowed when each complete final access stays inside the declaration.
 /// Different bytes of one word stay independent between invocations.
 /// Alignment queries answer up to four bytes whatever alignment is declared,
-/// and one shader's declarations together stay within 16,384 bytes, each
-/// counted in units of sixteen. `LaunchShared` has no shader form.
+/// and one shader record's declarations together must fit the device's workgroup
+/// storage grant, each counted in units of sixteen bytes.
+/// [`LaunchShared::with_scratch`] can also declare a fixed region under this limit.
 ///
 /// On CPU, declare a stack array in the calling scope and pass its pointer to the
 /// algorithm instead of invoking this macro. Keep the array alive for every use

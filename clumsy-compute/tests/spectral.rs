@@ -6,6 +6,26 @@ use clumsy_compute::{
     },
 };
 
+#[test]
+fn power_unravels_transposed_batches_and_frames() {
+    // Physical order is [frame, batch, bin, component].
+    let src = [3., 4., 5., 12., 8., 15., 7., 24., 0., 2., 0., 3., 0., 4., 0., 5.];
+    let mut output = [0.; 8];
+    // SAFETY: two complete strided complex batches and a disjoint dense result.
+    unsafe {
+        spectral::power(
+            Global::new(src.as_ptr()),
+            Global::new_mut(output.as_mut_ptr()),
+            2,
+            2,
+            2,
+            [4, 2, 8, 1],
+            true,
+        );
+    }
+    assert_eq!(output, [25., 4., 169., 9., 289., 16., 625., 25.]);
+}
+
 fn twiddles(n: usize) -> Vec<f32> {
     (0..n)
         .flat_map(|k| {

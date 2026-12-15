@@ -435,7 +435,8 @@ pub fn admit<const D: usize>(args: &Args) -> Result<u64, LaunchError> {
 macro_rules! entries {($(($name:ident,$d:literal,$dr:literal,$dkr:literal,$sw:literal)),+)=>{paste::paste! {
     $(#[clumsy_compute::kernel(plan)]
     fn [<$name _plan>](args:&Args,_:&(),context:&LaunchContext<'_>)->PlanResult {plan(admit::<$d>(args)?,context,shared_bytes($d,2))}
-    #[clumsy_compute::kernel(launch=[<$name _plan>], admit=admit::<$d>)]
+    #[clumsy_compute::kernel(launch=[<$name _plan>], admit=admit::<$d>,
+                            shader_exclude="FP8 attention backward requires matrix fragments and device F32 atomic add")]
     /// # Safety
     /// Immutable saved forward metadata/payloads, dense encoded dO and dense delta.
     /// Forward splits is one, LSE is final, dQ/dK/dV are disjoint and zero initialized;
@@ -452,7 +453,8 @@ macro_rules! entries {($(($name:ident,$d:literal,$dr:literal,$dkr:literal,$sw:li
     }
     #[clumsy_compute::kernel(plan)]
     fn [<$name _single_plan>](args:&Args,_:&(),context:&LaunchContext<'_>)->PlanResult {plan(admit::<$d>(args)?,context,shared_bytes($d,1))}
-    #[clumsy_compute::kernel(launch=[<$name _single_plan>], admit=admit::<$d>)]
+    #[clumsy_compute::kernel(launch=[<$name _single_plan>], admit=admit::<$d>,
+                            shader_exclude="FP8 attention backward requires matrix fragments and device F32 atomic add")]
     /// # Safety
     /// Same saved payloads, metadata and gradient regions as the two-stage entry.
     /// Four full subgroups and the one-stage shared allocation are required.

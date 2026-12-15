@@ -58,6 +58,7 @@ contract](#binding-and-packet-contract) below:
 | `clumsy_spirv_divrem_i64_u64` | Full-width signed/unsigned division and remainder in software/native records |
 | `clumsy_spirv_copy_u32_unaligned` | Unaligned U32 loads and stores |
 | `clumsy_spirv_copy_storage` | Ordinary 1–16-byte copies through branch-defined selected resource views |
+| `clumsy_spirv_copy_prefix_workgroup` | Exact prefix/zero-fill copies into uninitialized workgroup slots, then peer publication |
 | `clumsy_spirv_private_arrays` | Ordinary byte/half-word constructors and stateful callback order |
 | `clumsy_spirv_butterfly_sum_f32` | Workgroup memory and the workgroup barrier |
 | `clumsy_spirv_relay_u32` | Workgroup reads after a barrier |
@@ -205,6 +206,7 @@ back inputs and metadata to verify that their contents remain unchanged.
 | `clumsy_spirv_relay_u32` | Round count (0–256) |
 | `clumsy_spirv_walk_u32` | Step in the low eight bits, round count (0–256) above them |
 | `clumsy_spirv_copy_storage` | Width in bytes (1–16) in bits 0–4; bit 8 selects binding 1 instead of 0 |
+| `clumsy_spirv_copy_prefix_workgroup` | Valid bytes (0–16) in bits 0–4; advisory prefetch hint in bits 8–9 |
 | `clumsy_spirv_u24_roundtrip` | U32 XOR operand |
 | `clumsy_spirv_private_arrays` | Bytes (zero) or half-words (nonzero) |
 
@@ -224,8 +226,11 @@ The primitive entries deliberately accept a bounded low-32-bit packet:
   Set unused offset fields to zero.
 - The largest admitted origin plus an eight-byte-per-element span fits
   `i32::MAX`, so the shader's 32-bit byte arithmetic never wraps.
-  `clumsy_spirv_copy_storage` limits `len` to `MAX_ELEMENTS / 2` for its
-  sixteen-byte maximum.
+  `clumsy_spirv_copy_storage` and `clumsy_spirv_copy_prefix_workgroup` limit
+  `len` to `MAX_ELEMENTS / 2` for their sixteen-byte maximum. The prefix entry
+  requires 16-byte origins and 64 invocations per workgroup. Launch at least
+  `len.div_ceil(64)` workgroups; each active lane writes the opposite lane's
+  copied prefix and zero suffix, or all zeros when that peer is past `len`.
   `clumsy_spirv_u24_roundtrip` reads consecutive three-byte U24 values,
   XORs their U32 value with packet word four and stores the low 24 bits.
   `clumsy_spirv_private_arrays` reads one U32 seed and writes four U32 results

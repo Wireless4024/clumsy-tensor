@@ -18,7 +18,7 @@ use crate::{
 use core::marker::PhantomData;
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct EncodeArgs<X, B: Block> {
     pub source: Global<X>,
     pub parameters: Global<B::Parameter>,

@@ -42,7 +42,8 @@ and [native MMA benchmarks](https://github.com/Wireless4024/clumsy-tensor/blob/m
 ## Workers and dispatch
 
 - `arithmetic`: storage, decoded operand, accumulator and final conversion policy.
-- `alu`: storage-generic 64x128x16 forward tile, with an 8x4 output fragment
+- `alu`: storage-generic 64x128 forward tile with K16 panels on CPU/CUDA/HIP
+  and K8 panels for FP64 shaders, with an 8x4 output fragment
   per work item, aligned storage transfers, transposed A shared layout, two ordered
   K steps and workgroup-local shared barriers. Arithmetic pairs remain two
   independent adjacent output columns. The FP64 and FP16/FP32 workers, the
@@ -431,8 +432,12 @@ Use `llvm-objdump-23 --disassemble IMAGE.hsaco` for these LLVM 23 GFX1201 artifa
 The ALU entry describes one `LaunchShared<T>` region through
 `matmul::alu::scratch::<T>()`. The device views that region and the checked host
 plan requests the same `end()` byte count. A/B storage remains narrow in shared
-memory. The current 64x128x16 geometry requires 25,088 bytes for FP64, 12,544
-for FP32, 6,400 for FP16/BF16, and 3,328 for FP8 per tiled block.
+memory. The CPU/CUDA/HIP 64x128x16 geometry requires 25,088 bytes for FP64,
+12,544 for FP32, 6,400 for FP16/BF16, and 3,328 for FP8 per tiled block.
+The FP64 shader uses K8 panels and 12,544 bytes. The two-stage F32 overlap
+shader also uses K8 panels and 12,544 bytes, while retaining its complete-K16
+input admission. Both keep their accumulators live across panels and preserve
+the ordered contraction.
 Reference paths for unsupported strides, remaining batch axes or K=0 request
 zero shared scratch.
 
@@ -481,7 +486,7 @@ Every adapter must uphold the worker's alignment and publication/reuse barriers.
 | CPU | Caller-owned 16-byte-aligned stack array passed as a pointer | Uses the worker's compiled element count; the array stays live through the call and requires no `alloc` feature. |
 | CUDA | Launch-sized shared region; actual bytes in `LaunchConfig::dynamic_shared_bytes` | The configured function maximum and device opt-in ceiling are separate. Static plus dynamic bytes must fit; driver overhead also affects occupancy. |
 | HIP/AMDGPU | Launch-sized LDS base plus the dynamic byte count in the module launch | Fixed LDS metadata excludes the additional dispatch allocation. Query the loaded function/device limits. |
-| Shader | A `shared_memory!` declaration of the worker's compiled element count | A shader's workgroup storage is fixed when it is built, and its declarations together stay within 16,384 bytes, which the FP64 tile exceeds. The BF16 tile's [`clumsy_matmul_bf16_f32_inline`](../backends/spirv.md#work-items-and-workgroup-values) is the one shader entry. |
+| Shader | A `shared_memory!` declaration of the worker's compiled element count | FP64 ALU and F32 overlap use K8 panels to fit the [16 KiB default](../backends/spirv.md#workgroup-memory-and-barriers). See [shared execution shader entries](../features/clumsy-kernels.md#shared-execution-shader-builds) for the current surface and capability requirements. |
 
 CUDA allocations above 48 KiB require a dynamic declaration and explicit opt-in.
 `Modules<Cuda>::set_max_dynamic_shared_bytes` sets that function

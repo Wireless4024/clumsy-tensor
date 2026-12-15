@@ -161,14 +161,17 @@ calls `clumsy_kernels_artifact::ModuleBuilder::shaders` on what
 `spirv --name <module>` published, and `clumsy_kernels::include_module!` yields the WGPU variant. That
 variant is built by `unsafe Variant::with_shaders`, whose entry table gives
 each entry's one-dimensional workgroup width, one writable flag per view and,
-for each of its records, what the SPIR-V declares (version, capabilities,
-extensions, execution modes).
+for each record, the SPIR-V version, capabilities, extensions, execution
+modes and `workgroup_bytes`. The latter must count all workgroup variables
+in that record, rounding each up to 16 bytes before adding them.
 The provider builds the bind group layout from that table: the views numbered
-from zero, then a read-only packet. It also decides from the table alone
-which record of an entry its device runs: the first whose capabilities the
-opened features cover and whose float-controls execution modes the Vulkan
-driver reports it honors, read through `ash` because WGPU keeps no such
-property. A record that declares subgroup operations also needs the driver to
+from zero, then a read-only packet. It skips records that exceed the device's
+workgroup storage grant. WGSL needs the storage of the last record, the one
+translated. For SPIR-V the provider selects the first compatible record.
+Its capabilities must fit the enabled features and the Vulkan driver must
+honor its float-controls execution modes. The provider reads those properties
+through `ash` because WGPU does not expose them.
+A record that declares subgroup operations also needs the driver to
 report them for compute shaders. Hardware subgroups must hold whole 32-lane
 logical subgroups, and the device must pass the [order check](src/subgroup_order.rs)
 at the entry's workgroup size.

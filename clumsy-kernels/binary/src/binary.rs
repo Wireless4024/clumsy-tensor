@@ -296,7 +296,7 @@ pub fn map_contiguous<'a, T: MemoryValue, U: MemoryValue, R: MemoryValue>(
 }
 /// Defer the native RawTensor algorithm using host-prepared inline metadata.
 /// # Execution safety
-/// map's IO contract and the returned work's fixed launch geometry apply.
+/// map's IO contract and the target's `InlineSchedule::Tiles2` geometry apply.
 #[inline(always)]
 pub fn map_inline_strided<'a, T: MemoryValue, U: MemoryValue, R: MemoryValue>(
     op: &'a impl BinaryOp<T, R, Output = U>,

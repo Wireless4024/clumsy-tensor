@@ -68,8 +68,9 @@ impl OperandLayout {
 /// Pack consecutive F32 rows without decoding a linear subgroup index into batch and row.
 /// # Safety
 /// `x` holds `rows * k` values; `dst` holds disjoint aligned blocks for `rows * extent`
-/// values, with `extent` padded to a multiple of 512. Native launches use
+/// values, with `extent` padded to a multiple of 512. CUDA/HIP launches use
 /// `workgroup_size = [256, 1, 1]` and `workgroup_count = [extent / 256, rows, 1]`.
+/// A shader workgroup is one logical subgroup and strides over whole rows.
 /// `extent - 1` fits u32.
 #[inline(always)]
 pub unsafe fn pack_vector_rows(
@@ -90,7 +91,7 @@ pub unsafe fn pack_vector_rows(
         let col = execution::workgroup_id_x() * 256 + (execution::local_id_x() & !(DEFAULT_LANES as u32 - 1));
         pack_subgroup(execution::workgroup_id_y() as usize, col);
     } else {
-        for row in 0..rows {
+        for row in (execution::workgroup_id_x() as usize..rows).step_by(execution::num_workgroups_x() as usize) {
             for col in (0..extent).step_by(DEFAULT_LANES) {
                 pack_subgroup(row, col as u32);
             }
@@ -102,6 +103,7 @@ pub unsafe fn pack_vector_rows(
 /// # Safety
 /// Full native subgroups, 1-D grid. Initialized BF16 or F32 rows as indicated; `dst` is disjoint,
 /// aligned to 16 and sized by `layout.bytes`. Fragment K is divisible by 256.
+/// Shaders use one logical subgroup per workgroup for uniform collective loops.
 #[inline(always)]
 pub unsafe fn pack(
     args: &Matmul<impl Memory<u8>, impl Memory<u8>, impl Memory<u8, Access: Writable>, impl Memory<u64>>,
@@ -115,6 +117,9 @@ pub unsafe fn pack(
     let rows = if fragment { args.m.next_multiple_of(8) } else { args.m };
     let width = DEFAULT_LANES * if vector { 1 } else { 4 };
     let chunks = extent.div_ceil(width);
+    if args.n == 0 || args.m == 0 || chunks == 0 {
+        return;
+    }
     let batches = args.len / args.n / args.m;
     let (first, stride) = if cfg!(any(clumsy_cuda, clumsy_hip)) {
         (
@@ -122,13 +127,18 @@ pub unsafe fn pack(
             execution::global_size_x() / DEFAULT_LANES,
         )
     } else {
-        (0, 1)
+        (
+            execution::workgroup_id_x() as usize,
+            execution::num_workgroups_x() as usize,
+        )
     };
     for subgroup in (first..batches * rows * chunks).step_by(stride) {
         let (batch, chunk, row) = if vector {
-            (subgroup / (rows * chunks), subgroup % chunks, subgroup / chunks % rows)
+            let group = subgroup / chunks;
+            (group / rows, subgroup % chunks, group % rows)
         } else {
-            (subgroup / (rows * chunks), subgroup / rows % chunks, subgroup % rows)
+            let group = subgroup / rows;
+            (group / chunks, group % chunks, subgroup % rows)
         };
         let start = chunk * width;
         let left = unsafe { args.offsets(row.min(args.m - 1), 0, batch) }.0;
@@ -213,16 +223,25 @@ pub unsafe fn mmvq<B: VectorWeight, const M: usize, const W: usize, const R: usi
     shared: impl Memory<f32, Access = ReadWrite>,
 ) {
     let weight_tiles = args.n.div_ceil(R);
-    let single_tile_column = args.m == M && args.len == args.n * args.m;
+    let columns = args.m.div_ceil(M);
+    let matrix = args.n * args.m;
+    if weight_tiles == 0 || columns == 0 || matrix == 0 {
+        return;
+    }
+    let single_tile_column = args.m == M && args.len == matrix;
     let tiles = if single_tile_column {
         weight_tiles
     } else {
-        weight_tiles * args.m.div_ceil(M) * (args.len / (args.n * args.m))
+        weight_tiles * columns * (args.len / matrix)
     };
     let (first, stride) = (
         execution::workgroup_id_x() as usize,
         execution::num_workgroups_x() as usize,
     );
+    // Large tile workers can stay out of line, beyond the shader entry's grid guard.
+    if stride == 0 {
+        return;
+    }
     let blocks = args.k / B::ITEMS;
     for tile in (first..tiles).step_by(stride) {
         // One activation tile and one batch need no division or broadcast-axis lookup.
@@ -231,7 +250,6 @@ pub unsafe fn mmvq<B: VectorWeight, const M: usize, const W: usize, const R: usi
             (0, 0, row, args.rhs_offset + row * args.rhs_strides[1])
         } else {
             let group = tile / weight_tiles;
-            let columns = args.m.div_ceil(M);
             let batch = group / columns;
             let column = group % columns * M;
             let row = tile % weight_tiles * R;
@@ -308,7 +326,9 @@ pub unsafe fn mmvq<B: VectorWeight, const M: usize, const W: usize, const R: usi
         subgroups.for_each(
             #[inline(always)]
             |subgroup, sums| {
-                if subgroup == 0 {
+                // Portable shuffles synchronize the entire workgroup. All shader
+                // subgroups must join the butterfly, but only zero owns the sum.
+                if subgroup == 0 || cfg!(clumsy_spirv) {
                     #[rustc_unroll(full)]
                     for j in 0..M {
                         #[rustc_unroll(full)]
@@ -324,7 +344,7 @@ pub unsafe fn mmvq<B: VectorWeight, const M: usize, const W: usize, const R: usi
                             let total =
                                 unsafe { activation::butterfly::<{ DEFAULT_LANES as u32 }, _>(v, |a, b| a + b) };
                             total.for_each(|lane, a| {
-                                if lane as usize == r && row + r < args.n && column + j < args.m {
+                                if subgroup == 0 && lane as usize == r && row + r < args.n && column + j < args.m {
                                     let i = ((batch * args.m + column + j) * args.n) + row + r;
                                     if bf16 {
                                         unsafe { args.output.cast::<BF16>().set(i, BF16::from_f32(a)) }

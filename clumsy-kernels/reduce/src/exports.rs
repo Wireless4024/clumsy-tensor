@@ -31,7 +31,7 @@ use crate::{
 
 macro_rules! entries {
     ($($symbol:ident => $ty:ty),+ $(,)?) => { paste::paste! { $(
-        #[clumsy_compute::kernel(launch = sum::plan)]
+        #[clumsy_compute::kernel(launch = sum::plan, shader_workgroup = [32, 1, 1])]
         /// # Safety
         /// Arguments satisfy sum::map's full extent, layout and alias contract.
         pub unsafe fn [<clumsy_sum_to_ $symbol>](args: ReduceArgs<$ty>) { sum::map(&args); }
@@ -45,7 +45,7 @@ macro_rules! entries {
         /// # Safety
         /// Arguments satisfy full_sum::map's extent, layout and participation contract.
         pub unsafe fn [<clumsy_sum_all_ $symbol _inline>](args: FullSumArgs<$ty, InlineAxes>) { full_sum::map(&args); }
-        #[clumsy_compute::kernel(launch = column_sum::plan)]
+        #[clumsy_compute::kernel(launch = column_sum::plan, shader_workgroup = [512, 1, 1])]
         /// # Safety
         /// Arguments satisfy column_sum::map's extent, layout and participation contract.
         pub unsafe fn [<clumsy_sum_columns_ $symbol>](args: ColumnSumArgs<$ty>) { column_sum::map(&args); }
@@ -53,7 +53,7 @@ macro_rules! entries {
         /// # Safety
         /// Arguments satisfy rows::softmax's dense-row and alias contract.
         pub unsafe fn [<clumsy_softmax_ $symbol>](args: RowArgs<$ty>) { rows::softmax(&args); }
-        #[clumsy_compute::kernel(launch = rows::rms::rms_plan)]
+        #[clumsy_compute::kernel(launch = rows::rms::rms_plan, shader_workgroup = [32, 1, 1])]
         /// # Safety
         /// Arguments satisfy rows::rmsnorm's dense-row, parameter and alias contract.
         pub unsafe fn [<clumsy_rmsnorm_ $symbol>](args: NormArgs<$ty>) { rows::rmsnorm(&args); }
@@ -78,7 +78,7 @@ macro_rules! entries {
 entries!(f32 => f32, f64 => f64);
 macro_rules! square_sum_entries {
     ($($symbol:ident => $ty:ty),+ $(,)?) => {paste::paste! { $(
-        #[clumsy_compute::kernel(launch = crate::sum_squares::plan)]
+        #[clumsy_compute::kernel(launch = crate::sum_squares::plan, shader_workgroup = [full_sum::MAX_WORK_ITEMS as u32, 1, 1])]
         /// # Safety
         /// Arguments satisfy sum_squares::map's data, pass and participation contract.
         pub unsafe fn [<clumsy_sum_squares_f64_ $symbol>](args: crate::arguments::SumSquaresF64Args<$ty>) {
@@ -90,7 +90,7 @@ macro_rules! square_sum_entries {
     )+}};
 }
 square_sum_entries!(f32 => f32, bf16 => clumsy_compute::BF16);
-#[clumsy_compute::kernel(launch = rows::rms::rms_plan)]
+#[clumsy_compute::kernel(launch = rows::rms::rms_plan, shader_workgroup = [32, 1, 1])]
 /// # Safety
 /// Arguments satisfy rows::rmsnorm's dense-row, parameter and alias contract.
 pub unsafe fn clumsy_rmsnorm_bf16(args: NormArgs<clumsy_compute::BF16, f32>) {
@@ -118,44 +118,44 @@ pub unsafe fn clumsy_rmsnorm_f32_workgroup(args: RmsNormArgs<f32>) {
 }
 macro_rules! extreme_entries {
     ($symbol:ident,$ty:ty,$($vector:literal),+) => {paste::paste! { $(
-        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>)]
+        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::values for this output vector width.
         pub unsafe fn [<clumsy_extreme_min_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::values::<$ty,$vector,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>)]
+        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::values for this output vector width.
         pub unsafe fn [<clumsy_extreme_max_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::values::<$ty,$vector,true>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>)]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmin_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,false,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>)]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmax_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,true,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>)]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmin_strict_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,false,true>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>)]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmax_strict_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,true,true>(&args);}
     )+
-        #[clumsy_compute::kernel(launch = extremes::aten::simple_index_plan::<$ty>)]
+        #[clumsy_compute::kernel(launch = extremes::aten::simple_index_plan::<$ty>, shader_workgroup = [1024, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::simple_indices.
         pub unsafe fn [<clumsy_extreme_argmin_simple_ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::simple_indices::<$ty,false,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::simple_index_plan::<$ty>)]
+        #[clumsy_compute::kernel(launch = extremes::aten::simple_index_plan::<$ty>, shader_workgroup = [1024, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::simple_indices.
         pub unsafe fn [<clumsy_extreme_argmax_simple_ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::simple_indices::<$ty,true,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::simple_index_plan::<$ty>)]
+        #[clumsy_compute::kernel(launch = extremes::aten::simple_index_plan::<$ty>, shader_workgroup = [1024, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::simple_indices.
         pub unsafe fn [<clumsy_extreme_argmin_simple_strict_ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::simple_indices::<$ty,false,true>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::simple_index_plan::<$ty>)]
+        #[clumsy_compute::kernel(launch = extremes::aten::simple_index_plan::<$ty>, shader_workgroup = [1024, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::simple_indices.
         pub unsafe fn [<clumsy_extreme_argmax_simple_strict_ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::simple_indices::<$ty,true,true>(&args);}

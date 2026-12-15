@@ -8,7 +8,7 @@ use clumsy_compute::memory::{
 /// elements; output is dense NCL and disjoint. Scalar extents are validated by
 /// PreparedConv1d; raw callers retain the same obligations and native owners.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Conv1dArgs<T> {
     pub source: Global<T>,
     pub weight: Global<T>,
@@ -31,7 +31,7 @@ pub struct Conv1dArgs<T> {
 /// include their logical start offset. Spatial arrays use height then width;
 /// padding_before is top then left. PreparedConv2d validates scalar extents.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Conv2dArgs<T> {
     pub source: Global<T>,
     pub weight: Global<T>,
@@ -55,7 +55,7 @@ pub struct Conv2dArgs<T> {
 /// Origins are applied by callers. Output length includes output_padding and
 /// both cropping sides; padding_left shifts output coordinates into that domain.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ConvTranspose1dArgs<T> {
     pub source: Global<T>,
     pub weight: Global<T>,
@@ -147,7 +147,7 @@ impl ConvValue for clumsy_compute::BF16 {
 /// NCHW output and IOHW weights. Starts are included in pointers, strides are
 /// in elements; resolved extents satisfy PreparedConvTranspose2d's contract.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ConvTranspose2dArgs<T> {
     pub source: Global<T>,
     pub weight: Global<T>,

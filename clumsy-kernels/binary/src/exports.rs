@@ -69,10 +69,9 @@ macro_rules! entry {
             <$op as BinaryOp<$ty,$rhs>>::unswitch(&args.parameter,#[inline(always)] |op| unsafe {crate::binary::map_contiguous(op,&args).execute()});
         }
         #[allow(improper_ctypes_definitions)]
-        #[clumsy_compute::kernel(launch=crate::binary::plan_inline_strided,work=clumsy_compute::raw_tensor::MapWork,selection=$selector,
-            shader_exclude="Tiles2 requires an exact uncapped grid")]
+        #[clumsy_compute::kernel(launch=crate::binary::plan_inline_strided,work=clumsy_compute::raw_tensor::MapWork,selection=$selector)]
         /// # Safety
-        /// binary::map_inline_strided's metadata, IO and fixed geometry contract.
+        /// binary::map_inline_strided's metadata, IO and execution contract.
         pub unsafe fn [<$name _inline_strided>](args:BinaryArgs<$ty,$out,$op,$rhs>) {
             if args.len==0 {return;}
             <$op as BinaryOp<$ty,$rhs>>::unswitch(&args.parameter,#[inline(always)] |op| unsafe {

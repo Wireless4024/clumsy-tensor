@@ -18,7 +18,7 @@ use clumsy_compute::{
 
 /// Packed BF16 heads with one shared row of 32 precomputed cosines and sines.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Rotary64Args {
     pub input: Global<BF16>,
     pub cos: Global<BF16>,
@@ -69,7 +69,7 @@ pub unsafe fn clumsy_rotary64_head256_bf16(args: Rotary64Args) {
 
 /// Full F32 output cotangents and the saved, rounded BF16 factor row.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Rotary64BackwardArgs {
     pub gradient: Global<f32>,
     pub cos: Global<BF16>,

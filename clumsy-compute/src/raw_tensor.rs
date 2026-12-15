@@ -272,10 +272,10 @@ impl<T: MemoryValue, L: Layout, M: Memory<T>> RawTensor<T, L, M> {
     /// Before LazyWork::execute, map2_scalar's memory and shape contracts hold.
     /// Rank is at most six; count and nonempty dimensions fit positive i32.
     /// The supplied planes equal element::prepare_divisor for every active axis.
-    /// Input strides/offsets retain usize width. Native GPU execution uses the
-    /// returned schedule's geometry; fixed tiles require their full coverage
-    /// grid, while grid-stride schedules permit a cap. CPU invokes once per
-    /// share of its launch.
+    /// Input strides/offsets retain usize width. CUDA/HIP use the returned
+    /// schedule's geometry; fixed tiles require their full coverage grid.
+    /// Shaders stride over tiles and permit a cap; the final counter advance
+    /// must fit u32. CPU invokes once per share of its launch.
     #[inline(always)]
     pub fn map2_inline_strided<U: MemoryValue, R: Layout, B: MemoryValue>(
         self,

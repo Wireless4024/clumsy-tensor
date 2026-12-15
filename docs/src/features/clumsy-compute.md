@@ -386,7 +386,7 @@ which trade range for a smaller argument packet and 32-bit index arithmetic.
 | `map2_inline_strided`, `generate_inline_strided` | Rank ≤ 6; element count ≤ `i32::MAX` | `LaunchError::InvalidWork` |
 | Sort and scan | Length ≤ `u32::MAX` | `LaunchError::InvalidWork` |
 | Launch-sized shared memory | End offset ≤ `u32::MAX` | Assertion |
-| SPIR-V | Fewer than 2^31 elements and bytes, 32-bit extents and strides, flat or inline axes whose rank fits their backing planes. Native-address external axis packets have no binding and are rejected; declared `Global` metadata uses ordinary shader bindings | The WGPU provider refuses packets outside the shader representation before dispatch |
+| SPIR-V | Fewer than 2^31 elements and bytes, 32-bit extents and strides. Ordinary `Axes` accepts flat or inline geometry within capacity, never external addresses. `BoundAxes` requires an external read-only binding with an aligned U64 offset and all metadata planes within the byte limit. | The WGPU provider refuses packets outside the shader representation before dispatch |
 
 1. The build setting `clumsy.layout.inline_rank`, 0 to 255, default 6. The
    rank of the kernel axes is fixed at 6.
@@ -426,12 +426,13 @@ shader records.
 | CPU | Compile error: use a stack array | Caller scratch, through `with_scratch` | Nothing: the phases already run in order | 32- and 64-bit; read-modify-write and compare-exchange. A floating add is a compare-exchange loop, and the scope is ignored |
 | CUDA | Shared memory | Shared memory | Thread-block barrier | The same sizes and operations, with a block, device or system scope. A floating add is native |
 | HIP | LDS; needs the AMD compiler plugin | LDS | `s_barrier` between a release and an acquire fence | As CUDA, except that a floating add is a compare-exchange loop |
-| SPIR-V | A workgroup variable of packed U32 words, at most 16,384 bytes in a shader | — | Workgroup barrier; the call must sit in uniform control flow | U32, I32 and F32: load, store and exchange. The integers also have read-modify-write |
+| SPIR-V | Packed U32 words, subject to the [device grant](../backends/wgpu.md#device-limits) per shader record | `with_scratch::<CAP>` only: fixed length `CAP` at offset zero, counted as static storage | Workgroup barrier; the call must sit in uniform control flow | U32, I32 and F32: load, store and exchange. The integers also have read-modify-write |
 
 - `WorkgroupValue` requires complete subgroups, with `W * LANES` at most
   1024. The default width is the selected HIP wave size or 32 elsewhere.
 - One `shared_memory!` declaration is at most `u32::MAX` bytes, aligned to 16
-  by default. In a shader its elements are U8, U16, U32 or F32.
+  by default. Shaders use the same [byte spans](clumsy-kernels.md#shader-storage)
+  as storage bindings.
 - Launch validation rejects a workgroup or a shared-memory size beyond what the
   device reports, with `LaunchError::InvalidGeometry`.
 - Integer atomics have add, subtract, minimum, maximum, and, or, xor and

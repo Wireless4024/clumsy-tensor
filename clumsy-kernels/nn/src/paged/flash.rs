@@ -972,7 +972,8 @@ macro_rules! entry {
     const _: () = EntryShape::<$dim,{$m},$n>::VALID;
     #[clumsy_compute::kernel(plan)]
     fn [<$name _plan>](args:&FlashArgs<$ty,$source>,_:&(),context:&LaunchContext<'_>)->PlanResult {plan(admit_shape::<$dim,{$m},_,_,_>(args)?,context,EntryShape::<$dim,{$m},$n>::SHARED_BYTES)}
-    #[clumsy_compute::kernel(launch=[<$name _plan>], admit=admit_shape::<$dim,{$m},_,_,_>)]
+    #[clumsy_compute::kernel(launch=[<$name _plan>], admit=admit_shape::<$dim,{$m},_,_,_>,
+                            shader_exclude="tiled attention requires the BF16 matrix engine and launch-owned scratch")]
     /// # Safety
     /// The packet's mapped regions are valid and disjoint. Launch four full
     /// subgroups along X as in the launch plan; shared memory covers Q, K and V. An
@@ -1100,12 +1101,13 @@ masked_entries!(32, 64, 128, 256, 512);
 
 /// Split partials are `[split, token, head, dim]` and LSE is `[split, token, head]`.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct CombineArgs<T = f32> {
     pub partial: Global<f32>,
     pub lse: Global<f32>,
     pub output: Global<T, ReadWrite>,
-    /// Optional natural-log LSE for the final combined rows; null in inference.
+    /// Natural-log LSE for the final combined rows. Native inference may pass
+    /// null; a shader always binds and writes `rows` values (zero is a byte origin).
     /// A row whose partials are all negative infinity stores positive infinity,
     /// the final marker of [`FlashArgs::lse`]. Any other negative-infinity
     /// partial adds nothing to the sum, so a row with mass in some splits keeps
@@ -1162,12 +1164,24 @@ fn combine_plan<const BM: usize, const S: usize, const ACC: usize, T>(
         context,
     )
 }
+// A masked split contributes exactly zero. Decode the sentinel before any
+// arithmetic: portable shaders need not preserve infinities through exp or
+// the subtraction of the final +infinity marker for a fully masked row.
+#[inline(always)]
+fn split_weight(value: f32, origin: f32) -> f32 {
+    if value.to_bits() == f32::NEG_INFINITY.to_bits() {
+        0.
+    } else {
+        Exp.scalar(value - origin)
+    }
+}
+
 #[inline(always)]
 // Closure adapters carry explicit inlining for native device lowering.
 #[allow(clippy::redundant_closure)]
 unsafe fn combine<T: MemoryValue, const ROUND: bool, const BM: usize, const S: usize, const ACC: usize>(
     args: CombineArgs<T>,
-    lses: Scratch<f32>,
+    lses: impl Memory<f32, Access = ReadWrite>,
 ) where
     BF16: CastImpl<T>,
     f32: CastImpl<T>,
@@ -1258,9 +1272,9 @@ unsafe fn combine<T: MemoryValue, const ROUND: bool, const BM: usize, const S: u
                     maximum,
                     #[inline(always)]
                     |values, max| {
-                        let mut sum = Exp.scalar(values[0] - max);
+                        let mut sum = split_weight(values[0], max);
                         for &value in &values[1..per_work_item] {
-                            sum += Exp.scalar(value - max);
+                            sum += split_weight(value, max);
                         }
                         sum
                     },
@@ -1298,7 +1312,7 @@ unsafe fn combine<T: MemoryValue, const ROUND: bool, const BM: usize, const S: u
                             if local_id.is_multiple_of(group)
                                 && col < BM as u32
                                 && block * BM as u32 + col < args.rows
-                                && !args.final_lse.as_ptr().is_null()
+                                && (cfg!(clumsy_spirv) || !args.final_lse.as_ptr().is_null())
                             {
                                 unsafe {
                                     args.final_lse.set((block * BM as u32 + col) as usize, lse);
@@ -1308,7 +1322,7 @@ unsafe fn combine<T: MemoryValue, const ROUND: bool, const BM: usize, const S: u
                                 let row = l as u32 * group + local_id % group;
                                 if row < args.splits && col < BM as u32 {
                                     unsafe {
-                                        lses.set((row * (BM as u32 + 1) + col) as usize, Exp.scalar(values[l] - lse));
+                                        lses.set((row * (BM as u32 + 1) + col) as usize, split_weight(values[l], lse));
                                     }
                                 }
                             }
@@ -1380,7 +1394,7 @@ unsafe fn combine<T: MemoryValue, const ROUND: bool, const BM: usize, const S: u
     }
 }
 macro_rules! combine_splits {($name:ident,$ty:ty,$round:literal,$bm:literal,$acc:literal,$($s:literal),+)=>{paste::paste! {
-    $(#[clumsy_compute::kernel(launch=combine_plan::<$bm,$s,$acc,_>, admit=combine_admit::<$bm,$s,$acc,_>)]
+    $(#[clumsy_compute::kernel(launch=combine_plan::<$bm,$s,$acc,_>, admit=combine_admit::<$bm,$s,$acc,_>, shader_workgroup=[128,1,1])]
     /// # Safety
     /// Select this entry with Element::combine for the packet's dim and splits.
     /// All partials/LSE are initialized and output is disjoint. Four complete
@@ -1389,9 +1403,11 @@ macro_rules! combine_splits {($name:ident,$ty:ty,$round:literal,$bm:literal,$acc
     pub unsafe fn [<$name _s $s>](args:CombineArgs<$ty>) {
         #[cfg(any(clumsy_cuda, clumsy_hip))]
         let lses = unsafe { LaunchShared::<f32>::first($s * ($bm + 1)).view() };
-        #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+        #[cfg(clumsy_spirv)]
+        clumsy_compute::shared_memory!(lses: [f32; $s * ($bm + 1)]);
+        #[cfg(clumsy_host)]
         let mut storage = crate::Aligned(core::mem::MaybeUninit::<[f32; $s * ($bm + 1)]>::uninit());
-        #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+        #[cfg(clumsy_host)]
         let lses = storage.0.as_mut_ptr().cast::<f32>();
         unsafe {combine::<$ty,$round,$bm,$s,$acc>(args, lses);}
     })+

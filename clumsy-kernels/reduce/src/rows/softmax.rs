@@ -282,8 +282,8 @@ pub(crate) unsafe fn stream_forward<T: Element + clumsy_compute::VectorElement<1
                 |row| {
                     let source = args.source().offset_elements(row * cols);
                     let output = args.output().offset_elements(row * cols);
-                    let shift = source.as_ptr() as usize % 16 / size_of::<T>();
-                    let output_shift = output.as_ptr() as usize % 16 / size_of::<T>();
+                    let shift = source.packet_offset(16).unwrap() / size_of::<T>();
+                    let output_shift = output.packet_offset(16).unwrap() / size_of::<T>();
                     let mut workers = Workgroup::<_, 1024>::new(StreamWorker {
                         maximum: T::MIN,
                         sum: T::ZERO,

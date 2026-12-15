@@ -22,7 +22,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct PoolBackwardArgs<T> {
     pub source: Global<T>,
     pub gradient: Global<T>,

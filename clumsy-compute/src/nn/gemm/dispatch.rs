@@ -79,7 +79,7 @@ pub struct GemmConfig<E, T, const SHAPE: Shape>(PhantomData<(E, T)>);
 impl<T> GemmConfig<Alu, T, { Shape::Wide }> {
     pub const SHARED: LaunchShared<T> = LaunchShared::first(alu::shared_elements::<T>());
     pub const REQUIREMENTS: GemmRequirements = GemmRequirements {
-        tile: [alu::BM, alu::BN, alu::BK],
+        tile: [alu::BM, alu::BN, alu::panel_k::<T>()],
         m_tail: true,
         workgroup_size: [alu::WORKGROUP_SIZE as u32, 1, 1],
         stages: 1,
@@ -306,12 +306,13 @@ mod matrix {
                         }
                     }
                     $(
-                        #[cfg(not(clumsy_cuda))]
+                        // The host emulates the whole RDNA subgroup. A shader invocation
+                        // owns one lane and needs the distributed atom product below.
+                        #[cfg(any(clumsy_host, clumsy_hip))]
                         {
                             #[cfg(clumsy_hip)]
                             let native = <$atom>::NATIVE;
-                            // Exercise the same subgroup-owned tile on the host via its software engine.
-                            #[cfg(not(clumsy_hip))]
+                            #[cfg(clumsy_host)]
                             let native = true;
                             if native {
                                 const { assert!(C::NR.is_multiple_of(2)); }

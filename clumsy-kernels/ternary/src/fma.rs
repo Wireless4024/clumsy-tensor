@@ -287,8 +287,7 @@ unsafe fn map_packets<T: PacketElement + FusedMulAdd>(op: &Fma, args: &impl FmaA
 }
 
 macro_rules! entries {($($tag:ident=>$ty:ty),+) => {$(paste::paste! {
-    #[clumsy_compute::kernel(launch=plan,selection=[<clumsy_fma_ $tag>],
-        shader_exclude="prepared Tiles2 packets require an exact uncapped grid")]
+    #[clumsy_compute::kernel(launch=plan,selection=[<clumsy_fma_ $tag>])]
     /// # Safety
     /// The packet satisfies fma::map's layout, initialization and lifetime contract.
     pub unsafe fn [<clumsy_fma_ $tag>](args:FmaArgs<$ty>) {

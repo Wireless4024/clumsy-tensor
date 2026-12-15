@@ -15,7 +15,7 @@ use clumsy_compute::{
 /// A head has 128 keys and 128 values. Query already includes its normalization
 /// and scale; decay is already exponentiated. State matrices are key-major.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct GatedDelta128Args {
     pub state: Global<f32>,
     pub key: Global<f32>,
@@ -71,9 +71,9 @@ unsafe fn combine(parts: SubgroupValue<f32>) -> SubgroupValue<f32> {
 /// query and value `[heads,128]`, decay and beta `[heads]`. The two outputs
 /// cover `[heads,128,128]` and `[heads,128]` and are exclusive and disjoint
 /// from the inputs. All extents fit usize and the launch uses complete subgroups.
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]
 pub unsafe fn clumsy_gated_delta_step128_f32(args: GatedDelta128Args) {
-    let (first, stride) = if cfg!(any(target_arch = "nvptx64", target_arch = "amdgpu")) {
+    let (first, stride) = if cfg!(any(target_arch = "nvptx64", target_arch = "amdgpu", clumsy_spirv)) {
         (
             execution::global_id_x() / DEFAULT_LANES * (DEFAULT_LANES / 32),
             execution::global_size_x() / 32,
@@ -81,7 +81,8 @@ pub unsafe fn clumsy_gated_delta_step128_f32(args: GatedDelta128Args) {
     } else {
         (0, 1)
     };
-    for first_group in (first..args.heads as usize * 16).step_by(stride) {
+    let mut first_group = first;
+    while first_group < args.heads as usize * 16 {
         let coords = SubgroupValue::from_fn(
             #[inline(always)]
             |lane| {
@@ -137,5 +138,6 @@ pub unsafe fn clumsy_gated_delta_step128_f32(args: GatedDelta128Args) {
                 }
             },
         );
+        first_group = first_group.saturating_add(stride);
     }
 }

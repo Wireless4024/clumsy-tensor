@@ -122,7 +122,7 @@ where
     }
 }
 
-#[cfg(not(clumsy_cuda))]
+#[cfg(any(clumsy_host, clumsy_hip))]
 mod half {
     use super::*;
     use crate::{
@@ -209,10 +209,10 @@ mod half {
         }
     }
 }
-#[cfg(not(clumsy_cuda))]
+#[cfg(any(clumsy_host, clumsy_hip))]
 pub(crate) use half::HalfProduct;
 
-#[cfg(not(clumsy_cuda))]
+#[cfg(any(clumsy_host, clumsy_hip))]
 mod fp8;
-#[cfg(not(clumsy_cuda))]
+#[cfg(any(clumsy_host, clumsy_hip))]
 pub(crate) use fp8::Fp8Product;

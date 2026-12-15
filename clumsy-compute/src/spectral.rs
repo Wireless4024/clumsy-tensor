@@ -308,8 +308,9 @@ pub unsafe fn power(
     let step = execution::global_size_x();
     while at < count {
         let frame = at % frames;
-        let frequency = (at / frames) % bins;
-        let batch = at / (frames * bins);
+        let row = at / frames;
+        let frequency = row % bins;
+        let batch = row / bins;
         let index = batch * strides[0] + frequency * strides[1] + frame * strides[2];
         // Match complex abs followed by square, including its intermediate
         // F32 rounding; a direct sum of squares has a different contract.

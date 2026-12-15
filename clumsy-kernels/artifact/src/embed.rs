@@ -53,6 +53,7 @@ struct ShaderRow {
 #[cfg(feature = "shaders")]
 struct RecordRow {
     version: [u64; 2],
+    workgroup_bytes: u32,
     capabilities: Vec<u64>,
     extensions: Vec<String>,
     modes: Vec<[u64; 2]>,
@@ -330,10 +331,17 @@ impl ModuleBuilder {
                 .as_array()
                 .ok_or_else(|| fail("an entry has no bindings"))?;
             let mut writable = Vec::with_capacity(bindings.len());
-            for (index, binding) in bindings.iter().enumerate() {
-                if binding["group"].as_u64() != Some(0) || binding["binding"].as_u64() != Some(index as u64) {
-                    return Err(fail("bindings are not numbered from zero in group zero"));
+            for binding in bindings {
+                let slot = binding["binding"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| fail("invalid binding number"))? as usize;
+                if binding["group"].as_u64() != Some(0) || slot < writable.len() {
+                    return Err(fail("bindings are not strictly increasing in group zero"));
                 }
+                // Reflection omits unused views, but the packet and the provider
+                // still count them. Reserve their slots without granting writes.
+                writable.resize(slot, false);
                 writable.push(match binding["access"].as_str() {
                     Some("read") => false,
                     Some("read_write") => true,
@@ -354,6 +362,7 @@ impl ModuleBuilder {
                 };
                 Some(RecordRow {
                     version: [major, minor],
+                    workgroup_bytes: needs["workgroup_bytes"].as_u64()?.try_into().ok()?,
                     capabilities: numbers(&needs["capabilities"])?,
                     extensions: needs["extensions"]
                         .as_array()?
@@ -442,8 +451,8 @@ impl ModuleBuilder {
                     .iter()
                     .map(|record| {
                         format!(
-                            "ShaderRecord {{ version: {:?}, capabilities: &{:?}, extensions: &{:?}, modes: &{:?} }}",
-                            record.version, record.capabilities, record.extensions, record.modes
+                            "ShaderRecord {{ version: {:?}, workgroup_bytes: {}, capabilities: &{:?}, extensions: &{:?}, modes: &{:?} }}",
+                            record.version, record.workgroup_bytes, record.capabilities, record.extensions, record.modes
                         )
                     })
                     .collect();
@@ -641,8 +650,8 @@ mod tests {
                 {{"group":0,"binding":0,"access":"read"}},{{"group":0,"binding":1,"access":"read_write"}},
                 {{"group":0,"binding":2,"access":"read"}}],"wgsl_sha256":null,"records":[
                 {{"requirements":{{"version":[1,4],"capabilities":[9,4467],"extensions":["SPV_KHR_16bit_storage"],
-                "modes":[[4462,16]]}}}},
-                {{"requirements":{{"version":[1,4],"capabilities":[],"extensions":[],"modes":[]}}}}]}}]}}"#,
+                "modes":[[4462,16]],"workgroup_bytes":24576}}}},
+                {{"requirements":{{"version":[1,4],"workgroup_bytes":25600,"capabilities":[],"extensions":[],"modes":[]}}}}]}}]}}"#,
                 hash(spirv),
                 hash(b"wgsl archive")
             )
@@ -659,19 +668,32 @@ mod tests {
             "spirv: include_bytes!(\"external.portable-u32-f32.spv.tar.zst\")",
             "wgsl: Some(include_bytes!(\"external.portable-u32-f32.wgsl.tar.zst\"))",
             "ShaderEntry { name: \"probe\", workgroup: 64, writable: &[false, true], records: &[ShaderRecord { \
-             version: [1, 4], capabilities: &[9, 4467], extensions: &[\"SPV_KHR_16bit_storage\"], modes: &[[4462, \
-             16]] }, ShaderRecord { version: [1, 4], capabilities: &[], extensions: &[], modes: &[] }], wgsl: false }",
+             version: [1, 4], workgroup_bytes: 24576, capabilities: &[9, 4467], extensions: &[\"SPV_KHR_16bit_storage\"], modes: &[[4462, \
+             16]] }, ShaderRecord { version: [1, 4], workgroup_bytes: 25600, capabilities: &[], extensions: &[], modes: &[] }], wgsl: false }",
             "unsafe { Variant::new(BackendKey::WGPU).with_shaders(&SHADERS) }",
         ] {
             assert!(source.contains(part), "{part}\n{source}");
         }
+        // The shader does not read view 1. Output and packet stay at 2 and 3.
+        let mut sparse: serde_json::Value = serde_json::from_str(&receipt(b"spirv archive")).unwrap();
+        let bindings = &mut sparse["entries"][0]["bindings"];
+        bindings[1]["binding"] = 2.into();
+        bindings[2]["binding"] = 3.into();
+        fs::write(stored.receipt(), sparse.to_string()).unwrap();
         let mut plain = ModuleBuilder::at("external", &directory, directory.join("out")).unwrap();
         plain.shaders(&stored, false).unwrap();
-        assert!(
-            fs::read_to_string(plain.finish().unwrap())
-                .unwrap()
-                .contains("wgsl: None")
-        );
+        let source = fs::read_to_string(plain.finish().unwrap()).unwrap();
+        assert!(source.contains("wgsl: None"));
+        assert!(source.contains("writable: &[false, false, true]"));
+        let mut stale = sparse.clone();
+        stale["entries"][0]["records"][1]["requirements"]["workgroup_bytes"] = serde_json::Value::Null;
+        fs::write(stored.receipt(), stale.to_string()).unwrap();
+        let mut incomplete = ModuleBuilder::at("external", &directory, directory.join("out")).unwrap();
+        assert!(incomplete.shaders(&stored, false).is_err());
+        sparse["entries"][0]["bindings"][2]["binding"] = 2.into();
+        fs::write(stored.receipt(), sparse.to_string()).unwrap();
+        let mut duplicate = ModuleBuilder::at("external", &directory, directory.join("out")).unwrap();
+        assert!(duplicate.shaders(&stored, false).is_err());
         fs::write(stored.receipt(), receipt(b"another archive")).unwrap();
         let error = ModuleBuilder::at("external", &directory, directory.join("out"))
             .unwrap()

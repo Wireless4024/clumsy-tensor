@@ -8,6 +8,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
+#[derive(clumsy_compute::ShaderArg)]
 pub struct MatmulBiasArgs {
     pub product: WideMatmulArgs<BF16>,
     pub bias: Global<BF16>,

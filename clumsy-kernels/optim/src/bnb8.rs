@@ -1,4 +1,4 @@
-//! Blockwise dynamic-8-bit AdamW moments, with native CPU/CUDA/HIP phases.
+//! Blockwise dynamic-8-bit AdamW moments, with shared CPU and device phases.
 //! The codec derives from bitsandbytes (Facebook, Inc. and affiliates, MIT).
 //! See THIRD_PARTY_NOTICES.md and LICENSE-BITSANDBYTES for full provenance.
 use crate::AdamWCoefficients;
@@ -6,11 +6,13 @@ use clumsy_compute::{
     Cast,
     CastImpl,
     TypedKernel,
+    execution,
     memory::{
         Global,
         Memory,
         MemoryValue,
         ReadWrite,
+        WorkgroupScratch,
     },
     subgroup::SubgroupValue,
     workgroup::{
@@ -116,7 +118,7 @@ fn nonnegative_finite(value: f32) -> bool {
 }
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Bnb8Args<T> {
     pub parameter: Global<T, ReadWrite>,
     pub master: Global<f32, ReadWrite>,
@@ -186,20 +188,6 @@ struct Worker {
     max_first: f32,
     max_second: f32,
 }
-#[cfg(any(clumsy_cuda, clumsy_hip))]
-type Scratch = clumsy_compute::memory::SharedMemory<f32>;
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-type Scratch = Global<f32, ReadWrite>;
-#[inline(always)]
-unsafe fn with_scratch(body: impl FnOnce(Scratch)) {
-    #[cfg(any(clumsy_cuda, clumsy_hip))]
-    clumsy_compute::shared_memory!(scratch:[f32;SCRATCH]);
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-    let mut storage = core::mem::MaybeUninit::<[f32; SCRATCH]>::uninit();
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-    let scratch = Global::new_mut(storage.as_mut_ptr().cast::<f32>());
-    body(scratch);
-}
 #[inline(always)]
 unsafe fn subgroup_max(workers: &mut Workgroup<Worker, BLOCK>) {
     let members = SubgroupValue::full_mask();
@@ -232,30 +220,24 @@ where
     if a.len() == 0 {
         return;
     }
-    with_scratch(
-        #[inline(always)]
-        |scratch| {
-            if a.coefficients().nesterov != 0 {
-                map_mode::<T, true>(a, scratch);
-            } else {
-                map_mode::<T, false>(a, scratch);
-            }
-        },
-    );
+    clumsy_compute::with_workgroup_scratch!(|scratch: [f32; SCRATCH]| {
+        if a.coefficients().nesterov != 0 {
+            map_mode::<T, true>(a, scratch);
+        } else {
+            map_mode::<T, false>(a, scratch);
+        }
+    });
 }
 #[inline(always)]
-unsafe fn map_mode<T: MemoryValue + CastImpl<f32>, const NESTEROV: bool>(a: &impl Bnb8ArgsView<T>, scratch: Scratch)
-where
+unsafe fn map_mode<T: MemoryValue + CastImpl<f32>, const NESTEROV: bool>(
+    a: &impl Bnb8ArgsView<T>,
+    scratch: WorkgroupScratch<f32>,
+) where
     f32: CastImpl<T>,
 {
     let blocks = (a.len() as usize).div_ceil(BLOCK);
-    #[cfg(any(clumsy_cuda, clumsy_hip))]
-    let (mut block_index, step) = (
-        clumsy_compute::execution::workgroup_id_x() as usize,
-        clumsy_compute::execution::num_workgroups_x() as usize,
-    );
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-    let (mut block_index, step) = (0usize, 1usize);
+    let mut block_index = execution::workgroup_id_x() as usize;
+    let step = execution::num_workgroups_x() as usize;
     if block_index >= blocks {
         return;
     }
@@ -415,13 +397,13 @@ where
         block_index += step;
     }
 }
-#[clumsy_compute::kernel(launch=plan, entry = ())]
+#[clumsy_compute::kernel(launch=plan, entry = (), shader_workgroup=[BLOCK as u32,1,1])]
 /// # Safety
 /// Packet satisfies map's initialized extents and phase/launch contract.
 pub unsafe fn clumsy_adamw_bnb8_f32(a: Bnb8Args<f32>) {
     map(&a);
 }
-#[clumsy_compute::kernel(launch=plan, entry = ())]
+#[clumsy_compute::kernel(launch=plan, entry = (), shader_workgroup=[BLOCK as u32,1,1])]
 /// # Safety
 /// Packet satisfies map's initialized extents and phase/launch contract.
 pub unsafe fn clumsy_adamw_bnb8_bf16(a: Bnb8Args<clumsy_compute::BF16>) {

@@ -124,10 +124,10 @@ impl Format for Cdna {
 pub struct RowEngine<F, const L: usize, const HARDWARE: bool>(PhantomData<F>);
 pub type Rdna3Bf16 = RowEngine<Rdna3, 32, true>;
 pub type Rdna4Bf16 = RowEngine<Rdna4, 32, true>;
-#[cfg(not(clumsy_cuda))]
+#[cfg(any(clumsy_host, clumsy_hip))]
 pub(crate) type Rdna4Half<T> = RowEngine<Rdna4<T>, 32, true>;
 
-#[cfg(not(clumsy_cuda))]
+#[cfg(any(clumsy_host, clumsy_hip))]
 #[inline(always)]
 unsafe fn load_k_packet_lane<const K_FIRST: bool>(
     source: &impl Memory<u8>,
@@ -146,7 +146,7 @@ unsafe fn load_k_packet_lane<const K_FIRST: bool>(
     }
 }
 
-#[cfg(not(clumsy_cuda))]
+#[cfg(any(clumsy_host, clumsy_hip))]
 impl<T: HalfOperand> Rdna4Half<T> {
     /// Load eight consecutive K values per lane, for A or column-major B.
     /// `K_FIRST` selects `[k, column]` rather than `[row, k]` in the byte map.

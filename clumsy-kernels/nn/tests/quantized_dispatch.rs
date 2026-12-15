@@ -23,6 +23,56 @@ use clumsy_kernels_nn::{
     },
 };
 
+#[test]
+fn scaled_fp8_workers_cover_tails_and_project_broadcast_batches() {
+    use clumsy_compute::memory::Global;
+    const K: usize = 65;
+    const N: usize = 33;
+    #[repr(align(16))]
+    struct Weight([u8; 16 + N * K]);
+    let mut weight = Weight([0; 16 + N * K]);
+    weight.0[..4].copy_from_slice(&0.5f32.to_le_bytes());
+    for col in 0..N {
+        let start = 16 + col * K;
+        weight.0[start..start + K].fill(if col % 2 == 0 { 0x38 } else { 0x40 });
+    }
+    for (m, kernel) in [
+        (
+            1usize,
+            quantized::clumsy_matmul_f32_scaled_f8e4m3fn_f32_mmvq as unsafe extern "C" fn(_),
+        ),
+        (17, quantized::clumsy_matmul_f32_scaled_f8e4m3fn_f32_mmq),
+    ] {
+        let axes = [2, (m * K) as u64, 0];
+        let input: Vec<_> = (0..2 * m * K).map(|i| (i / K + 1) as f32).collect();
+        let mut output = vec![f32::NAN; 2 * m * N];
+        // SAFETY: two complete batches share an aligned scale header and N
+        // contiguous K-wide weight rows. The dense result is disjoint.
+        unsafe {
+            kernel(QuantizedMatmulArgs {
+                lhs: Global::new(input.as_ptr()),
+                rhs: Global::new(weight.0.as_ptr()),
+                output: Global::new_mut(output.as_mut_ptr()),
+                len: output.len() as u64,
+                m: m as u64,
+                n: N as u64,
+                k: K as u64,
+                lhs_strides: [K as u64, 1],
+                rhs_strides: [1, K as u64],
+                axes: Global::new(axes.as_ptr()),
+                batch_rank: 1,
+                rhs_offset: 0,
+            });
+        }
+        for (i, &value) in output.iter().enumerate() {
+            assert_eq!(
+                value,
+                (i / N + 1) as f32 * K as f32 * if (i % N).is_multiple_of(2) { 0.5 } else { 1. }
+            );
+        }
+    }
+}
+
 fn selected_plan<T>(
     entries: &QuantizedMatmulEntries<T>,
     args: &QuantizedMatmulArgs<T>,

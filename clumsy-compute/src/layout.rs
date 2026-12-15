@@ -88,6 +88,16 @@ impl<const R: usize> Layout<R> {
         let _ = out.max_offset();
         out
     }
+    /// Construct a layout whose affine starting offsets are already proven.
+    /// # Safety
+    /// For a nonempty domain, every term and the sum of
+    /// `(shape[i] - 1) * strides[i]` must fit `usize`. Empty domains permit
+    /// arbitrary unused strides; rank zero denotes the scalar at offset zero.
+    /// This proves no backing span, value width, alignment or writable uniqueness.
+    #[inline(always)]
+    pub(crate) const unsafe fn strided_bytes_unchecked(shape: [usize; R], strides: [usize; R]) -> Self {
+        Self { shape, strides }
+    }
     /// Empty row-major layouts canonically use zero strides, avoiding irrelevant
     /// overflow in a shape whose other dimensions may be arbitrarily large.
     pub const fn row_major<T>(shape: [usize; R]) -> Self {
@@ -296,4 +306,43 @@ const fn validate_swizzle(bits: u32, base: u32, shift: u32) {
             && (base as u64 + shift as u64 + bits as u64) <= usize::BITS as u64,
         "invalid XOR bit fields"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Layout,
+        Mapping,
+    };
+
+    #[test]
+    fn proven_affine_layouts_retain_checked_mapping_and_empty_domains() {
+        for (shape, strides) in [([3, 5], [32, 4]), ([2, 7], [0, 2]), ([1, 1], [usize::MAX, usize::MAX])] {
+            let checked = Layout::strided_bytes(shape, strides);
+            // Every nonzero term and its sum fit; unit extents contribute zero.
+            let proven = unsafe { Layout::strided_bytes_unchecked(shape, strides) };
+            assert_eq!(proven, checked);
+            for row in 0..shape[0] {
+                for column in 0..shape[1] {
+                    assert_eq!(proven.map([row, column]), row * strides[0] + column * strides[1]);
+                }
+            }
+        }
+        for shape in [[0, usize::MAX], [usize::MAX, 0]] {
+            // Empty domains never form an offset, regardless of unused strides.
+            let empty = unsafe { Layout::strided_bytes_unchecked(shape, [usize::MAX; 2]) };
+            assert_eq!(empty.max_offset(), None);
+            assert_eq!(empty.span_bytes(4), 0);
+        }
+        // Rank zero is a scalar, with an empty sum of offsets.
+        let scalar = unsafe { Layout::strided_bytes_unchecked([], []) };
+        assert_eq!(scalar.map([]), 0);
+        assert_eq!(scalar.span_bytes(4), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "layout offset overflow")]
+    fn checked_affine_layout_still_rejects_overflow() {
+        let _ = Layout::strided_bytes([2, 2], [usize::MAX, 1]);
+    }
 }

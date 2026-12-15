@@ -18,7 +18,7 @@ use clumsy_compute::{
 
 /// Dense F32 values and terms span `[rows, cols]`; dot spans `[rows]`.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Args {
     pub values: Global<f32>,
     pub terms: Global<f32>,
@@ -42,12 +42,16 @@ pub fn plan(a: &Args, _: &(), context: &LaunchContext<'_>) -> PlanResult {
 /// elements and is disjoint from inputs. All owners remain live through execution.
 #[inline(always)]
 pub unsafe fn map(a: &Args) {
+    let cols = a.cols as usize;
+    if cols == 0 {
+        return;
+    }
     RawTensor::new(a.output, Contiguous::new((a.rows * a.cols) as usize)).generate(
         #[inline(always)]
         |at| {
             // The composed product was stored in F32 before subtraction. Plain
             // arithmetic retains that round; algebraic hooks could contract it.
-            let product = a.values.get(at) * a.dot.get(at / a.cols as usize);
+            let product = a.values.get(at) * a.dot.get(at / cols);
             a.terms.get(at) - product
         },
     );

@@ -34,7 +34,6 @@ pub(super) struct Panels<S, A> {
     rhs: Global<f32>,
     n: usize,
     k: usize,
-    rhs_layout: Layout<2>,
     b_stage: S,
     a_transpose: A,
 }
@@ -51,7 +50,6 @@ where
             rhs,
             n,
             k,
-            rhs_layout: Layout::strided_bytes([k, n * 4], [n * 4, 1]),
             b_stage,
             a_transpose,
         }
@@ -82,7 +80,6 @@ where
             rhs,
             k,
             n,
-            rhs_layout: gb,
             b_stage,
             a_transpose,
         } = *self;
@@ -95,6 +92,10 @@ where
             let issue = |step, _| {
                 let start = first_k + step * BK;
                 if !BT {
+                    // The nonempty sweep's complete, addressable RHS matrix
+                    // proves the byte pitch and every affine offset fit usize.
+                    // BT never uses this row-major map, nor does an empty sweep.
+                    let gb = Layout::strided_bytes_unchecked([k, n * 4], [n * 4, 1]);
                     copy_b.copy_async_with_hint(
                         super::COPY_PREFETCH,
                         &source_b,
@@ -223,6 +224,8 @@ pub unsafe fn run<const BT: bool, S: Memory<u32, Access = ReadWrite>, A: Memory<
     let tiles = m / BM * tiles_n;
     let mut tile = execution::workgroup_id_x() as usize;
     while tile < tiles {
+        // A zero column count would make tiles zero and the loop inactive.
+        let tiles_n = unsafe { core::num::NonZeroUsize::new_unchecked(tiles_n) }.get();
         let row = tile / tiles_n * BM;
         let col = tile % tiles_n * BN;
         unsafe { panels.sweep::<BT, true>(row, col, 0, k / BK, output) };

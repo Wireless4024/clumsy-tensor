@@ -118,6 +118,10 @@ const HALF_FEATURES: wgpu::Features = wgpu::Features::SHADER_F16.union(wgpu::Fea
 /// asks a driver what it honors, so a test that runs a record with
 /// requirements names what its adapter must have.
 fn passthrough() -> (wgpu::AdapterInfo, Gpu) {
+    passthrough_with_limits(wgpu::Limits::default())
+}
+
+fn passthrough_with_limits(required_limits: wgpu::Limits) -> (wgpu::AdapterInfo, Gpu) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::VULKAN;
     let ordinal = std::env::var("CLUMSY_SPIRV_ADAPTER")
@@ -146,6 +150,7 @@ fn passthrough() -> (wgpu::AdapterInfo, Gpu) {
     // subgroup operations. Request those only when the adapter supplies them;
     // callers separately qualify float controls and subgroup lane ordering.
     let (device, queue) = clumsy_runtime::block_on_bare(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits,
         required_features: wgpu::Features::PASSTHROUGH_SHADERS
             | (adapter.features()
                 & (HALF_FEATURES
@@ -202,6 +207,13 @@ impl Gpu {
     /// The device's driver has everything the record's requirements declare.
     unsafe fn record(&self, entry: &str, index: usize) -> Shader {
         let receipt = receipt(entry);
+        let storage = receipt["records"][index]["requirements"]["workgroup_bytes"]
+            .as_u64()
+            .expect("reflected workgroup storage");
+        assert!(
+            storage <= u64::from(self.device.limits().max_compute_workgroup_storage_size),
+            "{entry} record {index} needs {storage} bytes of workgroup storage"
+        );
         let workgroup_x = receipt["workgroup_size"][0].as_u64().expect("a workgroup size") as u32;
         let declared: Vec<(u32, bool)> = receipt["bindings"]
             .as_array()
@@ -815,6 +827,52 @@ fn ordinary_wide_f64_conversions_match_direct_host_casts() {
 }
 
 #[test]
+#[ignore = "requires prequalified Vulkan float controls and F64/narrow-integer cast artifacts"]
+fn ordinary_double_narrow_integer_casts_preserve_direct_boundaries() {
+    let (info, gpu) = passthrough();
+    eprintln!("SPIRV_NATIVE_ADAPTER {info:?}");
+    let mut values: Vec<_> = numeric_conversion_float_cases(true)
+        .into_iter()
+        .map(f64::from_bits)
+        .collect();
+    values.extend([0.5, -0.5, 1.9, -1.9]);
+    for bound in [-32768.0_f64, -128.0, 1.0, 127.0, 255.0, 32767.0, 65535.0] {
+        values.extend([
+            bound - 1.0,
+            bound - 0.5,
+            bound.next_down(),
+            bound,
+            bound.next_up(),
+            bound + 0.5,
+            bound + 1.0,
+        ]);
+    }
+    values.resize(values.len().next_multiple_of(4), f64::NAN);
+    for entry in [
+        "clumsy_cast_f64_i8",
+        "clumsy_cast_f64_u8",
+        "clumsy_cast_f64_i16",
+        "clumsy_cast_f64_u16",
+    ] {
+        let receipt = receipt(entry);
+        assert_eq!(receipt["int64"], "software");
+        assert!(
+            requirements(&receipt)
+                .iter()
+                .all(|[caps, _]| { !caps.as_array().unwrap().contains(&serde_json::json!(11)) })
+        );
+    }
+    check_numeric_conversion!(&gpu, f64, i8, values);
+    check_numeric_conversion!(&gpu, f64, u8, values);
+    check_numeric_conversion!(&gpu, f64, i16, values);
+    check_numeric_conversion!(&gpu, f64, u16, values);
+    eprintln!(
+        "SPIRV_F64_NARROW inputs={} destinations=4 exact_with_guards",
+        values.len()
+    );
+}
+
+#[test]
 #[ignore = "requires ordinary sign-extension cast artifacts and a Vulkan adapter"]
 fn ordinary_sign_extensions_preserve_each_output_word() {
     let (info, gpu) = passthrough();
@@ -822,6 +880,51 @@ fn ordinary_sign_extensions_preserve_each_output_word() {
     let values = [i32::MIN, i32::MIN + 1, -(1 << 24), -1, 0, 1, (1 << 24) + 1, i32::MAX];
     check_numeric_conversion!(&gpu, i32, i64, values);
     check_numeric_conversion!(&gpu, i32, u64, values);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter and ordinary software-I64 sign artifacts"]
+fn ordinary_i64_sign_preserves_both_words_and_strided_inputs() {
+    let (info, gpu) = passthrough();
+    eprintln!("SPIRV_NATIVE_ADAPTER {info:?}");
+    let values = [
+        i64::MIN,
+        i64::MIN + 1,
+        -1,
+        0,
+        1,
+        i64::MAX,
+        -(1 << 32),
+        1 << 32,
+        (1 << 32) - 1,
+    ];
+    for (entry, stride) in [("clumsy_sign_i64_contiguous", 1), ("clumsy_sign_i64_strided", 3)] {
+        assert!(
+            requirements(&receipt(entry))
+                .iter()
+                .all(|[caps, _]| caps.as_array().unwrap().is_empty())
+        );
+        for shader in integer_records(&gpu, entry) {
+            for len in LENGTHS.map(|v| v as usize) {
+                let mut input = vec![0x5c; 8 + len * stride * 8 + 8];
+                let initial = vec![0xa7; 24 + len * 8 + 8];
+                let mut expected = initial.clone();
+                for i in 0..len {
+                    let value = values[i % values.len()];
+                    input[8 + i * stride * 8..16 + i * stride * 8].copy_from_slice(&value.to_le_bytes());
+                    expected[24 + i * 8..32 + i * 8].copy_from_slice(&value.signum().to_le_bytes());
+                }
+                let mut packet = UnaryArgs::<i64>::new(at(8), at_mut(24), len, ());
+                if stride != 1 {
+                    packet = packet.with_inline(Axes::<4>::inline(&[len as u32], [&[stride as u32]], Dividers::None));
+                }
+                for groups in GROUP_COUNTS {
+                    let actual = gpu.dispatch_packet(&shader, &packet, &[&input, &initial], 1, groups);
+                    assert_eq!(actual, expected, "{entry} len={len} groups={groups}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1823,12 +1926,13 @@ fn grouped_sigmoid_preserves_rolled_packet_lanes_and_guards() {
     }
 }
 
-fn narrow_packet128<T, P>(
+fn packet128<T, P>(
     entry: &str,
     op: P,
     guard: T,
     value: impl Fn(usize, bool) -> T,
     bytes: impl Fn(&[T]) -> Vec<u8>,
+    records: fn(&Gpu, &wgpu::AdapterInfo, &str) -> Vec<Shader>,
 ) where
     T: clumsy_compute::PacketElement,
     P: clumsy_compute::ops::BinaryOp<T, Output = T> + Copy,
@@ -1845,7 +1949,7 @@ fn narrow_packet128<T, P>(
     let width = 16 / size_of::<T>();
     let origins = [width, width * 2, width * 3];
     let encode = |values: &[T]| padded(bytes(values), 0x95);
-    for shader in arithmetic_records(&gpu, &info, entry) {
+    for shader in records(&gpu, &info, entry) {
         assert_eq!(shader.workgroup_x, 64, "{entry}: qualify 64-worker packet groups");
         for (len, inline) in [
             (0usize, false),
@@ -1922,7 +2026,7 @@ fn narrow_packet128<T, P>(
 #[ignore = "requires a Vulkan hardware adapter and prebuilt BF16 packet128 add shaders"]
 fn packet128_bf16_add_preserves_narrow_io_and_tails() {
     use clumsy_compute::BF16;
-    narrow_packet128(
+    packet128(
         "clumsy_add_bf16_packet128",
         Add,
         BF16::from_bits(0x5a91),
@@ -1936,13 +2040,14 @@ fn packet128_bf16_add_preserves_narrow_io_and_tails() {
             BF16::from_bits(bits[i % bits.len()])
         },
         |values| values.iter().flat_map(|value| value.to_bits().to_le_bytes()).collect(),
+        arithmetic_records,
     );
 }
 
 #[test]
 #[ignore = "requires a Vulkan hardware adapter and prebuilt U8 packet128 bitand shaders"]
 fn packet128_u8_bitand_preserves_narrow_io_and_tails() {
-    narrow_packet128(
+    packet128(
         "clumsy_bitand_u8_packet128",
         clumsy_compute::ops::BitAnd,
         0xa7u8,
@@ -1954,12 +2059,43 @@ fn packet128_u8_bitand_preserves_narrow_io_and_tails() {
             }
         },
         <[u8]>::to_vec,
+        arithmetic_records,
     );
+}
+
+#[test]
+#[ignore = "requires Vulkan Float64 and prebuilt F64 packet128 extrema shaders"]
+fn packet128_f64_extrema_preserve_scalar_tails() {
+    use clumsy_compute::ops::{
+        Maximum,
+        Minimum,
+    };
+    let value = |i: usize, rhs: bool| {
+        if rhs {
+            -32.125 + i as f64 * 0.25
+        } else {
+            64.25 - i as f64 * 0.5
+        }
+    };
+    let bytes = |values: &[f64]| values.iter().flat_map(|value| value.to_bits().to_le_bytes()).collect();
+    let records = |gpu: &Gpu, _: &wgpu::AdapterInfo, entry: &str| numeric_conversion_records(gpu, entry);
+    packet128("clumsy_minimum_f64_packet128", Minimum, 123.625, value, bytes, records);
+    packet128("clumsy_maximum_f64_packet128", Maximum, 123.625, value, bytes, records);
 }
 
 #[test]
 #[ignore = "requires a Vulkan adapter and prebuilt contiguous and inline-grid-stride ternary shaders"]
 fn where_and_fma_preserve_flat_and_prepared_grid_stride_semantics() {
+    check_where_and_fma(&[(false, "_contiguous"), (true, "_inline_grid_stride1")]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan adapter and prebuilt unsplit ternary shaders"]
+fn ternary_tiles2_preserve_flat_and_prepared_semantics_on_capped_grids() {
+    check_where_and_fma(&[(false, ""), (true, "")]);
+}
+
+fn check_where_and_fma(variants: &[(bool, &str)]) {
     use clumsy_compute::ops::{
         Fma,
         Policy,
@@ -2026,8 +2162,8 @@ fn where_and_fma_preserve_flat_and_prepared_grid_stride_semantics() {
     eprintln!("SPIRV_NATIVE_ADAPTER {info:?}");
     for entry in ["clumsy_where_u8_f32", "clumsy_where_u32_f32", "clumsy_fma_f32"] {
         let is_where = entry != "clumsy_fma_f32";
-        for (inline, suffix) in [(false, "contiguous"), (true, "inline_grid_stride1")] {
-            for shader in arithmetic_records(&gpu, &info, &format!("{entry}_{suffix}")) {
+        for &(inline, suffix) in variants {
+            for shader in arithmetic_records(&gpu, &info, &format!("{entry}{suffix}")) {
                 for Case { len, dims, strides } in cases.iter().filter(|case| case.dims.is_empty() != inline) {
                     let mut coordinates = vec![0usize; dims.len()];
                     let mut offsets = Vec::with_capacity(*len);
@@ -2136,7 +2272,7 @@ fn where_and_fma_preserve_flat_and_prepared_grid_stride_semantics() {
                         assert_eq!(
                             actual,
                             words(&expected),
-                            "{entry}_{suffix}: payload/guards, len={len}, dims={dims:?}, groups={groups}"
+                            "{entry}{suffix}: payload/guards, len={len}, dims={dims:?}, groups={groups}"
                         );
                     }
                 }
@@ -2531,6 +2667,120 @@ fn random_and_dropout_preserve_full_width_state_in_each_shader_record() {
     dropout!(f32, "clumsy_dropout_f32");
     dropout!(F16, "clumsy_dropout_f16");
     dropout!(BF16, "clumsy_dropout_bf16");
+}
+
+#[test]
+#[ignore = "requires a Vulkan hardware adapter and prebuilt FP8 codec shaders"]
+fn fp8_grid_decoders_keep_physical_cells_and_empty_views() {
+    use clumsy_compute::{
+        BF16,
+        Cast,
+        F8E4M3FN,
+        F16,
+        element::packet::Dividers,
+        encoding::{
+            BlockScaledF8E4M3FN,
+            Fp8BlockLayout,
+            Fp8Grid,
+            QuantizedFormat,
+            codec::{
+                DecodeArgs,
+                DecodeAxes,
+            },
+        },
+    };
+
+    let (info, gpu) = passthrough();
+    let grids = [
+        (129, 133, Fp8Grid::Cell128),
+        (3, 32, Fp8Grid::Row32),
+        (2, 37, Fp8Grid::Row32),
+        (2, 128, Fp8Grid::Row128),
+        (2, 133, Fp8Grid::Row128),
+        (2, 37, Fp8Grid::FullRow),
+        (0, 37, Fp8Grid::Cell128),
+        (2, 0, Fp8Grid::FullRow),
+    ];
+    macro_rules! decode_type {
+        ($ty:ty, $entry:literal) => {{
+            let width = size_of::<$ty>();
+            for shader in arithmetic_records(&gpu, &info, $entry) {
+                for (rows, columns, grid) in grids {
+                    let layout = Fp8BlockLayout::new(rows, columns, grid).unwrap();
+                    let count = layout.values().unwrap();
+                    let codes = [0x00, 0x80, 0x38, 0xb8, 0x7e, 0xfe, 0x01, 0x81, 0x40, 0xc0];
+                    let scales = (0..layout.scale_count().unwrap())
+                        .map(|cell| 2f32.powi((cell % 5) as i32 - 2))
+                        .collect::<Vec<_>>();
+                    let mut encoded = vec![0; layout.byte_len().unwrap()];
+                    encoded[..32].copy_from_slice(&layout.header().unwrap());
+                    for index in 0..count {
+                        encoded[32 + index] = codes[index % codes.len()];
+                    }
+                    for (cell, scale) in scales.iter().enumerate() {
+                        encoded[layout.scale_offset().unwrap() + cell * 4..][..4].copy_from_slice(&scale.to_le_bytes());
+                    }
+                    assert_eq!(
+                        QuantizedFormat::BlockScaledF8E4M3FN(layout).validate_bytes(&encoded),
+                        Ok(count)
+                    );
+                    let mut input = vec![0xa7; 16];
+                    input.extend(encoded);
+                    input.extend([0xa7; 17]);
+                    let input = padded(input, 0xa7);
+                    let mut cases = vec![(0, count, 1)];
+                    if count > 2 {
+                        cases.extend([(1, count - 2, 1), (1, (count - 1).div_ceil(2), 2)]);
+                    }
+                    for (origin, len, stride) in cases {
+                        let initial = padded(vec![0xa5; 16 + len * width + 17], 0xa5);
+                        let mut expected = initial.clone();
+                        for index in 0..len {
+                            let physical = origin + index * stride;
+                            let row = physical / columns;
+                            let column = physical % columns;
+                            let (row_group, column_group) = grid.groups();
+                            let column_group = if column_group == 0 {
+                                columns
+                            } else {
+                                column_group as usize
+                            };
+                            let cell =
+                                row / row_group as usize * columns.div_ceil(column_group) + column / column_group;
+                            let value: $ty = (F8E4M3FN::from_bits(codes[physical % codes.len()]).conv::<f32>()
+                                * scales[cell])
+                                .conv();
+                            expected[16 + index * width..][..width].copy_from_slice(&value.to_bits().to_le_bytes());
+                        }
+                        // Empty packets deliberately have no readable header at
+                        // their source origin. The decoder must never prepare a block.
+                        let mut packet = DecodeArgs::<$ty, BlockScaledF8E4M3FN>::new(
+                            at(if len == 0 { 0x3fff_ff00 } else { 16 }),
+                            at_mut(16),
+                            origin,
+                            len,
+                        );
+                        if stride != 1 {
+                            packet = packet.with_layout(DecodeAxes::inline(
+                                &[len as u32],
+                                [&[stride as u32]],
+                                Dividers::None,
+                            ));
+                        }
+                        let actual = gpu.dispatch_packet(&shader, &packet, &[&input, &initial], 1, 2);
+                        assert_eq!(
+                            actual, expected,
+                            "{} {layout:?} origin={origin} len={len} stride={stride}",
+                            $entry
+                        );
+                    }
+                }
+            }
+        }};
+    }
+    decode_type!(f32, "clumsy_dequantize_block_scaled_f8e4m3fn_f32");
+    decode_type!(BF16, "clumsy_dequantize_block_scaled_f8e4m3fn_bf16");
+    decode_type!(F16, "clumsy_dequantize_block_scaled_f8e4m3fn_f16");
 }
 
 #[test]
@@ -3098,6 +3348,44 @@ fn ordinary_private_arrays_preserve_callback_order_and_values() {
                         shader.name
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan hardware adapter and the prebuilt workgroup prefix-copy artifact"]
+fn shader_copy_prefix_preserves_zero_fill_and_neighbor_lanes() {
+    let (info, gpu) = passthrough();
+    eprintln!("SPIRV_NATIVE_ADAPTER {info:?}");
+    for shader in integer_records(&gpu, "clumsy_spirv_copy_prefix_workgroup") {
+        assert_eq!(shader.workgroup_x, 64);
+        for valid in 0..=16usize {
+            for len in [0_usize, 1, 73] {
+                let input: Vec<u8> = (0..32 + len * 16).map(|i| (i * 13 + 7) as u8).collect();
+                let initial = vec![0xa5; 32 + len * 16 + 16];
+                let mut expected = initial.clone();
+                for at in 0..len {
+                    let opposite = at / 64 * 64 + 63 - at % 64;
+                    let destination = 32 + at * 16;
+                    expected[destination..destination + 16].fill(0);
+                    if opposite < len {
+                        expected[destination..destination + valid]
+                            .copy_from_slice(&input[16 + opposite * 16..16 + opposite * 16 + valid]);
+                    }
+                }
+                // Empty prefixes have no readable source at their logical origin.
+                let input_origin = if valid == 0 { 0x3fff_fff0 } else { 16 };
+                let packet = [
+                    len as u32,
+                    input_origin,
+                    0,
+                    32,
+                    valid as u32 | ((valid % 4) as u32) << 8,
+                ];
+                let groups = len.div_ceil(64) as u32 + 1;
+                let actual = gpu.dispatch(&shader, &[(0, &input), (1, &[0; 4])], &initial, packet, groups);
+                assert_eq!(actual, expected, "valid={valid}, len={len}, groups={groups}");
             }
         }
     }
@@ -4459,6 +4747,478 @@ fn erf_and_normcdf_f32_follow_the_libm_port_on_the_device() {
         let maximum = check_unary(entry, &cases, &actual, 4);
         eprintln!("SPIRV_UNARY {entry} rows={} max_ulp={maximum}", cases.len());
     }
+}
+
+/// F64 activations retain the shared CPU formula. These normal inputs and
+/// special values exercise sign-dependent range reduction without imposing
+/// a new device denormal arithmetic requirement.
+#[test]
+#[ignore = "requires qualified Vulkan F64/SZN64/RTE64 and prebuilt F64 ELU/Tanh artifacts"]
+fn double_elu_and_tanh_preserve_the_shared_formula() {
+    use clumsy_compute::ops::{
+        Elu,
+        UnaryOp,
+    };
+    let (info, gpu) = passthrough();
+    eprintln!("SPIRV_NATIVE_ADAPTER {info:?}");
+    let values = [
+        -100.0_f64,
+        -20.0,
+        -8.0,
+        -2.0,
+        -1.0,
+        -0.4,
+        -1e-12,
+        -0.0,
+        0.0,
+        1e-12,
+        0.4,
+        1.0,
+        2.0,
+        8.0,
+        20.0,
+        1e12,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        -f64::NAN,
+    ];
+    macro_rules! check {
+        ($entry:literal, $stride:expr, $parameter:expr, $operation:expr) => {{
+            let parameter = $parameter;
+            let operation = $operation(parameter);
+            for shader in numeric_conversion_records(&gpu, $entry) {
+                for len in LENGTHS.map(|v| v as usize) {
+                    let mut input = vec![0x63; 8 + len * $stride * 8 + 8];
+                    let initial = vec![0x5a; 16 + len * 8 + 16];
+                    for i in 0..len {
+                        input[8 + i * $stride * 8..16 + i * $stride * 8]
+                            .copy_from_slice(&values[i % values.len()].to_le_bytes());
+                    }
+                    let mut packet = UnaryArgs::<f64, _>::new(at(8), at_mut(16), len, parameter);
+                    if $stride != 1 {
+                        packet = packet.with_inline(Axes::<4>::inline(&[len as u32], [&[$stride]], Dividers::None));
+                    }
+                    for groups in GROUP_COUNTS {
+                        let actual = gpu.dispatch_packet(&shader, &packet, &[&input, &initial], 1, groups);
+                        assert_eq!(&actual[..16], &initial[..16]);
+                        assert_eq!(&actual[16 + len * 8..], &initial[16 + len * 8..]);
+                        for i in 0..len {
+                            let x = values[i % values.len()];
+                            let got = f64::from_le_bytes(actual[16 + i * 8..24 + i * 8].try_into().unwrap());
+                            let expected: f64 = operation.scalar(x);
+                            if expected.is_nan() {
+                                assert!(got.is_nan(), "{} x={x:?}", $entry);
+                            } else {
+                                assert_eq!(
+                                    got.to_bits(),
+                                    expected.to_bits(),
+                                    "{} x={x:?} len={len} groups={groups}",
+                                    $entry
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    check!("clumsy_elu_f64_contiguous", 1, 1.5_f64, Elu);
+    check!("clumsy_elu_f64_strided", 3, 1.5_f64, Elu);
+    check!(
+        "clumsy_tanh_f64_contiguous",
+        1,
+        Tanh::new(TanhVariant::Accurate),
+        core::convert::identity
+    );
+    check!(
+        "clumsy_tanh_f64_strided",
+        3,
+        Tanh::new(TanhVariant::Accurate),
+        core::convert::identity
+    );
+    check!(
+        "clumsy_tanh_f64_contiguous",
+        1,
+        Tanh::new(TanhVariant::Native),
+        core::convert::identity
+    );
+    check!(
+        "clumsy_tanh_f64_strided",
+        3,
+        Tanh::new(TanhVariant::Native),
+        core::convert::identity
+    );
+}
+
+/// PowF's exponent-0.5 path contains the nested high products. Positive
+/// normal inputs keep this qualification independent of denormal support.
+#[test]
+#[ignore = "requires qualified Vulkan F64/SZN64/RTE64 and prebuilt F64 PowF artifacts"]
+fn double_powf_square_root_path_matches_cpu() {
+    use clumsy_compute::ops::{
+        UPowf,
+        UnaryOp,
+    };
+    let (info, gpu) = passthrough();
+    eprintln!("SPIRV_NATIVE_ADAPTER {info:?}");
+    let values = [
+        0.0_f64,
+        -0.0,
+        f64::MIN_POSITIVE,
+        1e-100,
+        0.000001,
+        0.25,
+        0.5,
+        0.5_f64.next_up(),
+        1.0,
+        1.0_f64.next_up(),
+        2.0,
+        3.0,
+        4.0,
+        17.0,
+        1e30,
+        f64::MAX,
+        f64::INFINITY,
+        -1.0,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    for (entry, stride) in [("clumsy_powf_f64_contiguous", 1_usize), ("clumsy_powf_f64_strided", 3)] {
+        for shader in numeric_conversion_records(&gpu, entry) {
+            for len in LENGTHS.map(|v| v as usize) {
+                let mut input = vec![0x63; 8 + len * stride * 8 + 8];
+                let initial = vec![0x5a; 16 + len * 8 + 16];
+                for i in 0..len {
+                    input[8 + i * stride * 8..16 + i * stride * 8]
+                        .copy_from_slice(&values[i % values.len()].to_le_bytes());
+                }
+                let mut packet = UnaryArgs::<f64, _>::new(at(8), at_mut(16), len, 0.5_f64);
+                if stride != 1 {
+                    packet = packet.with_inline(Axes::<4>::inline(&[len as u32], [&[stride as u32]], Dividers::None));
+                }
+                for groups in GROUP_COUNTS {
+                    let actual = gpu.dispatch_packet(&shader, &packet, &[&input, &initial], 1, groups);
+                    assert_eq!(&actual[..16], &initial[..16]);
+                    assert_eq!(&actual[16 + len * 8..], &initial[16 + len * 8..]);
+                    for i in 0..len {
+                        let x = values[i % values.len()];
+                        let got = f64::from_le_bytes(actual[16 + i * 8..24 + i * 8].try_into().unwrap());
+                        let expected: f64 = UPowf(0.5_f64).scalar(x);
+                        if expected.is_nan() {
+                            assert!(got.is_nan(), "{entry} x={x:?}");
+                        } else {
+                            assert_eq!(
+                                got.to_bits(),
+                                expected.to_bits(),
+                                "{entry} x={x:?} len={len} groups={groups}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Wide stride metadata reaches the same orientation decisions as scalar
+/// comparisons. Quarter-valued operands keep every product and sum exact;
+/// the final BF16 rounding and every output guard are compared bit for bit.
+#[test]
+#[ignore = "requires a Vulkan hardware adapter and CLUMSY_SPIRV_ARTIFACT_DIR"]
+fn matmul_bf16_wide_strides_match_in_both_records() {
+    use clumsy_compute::{
+        BF16,
+        memory::Global,
+    };
+    use clumsy_kernels_nn::arguments::WideMatmulArgs;
+    let entry = "clumsy_matmul_bf16_f32_bt";
+    let records = receipt(entry)["records"].as_array().unwrap().len();
+    assert_eq!(records, 2);
+    let (info, gpu) = passthrough();
+    let value = |seed: usize| ((seed * 7 + 3) % 33) as f32 * 0.25 - 4.;
+    let halves = |values: &[u16]| padded(values.iter().flat_map(|v| v.to_le_bytes()).collect(), 0x5a);
+    for record in 0..records {
+        // SAFETY: qualification uses an adapter that honors the native F32 mode.
+        let shader = unsafe { gpu.record(entry, record) };
+        assert_eq!(shader.workgroup_x, 256);
+        for (m, n, k, transposed, pad) in [
+            (64_usize, 128_usize, 16_usize, false, 0_usize),
+            (64, 128, 16, true, 0),
+            (70, 131, 37, true, 0),
+            (6, 10, 13, false, 3),
+            (4, 6, 0, false, 0),
+        ] {
+            let lhs_row = k + pad;
+            let lhs: Vec<_> = (0..m * lhs_row).map(|at| value(at * 3 + 1)).collect();
+            let rhs: Vec<_> = (0..k * n).map(|at| value(at * 5 + 2)).collect();
+            let input = |values: &[f32], front: usize| {
+                let mut bits = vec![0x5a5a; front];
+                bits.extend(values.iter().map(|&v| BF16::from_f32(v).to_bits()));
+                halves(&bits)
+            };
+            let guard = 0x7e57;
+            let initial = halves(&vec![guard; 2 + m * n + 5]);
+            let mut expected = vec![guard; 2 + m * n + 5];
+            for r in 0..m {
+                for c in 0..n {
+                    let sum = (0..k).fold(0_f32, |sum, p| {
+                        let b = if transposed { rhs[c * k + p] } else { rhs[p * n + c] };
+                        lhs[r * lhs_row + p].mul_add(b, sum)
+                    });
+                    expected[2 + r * n + c] = BF16::from_f32(sum).to_bits();
+                }
+            }
+            let expected = halves(&expected);
+            let packet = WideMatmulArgs::<BF16> {
+                lhs: Global::new(at(4)),
+                rhs: Global::new(at(8)),
+                output: Global::new_mut(at_mut(4)),
+                len: (m * n) as u64,
+                m: m as u64,
+                n: n as u64,
+                k: k as u64,
+                lhs_strides: [lhs_row as u64, 1],
+                rhs_strides: if transposed { [1, k as u64] } else { [n as u64, 1] },
+                axes: Global::new(at(0)),
+                batch_rank: 0,
+            };
+            for groups in [1, 3] {
+                let actual = gpu.dispatch_packet(
+                    &shader,
+                    &packet,
+                    &[&input(&lhs, 2), &input(&rhs, 4), &initial, &[0; 8]],
+                    2,
+                    groups,
+                );
+                let wrong = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
+                eprintln!(
+                    "SPIRV_WIDE_STRIDES {} record={record} m={m} n={n} k={k} \
+                     transposed={transposed} pad={pad} groups={groups} wrong_bytes={wrong}",
+                    info.name,
+                );
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!(wrong, 0);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan hardware adapter and prebuilt F32 GEMM shaders"]
+fn gemm_contracts_preserve_tiles_stages_and_idle_workgroups() {
+    qualify_gemm_contract_cases(&[
+        "clumsy_gemm_alu_direct_a_s1_f32",
+        "clumsy_gemm_alu_direct_a_bt_f32",
+        "clumsy_gemm_simt_frag4_64_f32",
+    ]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan hardware adapter and prebuilt shared64 GEMM shaders"]
+fn gemm_shared64_preserves_edges_batches_and_empty_work() {
+    qualify_gemm_contract_cases(&["clumsy_gemm_alu_shared64_fma_f32"]);
+}
+
+#[test]
+#[ignore = "requires a Vulkan hardware adapter and the prebuilt K8 overlap GEMM"]
+fn gemm_overlap_shader_panels_preserve_complete_tiles_and_slot_reuse() {
+    qualify_gemm_contract_cases(&["clumsy_gemm_alu_direct_a_overlap2_f32"]);
+}
+
+#[test]
+#[ignore = "requires Vulkan Float64 and the prebuilt K8 F64 GEMM"]
+fn gemm_f64_shader_panels_preserve_edges_and_fused_order() {
+    use clumsy_compute::memory::Global;
+    use clumsy_kernels_nn::arguments::WideMatmulArgs;
+    let (_, gpu) = passthrough();
+    let encode = |values: &[f64]| {
+        values
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for shader in numeric_conversion_records(&gpu, "clumsy_matmul_f64_f64") {
+        assert_eq!(shader.workgroup_x, 256);
+        for (m, n, k) in [
+            (64, 128, 4),
+            (64, 128, 7),
+            (64, 128, 8),
+            (65, 131, 9),
+            (65, 132, 16),
+            (65, 132, 17),
+            (65, 132, 24),
+        ] {
+            for bt in [false, true] {
+                let mut a = vec![73_f64; 2 + m * k + 2];
+                let mut b = vec![79_f64; 4 + k * n + 2];
+                for row in 0..m {
+                    for p in 0..k {
+                        a[2 + row * k + p] = if row == 0 {
+                            match p {
+                                0 => -1.,
+                                1 => 1. + f64::EPSILON,
+                                _ => 0.,
+                            }
+                        } else {
+                            ((row * 7 + p * 3) % 17) as f64 * 0.125 - 1.
+                        };
+                    }
+                }
+                for p in 0..k {
+                    for col in 0..n {
+                        b[4 + if bt { col * k + p } else { p * n + col }] = match p {
+                            0 => 1.,
+                            1 => 1. - f64::EPSILON,
+                            _ => ((p * 5 + col * 11) % 13) as f64 * 0.125 - 0.75,
+                        };
+                    }
+                }
+                let initial = vec![83_f64; 2 + m * n + 2];
+                let mut expected = initial.clone();
+                for row in 0..m {
+                    for col in 0..n {
+                        expected[2 + row * n + col] = (0..k).fold(0_f64, |sum, p| {
+                            a[2 + row * k + p].mul_add(b[4 + if bt { col * k + p } else { p * n + col }], sum)
+                        });
+                    }
+                }
+                assert_eq!(expected[2].to_bits(), (-f64::EPSILON * f64::EPSILON).to_bits());
+                let packet = WideMatmulArgs::<f64> {
+                    lhs: Global::new(at(16)),
+                    rhs: Global::new(at(32)),
+                    output: Global::new_mut(at_mut(16)),
+                    len: (m * n) as u64,
+                    m: m as u64,
+                    n: n as u64,
+                    k: k as u64,
+                    lhs_strides: [k as u64, 1],
+                    rhs_strides: if bt { [1, k as u64] } else { [n as u64, 1] },
+                    axes: Global::new(at(0)),
+                    batch_rank: 0,
+                };
+                for groups in [1, 3] {
+                    let actual = gpu.dispatch_packet(
+                        &shader,
+                        &packet,
+                        &[&encode(&a), &encode(&b), &encode(&initial), &[0; 8]],
+                        2,
+                        groups,
+                    );
+                    assert_eq!(actual, encode(&expected), "m={m} n={n} k={k} bt={bt} groups={groups}");
+                }
+            }
+        }
+    }
+}
+
+fn qualify_gemm_contract_cases(entries: &[&str]) {
+    use clumsy_compute::memory::Global;
+    use clumsy_kernels_nn::arguments::WideMatmulArgs;
+
+    let (info, gpu) = passthrough();
+    let value = |index: usize| ((index * 7 + 3) % 33) as f32 * 0.25 - 4.;
+    let input = |values: &[f32]| {
+        let mut bits = vec![OUTPUT_GUARD; 4];
+        bits.extend(values.iter().map(|v| v.to_bits()));
+        bits.extend([OUTPUT_GUARD; 4]);
+        words(&bits)
+    };
+    let mut dispatches = 0;
+    for &entry in entries {
+        let cases: &[(usize, usize, usize, bool, usize)] = match entry {
+            "clumsy_gemm_alu_direct_a_s1_f32" | "clumsy_gemm_alu_direct_a_overlap2_f32" => &[
+                (64, 128, 16, false, 1),
+                (64, 128, 48, false, 1),
+                (128, 256, 32, false, 1),
+                (64, 256, 16, false, 1),
+            ],
+            "clumsy_gemm_alu_direct_a_bt_f32" => &[
+                (64, 128, 16, true, 1),
+                (64, 128, 48, true, 1),
+                (128, 256, 32, true, 1),
+                (64, 256, 16, true, 1),
+            ],
+            "clumsy_gemm_simt_frag4_64_f32" => &[
+                (64, 64, 8, false, 1),
+                (64, 64, 16, false, 1),
+                (128, 128, 24, false, 1),
+                (64, 128, 8, false, 1),
+            ],
+            _ => &[
+                (4, 7, 1, false, 1),
+                (4, 7, 31, false, 1),
+                (4, 7, 32, false, 1),
+                (67, 65, 33, false, 1),
+                (67, 65, 33, true, 1),
+                (67, 65, 33, false, 2),
+                (4, 7, 0, false, 1),
+                (0, 7, 13, false, 1),
+            ],
+        };
+        for shader in arithmetic_records(&gpu, &info, entry) {
+            assert_eq!(shader.workgroup_x, 256);
+            for &(m, n, k, transposed, batches) in cases {
+                let left_stride = m * k + 4;
+                let lhs = (0..batches * left_stride).map(|i| value(i * 3 + 1)).collect::<Vec<_>>();
+                let rhs = (0..k * n).map(|i| value(i * 5 + 2)).collect::<Vec<_>>();
+                let initial = words(&vec![OUTPUT_GUARD; 4 + batches * m * n + 4]);
+                let mut expected = initial.clone();
+                for batch in 0..batches {
+                    for row in 0..m {
+                        for column in 0..n {
+                            // Quarter-valued factors keep each product and the
+                            // ordered F32 accumulation exact in these small panels.
+                            let sum = (0..k).fold(0_f32, |sum, p| {
+                                let b = if transposed {
+                                    rhs[column * k + p]
+                                } else {
+                                    rhs[p * n + column]
+                                };
+                                lhs[batch * left_stride + row * k + p].mul_add(b, sum)
+                            });
+                            let offset = 16 + ((batch * m + row) * n + column) * 4;
+                            expected[offset..][..4].copy_from_slice(&sum.to_bits().to_le_bytes());
+                        }
+                    }
+                }
+                // The batched shared worker has gapped A matrices and a
+                // broadcast B. Other entries keep their rank-zero tile contract.
+                let axes = [batches as u64, left_stride as u64, 0]
+                    .into_iter()
+                    .flat_map(u64::to_le_bytes)
+                    .collect::<Vec<_>>();
+                let packet = WideMatmulArgs::<f32> {
+                    lhs: Global::new(at(16)),
+                    rhs: Global::new(at(16)),
+                    output: Global::new_mut(at_mut(16)),
+                    len: (batches * m * n) as u64,
+                    m: m as u64,
+                    n: n as u64,
+                    k: k as u64,
+                    lhs_strides: [k as u64, 1],
+                    rhs_strides: if transposed { [1, k as u64] } else { [n as u64, 1] },
+                    axes: Global::new(at(0)),
+                    batch_rank: u64::from(batches > 1),
+                };
+                for groups in [1, 3] {
+                    let actual = gpu.dispatch_packet(
+                        &shader,
+                        &packet,
+                        &[&input(&lhs), &input(&rhs), &initial, &axes],
+                        2,
+                        groups,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "{entry} m={m} n={n} k={k} bt={transposed} batches={batches} groups={groups}"
+                    );
+                    dispatches += 1;
+                }
+            }
+        }
+    }
+    eprintln!("SPIRV_GEMM_CONTRACT_CASES {} dispatches={dispatches}", info.name);
 }
 
 /// The BF16 matrix product with an inline packet against the host: products

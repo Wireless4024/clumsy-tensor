@@ -9,7 +9,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct AdamWArgs {
     pub parameter: Global<f32, ReadWrite>,
     pub first: Global<f32, ReadWrite>,

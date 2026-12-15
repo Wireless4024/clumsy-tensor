@@ -21,7 +21,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ResizeBackwardArgs<T> {
     pub gradient: Global<T>,
     pub output: Global<T, ReadWrite>,
@@ -145,7 +145,7 @@ pub unsafe fn map<T: ResizeGradient, const BILINEAR: bool>(a: &impl ResizeBackwa
             let [batch, channel, iy, ix] = dense.unravel(index);
             let base = gs.offset([batch, channel, 0, 0]);
             let mut sum = T::zero();
-            if BILINEAR && cfg!(any(clumsy_cuda, clumsy_hip)) && a.input_size() == a.output_size() {
+            if BILINEAR && crate::resize::GPU && a.input_size() == a.output_size() {
                 return a.gradient().get(base + gs.offset([0, 0, iy, ix]));
             }
             let window = |i, n, m, scale| {

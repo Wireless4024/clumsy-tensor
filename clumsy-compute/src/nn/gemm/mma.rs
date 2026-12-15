@@ -215,12 +215,16 @@ unsafe fn run<
     let output = args.output();
     let bytes = scratch.cast::<u8>();
     let k_bytes = k.size() * width;
-    let ga = Layout::strided_bytes([m.size(), k_bytes], [k_bytes, 1]);
-    let gb = if BT {
-        Layout::strided_bytes([n.size(), k_bytes], [k_bytes, 1])
-    } else {
-        let n_bytes = n.size() * width;
-        Layout::strided_bytes([k.size(), n_bytes], [n_bytes, 1])
+    // Admission bounds the dense input spans, including the last full K
+    // panel. Keep the shader free of redundant layout overflow traps.
+    let ga = unsafe { Layout::strided_bytes_unchecked([m.size(), k_bytes], [k_bytes, 1]) };
+    let gb = unsafe {
+        if BT {
+            Layout::strided_bytes_unchecked([n.size(), k_bytes], [k_bytes, 1])
+        } else {
+            let n_bytes = n.size() * width;
+            Layout::strided_bytes_unchecked([k.size(), n_bytes], [n_bytes, 1])
+        }
     };
     let la = Layout::row_major::<u8>([bm, BK * width]).then(XorSwizzle::<2, 4, 3>);
     let lb = if BT {
@@ -231,7 +235,7 @@ unsafe fn run<
     let b_swizzle = BSwizzle::for_product::<I::Input, P>(BT);
     let lb = lb.then(b_swizzle);
     let al = Layout::strided_bytes([bm, BK], [BK * width, width]).then(XorSwizzle::<2, 4, 3>);
-    let global_al = Layout::strided_bytes([bm, BK], [k_bytes, width]);
+    let global_al = unsafe { Layout::strided_bytes_unchecked([bm.min(m.size()), BK], [k_bytes, width]) };
     let pack_b = !BT && P::PACK_B_PAIRS;
     let bl = if BT || pack_b {
         Layout::strided_bytes([BK, bn], [width, BK * width])
@@ -243,6 +247,9 @@ unsafe fn run<
     let cb = TiledCopy::<u8, W, 16>::new(if BT { [bn, BK * width] } else { [BK, bn * width] });
     let (tm, tn, tk) = (C::from_size(bm), C::from_size(bn), C::from_size(BK));
     let columns = n / tn;
+    if columns == C::from(0) {
+        return;
+    }
     // Admission guarantees nonzero M; avoid overflowing M + TM - 1.
     let rows = if M_TAIL {
         let mut rows = (m - C::from(1)) / tm;

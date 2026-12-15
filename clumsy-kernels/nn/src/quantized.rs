@@ -177,7 +177,7 @@ fn work<A, V: QuantizedMatmulArgsView<A>>(
     }
 }
 
-#[clumsy_compute::kernel(launch=plan_mxfp8)]
+#[clumsy_compute::kernel(launch=plan_mxfp8, shader_exclude="MXFP8 requires the BF16 matrix engine and launch-owned scratch")]
 /// # Safety
 /// Valid MX32 weights, BF16 activations and output, and `mxfp8::run`'s matrix geometry.
 pub unsafe fn clumsy_matmul_bf16_mxfp8_bf16_matrix(args: QuantizedMatmulArgs<clumsy_compute::BF16>) {
@@ -207,9 +207,11 @@ where
 {
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     let scratch = unsafe { compute::SHARED.view() };
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_spirv)]
+    clumsy_compute::shared_memory!(scratch: [f32; compute::SHARED.len()]);
+    #[cfg(clumsy_host)]
     let mut storage = core::mem::MaybeUninit::<[f32; compute::SHARED.len()]>::uninit();
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_host)]
     let scratch = Global::new_mut(storage.as_mut_ptr().cast::<f32>());
     unsafe { compute::mmq::<A, B, D>(&work(args), scratch) };
 }
@@ -247,11 +249,11 @@ trait BlockKernel<B>: MemoryValue {
 }
 macro_rules! family {
     ($base:ident, $a:ty, $b:ty, $d:ty) => {paste::paste! {
-        #[clumsy_compute::kernel(launch=plan_mmvq)]
+        #[clumsy_compute::kernel(launch=plan_mmvq, shader_workgroup=[32,1,1])]
         /// # Safety
         /// Initialized FP8 operands, disjoint output and complete subgroups as required by `compute::mmvq`.
         pub unsafe fn [<$base _mmvq>](args: QuantizedMatmulArgs<$a>) {unsafe {compute::mmvq::<$a,$b,$d>(&work(&args))};}
-        #[clumsy_compute::kernel(launch=plan_mmq)]
+        #[clumsy_compute::kernel(launch=plan_mmq, shader_workgroup=[compute::WORKGROUP_SIZE as u32,1,1])]
         /// # Safety
         /// Initialized FP8 operands, disjoint output, complete workgroups and scratch as required by `compute::mmq`.
         pub unsafe fn [<$base _mmq>](args: QuantizedMatmulArgs<$a>) {unsafe {map_mmq::<$a,$b,$d>(&args)};}

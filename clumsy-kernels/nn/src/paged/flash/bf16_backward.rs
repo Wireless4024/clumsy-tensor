@@ -821,7 +821,7 @@ fn convert_plan(a: &ConvertArgs, _: &(), context: &LaunchContext<'_>) -> PlanRes
     }
     LaunchPlan::subgroups(work, 256 / context.gpu.lanes()?.get(), work, M * dim * 4, context)
 }
-#[clumsy_compute::kernel(launch=convert_plan)]
+#[clumsy_compute::kernel(launch=convert_plan, shader_exclude="dQ conversion requires the producing BF16 matrix engine's fragment layout")]
 /// Restore logical dQ from the FA2 register-order accumulator and scale once.
 ///
 /// # Safety

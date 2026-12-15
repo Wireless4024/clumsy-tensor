@@ -40,7 +40,7 @@ use core::ops::{
 };
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ClassArgs<I> {
     pub labels: Global<I>,
     pub output: Global<u64, ReadWrite>,
@@ -50,7 +50,7 @@ pub struct ClassArgs<I> {
 /// logits: rows*cols, labels: rows, grad: rows in backward only. Forward output
 /// covers rows; backward output covers rows*cols. All output storage is disjoint.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct CrossEntropyArgs<T, I> {
     pub logits: Global<T>,
     pub labels: Global<I>,
@@ -196,8 +196,9 @@ pub unsafe fn validate<I: ClassIndex>(a: &impl ClassArgsView<I>) {
 /// # Safety
 /// Dense immutable logits/labels and disjoint per-row output satisfy the packet
 /// extents. grad is unused. Raw bad labels produce NaN; safe callers validate.
-/// CPU executes the same wide workgroup algorithm. GPU callers use forward_plan:
-/// wide CUDA/HIP rows are workgroup-owned, others subgroup-owned.
+/// CPU executes the same wide workgroup algorithm as CUDA/HIP's forward_plan.
+/// A shader has one fixed 32-lane workgroup, so the subgroup tree owns every
+/// row regardless of width, in both forward and backward.
 #[inline(always)]
 pub unsafe fn forward<T, I>(a: &impl CrossEntropyArgsView<T, I>)
 where
@@ -206,7 +207,7 @@ where
     Exp: UnaryOp<T, Output = T>,
     Log: UnaryOp<T, Output = T>,
 {
-    if a.cols() >= WORKGROUP_MIN_COLS {
+    if !cfg!(clumsy_spirv) && a.cols() >= WORKGROUP_MIN_COLS {
         if workgroup_size_for::<T>(a.cols()) == 1024 {
             workgroup_forward::<T, I, 1024>(a);
         } else {
@@ -368,7 +369,7 @@ where
 /// # Safety
 /// Dense inputs satisfy packet extents; grad is one cotangent per row. Output
 /// covers rows*cols disjoint elements. No label gradient or batch reduction.
-/// GPU callers use backward_plan. Wide F32 rows share their three scalar scans
+/// CUDA/HIP callers use backward_plan. Wide F32 rows share their three scalar scans
 /// across a workgroup; other rows retain the subgroup tree. CPU evaluates the same
 /// selected partition and reduction grouping. The scalar expression and
 /// exponential policy are unchanged by the ownership choice.
@@ -386,7 +387,7 @@ where
         + Div<Output = T>,
     Exp: UnaryOp<T, Output = T>,
 {
-    if workgroup_backward_enabled::<T>(a.cols()) {
+    if !cfg!(clumsy_spirv) && workgroup_backward_enabled::<T>(a.cols()) {
         workgroup_backward::<T, I, BACKWARD_WORKGROUP_SIZE>(a);
         return;
     }
@@ -539,7 +540,7 @@ where
 }
 macro_rules! exports {
     ($($name:ident=>$ty:ty),+)=>{paste::paste! {$(
-        #[clumsy_compute::kernel(launch=validate_plan)]
+        #[clumsy_compute::kernel(launch=validate_plan, shader_workgroup=[1,1,1])]
         /// # Safety
         /// See validate's dense class-index/status contract.
         pub unsafe fn [<clumsy_class_validate_ $name>](a:ClassArgs<$ty>) {validate(&a);}
@@ -550,11 +551,11 @@ macro_rules! exports {
 }
 macro_rules! values {
     ($index:ident,$I:ty,$value:ident,$T:ty)=>{paste::paste! {
-        #[clumsy_compute::kernel(launch=forward_plan)]
+        #[clumsy_compute::kernel(launch=forward_plan, shader_workgroup=[32,1,1])]
         /// # Safety
         /// See forward's dense logits/labels contract.
         pub unsafe fn [<clumsy_cross_entropy_ $index _ $value>](a:CrossEntropyArgs<$T,$I>) {forward(&a);}
-        #[clumsy_compute::kernel(launch=backward_plan)]
+        #[clumsy_compute::kernel(launch=backward_plan, shader_workgroup=[32,1,1])]
         /// # Safety
         /// See backward's dense per-row cotangent contract.
         pub unsafe fn [<clumsy_cross_entropy_backward_ $index _ $value>](a:CrossEntropyArgs<$T,$I>) {backward(&a);}

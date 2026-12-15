@@ -122,6 +122,11 @@ fn fp8_full_rows_keep_half_truncation_ties_and_signed_zeros() {
 
 #[test]
 fn fp8_grid_empty_and_import_only_requests_preserve_outputs() {
+    use clumsy_compute::encoding::codec::{
+        DecodeArgs,
+        decode,
+    };
+
     let mut status = 8u32;
     // Empty work must return before even reading the header.
     unsafe {
@@ -135,6 +140,35 @@ fn fp8_grid_empty_and_import_only_requests_preserve_outputs() {
         );
     }
     assert_eq!(status, 8);
+    // An empty decode has no physical block to prepare, even without backing
+    // for a header or output. All three output types share that contract.
+    unsafe {
+        decode(&DecodeArgs::<f32, BlockScaledF8E4M3FN>::new(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            0,
+            0,
+        ));
+        decode(&DecodeArgs::<F16, BlockScaledF8E4M3FN>::new(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            0,
+            0,
+        ));
+        decode(&DecodeArgs::<BF16, BlockScaledF8E4M3FN>::new(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            0,
+            0,
+        ));
+    }
+    for grid in [Fp8Grid::Cell128, Fp8Grid::Row128, Fp8Grid::Row32, Fp8Grid::FullRow] {
+        for (rows, columns) in [(0, 37), (2, 0)] {
+            let layout = Fp8BlockLayout::new(rows, columns, grid).unwrap();
+            let format = QuantizedFormat::BlockScaledF8E4M3FN(layout);
+            assert_eq!(format.validate_bytes(&layout.header().unwrap()), Ok(0));
+        }
+    }
     let layout = Fp8BlockLayout::new(1, 4, Fp8Grid::Row32).unwrap();
     check_grid_fixture(&[f32::NAN; 4], layout, &[0xa5; 4], &[-123.5], 4);
 }

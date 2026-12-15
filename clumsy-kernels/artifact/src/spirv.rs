@@ -56,6 +56,10 @@ const MAX_WORKGROUPS_PER_DIMENSION: u32 = 65_535;
 /// both call-site limits must expose resource bindings captured from the caller.
 /// Explicitly outlined or recursive helpers can still survive and be refused.
 const INLINE_THRESHOLDS: [&str; 2] = ["-inline-threshold=100000", "-inline-cold-callsite-threshold=100000"];
+// A logical storage binding has no address relative to a different binding.
+// Keep vectorization when statically legal, but never version a loop by
+// comparing physical pointers, before or after resource introduction.
+const STATIC_VECTOR_ALIASING: &str = "-vectorize-memory-check-threshold=0";
 
 /// How ordinary 64-bit integers are represented in published shader records.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum, serde::Serialize, serde::Deserialize)]
@@ -109,7 +113,7 @@ pub struct BuildSpirv {
     /// Raw output directory; standalone defaults to artifacts, module builds to their working directory.
     #[arg(long)]
     pub out_dir: Option<PathBuf>,
-    /// Cargo outputs, LLVM intermediates and diagnostic logs.
+    /// Cargo outputs, cached lowering plugin, LLVM intermediates and diagnostic logs.
     #[arg(long)]
     pub target_dir: Option<PathBuf>,
     #[arg(long)]
@@ -182,6 +186,8 @@ pub struct BuiltRecord {
 pub struct ShaderRequirements {
     /// SPIR-V version, major then minor.
     pub version: [u8; 2],
+    /// Static workgroup bytes, each variable rounded up to 16 bytes.
+    pub workgroup_bytes: u32,
     /// `OpCapability` enumerants other than `Shader`, ascending.
     pub capabilities: Vec<u32>,
     /// `OpExtension` names, ascending.
@@ -191,7 +197,8 @@ pub struct ShaderRequirements {
     pub modes: Vec<[u32; 2]>,
 }
 impl ShaderRequirements {
-    /// Whether the module asks for anything a Vulkan 1.2 device may lack.
+    /// Whether a different lowering could avoid optional shader features.
+    /// Device limits, including workgroup storage, are checked separately.
     pub fn optional(&self) -> bool {
         !(self.capabilities.is_empty() && self.extensions.is_empty() && self.modes.is_empty())
     }
@@ -230,6 +237,7 @@ fn reflect(bytes: &[u8]) -> Result<(ShaderRequirements, Vec<ShaderBinding>)> {
     };
     const MAGIC: u32 = 0x0723_0203;
     const SHADER: u32 = 1;
+    const WORKGROUP: u32 = 4;
     const STORAGE_BUFFER: u32 = 12;
     const BINDING: u32 = 33;
     const DESCRIPTOR_SET: u32 = 34;
@@ -248,6 +256,7 @@ fn reflect(bytes: &[u8]) -> Result<(ShaderRequirements, Vec<ShaderBinding>)> {
     let (mut sets, mut slots) = (BTreeMap::new(), BTreeMap::new());
     let (mut read_only, mut read_only_members) = (BTreeSet::new(), BTreeMap::<u32, BTreeSet<u32>>::new());
     let (mut members, mut pointees, mut variables) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+    let (mut words32, mut lengths, mut arrays) = (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
     let mut at = 5;
     while at < words.len() {
         let count = (word(at) >> 16) as usize;
@@ -273,6 +282,15 @@ fn reflect(bytes: &[u8]) -> Result<(ShaderRequirements, Vec<ShaderBinding>)> {
             }
             // OpCapability.
             (17, 2) if word(at + 1) != SHADER => requirements.capabilities.push(word(at + 1)),
+            // Workgroup storage is always a fixed array of 32-bit words.
+            // OpTypeInt, OpConstant and OpTypeArray precede their uses.
+            (21, 4) if word(at + 2) == 32 => drop(words32.insert(word(at + 1))),
+            (43, 4) if words32.contains(&word(at + 1)) => drop(lengths.insert(word(at + 2), word(at + 3))),
+            (28, 4) if words32.contains(&word(at + 2)) => {
+                if let Some(&len) = lengths.get(&word(at + 3)) {
+                    arrays.insert(word(at + 1), len);
+                }
+            }
             // OpTypeStruct, OpTypePointer and OpVariable.
             (30, 2..) => drop(members.insert(word(at + 1), count - 2)),
             (32, 4) => drop(pointees.insert(word(at + 1), word(at + 3))),
@@ -296,6 +314,17 @@ fn reflect(bytes: &[u8]) -> Result<(ShaderRequirements, Vec<ShaderBinding>)> {
     requirements.modes.dedup();
     let mut bindings = Vec::new();
     for (variable, pointer, class) in variables {
+        if class == WORKGROUP {
+            let words = pointees
+                .get(&pointer)
+                .and_then(|ty| arrays.get(ty))
+                .context("workgroup variable is not a fixed array of 32-bit words")?;
+            requirements.workgroup_bytes = words
+                .div_ceil(4)
+                .checked_mul(16)
+                .and_then(|bytes| requirements.workgroup_bytes.checked_add(bytes))
+                .context("workgroup storage size overflow")?;
+        }
         let Some(&binding) = slots.get(&variable) else {
             continue;
         };
@@ -587,12 +616,19 @@ fn without_unused_int8(bytes: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
-/// Declare the capability of every float-controls execution mode the module
-/// uses. LLVM 23 writes those modes without the `OpCapability` each one
-/// requires, and SPIRV-Tools rejects the module.
-fn with_mode_capabilities(bytes: &[u8]) -> Result<Vec<u8>> {
+/// Complete LLVM's shader float controls before SPIRV-Tools optimizes the module.
+/// LLVM 23 omits mode capabilities and permits a driver to fuse an ordinary
+/// product into a following sum or difference. Preserve both operations'
+/// rounding when emitted separately; explicit fused instructions stay fused.
+fn with_float_controls(bytes: &[u8]) -> Result<Vec<u8>> {
+    use std::collections::BTreeSet;
     const EXECUTION_MODE: u32 = 16;
     const CAPABILITY: u32 = 17;
+    const DECORATE: u32 = 71;
+    const NO_CONTRACTION: u32 = 42;
+    const F_ADD: u32 = 129;
+    const F_SUB: u32 = 131;
+    const F_MUL: u32 = 133;
     // DenormPreserve, DenormFlushToZero, SignedZeroInfNanPreserve,
     // RoundingModeRTE and RoundingModeRTZ. The capability of each has the
     // mode's name and its number plus five.
@@ -603,7 +639,10 @@ fn with_mode_capabilities(bytes: &[u8]) -> Result<Vec<u8>> {
         "generated SPIR-V has no module header"
     );
     let word = |at: usize| u32::from_le_bytes(words[at]);
-    let (mut declared, mut needed) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    let (mut declared, mut needed) = (BTreeSet::new(), BTreeSet::new());
+    let (mut products, mut decorated) = (BTreeSet::new(), BTreeSet::new());
+    let mut sums = Vec::new();
+    let mut types = words.len();
     // Capabilities open the module; the missing ones follow the last of them.
     let (mut at, mut end) = (5, 5);
     while at < words.len() {
@@ -618,6 +657,15 @@ fn with_mode_capabilities(bytes: &[u8]) -> Result<Vec<u8>> {
                 end = at + count;
             }
             EXECUTION_MODE if count >= 3 && MODES.contains(&word(at + 2)) => drop(needed.insert(word(at + 2) + 5)),
+            // The annotation section precedes the first OpType* instruction.
+            19..=39 => types = types.min(at),
+            DECORATE if count == 3 && word(at + 2) == NO_CONTRACTION => {
+                decorated.insert(word(at + 1));
+            }
+            F_MUL if count == 5 => {
+                products.insert(word(at + 2));
+            }
+            F_ADD | F_SUB if count == 5 => sums.push((word(at + 2), [word(at + 3), word(at + 4)])),
             _ => {}
         }
         at += count;
@@ -630,7 +678,22 @@ fn with_mode_capabilities(bytes: &[u8]) -> Result<Vec<u8>> {
                 .flat_map(u32::to_le_bytes),
         );
     }
-    module.extend(&bytes[end * 4..]);
+    ensure!(end <= types, "generated SPIR-V declares a capability after its types");
+    module.extend(&bytes[end * 4..types * 4]);
+    for (sum, operands) in sums {
+        for product in operands.into_iter().filter(|id| products.contains(id)) {
+            for id in [product, sum] {
+                if decorated.insert(id) {
+                    module.extend(
+                        [(3 << 16) | DECORATE, id, NO_CONTRACTION]
+                            .into_iter()
+                            .flat_map(u32::to_le_bytes),
+                    );
+                }
+            }
+        }
+    }
+    module.extend(&bytes[types * 4..]);
     Ok(module)
 }
 
@@ -639,7 +702,7 @@ mod capability_tests {
     use super::{
         BindingAccess,
         reflect,
-        with_mode_capabilities,
+        with_float_controls,
         without_unused_int8,
     };
 
@@ -693,7 +756,8 @@ mod capability_tests {
             words
         };
         // Variables 10 and 11 are storage buffers of blocks 2 and 3; block 2
-        // is wholly NonWritable. Variable 12 has no binding.
+        // is wholly NonWritable. Variable 12 has no binding. Two 12-byte
+        // workgroup arrays of the same type must each count as 16 bytes.
         let words: Vec<u32> = [
             vec![0x0723_0203, 0x0001_0400, 0, 20, 0],
             instruction(17, &[1]),
@@ -713,14 +777,21 @@ mod capability_tests {
             instruction(30, &[3, 1]),
             instruction(32, &[4, 12, 2]),
             instruction(32, &[5, 12, 3]),
+            instruction(21, &[6, 32, 0]),
+            instruction(43, &[6, 7, 3]),
+            instruction(28, &[8, 6, 7]),
+            instruction(32, &[9, 4, 8]),
             instruction(59, &[4, 10, 12]),
             instruction(59, &[5, 11, 12]),
             instruction(59, &[5, 12, 12]),
+            instruction(59, &[9, 13, 4]),
+            instruction(59, &[9, 14, 4]),
         ]
         .concat();
         let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
         let (requirements, bindings) = reflect(&bytes).unwrap();
         assert_eq!(requirements.version, [1, 4]);
+        assert_eq!(requirements.workgroup_bytes, 32);
         assert_eq!(requirements.capabilities, [11]);
         assert_eq!(requirements.extensions, ["SPV_KHR_16bit_storage"]);
         assert_eq!(requirements.modes, [[11, 0], [4462, 16]]);
@@ -752,7 +823,7 @@ mod capability_tests {
             16,
         ];
         let module = words(&[&header[..], &capabilities, &modes].concat());
-        let declared = with_mode_capabilities(&module).unwrap();
+        let declared = with_float_controls(&module).unwrap();
         assert_eq!(
             declared,
             words(
@@ -765,15 +836,41 @@ mod capability_tests {
                 .concat()
             )
         );
-        assert_eq!(with_mode_capabilities(&declared).unwrap(), declared);
+        assert_eq!(with_float_controls(&declared).unwrap(), declared);
         let (requirements, _) = reflect(&declared).unwrap();
         assert_eq!(requirements.capabilities, [4464, 4466, 4467]);
         assert_eq!(requirements.modes, [[4459, 16], [4461, 16], [4462, 16]]);
         // A module without such a mode is left as it is.
         let plain = words(&[&header[..], &capabilities[..2]].concat());
-        assert_eq!(with_mode_capabilities(&plain).unwrap(), plain);
+        assert_eq!(with_float_controls(&plain).unwrap(), plain);
         assert!(!reflect(&plain).unwrap().0.optional());
-        assert!(with_mode_capabilities(&module[..module.len() - 4]).is_err());
+        assert!(with_float_controls(&module[..module.len() - 4]).is_err());
+    }
+
+    #[test]
+    fn separate_products_and_sums_keep_their_rounding_points() {
+        let op = |code: u32, result, a, b| [(5u32 << 16) | code, 1, result, a, b];
+        let mut bytes = module(32);
+        // Two products feed one difference; the first also feeds an addition.
+        // The third product stands alone.
+        for instruction in [
+            op(133, 4, 2, 3),
+            op(133, 5, 2, 2),
+            op(131, 6, 4, 5),
+            op(129, 7, 4, 3),
+            op(133, 8, 3, 3),
+        ] {
+            bytes.extend(instruction.into_iter().flat_map(u32::to_le_bytes));
+        }
+        let controlled = with_float_controls(&bytes).unwrap();
+        let before_types = 9 * 4;
+        let decorations = [4, 6, 5, 7]
+            .into_iter()
+            .flat_map(|id| [0x0003_0047u32, id, 42])
+            .flat_map(u32::to_le_bytes);
+        bytes.splice(before_types..before_types, decorations);
+        assert_eq!(controlled, bytes);
+        assert_eq!(with_float_controls(&controlled).unwrap(), controlled);
     }
 
     fn u32s(text: &[u8]) -> Vec<u32> {
@@ -950,6 +1047,7 @@ fn device_libraries(cargo_output: &[u8], compute_id: &str) -> Result<Vec<PathBuf
 struct Llvm {
     directory: PathBuf,
     plugin: PathBuf,
+    plugin_identity: Box<str>,
     version: String,
 }
 
@@ -962,10 +1060,67 @@ impl Llvm {
         let mut command = self.command("opt");
         command
             .arg(format!("-load-pass-plugin={}", self.plugin.display()))
-            .arg(format!("--data-layout={layout}"))
-            .arg("-S");
+            .arg(format!("--data-layout={layout}"));
         command
     }
+}
+
+/// Each family keeps its own plugin alongside the pass diagnostics. Concurrent
+/// families in one xtask can also share a single cold C++ compilation.
+fn shader_plugin(directory: &Path, bindir: &Path, version: &str, flags: &[String]) -> Result<(PathBuf, Box<str>)> {
+    const SOURCE: &str = include_str!("spirv/lowering.cpp");
+    const OPTIONS: [&str; 3] = ["-shared", "-fPIC", "-O2"];
+    let cxx = tool("CXX", "clang++");
+    let compiler = capture(Command::new(&cxx).arg("--version"), directory, "cxx-version")?;
+    let key = sha256(&serde_json::to_vec(&(
+        SOURCE,
+        bindir,
+        version,
+        OPTIONS,
+        flags,
+        cxx.as_encoded_bytes(),
+        compiler.stdout,
+        compiler.stderr,
+    ))?);
+    let name = format!("clumsy-spirv{}", env::consts::DLL_SUFFIX);
+    let plugin = directory.join(&name);
+    let receipt = directory.join("clumsy-spirv.sha256");
+    let identity = |bytes: &[u8]| format!("{key} {}", sha256(bytes));
+    if let Ok(bytes) = fs::read(&plugin) {
+        let expected = identity(&bytes);
+        if fs::read_to_string(&receipt).is_ok_and(|value| value == expected) {
+            return Ok((plugin, expected.into()));
+        }
+    }
+
+    struct Compiled {
+        key: Box<str>,
+        bytes: Box<[u8]>,
+    }
+    static COMPILED: std::sync::Mutex<Option<Compiled>> = std::sync::Mutex::new(None);
+    let mut compiled = COMPILED.lock().expect("shader plugin build panicked");
+    if compiled.as_ref().is_none_or(|built| *built.key != key) {
+        let staged = compile_plugin(
+            directory,
+            "lowering.cpp",
+            SOURCE,
+            &format!("build-{name}"),
+            |cxx, source| {
+                cxx.args(OPTIONS).args(flags).arg(source);
+            },
+        )?;
+        let bytes = fs::read(&staged)?;
+        fs::remove_file(staged)?;
+        *compiled = Some(Compiled {
+            key: key.clone().into(),
+            bytes: bytes.into_boxed_slice(),
+        });
+    }
+    let bytes = &compiled.as_ref().expect("compiled plugin").bytes;
+    let built = identity(bytes);
+    publish_changed(&plugin, bytes)?;
+    publish_changed(&receipt, built.as_bytes())?;
+    Ok((plugin, built.into()))
 }
 
 fn llvm(directory: &Path) -> Result<Llvm> {
@@ -991,18 +1146,11 @@ fn llvm(directory: &Path) -> Result<Llvm> {
         ],
         "llvm-flags",
     )?;
-    let plugin = compile_plugin(
-        directory,
-        "lowering.cpp",
-        include_str!("spirv/lowering.cpp"),
-        &format!("clumsy-spirv{}", env::consts::DLL_SUFFIX),
-        |cxx, source| {
-            cxx.args(["-shared", "-fPIC", "-O2"]).args(flags).arg(source);
-        },
-    )?;
+    let (plugin, plugin_identity) = shader_plugin(directory, &bindir, &version, &flags)?;
     Ok(Llvm {
         directory: bindir,
         plugin,
+        plugin_identity,
         version,
     })
 }
@@ -1165,7 +1313,7 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
     ensure!(bitcode.is_file(), "rustc did not produce the requested bitcode");
     let libraries = device_libraries(&cargo_output.stdout, compute_id)?;
     let out = std::path::absolute(options.out_dir.as_deref().unwrap_or(Path::new("artifacts")))?;
-    let discovered = directory.join("discovered.ll");
+    let discovered = directory.join("discovered.bc");
     let registrations = capture(
         llvm.opt(layout)
             .arg("-passes=clumsy-spirv-discover")
@@ -1185,10 +1333,14 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
         plan.candidates.len(),
         inventory.display()
     );
-    // Everything the entries share and that decides their SPIR-V: this
-    // builder and its pass, the compiled family, the device libraries and the
-    // tools that run after LLVM. Naga is not in it; its stage always runs.
+    // Keep the donor separate: a sibling edit need not change this entry.
+    // Device libraries also supply leaves after optimization, so the first
+    // selective link alone cannot account for them. Naga always runs.
     let mut inputs = Sha256::new();
+    let mut add_input = |bytes: &[u8]| {
+        inputs.update((bytes.len() as u64).to_le_bytes());
+        inputs.update(bytes);
+    };
     for part in [
         include_str!("spirv.rs"),
         include_str!("spirv/discovery.rs"),
@@ -1198,24 +1350,23 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
         layout,
         &rustc,
         &llvm.version,
+        &llvm.plugin_identity,
     ] {
-        inputs.update((part.len() as u64).to_le_bytes());
-        inputs.update(part);
+        add_input(part.as_bytes());
     }
     for (name, fallback) in [("SPIRV_OPT", "spirv-opt"), ("SPIRV_VAL", "spirv-val")] {
-        inputs.update(
-            capture(
-                Command::new(tool(name, fallback)).arg("--version"),
-                &directory,
-                fallback,
-            )?
-            .stdout,
-        );
+        let version = capture(
+            Command::new(tool(name, fallback)).arg("--version"),
+            &directory,
+            fallback,
+        )?;
+        // Some SPIRV-Tools builds report the optimizer version on stderr.
+        add_input(&version.stdout);
+        add_input(&version.stderr);
     }
-    for path in std::iter::once(&bitcode).chain(&libraries) {
+    for path in &libraries {
         let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        inputs.update((bytes.len() as u64).to_le_bytes());
-        inputs.update(bytes);
+        add_input(&bytes);
     }
     let family = Family {
         int64: options.int64,
@@ -1232,7 +1383,13 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
             "llvm":llvm.version,"rustflags":flags,"root_rustflags":["-Clto=fat"],"features":options.features,
             "device_libraries":libraries,"int64":options.int64,
             "preferred_native":options.int64.preferred()}),
-        inputs: inputs.finalize().iter().map(|byte| format!("{byte:02x}")).collect(),
+        inputs: inputs
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            .into(),
+        donor: sha256(&fs::read(&discovered)?).into(),
     };
     let jobs = options
         .jobs
@@ -1274,8 +1431,10 @@ struct Family<'a> {
     out: &'a Path,
     /// The receipt fields that are the same for every entry.
     record: serde_json::Value,
-    /// Digest of the shared inputs.
-    inputs: String,
+    /// Inputs shared even when the family is recompiled.
+    inputs: Box<str>,
+    /// The whole discovered module, for skipping even the selective link.
+    donor: Box<str>,
 }
 
 impl Family<'_> {
@@ -1297,10 +1456,31 @@ impl Family<'_> {
         };
         let wgsl_path = self.out.join(format!("{entry}.wgsl"));
         let receipt = self.out.join(format!("{entry}.json"));
-        let inputs = entry_inputs(&self.inputs, entry, &glue, self.int64);
-        let (modules, status) = match current(&receipt, &inputs, spirv_path) {
+        let key = |module: &str| entry_inputs(&self.inputs, module, entry, &glue, self.int64);
+        let family_inputs = key(&self.donor);
+        let linked = stage.join("linked.bc");
+        let (inputs, cached) = reuse(&receipt, &family_inputs, spirv_path, || {
+            let entry_glue = stage.join("entry.ll");
+            fs::write(&entry_glue, &glue)?;
+            // The first module roots the link. Import only this wrapper's
+            // transitive definitions, not every export in the family.
+            capture(
+                self.llvm
+                    .command("llvm-link")
+                    .arg("--only-needed")
+                    .arg(&entry_glue)
+                    .arg(self.bitcode)
+                    .args(self.libraries)
+                    .arg("-o")
+                    .arg(&linked),
+                &stage,
+                "link",
+            )?;
+            Ok(key(&sha256(&fs::read(&linked)?)))
+        })?;
+        let (modules, status) = match cached {
             Some(modules) => (modules, "CURRENT"),
-            None => (self.lower(entry, &stage, &glue)?, "PASS"),
+            None => (self.lower(entry, &stage, &linked)?, "PASS"),
         };
         let mut records = Vec::with_capacity(modules.len());
         let mut bindings = None;
@@ -1365,6 +1545,7 @@ impl Family<'_> {
             ("entry", serde_json::json!(entry)),
             ("workgroup_size", serde_json::json!(dimensions)),
             ("bindings", serde_json::json!(bindings)),
+            ("family_inputs_sha256", serde_json::json!(family_inputs)),
             ("inputs_sha256", serde_json::json!(inputs)),
             ("records", serde_json::json!(table)),
             ("wgsl", serde_json::json!(wgsl.as_ref().map(|_| &wgsl_path))),
@@ -1409,7 +1590,7 @@ impl Family<'_> {
         })
     }
 
-    /// The validated SPIR-V of each record of the entry whose glue is `glue`,
+    /// The validated SPIR-V of each record of the linked entry,
     /// most native first, with the intermediate files in `stage`.
     ///
     /// One optimized module serves every record. The first is lowered for the
@@ -1419,36 +1600,19 @@ impl Family<'_> {
     /// a device that refuses the first. Either form may be missing: an entry
     /// with no portable form runs only where its native record is granted,
     /// and an entry whose native form does not lower keeps the portable one.
-    fn lower(&self, entry: &str, stage: &Path, glue: &str) -> Result<Vec<LoweredRecord>> {
-        let Self {
-            llvm,
-            layout,
-            libraries,
-            ..
-        } = *self;
-        let entry_glue = stage.join("entry.ll");
-        fs::write(&entry_glue, glue)?;
-        // Bitcode: the textual form of a whole family is megabytes per entry.
-        let linked = stage.join("linked.bc");
-        capture(
-            llvm.command("llvm-link")
-                .arg(&entry_glue)
-                .arg(self.bitcode)
-                .args(libraries)
-                .arg("-o")
-                .arg(&linked),
-            stage,
-            "link",
-        )?;
+    fn lower(&self, entry: &str, stage: &Path, linked: &Path) -> Result<Vec<LoweredRecord>> {
         let optimized = stage.join("optimized.ll");
         capture(
-            llvm.opt(layout)
+            self.llvm
+                .opt(self.layout)
                 .args([
+                    "-S",
                     "-passes=internalize,default<O3>,globaldce",
+                    STATIC_VECTOR_ALIASING,
                     "-internalize-public-api-list=main",
                 ])
                 .args(INLINE_THRESHOLDS)
-                .arg(&linked)
+                .arg(linked)
                 .arg("-o")
                 .arg(&optimized),
             stage,
@@ -1479,11 +1643,13 @@ impl Family<'_> {
         let prepared = stage.join("prepared.ll");
         capture(
             llvm.opt(layout)
+                .arg("-S")
                 .arg(format!(
                     "-passes=clumsy-spirv-prepare{native},default<O3>,\
                      function(infer-address-spaces,instcombine<no-verify-fixpoint>),\
                      globaldce,verify"
                 ))
+                .arg(STATIC_VECTOR_ALIASING)
                 .arg(optimized)
                 .arg("-o")
                 .arg(&prepared),
@@ -1493,8 +1659,10 @@ impl Family<'_> {
         let accesses = stage.join("accesses.ll");
         capture(
             llvm.opt(layout)
+                .arg("-S")
                 .arg(format!(
                     "-passes=function(clumsy-spirv-packet-copies,sroa,scalarizer<load-store>,\
+                     clumsy-spirv-private-choices,dce,\
                      clumsy-spirv-private-storage,sroa,instcombine<no-verify-fixpoint>,dce,\
                      scalarizer<load-store>,\
                      clumsy-spirv-selected-accesses,clumsy-spirv-wide-compares,clumsy-spirv-accesses{native},\
@@ -1520,23 +1688,28 @@ impl Family<'_> {
         let lowered = stage.join("lowered.ll");
         // Final legalization follows normal optimization. InstCombine here would
         // recreate funnel intrinsics whose backend expansion exports helpers.
+        // Expand vector reductions first: scalarizer alone leaves their narrow
+        // vector operands live across the integer widening pass.
         // StructurizeCFG requires switches to have been lowered to branches.
         // Word-array access chains must be finalized after EarlyCSE and helper
         // inlining: either can fold a constant GEP back into a constant expression.
+        // Private pointer choices may also return during optimization/inlining;
+        // normalize them after the final inliner without another InstCombine.
         // `internalize` also makes workgroup variables local, so no pass that
         // reasons about a whole program's globals may follow it.
         capture(
             llvm.opt(layout)
+                .arg("-S")
                 .arg(format!(
                     "-passes=internalize,clumsy-spirv-inline-narrow,always-inline,clumsy-spirv-constant-tables,\
                      function(infer-address-spaces,clumsy-spirv-atomics,\
                      clumsy-spirv-storage-words,\
-                     clumsy-spirv-packed-vectors,scalarizer,clumsy-spirv-narrow-integers,\
+                     clumsy-spirv-packed-vectors,expand-reductions,scalarizer,clumsy-spirv-narrow-integers,\
                      clumsy-spirv-signed-ops,clumsy-spirv-numeric-conversions{native},\
-                     clumsy-spirv-bit-scans,clumsy-spirv-float-extrema,clumsy-spirv-float-rounding,\
+                     clumsy-spirv-bit-scans,clumsy-spirv-float-extrema,clumsy-spirv-copysign,clumsy-spirv-float-rounding,\
                      clumsy-spirv-multiply-high{native},lower-switch,clumsy-spirv-word-pairs{native},dce,early-cse),\
                      clumsy-spirv-word-divisions,always-inline,\
-                     function(clumsy-spirv-bit-scans,dce,structurizecfg,\
+                     function(clumsy-spirv-bit-scans,clumsy-spirv-private-choices,dce,structurizecfg,\
                      clumsy-spirv-float-compares,clumsy-spirv-word-arrays,dce),\
                      globaldce,clumsy-spirv-float-controls{native},\
                      clumsy-spirv-verify{native},verify"
@@ -1562,7 +1735,7 @@ impl Family<'_> {
             stage,
             "codegen",
         )?;
-        fs::write(&raw, with_mode_capabilities(&fs::read(&raw)?)?)?;
+        fs::write(&raw, with_float_controls(&fs::read(&raw)?)?)?;
         let clean = stage.join("shader.spv");
         capture(
             Command::new(tool("SPIRV_OPT", "spirv-opt"))
@@ -1645,19 +1818,39 @@ fn lowering_outcome(records: &[LoweredRecord]) -> &'static str {
     }
 }
 
-fn entry_inputs(shared: &str, entry: &str, glue: &str, int64: Int64Policy) -> String {
-    sha256(format!("{shared}\n{entry}\n{}\n{glue}", int64.name()).as_bytes())
+fn entry_inputs(shared: &str, module: &str, entry: &str, glue: &str, int64: Int64Policy) -> String {
+    sha256(format!("{shared}\n{module}\n{entry}\n{}\n{glue}", int64.name()).as_bytes())
 }
 
-/// The published records of an entry whose receipt records `inputs`, while
-/// each file at `spirv(index)` still hashes to what that receipt says; `None`
-/// means lower the entry again.
-fn current(receipt: &Path, inputs: &str, spirv: impl Fn(usize) -> PathBuf) -> Option<Vec<LoweredRecord>> {
-    let record: serde_json::Value = serde_json::from_slice(&fs::read(receipt).ok()?).ok()?;
-    let records = record["records"].as_array().filter(|records| !records.is_empty())?;
-    if record["inputs_sha256"].as_str()? != inputs {
-        return None;
+/// A matching family key proves the link would produce the previous entry.
+/// Otherwise compare the selective link itself. A miss always leaves fresh
+/// linked bitcode for the optimizer, even if only an output file was lost.
+fn reuse(
+    receipt: &Path,
+    family_inputs: &str,
+    spirv: impl Fn(usize) -> PathBuf,
+    link: impl FnOnce() -> Result<String>,
+) -> Result<(String, Option<Vec<LoweredRecord>>)> {
+    let previous: serde_json::Value = fs::read(receipt)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let prior = previous["inputs_sha256"].as_str();
+    if previous["family_inputs_sha256"] == family_inputs
+        && let Some(inputs) = prior
+        && let Some(records) = current(&previous, &spirv)
+    {
+        return Ok((inputs.to_owned(), Some(records)));
     }
+    let inputs = link()?;
+    let records = prior
+        .filter(|&key| key == inputs)
+        .and_then(|_| current(&previous, spirv));
+    Ok((inputs, records))
+}
+
+fn current(record: &serde_json::Value, spirv: impl Fn(usize) -> PathBuf) -> Option<Vec<LoweredRecord>> {
+    let records = record["records"].as_array().filter(|records| !records.is_empty())?;
     records
         .iter()
         .enumerate()
@@ -1715,6 +1908,7 @@ mod tests {
         let llvm = Llvm {
             directory: directory.clone(),
             plugin: directory.join("unused.so"),
+            plugin_identity: "unused".into(),
             version: "fixture".into(),
         };
         let family = Family {
@@ -1727,6 +1921,7 @@ mod tests {
             out: &directory,
             record: serde_json::Value::Null,
             inputs: "shared".into(),
+            donor: "family".into(),
         };
         let bytes: Vec<_> = [
             0x0723_0203u32,
@@ -1742,15 +1937,18 @@ mod tests {
         .iter()
         .flat_map(|word| word.to_le_bytes())
         .collect();
-        let inputs = entry_inputs(
+        let family_inputs = entry_inputs(
             &family.inputs,
+            &family.donor,
             "entry",
             &glue("entry", family.layout, [64, 1, 1]),
             family.int64,
         );
-        let receipt = serde_json::to_vec(&serde_json::json!({"inputs_sha256":inputs,"records":[{
-            "lowering":"preferred","spirv_sha256":sha256(&bytes)
-        }]}))
+        let receipt = serde_json::to_vec(
+            &serde_json::json!({"family_inputs_sha256":family_inputs,"inputs_sha256":"linked","records":[{
+                "lowering":"preferred","spirv_sha256":sha256(&bytes)
+            }]}),
+        )
         .unwrap();
         fs::write(directory.join("entry.spv"), bytes).unwrap();
         fs::write(directory.join("entry.json"), &receipt).unwrap();
@@ -1822,7 +2020,8 @@ mod tests {
                 serde_json::to_vec(&serde_json::json!({"inputs_sha256":"inputs","records":table})).unwrap(),
             )
             .unwrap();
-            let cached = current(&receipt, "inputs", spirv).unwrap();
+            let (_, cached) = reuse(&receipt, "other family", spirv, || Ok("inputs".into())).unwrap();
+            let cached = cached.unwrap();
             assert_eq!(lowering_outcome(&cached), expected);
             assert_eq!(cached, records);
         }
@@ -1861,8 +2060,8 @@ mod tests {
         let out = PathBuf::from(env::var_os("CLUMSY_SPIRV_QUALIFICATION_DIR").expect("separate qualification output"));
         assert_ne!(artifacts, out, "qualification must not overwrite ordinary receipts");
         fs::create_dir_all(&out).unwrap();
-        // Compile the current embedded lowering source; a retained donor must
-        // not silently reuse the plugin from its earlier build.
+        // Resolve the plugin against the current embedded lowering source,
+        // not just the one that produced this donor.
         let llvm = llvm(&directory).unwrap();
         pooled(entries.len(), entries, |&(entry, live_float64)| {
             let receipt: serde_json::Value =
@@ -1884,7 +2083,8 @@ mod tests {
                 directory: &directory,
                 out: &out,
                 record: serde_json::Value::Null,
-                inputs: String::new(),
+                inputs: "".into(),
+                donor: "".into(),
             };
             let bytes = family.record(&out.join(entry), &optimized, "float64").unwrap();
             let (requirements, bindings) = reflect(&bytes).unwrap();
@@ -1925,12 +2125,20 @@ mod tests {
         let spirv = |record: usize| directory.join(format!("entry.{record}.spv"));
         fs::write(spirv(0), b"native").unwrap();
         fs::write(spirv(1), b"portable").unwrap();
-        let record = serde_json::json!({"inputs_sha256": "inputs", "records": [
+        let record = serde_json::json!({"family_inputs_sha256":"family", "inputs_sha256": "inputs", "records": [
             {"lowering":"preferred","spirv_sha256": sha256(b"native")},
             {"lowering":"portable","spirv_sha256": sha256(b"portable")}]});
         fs::write(&receipt, serde_json::to_vec(&record).unwrap()).unwrap();
+        let cached = |key: &str| {
+            reuse(&receipt, "changed family", spirv, || Ok(key.to_owned()))
+                .unwrap()
+                .1
+        };
+        let (key, warm) = reuse(&receipt, "family", spirv, || panic!("unchanged donor must not relink")).unwrap();
+        assert_eq!(key, "inputs");
+        assert_eq!(warm, cached("inputs"));
         assert_eq!(
-            current(&receipt, "inputs", spirv),
+            warm,
             Some(vec![
                 LoweredRecord {
                     bytes: b"native".to_vec().into_boxed_slice(),
@@ -1942,34 +2150,36 @@ mod tests {
                 },
             ])
         );
-        assert!(current(&receipt, "other inputs", spirv).is_none());
+        assert!(cached("other inputs").is_none());
         fs::write(spirv(1), b"edited").unwrap();
-        assert!(current(&receipt, "inputs", spirv).is_none());
+        assert!(cached("inputs").is_none());
         fs::remove_file(spirv(1)).unwrap();
-        assert!(current(&receipt, "inputs", spirv).is_none());
+        let (key, missing) = reuse(&receipt, "family", spirv, || Ok("relinked".into())).unwrap();
+        assert_eq!(key, "relinked");
+        assert!(missing.is_none());
         fs::write(spirv(1), b"portable").unwrap();
         for invalid in [serde_json::Value::Null, serde_json::json!("unknown")] {
             let mut invalid_record = record.clone();
             invalid_record["records"][0]["lowering"] = invalid;
             fs::write(&receipt, serde_json::to_vec(&invalid_record).unwrap()).unwrap();
-            assert!(current(&receipt, "inputs", spirv).is_none());
+            assert!(cached("inputs").is_none());
         }
         for (written, other) in [
             (Int64Policy::Software, Int64Policy::Native),
             (Int64Policy::Native, Int64Policy::Software),
         ] {
-            let identity = entry_inputs("same shared inputs", "entry", "same glue", written);
-            let changed = entry_inputs("same shared inputs", "entry", "same glue", other);
+            let identity = entry_inputs("same shared inputs", "module", "entry", "same glue", written);
+            let changed = entry_inputs("same shared inputs", "module", "entry", "same glue", other);
             assert_ne!(identity, changed);
             let mut policy_record = record.clone();
             policy_record["inputs_sha256"] = serde_json::json!(identity);
             fs::write(&receipt, serde_json::to_vec(&policy_record).unwrap()).unwrap();
-            assert!(current(&receipt, &identity, spirv).is_some());
-            assert!(current(&receipt, &changed, spirv).is_none());
+            assert!(cached(&identity).is_some());
+            assert!(cached(&changed).is_none());
         }
         // A receipt without records is not a publication.
         fs::write(&receipt, br#"{"inputs_sha256": "inputs", "records": []}"#).unwrap();
-        assert!(current(&receipt, "inputs", spirv).is_none());
+        assert!(cached("inputs").is_none());
         fs::remove_dir_all(&directory).unwrap();
     }
 

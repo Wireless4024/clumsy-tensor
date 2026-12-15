@@ -112,11 +112,32 @@ filter omissions, and every lowering failure. Any selected failure prevents
 module publication, even when sibling entries compiled. Optional WGSL
 translation failure still permits a validated SPIR-V record.
 
+### Incremental builds
+
+Reuse `--target-dir` for Cargo and the compiled LLVM plugin, and `--out-dir`
+for the individual shader files and receipts. The builder checks the plugin's
+source, compiler, LLVM SDK settings and binary hash before reuse. Concurrent
+families in `cargo xtask spirv` can share one plugin compilation.
+
+Each build discovers the family's exports once. An unchanged donor and
+matching build inputs let an entry skip linking. After a Rust edit, LLVM
+links just the definitions needed by each selected entry. If that bitcode
+and the other inputs still match, the entry skips optimization, lowering
+and code generation. Changes to shared inputs such as the lowering pass
+or device libraries invalidate all affected entries. A source edit can
+change more than one entry's bitcode even when the results would agree.
+
+`SPIRV_BUILD_CURRENT` means the recorded SPIR-V hashes matched and the
+builder reused those validated files. `SPIRV_BUILD_PASS` means it compiled
+and validated the entry. Both paths reflect the bindings and requirements
+again and attempt WGSL translation for eligible records.
+
 ### Entry records
 
 An entry is published as an ordered list of records, most native first. Each
 record is one SPIR-V module with its own `requirements`: the SPIR-V version,
-the capabilities and extensions the module declares, and its execution modes
+[workgroup storage](#workgroup-memory-and-barriers), the capabilities and
+extensions the module declares, and its execution modes
 other than the workgroup size. Every record of an entry computes the same
 function over the same bindings, and the
 [WGPU provider](wgpu.md#shader-ownership-and-extension) runs the first one
@@ -244,8 +265,10 @@ formats are [constant tables](#constant-tables) of the shader, read where the
 native devices read the same statics. With `--int64 native`, the first record of a format whose
 codes are eight bytes to an entry, `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs` and
 `iq2_s`, also declares `Int64`. The default software policy and the portable
-fallback take each entry as [two words](#multiply-high-and-number-extrema). An F32 or F16 reconstruction
-and the FP8 formats are not in the family's list and have no shader entry.
+fallback take each entry as [two words](#multiply-high-and-number-extrema). F32 and F16
+GGML reconstructions have no shader entry. The Data family separately supplies
+block-scaled E4M3FN decoders to F32, F16 and BF16 with flat or inline views;
+see [Data shader entries](../features/clumsy-kernels.md#data-shader-entries).
 The additional unaligned-U32 entry qualifies `load_unaligned::<u32>` and
 `store_unaligned` directly through `Global<u8>` views and the existing execution
 queries. Its `len` counts contiguous four-byte records, and both byte origins
@@ -274,9 +297,12 @@ must have `1..=65535` workgroups on every axis. Generated entry glue checks that
 range before calling the Rust entry and returns without running it for an
 invalid grid. The host must reject out-of-profile configurations itself; a
 larger limit on a raw Vulkan device does not enlarge this artifact profile.
-The dispatch and local-size bounds supply range information for the shared
-X-only grid-stride loop; they do not validate payload extents or arbitrary
-kernel arithmetic. Empty work may be skipped by the host.
+The dispatch and local-size bounds make the shared X-only global stride
+nonzero and representable. Compute supplies that fact inside kernel execution,
+so scalar packet tails do not retain infeasible zero-stride loops. Raw group
+count queries remain unconstrained for the entry guard. These bounds do not
+validate payload extents or arbitrary kernel arithmetic. Empty work may be
+skipped by the host.
 
 ## Compute owns the linked LLVM leaves
 
@@ -402,8 +428,12 @@ reflected receipt or shader's binding access modes when building its layout.
 Use ordinary arrays, structs and `array::from_fn` constructors. Fixed,
 pointer-free local objects retain their original field offsets and can be
 indexed dynamically. The compiler legalizes their narrow storage without
-requiring source-level unrolling; escaping or selected local pointers remain
-outside the profile.
+requiring source-level unrolling. Finite pointer choices between static
+entry-block allocations are normalized before this representation step and
+again after final helper inlining. Identity and byte offset travel as scalar
+values, while each load or store stays at its original execution point and
+touches only the selected allocation. Unsupported roots, pointer-recursive
+cycles, dynamic allocations and escaping objects remain outside the profile.
 
 The WASM32 donor can carry `[f32; 2]` as one I64 value. The compiler exposes
 its lane bits and lowers supported loop-carried graphs to words, so
@@ -442,6 +472,8 @@ offset through scalar PHIs, then reconstructs the selected resource at the use.
 This preserves guarded reads and loop-carried views. Copied handles whose donor
 representation becomes a pointer-width integer plus a byte displacement also
 retain their resource origin; arbitrary integer addresses remain rejected.
+Select conditions are frozen once before splitting identity from offset or
+turning a select into a branch, preserving one correlated choice for undef.
 
 ## Signed integer operations
 
@@ -475,6 +507,14 @@ negative `OpSRem` operands without the
 [maintenance8 feature](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_maintenance8.html).
 Saturating conversions still require explicit legalization because LLVM 23
 emits the Kernel-only `SaturatedConversion` decoration.
+
+Scalar U32 saturating addition and subtraction also expand in this late stage.
+The wrapped sum selects `u32::MAX` if it is smaller than the first operand;
+subtraction selects zero if the first operand is smaller than the second.
+Each operand is frozen once so the comparison and arithmetic use the same
+choice. LLVM 23 cannot select these intrinsics for Vulkan, and a later
+InstCombine could recreate them. This rule covers `llvm.uadd.sat.i32` and
+`llvm.usub.sat.i32`, not other widths or vector forms.
 
 ## Bit scans
 
@@ -639,10 +679,13 @@ sum = sum.wrapping_add(unsafe { published.get(memory::bounded(position, LANES)) 
 - Each complete access must stay inside its declared allocation. Ordinary
   runtime indices and wrapped cursors use the same lowering; an extra
   `memory::bounded` hint is optional.
-- One shader's declarations together stay within 16,384 bytes, WebGPU's default
-  [`maxComputeWorkgroupStorageSize`](https://www.w3.org/TR/webgpu/#dom-supported-limits-maxcomputeworkgroupstoragesize).
-  As WebGPU does, the build counts each variable's size rounded up to sixteen
-  bytes. Each extent declared at a site gets its own variable. The words hold
+- The device sets the workgroup storage limit, not the compiler. Above
+  WebGPU's default 16 KiB, a record needs a larger
+  [`maxComputeWorkgroupStorageSize`](https://www.w3.org/TR/webgpu/#dom-supported-limits-maxcomputeworkgroupstoragesize)
+  [device grant](wgpu.md#device-limits). The receipt's `workgroup_bytes`
+  counts each variable's size rounded up to sixteen bytes, separately for
+  each SPIR-V record. Rebuild older archives to supply this field.
+  Each extent declared at a site gets its own variable. The words hold
   no defined value until the workgroup writes them.
 - Every invocation of the workgroup must reach each barrier, in uniform control
   flow: no branch that only some invocations take may enclose it. A whole
@@ -650,7 +693,9 @@ sum = sum.wrapping_add(unsafe { published.get(memory::bounded(position, LANES)) 
   30 checks this; a compiler that applies WGSL's uniformity analysis rejects a
   violation. The barrier leaf is convergent, so LLVM does not move a call into
   such a branch.
-- `LaunchShared` has no shader form: workgroup storage is sized at build time.
+- `LaunchShared::with_scratch::<CAP>` can use static storage when the build
+  proves the region starts at byte zero and contains exactly `CAP` elements.
+  Shaders cannot request dynamic shared bytes at launch.
 
 Barrier shaders are qualified with WGPU's Naga only. Naga's SPIR-V frontend
 passes builtins such as `workgroup_id` and `num_workgroups` through private
@@ -827,7 +872,8 @@ multiplies the dense values, so a weight format needs a decoder for a BF16
 reconstruction, under a BF16 activation, and no product of its own. The packed
 integer products have no shader entry.
 
-The reduce family's `clumsy_rmsnorm_bf16_workgroup` and
+Among the [reduction entries](../features/clumsy-kernels.md#reduction-shader-builds),
+`clumsy_rmsnorm_bf16_workgroup` and
 `clumsy_rmsnorm_f32_workgroup` are the
 [workgroup form](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/reduce/src/rows/rms.rs)
 of RMSNorm the native devices run for rows of at least 128 values, built
@@ -846,9 +892,9 @@ the native address on native backends and the complete logical resource offset
 on a shader. BF16 retains the four-slot scalar square fold because its 16-byte
 packet holds eight values. Its packet,
 [`RmsNormArgs`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/reduce/src/arguments.rs),
-is the native `NormArgs` without the bias RMSNorm never reads: a shader
-entry declares a binding for each handle it uses, and a provider's layout
-numbers the bindings of a packet without gaps. The entry requires at least one
+omits the bias that RMSNorm never reads. The general `NormArgs` shader
+instead retains the unused bias slot in the packet layout even if the
+compiled module omits the corresponding resource. The workgroup entry requires at least one
 row, at least 128 values per row and fewer than 2^31 values in all. Its first
 record declares the hardware subgroup operations used for the logical fold and
 `SignedZeroInfNanPreserve` for 32-bit floats, and its second is portable;
@@ -920,12 +966,18 @@ into scoped atomic instructions.
 | `Memory` atomics on U32 words | Load, store and read-modify-write on writable storage and workgroup words; see [atomics](#atomics) |
 | `SubgroupValue` collectives | 32 logical lanes: hardware subgroup operations in the record lowered for `subgroup`, workgroup memory and barriers in the portable record; see [logical and hardware subgroups](#logical-and-hardware-subgroups) |
 | `workgroup::Workgroup` and `WorkgroupValue` | One item's state, or one logical subgroup's local value, in each invocation; see [work-items and workgroup values](#work-items-and-workgroup-values) |
-| Matrix product | BF16 products accumulated in F32, with 32-bit dimensions and strides and at most four batch axes, through the nn family's entry on [work-items](#work-items-and-workgroup-values). Encoded weights decode first, through the entries of the next row. The other dtypes have no shader entry |
-| GGML decode | Blocks of every GGML format to dense BF16 values, with flat or inline axes, through the ggml family's dequantize entries. Standalone FP8 decoding and the F32/F16 GGML reconstructions have no shader entry |
-| Random fills, dropout and FP8 encoding | Selected [Data shader entries](../features/clumsy-kernels.md#data-shader-entries), including their workgroup requirements and WGSL limits. These low-level entries have no Tensor WGPU admission |
+| Matrix product | [Shared ALU workers](../features/clumsy-kernels.md#shared-execution-shader-builds), [NN MMA tiles](../features/clumsy-kernels.md#additional-nn-matrix-shader-builds) and [GGML packed products](../features/clumsy-kernels.md#ggml-shader-entries). Each record retains its arithmetic capabilities, storage requirements and packet/tile contract; standalone qualification does not enable Tensor WGPU routes |
+| GGML decode | Blocks of every GGML format to dense BF16 values, with flat or inline axes, through the ggml family's dequantize entries. F32/F16 GGML reconstructions have no shader entry |
+| Random fills, dropout and FP8 codecs | Selected [Data shader entries](../features/clumsy-kernels.md#data-shader-entries), including block-scaled E4M3FN decoding to F32/F16/BF16, workgroup requirements and WGSL limits. Other standalone FP8 decode forms are not qualified here. These low-level entries have no Tensor WGPU admission |
 | Compare-exchange, eight-byte atomics, `SubgroupValue::sync` and the raw scalar `subgroup::*` collectives | Explicit unsupported markers, rejected by final validation |
 | Pointer-valued dynamic stride metadata or residual pointer aggregates | Requires additional lowering; rejected when the representation survives |
 | Device allocation and Tensor WGPU execution | Owned by the separate [WGPU provider](wgpu.md); general shared allocation is not part of this artifact path |
+
+The builder marks separately emitted floating-point products and the additions
+or subtractions they directly feed with `NoContraction`. This keeps a driver
+from turning two rounding steps into one, for example in the softmax gradient.
+Explicit fused operations are unchanged. This guarantee applies to SPIR-V,
+not a translation through WGSL.
 
 An entry gets a `Float64` record only when F64 intermediates survive lowering;
 merely enabling the preferred profile does not require Float64. With

@@ -27,7 +27,7 @@ use clumsy_compute::{
 /// First-pass output owns columns scalars or the complete partial layout.
 /// Final-pass partials cover that layout, and output owns columns scalars.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Args<G> {
     pub source: Global<BF16>,
     pub grad: Global<G>,
@@ -65,6 +65,7 @@ unsafe fn vector<G: Scalar + MemoryValue + CastImpl<f32>, const V: usize>(a: &Ar
         |row, column| {
             let inverse = a.stats.get(2 * row + 1);
             let mut values = [0.; V];
+            #[rustc_unroll(full)]
             for (item, value) in values.iter_mut().enumerate() {
                 let at = row * a.schedule.columns as usize + column + item;
                 *value = weight_term::<G>(a.source.get(at).to_f32(), a.grad.get(at).conv::<f32>(), inverse);
@@ -92,14 +93,14 @@ pub unsafe fn map<G: Scalar + MemoryValue + CastImpl<f32>>(a: &Args<G>) {
     }
 }
 
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_workgroup=[512,1,1])]
 /// # Safety
 /// See map's dense source and partial-layout contract.
 pub unsafe fn clumsy_rmsnorm_weight_sum_bf16(a: Args<BF16>) {
     map(&a);
 }
 
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_workgroup=[512,1,1])]
 /// # Safety
 /// See map's dense source and partial-layout contract.
 pub unsafe fn clumsy_rmsnorm_weight_sum_f32(a: Args<f32>) {

@@ -73,7 +73,7 @@ pub fn plan(args: &SplitKFusedArgs, _: &(), context: &LaunchContext<'_>) -> clum
     super::plan_simt(Worker::admit(args)?, context)
 }
 
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_exclude="fused split-K requires device-scope release/acquire completion flags")]
 /// # Safety
 /// Stream-zeroed per-tile completion flags, nonaliasing partial/output and
 /// device-scope release/acquire ordering for the final arriving workgroup.

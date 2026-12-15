@@ -51,7 +51,9 @@ pub unsafe fn shared_map<S: Memory<f32, Access = ReadWrite>>(args: &impl Dense<f
     }
     let (m, n, k) = (args.m() as usize, args.n() as usize, args.k() as usize);
     let cols = n.div_ceil(TILE_N);
-    let matrix_len = m * n;
+    // The nonempty complete-output contract gives positive M/N and a total
+    // count that fits usize, so this matrix product cannot wrap to zero.
+    let matrix_len = unsafe { core::num::NonZeroUsize::new_unchecked(m * n) }.get();
     let matrix_tiles = m.div_ceil(BM) * cols;
     let tiles = matrix_tiles * (args.len() as usize / matrix_len);
     let transposed = args.rhs_strides() == [1, args.k()];
@@ -59,6 +61,9 @@ pub unsafe fn shared_map<S: Memory<f32, Access = ReadWrite>>(args: &impl Dense<f
     let mut job = execution::workgroup_id_x() as usize;
     let stride = execution::num_workgroups_x() as usize;
     while job < tiles {
+        // Either zero factor would make tiles zero, excluding this active job.
+        let matrix_tiles = unsafe { core::num::NonZeroUsize::new_unchecked(matrix_tiles) }.get();
+        let cols = unsafe { core::num::NonZeroUsize::new_unchecked(cols) }.get();
         let batch = job / matrix_tiles;
         let tile = job % matrix_tiles;
         let (left, right) = unsafe { args.batch_offsets(batch) };

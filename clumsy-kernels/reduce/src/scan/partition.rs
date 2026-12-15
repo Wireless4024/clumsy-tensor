@@ -146,8 +146,9 @@ fn plan(args: &ScanArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
 /// # Safety
 /// Source has cols initialized F32 values. Partials has parts exclusive slots,
 /// disjoint from source. Partition metadata satisfies the launch plan; extents
-/// fit usize. All 512 work items participate, with one workgroup per partition.
-#[clumsy_compute::kernel(launch = plan)]
+/// fit usize. All 512 work items participate. CUDA/HIP launch one workgroup
+/// per partition; a capped shader grid strides over partitions.
+#[clumsy_compute::kernel(launch = plan, shader_workgroup = [512, 1, 1])]
 pub unsafe fn clumsy_cumsum_part_totals_f32(args: ScanArgs) {
     part_totals::<false>(args);
 }
@@ -155,7 +156,7 @@ pub unsafe fn clumsy_cumsum_part_totals_f32(args: ScanArgs) {
 /// Produce totals in reverse logical partition order for the reverse scan.
 /// # Safety
 /// The forward totals entry's extents, partition and launch contract apply.
-#[clumsy_compute::kernel(launch = plan)]
+#[clumsy_compute::kernel(launch = plan, shader_workgroup = [512, 1, 1])]
 pub unsafe fn clumsy_reverse_cumsum_part_totals_f32(args: ScanArgs) {
     part_totals::<true>(args);
 }
@@ -225,7 +226,7 @@ unsafe fn part_totals<const REVERSE: bool>(args: ScanArgs) {
 /// contains all totals from the immediately preceding totals pass with the same
 /// source and partition metadata. All allocations remain live through both
 /// passes. Extents fit usize; launch exactly 512 work items per owning workgroup.
-#[clumsy_compute::kernel(launch = plan)]
+#[clumsy_compute::kernel(launch = plan, shader_workgroup = [512, 1, 1])]
 pub unsafe fn clumsy_cumsum_parts_f32(args: ScanArgs) {
     part_scans::<false>(args);
 }
@@ -234,7 +235,7 @@ pub unsafe fn clumsy_cumsum_parts_f32(args: ScanArgs) {
 /// # Safety
 /// The forward partition scan's contract applies. Partials must come from the
 /// immediately preceding reverse totals pass with the same source and metadata.
-#[clumsy_compute::kernel(launch = plan)]
+#[clumsy_compute::kernel(launch = plan, shader_workgroup = [512, 1, 1])]
 pub unsafe fn clumsy_reverse_cumsum_parts_f32(args: ScanArgs) {
     part_scans::<true>(args);
 }

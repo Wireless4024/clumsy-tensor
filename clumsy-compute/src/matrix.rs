@@ -32,7 +32,7 @@ pub use row::{
     Rdna3Bf16,
     Rdna4Bf16,
 };
-#[cfg(not(clumsy_cuda))]
+#[cfg(any(clumsy_host, clumsy_hip))]
 pub(crate) use row::{
     HalfOperand,
     Rdna4Half,

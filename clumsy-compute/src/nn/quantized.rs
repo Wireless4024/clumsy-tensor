@@ -73,7 +73,8 @@ impl<L, R, O, X: Memory<u64>> Matmul<L, R, O, X> {
 /// inputs. Disjoint output; all index arithmetic fits usize. GPU launches use
 /// unit grid/workgroup Y/Z. Native execution requires complete 32- or 64-lane
 /// subgroups, each containing one or two logical32 outputs. Every lane participates
-/// in the reduction, including output/K tails. CPU evaluates all logical lanes.
+/// in the reduction, including output/K tails. A shader workgroup is a single
+/// logical32 so the entire group reaches each shuffle. CPU evaluates all logical lanes.
 #[inline(always)]
 pub unsafe fn mmvq<A, B, D>(
     args: &Matmul<impl Memory<A>, impl Memory<u8>, impl Memory<A, Access: Writable>, impl Memory<u64>>,
@@ -83,7 +84,7 @@ pub unsafe fn mmvq<A, B, D>(
     f32: CastImpl<A>,
     B: Fp8Weight + IndexedDecode<D>,
 {
-    if args.len == 0 {
+    if args.len == 0 || args.m == 0 || args.n == 0 {
         return;
     }
     if args.k == 0 {
@@ -118,7 +119,12 @@ unsafe fn mmvq_outputs<A: MemoryValue>(
 ) where
     f32: CastImpl<A>,
 {
-    let (mut index, stride) = if cfg!(any(clumsy_cuda, clumsy_hip)) {
+    let (mut index, stride) = if cfg!(clumsy_spirv) {
+        (
+            execution::workgroup_id_x() as usize,
+            execution::num_workgroups_x() as usize,
+        )
+    } else if cfg!(any(clumsy_cuda, clumsy_hip)) {
         let (global_id, global_size) = (execution::global_id_x(), execution::global_size_x());
         (global_id / DEFAULT_LANES * (DEFAULT_LANES / 32), global_size / 32)
     } else {
@@ -198,7 +204,7 @@ pub unsafe fn mmq<A, B, D>(
     B: Fp8Weight + IndexedDecode<D>,
 {
     use crate::workgroup::Workgroup;
-    if args.len == 0 {
+    if args.len == 0 || args.m == 0 || args.n == 0 {
         return;
     }
     if args.k == 0 {
@@ -209,16 +215,13 @@ pub unsafe fn mmq<A, B, D>(
     let decoded = Decoded::<B, D, _, _>::new(payload, args.rhs.cast::<B::Parameter>());
     let columns = args.n.div_ceil(BN);
     let tiles_per_batch = args.m.div_ceil(BM) * columns;
-    let tiles = args.len / (args.m * args.n) * tiles_per_batch;
-    let (start, stride) = if cfg!(any(clumsy_cuda, clumsy_hip)) {
-        (
-            execution::workgroup_id_x() as usize,
-            execution::num_workgroups_x() as usize,
-        )
-    } else {
-        (0, 1)
-    };
-    for tile in (start..tiles).step_by(stride) {
+    let matrix = args.m * args.n;
+    if matrix == 0 || tiles_per_batch == 0 {
+        return;
+    }
+    let tiles = args.len / matrix * tiles_per_batch;
+    let mut tile = execution::workgroup_id_x() as usize;
+    while tile < tiles {
         let batch = tile / tiles_per_batch;
         let local = tile % tiles_per_batch;
         let row = local / columns * BM;
@@ -287,5 +290,6 @@ pub unsafe fn mmq<A, B, D>(
                 }
             },
         );
+        tile = tile.saturating_add(execution::num_workgroups_x() as usize);
     }
 }

@@ -2,10 +2,7 @@
 //! `cast_pairs!` is the single table behind the entries, the Tensor dispatch and
 //! the hardware fixture: every conversion compute defines, as
 //! `source => [destinations]`, named `clumsy_cast_<source>_<destination>`.
-use crate::arguments::{
-    CopyLayout,
-    Kernel,
-};
+use crate::arguments::Kernel;
 #[cfg(clumsy_host)]
 use clumsy_compute::launch::LaunchContext;
 use clumsy_compute::{
@@ -90,7 +87,7 @@ pub unsafe fn map<T: MemoryValue + CastImpl<U>, U: MemoryValue>(args: &impl Cast
             |value: T| value.conv::<U>(),
         );
     } else {
-        let [dims, strides] = layout.axes(len);
+        let [dims, strides] = layout.external_planes();
         RawTensor::new(args.source(), (len, dims, strides)).map_scalar(
             &output,
             #[inline(always)]

@@ -7,7 +7,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct FinalizeArgs {
     pub source: Global<f32>,
     pub output: Global<BF16, ReadWrite>,
@@ -30,7 +30,7 @@ fn plan(a: &FinalizeArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     }
 }
 
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]
 /// Scale when requested, round each query head, sum its group, then round again.
 ///
 /// # Safety
@@ -41,6 +41,9 @@ fn plan(a: &FinalizeArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
 /// contract, not a full/column reduction. Native launches use the selected
 /// one-dimensional plan. The source includes all physical-page alias contributions.
 pub unsafe fn clumsy_attention_backward_finalize(a: FinalizeArgs) {
+    if a.dim == 0 {
+        return;
+    }
     unsafe {
         match a.group {
             1 => return independent::<1>(a),

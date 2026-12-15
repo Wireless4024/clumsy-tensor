@@ -670,6 +670,8 @@ fn expand(function: ItemFn, options: KernelOptions) -> syn::Result<Tokens> {
     cpu.attrs.push(parse_quote!(#[inline(always)]));
     let mut spirv = function.clone();
     spirv.attrs.push(parse_quote!(#[inline(always)]));
+    // The decoded packet holds shader pointers. Inline its consumer even for
+    // large tiles so the packet cannot escape through a closure call.
     let mut shader_entry: syn::ItemFn = {
         let export = name.unraw().to_string();
         let entry = quote::format_ident!("__clumsy_shader_entry_{}", name.unraw());
@@ -679,7 +681,12 @@ fn expand(function: ItemFn, options: KernelOptions) -> syn::Result<Tokens> {
             #[unsafe(export_name = #export)]
             unsafe extern "C" fn #entry() {
                 use ::clumsy_compute::spirv::__entry::{Decoded as _, Undecodable as _};
-                unsafe { (&::clumsy_compute::spirv::__entry::Probe::<#ty>::new()).run(|args| unsafe { #name(args) }) }
+                unsafe {
+                    (&::clumsy_compute::spirv::__entry::Probe::<#ty>::new()).run(
+                        #[inline(always)]
+                        |args| unsafe { #name(args) }
+                    )
+                }
             }
         }
     };

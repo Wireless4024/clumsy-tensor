@@ -29,7 +29,7 @@ use clumsy_compute::{
 /// Weights are OIHW for ordinary convolution and IOHW for transposed convolution.
 /// The output is a dense input or weight gradient, selected by the entry name.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ConvBackwardArgs<T, G = T, O = T> {
     pub source: Global<T>,
     pub weight: Global<T>,

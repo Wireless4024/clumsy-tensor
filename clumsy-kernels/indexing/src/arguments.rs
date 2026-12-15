@@ -1,7 +1,7 @@
 use crate::IndexOp;
 use clumsy_compute::{
     TypedKernel,
-    element::packet::Axes,
+    element::packet::BoundAxes,
     memory::{
         Global,
         MemoryValue,
@@ -21,13 +21,13 @@ use clumsy_compute::{
 /// Phased packets use the atomic entry and require F32/F64, rank two, axis zero
 /// and U32 logical extents; ordinary entries require phase zero.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct IndexArgs<I, T> {
     pub source: Global<T>,
     pub indices: Global<I>,
     pub base: Global<T>,
     pub output: Global<T, ReadWrite>,
-    pub axes: Axes<4, 0>,
+    pub axes: BoundAxes<4>,
     pub axis: u64,
     pub left: u64,
     pub source_dim: u64,
@@ -55,11 +55,11 @@ pub fn validation_status_count(len: usize) -> usize {
 /// word identifies the first error; all zero words mean success.
 /// `axes` is the indices' dimensions followed by their strides, in elements.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ValidateArgs<I> {
     pub indices: Global<I>,
     pub output: Global<u64, ReadWrite>,
-    pub axes: Axes<2, 0>,
+    pub axes: BoundAxes<2>,
     pub len: u64,
     pub bound: u64,
 }
@@ -68,7 +68,7 @@ impl<I> ValidateArgs<I> {
         Self {
             indices: Global::new(indices),
             output: Global::new_mut(output),
-            axes: Axes::external(Global::new(axes), rank),
+            axes: BoundAxes::external(Global::new(axes), rank),
             len: len as u64,
             bound: bound as u64,
         }

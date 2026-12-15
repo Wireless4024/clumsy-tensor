@@ -16,7 +16,7 @@ pub(crate) mod sealed {
 /// axes come first, then reduced axes; each group keeps its original axis order.
 /// Source points at its logical origin; output is dense and disjoint.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ReduceArgs<T> {
     pub source: Global<T>,
     pub output: Global<T, ReadWrite>,
@@ -94,9 +94,8 @@ impl SumAxes for Global<u64> {
     }
 }
 /// Up to six 32-bit dimensions and strides carried in the packet itself,
-/// slowest axis first as the pointwise packets hold theirs. A shader takes its
-/// axes this way: its storage holds no 64-bit words and its indices are 32
-/// bits wide, so a layout that fits no such packet has no shader launch.
+/// slowest axis first as the pointwise packets hold theirs. The inline shader
+/// entry needs no axes binding; the table form reads U64 words separately.
 pub type InlineAxes = Axes<2>;
 impl SumAxes for InlineAxes {
     #[inline(always)]
@@ -140,7 +139,7 @@ impl<T, A: Copy> Clone for FullSumArgs<T, A> {
 /// F64 sum of locally widened squares. The first pass reads contiguous T;
 /// the final pass reads initialized F64 partials through its separate pointer.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct SumSquaresF64Args<T> {
     pub source: Global<T>,
     pub partial_source: Global<f64>,
@@ -167,7 +166,7 @@ pub trait SumSquaresF64Kernel: clumsy_compute::Scalar + sealed::Reduce {
 /// Source starts at the logical origin. Partials are
 /// `[batch][output group][partition][x lane][vector component]`.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ColumnSumArgs<T> {
     pub source: Global<T>,
     pub output: Global<T, ReadWrite>,
@@ -195,7 +194,7 @@ impl<T> Clone for ColumnSumArgs<T> {
 /// One batch of the workgroup-Y column schedule, independent of its term storage.
 /// Partial slots are `[output group][partition][x lane][vector component]`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, Debug, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ColumnOutput {
     pub columns: u64,
     pub rows: u64,
@@ -230,7 +229,7 @@ impl ColumnOutput {
 
 /// Row operations over a dense `[rows, cols]` matrix, one job per row.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct RowArgs<T> {
     pub source: Global<T>,
     pub output: Global<T, ReadWrite>,
@@ -246,7 +245,7 @@ impl<T> Clone for RowArgs<T> {
 /// Two ordered passes over contiguous partitions of one F32 row. `partials`
 /// has `parts` slots, overwritten by the totals pass before the scan pass.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ScanArgs {
     pub source: Global<f32>,
     pub output: Global<f32, ReadWrite>,
@@ -259,7 +258,7 @@ pub struct ScanArgs {
 /// Normalisation over dense rows with per-column parameters; `bias` is read by
 /// layer normalisation only and may be null otherwise.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct NormArgs<T, A = T> {
     pub source: Global<T>,
     pub weight: Global<T>,
@@ -275,9 +274,8 @@ impl<T, A: Copy> Clone for NormArgs<T, A> {
         *self
     }
 }
-/// RMS normalisation over dense rows with a per-column weight. Every handle
-/// is one the kernel reads or writes, as a shader's packet requires: each
-/// takes a storage binding there.
+/// RMS normalisation over dense rows with a per-column weight. Unlike
+/// `NormArgs`, this workgroup packet needs no unused bias binding.
 #[repr(C)]
 #[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct RmsNormArgs<T, A = T> {
@@ -322,7 +320,7 @@ impl<T: Copy> Clone for LayerNormArgs<T> {
 /// inputs, so a flat output index already addresses its destination.
 /// Partial accumulators are private to one ordered, non-overlapping execution.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ExtremeArgs<T> {
     pub source: Global<T>,
     pub output: Global<u8, ReadWrite>,

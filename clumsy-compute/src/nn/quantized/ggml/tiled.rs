@@ -105,8 +105,14 @@ pub unsafe fn run<
     scratch: S,
 ) {
     let workgroup_id = execution::workgroup_id_x();
+    let stride = execution::num_workgroups_x();
+    // The largest tiles can remain out of line, beyond the shader entry's
+    // nonempty-grid check. A zero step cannot start either schedule.
+    if stride == 0 {
+        return;
+    }
     let stop = if STREAM_K != 0 { parts } else { workgroup_id + 1 };
-    for worker in (workgroup_id..stop).step_by(execution::num_workgroups_x() as usize) {
+    for worker in (workgroup_id..stop).step_by(stride as usize) {
         if args.rhs.is_aligned_by(4) {
             unsafe {
                 product::<B, SPLIT, STREAM_K, TOKENS, TOKEN_TILES, true, _, _>(
@@ -157,13 +163,22 @@ unsafe fn product<
     let (n, m) = (args.n as u32, args.m as u32);
     let nr = n.div_ceil(rows);
     let nt = m.div_ceil(TOKENS);
-    let tiles = nr * nt * (args.len / (args.n * args.m)) as u32;
+    let matrix = args.n * args.m;
+    if nr == 0 || nt == 0 || matrix == 0 || (SPLIT && parts == 0) {
+        return;
+    }
+    let tiles = nr * nt * (args.len / matrix) as u32;
     let ys = scratch.offset_elements((rows * B::PITCH) as usize);
     let words = size_of::<B>() / 2;
     let stride = args.rhs_strides[1] / B::ITEMS * words;
     let chunks = args.k.div_ceil(256);
     let (first, stop, stride_jobs, lo, hi, stream_chunks) = if STREAM_K != 0 {
-        let schedule = StreamK::new(tiles, args.k, parts, STREAM_K).unwrap();
+        let Some(schedule) = StreamK::new(tiles, args.k, parts, STREAM_K) else {
+            return;
+        };
+        if schedule.chunks == 0 {
+            return;
+        }
         let (lo, hi) = (schedule.boundary(worker), schedule.boundary(worker + 1));
         (
             lo / schedule.chunks,

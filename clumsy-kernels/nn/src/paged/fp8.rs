@@ -88,7 +88,7 @@ pub struct AppendArgs {
 fn plan(args: &AppendArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     row::plan(2 * u64::from(args.tokens), context)
 }
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_exclude="FP8 page append requires a trap on nonfinite input")]
 /// # Safety
 /// Each touched page has one contiguous run of incoming rows, in increasing slot
 /// order. All touched pages are private provisional versions. Existing rows before

@@ -71,8 +71,9 @@ with_workgroup_scratch!(|words: [u32; 8]| {
 });
 ```
 
-For launch-sized storage, call `region.with_scratch::<CPU_CAP>(body)` on
-the `LaunchShared` descriptor instead. `CPU_CAP` is measured in elements.
+For launch-sized storage, call `region.with_scratch::<CAP>(body)` on
+the `LaunchShared` descriptor instead. `CAP` is the CPU capacity in elements.
+On SPIR-V this requires a [fixed region](../backends/spirv.md#workgroup-memory-and-barriers).
 Both forms keep CPU backing alive through the callback; neither initializes
 the contents or supplies a peer barrier. Do not retain the handles. CPU
 execution does not simulate concurrent GPU threads or prove synchronization.
@@ -142,8 +143,8 @@ at least the last region's `end()` as the launch's dynamic shared bytes.
 [LaunchShared][launch] owns alignment, overflow and view-safety checks.
 The device cannot verify that the host supplied enough storage.
 
-Static [`shared_memory!` declarations][shared] and dynamic `view()` backing are
-GPU-only; `LaunchShared` layout descriptors are also usable on CPU. Shared
+Static [`shared_memory!` declarations][shared] are GPU-only. Dynamic `view()`
+backing is CUDA/HIP-only; `LaunchShared` layout descriptors are also usable on CPU. Shared
 bytes are uninitialized and workgroup-local; neither form creates a
 barrier. Repeated use of one static site and shape aliases the same storage.
 AMD static declarations require the HSA pass plugin described in the

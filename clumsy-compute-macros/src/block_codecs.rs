@@ -7,6 +7,7 @@ use quote::{
 use syn::{
     Ident,
     LitBool,
+    LitStr,
     Path,
     Token,
     Type,
@@ -37,6 +38,9 @@ pub(crate) fn expand(input: ParseStream<'_>) -> syn::Result<TokenStream> {
         let stem: Ident = input.parse()?;
         let block: Ident = input.parse()?;
         let direct: LitBool = input.parse()?;
+        let exclusion = input
+            .parse::<Option<LitStr>>()?
+            .map(|reason| quote!(, shader_exclude = #reason));
         input.parse::<Token![;]>()?;
         if family != image {
             continue;
@@ -62,7 +66,7 @@ pub(crate) fn expand(input: ParseStream<'_>) -> syn::Result<TokenStream> {
                 let encode = format_ident!("clumsy_quantize_{stem}_{suffix}");
                 if !custom.iter().any(|entry| entry == &encode) {
                     entries.extend(quote! {
-                        #[#compute::kernel(launch = #codec::encode_plan)]
+                        #[#compute::kernel(launch = #codec::encode_plan #exclusion)]
                         /// # Safety
                         /// The packet must satisfy `clumsy_compute::encoding::codec::encode`.
                         pub unsafe fn #encode(args: #codec::EncodeArgs<#ty, #block>) { unsafe { #codec::encode(&args) } }

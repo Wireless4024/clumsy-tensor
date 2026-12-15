@@ -59,7 +59,7 @@ pub trait MmaAtom: Copy {
         b: &[SubgroupValue<Self::B>; NR],
         c: &mut [SubgroupValue<Self::C>; NR],
     ) {
-        #[cfg_attr(clumsy_cuda, rustc_unroll(full))]
+        #[cfg_attr(any(clumsy_cuda, clumsy_spirv), rustc_unroll(full))]
         for n in 0..NR {
             c[n] = unsafe { Self::mma(a, b[n], c[n]) };
         }
@@ -287,7 +287,7 @@ impl<I: MmaAtom, const MR: usize, const NR: usize> TiledMma<I, MR, NR> {
         origin: [usize; 2],
     ) -> [SubgroupValue<I::A>; MR] {
         let mut fragments = [SubgroupValue::splat_prefix::<32>(I::from_a([0; 4])); MR];
-        #[cfg_attr(clumsy_cuda, rustc_unroll(full))]
+        #[cfg_attr(any(clumsy_cuda, clumsy_spirv), rustc_unroll(full))]
         for m in 0..MR {
             fragments[m] = {
                 #[cfg(all(clumsy_cuda, target_feature = "sm_75"))]
@@ -434,7 +434,7 @@ impl<I: MmaAtom, const MR: usize, const NR: usize> TiledMma<I, MR, NR> {
             }
             return fragments;
         }
-        #[cfg_attr(clumsy_cuda, rustc_unroll(full))]
+        #[cfg_attr(any(clumsy_cuda, clumsy_spirv), rustc_unroll(full))]
         for n in 0..NR {
             // A common loop backedge lets native fragment slots fully unroll;
             // an addressable B array otherwise forces local-memory pipeline copies.
@@ -503,7 +503,7 @@ impl<I: MmaAtom, const MR: usize, const NR: usize> TiledMma<I, MR, NR> {
         a: [SubgroupValue<I::A>; MR],
         b: [SubgroupValue<I::B>; NR],
     ) {
-        #[cfg_attr(clumsy_cuda, rustc_unroll(full))]
+        #[cfg_attr(any(clumsy_cuda, clumsy_spirv), rustc_unroll(full))]
         for m in 0..MR {
             unsafe { I::mma_row(a[m], &b, &mut c[m]) };
         }
@@ -546,15 +546,15 @@ impl<I: MmaAtom, const MR: usize, const NR: usize> TiledMma<I, MR, NR> {
     ) where
         I::Output: CastImpl<O>,
     {
-        #[cfg_attr(clumsy_cuda, rustc_unroll(full))]
+        #[cfg_attr(any(clumsy_cuda, clumsy_spirv), rustc_unroll(full))]
         for m in 0..MR {
-            #[cfg_attr(clumsy_cuda, rustc_unroll(full))]
+            #[cfg_attr(any(clumsy_cuda, clumsy_spirv), rustc_unroll(full))]
             for n in 0..NR {
                 c[m][n].for_each(
                     #[inline(always)]
                     |lane, fragment| {
                         let values = I::output(fragment);
-                        #[cfg_attr(clumsy_cuda, rustc_unroll(full))]
+                        #[cfg_attr(any(clumsy_cuda, clumsy_spirv), rustc_unroll(full))]
                         for i in 0..4 {
                             let [r, col] = I::c_cell(lane, i);
                             let row = origin[0] + m * I::M + r as usize;

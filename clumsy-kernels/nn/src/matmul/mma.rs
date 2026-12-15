@@ -164,8 +164,7 @@ macro_rules! entry {
                 GemmConfig::<$engine, $s, { Shape::$tile }>::REQUIREMENTS,
             )
         }
-        #[clumsy_compute::kernel(launch=$planner,work=MmaLaunch,
-                                            shader_exclude="launch-owned scratch has no shader workgroup adapter")]
+        #[clumsy_compute::kernel(launch=$planner,work=MmaLaunch,shader_workgroup=[128,1,1])]
         /// # Safety
         /// The selected entry's plan, atom, buffers and convergent workgroup
         /// satisfy clumsy_compute::nn::gemm::mma::run.

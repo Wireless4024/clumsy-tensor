@@ -87,7 +87,7 @@ where
         + FillKernel
         + CopyKernel<()>
         + CopyKernel<clumsy_compute::element::packet::Axes<2, 4>>
-        + CopyKernel<clumsy_compute::element::packet::Axes<2, 0>>
+        + CopyKernel<clumsy_compute::element::packet::BoundAxes<2>>
         + Copy,
 {
     let width = size_of::<T>();
@@ -179,7 +179,7 @@ where
             let metadata = bytes(&axes);
             runner.dispatch(
                 &clumsy_kernels::DATA,
-                <T as CopyKernel<clumsy_compute::element::packet::Axes<2, 0>>>::KERNEL,
+                <T as CopyKernel<clumsy_compute::element::packet::BoundAxes<2>>>::KERNEL,
                 &buffers,
                 &metadata,
                 &[Step { work: len as u64 }],
