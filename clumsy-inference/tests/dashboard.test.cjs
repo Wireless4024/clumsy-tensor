@@ -255,6 +255,9 @@ test("an adapter belongs to the acquisition and separates it from its base", asy
 test("the selected adapter follows the server's resolved download through failure and retry", async () => {
   const source = { model: "owner/model", revision: "main", adapter: "someone/adapter", adapter_revision: "release" };
   const job = { id: "first", state: "running", source };
+  const retry = { ...job, id: "retry", source: { ...source, revision: "acquired-commit" } };
+  const preview = resolved(source.model);
+  Object.assign(preview.requested, { adapter: source.adapter, adapter_revision: source.adapter_revision });
   const manager = modelManager(async (path, options) => {
     if (path === "/api/downloads") {
       const sent = JSON.parse(options.body);
@@ -262,7 +265,8 @@ test("the selected adapter follows the server's resolved download through failur
       assert.equal(sent.adapter_revision, undefined);
       return job;
     }
-    if (path === "/api/downloads/first/retry") return { ...job, id: "retry", source: { ...source, revision: "acquired-commit" } };
+    if (path === "/api/downloads/first/retry") return retry;
+    if (path === "/api/models/resolve") return JSON.parse(options.body).adapter ? preview : resolved(source.model);
     return { profiles: [] };
   });
   manager.connected = true; manager.draft.model = source.model;
@@ -270,9 +274,18 @@ test("the selected adapter follows the server's resolved download through failur
   await manager.download();
   assert.equal(manager.selectedDownload?.id, job.id);
   // Retry pins the revision the interrupted download already resolved.
-  manager.observe({ downloads: { jobs: [{ ...job, state: "failed", progress: { revision: "acquired-commit" }, error: "Interrupted" }] } });
+  const failed = { ...job, state: "failed", progress: { revision: retry.source.revision }, error: "Interrupted" };
+  manager.observe({ downloads: { jobs: [failed] } });
   assert.equal(manager.canRetrySelectedDownload, true);
   await manager.jobAction(manager.selectedDownloadJob, "retry");
+  assert.equal(manager.selectedDownload?.id, "retry");
+  await manager.resolveDraft();
+  assert.equal(manager.preview, preview);
+  assert.equal(manager.selectedDownloadJob?.id, "retry");
+  assert.equal(manager.canRetrySelectedDownload, false);
+  manager.loadAttempt = { instance: 1, revision: manager.revision };
+  manager.observe({ instance_id: 1, configuration: preview, downloads: { jobs: [failed, retry] } });
+  assert.equal(manager.sameSource, true);
   assert.equal(manager.selectedDownload?.id, "retry");
   manager.formDraft.set(["adapter_revision"], "main"); manager.edited();
   assert.equal(manager.selectedDownload, undefined);

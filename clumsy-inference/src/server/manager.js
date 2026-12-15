@@ -18,7 +18,7 @@ function managementError(message) {
 // Dirty records edits since source selection or explicit saving.
 function modelManager(request = api) {
   return {
-    status: null, connected: false, profiles: [], jobs: [], draft: emptyDraft(), preview: null,
+    status: null, connected: false, profiles: [], jobs: [], downloadSelection: null, draft: emptyDraft(), preview: null,
     schemas: null, form: null, formDraft: null,
     choice: "", page: "management", tab: "library", playground: "chat", pending: "", resolving: false, inspecting: false, settingsOpen: false,
     error: "", message: "", catalogError: "", dirty: false, reloadPending: false,
@@ -87,7 +87,7 @@ function modelManager(request = api) {
       if (downloadsChanged) {
         const previous = new Map(JSON.parse(this.downloadSignature || "[]"));
         this.downloadSignature = signature;
-        refreshInspection = this.jobs.some(job => job.state === "succeeded" && previous.get(job.id) !== "succeeded" && this.matchesAcquisition(job.source, job.owned_cache));
+        refreshInspection = this.jobs.some(job => job.state === "succeeded" && previous.get(job.id) !== "succeeded" && this.matchesDownload(job));
       }
       if (becameReady || reconnecting || downloadsChanged) this.refreshCatalog();
       if (reconnecting || downloadsChanged || exportsChanged) this.refreshLibrary();
@@ -187,8 +187,8 @@ function modelManager(request = api) {
     },
     get needsReload() { return this.reloadPending || this.dirty && this.appliedRevision !== this.revision; },
     get canOpenSelectedChat() { return this.connected && this.sameSource && Boolean(this.status?.ready || this.status?.state === "released") && !this.needsReload; },
-    get selectedDownloadJob() { return this.jobs.find(job => this.matchesAcquisition(job.source, job.owned_cache)); },
-    get selectedDownload() { return this.jobs.find(job => this.jobActive(job) && this.matchesAcquisition(job.source, job.owned_cache)); },
+    get selectedDownloadJob() { return this.jobs.find(job => this.matchesDownload(job)); },
+    get selectedDownload() { return this.jobs.find(job => this.jobActive(job) && this.matchesDownload(job)); },
     get canRetrySelectedDownload() { return ["failed", "cancelled"].includes(this.selectedDownloadJob?.state); },
     get selectedLoading() { return this.sameSource && ["loading", "reloading", "releasing", "unloading", "stopping"].includes(this.status?.state); },
     get operationTitle() {
@@ -320,7 +320,7 @@ function modelManager(request = api) {
     },
     async selectSource(source, activate = true) {
       const version = ++this.revision;
-      this.draft = { model: source.id }; this.formDraft = null; this.canonical = null;
+      this.draft = { model: source.id }; this.formDraft = null; this.canonical = null; this.downloadSelection = null;
       this.choice = sourceKey(this.source); this.preview = null; this.inspection = null; this.inspectionKey = "";
       this.dirty = false; this.reloadPending = false; this.appliedRevision = null; this.loadAttempt = null; this.settingsOpen = false;
       this.error = ""; this.message = ""; if (activate) this.tab = "model"; this.resolving = true; this.modelInput = source.id;
@@ -865,9 +865,7 @@ function modelManager(request = api) {
     acquisitionKey() { return JSON.stringify(this.acquisitionRequest()); },
     canonicalAcquisition() {
       const current = this.acquisitionRequest();
-      const resolved = this.canonical?.key === JSON.stringify(current) ? this.canonical : null;
-      if (resolved?.selection) return resolved.selection;
-      const requested = resolved?.requested;
+      const requested = this.canonical?.key === JSON.stringify(current) ? this.canonical.requested : null;
       const source = requested?.settings?.source;
       if (!source) {
         // Compare a plain adapter to its default revision without sending a
@@ -879,8 +877,14 @@ function modelManager(request = api) {
         chat_assets: requested.chat_assets, cache_dir: requested.cache_dir, adapter: requested.adapter,
         adapter_revision: requested.adapter ? requested.adapter_revision || "main" : undefined };
     },
-    matchesAcquisition(source, ownedCache = false) {
-      const current = this.canonicalAcquisition();
+    matchesDownload(job) {
+      // A retry can be pinned to a commit while validation and the live
+      // configuration still describe the branch requested by the same draft.
+      const selected = this.downloadSelection;
+      const current = selected && selected.key === this.acquisitionKey() ? selected.source : this.canonicalAcquisition();
+      return this.matchesAcquisition(job.source, job.owned_cache, current);
+    },
+    matchesAcquisition(source, ownedCache = false, current = this.canonicalAcquisition()) {
       return Boolean(source) && ["model", "revision", "subfolder", "chat_assets", "cache_dir", "adapter", "adapter_revision"]
         .every(key => key === "cache_dir" && ownedCache && !current.cache_dir
           || (source[key] || "") === (current[key] || ""));
@@ -940,9 +944,7 @@ function modelManager(request = api) {
       });
     },
     acceptDownload(job, key) {
-      // The server resolves aliases and can pin a retry to a commit. Only
-      // bind that source to the draft that requested this download.
-      if (key && key === this.acquisitionKey()) this.canonical = { key, selection: job.source };
+      if (key && key === this.acquisitionKey()) this.downloadSelection = { key, source: job.source };
       this.jobs = [job, ...this.jobs.filter(item => item.id !== job.id)];
     },
     async download() {
