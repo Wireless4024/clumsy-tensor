@@ -175,7 +175,7 @@ back to bounded integer series in four-width scratch. Tensor/native operation
 registration is still a separate step.
 
 If expanding the cache, regenerate `big_decimal/constants/precomputed.rs`
-through `cargo run -p xtask -- math-constants --decimal-digits <places>`.
+through `cargo xtask math-constants --decimal-digits <places>`.
 The generator rounds the prefix length upward to nine-digit chunks and checks
 the floor from independent interval endpoints. Raise `--precision-bits` if
 needed, and keep its finite generator capacity in mind. Check the same options

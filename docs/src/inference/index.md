@@ -8,7 +8,15 @@ image generation and speech, or connect an OpenAI-compatible client.
 
 ## 1. Start the server
 
-With `clumsy-inference` installed:
+If you have the Linux `clumsy-inference` file, open a terminal in its folder
+and paste this line. The combined build includes its GPU kernels; you don't
+need to unpack separate CUDA or HIP archives.
+
+```sh
+chmod +x ./clumsy-inference && ./clumsy-inference serve
+```
+
+If `clumsy-inference` is already on your command path, use this instead:
 
 ```sh
 clumsy-inference serve
@@ -94,6 +102,16 @@ that endpoint checks whether a text model is ready.
 Stop the terminal server with **Ctrl-C**. Downloaded files and saved profiles
 remain. Start the server again, select the model or saved media profile, and
 load/configure it to resume. Docker users should keep their [state volume](docker.md#keep-your-models-and-settings).
+
+If the server reports a Rust panic, restart it with backtraces enabled and
+repeat the action that triggered it:
+
+```sh
+RUST_BACKTRACE=1 ./clumsy-inference serve
+```
+
+The [Docker image](docker.md#start-one-container) already enables backtraces.
+Check the terminal or container logs for private details before sharing them.
 
 These steps use the default local dashboard with `CLUMSY_INFERENCE_API_KEY` unset.
 If you enabled a bearer key, use an authenticated client; the dashboard has no

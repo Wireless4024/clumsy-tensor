@@ -166,7 +166,7 @@ of these sequences is unmeasured; no single-instruction reduction claim is made.
 ### Offline CUDA cooperative build
 
 Before the CUDA and AMD fixture scripts below, build their shared flag query
-once with `cargo build --locked -p xtask --target-dir target`; see
+once with `cargo build --release --locked -p xtask --target-dir target`; see
 [device compiler flags](build-configuration.md#device-compiler-flags).
 
 `python3 tools/build-cooperative.py sm_89` builds the subgroup, tile, staged-copy,

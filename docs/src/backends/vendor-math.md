@@ -42,7 +42,7 @@ or inference crate does not enable vendor math.
 
 The compute fixture script below uses the prebuilt
 [device flag query](../kernels/build-configuration.md#device-compiler-flags).
-Prepare it once with `cargo build --locked -p xtask --target-dir target`.
+Prepare it once with `cargo build --release --locked -p xtask --target-dir target`.
 
 ```sh
 CLUMSY_CUDA_PORTABLE_MATH=0 cargo test --locked -p clumsy-tensor --features cuda,vendor-math \

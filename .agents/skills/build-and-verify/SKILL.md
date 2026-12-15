@@ -29,16 +29,14 @@ for image or feature selection. Run only the checks relevant to the task.
    dependency versions or numerical tolerances to obtain a pass.
    For a diagnostic script that uses `tools/device_rustflags.py`, prepare its
    prebuilt xtask flag query before running the script. Build it once with
-   `cargo build --locked -p xtask --target-dir target`; add `--offline` when its
+   `cargo build --release --locked -p xtask --target-dir target`; add `--offline` when its
    dependencies are cached. `CLUMSY_XTASK` may name another prebuilt executable.
    See the [flag query contract](../../../docs/src/kernels/build-configuration.md#device-compiler-flags).
 4. Keep generated outputs in the selected checkout and respect its storage
-   policy. Build the kernel images a check needs concurrently, as the checkout's
-   [working rules](../../../AGENTS.md#working-rules) require: give one builder call
-   every family the check needs on that backend (`--family a,b,c`) and start the
-   CUDA call and the HIP call of each wave size together. Two HIP calls wait for
-   each other only when they use the same wave size or build the same family;
-   give each wave size its own `--out-dir`.
+   policy. Follow the [CPU budget and family batching rule](../../../AGENTS.md#working-rules):
+   pass `--family a,b,c` or `--all-families` once per compatible configuration.
+   Stage CUDA and HIP separately unless their combined jobs fit the budget.
+   Give each HIP wave size its own `--out-dir`.
 
 ## Start with a focused check
 
@@ -50,7 +48,8 @@ CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor \
 ```
 
 Run Cargo directly: `cargo check`, `cargo clippy`, or `cargo test` for the
-affected package and the features it actually uses. Start with its named
+affected package and the features it actually uses. For `-p xtask`, pass
+`--release` to Cargo; the `cargo xtask` alias already does. Start with its named
 integration target or unit tests. Select a native or generated-reference
 check explicitly when the change needs it; see the
 [testing guide](../../../docs/src/development/testing.md).

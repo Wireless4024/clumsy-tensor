@@ -14,13 +14,13 @@ def prebuilt_xtask(root: Path) -> Path:
     root = Path(root).resolve()
     override = os.environ.get("CLUMSY_XTASK")
     executable = "xtask.exe" if os.name == "nt" else "xtask"
-    xtask = Path(override) if override else root / "target/debug" / executable
+    xtask = Path(override) if override else root / "target/release" / executable
     if not xtask.is_absolute():
         xtask = root / xtask
     if not xtask.is_file():
         raise RuntimeError(
             f"Prebuilt xtask not found at {xtask}. Build it once from {root} with "
-            "`cargo build --locked -p xtask --target-dir target`, then retry, "
+            "`cargo build --release --locked -p xtask --target-dir target`, then retry, "
             "or set CLUMSY_XTASK to an existing prebuilt xtask."
         )
     return xtask

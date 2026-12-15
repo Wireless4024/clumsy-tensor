@@ -40,8 +40,8 @@ Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUT
 - **Match owned storage to its lifetime.** Store uniquely owned strings and sequences whose length is fixed at runtime as `Box<str>` and `Box<[T]>`. Build with `String` or `Vec<T>` while the length changes. When multiple owners retain the same local string, carry one `Rc<str>` downstream and clone the handle, not the text. Borrow `&str` or `&[T]` for readers that need no ownership.
 - **Share CPU/CUDA/HIP algorithms.** Put backend differences behind memory and execution adapters.
   Exercise the shared path on CPU. Verify the loaded artifact contains the change. Report failures and untested native paths; compilation is not execution.
-- **Build kernel images in parallel.** A serial kernel build is forbidden. When a check needs more than one kernel image, build them concurrently; never one family or backend after another. There is no exception.
-  A builder may queue calls it cannot run together; start them together anyway.
+- **Batch kernel families within one CPU budget.** Do not invoke the builder once per family in sequence when it can build the requested families together. Pass the family set in one call per compatible backend and target configuration.
+  Count concurrent targets, Cargo jobs per target, and nested workers against the CPUs available to the build (or a lower user limit). Queue excess work. Run backends or wave sizes in separate stages when they would compete for the same budget. Never launch every command just to make it concurrent, or drop requested images to fit.
 - **Inherit Cargo dependencies.** Set versions and sources in the root `Cargo.toml` under `[workspace.dependencies]`.
   Require the lowest acceptable release: the oldest known to work, or the first with a needed fix. Pin with `=` only where another release would be wrong, and give the reason beside it.
   Members use `workspace = true`, including for build, dev and target-specific dependencies. Set consumer features and optionality locally.

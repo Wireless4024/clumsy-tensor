@@ -1,7 +1,8 @@
-//! Parallel shader compilation and image-store publication for author tools.
+//! Shader donor compilation, parallel entry lowering and image-store publication.
 use crate::{
     ImageStore,
     SHADER_PROFILE,
+    archive::Compression,
     spirv::{
         self,
         BuildSpirv,
@@ -25,10 +26,10 @@ use std::{
 pub struct Options {
     #[command(flatten)]
     pub build: BuildSpirv,
-    /// Build explicit named kernel crates concurrently.
+    /// Build a named kernel crate; repeat for additional modules.
     #[arg(long, value_name="NAME=PATH", value_parser=crate::cuda::parse_module)]
     pub module: Vec<(String, PathBuf)>,
-    /// Compress shader archives for distribution.
+    /// Use level-19 zstd with size-based threading instead of development level 9.
     #[arg(long)]
     pub distribution: bool,
     /// Image directory; defaults to the caller's target/kernels/images.
@@ -92,8 +93,9 @@ pub fn build(root: &Path, options: Options) -> Result<()> {
     build_requests(root, &options, requests)
 }
 
-/// All donors start before waiting; entries share the requested parallelism.
-pub fn build_requests(root: &Path, options: &Options, mut requests: Vec<Request>) -> Result<()> {
+/// Each donor needs its own `cargo rustc --emit=llvm-bc=…` output. Finish its
+/// parallel entry lowering before starting another Cargo process.
+pub fn build_requests(root: &Path, options: &Options, requests: Vec<Request>) -> Result<()> {
     ensure!(!requests.is_empty(), "select at least one shader module");
     let mut names = std::collections::HashSet::new();
     for request in &requests {
@@ -105,55 +107,30 @@ pub fn build_requests(root: &Path, options: &Options, mut requests: Vec<Request>
         .clone()
         .map(ImageStore::new)
         .unwrap_or_else(|| ImageStore::workspace(root, false));
-    let jobs = options
-        .build
-        .jobs
-        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
-        .unwrap_or(1)
-        .div_ceil(requests.len());
-    for request in &mut requests {
-        request.build.jobs = Some(jobs);
-        // Publication belongs to this batch, after every donor succeeds.
+    let compression = if options.distribution {
+        Compression::Distribution {
+            workers: options.build.workers()?.try_into()?,
+        }
+    } else {
+        Compression::Development
+    };
+    // Publication belongs to this batch, after every donor succeeds.
+    let mut built = Vec::with_capacity(requests.len());
+    for mut request in requests {
+        request.build.jobs = options.build.jobs;
         request.build.name = None;
+        let entries = spirv::build(&request.build).with_context(|| format!("build {} shaders", request.name))?;
+        built.push((request.name, entries));
     }
-    let built = std::thread::scope(|scope| {
-        let builds: Vec<_> = requests
-            .iter()
-            .map(|request| {
-                scope.spawn(move || {
-                    spirv::build(&request.build).with_context(|| format!("build {} shaders", request.name))
-                })
-            })
-            .collect();
-        builds
-            .into_iter()
-            .map(|build| build.join().expect("shader build thread panicked"))
-            .collect::<Vec<_>>()
-    });
-    let failures: Vec<_> = built
-        .iter()
-        .filter_map(|result| result.as_ref().err().map(|error| format!("{error:#}")))
-        .collect();
-    ensure!(
-        failures.is_empty(),
-        "shader publication refused:\n{}",
-        failures.join("\n")
-    );
-    let built = built.into_iter().collect::<Result<Vec<_>>>()?;
     fs::create_dir_all(store.directory())?;
-    for (request, entries) in requests.iter().zip(&built) {
+    for (name, entries) in built {
         if entries.is_empty() {
-            if store.withdraw_shaders(&request.name, SHADER_PROFILE)? {
-                eprintln!("SPIRV_STORE_WITHDRAWN {}", request.name);
+            if store.withdraw_shaders(&name, SHADER_PROFILE)? {
+                eprintln!("SPIRV_STORE_WITHDRAWN {name}");
             }
             continue;
         }
-        let compression = if options.distribution {
-            crate::archive::Compression::Distribution
-        } else {
-            crate::archive::Compression::Development
-        };
-        let stored = store.publish_shaders(&request.name, SHADER_PROFILE, entries, compression)?;
+        let stored = store.publish_shaders(&name, SHADER_PROFILE, &entries, compression)?;
         eprintln!("SPIRV_STORE_PASS {} ({} entries)", stored.path.display(), entries.len());
     }
     Ok(())

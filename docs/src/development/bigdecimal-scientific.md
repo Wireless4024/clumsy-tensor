@@ -135,9 +135,9 @@ endpoints by the decimal scale must produce the same integer floor before a
 prefix is emitted.
 
 ```sh
-cargo run --locked --offline -p xtask -- math-constants --check
-cargo run --locked --offline -p xtask -- math-constants --decimal-digits 325
-cargo run --locked --offline -p xtask -- math-constants --decimal-digits 325 --check
+cargo --offline xtask math-constants --check
+cargo --offline xtask math-constants --decimal-digits 325
+cargo --offline xtask math-constants --decimal-digits 325 --check
 ```
 
 The example requests 325 fractional digits and stores 333, rounding up to

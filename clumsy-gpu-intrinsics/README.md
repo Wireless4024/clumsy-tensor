@@ -305,9 +305,9 @@ Each stop names the command that builds the missing image.
 
 ```sh
 cargo test -p clumsy-gpu-intrinsics --locked
-cargo test --workspace --locked --all-features
-cargo clippy --workspace --all-targets --all-features --locked --no-deps -- -D warnings
-cargo build --locked -p xtask --target-dir target
+cargo test --release --workspace --locked --all-features
+cargo clippy --release --workspace --all-targets --all-features --locked --no-deps -- -D warnings
+cargo build --release --locked -p xtask --target-dir target
 python3 tools/build-conversions.py sm_89
 python3 tools/build-conversions.py sm_89 --nvvm-checks
 python3 tools/check-nvvm-codegen.py sm_89 --checks-dir target/nvvm-integration/checks-sm_89

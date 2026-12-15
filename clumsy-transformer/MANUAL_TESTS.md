@@ -416,7 +416,7 @@ headers and runtime.
 From the workspace root, prepare the complete model image bundle:
 
 ```sh
-cargo run --locked -p xtask -- amdgpu --gfx gfx1201 --wave 32 \
+cargo xtask amdgpu --gfx gfx1201 --wave 32 \
   --all-families --ggml --vendor-math
 
 export CLUMSY_DEVICE='hip(0)'

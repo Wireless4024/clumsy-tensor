@@ -15,7 +15,8 @@ test commands; it is not an installable package.
 | `amdgpu` | A kernel package or workspace member; explicit gfx targets | `cli` |
 | `spirv` | A kernel package or named modules; source-discovered or selected entries | `spirv` |
 
-Independent targets and modules start concurrently. No builder selects a GPU
+Native targets share one Cargo jobserver per invocation. Each SM or GFX/wave
+configuration builds its selected workspace families together. No builder selects a GPU
 from the build machine. Run `clumsy-kernels-artifact <command> --help` for the
 shared compiler options, or `cargo xtask <command> --help` for workspace options.
 
@@ -48,8 +49,10 @@ verified receipt of a compressed archive.
 The workspace builders accept comma-separated targets and `--distribution`:
 `cargo xtask cuda --family binary --sm 80,89,120 --ptx 8.8 --release --distribution`
 and `cargo xtask amdgpu --family binary --gfx gfx1036,gfx1201 --distribution`.
-Each requested target gets its own Cargo build. Target builds start concurrently.
-Ordinary CUDA builds assemble each target's own PTX with ptxas. With
+Each requested target keeps its own Cargo cache. Set `CARGO_BUILD_JOBS` to
+[limit parallel work](../../docs/src/kernels/build-configuration.md#distribution-archives).
+Ordinary CUDA builds finish all PTX before starting a shared `ptxas` pool,
+using up to four threads per image when split compilation is available. With
 `CLUMSY_CUDA_PORTABLE=1`, CUDA archives instead contain only a manifest and
 one Rust/LLVM PTX member per SM. The driver JIT receives the highest bundled
 target not newer than the device; a device below all bundled targets is rejected.
@@ -58,10 +61,11 @@ Distribution output goes to `target/kernels/distribution` (under
 `target/kernels/vendor-math` for vendor math), or the explicit `--out-dir`.
 Each module produces `<module>.cuda.tar.zst` or `<module>.hip.tar.zst` and an
 adjacent `<module>.<backend>.receipt.json`. These are Clumsy tar archives,
-not vendor fatbinary formats. Their solid zstd stream uses level 22,
-long-distance matching and window log 27. Ordinary native builds still publish
-loose images. Shader archives use default zstd compression with long-distance
-matching off unless `cargo xtask spirv --distribution` is selected.
+not vendor fatbinary formats. Native, SPIR-V and WGSL distribution archives
+use one solid level-19 zstd stream per file, with long-distance matching and
+a 128 MiB window. Large streams can use multiple compression workers within
+the CPU budget. Development archives use single-threaded level 9 without
+long-distance matching. Ordinary native builds still publish loose images.
 
 The first tar member is `manifest.json`, followed by the native target images.
 An ordinary CUDA archive ends with only the highest requested numeric SM's PTX. A card
@@ -72,8 +76,8 @@ supported by this numeric runtime archive format. HIP requires an exact gfx
 member.
 
 The `archive` feature exposes `ImageStore::archives`, `StoredArchive::metadata`
-and the runtime extractor. With `cli`, `ImageStore::publish_archive` takes the
-explicit image, receipt and PTX paths from the completed builds; it never merges
+and the runtime extractor. With `cli`, `archive::publish_archives` takes one
+`ArchiveJob` per module with explicit image, receipt and PTX paths; it never merges
 stale files found in a store. The receipt records each image's ABI, package
 selection and build facts, plus the compressed archive's digest.
 
@@ -125,7 +129,7 @@ clumsy-kernels-artifact rustflags hip --gpu gfx1201 --wave 32 --format encoded
 ```
 
 The default output is JSON argv. Encoded output joins those arguments with
-U+001F and has no trailing newline. `target/debug/xtask rustflags` is the same
+U+001F and has no trailing newline. `target/release/xtask rustflags` is the same
 query for repository tools; build that host executable once before using it.
 Both require explicit core or wave choices, and neither adds package plugin
 flags. The [device compiler flag contract](../../docs/src/kernels/build-configuration.md#device-compiler-flags)
@@ -313,9 +317,9 @@ translates, WGSL. The separate
 built this way through Tensor's Dynamic interface. Each selected `#[kernel]` entry decodes
 its packet from the host's bytes through
 [`clumsy_compute::shader_arg`](../../clumsy-compute/src/shader_arg.rs).
-`cargo xtask spirv` runs this builder over every family concurrently, discovering
-generated wrappers and their source-owned workgroup requirements. Manifests
-contain no publication symbol lists. Entries are lowered on a job pool (`--jobs`). An entry whose
+`cargo xtask spirv` builds one donor at a time, discovering generated wrappers
+and their source-owned workgroup requirements. Manifests contain no publication
+symbol lists. Entries within a donor are lowered in parallel (`--jobs`). An entry whose
 receipt records the same inputs and whose records still have the recorded
 hashes is not lowered again; their requirements, the binding table and the
 WGSL translation, if the entry has one, are derived from that SPIR-V on every
@@ -328,7 +332,7 @@ translations of the entries that have one, and a receipt holding the entry
 table and both archives' hashes. The SPIR-V archive has a member for each
 [record](../../docs/src/backends/spirv.md#entry-records) of an entry:
 `<entry>.spv` for the first and `<entry>.<index>.spv` for those after it.
-The archives are reproducible: members follow the entries sorted by name,
+Members follow the entries sorted by name,
 each entry's records in order, and carry no time or owner.
 `ModuleBuilder::shaders` (feature `shaders`) embeds them for `clumsy-kernels`
 or an external module after checking those hashes; it never decompresses.
@@ -341,8 +345,8 @@ to `clumsy-kernels-artifact spirv`.
 
 From an independent project, `clumsy-kernels-artifact spirv --module external=./kernels`
 discovers its shader entries and publishes archives to the caller's
-`target/kernels/images`. Repeat `--module` to build independent donors
-concurrently. `--store` changes the archive destination; `--out-dir` changes the
+`target/kernels/images`. Repeat `--module` to build additional donors in order.
+`--store` changes the archive destination; `--out-dir` changes the
 raw-output base, with one subdirectory per module. Without `--module`, use
 `--manifest-path` and optionally `--package`; raw output defaults to `artifacts`,
 and `--name` also publishes archives there. These selection modes are exclusive.

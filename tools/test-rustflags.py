@@ -2,7 +2,7 @@
 """Check Cargo's native device mirrors against an already-built flag query.
 
 Example from the repository root, with Python 3.11 or newer:
-    python3 -I tools/test-rustflags.py --xtask target/debug/xtask --smoke
+    python3 -I tools/test-rustflags.py --xtask target/release/xtask --smoke
 
 The executable may also be clumsy-kernels-artifact. This test never builds it.
 """

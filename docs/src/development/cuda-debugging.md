@@ -50,11 +50,11 @@ Build the host flag-query executable once, then build the existing binary
 package directly with matching device `core`:
 
 ```sh
-cargo build --locked -p xtask --target-dir target
+cargo build --release --locked -p xtask --target-dir target
 (
     set -eu
     unset RUSTFLAGS
-    CARGO_ENCODED_RUSTFLAGS=$(target/debug/xtask rustflags cuda \
+    CARGO_ENCODED_RUSTFLAGS=$(target/release/xtask rustflags cuda \
         --sm 89 --ptx 8.7 --core rebuilt --panic abort \
         --debuginfo line-directives-only --strip none --format encoded)
     export CARGO_ENCODED_RUSTFLAGS
@@ -257,7 +257,7 @@ and do not apply this line-only workaround indiscriminately to full-debug PTX. A
 toolchain change, compare executable `.text` sections and resource usage, not
 whole cubin files (whose debug metadata intentionally differs), then check a
 matched native profile. The focused helper test is
-`cargo test --locked -p clumsy-kernels-artifact --features cli --lib line_info_removes_only_unreferenced_debug_labels`.
+`cargo test --release --locked -p clumsy-kernels-artifact --features cli --lib line_info_removes_only_unreferenced_debug_labels`.
 For the separate ATen instruction gap and its reproducible counter comparison,
 see [Comparing optimized Rust kernels with ATen](profiling.md#comparing-optimized-rust-kernels-with-aten).
 
@@ -299,12 +299,12 @@ For a Bash session building specifically for that machine, source the helper
 from the repository root before ordinary Cargo commands:
 
 ```bash
-cargo build --locked -p xtask --target-dir target
+cargo build --release --locked -p xtask --target-dir target
 source tools/cuda-env.sh            # Automatic only when nvidia-smi reports one GPU.
 # Or select explicitly; --gpu accepts an index, UUID, or PCI bus ID:
 source tools/cuda-env.sh --gpu 0
 
-cargo check --workspace --all-targets --features clumsy-tensor/cuda
+cargo check --workspace --exclude xtask --all-targets --features clumsy-tensor/cuda
 cargo run -p clumsy-tensor --features cuda --bin tensor_api
 ```
 
@@ -326,12 +326,12 @@ explicit source checkout; `RUSTC` selects the host Rust compiler.
 
 For ordinary Cargo in Bash, `source tools/cuda-env.sh --gpu 0` selects the detected
 SM and prepares the wrapper and NoAlias plugin through the prebuilt
-`target/debug/xtask`. The plugin requires the matching LLVM-23 SDK and a C++
+`target/release/xtask`. The plugin requires the matching LLVM-23 SDK and a C++
 compiler. `source tools/cuda-env.sh --gpu 0 --noalias=false` keeps the wrapper
 without this additional optimization or SDK requirement. Set
 `CLUMSY_XTASK` to use another prebuilt executable; relative overrides are resolved
 from the checkout root. A missing executable reports the required
-`cargo build --locked -p xtask --target-dir target` command and leaves exported
+`cargo build --release --locked -p xtask --target-dir target` command and leaves exported
 flags unchanged. The helper exports
 `CARGO_TARGET_NVPTX64_NVIDIA_CUDA_RUSTFLAGS`, including `-Clinker`, so CUDA artifact
 dependencies receive it. With NoAlias lowering enabled it also exports the two
@@ -364,10 +364,10 @@ before benchmarking: Cargo can reuse PTX when the linker path is unchanged.
 is optional. This example uses paths without whitespace:
 
 ```powershell
-cargo build --locked -p xtask --target-dir target
-$linker = & .\target\debug\xtask.exe nvptx-linker
+cargo build --release --locked -p xtask --target-dir target
+$linker = & .\target\release\xtask.exe nvptx-linker
 if ($LASTEXITCODE -ne 0) { throw 'Scheduler preparation failed' }
-$flagsJson = & .\target\debug\xtask.exe rustflags cuda `
+$flagsJson = & .\target\release\xtask.exe rustflags cuda `
   --sm 89 --ptx 8.8 --core installed --debuginfo line-directives-only
 if ($LASTEXITCODE -ne 0) { throw 'Device flag query failed' }
 $flags = @($flagsJson | ConvertFrom-Json)

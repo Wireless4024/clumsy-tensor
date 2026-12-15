@@ -41,6 +41,48 @@ members = [
     "./tools/wgpu-backend-example",
     "./xtask"
 ]
+# A bare Cargo command at the workspace root must not build the release-only xtask.
+default-members = [
+    "./clumsy-tensor",
+    "./clumsy-tensor-benchmark",
+    "./clumsy-nn",
+    "./clumsy-data-loader",
+    "./clumsy-gymnasium",
+    "./clumsy-reinforcement-learning",
+    "./clumsy-transformer",
+    "./clumsy-inference",
+    "./clumsy-nn-macros",
+    "./clumsy-compute",
+    "./clumsy-runtime",
+    "./clumsy-simd",
+    "./clumsy-compute-macros",
+    "./clumsy-gpu-intrinsics",
+    "./clumsy-rustflags",
+    "./clumsy-gpu-driver",
+    "./clumsy-wgpu-backend",
+    "./clumsy-vendor",
+    "./clumsy-kernels/unary",
+    "./clumsy-kernels/binary",
+    "./clumsy-kernels/ternary",
+    "./clumsy-kernels/data",
+    "./clumsy-kernels/nn",
+    "./clumsy-kernels/ggml",
+    "./clumsy-kernels/optim",
+    "./clumsy-kernels/reduce",
+    "./clumsy-kernels/indexing",
+    "./clumsy-kernels/conv",
+    "./clumsy-kernels/transformer",
+    "./clumsy-kernels/artifact",
+    "./clumsy-kernels/images",
+    "./clumsy-kernels/builtin",
+    "./clumsy-kernels",
+    "./clumsy-misc",
+    "./clumsy-misc/kernels",
+    "./tools/clumsy-ggml",
+    "./tools/spirv-kernel-example",
+    "./tools/backend-sdk-example",
+    "./tools/wgpu-backend-example",
+]
 exclude = ["vendor/tblgen", "vendor/cudaforge", "vendor/hf-hub", "vendor/dirs-sys", "vendor/terminal-color"]
 resolver = "3"
 
@@ -174,6 +216,7 @@ clap = { version = "4.6", features = ["derive"] }
 # Exact: `[patch.crates-io]` substitutes a fork of this release.
 hf-hub = { version = "=1.0.0", features = ["rustls-tls"] }
 cc = "1.5"
+jobserver = "0.1.35"
 bindgen = { version = "0.73.2", default-features = false }
 flate2 = "1.1"
 libc = "0.2.189"

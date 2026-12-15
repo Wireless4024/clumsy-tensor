@@ -302,7 +302,7 @@ cargo test -p clumsy-compute --locked --release --features serde \
   -- --ignored --exact --nocapture
 cargo test -p clumsy-compute --locked --release --features serde
 cargo test -p clumsy-gpu-intrinsics --locked
-cargo build --locked -p xtask --target-dir target
+cargo build --release --locked -p xtask --target-dir target
 python3 clumsy-compute/tests/build_activations.py
 c++ -O2 -std=c++17 -I/usr/local/cuda/include \
   clumsy-compute/tests/activation_cuda.cpp -lcuda \

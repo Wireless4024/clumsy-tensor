@@ -42,14 +42,20 @@ The root HIP mirror keeps its own explicit `gfx1036`/wave64 target; it does not
 select the target of a standalone build. Package-specific plugin flags belong
 to the builder, not the mirrors.
 
+The `cargo xtask` alias builds the host tool in release mode. `xtask` rejects
+host debug assertions to avoid running kernel compression in a debug build.
+This does not change the device `--debug-assertions` or `cuda --release` options.
+Bare Cargo commands from the workspace root omit `xtask`. Use `--release`
+when selecting it explicitly or building the entire workspace with `--workspace`.
+
 Build the query executable once, then ask for JSON argv without compiling a
 device image or inspecting a toolchain or GPU:
 
 ```sh
-cargo build --locked -p xtask --target-dir target
-target/debug/xtask rustflags cuda --sm 89 --ptx 8.8 --core installed \
+cargo build --release --locked -p xtask --target-dir target
+target/release/xtask rustflags cuda --sm 89 --ptx 8.8 --core installed \
   --debuginfo line-directives-only
-target/debug/xtask rustflags hip --gpu gfx1201 --wave 32
+target/release/xtask rustflags hip --gpu gfx1201 --wave 32
 ```
 
 The installed `clumsy-kernels-artifact rustflags` command provides the same
@@ -59,7 +65,7 @@ path, pass or promise. It is a common flag recipe, not a receipt of a particular
 package build; scripts append their intentional fixture and diagnostic options.
 
 Repository diagnostics load `tools/device_rustflags.py` and query the prebuilt
-`target/debug/xtask` (`xtask.exe` on Windows). Prepare it once before running a
+`target/release/xtask` (`xtask.exe` on Windows). Prepare it once before running a
 fixture script. `CLUMSY_XTASK` selects another prebuilt executable; a relative
 path is resolved from the checkout root, without a PATH search. The helper
 reports a missing executable and never starts Cargo itself.
@@ -75,7 +81,7 @@ Check the root and downstream-example Cargo mirrors against each block's own
 target after changing the central policy or either configuration:
 
 ```sh
-python3 -I tools/test-rustflags.py --xtask target/debug/xtask --smoke
+python3 -I tools/test-rustflags.py --xtask target/release/xtask --smoke
 ```
 
 The test retains option order and repetitions while accepting equivalent split
@@ -303,16 +309,19 @@ does not imply that every operation supports every dtype.
 For direct native builds, select the owning family:
 
 ```sh
-cargo run --locked -p xtask -- cuda --family unary --sm 89 --ptx 8.8 --release \
+cargo xtask cuda --family unary --sm 89 --ptx 8.8 --release \
   --features kernel-uadd,dtype-f64
-cargo run --locked -p xtask -- amdgpu --family unary --gfx gfx1201 --wave 64 \
+cargo xtask amdgpu --family unary --gfx gfx1201 --wave 64 \
   --features kernel-udiv,dtype-f64
 ```
 
 Use `--family nn,ggml --ggml` or `--all-families --ggml` to build multiple
-families. The [image build package](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-kernels/images)
-requests each selected device library as a separate artifact in one Cargo
-graph. CUDA then assembles each emitted PTX into its own cubin.
+families. Each SM or GFX/wave configuration gets one Cargo build for all
+selected families. CUDA selects packages directly (`-p clumsy-kernels-nn
+-p clumsy-kernels-ggml`) and assembles each emitted PTX into its own cubin.
+For multiple HIP families, the [image build package](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-kernels/images)
+selects only their `cdylib` artifacts. AMDGCN requires LTO, which cannot
+produce the families' combined `cdylib` and `rlib` outputs.
 
 For CUDA, use `--module NAME=PATH` to produce standalone cubin files from a
 downstream **device crate** (its directory or `Cargo.toml`) or from existing PTX.
@@ -464,19 +473,35 @@ bounded all-family builds. The builders own exhaustive flags and cleanup rules.
 
 Both native builders accept comma-separated targets. `--distribution` compiles
 each target independently and writes one compressed archive per module and
-backend. Start independent backend builds together, for example:
+backend. Run the backends in stages so they can each use the available CPUs:
 
 ```sh
-cargo xtask cuda --family binary --sm 80,89,120 --ptx 8.8 --release --distribution &
-cuda_build=$!
-cargo xtask amdgpu --family binary --gfx gfx1036,gfx1201 --distribution &
-hip_build=$!
-wait "$cuda_build"
-wait "$hip_build"
+cargo xtask cuda --family binary --sm 80,89,120 --ptx 8.8 --release --distribution
+cargo xtask amdgpu --family binary --gfx gfx1036,gfx1201 --distribution
 ```
 
-Each command starts its requested target builds concurrently. CUDA invokes
-Cargo for each SM. `--sm sm70:ptx70,sm89:ptx88,120 --ptx 8.7` builds the three
+Targets can build concurrently. Each target keeps its own compiler flags and
+cache, with the selected workspace families in one Cargo graph. The graphs
+share one jobserver, so a free slot can run a job for any target. The budget
+defaults to the available logical CPUs. Set `CARGO_BUILD_JOBS` to a smaller
+positive number to limit compilation, assembly and packaging. Separate
+invocations do not share a budget.
+
+CUDA finishes preparing **all** requested PTX before starting `ptxas`. If
+`ptxas --help` advertises `--split-compile`, each image reserves four slots
+(or the entire budget if smaller). For example, 32 slots allow eight concurrent
+`ptxas --split-compile=4` processes across all families and SMs. Without that
+option, each process gets one slot. PTX-only builds skip this stage.
+
+After all targets finish, native packaging starts the largest family that
+fits in the free slots. Below 200 MiB of uncompressed payload, each distribution
+archive compresses on the calling thread in one slot. Larger archives reserve
+one slot per 128 MiB job, rounded up, capped at
+eight slots and the CPU budget. A one-slot allocation never starts a background
+worker. For example, on 32 CPUs, 1,073 MiB, 444 MiB and 208 MiB families can
+compress together using 8, 4 and 2 slots respectively.
+
+CUDA invokes Cargo for each SM. `--sm sm70:ptx70,sm89:ptx88,120 --ptx 8.7` builds the three
 targets at PTX 7.0, 8.8 and 8.7 respectively; `--ptx` supplies the level for
 bare SMs. One SM cannot occur twice, and the Rust builder checks the actual
 PTX header against the requested pair. Ordinary builds then run ptxas on each
@@ -509,20 +534,21 @@ For multiple SMs, supply the per-SM archives; a single Cargo artifact cannot
 represent two independent target compilations. Ordinary CUDA and HIP archive
 formats are unchanged.
 
-| Mode | Native output | Shader compression |
-| --- | --- | --- |
-| Development | Loose cubins or code objects in `target/kernels/images` | Default zstd level; long-distance matching off |
-| `--distribution` | `<module>.cuda.tar.zst` and/or `<module>.hip.tar.zst` in `target/kernels/distribution` | zstd level 22; long-distance matching on; window log 27 |
+| Mode | Native output | Native zstd level | Shader zstd level |
+| --- | --- | --- | --- |
+| Development | Loose cubins or code objects in `target/kernels/images` | Uncompressed | 9 |
+| `--distribution` | `<module>.cuda.tar.zst` and/or `<module>.hip.tar.zst` in `target/kernels/distribution` | 19 | 19 |
 
-Native distribution archives use the same level 22 policy. The vendor-math
-stores live under `target/kernels/vendor-math`. `--out-dir` selects an explicit
+All compressed archives use a 128 MiB window (window log 27). Distribution
+enables long-distance matching. Development shader archives and directly
+embedded portable PTX use single-threaded level 9 without long-distance matching.
+The vendor-math stores live under `target/kernels/vendor-math`. `--out-dir` selects an explicit
 store; selected or debug-assertion distribution builds require it. A publisher
 packages only the current build's outputs, not old files in a store. Keep loose
 and archived files for one module/backend in separate stores.
 
-`cargo xtask spirv --distribution` applies this compression policy to each
-module's shader archives. Without the flag, shader publication retains default
-compression. SPIR-V and WGSL retain their existing separate archive names.
+`cargo xtask spirv --distribution` sizes the worker pool independently for
+each module's SPIR-V and WGSL archives, subject to the same limits and `--jobs`.
 
 The native tar begins with a manifest and groups its images by target. At load,
 the runtime keeps the exact card's cubin or code object. If CUDA has no exact

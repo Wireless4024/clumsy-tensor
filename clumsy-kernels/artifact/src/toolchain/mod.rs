@@ -66,7 +66,6 @@ pub(crate) fn compile_plugin(
 
 /// Run `work` once per item on at most `jobs` threads and return the results
 /// in item order. A panic in any item is raised again here.
-#[cfg(feature = "spirv")]
 pub(crate) fn pooled<T: Sync, R: Send>(jobs: usize, items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
     use std::sync::{
         Mutex,
@@ -114,7 +113,6 @@ mod tests {
         assert_eq!(llvm_major("unknown", ""), None);
     }
 
-    #[cfg(feature = "spirv")]
     #[test]
     fn the_pool_keeps_item_order_for_any_job_count() {
         let items: Vec<u32> = (0..37).collect();

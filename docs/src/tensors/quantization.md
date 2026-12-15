@@ -483,10 +483,10 @@ expects an nn image built with the same feature. FP8 codecs stay in `data`, whic
 For example, for SM89 and gfx1201:
 
 ```sh
-cargo run -p xtask -- cuda --family ggml --sm 89 --ptx 8.8 --release
-cargo run -p xtask -- cuda --family nn --sm 89 --ptx 8.8 --release --ggml
-cargo run -p xtask -- amdgpu --family ggml --gfx gfx1201 --wave 32
-cargo run -p xtask -- amdgpu --family nn --gfx gfx1201 --wave 32 --ggml
+cargo xtask cuda --family ggml --sm 89 --ptx 8.8 --release
+cargo xtask cuda --family nn --sm 89 --ptx 8.8 --release --ggml
+cargo xtask amdgpu --family ggml --gfx gfx1201 --wave 32
+cargo xtask amdgpu --family nn --gfx gfx1201 --wave 32 --ggml
 ```
 
 The checked-in `clumsy-compute/tests/fixtures/ggml-reference.bin` contains

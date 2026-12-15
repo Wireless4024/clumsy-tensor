@@ -246,6 +246,7 @@ struct HsaPlan {
 
 /// Validated package policies, resolved before creating build outputs or locks.
 pub struct PreparedHsa {
+    pub(crate) cargo: Command,
     options: BuildHsa,
     manifest: PathBuf,
     directory: PathBuf,
@@ -381,6 +382,7 @@ pub(crate) fn prepare(options: &BuildHsa, requests: &[HsaRequest], default_bound
             .join(&options.gpu)
     });
     Ok(PreparedHsa {
+        cargo: options.cargo(root),
         options: options.clone(),
         manifest,
         directory,
@@ -408,6 +410,7 @@ fn leaf_flags(plugin: Option<&Path>, policy: &ImagePolicy) -> Vec<String> {
 
 fn compile(prepared: PreparedHsa) -> Result<Vec<BuiltHsa>> {
     let PreparedHsa {
+        mut cargo,
         options,
         manifest,
         directory,
@@ -496,7 +499,6 @@ fn compile(prepared: PreparedHsa) -> Result<Vec<BuiltHsa>> {
     );
     eprintln!("AMD wave: {wave} ({:?}, {})", options.wave, options.gpu);
     eprintln!("{plugin_note}");
-    let mut cargo = options.cargo(root);
     cargo.env_remove("CLUMSY_NATIVE_PLUGIN");
     if let Some(path) = &plugin {
         cargo.env("CLUMSY_NATIVE_PLUGIN", path);
@@ -535,7 +537,9 @@ fn compile(prepared: PreparedHsa) -> Result<Vec<BuiltHsa>> {
         ));
         compile_flags.extend(leaf_flags(plugin.as_deref(), &plan.policy));
     } else {
-        cargo.arg("-p").arg(crate::image_build::PACKAGE);
+        // AMDGCN requires LTO, which rejects the families' mixed cdylib + rlib
+        // outputs. Artifact dependencies select only cdylibs in one Cargo graph.
+        cargo.args(["-p", "clumsy-kernel-images"]);
         // Package profile flags keep each leaf's bound and unroll policy while
         // compatible families share their compiled dependencies.
         let profile_flags = !default_leaf.is_empty()
@@ -549,11 +553,7 @@ fn compile(prepared: PreparedHsa) -> Result<Vec<BuiltHsa>> {
             ));
         }
         for plan in &plans {
-            let family = plan
-                .package
-                .strip_prefix("clumsy-kernels-")
-                .context("expected a catalogue package")?;
-            crate::image_build::select(&mut cargo, family, &plan.features);
+            crate::image_build::select_hip(&mut cargo, &plan.package, &plan.features)?;
             let leaf = leaf_flags(plugin.as_deref(), &plan.policy);
             if profile_flags && leaf != default_leaf {
                 cargo.arg("--config").arg(format!(

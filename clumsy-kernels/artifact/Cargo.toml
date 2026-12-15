@@ -12,6 +12,7 @@ nom.workspace = true
 clumsy-rustflags.workspace = true
 anyhow = { workspace = true, optional = true }
 clap = { workspace = true, features = ["env"], optional = true }
+jobserver = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 shlex = { workspace = true, optional = true }
 object = { workspace = true, features = ["read_core", "elf", "std"], optional = true }
@@ -36,7 +37,7 @@ clumsy-kernels-unary.workspace = true
 
 [features]
 # Explicit author-side compiler/CLI; never enabled by a runtime or embedding helper.
-cli = ["archive", "dep:anyhow", "dep:clap", "dep:serde_json", "dep:shlex"]
+cli = ["archive", "dep:anyhow", "dep:clap", "dep:jobserver", "dep:serde_json", "dep:shlex", "libzstd?/zstdmt"]
 # AMD code objects: ELF validation, the MessagePack kernel metadata note and
 # the builder's JSON receipt.
 elf = ["dep:object"]

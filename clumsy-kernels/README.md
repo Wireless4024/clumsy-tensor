@@ -387,8 +387,8 @@ builds each SM independently and packages its cubin plus the highest SM's PTX
 in `target/kernels/distribution/binary.cuda.tar.zst`.
 `cargo xtask amdgpu --family binary --gfx gfx1036,gfx1201 --distribution`
 packages both independently built code objects as `binary.hip.tar.zst`.
-Use `--out-dir` to select another distribution store. Builds for the requested
-targets run concurrently. See the [distribution command guide](../docs/src/kernels/build-configuration.md#distribution-archives)
+Use `--out-dir` to select another distribution store. The requested targets
+share one CPU budget per command. See the [distribution command guide](../docs/src/kernels/build-configuration.md#distribution-archives)
 for compression, output and fallback details.
 
 Set `CLUMSY_KERNEL_BUNDLE` to that store to embed the compressed archives.

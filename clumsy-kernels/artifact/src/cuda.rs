@@ -21,7 +21,9 @@ Host libraries, build scripts and proc macros retain their existing Cargo profil
 Device debug assertions are off unless --debug-assertions is requested for Rust inputs.
 Outputs: target/kernels/<family>/ or target/kernels/downstream/<name>/.
 --sm accepts a comma-separated list, e.g. sm70:ptx70,sm89:ptx88,120.
-Each target gets its own concurrent Cargo build; bare SMs use --ptx.
+Cargo builds share a CPU budget across SMs, with all selected families together per SM.
+Bare SMs use --ptx. After all PTX is ready, ptxas uses up to four threads per image
+when --split-compile is supported, within the same CPU budget.
 --distribution publishes one <module>.cuda.tar.zst with every requested cubin and
 only the highest numeric SM's PTX, to target/kernels/distribution or --out-dir.
 CLUMSY_CUDA_PORTABLE=1 requires --distribution and Rust inputs; it packages each
@@ -242,11 +244,6 @@ use std::{
         PathBuf,
     },
     process::Command,
-    sync::atomic::{
-        AtomicUsize,
-        Ordering,
-    },
-    thread,
 };
 
 pub fn parse_module(value: &str) -> Result<(String, PathBuf)> {
@@ -256,6 +253,7 @@ pub fn parse_module(value: &str) -> Result<(String, PathBuf)> {
     Ok((name.to_owned(), path.into()))
 }
 
+#[derive(Clone)]
 struct Input {
     name: String,
     family: Option<Box<str>>,
@@ -266,7 +264,7 @@ struct Input {
 }
 
 /// An explicit input selected by a frontend. `family` identifies a workspace
-/// image-build dependency; the frontend alone supplies its manifest and policy.
+/// package; the frontend alone supplies its manifest and policy.
 #[derive(Clone, Debug)]
 pub struct Request {
     pub name: Box<str>,
@@ -379,15 +377,9 @@ fn inputs(requests: &[Request]) -> Result<Vec<Input>> {
 }
 
 fn resolve_inputs(inputs: &mut [Input], packages: &[Option<Value>]) -> Result<()> {
-    let owners: Vec<_> = inputs
+    let owners: HashSet<_> = packages
         .iter()
-        .zip(packages)
-        .filter_map(|(input, package)| {
-            Some((
-                package.as_ref()?["name"].as_str()?.to_owned(),
-                input.family.as_ref().map(|f| format!("image-{f}")),
-            ))
-        })
+        .filter_map(|package| package.as_ref()?["name"].as_str())
         .collect();
     let mut names = HashSet::new();
     for (input, package) in inputs.iter_mut().zip(packages) {
@@ -404,7 +396,6 @@ fn resolve_inputs(inputs: &mut [Input], packages: &[Option<Value>]) -> Result<()
                     false,
                 )?
                 .module;
-            let own_alias = input.family.as_ref().map(|f| format!("image-{f}"));
             // A package-qualified request belongs to its selected package; unknown
             // dependency selectors remain Cargo's responsibility. Keep explicit
             // requests separate from implicit flags for selected-image isolation.
@@ -412,13 +403,11 @@ fn resolve_inputs(inputs: &mut [Input], packages: &[Option<Value>]) -> Result<()
                 let Some((owner, name)) = feature.split_once('/') else {
                     return true;
                 };
-                if owner == package_name || own_alias.as_deref() == Some(owner) {
+                if owner == package_name {
                     *feature = name.to_owned();
                     true
                 } else {
-                    !owners
-                        .iter()
-                        .any(|(package, alias)| package == owner || alias.as_deref() == Some(owner))
+                    !owners.contains(owner)
                 }
             });
             if input.options.panic_messages {
@@ -469,7 +458,9 @@ fn artifact(stdout: &[u8], manifest: &Path) -> Result<(PathBuf, Value, Value)> {
 }
 
 struct Assembly {
+    sm: Box<str>,
     directory: PathBuf,
+    receipt: PathBuf,
     ptx: PathBuf,
     cubin: PathBuf,
     flags: &'static [&'static str],
@@ -506,7 +497,17 @@ fn output_directory(directory: &Path, job: &Input, selected: &[Input]) -> Result
 }
 
 impl Input {
-    fn prepare(&self, root: &Path, selected: &[Input], batch: Option<&Compilation>) -> Result<Assembly> {
+    fn package(&self) -> Option<String> {
+        self.family.as_ref().map(|family| format!("clumsy-kernels-{family}"))
+    }
+
+    fn prepare(
+        &self,
+        root: &Path,
+        selected: &[Input],
+        batch: Option<&Compilation>,
+        server: &jobserver::Client,
+    ) -> Result<Assembly> {
         let options = &self.options;
         let base = root.join("target/kernels");
         let base = if self.family.is_none() {
@@ -532,14 +533,14 @@ impl Input {
             let compilation = if let Some(batch) = batch.filter(|_| self.family.is_some()) {
                 batch
             } else {
-                own = compile(root, options, &[self], &directory)?;
+                own = compile(root, options, &[self], &directory, server)?;
                 &own
             };
             let (path, target, package_id) = artifact(&compilation.records, &self.path)?;
             let text = fs::read_to_string(path)?;
             let entries = verify_ptx(&text, options)?;
             let report = json!({
-                "artifact_target":target, "package_id":package_id, "package":self.family.as_ref().map(|family| format!("clumsy-kernels-{family}")),
+                "artifact_target":target, "package_id":package_id, "package":self.package(),
                 "ptx":options.ptx, "profile":options.profile(), "debug":options.debug(),
                 "strip":options.strip(), "features":self.features, "rustflags":compilation.flags, "entries":entries
             });
@@ -563,6 +564,8 @@ impl Input {
             );
         }
         Ok(Assembly {
+            sm: options.sm.as_str().into(),
+            receipt: directory.join("build.json"),
             directory,
             ptx,
             cubin,
@@ -585,11 +588,13 @@ impl Input {
 }
 
 impl Assembly {
-    fn assemble(&self, exe: &OsStr, sm: &str) -> Result<()> {
+    fn assemble(&self, exe: &OsStr, split: Option<&str>) -> Result<()> {
+        let mut flags = self.flags.to_vec();
+        flags.extend(split);
         capture(
             Command::new(exe)
-                .args(self.flags)
-                .arg(format!("-arch={sm}"))
+                .args(&flags)
+                .arg(format!("-arch={}", self.sm))
                 .arg(&self.ptx)
                 .arg("-o")
                 .arg(&self.cubin),
@@ -597,15 +602,15 @@ impl Assembly {
             "ptxas",
         )?;
         let mut report = self.report.clone();
-        report["ptxas_flags"] = json!(self.flags);
+        report["ptxas_flags"] = json!(flags);
         report["ptx_path"] = json!(self.ptx);
         report["cubin_path"] = json!(self.cubin);
-        fs::write(self.directory.join("build.json"), serde_json::to_vec_pretty(&report)?)?;
+        fs::write(&self.receipt, serde_json::to_vec_pretty(&report)?)?;
         if let Some(store) = &self.store {
             let image = store.publish(
                 report["module"].as_str().expect("module name"),
                 crate::Backend::Cuda,
-                sm,
+                &self.sm,
                 &fs::read(&self.cubin)?,
                 &serde_json::to_vec_pretty(&report)?,
             )?;
@@ -624,17 +629,50 @@ impl Assembly {
     }
 }
 
+/// Reserve the full split width even when an image has too little work to
+/// keep every assembler thread busy. Never ask ptxas for zero (all CPUs).
+fn assembly_plan(budget: usize, split_compile: bool) -> (usize, Option<Box<str>>) {
+    let threads = if split_compile { budget.min(4) } else { 1 };
+    (
+        budget / threads,
+        (threads > 1).then(|| format!("--split-compile={threads}").into_boxed_str()),
+    )
+}
+
+fn assemble_all(jobs: &[Assembly], budget: usize) -> Result<()> {
+    let exe = tool("PTXAS", "ptxas");
+    let split_compile = Command::new(&exe).arg("--help").output().is_ok_and(|help| {
+        help.status.success()
+            && [&help.stdout, &help.stderr]
+                .into_iter()
+                .any(|text| advertised(&clumsy_simd::utf8::from_utf8_lossy(text), "--split-compile"))
+    });
+    let (workers, split) = assembly_plan(budget, split_compile);
+    crate::toolchain::pooled(workers, jobs, |job| {
+        job.assemble(&exe, split.as_deref())
+            .with_context(|| format!("assemble {}", job.ptx.display()))
+    })
+    .into_iter()
+    .collect()
+}
+
 struct Compilation {
     records: Vec<u8>,
     flags: Vec<String>,
 }
 
-/// A single package resolves features against its own manifest (including
-/// dependency/feature selectors). Sibling families use the image build root.
-fn compile(root: &Path, options: &Options, jobs: &[&Input], directory: &Path) -> Result<Compilation> {
+/// Workspace families declare their cdylibs. A downstream manifest may need
+/// `cargo rustc` to set the crate type for its single library.
+fn compile(
+    root: &Path,
+    options: &Options,
+    jobs: &[&Input],
+    directory: &Path,
+    server: &jobserver::Client,
+) -> Result<Compilation> {
     let first = jobs[0];
-    let batch = jobs.len() > 1;
-    let manifest = if batch {
+    let workspace = first.family.is_some();
+    let manifest = if workspace {
         root.join("Cargo.toml")
     } else {
         first.path.clone()
@@ -679,9 +717,10 @@ fn compile(root: &Path, options: &Options, jobs: &[&Input], directory: &Path) ->
         }
     }
     let mut cargo = Command::new(tool("CARGO", "cargo"));
+    server.configure(&mut cargo);
     cargo
         .current_dir(cwd)
-        .args([if batch { "build" } else { "rustc" }, "--manifest-path"])
+        .args([if workspace { "build" } else { "rustc" }, "--manifest-path"])
         .arg(&manifest)
         .args([
             "--lib",
@@ -711,11 +750,10 @@ fn compile(root: &Path, options: &Options, jobs: &[&Input], directory: &Path) ->
             .env("CLUMSY_NVPTX_OPT_PLUGIN", path)
             .env("CLUMSY_NATIVE_PLUGIN", path);
     }
-    if batch {
-        cargo.arg("-p").arg(crate::image_build::PACKAGE);
+    if workspace {
         for job in jobs {
-            let family = job.family.as_deref().context("expected an image-build dependency")?;
-            crate::image_build::select(&mut cargo, family, &job.features);
+            let package = job.package().context("expected a workspace kernel package")?;
+            crate::image_build::select_cuda(&mut cargo, &package, &job.features);
         }
     } else {
         cargo.args(["--crate-type=cdylib", "--features", &first.features.join(",")]);
@@ -740,7 +778,7 @@ pub fn build_requests(root: &Path, options: Options, mut requests: Vec<Request>)
         Ok(v) if v == "1" => true,
         _ => anyhow::bail!("CLUMSY_CUDA_PORTABLE must be 0 or 1"),
     };
-    // Preflight and every target worker must classify the same input, even if
+    // Preflight and every target must classify the same input, even if
     // the caller's path is a symlink with a different extension.
     for request in &mut requests {
         let name = &request.name;
@@ -800,38 +838,38 @@ pub fn build_requests(root: &Path, options: Options, mut requests: Vec<Request>)
             "selected distribution builds require --out-dir"
         );
     }
-    // Every target starts together; each owns its target-specific Cargo cache.
-    let groups = thread::scope(|scope| {
-        let builds: Vec<_> = targets
-            .iter()
-            .map(|&(sm, ptx)| {
-                let mut selected = options.clone();
-                sm.clone_into(&mut selected.sm);
-                ptx.clone_into(&mut selected.ptx);
-                let mut requests = requests.clone();
-                for request in &mut requests {
-                    request.options.sm.clone_from(&selected.sm);
-                    request.options.ptx.clone_from(&selected.ptx);
-                }
-                scope.spawn(move || build_target(root, selected, portable, requests))
-            })
-            .collect();
-        builds
-            .into_iter()
-            .map(|build| build.join().expect("CUDA target worker panicked"))
-            .collect::<Result<Vec<_>>>()
+    let selected = inputs(&requests)?;
+    let budget = crate::image_build::worker_limit()?;
+    let groups = crate::image_build::compile_targets(budget, &targets, |&(sm, ptx), server| {
+        let mut config = options.clone();
+        sm.clone_into(&mut config.sm);
+        ptx.clone_into(&mut config.ptx);
+        let mut selected = selected.clone();
+        for input in &mut selected {
+            sm.clone_into(&mut input.options.sm);
+            ptx.clone_into(&mut input.options.ptx);
+        }
+        prepare_target(root, &config, &selected, server)
     })?;
+    // Join every Cargo graph before lending the whole budget to one assembly
+    // pool. Portable distributions never probe or invoke ptxas.
+    let images: Box<[_]> = groups.into_iter().flatten().collect();
+    if portable {
+        for job in &images {
+            fs::write(&job.receipt, serde_json::to_vec_pretty(&job.report)?)?;
+        }
+    } else {
+        assemble_all(&images, budget)?;
+    }
     if options.distribution {
         let mut modules = std::collections::BTreeMap::<&str, Vec<&Assembly>>::new();
-        for jobs in &groups {
-            for job in jobs {
-                modules
-                    .entry(job.report["module"].as_str().unwrap())
-                    .or_default()
-                    .push(job);
-            }
+        for job in &images {
+            modules
+                .entry(job.report["module"].as_str().unwrap())
+                .or_default()
+                .push(job);
         }
-        for (name, jobs) in modules {
+        let archives = modules.into_iter().map(|(module, jobs)| {
             let vendor_math = jobs[0].report["features"].as_array().is_some_and(|features| {
                 features.iter().any(|feature| {
                     feature
@@ -844,108 +882,51 @@ pub fn build_requests(root: &Path, options: Options, mut requests: Vec<Request>)
                 .as_ref()
                 .map(crate::ImageStore::new)
                 .unwrap_or_else(|| crate::ImageStore::distribution(root, vendor_math));
-            let receipts: Vec<_> = jobs.iter().map(|job| job.directory.join("build.json")).collect();
-            let inputs: Vec<_> = jobs
-                .iter()
-                .zip(&receipts)
-                .map(|(job, receipt)| crate::archive::ArchiveInput {
-                    target: job.report["sm"].as_str().unwrap(),
+            let inputs = jobs
+                .into_iter()
+                .map(|job| crate::archive::ArchiveInput {
+                    target: &job.sm,
                     image: (!portable).then_some(job.cubin.as_path()),
-                    receipt,
+                    receipt: &job.receipt,
                     ptx: Some(&job.ptx),
                 })
                 .collect();
-            let stored = store.publish_archive(name, crate::Backend::Cuda, &inputs)?;
-            println!(
-                "CUDA_DISTRIBUTION_PASS {} ({} targets)",
-                stored.path.display(),
-                inputs.len()
-            );
-        }
+            crate::archive::ArchiveJob { module, store, inputs }
+        });
+        crate::archive::publish_archives(crate::Backend::Cuda, archives)?;
     }
     Ok(())
 }
 
-fn build_target(root: &Path, options: Options, portable: bool, requests: Vec<Request>) -> Result<Vec<Assembly>> {
-    let selected = inputs(&requests)?;
-    let families: Vec<_> = selected.iter().filter(|i| i.family.is_some()).collect();
-    let jobs = thread::scope(|scope| {
-        let family_build = (!families.is_empty()).then(|| {
-            let selected = &selected;
-            let options = &options;
-            scope.spawn(move || {
-                let directory = root
-                    .join("target/kernels/cuda-build")
-                    .join(format!("{}-{}", options.sm, options.ptx));
-                fs::create_dir_all(&directory)?;
-                let directory = directory.canonicalize()?;
-                ensure!(
-                    selected.iter().all(|input| !input.path.starts_with(&directory)),
-                    "a selected input is inside the shared CUDA build directory"
-                );
-                let batch = compile(root, options, &families, &directory)?;
-                families
-                    .into_iter()
-                    .map(|input| {
-                        input
-                            .prepare(root, selected, Some(&batch))
-                            .with_context(|| format!("prepare {}", input.name))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-        });
-        let builds: Vec<_> = selected
-            .iter()
-            .filter(|input| input.family.is_none())
-            .map(|input| {
-                let selected = &selected;
-                scope.spawn(move || {
-                    input
-                        .prepare(root, selected, None)
-                        .with_context(|| format!("prepare {}", input.name))
-                })
-            })
-            .collect();
-        let mut jobs = match family_build {
-            Some(build) => build.join().expect("CUDA family worker panicked")?,
-            None => Vec::new(),
-        };
-        for build in builds {
-            jobs.push(build.join().expect("CUDA module worker panicked")?);
-        }
-        Ok::<_, anyhow::Error>(jobs)
-    })?;
-    if portable {
-        for job in &jobs {
-            fs::write(
-                job.directory.join("build.json"),
-                serde_json::to_vec_pretty(&job.report)?,
-            )?;
-        }
-        return Ok(jobs);
-    }
-    let exe = tool("PTXAS", "ptxas");
-    // Modules assemble concurrently and every one keeps its own ptxas flags,
-    // so its assembly does not depend on which other modules the call builds.
-    let next = AtomicUsize::new(0);
-    let workers = thread::available_parallelism().map_or(1, usize::from).min(jobs.len());
-    thread::scope(|scope| {
-        let workers = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        job.assemble(&exe, &options.sm)
-                            .with_context(|| format!("assemble {}", job.ptx.display()))?;
-                    }
-                    Ok::<_, anyhow::Error>(())
-                })
-            })
-            .collect::<Vec<_>>();
-        workers
-            .into_iter()
-            .try_for_each(|worker| worker.join().expect("ptxas worker panicked"))
-    })?;
-    Ok(jobs)
+fn prepare_target(
+    root: &Path,
+    options: &Options,
+    selected: &[Input],
+    server: &jobserver::Client,
+) -> Result<Vec<Assembly>> {
+    let families: Box<[_]> = selected.iter().filter(|i| i.family.is_some()).collect();
+    let batch = if families.is_empty() {
+        None
+    } else {
+        let directory = root
+            .join("target/kernels/cuda-build")
+            .join(format!("{}-{}", options.sm, options.ptx));
+        fs::create_dir_all(&directory)?;
+        let directory = directory.canonicalize()?;
+        ensure!(
+            selected.iter().all(|input| !input.path.starts_with(&directory)),
+            "a selected input is inside the shared CUDA build directory"
+        );
+        Some(compile(root, options, &families, &directory, server)?)
+    };
+    selected
+        .iter()
+        .map(|input| {
+            input
+                .prepare(root, selected, batch.as_ref(), server)
+                .with_context(|| format!("prepare {}", input.name))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -987,6 +968,20 @@ mod tests {
         json!({"name":name,"metadata":{"clumsy":{"image":image}},"features":features})
     }
     #[test]
+    fn assembly_reserves_split_workers_from_the_whole_budget() {
+        for (budget, supported, processes, option) in [
+            (32, true, 8, Some("--split-compile=4")),
+            (11, true, 2, Some("--split-compile=4")),
+            (3, true, 1, Some("--split-compile=3")),
+            (1, true, 1, None),
+            (32, false, 32, None),
+        ] {
+            let (limit, flag) = assembly_plan(budget, supported);
+            assert_eq!((limit, flag.as_deref()), (processes, option));
+        }
+    }
+
+    #[test]
     fn mixed_ptx_inputs_keep_rust_only_options_on_the_rust_side() {
         let options = parse(&[
             "cuda",
@@ -1027,35 +1022,27 @@ mod tests {
         );
     }
     #[test]
-    fn qualified_features_and_local_aliases_select_the_owning_panic_policy() {
-        for selector in ["clumsy-kernels-unary/alias", "image-unary/alias"] {
-            let mut options = parse(&["cuda", "--sm", "89", "--ptx", "8.8"]);
-            options.features = vec![selector.into()];
-            let mut jobs = vec![
-                input(Some("binary"), "binary", &options),
-                input(Some("unary"), "unary", &options),
-            ];
-            let packages = [
-                Some(package("clumsy-kernels-binary", "binary", Some("verbose"))),
-                Some(package("clumsy-kernels-unary", "unary", Some("trace"))),
-            ];
-            resolve_inputs(&mut jobs, &packages).unwrap();
-            assert!(jobs[0].features.is_empty() && !jobs[0].panic_enabled);
-            assert_eq!(jobs[1].features, ["alias"]);
-            assert!(jobs[1].panic_enabled);
-            assert!(
-                options
-                    .flags(jobs.iter().any(|j| j.panic_enabled))
-                    .iter()
-                    .any(|f| f == "panic=abort")
-            );
-            let mut cargo = Command::new("cargo");
-            crate::image_build::select(&mut cargo, "unary", &jobs[1].features);
-            assert_eq!(
-                cargo.get_args().collect::<Vec<_>>(),
-                ["--features", "image-unary", "--features", "image-unary/alias"]
-            );
-        }
+    fn qualified_features_select_the_owning_panic_policy() {
+        let mut options = parse(&["cuda", "--sm", "89", "--ptx", "8.8"]);
+        options.features = vec!["clumsy-kernels-unary/alias".into()];
+        let mut jobs = vec![
+            input(Some("binary"), "binary", &options),
+            input(Some("unary"), "unary", &options),
+        ];
+        let packages = [
+            Some(package("clumsy-kernels-binary", "binary", Some("verbose"))),
+            Some(package("clumsy-kernels-unary", "unary", Some("trace"))),
+        ];
+        resolve_inputs(&mut jobs, &packages).unwrap();
+        assert!(jobs[0].features.is_empty() && !jobs[0].panic_enabled);
+        assert_eq!(jobs[1].features, ["alias"]);
+        assert!(jobs[1].panic_enabled);
+        assert!(
+            options
+                .flags(jobs.iter().any(|j| j.panic_enabled))
+                .iter()
+                .any(|f| f == "panic=abort")
+        );
     }
     #[test]
     fn implicit_panic_is_not_an_explicit_selection_and_requires_a_declared_switch() {

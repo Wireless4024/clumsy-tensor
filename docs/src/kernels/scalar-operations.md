@@ -254,7 +254,7 @@ Reproduce with `cargo test -p clumsy-compute --all-features --test element_offse
 `tools/check-element-offsets-cuda.cpp` (same driver build flags as below).
 Before the script's CUDA targets, prepare its shared
 [flag query](build-configuration.md#device-compiler-flags) once with
-`cargo build --locked -p xtask --target-dir target`.
+`cargo build --release --locked -p xtask --target-dir target`.
 
 ## Contiguous CPU execution
 

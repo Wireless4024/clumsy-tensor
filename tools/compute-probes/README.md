@@ -23,7 +23,7 @@ checkers state the reference-library requirements and numerical limits.
 The executable [`probe.rs`](probe.rs) is also a shell/Python/Rust program:
 
 ```sh
-cargo build --locked -p xtask --target-dir target
+cargo build --release --locked -p xtask --target-dir target
 CLUMSY_DEVICE_LOCK=wait tools/compute-probes/probe.rs
 ```
 

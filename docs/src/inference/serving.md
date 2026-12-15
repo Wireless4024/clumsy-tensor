@@ -884,8 +884,7 @@ builds the code objects, embeds them, and starts the server. The processor and
 wave width below are for gfx1201 / wave32; select the values for your GPU.
 
 ```sh
-cargo run --locked -p xtask -- \
-  amdgpu --gfx gfx1201 --wave 32 --all-families --ggml --clean
+cargo xtask amdgpu --gfx gfx1201 --wave 32 --all-families --ggml --clean
 
 cargo run --locked --release -p clumsy-inference --features hip,built-in -- \
   serve HuggingFaceTB/SmolLM3-3B --device 'hip(0)'

@@ -5,7 +5,7 @@ For a short container launch and the first model workflow, start with the
 [Docker quick start](../../docs/src/inference/docker.md). This deployment
 reference covers image builds, Compose, state and publication.
 
-Build one Linux x86-64-v3 image for a CUDA `sm_89` or HIP `gfx1201` host.
+Build one Linux x86-64-v3 image for CUDA and HIP hosts.
 The builder compiles the server and both sets of kernels without needing a GPU.
 The final image uses plain Ubuntu. NVIDIA Container Toolkit supplies `libcuda`
 from the host; no CUDA compatibility driver or toolkit is baked in. For AMD,
@@ -21,13 +21,22 @@ docker build -f clumsy-inference/Dockerfile -t clumsy-inference:local .
 cd deploy/inference
 ```
 
-The default CUDA target is `sm_89` with PTX 8.8; the default HIP target is
-`gfx1201` with wave32. To change the archives, pass build arguments, for example:
+The Docker builder selects the [Fast numerical policy](../../docs/src/kernels/build-configuration.md)
+for the host and both kernel builds. Starting the server needs no policy flag.
+The [Dockerfile](../../clumsy-inference/Dockerfile) lists the default targets:
+11 CUDA architectures from `sm_75` through `sm_120` and 28 HIP wave32 processors
+from `gfx1010` through `gfx1310`, including integrated GPUs. These are build
+targets, not a guarantee of runtime or driver support on every card.
+
+The builder compiles and packages CUDA first, then HIP, then builds the
+inference executable. Within each backend, the requested targets
+[share the builder's CPU budget](../../docs/src/kernels/build-configuration.md#distribution-archives).
+For a smaller local build, select just the processors you need from the repository root:
 
 ```sh
 docker build -f clumsy-inference/Dockerfile \
-  --build-arg CLUMSY_BUNDLE_SMS=sm70:ptx70,sm89:ptx88,sm120:ptx88 \
-  --build-arg CLUMSY_BUNDLE_GFX=gfx1010,gfx1030,gfx1100,gfx1201 \
+  --build-arg CLUMSY_BUNDLE_SMS=sm89:ptx88 \
+  --build-arg CLUMSY_BUNDLE_GFX=gfx1201 \
   -t clumsy-inference:local .
 ```
 
@@ -122,6 +131,35 @@ the host's network namespace; use the ordinary bridge where it works. Applying
 it recreates the server, so finish active jobs first. The same project's `state`
 volume is reused; select/configure models again after restart. For a custom
 startup command, retain its model arguments **and** use the loopback listener.
+
+## Local release dry run
+
+From the repository root on Linux x86-64, use Docker with Buildx Bake, Python
+3.11+ and CMake with Zstandard archive support:
+
+```sh
+python3 deploy/inference/release.py
+```
+
+This builds an untagged local image and exports the files from the same Docker
+build. It prints the image ID, a new directory under `target/dist/` and SHA-256
+checksums. It does not push an image, tag a commit or create a GitHub release.
+
+| File | Contents |
+| --- | --- |
+| `clumsy-inference` | The optimized Linux executable with function names but no debug sections, compared byte for byte with the one in the image |
+| `cuda.tar.zst`, `hip.tar.zst` | Optional collections of the original per-family kernel archives and receipts, checked against the embedded bytes and receipt hashes |
+| `notice.zip` | The image's Clumsy and ROCm notice directories plus `Cargo.lock` |
+
+The executable already contains the kernels. The two collections are for
+people reusing those kernels, not extra installation steps. The standalone
+executable needs compatible host drivers and libraries; it does not include
+the container's ROCm runtime. Only the image sets `RUST_BACKTRACE=1` by
+default; see [local panic diagnostics](../../docs/src/inference/index.md#check-stop-and-come-back).
+
+The ZIP is a starting point for review, **not** the full source-backed
+distribution inventory. Complete the checks below before distributing either
+the image or the downloads.
 
 ## Before publishing to GHCR
 

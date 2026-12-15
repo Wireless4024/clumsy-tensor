@@ -46,7 +46,7 @@ catalogues do not export decimal entries.
 For a bounded production build with the required HIP plugin:
 
 ```sh
-cargo run --locked -p xtask -- amdgpu --family unary --gfx gfx1201 --wave 64 \
+cargo xtask amdgpu --family unary --gfx gfx1201 --wave 64 \
   --features kernel-udiv,dtype-f64 --plugin require
 ```
 
@@ -227,9 +227,9 @@ example below uses the recorded resolved wave32 even though the plugin's
 scratch directory is named `wave-auto`:
 
 ```sh
-cargo build --locked -p xtask --target-dir target
+cargo build --release --locked -p xtask --target-dir target
 P=$PWD/target/kernels/amd-build/gfx1036/wave-auto/libclumsy_amdgpu.so
-FLAGS=$(target/debug/xtask rustflags hip --gpu gfx1036 --wave 32 --format encoded)
+FLAGS=$(target/release/xtask rustflags hip --gpu gfx1036 --wave 32 --format encoded)
 FLAGS="$FLAGS$(printf '\037%s' \
   '--cfg=clumsy_amdgpu_plugin' \
   "-Zllvm-plugins=$P" \

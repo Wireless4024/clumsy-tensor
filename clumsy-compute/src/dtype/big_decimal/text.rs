@@ -79,7 +79,7 @@ impl<const N: usize, S: DecimalScale> BigDecimal<N, S> {
                 len: 0,
             };
             write!(&mut buffer, "{}", digits.len() as i128 - 1 - scale)?;
-            let power = clumsy_simd::utf8::from_utf8(&buffer.bytes[..buffer.len]).map_err(|_| fmt::Error)?;
+            let power = core::str::from_utf8(&buffer.bytes[..buffer.len]).map_err(|_| fmt::Error)?;
             let point = usize::from(digits.len() > 1);
             return padded(f, negative, digits.len() + point + 1 + power.len(), |f| {
                 f.write_str(&digits[..1])?;

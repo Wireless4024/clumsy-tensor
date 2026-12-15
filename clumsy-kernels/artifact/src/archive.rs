@@ -31,20 +31,31 @@ use std::{
     },
 };
 
-/// The encoder policy is shared by native bundles and shader archives.
+#[cfg(feature = "cli")]
+mod distribution;
+#[cfg(feature = "cli")]
+pub use distribution::publish_archives;
+
+/// One compression policy for native, SPIR-V and WGSL streams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Compression {
     #[default]
     Development,
-    Distribution,
+    #[cfg(feature = "cli")]
+    Distribution { workers: u32 },
 }
 impl Compression {
     pub fn encoder<W: Write>(self, writer: W) -> std::io::Result<libzstd::stream::write::Encoder<'static, W>> {
-        let distribution = self == Self::Distribution;
-        let mut encoder = libzstd::stream::write::Encoder::new(writer, if distribution { 22 } else { 0 })?;
+        let distribution = self != Self::Development;
+        let mut encoder = libzstd::stream::write::Encoder::new(writer, if distribution { 19 } else { 9 })?;
         encoder.long_distance_matching(distribution)?;
-        if distribution {
-            encoder.window_log(27)?;
+        encoder.window_log(27)?;
+        #[cfg(feature = "cli")]
+        if let Self::Distribution { workers } = self
+            && workers > 1
+        {
+            encoder.multithread(workers)?;
+            encoder.set_parameter(libzstd::zstd_safe::CParameter::JobSize(distribution::JOB_BYTES))?;
         }
         Ok(encoder)
     }
@@ -399,6 +410,14 @@ pub struct ArchiveInput<'a> {
     pub ptx: Option<&'a Path>,
 }
 
+/// All targets for one module, in its selected output store.
+#[cfg(feature = "cli")]
+pub struct ArchiveJob<'a> {
+    pub module: &'a str,
+    pub store: ImageStore,
+    pub inputs: Box<[ArchiveInput<'a>]>,
+}
+
 fn append<W: Write>(tar: &mut tar::Builder<W>, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let mut header = tar::Header::new_ustar();
     header.set_size(bytes.len() as u64);
@@ -459,31 +478,28 @@ impl crate::ModuleBuilder {
 }
 
 #[cfg(feature = "cli")]
-impl ImageStore {
-    pub fn publish_archive(
-        &self,
-        module: &str,
-        backend: Backend,
-        inputs: &[ArchiveInput<'_>],
-    ) -> anyhow::Result<StoredArchive> {
+impl ArchiveJob<'_> {
+    fn publish(&self, backend: Backend, workers: u32) -> anyhow::Result<StoredArchive> {
         use anyhow::{
             Context as _,
             ensure,
         };
-        ensure!(!inputs.is_empty(), "no images for {module}");
-        let portable = inputs[0].image.is_none();
+        let module = self.module;
+        ensure!(!self.inputs.is_empty(), "no images for {module}");
+        let portable = self.inputs[0].image.is_none();
         ensure!(
             !portable || backend == Backend::Cuda,
             "PTX-only publication requires CUDA"
         );
-        let stored = self.archive(module, backend).map_err(anyhow::Error::msg)?;
+        let stored = self.store.archive(module, backend).map_err(anyhow::Error::msg)?;
         let mut records = Vec::new();
-        for input in inputs {
+        for input in &self.inputs {
             ensure!(
                 input.image.is_none() == portable,
                 "cannot mix PTX-only and native inputs"
             );
             let mut member = self
+                .store
                 .image_path(module, backend, input.target)
                 .map_err(anyhow::Error::msg)?;
             let named = StoredImage::from_path(&member).expect("validated native filename");
@@ -567,8 +583,12 @@ impl ImageStore {
             .ptx
             .as_ref()
             .map(|p| (p.member.as_ref(), records.last().unwrap().3.as_deref().unwrap()));
-        let bytes = encode_members(&manifest, members.chain(fallback), Compression::Distribution)
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let bytes = encode_members(
+            &manifest,
+            members.chain(fallback),
+            Compression::Distribution { workers },
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         let receipt = serde_json::to_vec_pretty(&ArchiveReceipt {
             archive_sha256: digest(&bytes).into(),
             manifest,
@@ -637,18 +657,18 @@ mod tests {
         )
     }
     fn encode(manifest: &ArchiveManifest, members: &[(String, Vec<u8>)], compression: Compression) -> Vec<u8> {
-        let mut archive = tar::Builder::new(compression.encoder(Vec::new()).unwrap());
-        append(&mut archive, "manifest.json", &serde_json::to_vec(manifest).unwrap()).unwrap();
-        for (name, bytes) in members {
-            append(&mut archive, name, bytes).unwrap();
-        }
-        archive.into_inner().unwrap().finish().unwrap()
+        let members = members.iter().map(|(name, bytes)| (name.as_str(), bytes.as_slice()));
+        encode_members(manifest, members, compression).unwrap()
     }
     #[test]
     fn exact_members_newer_ptx_and_older_missing_target() {
+        #[cfg(feature = "cli")]
+        let compression = Compression::Distribution { workers: 2 };
+        #[cfg(not(feature = "cli"))]
+        let compression = Compression::Development;
         for backend in [Backend::Cuda, Backend::Hip] {
             let (manifest, members) = fixture(backend);
-            let bytes = encode(&manifest, &members, Compression::Distribution);
+            let bytes = encode(&manifest, &members, compression);
             for (index, image) in manifest.images.iter().enumerate() {
                 let extracted = extract(&bytes, "binary", backend, &image.runtime_target().unwrap()).unwrap();
                 assert_eq!(extracted.kind, ImageKind::Native);
@@ -691,10 +711,14 @@ mod tests {
                     receipt: &receipt,
                 }
             })
-            .collect::<Vec<_>>();
-        let stored = ImageStore::new(&dir)
-            .publish_archive("probe", Backend::Cuda, &inputs)
-            .unwrap();
+            .collect();
+        let job = ArchiveJob {
+            module: "probe",
+            store: ImageStore::new(&dir),
+            inputs,
+        };
+        let stored = job.store.archive(job.module, Backend::Cuda).unwrap();
+        publish_archives(Backend::Cuda, [job]).unwrap();
         assert!(stored.metadata().unwrap().portable_cuda());
         let bytes = fs::read(stored.path).unwrap();
         for (device, chosen) in [(80, 1), (86, 1), (89, 0), (120, 0)] {

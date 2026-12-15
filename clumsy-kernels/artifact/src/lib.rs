@@ -28,7 +28,7 @@ mod embed;
 #[cfg(feature = "cli")]
 pub mod hsa;
 #[cfg(feature = "cli")]
-pub mod image_build;
+mod image_build;
 mod launch_bounds;
 mod manifest;
 #[cfg(feature = "cli")]

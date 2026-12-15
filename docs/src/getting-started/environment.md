@@ -281,7 +281,7 @@ See [kernel build selection](../kernels/build-configuration.md).
 
 | Variable | Default / scope |
 | --- | --- |
-| `CLUMSY_XTASK` | Prebuilt flag-query executable for diagnostic scripts using `tools/device_rustflags.py`; default is the checkout's `target/debug/xtask` (`xtask.exe` on Windows). Relative paths resolve from the checkout root, without a PATH search; an empty value uses the default |
+| `CLUMSY_XTASK` | Prebuilt flag-query executable for diagnostic scripts using `tools/device_rustflags.py`; default is the checkout's `target/release/xtask` (`xtask.exe` on Windows). Relative paths resolve from the checkout root, without a PATH search; an empty value uses the default |
 | `PTXAS` | CUDA assembler override. `cargo xtask cuda` otherwise uses `ptxas` on PATH; host bundling and runtime PTX compilation otherwise use an explicitly selected CUDA SDK's `bin/ptxas`, or PATH when no SDK is selected |
 | `CLUMSY_PTXAS_JOBS` | Runtime CUDA PTX assembly only. Default `4`; positive values cap either ptxas split compilation or concurrent module workers. `0` uses Rust's available parallelism (`1` if unavailable). Invalid values warn and use `4`. |
 | `LLVM_CONFIG` | LLVM tools/SDK for AMD pass plugins, the AMD wave32 intrinsic probe and SPIR-V compilation; default `llvm-config-23` |

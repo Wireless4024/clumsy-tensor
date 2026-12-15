@@ -24,7 +24,6 @@ name = "probe"
 path = "../tools/compute-probes/probe.rs"
 
 [dependencies]
-clumsy-simd.workspace = true
 clumsy-rustflags.workspace = true
 cfg-if.workspace = true
 thiserror.workspace = true
@@ -48,7 +47,7 @@ default = []
 # Opt in to ordinary evaluation of algebraic expressions and preserve AMD F32-to-F16 boundaries.
 strict-math = []
 # Link the host standard runtime without its prelude, including allocation support.
-std = ["alloc", "clumsy-simd/std"]
+std = ["alloc"]
 # Stable host-side descriptions without requiring std or alloc.
 serde = ["dep:serde"]
 # Standard RNG traits for the explicit Philox stream; no entropy or allocation.

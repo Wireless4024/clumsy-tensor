@@ -2,6 +2,10 @@
 //! <https://doc.rust-lang.org/rustc/platform-support/nvptx64-nvidia-cuda.html>
 //! <https://doc.rust-lang.org/cargo/reference/profiles.html>
 //! <https://docs.rs/clap/latest/clap/_derive/_tutorial/index.html>
+
+#[cfg(debug_assertions)]
+compile_error!("xtask requires debug assertions off; use `cargo xtask <command>` or `cargo build --release -p xtask`");
+
 use anyhow::{
     Context,
     Result,

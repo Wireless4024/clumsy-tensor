@@ -444,11 +444,11 @@ tool paths without whitespace; the scheduler guide gives the Cargo array form
 for paths containing spaces.
 
 ```powershell
-cargo build --locked -p xtask --target-dir target
+cargo build --release --locked -p xtask --target-dir target
 $env:CLUMSY_NVPTX_BITCODE_LINKER = 'F:/SDK/clumsy-bitcode-linker/bin/llvm-bitcode-linker.exe'
-$scheduler = & .\target\debug\xtask.exe nvptx-linker
+$scheduler = & .\target\release\xtask.exe nvptx-linker
 if ($LASTEXITCODE -ne 0) { throw 'Scheduler preparation failed' }
-$deviceFlagsJson = & .\target\debug\xtask.exe rustflags cuda `
+$deviceFlagsJson = & .\target\release\xtask.exe rustflags cuda `
   --sm 89 --ptx 8.8 --core installed --debuginfo line-directives-only
 if ($LASTEXITCODE -ne 0) { throw 'Device flag query failed' }
 $deviceFlags = @($deviceFlagsJson | ConvertFrom-Json)

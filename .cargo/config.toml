@@ -13,7 +13,7 @@ mtime-on-use = true
 
 [alias]
 # A builder run resolves against the committed lock file and never rewrites it.
-xtask = "run --locked --package xtask --"
+xtask = "run --release --locked --package xtask --"
 
 [target.nvptx64-nvidia-cuda]
 # Checked clumsy-rustflags mirror for direct target builds and CUDA artifact

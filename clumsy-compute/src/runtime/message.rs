@@ -81,7 +81,7 @@ mod tests {
     fn exact_capacity_is_not_truncated_but_one_extra_byte_is() {
         let mut message = Message::new();
         let bytes = [b'x'; 255];
-        let full = clumsy_simd::utf8::from_utf8(&bytes).unwrap();
+        let full = core::str::from_utf8(&bytes).unwrap();
         message.write_str(full).unwrap();
         message.finish(false);
         assert_eq!(text(&message), full);

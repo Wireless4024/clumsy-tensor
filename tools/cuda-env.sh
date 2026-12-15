@@ -152,10 +152,10 @@ __clumsy_cuda_env() {
             printf '%s\n' 'cuda-env: target rustflags cannot represent a linker path containing whitespace; use xtask cuda or the documented Cargo array configuration.' >&2
             return 1
         fi
-        xtask=${CLUMSY_XTASK:-$root/target/debug/xtask$suffix}
+        xtask=${CLUMSY_XTASK:-$root/target/release/xtask$suffix}
         case $xtask in /*|[a-zA-Z]:/*|[a-zA-Z]:\\*) ;; *) xtask=$root/$xtask ;; esac
         if [[ ! -x $xtask ]]; then
-            printf '%s\n' 'cuda-env: prebuilt xtask is missing; run cargo build --locked -p xtask --target-dir target, or set CLUMSY_XTASK.' >&2
+            printf '%s\n' 'cuda-env: prebuilt xtask is missing; run cargo build --release --locked -p xtask --target-dir target, or set CLUMSY_XTASK.' >&2
             return 1
         fi
         (( !noalias )) || prepare_args+=(--noalias)

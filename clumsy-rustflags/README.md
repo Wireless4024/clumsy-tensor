@@ -99,9 +99,9 @@ LTO/descriptor policy after the resolved wave. Package plugin paths and passes a
 The author tools expose this serializer without building an image:
 
 ```sh
-cargo build --locked -p xtask --target-dir target
-target/debug/xtask rustflags cuda --sm 89 --ptx 8.8 --core installed
-target/debug/xtask rustflags hip --gpu gfx1201 --wave 32 --format encoded
+cargo build --release --locked -p xtask --target-dir target
+target/release/xtask rustflags cuda --sm 89 --ptx 8.8 --core installed
+target/release/xtask rustflags hip --gpu gfx1201 --wave 32 --format encoded
 ```
 
 JSON argv is the default; encoded output uses U+001F with no trailing newline.

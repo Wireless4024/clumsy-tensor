@@ -200,5 +200,5 @@ pub(in crate::dtype) fn decimal<'a>(value: &mut [u32], buffer: &'a mut [u8]) -> 
             break;
         }
     }
-    clumsy_simd::utf8::from_utf8(&buffer[start..]).expect("decimal ASCII")
+    core::str::from_utf8(&buffer[start..]).expect("decimal ASCII")
 }

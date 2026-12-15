@@ -12,9 +12,12 @@ docker build -f clumsy-inference/Dockerfile -t clumsy-inference:local .
 CLUMSY_INFERENCE_IMAGE=clumsy-inference:local
 ```
 
-The Dockerfile targets Linux x86-64-v3. Its default GPU targets are CUDA
-SM 89 / PTX 8.8 and AMD `gfx1201`; see [other GPU targets](#other-gpu-targets)
-before building for different hardware. Weights are downloaded separately.
+The Linux x86-64-v3 image bundles CUDA PTX from SM 75 through SM 120 and
+AMD wave32 kernels for discrete and integrated GPUs. The builder compiles and
+packages CUDA, then HIP, before building the executable. Each backend
+[shares the available CPUs across targets](../kernels/build-configuration.md#distribution-archives).
+For a smaller build, see
+[other GPU targets](#other-gpu-targets). Weights are downloaded separately.
 
 There is no public image reference yet. If you already have an image in your
 own registry, replace the placeholder and pull it instead of building locally:
@@ -70,6 +73,12 @@ Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) and continue with
 dashboard or configure an image/speech task. Use `/api/status` to check the idle
 service; `/health` is only successful when a text model is ready.
 
+The image enables Rust panic backtraces by default. The panic message can
+identify the source file and line where the panic occurred. Stack frames
+retain function names but omit file and line numbers. Check the container logs
+and remove private details before sharing them. To disable backtraces,
+add `-e RUST_BACKTRACE=0` before the image name in `docker run`.
+
 ## Keep your models and settings
 
 The named volume `clumsy-inference-data` stores the container's home directory,
@@ -88,12 +97,13 @@ Choose **Server path** in the Library and use `/models/...` inside the container
 
 ## Other GPU targets
 
-For a local build, set the architectures you need. For example:
+For a local build, select just the targets you need. For example, to build for
+an NVIDIA SM 89 device and an AMD `gfx1201` device:
 
 ```sh
 docker build -f clumsy-inference/Dockerfile \
-  --build-arg CLUMSY_BUNDLE_SMS=sm70:ptx70,sm89:ptx88,sm120:ptx88 \
-  --build-arg CLUMSY_BUNDLE_GFX=gfx1010,gfx1030,gfx1100,gfx1201 \
+  --build-arg CLUMSY_BUNDLE_SMS=sm89:ptx88 \
+  --build-arg CLUMSY_BUNDLE_GFX=gfx1201 \
   -t clumsy-inference:local .
 ```
 

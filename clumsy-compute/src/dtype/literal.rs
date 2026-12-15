@@ -97,7 +97,7 @@ mod hex_bits {
         for (i, ch) in text.iter_mut().enumerate() {
             *ch = b"0123456789abcdef"[((bits >> ((15 - i) * 4)) & 15) as usize];
         }
-        serializer.serialize_str(clumsy_simd::utf8::from_utf8(&text).expect("hexadecimal ASCII"))
+        serializer.serialize_str(core::str::from_utf8(&text).expect("hexadecimal ASCII"))
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
         struct Bits;

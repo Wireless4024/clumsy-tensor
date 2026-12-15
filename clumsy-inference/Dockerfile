@@ -26,21 +26,28 @@ RUN curl -fsSLo /tmp/rustup-init.sh https://sh.rustup.rs \
     && sh /tmp/rustup-init.sh -y --no-modify-path --default-toolchain none \
     && rustup show active-toolchain && rm /tmp/rustup-init.sh
 COPY . .
-ARG CLUMSY_BUNDLE_SMS=89
+# Plain SM targets use CLUMSY_BUNDLE_PTX. Keep the older driver path and
+# select PTX 9.0 only for the targets whose names require it.
+ARG CLUMSY_BUNDLE_SMS=75:ptx74,80:ptx74,86:ptx74,87:ptx74,88:ptx90,89,90,100,103,110:ptx90,120
 ARG CLUMSY_BUNDLE_PTX=8.8
-ARG CLUMSY_BUNDLE_GFX=gfx1201
-ENV CLUMSY_CUDA_PORTABLE=1
+# HIP needs an exact processor match, including integrated wave32 GPUs.
+ARG CLUMSY_BUNDLE_GFX=gfx1010,gfx1011,gfx1012,gfx1013,gfx1030,gfx1031,gfx1032,gfx1033,gfx1034,gfx1035,gfx1036,gfx1100,gfx1101,gfx1102,gfx1103,gfx1150,gfx1151,gfx1152,gfx1153,gfx1154,gfx1170,gfx1171,gfx1172,gfx1200,gfx1201,gfx1250,gfx1251,gfx1310
+# Both GPU builders and the host must compile with the same numerical policy.
+ENV CLUMSY_CUDA_PORTABLE=1 CLUMSY_CONFIG_SET=clumsy.numerical.policy=Fast
+# Each backend shares the builder's CPUs across targets, then packages its families.
+# Keep host function names for panic backtraces without shipping debug sections.
 RUN --mount=type=cache,target=/src/target \
     --mount=type=cache,target=/root/.cargo/registry \
     set -eu; \
-    cargo build --locked -p xtask; \
-    store=$(mktemp -d /tmp/inference-images.XXXXXX); \
-    target/debug/xtask amdgpu --all-families --gfx "$CLUMSY_BUNDLE_GFX" --wave 32 --ggml --distribution --out-dir "$store" & hip=$!; \
-    target/debug/xtask cuda --all-families --ggml --release --distribution --sm "$CLUMSY_BUNDLE_SMS" --ptx "$CLUMSY_BUNDLE_PTX" --out-dir "$store" & cuda=$!; \
-    rc=0; wait "$hip" || rc=1; wait "$cuda" || rc=1; test "$rc" = 0; \
+    cargo build --release --locked -p xtask; \
+    store=/opt/clumsy-kernels; mkdir "$store"; \
+    target/release/xtask cuda --all-families --ggml --release --distribution --sm "$CLUMSY_BUNDLE_SMS" --ptx "$CLUMSY_BUNDLE_PTX" --out-dir "$store"; \
+    target/release/xtask amdgpu --all-families --gfx "$CLUMSY_BUNDLE_GFX" --wave 32 --ggml --distribution --out-dir "$store"; \
     sms=$(printf '%s' "$CLUMSY_BUNDLE_SMS" | sed -E 's/:[^,]*//g; s/sm_?//g'); \
-    CLUMSY_BUNDLE_SMS="$sms" CLUMSY_KERNEL_BUNDLE="$store" cargo build --locked --release -p clumsy-inference --bin clumsy-inference --features cuda,hip,bundle,image-io; \
-    install -s target/release/clumsy-inference /usr/local/bin/clumsy-inference; rm -r "$store"
+    CARGO_PROFILE_RELEASE_DEBUG=none CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+        CLUMSY_BUNDLE_SMS="$sms" CLUMSY_KERNEL_BUNDLE="$store" \
+        cargo build --locked --release -p clumsy-inference --bin clumsy-inference --features cuda,hip,bundle,image-io; \
+    install target/release/clumsy-inference /usr/local/bin/clumsy-inference
 
 FROM repositories AS hip-libs
 # HIP opens COMGR dynamically, even when the kernels are prebuilt code objects.
@@ -55,7 +62,7 @@ RUN set -eu; apt-get update; apt-get install -y --no-install-recommends hip-runt
 
 # NVIDIA Container Toolkit supplies the host's libcuda rather than shipping
 # a second driver in every image, including those deployed on AMD hosts.
-FROM ubuntu:24.04
+FROM ubuntu:24.04 AS runtime
 LABEL org.opencontainers.image.source="https://github.com/Wireless4024/clumsy-tensor" \
       org.opencontainers.image.description="Clumsy inference server for CUDA and HIP. The host supplies the NVIDIA driver. For embedded device-library terms see /usr/share/doc/clumsy-inference/licenses/."
 COPY --from=hip-libs /runtime/ /opt/rocm/
@@ -68,9 +75,23 @@ COPY --from=builder /usr/local/bin/clumsy-inference /usr/local/bin/
 COPY LICENSE-* NOTICE.md clumsy-inference/LICENSE-AUDIO-DEPENDENCIES clumsy-inference/LICENSE-PILLOW clumsy-inference/LICENSE-TORCHAUDIO clumsy-inference/THIRD_PARTY_NOTICES.md /usr/share/doc/clumsy-inference/
 # HIP links ROCm device code at build time in addition to its runtime libraries.
 COPY --from=build-sdk /opt/rocm-7.2.4/share/doc/rocm-device-libs/LICENSE.TXT /usr/share/doc/clumsy-inference/licenses/rocm-device-libs.txt
-ENV HOME=/var/lib/clumsy
+ENV HOME=/var/lib/clumsy RUST_BACKTRACE=1
 USER 1000:1000
 RUN clumsy-inference --help >/dev/null
 EXPOSE 8000
+# The server drains active requests on Ctrl+C.
+STOPSIGNAL SIGINT
 ENTRYPOINT ["/usr/local/bin/clumsy-inference"]
 CMD ["serve", "--listen", "0.0.0.0:8000"]
+
+# The optional local exporter shares the runtime binary. Keep the loose kernel
+# archives in the builder, not in a second copy inside the runtime image.
+FROM scratch AS release-files
+COPY --from=runtime /usr/local/bin/clumsy-inference /clumsy-inference
+COPY --from=builder /opt/clumsy-kernels/ /kernels/
+COPY --from=runtime /usr/share/doc/clumsy-inference/ /notices/
+COPY --from=runtime /opt/rocm/share/doc/ /notices/rocm/
+COPY --from=builder /src/Cargo.lock /notices/
+
+# Plain docker build still produces the runnable server.
+FROM runtime AS server

@@ -242,10 +242,10 @@ impl ImageStore {
     /// first and `<entry>.<index>.spv` for those after it; the WGSL archive
     /// holds the entries that translate, which may be none, and the receipt's
     /// entry table says which they are and what each record requires of a
-    /// device. The archives depend only on the entries' bytes: members follow
-    /// the entries sorted by name, each entry's records in order, and carry
-    /// no time or owner. The receipt is written last and names both archives'
-    /// hashes, so a reader can tell a torn publication.
+    /// device. Members follow the entries sorted by name, each entry's
+    /// records in order, and carry no time or owner. The receipt is written
+    /// last and names both archives' hashes, so a reader can tell a torn
+    /// publication.
     #[cfg(feature = "spirv")]
     pub fn publish_shaders(
         &self,
@@ -264,7 +264,8 @@ impl ImageStore {
             entries.windows(2).all(|pair| pair[0].entry != pair[1].entry),
             "module {module} names a shader entry twice"
         );
-        let archive = |members: &mut dyn Iterator<Item = (String, &Path)>| -> anyhow::Result<Vec<u8>> {
+        let archive = |members: Box<[(String, &Path)]>| -> anyhow::Result<Vec<u8>> {
+            let compression = compression.for_files(members.iter().map(|&(_, path)| path))?;
             let mut tar = tar::Builder::new(compression.encoder(Vec::new())?);
             for (name, path) in members {
                 let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
@@ -275,7 +276,7 @@ impl ImageStore {
             }
             Ok(tar.into_inner()?.finish()?)
         };
-        let spirv = archive(&mut entries.iter().flat_map(|entry| {
+        let spirv = entries.iter().flat_map(|entry| {
             entry.records.iter().enumerate().map(|(index, record)| {
                 let name = match index {
                     0 => format!("{}.spv", entry.entry),
@@ -283,11 +284,13 @@ impl ImageStore {
                 };
                 (name, record.spirv.as_path())
             })
-        }))?;
-        let wgsl = archive(&mut entries.iter().filter_map(|entry| {
+        });
+        let wgsl = entries.iter().filter_map(|entry| {
             let path = entry.wgsl.as_deref()?;
             Some((format!("{}.wgsl", entry.entry), path))
-        }))?;
+        });
+        let spirv = archive(spirv.collect())?;
+        let wgsl = archive(wgsl.collect())?;
         // Every entry of one build shares its configuration; the first receipt
         // supplies it and each entry adds its own record.
         let read = |entry: &crate::spirv::BuiltSpirv| -> anyhow::Result<serde_json::Value> {

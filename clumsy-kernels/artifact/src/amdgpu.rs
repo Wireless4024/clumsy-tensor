@@ -45,7 +45,7 @@ pub struct Options {
     /// Clean the shared Cargo target directory once after publishing all images.
     #[arg(long)]
     pub clean: bool,
-    /// Comma-separated AMD processors, for example gfx1036,gfx1201; built concurrently.
+    /// Comma-separated AMD processors. Their Cargo builds share one CPU budget.
     #[arg(long="gfx",env="PYTORCH_ROCM_ARCH",value_parser=parse_gpus)]
     pub gpu: String,
     /// Publish one solid tar.zst per module containing every requested processor.
@@ -136,35 +136,22 @@ pub fn build_requests(
     requests: &[HsaRequest],
     default_bound: Option<u32>,
 ) -> Result<Vec<Vec<BuiltHsa>>> {
-    let targets: Vec<_> = options.gpu.split(',').map(str::to_owned).collect();
     ensure!(
         !options.distribution
             || options.out_dir.is_some()
             || (options.features.is_empty() && !options.debug_assertions),
         "selected distribution builds require --out-dir"
     );
-    let groups = std::thread::scope(|scope| {
-        let builds: Vec<_> = targets
-            .iter()
-            .map(|target| {
-                let mut selected = options.clone();
-                selected.gpu.clone_from(target);
-                scope.spawn(move || build_packages(root, &selected, requests, default_bound))
-            })
-            .collect();
-        builds
-            .into_iter()
-            .map(|build| build.join().expect("AMD target worker panicked"))
-            .collect::<Result<Vec<_>>>()
+    let targets: Box<[_]> = options.gpu.split(',').collect();
+    let budget = crate::image_build::worker_limit()?;
+    let groups = crate::image_build::compile_targets(budget, &targets, |&target, server| {
+        let mut selected = options.clone();
+        target.clone_into(&mut selected.gpu);
+        build_packages(root, &selected, requests, default_bound, server)
     })?;
     if options.distribution {
-        let store = options
-            .out_dir
-            .as_ref()
-            .map(crate::ImageStore::new)
-            .unwrap_or_else(|| crate::ImageStore::distribution(root, options.vendor_math));
         let mut modules = std::collections::BTreeMap::<&str, Vec<crate::archive::ArchiveInput<'_>>>::new();
-        for (target, built) in targets.iter().zip(&groups) {
+        for (target, built) in targets.iter().copied().zip(&groups) {
             for image in built {
                 modules
                     .entry(&image.name)
@@ -177,14 +164,16 @@ pub fn build_requests(
                     });
             }
         }
-        for (name, inputs) in modules {
-            let stored = store.publish_archive(name, crate::Backend::Hip, &inputs)?;
-            println!(
-                "HIP_DISTRIBUTION_PASS {} ({} targets)",
-                stored.path.display(),
-                inputs.len()
-            );
-        }
+        let archives = modules.into_iter().map(|(module, inputs)| crate::archive::ArchiveJob {
+            module,
+            store: options
+                .out_dir
+                .as_ref()
+                .map(crate::ImageStore::new)
+                .unwrap_or_else(|| crate::ImageStore::distribution(root, options.vendor_math)),
+            inputs: inputs.into_boxed_slice(),
+        });
+        crate::archive::publish_archives(crate::Backend::Hip, archives)?;
     }
     Ok(groups)
 }
@@ -193,14 +182,14 @@ fn build_packages(
     options: &Options,
     requests: &[HsaRequest],
     default_bound: Option<u32>,
+    server: &jobserver::Client,
 ) -> Result<Vec<BuiltHsa>> {
     let artifacts = root.join(if options.vendor_math {
         "target/kernels/vendor-math"
     } else {
         "target/kernels"
     });
-    // Each wave size owns its compiler cache, plugin and probe, so calls for
-    // different wave sizes compile at the same time.
+    // Keep compiler caches, plugins and probes separate across wave sizes.
     let scratch = options
         .target_dir
         .clone()
@@ -231,6 +220,7 @@ fn build_packages(
     build.unroll_threshold_private = options.unroll_threshold_private;
     build.flat_work_group_size = options.flat_work_group_size;
     let mut prepared = hsa::prepare(&build, requests, default_bound)?;
+    server.configure(&mut prepared.cargo);
     let mut modules = Vec::new();
     prepared.output_directories(|_, name, features| {
         modules.push(name.to_owned());
