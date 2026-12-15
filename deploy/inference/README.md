@@ -164,14 +164,17 @@ the image or the downloads.
 ## Before publishing to GHCR
 
 The server binary embeds CUDA and HIP kernels built with Clumsy's own math.
-Neither build enables `vendor-math`: the kernels do not link CUDA `libdevice`
-or HIP OCML for math. HIP device allocation still uses ROCm's OCKL and
-configuration bitcode. The runtime image does not ship the CUDA SDK or the
-NVIDIA driver; CUDA deployments use the host driver. For AMD, the image carries:
+Neither build enables `vendor-math`, so the kernels do not link CUDA `libdevice`
+or HIP OCML. HIP kernels link ROCm's OCKL and its configuration bitcode only
+when `clumsy-compute/alloc` is enabled. The Dockerfile leaves that feature off
+but retains the notice from the builder's `rocm-device-libs` package.
+
+The runtime image does not ship the CUDA SDK or the NVIDIA driver; CUDA
+deployments use the host driver. For AMD, the image carries:
 
 | Shipped material | Where to find its terms inside the image |
 |---|---|
-| ROCm device libraries in embedded kernels | `/usr/share/doc/clumsy-inference/licenses/rocm-device-libs.txt` |
+| `rocm-device-libs` package notice | `/usr/share/doc/clumsy-inference/licenses/rocm-device-libs.txt` |
 | Four ROCm userspace libraries | `/opt/rocm/share/doc/{hip,hsa-rocr,rocprofiler-register,amd_comgr}/` |
 
 Before a public push:

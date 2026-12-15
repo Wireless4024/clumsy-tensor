@@ -64,7 +64,7 @@ RUN set -eu; apt-get update; apt-get install -y --no-install-recommends hip-runt
 # a second driver in every image, including those deployed on AMD hosts.
 FROM ubuntu:24.04 AS runtime
 LABEL org.opencontainers.image.source="https://github.com/Wireless4024/clumsy-tensor" \
-      org.opencontainers.image.description="Clumsy inference server for CUDA and HIP. The host supplies the NVIDIA driver. For embedded device-library terms see /usr/share/doc/clumsy-inference/licenses/."
+      org.opencontainers.image.description="Clumsy inference server for CUDA and HIP. The host supplies the NVIDIA driver. See /usr/share/doc/clumsy-inference/licenses/ for the ROCm device library notice."
 COPY --from=hip-libs /runtime/ /opt/rocm/
 RUN apt-get update && apt-get install -y --no-install-recommends \
        ca-certificates libdrm2 libdrm-amdgpu1 libelf1t64 libnuma1 \
@@ -73,7 +73,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && install -d -o 1000 -g 1000 /var/lib/clumsy
 COPY --from=builder /usr/local/bin/clumsy-inference /usr/local/bin/
 COPY LICENSE-* NOTICE.md clumsy-inference/LICENSE-AUDIO-DEPENDENCIES clumsy-inference/LICENSE-PILLOW clumsy-inference/LICENSE-TORCHAUDIO clumsy-inference/THIRD_PARTY_NOTICES.md /usr/share/doc/clumsy-inference/
-# HIP links ROCm device code at build time in addition to its runtime libraries.
+# Retain the builder's package notice even when the kernels use no ROCm bitcode.
 COPY --from=build-sdk /opt/rocm-7.2.4/share/doc/rocm-device-libs/LICENSE.TXT /usr/share/doc/clumsy-inference/licenses/rocm-device-libs.txt
 ENV HOME=/var/lib/clumsy RUST_BACKTRACE=1
 USER 1000:1000
