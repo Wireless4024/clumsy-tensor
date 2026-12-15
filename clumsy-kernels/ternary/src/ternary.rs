@@ -375,8 +375,7 @@ unsafe fn map_packets<I: WhereMask, T: PacketElement>(args: &impl WhereArgsView<
 
 macro_rules! entries {
     ($map:ident,$plan:ident;$mask:ident:$I:ty;$($tag:ident:$T:ty),+) => {$(paste::paste! {
-        #[clumsy_compute::kernel(launch=crate::ternary::$plan,selection=[<clumsy_where_ $mask _ $tag>],
-            shader_exclude="prepared Tiles2 packets require an exact uncapped grid")]
+        #[clumsy_compute::kernel(launch=crate::ternary::$plan,selection=[<clumsy_where_ $mask _ $tag>])]
         /// # Safety
         /// ternary::map's source, metadata, output and execution contract.
         pub unsafe fn [<clumsy_where_ $mask _ $tag>](args:WhereArgs<$I,$T>) {$map(&args);}

@@ -23,7 +23,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ColumnsArgs<T> {
     pub source: Global<T>,
     pub output: Global<T, ReadWrite>,

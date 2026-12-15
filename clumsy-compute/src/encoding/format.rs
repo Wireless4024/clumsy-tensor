@@ -143,7 +143,7 @@ enum FormatFamily {
 }
 
 // Identity, physical block geometry and direct dispatch do not depend on the layout value.
-macro_rules! format_identities {($($variant:ident $(($layout:ty))? => $block:ident, $name:literal [$family:ident, $stem:ident, $direct:tt]),+ $(,)?)=>{
+macro_rules! format_identities {($($variant:ident $(($layout:ty))? => $block:ident, $name:literal [$family:ident, $stem:ident, $direct:tt $(, $reason:literal)?]),+ $(,)?)=>{
     #[derive(Clone,Copy,Debug,Eq,PartialEq)]
     #[cfg_attr(feature="serde",derive(serde::Serialize,serde::Deserialize))]
     #[non_exhaustive]
@@ -160,12 +160,12 @@ macro_rules! format_identities {($($variant:ident $(($layout:ty))? => $block:ide
     macro_rules! register_block_codecs {
         ($image:ident, $marker:ty) => {
             $crate::encoding::codec::__register_block_codecs! {
-                $crate, $marker, $image; $($family $stem $block $direct;)+
+                $crate, $marker, $image; $($family $stem $block $direct $($reason)?;)+
             }
         };
         ($image:ident, $marker:ty, custom = $entries:tt) => {
             $crate::encoding::codec::__register_block_codecs! {
-                $crate, $marker, $image, $entries; $($family $stem $block $direct;)+
+                $crate, $marker, $image, $entries; $($family $stem $block $direct $($reason)?;)+
             }
         };
     }
@@ -191,11 +191,11 @@ macro_rules! format_identities {($($variant:ident $(($layout:ty))? => $block:ide
 };}
 
 macro_rules! catalog {(
-    $($variant:ident => $block:ident, $name:literal [$family:ident, $stem:ident, encode = $encode:tt]),+;
+    $($variant:ident => $block:ident, $name:literal [$family:ident, $stem:ident, encode = $encode:tt $(, shader_encode_exclude = $reason:literal)?]),+;
     indexed $grid:ident($layout:ty) => $code:ident, $wire:literal [$grid_family:ident, $grid_stem:ident; $($policy:ident),+] $(,)?
 ) => {
     format_identities!(
-        $($variant => $block, $name [$family, $stem, $encode],)+
+        $($variant => $block, $name [$family, $stem, $encode $(, $reason)?],)+
         $grid($layout) => $code, $wire [$grid_family, $grid_stem, false],
     );
     $(impl $block {
@@ -260,11 +260,11 @@ catalog!(
     IQ2_S => IQ2_S, "ggml.iq2_s.v1" [Ggml, iq2_s, encode = false],
     IQ3_XXS => IQ3_XXS, "ggml.iq3_xxs.v1" [Ggml, iq3_xxs, encode = false],
     IQ3_S => IQ3_S, "ggml.iq3_s.v1" [Ggml, iq3_s, encode = false],
-    IQ4_XS => IQ4_XS, "ggml.iq4_xs.v1" [Ggml, iq4_xs, encode = true],
+    IQ4_XS => IQ4_XS, "ggml.iq4_xs.v1" [Ggml, iq4_xs, encode = true, shader_encode_exclude = "IQ4 fit requires private byte arrays"],
     Q2_K => Q2_K, "ggml.q2_k.v1" [Ggml, q2_k, encode = false],
-    Q4_K => Q4_K, "ggml.q4_k.v1" [Ggml, q4_k, encode = true],
-    Q5_K => Q5_K, "ggml.q5_k.v1" [Ggml, q5_k, encode = true],
-    Q6_K => Q6_K, "ggml.q6_k.v1" [Ggml, q6_k, encode = true],
+    Q4_K => Q4_K, "ggml.q4_k.v1" [Ggml, q4_k, encode = true, shader_encode_exclude = "affine K fit requires private byte arrays"],
+    Q5_K => Q5_K, "ggml.q5_k.v1" [Ggml, q5_k, encode = true, shader_encode_exclude = "affine K fit requires private byte arrays"],
+    Q6_K => Q6_K, "ggml.q6_k.v1" [Ggml, q6_k, encode = true, shader_encode_exclude = "Q6 fit requires private byte arrays"],
     ScaledF8E4M3FN => ScaledF8E4M3FN, "fp8.e4m3fn.tensor-f32.v1" [Fp8, scaled_f8e4m3fn, encode = true],
     ScaledF8E5M2 => ScaledF8E5M2, "fp8.e5m2.tensor-f32.v1" [Fp8, scaled_f8e5m2, encode = true];
     indexed BlockScaledF8E4M3FN(Fp8BlockLayout) => BlockScaledF8E4M3FN, "fp8.e4m3fn.block-f32.v1" [Fp8, block_scaled_f8e4m3fn; Cell128, Row128, Row32, FullRow],

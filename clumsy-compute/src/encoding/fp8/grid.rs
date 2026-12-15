@@ -271,6 +271,10 @@ impl super::super::IndexedDecode<$ty> for BlockScaledF8E4M3FN {
         use crate::memory::Memory;
         let header = unsafe { parameters.get(0) };
         let columns = header.columns as usize;
+        // An in-bounds physical block belongs to a nonempty, validated matrix.
+        // Zero-column matrices have no blocks on which prepare_group_at may run.
+        #[cfg(clumsy_spirv)]
+        unsafe { core::hint::assert_unchecked(columns != 0) };
         let cell = if header.column_group == 0 {
             block / columns
         } else {

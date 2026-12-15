@@ -30,9 +30,12 @@ pub unsafe fn map<T: MemoryValue, L: CopyLayout>(args: &impl CopyArgsView<T, L>)
         return;
     }
     let len = args.len() as usize;
-    let layout = args.layout();
-    let [dims, strides] = layout.axes(len);
-    let source = clumsy_compute::RawTensor::new(args.source(), (len, dims, strides));
     let output = clumsy_compute::RawTensor::new(args.output(), clumsy_compute::Contiguous::new(len));
-    source.copy_to(&output);
+    args.layout().with_axes(
+        len,
+        #[inline(always)]
+        |[dims, strides]| {
+            clumsy_compute::RawTensor::new(args.source(), (len, dims, strides)).copy_to(&output);
+        },
+    );
 }

@@ -146,7 +146,7 @@ pub struct AppendArgs {
 fn append_plan(args: &AppendArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     row::plan(2 * u64::from(args.tokens) * u64::from(args.heads), context)
 }
-#[clumsy_compute::kernel(launch=append_plan)]
+#[clumsy_compute::kernel(launch=append_plan, shader_exclude="TurboQuant append dynamically indexes arrays of storage bindings")]
 /// # Safety
 /// Slots are unique, in range and private writable tails. Each output covers
 /// its complete slot/head domain. Inputs and parameters cover their declared
@@ -267,7 +267,7 @@ pub unsafe fn clumsy_turboquant_append(args: AppendArgs) {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct TransformArgs<I, O> {
     pub input: Global<I>,
     pub rotation: Global<f32>,
@@ -323,7 +323,7 @@ unsafe fn transform<I: MemoryValue + CastImpl<f32>, O: MemoryValue, const TRANSP
 where
     f32: CastImpl<O>,
 {
-    if args.len == 0 {
+    if args.len == 0 || args.dim == 0 || args.heads == 0 {
         return;
     }
     let dim = args.dim as usize;
@@ -369,7 +369,8 @@ pub unsafe fn clumsy_turboquant_output(args: TransformArgs<f32, BF16>) {
     }
 }
 
-#[clumsy_compute::kernel(launch=tiled_transform_plan, max_threads=128, min_blocks=4)]
+#[clumsy_compute::kernel(launch=tiled_transform_plan, max_threads=128, min_blocks=4,
+                        shader_exclude="tiled rotation requires the native TF32 matrix engine")]
 /// # Safety
 /// Same mapped-region requirements as clumsy_turboquant_query. Native calls
 /// use exactly 128 convergent work items on CUDA with native TF32. This entry
@@ -380,7 +381,8 @@ pub unsafe fn clumsy_turboquant_query_tiled(args: TransformArgs<BF16, f32>) {
     }
 }
 
-#[clumsy_compute::kernel(launch=tiled_transform_plan, max_threads=128, min_blocks=4)]
+#[clumsy_compute::kernel(launch=tiled_transform_plan, max_threads=128, min_blocks=4,
+                        shader_exclude="tiled rotation requires the native TF32 matrix engine")]
 /// # Safety
 /// Same mapped-region, launch and TF32 arithmetic contract as the tiled query
 /// transform. Input is the combined F32 value basis; output rounds to BF16 once.

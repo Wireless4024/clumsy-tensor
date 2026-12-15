@@ -44,7 +44,7 @@ pub mod extrema;
 pub mod norm_weight;
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct SoftmaxGradArgs<T> {
     pub values: Global<T>,
     pub grad: Global<T>,
@@ -54,7 +54,7 @@ pub struct SoftmaxGradArgs<T> {
 }
 /// Output is `[rows, 2]`: row mean (zero for RMS) and reciprocal stddev.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct NormStatsArgs<T, S = T> {
     pub source: Global<S>,
     pub output: Global<T, ReadWrite>,
@@ -65,7 +65,7 @@ pub struct NormStatsArgs<T, S = T> {
 /// Input-gradient output is `[rows, cols]`; parameter-gradient output is `[cols]`.
 /// Parameter gradients do not read weight. All inputs are dense and immutable.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct NormGradArgs<T> {
     pub source: Global<T>,
     pub weight: Global<T>,
@@ -343,7 +343,7 @@ where
 
 macro_rules! softmax_exports {
     ($($name:ident=>$ty:ty),+)=>{paste::paste! {$(
-        #[clumsy_compute::kernel(launch=softmax_plan)]
+        #[clumsy_compute::kernel(launch=softmax_plan, shader_workgroup=[32,1,1])]
         /// # Safety
         /// See softmax's dense VJP contract.
         pub unsafe fn [<clumsy_softmax_backward_ $name>](a:SoftmaxGradArgs<$ty>) {softmax(&a);}
@@ -353,19 +353,19 @@ softmax_exports!(f32=>f32,f64=>f64);
 
 macro_rules! exports {
     ($($name:ident=>$ty:ty),+)=>{paste::paste! {$(
-        #[clumsy_compute::kernel(launch=stats_plan)]
+        #[clumsy_compute::kernel(launch=stats_plan, shader_workgroup=[32,1,1])]
         /// # Safety
         /// See stats's disjoint row-statistics contract.
         pub unsafe fn [<clumsy_rmsnorm_stats_ $name>](a:NormStatsArgs<$ty>) {stats(&a,false);}
-        #[clumsy_compute::kernel(launch=input_plan)]
+        #[clumsy_compute::kernel(launch=input_plan, shader_workgroup=[32,1,1])]
         /// # Safety
         /// See input's dense input-gradient contract.
         pub unsafe fn [<clumsy_layernorm_backward_ $name>](a:NormGradArgs<$ty>) {input(&a,true);}
-        #[clumsy_compute::kernel(launch=input_plan)]
+        #[clumsy_compute::kernel(launch=input_plan, shader_workgroup=[32,1,1])]
         /// # Safety
         /// See input's dense input-gradient contract.
         pub unsafe fn [<clumsy_rmsnorm_backward_ $name>](a:NormGradArgs<$ty>) {input(&a,false);}
-        #[clumsy_compute::kernel(launch=weight_plan)]
+        #[clumsy_compute::kernel(launch=weight_plan, shader_workgroup=[32,1,1])]
         /// # Safety
         /// See weight's column-gradient contract.
         pub unsafe fn [<clumsy_norm_weight_backward_ $name>](a:NormGradArgs<$ty>) {weight(&a);}

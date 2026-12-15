@@ -264,6 +264,7 @@ const SUBGROUP_OPERATIONS: [&str; 7] = [
 pub(crate) struct Grants {
     /// The WGPU features the device was opened with.
     pub features: wgpu::Features,
+    pub workgroup_bytes: u32,
     pub float_controls: FloatControls,
     pub subgroups: Subgroups,
 }
@@ -334,8 +335,22 @@ fn uses_hardware_subgroups(record: &ShaderRecord) -> bool {
         .any(|capability| (capability.wrapping_sub(FIRST_SUBGROUP_OPERATION) as usize) < SUBGROUP_OPERATIONS.len())
 }
 
+/// Workgroup storage may differ across records: a software collective
+/// can require extra scratch where a hardware subgroup needs none.
+fn storage_refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
+    (record.workgroup_bytes > grants.workgroup_bytes).then(|| {
+        format!(
+            "workgroup storage needs {} bytes but this device grants {}",
+            record.workgroup_bytes, grants.workgroup_bytes
+        )
+    })
+}
+
 /// Why a device with these grants cannot run `record`'s SPIR-V.
 fn refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
+    if let Some(reason) = storage_refusal(record, grants) {
+        return Some(reason);
+    }
     if record.version > NEWEST_SPIRV {
         return Some(format!(
             "its SPIR-V is version {}.{}, newer than {}.{}",
@@ -460,9 +475,12 @@ pub(crate) fn granted(entry: &ShaderEntry, grants: &Grants, ordered: bool) -> Re
     Err(refusals.join("; "))
 }
 
-/// Probe lane order once per workgroup size if any record needs hardware subgroups.
+/// Probe lane order only for hardware records that fit the storage grant.
 pub(crate) async fn selected(device: &Rc<Device>, entry: &ShaderEntry) -> Result<Result<usize, String>> {
-    let ordered = entry.records.iter().any(uses_hardware_subgroups)
+    let ordered = entry
+        .records
+        .iter()
+        .any(|record| record.workgroup_bytes <= device.grants.workgroup_bytes && uses_hardware_subgroups(record))
         && crate::subgroup_order::ordered(device, entry.workgroup).await?;
     Ok(granted(entry, &device.grants, ordered))
 }
@@ -527,8 +545,8 @@ impl Loaded {
     /// Extract the one form this device loads and compile every entry it
     /// can run in that form. A device whose driver takes SPIR-V directly
     /// runs, of each entry, the first record whose declared requirements it
-    /// grants; any other device runs the entries that have a WGSL
-    /// translation. An entry refused in the device's form does not fall back
+    /// grants; any other device runs the WGSL translations that fit its
+    /// limits. An entry refused in the device's form does not fall back
     /// to the other.
     async fn compile(device: &Rc<Device>, name: &'static str, shaders: &'static Shaders) -> Result<Self> {
         let sources = if device.passthrough {
@@ -546,7 +564,9 @@ impl Loaded {
             let record = if device.passthrough {
                 selected(device, entry).await?
             } else if entry.wgsl {
-                Ok(0)
+                // WGSL translates the last record, with one unsuffixed archive member.
+                let translated = entry.records.last().context("missing translated shader record")?;
+                storage_refusal(translated, &device.grants).map_or(Ok(0), Err)
             } else {
                 Err("it has no WGSL translation and this adapter cannot load SPIR-V directly".into())
             };
@@ -640,6 +660,7 @@ mod tests {
             let archive = Box::leak(tar.into_inner()?.finish()?.into_boxed_slice());
             const BASELINE: &[ShaderRecord] = &[ShaderRecord {
                 version: [1, 4],
+                workgroup_bytes: 0,
                 capabilities: &[],
                 extensions: &[],
                 modes: &[],
@@ -660,6 +681,7 @@ mod tests {
                 + 32;
             const HARDWARE: &[ShaderRecord] = &[ShaderRecord {
                 version: [1, 4],
+                workgroup_bytes: 0,
                 capabilities: &[61, 65],
                 extensions: &[],
                 modes: &[],
@@ -679,6 +701,14 @@ mod tests {
                     ),
                     ..good
                 },
+                ShaderEntry {
+                    name: "rejected_2_storage",
+                    records: Box::leak(Box::new([ShaderRecord {
+                        workgroup_bytes: limits.max_compute_workgroup_storage_size + 16,
+                        ..HARDWARE[0]
+                    }])),
+                    ..good
+                },
             ];
             entries.sort_by_key(|entry| entry.name);
             let shaders = Box::leak(Box::new(Shaders {
@@ -694,6 +724,7 @@ mod tests {
             for (name, reason) in [
                 ("rejected_0_width", "workgroup width"),
                 ("rejected_1_bindings", "storage-binding limit"),
+                ("rejected_2_storage", "workgroup storage"),
             ] {
                 let error = loaded.entry(name).err().context("unsupported sibling was admitted")?;
                 ensure!(
@@ -702,7 +733,7 @@ mod tests {
                 );
             }
             ensure!(
-                device.subgroup_order(oversized).is_none(),
+                device.subgroup_order(oversized).is_none() && device.subgroup_order(good.workgroup).is_none(),
                 "refused geometry reached the subgroup probe"
             );
             eprintln!(
@@ -722,6 +753,7 @@ mod tests {
     ) -> ShaderRecord {
         ShaderRecord {
             version,
+            workgroup_bytes: 0,
             capabilities,
             extensions,
             modes,
@@ -732,6 +764,7 @@ mod tests {
     /// three modes that define 16-bit floats.
     const HALF: ShaderRecord = ShaderRecord {
         version: [1, 4],
+        workgroup_bytes: 0,
         capabilities: &[9, 22, 4464, 4466, 4467],
         extensions: &[],
         modes: &[[4459, 16], [4461, 16], [4462, 16]],
@@ -747,8 +780,7 @@ mod tests {
     fn a_record_runs_only_where_the_device_grants_what_its_spirv_declares() {
         let grants = |features| Grants {
             features,
-            float_controls: FloatControls::default(),
-            subgroups: Subgroups::default(),
+            ..Default::default()
         };
         let (none, all) = (grants(wgpu::Features::empty()), grants(wgpu::Features::all()));
         assert_eq!(refusal(&record([1, 4], &[], &[], &[]), &none), None);
@@ -781,7 +813,7 @@ mod tests {
         let grants = |float_controls| Grants {
             features: HALF_FEATURES,
             float_controls,
-            subgroups: Subgroups::default(),
+            ..Default::default()
         };
         let refused = |record: &ShaderRecord, float_controls| refusal(record, &grants(float_controls)).unwrap();
         assert_eq!(refusal(&HALF, &grants(EVERY_MODE)), None);
@@ -799,7 +831,7 @@ mod tests {
         let half_only = Grants {
             features: wgpu::Features::SHADER_F16,
             float_controls: EVERY_MODE,
-            subgroups: Subgroups::default(),
+            ..Default::default()
         };
         assert!(refusal(&HALF, &half_only).unwrap().contains("SHADER_I16"));
 
@@ -824,7 +856,7 @@ mod tests {
                 rounding: Independence::Only32,
                 ..EVERY_MODE
             },
-            subgroups: Subgroups::default(),
+            ..Default::default()
         };
         let both = record([1, 4], &[9, 10, 22, 4467], &[], &[[4462, 16]]);
         assert!(
@@ -851,6 +883,7 @@ mod tests {
         };
         const PORTABLE: ShaderRecord = ShaderRecord {
             version: [1, 4],
+            workgroup_bytes: 0,
             capabilities: &[],
             extensions: &[],
             modes: &[],
@@ -862,8 +895,21 @@ mod tests {
         let native = Grants {
             features: HALF_FEATURES,
             float_controls: EVERY_MODE,
-            subgroups: Subgroups::default(),
+            ..Default::default()
         };
+        const TILE: ShaderRecord = ShaderRecord {
+            workgroup_bytes: 48 * 1024,
+            ..PORTABLE
+        };
+        let mut device = Grants {
+            workgroup_bytes: 32 * 1024,
+            ..Default::default()
+        };
+        let tiles = entry(&[TILE, PORTABLE]);
+        assert_eq!(granted(&tiles, &device, false), Ok(1));
+        assert!(granted(&entry(&[TILE]), &device, false).unwrap_err().contains("49152"));
+        device.workgroup_bytes = TILE.workgroup_bytes;
+        assert_eq!(granted(&tiles, &device, false), Ok(0));
         let both = entry(&[HALF, PORTABLE]);
         assert_eq!(granted(&both, &native, false), Ok(0));
         assert_eq!(granted(&both, &Grants::default(), false), Ok(1));
@@ -885,6 +931,7 @@ mod tests {
         // `VkSubgroupFeatureFlags`.
         const HARDWARE: ShaderRecord = ShaderRecord {
             version: [1, 4],
+            workgroup_bytes: 0,
             capabilities: &[61, 64, 65],
             extensions: &[],
             modes: &[],

@@ -106,8 +106,7 @@ macro_rules! entries {
             unsafe { map_role::<$ty, 0>(&args); }
         }
         #[allow(improper_ctypes_definitions)]
-        #[clumsy_compute::kernel(launch=crate::binary::plan_inline_strided,admit=crate::binary::admit_inline_strided,work=MapWork,selection=$selection,
-            shader_exclude="Tiles2 requires an exact uncapped grid")]
+        #[clumsy_compute::kernel(launch=crate::binary::plan_inline_strided,admit=crate::binary::admit_inline_strided,work=MapWork,selection=$selection)]
         /// # Safety
         /// Accumulation's storage contract and prepared inline indexing geometry.
         pub unsafe fn [<$name _inline_strided>](args: BinaryArgs<$ty, $ty, Add>) {

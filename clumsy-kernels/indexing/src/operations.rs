@@ -692,8 +692,10 @@ pub unsafe fn map<I: IndexElement, T: IndexValue>(args: &impl IndexArgsView<I, T
         cooperative_update(args, operation);
         return;
     }
+    // A shader dispatch has no launch-owned shared lists or Y partition.
+    // Use the same single-writer axis lanes as a scratch-limited launch.
     #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-    if cooperative_update(args, operation) {
+    if !cfg!(clumsy_spirv) && cooperative_update(args, operation) {
         return;
     }
     let rank = args.axes().rank();

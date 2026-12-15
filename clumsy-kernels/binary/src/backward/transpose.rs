@@ -28,7 +28,7 @@ const SHARED: usize = TILE * (TILE + 1);
 const WORKGROUPS_PER_UNIT: u32 = 4;
 
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Args<S, G, D> {
     pub seed: Global<G>,
     pub saved: Global<S>,
@@ -139,13 +139,10 @@ unsafe fn map_mode<S: MemoryValue, G: MemoryValue, D: MulBackwardKernel<S, G>, c
     let cols = args.cols as usize;
     let tiles = cols.div_ceil(TILE);
     let jobs = rows.div_ceil(TILE) * tiles;
-    #[cfg(any(clumsy_cuda, clumsy_hip))]
     let (mut job, step) = (
         clumsy_compute::execution::workgroup_id_x() as usize,
         clumsy_compute::execution::num_workgroups_x() as usize,
     );
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-    let (mut job, step) = (0usize, 1usize);
     LaunchShared::<D>::first(SHARED).with_scratch::<SHARED>(|tile| {
         while job < jobs {
             let row_start = job / tiles * TILE;
@@ -202,7 +199,7 @@ unsafe fn map_mode<S: MemoryValue, G: MemoryValue, D: MulBackwardKernel<S, G>, c
 
 macro_rules! entries {
     ($saved:ty, $grad:ty, $destination:ty, $name:ident, $selection:ident) => {
-        #[clumsy_compute::kernel(launch=plan,selection=$selection)]
+        #[clumsy_compute::kernel(launch=plan,selection=$selection,shader_workgroup=[WORKGROUP_SIZE,1,1])]
         /// # Safety
         /// map's source views, output, write mode and cooperative launch contract.
         pub unsafe fn $name(args: Args<$saved, $grad, $destination>) {

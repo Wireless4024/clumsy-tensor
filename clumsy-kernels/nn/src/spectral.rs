@@ -114,7 +114,7 @@ pub unsafe fn clumsy_rfft_stft_f32(args: TransformArgs) {
 
 /// Read-only strided complex pairs, with dense magnitude or power output.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct PowerArgs {
     pub source: Global<f32>,
     pub output: Global<f32, ReadWrite>,

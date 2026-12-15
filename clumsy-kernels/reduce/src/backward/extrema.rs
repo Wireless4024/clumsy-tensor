@@ -18,7 +18,7 @@ use clumsy_compute::{
 
 /// Original strided source and saved row values; output is dense [rows, cols].
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Args {
     pub source: Global<f32>,
     pub values: Global<f32>,
@@ -43,11 +43,15 @@ pub fn plan(a: &Args, _: &(), context: &LaunchContext<'_>) -> PlanResult {
 /// allocations; all owners remain live. Empty work performs no reads.
 #[inline(always)]
 pub unsafe fn map(a: &Args) {
+    let cols = a.cols as usize;
+    if cols == 0 {
+        return;
+    }
     RawTensor::new(a.output, Contiguous::new((a.rows * a.cols) as usize)).generate(
         #[inline(always)]
         |at| {
-            let row = at / a.cols as usize;
-            let col = at % a.cols as usize;
+            let row = at / cols;
+            let col = at % cols;
             let x = a
                 .source
                 .get(row * a.source_row_stride as usize + col * a.source_col_stride as usize);

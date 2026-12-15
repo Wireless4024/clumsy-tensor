@@ -94,7 +94,7 @@ pub fn plan_reduce(
     LaunchPlan::linear(work, 256, 8, context)
 }
 
-#[clumsy_compute::kernel(launch=plan_split128)]
+#[clumsy_compute::kernel(launch=plan_split128, shader_workgroup=[Shape::WORKGROUP_SIZE as u32,1,1])]
 /// # Safety
 /// Complete aligned 64x128 FP32 tiles, disjoint scratch planes and stream-ordered reduction.
 pub unsafe fn clumsy_gemm_alu_splitk_64x128_f32(args: SplitKArgs) {

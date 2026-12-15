@@ -368,7 +368,8 @@ pub fn admit<const D: usize>(args: &Args) -> Result<u64, LaunchError> {
 macro_rules! entries {($(($name:ident,$d:literal,$nr:literal,$dr:literal,$sw:literal)),+)=>{paste::paste! {
     $(#[clumsy_compute::kernel(plan)]
     fn [<$name _plan>](args:&Args,_:&(),context:&LaunchContext<'_>)->PlanResult {plan(admit::<$d>(args)?,context,shared_bytes($d,2))}
-    #[clumsy_compute::kernel(launch=[<$name _plan>], admit=admit::<$d>)]
+    #[clumsy_compute::kernel(launch=[<$name _plan>], admit=admit::<$d>,
+                            shader_exclude="tiled attention requires the FP8 matrix engine and launch-owned scratch")]
     /// # Safety
     /// Valid mapped payload/header regions and four full native subgroups along X; the launch
     /// allocates Q plus two disjoint K/V shared stages. Outputs do not alias inputs.
@@ -384,7 +385,8 @@ macro_rules! entries {($(($name:ident,$d:literal,$nr:literal,$dr:literal,$sw:lit
     }
     #[clumsy_compute::kernel(plan)]
     fn [<$name _single_plan>](args:&Args,_:&(),context:&LaunchContext<'_>)->PlanResult {plan(admit::<$d>(args)?,context,shared_bytes($d,1))}
-    #[clumsy_compute::kernel(launch=[<$name _single_plan>], admit=admit::<$d>)]
+    #[clumsy_compute::kernel(launch=[<$name _single_plan>], admit=admit::<$d>,
+                            shader_exclude="tiled attention requires the FP8 matrix engine and launch-owned scratch")]
     /// # Safety
     /// Same mapped regions and non-aliasing outputs as the two-stage entry; Q
     /// and one K/V stage fit the launch's shared allocation. Four full subgroups launch.

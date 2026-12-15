@@ -256,8 +256,7 @@ macro_rules! entries {
             unsafe { map_role::<$saved, $grad, $destination, 0>(&args); }
         }
         #[allow(improper_ctypes_definitions)]
-        #[clumsy_compute::kernel(launch=plan_inline_strided,admit=admit_inline_strided,work=MapWork,selection=$selection,
-            shader_exclude="Tiles2 requires an exact uncapped grid")]
+        #[clumsy_compute::kernel(launch=plan_inline_strided,admit=admit_inline_strided,work=MapWork,selection=$selection)]
         /// # Safety
         /// Clamp backward's storage contract and prepared count/all-source span proofs.
         pub unsafe fn [<$name _inline_strided>](args: Args<$saved, $grad, $destination>) {

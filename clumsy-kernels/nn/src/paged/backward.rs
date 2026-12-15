@@ -113,7 +113,7 @@ fn plan(args: &BackwardArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult 
     }
     row::plan(u64::from(args.tokens) * u64::from(args.heads), context)
 }
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_exclude="attention backward requires device F32 atomic add")]
 /// # Safety
 /// Saved Q/O/dO/LSE, block tables and cache cover their declared domains and
 /// remain immutable. Tables map every visible key position to initialized KV.
@@ -139,7 +139,7 @@ pub unsafe fn clumsy_paged_backward_bf16(a: BackwardArgs) {
     unsafe { backward::<false>(a) }
 }
 
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_exclude="attention backward requires device F32 atomic add")]
 /// BF16 adjoint for explicit-mask SDPA. Unlike FA2, the score adjoint
 /// multiplies by the probability as stored in BF16.
 ///

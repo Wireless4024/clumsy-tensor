@@ -189,14 +189,18 @@ unsafe fn run<G: GroupOps, const STAGES: usize, const SHARED_ONLY: bool, C: Loop
                 write = 0;
             }
         }
-        // At most STAGES committed groups include the current stage. Drain
-        // shrinks this value rather than retaining an incorrect fixed wait.
+        // At this point issued = min(steps, step + STAGES), mathematically.
+        // The newer-group count is min(steps - step - 1, STAGES - 1).
+        // Select its bounded wait without relying on a relation between the
+        // issued/step counters or narrowing a potentially wide remaining count.
         unsafe {
-            match (issued - step - one).size() {
-                0 => G::wait_group::<0>(),
-                1 => G::wait_group::<1>(),
-                2 => G::wait_group::<2>(),
-                _ => unreachable!(),
+            let remaining = steps - step;
+            if STAGES == 1 || remaining == one {
+                G::wait_group::<0>();
+            } else if STAGES == 2 || remaining == C::from_size(2) {
+                G::wait_group::<1>();
+            } else {
+                G::wait_group::<2>();
             }
         }
         let barrier = #[inline(always)]

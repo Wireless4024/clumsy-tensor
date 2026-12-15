@@ -156,8 +156,6 @@ where
     let output = unsafe { args.output().read_write() };
     let la = Layout::row_major::<u8>([TILE, BK * 4]);
     let lb = Layout::row_major::<u8>([BK, TILE * 4]);
-    let ga = Layout::strided_bytes([m, k * 4], [k * 4, 1]);
-    let gb = Layout::strided_bytes([k, n * 4], [n * 4, 1]);
     let copy_a = TiledCopy::<u8, { 256 / crate::subgroup::DEFAULT_LANES }, 16>::new([TILE, BK * 4]);
     let copy_b = TiledCopy::<u8, { 256 / crate::subgroup::DEFAULT_LANES }, 16>::new([BK, TILE * 4]);
     let stage_bytes = TILE * BK * 8;
@@ -165,10 +163,17 @@ where
     let total = m / TILE * tiles_n;
     let mut tile = execution::workgroup_id_x() as usize;
     while tile < total {
+        // A zero column count would make total zero and the loop inactive.
+        let tiles_n = unsafe { core::num::NonZeroUsize::new_unchecked(tiles_n) }.get();
         let row = tile / tiles_n * TILE;
         let col = tile % tiles_n * TILE;
         let mut workgroup = Workgroup::<_, 256>::new(Fragment4::zero());
         unsafe {
+            // An active full tile and positive K use complete, addressable
+            // operands. Their byte pitches and affine offsets fit usize.
+            // No matrix backing is required when there is no active tile.
+            let ga = Layout::strided_bytes_unchecked([m, k * 4], [k * 4, 1]);
+            let gb = Layout::strided_bytes_unchecked([k, n * 4], [n * 4, 1]);
             CpAsync::staged_shared::<STAGES>(
                 k / BK,
                 |step, slot| {

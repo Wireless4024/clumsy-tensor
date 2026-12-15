@@ -45,15 +45,16 @@ macro_rules! values {
     })+};
 }
 macro_rules! atomic_values {($id:ident:$I:ty;$($tag:ident:$T:ty),+) => {$(paste::paste! {
-    #[clumsy_compute::kernel(launch=operations::atomic_plan)]
+    #[clumsy_compute::kernel(launch=operations::atomic_plan,
+        shader_exclude="floating-point atomic add has no shader implementation")]
     /// # Safety
     /// operations::atomic_scatter_add's layout and phase-order contract.
     pub unsafe fn [<clumsy_scatter_add_atomic_ $id _ $tag>](args:IndexArgs<$I,$T>) {operations::atomic_scatter_add(&args);}
 })+};}
 macro_rules! indices {($($tag:ident:$I:ty),+) => {$(paste::paste! {
-    #[clumsy_compute::kernel(launch=operations::validate_plan)]
+    #[clumsy_compute::kernel(launch=operations::validate_plan, shader_workgroup=[32,1,1])]
     /// # Safety
-    /// operations::validate's index metadata and one-word output contract.
+    /// operations::validate's index metadata and per-chunk output contract.
     pub unsafe fn [<clumsy_validate_indices_ $tag>](args:ValidateArgs<$I>) {operations::validate(&args);}
     impl ValidateKernel for $I {const VALIDATE:TypedKernel<ValidateArgs<Self>>=[<clumsy_validate_indices_ $tag>]::TYPED;}
     atomic_values!($tag:$I;f32:f32,f64:f64);

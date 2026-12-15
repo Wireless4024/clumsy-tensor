@@ -161,8 +161,9 @@ where
 
 /// # Safety
 /// Source and output each cover `rows * cols` dense elements and are disjoint;
-/// `weight` covers `cols` elements; `bias` is not read. GPU launches satisfy
-/// rms::rms_plan. Output is `x * rsqrt(mean(x * x) + eps) * weight`.
+/// `weight` covers `cols` elements; `bias` is not read. CUDA/HIP launches satisfy
+/// rms::rms_plan. The shader uses one logical subgroup per workgroup.
+/// Output is `x * rsqrt(mean(x * x) + eps) * weight`.
 /// Working values use A; normalized values round to T before the affine multiply.
 #[inline(always)]
 pub unsafe fn rmsnorm<T, A>(args: &impl NormArgsView<T, A>)

@@ -115,9 +115,9 @@ mod tile {
     /// # Safety
     /// `source` and `output` each cover `rows` dense rows of `cols` values
     /// and are disjoint, and `weight` covers `cols` values. `cols` is zero or
-    /// at least the width `rms_workgroup` selects this form for, and the launch
-    /// is one `rms_plan` or `admit` takes. A shader's workgroup holds whole
-    /// subgroups along its first dimension only.
+    /// at least the width `rms_workgroup` selects this form for. CUDA/HIP use
+    /// `rms_plan`. A shader's workgroup holds whole subgroups along X only;
+    /// the dedicated wide-row entry also requires `admit`.
     #[inline(always)]
     pub(crate) unsafe fn rmsnorm<T, A>(
         source: impl Memory<T>,

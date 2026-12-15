@@ -27,7 +27,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Resize2dArgs<T> {
     pub source: Global<T>,
     pub output: Global<T, ReadWrite>,
@@ -240,12 +240,14 @@ pub(crate) fn scale(input: usize, output: usize, align: bool) -> (f32, f64) {
         (numerator as f64).div_full(denominator as f64),
     )
 }
+pub(crate) const GPU: bool = cfg!(any(clumsy_cuda, clumsy_hip, clumsy_spirv));
+
 macro_rules! coordinates {
     ($name:ident,$ty:ty,$floating:expr) => {
         #[inline(always)]
         fn $name(position: usize, input: usize, output: usize, align: bool, scale: $ty) -> (usize, usize, f64) {
-            // CPU interpolation duplicates an unchanged axis; CUDA only copies a full identity.
-            if $floating && !cfg!(any(clumsy_cuda, clumsy_hip)) && input == output {
+            // CPU interpolation duplicates an unchanged axis; GPUs only copy a full identity.
+            if $floating && !GPU && input == output {
                 return (position, position, 0.);
             }
             let at = if align {
@@ -292,7 +294,7 @@ pub unsafe fn bilinear<T: LinearValue>(args: &impl Resize2dArgsView<T>) {
     let sy = (args.scale_f32()[0], args.scale_f64()[0]);
     let spatial = h * w;
     let batches = args.batches() as usize;
-    if cfg!(any(clumsy_cuda, clumsy_hip)) && input == size {
+    if GPU && input == size {
         RawTensor::new(
             args.source(),
             Strided::new([batches, c, h, w], args.source_strides().map(|s| s as usize)),
@@ -300,7 +302,6 @@ pub unsafe fn bilinear<T: LinearValue>(args: &impl Resize2dArgsView<T>) {
         .copy_to(&RawTensor::new(args.output(), Contiguous::new(args.len() as usize)));
         return;
     }
-    const GPU: bool = cfg!(any(clumsy_cuda, clumsy_hip));
     const TILE: usize = if GPU { 1 } else { 32 };
     let jobs = if GPU { spatial } else { w.div_ceil(TILE) };
     let mut index = clumsy_compute::execution::global_id_x();

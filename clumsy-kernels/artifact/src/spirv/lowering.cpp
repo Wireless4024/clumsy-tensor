@@ -47,10 +47,6 @@ namespace {
 constexpr unsigned StorageAddressSpace = 11;
 // LLVM's SPIR-V backend encodes this address space as the Workgroup storage class.
 constexpr unsigned WorkgroupAddressSpace = 3;
-// WebGPU's default maxComputeWorkgroupStorageSize, for one shader's variables
-// together. WebGPU counts each variable's size rounded up to sixteen bytes.
-constexpr uint64_t WorkgroupByteLimit = 16384;
-constexpr uint64_t WorkgroupVariableUnit = 16;
 // Compute's atomic markers end in these two selector codes. The codes are
 // those of clumsy-compute/src/memory/atomic/codes.rs.
 constexpr uint64_t AtomicScopeBlock = 0;
@@ -639,15 +635,31 @@ Value *toWord(IRBuilder<InstSimplifyFolder> &B, Value *Scalar) {
 // Marks an access that SelectedAccesses placed in the arm of a branch.
 const char *const ChosenAccess = "clumsy.chosen-access";
 
-// A resource pointer's finite descriptor identity and byte offset can cross a
-// control-flow merge as ordinary scalar SSA. Descriptor calls have constant
-// operands, so they can be recreated after a merge even when the original
-// pointer was defined on just one predecessor. No payload is read here.
-class ResourceChoices {
+// A pointer select makes one choice, even for an undef condition. Reuse that
+// choice for the scalar identity and offset, and freeze before turning a select
+// into a branch: branching directly on undef would introduce undefined behavior.
+Value *heldChoice(SelectInst &Choice) {
+  Value *Condition = Choice.getCondition();
+  if (!isa<FreezeInst>(Condition)) {
+    IRBuilder<> B(&Choice);
+    Condition = B.CreateFreeze(Condition, "clumsy.choice");
+    Choice.setCondition(Condition);
+  }
+  return Condition;
+}
+
+enum class ChoiceRoots { Resource, Private };
+
+// Finite root identity and byte offset cross a control-flow merge as scalar
+// SSA. Resource descriptors can be recreated; private roots retain the identity
+// of their static entry-block allocation. No payload is read here.
+class PointerChoices {
   const DataLayout &DL;
+  ChoiceRoots Kind;
   bool AllowCasts;
-  SmallPtrSet<Value *, 16> Checked;
-  SmallVector<IntrinsicInst *, 4> Descriptors;
+  enum State { Active, Valid, Invalid };
+  DenseMap<Value *, State> Checked;
+  SmallVector<Instruction *, 4> Roots;
   struct Position { Value *Tag; Value *Bytes; };
   DenseMap<Value *, Position> Positions;
 
@@ -665,27 +677,47 @@ class ResourceChoices {
     return Handle;
   }
 
-  unsigned identity(IntrinsicInst *Handle) {
-    for (unsigned N = 0; N != Descriptors.size(); ++N) {
-      IntrinsicInst *Other = Descriptors[N];
-      if (Other->getCalledFunction() == Handle->getCalledFunction() &&
-          std::equal(Other->arg_begin(), Other->arg_end(), Handle->arg_begin()))
-        return N;
+  Instruction *root(Value *V) const {
+    if (Kind == ChoiceRoots::Resource) return descriptor(V);
+    auto *A = dyn_cast<AllocaInst>(V);
+    return A && A->isStaticAlloca() && !A->isArrayAllocation() &&
+           A->getAddressSpace() == 0 ? A : nullptr;
+  }
+
+  unsigned identity(Instruction *Root) {
+    for (unsigned N = 0; N != Roots.size(); ++N) {
+      if (Roots[N] == Root) return N;
+      if (Kind == ChoiceRoots::Resource) {
+        auto *Handle = cast<IntrinsicInst>(Root);
+        auto *Other = cast<IntrinsicInst>(Roots[N]);
+        if (Other->getCalledFunction() == Handle->getCalledFunction() &&
+            std::equal(Other->arg_begin(), Other->arg_end(), Handle->arg_begin()))
+          return N;
+      }
     }
-    Descriptors.push_back(Handle);
-    return Descriptors.size() - 1;
+    Roots.push_back(Root);
+    return Roots.size() - 1;
   }
 
   bool check(Value *Pointer) {
-    if (!Checked.insert(Pointer).second) return true;
+    if (auto It = Checked.find(Pointer); It != Checked.end())
+      return It->second == Valid ||
+             (It->second == Active && Kind == ChoiceRoots::Resource);
+    Checked[Pointer] = Active;
+    bool Accepted = checkIncoming(Pointer);
+    Checked[Pointer] = Accepted ? Valid : Invalid;
+    return Accepted;
+  }
+
+  bool checkIncoming(Value *Pointer) {
     Origin O = origin(Pointer, AllowCasts);
     for (GEPOperator *GEP : O.Geps) {
       SmallMapVector<Value *, APInt, 4> Variables;
       APInt Constant(32, 0);
       if (!GEP->collectOffset(DL, 32, Variables, Constant)) return false;
     }
-    if (IntrinsicInst *Handle = descriptor(O.Root)) {
-      identity(Handle);
+    if (Instruction *Root = root(O.Root)) {
+      identity(Root);
       return true;
     }
     if (auto *Merge = dyn_cast<PHINode>(O.Root)) {
@@ -709,8 +741,8 @@ class ResourceChoices {
     if (Pointer != O.Root) {
       P = position(O.Root);
       P.Bytes = B.CreateAdd(P.Bytes, displacement(O, B, DL, *At));
-    } else if (IntrinsicInst *Handle = descriptor(Pointer)) {
-      P = {B.getInt32(identity(Handle)),
+    } else if (Instruction *Root = root(Pointer)) {
+      P = {B.getInt32(identity(Root)), Kind == ChoiceRoots::Private ? B.getInt32(0) :
            B.CreateShl(cast<IntrinsicInst>(Pointer)->getArgOperand(1), 2)};
     } else if (auto *Merge = dyn_cast<PHINode>(Pointer)) {
       auto *Tag = B.CreatePHI(B.getInt32Ty(), Merge->getNumIncomingValues(), "clumsy.binding");
@@ -728,39 +760,53 @@ class ResourceChoices {
       auto *Choice = cast<SelectInst>(Pointer);
       Position True = position(Choice->getTrueValue());
       Position False = position(Choice->getFalseValue());
-      P = {B.CreateSelect(Choice->getCondition(), True.Tag, False.Tag),
-           B.CreateSelect(Choice->getCondition(), True.Bytes, False.Bytes)};
+      Value *Condition = heldChoice(*Choice);
+      P = {B.CreateSelect(Condition, True.Tag, False.Tag),
+           B.CreateSelect(Condition, True.Bytes, False.Bytes)};
     }
     Positions[Pointer] = P;
     return P;
   }
 
 public:
-  explicit ResourceChoices(const DataLayout &DL, bool AllowCasts = false)
-      : DL(DL), AllowCasts(AllowCasts) {}
+  explicit PointerChoices(const DataLayout &DL, ChoiceRoots Kind,
+                          bool AllowCasts = false)
+      : DL(DL), Kind(Kind), AllowCasts(AllowCasts) {}
+
+  // Private pointer cycles are deliberately unsupported. The finite loop
+  // choices admitted here have static roots on every incoming edge; complete
+  // object-use validation remains PrivateStorage's responsibility.
+  bool accepts(Value *Pointer) { return check(Pointer) && !Roots.empty(); }
 
   Value *offset(Value *Pointer) {
-    if (!check(Pointer) || Descriptors.empty()) return nullptr;
+    if (!accepts(Pointer)) return nullptr;
     return position(Pointer).Bytes;
   }
 
   Value *restore(PHINode &Merge) {
-    if (!check(&Merge) || Descriptors.empty()) return nullptr;
+    if (!accepts(&Merge)) return nullptr;
     Position P = position(&Merge);
     IRBuilder<InstSimplifyFolder> B(Merge.getContext(), InstSimplifyFolder(DL));
     B.SetInsertPoint(&*Merge.getParent()->getFirstInsertionPt());
     Value *Chosen = nullptr;
-    for (unsigned N = 0; N != Descriptors.size(); ++N) {
-      IntrinsicInst *Descriptor = Descriptors[N];
-      SmallVector<Value *, 5> Arguments(Descriptor->args());
-      Value *Handle = B.CreateCall(Descriptor->getCalledFunction(), Arguments,
+    for (unsigned N = 0; N != Roots.size(); ++N) {
+      Value *Pointer;
+      if (Kind == ChoiceRoots::Private) {
+        // An offset may be valid only for the selected object. Constructing
+        // the other candidate addresses must not create inbounds poison.
+        Pointer = B.CreateGEP(B.getInt8Ty(), Roots[N], P.Bytes);
+      } else {
+        auto *Descriptor = cast<IntrinsicInst>(Roots[N]);
+        SmallVector<Value *, 5> Arguments(Descriptor->args());
+        Value *Handle = B.CreateCall(Descriptor->getCalledFunction(), Arguments,
                                    "clumsy.selected.resource");
-      Function *GetPointer = Intrinsic::getOrInsertDeclaration(
+        Function *GetPointer = Intrinsic::getOrInsertDeclaration(
           Merge.getModule(), Intrinsic::spv_resource_getpointer,
           {Merge.getType(), Handle->getType(), B.getInt32Ty()});
-      Value *Pointer = B.CreateCall(GetPointer, {Handle, B.CreateLShr(P.Bytes, 2)},
+        Pointer = B.CreateCall(GetPointer, {Handle, B.CreateLShr(P.Bytes, 2)},
                                     "clumsy.selected.storage");
-      Pointer = B.CreateGEP(B.getInt8Ty(), Pointer, B.CreateAnd(P.Bytes, 3));
+        Pointer = B.CreateGEP(B.getInt8Ty(), Pointer, B.CreateAnd(P.Bytes, 3));
+      }
       Chosen = Chosen ? B.CreateSelect(B.CreateICmpEQ(P.Tag, B.getInt32(N)), Pointer, Chosen)
                       : Pointer;
     }
@@ -769,7 +815,7 @@ public:
 };
 
 Value *resourceByteOffset(Value *Pointer, Instruction &At) {
-  return ResourceChoices(At.getModule()->getDataLayout(), true).offset(Pointer);
+  return PointerChoices(At.getModule()->getDataLayout(), ChoiceRoots::Resource, true).offset(Pointer);
 }
 
 // A kernel that reads `if c { a[i] } else { b[j] }` reaches the access stage
@@ -784,6 +830,8 @@ Value *resourceByteOffset(Value *Pointer, Instruction &At) {
 // one root differ only in their displacement, so such a phi becomes one of
 // displacements over that root, which the access stage resolves.
 struct SelectedAccesses : PassInfoMixin<SelectedAccesses> {
+  bool PrivateOnly;
+  explicit SelectedAccesses(bool PrivateOnly = false) : PrivateOnly(PrivateOnly) {}
   // The address `Merge` chooses, as a displacement from the root its incoming
   // addresses share; null where they share none or the root does not reach
   // the phi.
@@ -858,12 +906,17 @@ struct SelectedAccesses : PassInfoMixin<SelectedAccesses> {
                            : StoreInst::getPointerOperandIndex();
       Value *Pointer = I->getOperand(Operand);
       unsigned Space = Pointer->getType()->getPointerAddressSpace();
-      if (Space != StorageAddressSpace && Space != WorkgroupAddressSpace) continue;
+      if (PrivateOnly ? Space != 0 :
+          Space != StorageAddressSpace && Space != WorkgroupAddressSpace) continue;
       Origin O = origin(Pointer, false);
+      PointerChoices Choices(DL, PrivateOnly ? ChoiceRoots::Private : ChoiceRoots::Resource);
+      // Validate before the same-root shortcut or a select split. Unknown
+      // private roots must not be hidden by scalar PHIs or partial rewrites.
+      if (PrivateOnly && !Choices.accepts(Pointer)) continue;
       if (auto *Merge = dyn_cast<PHINode>(O.Root)) {
         Value *Address = sharedRoot(Merge, DL, AC, *I);
-        if (!Address && Space == StorageAddressSpace)
-          Address = ResourceChoices(DL).restore(*Merge);
+        if (!Address && (PrivateOnly || Space == StorageAddressSpace))
+          Address = Choices.restore(*Merge);
         if (Address) {
           Merge->replaceAllUsesWith(Address);
           Merge->eraseFromParent();
@@ -876,7 +929,7 @@ struct SelectedAccesses : PassInfoMixin<SelectedAccesses> {
       auto *Choice = dyn_cast<SelectInst>(O.Root);
       if (!Choice || !Choice->getCondition()->getType()->isIntegerTy(1)) continue;
       Instruction *Then, *Else;
-      SplitBlockAndInsertIfThenElse(Choice->getCondition(), I->getIterator(),
+      SplitBlockAndInsertIfThenElse(heldChoice(*Choice), I->getIterator(),
                                     &Then, &Else);
       // The address of one side: the GEPs of the chosen pointer over that
       // side's base, from the one nearest the root outwards.
@@ -1245,8 +1298,12 @@ struct PacketCopies : PassInfoMixin<PacketCopies> {
       auto *Copy = dyn_cast<MemTransferInst>(&I);
       if (!Copy || Copy->isVolatile()) continue;
       auto *Length = dyn_cast<ConstantInt>(Copy->getLength());
-      if (!Length || Length->isZero() || Length->getValue().ugt(16)) continue;
+      if (!Length || Length->isZero() || Length->getValue().ugt(256)) continue;
       uint64_t Bytes = Length->getZExtValue();
+      // A software matrix fragment can copy up to 64 words. Keep larger
+      // transfers limited to whole aligned words, not arbitrary byte moves.
+      if (Bytes > 16 && (Bytes % 4 || Copy->getSourceAlign().valueOrOne() < Align(4) ||
+                         Copy->getDestAlign().valueOrOne() < Align(4))) continue;
       if (!Fits(Copy->getSource(), Bytes) || !Fits(Copy->getDest(), Bytes)) continue;
       // Disjoint private slices let SROA promote overlapping moves. Resource
       // accesses retain their packed-word decomposition even when unaligned.
@@ -1354,19 +1411,28 @@ struct WordArrays : PassInfoMixin<WordArrays> {
         APInt Constant(32, 0);
         if (!GEP->collectOffset(DL, 32, Variables, Constant))
           fail(I, "scalable GEP offsets are not supported");
-        bool Scaled = Constant.urem(4) == 0;
-        for (auto &[Variable, Scale] : Variables) Scaled &= Scale.urem(4) == 0;
-        if (!Scaled) {
+        auto Unscaled = [&]() {
           if (Space == WorkgroupAddressSpace)
             fail(I, "workgroup address is not word-scaled; workgroup accesses "
                     "must come through the Compute leaves");
           fail(I, "private word-array address is not word-scaled");
-        }
+        };
+        if (Constant.urem(4)) Unscaled();
         Word = B.CreateAdd(Word, ConstantInt::get(B.getInt32Ty(), Constant.ashr(2)));
-        for (auto &[Variable, Scale] : Variables)
-          Word = B.CreateAdd(Word, B.CreateMul(
-              B.CreateSExtOrTrunc(Variable, B.getInt32Ty()),
-              ConstantInt::get(B.getInt32Ty(), Scale.ashr(2))));
+        for (auto &[Variable, Scale] : Variables) {
+          Value *Index = B.CreateSExtOrTrunc(Variable, B.getInt32Ty());
+          // InstCombine can put a private fragment's stride in the byte
+          // index rather than the GEP type. Prove divisibility before shifting.
+          if (Scale.urem(4)) {
+            if (Space == WorkgroupAddressSpace ||
+                Scale.countr_zero() + computeKnownBits(Index, DL).countMinTrailingZeros() < 2)
+              Unscaled();
+            Index = B.CreateAShr(B.CreateMul(Index, ConstantInt::get(B.getInt32Ty(), Scale)), 2);
+          } else {
+            Index = B.CreateMul(Index, ConstantInt::get(B.getInt32Ty(), Scale.ashr(2)));
+          }
+          Word = B.CreateAdd(Word, Index);
+        }
       }
       // Built without folding: a constant index must stay an access chain
       // rather than become a constant expression or the bare variable.
@@ -1595,10 +1661,29 @@ Value *saturatedDoubleWordForm(Instruction &I) {
   return B.CreateSelect(B.CreateFCmpORD(X, X), Result, Word(0));
 }
 
+Value *saturatedUnsignedArithmetic(Instruction &I) {
+  auto *Call = dyn_cast<IntrinsicInst>(&I);
+  if (!Call || (Call->getIntrinsicID() != Intrinsic::usub_sat &&
+                Call->getIntrinsicID() != Intrinsic::uadd_sat) ||
+      !I.getType()->isIntegerTy(32)) return nullptr;
+  IRBuilder<> B(&I);
+  // Each intrinsic operand is used once. The comparison and arithmetic must use
+  // the same choice, including when an input is undef or poison.
+  Value *X = B.CreateFreeze(Call->getArgOperand(0));
+  Value *Y = B.CreateFreeze(Call->getArgOperand(1));
+  if (Call->getIntrinsicID() == Intrinsic::uadd_sat) {
+    Value *Sum = B.CreateAdd(X, Y);
+    return B.CreateSelect(B.CreateICmpULT(Sum, X), B.getInt32(UINT32_MAX), Sum);
+  }
+  return B.CreateSelect(B.CreateICmpULT(X, Y), B.getInt32(0), B.CreateSub(X, Y));
+}
+
 // After the last InstCombine, which would fold these expansions back into the
 // signed operations, this stage rewrites each signed operation on 32-bit
 // integers in its unsigned form, along with I64 remainder and the unsigned
-// saturating conversion. Keeping the I32 forms common preserves existing WGSL
+// saturating conversion and scalar I32 saturating addition/subtraction.
+// LLVM 23 cannot select the latter intrinsics for Vulkan.
+// Keeping the I32 forms common preserves existing WGSL
 // translations; it does not make Naga's opcode limits native verifier rules.
 struct SignedOps : PassInfoMixin<SignedOps> {
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
@@ -1607,6 +1692,7 @@ struct SignedOps : PassInfoMixin<SignedOps> {
       Value *Unsigned = saturatedDoubleWordForm(I);
       if (!Unsigned) Unsigned = unsignedForm(I);
       if (!Unsigned) Unsigned = saturatedUnsignedForm(I);
+      if (!Unsigned) Unsigned = saturatedUnsignedArithmetic(I);
       if (!Unsigned) continue;
       Unsigned->takeName(&I);
       I.replaceAllUsesWith(Unsigned);
@@ -1879,7 +1965,10 @@ struct BitScans : PassInfoMixin<BitScans> {
   }
 };
 
-bool isNarrowInteger(Type *Ty) { return Ty->isIntegerTy(8) || Ty->isIntegerTy(16); }
+// LLVM can fold the three byte lanes of a U24 index into one i24 value.
+bool isNarrowInteger(Type *Ty) {
+  return Ty->isIntegerTy(8) || Ty->isIntegerTy(16) || Ty->isIntegerTy(24);
+}
 
 // Word legalization operates within a function. Direct narrow helper ABIs
 // must disappear first; explicit outlining and address escapes stay rejected.
@@ -1906,10 +1995,61 @@ struct InlineNarrow : PassInfoMixin<InlineNarrow> {
 };
 
 // Scalar replacement can compare an ordinary fixed array as one wide integer.
-// Expose equality's word comparisons before InstCombine removes the packing.
+// Materialize shared packing directly: InstCombine's integer-to-vector fold
+// requires one-use intermediates, but layout tests reuse both strides and extents.
 // This is bit transport, not support for arithmetic at the enclosing width.
 struct WideComparisons : PassInfoMixin<WideComparisons> {
+  static bool isPacked(Value *V, DenseMap<Value *, bool> &Known) {
+    if (auto Found = Known.find(V); Found != Known.end()) return Found->second;
+    bool Packed = isa<ConstantInt>(V);
+    if (auto *I = dyn_cast<Instruction>(V)) {
+      if (auto *Extend = dyn_cast<ZExtInst>(I)) {
+        Packed = Extend->getSrcTy()->getIntegerBitWidth() <= 32;
+      } else if (I->getOpcode() == Instruction::Or) {
+        Packed = isPacked(I->getOperand(0), Known) && isPacked(I->getOperand(1), Known);
+      } else if (I->getOpcode() == Instruction::Shl) {
+        auto *Shift = dyn_cast<ConstantInt>(I->getOperand(1));
+        Packed = Shift && Shift->getValue().ult(I->getType()->getIntegerBitWidth()) &&
+                 Shift->getZExtValue() % 32 == 0 && isPacked(I->getOperand(0), Known);
+      }
+    }
+    Known[V] = Packed;
+    return Packed;
+  }
+
+  // Build at the original definition, so comparisons in different branches
+  // share a representation that dominates them all. Each narrow source is read
+  // once; unknown wide choices and existing freezes stay whole on the fallback.
+  static Value *packed(Value *V, DenseMap<Value *, Value *> &Known) {
+    if (auto Found = Known.find(V); Found != Known.end()) return Found->second;
+    unsigned Words = V->getType()->getIntegerBitWidth() / 32;
+    auto *Vector = FixedVectorType::get(Type::getInt32Ty(V->getContext()), Words);
+    if (auto *C = dyn_cast<ConstantInt>(V)) return ConstantExpr::getBitCast(C, Vector);
+    auto *I = cast<Instruction>(V);
+    IRBuilder<> B(I);
+    B.SetCurrentDebugLocation(I->getDebugLoc());
+    Value *Result;
+    if (isa<ZExtInst>(I)) {
+      Result = B.CreateInsertElement(Constant::getNullValue(Vector),
+          B.CreateZExtOrTrunc(I->getOperand(0), B.getInt32Ty()), uint64_t(0));
+    } else if (I->getOpcode() == Instruction::Or) {
+      Result = B.CreateOr(packed(I->getOperand(0), Known), packed(I->getOperand(1), Known));
+    } else {
+      unsigned Shift = cast<ConstantInt>(I->getOperand(1))->getZExtValue() / 32;
+      SmallVector<int, 4> Mask;
+      for (unsigned Word = 0; Word < Words; ++Word)
+        Mask.push_back(Word < Shift ? Words : Word - Shift);
+      Result = B.CreateShuffleVector(packed(I->getOperand(0), Known),
+                                     Constant::getNullValue(Vector), Mask);
+    }
+    Known[V] = Result;
+    return Result;
+  }
+
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+    if (!F.getDataLayout().isLittleEndian()) return PreservedAnalyses::all();
+    DenseMap<Value *, bool> Forms;
+    DenseMap<Value *, Value *> Packed;
     bool Changed = false;
     for (Instruction &I : make_early_inc_range(instructions(F))) {
       auto *Compare = dyn_cast<ICmpInst>(&I);
@@ -1922,10 +2062,12 @@ struct WideComparisons : PassInfoMixin<WideComparisons> {
       unsigned Words = (Integer->getBitWidth() + 31) / 32;
       auto *WordVector = FixedVectorType::get(B.getInt32Ty(), Words);
       auto Stable = [&](Value *Bits) {
+        if (Integer->getBitWidth() % 32 == 0 && isPacked(Bits, Forms))
+          return B.CreateFreeze(packed(Bits, Packed));
         Bits = B.CreateZExtOrTrunc(Bits, B.getIntNTy(Words * 32));
-        // Read the whole choice once before exposing its words. A vector
-        // freeze keeps that correlation without leaving a wide integer freeze
-        // for the shader backend; InstCombine can still remove byte packing.
+        // Read an unrecognized whole choice once before exposing its words.
+        // Independently chosen words could combine distinct undef alternatives.
+        // Any unsupported wide graph remains subject to final verification.
         return B.CreateFreeze(B.CreateBitCast(Bits, WordVector));
       };
       Value *Left = Stable(Compare->getOperand(0));
@@ -2024,7 +2166,7 @@ bool isHalfBitsShape(const Instruction &I) {
   });
 }
 
-// Whether the narrow stage computes this 8- or 16-bit value as a word.
+// Whether the narrow stage computes this subword value as a word.
 bool hasWordForm(const Instruction &I) {
   if (!isNarrowInteger(I.getType()) || isHalfBitsShape(I)) return false;
   Type *Source = I.getNumOperands() ? I.getOperand(0)->getType() : nullptr;
@@ -2066,10 +2208,11 @@ bool hasWordForm(const Instruction &I) {
       case Intrinsic::scmp:
       case Intrinsic::ucmp:
         return Source->isIntegerTy(32) || isNarrowInteger(Source);
-      // The signed stage writes the word conversion out from an F32 source.
+      // The signed stage preserves the floating source type when writing the
+      // word conversion. Clamp that result without an intermediate F32 round.
       case Intrinsic::fptoui_sat:
       case Intrinsic::fptosi_sat:
-        return Source->isFloatTy();
+        return Source->isFloatTy() || Source->isDoubleTy();
       default:
         break;
       }
@@ -2079,8 +2222,8 @@ bool hasWordForm(const Instruction &I) {
   }
 }
 
-// The portable profile has no 8- or 16-bit integers, and WGPU has no switch
-// for the 8-bit ones. LLVM narrows a 32-bit word wherever only its low bits
+// The portable profile has no 8-, 16- or 24-bit integer arithmetic.
+// LLVM narrows a 32-bit word wherever only its low bits
 // matter: a one-byte enum read from a storage word, the byte an integer
 // operation stores, the small result of a comparison. This stage carries each
 // such value as a word whose upper bits are zero and applies the operation to
@@ -2349,6 +2492,33 @@ Value *roundTiesAway(Instruction &I) {
   return B.CreateSelect(B.CreateFCmpOGE(Rest, ConstantFP::get(Ty, 0.5)), Above, Down);
 }
 
+// LLVM's shader selector does not lower F64 copysign. Transport its bits
+// directly, preserving zeros and NaN payload/quiet bits without native Int64.
+struct FloatCopysign : PassInfoMixin<FloatCopysign> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+    if (!F.getDataLayout().isLittleEndian()) return PreservedAnalyses::all();
+    bool Changed = false;
+    for (Instruction &I : make_early_inc_range(instructions(F))) {
+      auto *Call = dyn_cast<IntrinsicInst>(&I);
+      if (!Call || Call->getIntrinsicID() != Intrinsic::copysign || !I.getType()->isDoubleTy())
+        continue;
+      IRBuilder<> B(&I);
+      B.SetCurrentDebugLocation(I.getDebugLoc());
+      auto *Words = FixedVectorType::get(B.getInt32Ty(), 2);
+      // The magnitude supplies both words; choose it once before reading them.
+      Value *Magnitude = B.CreateBitCast(B.CreateFreeze(Call->getArgOperand(0)), Words);
+      Value *Sign = B.CreateBitCast(Call->getArgOperand(1), Words);
+      Value *High = B.CreateOr(B.CreateAnd(B.CreateExtractElement(Magnitude, B.getInt32(1)), 0x7fffffff),
+          B.CreateAnd(B.CreateExtractElement(Sign, B.getInt32(1)), 0x80000000));
+      Value *Result = B.CreateBitCast(B.CreateInsertElement(Magnitude, High, B.getInt32(1)), I.getType());
+      I.replaceAllUsesWith(Result);
+      I.eraseFromParent();
+      Changed = true;
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+
 struct FloatRounding : PassInfoMixin<FloatRounding> {
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
     bool Changed = false;
@@ -2368,14 +2538,15 @@ struct FloatRounding : PassInfoMixin<FloatRounding> {
 // which takes the upper word of a 32-bit product. LLVM writes that as a
 // widened multiply and folds every 32-bit spelling of it back into that form,
 // so the donor cannot avoid it. After the last InstCombine this stage computes
-// the upper word from 16-bit halves: the product of two halves fits a word,
-// and so does each partial sum, which adds at most a 16-bit carry to a product
-// of at most (2^16 - 1)^2. A record lowered for 64-bit integers keeps the
-// multiply.
+// the upper word from half-width limbs: their product fits a word,
+// and so does each partial sum, which adds at most a half-width carry to a product
+// of at most (2^half - 1)^2. This also supplies the upper 64 bits of a
+// 64-bit product before WordPairs lowers its arithmetic, when needed.
 template <typename Folder>
 Value *upperProductWord(IRBuilder<Folder> &B, Value *X, Value *Y) {
-  auto Low = [&](Value *V) { return B.CreateAnd(V, 0xffff); };
-  auto High = [&](Value *V) { return B.CreateLShr(V, 16); };
+  unsigned Bits = X->getType()->getIntegerBitWidth(), Half = Bits / 2;
+  auto Low = [&](Value *V) { return B.CreateAnd(V, APInt::getLowBitsSet(Bits, Half)); };
+  auto High = [&](Value *V) { return B.CreateLShr(V, Half); };
   Value *XLow = Low(X), *XHigh = High(X), *YLow = Low(Y), *YHigh = High(Y);
   Value *Middle = B.CreateAdd(B.CreateMul(XHigh, YLow), High(B.CreateMul(XLow, YLow)));
   Value *Cross = B.CreateAdd(B.CreateMul(XLow, YHigh), Low(Middle));
@@ -2405,11 +2576,69 @@ struct MultiplyHigh : PassInfoMixin<MultiplyHigh> {
   uint32_t Native;
   explicit MultiplyHigh(uint32_t Native) : Native(Native) {}
 
+  // A high product can feed another high product without an intervening
+  // truncation. Prove the entire I128 graph fits U64 before materializing it;
+  // nuw alone, arbitrary wide freezes and low-half users prove no such fact.
+  struct HighProducts {
+    DenseMap<Value *, bool> Allowed;
+    DenseMap<Value *, WeakTrackingVH> Words;
+
+    static BinaryOperator *product(Value *V) {
+      auto *Shift = dyn_cast<BinaryOperator>(V);
+      if (!Shift || Shift->getOpcode() != Instruction::LShr || !V->getType()->isIntegerTy(128))
+        return nullptr;
+      auto *Amount = dyn_cast<ConstantInt>(Shift->getOperand(1));
+      if (!Amount || Amount->getValue().ult(64) || Amount->getValue().uge(128)) return nullptr;
+      auto *Mul = dyn_cast<BinaryOperator>(Shift->getOperand(0));
+      return Mul && Mul->getOpcode() == Instruction::Mul ? Mul : nullptr;
+    }
+
+    bool allowed(Value *V) {
+      if (auto It = Allowed.find(V); It != Allowed.end()) return It->second;
+      bool Fits = false;
+      if (V->getType()->isIntegerTy(128)) {
+        if (auto *K = dyn_cast<ConstantInt>(V)) Fits = K->getValue().getActiveBits() <= 64;
+        else if (auto *Z = dyn_cast<ZExtInst>(V)) Fits = Z->getSrcTy()->isIntegerTy(64);
+        else if (auto *Mul = product(V)) Fits = allowed(Mul->getOperand(0)) && allowed(Mul->getOperand(1));
+      }
+      Allowed[V] = Fits;
+      return Fits;
+    }
+
+    Value *word(Value *V) {
+      if (auto It = Words.find(V); It != Words.end()) return It->second;
+      if (auto *K = dyn_cast<ConstantInt>(V))
+        return ConstantInt::get(Type::getInt64Ty(V->getContext()), K->getZExtValue());
+      auto *I = cast<Instruction>(V);
+      // Definitions dominate every shared consumer, including other branches.
+      IRBuilder<> B(I);
+      B.SetCurrentDebugLocation(I->getDebugLoc());
+      Value *Result;
+      if (auto *Z = dyn_cast<ZExtInst>(I)) {
+        // One choice supplies both halves and every use of this wide leaf.
+        Result = B.CreateFreeze(Z->getOperand(0));
+      } else {
+        auto *Mul = product(V);
+        Value *X = word(Mul->getOperand(0)), *Y = word(Mul->getOperand(1));
+        Result = upperProductWord(B, X, Y);
+        unsigned Extra = cast<ConstantInt>(I->getOperand(1))->getZExtValue() - 64;
+        if (Extra) Result = B.CreateLShr(Result, Extra);
+      }
+      Words[V] = Result;
+      return Result;
+    }
+  };
+
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
-    if (has(Native, NativeInt64)) return PreservedAnalyses::all();
+    HighProducts Products;
     bool Changed = false;
     for (Instruction &I : make_early_inc_range(instructions(F))) {
-      Value *Upper = upperWordFromHalves(I);
+      Value *Upper = nullptr;
+      if (isa<TruncInst>(I) && I.getType()->isIntegerTy(64) &&
+          HighProducts::product(I.getOperand(0)) && Products.allowed(I.getOperand(0)))
+        Upper = Products.word(I.getOperand(0));
+      else if (!has(Native, NativeInt64))
+        Upper = upperWordFromHalves(I);
       if (!Upper) continue;
       Upper->takeName(&I);
       I.replaceAllUsesWith(Upper);
@@ -2463,8 +2692,11 @@ struct WordPairs : PassInfoMixin<WordPairs> {
     auto *Call = dyn_cast<IntrinsicInst>(&I);
     if (!Call || !Call->getType()->isIntegerTy(64)) return nullptr;
     Intrinsic::ID ID = Call->getIntrinsicID();
-    if (ID != Intrinsic::abs && ID != Intrinsic::smin && ID != Intrinsic::smax)
+    bool ThreeWay = ID == Intrinsic::scmp || ID == Intrinsic::ucmp;
+    if (ID != Intrinsic::abs && ID != Intrinsic::smin && ID != Intrinsic::smax && !ThreeWay)
       return nullptr;
+    // Three-way result and operand widths are independently overloaded.
+    if (ThreeWay && !Call->getArgOperand(0)->getType()->isIntegerTy(64)) return nullptr;
     IRBuilder<> B(&I);
     Value *X = B.CreateFreeze(Call->getArgOperand(0));
     if (ID == Intrinsic::abs) {
@@ -2475,7 +2707,9 @@ struct WordPairs : PassInfoMixin<WordPairs> {
       return Result;
     }
     Value *Y = B.CreateFreeze(Call->getArgOperand(1));
-    Value *Less = B.CreateICmpSLT(X, Y);
+    Value *Less = ID == Intrinsic::ucmp ? B.CreateICmpULT(X, Y) : B.CreateICmpSLT(X, Y);
+    if (ThreeWay)
+      return B.CreateSelect(Less, B.getInt64(-1), B.CreateZExt(B.CreateICmpNE(X, Y), I.getType()));
     return ID == Intrinsic::smin ? B.CreateSelect(Less, X, Y) : B.CreateSelect(Less, Y, X);
   }
 
@@ -3302,7 +3536,7 @@ bool recordType(Type *Ty, uint32_t Native) {
 // original program reads them; arithmetic legalization remains a later stage.
 struct PrivateStorage : PassInfoMixin<PrivateStorage> {
   static bool valueType(Type *Ty) {
-    if (Ty->isFloatTy() || Ty->isHalfTy()) return true;
+    if (Ty->isFloatTy() || Ty->isHalfTy() || Ty->isDoubleTy()) return true;
     auto *Integer = dyn_cast<IntegerType>(Ty);
     return Integer && Integer->getBitWidth() >= 8 &&
            Integer->getBitWidth() <= 128 && Integer->getBitWidth() % 8 == 0;
@@ -3452,7 +3686,8 @@ struct Verify : PassInfoMixin<Verify> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM) {
     checkLayout(M);
     auto &FAM = AM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
-    uint64_t WorkgroupBytes = 0;
+    // Check the representation here. The provider checks storage capacity
+    // against each emitted record, including software subgroup scratch.
     for (GlobalVariable &G : M.globals()) {
       if (G.getAddressSpace() != WorkgroupAddressSpace) continue;
       if (!isWorkgroupStorage(G))
@@ -3465,15 +3700,7 @@ struct Verify : PassInfoMixin<Verify> {
             C && (isa<GlobalValue>(C) || C->isConstantUsed()))
           reportFatalUsageError("Clumsy SPIR-V: the address of workgroup variable " +
                                 G.getName() + " is used outside a U32 word access");
-      WorkgroupBytes += alignTo(
-          M.getDataLayout().getTypeAllocSize(G.getValueType()).getFixedValue(),
-          WorkgroupVariableUnit);
     }
-    if (WorkgroupBytes > WorkgroupByteLimit)
-      reportFatalUsageError("Clumsy SPIR-V: workgroup memory needs " +
-                            Twine(WorkgroupBytes) + " bytes, counting each variable "
-                            "in units of " + Twine(WorkgroupVariableUnit) +
-                            "; the portable profile allows " + Twine(WorkgroupByteLimit));
     for (Function &F : M) {
       if (F.isDeclaration()) continue;
       if (containsPointer(F.getReturnType()))
@@ -3616,6 +3843,11 @@ struct Verify : PassInfoMixin<Verify> {
               fail(I, "round with an implementation-defined tie survived late "
                       "legalization; run clumsy-spirv-float-rounding after the "
                       "last pass that can form llvm.round");
+            if ((II->getIntrinsicID() == Intrinsic::usub_sat ||
+                 II->getIntrinsicID() == Intrinsic::uadd_sat) &&
+                II->getType()->isIntegerTy(32))
+              fail(I, "unsigned saturating arithmetic survived late legalization; "
+                      "run clumsy-spirv-signed-ops after the last InstCombine");
           }
         }
       }
@@ -3657,6 +3889,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
                   if (auto Native = nativeOf(Name, "clumsy-spirv-accesses"))
                     FPM.addPass(Accesses(*Native));
                   else if (Name == "clumsy-spirv-selected-accesses") FPM.addPass(SelectedAccesses());
+                  else if (Name == "clumsy-spirv-private-choices") FPM.addPass(SelectedAccesses(true));
                   else if (Name == "clumsy-spirv-packet-copies") FPM.addPass(PacketCopies());
                   else if (Name == "clumsy-spirv-private-storage") FPM.addPass(PrivateStorage());
                   else if (Name == "clumsy-spirv-packed-vectors") FPM.addPass(PackedVectors());
@@ -3671,6 +3904,7 @@ extern "C" LLVM_ATTRIBUTE_WEAK PassPluginLibraryInfo llvmGetPassPluginInfo() {
                   else if (Name == "clumsy-spirv-bit-scans") FPM.addPass(BitScans());
                   else if (Name == "clumsy-spirv-narrow-integers") FPM.addPass(NarrowIntegers());
                   else if (Name == "clumsy-spirv-float-extrema") FPM.addPass(FloatExtrema());
+                  else if (Name == "clumsy-spirv-copysign") FPM.addPass(FloatCopysign());
                   else if (Name == "clumsy-spirv-float-rounding") FPM.addPass(FloatRounding());
                   else if (auto Native = nativeOf(Name, "clumsy-spirv-multiply-high"))
                     FPM.addPass(MultiplyHigh(*Native));

@@ -37,7 +37,7 @@ use clumsy_compute::{
     },
 };
 
-#[clumsy_compute::kernel(launch=stats_plan)]
+#[clumsy_compute::kernel(launch=stats_plan, shader_workgroup=[32,1,1])]
 /// # Safety
 /// See stats's disjoint row-statistics contract, with BF16 source and F32 output.
 pub unsafe fn clumsy_rmsnorm_stats_bf16(a: NormStatsArgs<f32, BF16>) {
@@ -47,7 +47,7 @@ pub unsafe fn clumsy_rmsnorm_stats_bf16(a: NormStatsArgs<f32, BF16>) {
 /// Dense inputs; stats is `[rows, 2]`, projection is `[rows]` and output is
 /// `[rows, cols]`. The projection pointer is read only by the input finalizer.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Args<G, O = f32> {
     pub source: Global<BF16>,
     pub weight: Global<BF16>,
@@ -95,10 +95,14 @@ where
     O: MemoryValue,
     f32: CastImpl<O>,
 {
+    let cols = a.cols as usize;
+    if cols == 0 {
+        return;
+    }
     RawTensor::new(a.output, Contiguous::new((a.rows * a.cols) as usize)).generate(
         #[inline(always)]
         |at| {
-            let row = at / a.cols as usize;
+            let row = at / cols;
             let x = a.source.get(at).to_f32();
             let g = a.grad.get(at).conv::<f32>();
             let inverse = a.stats.get(2 * row + 1);
@@ -113,7 +117,7 @@ where
             if PHASE == 0 {
                 return weight_term::<G>(x, g, inverse).conv::<O>();
             }
-            let w = a.weight.get(at % a.cols as usize).to_f32();
+            let w = a.weight.get(at % cols).to_f32();
             let scaled = round(g * w);
             if PHASE == 1 {
                 return (scaled * x).conv::<O>();

@@ -25,7 +25,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct BicubicArgs<T, C> {
     pub source: Global<T>,
     pub output: Global<T, ReadWrite>,
@@ -120,7 +120,7 @@ where
 }
 
 /// # Safety
-/// The output dimensions multiply to len and all offsets/indices fit usize.
+/// Axis is spatial (2 or 3), the output dimensions multiply to len and all offsets/indices fit usize.
 /// Offsets contain dims[axis]+1 monotone values, delimiting initialized indices
 /// and coefficients. Every selected index addresses the corresponding source
 /// axis; other dimensions agree with source. Actual source strides include no
@@ -131,7 +131,7 @@ where
 /// owners and access guards through submission/completion as Memory requires.
 #[inline(always)]
 pub unsafe fn axis<T: BicubicValue>(args: &impl BicubicArgsView<T, T::Coefficient>) {
-    if args.len() == 0 {
+    if args.len() == 0 || !(2..=3).contains(&args.axis()) {
         return;
     }
     let dims = args.dims();

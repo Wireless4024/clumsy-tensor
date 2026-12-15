@@ -22,7 +22,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Pool2dArgs<T> {
     pub source: Global<T>,
     pub output: Global<T, ReadWrite>,
@@ -148,10 +148,14 @@ pub unsafe fn map<T: PoolValue, const MAXIMUM: bool>(args: &impl Pool2dArgsView<
     }
     let size = args.output_size();
     let dense = Dense4::new_unchecked([args.channels() as usize, size[0] as usize, size[1] as usize]);
-    let k = args.kernel();
+    // Each loop has at least one iteration at the target's index width,
+    // not merely a nonzero product in the 64-bit packet.
+    let k = args
+        .kernel()
+        .map(|n| core::num::NonZeroUsize::new_unchecked(n as usize).get());
     let stride = args.stride();
     let ss = Strides4::new(args.source_strides().map(|s| s as usize));
-    let count = core::num::NonZeroU64::new_unchecked(k[0] * k[1]).get();
+    let count = core::num::NonZeroU64::new_unchecked(k[0] as u64 * k[1] as u64).get();
     let out = RawTensor::new(args.output(), Contiguous::new(args.len() as usize));
     out.generate(
         #[inline(always)]
@@ -160,8 +164,8 @@ pub unsafe fn map<T: PoolValue, const MAXIMUM: bool>(args: &impl Pool2dArgsView<
             let base = ss.offset([batch, channel, y * stride[0] as usize, x * stride[1] as usize]);
             let mut sum = T::zero();
             let mut maximum = None;
-            for ky in 0..k[0] as usize {
-                for kx in 0..k[1] as usize {
+            for ky in 0..k[0] {
+                for kx in 0..k[1] {
                     let value = args.source().get(base + ss.offset([0, 0, ky, kx]));
                     if MAXIMUM {
                         maximum = Some(match maximum {

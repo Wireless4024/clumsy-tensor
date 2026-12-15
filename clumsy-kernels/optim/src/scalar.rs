@@ -111,7 +111,7 @@ impl AdamWConfig<f32> {
 
 /// By-value kernel coefficients. Safe host bindings use AdamWConfig::prepare.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, clumsy_compute::ShaderArg)]
 pub struct AdamWCoefficients {
     pub beta1: f32,
     pub beta2: f32,

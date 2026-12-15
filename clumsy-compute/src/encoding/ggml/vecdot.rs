@@ -361,8 +361,9 @@ fn q2_k_block_cancellation_preserves_prior_sum() {
 
 #[inline(always)]
 pub(super) fn even_signs(index: u32) -> u8 {
-    let low = (index & 127) as u8;
-    low | ((low.count_ones() as u8 & 1) << 7)
+    // Keep the population count word-sized; shaders have no byte popcount.
+    let low = index & 127;
+    (low | ((low.count_ones() & 1) << 7)) as u8
 }
 #[inline(always)]
 pub(super) fn sign4_nonzero(word: u32, bits: u8) -> u32 {

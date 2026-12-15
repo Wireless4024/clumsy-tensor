@@ -14,7 +14,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct PrepareArgs {
     pub output: Global<BF16>,
     /// Dense BF16 when grad_is_f32 is zero; dense F32 when it is one.
@@ -45,7 +45,7 @@ fn plan(a: &PrepareArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     LaunchPlan::subgroups(work, 256 / context.gpu.lanes()?.get(), work, 0, context)
 }
 
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]
 /// Compute one F32 delta per row and initialize the complete dQ accumulator.
 ///
 /// # Safety
@@ -54,8 +54,9 @@ fn plan(a: &PrepareArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
 /// elements and dq covers dq_elements F32 elements; neither needs prior initialization.
 /// F32 dO requires dq_elements == rows*dim; BF16 permits independent padded scratch.
 /// Both writable outputs are disjoint from each other and all inputs. Extents
-/// and offset products fit usize. BF16 uses 256 native work items, F32 the row plan;
-/// all native lanes participate, with other block axes one. The main backward
+/// and offset products fit usize. CUDA/HIP use 256 work items for BF16, the row
+/// plan for F32. Shaders use a single logical subgroup for both. All lanes
+/// participate, with other block axes one. The main backward
 /// launch follows this preparation on every invocation, including graph replay.
 pub unsafe fn clumsy_attention_backward_prepare(a: PrepareArgs) {
     unsafe {
@@ -74,7 +75,7 @@ pub unsafe fn clumsy_attention_backward_prepare(a: PrepareArgs) {
 #[inline(always)]
 unsafe fn load_eight(source: Global<BF16>, count: usize) -> [BF16; 8] {
     unsafe {
-        if count >= 8 && (source.as_ptr() as usize).is_multiple_of(16) {
+        if !cfg!(clumsy_spirv) && count >= 8 && (source.as_ptr() as usize).is_multiple_of(16) {
             source.load::<[BF16; 8]>()
         } else {
             core::array::from_fn(
@@ -87,7 +88,10 @@ unsafe fn load_eight(source: Global<BF16>, count: usize) -> [BF16; 8] {
 
 #[inline(always)]
 unsafe fn bf16_grad<const D: usize, const T: u32, const M: usize>(a: PrepareArgs) {
-    const W: usize = 256 / DEFAULT_LANES;
+    // Only the number of rows per pass changes. Each dot still belongs to
+    // the same group of T lanes, with the same loads and reduction order.
+    const THREADS: usize = if cfg!(clumsy_spirv) { 32 } else { 256 };
+    const W: usize = THREADS / DEFAULT_LANES;
     let rows = a.rows as usize;
     let dim = a.dim as usize;
     let grad = a.grad.cast::<BF16>();
@@ -100,12 +104,12 @@ unsafe fn bf16_grad<const D: usize, const T: u32, const M: usize>(a: PrepareArgs
                 #[inline(always)]
                 |subgroup, _| {
                     #[cfg_attr(any(clumsy_cuda, clumsy_hip), rustc_unroll(full))]
-                    for m in 0..M / (256 / T as usize) {
+                    for m in 0..M / (THREADS / T as usize) {
                         let partial = SubgroupValue::<f32>::from_fn(
                             #[inline(always)]
                             |lane| {
                                 let local_id = subgroup as usize * DEFAULT_LANES + lane as usize;
-                                let row = first + local_id / T as usize + m * (256 / T as usize);
+                                let row = first + local_id / T as usize + m * (THREADS / T as usize);
                                 let mut sum = 0f32;
                                 #[cfg_attr(any(clumsy_cuda, clumsy_hip), rustc_unroll(full))]
                                 for page in 0..D / (T as usize * 8) {
@@ -145,7 +149,7 @@ unsafe fn bf16_grad<const D: usize, const T: u32, const M: usize>(a: PrepareArgs
                             #[inline(always)]
                             |lane, value| {
                                 let local_id = subgroup as usize * DEFAULT_LANES + lane as usize;
-                                let row = first + local_id / T as usize + m * (256 / T as usize);
+                                let row = first + local_id / T as usize + m * (THREADS / T as usize);
                                 if row < rows && local_id.is_multiple_of(T as usize) {
                                     a.delta.set(row, value);
                                 }
@@ -157,11 +161,12 @@ unsafe fn bf16_grad<const D: usize, const T: u32, const M: usize>(a: PrepareArgs
                         |lane, _| {
                             let local_id = subgroup as usize * DEFAULT_LANES + lane as usize;
                             #[cfg_attr(any(clumsy_cuda, clumsy_hip), rustc_unroll(full))]
-                            for chunk in 0..M * D / (256 * 4) {
-                                let index = block * M * D + (local_id + chunk * 256) * 4;
+                            for chunk in 0..M * D / (THREADS * 4) {
+                                let index = block * M * D + (local_id + chunk * THREADS) * 4;
                                 if index < a.dq_elements as usize {
                                     let target = a.dq.offset_elements(index);
-                                    if index + 4 <= a.dq_elements as usize
+                                    if !cfg!(clumsy_spirv)
+                                        && index + 4 <= a.dq_elements as usize
                                         && (target.as_ptr() as usize).is_multiple_of(16)
                                     {
                                         target.store([0f32; 4]);

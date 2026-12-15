@@ -1,9 +1,6 @@
 //! One-pass fallible conversion into fully initialized values and status bytes.
 //! Status 0 succeeds; 1 is nonfinite input; 2 is leading-component overflow.
-use crate::arguments::{
-    CopyLayout,
-    Kernel,
-};
+use crate::arguments::Kernel;
 #[cfg(clumsy_host)]
 use clumsy_compute::launch::LaunchContext;
 use clumsy_compute::{
@@ -88,7 +85,7 @@ where
     if args.layout.rank() == 0 {
         generate(args, Contiguous::new(len), zero);
     } else {
-        let [dims, strides] = args.layout.axes(len);
+        let [dims, strides] = args.layout.external_planes();
         generate(args, (len, dims, strides), zero);
     }
 }

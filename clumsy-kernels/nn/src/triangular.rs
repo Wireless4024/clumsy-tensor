@@ -26,7 +26,7 @@ const MAX_LOCAL_ROWS: usize = MATRIX_BYTES / (TILE * core::mem::size_of::<f32>()
 /// Dense row-major A `[batches,rows,rows]`, B/output `[batches,rows,cols]`.
 /// Only the strictly lower triangle of A is read; its diagonal is implicitly one.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct SolveLowerUnitArgs {
     pub a: Global<f32>,
     pub b: Global<f32>,
@@ -93,9 +93,10 @@ fn plan(
 /// 256 work items/eight columns or 128 work items/32 columns per workgroup. Shared memory
 /// covers `rows * (columns + 8)` F32 values. Larger systems use
 /// independent per-lane columns and do not require shared memory.
-#[clumsy_compute::kernel(launch=plan,shader_exclude="packet-dependent worker bands and scratch have no shader launch adapter")]
+/// Shaders use the fine workgroup and reserve its maximum 16 KiB statically.
+#[clumsy_compute::kernel(launch=plan, shader_workgroup=[FINE_WORKGROUP_SIZE as u32,1,1])]
 pub unsafe fn clumsy_solve_lower_unit_f32(args: SolveLowerUnitArgs) {
-    if args.batches == 0 || args.rows == 0 || args.cols == 0 {
+    if args.batches == 0 || args.rows == 0 || args.cols as usize == 0 {
         return;
     }
     if args.rows > MAX_LOCAL_ROWS as u64 {
@@ -117,9 +118,11 @@ unsafe fn solve_band<const WORKGROUP_SIZE: usize, const COLUMNS: usize>(args: So
     let jobs = args.batches as usize * column_tiles;
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     let rhs = LaunchShared::<f32>::first(rows * (COLUMNS + TILE)).view();
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_spirv)]
+    clumsy_compute::shared_memory!(rhs: [f32; MAX_LOCAL_ROWS * (FINE_COLUMNS + TILE)]);
+    #[cfg(clumsy_host)]
     let mut storage = clumsy_compute::memory::CpuScratch::<f32, { MAX_LOCAL_ROWS * (WIDE_COLUMNS + TILE) }>::uninit();
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_host)]
     let rhs = storage.view_mut();
     let matrix_tile = rhs.offset_elements(rows * COLUMNS);
     let mut workers = Workgroup::<(), WORKGROUP_SIZE>::new(());

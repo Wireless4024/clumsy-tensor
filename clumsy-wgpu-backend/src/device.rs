@@ -333,10 +333,8 @@ fn instance() -> &'static wgpu::Instance {
     })
 }
 
-/// Published shader entries are one-dimensional and their build profile permits
-/// at most 1024 invocations. Request that width only where both adapter limits
-/// allow it; narrower devices keep their supported entries. Unrelated limits
-/// retain their defaults and do not acquire optional feature requirements.
+/// Request the adapter's workgroup storage and up to the maximum exported
+/// width. A smaller grant still admits smaller shaders.
 fn requested_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     let width = adapter
         .max_compute_workgroup_size_x
@@ -345,6 +343,7 @@ fn requested_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
         max_compute_workgroup_size_x: width,
         max_compute_invocations_per_workgroup: width,
+        max_compute_workgroup_storage_size: adapter.max_compute_workgroup_storage_size,
         ..Default::default()
     }
 }
@@ -415,6 +414,7 @@ impl Device {
         .context("open WGPU device")?;
         let grants = Grants {
             features: raw.features(),
+            workgroup_bytes: raw.limits().max_compute_workgroup_storage_size,
             float_controls,
             subgroups,
         };
@@ -633,6 +633,19 @@ mod tests {
     const ORDER_CHECK_OPERATIONS: u32 = 0b1_1001;
     /// The `SignedZeroInfNanPreserve` execution mode for 32-bit floats.
     const NAN_PRESERVED_F32: [u32; 2] = [4461, 32];
+
+    #[test]
+    fn workgroup_storage_follows_the_adapter() {
+        for kib in [16, 24, 32, 48, 96] {
+            let adapter = wgpu::Limits {
+                max_compute_workgroup_storage_size: kib * 1024,
+                ..Default::default()
+            };
+            let limits = requested_limits(&adapter);
+            assert!(limits.check_limits(&adapter));
+            assert_eq!(limits.max_compute_workgroup_storage_size, kib * 1024);
+        }
+    }
 
     #[test]
     fn workgroup_limits_negotiate_supported_shader_widths() {
@@ -935,6 +948,7 @@ mod tests {
                 grants,
                 Grants {
                     features: wgpu::Features::PASSTHROUGH_SHADERS,
+                    workgroup_bytes: grants.workgroup_bytes,
                     float_controls: FloatControls::default(),
                     subgroups: Subgroups::default(),
                 }

@@ -56,6 +56,29 @@ pub struct Row {
     cols: usize,
 }
 
+// A zero stride in storage can make the logical extent as large as usize::MAX.
+// Check the remaining distance before stepping past the last striped element.
+#[inline(always)]
+fn stripe(mut at: usize, end: usize, step: usize, mut visit: impl FnMut(usize)) {
+    while at < end {
+        visit(at);
+        if end - at <= step {
+            break;
+        }
+        at += step;
+    }
+}
+
+#[test]
+fn stripe_stops_before_the_next_lane_step_wraps() {
+    let mut visits = 0;
+    stripe(usize::MAX - DEFAULT_LANES - 1, usize::MAX, DEFAULT_LANES, |at| {
+        assert!(at >= usize::MAX - DEFAULT_LANES - 1);
+        visits += 1;
+    });
+    assert_eq!(visits, 2);
+}
+
 /// Visit disjoint rows, one subgroup per row; on CPU visit every row once.
 /// Prepare the row callback once per GPU work item with an assigned row, or once
 /// per nonempty CPU invocation. Invariant loads belong in prepare; workers with
@@ -70,9 +93,9 @@ pub struct Row {
 #[inline(always)]
 pub unsafe fn each_row<B: FnMut(usize, Row)>(rows: usize, cols: usize, prepare: impl FnOnce() -> B) {
     #[cfg(clumsy_spirv)]
-    let (mut index, stride) = shader_rows();
+    let (index, stride) = shader_rows();
     #[cfg(not(clumsy_spirv))]
-    let (mut index, stride) = if cfg!(any(clumsy_cuda, clumsy_hip)) {
+    let (index, stride) = if cfg!(any(clumsy_cuda, clumsy_hip)) {
         (
             execution::global_id_x() / DEFAULT_LANES,
             execution::global_size_x() / DEFAULT_LANES,
@@ -84,10 +107,7 @@ pub unsafe fn each_row<B: FnMut(usize, Row)>(rows: usize, cols: usize, prepare: 
         return;
     }
     let mut body = prepare();
-    while index < rows {
-        body(index, Row { cols });
-        index += stride;
-    }
+    stripe(index, rows, stride, |index| body(index, Row { cols }));
 }
 
 #[cfg(clumsy_spirv)]
@@ -155,11 +175,9 @@ impl Row {
             #[inline(always)]
             |context, lane| {
                 let mut result = identity;
-                let mut col = lane as usize;
-                while col < self.cols {
+                stripe(lane as usize, self.cols, DEFAULT_LANES, |col| {
                     result = accumulate(result, col, context);
-                    col += DEFAULT_LANES;
-                }
+                });
                 result
             },
         )
@@ -229,11 +247,7 @@ impl Row {
         context.for_each(
             #[inline(always)]
             |lane, context| {
-                let mut col = lane as usize;
-                while col < self.cols {
-                    element(col, context);
-                    col += DEFAULT_LANES;
-                }
+                stripe(lane as usize, self.cols, DEFAULT_LANES, |col| element(col, context));
             },
         );
     }

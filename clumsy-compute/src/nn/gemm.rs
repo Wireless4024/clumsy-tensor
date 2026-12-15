@@ -74,3 +74,6 @@ pub mod mma;
 pub mod overlap;
 pub mod reference;
 pub mod splitk;
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests;

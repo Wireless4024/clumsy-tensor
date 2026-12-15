@@ -22,6 +22,15 @@ pub const BM: usize = 64;
 pub const BN: usize = 128;
 pub const BK: usize = 16;
 pub const WORKGROUP_SIZE: usize = 256;
+/// K panel for the compiled storage profile. Double-width shader storage uses
+/// half the panel to keep the 64x128 tile below the portable 16 KiB shared cap.
+pub const fn panel_k<T>() -> usize {
+    if cfg!(clumsy_spirv) && core::mem::size_of::<T>() == 8 {
+        8
+    } else {
+        BK
+    }
+}
 // Transpose A while staging, keeping each four-row register group aligned.
 // Padding follows storage width; arithmetic/register width is separate.
 pub const fn a_stride<T>() -> usize {
@@ -32,7 +41,7 @@ pub const fn a_stride<T>() -> usize {
     }
 }
 pub const fn shared_elements<T>() -> usize {
-    BK * a_stride::<T>() + BK * BN
+    panel_k::<T>() * (a_stride::<T>() + BN)
 }
 
 /// Storage-specific transfers for one four-column register fragment.
@@ -131,8 +140,30 @@ pub unsafe fn run<M: AluMath, S: Memory<M::Storage, Access = ReadWrite>, const B
 ) where
     M::Storage: TileStorage,
 {
+    if panel_k::<M::Storage>() == 8 {
+        unsafe { run_panel::<M, S, BT, 8>(args, scratch) };
+    } else {
+        unsafe { run_panel::<M, S, BT, BK>(args, scratch) };
+    }
+}
+
+// Same contract as run, with PANEL * (a_stride::<Storage>() + BN) scratch
+// elements. Kept private to GEMM so CPU checks can exercise the shader panel.
+#[inline(always)]
+pub(super) unsafe fn run_panel<
+    M: AluMath,
+    S: Memory<M::Storage, Access = ReadWrite>,
+    const BT: bool,
+    const PANEL: usize,
+>(
+    args: &impl Dense<M::Storage, Dim = u64>,
+    scratch: S,
+) where
+    M::Storage: TileStorage,
+{
     const {
-        assert!((BM * BK).is_multiple_of(WORKGROUP_SIZE * 4) && (BK * BN).is_multiple_of(WORKGROUP_SIZE * 4));
+        assert!(PANEL == 8 || PANEL == 16);
+        assert!(PANEL.is_multiple_of(4) && (PANEL * BN).is_multiple_of(WORKGROUP_SIZE * 4));
     }
     let (m, n, k) = (args.m() as usize, args.n() as usize, args.k() as usize);
     // The memory view owns alignment knowledge, including pointerless adapters.
@@ -141,7 +172,7 @@ pub unsafe fn run<M: AluMath, S: Memory<M::Storage, Access = ReadWrite>, const B
     let packed_a = k % 4 == 0 && args.lhs().is_aligned_by(alignment);
     let packed_b = (if BT { k } else { n }) % 4 == 0 && args.rhs().is_aligned_by(alignment);
     let a_stride = a_stride::<M::Storage>();
-    let b_start = BK * a_stride;
+    let b_start = PANEL * a_stride;
     let tiles_n = n.div_ceil(BN);
     let total = m.div_ceil(BM) * tiles_n;
     let mut tile = execution::workgroup_id_x() as usize;
@@ -173,10 +204,9 @@ pub unsafe fn run<M: AluMath, S: Memory<M::Storage, Access = ReadWrite>, const B
                 |work_item, _| {
                     let local_id = work_item.index as usize;
                     if packed_a {
-                        for chunk in 0..BM * BK / (WORKGROUP_SIZE * 4) {
-                            let pos = local_id * 4 + chunk * WORKGROUP_SIZE * 4;
-                            let r = row + pos / BK;
-                            let p = panel + pos % BK;
+                        for pos in (local_id * 4..BM * PANEL).step_by(WORKGROUP_SIZE * 4) {
+                            let r = row + pos / PANEL;
+                            let p = panel + pos % PANEL;
                             let values = if r < m && p < k {
                                 M::Storage::load_columns(args.lhs().offset_elements(r * k + p))
                             } else {
@@ -184,34 +214,34 @@ pub unsafe fn run<M: AluMath, S: Memory<M::Storage, Access = ReadWrite>, const B
                             };
                             #[allow(clippy::needless_range_loop, reason = "explicit vector-to-transposed-tile mapping")]
                             for j in 0..4 {
-                                scratch.set((pos % BK + j) * a_stride + pos / BK, values[j]);
+                                scratch.set((pos % PANEL + j) * a_stride + pos / PANEL, values[j]);
                             }
                         }
                     } else {
-                        for pos in (local_id..BM * BK).step_by(WORKGROUP_SIZE) {
-                            let r = row + pos / BK;
-                            let p = panel + pos % BK;
+                        for pos in (local_id..BM * PANEL).step_by(WORKGROUP_SIZE) {
+                            let r = row + pos / PANEL;
+                            let p = panel + pos % PANEL;
                             let value = if r < m && p < k {
                                 args.lhs().get(r * k + p)
                             } else {
                                 M::Storage::ZERO
                             };
-                            scratch.set(pos % BK * a_stride + pos / BK, value);
+                            scratch.set(pos % PANEL * a_stride + pos / PANEL, value);
                         }
                     }
                     if BT && packed_b {
                         // Read four adjacent K values from physical B[N,K].
                         // The register loop always sees the same B[K,N] panel.
-                        for chunk in 0..BK * BN / (WORKGROUP_SIZE * 4) {
+                        for chunk in 0..PANEL * BN / (WORKGROUP_SIZE * 4) {
                             let pos = local_id * 4 + chunk * WORKGROUP_SIZE * 4;
-                            let p = panel + pos % BK;
-                            let c = col + pos / BK;
+                            let p = panel + pos % PANEL;
+                            let c = col + pos / PANEL;
                             let values = if c < n && p < k {
                                 M::Storage::load_columns(args.rhs().offset_elements(c * k + p))
                             } else {
                                 [M::Storage::ZERO; 4]
                             };
-                            let base = b_start + pos % BK * BN + pos / BK;
+                            let base = b_start + pos % PANEL * BN + pos / PANEL;
                             // Constant packet lanes avoid addressable operand arrays.
                             scratch.set(base, values[0]);
                             scratch.set(base + BN, values[1]);
@@ -219,7 +249,7 @@ pub unsafe fn run<M: AluMath, S: Memory<M::Storage, Access = ReadWrite>, const B
                             scratch.set(base + 3 * BN, values[3]);
                         }
                     } else if packed_b {
-                        for chunk in 0..BK * BN / (WORKGROUP_SIZE * 4) {
+                        for chunk in 0..PANEL * BN / (WORKGROUP_SIZE * 4) {
                             let pos = local_id * 4 + chunk * WORKGROUP_SIZE * 4;
                             let p = panel + pos / BN;
                             let c = col + pos % BN;
@@ -231,8 +261,12 @@ pub unsafe fn run<M: AluMath, S: Memory<M::Storage, Access = ReadWrite>, const B
                             M::Storage::store_columns(scratch.offset_elements(b_start + pos), values);
                         }
                     } else {
-                        for pos in (local_id..BK * BN).step_by(WORKGROUP_SIZE) {
-                            let (dk, dc) = if BT { (pos % BK, pos / BK) } else { (pos / BN, pos % BN) };
+                        for pos in (local_id..PANEL * BN).step_by(WORKGROUP_SIZE) {
+                            let (dk, dc) = if BT {
+                                (pos % PANEL, pos / PANEL)
+                            } else {
+                                (pos / BN, pos % BN)
+                            };
                             let p = panel + dk;
                             let c = col + dc;
                             let value = if p < k && c < n {
@@ -251,12 +285,12 @@ pub unsafe fn run<M: AluMath, S: Memory<M::Storage, Access = ReadWrite>, const B
                 |work_item, state| {
                     let local_r = (work_item.x / 32 * 8) as usize;
                     let local_c = (work_item.x % 32 * 4) as usize;
-                    let valid = BK.min(k - panel);
+                    let valid = PANEL.min(k - panel);
                     macro_rules! step {
                         ($p:expr) => {{
                             // Retain the panel range as an optional compiler hint;
                             // scratch access remains covered by the unsafe tile contract.
-                            let p = crate::memory::bounded($p, BK);
+                            let p = crate::memory::bounded($p, PANEL);
                             let lo = M::Storage::load_columns(scratch.offset_elements(p * a_stride + local_r));
                             let hi = M::Storage::load_columns(scratch.offset_elements(p * a_stride + local_r + 4));
                             let a0 = M::splat(lo[0]);
@@ -309,7 +343,7 @@ pub unsafe fn run<M: AluMath, S: Memory<M::Storage, Access = ReadWrite>, const B
                 },
             );
             crate::workgroup::shared_barrier();
-            panel += BK;
+            panel += PANEL;
         }
         workgroup.phase::<WORKGROUP_SIZE>(
             #[inline(always)]

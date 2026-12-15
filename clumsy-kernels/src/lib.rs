@@ -181,6 +181,8 @@ pub struct ShaderEntry {
 pub struct ShaderRecord {
     /// SPIR-V version, major then minor.
     pub version: [u8; 2],
+    /// Required workgroup storage, with each variable rounded up to 16 bytes.
+    pub workgroup_bytes: u32,
     /// `OpCapability` enumerants other than `Shader`, ascending.
     pub capabilities: &'static [u32],
     /// `OpExtension` names, ascending.
@@ -362,10 +364,11 @@ impl Variant {
     /// declares, whose `main` has the entry's workgroup width, decodes its
     /// packet as `clumsy_compute::shader_arg` documents and writes only the
     /// views flagged writable. The archive holds a member for each record of
-    /// each entry, and a record's `version`, `capabilities`, `extensions` and
-    /// `modes` list everything its module declares: a provider hands the
-    /// SPIR-V to the driver without validating it, and decides from those
-    /// fields alone whether its device can run the record. A WGSL archive,
+    /// each entry. Each record must match its module's `version`, `capabilities`,
+    /// `extensions` and `modes`. Its `workgroup_bytes` must count all workgroup
+    /// variables, rounding each up to 16 bytes before adding them. The provider
+    /// trusts these requirements when selecting a record and passes the SPIR-V
+    /// to the driver without validating it. A WGSL archive,
     /// when attached, holds a member exactly for the entries whose `wgsl` is
     /// set, and each is that builder's translation of the entry's last
     /// record.

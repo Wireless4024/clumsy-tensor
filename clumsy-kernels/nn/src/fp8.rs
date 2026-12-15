@@ -234,13 +234,13 @@ pub trait Fp8MatmulKernel: MemoryValue {
 }
 macro_rules! entries {
     ($name:ident,$ty:ty) => {paste::paste! {
-        #[clumsy_compute::kernel(launch=plan)]
+        #[clumsy_compute::kernel(launch=plan, shader_exclude="scaled FP8 GEMM requires the FP8 matrix engine")]
         /// # Safety
         /// The packet satisfies map's complete encoded FP8 GEMM contract.
         pub unsafe fn [<clumsy_matmul_scaled_fp8_ $name _e4m3fn>](args: Fp8MatmulArgs<$ty>) {
             unsafe { map::<Fp8E4M3Engine, $ty>(&args) };
         }
-        #[clumsy_compute::kernel(launch=plan)]
+        #[clumsy_compute::kernel(launch=plan, shader_exclude="scaled FP8 GEMM requires the FP8 matrix engine")]
         /// # Safety
         /// The packet satisfies map's complete encoded FP8 GEMM contract.
         pub unsafe fn [<clumsy_matmul_scaled_fp8_ $name _e5m2>](args: Fp8MatmulArgs<$ty>) {

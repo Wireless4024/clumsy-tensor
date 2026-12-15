@@ -1,6 +1,6 @@
 use super::LaunchShared;
 
-/// The non-owning handle passed to a cooperative CPU, CUDA or HIP scratch callback.
+/// The non-owning handle passed to a cooperative scratch callback.
 #[cfg(any(clumsy_cuda, clumsy_hip))]
 pub type WorkgroupScratch<T> = super::SharedMemory<T>;
 #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
@@ -9,21 +9,31 @@ pub type WorkgroupScratch<T> = super::Global<T, super::ReadWrite>;
 impl<T> LaunchShared<T> {
     /// Use this launch-sized region for the duration of `body`. On CPU, the
     /// region has its own aligned stack backing, with capacity in elements of `T`.
+    /// Shaders support one fixed region starting at zero whose length equals
+    /// the capacity. The builder must be able to prove both at compile time.
     /// This does not initialize storage, complete copies or synchronize peers.
     ///
     /// # Safety
-    /// The launch must provide at least `self.end()` bytes. Access only the
+    /// CUDA/HIP must launch with at least `self.end()` bytes. Access only the
     /// region's elements, initialize before reading, and synchronize conflicting
     /// accesses. No handle may outlive the callback. Overlapping regions must
     /// not be opened independently: derive aliases from the same handle.
     #[inline(always)]
-    pub unsafe fn with_scratch<const CPU_CAP: usize>(&self, body: impl FnOnce(WorkgroupScratch<T>)) {
+    pub unsafe fn with_scratch<const CAP: usize>(&self, body: impl FnOnce(WorkgroupScratch<T>)) {
         #[cfg(any(clumsy_cuda, clumsy_hip))]
         body(unsafe { self.view() });
-        #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+        #[cfg(clumsy_spirv)]
         {
-            assert!(self.len() <= CPU_CAP, "launch region exceeds CPU scratch capacity");
-            let mut storage = super::CpuScratch::<T, CPU_CAP>::uninit();
+            if self.offset() != 0 || self.len() != CAP {
+                crate::spirv::unsupported_workgroup();
+            }
+            crate::shared_memory!(scratch: [T; CAP]);
+            body(scratch);
+        }
+        #[cfg(clumsy_host)]
+        {
+            assert!(self.len() <= CAP, "launch region exceeds CPU scratch capacity");
+            let mut storage = super::CpuScratch::<T, CAP>::uninit();
             body(storage.view_mut());
         }
     }

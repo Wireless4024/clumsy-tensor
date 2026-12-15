@@ -44,7 +44,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct ProductArgs {
     pub lhs: Global<u8>,
     pub rhs: Global<u8>,
@@ -752,7 +752,7 @@ impl PackedProduct {
     }
 }
 
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]
 /// # Safety
 /// Full subgroups and valid rows of the indicated activation dtype; aligned disjoint scratch sized by `PackedProduct`.
 pub unsafe fn clumsy_ggml_pack_vector(a: ProductArgs) {
@@ -767,9 +767,10 @@ pub unsafe fn clumsy_ggml_pack_vector(a: ProductArgs) {
     }
 }
 
-#[clumsy_compute::kernel(launch=plan_vector_rows,shader_exclude="row packing requires a multidimensional grid")]
+#[clumsy_compute::kernel(launch=plan_vector_rows, shader_workgroup=[32,1,1])]
 /// # Safety
-/// Unbatched contiguous F32 rows and disjoint vector scratch with the grid from `plan_vector_rows`.
+/// Unbatched contiguous F32 rows and disjoint vector scratch. CUDA/HIP use the
+/// grid from `plan_vector_rows`; shaders use a one-dimensional grid of logical32s.
 pub unsafe fn clumsy_ggml_pack_vector_rows(a: ProductArgs) {
     unsafe {
         ggml::pack_vector_rows(
@@ -784,7 +785,7 @@ pub unsafe fn clumsy_ggml_pack_vector_rows(a: ProductArgs) {
 
 macro_rules! matrix_pack {
     ($entry:ident, $scales:ident) => {
-        #[clumsy_compute::kernel(launch=plan)]
+        #[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]
         /// # Safety
         /// Full subgroups, initialized inputs and disjoint matrix scratch as sized by `PackedProduct`.
         pub unsafe fn $entry(a: ProductArgs) {
@@ -807,7 +808,7 @@ matrix_pack!(clumsy_ggml_pack_d2s6, D2s6);
 macro_rules! tiled_product {
     ($entry:ident, $weight:ty, $rows:literal, $tokens:literal, $pack:ident, $split:literal, $stream_k:literal, $plan:path) => {
         #[clumsy_compute::kernel(launch = $plan, max_threads = ggml::MMQ_WORKGROUP_SIZE, min_blocks = 2,
-            shader_exclude = "tiled products require launch-owned workgroup scratch and geometry")]
+            shader_workgroup = [ggml::MMQ_WORKGROUP_SIZE as u32, 1, 1])]
         #[doc = concat!("Uses the `", stringify!($pack), "` activation pack.")]
         /// # Safety
         /// Requires complete blocks of the named weight format, its finished pack,
@@ -815,19 +816,16 @@ macro_rules! tiled_product {
         /// for this part count as sized and bound by `PackedProduct`.
         pub unsafe fn $entry(a: ProductArgs) {
             type Packed = Global<u32, ReadWrite>;
-            #[cfg(any(clumsy_cuda, clumsy_hip))]
-            type Scratch = clumsy_compute::memory::SharedMemory<u32>;
-            #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-            type Scratch = Global<u32, ReadWrite>;
+            type Scratch = clumsy_compute::memory::WorkgroupScratch<u32>;
             use ggml::tiled::weight::{GroupScale, MmqWeight};
             const { assert!(matches!(<<$weight as MmqWeight>::Scale as GroupScale>::ACTIVATION, Scales::$pack)); }
             const COLS: usize = ggml::tiled::token_tiles($rows, $tokens);
             const WORDS: usize = ggml::tiled::tile_words::<$weight, $tokens, COLS, Packed, Scratch>();
-            #[cfg(any(clumsy_cuda, clumsy_hip))]
+            #[cfg(clumsy_device)]
             clumsy_compute::shared_memory!(tile: [u32; WORDS]);
-            #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+            #[cfg(clumsy_host)]
             let mut space = clumsy_compute::memory::CpuScratch::<u32, WORDS>::uninit();
-            #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+            #[cfg(clumsy_host)]
             let tile = space.view_mut();
             let packed: Packed = a.packed().cast();
             let tile: Scratch = tile;
@@ -869,8 +867,7 @@ macro_rules! matrix_tile_entries {
 }
 // The same format list emits device entry points and the host selection table.
 // With eight subgroups and 64 rows, HIP's 16-column MMA tile requires 32 tokens;
-// 64×16 is emitted only for CPU/CUDA, preserving the common 256-work-item workgroup.
-// A bracketed token count adds a whole-K 64-row tile for CPU/CUDA.
+// 64×16 and the bracketed whole-K tiles are emitted only on non-HIP targets.
 macro_rules! matrix_products {
     (wide { $($wide:ident: $wp:ident $([$wt:literal])?),+ }, compact { $($compact:ident: $cp:ident $([$ct:literal])?),+ }) => {
         $(
@@ -970,14 +967,21 @@ macro_rules! stream_finish {
                 launch = plan_stream_finish::<$rows, $tokens, $k>,
                 admit = admit_stream::<$rows, $tokens, $k>,
                 max_threads = 256,
+                shader_workgroup = [256, 1, 1],
             )]
             /// # Safety
             /// `lhs` holds two completed F32 tile slots per worker from the matching
             /// geometry and schedule; `output` is its disjoint final destination.
             pub unsafe fn [<clumsy_ggml_stream $k _ $tag _finish>](a: ProductArgs) {
                 let (m, n) = (a.m() as u32, a.n() as u32);
-                let tiles = m.div_ceil($tokens) * n.div_ceil($rows) * (a.len() / a.m() / a.n()) as u32;
-                let schedule = ggml::tiled::StreamK::new(tiles, a.k() as usize, a.parts(), $k).unwrap();
+                if m == 0 || n == 0 {
+                    return;
+                }
+                let batches = a.len() / u64::from(m) / u64::from(n);
+                let tiles = m.div_ceil($tokens) * n.div_ceil($rows) * batches as u32;
+                let Some(schedule) = ggml::tiled::StreamK::new(tiles, a.k() as usize, a.parts(), $k) else {
+                    return;
+                };
                 unsafe {
                     ggml::tiled::finish_stream::<$rows, $tokens>(
                         m, n, tiles, schedule, a.bf16() != 0, a.lhs().cast::<f32>(), a.output(),
@@ -1026,34 +1030,29 @@ pub unsafe fn clumsy_ggml_mmq_sum_parts(a: ProductArgs) {
     }
 }
 
-#[inline(always)]
-unsafe fn vector_kernel<B: VectorWeight, const M: usize, const W: usize, const R: usize>(a: &impl ProductArgsView) {
-    #[cfg(any(clumsy_cuda, clumsy_hip))]
-    let tmp = unsafe {
-        clumsy_compute::memory::LaunchShared::<f32>::first((W - 1) * M * R * clumsy_compute::subgroup::DEFAULT_LANES)
-            .view()
+macro_rules! vector_entry {
+    ($b:ident, $m:literal, $w:literal, $r:literal) => {
+        paste::paste! {
+            #[clumsy_compute::kernel(launch=plan, shader_workgroup=[$w * 32,1,1])]
+            /// # Safety
+            /// The packed operand, specialization, workgroup geometry and scratch must match `PackedProduct`.
+            pub unsafe fn [<clumsy_ggml_mmvq_ $b:lower _ $m x $r>](a: ProductArgs) {
+                const WORDS: usize = ($w - 1) * $m * $r * clumsy_compute::subgroup::DEFAULT_LANES;
+                let region = clumsy_compute::memory::LaunchShared::<f32>::first(WORDS);
+                unsafe {
+                    region.with_scratch::<WORDS>(
+                        #[inline(always)]
+                        |tmp| {
+                            ggml::mmvq::<encoding::$b, $m, $w, $r>(
+                                &operands(&a), a.bf16() != 0, a.packed().cast(), a.extent() as usize / 32, tmp,
+                            );
+                        },
+                    );
+                }
+            }
+        }
     };
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-    let mut space = core::mem::MaybeUninit::<[[[[f32; 32]; R]; M]; W]>::uninit();
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-    let tmp = Global::new_mut(space.as_mut_ptr().cast());
-    unsafe {
-        ggml::mmvq::<B, M, W, R>(
-            &operands(a),
-            a.bf16() != 0,
-            a.packed().cast(),
-            a.extent() as usize / 32,
-            tmp,
-        );
-    }
 }
-
-macro_rules! vector_entry {($b:ident,$m:literal,$w:literal,$r:literal)=>{paste::paste! {
-    #[clumsy_compute::kernel(launch=plan,shader_exclude="MMVQ requires launch-owned workgroup scratch and geometry")]
-    /// # Safety
-    /// The packed operand, specialization, workgroup geometry and scratch must match `PackedProduct`.
-    pub unsafe fn [<clumsy_ggml_mmvq_ $b:lower _ $m x $r>](a:ProductArgs) {unsafe {vector_kernel::<encoding::$b,$m,$w,$r>(&a);}}
-}};}
 macro_rules! vectors {($($b:ident=>$normal:literal),+)=>{paste::paste! {
     $(vector_entry!($b,1,4,$normal);vector_entry!($b,1,4,4);vector_entry!($b,2,4,2);vector_entry!($b,3,4,2);vector_entry!($b,4,4,2);
       vector_entry!($b,5,2,2);vector_entry!($b,6,2,2);vector_entry!($b,7,2,2);vector_entry!($b,8,2,2);)+

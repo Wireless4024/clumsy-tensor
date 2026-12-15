@@ -20,7 +20,7 @@ use crate::{
     },
 };
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct SplitKArgs {
     pub lhs: Global<f32>,
     pub rhs: Global<f32>,
@@ -32,7 +32,7 @@ pub struct SplitKArgs {
 }
 
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct SplitKReduceArgs {
     pub partial: Global<f32>,
     pub output: Global<f32, ReadWrite>,
@@ -79,11 +79,16 @@ pub unsafe fn partition_64x128<S: Memory<u32, Access = ReadWrite>, A: Memory<f32
 {
     let (m, n, k) = (args.m as usize, args.n as usize, args.k as usize);
     let split = args.partitions as usize;
-    let part_k = k / split;
-
-    let panels = Panels::new(args.lhs, args.rhs, n, k, b_stage, a_transpose);
     let tiles_n = n / BN;
     let tiles_per_part = m / BM * tiles_n;
+    if split == 0 || tiles_n == 0 || tiles_per_part == 0 {
+        return;
+    }
+    // Partitions own whole panels. Keep their origins in panel units until
+    // the sweep so the last element of a panel fits the index width.
+    let panels_per_part = k / split / BK;
+
+    let panels = Panels::new(args.lhs, args.rhs, n, k, b_stage, a_transpose);
     let total_tiles = tiles_per_part * split;
     let mut tile = execution::workgroup_id_x() as usize;
     while tile < total_tiles {
@@ -91,9 +96,9 @@ pub unsafe fn partition_64x128<S: Memory<u32, Access = ReadWrite>, A: Memory<f32
         let local_tile = tile % tiles_per_part;
         let row = local_tile / tiles_n * BM;
         let col = local_tile % tiles_n * BN;
-        let first_k = part * part_k;
+        let first_k = part * panels_per_part * BK;
         let partial = args.partial.offset_elements(part * m * n);
-        unsafe { panels.sweep::<false, true>(row, col, first_k, part_k / BK, partial) };
+        unsafe { panels.sweep::<false, true>(row, col, first_k, panels_per_part, partial) };
         tile += execution::num_workgroups_x() as usize;
     }
 }

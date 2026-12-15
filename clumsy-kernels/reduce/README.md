@@ -16,9 +16,9 @@ if there is an output to fill.
 
 The [sum planners](src/prepare.rs) select full or column schedules where the
 layout and device permit them. A full sum has two packets for one
-[fold](src/full_sum.rs): the native entries read a table of 64-bit axes, and
-the `_inline` entry carries up to six 32-bit axes in its packet, which is the
-form a [shader](../../docs/src/backends/spirv.md#reusing-arguments-and-byte-offsets) takes.
+[fold](src/full_sum.rs): the table form reads 64-bit axes, and the `_inline`
+entry carries up to six 32-bit axes in its packet. Both are available as
+[standalone shaders](../../docs/src/features/clumsy-kernels.md#reduction-shader-builds).
 `PreparedReduce::full_sum_inline_plan` returns no plan for a layout that
 packet cannot hold. The [extrema planner](src/prepare/extreme.rs)
 keeps logical argmin/argmax indices even when physical traversal changes.

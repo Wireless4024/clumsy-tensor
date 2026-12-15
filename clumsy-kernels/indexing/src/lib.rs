@@ -4,6 +4,8 @@
 //! Oversized/resource-limited scatter retains serial axis lanes.
 //! Additive paths use shared lists or serial lanes; large row-major floating
 //! scatter-add uses a base-copy phase followed by atomic addition on CPU/CUDA/HIP.
+//! SPIR-V binds the external axis planes as read-only storage. Updates use
+//! serial axis lanes, not cooperative scratch or phased floating-point atomics.
 #![no_std]
 #![cfg_attr(clumsy_cuda, feature(abi_ptx))]
 #![cfg_attr(clumsy_hip, feature(abi_gpu_kernel))]

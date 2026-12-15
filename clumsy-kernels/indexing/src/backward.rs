@@ -20,7 +20,7 @@ use clumsy_compute::{
     Contiguous,
     RawTensor,
     TypedKernel,
-    element::packet::Axes,
+    element::packet::BoundAxes,
     memory::{
         Global,
         Memory,
@@ -32,12 +32,12 @@ use clumsy_compute::{
 /// index strides, each rank words. Origins are included in the pointers. Modes:
 /// 0 = selection source, 1 = additive source, 2 = overwrite source, 3 = overwrite base.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct IndexBackwardArgs<I, T, O = T> {
     pub indices: Global<I>,
     pub gradient: Global<T>,
     pub output: Global<O, ReadWrite>,
-    pub axes: Axes<4, 0>,
+    pub axes: BoundAxes<4>,
     pub len: u64,
     pub axis: u64,
     pub index_count: u64,

@@ -833,6 +833,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn bound_axes_reserve_a_metadata_view_and_validate_the_complete_span() {
+        use crate::element::packet::BoundAxes;
+        #[repr(C)]
+        #[derive(clumsy_compute::ShaderArg)]
+        struct WithAxes {
+            input: Global<u8>,
+            axes: BoundAxes<4>,
+            output: Global<u32, ReadWrite>,
+        }
+        let packet = WithAxes {
+            input: Global::new(core::ptr::without_provenance(1)),
+            axes: BoundAxes::external(Global::new(core::ptr::without_provenance(16)), 3),
+            output: Global::new_mut(core::ptr::without_provenance_mut(4)),
+        };
+        assert_eq!(WithAxes::BINDINGS, 3);
+        let round_trip: WithAxes = decoded(&encoded(&packet)).unwrap();
+        assert!(round_trip.axes.is_indirect());
+        assert_eq!(round_trip.axes.rank(), 3);
+        assert_eq!(
+            unsafe { round_trip.axes.external_handle() }.as_ptr().addr(),
+            (1 << 32) | 16
+        );
+        assert_eq!(round_trip.output.as_ptr().addr(), (2 << 32) | 4);
+        let accepts = |offset, rank| {
+            let axes = BoundAxes::<4>::external(Global::new(core::ptr::without_provenance(offset)), rank);
+            decoded::<BoundAxes<4>>(&encoded(&axes)).is_some()
+        };
+        assert!(accepts(0, 0));
+        assert!(accepts((1 << 31) - 40, 1));
+        assert!(!accepts((1 << 31) - 32, 1));
+        assert!(!accepts(4, 1));
+        assert!(!accepts(1 << 32, 0));
+        assert!(!accepts(0, 1 << 32));
+        assert!(!accepts(0, 1 << 26));
+        assert!(decoded::<BoundAxes<4>>(&encoded(&BoundAxes::<4>::flat())).is_none());
+    }
+
+    #[test]
     fn shader_axis_rank_must_fit_its_inline_storage() {
         use crate::element::packet::{
             Axes,

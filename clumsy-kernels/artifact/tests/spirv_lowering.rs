@@ -663,7 +663,10 @@ define void @span_{bytes}_{lane}(i1 %first) {{
                 let name = format!("define void @span_{bytes}_{lane}");
                 let function = text.split_once(&name).unwrap().1.split_once("\n}").unwrap().0;
                 let entry = function.split("\n\n").next().unwrap();
-                assert!(entry.contains("br i1 %first"), "{function}");
+                assert!(
+                    entry.contains("freeze i1 %first") && entry.contains("br i1 %clumsy.choice"),
+                    "{function}"
+                );
                 assert!(!entry.contains("@__clumsy_spv_load_"), "{function}");
                 let pieces = bytes / 4 + (bytes % 4) / 2 + bytes % 2;
                 assert_eq!(function.matches("call i32 @__clumsy_spv_load_").count(), 2 * pieces);
@@ -780,7 +783,10 @@ entry:
             .expect("function end")
             .0;
         let entry = function.split("\n\n").next().unwrap();
-        assert!(entry.contains("br i1 %first"), "{text}");
+        assert!(
+            entry.contains("freeze i1 %first") && entry.contains("br i1 %clumsy.choice"),
+            "{text}"
+        );
         assert!(!entry.contains("@__clumsy_spv_load_word_readonly"), "{text}");
         // Four word reads per chosen arm, with no read of the unchosen binding.
         for block in function.split("\n\n") {
@@ -1168,6 +1174,44 @@ define i32 @main() {{
 
 #[test]
 #[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn private_double_slots_preserve_both_words_without_int64() {
+    let body = r#"
+define double @pick(i32 %index, double %a, double %b) {
+  %object = alloca [16 x i8], align 8
+  %next = getelementptr i8, ptr %object, i32 8
+  store double %a, ptr %object, align 8
+  store double %b, ptr %next, align 8
+  %at = getelementptr [8 x i8], ptr %object, i32 %index
+  %value = load double, ptr %at, align 8
+  ret double %value
+}
+define i32 @main() {
+  %a = call double @pick(i32 0, double 0x3FF0000000000001, double -2.0)
+  %b = call double @pick(i32 1, double 0x3FF0000000000001, double -2.0)
+  %x = fcmp une double %a, 0x3FF0000000000001
+  %y = fcmp une double %b, -2.0
+  %bad = or i1 %x, %y
+  %status = zext i1 %bad to i32
+  ret i32 %status
+}
+"#;
+    let output = lower(
+        "function(clumsy-spirv-private-storage,clumsy-spirv-word-pairs<native=float64>,dce),\
+         clumsy-spirv-verify<native=float64>,verify",
+        body,
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("alloca [4 x i32]") && interpret(&text), "{text}");
+    reject(
+        "function(clumsy-spirv-private-storage),clumsy-spirv-verify",
+        body,
+        "unsupported function parameter survived inlining: pick",
+    );
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn private_byte_writes_do_not_read_uninitialized_neighbors() {
     let body = r#"
 define i32 @partial(i32 %index) {
@@ -1211,6 +1255,234 @@ exit:
     );
     assert_eq!(text.matches("store i32 ").count(), 2, "{text}");
     assert!(interpret(&text), "{text}");
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn private_two_lane_choices_keep_object_identity_and_write_order() {
+    let mut body = "define i32 @lanes(i32 %a, i32 %b, i32 %c, i1 %active) {\nentry:\n".to_owned();
+    for name in ["a", "b", "c", "out"] {
+        for lane in 0..2 {
+            body.push_str(&format!("  %{name}{lane} = alloca [2 x i8], align 2\n"));
+        }
+    }
+    for name in ["a", "b", "c"] {
+        body.push_str(&format!(
+            "  %{name}_low = trunc i32 %{name} to i16\n  %{name}_high_word = lshr i32 %{name}, 16\n  %{name}_high = trunc i32 %{name}_high_word to i16\n  store i16 %{name}_low, ptr %{name}0, align 2\n  store i16 %{name}_high, ptr %{name}1, align 2\n"
+        ));
+    }
+    body.push_str("  br i1 %active, label %loop, label %empty\nloop:\n");
+    for name in ["a", "b", "c", "out"] {
+        body.push_str(&format!(
+            "  %{name}_at = phi ptr [%{name}0, %entry], [%{name}1, %next]\n"
+        ));
+    }
+    body.push_str(
+        "  %first = phi i1 [true, %entry], [false, %next]\n\
+           %av = load i16, ptr %a_at, align 2\n\
+           %bv = load i16, ptr %b_at, align 2\n\
+           %cv = load i16, ptr %c_at, align 2\n\
+           %ab = add i16 %av, %bv\n\
+           %value = add i16 %ab, %cv\n\
+           store i16 %value, ptr %out_at, align 2\n\
+           br i1 %first, label %next, label %done\n\
+         next:\n  br label %loop\n\
+         done:\n\
+           %lo = load i16, ptr %out0, align 2\n\
+           %hi = load i16, ptr %out1, align 2\n\
+           %low = zext i16 %lo to i32\n\
+           %high = zext i16 %hi to i32\n\
+           %upper = shl i32 %high, 16\n\
+           %result = or i32 %low, %upper\n\
+           ret i32 %result\n\
+         empty:\n  ret i32 0\n}\n",
+    );
+    let stage = "function(clumsy-spirv-private-choices,dce,clumsy-spirv-private-storage,\
+                 sroa,instcombine<no-verify-fixpoint>,dce,clumsy-spirv-narrow-integers,\
+                 clumsy-spirv-private-choices,dce),clumsy-spirv-verify,verify";
+    reject(
+        &stage.replace("clumsy-spirv-private-choices,", ""),
+        &body,
+        "local byte assembly or unsupported value width",
+    );
+    let output = lower(stage, &body);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("phi ptr") && !text.contains("alloca [2 x i8]"), "{text}");
+    // The oracle is added after lowering. Each output starts uninitialized;
+    // only the selected lane is written before the final pair is read.
+    text.push_str("\ndefine i32 @main() {\n  %bad0 = icmp ne i32 0, 0\n");
+    let mut index = 0;
+    for a in [0_u32, 1, 0xffff, 0x0001_ffff, 0x8000_7fff, u32::MAX] {
+        for b in [0_u32, 0x7654_3210, u32::MAX] {
+            for active in [false, true] {
+                let c = 0x1234_9876_u32;
+                let expected = if active {
+                    let lo = (a & 65535) + (b & 65535) + (c & 65535);
+                    let hi = (a >> 16) + (b >> 16) + (c >> 16);
+                    (lo & 65535) | ((hi & 65535) << 16)
+                } else {
+                    0
+                };
+                text.push_str(&format!(
+                    "  %r{index} = call i32 @lanes(i32 {a}, i32 {b}, i32 {c}, i1 {active})\n  %wrong{index} = icmp ne i32 %r{index}, {expected}\n  %bad{} = or i1 %bad{index}, %wrong{index}\n",
+                    index + 1,
+                ));
+                index += 1;
+            }
+        }
+    }
+    text.push_str(&format!("  %exit = zext i1 %bad{index} to i32\n  ret i32 %exit\n}}\n"));
+    assert!(interpret(&text), "{text}");
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn private_choices_preserve_offsets_and_intervening_stores() {
+    let body = r#"
+define i32 @read(i1 %first, i32 %new) {
+entry:
+  %small = alloca [2 x i8], align 2
+  %large = alloca [8 x i8], align 2
+  %last = getelementptr i8, ptr %large, i32 6
+  store i16 11, ptr %small, align 2
+  store i16 44, ptr %last, align 2
+  br i1 %first, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %at = phi ptr [%small, %left], [%last, %right]
+  %narrow = trunc i32 %new to i16
+  store i16 %narrow, ptr %small, align 2
+  %value = load i16, ptr %at, align 2
+  %result = zext i16 %value to i32
+  ret i32 %result
+}
+define i32 @main() {
+  %a = call i32 @read(i1 true, i32 1234)
+  %b = call i32 @read(i1 false, i32 5678)
+  %bad_a = icmp ne i32 %a, 1234
+  %bad_b = icmp ne i32 %b, 44
+  %bad = or i1 %bad_a, %bad_b
+  %result = zext i1 %bad to i32
+  ret i32 %result
+}
+"#;
+    // The large-object offset is out of bounds for the unselected small root.
+    // Restoration must use non-inbounds GEPs and keep the read after the store.
+    let output = lower("function(clumsy-spirv-private-choices,dce),verify", body);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !text.contains("getelementptr inbounds") && !text.contains("phi ptr"),
+        "{text}"
+    );
+    assert!(interpret(&text), "{text}");
+    // InstCombine may reform the pointer merge after cell legalization. The
+    // final private-choice normalization must restore scalar identity again.
+    let output = lower(
+        "function(clumsy-spirv-private-choices,dce,clumsy-spirv-private-storage,\
+         instcombine<no-verify-fixpoint>,dce,clumsy-spirv-narrow-integers,\
+         clumsy-spirv-private-choices,dce),clumsy-spirv-verify,verify",
+        body,
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("phi ptr") && !text.contains("alloca [2 x i8]"), "{text}");
+    assert!(interpret(&text), "{text}");
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn private_choice_validation_leaves_unsupported_roots_intact() {
+    for (setup, edges) in [
+        ("", "[%unknown, %entry], [%object, %loop]"),
+        (
+            "%loaded = load ptr, ptr %unknown",
+            "[%object, %entry], [%loaded, %loop]",
+        ),
+        (
+            "%dynamic = alloca i8, i32 %count",
+            "[%object, %entry], [%dynamic, %loop]",
+        ),
+        (
+            "%cast = addrspacecast ptr addrspace(3) @foreign to ptr",
+            "[%object, %entry], [%cast, %loop]",
+        ),
+        ("", "[%object, %entry], [%address, %loop]"),
+        ("", "[undef, %entry], [%address, %loop]"),
+    ] {
+        let body = format!(
+            "@foreign = external addrspace(3) global i8\n\
+             define void @bad(ptr %unknown, i32 %count, i1 %again) {{\nentry:\n\
+               %object = alloca [2 x i8], align 2\n  {setup}\n\
+               br label %loop\nloop:\n\
+               %address = phi ptr {edges}\n\
+               store i16 7, ptr %address, align 2\n\
+               br i1 %again, label %loop, label %exit\nexit:\n  ret void\n}}\n"
+        );
+        let output = lower("function(clumsy-spirv-private-choices),verify", &body);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("phi ptr") && !text.contains("clumsy."), "{text}");
+    }
+    let body = "define void @bad(ptr %unknown, i1 %choose) {\n  %object = alloca i16\n  %at = select i1 %choose, ptr %object, ptr %unknown\n  store i16 7, ptr %at, align 2\n  ret void\n}\n";
+    let output = lower("function(clumsy-spirv-private-choices),verify", body);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("select i1 %choose, ptr") && !text.contains("clumsy."),
+        "{text}"
+    );
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn pointer_choices_freeze_undef_once_before_scalar_identity_and_branches() {
+    for private in [false, true] {
+        let setup = if private {
+            "%a = alloca [2 x i8], align 2\n  %b = alloca [8 x i8], align 2"
+        } else {
+            "%a = call ptr @__clumsy_spv_storage_ptr(i32 0, i32 0, i32 0)\n  %b = call ptr @__clumsy_spv_storage_ptr(i32 1, i32 0, i32 0)"
+        };
+        let body = format!(
+            "declare ptr @__clumsy_spv_storage_ptr(i32, i32, i32)\n\
+             define i16 @read(i1 %first) {{\nentry:\n  {setup}\n\
+               %end = getelementptr i8, ptr %b, i32 6\n\
+               %choice = select i1 undef, ptr %a, ptr %end\n\
+               br i1 %first, label %left, label %right\nleft:\n  br label %join\nright:\n  br label %join\njoin:\n\
+               %at = phi ptr [%choice, %left], [%a, %right]\n\
+               %value = load i16, ptr %at, align 2\n  ret i16 %value\n}}\n"
+        );
+        let stage = if private {
+            "function(clumsy-spirv-private-choices,dce),verify"
+        } else {
+            "clumsy-spirv-prepare,function(infer-address-spaces,clumsy-spirv-selected-accesses,dce),verify"
+        };
+        let output = lower(stage, &body);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.matches("freeze i1 undef").count(), 1, "{text}");
+        assert!(text.matches("select i1 %clumsy.choice,").count() >= 2, "{text}");
+        assert!(
+            !text.contains("select i1 undef") && !text.contains("br i1 undef"),
+            "{text}"
+        );
+
+        let direct = body
+            .replace("%at = phi ptr [%choice, %left], [%a, %right]", "")
+            .replace("ptr %at, align 2", "ptr %choice, align 2");
+        let output = lower(stage, &direct);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.matches("freeze i1 undef").count(), 1, "{text}");
+        assert!(
+            text.contains("br i1 %clumsy.choice,") && !text.contains("br i1 undef"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -1306,6 +1578,27 @@ fn leaves_unsupported_private_graphs_intact() {
             "{text}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn expands_aligned_workgroup_fragment_copies_into_words() {
+    let output = lower(
+        "function(clumsy-spirv-packet-copies),verify",
+        r#"
+declare void @llvm.memcpy.p0.p3.i32(ptr, ptr addrspace(3), i32, i1)
+define void @copy(ptr addrspace(3) %source) {
+  %fragment = alloca [64 x i32], align 4
+  call void @llvm.memcpy.p0.p3.i32(ptr align 4 %fragment, ptr addrspace(3) align 4 %source, i32 256, i1 false)
+  ret void
+}
+"#,
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.matches("load i32, ptr addrspace(3)").count(), 64);
+    assert_eq!(text.matches("store i32").count(), 64);
+    assert!(!text.contains("call void @llvm.memcpy"));
 }
 
 #[test]
@@ -1611,8 +1904,9 @@ fn restores_lossless_resource_pointer_choices_before_access_lowering() {
     assert_eq!(text.matches(read).count(), 2, "{text}");
     let branch = text
         .lines()
-        .find_map(|line| line.trim().strip_prefix("br i1 %first, label %"))
-        .expect("the original condition chooses the access arm");
+        .find_map(|line| line.trim().strip_prefix("br i1 %clumsy.choice, label %"))
+        .expect("the frozen original condition chooses the access arm");
+    assert!(text.contains("%clumsy.choice = freeze i1 %first"), "{text}");
     let (on_true, on_false) = branch.split_once(", label %").expect("two access arms");
     for label in [on_true, on_false] {
         let (_, body) = text.split_once(&format!("\n{label}:")).expect("access block");
@@ -1642,7 +1936,10 @@ fn restores_resource_byte_displacements_after_copied_handle_transport() {
             !text.contains("= select i1") || !text.contains("ptr addrspace(11)"),
             "{text}"
         );
-        assert!(text.contains("br i1 %first"), "{text}");
+        assert!(
+            text.contains("freeze i1 %first") && text.contains("br i1 %clumsy.choice"),
+            "{text}"
+        );
     }
 }
 
@@ -2073,6 +2370,14 @@ entry:
   %sum = add i16 %least, 1
   %signed = sext i16 %sum to i32
   store volatile i32 %signed, ptr %out
+  %lo = zext i16 %short to i24
+  %hi = trunc i32 %other to i24
+  %top = shl i24 %hi, 16
+  %id = or i24 %top, %lo
+  %valid = icmp ne i24 %id, -1
+  %position = zext i24 %id to i32
+  store volatile i1 %valid, ptr %out
+  store volatile i32 %position, ptr %out
   br i1 %flag, label %loop, label %done
 loop:
   %count = phi i8 [ %byte, %entry ], [ %next, %loop ]
@@ -2087,7 +2392,7 @@ done:
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
-        !text.contains(" i8") && !text.contains(" i16") && !text.contains("trunc"),
+        !text.contains(" i8") && !text.contains(" i16") && !text.contains(" i24") && !text.contains("trunc"),
         "{text}"
     );
     for shape in [
@@ -2098,6 +2403,8 @@ done:
         "select i1 %flag, i32 128, i32 0",
         "select i1 %flag, i32 255, i32 0",
         "%ordered = icmp sgt i32 %",
+        "%valid = icmp ne i32 %",
+        ", 16777215",
         "call i32 @llvm.smin.i32(i32 %",
         "phi i32 [ %",
         "%more = icmp ne i32 %",
@@ -2163,6 +2470,251 @@ define i32 @magnitude(float %value) {
     ] {
         assert!(text.contains(shape), "missing {shape:?}: {text}");
     }
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn lowers_unsigned_word_saturating_arithmetic_after_instcombine() {
+    let graph = r#"
+declare i32 @llvm.usub.sat.i32(i32, i32)
+declare i32 @llvm.uadd.sat.i32(i32, i32)
+define i32 @add(i32 %x, i32 %y) {
+  %r = call i32 @llvm.uadd.sat.i32(i32 %x, i32 %y)
+  ret i32 %r
+}
+define i32 @subtract(i32 %x, i32 %y) {
+  %r = call i32 @llvm.usub.sat.i32(i32 %x, i32 %y)
+  ret i32 %r
+}
+define i32 @idiom(i32 %x, i32 %y) {
+  %underflow = icmp ult i32 %x, %y
+  %difference = sub i32 %x, %y
+  %r = select i1 %underflow, i32 0, i32 %difference
+  ret i32 %r
+}
+define i32 @undefined_left() {
+  %r = call i32 @llvm.usub.sat.i32(i32 undef, i32 1)
+  ret i32 %r
+}
+define i32 @undefined_right() {
+  %r = call i32 @llvm.usub.sat.i32(i32 0, i32 undef)
+  ret i32 %r
+}
+"#;
+    let combined = lower("function(instcombine<no-verify-fixpoint>),verify", graph);
+    assert!(combined.status.success());
+    let combined = String::from_utf8(combined.stdout).unwrap();
+    assert!(
+        combined
+            .split("define i32 @idiom")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap()
+            .contains("@llvm.usub.sat.i32")
+    );
+    let stage =
+        "function(instcombine<no-verify-fixpoint>,clumsy-spirv-signed-ops,dce),globaldce,clumsy-spirv-verify,verify";
+    let output = lower(stage, graph);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let ordered = String::from_utf8(output.stdout).unwrap();
+    assert!(!ordered.contains("@llvm.usub.sat.i32"), "{ordered}");
+    assert!(!ordered.contains("@llvm.uadd.sat.i32"), "{ordered}");
+    // Keep explicit undef inputs for the direct expansion check: ordinary
+    // InstCombine is allowed to refine those calls to a constant beforehand.
+    let output = lower(
+        "function(clumsy-spirv-signed-ops,dce),globaldce,clumsy-spirv-verify,verify",
+        graph,
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("@llvm.usub.sat.i32"), "{text}");
+    assert!(!text.contains("@llvm.uadd.sat.i32"), "{text}");
+    assert_eq!(text.matches("freeze i32 undef").count(), 2, "{text}");
+    let subtract = text
+        .split("define i32 @subtract")
+        .nth(1)
+        .unwrap()
+        .split('}')
+        .next()
+        .unwrap();
+    let frozen = |operand: &str| {
+        subtract
+            .lines()
+            .find(|line| line.contains(&format!("freeze i32 %{operand}")))
+            .unwrap()
+            .split(" = ")
+            .next()
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let (x, y) = (frozen("x"), frozen("y"));
+    assert!(subtract.contains(&format!("icmp ult i32 {x}, {y}")), "{subtract}");
+    assert!(subtract.contains(&format!("sub i32 {x}, {y}")), "{subtract}");
+    assert!(!subtract.contains("nuw") && !subtract.contains("nsw"));
+
+    let values = [
+        0_u32,
+        1,
+        2,
+        31,
+        32,
+        33,
+        0x7fff_ffff,
+        0x8000_0000,
+        u32::MAX - 1,
+        u32::MAX,
+    ];
+    let mut cases = values
+        .into_iter()
+        .flat_map(|x| values.map(|y| (x, y)))
+        .collect::<Vec<_>>();
+    let mut state = 0x51a7_32c9_u32;
+    for _ in 0..256 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let x = state;
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        cases.push((x, state));
+    }
+    // The original intrinsics are gone before this host oracle is appended.
+    text.push_str("\ndefine i32 @main() {\n  %bad0 = icmp ne i32 0, 0\n");
+    let mut index = 0;
+    for (x, y) in cases {
+        for (name, expected) in [
+            ("subtract", x.saturating_sub(y)),
+            ("idiom", x.saturating_sub(y)),
+            ("add", x.saturating_add(y)),
+        ] {
+            text.push_str(&format!(
+                "  %value{index} = call i32 @{name}(i32 {x}, i32 {y})\n  %wrong{index} = icmp ne i32 %value{index}, {}\n  %bad{} = or i1 %bad{index}, %wrong{index}\n",
+                expected, index + 1,
+            ));
+            index += 1;
+        }
+    }
+    text.push_str(&format!(
+        "  %right = call i32 @undefined_right()\n  %right.bad = icmp ne i32 %right, 0\n  %left = call i32 @undefined_left()\n  %left.bad = icmp eq i32 %left, -1\n  %undef.bad = or i1 %right.bad, %left.bad\n  %all.bad = or i1 %bad{index}, %undef.bad\n  %exit = zext i1 %all.bad to i32\n  ret i32 %exit\n}}\n"
+    ));
+    assert!(interpret(&text));
+
+    let other = lower(
+        "function(clumsy-spirv-signed-ops,dce),globaldce,verify",
+        r#"
+declare i64 @llvm.usub.sat.i64(i64, i64)
+declare <2 x i32> @llvm.usub.sat.v2i32(<2 x i32>, <2 x i32>)
+define i64 @wide(i64 %x, i64 %y) {
+  %r = call i64 @llvm.usub.sat.i64(i64 %x, i64 %y)
+  ret i64 %r
+}
+define <2 x i32> @vector(<2 x i32> %x, <2 x i32> %y) {
+  %r = call <2 x i32> @llvm.usub.sat.v2i32(<2 x i32> %x, <2 x i32> %y)
+  ret <2 x i32> %r
+}
+"#,
+    );
+    assert!(other.status.success());
+    let other = String::from_utf8(other.stdout).unwrap();
+    assert!(other.contains("call i64 @llvm.usub.sat.i64"));
+    assert!(other.contains("call <2 x i32> @llvm.usub.sat.v2i32"));
+    // The verifier stops at the first surviving intrinsic.
+    for op in ["uadd", "usub"] {
+        reject(
+            "clumsy-spirv-verify",
+            &format!(
+                "declare i32 @llvm.{op}.sat.i32(i32, i32)
+                 define i32 @survivor(i32 %x, i32 %y) {{
+                   %r = call i32 @llvm.{op}.sat.i32(i32 %x, i32 %y)
+                   ret i32 %r
+                 }}"
+            ),
+            "unsigned saturating arithmetic survived late legalization",
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn copies_double_sign_bits_without_wide_integer_arithmetic() {
+    let graph = r#"
+declare double @llvm.copysign.f64(double, double)
+define double @copy(double %magnitude, double %sign) {
+  %r = call double @llvm.copysign.f64(double %magnitude, double %sign)
+  ret double %r
+}
+define double @offset(double %sign) {
+  %r = call double @llvm.copysign.f64(double 0.5, double %sign)
+  ret double %r
+}
+"#;
+    let stage = "function(clumsy-spirv-copysign,dce),globaldce";
+    let output = lower(stage, graph);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("@llvm.copysign"), "{text}");
+    assert!(text.contains("freeze double %magnitude"), "{text}");
+    assert!(
+        text.lines()
+            .all(|line| line.starts_with("target ") || !line.contains("i64")),
+        "{text}"
+    );
+    for native in ["float64", "float64;int64"] {
+        let verified = lower(&format!("{stage},clumsy-spirv-verify<native={native}>,verify"), graph);
+        assert!(
+            verified.status.success(),
+            "{}",
+            String::from_utf8_lossy(&verified.stderr)
+        );
+    }
+    let values = [
+        0_u64,
+        0x8000_0000_0000_0000,
+        1,
+        0x8000_0000_0000_0001,
+        0x0010_0000_0000_0000,
+        0x8010_0000_0000_0000,
+        0x3fe0_0000_0000_0000,
+        0xbfe0_0000_0000_0000,
+        0x3ff0_1234_5678_9abc,
+        0xbff0_1234_5678_9abc,
+        0x7fef_ffff_ffff_ffff,
+        0xffef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0x7ff0_1234_5678_9abc,
+        0xfff0_1234_5678_9abc,
+        0x7ff8_1234_5678_9abc,
+        0xfff8_1234_5678_9abc,
+    ];
+    let mut main = String::from("define i32 @main() {\n");
+    let mut failures = String::from("false");
+    for (a, magnitude) in values.into_iter().enumerate() {
+        for (b, sign) in values.into_iter().enumerate() {
+            let expected = (magnitude & 0x7fff_ffff_ffff_ffff) | (sign & 0x8000_0000_0000_0000);
+            main.push_str(&format!(
+                "  %v{a}_{b} = call double @copy(double 0x{magnitude:016X}, double 0x{sign:016X})\n  \
+                 %bits{a}_{b} = bitcast double %v{a}_{b} to i64\n  \
+                 %wrong{a}_{b} = icmp ne i64 %bits{a}_{b}, {expected}\n  \
+                 %any{a}_{b} = or i1 {failures}, %wrong{a}_{b}\n"
+            ));
+            failures = format!("%any{a}_{b}");
+        }
+    }
+    for (case, sign) in values.into_iter().enumerate() {
+        let expected = 0x3fe0_0000_0000_0000 | (sign & 0x8000_0000_0000_0000);
+        main.push_str(&format!(
+            "  %offset{case} = call double @offset(double 0x{sign:016X})\n  \
+             %offset_bits{case} = bitcast double %offset{case} to i64\n  \
+             %offset_wrong{case} = icmp ne i64 %offset_bits{case}, {expected}\n  \
+             %offset_any{case} = or i1 {failures}, %offset_wrong{case}\n"
+        ));
+        failures = format!("%offset_any{case}");
+    }
+    main.push_str(&format!(
+        "  %status = zext i1 {failures} to i32\n  ret i32 %status\n}}\n"
+    ));
+    assert!(interpret(&format!("{text}{main}")), "F64 sign, quiet bit and payload");
 }
 
 #[test]
@@ -2364,6 +2916,167 @@ done:
         "{text}"
     );
     assert!(interpret(&text), "the halves differ from the product's upper word");
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn computes_shared_nested_high_products_without_i128() {
+    let mut graph = String::from(
+        r#"
+define <8 x i32> @high(i32 %xl, i32 %xh, i32 %yl, i32 %yh, i32 %decision) {
+entry:
+  %choose = icmp ne i32 %decision, 0
+  %xlo = zext i32 %xl to i64
+  %xhi = zext i32 %xh to i64
+  %xshift = shl i64 %xhi, 32
+  %x = or i64 %xlo, %xshift
+  %ylo = zext i32 %yl to i64
+  %yhi = zext i32 %yh to i64
+  %yshift = shl i64 %yhi, 32
+  %y = or i64 %ylo, %yshift
+  %wx = zext i64 %x to i128
+  %wy = zext i64 %y to i128
+  %product = mul nuw i128 %wx, %wy
+  %shared = lshr i128 %product, 64
+  br i1 %choose, label %left, label %right
+left:
+  %lp = mul nuw i128 %shared, %wy
+  %ls = lshr i128 %lp, 64
+  %l = trunc nuw i128 %ls to i64
+  br label %join
+right:
+  %rp = mul nuw i128 %shared, %wx
+  %rs = lshr i128 %rp, 73
+  %r = trunc nuw i128 %rs to i64
+  br label %join
+join:
+  %selected = phi i64 [ %l, %left ], [ %r, %right ]
+  %root = trunc nuw i128 %shared to i64
+  %difference = sub i64 -4611686018427387904, %selected
+  %wd = zext i64 %difference to i128
+  %np = mul nuw i128 %shared, %wd
+  %ns = lshr i128 %np, 73
+  %nested = trunc nuw i128 %ns to i64
+  %cp = mul nuw i128 %wx, 18446744073709551615
+  %cs = lshr i128 %cp, 64
+  %constant = trunc nuw i128 %cs to i64
+"#,
+    );
+    for (i, name) in ["root", "selected", "nested", "constant"].into_iter().enumerate() {
+        let previous = if i == 0 {
+            "poison".to_owned()
+        } else {
+            format!("%word{}", i * 2 - 1)
+        };
+        graph.push_str(&format!(
+            "  %{name}.lo = trunc i64 %{name} to i32\n  \
+             %{name}.shift = lshr i64 %{name}, 32\n  \
+             %{name}.hi = trunc i64 %{name}.shift to i32\n  \
+             %word{lo} = insertelement <8 x i32> {previous}, i32 %{name}.lo, i32 {lo}\n  \
+             %word{hi} = insertelement <8 x i32> %word{lo}, i32 %{name}.hi, i32 {hi}\n",
+            lo = i * 2,
+            hi = i * 2 + 1
+        ));
+    }
+    graph.push_str("  ret <8 x i32> %word7\n}\n");
+    // Keep the original I128 graph as an oracle appended after legalization.
+    let reference = graph.replace("@high(", "@reference(");
+    let main = r#"
+@edges = internal constant [20 x i64] [i64 0, i64 1, i64 2, i64 4294967295, i64 4294967296, i64 4294967297, i64 -4294967296, i64 -4294967297, i64 9223372036854775807, i64 -9223372036854775808, i64 -2, i64 -1, i64 6148914691236517205, i64 -6148914691236517206, i64 81985529216486895, i64 -81985529216486896, i64 6364136223846793005, i64 1442695040888963407, i64 -7046029254386353131, i64 -4658895280553007687]
+define i32 @main() {
+entry:
+  %got = alloca [8 x i32], align 4
+  %want = alloca [8 x i32], align 4
+  br label %cases
+cases:
+  %t = phi i32 [ 0, %entry ], [ %next, %latch ]
+  %i = udiv i32 %t, 40
+  %pair = udiv i32 %t, 2
+  %j = urem i32 %pair, 20
+  %choose = and i32 %t, 1
+  %xp = getelementptr [20 x i64], ptr @edges, i32 0, i32 %i
+  %yp = getelementptr [20 x i64], ptr @edges, i32 0, i32 %j
+  %x = load i64, ptr %xp
+  %y = load i64, ptr %yp
+  %xl = trunc i64 %x to i32
+  %xs = lshr i64 %x, 32
+  %xh = trunc i64 %xs to i32
+  %yl = trunc i64 %y to i32
+  %ys = lshr i64 %y, 32
+  %yh = trunc i64 %ys to i32
+  %got.values = call <8 x i32> @high(i32 %xl, i32 %xh, i32 %yl, i32 %yh, i32 %choose)
+  %want.values = call <8 x i32> @reference(i32 %xl, i32 %xh, i32 %yl, i32 %yh, i32 %choose)
+  store <8 x i32> %got.values, ptr %got, align 4
+  store <8 x i32> %want.values, ptr %want, align 4
+  br label %words
+words:
+  %w = phi i32 [ 0, %cases ], [ %wnext, %words.next ]
+  %gp = getelementptr i32, ptr %got, i32 %w
+  %wp = getelementptr i32, ptr %want, i32 %w
+  %g = load i32, ptr %gp
+  %v = load i32, ptr %wp
+  %same = icmp eq i32 %g, %v
+  br i1 %same, label %words.next, label %bad
+words.next:
+  %wnext = add i32 %w, 1
+  %wmore = icmp ult i32 %wnext, 8
+  br i1 %wmore, label %words, label %latch
+latch:
+  %next = add i32 %t, 1
+  %more = icmp ult i32 %next, 800
+  br i1 %more, label %cases, label %done
+bad:
+  ret i32 1
+done:
+  ret i32 0
+}
+"#;
+    for native in ["", "<native=int64>"] {
+        let output = lower(
+            &format!(
+                "function(clumsy-spirv-multiply-high{native},clumsy-spirv-word-pairs{native},dce),clumsy-spirv-verify{native},verify"
+            ),
+            &graph,
+        );
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.lines()
+                .all(|line| line.starts_with("target ") || !line.contains("i128")),
+            "{text}"
+        );
+        if native.is_empty() {
+            assert!(
+                text.lines()
+                    .all(|line| line.starts_with("target ") || !line.contains("i64")),
+                "{text}"
+            );
+        } else {
+            assert!(
+                text.contains("freeze i64 %x") && text.contains("freeze i64 %y"),
+                "{text}"
+            );
+        }
+        assert!(
+            interpret(&format!("{text}{reference}{main}")),
+            "shared high64/high73 products {native}"
+        );
+    }
+
+    // Wider operands and wide freezes cannot be truncated to a word. A live
+    // low-half user must retain the original product for final rejection.
+    for graph in [
+        "define i64 @wide(i64 %x, i64 %top, i64 %y) { %lo = zext i64 %x to i128\n %hi = zext i64 %top to i128\n %hs = shl i128 %hi, 64\n %a = or i128 %lo, %hs\n %b = zext i64 %y to i128\n %p = mul nuw i128 %a, %b\n %s = lshr i128 %p, 64\n %h = trunc i128 %s to i64\n ret i64 %h }",
+        "define i64 @constant(i64 %x) { %a = zext i64 %x to i128\n %p = mul nuw i128 %a, 18446744073709551616\n %s = lshr i128 %p, 64\n %h = trunc i128 %s to i64\n ret i64 %h }",
+        "define i64 @frozen(i64 %x, i64 %y) { %z = zext i64 %x to i128\n %a = freeze i128 %z\n %b = zext i64 %y to i128\n %p = mul i128 %a, %b\n %s = lshr i128 %p, 64\n %h = trunc i128 %s to i64\n ret i64 %h }",
+        "define i64 @low(i64 %x, i64 %y) { %a = zext i64 %x to i128\n %b = zext i64 %y to i128\n %p = mul nuw i128 %a, %b\n %s = lshr i128 %p, 64\n %h = trunc i128 %s to i64\n %l = trunc i128 %p to i64\n %r = xor i64 %h, %l\n ret i64 %r }",
+    ] {
+        reject(
+            "function(clumsy-spirv-multiply-high<native=int64>,dce),clumsy-spirv-verify<native=int64>",
+            graph,
+            "live narrow or wide arithmetic",
+        );
+    }
 }
 
 #[test]
@@ -3528,7 +4241,7 @@ define i32 @count(i32 %low, i32 %high) {{
 
 #[test]
 #[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
-fn lowers_wide_absolute_and_extrema_without_losing_low_word_order() {
+fn lowers_wide_absolute_extrema_and_three_way_comparisons() {
     let values = [
         0i64,
         1,
@@ -3546,18 +4259,25 @@ fn lowers_wide_absolute_and_extrema_without_losing_low_word_order() {
     ];
     let declarations = "declare i64 @llvm.abs.i64(i64, i1)\n\
                         declare i64 @llvm.smin.i64(i64, i64)\n\
-                        declare i64 @llvm.smax.i64(i64, i64)\n";
+                        declare i64 @llvm.smax.i64(i64, i64)\n\
+                        declare i64 @llvm.scmp.i64.i64(i64, i64)\n\
+                        declare i64 @llvm.ucmp.i64.i64(i64, i64)\n";
     for native in ["", "<native=int64>"] {
         for minimum_poison in [false, true] {
             let mut body = format!(
-                "{declarations}define <6 x i32> @operations(i32 %al, i32 %ah, i32 %bl, i32 %bh) {{\n\
+                "{declarations}define <10 x i32> @operations(i32 %al, i32 %ah, i32 %bl, i32 %bh) {{\n\
                    %alo = zext i32 %al to i64\n  %ahi = zext i32 %ah to i64\n  %au = shl i64 %ahi, 32\n  %a = or i64 %alo, %au\n\
                    %blo = zext i32 %bl to i64\n  %bhi = zext i32 %bh to i64\n  %bu = shl i64 %bhi, 32\n  %b = or i64 %blo, %bu\n\
                    %absolute = call i64 @llvm.abs.i64(i64 %a, i1 {minimum_poison})\n\
                    %minimum = call i64 @llvm.smin.i64(i64 %a, i64 %b)\n\
-                   %maximum = call i64 @llvm.smax.i64(i64 %a, i64 %b)\n"
+                   %maximum = call i64 @llvm.smax.i64(i64 %a, i64 %b)\n\
+                   %signed_compare = call i64 @llvm.scmp.i64.i64(i64 %a, i64 %b)\n\
+                   %unsigned_compare = call i64 @llvm.ucmp.i64.i64(i64 %a, i64 %b)\n"
             );
-            for (index, name) in ["absolute", "minimum", "maximum"].into_iter().enumerate() {
+            for (index, name) in ["absolute", "minimum", "maximum", "signed_compare", "unsigned_compare"]
+                .into_iter()
+                .enumerate()
+            {
                 let previous = if index == 0 {
                     "poison".to_owned()
                 } else {
@@ -3565,12 +4285,12 @@ fn lowers_wide_absolute_and_extrema_without_losing_low_word_order() {
                 };
                 body.push_str(&format!(
                     "  %{name}l = trunc i64 %{name} to i32\n  %{name}u = lshr i64 %{name}, 32\n  %{name}h = trunc i64 %{name}u to i32\n\
-                       %v{} = insertelement <6 x i32> {previous}, i32 %{name}l, i32 {}\n\
-                       %v{} = insertelement <6 x i32> %v{}, i32 %{name}h, i32 {}\n",
+                       %v{} = insertelement <10 x i32> {previous}, i32 %{name}l, i32 {}\n\
+                       %v{} = insertelement <10 x i32> %v{}, i32 %{name}h, i32 {}\n",
                     2 * index, 2 * index, 2 * index + 1, 2 * index, 2 * index + 1
                 ));
             }
-            body.push_str("  ret <6 x i32> %v5\n}\n");
+            body.push_str("  ret <10 x i32> %v9\n}\n");
             let output = lower(
                 &format!("function(clumsy-spirv-word-pairs{native},dce),globaldce,clumsy-spirv-verify{native},verify"),
                 &body,
@@ -3584,7 +4304,7 @@ fn lowers_wide_absolute_and_extrema_without_losing_low_word_order() {
                     "{text}"
                 );
             } else {
-                for name in ["abs", "smin", "smax"] {
+                for name in ["abs", "smin", "smax", "scmp", "ucmp"] {
                     assert!(text.contains(&format!("call i64 @llvm.{name}.i64")), "{text}");
                 }
             }
@@ -3595,15 +4315,21 @@ fn lowers_wide_absolute_and_extrema_without_losing_low_word_order() {
                     continue;
                 }
                 for b in values {
-                    let expected: Box<[_]> = [a.wrapping_abs(), a.min(b), a.max(b)]
-                        .into_iter()
-                        .flat_map(|value| [value as u32, (value as u64 >> 32) as u32])
-                        .map(|word| format!("i32 {word}"))
-                        .collect();
+                    let expected: Box<[_]> = [
+                        a.wrapping_abs(),
+                        a.min(b),
+                        a.max(b),
+                        i64::from(a > b) - i64::from(a < b),
+                        i64::from((a as u64) > (b as u64)) - i64::from((a as u64) < (b as u64)),
+                    ]
+                    .into_iter()
+                    .flat_map(|value| [value as u32, (value as u64 >> 32) as u32])
+                    .map(|word| format!("i32 {word}"))
+                    .collect();
                     text.push_str(&format!(
-                        "  %v{count} = call <6 x i32> @operations(i32 {}, i32 {}, i32 {}, i32 {})\n\
-                           %same{count} = icmp eq <6 x i32> %v{count}, <{}>\n\
-                           %bits{count} = bitcast <6 x i1> %same{count} to i6\n  %bad{count} = icmp ne i6 %bits{count}, -1\n",
+                        "  %v{count} = call <10 x i32> @operations(i32 {}, i32 {}, i32 {}, i32 {})\n\
+                           %same{count} = icmp eq <10 x i32> %v{count}, <{}>\n\
+                           %bits{count} = bitcast <10 x i1> %same{count} to i10\n  %bad{count} = icmp ne i10 %bits{count}, -1\n",
                         a as u32, (a as u64 >> 32) as u32, b as u32, (b as u64 >> 32) as u32, expected.join(", ")
                     ));
                     if count > 0 {
@@ -4088,9 +4814,8 @@ fn native_signed_remainder_keeps_negative_operands_defined() {
 #[test]
 #[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn writes_saturating_conversions_out_in_words() {
-    // Each conversion from F32, and the same one from the F64 the stages
-    // leave alone: widening an F32 is exact, so LLVM's interpreter gives the
-    // reference value for every input.
+    // Widening an F32 is exact. Append the original F64 intrinsic reference
+    // after legalization, so it cannot be rewritten by the tested stages.
     const CONVERSIONS: &str = r#"
 define i32 @lowered(float %x, i32 %which) {
   %wide = fpext float %x to double
@@ -4117,7 +4842,7 @@ define i32 @lowered(float %x, i32 %which) {
   ret i32 %r0
 }
 "#;
-    const MAIN: &str = r#"
+    const DECLARATIONS: &str = r#"
 declare i8 @llvm.fptoui.sat.i8.f32(float)
 declare i8 @llvm.fptosi.sat.i8.f32(float)
 declare i16 @llvm.fptoui.sat.i16.f32(float)
@@ -4130,6 +4855,8 @@ declare i16 @llvm.fptoui.sat.i16.f64(double)
 declare i16 @llvm.fptosi.sat.i16.f64(double)
 declare i32 @llvm.fptoui.sat.i32.f64(double)
 declare i32 @llvm.fptosi.sat.i32.f64(double)
+"#;
+    const MAIN: &str = r#"
 ; Zeros, fractions, each range's ends and their neighbours, the largest F32
 ; below 2^31 and below 2^32, both powers, large magnitudes, infinities, quiet
 ; and signaling NaNs of both signs, and denormals.
@@ -4162,14 +4889,12 @@ done:
         .replace("@lowered", "@reference")
         .replace(".f32(float %x)", ".f64(double %wide)");
     let output = lower(
-        "function(clumsy-spirv-narrow-integers,clumsy-spirv-signed-ops,dce)",
-        &format!("{CONVERSIONS}{reference}{MAIN}"),
+        "function(clumsy-spirv-narrow-integers,clumsy-spirv-signed-ops,dce),globaldce",
+        &format!("{CONVERSIONS}{DECLARATIONS}"),
     );
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let text = String::from_utf8(output.stdout).unwrap();
-    let (lowered, rest) = text
-        .split_once("define i32 @reference")
-        .expect("the reference follows the lowered copy");
+    let lowered = &text;
     for gone in ["@llvm.fptoui.sat", "@llvm.fptosi.sat", "i8", "i16", "fptosi"] {
         assert!(!lowered.contains(gone), "{gone:?} survived:\n{lowered}");
     }
@@ -4182,14 +4907,118 @@ done:
     ] {
         assert!(lowered.contains(written), "missing {written:?}:\n{lowered}");
     }
-    assert!(rest.contains("call i8 @llvm.fptoui.sat.i8.f64(double %wide)"), "{rest}");
-    assert!(interpret(&text), "a word form differs from the saturating conversion");
+    assert!(
+        interpret(&format!("{text}{reference}{DECLARATIONS}{MAIN}")),
+        "a word form differs from the saturating conversion"
+    );
 
     reject(
         "clumsy-spirv-verify",
         "declare i32 @llvm.fptoui.sat.i32.f32(float)\ndefine i32 @bad(float %x) {\n  %r = call i32 @llvm.fptoui.sat.i32.f32(float %x)\n  ret i32 %r\n}\n",
         "Kernel-only SaturatedConversion",
     );
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn saturates_double_directly_to_narrow_words() {
+    let graph = r#"
+declare i8 @llvm.fptosi.sat.i8.f64(double)
+declare i8 @llvm.fptoui.sat.i8.f64(double)
+declare i16 @llvm.fptosi.sat.i16.f64(double)
+declare i16 @llvm.fptoui.sat.i16.f64(double)
+define <4 x i32> @convert(double %x) {
+  %s8 = call i8 @llvm.fptosi.sat.i8.f64(double %x)
+  %u8 = call i8 @llvm.fptoui.sat.i8.f64(double %x)
+  %s16 = call i16 @llvm.fptosi.sat.i16.f64(double %x)
+  %u16 = call i16 @llvm.fptoui.sat.i16.f64(double %x)
+  %a = sext i8 %s8 to i32
+  %b = zext i8 %u8 to i32
+  %c = sext i16 %s16 to i32
+  %d = zext i16 %u16 to i32
+  %aa = insertelement <4 x i32> poison, i32 %a, i32 0
+  %bb = insertelement <4 x i32> %aa, i32 %b, i32 1
+  %cc = insertelement <4 x i32> %bb, i32 %c, i32 2
+  %dd = insertelement <4 x i32> %cc, i32 %d, i32 3
+  ret <4 x i32> %dd
+}
+"#;
+    let stage = "function(clumsy-spirv-narrow-integers,clumsy-spirv-signed-ops,dce),globaldce";
+    let output = lower(stage, graph);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    for gone in [
+        "@llvm.fptosi.sat",
+        "@llvm.fptoui.sat",
+        "i8 ",
+        "i16 ",
+        "fptrunc",
+        " to float",
+    ] {
+        assert!(!text.contains(gone), "{gone:?} survived:\n{text}");
+    }
+    let verified = lower(
+        &format!("{stage},function(clumsy-spirv-float-compares),clumsy-spirv-verify<native=float64>,verify"),
+        graph,
+    );
+    assert!(
+        verified.status.success(),
+        "{}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let mut values = vec![
+        0.0_f64,
+        -0.0,
+        0.5,
+        -0.5,
+        1.9,
+        -1.9,
+        f64::MIN_POSITIVE,
+        -f64::MIN_POSITIVE,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+        -f64::NAN,
+        f64::from_bits(0x7ff0_1234_5678_9abc),
+        f64::from_bits(0xfff0_1234_5678_9abc),
+        f64::from_bits(1),
+        -f64::from_bits(1),
+    ];
+    for bound in [-32768.0_f64, -128.0, 1.0, 127.0, 255.0, 32767.0, 65535.0] {
+        values.extend([
+            bound - 1.0,
+            bound - 0.5,
+            bound.next_down(),
+            bound,
+            bound.next_up(),
+            bound + 0.5,
+            bound + 1.0,
+        ]);
+    }
+    values.extend((0..128_u64).map(|i| f64::from_bits(i.wrapping_mul(0x9e37_79b9_7f4a_7c15))));
+    let mut main = String::from("define i32 @main() {\n");
+    let mut failures = String::from("false");
+    for (case, &x) in values.iter().enumerate() {
+        main.push_str(&format!(
+            "  %result{case} = call <4 x i32> @convert(double 0x{:016X})\n",
+            x.to_bits()
+        ));
+        for (lane, expected) in [x as i8 as i32, x as u8 as i32, x as i16 as i32, x as u16 as i32]
+            .into_iter()
+            .enumerate()
+        {
+            main.push_str(&format!(
+                "  %lane{case}_{lane} = extractelement <4 x i32> %result{case}, i32 {lane}\n  \
+                 %wrong{case}_{lane} = icmp ne i32 %lane{case}_{lane}, {expected}\n  \
+                 %any{case}_{lane} = or i1 {failures}, %wrong{case}_{lane}\n"
+            ));
+            failures = format!("%any{case}_{lane}");
+        }
+    }
+    main.push_str(&format!(
+        "  %status = zext i1 {failures} to i32\n  ret i32 %status\n}}\n"
+    ));
+    assert!(interpret(&format!("{text}{main}")), "direct F64 narrow saturation");
 }
 
 #[test]
@@ -5217,7 +6046,10 @@ define i32 @sample(i32 %index, i32 %payload) {
   %element = getelementptr i8, ptr %base, i32 32
   store i32 %payload, ptr %element, align 4
   %first = load i32, ptr %array, align 4
-  %value = load i32, ptr %element, align 4
+  %byte_index = mul i32 %index, 16
+  %byte_base = getelementptr i8, ptr %array, i32 %byte_index
+  %byte_element = getelementptr i8, ptr %byte_base, i32 32
+  %value = load i32, ptr %byte_element, align 4
   %end = load float, ptr %last, align 4
   %bits = bitcast float %end to i32
   %wrong_first = xor i32 %first, %payload
@@ -5249,6 +6081,18 @@ define i32 @main() {
     );
     assert!(!text.contains("load float") && !text.contains("store float"), "{text}");
     assert!(interpret(&text));
+    reject(
+        "function(clumsy-spirv-word-arrays)",
+        r#"
+define i32 @unproven(i32 %index) {
+  %array = alloca [24 x i32], align 4
+  %pointer = getelementptr i8, ptr %array, i32 %index
+  %value = load i32, ptr %pointer, align 1
+  ret i32 %value
+}
+"#,
+        "private word-array address is not word-scaled",
+    );
 }
 
 /// LLVM declares the barrier intrinsic `nosync`, so it may move a load of a
@@ -5419,6 +6263,73 @@ define i32 @main() {{
         assert!(!text.contains("i128 "), "{text}");
         assert!(interpret(&text), "{predicate}: {text}");
     }
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn lowers_shared_stride_packing_across_comparisons() {
+    let mut body = String::from(
+        r#"
+define i1 @matches(i32 %a, i32 %b, i32 %inner, i1 %column_first) {
+  %aa = zext i32 %a to i128
+  %bb = zext i32 %b to i128
+  %bs = shl nuw nsw i128 %bb, 64
+  %packed = or disjoint i128 %aa, %bs
+  %extent = zext i32 %inner to i128
+  %row = or disjoint i128 %extent, 18446744073709551616
+  %extent_shifted = shl nuw nsw i128 %extent, 64
+  %column = or disjoint i128 %extent_shifted, 1
+  br i1 %column_first, label %column_case, label %row_case
+column_case:
+  %eq = icmp eq i128 %packed, %column
+  ret i1 %eq
+row_case:
+  %ne = icmp ne i128 %packed, %row
+  ret i1 %ne
+}
+define i32 @main() {
+"#,
+    );
+    let mut failures = String::from("false");
+    for (case, (a, b, inner)) in [
+        (1_u32, 7_u32, 7_u32),
+        (7, 1, 7),
+        (7, 7, 7),
+        (1, 1, 1),
+        (0, 1, 0),
+        (1, u32::MAX, u32::MAX),
+        (0x8000_0000, 1, 0x8000_0000),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for column_first in [false, true] {
+            let expected = if column_first {
+                a == 1 && b == inner
+            } else {
+                !(a == inner && b == 1)
+            };
+            let name = format!("{case}_{column_first}");
+            body.push_str(&format!(
+                "  %result{name} = call i1 @matches(i32 {a}, i32 {b}, i32 {inner}, i1 {column_first})\n  \
+                 %wrong{name} = xor i1 %result{name}, {expected}\n  \
+                 %any{name} = or i1 {failures}, %wrong{name}\n"
+            ));
+            failures = format!("%any{name}");
+        }
+    }
+    body.push_str(&format!(
+        "  %status = zext i1 {failures} to i32\n  ret i32 %status\n}}\n"
+    ));
+    assert!(interpret(&body), "original stride comparisons");
+    let output = lower(
+        "function(clumsy-spirv-wide-compares,instcombine,dce),clumsy-spirv-verify,verify",
+        &body,
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("i128 "), "shared packing must disappear:\n{text}");
+    assert!(interpret(&text), "word stride comparisons:\n{text}");
 }
 
 #[test]
@@ -5720,32 +6631,34 @@ define i32 @bad() {
 
 #[test]
 #[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
-fn rejects_workgroup_declarations_outside_the_portable_profile() {
-    for (declarations, passes, diagnostic) in [
-        (
-            "%shared = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 %lane)",
-            "clumsy-spirv-prepare",
-            "workgroup memory needs a static site and a constant nonzero extent",
+fn workgroup_declarations_require_static_extents_not_a_device_budget() {
+    let large = lower(
+        "clumsy-spirv-prepare,clumsy-spirv-verify",
+        &format!(
+            r#"{WORKGROUP_MARKER}
+define void @fits() {{
+  %rows = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 73728)
+  %slot = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 4)
+  ret void
+}}
+"#
         ),
-        // The raw sizes add up to 16,380 bytes. WebGPU counts each variable in
-        // units of sixteen bytes.
-        (
-            "%rows = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 16376)\n  \
-             %slot = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 4)",
-            "clumsy-spirv-prepare,clumsy-spirv-verify",
-            "workgroup memory needs 16400 bytes, counting each variable in units of 16; \
-             the portable profile allows 16384",
-        ),
-    ] {
+    );
+    assert!(large.status.success(), "{}", String::from_utf8_lossy(&large.stderr));
+    for extent in ["%lane", "0"] {
         let body = format!(
             r#"{WORKGROUP_MARKER}
 define void @bad(i32 %lane) {{
-  {declarations}
+  %shared = call ptr @__clumsy_spv_workgroup_ptr(ptr @site, i32 {extent})
   ret void
 }}
 "#
         );
-        reject(passes, &body, diagnostic);
+        reject(
+            "clumsy-spirv-prepare",
+            &body,
+            "workgroup memory needs a static site and a constant nonzero extent",
+        );
     }
 }
 
@@ -5809,6 +6722,52 @@ define i32 @read(i32 %index, i32 %displacement) {
     assert!(text.contains("add i32 12, ") && text.contains("lshr i32"), "{text}");
     assert!(!text.contains("ashr"), "{text}");
     assert!(text.contains("i32 3, i32 %displacement, i32 4)"), "{text}");
+}
+
+#[test]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
+fn removes_only_proven_unreachable_packet_tail_loops() {
+    let graph = r#"
+declare void @llvm.assume(i1)
+define i32 @tail(i32 %stride, i32 %len) {
+entry:
+  %output = alloca i32, align 4
+  FACT
+  %tail = and i32 %len, 1
+  %repeat = icmp ult i32 %stride, %tail
+  br i1 %repeat, label %loop, label %done
+loop:
+  store volatile i32 7, ptr %output, align 4
+  br label %loop
+done:
+  ret i32 %tail
+}
+"#;
+    let stage = "default<O3>,clumsy-spirv-verify,verify";
+    // A zero stride can really take this path. Ordinary optimization alone
+    // must not make the structurizer accept the observable no-exit loop.
+    reject(stage, &graph.replace("FACT", ""), "loop without a structural exit");
+    let source = graph.replace(
+        "FACT",
+        "%positive = icmp ne i32 %stride, 0\n  call void @llvm.assume(i1 %positive)",
+    );
+    let output = lower(stage, &source);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("store volatile"), "{text}");
+    text.push_str("\ndefine i32 @main() {\n  %bad0 = icmp ne i32 0, 0\n");
+    let mut index = 0;
+    for stride in [1_u32, 64, 128, 65535 * 64, 65535 * 1024] {
+        for len in [0_u32, 1, 2, 3, 127, 128, 129, 513] {
+            text.push_str(&format!(
+                "  %result{index} = call i32 @tail(i32 {stride}, i32 {len})\n  %wrong{index} = icmp ne i32 %result{index}, {}\n  %bad{} = or i1 %bad{index}, %wrong{index}\n",
+                len & 1, index + 1,
+            ));
+            index += 1;
+        }
+    }
+    text.push_str(&format!("  %exit = zext i1 %bad{index} to i32\n  ret i32 %exit\n}}\n"));
+    assert!(interpret(&text));
 }
 
 #[test]

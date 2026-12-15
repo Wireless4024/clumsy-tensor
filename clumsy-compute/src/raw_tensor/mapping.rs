@@ -465,7 +465,8 @@ const INLINE_TILE: u32 = INLINE_WORKGROUP_SIZE * 2;
 /// This is not a device-packet field or an operation/closure classifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InlineSchedule {
-    /// Native 128-work-item/two-value tiles require an uncapped coverage grid.
+    /// CUDA/HIP use fixed 128-work-item/two-value tiles on an uncapped grid.
+    /// Shader dispatches can cap X and therefore stride over two-value tiles.
     Tiles2,
     /// One value per work item per iteration; a capped grid is permitted.
     GridStride1,
@@ -542,7 +543,9 @@ fn inline_run(len: usize, schedule: InlineSchedule, element: impl Fn(u32)) {
             element(at);
             at += step;
         }
-    } else if schedule == InlineSchedule::GridStride2 {
+    } else if schedule == InlineSchedule::GridStride2 || cfg!(clumsy_spirv) {
+        // A shader's grid can be capped independently of the native plan.
+        // Each workgroup owns both halves of its tile, even on a short grid.
         let workgroup_size = workgroup_size_x();
         let mut at = workgroup_id_x() * workgroup_size * 2 + local_id_x();
         let step = num_workgroups_x() * workgroup_size * 2;

@@ -323,6 +323,8 @@ impl ImageStore {
             }
             table.push(serde_json::Value::Object(row));
         }
+        // The donor shortcut is specific to one loose entry, not the module.
+        build.remove("family_inputs_sha256");
         build.remove("wgsl");
         build.insert("module".into(), module.into());
         build.insert("entries".into(), table.into());
@@ -469,7 +471,7 @@ mod tests {
                 &receipt,
                 serde_json::to_vec(&serde_json::json!({
                     "int64":"software", "entry":entry,"workgroup_size":[64,1,1],
-                    "bindings":[],"inputs_sha256":"fixture","records":table,"wgsl":null,"wgsl_sha256":null,
+                    "bindings":[],"family_inputs_sha256":entry,"inputs_sha256":"fixture","records":table,"wgsl":null,"wgsl_sha256":null,
                 }))
                 .unwrap(),
             )
@@ -496,6 +498,7 @@ mod tests {
         assert_eq!(receipt["int64"], "software");
         assert!(receipt.get("lowering").is_none());
         assert!(receipt.get("records").is_none());
+        assert!(receipt.get("family_inputs_sha256").is_none());
         let rows = receipt["entries"].as_array().unwrap();
         for (row, (entry, profiles)) in rows.iter().zip([
             ("a_fallback", vec!["portable"]),

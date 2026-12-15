@@ -36,16 +36,56 @@ union Payload<const ROWS: usize, const CAPACITY: usize> {
 /// dimensions, input element strides, then optional multipliers and shifts.
 /// External words retain the caller's plane semantics; most consumers use
 /// dimensions followed by strides, while indexing can carry additional bounds.
-/// CAPACITY=0 keeps external-only packets to a tag and pointer.
+/// CAPACITY=0 keeps external-only packets to a tag and pointer. Use
+/// [`BoundAxes`] when shaders must read that pointer through a storage binding.
 ///
 /// The packet owns inline values and borrows external storage. Rebinding a
 /// device metadata address never reads it on the host. A flat packet denotes
 /// identity offsets, independently of the numerical decoder's scalar rank zero.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct Axes<const ROWS: usize, const CAPACITY: usize = 6> {
+pub struct Axes<const ROWS: usize, const CAPACITY: usize = 6, const BOUND: bool = false> {
     tag: u64,
     payload: Payload<ROWS, CAPACITY>,
+}
+
+/// External-only shader packet. The metadata is a read-only view of `ROWS`
+/// planes of `rank` U64 words. Binding count is a property of the field type,
+/// not the runtime tag: ordinary flat/inline axes keep their zero-binding ABI.
+pub type BoundAxes<const ROWS: usize> = Axes<ROWS, 0, true>;
+
+impl<const ROWS: usize> crate::shader_arg::ShaderArg for BoundAxes<ROWS> {
+    const BINDINGS: u32 = 1;
+
+    #[inline(always)]
+    unsafe fn decode<S: crate::shader_arg::ShaderArgSource>(source: &S, byte: u32, binding: u32) -> Option<Self> {
+        const { assert!(ROWS > 0) };
+        if unsafe { source.word(byte + 4) } != (EXTERNAL >> 32) as u32 {
+            return None;
+        }
+        let rank = unsafe { source.word(byte) };
+        let payload = byte + core::mem::offset_of!(Self, payload) as u32;
+        let axes = unsafe { Global::<u64>::decode(source, payload, binding) }?;
+        // Global checks the origin. Here the whole plane extent is known;
+        // the caller must still supply an initialized view of that size.
+        let remaining = i32::MAX as u32 - unsafe { source.word(payload) };
+        if rank as usize > remaining as usize / size_of::<u64>() / ROWS {
+            return None;
+        }
+        Some(Self::external(axes, rank as usize))
+    }
+
+    #[inline(always)]
+    fn encode<K: crate::shader_arg::ShaderArgSink + ?Sized>(&self, sink: &mut K, byte: u32) {
+        sink.write(byte, &self.tag.to_le_bytes());
+        let payload = byte + core::mem::offset_of!(Self, payload) as u32;
+        if self.is_indirect() {
+            unsafe { self.external_handle() }.encode(sink, payload);
+        } else {
+            // Keep following bindings in position even for a rejected tag.
+            sink.view(payload, 0);
+        }
+    }
 }
 
 /// Flat and inline axes only: the external form's metadata pointer takes no
@@ -94,7 +134,7 @@ impl<const ROWS: usize, const CAPACITY: usize> crate::shader_arg::ShaderArg for 
     }
 }
 
-impl<const ROWS: usize, const CAPACITY: usize> Axes<ROWS, CAPACITY> {
+impl<const ROWS: usize, const CAPACITY: usize, const BOUND: bool> Axes<ROWS, CAPACITY, BOUND> {
     pub const CAPACITY: usize = CAPACITY;
 
     pub const fn flat() -> Self {

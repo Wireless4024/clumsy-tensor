@@ -23,7 +23,7 @@ use clumsy_compute::{
 
 /// Stored BF16 probabilities, dense BF16 seeds and BF16 output.
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct SoftmaxArgs {
     pub values: Global<BF16>,
     pub grad: Global<BF16>,
@@ -130,7 +130,7 @@ unsafe fn softmax(a: &SoftmaxArgs) {
     );
 }
 
-#[clumsy_compute::kernel(launch=softmax_plan)]
+#[clumsy_compute::kernel(launch=softmax_plan, shader_workgroup=[32 * ROW_HEIGHT as u32,1,1])]
 /// # Safety
 /// See softmax's dense stored-probability contract.
 pub unsafe fn clumsy_softmax_backward_bf16(a: SoftmaxArgs) {

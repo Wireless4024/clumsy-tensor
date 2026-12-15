@@ -2,9 +2,16 @@
 pub use clumsy_compute::TypedKernel as Kernel;
 use clumsy_compute::{
     Axes as AxisValues,
-    element::packet::Axes,
+    element::{
+        MemoryAxes,
+        packet::{
+            Axes,
+            BoundAxes,
+        },
+    },
     memory::{
         Global,
+        Memory,
         MemoryValue,
         ReadWrite,
     },
@@ -19,40 +26,41 @@ pub(crate) mod sealed {
     pub trait Stored {}
 }
 
-pub trait CopyLayout: sealed::Layout + Copy {
-    type Axes<'a>: AxisValues
-    where
-        Self: 'a;
+pub trait CopyLayout: sealed::Layout + Copy + 'static {
+    type Axes<'a>: AxisValues;
     /// # Safety
     /// Non-flat metadata contains exactly rank dimensions followed by rank
     /// source strides, remains live for the returned borrows, and each value
     /// fits usize on the executing target. The packet mode matches the entry:
-    /// Axes<2, 4> is inline, Axes<2, 0> is external, and () is dense.
-    unsafe fn axes(&self, len: usize) -> [Self::Axes<'_>; 2];
+    /// `Axes<2, 4>` is inline, `BoundAxes<2>` is external, and `()` is dense.
+    unsafe fn with_axes(&self, len: usize, run: impl FnOnce([Self::Axes<'_>; 2]));
 }
 impl sealed::Layout for () {}
 impl CopyLayout for () {
     type Axes<'a> = [usize; 1];
     #[inline(always)]
-    unsafe fn axes(&self, len: usize) -> [[usize; 1]; 2] {
-        [[len], [1]]
+    unsafe fn with_axes(&self, len: usize, run: impl FnOnce([Self::Axes<'_>; 2])) {
+        run([[len], [1]]);
     }
 }
 impl sealed::Layout for Axes<2, 4> {}
 impl CopyLayout for Axes<2, 4> {
     type Axes<'a> = (usize, &'a [u32; 4]);
     #[inline(always)]
-    unsafe fn axes(&self, _: usize) -> [Self::Axes<'_>; 2] {
+    unsafe fn with_axes(&self, _: usize, run: impl FnOnce([Self::Axes<'_>; 2])) {
         let planes = self.inline_planes();
-        [(self.rank(), &planes[0]), (self.rank(), &planes[1])]
+        run([(self.rank(), &planes[0]), (self.rank(), &planes[1])]);
     }
 }
-impl sealed::Layout for Axes<2, 0> {}
-impl CopyLayout for Axes<2, 0> {
-    type Axes<'a> = &'a [u64];
+impl sealed::Layout for BoundAxes<2> {}
+impl CopyLayout for BoundAxes<2> {
+    type Axes<'a> = MemoryAxes<'a, Global<u64>>;
     #[inline(always)]
-    unsafe fn axes(&self, _: usize) -> [&[u64]; 2] {
-        self.external_planes()
+    unsafe fn with_axes(&self, _: usize, run: impl FnOnce([Self::Axes<'_>; 2])) {
+        let rank = self.rank();
+        let dims = self.external_handle();
+        let strides = dims.offset_elements(rank);
+        run([MemoryAxes::new(&dims, rank), MemoryAxes::new(&strides, rank)]);
     }
 }
 
@@ -95,7 +103,7 @@ impl<T> CopyArgs<T> {
             layout: (),
         }
     }
-    pub fn with_strides(self, axes: *const u64, rank: usize) -> CopyArgs<T, Axes<2, 0>> {
+    pub fn with_strides(self, axes: *const u64, rank: usize) -> CopyArgs<T, BoundAxes<2>> {
         CopyArgs {
             source: self.source,
             output: self.output,
@@ -114,7 +122,7 @@ impl<T> CopyArgs<T> {
         }
     }
 }
-impl<T> CopyArgs<T, Axes<2, 0>> {
+impl<T> CopyArgs<T, BoundAxes<2>> {
     #[inline]
     pub fn with_metadata(mut self, axes: *const u64) -> Self {
         self.layout = self.layout.with_metadata(Global::new(axes));
@@ -125,7 +133,7 @@ impl<T> CopyArgs<T, Axes<2, 0>> {
 pub enum BoundCopyArgs<T> {
     Flat(CopyArgs<T>),
     Inline32(CopyArgs<T, Axes<2, 4>>),
-    Strided64(CopyArgs<T, Axes<2, 0>>),
+    Strided64(CopyArgs<T, BoundAxes<2>>),
 }
 impl<T> BoundCopyArgs<T> {
     pub fn len(&self) -> u64 {
@@ -153,7 +161,7 @@ impl<T> BoundCopyArgs<T> {
 pub trait Stored: MemoryValue + sealed::Stored {
     /// The scalar whose entries move this one: the word of its width, a byte
     /// for the three-byte U24, or itself where it has entries of its own.
-    type Word: FillKernel + CopyKernel<()> + CopyKernel<Axes<2, 4>> + CopyKernel<Axes<2, 0>>;
+    type Word: FillKernel + CopyKernel<()> + CopyKernel<Axes<2, 4>> + CopyKernel<BoundAxes<2>>;
     /// Words in one value.
     const WORDS: usize;
 }
@@ -237,7 +245,7 @@ impl<T: CopyKernel<L>, L: CopyLayout> CopyArgs<T, L> {
 }
 impl<T> BoundCopyArgs<T>
 where
-    T: CopyKernel<()> + CopyKernel<Axes<2, 4>> + CopyKernel<Axes<2, 0>>,
+    T: CopyKernel<()> + CopyKernel<Axes<2, 4>> + CopyKernel<BoundAxes<2>>,
 {
     pub fn kernel_name(&self) -> &'static str {
         match self {

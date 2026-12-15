@@ -17,10 +17,10 @@ use crate::{
 /// is disjoint from output. Empty K reads only bias; empty output reads nothing.
 #[inline(always)]
 pub unsafe fn map(args: &impl Dense<BF16, Dim = u64>, bias: impl Memory<BF16>, bias_stride: usize) {
-    if args.len() == 0 {
+    let (m, n, k) = (args.m() as usize, args.n() as usize, args.k() as usize);
+    if args.len() == 0 || m == 0 || n == 0 {
         return;
     }
-    let (m, n, k) = (args.m() as usize, args.n() as usize, args.k() as usize);
     let rank = args.batch_rank() as usize;
     unsafe {
         RawTensor::new(args.output(), Contiguous::new(args.len() as usize)).generate(

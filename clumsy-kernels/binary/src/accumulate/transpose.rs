@@ -29,7 +29,7 @@ const WORKGROUP_SIZE: u32 = 256;
 const SHARED: usize = TILE * (TILE + 1);
 
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct Args<T> {
     pub source: Global<T>,
     pub output: Global<T, ReadWrite>,
@@ -98,15 +98,15 @@ where
 {
     let rows = args.rows as usize;
     let cols = args.cols as usize;
+    if rows == 0 || cols == 0 {
+        return;
+    }
     let tiles = cols.div_ceil(TILE);
     let jobs = rows.div_ceil(TILE) * tiles;
-    #[cfg(any(clumsy_cuda, clumsy_hip))]
     let (mut job, step) = (
         clumsy_compute::execution::workgroup_id_x() as usize,
         clumsy_compute::execution::num_workgroups_x() as usize,
     );
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-    let (mut job, step) = (0usize, 1usize);
     LaunchShared::<T>::first(SHARED).with_scratch::<SHARED>(|tile| {
         while job < jobs {
             let row_start = job / tiles * TILE;
@@ -158,7 +158,7 @@ where
 
 macro_rules! entries {
     ($ty:ty,$name:ident,$selection:ident) => {
-        #[clumsy_compute::kernel(launch=plan,selection=$selection)]
+        #[clumsy_compute::kernel(launch=plan,selection=$selection,shader_workgroup=[WORKGROUP_SIZE,1,1])]
         /// # Safety
         /// map's disjoint transposed-source, initialized destination and cooperative launch contract.
         pub unsafe fn $name(args: Args<$ty>) {

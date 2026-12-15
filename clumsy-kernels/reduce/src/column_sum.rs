@@ -58,6 +58,13 @@ pub fn plan<T>(args: &ColumnSumArgs<T>, _: &(), context: &LaunchContext<'_>) -> 
     )
 }
 
+// Independent subgroups write final columns directly. Even short split
+// tiles need the full Y fold to produce each partition and its padding.
+#[inline(always)]
+fn independent_outputs(args: &ColumnOutput) -> bool {
+    args.parts == 1 && args.final_pass == 0 && args.rows < u64::from(args.height * 16)
+}
+
 #[cfg(clumsy_host)]
 fn schedule_plan(args: &ColumnOutput, batches: u64, reduce_x: bool, context: &LaunchContext<'_>) -> PlanResult {
     if args.columns == 0
@@ -76,7 +83,7 @@ fn schedule_plan(args: &ColumnOutput, batches: u64, reduce_x: bool, context: &La
     context.gpu.lanes()?;
     let outputs = if reduce_x {
         args.height
-    } else if args.rows < u64::from(args.height * 16) && args.final_pass == 0 {
+    } else if independent_outputs(args) {
         32 * args.output_vec * args.height
     } else {
         32 * args.output_vec
@@ -127,7 +134,8 @@ pub(crate) struct SubgroupInput {
 /// workgroup_size_x == 32 * height, complete physical subgroups, and its matching row/grid
 /// mapping. Readers must cover those extents; a packet read must
 /// return exactly four terms. All readers remain live and immutable, and finish
-/// must publish only disjoint valid outputs. Inactive logical groups never read.
+/// must publish only disjoint valid outputs. On shaders all logical groups
+/// reach finish, including the tail: those beyond columns read and write nothing.
 #[inline(always)]
 #[allow(clippy::needless_range_loop)] // Preserve the four interleaved strided accumulators.
 pub(crate) unsafe fn subgroup_input_with<T: FloatConstants + MemoryValue + ShuffleValue + Add<Output = T>>(
@@ -137,7 +145,14 @@ pub(crate) unsafe fn subgroup_input_with<T: FloatConstants + MemoryValue + Shuff
     packet: impl Fn(usize, usize) -> [T; 4],
     finish: impl Fn(usize, SubgroupValue<T>),
 ) {
-    let (mut column, step) = if cfg!(any(clumsy_cuda, clumsy_hip)) {
+    let (mut first, step) = if cfg!(clumsy_spirv) {
+        // All invocations must rendezvous for the portable shuffle, even
+        // when the last group has fewer real columns than logical subgroups.
+        (
+            execution::workgroup_id_x() as usize * layout.height,
+            execution::num_workgroups_x() as usize * layout.height,
+        )
+    } else if cfg!(any(clumsy_cuda, clumsy_hip)) {
         (
             execution::workgroup_id_x() as usize * layout.height
                 + (execution::local_id_x() / DEFAULT_LANES as u32 * (DEFAULT_LANES as u32 / 32)) as usize,
@@ -146,7 +161,12 @@ pub(crate) unsafe fn subgroup_input_with<T: FloatConstants + MemoryValue + Shuff
     } else {
         (0, 1)
     };
-    while column < layout.columns {
+    while first < layout.columns {
+        let column = if cfg!(clumsy_spirv) {
+            first + execution::local_id_x() as usize / 32
+        } else {
+            first
+        };
         // Both logical32 groups of a wave64 participate, including an odd output tail.
         let mut value = SubgroupValue::<u32>::lanes().map(
             #[inline(always)]
@@ -156,7 +176,7 @@ pub(crate) unsafe fn subgroup_input_with<T: FloatConstants + MemoryValue + Shuff
                 } else {
                     column + (lane / 32) as usize
                 };
-                if DEFAULT_LANES != 32 && column >= layout.columns {
+                if (DEFAULT_LANES != 32 || cfg!(clumsy_spirv)) && column >= layout.columns {
                     return T::ZERO;
                 }
                 let lane = lane % 32;
@@ -205,7 +225,7 @@ pub(crate) unsafe fn subgroup_input_with<T: FloatConstants + MemoryValue + Shuff
             );
         }
         finish(column, value);
-        column += step;
+        first += step;
     }
 }
 
@@ -223,7 +243,7 @@ unsafe fn subgroup_input<T: FloatConstants + MemoryValue + VectorElement<16> + S
             height: args.height as usize,
         },
         #[inline(always)]
-        |column| (source(column).as_ptr() as usize / size_of::<T>() % 4) as u32,
+        |column| (source(column).packet_offset(4 * size_of::<T>()).unwrap() / size_of::<T>()) as u32,
         #[inline(always)]
         |column, at| source(column).get(at),
         #[inline(always)]
@@ -243,7 +263,9 @@ unsafe fn subgroup_input<T: FloatConstants + MemoryValue + VectorElement<16> + S
         #[inline(always)]
         |column, value| {
             if DEFAULT_LANES == 32 {
-                value.write_lane(args.output.offset_elements(column), 0);
+                if column < args.columns as usize {
+                    value.write_lane(args.output.offset_elements(column), 0);
+                }
             } else {
                 value.for_each(
                     #[inline(always)]
@@ -318,23 +340,27 @@ unsafe fn fold_with<T: FloatConstants + MemoryValue + Add<Output = T>, const V: 
     if column >= args.columns as usize {
         return values[0];
     }
-    let mut row = y as usize + part * height;
-    let step = height * args.parts as usize;
+    // A broadcast can have u32::MAX rows on a 32-bit shader. Keep the
+    // lookahead and the advance past the last row wider than a shader index.
+    let mut row = u64::from(y) + part as u64 * u64::from(args.height);
+    let step = u64::from(args.height) * u64::from(args.parts);
     // F32 uses unpredicated full groups; F64 keeps the guarded-load schedule.
     // Both accumulate the same four interleaved sequences.
-    while size_of::<T>() == 4 && row + 3 * step < args.rows as usize {
+    while size_of::<T>() == 4 && row + 3 * step < args.rows {
+        #[rustc_unroll(full)]
         for slot in 0..4 {
-            let loaded = load(row + slot * step, column);
+            let loaded = load((row + slot as u64 * step) as usize, column);
             for item in 0..V {
                 values[slot][item] = values[slot][item] + loaded[item];
             }
         }
         row += 4 * step;
     }
-    while row < args.rows as usize {
+    while row < args.rows {
+        #[rustc_unroll(full)]
         for slot in 0..4 {
-            if row < args.rows as usize {
-                let loaded = load(row, column);
+            if row < args.rows {
+                let loaded = load(row as usize, column);
                 for item in 0..V {
                     values[slot][item] = values[slot][item] + loaded[item];
                 }
@@ -368,9 +394,10 @@ pub(crate) unsafe fn vector_output_with<T: FloatConstants + MemoryValue + Add<Ou
 ) {
     // When fewer than sixteen inputs remain per Y lane, ATen gives each subgroup
     // independent outputs instead of changing the per-output reduction tree.
-    if args.rows < u64::from(args.height * 16) && args.final_pass == 0 {
+    if independent_outputs(args) {
         let local = ColumnOutput { height: 1, ..*args };
-        let groups = (args.columns as usize).div_ceil(32 * V * args.height as usize);
+        // The schedule fixes height = 16 / V, so every short tile spans 512 scalars.
+        let groups = (args.columns as usize).div_ceil(512);
         let run = |group: usize| {
             workgroup::WorkItemDomain::Prefix(32 * args.height).for_each_item(
                 #[inline(always)]
@@ -386,20 +413,14 @@ pub(crate) unsafe fn vector_output_with<T: FloatConstants + MemoryValue + Add<Ou
                 },
             )
         };
-        if cfg!(any(clumsy_cuda, clumsy_hip)) {
-            run(execution::workgroup_id_x() as usize);
-        } else {
-            for group in 0..groups {
-                run(group);
-            }
-        }
+        crate::row_execution::phased::each_workgroup(groups, run);
         return;
     }
-    #[cfg(any(clumsy_cuda, clumsy_hip))]
+    #[cfg(any(clumsy_cuda, clumsy_hip, clumsy_spirv))]
     clumsy_compute::shared_memory!(scratch: [T;512]);
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_host)]
     let mut storage = [T::ZERO; 512];
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_host)]
     let scratch = clumsy_compute::memory::Global::new_mut(storage.as_mut_ptr());
     let groups = (args.columns as usize).div_ceil(32 * V);
     let parts = if args.final_pass != 0 { 1 } else { args.parts as usize };
@@ -449,10 +470,14 @@ pub(crate) unsafe fn vector_output_with<T: FloatConstants + MemoryValue + Add<Ou
                 }
             },
         );
+        #[cfg(not(clumsy_spirv))]
         workgroup::shared_barrier();
     };
+    #[cfg(clumsy_spirv)]
+    crate::row_execution::phased::each_partition(groups, parts, run);
     // F32 avoids flattening and dividing coordinates already supplied by the
     // launch. F64 retains its grouped-loop schedule; both use the same workgroup fold.
+    #[cfg(not(clumsy_spirv))]
     if cfg!(any(clumsy_cuda, clumsy_hip)) && size_of::<T>() == 4 {
         run(
             execution::workgroup_id_x() as usize,
@@ -498,11 +523,15 @@ unsafe fn vector_output<T: FloatConstants + MemoryValue + VectorElement<16> + Ad
 /// Subgroup inputs require row_stride>0 and rows>=128. Unit strides use vectors with
 /// per-column alignment/tail repair; other strides use F32 scalar loads.
 /// A final pass reads the complete partial layout.
-/// Native launches use plan's geometry; all workgroup-Y work items reach every barrier.
+/// CUDA/HIP launches use plan's geometry. A shader uses the active prefix of
+/// 512 invocations for workgroup-Y; every invocation reaches every barrier.
 #[inline(always)]
 pub unsafe fn map<T: FloatConstants + MemoryValue + VectorElement<16> + ShuffleValue + Add<Output = T>>(
     args: &ColumnSumArgs<T>,
 ) {
+    if args.output_vec == 0 || args.height == 0 {
+        return;
+    }
     let partials = args.columns.div_ceil(32 * u64::from(args.output_vec))
         * u64::from(args.parts)
         * 32

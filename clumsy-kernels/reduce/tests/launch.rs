@@ -242,6 +242,53 @@ fn scan_tall_rows_keep_the_narrow_lane_partition() {
 }
 
 #[test]
+fn short_split_columns_initialize_every_planned_partition() {
+    let input = vec![1f32; 128 * 129];
+    let mut partials = [-1.; 5 * 2 * 32];
+    let mut output = [-1.; 129];
+    let packet = ColumnSumArgs {
+        source: Global::new(input.as_ptr()),
+        output: Global::new_mut(partials.as_mut_ptr()),
+        columns: 129,
+        rows: 128,
+        column_stride: 1,
+        row_stride: 129,
+        batches: 1,
+        batch_stride: 0,
+        parts: 2,
+        height: 16,
+        output_vec: 1,
+        reduce_x: 0,
+        final_pass: 0,
+        reserved: [0; _],
+    };
+    let context = LaunchContext {
+        gpu: &gpu(),
+        function: &resources(),
+    };
+    let Ok(LaunchDecision::Run(plan)) = f32::COLUMN_SUM.plan(&packet, &(), &context) else {
+        panic!("expected a split column launch");
+    };
+    assert_eq!(plan.config.workgroup_count, [5, 2, 1]);
+    // SAFETY: dense input, padded partitions and final columns have disjoint storage.
+    unsafe { f32::COLUMN_SUM.dispatch(packet) };
+    for (i, value) in partials.iter().enumerate() {
+        let column = i / 64 * 32 + i % 32;
+        assert_eq!(*value, if column < 129 { 64. } else { 0. });
+    }
+    // SAFETY: all partials (including both tails) were initialized above.
+    unsafe {
+        f32::COLUMN_SUM.dispatch(ColumnSumArgs {
+            source: Global::new(partials.as_ptr()),
+            output: Global::new_mut(output.as_mut_ptr()),
+            final_pass: 1,
+            ..packet
+        });
+    }
+    assert_eq!(output, [128.; 129]);
+}
+
+#[test]
 fn sum_plans_separate_packets_from_device_fit() {
     let mut full = FullSumArgs::<f32> {
         source: Global::new(core::ptr::null()),

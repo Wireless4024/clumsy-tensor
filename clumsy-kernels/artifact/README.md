@@ -315,11 +315,10 @@ its packet from the host's bytes through
 [`clumsy_compute::shader_arg`](../../clumsy-compute/src/shader_arg.rs).
 `cargo xtask spirv` runs this builder over every family concurrently, discovering
 generated wrappers and their source-owned workgroup requirements. Manifests
-contain no publication symbol lists. Entries are lowered on a job pool (`--jobs`). An entry whose
-receipt records the same inputs and whose records still have the recorded
-hashes is not lowered again; their requirements, the binding table and the
-WGSL translation, if the entry has one, are derived from that SPIR-V on every
-run. Every selected failure is recorded in `shader-inventory.json` and prevents
+contain no publication symbol lists. Entries are lowered on a job pool (`--jobs`).
+Keep the target and output directories between builds for
+[incremental compilation](../../docs/src/backends/spirv.md#incremental-builds).
+Every selected failure is recorded in `shader-inventory.json` and prevents
 publication; exclusions and missing packet forms remain visible in that inventory.
 A family with no eligible entries has any earlier publication removed from the
 store after a successful discovery build. Each module is then published as

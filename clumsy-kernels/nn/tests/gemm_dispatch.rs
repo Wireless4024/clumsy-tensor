@@ -723,8 +723,11 @@ fn tile_admission_retains_worker_specific_limits_and_work_units() {
     assert_eq!(matmul::direct::Worker::<false>::SCRATCH_BYTES, 12544);
     assert_eq!(splitk::Worker::SCRATCH_BYTES, 12544);
     assert_eq!(fused::Worker::SCRATCH_BYTES, 12548);
+    assert_eq!(overlap::Worker::SCRATCH_BYTES, 25088);
     a.k = 8;
     a.lhs_strides = [8, 1];
+    // The shader's internal K8 panel does not expand the public full-tile plan.
+    assert!(overlap::Worker::admit(&a).is_err());
     a.output = Global::new_mut(0x3004 as *mut f32);
     assert_eq!(fragment::Worker::admit(&a), Ok(512));
     let mut a = split_packet();

@@ -282,7 +282,16 @@ pub fn global_id_x() -> usize {
 pub fn global_size_x() -> usize {
     cfg_if::cfg_if! {
         if #[cfg(clumsy_hip)] { amdgpu_packet::work_items::<0>() as usize }
-        else { linear_x(num_workgroups_x(), workgroup_size_x(), 0) }
+        else {
+            let size = linear_x(num_workgroups_x(), workgroup_size_x(), 0);
+            // Shader entry glue admits 1..=65535 groups per axis, and the
+            // builder admits 1..=1024 work items per group. Their X product
+            // fits the donor's usize and is nonzero. Keep the raw count query
+            // unconstrained: glue uses it before rejecting invalid dispatches.
+            #[cfg(clumsy_spirv)]
+            unsafe { core::hint::assert_unchecked(size != 0) };
+            size
+        }
     }
 }
 

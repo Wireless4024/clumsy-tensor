@@ -52,10 +52,12 @@ with an agreed file for the physical card. Normal workloads leave it off.
 
 Initialization requests the largest one-dimensional workgroup within both the
 adapter's X and total-invocation limits and the shader build profile, up to 1024
-invocations. Other limits retain their portable defaults. This policy also
+invocations. It requests the adapter's full workgroup storage limit.
+Other limits retain their portable defaults. This policy also
 applies with `features=none`; optional arithmetic features are a separate choice.
-Each entry must still fit the opened device's grant. A device with a smaller
-limit can run compatible entries while wider entries report unsupported capability.
+Each record must fit the opened device's grant. A 16 KiB device can still run
+smaller records. Larger ones are skipped during selection, not submitted to the
+driver. WGSL uses the storage requirement of the record it translates.
 
 ### Apple platforms
 
@@ -204,11 +206,11 @@ The
 [provider README](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-wgpu-backend)
 records the commands and the archive layout. An external module packages its
 archives with the same `ModuleBuilder`. Attaching shaders to a variant is
-unsafe: the driver receives the SPIR-V unvalidated, and the provider decides
-from each record's version, capabilities, extensions and execution modes alone
-whether its device can run it. The author must uphold the module's validity,
-that record of everything it declares, its declared bindings, its algorithm,
-byte bounds and initialization contract.
+unsafe: the driver receives the SPIR-V unvalidated. The provider trusts each
+record's version, capabilities, extensions, execution modes and
+[workgroup storage requirement](spirv.md#workgroup-memory-and-barriers).
+The author must keep these accurate and uphold the module's validity, declared
+bindings, algorithm, byte bounds and initialization contract.
 
 Adding another operation starts with a kernel export the shader profile builds
 and its name in the family's `[package.metadata.clumsy.spirv]` entries. An

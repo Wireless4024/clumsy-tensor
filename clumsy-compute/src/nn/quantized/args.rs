@@ -7,7 +7,7 @@ use crate::memory::{
 /// Logical RHS offsets/strides count decoded scalars, not blocks or bytes.
 /// The RHS address always points at the start of its complete block allocation.
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg)]
+#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct QuantizedMatmulArgs<T> {
     pub lhs: Global<T>,
     pub rhs: Global<u8>,

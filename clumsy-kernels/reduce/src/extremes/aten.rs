@@ -377,8 +377,9 @@ unsafe fn work_item_reduce<T, A, const V: usize, const MAX: bool>(
         ($index:ty) => {{
             let mut index = index as $index;
             let step = step as $index;
-            if args.input_vec != 0 {
-                let shift = (source.as_ptr() as usize / size_of::<T>()) % 4;
+            // Only a scalar output can have a vectorized reduction axis.
+            if V == 1 && args.input_vec != 0 {
+                let shift = source.packet_offset(4 * size_of::<T>()).unwrap() / size_of::<T>();
                 let head = if shift == 0 { 0 } else { 4 - shift };
                 let tail_owner = (args.reduce_y == 0 || y == 0) && part == 0;
                 if shift != 0 && tail_owner && x >= shift && x < 4 {
@@ -418,7 +419,15 @@ unsafe fn work_item_reduce<T, A, const V: usize, const MAX: bool>(
                             state.values[slot][item].reduce(values[slot][item], logical[slot] as u64, MAX);
                         }
                     }
-                    index += 4 * step;
+                    // A broadcast axis can reach u32::MAX on a small buffer.
+                    // Clamp the increment, keeping one loop exit: LLVM's shader
+                    // structurizer can drop the backedge with an early break.
+                    let advance = 4 * step;
+                    index += if cfg!(target_pointer_width = "32") {
+                        advance.min(len as $index - index)
+                    } else {
+                        advance
+                    };
                 }
                 if index < len as $index {
                     // Load the four independent streams before updating the accumulators.
@@ -426,8 +435,8 @@ unsafe fn work_item_reduce<T, A, const V: usize, const MAX: bool>(
                     let mut logical = [0; 4];
                     #[rustc_unroll(full)]
                     for slot in 0..4 {
-                        let at = index + slot as $index * step;
-                        if at < len as $index {
+                        if slot as $index * step < len as $index - index {
+                            let at = index + slot as $index * step;
                             let (physical, position) = offset(args, at as usize, 0, args.reduced_rank);
                             values[slot] = load_vector::<T, V>(source.offset_elements(physical));
                             logical[slot] = position;
@@ -435,7 +444,7 @@ unsafe fn work_item_reduce<T, A, const V: usize, const MAX: bool>(
                     }
                     #[rustc_unroll(full)]
                     for slot in 0..4 {
-                        if index + slot as $index * step < len as $index {
+                        if slot as $index * step < len as $index - index {
                             #[rustc_unroll(full)]
                             for item in 0..V {
                                 state.values[slot][item].reduce(values[slot][item], logical[slot] as u64, MAX);
@@ -446,7 +455,7 @@ unsafe fn work_item_reduce<T, A, const V: usize, const MAX: bool>(
             }
         }};
     }
-    if narrow_input_index(args.reduced_len, step) {
+    if cfg!(target_pointer_width = "32") || narrow_input_index(args.reduced_len, step) {
         input_loop!(u32);
     } else {
         input_loop!(usize);
@@ -558,11 +567,19 @@ where
 {
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     let scratch = clumsy_compute::memory::LaunchShared::<A>::first(shared_len(args, DEFAULT_LANES)).view();
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_spirv)]
+    clumsy_compute::shared_memory!(scratch: [A; WIDTH]);
+    #[cfg(clumsy_host)]
     let mut storage = [A::identity(MAX); WIDTH];
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_host)]
     let scratch = Global::new_mut(storage.as_mut_ptr());
-    let execute = |group: usize, part: usize| {
+    if args.workgroup_size_x == 0 {
+        return;
+    }
+    // Vector outputs spend X on independent columns, never on a shuffle tree.
+    let fold_x = V == 1 && args.reduce_x != 0;
+    let execute = #[inline(always)]
+    |group: usize, part: usize| {
         let width = args.workgroup_size_x as usize;
         let height = args.workgroup_size_y as usize;
         let mut workgroup = Workgroup::<_, WIDTH>::with_active(
@@ -576,7 +593,7 @@ where
             workgroup.phase_2d(width, |work_item, state| {
                 work_item_reduce::<T, A, V, MAX>(args, group, part, work_item.x as usize, work_item.y as usize, state);
             });
-            if args.reduce_x != 0 {
+            if fold_x {
                 reduce_x::<T, A, V, MAX>(args, &mut workgroup, &scratch);
             }
             if args.reduce_y != 0 {
@@ -621,7 +638,12 @@ where
                 }
             });
             reduce_y::<T, A, V, MAX>(args, &mut workgroup, &scratch);
-            if args.reduce_x != 0 {
+            if fold_x {
+                // The final Y step may still be reading another row when X
+                // starts repopulating the same scratch with every worker.
+                if width > DEFAULT_LANES && height > 1 {
+                    workgroup::shared_barrier();
+                }
                 reduce_x::<T, A, V, MAX>(args, &mut workgroup, &scratch);
             }
         }
@@ -637,14 +659,19 @@ where
                 }
             }
         });
-        workgroup::shared_barrier();
     };
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     execute(
         execution::workgroup_id_x() as usize,
         execution::workgroup_id_y() as usize,
     );
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_spirv)]
+    crate::row_execution::phased::each_partition(
+        args.groups as usize,
+        if args.final_pass != 0 { 1 } else { args.parts as usize },
+        execute,
+    );
+    #[cfg(clumsy_host)]
     for group in 0..args.groups as usize {
         for part in 0..if args.final_pass != 0 { 1 } else { args.parts as usize } {
             execute(group, part);
@@ -677,8 +704,9 @@ where
 /// Arguments come from ExtremePlan. Source/metadata are readable, output and
 /// scratch are disjoint with the planned extents/alignment, and each invocation
 /// combines partials only after their producer on the same ordered stream.
-/// V matches output_vec and is 1, 2 or 4. Native launch geometry matches plan;
-/// the whole workgroup participates.
+/// V matches output_vec and is 1, 2 or 4. CUDA/HIP launch the planned tile;
+/// shaders use its active prefix in a 512/V-worker group. The entire group
+/// participates in collectives, including invocations outside that prefix.
 #[inline(always)]
 pub unsafe fn values<
     T: IeeeFloat + MemoryValue + VectorElement<16> + PartialOrd + ShuffleValue,
@@ -703,7 +731,8 @@ pub unsafe fn indices<
     map::<T, Indexed<T, STRICT>, V, MAX>(args);
 }
 /// # Safety
-/// Prepared simple-index geometry, one nonempty affine reduced axis and one workgroup per output.
+/// Prepared simple-index geometry, one nonempty affine reduced axis and one
+/// owning workgroup per output. Shader groups stride over outputs.
 /// Source/metadata are readable and disjoint U32 outputs cover len; reduced_len <= u32::MAX.
 /// One affine axis: decode the output base once, then scan base + index * stride.
 /// Strictness is selected by the export, with no runtime mode branch.
@@ -718,9 +747,11 @@ pub unsafe fn simple_indices<
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     let scratch =
         clumsy_compute::memory::LaunchShared::<Indexed<T, STRICT>>::first(args.workgroup_size_x as usize).view();
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_spirv)]
+    clumsy_compute::shared_memory!(scratch: [Indexed<T, STRICT>; SIMPLE_WIDTH]);
+    #[cfg(clumsy_host)]
     let mut storage = [Indexed::<T, STRICT>::identity(MAX); SIMPLE_WIDTH];
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+    #[cfg(clumsy_host)]
     let scratch = Global::new_mut(storage.as_mut_ptr());
     let execute = |group: usize| {
         let width = args.workgroup_size_x as usize;
@@ -732,6 +763,9 @@ pub unsafe fn simple_indices<
             let mut index = work_item as usize;
             while index < args.reduced_len as usize {
                 best.reduce(source.get(index * stride), index as u64, MAX);
+                if args.reduced_len as usize - index <= width {
+                    break;
+                }
                 index += width;
             }
             best.store_scratch(&scratch, work_item as usize);
@@ -753,12 +787,7 @@ pub unsafe fn simple_indices<
             }
         });
     };
-    #[cfg(any(clumsy_cuda, clumsy_hip))]
-    execute(execution::workgroup_id_x() as usize);
-    #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-    for group in 0..args.groups as usize {
-        execute(group);
-    }
+    crate::row_execution::phased::each_workgroup(args.groups as usize, execute);
 }
 
 #[cfg(test)]

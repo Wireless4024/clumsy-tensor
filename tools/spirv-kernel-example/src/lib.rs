@@ -475,6 +475,66 @@ mod shaders {
         unsafe { super::copy_u32_unaligned(input, output, len) };
     }
 
+    /// Copy a 16-byte prefix into each lane's uninitialized workgroup slot,
+    /// zero its suffix, then publish the opposite lane's complete slot.
+    /// Packet word four supplies valid bytes (0..16) and an advisory hint in bits 8..9.
+    ///
+    /// # Safety
+    /// The shared packet contract holds with 16-byte origins. Each active lane
+    /// owns one input/output span of 16 bytes, including physical source padding.
+    /// Workgroup size is WORKGROUP_LANES; dispatch at least len.div_ceil(WORKGROUP_LANES) groups.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn clumsy_spirv_copy_prefix_workgroup() {
+        use clumsy_compute::memory::{
+            AsyncCopyTarget,
+            CpAsync,
+            L2Prefetch,
+        };
+        const LANES: usize = super::WORKGROUP_LANES;
+        let Some((len, [input_offset, _, output_offset])) = (unsafe { packet::<16>() }) else {
+            return;
+        };
+        let control = unsafe { param_u32(4) };
+        let valid = (control & 31) as usize;
+        if execution::workgroup_size_x() != LANES as u32 || len > super::MAX_ELEMENTS as usize / 2 || valid > 16 {
+            return;
+        }
+        let lane = execution::local_id_x() as usize % LANES;
+        let row = execution::workgroup_id_x() as usize;
+        if row >= len.div_ceil(LANES) {
+            return;
+        }
+        let at = row * LANES + lane;
+        let input = unsafe { buffer::<u8, 0>(input_offset) };
+        let output = unsafe { buffer_mut::<u8, 2>(output_offset) };
+        let valid = if at < len { valid } else { 0 };
+        let source = if valid != 0 {
+            input.offset_elements(at * 16)
+        } else {
+            input
+        };
+        let hint = match (control >> 8) & 3 {
+            0 => L2Prefetch::None,
+            1 => L2Prefetch::B64,
+            2 => L2Prefetch::B128,
+            _ => L2Prefetch::B256,
+        };
+        clumsy_compute::shared_memory!(scratch: [u8; LANES * 16], align = 16);
+        unsafe {
+            AsyncCopyTarget::copy(&source, &scratch.offset_elements(lane * 16), 16, valid, hint);
+            CpAsync::commit_group().wait();
+            workgroup::barrier();
+        }
+        if at < len {
+            let opposite = LANES - 1 - lane;
+            unsafe {
+                scratch
+                    .offset_elements(opposite * 16)
+                    .cp_async(&output.offset_elements(at * 16), 16)
+            };
+        }
+    }
+
     /// Copy an ordinary Rust value, including arrays and wide integers.
     ///
     /// # Safety

@@ -16,7 +16,7 @@ use clumsy_compute::{
 };
 
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct DeltaNormArgs {
     pub input: Global<BF16>,
     pub output: Global<f32, ReadWrite>,
@@ -38,9 +38,12 @@ fn plan(
 /// # Safety
 /// Input and disjoint output hold `tokens * heads * 128` contiguous elements,
 /// in token-major and head-major order respectively. Their sizes fit `usize`.
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]
 pub unsafe fn clumsy_delta_norm128_bf16_f32(a: DeltaNormArgs) {
     let n = a.tokens as usize;
+    if n == 0 {
+        return;
+    }
     let h = a.heads as usize;
     row::each_row(n * h, 128, || {
         |out, _| {
@@ -69,7 +72,7 @@ pub unsafe fn clumsy_delta_norm128_bf16_f32(a: DeltaNormArgs) {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct DeltaNormBackwardArgs {
     pub input: Global<BF16>,
     pub gradient: Global<f32>,
@@ -97,9 +100,12 @@ fn backward_plan(
 /// All buffers cover `tokens * heads * 128` initialized readable or exclusively writable elements.
 /// Input and output are token-major, gradient is head-major; output is disjoint from both inputs.
 /// Extents fit usize. Launch with complete native subgroups as selected by the row planner.
-#[clumsy_compute::kernel(launch=backward_plan)]
+#[clumsy_compute::kernel(launch=backward_plan, shader_workgroup=[32,1,1])]
 pub unsafe fn clumsy_delta_norm128_bf16_f32_backward(a: DeltaNormBackwardArgs) {
     let n = a.tokens as usize;
+    if n == 0 {
+        return;
+    }
     let h = a.heads as usize;
     row::each_row(n * h, 128, || {
         |out, _| {

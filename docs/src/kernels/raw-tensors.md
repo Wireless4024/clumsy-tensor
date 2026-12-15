@@ -80,8 +80,9 @@ the domain, which is the whole domain outside a launch, without running a GPU
 planning callback. The complete CPU example is
 `clumsy-compute/examples/shared_map2.rs`.
 
-`InlineSchedule::Tiles2` uses 128 work-items per tile, two values each, and requires an
-uncapped coverage grid. `GridStride1` and `GridStride2` process one or two values
+On CUDA and HIP, `InlineSchedule::Tiles2` uses 128 work-items per tile, two
+values each, and requires an uncapped coverage grid. On SPIR-V it uses
+`GridStride2` with the shader's workgroup size. `GridStride1` and `GridStride2` process one or two values
 per work-item per iteration and permit capped grids. A schedule is native launch
 geometry: a CPU thread maps its share in index order whatever the schedule,
 projecting the offsets once per row and adding the innermost strides inside it.

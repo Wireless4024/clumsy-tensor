@@ -14,7 +14,10 @@ use crate::{
     copy,
     fill,
 };
-use clumsy_compute::element::packet::Axes;
+use clumsy_compute::element::packet::{
+    Axes,
+    BoundAxes,
+};
 use clumsy_compute::{
     BF16,
     F4E2M1FN,
@@ -56,16 +59,15 @@ macro_rules! entries {
                 [<clumsy_copy_ $symbol _inline>]::TYPED;
         }
 
-        #[clumsy_compute::kernel(launch = copy::plan, admit = copy::admit,
-            shader_exclude = "external-only axes contain a native pointer without a shader binding")]
+        #[clumsy_compute::kernel(launch = copy::plan, admit = copy::admit)]
         /// # Safety
         /// The argument and metadata satisfy the module's strided copy contract.
-        pub unsafe fn [<clumsy_copy_ $symbol _strided64>](args: CopyArgs<$ty, Axes<2, 0>>) {
+        pub unsafe fn [<clumsy_copy_ $symbol _strided64>](args: CopyArgs<$ty, BoundAxes<2>>) {
             copy::map(&args);
         }
-        impl sealed::Copy<Axes<2, 0>> for $ty {}
-        impl CopyKernel<Axes<2, 0>> for $ty {
-            const KERNEL: Kernel<CopyArgs<Self, Axes<2, 0>>> =
+        impl sealed::Copy<BoundAxes<2>> for $ty {}
+        impl CopyKernel<BoundAxes<2>> for $ty {
+            const KERNEL: Kernel<CopyArgs<Self, BoundAxes<2>>> =
                 [<clumsy_copy_ $symbol _strided64>]::TYPED;
         }
     )+ } };

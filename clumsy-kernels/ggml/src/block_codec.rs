@@ -57,7 +57,7 @@ fn affine_fit_plan<B: Block>(args: &EncodeArgs<BF16, B>, _: &(), ctx: &LaunchCon
 
 /// # Safety
 /// The packet covers complete BF16/Q4_K blocks. On GPU the full fixed workgroup participates.
-#[clumsy_compute::kernel(launch = affine_fit_plan)]
+#[clumsy_compute::kernel(launch = affine_fit_plan, shader_exclude = "affine K fit requires private byte arrays")]
 pub unsafe fn clumsy_quantize_q4_k_bf16(args: EncodeArgs<BF16, Q4_K>) {
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     unsafe {
@@ -71,7 +71,7 @@ pub unsafe fn clumsy_quantize_q4_k_bf16(args: EncodeArgs<BF16, Q4_K>) {
 
 /// # Safety
 /// The packet covers complete BF16/Q5_K blocks. On GPU the full fixed workgroup participates.
-#[clumsy_compute::kernel(launch = affine_fit_plan)]
+#[clumsy_compute::kernel(launch = affine_fit_plan, shader_exclude = "affine K fit requires private byte arrays")]
 pub unsafe fn clumsy_quantize_q5_k_bf16(args: EncodeArgs<BF16, Q5_K>) {
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     unsafe {
@@ -92,7 +92,7 @@ fn q6_fit_plan(args: &EncodeArgs<BF16, Q6_K>, _: &(), ctx: &LaunchContext<'_>) -
 
 /// # Safety
 /// The packet covers complete BF16/Q6_K blocks. On GPU the full fixed workgroup participates.
-#[clumsy_compute::kernel(launch = q6_fit_plan)]
+#[clumsy_compute::kernel(launch = q6_fit_plan, shader_exclude = "Q6 fit requires private byte arrays")]
 pub unsafe fn clumsy_quantize_q6_k_bf16(args: EncodeArgs<BF16, Q6_K>) {
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     unsafe {
@@ -107,7 +107,7 @@ pub unsafe fn clumsy_quantize_q6_k_bf16(args: EncodeArgs<BF16, Q6_K>) {
 /// # Safety
 /// Requires a valid IQ4_XS encode packet. On a GPU, the whole 128-work-item workgroup
 /// participates, including lanes whose candidate fit fails.
-#[clumsy_compute::kernel(launch = iq4_fit_plan)]
+#[clumsy_compute::kernel(launch = iq4_fit_plan, shader_exclude = "IQ4 fit requires private byte arrays")]
 pub unsafe fn clumsy_quantize_iq4_xs_bf16(args: EncodeArgs<BF16, IQ4_XS>) {
     #[cfg(any(clumsy_cuda, clumsy_hip))]
     unsafe {
