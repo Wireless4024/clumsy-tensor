@@ -865,9 +865,16 @@ function modelManager(request = api) {
     acquisitionKey() { return JSON.stringify(this.acquisitionRequest()); },
     canonicalAcquisition() {
       const current = this.acquisitionRequest();
-      const requested = this.canonical?.key === JSON.stringify(current) ? this.canonical.requested : null;
+      const resolved = this.canonical?.key === JSON.stringify(current) ? this.canonical : null;
+      if (resolved?.selection) return resolved.selection;
+      const requested = resolved?.requested;
       const source = requested?.settings?.source;
-      if (!source) return current;
+      if (!source) {
+        // Compare a plain adapter to its default revision without sending a
+        // revision that would override one embedded in a URL or library alias.
+        if (current.adapter && !current.adapter_revision) current.adapter_revision = "main";
+        return current;
+      }
       return { ...current, model: source.id, revision: source.revision || "main", subfolder: source.subfolder || "",
         chat_assets: requested.chat_assets, cache_dir: requested.cache_dir, adapter: requested.adapter,
         adapter_revision: requested.adapter ? requested.adapter_revision || "main" : undefined };
@@ -932,19 +939,27 @@ function modelManager(request = api) {
         await this.refreshCatalog();
       });
     },
+    acceptDownload(job, key) {
+      // The server resolves aliases and can pin a retry to a commit. Only
+      // bind that source to the draft that requested this download.
+      if (key && key === this.acquisitionKey()) this.canonical = { key, selection: job.source };
+      this.jobs = [job, ...this.jobs.filter(item => item.id !== job.id)];
+    },
     async download() {
       if (this.downloadBusy || !this.draft.model) return;
       await this.perform("download", async () => {
-        const job = await request("/api/downloads", this.post(this.acquisitionRequest()));
-        this.jobs = [job, ...this.jobs.filter(item => item.id !== job.id)];
+        const selection = this.acquisitionRequest(), key = JSON.stringify(selection);
+        const job = await request("/api/downloads", this.post(selection));
+        this.acceptDownload(job, key);
         await this.refreshCatalog();
       });
     },
     async jobAction(job, action) {
       if (this.pending || !this.connected) return;
       await this.perform(action, async () => {
+        const key = action === "retry" && this.selectedDownloadJob?.id === job.id ? this.acquisitionKey() : null;
         const result = await request(`/api/downloads/${encodeURIComponent(job.id)}/${action}`, this.post({}));
-        this.jobs = [result, ...this.jobs.filter(item => item.id !== result.id)];
+        this.acceptDownload(result, key);
       });
     },
     async perform(name, operation) {

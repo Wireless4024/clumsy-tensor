@@ -623,6 +623,7 @@ async function main() {
     assert.equal(await page.locator("#chat-tab").getAttribute("aria-selected"), "true");
     assert.equal(await page.locator("#send").isEnabled(), true);
     assert.equal(await page.locator(".reply-settings").evaluate(element => element.open), false);
+    assert.equal(await page.locator("#output-limit").inputValue(), "1024");
     await rejectsHiddenComposerSetting("#output-limit", "8");
     await page.setViewportSize({ width: 1440, height: 1000 });
     await page.screenshot({ path: path.join(root, "chat-ready.png"), fullPage: true });
@@ -768,6 +769,7 @@ async function main() {
     await page.locator("#send").click();
     await page.waitForFunction(() => document.querySelectorAll(".message").length === 2 && !document.querySelector(".message.partial") && !document.querySelector("#send").disabled);
     assert.equal(bodies.length, 1);
+    assert.equal(bodies[0].max_output_tokens, 16);
     assert.equal(bodies[0].temperature, 0); assert.equal(bodies[0].top_p, 1); assert.equal(bodies[0].seed, 7);
     // Exercise the real rendering layer with enough content to scroll. Incoming
     // text follows the bottom across hidden tabs, but preserves reading history.
@@ -1221,6 +1223,7 @@ async function main() {
       assert.equal(await page.locator("#send").isDisabled(), true);
       assert.equal(await page.locator("#load-model").isDisabled(), true, "management cannot replace a suspended logical response");
       assert.equal(await page.locator("#stop").isHidden(), false);
+      assert.match(await page.locator("#chat .assistant.partial").innerText(), /Waiting for a reply/);
       if (phase === "released") assert.equal(await page.locator("#weight-bytes").innerText(), "0 B");
       if (phase === "reloading") assert.equal(toolArtifacts.size, 2, "artifact is published before restoration");
       resume();
@@ -1232,6 +1235,7 @@ async function main() {
     assert.equal(await page.locator("#load-model").innerText(), "Retry load");
     assert.equal(await page.locator("#weight-bytes").innerText(), "0 B", "failed restoration has no live weight owner");
     assert.match(await page.locator("#notice").innerText(), /Fixture restoration failed/);
+    assert.doesNotMatch(await page.locator("#chat").innerText(), /Waiting for a reply/);
     assert.equal(await page.locator(".message.tool").count(), 2, "failed continuation rolls back transcript items");
     assert.equal(await page.locator("#prompt").inputValue(), "Create another artifact.");
     assert.equal(await page.locator("#chat-tab").getAttribute("aria-selected"), "true", "a background restoration failure preserves the active workspace");

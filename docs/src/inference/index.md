@@ -70,7 +70,7 @@ in the list does not guarantee that the model fits its memory.
 Open **Load settings → Customize** to edit settings. **Use inherited value** keeps
 the saved or default value shown in a field; uncheck it to edit that value.
 **Save defaults** changes future loads; apply a load/reload to change the running
-text model. Reply controls are under **Advanced** beside Send.
+text model. Reply controls are under **Advanced settings** beside Send.
 
 ## 4. Choose another task
 
@@ -87,6 +87,26 @@ text model. Reply controls are under **Advanced** beside Send.
 Each task recipe says which model sources it needs and where to use them.
 **Models → Supported families** is the searchable catalog for this build;
 a repository found on Hugging Face is not automatically a supported model.
+
+### Example: chat on NVIDIA, generate a picture on AMD
+
+1. In **Models → Text models**, paste the full path of a local Qwen3.5-9B
+   Q4_K_M GGUF into **Model source**. Choose **Use source**, check that
+   **Device** shows your NVIDIA card, then choose **Load model**.
+2. Once the model is ready, open **Models → Image models**. Choose
+   **Qwen Image 2.1 Turbo · Q4_K_M GGUF**. If needed, choose **Download model
+   files** (about 19 GB). Under **Edit configuration**, uncheck **Use inherited
+   value** for **Device** and select the AMD card. Choose **Use this model**.
+3. In **Chat**, ask: “Remember the project code MAPLE-732. Give me four tips
+   for organizing a small shop.”
+4. In **Images**, enter “An orange ceramic mug on a blue table in morning
+   sunlight” and choose **Generate PNG**. Return to the same chat and ask:
+   “What was the project code?”
+
+The requests take turns even on different cards. You can send your message
+while the picture is being made. Clumsy waits for the image to finish, then
+reloads the chat model automatically. There's no need to press **Reload model**
+or start a new conversation. See [how switching works](image-generation.md#shared-fifo-residency).
 
 ## Check, stop and come back
 

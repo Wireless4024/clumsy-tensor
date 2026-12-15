@@ -241,14 +241,41 @@ test("an adapter belongs to the acquisition and separates it from its base", asy
   assert.equal(manager.matchesAcquisition(base), true);
   manager.formDraft.set(["adapter"], "someone/adapter"); manager.edited();
   assert.equal(manager.acquisitionRequest().adapter, "someone/adapter");
-  assert.equal(manager.acquisitionRequest().adapter_revision, "main");
+  assert.equal(manager.acquisitionRequest().adapter_revision, undefined);
   assert.equal(manager.loadRequest().adapter, "someone/adapter");
   assert.equal(manager.matchesAcquisition(base), false);
   const adapted = { ...base, adapter: "someone/adapter", adapter_revision: "main" };
   assert.equal(manager.matchesAcquisition(adapted), true);
+  assert.equal(manager.matchesAcquisition({ ...adapted, adapter_revision: "trained" }), false);
   manager.formDraft.set(["adapter_revision"], "trained"); manager.edited();
   assert.equal(manager.acquisitionRequest().adapter_revision, "trained");
   assert.equal(manager.matchesAcquisition(adapted), false);
+});
+
+test("the selected adapter follows the server's resolved download through failure and retry", async () => {
+  const source = { model: "owner/model", revision: "main", adapter: "someone/adapter", adapter_revision: "release" };
+  const job = { id: "first", state: "running", source };
+  const manager = modelManager(async (path, options) => {
+    if (path === "/api/downloads") {
+      const sent = JSON.parse(options.body);
+      assert.equal(sent.adapter, "@lora");
+      assert.equal(sent.adapter_revision, undefined);
+      return job;
+    }
+    if (path === "/api/downloads/first/retry") return { ...job, id: "retry", source: { ...source, revision: "acquired-commit" } };
+    return { profiles: [] };
+  });
+  manager.connected = true; manager.draft.model = source.model;
+  manager.formDraft.set(["adapter"], "@lora"); manager.edited();
+  await manager.download();
+  assert.equal(manager.selectedDownload?.id, job.id);
+  // Retry pins the revision the interrupted download already resolved.
+  manager.observe({ downloads: { jobs: [{ ...job, state: "failed", progress: { revision: "acquired-commit" }, error: "Interrupted" }] } });
+  assert.equal(manager.canRetrySelectedDownload, true);
+  await manager.jobAction(manager.selectedDownloadJob, "retry");
+  assert.equal(manager.selectedDownload?.id, "retry");
+  manager.formDraft.set(["adapter_revision"], "main"); manager.edited();
+  assert.equal(manager.selectedDownload, undefined);
 });
 
 test("a draft of the live adapted model keeps its adapter, and without it is another source", async () => {

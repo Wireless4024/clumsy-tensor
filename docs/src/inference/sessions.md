@@ -98,7 +98,10 @@ or GPU-admitted model. The catalog does not scan the entire Hub cache. See the
 [profile-save contract](serving.md#save-defaults-without-reloading).
 
 In **Chat**, open the **Advanced settings** popup beside the composer for
-temperature, top p, seed, output limits and tool choices. **Done** checks the fields
+temperature, top p, seed, output limits and tool choices. New dashboard chats
+start with a limit of 1,024 output tokens per reply. Reopening a chat uses its own
+limit. While you wait for the first output, **Stop** cancels the request.
+The waiting message is not saved in the conversation. **Done** checks the fields
 and returns to the composer; Escape closes the popup. Invalid hidden settings are
 revealed and focused before a message can be sent. Blank sampling values inherit loaded defaults; zero temperature
 requests greedy decoding. These per-reply values are not saved. The browser seed control accepts

@@ -307,6 +307,7 @@ async function selectSession(id, redraw = true, refresh = false, allowActive = f
 function clearSession() {
   ++selectionVersion; selecting = false; selected = null; current = null; observedRevision = null;
   draftRecovery = null; setAttachment();
+  $("output-limit").value = $("output-limit").defaultValue;
   $("chat").replaceChildren(); showHandover(); showArtifacts(); metrics(null);
   try { localStorage.removeItem("clumsy.session"); } catch (_) {}
   controls();
@@ -471,17 +472,20 @@ $("composer").addEventListener("submit", async event => {
   setAttachment(); $("prompt").value = "";
   const draft = { text: input, image, promptVersion, attachmentVersion };
   const content = image ? [...(input ? [{ type: "input_text", text: input }] : []), { type: "input_image", image_url: image.url }] : input;
-  controls(); const rendered = new Map(); let completed = false, requestSent = false, previousRevision = observedRevision, operationSession = selected;
+  controls(); const rendered = new Map(); let pendingReply, completed = false, requestSent = false, previousRevision = observedRevision, operationSession = selected;
   try {
     if (!selected) await createSession({ max_output_tokens });
     operationSession = selected;
     previousRevision = observedRevision;
     message("user", content);
+    pendingReply = message("assistant", current.messages.length
+      ? "Waiting for a reply…" : "Waiting for a reply… The first response can take longer.", true).article;
     controller = new AbortController();
     requestSent = true;
     const response = await fetch(`/api/sessions/${encodeURIComponent(operationSession)}/responses`, { method: "POST", signal: controller.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input: content, stream: true, max_output_tokens, tools, ...(tools.length ? {max_tool_calls, tool_residency} : {}), ...sampling }) });
     if (!response.ok) { const value = await response.json(); throw new Error(value.error?.message || `HTTP ${response.status}`); }
     await readEvents(response, value => {
+      if (!rendered.size && (value.type === "response.output_text.delta" || value.type === "response.output_item.done")) pendingReply.remove();
       if (value.type === "response.output_text.delta") {
         if (!rendered.has(value.item_id)) rendered.set(value.item_id, message("assistant", "", true));
         const assistant = rendered.get(value.item_id);
@@ -503,6 +507,7 @@ $("composer").addEventListener("submit", async event => {
   } catch (error) {
     notice(error.name === "AbortError" ? "Stopped. Refreshing the committed conversation." : error.message);
   } finally {
+    pendingReply?.remove();
     if (!completed) {
       if (requestSent) draftRecovery = { ...draft, session: operationSession, revision: previousRevision };
       else restoreDraft(draft);
@@ -541,7 +546,7 @@ $("new-session").addEventListener("click", () => { $("auto-compact").checked = s
 $("close-dialog").addEventListener("click", () => $("new-dialog").close());
 $("new-form").addEventListener("submit", async event => {
   event.preventDefault(); if (active) return;
-  try { await createSession({ instructions: $("instructions").value, max_output_tokens: Number($("output-limit").value), auto_compact: $("auto-compact").checked }); $("new-dialog").close(); notice(); }
+  try { await createSession({ instructions: $("instructions").value, max_output_tokens: Number($("output-limit").defaultValue), auto_compact: $("auto-compact").checked }); $("new-dialog").close(); notice(); }
   catch (error) { $("new-dialog").close(); notice(error.message); }
 });
 (async () => {
