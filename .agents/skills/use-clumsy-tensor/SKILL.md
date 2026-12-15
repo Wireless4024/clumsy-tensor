@@ -138,8 +138,10 @@ actual capability slice: native Vulkan, or Metal on an Apple platform without Mo
 binary, selection, fused multiply-add, cast, fill, copy, full-sum and BF16 matrix-product operations its guide lists and the
 embedded family entries as kernel launches. Read the [WGPU guide](../../../docs/src/backends/wgpu.md)
 before extending it; preserve the generic Tensor resource boundary and regenerate
-shaders through the existing LLVM artifact owner. Coordinate the same physical
-GPU with an explicit shared lock path when WGPU and CUDA/HIP indices differ.
+shaders through the existing LLVM artifact owner. For shared-machine development
+checks, coordinate the same physical GPU with an explicit shared lock path when
+WGPU and CUDA/HIP indices differ; follow the canonical
+[development coordination guidance](../../../docs/src/getting-started/environment.md#queue-gpu-jobs-across-checkouts).
 
 Dynamic transfers keep physical format/range and logical view metadata separate,
 hold Tensor storage guards, and use owned completion staging. The byte-only

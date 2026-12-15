@@ -96,8 +96,8 @@ default-math image or CPU fallback takes its place.
 For a downstream device package that forwards the `vendor-math` feature:
 
 ```sh
-clumsy-kernels-artifact build-hsa --manifest-path kernels/Cargo.toml \
-  --gpu gfx1201 --features vendor-math --out-dir artifacts/vendor-math
+clumsy-kernels-artifact amdgpu --manifest-path kernels/Cargo.toml \
+  --gfx gfx1201 --features vendor-math --out-dir artifacts/vendor-math
 ```
 
 The shared HSA builder enables linker LTO for this feature. Rust and OCML bitcode

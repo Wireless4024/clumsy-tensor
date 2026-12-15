@@ -181,7 +181,7 @@ The following example selects GPU 0; change both selections for another device:
 
 ```sh
 source tools/cuda-env.sh --gpu 0
-CLUMSY_DEVICE_LOCK=wait cargo run --locked --release -p clumsy-inference --features cuda,built-in -- \
+cargo run --locked --release -p clumsy-inference --features cuda,built-in -- \
   serve HuggingFaceTB/SmolLM3-3B --device 'cuda(0)' --stdin
 ```
 

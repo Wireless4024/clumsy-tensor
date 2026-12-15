@@ -332,6 +332,14 @@ is not scanned for registrations. In a mixed build the Cargo feature flags
 apply to the built-in family; without a family they apply to all selected Rust
 crates.
 
+From an independent project, the installed tool accepts the same downstream
+inputs: `clumsy-kernels-artifact cuda --module external=./kernels --sm 89 --ptx 8.8 --release`.
+It writes working files under the caller's `target/kernels/downstream/` and
+publishes to `target/kernels/images` or `--out-dir`. See
+[author-tool installation](../getting-started/installation.md#gpu-kernel-build-cli).
+`cargo xtask` retains workspace family selection and requires the workspace
+lockfile; the installed command exposes `--locked` and `--offline` explicitly.
+
 Both author builders read module names and package-specific compiler policy from
 `[package.metadata.clumsy.image]`. The [package image policy](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/README.md#package-image-policy)
 defines the accepted keys, explicit override precedence, and panic-feature mapping.
@@ -350,9 +358,10 @@ size or PTX level takes [`clumsy-rustflags`](https://github.com/Wireless4024/clu
 as a build-dependency. `clumsy-compute` and `clumsy-gpu-intrinsics` read the
 rustflags through the same crate, so all three parse them with one grammar.
 
-**CUDA instruction scheduling.** `xtask cuda` prepares and selects the workspace's
+**CUDA instruction scheduling.** Both `clumsy-kernels-artifact cuda` and
+`cargo xtask cuda` prepare and select the package's
 native NVPTX linker wrapper for Rust inputs on Linux, Windows and macOS. Its
-standalone [Rust source](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/nvptx-linker.rs)
+standalone [Rust source](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/src/nvptx_linker/driver.rs)
 uses only `std`; it needs neither Bash nor another interpreter. The selected
 toolchain's `llvm-bitcode-linker` still links and optimizes the bitcode. Its single
 `llc` call uses `list-ilp` and top-down machine scheduling, with register-pressure
@@ -367,7 +376,7 @@ resolved at link time from rustc's selected-toolchain PATH, before the shim is
 prepended for the child process. Setting
 `CARGO_TARGET_NVPTX64_NVIDIA_CUDA_LINKER` suppresses automatic wrapper selection.
 For a linker selected only in Cargo configuration, use `--no-scheduler-overrides`:
-xtask constructs its own rustflags and does not inspect Cargo configuration when
+the shared builder constructs its own rustflags and does not inspect Cargo configuration when
 choosing the scheduler.
 
 To prepare the executables separately and print the linker path:
@@ -376,7 +385,7 @@ To prepare the executables separately and print the linker path:
 cargo xtask nvptx-linker
 ```
 
-The standard `cargo xtask cuda` path also prepares the optional LLVM-23 native
+The standard CUDA builder path also prepares the optional LLVM-23 native
 pass and loads it into `opt`; it requires the matching SDK and C++ compiler.
 `cargo xtask amdgpu` enables the same NoAlias capability with its selected AMD
 plugin. `--noalias=false` disables this optimization on either builder. A custom
@@ -447,7 +456,7 @@ pointwise families before running the Tensor suite, whose host build embeds ever
 family: the others must already be published.
 
 The project nightly and backend prerequisites still apply. See
-[CUDA](../backends/cuda.md), [HIP](../backends/hip.md), [GPU CLI][xtask] and
+[CUDA](../backends/cuda.md), [HIP](../backends/hip.md), [GPU CLI][artifact-cli] and
 [HIP builder][amdgpu] for panic diagnostics, optimization level, line tables and
 bounded all-family builds. The builders own exhaustive flags and cleanup rules.
 
@@ -577,7 +586,7 @@ infer slots from an obsolete combined-family layout.
 [math]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/math.rs
 [sqrt]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/ops/sqrt.rs
 [vendor]: https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/vendor-gemm.md
-[xtask]: https://github.com/Wireless4024/clumsy-tensor/blob/main/xtask/src/main.rs
-[amdgpu]: https://github.com/Wireless4024/clumsy-tensor/blob/main/xtask/src/amdgpu.rs
+[artifact-cli]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/src/cli.rs
+[amdgpu]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/src/amdgpu.rs
 [ptxas]: https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/ptxas-entries.py
 [modules]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/src/lib.rs

@@ -87,8 +87,8 @@ impl Int64Policy {
 #[derive(Args, Clone, Debug)]
 pub struct BuildSpirv {
     /// Manifest containing a no_std library and zero-argument shader exports.
-    #[arg(long, default_value = "Cargo.toml")]
-    pub manifest_path: PathBuf,
+    #[arg(long)]
+    pub manifest_path: Option<PathBuf>,
     /// Workspace package; required for a virtual workspace manifest.
     #[arg(short = 'p', long)]
     pub package: Option<String>,
@@ -106,8 +106,9 @@ pub struct BuildSpirv {
     /// cannot be overridden.
     #[arg(long, value_name = "ENTRY=X,Y,Z", value_parser = EntryWorkgroup::parse)]
     pub entry_workgroup_size: Vec<EntryWorkgroup>,
-    #[arg(long, default_value = "artifacts")]
-    pub out_dir: PathBuf,
+    /// Raw output directory; standalone defaults to artifacts, module builds to their working directory.
+    #[arg(long)]
+    pub out_dir: Option<PathBuf>,
     /// Cargo outputs, LLVM intermediates and diagnostic logs.
     #[arg(long)]
     pub target_dir: Option<PathBuf>,
@@ -1011,7 +1012,7 @@ fn llvm(directory: &Path) -> Result<Llvm> {
 pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
     ensure!(
         env::var_os("OUT_DIR").is_none(),
-        "run build-spirv before the host build, never recursively from build.rs"
+        "run spirv before the host build, never recursively from build.rs"
     );
     let dimensions = workgroup(&options.workgroup_size)?;
     for entry in &options.entry {
@@ -1026,6 +1027,8 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
     ensure!(unique.len() == options.entry.len(), "duplicate shader exports");
     let manifest = options
         .manifest_path
+        .as_deref()
+        .unwrap_or(Path::new("Cargo.toml"))
         .canonicalize()
         .context("resolve shader manifest")?;
     let root = manifest.parent().context("manifest directory")?;
@@ -1086,7 +1089,7 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
     let rustc = String::from_utf8(rustc.stdout)?;
     ensure!(
         rustc.contains("nightly") || rustc.contains("-dev"),
-        "build-spirv requires nightly Rust and rust-src"
+        "spirv requires nightly Rust and rust-src"
     );
     ensure!(
         llvm_major(&rustc, "LLVM version:") == Some(23),
@@ -1161,7 +1164,7 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
     let cargo_output = capture(&mut cargo, &directory, "cargo")?;
     ensure!(bitcode.is_file(), "rustc did not produce the requested bitcode");
     let libraries = device_libraries(&cargo_output.stdout, compute_id)?;
-    let out = std::path::absolute(&options.out_dir)?;
+    let out = std::path::absolute(options.out_dir.as_deref().unwrap_or(Path::new("artifacts")))?;
     let discovered = directory.join("discovered.ll");
     let registrations = capture(
         llvm.opt(layout)

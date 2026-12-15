@@ -86,6 +86,8 @@ fn environment_child() {
         Ok(device) => {
             println!("SELECTED {device:?}");
             println!("AUTO_TRANSFER {}", clumsy_tensor::transfer::auto_transfer_enabled());
+            #[cfg(feature = "dynamic")]
+            println!("PROVIDER_COUNTS {:?}", clumsy_backend_example::diagnostics::counts());
         }
         Err(error) => {
             eprintln!("SELECTION_ERROR {error:#}");
@@ -138,6 +140,93 @@ fn environment_selection_and_listing_exit() {
         }
     }
 }
+#[test]
+fn environment_fallback_is_explicit_and_reports_every_failure() {
+    for selector in ["cpu;cuda(2147483648)", "cuda(2147483648);hip(2147483648);cpu"] {
+        let output = child(Some(selector), None);
+        assert!(output.status.success(), "{output:?}");
+        assert!(clumsy_simd::utf8::from_utf8_lossy(&output.stdout).contains("SELECTED Cpu"));
+    }
+    let output = child(Some("cuda(2147483648);hip(2147483648)"), None);
+    assert_eq!(output.status.code(), Some(23));
+    let error = clumsy_simd::utf8::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("no requested device could be opened"), "{error}");
+    for (selector, enabled, backend) in [
+        ("cuda(2147483648)", cfg!(feature = "cuda"), "CUDA"),
+        ("hip(2147483648)", cfg!(feature = "hip"), "HIP"),
+    ] {
+        assert!(error.contains(selector), "{error}");
+        if !enabled {
+            assert!(error.contains(&format!("{backend} backend is disabled")), "{error}");
+        }
+    }
+    assert!(error.find("cuda(2147483648)") < error.find("hip(2147483648)"));
+    let empty = child(Some(" ; "), None);
+    assert_eq!(empty.status.code(), Some(23));
+    assert!(
+        "cpu;cpu".parse::<Device>().is_err(),
+        "ordinary parsing stays single-device"
+    );
+}
+
+#[test]
+#[cfg(feature = "dynamic")]
+fn environment_fallback_opens_only_through_the_first_success() {
+    for (selector, initializations, cpu) in [
+        ("example-dynamic;example-dynamic", 1, false),
+        ("example-dynamic();example-dynamic()", 1, false),
+        ("example-dynamic(adapter=99);example-dynamic;example-dynamic", 2, false),
+        ("cpu;example-dynamic", 0, true),
+        ("example-dynamic(adapter=99);cpu;example-dynamic", 1, true),
+        ("example-dynamic(opaque=(a;b), tail=c);cpu", 1, true),
+    ] {
+        let output = child(Some(selector), None);
+        assert!(output.status.success(), "{selector}: {output:?}");
+        let printed = clumsy_simd::utf8::from_utf8_lossy(&output.stdout);
+        assert!(
+            printed.contains(&format!("initializations: {initializations},")),
+            "{printed}"
+        );
+        assert_eq!(printed.contains("SELECTED Cpu"), cpu, "{printed}");
+        if initializations == 0 {
+            assert!(printed.contains("factories: 0,"), "{printed}");
+        }
+    }
+    let output = child(
+        Some("example-dynamic(opaque=(a;b), tail=c);example-dynamic(adapter=99)"),
+        None,
+    );
+    let error = clumsy_simd::utf8::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(23));
+    assert!(
+        error.contains("unrecognized example arguments: \"opaque=(a;b), tail=c\""),
+        "{error}"
+    );
+    assert!(
+        error.contains("unrecognized example arguments: \"adapter=99\""),
+        "{error}"
+    );
+}
+
+#[test]
+#[cfg(feature = "dynamic")]
+fn environment_keeps_unbalanced_provider_arguments_opaque() {
+    for selector in [
+        "example-dynamic();cpu(0))",
+        "example-dynamic(opaque=);tail=x)",
+        "example-dynamic(opaque=(;tail=x)",
+        "example-dynamic(quoted=\")\";tail=x)",
+        "example-dynamic();cpu)(",
+    ] {
+        let expected = format!("{:#}", selector.parse::<Device>().unwrap_err());
+        let output = child(Some(selector), None);
+        assert_eq!(output.status.code(), Some(23), "{selector}: {output:?}");
+        let error = clumsy_simd::utf8::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(&expected), "{selector}: {error}; expected {expected}");
+        assert!(!error.contains("no requested device could be opened"), "{error}");
+    }
+}
+
 #[test]
 fn environment_arms_auto_transfer_only_on_an_exact_one() {
     for (value, armed) in [(None, false), (Some("0"), false), (Some("1"), true)] {

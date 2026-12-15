@@ -49,7 +49,7 @@ A custom device package can forward it:
 strict-math = ["clumsy-compute/strict-math"]
 ```
 
-Pass that feature to the device image builder as well; `build-hsa` accepts
+Pass that feature to the device image builder as well; `amdgpu` accepts
 `--features strict-math` for the device package. Rebuild the affected host code
 and native images with matching settings. Enabling a host dependency's feature
 does not change an already built device image.

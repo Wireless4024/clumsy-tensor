@@ -4,9 +4,9 @@ use anyhow::{
     Context,
     Result,
 };
-pub(crate) use command::{
+pub(crate) use command::publish;
+pub use command::{
     capture,
-    publish,
     tool,
 };
 use std::{

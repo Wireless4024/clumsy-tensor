@@ -14,11 +14,11 @@ use std::{
     },
 };
 
-pub(crate) fn tool(name: &str, fallback: &str) -> OsString {
+pub fn tool(name: &str, fallback: &str) -> OsString {
     std::env::var_os(name).unwrap_or_else(|| fallback.into())
 }
 
-pub(crate) fn capture(command: &mut Command, directory: &Path, label: &str) -> Result<Output> {
+pub fn capture(command: &mut Command, directory: &Path, label: &str) -> Result<Output> {
     eprintln!("{label}: {command:?}");
     let output = command.output().with_context(|| format!("start {label}"))?;
     fs::write(directory.join(format!("{label}.stdout")), &output.stdout)?;

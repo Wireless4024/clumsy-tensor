@@ -31,17 +31,16 @@ source tools/cuda-env.sh --gpu 0
 cargo build --locked --release -p clumsy-inference \
   --features cuda,built-in,clumsy-transformer/cublaslt
 
-CLUMSY_DEVICE_LOCK=wait target/release/clumsy-inference synthesize \
+target/release/clumsy-inference synthesize \
   --model Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice \
   --text 'Hello, this is a speech test.' --voice ryan --language english \
   --device cuda --max-frames 125 --seed 721 --output ./speech.wav
 
-CLUMSY_DEVICE_LOCK=wait target/release/clumsy-inference transcribe \
+target/release/clumsy-inference transcribe \
   --model openai/whisper-tiny.en --audio ./speech.wav --device cuda \
   --max-new-tokens 64 --output json
 ```
 
-Use the shared workload's `CLUMSY_DEVICE_LOCK_PATH` when it has a custom lock.
 Set the cuBLASLt library path as described in the [CUDA setup](../backends/cuda.md).
 The default build enables `audio-io` and `hf-hub`; add them explicitly when
 disabling default features. CPU needs no CUDA feature. Local bundles support

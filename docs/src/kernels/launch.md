@@ -127,7 +127,7 @@ The macro emits an assembly comment only in the target's GPU entry; bounded
 kernel crates need `feature(asm_experimental_arch)` on their device targets.
 `xtask cuda`, CUDA packaging and runtime PTX compilation translate the comment to
 `.maxntid` and (if requested) `.minnctapersm`; raw `rustc` PTX alone contains
-only a comment. On AMD the `build-hsa` LLVM plugin sets function attributes
+only a comment. On AMD the `amdgpu` LLVM plugin sets function attributes
 before code generation, overriding `--flat-work-group-size` for that entry.
 With `--plugin off` the AMD comment has no effect. Unmarked entries keep their defaults.
 

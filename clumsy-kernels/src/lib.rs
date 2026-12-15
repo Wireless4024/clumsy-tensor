@@ -357,7 +357,7 @@ impl Variant {
     /// panics in a runtime call.
     ///
     /// # Safety
-    /// Every `spirv` member is `build-spirv` output for the export it is named
+    /// Every `spirv` member is `spirv` output for the export it is named
     /// after: a module valid for a Vulkan device that enables what it
     /// declares, whose `main` has the entry's workgroup width, decodes its
     /// packet as `clumsy_compute::shader_arg` documents and writes only the

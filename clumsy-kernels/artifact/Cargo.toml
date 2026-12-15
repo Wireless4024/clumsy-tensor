@@ -36,7 +36,7 @@ clumsy-kernels-unary.workspace = true
 
 [features]
 # Explicit author-side compiler/CLI; never enabled by a runtime or embedding helper.
-cli = ["hsaco", "dep:anyhow", "dep:clap", "dep:serde_json", "dep:shlex"]
+cli = ["archive", "dep:anyhow", "dep:clap", "dep:serde_json", "dep:shlex"]
 # AMD code objects: ELF validation, the MessagePack kernel metadata note and
 # the builder's JSON receipt.
 elf = ["dep:object"]

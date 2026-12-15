@@ -1,7 +1,7 @@
 //! LLVM-layer rejection tests for the portable shader representation.
 //!
 //! These deliberately run only the requested typed pass, before an optimizer
-//! can erase the invalid construct. They require a successful `build-spirv`
+//! can erase the invalid construct. They require a successful `spirv`
 //! setup on Linux: set `CLUMSY_SPIRV_BUILD_DIR` to the directory containing
 //! `clumsy-spirv.so` and `donor-spec.stdout`, enable `spirv`, and select ignored
 //! tests. `LLVM_CONFIG` may override the default `llvm-config-23` executable.
@@ -34,7 +34,7 @@ fn llvm(tool: &str) -> PathBuf {
 
 fn lower(passes: &str, body: &str) -> std::process::Output {
     let directory = PathBuf::from(
-        env::var_os("CLUMSY_SPIRV_BUILD_DIR").expect("set CLUMSY_SPIRV_BUILD_DIR to a build-spirv output directory"),
+        env::var_os("CLUMSY_SPIRV_BUILD_DIR").expect("set CLUMSY_SPIRV_BUILD_DIR to a spirv output directory"),
     );
     let plugin = directory.join("clumsy-spirv.so");
     assert!(plugin.is_file(), "missing plugin: {}", plugin.display());
@@ -214,7 +214,7 @@ fn conversion_stage(native: &str) -> String {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn wide_integer_float_conversions_round_once_at_every_exponent() {
     let mut values = vec![
         0,
@@ -286,7 +286,7 @@ fn wide_integer_float_conversions_round_once_at_every_exponent() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn wide_float_integer_conversions_keep_saturation_and_raw_endpoints() {
     for double in [false, true] {
         let (float, bits, fraction, bias, sign) = if double {
@@ -384,7 +384,7 @@ fn wide_float_integer_conversions_keep_saturation_and_raw_endpoints() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn wide_numeric_conversions_preserve_admission_and_poison_contracts() {
     for expression in [
         "%value = uitofp i64 %x to double\n  %bits = bitcast double %value to i64",
@@ -437,7 +437,7 @@ define float @bad_nneg() { %r = uitofp nneg i64 -1 to float
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn wide_numeric_conversions_keep_sign_extension_words_correlated() {
     for (integer, limit, values) in [
         ("i32", 0x4f00_0000u32, &[-2147483648i64, -1, 0, 1, 2147483647][..]),
@@ -491,7 +491,7 @@ fn wide_numeric_conversions_keep_sign_extension_words_correlated() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn preserves_readonly_packed_loads() {
     let output = lower(
         "clumsy-spirv-prepare,function(infer-address-spaces,instcombine,clumsy-spirv-accesses),verify",
@@ -511,7 +511,7 @@ define i8 @read() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn keeps_whole_word_f32_storage_accesses_as_u32_words() {
     let output = lower(
         "clumsy-spirv-prepare,function(infer-address-spaces,instcombine,clumsy-spirv-accesses,instcombine,clumsy-spirv-storage-words),verify",
@@ -536,7 +536,7 @@ define void @double() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn reads_only_the_used_low_word_of_storage_metadata() {
     const STAGE: &str = "clumsy-spirv-prepare,function(infer-address-spaces,clumsy-spirv-accesses),verify";
     const LOW: &str = r#"
@@ -615,7 +615,7 @@ const SELECTED_STAGE: &str = "clumsy-spirv-prepare,function(infer-address-spaces
                               clumsy-spirv-accesses,instcombine<no-verify-fixpoint>,dce),verify";
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn transports_byte_spans_through_selected_resources() {
     let mut body = "declare ptr @__clumsy_spv_storage_ptr(i32, i32, i32)\n".to_owned();
     for bytes in 1..=16 {
@@ -679,7 +679,7 @@ define void @span_{bytes}_{lane}(i1 %first) {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn transports_byte_spans_through_workgroup_words() {
     for bits in [24, 64, 128] {
         let body = format!(
@@ -709,7 +709,7 @@ define void @copy() {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn scalarizes_grouped_and_packet_storage_before_resource_addressing() {
     let scalarized = SELECTED_STAGE.replace(
         "clumsy-spirv-selected-accesses",
@@ -800,7 +800,7 @@ entry:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn expands_bounded_local_packet_moves_without_losing_overlap() {
     for (source, destination, expected) in [(0, 4, [17, 17, 34, 51]), (4, 0, [34, 51, 68, 68])] {
         let body = format!(
@@ -853,7 +853,7 @@ define i32 @main() {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn moves_byte_spans_without_losing_overlap_or_guards() {
     for (length, source, destination) in [(3, 0, 1), (3, 1, 0), (7, 2, 3), (7, 3, 2), (16, 1, 2), (16, 2, 1)] {
         let initial: Vec<u8> = (0u8..32).map(|n| n.wrapping_mul(73).wrapping_add(19)).collect();
@@ -901,7 +901,7 @@ fn moves_byte_spans_without_losing_overlap_or_guards() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn fills_exact_byte_spans_without_expanding_the_ir_with_the_length() {
     for length in [0, 1, 3, 16, 24, 33] {
         let mut body = "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n\
@@ -968,7 +968,7 @@ fn fills_exact_byte_spans_without_expanding_the_ir_with_the_length() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn carries_an_ordinary_float_pair_through_a_packed_loop() {
     // WASM32 hands [f32; 2] across the value boundary as I64. Repeated
     // extraction and reconstruction must carry both independent accumulators.
@@ -1036,7 +1036,7 @@ define i32 @main() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_half_word_vector_splats_and_insertions_as_bits() {
     let body = r#"
 define i32 @packet(i32 %seed) {
@@ -1084,7 +1084,7 @@ define i32 @main() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn carries_dynamic_private_arrays_without_unrolling() {
     // The donor uses a byte array for both a constructor's output and a
     // struct containing dynamic operand metadata plus a one-byte flag.
@@ -1167,7 +1167,7 @@ define i32 @main() {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn private_byte_writes_do_not_read_uninitialized_neighbors() {
     let body = r#"
 define i32 @partial(i32 %index) {
@@ -1214,7 +1214,7 @@ exit:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn private_struct_fields_keep_donor_offsets_and_float_bits() {
     let body = r#"
 %Packet = type { i8, float, [2 x i16] }
@@ -1256,7 +1256,7 @@ define i32 @main() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn leaves_unsupported_private_graphs_intact() {
     for operation in [
         "call void @escape(ptr %object)",
@@ -1309,7 +1309,7 @@ fn leaves_unsupported_private_graphs_intact() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn keeps_unproven_packet_copies_for_existing_rejection() {
     for (ty, alignment, source, destination, length, volatile) in [
         ("[4 x i32]", 4, 0, 0, "%length", "false"),
@@ -1353,7 +1353,7 @@ define void @copy(ptr %external) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn inlines_only_eligible_narrow_helper_abis() {
     let body = r#"
 define internal i8 @low(i32 %x) inlinehint nounwind "target-cpu"="generic" {
@@ -1396,7 +1396,7 @@ define float @main(i32 %x) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn keeps_narrow_abi_and_body_rejections() {
     let stage = "clumsy-spirv-inline-narrow,always-inline,function(clumsy-spirv-narrow-integers,dce),globaldce,clumsy-spirv-verify,verify";
     for (definition, arguments, call_attributes) in [
@@ -1433,7 +1433,7 @@ define i32 @main(i32 %x) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn extracts_packed_byte_lanes_as_word_bits() {
     let body = r#"
 define i32 @roundtrip(i32 %word) {
@@ -1497,7 +1497,7 @@ done:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn accesses_only_the_chosen_side_of_a_selected_pointer() {
     let output = lower(
         SELECTED_STAGE,
@@ -1600,7 +1600,7 @@ define i32 @choose(i32 %at, i1 %first) {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn restores_lossless_resource_pointer_choices_before_access_lowering() {
     let output = lower(SELECTED_STAGE, &integer_resource_pointer_choice("i32"));
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -1623,7 +1623,7 @@ fn restores_lossless_resource_pointer_choices_before_access_lowering() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn restores_resource_byte_displacements_after_copied_handle_transport() {
     for arithmetic in [
         "%offset = add i32 %a_bits, 4",
@@ -1647,7 +1647,7 @@ fn restores_resource_byte_displacements_after_copied_handle_transport() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn keeps_lossy_or_unrooted_integer_pointer_choices_unresolved() {
     let body = integer_resource_pointer_choice("i32");
     let different_leaf_space = body.replace(
@@ -1695,7 +1695,7 @@ fn keeps_lossy_or_unrooted_integer_pointer_choices_unresolved() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn splits_selected_pointers_within_one_root_and_in_workgroup_memory() {
     // Two elements of one binding.
     let output = lower(
@@ -1778,7 +1778,7 @@ define float @choose(i1 %first) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn addresses_a_merged_pointer_within_one_root_by_its_displacement() {
     // The shape LLVM leaves when it sinks the reads that end two paths: one
     // read through a phi of addresses in the same binding.
@@ -1847,7 +1847,7 @@ join:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn preserves_branch_defined_resources_through_guarded_pointer_loops() {
     let body = r#"
 declare ptr @__clumsy_spv_storage_ptr(i32, i32, i32)
@@ -1911,7 +1911,7 @@ exit:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn computes_logical_packet_phase_without_strengthening_physical_alignment() {
     let output = lower(
         "clumsy-spirv-prepare,function(instcombine,dce),globaldce,verify",
@@ -1966,7 +1966,7 @@ exit:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn widens_narrow_switches_and_compares_on_word_low_bits() {
     let output = lower(
         "function(clumsy-spirv-narrow-integers)",
@@ -2005,7 +2005,7 @@ other:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn widens_one_narrow_value_shared_by_several_compares() {
     let output = lower(
         "function(clumsy-spirv-narrow-integers)",
@@ -2040,7 +2040,7 @@ done:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn carries_narrow_integer_operations_as_words() {
     const NARROW: &str = "function(clumsy-spirv-narrow-integers),globaldce";
     let output = lower(
@@ -2166,7 +2166,7 @@ define i32 @magnitude(float %value) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rounds_ties_away_from_zero_without_the_shader_round() {
     let output = lower(
         "function(clumsy-spirv-float-rounding)",
@@ -2216,7 +2216,7 @@ define <2 x float> @lanes(<2 x float> %v) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn writes_number_extrema_the_backend_selects() {
     let output = lower(
         "function(clumsy-spirv-float-extrema)",
@@ -2244,7 +2244,7 @@ define float @extrema(float %x, float %y) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn computes_the_upper_word_of_a_product_from_halves() {
     const UPPER: &str = r#"
 define i32 @upper(i32 %x, i32 %y) {
@@ -2367,7 +2367,7 @@ done:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn tests_wide_values_through_their_words() {
     // A packet tag assembled from two words, with more than one use of each
     // wide value: InstCombine's single-use folds leave these wide.
@@ -2636,7 +2636,7 @@ done:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn calculates_full_width_arithmetic_in_words() {
     const ARITHMETIC: &str = r#"
 define <8 x i32> @pairs(i32 %alo, i32 %ahi, i32 %blo, i32 %bhi, i64 %keep) {
@@ -2759,7 +2759,7 @@ done:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_signed_frozen_wide_graphs() {
     const GRAPH: &str = r#"
 define <8 x i32> @pairs(i32 %lo, i32 %hi, i32 %shift, i1 %negative, i64 %keep) {
@@ -2891,7 +2891,7 @@ done:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn freezes_a_loop_carried_poison_value_once() {
     let output = lower(
         "function(clumsy-spirv-word-pairs,dce),clumsy-spirv-verify,verify",
@@ -2936,7 +2936,7 @@ exit:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_loop_carried_full_width_words() {
     const COUNTER: &str = r#"
 define <4 x i32> @pairs(i32 %low, i32 %high, i32 %step, i1 %valid, i64 %keep) {
@@ -3051,7 +3051,7 @@ done:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn divides_full_width_values_in_words() {
     let edges = [
         0u64,
@@ -3214,7 +3214,7 @@ work:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn keeps_a_frozen_division_result_defined_for_a_poison_dividend() {
     for operation in ["udiv", "urem", "sdiv", "srem"] {
         for dividend in ["poison", "undef"] {
@@ -3243,7 +3243,7 @@ fn keeps_a_frozen_division_result_defined_for_a_poison_dividend() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_division_on_a_wide_phi_backedge() {
     const BODY: &str = r#"
 define <4 x i32> @looped(i32 %low, i32 %high) {
@@ -3306,7 +3306,7 @@ exit:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn leaves_unsupported_wide_cycles_intact() {
     const BLOCKED: &str = r#"
 declare i64 @opaque(i64)
@@ -3378,7 +3378,7 @@ exit:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_full_width_switches_before_pair_comparisons() {
     const SWITCH: &str = r#"
 define i32 @cutoff(i32 %low, i32 %high) {
@@ -3420,7 +3420,7 @@ all:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_wide_leading_counts_through_both_words() {
     const HOST_MSB: &str = "declare i32 @llvm.ctlz.i32(i32, i1)\n\
         define i32 @host_msb(i32 %x) {\n  %n = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  %bit = sub i32 31, %n\n  ret i32 %bit\n}\n";
@@ -3527,7 +3527,7 @@ define i32 @count(i32 %low, i32 %high) {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_wide_absolute_and_extrema_without_losing_low_word_order() {
     let values = [
         0i64,
@@ -3627,7 +3627,7 @@ fn lowers_wide_absolute_and_extrema_without_losing_low_word_order() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_count_leading_zeros_with_find_msb() {
     let output = lower(
         "function(clumsy-spirv-bit-scans)",
@@ -3660,7 +3660,7 @@ define void @scans(i32 %x, <2 x i32> %v, ptr %out) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_count_trailing_zeros_with_find_lsb() {
     let output = lower(
         "function(clumsy-spirv-bit-scans)",
@@ -3696,7 +3696,7 @@ define void @scans(i32 %x, <2 x i32> %v, ptr %out) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rewrites_float_comparisons_naga_misreads() {
     let output = lower(
         "function(clumsy-spirv-float-compares)",
@@ -3770,7 +3770,7 @@ define void @compares(float %x, float %y, <2 x float> %v, <2 x float> %w, ptr %o
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_native_width_nan_tests_without_integer_capabilities() {
     let body = r#"
 define i1 @ordered(double %x, double %y) {
@@ -3807,7 +3807,7 @@ define i1 @half(half %x, half %y) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn saturates_double_to_words_before_native_codegen() {
     let graph = r#"
 declare i32 @llvm.fptosi.sat.i32.f64(double)
@@ -3903,7 +3903,7 @@ define <2 x i32> @vector(double %x) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rewrites_signed_operations_in_unsigned_form() {
     let output = lower(
         "function(clumsy-spirv-signed-ops)",
@@ -3986,7 +3986,7 @@ define void @signed(i32 %x, i32 %y, float %f, <2 x i32> %v, <2 x i32> %w, ptr %o
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn native_legality_does_not_require_wgsl_signedness_or_comparisons() {
     for operation in [
         "%r = ashr i64 %x, 3\n  ret i64 %r",
@@ -4031,7 +4031,7 @@ fn native_legality_does_not_require_wgsl_signedness_or_comparisons() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn native_signed_remainder_keeps_negative_operands_defined() {
     let body = "define i64 @remainder(i64 %x, i64 %y) {\n  %r = srem i64 %x, %y\n  ret i64 %r\n}\n";
     reject(
@@ -4086,7 +4086,7 @@ fn native_signed_remainder_keeps_negative_operands_defined() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn writes_saturating_conversions_out_in_words() {
     // Each conversion from F32, and the same one from the F64 the stages
     // leave alone: widening an F32 is exact, so LLVM's interpreter gives the
@@ -4193,7 +4193,7 @@ done:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn types_constant_tables_as_words() {
     // Rust's bytes behind a byte-scaled index, a typed table such as LLVM
     // makes of a `match`, and a constant address. The reference reads copies
@@ -4415,7 +4415,7 @@ done:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn turns_wasm_truncations_into_conversions() {
     let output = lower(
         "clumsy-spirv-prepare,verify",
@@ -4438,7 +4438,7 @@ define i32 @truncate(float %value) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn declares_float_controls_only_for_live_native_widths() {
     const FLOAT: &str = r#"
 define float @twice(float %value) {
@@ -4499,7 +4499,7 @@ define void @main() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_half_values_only_in_a_record_built_for_them() {
     // One donor for both records: the marker picks the side each keeps.
     const DONOR: &str = r#"
@@ -4629,7 +4629,7 @@ define i32 @narrow(float %value) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_storage_access_that_is_not_a_word() {
     let resource = r#"
 @name = private constant [2 x i8] c"b\00"
@@ -4656,7 +4656,7 @@ declare ptr addrspace(11) @llvm.spv.resource.getpointer(target("spirv.VulkanBuff
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_store_through_readonly_binding() {
     reject(
         "function(clumsy-spirv-accesses)",
@@ -4685,7 +4685,7 @@ define void @bad() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_conflicting_binding_access() {
     reject(
         "clumsy-spirv-prepare",
@@ -4702,7 +4702,7 @@ define void @bad() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_pointer_to_integer_conversion() {
     reject(
         "clumsy-spirv-verify",
@@ -4718,7 +4718,7 @@ define i32 @bad() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_pointer_bearing_local() {
     reject(
         "clumsy-spirv-verify",
@@ -4733,7 +4733,7 @@ define void @bad() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn reads_double_constant_tables_without_native_integers() {
     let bits = [
         0u64,
@@ -4827,7 +4827,7 @@ define double @byte_value(i32 %i) {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn transports_double_bits_without_native_integers() {
     const GRAPH: &str = r#"
 define i32 @word(double %value, i32 %index) {
@@ -4915,7 +4915,7 @@ define double @value(i32 %low, i32 %high) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn keeps_double_intermediates_only_in_a_float64_record() {
     const FULL: &str = r#"
 declare double @llvm.fma.f64(double, double, double)
@@ -4975,7 +4975,7 @@ define i64 @full(float %x, float %multiplier, float %addend) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_unsupported_cooperative_operation() {
     reject(
         "clumsy-spirv-verify",
@@ -4991,7 +4991,7 @@ define void @bad() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn keeps_subgroup_operations_only_in_a_record_built_for_them() {
     // One donor for every record: the marker picks the side each keeps, and
     // a record without subgroups keeps the side that has no cooperative form.
@@ -5032,7 +5032,7 @@ software:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_selected_packet_without_shader_form() {
     reject(
         "clumsy-spirv-verify",
@@ -5048,7 +5048,7 @@ define void @bad() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_mismatched_logical_subgroup_count() {
     reject(
         "clumsy-spirv-verify",
@@ -5064,7 +5064,7 @@ define void @bad() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_workgroup_too_small_for_active_workers() {
     reject(
         "clumsy-spirv-verify",
@@ -5085,7 +5085,7 @@ declare ptr @__clumsy_spv_workgroup_ptr(ptr, i32)
 ";
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_shared_memory_accesses_to_workgroup_leaves() {
     let body = format!(
         r#"{WORKGROUP_MARKER}
@@ -5137,7 +5137,7 @@ define i32 @exchange(i32 %lane, float %value) {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_workgroup_leaf_addresses_to_access_chains() {
     let output = lower(
         "function(clumsy-spirv-word-arrays,dce),clumsy-spirv-verify,verify",
@@ -5166,7 +5166,7 @@ define i32 @leaves(i32 %word) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn finalizes_constant_workgroup_addresses_after_simplification() {
     let body = r#"
 @shared = internal addrspace(3) global [5 x i32] poison, align 4
@@ -5201,7 +5201,7 @@ define void @stores(i32 %value) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn restores_private_word_array_access_chains_after_byte_geps() {
     let output = lower(
         "function(clumsy-spirv-word-arrays,dce),clumsy-spirv-verify,verify",
@@ -5256,7 +5256,7 @@ define i32 @main() {
 /// scalars. One invocation publishes a word here and another replaces it after
 /// reading it; every load has to stay behind its barrier.
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn keeps_workgroup_loads_behind_the_barrier() {
     let body = format!(
         r#"{WORKGROUP_MARKER}
@@ -5302,7 +5302,7 @@ reread:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn keeps_an_index_bound_until_the_workgroup_access_is_resolved() {
     // The index alone is unproven, as the rejection test below shows. Held
     // below a constant count it is proven where the access stands, and the
@@ -5366,7 +5366,7 @@ define i32 @merged(i32 %lane, i32 %count) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_fixed_array_equality_without_wide_arithmetic() {
     let expected = [0x0123_4567_u32, 0x89ab_cdef, 0x7654_3210, 0xfedc_ba98];
     let packed = expected
@@ -5422,7 +5422,7 @@ define i32 @main() {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn wide_equality_keeps_one_whole_operand_choice() {
     for width in [65, 96, 128] {
         for predicate in ["eq", "ne"] {
@@ -5475,7 +5475,7 @@ fn wide_equality_keeps_one_whole_operand_choice() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_runtime_workgroup_offsets_without_clamping() {
     let output = lower(
         "clumsy-spirv-prepare,function(infer-address-spaces,clumsy-spirv-accesses,dce),verify",
@@ -5510,7 +5510,7 @@ define i32 @access(i32 %index, i32 %value) {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_workgroup_accesses_outside_the_packed_profile() {
     const ACCESSES: &str = "clumsy-spirv-prepare,function(infer-address-spaces,clumsy-spirv-accesses)";
     for (access, passes, diagnostic) in [
@@ -5566,7 +5566,7 @@ declare i32 @__clumsy_spv_atomic_rmw(ptr, i32, i32, i32, i32)
 /// maximum is operation 8, addition 1; orderings count up from relaxed; scope
 /// 0 is the block and 1 the device.
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn lowers_atomic_markers_to_scoped_word_atomics() {
     let body = format!(
         r#"{WORKGROUP_MARKER}{ATOMIC_MARKERS}
@@ -5615,7 +5615,7 @@ define void @tally(i32 %lane) {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_atomics_outside_the_shader_profile() {
     for (access, diagnostic) in [
         // Sequentially consistent, and a release load.
@@ -5702,7 +5702,7 @@ define void @bad(i32 %lane) {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_workgroup_address_that_is_not_word_scaled() {
     reject(
         "function(clumsy-spirv-word-arrays)",
@@ -5719,7 +5719,7 @@ define i32 @bad() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_workgroup_declarations_outside_the_portable_profile() {
     for (declarations, passes, diagnostic) in [
         (
@@ -5750,7 +5750,7 @@ define void @bad(i32 %lane) {{
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_workgroup_access_that_skipped_word_lowering() {
     reject(
         "clumsy-spirv-verify",
@@ -5766,7 +5766,7 @@ define float @bad() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_workgroup_address_held_by_a_constant() {
     reject(
         "clumsy-spirv-verify",
@@ -5782,7 +5782,7 @@ define i32 @bad() {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn addresses_dynamic_resource_displacements_from_the_root_byte() {
     let output = lower(
         "function(clumsy-spirv-accesses)",
@@ -5812,7 +5812,7 @@ define i32 @read(i32 %index, i32 %displacement) {
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_loop_without_a_structural_exit() {
     reject(
         "clumsy-spirv-verify",
@@ -5840,7 +5840,7 @@ latch:
 }
 
 #[test]
-#[ignore = "requires build-spirv artifacts and an installed Linux LLVM 23 SDK"]
+#[ignore = "requires spirv artifacts and an installed Linux LLVM 23 SDK"]
 fn rejects_undefined_control_flow_conditions() {
     for condition in ["undef", "poison"] {
         let branch = format!(

@@ -25,21 +25,21 @@ fn print_config_needs_no_compiler_or_hardware_probe() {
 fn rocm_arch_environment_is_a_fallback_not_an_override() {
     let command = || {
         let mut c = Command::new(env!("CARGO_BIN_EXE_clumsy-kernels-artifact"));
-        c.args(["build-hsa", "--manifest-path", "/clumsy/nonexistent-kernel/Cargo.toml"])
+        c.args(["amdgpu", "--manifest-path", "/clumsy/nonexistent-kernel/Cargo.toml"])
             .env_remove("OUT_DIR")
             .env_remove("PYTORCH_ROCM_ARCH");
         c
     };
     let missing = command().output().unwrap();
     assert!(!missing.status.success());
-    assert!(clumsy_simd::utf8::from_utf8_lossy(&missing.stderr).contains("--gpu"));
+    assert!(clumsy_simd::utf8::from_utf8_lossy(&missing.stderr).contains("--gfx"));
     let listed = command().env("PYTORCH_ROCM_ARCH", "gfx1201;gfx1036").output().unwrap();
     assert!(clumsy_simd::utf8::from_utf8_lossy(&listed.stderr).contains("resolve --manifest-path"));
     let invalid = command().env("PYTORCH_ROCM_ARCH", "sm_89").output().unwrap();
     assert!(clumsy_simd::utf8::from_utf8_lossy(&invalid.stderr).contains("expected an AMD gfx processor"));
     let explicit = command()
         .env("PYTORCH_ROCM_ARCH", "sm_89")
-        .args(["--gpu", "gfx1201"])
+        .args(["--gfx", "gfx1201"])
         .output()
         .unwrap();
     assert!(clumsy_simd::utf8::from_utf8_lossy(&explicit.stderr).contains("resolve --manifest-path"));

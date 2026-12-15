@@ -132,7 +132,8 @@ the ordinary Cargo command above does not require it. Without `--release` the
 helper passes the same device flags in Cargo's dev profile, and the directory
 name starts with `dev` in place of `release-line-info`. It has no full-debug
 mode; use [the direct build](#full-device-debug-metadata) for that. See the
-helper source: `xtask/src/main.rs` owns the modes and their flags, `xtask/src/cuda.rs` the build.
+helper source: `clumsy-kernels/artifact/src/cuda.rs` owns the shared modes, flags
+and build; `xtask/src/cuda.rs` selects workspace families.
 
 Whenever it keeps line information, the helper removes unreferenced LLVM debug
 labels before assembly, while preserving `.file`, `.loc`, and labels referenced by
@@ -250,13 +251,13 @@ all `.file`/`.loc` records and Rust inline source mapping. The full F32 max case
 returned from 6,938 to 6,874 executed instructions. The label itself executes
 nothing; the exact internal ptxas optimization pass was not identified.
 
-`xtask` performs that conservative cleanup whenever it keeps line information. Do
+The shared CUDA builder performs that conservative cleanup whenever it keeps line information. Do
 not strip ordinary control-flow labels or labels referenced by code/debug data,
 and do not apply this line-only workaround indiscriminately to full-debug PTX. After a
 toolchain change, compare executable `.text` sections and resource usage, not
 whole cubin files (whose debug metadata intentionally differs), then check a
 matched native profile. The focused helper test is
-`cargo test -p xtask --bin xtask line_info_removes_only_unreferenced_debug_labels`.
+`cargo test --locked -p clumsy-kernels-artifact --features cli --lib line_info_removes_only_unreferenced_debug_labels`.
 For the separate ATen instruction gap and its reproducible counter comparison,
 see [Comparing optimized Rust kernels with ATen](profiling.md#comparing-optimized-rust-kernels-with-aten).
 
@@ -355,7 +356,7 @@ flag independently of the shell. For an explicit xtask linker, set
 `CARGO_TARGET_NVPTX64_NVIDIA_CUDA_LINKER`; xtask constructs its own rustflags and
 does not inspect Cargo configuration when choosing the scheduler. Use the opt-out
 to leave a Cargo-configured linker in control. If you edit the LLVM flags in
-`tools/nvptx-linker.rs`, preparation rebuilds
+`clumsy-kernels/artifact/src/nvptx_linker/driver.rs`, preparation rebuilds
 the executables, but you must still force the affected device crate to relink
 before benchmarking: Cargo can reuse PTX when the linker path is unchanged.
 
@@ -400,7 +401,7 @@ checkout, Linux and macOS hosts can build the same executables directly:
 
 ```sh
 mkdir -p target/nvptx-linker/nvptx-scheduler
-rustc --edition=2024 -O tools/nvptx-linker.rs -o target/nvptx-linker/nvptx-linker
+rustc --edition=2024 -O clumsy-kernels/artifact/src/nvptx_linker/driver.rs -o target/nvptx-linker/nvptx-linker
 cp target/nvptx-linker/nvptx-linker target/nvptx-linker/nvptx-scheduler/llc
 cp target/nvptx-linker/nvptx-linker target/nvptx-linker/nvptx-scheduler/opt
 ```
@@ -409,7 +410,7 @@ On Windows, use native executables:
 
 ```powershell
 New-Item -ItemType Directory -Force target\nvptx-linker\nvptx-scheduler | Out-Null
-rustc --edition=2024 -O tools\nvptx-linker.rs -o target\nvptx-linker\nvptx-linker.exe
+rustc --edition=2024 -O clumsy-kernels\artifact\src\nvptx_linker\driver.rs -o target\nvptx-linker\nvptx-linker.exe
 if ($LASTEXITCODE -ne 0) { throw 'Native wrapper compilation failed' }
 Copy-Item target\nvptx-linker\nvptx-linker.exe target\nvptx-linker\nvptx-scheduler\llc.exe -Force
 Copy-Item target\nvptx-linker\nvptx-linker.exe target\nvptx-linker\nvptx-scheduler\opt.exe -Force

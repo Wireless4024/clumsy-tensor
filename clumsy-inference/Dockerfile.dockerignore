@@ -38,7 +38,6 @@ tools/**
 !tools/clumsy-ggml/
 !tools/spirv-kernel-example/
 !tools/wgpu-backend-example/
-!tools/nvptx-linker.rs
 **/target/
 **/.git/
 **/.env

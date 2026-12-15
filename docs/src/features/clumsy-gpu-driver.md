@@ -59,7 +59,7 @@ driver path still loads the host's `libcuda` at run time.
 | Kernel launch | The launch symbols are bound here; the launch itself belongs to `clumsy-kernels` | The same |
 | Device facts | `Device::gpu()` fills the [launch facts](../kernels/launch.md#hardware-facts-versus-compiled-function-resources) from device attributes | The same fields. `compute_unit_count` counts physical CUs, from ROCr on Linux |
 | Several devices | Each `Device` owns one ordinal. Opening the same ordinal twice gives two independent owners | The same |
-| Device lock | `CLUMSY_DEVICE_LOCK` is `off`, `wait` or `fail`. The lock file is `/tmp/clumsy-cuda-<ordinal>.lock` on Unix unless `CLUMSY_DEVICE_LOCK_PATH` names one | `/tmp/clumsy-hip-<ordinal>.lock` |
+| Device lock | Optional [single-machine development coordination](../getting-started/environment.md#queue-gpu-jobs-across-checkouts), off by default | The same |
 | Profiling ranges | NVTX3 through a compiled bridge | ROCTx loaded at run time. A missing library prints a warning and the ranges do nothing |
 | Vendor GEMM | cuBLASLt | hipBLASLt |
 

@@ -5,6 +5,16 @@ selection adjoints and the built-in dense and packed GEMM routes. Native
 selection requires a compatible loaded image and a launch that fits the
 device's reported resources.
 
+## Author build commands
+
+The installable `clumsy-kernels-artifact` command compiles CUDA cubins and AMDGPU
+code objects with feature `cli`, and SPIR-V/WGSL with feature `spirv`. It shares
+argument and build owners with `cargo xtask`; only xtask selects repository
+families and their defaults. Named downstream CUDA/shader modules and native
+targets build concurrently. The installed package contains the native compiler
+helpers, including the CUDA scheduler source. See
+[installation](../getting-started/installation.md#gpu-kernel-build-cli) for setup.
+
 ## Shader storage
 
 The standalone SPIR-V compiler preserves exact byte offsets and element stride
@@ -56,7 +66,7 @@ features when building. For example:
 
 ```sh
 cargo run --locked -p clumsy-kernels-artifact --features spirv -- \
-  build-spirv --locked --manifest-path clumsy-kernels/ternary/Cargo.toml \
+  spirv --locked --manifest-path clumsy-kernels/ternary/Cargo.toml \
   --features dtype-f32,dtype-u32,kernel-fma,kernel-where-u32 \
   --entry clumsy_fma_f32_contiguous,clumsy_where_u32_f32_inline_grid_stride1 \
   --target-dir "$PWD/target/spirv-pointwise/build" \

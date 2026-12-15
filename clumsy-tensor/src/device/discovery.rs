@@ -206,6 +206,16 @@ impl Device {
     /// Select CLUMSY_DEVICE (cpu by default). GPU names accept an optional
     /// decimal ordinal: cuda, cuda(0), hip(0). With the `dynamic` feature, linked
     /// provider names accept opaque parenthesized arguments, passed unchanged.
+    /// A semicolon-separated list such as `cuda(0);hip(0);cpu` tries candidates
+    /// in order and stops at the first successful open. Semicolons inside
+    /// balanced provider parentheses are not separators. A value with unmatched
+    /// parentheses stays one selector, preserving opaque provider arguments.
+    /// A top-level semicolon in balanced text selects list syntax, even when
+    /// direct parsing could also treat that text as one provider's arguments.
+    /// CPU fallback must be explicit;
+    /// exhaustion reports every attempted candidate and its error chain.
+    /// Quote lists in shell assignments. Later loading/execution failures do
+    /// not trigger fallback.
     ///
     /// This explicit startup helper prints discovery and exits successfully
     /// when CLUMSY_DEVICE_LIST=1,
@@ -228,7 +238,7 @@ impl Device {
             Err(std::env::VarError::NotPresent) => "cpu".into(),
             Err(error) => return Err(error).context("read CLUMSY_DEVICE"),
         };
-        open_selection(&value, true).context("open CLUMSY_DEVICE")
+        open_environment_selection(&value).context("open CLUMSY_DEVICE")
     }
 }
 impl FromStr for Device {
@@ -236,6 +246,45 @@ impl FromStr for Device {
     fn from_str(value: &str) -> Result<Self> {
         open_selection(value, false)
     }
+}
+
+fn open_environment_selection(value: &str) -> Result<Device> {
+    // Opaque provider arguments can contain unmatched parentheses. Only balanced
+    // text uses list syntax; otherwise the ordinary opener receives it unchanged.
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut candidates = Vec::new();
+    for (index, character) in value.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                let Some(parent) = depth.checked_sub(1) else {
+                    return open_selection(value, true);
+                };
+                depth = parent;
+            }
+            ';' if depth == 0 => {
+                candidates.push(&value[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || candidates.is_empty() {
+        return open_selection(value, true);
+    }
+    candidates.push(&value[start..]);
+    let mut failures = String::new();
+    for candidate in candidates {
+        match open_selection(candidate, true) {
+            Ok(device) => return Ok(device),
+            Err(error) => {
+                use std::fmt::Write;
+                writeln!(failures, "  {:?}: {error:#}", candidate.trim())?;
+            }
+        }
+    }
+    bail!("no requested device could be opened:\n{failures}")
 }
 
 fn open_selection(value: &str, env_images: bool) -> Result<Device> {

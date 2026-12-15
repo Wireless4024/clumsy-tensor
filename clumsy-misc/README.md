@@ -24,8 +24,8 @@ build fails when neither holds the image. For example,
 from the workspace root after installing the author-side tool:
 
 ```sh
-clumsy-kernels-artifact build-hsa --manifest-path clumsy-misc/kernels/Cargo.toml \
-    --gpu gfx1201 --name misc --out-dir clumsy-misc/artifacts \
+clumsy-kernels-artifact amdgpu --manifest-path clumsy-misc/kernels/Cargo.toml \
+    --gfx gfx1201 --name misc --out-dir clumsy-misc/artifacts \
     --plugin require
 ```
 
