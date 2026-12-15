@@ -124,7 +124,7 @@ pub struct BuildSpirv {
     pub locked: bool,
     #[arg(long)]
     pub offline: bool,
-    /// Limit parallel entry lowering and compression, capped by CPUs and CARGO_BUILD_JOBS.
+    /// Entries lowered at once; defaults to the available parallelism.
     #[arg(long)]
     pub jobs: Option<usize>,
     /// Also publish the entries in `--out-dir` as this module's SPIR-V and
@@ -353,11 +353,6 @@ fn storage_bindings(module: &naga::Module) -> Result<Vec<ShaderBinding>> {
 }
 
 impl BuildSpirv {
-    pub(crate) fn workers(&self) -> Result<usize> {
-        let limit = crate::image_build::worker_limit()?;
-        Ok(self.jobs.unwrap_or(limit).clamp(1, limit))
-    }
-
     fn command(&self, program: impl AsRef<std::ffi::OsStr>, root: &Path) -> Command {
         let mut command = Command::new(program);
         command.current_dir(root);
@@ -1239,7 +1234,11 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
             "preferred_native":options.int64.preferred()}),
         inputs: inputs.finalize().iter().map(|byte| format!("{byte:02x}")).collect(),
     };
-    let results = pooled(options.workers()?, &plan.candidates, |entry| {
+    let jobs = options
+        .jobs
+        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
+        .unwrap_or(1);
+    let results = pooled(jobs, &plan.candidates, |entry| {
         if let Some(reason) = &entry.refusal {
             bail!("{reason}");
         }

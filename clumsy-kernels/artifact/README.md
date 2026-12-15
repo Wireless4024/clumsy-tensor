@@ -317,9 +317,9 @@ translates, WGSL. The separate
 built this way through Tensor's Dynamic interface. Each selected `#[kernel]` entry decodes
 its packet from the host's bytes through
 [`clumsy_compute::shader_arg`](../../clumsy-compute/src/shader_arg.rs).
-`cargo xtask spirv` builds one donor at a time, discovering generated wrappers
-and their source-owned workgroup requirements. Manifests contain no publication
-symbol lists. Entries within a donor are lowered in parallel (`--jobs`). An entry whose
+`cargo xtask spirv` runs this builder over every family concurrently, discovering
+generated wrappers and their source-owned workgroup requirements. Manifests
+contain no publication symbol lists. Entries are lowered on a job pool (`--jobs`). An entry whose
 receipt records the same inputs and whose records still have the recorded
 hashes is not lowered again; their requirements, the binding table and the
 WGSL translation, if the entry has one, are derived from that SPIR-V on every
@@ -345,8 +345,8 @@ to `clumsy-kernels-artifact spirv`.
 
 From an independent project, `clumsy-kernels-artifact spirv --module external=./kernels`
 discovers its shader entries and publishes archives to the caller's
-`target/kernels/images`. Repeat `--module` to build additional donors in order.
-`--store` changes the archive destination; `--out-dir` changes the
+`target/kernels/images`. Repeat `--module` to build independent donors
+concurrently. `--store` changes the archive destination; `--out-dir` changes the
 raw-output base, with one subdirectory per module. Without `--module`, use
 `--manifest-path` and optionally `--package`; raw output defaults to `artifacts`,
 and `--name` also publishes archives there. These selection modes are exclusive.

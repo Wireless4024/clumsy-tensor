@@ -100,8 +100,7 @@ The number of active workers can be smaller.
 `--entry-workgroup-size ENTRY=X,Y,Z` remains a diagnostic override for a
 selected entry without a fixed shape, and cannot contradict a source declaration.
 
-`cargo xtask spirv` compiles one family donor at a time and lowers its entries
-in parallel. `--jobs` limits entry lowering and archive compression. Family manifests
+`cargo xtask spirv` discovers all kernel families concurrently. Family manifests
 may activate a subsystem feature such as `ggml`; they contain no publication
 symbol or dtype lists. Source declarations exclude unsupported execution or
 binding contracts with `shader_exclude = "reason"`; source cfg gates continue
