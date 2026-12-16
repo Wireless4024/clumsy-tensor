@@ -198,6 +198,7 @@ Bind every packet view, even an unused input such as the weights in QK.
 | `nn` | TurboQuant query and output transforms: row-major F32 rotation, strided BF16 queries to F32, or F32 values through the transpose to BF16. | 64 |
 | `nn` | Rotary on the first 64 of 256 channels: BF16 forward, F32 backward with saved BF16 factors. | 64 |
 | `nn` | Strided complex F32 magnitude or power. Requires Float64 and its float controls. | 64 |
+| `transformer` | Four-tap causal delta convolution: token-major BF16 input and output, F32 weights and separate BF16 history buffers in channel-major order. Bind the past buffer even when `has_past` is zero. | 128 |
 | `transformer` | Delta normalization and backward: token-major BF16 input, head-major F32 normalized rows or seeds, token-major F32 input gradient. Width 128. | 32 |
 | `transformer` | Single-token F32 gated delta: key-major 128×128 state per head. Bind separate outputs for the new state and readout. Requires nine storage bindings including metadata. | 32 |
 

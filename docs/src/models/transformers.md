@@ -209,7 +209,15 @@ BF16 factors. Its first-order adjoint preserves the full F32 seed and the saved
 factor rounding; graph-producing VJP, JVP and Taylor remain unsupported.
 A valid NN image without a required rotary entry uses the ordinary Tensor operations;
 a missing or invalid NN module is a load error, not a request for eager rotation.
-On either backend the model can also fuse the gated-delta update for a
+
+For Qwen DeltaNet prefill and cached decode, `Tensor::try_delta_conv4` can
+produce the token-major convolution output and the next four history rows
+together on CPU, CUDA or HIP. It rounds dense F32 weights to BF16 before
+accumulating in F32. Tracked inputs, speculative blocks that retain each
+prefix, other kernel widths or weight types, and missing native entries
+use the ordinary convolution path.
+
+On CUDA and HIP the model can also fuse the gated-delta update for a
 cached lane with dense F32 state matrices of size 128×128, writing a new
 state, and normalize a BF16 query or key block of sixteen or more 128-wide rows
 in one launch, in eager summation order. Ineligible inputs and images without

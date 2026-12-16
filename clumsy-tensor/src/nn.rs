@@ -22,6 +22,7 @@ use clumsy_kernels::nn::{
 };
 mod backward;
 mod bias;
+mod delta_conv;
 mod dense;
 mod fp8;
 mod gated_delta;

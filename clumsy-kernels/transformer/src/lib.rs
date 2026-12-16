@@ -8,5 +8,6 @@
 
 clumsy_compute::device_runtime!();
 
+pub mod delta_conv;
 pub mod delta_norm;
 pub mod gated_delta;

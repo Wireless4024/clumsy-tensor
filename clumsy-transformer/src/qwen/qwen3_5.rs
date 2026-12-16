@@ -2100,12 +2100,28 @@ impl Delta {
         let a = project(&self.a, "in_proj_a").await?;
         let kernel = c.linear_conv_kernel_dim;
         let weight = self.conv.acquire().await?;
-        let kernel_weight = weight.to_dtype(input.dtype()).await?;
+        let mut fallback_weight = None;
         let mut convolutions = Vec::new();
         let mut conv_states = Vec::new();
         let mut offset = 0;
         for (&count, past) in counts.iter().zip(past) {
             let mixed = mixed.narrow(1, offset, count)?;
+            offset += count;
+            // Speculation needs the whole window for every possible accepted
+            // prefix, not just the final four rows returned by the fast path.
+            if rows.is_none()
+                && kernel == 4
+                && input.dtype() == DType::BF16
+                && let Some((output, next)) = mixed.try_delta_conv4(&weight, past.as_ref().map(|s| &s.conv)).await?
+            {
+                convolutions.push(output);
+                conv_states.push(next);
+                continue;
+            }
+            let kernel_weight = match &fallback_weight {
+                Some(w) => w,
+                None => fallback_weight.insert(weight.to_dtype(input.dtype()).await?),
+            };
             let history = if let Some(old) = past {
                 Tensor::cat(&[&old.conv.transpose(1, 2)?, &mixed], 1).await?
             } else if count < kernel {
@@ -2132,7 +2148,7 @@ impl Delta {
             }
             let mixed = history
                 .conv1d(
-                    &kernel_weight,
+                    kernel_weight,
                     Conv1dConfig {
                         groups: conv_width,
                         padding: Conv1dPadding::Causal,
@@ -2141,10 +2157,13 @@ impl Delta {
                 )
                 .await?;
             convolutions.push(mixed.narrow(2, length - count, count)?.transpose(1, 2)?);
-            offset += count;
         }
         weight.finish().await?;
-        let mixed = Tensor::cat(&convolutions.iter().collect::<Vec<_>>(), 1).await?;
+        let mixed = match (convolutions.as_slice(), fallback_weight) {
+            // A single direct result is already packed in token order.
+            ([output], None) => output.clone(),
+            _ => Tensor::cat(&convolutions.iter().collect::<Vec<_>>(), 1).await?,
+        };
         let mixed = c.hidden_act.forward_single(&mixed).await?;
         let repeat = async |x: Tensor| -> Result<Tensor> {
             let [a, b] = self.heads;

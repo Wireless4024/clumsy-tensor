@@ -308,6 +308,7 @@ graph/JVP restrictions remain those of that composition.
 | `matmul_bias`, `matmul_fp8` | Yes | No | No | No | Rejects |
 | `solve_lower_unit` | F32 | No | No | No | Rejects |
 | `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP | No | No | No | Rejects |
+| `try_delta_conv4` | No | No | No | No | Returns `None` |
 | `try_delta_norm128` | BF16 input with F32 cotangents, on CUDA/HIP with the matching eager reduction plan | No | No | No | Rejects |
 | `try_cached_gated_delta_step` | F32 inputs and cotangents, on CUDA/HIP with the matching eager reduction plan | Yes | Yes | No | Rejects |
 
@@ -319,6 +320,12 @@ cotangent is packed during backward. Other input contracts return `None` so
 the caller can use ordinary Tensor operations. A valid NN image missing a
 required forward or backward entry also returns `None`; missing or invalid
 modules and launch failures remain errors.
+
+`try_delta_conv4` computes a four-tap causal convolution on one CPU, CUDA or
+HIP device. It accepts untracked, contiguous BF16 `[1,N,C]` input, F32
+`[C,1,4]` weights and optional BF16 `[1,C,4]` history. It returns the BF16
+output before activation and fresh history, or `None` for unsupported inputs,
+forward capture or a missing transformer image or entry.
 
 `try_delta_norm128` normalizes contiguous dense BF16 `[1,N,H,128]` input into
 head-major F32 `[1,H,N,128]`. The first-order rule retains the original BF16
