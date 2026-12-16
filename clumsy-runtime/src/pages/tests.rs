@@ -2,12 +2,13 @@ use super::*;
 use crate::topology::Topology;
 use std::io;
 
-/// The memory nodes this process may put pages on.
+/// The memory nodes this process may put pages on: allowed, and with memory.
 fn usable_nodes() -> Vec<u32> {
     let topology = Topology::snapshot();
     topology
         .memory_nodes
         .iter()
+        .filter(|node| node.bytes != Some(0))
         .map(|node| node.id)
         .filter(|id| {
             topology

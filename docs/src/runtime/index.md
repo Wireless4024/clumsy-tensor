@@ -276,7 +276,9 @@ and checked there; the file workers and the events waiter stay on the domain's
 CPUs too. A file worker or the events waiter builds Rayon's global pool
 before it is pinned, if nothing has built it. Ambient Rayon then takes the
 CPUs of the thread that drives the runtime, which started that helper, and
-not the domain's.
+not the domain's. A program that configures Rayon's global pool itself does
+so before it starts a domain's runtime: `build_global` fails once the pool
+exists.
 
 `runtime.domain().budget()` lists the threads beside how many can run at
 once. The default worker count leaves room for the event loop and the file
@@ -321,9 +323,10 @@ runtime's owner is about to free. Await or drop outstanding work first.
 ### Where a domain's memory goes
 
 By default a domain asks nothing: a page lands on the memory node of the
-thread that first writes it, and blocks come from the global allocator, which
-hands out pages an earlier block has already placed. A pinned pool makes that
-come out well for forked outputs, and it is a habit, not a promise.
+thread that first writes it, unless the process runs under a memory policy of
+its own, and blocks come from the global allocator, which hands out pages an
+earlier block has already placed. A pinned pool makes that come out well for
+forked outputs, and it is a habit, not a promise.
 
 `PagePolicy::Prefer` and `PagePolicy::Bind` name the memory nodes local to the
 domain's CPUs that have memory, which `runtime.domain().memory_nodes()` lists:
@@ -355,24 +358,26 @@ runtime.block_on(async {
   bound to another domain takes that domain's memory. Inline work and ambient
   Rayon belong to no domain and place nothing.
 - **Which blocks.** Tensor's CPU storage of 128 KiB or more. A smaller block
-  stays in the global allocator under every policy, because a page is the
-  least the kernel places and a mapping per small block costs a system call
-  and a page each. GPU memory is not a CPU domain's to place.
+  of ordinary alignment stays in the global allocator under every policy,
+  because a page is the least the kernel places and a mapping per small block
+  costs a system call and a page each. GPU memory is not a CPU domain's to
+  place.
 - **Page-aligned blocks.** `CpuAllocation::new` with an alignment of the page
   size or more is a mapping of its own on Linux whatever its size, under
   every policy and with no runtime at all. It is placed only as the two rules
   above say.
 - **When it is refused.** `Prefer` and `Bind` need `cpus` or `adopt_pool`,
-  Linux, a system that says which memory nodes are local to those CPUs, and
-  every such node among the ones the process may allocate from. The runtime
-  asks the kernel for one page under the policy while it is built, so a
-  sandbox that denies the call fails `build` and not a later allocation.
+  Linux, a system that says which memory nodes are local to those CPUs, one
+  of them at least with memory, and every one that has memory among the nodes
+  the process may allocate from. The runtime asks the kernel for one page
+  under the policy while it is built, so a sandbox that denies the call fails
+  `build` and not a later allocation.
 - **What is recorded.** Three answers, kept apart. `CpuAllocation::owns_pages`
   says whether a block is a mapping of its own.
   `clumsy_runtime::pages::placement(address)` reads the policy the kernel
   holds for that range of addresses, which is what was asked of the block; it
   answers `FirstTouch` for a block nothing was asked of, also in a process
-  started under a policy of its own. `pages::residency(address, bytes)`
+  that runs under a policy of its own. `pages::residency(address, bytes)`
   reads the node each page is on, which is what happened. Without a policy
   the kernel may still move a page to follow the threads that use it.
 

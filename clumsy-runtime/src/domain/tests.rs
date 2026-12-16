@@ -253,7 +253,11 @@ fn a_pool_pinned_inside_the_named_cpus_is_adopted_over_them() {
     // Unnamed, the domain is the CPUs its workers may run on, and a
     // placement names the memory nodes local to those.
     let local = topology.memory_nodes_over(&one);
-    let policy = if memory_nodes(topology, &one, PagePolicy::Bind).is_ok() {
+    // Bound where the nodes can be named and the system takes the policy.
+    let placeable = memory_nodes(topology, &one, PagePolicy::Bind)
+        .and_then(|nodes| check_placement(PagePolicy::Bind, &nodes))
+        .is_ok();
+    let policy = if placeable {
         PagePolicy::Bind
     } else {
         PagePolicy::FirstTouch
@@ -307,10 +311,9 @@ fn a_node_without_memory_is_not_one_a_domain_can_place_on() {
     assert!(nodes("0-7", PagePolicy::FirstTouch).unwrap().is_empty());
     if cfg!(target_os = "linux") {
         // CPUs whose only node holds nothing have no node to name.
-        assert_eq!(
-            nodes("0-7", PagePolicy::Bind).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
+        let empty = nodes("0-7", PagePolicy::Bind).unwrap_err();
+        assert_eq!(empty.kind(), io::ErrorKind::Unsupported);
+        assert!(empty.to_string().contains("has memory"), "{empty}");
         assert_eq!(*nodes("0-31", PagePolicy::Bind).unwrap(), [1]);
     }
 }

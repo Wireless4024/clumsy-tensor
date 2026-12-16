@@ -61,9 +61,13 @@ impl Drop for Runtime {
 /// Make sure ambient Rayon exists before the calling thread is narrowed.
 ///
 /// Rayon builds its global pool from the first thread to touch it, and the
-/// workers inherit that thread's mask. A thread this crate pins must never be
-/// that thread, so every such thread calls this first, while it still has
-/// the mask it started with. An error means the pool exists already.
+/// workers inherit that thread's mask. The event loop's thread and the helper
+/// threads this crate pins call this first, so none of them becomes that
+/// thread once it is held to a domain's CPUs or to one. The pool takes the
+/// mask the caller has now: the event loop's own, and for a helper the one
+/// it inherited from the thread that started it, narrow if that thread is.
+/// A domain's pool workers need no such step, because a Rayon worker's calls
+/// go to its own pool. An error means the pool exists already.
 pub(crate) fn keep_ambient_rayon_wide() {
     let _ = rayon::ThreadPoolBuilder::new().build_global();
 }

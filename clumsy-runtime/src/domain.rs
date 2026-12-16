@@ -120,10 +120,18 @@ fn memory_nodes(topology: &Topology, cpus: &CpuSet, policy: PagePolicy) -> io::R
         ));
     }
     if nodes.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("the system does not say which memory nodes are local to CPUs {cpus}"),
-        ));
+        // A node the list left out is local to these CPUs and holds nothing.
+        let local = |node: &crate::topology::MemoryNode| {
+            node.cpus
+                .as_ref()
+                .is_some_and(|local| !local.intersection(cpus).is_empty())
+        };
+        let why = if topology.memory_nodes.iter().any(local) {
+            format!("no memory node local to CPUs {cpus} has memory")
+        } else {
+            format!("the system does not say which memory nodes are local to CPUs {cpus}")
+        };
+        return Err(io::Error::new(io::ErrorKind::Unsupported, why));
     }
     let refused = topology
         .allowed_memory_nodes
@@ -449,9 +457,10 @@ impl Domain {
         self.inner.policy
     }
 
-    /// The memory nodes local to the domain's CPUs, in node order: the nodes
-    /// its [policy](Self::memory_policy) names. Empty when the system does
-    /// not say.
+    /// The memory nodes local to the domain's CPUs that have memory, in node
+    /// order: the nodes its [policy](Self::memory_policy) names. Empty when
+    /// the system does not say which nodes are local or none of them has
+    /// memory, which only a domain that asks for no placement can be.
     pub fn memory_nodes(&self) -> &[u32] {
         &self.inner.memory_nodes
     }

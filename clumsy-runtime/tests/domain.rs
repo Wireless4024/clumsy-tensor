@@ -193,6 +193,10 @@ fn each_worker_starts_in_the_part_of_the_work_its_cache_owns() {
         .flat_map(|(_, cores)| cores.iter())
         .fold(CpuSet::default(), |all, core| all.union(core));
     let workers: usize = taken.iter().map(|(_, cores)| cores.len()).sum();
+    // A quota that allows fewer threads than these cores refuses a worker a core.
+    if topology.quota.cpus().is_some_and(|quota| quota < workers) {
+        return;
+    }
     let shares = 4 * workers;
     // The shares each taken cache owns: consecutive, in the topology's order
     // of caches, in proportion to its workers.

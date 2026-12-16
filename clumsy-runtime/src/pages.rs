@@ -16,7 +16,7 @@
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PagePolicy {
     /// No request. A page lands where the thread that first writes it is
-    /// running, unless that thread was started under a policy of its own.
+    /// running, unless that thread runs under a policy of its own.
     /// An allocator that reads this keeps its blocks where it had them, and
     /// the global allocator hands out pages an earlier block has already
     /// placed, so this promises nothing.
