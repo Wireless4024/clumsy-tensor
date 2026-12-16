@@ -76,7 +76,12 @@ impl<R: unary::Rule + 'static> SingleRule<1> for Unary<R> {
         grad: &Tensor,
         sink: &mut GradientSink<'_>,
     ) -> Result<()> {
-        if super::recording() {
+        // Dynamic admits only unary rules with a composed derivative;
+        // there is no native destination kernel on that owner.
+        let composed = super::recording();
+        #[cfg(feature = "dynamic")]
+        let composed = composed || matches!(input.device(), crate::DeviceRef::Dynamic(_));
+        if composed {
             sink.contribute(0, Contribution::Value(self.0.gradients(input, output, grad).await?))
                 .await
         } else {

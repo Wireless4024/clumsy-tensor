@@ -129,9 +129,16 @@ pub(crate) fn prepare<T: TensorElement, Op: UnaryOp<T> + 'static>(input: &Tensor
         return Ok(None);
     }
     input.storage().require_dense("unary derivative input")?;
+    let local = matches!(input.device(), crate::DeviceRef::Cpu);
+    // The F32 scalar division used by mean has a Tensor recipe: divide
+    // the cotangent by the saved constant with Full binary division.
+    #[cfg(feature = "dynamic")]
+    let local = local
+        || (matches!(input.device(), crate::DeviceRef::Dynamic(_))
+            && core::any::TypeId::of::<Op>() == core::any::TypeId::of::<clumsy_compute::ops::UDiv<f32>>());
     let factory = if let Some(factory) = <Op as narrow::Capability<T>>::factory(input)? {
         Some(factory)
-    } else if matches!(input.device(), crate::DeviceRef::Cpu) {
+    } else if local {
         <Op as Capability<T>>::factory()
     } else {
         <Op as GpuCapability<T>>::factory(input)?

@@ -86,7 +86,7 @@ impl Tensor {
     /// Decimal128/512 use 57/288-digit half-even accumulators and round to 28/144 digits.
     /// Empty sums produce positive zero; no numerical-zero shortcut is taken.
     /// On shader devices, nonempty F32 reductions that keep multiple outputs
-    /// use an uploaded stride table and require untracked inputs.
+    /// use an uploaded stride table. Backward broadcasts the incoming gradient.
     pub async fn sum_to_shape(&self, dims: impl crate::Axes) -> Result<Self> {
         let attempt = self.sum_to_shape_on_owner(dims).await;
         crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
@@ -263,9 +263,6 @@ async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &
         return crate::data::filled_dynamic(device, output, 0f32).await;
     }
     if output.numel() != 1 {
-        if crate::autograd::recording() && source.requires_grad() {
-            return Err(unsupported(device, "axis sum of a tracked input"));
-        }
         let axes = prepared.metadata();
         if source.numel() > i32::MAX as usize
             || size_of_val(axes) > i32::MAX as usize

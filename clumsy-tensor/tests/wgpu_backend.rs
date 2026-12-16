@@ -1451,6 +1451,24 @@ async fn wgpu_copy_runs_the_data_family_entries() -> Result<()> {
     Ok(())
 }
 
+fn log_shaders(owner: &Device, families: &[&'static str]) {
+    use sha2::{
+        Digest,
+        Sha256,
+    };
+    let Device::Dynamic(dynamic) = owner else {
+        unreachable!()
+    };
+    for &family in families {
+        let module = Module::registered(family);
+        let shaders = clumsy_kernels::catalogue::with_variant(&module, dynamic.erased().backend(), |_, v| {
+            v.and_then(clumsy_kernels::Variant::shaders)
+        })
+        .expect("embedded shaders");
+        eprintln!("WGPU {family} spirv_sha256={:02x?}", &Sha256::digest(shaders.spirv)[..]);
+    }
+}
+
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_wide_pointwise_packs_broadcast_views_on_device() -> Result<()> {
@@ -1459,25 +1477,8 @@ async fn wgpu_wide_pointwise_packs_broadcast_views_on_device() -> Result<()> {
         Policy,
     };
     use clumsy_tensor::operation;
-    use sha2::{
-        Digest,
-        Sha256,
-    };
     let owner = device()?;
-    let Device::Dynamic(dynamic) = &owner else {
-        unreachable!()
-    };
-    for family in ["data", "unary", "binary", "ternary"] {
-        let module = Module::registered(family);
-        let shaders = clumsy_kernels::catalogue::with_variant(&module, dynamic.erased().backend(), |_, v| {
-            v.and_then(clumsy_kernels::Variant::shaders)
-        })
-        .expect("embedded shaders");
-        eprintln!(
-            "WGPU_WIDE {family} spirv_sha256={:02x?}",
-            &Sha256::digest(shaders.spirv)[..]
-        );
-    }
+    log_shaders(&owner, &["data", "unary", "binary", "ternary"]);
     // Seven axes that neither drop nor merge. Every source starts inside
     // its backing and the final two-value row broadcasts over six axes.
     let values: Vec<_> = (0..130).map(|x| x as f32 - 63.).collect();
@@ -1580,10 +1581,9 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
     {
         let tracked = dense.with_grad()?;
         let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
-        for error in [tracked.sum(1).await.unwrap_err(), tracked.softmax(0).await.unwrap_err()] {
-            assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
-            assert!(format!("{error:#}").contains("tracked input"), "{error:#}");
-        }
+        let error = tracked.softmax(0).await.unwrap_err();
+        assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+        assert!(format!("{error:#}").contains("tracked input"), "{error:#}");
     }
     // Tensor refuses a tracked input for want of a backward entry; the
     // error's type depends on the build's native features.
@@ -2323,6 +2323,44 @@ async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Re
     assert_eq!(captured.trace.nodes[0].operation.kind, "clumsy.view.max_to");
     let error = moved.with_grad()?.max_all().await.unwrap_err();
     assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_axis_reductions_and_broadcasts_accumulate_gradients() -> Result<()> {
+    let owner = device()?;
+    log_shaders(&owner, &["reduce", "unary", "binary", "data"]);
+    let x = Tensor::from_slice_on(&[0f32, 1., 2., 3., 4., 5., 6.], &[7], &owner)
+        .await?
+        .view(DynLayout::strided(&[2, 3], &[1, 2])?, 1)?
+        .with_grad()?;
+    let bias = Tensor::from_slice_on(&[1f32, -2., 3.], &[3], &owner)
+        .await?
+        .with_grad()?;
+    let reduced = x.sum(0).await?.add(&x.mean(0).await?).await?;
+    let twice = bias.broadcast_as(&[2, 3])?.add(&bias).await?;
+    let y = twice.add(&reduced).await?;
+    assert!(y.requires_grad() && y.device().same_device(&owner.as_ref()));
+    assert_eq!(f32_values(&y).await?, [6.5, 6.5, 22.5, 6.5, 6.5, 22.5]);
+
+    let seed = Tensor::from_slice_on(&[2f32, -4., 8., -4., 8., 8.], &[2, 3], &owner)
+        .await?
+        .with_grad()?;
+    // Each x row receives 1.5 times the column sums. Both broadcasts
+    // contribute those sums to bias, one explicit and one implicit.
+    let grads = y.backward_with(&seed).await?;
+    for (leaf, expected) in [(&x, &[-3., 6., 24., -3., 6., 24.][..]), (&bias, &[-4., 8., 32.][..])] {
+        let grad = grads.get(leaf)?.unwrap();
+        assert!(grad.device().same_device(&owner.as_ref()));
+        assert_eq!(grad.shape(), leaf.shape());
+        assert_eq!(f32_values(grad).await?, expected);
+    }
+    let graph = y.backward_graph_with(&seed).await?;
+    let second = graph.get(&x)?.unwrap().backward().await?;
+    assert_eq!(f32_values(second.get(&seed)?.unwrap()).await?, [3.; 6]);
+    let empty = bias.broadcast_as(&[0, 3])?.backward().await?;
+    assert_eq!(f32_values(empty.get(&bias)?.unwrap()).await?, [0.; 3]);
     Ok(())
 }
 

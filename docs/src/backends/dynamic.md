@@ -192,7 +192,7 @@ and the module loads before any fresh output is allocated; a provider may
 still decline an entry when it prepares the launch. Built-in unary operations,
 selection, fused multiply-add, casts, fills and copies launch their family's
 entries the same way, with the packet the native devices bind. Untracked F32
-softmax uses the same row entries as CPU/CUDA/HIP. An untracked F32 sum with
+softmax uses the same row entries as CPU/CUDA/HIP. An F32 sum with
 multiple outputs binds its dimensions and strides as an initialized input
 on the source device, uploaded only after the provider offers the entry.
 A full F32 sum carries axes inline; an F32 sum over no elements fills the

@@ -128,7 +128,7 @@ hold: its column says what runs on the device, not what the last resort adds.
 
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
 | --- | --- | --- |
-| `sum`, `sum_to_shape`, `mean` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions. Nonempty sums with multiple outputs require untracked inputs |
+| `sum`, `sum_to_shape`, `mean` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions, including backward and reduction of broadcast gradients |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
 | `min`, `max`, including `*_to_shape`, `*_keepdim` and `*_all` | F32, F64 | Untracked F32. See [shader limits](../backends/wgpu.md#supported-execution) |
 | `argmin`, `argmax` | F32, F64, BF16 | F32 and BF16 to U32. Use the async methods, not `extreme_index` |
@@ -461,9 +461,9 @@ positive zero. Broadcast reductions retain the composed rule. Tensor-bound
 clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 
-A tracked unary, matmul, softmax, LayerNorm or RMSNorm input on a WGPU device is
-refused, as is a nonempty sum that reduces to multiple outputs.
-`where_cond` and F32 `Fma` record there; `backward` then runs each of the
+On WGPU, F32 `div_scalar` records for backward; other unary operations,
+matmul, softmax, LayerNorm and RMSNorm refuse tracked inputs.
+F32 sums and means, `where_cond` and F32 `Fma` record there; `backward` runs each of the
 gradient's operations on the device, within the limits the
 [WGPU page](../backends/wgpu.md) gives for that operation. No tracked input
 takes the CPU last resort. The derivative code makes no difference between CUDA and HIP. Whether
