@@ -205,7 +205,7 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
             Err(error)
                 if required
                     && Self::backing_full(&error)
-                    && self.lanes.iter().any(|lane| lane.checkpoint.is_some()) =>
+                    && (self.host.is_disk() || self.lanes.iter().any(|lane| lane.checkpoint.is_some())) =>
             {
                 self.reclaim_checkpoints();
                 self.begin_download(lane).await

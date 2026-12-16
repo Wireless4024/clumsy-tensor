@@ -266,6 +266,45 @@ async fn preservation_live_requests_oversubscribe_and_keep_exact_forced_cursors(
 }
 
 #[clumsy_compute_macros::test]
+async fn disk_replaced_checkpoint_allows_single_file_export() -> Result<()> {
+    let directory = crate::decoder::disk::tests::Fixture::new("replaced-checkpoint");
+    let model = HistoryModel::default();
+    let mut batcher = ContinuousBatcher::new(
+        &model,
+        DecoderConfig {
+            cache_mode: CacheMode::Disk,
+            host_backup_policy: crate::decoder::HostBackupPolicy::Pressure,
+            ..config(1, 4)
+        },
+        NonZeroUsize::new(8).unwrap(),
+    )
+    .await?;
+    let mut disk = directory.config(8192);
+    disk.capacity_files = 1;
+    batcher.set_backing_store(BackingStore::disk(disk).await?)?;
+    let sampling = Sampling::default();
+    let (_, context) = batcher.submit_retained_with_checkpoint(tokens(&[1, 2, 3]), 2, 1, sampling)?;
+    while !batcher.is_idle() {
+        assert!(batcher.step().await?.failed.is_empty());
+    }
+    assert_eq!(batcher.backing_store().disk_status().unwrap()["files"]["used"], 1);
+
+    // The cached first page can outlive the checkpoint. The full history fits in one run.
+    let prompt = tokens(&[1, 2, 3, 4, 5]);
+    assert!(matches!(
+        batcher.resume_context_with_checkpoint(context, prompt.clone(), 4, 1, sampling)?,
+        ResumeContext::Submitted(_)
+    ));
+    while !batcher.is_idle() {
+        assert!(batcher.step().await?.failed.is_empty());
+    }
+    let complete = batcher.export_context(context).await?.unwrap();
+    assert_eq!(complete.tokens(), prompt);
+    assert_eq!(batcher.backing_store().disk_status().unwrap()["files"]["peak"], 1);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn disk_file_capacity_failure_is_request_local_and_generation_continues() -> Result<()> {
     let directory = crate::decoder::disk::tests::Fixture::new("file-capacity-generation");
     let model = HistoryModel::default();
@@ -812,7 +851,8 @@ async fn disk_window_charges_whole_extents_and_preserves_resident_state_on_budge
             tokens: &tokens(&[1, 2, 3, 4, 5, 6, 7, 1]),
         }])
         .await?;
-    decoder.download(0).await?;
+    // Keep an external owner: an unpinned extent can be reclaimed and the window rewritten.
+    let pinned = decoder.begin_download(0).await?.await?.into_result()?;
     decoder
         .append(&[LaneInput {
             lane: 0,
@@ -820,9 +860,16 @@ async fn disk_window_charges_whole_extents_and_preserves_resident_state_on_budge
         }])
         .await?;
     let before = decoder.info(0)?;
-    assert!(decoder.download(0).await.unwrap_err().is::<CapacityError>());
+    assert_eq!(
+        decoder.download(0).await.unwrap_err().downcast_ref::<CapacityError>(),
+        Some(&CapacityError::BackingBudget {
+            required_bytes: 768,
+            capacity_bytes: 512,
+        })
+    );
     assert_eq!(decoder.info(0)?, before);
     assert_eq!(before.residency, crate::decoder::LaneResidency::Device);
+    drop(pinned);
     store.set_capacity(1024)?;
     decoder.download(0).await?;
     store.clear_unused();
