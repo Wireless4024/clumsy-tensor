@@ -428,9 +428,26 @@ async fn fresh(owner: &Device, outputs: &[ValueSpec]) -> Result<Vec<Allocation>>
     Ok(allocations)
 }
 
-/// Reserve a stream only after the provider has prepared the launch: a
-/// published entry can still lack a variant the device can run. Another
-/// caller may advance a shared generator while we wait.
+/// A clone may draw during any preparation, including a retry. Discard
+/// stale commands and reserve only the exact packet the provider accepted.
+/// No other task can advance the local counter between the check and reservation.
+async fn prepare_reserved<C>(
+    position: impl Fn() -> u64,
+    reserve: impl FnOnce() -> Result<u64>,
+    mut prepare: impl AsyncFnMut(u64) -> Result<C>,
+) -> Result<C> {
+    loop {
+        let stream = position();
+        let command = prepare(stream).await?;
+        if position() == stream {
+            ensure!(reserve()? == stream, "reserved stream differs from the prepared packet");
+            return Ok(command);
+        }
+    }
+}
+
+/// Launch one fresh output. An offered entry can still lack a runnable
+/// variant; preparation must succeed before consuming a stream.
 ///
 /// # Safety
 /// The entry reads only initialized input values and writes the entire
@@ -441,7 +458,7 @@ pub(crate) async unsafe fn launch_reserved<A>(
     device: &DynamicDevice,
     inputs: &[&Tensor],
     output: &ValueSpec,
-    predicted: u64,
+    position: impl Fn() -> u64,
     reserve: impl FnOnce() -> Result<u64>,
     bind: impl Fn(&[Input<'_>], &Output<'_>, u64) -> Result<A>,
 ) -> Result<Allocation> {
@@ -456,7 +473,8 @@ pub(crate) async unsafe fn launch_reserved<A>(
     let reads = leases.iter().map(|lease| &**lease).collect::<Vec<_>>();
     let outputs = core::slice::from_ref(output);
     let destination = core::iter::once(Ok(Extent::fresh(bytes)));
-    let (launch, bindings) = admit(
+    let predicted = position();
+    let (mut launch, bindings) = admit(
         kernel,
         device,
         inputs,
@@ -469,15 +487,22 @@ pub(crate) async unsafe fn launch_reserved<A>(
     )
     .await?;
     let mut allocation = Allocation::new_format(bytes, output.format, kernel.owner.as_ref()).await?;
-    let mut prepare = async |launch: &Launch| {
-        // SAFETY: leases cover every preparation trial. For either stream
+    let mut command = prepare_reserved(position, reserve, async |stream| {
+        if stream != predicted {
+            launch = offer(kernel, device, &bindings.extents, || {
+                bind_values(inputs, outputs, &bindings.extents, false, |i, o, _| {
+                    bind(i, &o[0], stream)
+                })
+            })?;
+        }
+        // SAFETY: leases cover every preparation trial. For any stream
         // the entry writes the entire fresh output without reading it.
         unsafe {
             dispatch(
                 device,
                 kernel.module,
                 &bindings,
-                launch,
+                &launch,
                 &reads,
                 &[&mut allocation],
                 &[],
@@ -485,18 +510,8 @@ pub(crate) async unsafe fn launch_reserved<A>(
             )
             .await
         }
-    };
-    let mut command = prepare(&launch).await?;
-    let stream = reserve()?;
-    if stream != predicted {
-        drop(command);
-        let actual = offer(kernel, device, &bindings.extents, || {
-            bind_values(inputs, outputs, &bindings.extents, false, |i, o, _| {
-                bind(i, &o[0], stream)
-            })
-        })?;
-        command = prepare(&actual).await?;
-    }
+    })
+    .await?;
     // SAFETY: the prepared resources and access grants remain live.
     unsafe { command.run()? };
     Ok(allocation)
@@ -688,6 +703,43 @@ pub(super) async unsafe fn write_into<A, W>(
         // SAFETY: Bound still holds every lease and the invocation is unchanged.
         unsafe {
             dispatch.run()?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[clumsy_compute_macros::test]
+async fn interleaved_streams_reserve_only_an_accepted_replacement() -> Result<()> {
+    use std::cell::Cell;
+
+    for refuse in [true, false] {
+        let next = Rc::new(Cell::new(0));
+        let peer = next.clone();
+        let result = prepare_reserved(
+            || next.get(),
+            || Ok(next.replace(next.get() + 1)),
+            async |stream| {
+                if stream == 0 {
+                    // A peer takes stream zero while the first packet is being prepared.
+                    peer.set(1);
+                } else if refuse {
+                    return Err(UnsupportedOperation {
+                        backend: clumsy_kernels::catalogue::BackendKey::new("test"),
+                        operation: "random fill",
+                    }
+                    .into());
+                }
+                Ok(stream)
+            },
+        )
+        .await;
+        if refuse {
+            assert!(result.unwrap_err().is::<UnsupportedOperation>());
+            assert_eq!(next.get(), 1);
+        } else {
+            assert_eq!(result?, 1);
+            assert_eq!(next.get(), 2);
         }
     }
     Ok(())

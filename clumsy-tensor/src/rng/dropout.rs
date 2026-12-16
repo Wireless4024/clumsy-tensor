@@ -123,7 +123,8 @@ impl DropoutReplay {
         where
             f64: CastImpl<T::Compute>,
         {
-            let used = Cell::new(rng.map_or(replay.stream, Rng::position));
+            let position = || rng.map_or(replay.stream, Rng::position);
+            let used = Cell::new(position());
             let reserve = || {
                 if let Some(rng) = rng {
                     used.set(rng.reserve()?);
@@ -161,7 +162,7 @@ impl DropoutReplay {
                             device,
                             &[input],
                             &output,
-                            used.get(),
+                            position,
                             reserve,
                             |i, o, stream| Ok(packet(i[0].dense()?, o.dense()?, stream)),
                         )

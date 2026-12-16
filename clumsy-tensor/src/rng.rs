@@ -280,7 +280,7 @@ impl Rng {
                     device,
                     &[],
                     output,
-                    self.position(),
+                    || self.position(),
                     || self.reserve(),
                     |_, out, stream| Ok(bind(out.dense()?, stream)),
                 )
