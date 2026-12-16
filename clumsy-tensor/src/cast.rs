@@ -243,6 +243,29 @@ async fn dispatch_dynamic(device: &crate::DynamicDevice, source: &Tensor, target
     }
     clumsy_kernels::data::cast_pairs!(pairs)
 }
+
+/// The dynamic cast reads consecutive elements after any packing. Its
+/// destination is always fresh, including when the source has an offset.
+#[cfg(feature = "dynamic")]
+pub(crate) fn contiguous_cast_offered<S: TensorElement + CastKernel<D>, D: TensorElement>(
+    device: &crate::DynamicDevice,
+    origin: usize,
+    len: usize,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let args = CastArgs::new(core::ptr::null::<S>().wrapping_add(origin), core::ptr::null_mut(), len);
+    crate::execution::dynamic::planned_kernel::<D, _>(
+        device,
+        &crate::data::DATA,
+        <S as CastKernel<D>>::KERNEL,
+        args,
+        &[0, 1],
+        len,
+    )
+}
+
 /// The future keeps the packed source readable until submission.
 #[cfg(feature = "dynamic")]
 #[allow(clippy::await_holding_refcell_ref)]

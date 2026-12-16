@@ -3250,6 +3250,75 @@ async fn wgpu_f32_products_decode_scaled_weights_at_the_requested_precision() ->
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_bf16_matmul_backward_reduces_before_rounding() -> Result<()> {
+    use DType::{
+        BF16 as Narrow,
+        F32,
+    };
+    use clumsy_kernels::data::cast::CastKernel;
+
+    let owner = device()?;
+    log_shaders(&owner, &["nn", "data", "reduce"]);
+    // Each input broadcasts one axis. The left cast must pack pitched
+    // rows, while the right cast reads directly from a nonzero offset.
+    let x = Tensor::from_slice_on(&[99., 1., 2., 99., -1., 4.].map(BF16::from_f32), &[6], &owner)
+        .await?
+        .view(DynLayout::strided(&[2, 1, 1, 2], &[3, 2, 2, 1])?, 1)?;
+    let w = Tensor::from_slice_on(&[99., 5., 6., 7., 8.].map(BF16::from_f32), &[5], &owner)
+        .await?
+        .view(DynLayout::contiguous(&[1, 2, 2, 1])?, 1)?;
+    for (primal, dx, dw, dy) in [
+        (Narrow, F32, F32, F32),
+        (Narrow, F32, Narrow, F32),
+        (Narrow, Narrow, Narrow, Narrow),
+        (F32, Narrow, Narrow, F32),
+    ] {
+        let x = x.to_dtype(primal).await?.with_grad_dtype(dx)?;
+        let w = w.to_dtype(primal).await?.with_grad_dtype(dw)?;
+        let y = x.matmul(&w).await?;
+        assert_eq!(y.gradient_spec().unwrap().dtype(), dy);
+        // The first dW value is 1 + 2^-8 minus 1. Narrowing each batch
+        // separately would erase the residual even with an F32 seed.
+        let first = if dy == F32 { 1. + 1. / 256. } else { 1. };
+        let seed = Tensor::from_slice_on(&[first, 1f32, 2., 4.], &[2, 2, 1, 1], &owner)
+            .await?
+            .to_dtype(dy)
+            .await?
+            .transpose(0, 1)?;
+        let grads = y.backward_with(&seed).await?;
+        for (leaf, dtype, expected) in [
+            (&x, dx, [first * 5. + 14., first * 6. + 16., 33., 38.]),
+            (&w, dw, [first - 1., first * 2. + 4., -2., 20.]),
+        ] {
+            let grad = grads.get(leaf)?.unwrap();
+            assert!(grad.device().same_device(&owner.as_ref()));
+            assert_eq!(grad.shape(), leaf.shape());
+            assert_eq!(grad.dtype(), dtype);
+            let expected = expected.map(|v| if dtype == Narrow { BF16::from_f32(v).to_f32() } else { v });
+            assert_eq!(f32_values(&grad.to_dtype(F32).await?).await?, expected);
+        }
+        assert!(y.backward_graph_with(&seed).await.is_err());
+    }
+
+    // No forward output and no dX elements, but backward would still
+    // widen the saved scalar view to a dense 2^31-byte matrix.
+    let empty = Tensor::from_slice_on::<BF16>(&[], &[0, 1, 65536], &owner)
+        .await?
+        .with_grad()?;
+    let weight = Tensor::from_slice_on(&[BF16::from_f32(1.)], &[1, 1], &owner)
+        .await?
+        .broadcast_as(&[65536, 8192])?;
+    let _permit = clumsy_tensor::transfer::auto_transfer_scope(true);
+    let error = empty.matmul(&weight).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+        <BF16 as CastKernel<f32>>::KERNEL.name()
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
     let owner = device()?;
     let value = |seed: usize| BF16::from_f32(((seed * 7 + 3) % 33) as f32 * 0.25 - 4.);
@@ -3364,7 +3433,7 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
     let weights = Tensor::from_slice_on(&[value(5); 30], &[5, 6], &owner).await?;
     let tracked = Tensor::from_slice_on(&[value(3); 9], &[3, 3], &owner)
         .await?
-        .with_grad()?;
+        .with_grad_dtype(DType::F64)?;
     for error in [
         stepped.matmul(&weights).await.unwrap_err(),
         tracked.matmul(&some).await.unwrap_err(),

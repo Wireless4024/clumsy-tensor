@@ -288,19 +288,36 @@ pub(crate) fn matmul_gradients_offered(
     rhs: &Tensor,
     output: &crate::DynLayout,
 ) -> Result<()> {
-    use crate::execution::dynamic;
+    use crate::{
+        BF16,
+        cast::contiguous_cast_offered,
+        execution::dynamic,
+    };
 
+    if bf16_output_cotangent(lhs, rhs) {
+        contiguous_cast_offered::<BF16, f32>(device, 0, output.numel())?;
+    }
     let seed = dynamic::output_spec(DType::F32, output);
     for (left, input, other) in [(true, lhs, rhs), (false, rhs, lhs)] {
         let Some(node) = input.backprop() else { continue };
-        if input.dtype() != DType::F32 || node.gradient.dtype != DType::F32 {
+        if !matches!(node.gradient.dtype, DType::F32 | DType::BF16) {
             return Err(dynamic::unsupported(
                 device,
-                "matrix product without F32 primals and gradients",
+                "matrix product with a gradient outside F32 or BF16",
             ));
         }
-        let transposed = other.layout().permute(&transpose_axes(other.rank()))?;
-        let mut saved = dynamic::tensor_spec(other);
+        // `transpose_as` widens a saved BF16 view in logical order first.
+        // Its transpose therefore has dense-source strides, not the view's.
+        let dense;
+        let mut saved = if other.dtype() == DType::BF16 {
+            let origin = crate::data::packing_offered(device, other)?;
+            contiguous_cast_offered::<BF16, f32>(device, origin, other.numel())?;
+            dense = crate::DynLayout::contiguous(other.layout())?;
+            dynamic::output_spec(DType::F32, &dense)
+        } else {
+            dynamic::tensor_spec(other)
+        };
+        let transposed = saved.layout.permute(&transpose_axes(other.rank()))?;
         saved.layout = &transposed;
         let expanded = if left {
             dynamic::adjoint_product(device, seed, saved)?
@@ -308,6 +325,9 @@ pub(crate) fn matmul_gradients_offered(
             dynamic::adjoint_product(device, saved, seed)?
         };
         crate::reduce::sum_to_offered(device, &expanded, input.layout())?;
+        if node.gradient.dtype == DType::BF16 {
+            contiguous_cast_offered::<f32, BF16>(device, 0, input.numel())?;
+        }
     }
     Ok(())
 }
@@ -344,14 +364,16 @@ pub(super) fn record(output: Tensor, lhs: &Tensor, rhs: &Tensor) -> Result<Tenso
         record_single(output, [lhs.clone(), rhs.clone()], Matmul::<false>, gradient)
     }
 }
-/// Explicit BF16 input cotangents propagate BF16 outputs; other configurable
-/// GEMMs retain F32 output cotangents. Contractions accumulate in F32 or F64.
-pub(super) fn configured(output: Tensor, lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    let narrow = output.dtype() == DType::BF16
+/// Only a BF16 product whose tracked inputs all request BF16 keeps a
+/// BF16 output cotangent. The contractions still accumulate in F32 or F64.
+fn bf16_output_cotangent(lhs: &Tensor, rhs: &Tensor) -> bool {
+    lhs.dtype() == DType::BF16
         && [lhs, rhs]
             .iter()
-            .all(|value| value.gradient_spec().is_none_or(|g| g.dtype() == DType::BF16));
-    let gradient = if narrow {
+            .all(|value| value.backprop().is_none_or(|node| node.gradient.dtype == DType::BF16))
+}
+pub(super) fn configured(output: Tensor, lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    let gradient = if bf16_output_cotangent(lhs, rhs) {
         crate::spec::services::<crate::BF16>()
     } else {
         crate::spec::services::<f32>()

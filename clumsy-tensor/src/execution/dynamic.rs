@@ -184,10 +184,10 @@ fn admit(device: &DynamicDevice, operation: &Operation<'_>) -> Result<()> {
     }
 }
 
-/// Ask about a required launch whose fresh F32 output does not exist yet.
+/// Ask about a required launch whose fresh output of `T` does not exist yet.
 /// The packet carries byte offsets; `resources` is in packet field order.
 /// Actual allocations and binding ranges are still checked at submission.
-pub(crate) fn planned_f32_kernel<A: clumsy_compute::shader_arg::ShaderArg>(
+pub(crate) fn planned_kernel<T: TensorElement, A: clumsy_compute::shader_arg::ShaderArg>(
     device: &DynamicDevice,
     module: &clumsy_kernels::Module,
     entry: clumsy_compute::TypedKernel<A>,
@@ -200,7 +200,7 @@ pub(crate) fn planned_f32_kernel<A: clumsy_compute::shader_arg::ShaderArg>(
         return Err(refusal());
     };
     let work = admission(&args).map_err(|_| refusal())?;
-    let bytes = DType::F32.storage_bytes(elements).ok_or_else(refusal)?;
+    let bytes = T::DTYPE.storage_bytes(elements).ok_or_else(refusal)?;
     let packet = KernelPacket::new(&args, resources)?;
     admit(device, &packet.requirement(module, entry.name(), work, bytes))
 }
@@ -811,7 +811,7 @@ pub(crate) fn adjoint_product(device: &DynamicDevice, lhs: TensorSpec<'_>, rhs: 
             .ok_or_else(|| unsupported(device, NO_FAMILY_MATMUL))?;
         let elements = prepared.output_layout().numel();
         if elements != 0 {
-            planned_f32_kernel(device, &NN, f32::INLINE, args, &[0, 1, 2], elements)?;
+            planned_kernel::<f32, _>(device, &NN, f32::INLINE, args, &[0, 1, 2], elements)?;
         }
     }
     Ok(prepared.into_output_layout())

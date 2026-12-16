@@ -636,12 +636,15 @@ where
     copied.map(Either::Left)
 }
 
-/// Check every copy a pointwise launch will need before moving user data.
-/// The caller supplies the broadcast view, not the original operand.
+/// Check the copy `packed` needs for this view and return the resulting
+/// element offset. Only a contiguous view keeps its original storage.
 #[cfg(feature = "dynamic")]
-pub(crate) fn packing_offered(device: &crate::DynamicDevice, source: &Tensor) -> Result<()> {
-    if source.layout().is_contiguous() || source.is_empty() {
-        return Ok(());
+pub(crate) fn packing_offered(device: &crate::DynamicDevice, source: &Tensor) -> Result<usize> {
+    if source.layout().is_contiguous() {
+        return Ok(source.start_offset());
+    }
+    if source.is_empty() {
+        return Ok(0);
     }
     crate::execution::family::output_bytes(source.numel(), source.dtype().size_in_bytes())?;
     check_copy_format(device, source)?;
@@ -650,7 +653,7 @@ pub(crate) fn packing_offered(device: &crate::DynamicDevice, source: &Tensor) ->
             match source.dtype() {
                 $(DType::$variant => {
                     let prepared = PreparedCopy::<$ty>::new(source.layout()).map_err(TensorError::from)?;
-                    copy_dynamic(source, device, &prepared, None).map(drop)
+                    copy_dynamic(source, device, &prepared, None).map(|_| 0)
                 },)+
                 dtype => Err(TensorError::UnsupportedOperation { operation: "copy", dtype }.into()),
             }

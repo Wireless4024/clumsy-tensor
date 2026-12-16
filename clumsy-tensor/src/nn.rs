@@ -42,9 +42,9 @@ impl Tensor {
     /// a tracked input, a captured forward and dense matmul derivatives keep
     /// the refusal, including for an unsupported seed or direction layout.
     /// WGPU accepts dense F32 or BF16 products with up to four batch axes
-    /// after simplification. Both accumulate in F32. Only dense F32 with F32
-    /// gradients records for backward; each requested transposed product
-    /// must also fit, including its batch reduction.
+    /// after simplification. Both accumulate in F32. F32 and BF16 gradients
+    /// require the casts, transposed F32 products and batch reductions to fit.
+    /// BF16 operands or gradients are first-order only.
     /// Registered Decimal128/512 use the shared scalar GEMM with 9/33 working
     /// coefficient limbs, I64 working scale and half-even rounding, then round
     /// to the stored precision. Only the CPU image has the decimal entries;
