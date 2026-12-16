@@ -57,11 +57,11 @@ macro_rules! entries {
         /// # Safety
         /// Arguments satisfy rows::rmsnorm's dense-row, parameter and alias contract.
         pub unsafe fn [<clumsy_rmsnorm_ $symbol>](args: NormArgs<$ty>) { rows::rmsnorm(&args); }
-        #[clumsy_compute::kernel(launch = rows::layer::moments_plan, shader_workgroup = [512, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::layer::moments_plan, admit = rows::layer::admit::<$ty, 512>, shader_workgroup = [512, 1, 1])]
         /// # Safety
         /// Workgroup-owned moments initialize rows mean/rstd elements.
         pub unsafe fn [<clumsy_layernorm_moments_ $symbol>](args:LayerNormArgs<$ty>) { rows::layer::moments(&args); }
-        #[clumsy_compute::kernel(launch = rows::layer::affine_plan, shader_workgroup = [256, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::layer::affine_plan, admit = rows::layer::admit::<$ty, 256>, shader_workgroup = [256, 1, 1])]
         /// # Safety
         /// Workgroup-owned affine reads moments initialized by the preceding phase.
         pub unsafe fn [<clumsy_layernorm_affine_ $symbol>](args:LayerNormArgs<$ty>) { rows::layer::affine(&args); }
@@ -186,7 +186,7 @@ macro_rules! softmax_register_entries {
         }
     )+}};
 }
-#[clumsy_compute::kernel(launch = rows::layer::vector_plan, shader_workgroup = [rows::layer::VECTOR_WORKGROUP_SIZE, 1, 1])]
+#[clumsy_compute::kernel(launch = rows::layer::vector_plan, admit = rows::layer::admit_vector, shader_workgroup = [rows::layer::VECTOR_WORKGROUP_SIZE, 1, 1])]
 /// # Safety
 /// F32 rows and all four operand addresses satisfy the vector dispatch predicate.
 /// Mean/rstd each cover rows disjoint elements, including on prepared replay.

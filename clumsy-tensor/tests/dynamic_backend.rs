@@ -504,6 +504,16 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
     falls_back!("cumsum", |x, _rows, _weight| x.cumsum(1));
     falls_back!("argmin", |x, _rows, _weight| x.argmin(1));
     falls_back!("clamp", |x, _rows, weight| x.clamp(weight, weight));
+    let before = counts();
+    let refusal = layer_norm(&moved, &moved_weight, &moved_weight, 1e-5)
+        .await
+        .unwrap_err();
+    assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
+    assert_eq!(
+        counts(),
+        before,
+        "refused LayerNorm must not allocate output or statistics"
+    );
     falls_back!("layer_norm", |x, _rows, weight| layer_norm(x, weight, weight, 1e-5));
     falls_back!("arg_sort", |x, _rows, _weight| x
         .arg_sort_last_dim(clumsy_tensor::Sort::default()));

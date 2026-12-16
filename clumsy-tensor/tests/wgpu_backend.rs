@@ -2107,6 +2107,117 @@ async fn wgpu_sums_of_no_elements_are_positive_zero() -> Result<()> {
     Ok(())
 }
 
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_layer_norm_binds_independent_statistics_and_packs_views() -> Result<()> {
+    use clumsy_tensor::operation::normalization::layer_norm;
+
+    let owner = device()?;
+    // Aligned vector packets, a misaligned origin, a scalar tail, a
+    // transposed view and both kinds of empty input.
+    for (rows, cols, offset, transpose) in [
+        (3, 516, 4, false),
+        (3, 516, 1, false),
+        (5, 513, 0, false),
+        (7, 33, 0, true),
+        (0, 32, 0, false),
+        (3, 0, 0, false),
+    ] {
+        let data: Vec<f32> = (0..rows * cols + offset).map(|i| (i % 127) as f32 / 16. - 4.).collect();
+        let layout = if transpose {
+            DynLayout::strided(&[rows, cols], &[1, rows])?
+        } else {
+            DynLayout::contiguous(&[rows, cols])?
+        };
+        let source = Tensor::from_slice(&data, &[data.len()])?.view(layout, offset)?;
+        let weights: Vec<f32> = (0..cols).map(|i| 0.75 + (i % 7) as f32 / 16.).collect();
+        let biases: Vec<f32> = (0..cols).map(|i| -0.25 + (i % 5) as f32 / 16.).collect();
+        let weight = Tensor::from_slice(&weights, &[cols])?;
+        let bias = Tensor::from_slice(&biases, &[cols])?;
+        let expected = layer_norm(&source, &weight, &bias, 1e-6).await?;
+        let moved = source.to_device(&owner).await?;
+        assert_eq!(moved.start_offset(), offset);
+        let result = layer_norm(
+            &moved,
+            &weight.to_device(&owner).await?,
+            &bias.to_device(&owner).await?,
+            1e-6,
+        )
+        .await?;
+        assert!(result.device().same_device(&owner.as_ref()));
+        assert_eq!(result.shape(), [rows, cols]);
+        assert!(!result.shares_storage(&moved));
+        let actual = f32_values(&result).await?;
+        for (i, (&a, &b)) in actual.iter().zip(expected.as_slice::<f32>()?.iter()).enumerate() {
+            assert!(
+                (a as f64 - b as f64).abs() <= 1e-6 + 1e-5 * (b as f64).abs(),
+                "{rows}x{cols} offset={offset} at {i}: {a} != {b}"
+            );
+        }
+    }
+    let x = Tensor::from_slice_on(&[1f32; 4], &[4], &owner).await?;
+    let narrow = Tensor::from_slice_on(&[BF16::from_f32(1.); 4], &[4], &owner).await?;
+    let wide = Tensor::from_slice_on(&[1f64; 4], &[4], &owner).await?;
+    for refusal in [
+        layer_norm(&x, &x, &x.with_grad()?, 1e-6).await.unwrap_err(),
+        layer_norm(&narrow, &narrow, &narrow, 1e-6).await.unwrap_err(),
+        layer_norm(&wide, &wide, &wide, 1e-6).await.unwrap_err(),
+    ] {
+        assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
+    }
+    Ok(())
+}
+
+/// Expose the vector entry's statistics as fresh results rather than scratch.
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_layer_norm_vector_publishes_three_distinct_outputs() -> Result<()> {
+    use clumsy_kernels::reduce::{
+        LayerNormPlan,
+        arguments::RowKernel,
+    };
+
+    let owner = device()?;
+    let x = Tensor::from_slice_on(&[-1f32, -1., 1., 1., 1., 1., 5., 5.], &[2, 4], &owner).await?;
+    let ones = Tensor::from_slice_on(&[1f32; 4], &[4], &owner).await?;
+    let entry = f32::LAYERNORM_VECTOR.unwrap();
+    let plan = LayerNormPlan::new(2, 4)?;
+    // SAFETY: two aligned four-value rows, tied read-only parameters and
+    // three disjoint, completely written destinations. No scratch or replay.
+    let [output, mean, rstd] = unsafe {
+        Kernel::new(&owner, &clumsy_kernels::REDUCE, &entry)
+            .allocate(
+                &[&x, &ones, &ones],
+                [
+                    ValueSpec::dense::<f32>(&[2, 4], owner.clone())?,
+                    ValueSpec::dense::<f32>(&[2], owner.clone())?,
+                    ValueSpec::dense::<f32>(&[2], owner.clone())?,
+                ],
+                &[],
+                &(),
+                |i, o, _| {
+                    let passes = plan.bind_statistics(
+                        i[0].dense::<f32>()?,
+                        i[1].dense()?,
+                        i[2].dense()?,
+                        o[0].dense()?,
+                        [o[1].dense()?, o[2].dense()?],
+                        0.,
+                    );
+                    assert!(passes.second().is_none());
+                    Ok(passes.first().1)
+                },
+            )
+            .await?
+    };
+    assert!(!output.shares_storage(&mean) && !output.shares_storage(&rstd) && !mean.shares_storage(&rstd));
+    assert_eq!(f32_values(&output).await?, [0., 0., 2., 2., 0., 0., 2., 2.]);
+    assert_eq!(f32_values(&mean).await?, [0., 3.]);
+    assert_eq!(f32_values(&rstd).await?, [1., 0.5]);
+    assert_eq!(f32_values(&ones).await?, [1.; 4]);
+    Ok(())
+}
+
 /// RMSNorm through the reduce family's workgroup entries. BF16 cases cover
 /// the minimum width, a tail after groups of four, rows wider than a workgroup
 /// can cover in one pass, and more rows than a capped grid has workgroups.

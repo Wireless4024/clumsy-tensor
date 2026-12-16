@@ -940,7 +940,6 @@ async fn decimal_softmax(source: &Tensor, rows: usize, cols: usize) -> Result<Te
 macro_rules! rms_norm_dynamic {
     ($name:ident, $ty:ty, $accum:ty, $dtype:expr, $entry:ident) => {
         #[cfg(feature = "dynamic")]
-        #[allow(clippy::await_holding_refcell_ref)]
         pub(crate) async fn $name(
             device: &crate::DynamicDevice,
             source: &Tensor,
@@ -973,38 +972,27 @@ macro_rules! rms_norm_dynamic {
                     "RMSNorm of no values, of rows under 128 values or of 2^31 values or more",
                 ));
             }
-            let owner = crate::Device::Dynamic(device.clone());
-            let destination = crate::ValueSpec {
-                layout: source.layout().clone(),
-                offset: 0,
-                format: crate::StorageFormat::Dense($dtype),
-                dtype: $dtype,
-                owner: owner.clone(),
+            // SAFETY: dense rows and one weight per column; the entry writes
+            // every value of every row into the fresh output.
+            let [output] = unsafe {
+                family::launch_dynamic(
+                    family::Family::Reduce,
+                    device,
+                    &[source, weight],
+                    [($dtype, source.layout())],
+                    &[],
+                    |inputs, outputs, _| {
+                        let args = packet(
+                            inputs[0].dense::<$ty>()?,
+                            inputs[1].dense::<$ty>()?,
+                            outputs[0].dense::<$ty>()?,
+                        );
+                        Ok(clumsy_compute::Passes::new((entry, args), None))
+                    },
+                )
+                .await?
             };
-            let (values, weights) = (source.storage().read()?, weight.storage().read()?);
-            // SAFETY: both read grants are held and the output is fresh; the rows are
-            // dense, the weight holds one value for each column, and the entry writes
-            // every value of every row.
-            let mut output = unsafe {
-                crate::operation::kernel::Kernel::new(&owner, &clumsy_kernels::REDUCE, &entry)
-                    .built_in_fresh(
-                        device,
-                        &[source, weight],
-                        &[&values, &weights],
-                        &[destination],
-                        |inputs, outputs, _| {
-                            Ok(packet(
-                                inputs[0].dense::<$ty>()?,
-                                inputs[1].dense::<$ty>()?,
-                                outputs[0].dense::<$ty>()?,
-                            ))
-                        },
-                    )
-                    .await?
-            };
-            output
-                .pop()
-                .ok_or_else(|| anyhow::anyhow!("an RMSNorm launch returns its one output"))
+            Ok(output)
         }
     };
 }

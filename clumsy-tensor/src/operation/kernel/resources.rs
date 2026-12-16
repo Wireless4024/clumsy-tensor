@@ -5,6 +5,7 @@
 //! needs a native driver's device facts.
 use super::*;
 use crate::DynamicDevice;
+use clumsy_compute::Passes;
 use clumsy_kernels::backend::{
     Access,
     ErasedDispatch,
@@ -90,78 +91,86 @@ pub(super) fn unsupported(owner: &Device, operation: &'static str) -> anyhow::Er
     }
 }
 
-/// An admitted invocation: everything a launch needs except the resources.
+/// One admitted entry. All passes in a family use the same bindings.
 struct Launch {
+    entry: &'static str,
     packet: KernelPacket,
     work_items: u64,
+}
+struct Bindings {
     module: Rc<dyn ErasedModule>,
-    /// The extents the packet was bound to, in resource order.
-    extents: Vec<Extent>,
+    extents: Box<[Extent]>,
 }
 
-/// Bind the entry's packet over the extents `ranges` gives, which follow the
-/// inputs, the outputs and then the scratch, and ask the device for the
-/// launch. Nothing is allocated.
-fn offer<A, W>(
-    kernel: &Kernel<'_, A, W>,
-    device: &DynamicDevice,
+/// Bind once at the actual logical origins, including when alignment selects
+/// which entries run. Each pass sees the same resource numbering.
+fn bind_values<B>(
     inputs: &[&Tensor],
     outputs: &[ValueSpec],
-    ranges: impl FnOnce() -> Result<Vec<Extent>>,
+    extents: &[Extent],
     initialized: bool,
-    bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
-) -> Result<(KernelPacket, u64, Vec<Extent>)> {
-    let name = kernel.entry.name();
-    // A dynamic device runs entries whose packet has a shader argument form
-    // and whose work a metadata predicate counts.
-    let (Some(form), Some(admission)) = (kernel.entry.shader_form(), kernel.entry.admission()) else {
-        return Err(unsupported(kernel.owner, name));
-    };
-    let extents = ranges()?;
+    bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<B>,
+) -> Result<B> {
     let bases = extents
         .iter()
         .enumerate()
         .map(|(resource, extent)| extent.stand_in(resource))
         .collect::<Result<Vec<_>>>()?;
-    let args = {
-        let mut bound = extents.iter().zip(&bases);
-        let inputs = inputs
-            .iter()
-            .zip(&mut bound)
-            .map(|(value, (extent, base))| Input {
-                value,
-                base: *base,
-                bytes: extent.bytes,
-            })
-            .collect::<Vec<_>>();
-        let outputs = outputs
-            .iter()
-            .zip(&mut bound)
-            .map(|(value, (extent, base))| Output {
-                value,
-                base: *base,
-                bytes: extent.bytes,
-                initialized,
-            })
-            .collect::<Vec<_>>();
-        let scratch = bound
-            .map(|(extent, base)| Scratch {
-                base: *base,
-                bytes: extent.bytes,
-            })
-            .collect::<Vec<_>>();
-        bind(&inputs, &outputs, &scratch)?
+    let mut bound = extents.iter().zip(&bases);
+    let inputs = inputs
+        .iter()
+        .zip(&mut bound)
+        .map(|(value, (extent, base))| Input {
+            value,
+            base: *base,
+            bytes: extent.bytes,
+        })
+        .collect::<Vec<_>>();
+    let outputs = outputs
+        .iter()
+        .zip(&mut bound)
+        .map(|(value, (extent, base))| Output {
+            value,
+            base: *base,
+            bytes: extent.bytes,
+            initialized,
+        })
+        .collect::<Vec<_>>();
+    let scratch = bound
+        .map(|(extent, base)| Scratch {
+            base: *base,
+            bytes: extent.bytes,
+        })
+        .collect::<Vec<_>>();
+    bind(&inputs, &outputs, &scratch)
+}
+
+/// Check the descriptor before calling a raw kernel's binding callback.
+fn offer<A, W>(
+    kernel: &Kernel<'_, A, W>,
+    device: &DynamicDevice,
+    extents: &[Extent],
+    bind: impl FnOnce() -> Result<A>,
+) -> Result<Launch> {
+    let name = kernel.entry.name();
+    let (Some(form), Some(admission)) = (kernel.entry.shader_form(), kernel.entry.admission()) else {
+        return Err(unsupported(kernel.owner, name));
     };
+    let args = bind()?;
     let work_items = admission(&args)?;
     ensure!(work_items != 0, "nonempty output kernel skipped initialization");
-    let packet = KernelPacket::resolved(form, &args, |address| resolve(address, &extents))?;
+    let packet = KernelPacket::resolved(form, &args, |address| resolve(address, extents))?;
     if !device
         .erased()
         .supports(&packet.operation(Some(kernel.module), name, work_items))?
     {
         return Err(unsupported(kernel.owner, name));
     }
-    Ok((packet, work_items, extents))
+    Ok(Launch {
+        entry: name,
+        packet,
+        work_items,
+    })
 }
 
 /// Whether the device takes the entry for these values and fresh outputs,
@@ -179,43 +188,48 @@ pub(super) fn offered_fresh<A, W>(
     if outputs.iter().all(|value| value.layout.is_empty()) {
         return Ok(());
     }
-    let ranges = || {
-        inputs
-            .iter()
-            .map(|input| Ok(Extent::fresh(input.storage().num_bytes())))
-            .chain(outputs.iter().map(|value| output_bytes(value).map(Extent::fresh)))
-            .collect()
-    };
-    offer(kernel, device, inputs, outputs, ranges, false, bind).map(drop)
+    let extents = inputs
+        .iter()
+        .map(|input| Ok(Extent::fresh(input.storage().num_bytes())))
+        .chain(outputs.iter().map(|value| output_bytes(value).map(Extent::fresh)))
+        .collect::<Result<Vec<_>>>()?;
+    offer(kernel, device, &extents, || {
+        bind_values(inputs, outputs, &extents, false, bind)
+    })
+    .map(drop)
 }
 
-/// Bind the entry's packet and admit it, before any fresh output or scratch
-/// exists. `destinations` holds the outputs' extents.
+/// Admit a single entry over existing destinations before allocating scratch.
 async fn admit<A, W>(
     kernel: &Kernel<'_, A, W>,
     device: &DynamicDevice,
     inputs: &[&Tensor],
     reads: &[&Allocation],
     outputs: &[ValueSpec],
-    destinations: Vec<Extent>,
+    destinations: impl Iterator<Item = Result<Extent>>,
     scratch: &[usize],
     initialized: bool,
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
-) -> Result<Launch> {
-    let ranges = || {
-        let mut extents = reads.iter().map(|read| Extent::of(read)).collect::<Result<Vec<_>>>()?;
-        extents.extend(destinations);
-        extents.extend(scratch.iter().map(|bytes| Extent::fresh(*bytes)));
-        Ok(extents)
-    };
-    let (packet, work_items, extents) = offer(kernel, device, inputs, outputs, ranges, initialized, bind)?;
+) -> Result<(Launch, Bindings)> {
+    let extents = ranges(reads, destinations, scratch)?;
+    let launch = offer(kernel, device, &extents, || {
+        bind_values(inputs, outputs, &extents, initialized, bind)
+    })?;
     let module = device.load_module(kernel.module).await?;
-    Ok(Launch {
-        packet,
-        work_items,
-        module,
-        extents,
-    })
+    Ok((launch, Bindings { module, extents }))
+}
+
+fn ranges(
+    reads: &[&Allocation],
+    destinations: impl Iterator<Item = Result<Extent>>,
+    scratch: &[usize],
+) -> Result<Box<[Extent]>> {
+    reads
+        .iter()
+        .map(|read| Extent::of(read))
+        .chain(destinations)
+        .chain(scratch.iter().map(|bytes| Ok(Extent::fresh(*bytes))))
+        .collect()
 }
 
 async fn temporaries(owner: &Device, scratch: &[usize]) -> Result<Vec<Allocation>> {
@@ -233,34 +247,42 @@ fn view(allocation: &Allocation, access: Access, initialization: Initialization)
     }
 }
 
+/// Which writable resources are readable at this submission. A scratch
+/// producer never makes the fresh final outputs readable.
+#[derive(Clone, Copy, PartialEq)]
+enum Initialized {
+    Neither,
+    Outputs,
+    Scratch,
+}
+
 /// Caller holds the Storage leases and the raw entry's full access contract.
 async unsafe fn dispatch(
     device: &DynamicDevice,
     module: &Module,
-    entry: &'static str,
+    bindings: &Bindings,
     launch: &Launch,
     reads: &[&Allocation],
     outputs: &[&mut Allocation],
     scratch: &[Allocation],
-    initialized: bool,
+    initialized: Initialized,
 ) -> Result<Box<dyn ErasedDispatch>> {
     let mut resources = Vec::with_capacity(reads.len() + outputs.len() + scratch.len());
     for input in reads {
         resources.push(view(input, Access::Read, Initialization::Initialized)?);
     }
+    let writable = |allocation, kind| {
+        if initialized == kind {
+            view(allocation, Access::ReadWrite, Initialization::Initialized)
+        } else {
+            view(allocation, Access::Write, Initialization::Uninitialized)
+        }
+    };
     for output in outputs {
-        resources.push(view(
-            output,
-            if initialized { Access::ReadWrite } else { Access::Write },
-            if initialized {
-                Initialization::Initialized
-            } else {
-                Initialization::Uninitialized
-            },
-        )?);
+        resources.push(writable(&**output, Initialized::Outputs)?);
     }
     for temporary in scratch {
-        resources.push(view(temporary, Access::Write, Initialization::Uninitialized)?);
+        resources.push(writable(temporary, Initialized::Scratch)?);
     }
     // The packet's offsets were resolved against these extents.
     ensure!(
@@ -270,7 +292,7 @@ async unsafe fn dispatch(
                 origin: view.offset(),
                 bytes: view.bytes(),
             })
-            .eq(launch.extents.iter().copied()),
+            .eq(bindings.extents.iter().copied()),
         "dynamic kernel resources differ from the extents its packet was bound to"
     );
     // SAFETY: the caller holds initialized reads, exclusive outputs and owned
@@ -280,9 +302,9 @@ async unsafe fn dispatch(
         device
             .erased()
             .prepare(
-                launch.packet.operation(Some(module), entry, launch.work_items),
+                launch.packet.operation(Some(module), launch.entry, launch.work_items),
                 &resources,
-                Some(&*launch.module),
+                Some(&*bindings.module),
                 PrepareOptions {
                     tuning: crate::tuning::requested_policy(),
                 },
@@ -309,43 +331,82 @@ async unsafe fn launch_fresh<A, W>(
     scratch: &[usize],
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
 ) -> Result<Vec<Allocation>> {
-    let destinations = outputs
-        .iter()
-        .map(|value| output_bytes(value).map(Extent::fresh))
-        .collect::<Result<_>>()?;
-    let launch = admit(
-        kernel,
-        device,
-        inputs,
-        reads,
-        outputs,
-        destinations,
-        scratch,
-        false,
-        bind,
-    )
-    .await?;
-    let mut allocations = fresh(kernel.owner, outputs).await?;
-    let scratch = temporaries(kernel.owner, scratch).await?;
-    // SAFETY: the caller holds the reads; outputs and scratch are fresh and
-    // private, and the caller's entry contract covers every preparation trial
-    // and the run.
-    let mut command = unsafe {
-        dispatch(
+    // SAFETY: the single pass fulfills the fresh output and scratch contract.
+    unsafe {
+        launch_family(
+            kernel.owner,
             device,
             kernel.module,
-            kernel.entry.name(),
-            &launch,
+            inputs,
             reads,
-            &allocations.iter_mut().collect::<Vec<_>>(),
-            &scratch,
-            false,
+            outputs,
+            scratch,
+            |i, o, s| {
+                // A raw caller must not be asked to bind an unsupported entry.
+                if kernel.entry.shader_form().is_none() || kernel.entry.admission().is_none() {
+                    return Err(unsupported(kernel.owner, kernel.entry.name()));
+                }
+                Ok(Passes::new((*kernel.entry, bind(i, o, s)?), None))
+            },
         )
-        .await?
+        .await
+    }
+}
+
+/// Bind the selected family passes once. Admit *all* required passes before
+/// allocating anything, then prepare and run each one in order. Preparation
+/// may execute the entry, so a consumer must not even prepare before the
+/// producer has submitted its writes.
+///
+/// # Safety
+/// As for `launch_fresh`, across the whole sequence. In a two-pass launch
+/// the first pass initializes every scratch byte and the second writes all
+/// fresh outputs. All leases remain held until the last submission.
+pub(crate) async unsafe fn launch_family<A, W>(
+    owner: &Device,
+    device: &DynamicDevice,
+    module: &Module,
+    inputs: &[&Tensor],
+    reads: &[&Allocation],
+    outputs: &[ValueSpec],
+    scratch: &[usize],
+    bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<Passes<(TypedKernel<A, W>, A)>>,
+) -> Result<Vec<Allocation>> {
+    if outputs.iter().all(|v| v.layout.is_empty()) {
+        return fresh(owner, outputs).await;
+    }
+    let destinations = outputs.iter().map(|value| output_bytes(value).map(Extent::fresh));
+    let extents = ranges(reads, destinations, scratch)?;
+    let passes = bind_values(inputs, outputs, &extents, false, bind)?.try_map(|(entry, args)| {
+        let kernel = Kernel::new(owner, module, &entry);
+        offer(&kernel, device, &extents, || Ok(args))
+    })?;
+    let bindings = Bindings {
+        module: device.load_module(module).await?,
+        extents,
     };
-    // SAFETY: the same access and entry contract still hold.
-    unsafe {
-        command.run()?;
+    let mut allocations = fresh(owner, outputs).await?;
+    let scratch = temporaries(owner, scratch).await?;
+    let writes = allocations.iter_mut().collect::<Vec<_>>();
+    let mut initialized = Initialized::Neither;
+    for launch in passes {
+        // SAFETY: leases cover every trial and submission. Only a submitted
+        // producer grants its consumer access to initialized scratch.
+        unsafe {
+            dispatch(
+                device,
+                module,
+                &bindings,
+                &launch,
+                reads,
+                &writes,
+                &scratch,
+                initialized,
+            )
+            .await?
+            .run()?;
+        }
+        initialized = Initialized::Scratch;
     }
     Ok(allocations)
 }
@@ -375,20 +436,16 @@ pub(super) async unsafe fn allocate<A, W, const O: usize>(
     scratch: &[usize],
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
 ) -> Result<[Storage; O]> {
-    let run = kernel.preflight_values(inputs, outputs, scratch)?;
+    kernel.preflight_values(inputs, outputs, scratch)?;
     let leases = inputs
         .iter()
         .map(|v| v.storage().read_encoded())
         .collect::<Result<Vec<_>>>()?;
     let reads = leases.iter().map(|lease| &**lease).collect::<Vec<_>>();
-    let allocations = if run {
-        // SAFETY: inputs are read leased. allocate's caller promises complete
-        // output initialization on success and write-before-read temporary use
-        // for every preparation trial and the run.
-        unsafe { launch_fresh(kernel, device, inputs, &reads, outputs, scratch, bind).await? }
-    } else {
-        fresh(kernel.owner, outputs).await?
-    };
+    // SAFETY: inputs are read leased. allocate's caller promises complete
+    // output initialization on success and write-before-read temporary use
+    // for every preparation trial and the run.
+    let allocations = unsafe { launch_fresh(kernel, device, inputs, &reads, outputs, scratch, bind).await? };
     allocations
         .into_iter()
         .zip(outputs)
@@ -429,12 +486,9 @@ pub(super) async unsafe fn prepare_into<'buffers, A, W>(
         .map(|v| v.storage().write())
         .collect::<Result<Vec<_>>>()?;
     let (dispatch, scratch) = if run {
-        let destinations = writes
-            .iter()
-            .map(|write| Extent::of(write))
-            .collect::<Result<Vec<_>>>()?;
+        let destinations = writes.iter().map(|write| Extent::of(write));
         let leased = reads.iter().map(|lease| &**lease).collect::<Vec<_>>();
-        let launch = admit(
+        let (launch, bindings) = admit(
             kernel,
             device,
             inputs,
@@ -454,12 +508,12 @@ pub(super) async unsafe fn prepare_into<'buffers, A, W>(
             dispatch(
                 device,
                 kernel.module,
-                kernel.entry.name(),
+                &bindings,
                 &launch,
                 &leased,
                 &writes.iter_mut().map(|v| &mut **v).collect::<Vec<_>>(),
                 &scratch,
-                true,
+                Initialized::Outputs,
             )
             .await?
         };
@@ -496,23 +550,20 @@ pub(super) async unsafe fn built_in<A, W>(
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
 ) -> Result<()> {
     paired(inputs, reads, outputs.len(), writes.len())?;
-    let destinations = writes
-        .iter()
-        .map(|write| Extent::of(write))
-        .collect::<Result<Vec<_>>>()?;
-    let launch = admit(kernel, device, inputs, reads, outputs, destinations, &[], false, bind).await?;
+    let destinations = writes.iter().map(|write| Extent::of(write));
+    let (launch, bindings) = admit(kernel, device, inputs, reads, outputs, destinations, &[], false, bind).await?;
     // SAFETY: the caller holds the read and exclusive write access this
     // function's contract names through preparation and the run.
     let mut command = unsafe {
         dispatch(
             device,
             kernel.module,
-            kernel.entry.name(),
+            &bindings,
             &launch,
             reads,
             writes,
             &[],
-            false,
+            Initialized::Neither,
         )
         .await?
     };
@@ -535,9 +586,6 @@ pub(super) async unsafe fn built_in_fresh<A, W>(
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
 ) -> Result<Vec<Allocation>> {
     paired(inputs, reads, outputs.len(), outputs.len())?;
-    if outputs.iter().all(|value| value.layout.is_empty()) {
-        return fresh(kernel.owner, outputs).await;
-    }
     // SAFETY: the caller upholds the same contract; the outputs are fresh.
     unsafe { launch_fresh(kernel, device, inputs, reads, outputs, &[], bind).await }
 }

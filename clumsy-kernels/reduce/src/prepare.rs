@@ -668,7 +668,7 @@ impl LayerNormPlan {
     pub fn scratch_len(&self) -> usize {
         self.rows * 2
     }
-    /// All pointers refer to disjoint live allocations; scratch covers
+    /// The destinations are disjoint from each other and the inputs; scratch covers
     /// scratch_len elements. Each execution initializes both statistics arrays.
     pub fn bind<T: RowKernel>(
         &self,
@@ -679,13 +679,35 @@ impl LayerNormPlan {
         scratch: *mut T,
         eps: T,
     ) -> Passes<LayerNormDispatch<T>> {
+        self.bind_statistics(
+            source,
+            weight,
+            bias,
+            output,
+            [scratch, scratch.wrapping_add(self.rows)],
+            eps,
+        )
+    }
+
+    /// Bind the two statistics independently. Shader storage bindings that
+    /// permit writes must not share a root, even for disjoint arrays.
+    /// Each statistics pointer covers `rows` values, disjoint from all others.
+    pub fn bind_statistics<T: RowKernel>(
+        &self,
+        source: *const T,
+        weight: *const T,
+        bias: *const T,
+        output: *mut T,
+        [mean, rstd]: [*mut T; 2],
+        eps: T,
+    ) -> Passes<LayerNormDispatch<T>> {
         let args = LayerNormArgs {
             source: Global::new(source),
             weight: Global::new(weight),
             bias: Global::new(bias),
             output: Global::new_mut(output),
-            mean: Global::new_mut(scratch),
-            rstd: Global::new_mut(scratch.wrapping_add(self.rows)),
+            mean: Global::new_mut(mean),
+            rstd: Global::new_mut(rstd),
             rows: self.rows as u64,
             cols: self.cols as u64,
             eps,
@@ -693,7 +715,14 @@ impl LayerNormPlan {
         if let Some(vector) = crate::rows::layer::vector_entry(&args) {
             return Passes::new((vector, args), None);
         }
-        Passes::new((T::LAYERNORM_MOMENTS, args), Some((T::LAYERNORM_AFFINE, args)))
+        // Moments never touches the affine destination. Its unused binding
+        // is read-only in the shader layout, so name an initialized input,
+        // not a destination that will only become valid in the second pass.
+        let moments = LayerNormArgs {
+            output: Global::new_mut(source.cast_mut()),
+            ..args
+        };
+        Passes::new((T::LAYERNORM_MOMENTS, moments), Some((T::LAYERNORM_AFFINE, args)))
     }
 }
 

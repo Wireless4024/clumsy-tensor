@@ -49,6 +49,8 @@ pub mod epsilon {
 /// then round once to BF16. BF16 supports first-order reverse differentiation
 /// with BF16 or F32 cotangents.
 /// Empty inputs preserve shape and dtype and retain no normalization statistics.
+/// Dynamic devices can run untracked F32 inputs using the published row
+/// entries. The device must support the selected workgroup sizes.
 pub async fn layer_norm(input: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
     let attempt = async {
         let inputs = prepare_inputs([input, weight, bias], "layer_norm").await?;
@@ -185,17 +187,22 @@ fn resolve<const N: usize>(inputs: &[ValueSpec; N], gradients: &[Option<Gradient
             "normalization requires matching cotangents or BF16 values with F32 cotangents"
         );
     }
-    // The backward of a normalization has no entry on a dynamic device, so a
-    // tracked input is refused when the value is asked for and not when its
-    // gradient is.
+    // A compiled entry alone does not admit a normalization VJP. Reject
+    // tracking and unsupported LayerNorm signatures before packing or widening.
     #[cfg(feature = "dynamic")]
-    if let crate::Device::Dynamic(device) = &input.owner
-        && gradients.iter().any(Option::is_some)
-    {
-        return Err(crate::execution::dynamic::unsupported(
-            device,
-            "normalization of a tracked input, whose backward has no entry",
-        ));
+    if let crate::Device::Dynamic(device) = &input.owner {
+        if gradients.iter().any(Option::is_some) {
+            return Err(crate::execution::dynamic::unsupported(
+                device,
+                "normalization of a tracked input",
+            ));
+        }
+        if N == 3 && (input.dtype != DType::F32 || input.layout.numel() > i32::MAX as usize) {
+            return Err(crate::execution::dynamic::unsupported(
+                device,
+                "shader LayerNorm requires F32 and fewer than 2^31 values",
+            ));
+        }
     }
     if input.dtype == DType::BF16 {
         let gradient = if gradients.iter().flatten().any(|g| g.dtype() == DType::F32) {
@@ -247,12 +254,41 @@ async fn forward<const N: usize>(
     if let Some(bias) = &bias {
         inputs.push(bias);
     }
-    let (allocation, statistics) = match source.dtype() {
+    let (allocation, statistics) = match (source.device(), source.dtype()) {
         #[cfg(feature = "dynamic")]
-        dtype @ (DType::F32 | DType::BF16) if N == 2 && matches!(source.device(), crate::DeviceRef::Dynamic(_)) => {
-            let crate::DeviceRef::Dynamic(device) = source.device() else {
-                unreachable!("the guard matched a dynamic device")
+        (crate::DeviceRef::Dynamic(device), DType::F32) if N == 3 => {
+            let plan = clumsy_kernels::reduce::LayerNormPlan::new(rows, cols)?;
+            let bytes = output_bytes(rows, size_of::<f32>())?;
+            // SAFETY: validation and packing provide rows*cols source and
+            // output values and cols affine parameters. Each statistic has
+            // its own rows-element storage. The vector pass writes all three
+            // arrays, or moments initializes both statistics before affine.
+            let [output] = unsafe {
+                family::launch_dynamic(
+                    family::Family::Reduce,
+                    device,
+                    &inputs,
+                    [(DType::F32, source.layout())],
+                    &[bytes, bytes],
+                    |i, o, s| {
+                        Ok(plan.bind_statistics(
+                            i[0].dense::<f32>()?,
+                            i[1].dense()?,
+                            i[2].dense()?,
+                            o[0].dense()?,
+                            [s[0].pointer()?, s[1].pointer()?],
+                            eps as f32,
+                        ))
+                    },
+                )
+                .await?
             };
+            // Dynamic tracking was rejected before execution. No statistics
+            // escape the operation as an autograd save.
+            (output, None)
+        }
+        #[cfg(feature = "dynamic")]
+        (crate::DeviceRef::Dynamic(device), dtype @ (DType::F32 | DType::BF16)) if N == 2 => {
             let allocation = if dtype == DType::F32 {
                 rms_norm_dynamic_f32(device, &source, &weight, rows, cols, eps as f32).await?
             } else {
@@ -260,9 +296,9 @@ async fn forward<const N: usize>(
             };
             (allocation, None)
         }
-        DType::F32 => launch_norm::<f32>(&inputs, rows, cols, eps, N == 3, name)?,
-        DType::F64 => launch_norm::<f64>(&inputs, rows, cols, eps, N == 3, name)?,
-        DType::BF16 => launch_norm_native(
+        (_, DType::F32) => launch_norm::<f32>(&inputs, rows, cols, eps, N == 3, name)?,
+        (_, DType::F64) => launch_norm::<f64>(&inputs, rows, cols, eps, N == 3, name)?,
+        (_, DType::BF16) => launch_norm_native(
             &inputs,
             rows,
             cols,

@@ -1,6 +1,5 @@
-//! One kernel-family entry over dense inputs on their owner, into a fresh
-//! dense allocation: the shared backend switch for reference entries whose
-//! argument record is built by the caller.
+//! Launch kernel-family entries over dense inputs on their owner. The caller
+//! binds the operation's packets; this module owns leases and fresh results.
 use crate::storage::Allocation;
 use crate::{
     Result,
@@ -168,6 +167,68 @@ pub(crate) async fn prepare_entries<A>(
         );
     }
     Ok(Some(prepared))
+}
+
+/// Dense built-in family entries on a Dynamic owner. Each output and each
+/// scratch range has its own root. The enclosing operation owns tracking
+/// and capture, including whether any auxiliary results may be retained.
+///
+/// # Safety
+/// Bind only the declared resources, at the extents each entry requires.
+/// A single pass writes every output and writes scratch before reading it.
+/// In a pair the first initializes all scratch and the second writes every
+/// output. Neither may read a fresh output or modify an input.
+#[cfg(feature = "dynamic")]
+#[allow(clippy::await_holding_refcell_ref)] // Keep the input leases through both submissions.
+pub(crate) async unsafe fn launch_dynamic<A, const O: usize>(
+    family: Family,
+    device: &crate::DynamicDevice,
+    inputs: &[&Tensor],
+    outputs: [(crate::DType, &crate::DynLayout); O],
+    scratch: &[usize],
+    bind: impl FnOnce(
+        &[crate::operation::kernel::Input<'_>],
+        &[crate::operation::kernel::Output<'_>],
+        &[crate::operation::kernel::Scratch],
+    ) -> Result<Passes<(TypedKernel<A>, A)>>,
+) -> Result<[Allocation; O]> {
+    let owner = crate::Device::Dynamic(device.clone());
+    if inputs.iter().any(|input| !input.device().same_device(&owner.as_ref())) {
+        return Err(TensorError::BackendMismatch.into());
+    }
+    anyhow::ensure!(
+        O != 0 && outputs.iter().all(|(_, layout)| layout.is_contiguous()),
+        "expected dense family outputs"
+    );
+    let destinations = outputs.map(|(dtype, layout)| crate::ValueSpec {
+        layout: layout.clone(),
+        offset: 0,
+        dtype,
+        format: crate::StorageFormat::Dense(dtype),
+        owner: owner.clone(),
+    });
+    let leases = inputs
+        .iter()
+        .map(|input| input.storage().read())
+        .collect::<Result<Vec<_>>>()?;
+    let reads = leases.iter().map(|lease| &**lease).collect::<Vec<_>>();
+    // SAFETY: same-owner reads are held through submission and the caller
+    // supplies the selected entries' extent and initialization guarantees.
+    unsafe {
+        crate::operation::kernel::launch_family(
+            &owner,
+            device,
+            family.module(),
+            inputs,
+            &reads,
+            &destinations,
+            scratch,
+            bind,
+        )
+        .await?
+    }
+    .try_into()
+    .map_err(|_| anyhow::anyhow!("family output count changed"))
 }
 
 /// One dense source (possibly strided) and a fresh contiguous result of the

@@ -132,7 +132,7 @@ hold: its column says what runs on the device, not what the last resort adds.
 | `min_to_shape`, `max_to_shape` | F32, F64 | No |
 | `argmin`, `argmax` | F32, F64, BF16 | No |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | Untracked F32. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
-| `layer_norm`, `rms_norm` | BF16, F32, F64 | RMS norm for F32 and BF16 |
+| `layer_norm`, `rms_norm` | BF16, F32, F64 | Untracked F32 for both; also BF16 for RMSNorm. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `cumsum` | F32 | No |
 
 ### Sorting, indexing and loss
@@ -460,7 +460,7 @@ positive zero. Broadcast reductions retain the composed rule. Tensor-bound
 clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 
-A tracked unary, matmul, softmax or RMS norm input on a WGPU device is
+A tracked unary, matmul, softmax, LayerNorm or RMSNorm input on a WGPU device is
 refused, as is a nonempty sum that reduces to multiple outputs.
 `where_cond` and F32 `Fma` record there; `backward` then runs each of the
 gradient's operations on the device, within the limits the

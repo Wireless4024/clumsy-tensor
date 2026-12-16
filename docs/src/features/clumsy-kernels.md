@@ -151,8 +151,9 @@ Float64 even when 64-bit integer operations use software.
 Use the workgroup `[X, 1, 1]` declared by each entry and dispatch along X.
 Check device limits first: even a record without optional capabilities can
 require 1,024 invocations. F64 arithmetic requires native Float64 and the
-record's float controls, not native Int64. The sum-to-shape and softmax
-entries report shader invocation counts through `TypedKernel::admission`.
+record's float controls, not native Int64. The sum-to-shape, softmax and
+forward LayerNorm entries report shader invocation counts through
+`TypedKernel::admission`.
 For the subset exposed through Tensor, see
 [reductions and normalization](clumsy-tensor.md#reductions-and-normalization).
 
@@ -166,7 +167,7 @@ For the subset exposed through Tensor, see
 | Softmax | Dense F32, F64. Select a subgroup or register entry covering the entire row, or the streaming entry. | 128; 1,024; 1,024 |
 | Inclusive cumulative sum | F32 rows, forward and reverse. Partitioned scans use at most 512 totals, one per contiguous partition in scan order. | 512 |
 | RMSNorm and RMS statistics | BF16 with F32 accumulation, F32, F64. The separate BF16/F32 workgroup entries use the wide-row packet. | 32; 256 |
-| LayerNorm moments and affine | F32, F64. Produce separate mean and reciprocal standard deviation arrays before affine. | 512; 256 |
+| LayerNorm moments and affine | F32, F64. Moments writes separate mean and reciprocal standard deviation arrays; affine reads both. WGPU needs a distinct buffer for each array and the output. | 512; 256 |
 | Softmax, RMSNorm and LayerNorm gradients | F32, F64. Normalization input and weight gradients read interleaved `[rows, 2]` statistics, not the two affine inputs above. | 32 |
 | BF16 backward reductions | Softmax uses stored BF16 probabilities and seeds with at least 128 columns. RMSNorm weight sum accepts BF16 or F32 seeds and produces F32 columns. | 128; 512 |
 | Dense backward maps | BF16 RMSNorm weight and projection terms and input finalization; F32 softmax output from saved terms and row dots; F32 extrema mask from strided inputs. | 64 |
@@ -267,7 +268,7 @@ decoding a shader packet does not replace the host algorithm's validation.
 
 | Entry | Values | Workgroup X |
 | --- | --- | --- |
-| LayerNorm vector | F32; see also [moments and affine](#reduction-shader-builds) | 128 |
+| LayerNorm vector | F32, groups of four columns with 16-byte aligned input, weight, bias and output origins. Writes the output and both statistics; otherwise use [moments and affine](#reduction-shader-builds). | 128 |
 | Ordinary ALU matrix product | F32, including declared external batch metadata | 256 |
 | F64 ALU matrix product | F64 with native Float64; shader K8 panels, edges and both B orientations | 256 |
 | Direct-A ALU matrix product | F32; row-major or physically transposed B; full 64×128×16 tiles | 256 |

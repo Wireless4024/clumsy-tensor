@@ -98,6 +98,41 @@ fn shader_row_admission_counts_invocations_without_reading_pointers() {
 }
 
 #[test]
+fn layernorm_shader_admission_follows_the_bound_row_plan() {
+    use clumsy_kernels_reduce::LayerNormPlan;
+    let vector = f32::LAYERNORM_VECTOR.unwrap();
+    for (cols, offset) in [(32, 0), (32, 1), (33, 0), (0, 0)] {
+        // Stand-ins only: the last affine parameter can independently
+        // disqualify vector loads, even when the row width is a multiple of four.
+        let input = core::ptr::without_provenance::<f32>(16);
+        let passes = LayerNormPlan::new(3, cols).unwrap().bind_statistics(
+            input,
+            input,
+            input.wrapping_add(offset),
+            core::ptr::without_provenance_mut(1024),
+            [
+                core::ptr::without_provenance_mut(2048),
+                core::ptr::without_provenance_mut(4096),
+            ],
+            1e-6,
+        );
+        let (entry, args) = passes.first();
+        let work = entry.admission().unwrap()(args).unwrap();
+        if cols == 0 {
+            assert_eq!(work, 0);
+        } else if cols == 32 && offset == 0 {
+            assert_eq!(work, 3 * 128);
+            assert!(passes.second().is_none());
+        } else {
+            let (affine, packet) = passes.second().unwrap();
+            assert_eq!(work, 3 * 512);
+            assert_eq!(affine.admission().unwrap()(packet), Ok(3 * 256));
+            assert!(vector.admission().unwrap()(packet).is_err());
+        }
+    }
+}
+
+#[test]
 fn bf16_softmax_covers_admitted_rows_beyond_its_grid_limit() {
     use clumsy_kernels_reduce::backward::bf16::rows::{
         SoftmaxArgs,

@@ -198,12 +198,16 @@ on the source device, uploaded only after the provider offers the entry.
 A full F32 sum carries axes inline; an F32 sum over no elements fills the
 outputs it has with positive zero instead. For BF16 or F32,
 `rms_norm` selects the reduce family's workgroup entry for that type. Its packet
-is the native one without the bias. A unary
-operation, a selection, a fused multiply-add, a cast, a sum, softmax, that
-normalization and `full`
-admit the launch before allocating the output; a copy
-into fresh storage allocates its destination first and admits each copy
-after. Native multi-entry preparation and `Prepared::time`
+is the native one without the bias. Untracked F32 `layer_norm` takes the
+input, weight and bias on one owner. For nonempty rows the device must offer
+all entries selected by the [row layout](wgpu.md#supported-execution): the
+vector entry or both moments and affine. In the two-pass case Tensor checks
+both offers before allocating the result and statistics buffers, then submits
+moments before preparing affine, so even preparation trials can read the statistics.
+
+Each of these built-in launches is admitted before allocating its result,
+except for copies into fresh storage, which allocate the destination first
+and admit each copy after. Native multi-entry preparation and `Prepared::time`
 currently report unsupported for Dynamic. Tensor's
 [dynamic backend test](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/dynamic_backend.rs)
 shows the full calling pattern for the example provider's `example_scale`

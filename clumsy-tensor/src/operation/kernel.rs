@@ -35,6 +35,8 @@ pub use prepared::{
     DeviceTiming,
     Prepared,
 };
+#[cfg(feature = "dynamic")]
+pub(crate) use resources::launch_family;
 
 /// A read-only input, valid through the enclosing binding/submission call. GPU
 /// pointers are device addresses, never host references. On a dynamic device
