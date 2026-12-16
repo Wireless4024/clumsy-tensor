@@ -65,8 +65,8 @@ pub(super) async fn forward(
     value: &Tensor,
     g: &Tensor,
     beta: &Tensor,
-    state: Option<&Tensor>,
-) -> Result<(Tensor, Tensor)> {
+    state: Option<&super::Past>,
+) -> Result<(Tensor, Option<Tensor>)> {
     let dtype = query.dtype();
     let n = query.layout().dim(1);
     let h = value.layout().dim(2);
@@ -93,11 +93,7 @@ pub(super) async fn forward(
     } else {
         CHUNK_ROWS
     };
-    let mut state = match state {
-        Some(state) => state.clone(),
-        None => zeros(&[1, h, k, v], &query.device().to_owned()).await?,
-    };
-    if recurrent {
+    if let Some(past) = state.filter(|_| recurrent) {
         // ATen scalar division forms the reciprocal in F64, then multiplies in F32.
         let query = query
             .mul_scalar((1.0 / (k as f64).sqrt()) as f32)
@@ -106,7 +102,19 @@ pub(super) async fn forward(
         let key = key.reshape(&[1, h, k, 1])?;
         let decay = decay.exp().await?.reshape(&[1, h, 1, 1])?;
         let beta = beta.reshape(&[1, h, 1, 1])?;
-        let (output, state) = step(&state, &key, &query, &value, &decay, &beta).await?;
+        let (output, state) = match past {
+            super::Past::Slots { index, recurrent, .. } => {
+                let output = recurrent
+                    .clone()
+                    .gated_delta_slots128(index, &key, &query, &value, &decay, &beta)
+                    .await?;
+                (output, None)
+            }
+            super::Past::Values(past) => {
+                let (output, next) = step(&past.recurrent, &key, &query, &value, &decay, &beta).await?;
+                (output, Some(next))
+            }
+        };
         return Ok((
             output
                 .permute(&[0, 2, 1, 3])?
@@ -117,7 +125,13 @@ pub(super) async fn forward(
             state,
         ));
     }
-    chunk(&query, &key, &value, &decay, &beta, &mut state, tile, h, k, v, dtype).await
+    let mut state = match state {
+        Some(super::Past::Values(past)) => past.recurrent.clone(),
+        Some(super::Past::Slots { .. }) => anyhow::bail!("paired state requires a single token"),
+        None => zeros(&[1, h, k, v], &query.device().to_owned()).await?,
+    };
+    let (output, next) = chunk(&query, &key, &value, &decay, &beta, &mut state, tile, h, k, v, dtype).await?;
+    Ok((output, Some(next)))
 }
 
 /// One decode step on a `[1,h,k,v]` state. Key and scaled query are `[1,h,k,1]`,

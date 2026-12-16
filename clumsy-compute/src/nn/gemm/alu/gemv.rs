@@ -1,4 +1,4 @@
-//! Single-row projection against contiguous weight rows. A workgroup shares
+//! Project a few input rows against contiguous weight rows. A workgroup shares
 //! one long dot product instead of leaving each output to a single lane.
 use super::{
     Dense,
@@ -30,14 +30,22 @@ pub const PARTIALS: usize = WORKGROUP_SIZE / DEFAULT_LANES;
 /// partials. This changes the rounding order relative to a serial dot product.
 ///
 /// # Safety
-/// One dense `[1,K]` input and `[N,K]` weights, each readable and 8-byte aligned,
-/// K divisible by four. The N outputs and `PARTIALS` scratch words are writable
-/// and disjoint from each other and the inputs. Launch `WORKGROUP_SIZE` workers.
+/// Dense `[M,K]` input and `[N,K]` weights, each readable and 8-byte aligned,
+/// N positive, K divisible by four. `len = M*N` contiguous outputs and `PARTIALS`
+/// words of workgroup-local scratch are writable and disjoint from each other
+/// and the inputs. Launch a positive 1D grid of `WORKGROUP_SIZE`-worker groups.
 #[inline(always)]
 pub unsafe fn run(args: &impl Dense<BF16, Dim = u64>, scratch: impl Memory<f32, Access = ReadWrite>) {
-    let k = args.k() as usize;
-    let mut col = execution::workgroup_id_x() as usize;
-    while col < args.n() as usize {
+    let (len, n, k) = (args.len() as usize, args.n() as usize, args.k() as usize);
+    let mut index = execution::workgroup_id_x() as usize;
+    while index < len {
+        // Fewer than one small tile of rows: skip division entirely for row zero.
+        let mut input = args.lhs();
+        let mut col = index;
+        while col >= n {
+            input = input.offset_elements(k);
+            col -= n;
+        }
         let weights = args.rhs().offset_elements(col * k);
         let partials = WorkgroupValue::<_, PARTIALS>::from_fn(
             #[inline(always)]
@@ -48,7 +56,7 @@ pub unsafe fn run(args: &impl Dense<BF16, Dim = u64>, scratch: impl Memory<f32, 
                         let mut sum = 0.0;
                         let mut p = (group as usize * DEFAULT_LANES + lane as usize) * 4;
                         while p < k {
-                            let x = BF16::load_columns(args.lhs().offset_elements(p));
+                            let x = BF16::load_columns(input.offset_elements(p));
                             let w = BF16::load_columns(weights.offset_elements(p));
                             for i in 0..4 {
                                 sum = FusedMulAdd::mul_add(x[i].to_f32(), w[i].to_f32(), sum);
@@ -73,10 +81,11 @@ pub unsafe fn run(args: &impl Dense<BF16, Dim = u64>, scratch: impl Memory<f32, 
             for group in 0..PARTIALS {
                 sum += scratch.get(group);
             }
-            args.output().set(col, BF16::from_f32(sum));
+            args.output().set(index, BF16::from_f32(sum));
         });
-        col += execution::num_workgroups_x() as usize;
-        if col < args.n() as usize {
+        index += execution::num_workgroups_x() as usize;
+        if index < len {
+            // The reader must finish before any subgroup overwrites its partial.
             workgroup::shared_barrier();
         }
     }

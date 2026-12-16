@@ -95,6 +95,7 @@ use clumsy_nn::{
     Placement,
     PlacementOwner,
     PlacementProfile,
+    ProjectionInput,
     Result,
     SourceArchive,
     Tensor,
@@ -892,6 +893,14 @@ struct RecurrentState {
     conv: Tensor,
     recurrent: Tensor,
 }
+enum Past {
+    Values(RecurrentState),
+    Slots {
+        index: Tensor,
+        conv: TensorMut,
+        recurrent: TensorMut,
+    },
+}
 /// What one DeltaNet layer records while a speculative block runs.
 #[derive(Default)]
 struct Rows {
@@ -1086,9 +1095,17 @@ impl TokenModel for Model {
     async fn allocate_cache_with_format(&self, layout: CacheLayout, format: KvFormat) -> Result<Cache> {
         let (spec, layers, history) = self.state_spec(format)?;
         let lanes = layout.lane_count as usize;
+        #[cfg(any(feature = "cuda", feature = "hip"))]
+        let paired = self.native_replay
+            && !self.speculator.active()
+            && self.config.delta.linear_conv_kernel_dim == 4
+            && self.config.delta.linear_key_head_dim == 128
+            && self.config.delta.linear_value_head_dim == 128
+            && self.layers.iter().all(|layer| layer.layout == WeightLayout::Ggml)
+            && self.device.has_delta_slots()?;
         Ok(Cache {
             #[cfg(any(feature = "cuda", feature = "hip"))]
-            replay: Default::default(),
+            replay: replay::DecodeReplay::new(paired),
             state: LaneStorage::new(layout, spec).await?,
             layers,
             forward: 0,
@@ -1478,7 +1495,7 @@ impl Model {
         batches: &[PagedBatch],
         last: Option<&[u32]>,
         mut observe: Option<&mut dyn FnMut(&str, &Tensor)>,
-        bound: Option<&[Vec<TensorMut>]>,
+        bound: Option<&replay::RecurrentInputs>,
         mut speculation: Option<&mut Speculation<'_>>,
     ) -> Result<DecodeOutput> {
         let model = self;
@@ -1509,12 +1526,20 @@ impl Model {
                     .map(|lane| {
                         if let Some(cache) = &cache {
                             if let (Some(bound), LayerState::Recurrent(id)) = (bound, &cache.layers[index]) {
-                                return Ok(Some(RecurrentState {
-                                    conv: bound[id.0][0].to_tensor(),
-                                    recurrent: bound[id.0][1].to_tensor(),
-                                }));
+                                if let Some(indices) = &bound.slots {
+                                    let mut slabs = cache.state.recurrent_slabs(*id);
+                                    return Ok(Some(Past::Slots {
+                                        index: indices.narrow(0, id.0, 1)?,
+                                        conv: slabs.next().context("missing convolution slab")?.clone(),
+                                        recurrent: slabs.next().context("missing recurrent slab")?.clone(),
+                                    }));
+                                }
+                                return Ok(Some(Past::Values(RecurrentState {
+                                    conv: bound.copies[id.0][0].to_tensor(),
+                                    recurrent: bound.copies[id.0][1].to_tensor(),
+                                })));
                             }
-                            cache.past(index, lane)
+                            Ok(cache.past(index, lane)?.map(Past::Values))
                         } else {
                             Ok(None)
                         }
@@ -1639,13 +1664,14 @@ impl Model {
         {
             let rows = model.norm.forward(&hidden).await?;
             slots[0] = Some(rows.clone());
-            match last {
+            let selected = match last {
                 Some(last) => {
                     rows.index_select(&Tensor::from_slice_on(last, &[last.len()], &model.device).await?, 0)
                         .await?
                 }
                 None => rows,
-            }
+            };
+            selected.into()
         } else {
             let hidden = if let Some(last) = last {
                 hidden
@@ -1654,25 +1680,29 @@ impl Model {
             } else {
                 hidden
             };
-            model.norm.forward(&hidden).await?
+            model.norm.projection(&hidden, rotary.cached_decode).await?
         };
         if let (Some(slots), Some(cache), [lane]) = (tapped, cache, lanes) {
             model.speculator.record(cache, lane, slots).await?;
         }
-        if let Some(observe) = &mut observe {
-            observe("model.norm.output", &hidden);
-        }
-        if let Some(speculation) = &mut speculation {
-            for (slot, &layer) in speculation.layers.iter().enumerate() {
-                if layer == model.layers.len() {
-                    speculation.hidden[slot] = Some(hidden.clone());
+        let logits = hidden
+            .project(async |hidden| {
+                if let Some(observe) = &mut observe {
+                    observe("model.norm.output", hidden);
                 }
-            }
-        }
-        if trim {
-            model.placement.trim_evictable().await?;
-        }
-        let logits = model.lm_head.forward_single(&hidden).await?;
+                if let Some(speculation) = &mut speculation {
+                    for (slot, &layer) in speculation.layers.iter().enumerate() {
+                        if layer == model.layers.len() {
+                            speculation.hidden[slot] = Some(hidden.clone());
+                        }
+                    }
+                }
+                if trim {
+                    model.placement.trim_evictable().await?;
+                }
+                model.lm_head.forward_single(hidden).await
+            })
+            .await?;
         if let Some(observe) = &mut observe {
             observe("lm_head.output", &logits);
         }
@@ -1712,6 +1742,22 @@ impl Norm {
                 })
             })
             .await
+    }
+    /// GGML stores the final affine scale. HF adds one to the parameter,
+    /// and ordinary attention Q/K norms have no packed projection consumer.
+    async fn projection(&self, input: &Tensor, cached_decode: bool) -> Result<ProjectionInput> {
+        #[cfg(feature = "ggml")]
+        if cached_decode && !self.add_unit {
+            let weight = self.weight.acquire().await?;
+            let packed = input.try_rms_norm_projection(&weight, self.epsilon).await?;
+            weight.finish().await?;
+            if let Some(packed) = packed {
+                return Ok(packed);
+            }
+        }
+        #[cfg(not(feature = "ggml"))]
+        let _ = cached_decode;
+        Ok(self.forward(input).await?.into())
     }
     async fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let weight = self.weight.acquire().await?;
@@ -1859,7 +1905,7 @@ impl Layer {
         &self,
         input: &Tensor,
         counts: &[usize],
-        past: &[Option<RecurrentState>],
+        past: &[Option<Past>],
         history: Option<(&mut HistoryPool, usize, &PagedBatch)>,
         rotary: &Rotary,
         c: &Config,
@@ -1867,20 +1913,24 @@ impl Layer {
         observe: &mut impl FnMut(&str, &Tensor),
         rows: Option<&mut Rows>,
     ) -> Result<(Tensor, Option<Vec<RecurrentState>>)> {
-        let normalized = self.input_norm.forward(input).await?;
-        observe(&format!("model.layers.{index}.input_layernorm.output"), &normalized);
-        let (mixed, state) = match &self.mixer {
-            Mixer::Attention(attention) => (
-                attention.forward(&normalized, history, rotary, &c.attention).await?,
-                None,
-            ),
-            Mixer::Delta(delta) => {
-                let (output, state) = delta
-                    .forward(&normalized, counts, past, &c.delta, index, observe, rows)
-                    .await?;
-                (output, Some(state))
-            }
-        };
+        let normalized = self.input_norm.projection(input, rotary.cached_decode).await?;
+        let (mixed, state) = normalized
+            .project(async |normalized| {
+                observe(&format!("model.layers.{index}.input_layernorm.output"), normalized);
+                match &self.mixer {
+                    Mixer::Attention(attention) => Ok((
+                        attention.forward(normalized, history, rotary, &c.attention).await?,
+                        None,
+                    )),
+                    Mixer::Delta(delta) => {
+                        let (output, state) = delta
+                            .forward(normalized, counts, past, &c.delta, index, observe, rows)
+                            .await?;
+                        Ok((output, Some(state)))
+                    }
+                }
+            })
+            .await?;
         let mixer = if matches!(&self.mixer, Mixer::Attention(_)) {
             "self_attn.o_proj"
         } else {
@@ -1888,12 +1938,16 @@ impl Layer {
         };
         observe(&format!("model.layers.{index}.{mixer}.output"), &mixed);
         let hidden = input.add(&mixed).await?;
-        let normalized = self.post_norm.forward(&hidden).await?;
-        observe(
-            &format!("model.layers.{index}.post_attention_layernorm.output"),
-            &normalized,
-        );
-        let mlp = normalized.with_shared_activation(self.mlp.forward(&normalized)).await?;
+        let normalized = self.post_norm.projection(&hidden, rotary.cached_decode).await?;
+        let mlp = normalized
+            .project(async |normalized| {
+                observe(
+                    &format!("model.layers.{index}.post_attention_layernorm.output"),
+                    normalized,
+                );
+                self.mlp.forward(normalized).await
+            })
+            .await?;
         observe(&format!("model.layers.{index}.mlp.down_proj.output"), &mlp);
         Ok((hidden.add(&mlp).await?, state))
     }
@@ -1961,18 +2015,13 @@ impl Attention {
         let h = c.num_attention_heads;
         let kv = c.num_key_value_heads;
         let d = c.head_dim;
-        let (gate, query, key, value) = input
-            .with_shared_activation(async {
-                let projection = self.query.forward_single(input).await?.reshape(&[n, h, d * 2])?;
-                let gate = projection.narrow(2, d, d)?.contiguous().await?.reshape(&[n, h * d])?;
-                let query = self.query_norm.forward(&projection.narrow(2, 0, d)?).await?;
-                let query = rotary.apply(&query).await?;
-                let key = self.key.forward_single(input).await?.reshape(&[n, kv, d])?;
-                let key = rotary.apply(&self.key_norm.forward(&key).await?).await?;
-                let value = self.value.forward_single(input).await?.reshape(&[n, kv, d])?;
-                Ok((gate, query, key, value))
-            })
-            .await?;
+        let projection = self.query.forward_single(input).await?.reshape(&[n, h, d * 2])?;
+        let gate = projection.narrow(2, d, d)?.contiguous().await?.reshape(&[n, h * d])?;
+        let query = self.query_norm.forward(&projection.narrow(2, 0, d)?).await?;
+        let query = rotary.apply(&query).await?;
+        let key = self.key.forward_single(input).await?.reshape(&[n, kv, d])?;
+        let key = rotary.apply(&self.key_norm.forward(&key).await?).await?;
+        let value = self.value.forward_single(input).await?.reshape(&[n, kv, d])?;
         let scale = (d as f64).powf(-0.5) as f32;
         let output = if let Some((cache, layer, batch)) = history {
             cache.append_kv(layer, batch, &key, &value).await?;
@@ -2140,7 +2189,7 @@ impl Delta {
         &self,
         input: &Tensor,
         counts: &[usize],
-        past: &[Option<RecurrentState>],
+        past: &[Option<Past>],
         c: &DeltaConfig,
         index: usize,
         observe: &mut impl FnMut(&str, &Tensor),
@@ -2160,13 +2209,8 @@ impl Delta {
         let mut project = project;
         // Pack history and lane outputs in token-major order so concatenation copies
         // whole token ranges, not a short time slice for each convolution channel.
-        let (mixed, z) = input
-            .with_shared_activation(async {
-                let mixed = project(&self.qkv, "in_proj_qkv").await?.reshape(&[1, n, conv_width])?;
-                let z = project(&self.z, "in_proj_z").await?;
-                Ok((mixed, z))
-            })
-            .await?;
+        let mixed = project(&self.qkv, "in_proj_qkv").await?.reshape(&[1, n, conv_width])?;
+        let z = project(&self.z, "in_proj_z").await?;
         let b = project(&self.b, "in_proj_b").await?;
         let a = project(&self.a, "in_proj_a").await?;
         let kernel = c.linear_conv_kernel_dim;
@@ -2178,15 +2222,24 @@ impl Delta {
         for (&count, past) in counts.iter().zip(past) {
             let mixed = mixed.narrow(1, offset, count)?;
             offset += count;
+            let past = match past {
+                Some(Past::Slots { index, conv, .. }) => {
+                    convolutions.push(conv.clone().delta_conv4_slots(index, &mixed, &weight).await?);
+                    conv_states.push(None);
+                    continue;
+                }
+                Some(Past::Values(state)) => Some(state),
+                None => None,
+            };
             // Speculation needs the whole window for every possible accepted
             // prefix, not just the final four rows returned by the fast path.
             if rows.is_none()
                 && kernel == 4
                 && input.dtype() == DType::BF16
-                && let Some((output, next)) = mixed.try_delta_conv4(&weight, past.as_ref().map(|s| &s.conv)).await?
+                && let Some((output, next)) = mixed.try_delta_conv4(&weight, past.map(|s| &s.conv)).await?
             {
                 convolutions.push(output);
-                conv_states.push(next);
+                conv_states.push(Some(next));
                 continue;
             }
             let kernel_weight = match &fallback_weight {
@@ -2209,7 +2262,7 @@ impl Delta {
             }
             .transpose(1, 2)?;
             let length = history.layout().dim(2);
-            conv_states.push(history.narrow(2, length - kernel, kernel)?.copy().await?);
+            conv_states.push(Some(history.narrow(2, length - kernel, kernel)?.copy().await?));
             if let Some(rows) = rows.as_deref_mut() {
                 ensure!(
                     past.is_some() && counts.len() == 1,
@@ -2257,25 +2310,21 @@ impl Delta {
             ] {
                 observe(&format!("delta.{index}.{name}"), tensor);
             }
-            let (core, recurrent) = if let (Some(rows), Some(past)) = (rows.as_deref_mut(), past) {
+            let (core, recurrent) = if let (Some(rows), Some(Past::Values(past))) = (rows.as_deref_mut(), past) {
                 let (core, states) = delta::steps(&query, &key, &value, &g, &beta, &past.recurrent).await?;
                 let last = states.last().cloned().context("speculative block has no rows")?;
                 rows.recurrent = states;
-                (core, last)
+                (core, Some(last))
             } else {
-                delta::forward(
-                    &query,
-                    &key,
-                    &value,
-                    &g,
-                    &beta,
-                    past.as_ref().map(|state| &state.recurrent),
-                )
-                .await?
+                delta::forward(&query, &key, &value, &g, &beta, past.as_ref()).await?
             };
             observe(&format!("delta.{index}.output"), &core);
             cores.push(core);
-            states.push(RecurrentState { conv, recurrent });
+            match (conv, recurrent) {
+                (Some(conv), Some(recurrent)) => states.push(RecurrentState { conv, recurrent }),
+                (None, None) => {} // Both partners were written in the graph.
+                _ => anyhow::bail!("incomplete recurrent state"),
+            }
             offset += count;
         }
         let core = Tensor::cat(&cores.iter().collect::<Vec<_>>(), 1).await?;

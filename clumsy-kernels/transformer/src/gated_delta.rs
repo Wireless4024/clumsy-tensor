@@ -73,6 +73,57 @@ unsafe fn combine(parts: SubgroupValue<f32>) -> SubgroupValue<f32> {
 /// from the inputs. All extents fit usize and the launch uses complete subgroups.
 #[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]
 pub unsafe fn clumsy_gated_delta_step128_f32(args: GatedDelta128Args) {
+    unsafe { step(args) }
+}
+
+/// Fixed-address recurrent slab with a decoder-selected source slot.
+#[repr(C)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+pub struct GatedDeltaSlotsArgs {
+    pub slot: Global<u32>,
+    pub state: Global<f32, ReadWrite>,
+    pub key: Global<f32>,
+    pub query: Global<f32>,
+    pub value: Global<f32>,
+    pub decay: Global<f32>,
+    pub beta: Global<f32>,
+    pub output: Global<f32, ReadWrite>,
+    pub heads: u32,
+    pub slots: u32,
+}
+
+#[clumsy_compute::kernel(plan)]
+fn slots_plan(
+    args: &GatedDeltaSlotsArgs,
+    _: &(),
+    context: &clumsy_compute::launch::LaunchContext<'_>,
+) -> clumsy_compute::launch::PlanResult {
+    clumsy_compute::row::plan(u64::from(args.heads) * 16, context)
+}
+
+/// # Safety
+/// As for `clumsy_gated_delta_step128_f32`, but `state` holds a positive
+/// even number of initialized, exclusively held state matrices (all heads
+/// per slot). `slot` points to one stable u32. Only the other slot is written.
+#[clumsy_compute::kernel(launch=slots_plan)]
+pub unsafe fn clumsy_gated_delta_slots128_f32(a: GatedDeltaSlotsArgs) {
+    let current = (a.slot.get(0) % a.slots) as usize;
+    let stride = a.heads as usize * 128 * 128;
+    step(GatedDelta128Args {
+        state: a.state.offset_elements(current * stride).read_only(),
+        key: a.key,
+        query: a.query,
+        value: a.value,
+        decay: a.decay,
+        beta: a.beta,
+        next: a.state.offset_elements((current ^ 1) * stride),
+        output: a.output,
+        heads: u64::from(a.heads),
+    });
+}
+
+#[inline(always)]
+unsafe fn step(args: GatedDelta128Args) {
     let (first, stride) = if cfg!(any(target_arch = "nvptx64", target_arch = "amdgpu", clumsy_spirv)) {
         (
             execution::global_id_x() / DEFAULT_LANES * (DEFAULT_LANES / 32),

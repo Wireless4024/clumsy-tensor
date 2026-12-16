@@ -158,15 +158,16 @@ fn plan_with_launch<T, const ALLOW_BT: bool>(
     Ok(decision)
 }
 
-// A full packet per worker amortizes the cross-subgroup reduction. Check
-// the bound view origins, not just the allocation alignment.
+// Below one small tile of rows, distribute K instead. A full packet per
+// worker amortizes the cross-subgroup reduction. Check the bound origins.
 fn gemv_layout<T>(args: &WideMatmulArgs<T>) -> bool {
     use clumsy_compute::memory::MemoryInfo;
     args.batch_rank == 0
-        && args.m == 1
+        && (1..alu::small::BM as u64).contains(&args.m)
         && args.n > 0
-        && args.len == args.n
+        && args.m.checked_mul(args.n) == Some(args.len)
         && args.lhs_strides[1] == 1
+        && (args.m == 1 || args.lhs_strides[0] == args.k)
         && args.rhs_strides == [1, args.k]
         && args.k >= (4 * alu::WORKGROUP_SIZE) as u64
         && args.k.is_multiple_of(4)
@@ -186,11 +187,11 @@ fn plan_gemv(
     };
     if !gemv_layout(args) {
         return Err(LaunchError::InvalidWork(
-            "BF16 GEMV requires aligned dense transposed weights",
+            "BF16 GEMV requires a short stack of aligned dense rows and transposed weights",
         ));
     }
     let work = args
-        .n
+        .len
         .checked_mul(alu::WORKGROUP_SIZE as u64)
         .ok_or(LaunchError::ArithmeticOverflow)?;
     let mut decision = super::plan_simt(work, context)?;
@@ -207,7 +208,7 @@ fn plan_gemv(
 /// # Safety
 /// The plan admits the packet, both inputs stay readable and the fresh
 /// output is disjoint from them. Every workgroup participates in full.
-pub unsafe fn clumsy_gemv_bf16_f32_bt(args: WideMatmulArgs<BF16>) {
+pub unsafe fn clumsy_gemv_rows_bf16_f32_bt(args: WideMatmulArgs<BF16>) {
     clumsy_compute::with_workgroup_scratch!(|scratch: [f32; alu::gemv::PARTIALS]| {
         unsafe { alu::gemv::run(&args.noalias_inputs(), scratch) };
     });
@@ -229,7 +230,7 @@ pub trait AluMatmulKernel: clumsy_compute::Scalar {
             _ => Some(Self::FULL),
         }
     }
-    /// An optional staged candidate. A loader must verify the selected image's export.
+    /// An optional cooperative candidate. A loader must verify the selected image's export.
     fn alu_transposed_kernel(
         args: &WideMatmulArgs<Self>,
         operation: Gemm,
@@ -440,7 +441,7 @@ storage!(
     None,
     Some(clumsy_matmul_bf16_f32_bt_small::TYPED),
     None,
-    clumsy_gemv_bf16_f32_bt::TYPED
+    clumsy_gemv_rows_bf16_f32_bt::TYPED
 );
 storage!(
     F16,

@@ -484,8 +484,15 @@ The low-level entry and packet contract are described in the
 
 ## GEMM routes
 
-An ALU selection is not necessarily a scalar dot: staged ALU, Shared64, MMVQ
-and MMQ cooperate across lanes. The reference worker assigns one output to a
+For [single-row GGML projections](clumsy-tensor.md#matrix-products), the
+`reduce` entry `clumsy_rmsnorm_bf16_q8_1` can produce the dense activation
+and the padded MMVQ vector together. The product still runs in `ggml`.
+The [paired state kernels](../models/decoding.md#native-decode-replay) for
+the same decode step belong to `transformer`. These CPU/CUDA/HIP paths
+are separate from the standalone shader tables.
+
+An ALU selection is not necessarily a scalar dot: GEMV, staged ALU, Shared64,
+MMVQ and MMQ cooperate across lanes. The reference worker assigns one output to a
 logical lane and iterates K serially. The following are the remaining common
 boundaries after a vendor route declines or is disabled. `BT` means logical
 B[K,N] backed by dense B[N,K], with strides [1,K].
@@ -493,7 +500,7 @@ B[K,N] backed by dense B[N,K], with strides [1,K].
 | Product or condition | Current built-in route | Coverage opportunity |
 | --- | --- | --- |
 | Native BF16/F16/FP8, or permitted TF32, with an M edge and complete N/K panels | Native `_m_tail` when the image and mode support it | Covered by guarded matrix entries |
-| BF16 BT with an N/K tail, misaligned input, or no native atom | Dedicated staged ALU `_bt` at M>=64 and N>=128; `_bt_small` below that boundary when the [packed small-tile policy](#packed-small-bt-policy) fits | Tiny outputs, short K and scalar-copy small tiles retain reference; native N/K edges remain open |
+| BF16 BT after MMA rejection | [Cooperative GEMV](../kernels/alu-gemm.md#cooperative-bf16-gemv) for 1–7 rows under `Fast` with long, aligned inputs; staged ALU `_bt` at M>=64 and N>=128; `_bt_small` when the [packed small-tile policy](#packed-small-bt-policy) fits | Other small outputs retain reference; native N/K edges remain open |
 | F16/F32 BT below M64 or N128 after MMA rejection | Separate `_bt_small` under the [packed small-tile policy](#packed-small-bt-policy), retaining F32 accumulation; larger BT tails use the ordinary staged ALU entry | Tiny outputs, short K and scalar-copy small tiles retain reference |
 | F16/F16 BT after MMA rejection | Separate `_bt` under the [packed wide policy](#packed-wide-f16f16-policy), or `_bt_small` under the [packed small-tile policy](#packed-small-bt-policy), retaining F16 accumulation | Underfilled wide outputs, tiny outputs, short K and scalar-copy panels retain reference |
 | Dense FP8 BT after MMA rejection | Dedicated staged ALU `_bt`, or `_bt_small` under the [packed small-tile policy](#packed-small-bt-policy), retaining the selected F32/F16 accumulation | Tiny outputs, short K and scalar-copy small tiles retain reference |

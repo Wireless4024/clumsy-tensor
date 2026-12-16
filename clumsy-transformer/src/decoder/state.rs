@@ -938,6 +938,34 @@ impl LaneStorage {
             .collect::<Result<Vec<_>>>()
             .map(Some)
     }
+    /// One committed slab row per group, refreshed before every paired-slot
+    /// launch. Groups can have different parity after a restore or lane reset.
+    #[cfg(any(test, feature = "cuda", feature = "hip"))]
+    pub(super) fn recurrent_indices(&self, lane: usize) -> Result<Vec<u32>> {
+        ensure!(lane < self.lanes, "invalid recurrent lane");
+        self.recurrent
+            .iter()
+            .map(|group| {
+                ensure!(group.valid[lane], "missing committed decode state");
+                Ok(u32::try_from(2 * lane + group.current[lane])?)
+            })
+            .collect()
+    }
+
+    /// For a paired-slot recording only. Its kernels must read the selected
+    /// rows and write only their partners, never a host-captured lane offset.
+    pub(crate) fn recurrent_slabs(&self, id: RecurrentId) -> impl Iterator<Item = &TensorMut> {
+        self.recurrent[id.0].components.iter().map(|component| &component.slab)
+    }
+
+    /// A successful direct launch wrote the inactive rows of every group.
+    /// Publication remains part of the ordinary decoder commit.
+    #[cfg(any(test, feature = "cuda", feature = "hip"))]
+    pub(super) fn stage_slots(&mut self, lane: usize) {
+        for group in &mut self.recurrent {
+            group.pending[lane] = Some(true);
+        }
+    }
     /// Stage into the other fixed slot. Only a successful whole-model step can
     /// publish it; failed/cancelled steps never overwrite committed recurrence.
     pub async fn stage_recurrent(&mut self, id: RecurrentId, lane: usize, values: &[Tensor]) -> Result<()> {
@@ -1517,6 +1545,50 @@ mod tests {
         Ok(())
     }
     use super::*;
+
+    #[clumsy_compute_macros::test]
+    async fn paired_replay_publishes_only_on_commit() -> Result<()> {
+        let layout = super::super::DecoderConfig {
+            lane_count: 2,
+            ..Default::default()
+        }
+        .cache_layout()?;
+        let mut spec = StateSpec::default();
+        let mut declare = || {
+            spec.recurrent(vec![StateTensor {
+                dims: vec![1],
+                dtype: DType::F32,
+                device: Device::Cpu,
+            }])
+        };
+        let (a, b) = (declare(), declare());
+        let mut storage = LaneStorage::new(layout, spec).await?;
+        let row = [Tensor::from_slice(&[4f32], &[1])?];
+        for id in [a, b] {
+            storage.stage_recurrent(id, 1, &row).await?;
+        }
+        storage.commit();
+        storage.stage_recurrent(a, 1, &row).await?;
+        storage.commit();
+        assert_eq!(storage.recurrent_indices(1)?, [2, 3]);
+        let new = Tensor::from_slice(&[9f32], &[1, 1])?;
+        for (id, slot) in [(a, 3), (b, 2)] {
+            let mut slab = storage.recurrent_slabs(id).next().unwrap().clone();
+            slab.set_region(&[slot, 0], &new).await?;
+        }
+        storage.stage_slots(1);
+        storage.rollback();
+        assert_eq!(storage.recurrent_indices(1)?, [2, 3]);
+        storage.stage_slots(1);
+        storage.commit();
+        assert_eq!(storage.recurrent_indices(1)?, [3, 2]);
+        for id in [a, b] {
+            assert_eq!(storage.recurrent(id, 1)?.unwrap()[0].as_slice::<f32>()?[0], 9.);
+        }
+        storage.reset(1);
+        assert!(storage.recurrent_indices(1).is_err());
+        Ok(())
+    }
 
     #[clumsy_compute_macros::test]
     async fn snapshot_backings_match_active_bytes() -> Result<()> {

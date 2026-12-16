@@ -945,6 +945,16 @@ remain unread and allocate no KV pages; past the first bound the split count,
 and with it the split workspace, follows the capacity.
 The runner refreshes the graph's inputs before launch and returns a logits
 snapshot. The decoder, not the graph, publishes each successful recurrent step.
+
+For [Qwen3.5 GGML decode](transformers.md#qwen35-native-decode-paths) without
+a draft, the graph can bind both state slots per lane. Each launch gets one
+row index per DeltaNet layer instead of copies of the convolution history and
+recurrent matrix. The kernels read the committed row and write its partner.
+A failed or cancelled step leaves the committed row intact. This requires
+four-tap convolution, 128×128 state per head and both paired-slot entries.
+Speculative blocks, steps with outstanding transfers and models without
+these entries use separate recurrent inputs.
+
 A recording owns the buffers its forward allocated. For a speculative block
 these include one recurrent state per DeltaNet layer and row. They are model
 forward workspace, not decoder cache, and stay allocated until the cache

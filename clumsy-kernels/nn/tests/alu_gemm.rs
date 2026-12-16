@@ -240,42 +240,46 @@ fn selector_allows_full_f32_fallback_and_ignores_irrelevant_accumulator_flags() 
 }
 
 #[test]
-fn bf16_gemv_reduces_long_weight_rows_and_rejects_unaligned_views() {
+fn bf16_gemv_projects_each_input_row_and_rejects_unaligned_views() {
     use clumsy_compute::ops::NumericalPolicy;
     let kernel = BF16::GEMV_BT.unwrap();
+    let selected = |args: &_| BF16::alu_transposed_kernel(args, Gemm::default()).map(|entry| entry.name());
     for (n, k) in [(48, 5120), (3, 1028)] {
-        let prepared = PreparedMatmul::new(
-            &DynLayout::contiguous(&[1, k]).unwrap(),
-            &DynLayout::strided(&[k, n], &[1, k]).unwrap(),
-        )
-        .unwrap();
         // Dyadic terms keep every partial exact regardless of the reduction tree.
-        let x: Vec<_> = (0..k + 4)
+        let x: Box<[_]> = (0..7 * k + 4)
             .map(|i| BF16::from_f32((i % 13) as f32 / 8. - 0.75))
             .collect();
-        let w: Vec<_> = (0..k * n + 4)
+        let w: Box<[_]> = (0..k * n + 4)
             .map(|i| BF16::from_f32((i % 17) as f32 / 8. - 1.))
             .collect();
         let x = &x[x.as_ptr().align_offset(8)..];
         let w = &w[w.as_ptr().align_offset(8)..];
-        let guard = BF16::from_f32(-999.);
-        let mut y = vec![guard; n + 2];
-        let out = y.as_mut_ptr().wrapping_add(1);
-        let args = prepared.bind(x.as_ptr(), w.as_ptr(), out);
-        let unaligned = prepared.bind(x.as_ptr(), w.as_ptr().wrapping_add(1), out);
-        let selected = |args: &_| BF16::alu_transposed_kernel(args, Gemm::default()).map(|entry| entry.name());
-        assert_ne!(selected(&unaligned), Some(kernel.name()));
-        assert_eq!(
-            selected(&args) == Some(kernel.name()),
-            matches!(NumericalPolicy::default(), NumericalPolicy::Fast)
-        );
-        // SAFETY: aligned unbatched inputs cover each four-value load. The output
-        // starts after the guard and is disjoint from both inputs.
-        unsafe { kernel.dispatch(args) };
-        assert_eq!((y[0], y[n + 1]), (guard, guard));
-        for (col, row) in w[..n * k].chunks_exact(k).enumerate() {
-            let sum: f32 = x.iter().zip(row).map(|(a, b)| a.to_f32() * b.to_f32()).sum();
-            assert_eq!(y[col + 1], BF16::from_f32(sum));
+        for m in 1..=7 {
+            let prepared = PreparedMatmul::new(
+                &DynLayout::contiguous(&[m, k]).unwrap(),
+                &DynLayout::strided(&[k, n], &[1, k]).unwrap(),
+            )
+            .unwrap();
+            let guard = BF16::from_f32(-999.);
+            let mut y = vec![guard; m * n + 2].into_boxed_slice();
+            let out = y.as_mut_ptr().wrapping_add(1);
+            let args = prepared.bind(x.as_ptr(), w.as_ptr(), out);
+            let unaligned = prepared.bind(x.as_ptr(), w.as_ptr().wrapping_add(1), out);
+            assert_ne!(selected(&unaligned), Some(kernel.name()));
+            assert_eq!(
+                selected(&args) == Some(kernel.name()),
+                matches!(NumericalPolicy::default(), NumericalPolicy::Fast)
+            );
+            // SAFETY: aligned unbatched inputs cover each four-value load. The
+            // guarded, contiguous output is disjoint from both inputs.
+            unsafe { kernel.dispatch(args) };
+            assert_eq!((y[0], y[m * n + 1]), (guard, guard));
+            for (row, input) in x[..m * k].chunks_exact(k).enumerate() {
+                for (col, weights) in w[..n * k].chunks_exact(k).enumerate() {
+                    let sum: f32 = input.iter().zip(weights).map(|(a, b)| a.to_f32() * b.to_f32()).sum();
+                    assert_eq!(y[1 + row * n + col], BF16::from_f32(sum));
+                }
+            }
         }
     }
 }
@@ -487,6 +491,28 @@ fn cooperative_plan_never_shrinks_the_required_workgroup() {
     assert_eq!(plan.config.workgroup_size, [256, 1, 1]);
     assert_eq!(plan.config.workgroup_count, [1, 1, 1]);
     assert_eq!(plan.config.dynamic_shared_bytes, 12544);
+    let short = PreparedMatmul::new(
+        &DynLayout::contiguous(&[3, 5120]).unwrap(),
+        &DynLayout::strided(&[5120, 48], &[1, 5120]).unwrap(),
+    )
+    .unwrap();
+    let mut rows = short.bind::<BF16>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut());
+    let context = LaunchContext {
+        gpu: &gpu,
+        function: &resources,
+    };
+    let gemv = BF16::GEMV_BT.unwrap();
+    let LaunchDecision::Run(plan) = gemv.plan(&rows, &work, &context).unwrap() else {
+        panic!("nonempty projection skipped")
+    };
+    assert_eq!(plan.config.workgroup_size, [256, 1, 1]);
+    assert_eq!(plan.config.workgroup_count, [3 * 48, 1, 1]);
+    rows.lhs_strides[0] += 4;
+    assert!(gemv.plan(&rows, &work, &context).is_err());
+    rows.lhs_strides[0] = rows.k;
+    rows.m = 8;
+    rows.len = rows.m * rows.n;
+    assert!(gemv.plan(&rows, &work, &context).is_err());
     use clumsy_kernels_nn::matmul::alu::scratch;
     assert_eq!(scratch::<f64>().end(), 25088);
     assert_eq!(scratch::<F16>().end(), 6400);

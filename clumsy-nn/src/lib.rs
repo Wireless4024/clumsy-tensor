@@ -101,6 +101,7 @@ pub use clumsy_tensor::{
     Direct,
     Error,
     Fp8Scale,
+    ProjectionInput,
     QuantizedFormat,
     QuantizedType,
     Result,

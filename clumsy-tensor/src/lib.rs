@@ -51,6 +51,7 @@ mod execution;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 mod native_graph;
 mod nn;
+pub use nn::ProjectionInput;
 pub mod paged;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 pub use native_graph::{

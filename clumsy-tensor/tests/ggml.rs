@@ -370,6 +370,66 @@ async fn cpu_shared_activation() -> Result<()> {
     shared_activation(&Device::Cpu).await
 }
 
+async fn rms_projection(device: &Device) -> Result<()> {
+    use clumsy_tensor::operation::normalization::rms_norm;
+    let cases = reference::cases(include_bytes!("../../clumsy-compute/tests/fixtures/ggml-reference.bin"));
+    for k in [256, 768, 5120] {
+        let data: Vec<_> = (0..=k)
+            .map(|i| BF16::from_f32(((i * 17) % 131) as f32 / 37. - 1.5))
+            .collect();
+        let scales: Vec<_> = (0..=k).map(|i| 0.902 + (i % 23) as f32 / 97.).collect();
+        let x = Tensor::from_slice_on(&data, &[1, k + 1], device)
+            .await?
+            .narrow(1, 1, k)?;
+        let w = Tensor::from_slice_on(&scales, &[k + 1], device)
+            .await?
+            .narrow(0, 1, k)?;
+        let eps = 1e-6f32;
+        let expected = rms_norm(&x.to_dtype(DType::F32).await?, &w, f64::from(eps))
+            .await?
+            .to_dtype(DType::BF16)
+            .await?;
+        let prepared = x.try_rms_norm_projection(&w, eps).await?.expect("packed RMS row");
+        prepared
+            .project(async |row| {
+                assert_eq!(
+                    row.to_le_bytes().await?,
+                    expected.to_le_bytes().await?,
+                    "dense width {k}"
+                );
+                for format in [QuantizedFormat::IQ3_S, QuantizedFormat::Q4_K] {
+                    let block = cases.iter().find(|case| case.format == format).unwrap().bytes;
+                    let weight = Tensor::from_encoded_format(format, &block.repeat(k / 256), device)
+                        .await?
+                        .reshape(&[1, k])?
+                        .permute(&[1, 0])?;
+                    let reference = expected.matmul(&weight).await?;
+                    assert_eq!(
+                        row.matmul(&weight).await?.to_le_bytes().await?,
+                        reference.to_le_bytes().await?,
+                        "{format:?} width {k}"
+                    );
+                }
+                Ok(())
+            })
+            .await?;
+        assert!(x.with_grad()?.try_rms_norm_projection(&w, eps).await?.is_none());
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn cpu_rms_projection() -> Result<()> {
+    rms_projection(&Device::Cpu).await
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "requires CLUMSY_DEVICE and current reduction and GGML kernels"]
+async fn native_rms_projection() -> Result<()> {
+    rms_projection(&Device::from_env()?).await
+}
+
 #[cfg(any(feature = "cuda", feature = "hip"))]
 #[clumsy_compute_macros::test]
 #[ignore = "requires CLUMSY_DEVICE and current GGML kernels"]

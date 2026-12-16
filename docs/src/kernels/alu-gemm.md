@@ -450,14 +450,19 @@ without changing the reference or wide-tile bodies. The optional entry is checke
 against the selected executable, including an embedded archive's selected target, and its
 actual function resources. Missing
 optional exports or unsupported launch geometry retain the ordinary fallback;
-image, ABI and invalid-work errors propagate. Older hosts can continue to use
-the original exports in new images.
+image, ABI and invalid-work errors propagate.
 
-Under `Fast`, a single BF16 row against unbatched, contiguous weight rows can
-use [cooperative GEMV](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/nn/gemm/alu/gemv.rs).
-Each 256-thread workgroup reduces a dot product across K in F32 before rounding
-once to BF16. This changes the addition order. Both views must start on an
-8-byte boundary with unit K stride. K must be at least 1024 and divisible by four.
+### Cooperative BF16 GEMV
+
+Under `Fast`, an unbatched BF16 projection with **1–7 input rows** can use
+[cooperative GEMV](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/nn/gemm/alu/gemv.rs)
+when native MMA declines. The input `[M,K]` and weights `[N,K]` must have
+contiguous rows and 8-byte-aligned origins. K must be at least 1024 and
+divisible by four. Each of the M × N outputs gets a 256-thread reduction
+across K, with workgroups reused if the grid is capped. The reduction changes
+the F32 addition order and rounds once to BF16. No rows or columns are padded.
+
+### Staged transposed weights
 
 Wide BT worker legality requires dense unbatched A with strides [K,1], B with strides
 [1,K], positive K, M>=64 and N>=128. N/K need not be tile multiples. Each input

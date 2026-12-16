@@ -210,6 +210,13 @@ factor rounding; graph-producing VJP, JVP and Taylor remain unsupported.
 A valid NN image without a required rotary entry uses the ordinary Tensor operations;
 a missing or invalid NN module is a load error, not a request for eager rotation.
 
+For generated GGML tokens, the mixer, MLP and final output projections can
+use [one RMSNorm and Q8_1 pack](../features/clumsy-tensor.md#matrix-products)
+per input row. Dense projections still see the rounded BF16 row. This does not
+change the attention Q/K norms or DeltaNet's gated output norm. Eligible
+[native replay](decoding.md#native-decode-replay) also writes the next
+DeltaNet state directly into the decoder's inactive slots.
+
 For Qwen DeltaNet prefill and cached decode, `Tensor::try_delta_conv4` can
 produce the token-major convolution output and the next four history rows
 together on CPU, CUDA or HIP. It rounds dense F32 weights to BF16 before

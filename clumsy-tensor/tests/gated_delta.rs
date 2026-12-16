@@ -14,9 +14,75 @@ use clumsy_tensor::{
     Device,
     Result,
     Tensor,
+    TensorMut,
 };
 
 const W: usize = 128;
+
+async fn paired_slots(device: &Device) -> Result<()> {
+    assert!(device.has_delta_slots()?);
+    let c = 13;
+    let input = Tensor::from_slice_on(&vec![BF16::from_f32(2.); c], &[1, 1, c], device).await?;
+    let weights = Tensor::from_slice_on(&samples(4 * c, 2), &[c, 1, 4], device).await?;
+    let history = samples(4 * 4 * c, 3)
+        .into_iter()
+        .map(BF16::from_f32)
+        .collect::<Vec<_>>();
+    let mut conv = TensorMut::from_slice_on(&history, &[4, c * 4], device).await?;
+    let mut state = TensorMut::from_slice_on(&samples(4 * W * W, 5), &[4, W * W], device).await?;
+    let mut selector = TensorMut::from_slice_on(&[0u32; 2], &[2], device).await?;
+    let slot = selector.narrow(0, 1, 1)?;
+    let mut one = [0f32; W];
+    one[0] = 1.;
+    let key = Tensor::from_slice_on(&one, &[1, 1, W, 1], device).await?;
+    let value = Tensor::from_slice_on(&[2f32; W], &[1, 1, 1, W], device).await?;
+    let factor = Tensor::from_slice_on(&[0.5f32], &[1, 1, 1, 1], device).await?;
+    // Retry the same unpublished step, change lane, then swap both pairs.
+    for src in [3usize, 3, 0, 2, 1] {
+        selector.set_slice(&[0, src as u32]).await?;
+        let past = conv.narrow(0, src, 1)?.reshape(&[1, c, 4])?;
+        let (expected, next) = input.try_delta_conv4(&weights, Some(&past)).await?.unwrap();
+        let old = conv.to_le_bytes().await?;
+        let mixed = conv.delta_conv4_slots(&slot, &input, &weights).await?;
+        assert_eq!(mixed.to_le_bytes().await?, expected.to_le_bytes().await?);
+        let mut updated = old;
+        let start = (src ^ 1) * c * 8;
+        updated[start..start + c * 8].copy_from_slice(&next.to_le_bytes().await?);
+        assert_eq!(conv.to_le_bytes().await?, updated);
+
+        let host = state.to_device(&Device::Cpu).await?;
+        let mut target = host.as_slice::<f32>()?.to_vec();
+        let mut readout = [0f32; W];
+        for i in 0..W * W {
+            let decayed = target[src * W * W + i] * 0.5;
+            let next = if i < W {
+                readout[i] = decayed + (2. - decayed) * 0.5;
+                readout[i]
+            } else {
+                decayed
+            };
+            target[(src ^ 1) * W * W + i] = next;
+        }
+        let out = state
+            .gated_delta_slots128(&slot, &key, &key, &value, &factor, &factor)
+            .await?;
+        same_bits(&out.to_device(&Device::Cpu).await?.as_slice::<f32>()?, &readout);
+        same_bits(&state.to_device(&Device::Cpu).await?.as_slice::<f32>()?, &target);
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn cpu_paired_slots() -> Result<()> {
+    paired_slots(&Device::Cpu).await
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "requires CLUMSY_DEVICE and current transformer kernels"]
+async fn native_paired_slots() -> Result<()> {
+    paired_slots(&Device::from_env()?).await
+}
 
 fn samples(count: usize, mut seed: u32) -> Vec<f32> {
     (0..count)

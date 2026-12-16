@@ -54,6 +54,9 @@ agreement across widths.
 - [RMSNorm](src/rows/rms.rs) uses the mean square instead of centered variance.
   The BF16 and F32 `_workgroup` entries take the bias-free packet used by
   [shaders](../../docs/src/backends/spirv.md#work-items-and-workgroup-values).
+  For one BF16 row feeding GGML projections, [RMS vector packing](src/rms_vector.rs)
+  computes the F32 reduction and affine product, rounds to BF16 and packs
+  those same values into Q8_1 blocks. Dense projections read the BF16 row.
   The [gradient workers](src/backward.rs) consume row statistics.
   For BF16 RMSNorm, the native [weight-gradient sum](src/backward/bf16/weight_sum.rs)
   produces terms inside the existing F32 column schedule when that schedule is

@@ -28,11 +28,28 @@ use clumsy_kernels::nn::{
 };
 
 #[cfg(feature = "ggml")]
-struct ProjectionInput {
+mod rms;
+
+/// A dense row and its optional private Q8_1 pack. Consume it within the
+/// forward that produced it, before leaving any native recording scope.
+pub struct ProjectionInput {
     input: Tensor,
+    #[cfg(feature = "ggml")]
     cpu: std::cell::RefCell<Option<CpuAllocation>>,
-    #[cfg(any(feature = "cuda", feature = "hip"))]
+    #[cfg(all(feature = "ggml", any(feature = "cuda", feature = "hip")))]
     native: std::rc::Rc<clumsy_kernels::packed_ggml::VectorPack>,
+}
+
+impl From<Tensor> for ProjectionInput {
+    fn from(input: Tensor) -> Self {
+        Self {
+            input,
+            #[cfg(feature = "ggml")]
+            cpu: Default::default(),
+            #[cfg(all(feature = "ggml", any(feature = "cuda", feature = "hip")))]
+            native: Default::default(),
+        }
+    }
 }
 
 #[cfg(feature = "ggml")]
@@ -68,28 +85,36 @@ impl Tensor {
     /// participates. Other inputs, layouts and matrix recipes pack independently.
     /// Keep the group inside one native recording, capture or eager execution.
     /// Writable aliases cannot mutate the input until the group finishes.
+    pub async fn with_shared_activation<R>(&self, projections: impl Future<Output = Result<R>>) -> Result<R> {
+        ProjectionInput::from(self.clone()).scope(projections).await
+    }
+}
+
+impl ProjectionInput {
+    /// Run projections against the same read-locked handle. A dense product
+    /// sees the BF16 row, never the activation pack.
+    pub async fn project<R>(self, projections: impl AsyncFnOnce(&Tensor) -> Result<R>) -> Result<R> {
+        let input = self.input.clone();
+        self.scope(projections(&input)).await
+    }
+
     #[allow(
         clippy::await_holding_refcell_ref,
         reason = "the read guard keeps the packed row valid across projections"
     )]
-    pub async fn with_shared_activation<R>(&self, projections: impl Future<Output = Result<R>>) -> Result<R> {
+    async fn scope<R>(self, projections: impl Future<Output = Result<R>>) -> Result<R> {
         #[cfg(feature = "ggml")]
-        if self.dtype() == DType::BF16
-            && !self.is_quantized()
-            && !self.requires_grad()
-            && self.layout().rank() == 2
-            && self.layout().dim(0) == 1
-            && self.layout().is_contiguous()
+        if self.input.dtype() == DType::BF16
+            && !self.input.is_quantized()
+            && !self.input.requires_grad()
+            && self.input.layout().rank() == 2
+            && self.input.layout().dim(0) == 1
+            && self.input.layout().is_contiguous()
             && !crate::capture::is_recording_session()
         {
-            let _read = self.storage().read()?;
-            let group = ProjectionInput {
-                input: self.clone(),
-                cpu: Default::default(),
-                #[cfg(any(feature = "cuda", feature = "hip"))]
-                native: Default::default(),
-            };
-            return PROJECTION.scope(group, projections).await;
+            let input = self.input.clone();
+            let _read = input.storage().read()?;
+            return PROJECTION.scope(self, projections).await;
         }
         projections.await
     }

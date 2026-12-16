@@ -16,6 +16,7 @@ pub mod decimal;
 pub mod exports;
 pub mod extremes;
 pub mod full_sum;
+pub mod rms_vector;
 mod row_execution;
 pub mod rows;
 pub mod scan;

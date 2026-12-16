@@ -308,6 +308,8 @@ graph/JVP restrictions remain those of that composition.
 | `matmul_bias`, `matmul_fp8` | Yes | No | No | No | Rejects |
 | `solve_lower_unit` | F32 | No | No | No | Rejects |
 | `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP | No | No | No | Rejects |
+| `try_rms_norm_projection` (`ggml`) | No | No | No | No | Returns `None` |
+| `TensorMut::delta_conv4_slots`, `TensorMut::gated_delta_slots128` | No | No | No | No | Rejects |
 | `try_delta_conv4` | No | No | No | No | Returns `None` |
 | `try_delta_silu_qkv` | No | No | No | No | Returns `None` |
 | `try_delta_gates` | No | No | No | No | Returns `None` |
@@ -323,6 +325,19 @@ cotangent is packed during backward. Other input contracts return `None` so
 the caller can use ordinary Tensor operations. A valid NN image missing a
 required forward or backward entry also returns `None`; missing or invalid
 modules and launch failures remain errors.
+
+`try_rms_norm_projection` accepts an untracked dense BF16 `[1,K]` row and
+F32 `[K]` scale, both contiguous on one CPU, CUDA or HIP device. `K` must
+be at least 128 and divisible by four. Use `ProjectionInput::project` in
+the same forward: eligible GGML vector products share the Q8_1 pack of that
+exact BF16 row. Other products use the ordinary matmul route. Unsupported
+inputs or a missing specialization return `None`.
+
+`Device::has_delta_slots` checks for both single-token
+[paired-slot operations](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/nn/delta_slots.rs).
+They require untracked dense inputs and initialized, writable paired rows.
+They update the selected row's partner, not the selector. See
+[decoder publication](../models/decoding.md#native-decode-replay).
 
 `try_delta_conv4` computes a four-tap causal convolution on one CPU, CUDA or
 HIP device. It accepts untracked, contiguous BF16 `[1,N,C]` input, F32

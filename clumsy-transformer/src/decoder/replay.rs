@@ -4,6 +4,13 @@
 use super::RecurrentId;
 use clumsy_nn::Tensor;
 
+/// Either bind independent past values, or select the committed half of
+/// each decoder-owned pair via a small, refreshable device vector.
+pub(crate) struct RecurrentInputs {
+    pub copies: Vec<Vec<clumsy_nn::TensorMut>>,
+    pub slots: Option<clumsy_nn::TensorMut>,
+}
+
 /// Dense BF16 checkpoints may retain F32 parameters (e.g. recurrent norms).
 /// For other payloads require a model-qualified encoding from the HF importer;
 /// physical FP8 alone doesn't specify the linear operation or its scales.
@@ -31,8 +38,8 @@ mod tests;
 
 pub(crate) struct DecodeOutput {
     pub logits: Tensor,
-    /// Single-lane recurrent results. During capture the forward must not stage
-    /// these into a particular physical slot or publish any decoder state.
+    /// Single-lane results for copied inputs. A paired-slot recording instead
+    /// writes inactive rows directly. Neither path publishes decoder state.
     pub next: Vec<(RecurrentId, Vec<Tensor>)>,
     /// Requested layer outputs of a speculative block, in request order.
     #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -85,7 +92,7 @@ mod native {
         /// Model-owned input order is fixed across the lifetime of the cache.
         pub parameters: Vec<TensorMut>,
         pub batches: Vec<PagedBatch>,
-        pub past: Vec<Vec<TensorMut>>,
+        pub past: RecurrentInputs,
     }
     /// What a recording computes. A launch reuses it only when all of this matches.
     #[derive(PartialEq)]
@@ -105,9 +112,18 @@ mod native {
     #[derive(Default)]
     pub(crate) struct DecodeReplay {
         entry: Option<Entry>,
+        paired_slots: bool,
         pub stats: ReplayStats,
     }
     impl DecodeReplay {
+        /// Opt in only when every recurrent group implements the paired-slot
+        /// contract for one-token feedback. Speculation always uses copies.
+        pub fn new(paired_slots: bool) -> Self {
+            Self {
+                paired_slots,
+                ..Self::default()
+            }
+        }
         pub fn invalidate(&mut self) {
             self.entry = None;
         }
@@ -199,20 +215,26 @@ mod native {
             "recurrent replay requires one lane"
         );
         let lane = step.lanes[0].lane as usize;
-        let mut current = Vec::with_capacity(groups);
-        for group in 0..groups {
-            current.push(
-                cache
-                    .storage()
-                    .recurrent(RecurrentId(group), lane)?
-                    .context("missing committed decode state")?,
-            );
+        let transfers = cache.storage().has_transfers();
+        let slots = (!transfers && groups != 0 && outputs.is_none() && cache.replay().paired_slots)
+            .then(|| cache.storage().recurrent_indices(lane))
+            .transpose()?;
+        let mut current = Vec::new();
+        if slots.is_none() {
+            for group in 0..groups {
+                current.push(
+                    cache
+                        .storage()
+                        .recurrent(RecurrentId(group), lane)?
+                        .context("missing committed decode state")?,
+                );
+            }
         }
-        if cache.storage().has_transfers() {
+        if transfers {
             // Retain the cached graph: destroying it can synchronize its stream.
             // Ordinary kernels bind exact page footprints while transfer leases
             // exist; a recorded graph has only allocation-wide access metadata.
-            let inputs = bindings(cache, &sequences, capacity, hidden, parameters, current).await?;
+            let inputs = bindings(cache, &sequences, capacity, hidden, parameters, current, None).await?;
             let device = hidden.device().to_owned();
             let execution = match placement {
                 Some(placement) => Some(placement.prepare_execution(&device).await?),
@@ -253,8 +275,13 @@ mod native {
             for batch in &mut inputs.batches {
                 batch.update(&sequences).await?;
             }
-            for (dst, src) in inputs.past.iter_mut().zip(current) {
-                for (dst, src) in dst.iter_mut().zip(src) {
+            if let Some(indices) = &mut inputs.past.slots {
+                indices
+                    .set_slice(slots.as_deref().context("missing slot indices")?)
+                    .await?;
+            }
+            for (bundle, current) in inputs.past.copies.iter_mut().zip(current) {
+                for (dst, src) in bundle.iter_mut().zip(current) {
                     dst.set(&src).await?;
                 }
             }
@@ -267,7 +294,16 @@ mod native {
             // the executable. A retry refreshes *all* bindings before relaunch.
             (cache.replay().entry.take().unwrap(), false)
         } else {
-            let inputs = bindings(cache, &sequences, capacity, hidden, parameters, current).await?;
+            let inputs = bindings(
+                cache,
+                &sequences,
+                capacity,
+                hidden,
+                parameters,
+                current,
+                slots.as_deref(),
+            )
+            .await?;
             let execution = match placement {
                 Some(p) => Some(p.prepare_execution(&device).await?),
                 None => None,
@@ -302,8 +338,13 @@ mod native {
                 true,
             )
         };
-        for (id, values) in &entry.output.next {
-            cache.storage_mut().stage_recurrent(*id, lane, values).await?;
+        if slots.is_some() {
+            ensure!(entry.output.next.is_empty(), "paired replay returned copied state");
+            cache.storage_mut().stage_slots(lane);
+        } else {
+            for (id, values) in &entry.output.next {
+                cache.storage_mut().stage_recurrent(*id, lane, values).await?;
+            }
         }
         let logits = entry.output.logits.copy().await?;
         let mut taps = Vec::with_capacity(entry.output.hidden.len());
@@ -331,14 +372,20 @@ mod native {
         hidden: &Tensor,
         parameters: &[&Tensor],
         current: Vec<Vec<Tensor>>,
+        slots: Option<&[u32]>,
     ) -> Result<Bindings> {
-        let mut past = Vec::with_capacity(current.len());
+        let slots = if let Some(slots) = slots {
+            Some(TensorMut::from_slice_on(slots, &[slots.len()], &hidden.device().to_owned()).await?)
+        } else {
+            None
+        };
+        let mut copies = Vec::with_capacity(current.len());
         for src in current {
             let mut bundle = Vec::with_capacity(src.len());
             for component in src {
                 bundle.push(TensorMut::copy(&component).await?);
             }
-            past.push(bundle);
+            copies.push(bundle);
         }
         let mut bound = Vec::with_capacity(parameters.len());
         for src in parameters {
@@ -348,7 +395,7 @@ mod native {
             hidden: TensorMut::copy(hidden).await?,
             parameters: bound,
             batches: cache.storage().prepare_histories(sequences, capacity).await?,
-            past,
+            past: RecurrentInputs { copies, slots },
         })
     }
 }

@@ -20,7 +20,6 @@ use super::{
     Model,
     Norm,
     PlacedLayer,
-    RecurrentState,
     Rotary,
     WeightLayout,
 };
@@ -239,7 +238,7 @@ impl Mtp {
         }];
         let batches = cache.state.prepare_histories(&sequences, stop).await?;
         let history = Some((&mut cache.state.pools[id.pool], id.layer, &batches[id.pool]));
-        let past: [Option<RecurrentState>; 1] = [None];
+        let past = [None];
         let (output, _) = self
             .layer
             .group

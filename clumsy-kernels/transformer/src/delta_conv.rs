@@ -43,6 +43,50 @@ fn plan(args: &DeltaConv4Args, _: &(), context: &LaunchContext<'_>) -> PlanResul
 /// Launch a one-dimensional grid.
 #[clumsy_compute::kernel(launch=plan, shader_workgroup=[128,1,1])]
 pub unsafe fn clumsy_delta_conv4_bf16(a: DeltaConv4Args) {
+    unsafe { convolve(a) }
+}
+
+/// A graph binds the whole history slab once. The decoder supplies the
+/// committed row on every launch, including retries of an unpublished step.
+#[repr(C)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg)]
+pub struct DeltaConvSlotsArgs {
+    pub input: Global<BF16>,
+    pub weight: Global<f32>,
+    pub slot: Global<u32>,
+    pub history: Global<BF16, ReadWrite>,
+    pub output: Global<BF16, ReadWrite>,
+    pub channels: u32,
+    pub slots: u32,
+}
+
+#[clumsy_compute::kernel(plan)]
+fn slots_plan(args: &DeltaConvSlotsArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    LaunchPlan::linear(u64::from(args.channels), 128, 8, context)
+}
+
+/// # Safety
+/// As for `clumsy_delta_conv4_bf16` with one token, but `history` is an
+/// initialized, exclusively held slab of `slots` histories, a positive even
+/// number. `slot` points to one stable u32. Its low bit selects within a pair.
+#[clumsy_compute::kernel(launch=slots_plan)]
+pub unsafe fn clumsy_delta_conv4_slots_bf16(a: DeltaConvSlotsArgs) {
+    let current = (a.slot.get(0) % a.slots) as usize;
+    let stride = a.channels as usize * 4;
+    convolve(DeltaConv4Args {
+        input: a.input,
+        weight: a.weight,
+        past: a.history.offset_elements(current * stride).read_only(),
+        output: a.output,
+        next: a.history.offset_elements((current ^ 1) * stride),
+        tokens: 1,
+        channels: a.channels,
+        has_past: 1,
+    });
+}
+
+#[inline(always)]
+unsafe fn convolve(a: DeltaConv4Args) {
     let n = a.tokens as usize;
     let width = a.channels as usize;
     let mut i = execution::global_id_x();

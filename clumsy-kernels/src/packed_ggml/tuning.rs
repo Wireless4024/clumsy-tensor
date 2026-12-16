@@ -226,12 +226,49 @@ struct Preferred {
 }
 
 /// A single activation's pack, not a lookup by device address. The caller
-/// keeps the input immutable and uses one stream and capture scope. A new
-/// group starts empty even if the allocator recycles an earlier address.
+/// keeps the input immutable and uses one stream and capture scope. A group
+/// starts empty or owns a pack produced alongside its normalized row.
 #[derive(Default)]
 pub struct VectorPack {
     scratch: OnceCell<Scratch>,
     ready: Cell<bool>,
+}
+
+impl VectorPack {
+    /// Produce the dense row and its vector pack together, if supported.
+    /// # Safety
+    /// Use the reduction module on the activation's stream. The input,
+    /// weight and dense output meet `clumsy_rmsnorm_bf16_q8_1`'s contract.
+    /// Share the result only with projections of this exact dense output.
+    pub unsafe fn from_rms(
+        runtime: &mut ModuleRuntime<'_>,
+        mut args: crate::reduce::rms_vector::RmsVectorArgs,
+    ) -> Result<Option<Self>> {
+        use crate::reduce::rms_vector::clumsy_rmsnorm_bf16_q8_1;
+        use clumsy_compute::nn::quantized::ggml::OperandLayout;
+        let crate::Probe::Eligible((entry, LaunchDecision::Run(_))) =
+            runtime.probe(&clumsy_rmsnorm_bf16_q8_1::TYPED, &args, &())?
+        else {
+            return Ok(None);
+        };
+        let bytes = OperandLayout::Vector
+            .bytes(1, args.cols as usize, 1)
+            .ok_or_else(|| anyhow::anyhow!("packed RMS row size overflow"))?;
+        let Some(scratch) = runtime.scratch(bytes)? else {
+            return Ok(None);
+        };
+        {
+            let (address, _guard) = scratch.pointer(runtime)?;
+            args.packed = Global::new_mut(address as *mut u8);
+            // SAFETY: the caller guards the row operands. This fresh aligned
+            // scratch covers the complete padded pack on that same stream.
+            unsafe { runtime.launch_resolved(&entry, &args, &())? };
+        }
+        Ok(Some(Self {
+            scratch: OnceCell::from(scratch),
+            ready: Cell::new(true),
+        }))
+    }
 }
 
 enum Workspace {

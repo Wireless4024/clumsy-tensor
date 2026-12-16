@@ -25,10 +25,12 @@ mod bias;
 mod delta_conv;
 mod delta_gates;
 mod delta_qkv;
+mod delta_slots;
 mod dense;
 mod fp8;
 mod gated_delta;
 mod quantized;
+pub use quantized::ProjectionInput;
 mod rotary;
 mod triangular;
 

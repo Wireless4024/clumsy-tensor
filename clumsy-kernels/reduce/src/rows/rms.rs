@@ -24,7 +24,7 @@ pub(crate) fn rms_workgroup<T>(cols: u64) -> bool {
 }
 
 #[inline(always)]
-fn width(rows: u64, cols: u64) -> usize {
+pub(crate) fn width(rows: u64, cols: u64) -> usize {
     let inputs = (cols / 4).clamp(1, 512);
     let outputs = rows.clamp(1, 512);
     let x = 1usize << (63 - inputs.leading_zeros());
