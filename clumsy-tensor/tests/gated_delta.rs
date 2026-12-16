@@ -275,6 +275,92 @@ async fn cpu_keeps_eager_normalization() -> Result<()> {
     Ok(())
 }
 
+async fn check_delta_gates(device: &Device) -> Result<()> {
+    use clumsy_tensor::DType;
+
+    let threshold = Tensor::from_slice_on(&[20f32], &[], device).await?;
+    for (n, h) in [(1, 48), (7, 5), (512, 48), (2049, 65)] {
+        // Offset views, an uneven last workgroup and repeated per-head parameters.
+        let projection = async |seed| -> Result<Tensor> {
+            let mut values: Vec<_> = samples(n * h + 1, seed)
+                .into_iter()
+                .map(|x| BF16::from_f32(x * 8.))
+                .collect();
+            // Exercise both sides of the threshold and overflow in the unselected exp.
+            values[1..6].copy_from_slice(&[-100., 19., 20., 21., 100.].map(BF16::from_f32));
+            Tensor::from_slice_on(&values, &[values.len()], device)
+                .await?
+                .narrow(0, 1, n * h)?
+                .reshape(&[n, h])
+        };
+        let a = projection(11).await?;
+        let b = projection(12).await?;
+        let mut bias = samples(h + 1, 13);
+        bias[3] = 0.;
+        let bias = Tensor::from_slice_on(&bias, &[h + 1], device).await?.narrow(0, 1, h)?;
+        let rate = Tensor::from_slice_on(&samples(h + 1, 14), &[h + 1], device)
+            .await?
+            .narrow(0, 1, h)?;
+        let beta = b.sigmoid().await?;
+        let x = a
+            .to_dtype(DType::F32)
+            .await?
+            .add(&bias.to_dtype(DType::BF16).await?.to_dtype(DType::F32).await?)
+            .await?;
+        let softplus = x
+            .gt(&threshold)
+            .await?
+            .where_cond(&x, &x.exp().await?.log1p().await?)
+            .await?;
+        let g = rate.mul(&softplus).await?;
+        let (actual_g, actual_beta) = a.try_delta_gates(&b, &bias, &rate).await?.expect("eligible gates");
+        for t in [&actual_g, &actual_beta] {
+            assert!(t.layout().dims().eq([n, h]) && t.layout().is_contiguous());
+        }
+        let actual_g = actual_g.to_device(&Device::Cpu).await?;
+        let g = g.to_device(&Device::Cpu).await?;
+        same_bits(&actual_g.as_slice::<f32>()?, &g.as_slice::<f32>()?);
+        let actual = actual_beta.to_device(&Device::Cpu).await?;
+        let expected = beta.to_device(&Device::Cpu).await?;
+        for (i, (x, y)) in actual
+            .as_slice::<BF16>()?
+            .iter()
+            .zip(expected.as_slice::<BF16>()?.iter())
+            .enumerate()
+        {
+            assert_eq!(x.to_bits(), y.to_bits(), "beta element {i}");
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn cpu_delta_gates_match_eager() -> Result<()> {
+    check_delta_gates(&Device::Cpu).await?;
+    let x = Tensor::from_slice(&[BF16::from_f32(1.); 4], &[2, 2])?;
+    let w = Tensor::from_slice(&[1f32; 2], &[2])?;
+    assert!(x.try_delta_gates(&x.with_grad()?, &w, &w).await?.is_none());
+    assert!(x.try_delta_gates(&x, &w, &w.with_grad()?).await?.is_none());
+    assert!(x.try_delta_gates(&x.transpose(0, 1)?, &w, &w).await?.is_none());
+    assert!(x.try_delta_gates(&x, &w.narrow(0, 0, 1)?, &w).await?.is_none());
+    clumsy_tensor::capture::with_capture(async {
+        clumsy_tensor::capture::input("a", &x)?;
+        assert!(x.try_delta_gates(&x, &w, &w).await?.is_none());
+        Ok(x.clone())
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "set CLUMSY_DEVICE and supply transformer, data, unary, binary and ternary images"]
+async fn native_delta_gates_match_eager() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(!matches!(device, Device::Cpu));
+    check_delta_gates(&device).await
+}
+
 async fn check_gated_norm(device: &Device) -> Result<()> {
     use clumsy_tensor::{
         DType,

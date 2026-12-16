@@ -217,8 +217,13 @@ accumulating in F32. Tracked inputs, speculative blocks that retain each
 prefix, other kernel widths or weight types, and missing native entries
 use the ordinary convolution path.
 
-On those same backends, 128-wide BF16 DeltaNet output heads with F32 weights
-can combine RMS normalization, scaling and the SiLU gate in one operation.
+On those same backends, `Tensor::try_delta_gates` can prepare both recurrent
+gates from untracked BF16 projections and F32 per-head parameters. The bias
+rounds through BF16; the signed rate stays in F32. Other inputs use the
+ordinary sigmoid and thresholded softplus operations.
+
+For 128-wide BF16 DeltaNet output heads with F32 weights, the model can
+combine RMS normalization, scaling and the SiLU gate in one operation.
 The normalized values and affine product still round to BF16 before gating.
 Tracked inputs use the original differentiable operations.
 

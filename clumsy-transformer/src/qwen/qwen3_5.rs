@@ -2069,6 +2069,43 @@ impl Delta {
             .await?,
         })
     }
+    async fn gates(&self, a: &Tensor, b: &Tensor) -> Result<(Tensor, Tensor)> {
+        let decay = self.decay.acquire().await?;
+        let rate = if self.log_decay {
+            decay
+                .to_dtype(DType::BF16)
+                .await?
+                .to_dtype(DType::F32)
+                .await?
+                .exp()
+                .await?
+                .neg()
+                .await?
+        } else {
+            decay.to_dtype(DType::F32).await?
+        };
+        let dt_bias = self.dt_bias.acquire().await?;
+        let gates = if let Some(gates) = a.try_delta_gates(b, &dt_bias, &rate).await? {
+            gates
+        } else {
+            let beta = b.sigmoid().await?;
+            let softplus_input = a
+                .to_dtype(DType::F32)
+                .await?
+                .add(&dt_bias.to_dtype(DType::BF16).await?.to_dtype(DType::F32).await?)
+                .await?;
+            let threshold = Tensor::from_slice_on(&[20f32], &[], &a.device().to_owned()).await?;
+            let softplus = softplus_input
+                .gt(&threshold)
+                .await?
+                .where_cond(&softplus_input, &softplus_input.exp().await?.log1p().await?)
+                .await?;
+            (rate.mul(&softplus).await?, beta)
+        };
+        dt_bias.finish().await?;
+        decay.finish().await?;
+        Ok(gates)
+    }
     async fn forward(
         &self,
         input: &Tensor,
@@ -2185,36 +2222,9 @@ impl Delta {
             .contiguous()
             .await?
             .reshape(&[1, n, vh, vd])?;
-        let beta = b.sigmoid().await?.reshape(&[1, n, vh])?;
-        let dt_bias = self.dt_bias.acquire().await?;
-        let softplus_input = a
-            .to_dtype(DType::F32)
-            .await?
-            .add(&dt_bias.to_dtype(DType::BF16).await?.to_dtype(DType::F32).await?)
-            .await?;
-        dt_bias.finish().await?;
-        let threshold = Tensor::from_slice_on(&[20f32], &[], &input.device().to_owned()).await?;
-        let softplus = softplus_input
-            .gt(&threshold)
-            .await?
-            .where_cond(&softplus_input, &softplus_input.exp().await?.log1p().await?)
-            .await?;
-        let decay = self.decay.acquire().await?;
-        let rate = if self.log_decay {
-            decay
-                .to_dtype(DType::BF16)
-                .await?
-                .to_dtype(DType::F32)
-                .await?
-                .exp()
-                .await?
-                .neg()
-                .await?
-        } else {
-            decay.to_dtype(DType::F32).await?
-        };
-        let g = rate.mul(&softplus).await?.reshape(&[1, n, vh])?;
-        decay.finish().await?;
+        let (g, beta) = self.gates(&a, &b).await?;
+        let g = g.reshape(&[1, n, vh])?;
+        let beta = beta.reshape(&[1, n, vh])?;
         let mut cores = Vec::new();
         let mut states = Vec::new();
         let mut offset = 0;
