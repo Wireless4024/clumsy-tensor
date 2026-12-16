@@ -85,6 +85,8 @@ impl Tensor {
     /// full sums, batched F32/F64 columns and F32 rows use specialized schedules.
     /// Decimal128/512 use 57/288-digit half-even accumulators and round to 28/144 digits.
     /// Empty sums produce positive zero; no numerical-zero shortcut is taken.
+    /// On shader devices, nonempty F32 reductions that keep multiple outputs
+    /// use an uploaded stride table and require untracked inputs.
     pub async fn sum_to_shape(&self, dims: impl crate::Axes) -> Result<Self> {
         let attempt = self.sum_to_shape_on_owner(dims).await;
         crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
@@ -249,24 +251,44 @@ pub(crate) async fn divide_mean(sum: Tensor, count: usize) -> Result<Tensor> {
     }
 }
 
-/// An F32 sum on a dynamic device. A reduction over no elements fills its
-/// outputs with positive zero, as every owner does. Otherwise it is the sum of
-/// every element, through the full sum's entry whose packet carries its axes;
-/// a reduction that keeps an axis and a layout that fits no such packet have
-/// no launch there. The first pass writes one partial for each part and a
-/// second folds them; a small sum is one pass. Each future owns its source's
-/// read grant while the device prepares and submits.
+/// Indexed sums retain the logical order of `PreparedReduce`. A full sum
+/// instead carries its axes inline and folds the partials of a large input
+/// in a second launch.
 #[cfg(feature = "dynamic")]
-#[allow(clippy::await_holding_refcell_ref)]
 async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &PreparedReduce) -> Result<Allocation> {
+    use crate::execution::dynamic::unsupported;
+
+    let output = prepared.output_layout();
     if prepared.reduced_len() == 0 {
-        return crate::data::filled_dynamic(device, prepared.output_layout(), 0f32).await;
+        return crate::data::filled_dynamic(device, output, 0f32).await;
+    }
+    if output.numel() != 1 {
+        if crate::autograd::recording() && source.requires_grad() {
+            return Err(unsupported(device, "axis sum of a tracked input"));
+        }
+        let axes = prepared.metadata();
+        if source.numel() > i32::MAX as usize
+            || size_of_val(axes) > i32::MAX as usize
+            || axes.iter().any(|&word| word > u32::MAX as u64)
+        {
+            return Err(unsupported(device, "axis sum outside shader index limits"));
+        }
+        // SAFETY: PreparedReduce derives the ranks, extents and strides from
+        // this validated source. Each retained coordinate owns one output.
+        return unsafe {
+            family::launch_dense(
+                family::Family::Reduce,
+                source,
+                output,
+                axes,
+                <f32 as ReduceKernel>::KERNEL,
+                "sum_to_shape",
+                |input, out, axes| prepared.bind(input, out).with_metadata(axes),
+            )
+            .await
+        };
     }
     let entry = <f32 as ReduceKernel>::FULL_SUM_INLINE;
-    let unsupported = |operation| clumsy_kernels::backend::UnsupportedOperation {
-        backend: device.erased().backend(),
-        operation,
-    };
     // The shader fixes the workgroup size; the sum packet can use a smaller prefix.
     let shaders =
         clumsy_kernels::catalogue::with_variant(&clumsy_kernels::REDUCE, device.erased().backend(), |_, variant| {
@@ -275,61 +297,47 @@ async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &
     let workgroup_size = shaders
         .and_then(|shaders| shaders.entries.iter().find(|shader| shader.name == entry.name()))
         .map(|shader| shader.workgroup)
-        .ok_or_else(|| unsupported("sum without a published shader entry"))?;
-    let plan = prepared.full_sum_inline_plan(workgroup_size).ok_or_else(|| {
-        unsupported("sum that keeps an axis, or of a layout past six axes, 32-bit extents and strides or 2^31 elements")
-    })?;
-    let owner = crate::Device::Dynamic(device.clone());
-    let value = |dims: &[usize]| -> Result<crate::ValueSpec> {
-        Ok(crate::ValueSpec {
-            layout: crate::DynLayout::contiguous(dims).map_err(TensorError::from)?,
-            offset: 0,
-            format: crate::StorageFormat::Dense(DType::F32),
-            dtype: DType::F32,
-            owner: owner.clone(),
-        })
-    };
-    let kernel = crate::operation::kernel::Kernel::new(&owner, &clumsy_kernels::REDUCE, &entry);
-    let sum = value(&prepared.output_layout().dims().collect::<Vec<_>>())?;
-    let one = |mut outputs: Vec<Allocation>| {
-        outputs
-            .pop()
-            .ok_or_else(|| anyhow::anyhow!("a full sum launch returns its one output"))
-    };
+        .ok_or_else(|| unsupported(device, "sum without a published shader entry"))?;
+    let plan = prepared
+        .full_sum_inline_plan(workgroup_size)
+        .ok_or_else(|| unsupported(device, "full sum outside inline shader index limits"))?;
     let first = if plan.partials() == 0 {
-        sum.clone()
+        output.clone()
     } else {
-        value(&[plan.partials()])?
+        crate::DynLayout::contiguous(&[plan.partials()])?
     };
-    let read = source.storage().read()?;
-    // SAFETY: the read grant is held and the output is fresh; the plan describes
-    // the source's validated layout, and the pass writes every output slot.
-    let written = one(unsafe {
-        kernel
-            .built_in_fresh(
-                device,
-                &[source],
-                &[&read],
-                std::slice::from_ref(&first),
-                |inputs, outputs, _| Ok(plan.first(inputs[0].dense::<f32>()?, outputs[0].dense::<f32>()?)),
-            )
-            .await?
-    })?;
-    drop(read);
+    // SAFETY: the plan describes this source and writes either the complete
+    // result or one value for each part of the first pass.
+    let written = unsafe {
+        family::launch_dense(
+            family::Family::Reduce,
+            source,
+            &first,
+            &[],
+            entry,
+            "sum_all",
+            |input, out, _| plan.first(input, out),
+        )
+        .await?
+    };
     if plan.partials() == 0 {
         return Ok(written);
     }
     // SAFETY: the first pass initialized every partial.
-    let partials = Tensor::from_storage(unsafe { Storage::initialized(DType::F32, written) }, first.layout, 0)?;
-    let read = partials.storage().read()?;
-    // SAFETY: as above, over the partials the first pass wrote.
-    one(unsafe {
-        kernel
-            .built_in_fresh(device, &[&partials], &[&read], &[sum], |inputs, outputs, _| {
-                Ok(plan.second(inputs[0].dense::<f32>()?, outputs[0].dense::<f32>()?))
-            })
-            .await?
-    })
+    let partials = Tensor::from_storage(unsafe { Storage::initialized(DType::F32, written) }, first, 0)?;
+    // SAFETY: the second pass folds exactly those partials into one value.
+    unsafe {
+        family::launch_dense(
+            family::Family::Reduce,
+            &partials,
+            output,
+            &[],
+            entry,
+            "sum_all",
+            |input, out, _| plan.second(input, out),
+        )
+        .await
+    }
 }
 
 fn execute<T: TensorElement + ReduceKernel>(
@@ -597,6 +605,8 @@ impl Tensor {
     }
     /// Softmax along `dim`, preserving the shape. Non-last axes use a packed row
     /// kernel followed by a view restoring axis order; the result may be strided.
+    /// Shader execution supports untracked F32 inputs whose rows can be packed
+    /// on the device and whose selected workgroup fits the adapter.
     pub async fn softmax(&self, dim: impl crate::Dim) -> Result<Self> {
         let dim = dim.to_index(self.layout(), "softmax")?;
         self.movedim(dim, crate::D::Minus1)?
@@ -621,6 +631,28 @@ impl Tensor {
         .await
     }
     async fn softmax_rows_on_owner(&self) -> Result<Self> {
+        if !matches!(self.dtype(), DType::BF16 | DType::DECIMAL128 | DType::DECIMAL512) {
+            require_float(self, "softmax_last_dim")?;
+        }
+        if self.layout().rank() == 0 {
+            return Err(TensorError::Layout(LayoutError::RankMismatch).into());
+        }
+        // Check the original operand before packing rows or widening BF16.
+        #[cfg(feature = "dynamic")]
+        if let crate::DeviceRef::Dynamic(device) = self.device() {
+            if crate::autograd::recording() && self.requires_grad() {
+                return Err(crate::execution::dynamic::unsupported(
+                    device,
+                    "softmax of a tracked input",
+                ));
+            }
+            if self.dtype() != DType::F32 || self.numel() > i32::MAX as usize {
+                return Err(crate::execution::dynamic::unsupported(
+                    device,
+                    "shader softmax requires F32 and fewer than 2^31 values",
+                ));
+            }
+        }
         if self.dtype() == DType::BF16 {
             let source = self.contiguous().await?;
             return crate::capture::opaque(
@@ -639,12 +671,6 @@ impl Tensor {
             )
             .await;
         }
-        if !matches!(self.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
-            require_float(self, "softmax_last_dim")?;
-        }
-        if self.layout().rank() == 0 {
-            return Err(TensorError::Layout(LayoutError::RankMismatch).into());
-        }
         family::track_values(&[self], "softmax_last_dim")?;
         let source = self.contiguous().await?;
         let (rows, cols) = rows_and_cols(&source);
@@ -652,8 +678,8 @@ impl Tensor {
             decimal_softmax(&source, rows, cols).await?
         } else {
             match self.dtype() {
-                DType::F32 => real_softmax::<f32>(&source, rows, cols)?,
-                DType::F64 => real_softmax::<f64>(&source, rows, cols)?,
+                DType::F32 => real_softmax::<f32>(&source, rows, cols).await?,
+                DType::F64 => real_softmax::<f64>(&source, rows, cols).await?,
                 _ => unreachable!(),
             }
         };
@@ -826,22 +852,26 @@ fn launch_extreme<T: TensorElement + ExtremeKernel>(
         },
     )
 }
-fn real_softmax<T: TensorElement + RowKernel>(source: &Tensor, rows: usize, cols: usize) -> Result<Tensor> {
-    let bytes = output_bytes(source.numel(), size_of::<T>())?;
-    let allocation = family::launch(
-        family::Family::Reduce,
-        &[source],
-        bytes,
-        &[],
-        T::softmax(cols),
-        "softmax_last_dim",
-        |p, output, _| RowArgs {
-            source: Global::new(p[0] as *const T),
-            output: Global::new_mut(output as *mut T),
-            rows: rows as u64,
-            cols: cols as u64,
-        },
-    )?;
+async fn real_softmax<T: TensorElement + RowKernel>(source: &Tensor, rows: usize, cols: usize) -> Result<Tensor> {
+    // SAFETY: the caller packed rows*cols contiguous values of T. The selected
+    // specialization covers this width and writes the same number of values.
+    let allocation = unsafe {
+        family::launch_dense(
+            family::Family::Reduce,
+            source,
+            source.layout(),
+            &[],
+            T::softmax(cols),
+            "softmax_last_dim",
+            |input, output, _| RowArgs {
+                source: Global::new(input),
+                output: Global::new_mut(output),
+                rows: rows as u64,
+                cols: cols as u64,
+            },
+        )
+        .await?
+    };
     // SAFETY: the row kernel fills this fresh allocation with rows*cols values of T.
     Tensor::from_storage(
         unsafe { Storage::initialized(T::DTYPE, allocation) },

@@ -1389,19 +1389,35 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
         .await?
         .view(DynLayout::strided(&[2; 7], &[8192, 2048, 512, 128, 32, 8, 2])?, 0)?;
     for error in [
-        // The binary module publishes no entry for this operation.
-        dense.maximum(&dense).await.unwrap_err(),
-        // A dynamic device's packet cannot name axes in host memory.
+        // Pointwise entries still require inline traversal metadata.
         wide.apply(Neg).await.unwrap_err(),
         wide.add(&wide).await.unwrap_err(),
-        // The reduce module publishes the sum of every element only, and
-        // that entry's packet holds six axes.
-        dense.sum(1).await.unwrap_err(),
+        wide.maximum(&wide).await.unwrap_err(),
+        // Full sums still carry at most six axes inline. Tensor doesn't
+        // dispatch F64 softmax even on adapters with optional F64 support.
         stepped.sum_all().await.unwrap_err(),
-        // No module publishes an entry of this dtype.
-        TensorMut::full(1f64, &[4], &owner).await.map(drop).unwrap_err(),
+        Tensor::from_slice_on(&[BF16::from_f32(1.); 4], &[4], &owner)
+            .await?
+            .softmax_last_dim()
+            .await
+            .unwrap_err(),
+        Tensor::from_slice_on(&[1f64; 4], &[4], &owner)
+            .await?
+            .softmax_last_dim()
+            .await
+            .unwrap_err(),
     ] {
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    }
+    // A compiled forward alone does not admit a tracked input, even with
+    // implicit transfers enabled.
+    {
+        let tracked = dense.with_grad()?;
+        let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
+        for error in [tracked.sum(1).await.unwrap_err(), tracked.softmax(0).await.unwrap_err()] {
+            assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+            assert!(format!("{error:#}").contains("tracked input"), "{error:#}");
+        }
     }
     // Tensor refuses a tracked input for want of a backward entry; the
     // error's type depends on the build's native features.
@@ -1902,11 +1918,112 @@ async fn wgpu_narrow_float_arithmetic_rounds_as_the_cpu_does() -> Result<()> {
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_sums_retained_axes_using_the_sources_strides() -> Result<()> {
+    let owner = device()?;
+    // Small integers keep every partial exact regardless of the reduction tree.
+    let data: Vec<_> = (0..10_930).map(|i| (i % 31) as f32 - 15.).collect();
+    let host = Tensor::from_slice(&data, &[data.len()])?;
+    let moved = host.to_device(&owner).await?;
+    for (dims, strides, axes) in [
+        (&[9usize, 5, 8][..], &[40usize, 8, 1][..], &[0usize, 2][..]),
+        (&[5, 9, 8], &[0, 1, 13], &[1][..]),
+        (&[2; 7], &[8192, 2048, 512, 128, 32, 8, 2], &[0, 3, 5][..]),
+        // More retained rows than the capped grid can cover in one pass.
+        (&[65_539, 3], &[0, 2], &[1][..]),
+    ] {
+        let layout = DynLayout::strided(dims, strides)?;
+        let cpu = host.view(layout.clone(), 3)?;
+        let gpu = moved.view(layout, 3)?;
+        let expected = cpu.sum(axes).await?;
+        let actual = gpu.sum(axes).await?;
+        assert!(actual.device().same_device(&owner.as_ref()));
+        assert_eq!(actual.shape(), expected.shape());
+        assert_eq!(f32_values(&actual).await?, &*expected.as_slice::<f32>()?, "{dims:?}");
+    }
+    let grid = moved.view(DynLayout::strided(&[3, 5], &[23, 2])?, 1)?;
+    let kept = grid.sum_keepdim(0).await?;
+    assert_eq!(kept.shape(), [1, 5]);
+    let reduced = grid.sum_to_shape(&[5]).await?;
+    assert_eq!(reduced.shape(), [5]);
+    assert_eq!(f32_values(&kept).await?, f32_values(&reduced).await?);
+    let mean = grid.mean(0).await?;
+    assert!(mean.device().same_device(&owner.as_ref()));
+    for (actual, sum) in f32_values(&mean).await?.into_iter().zip(f32_values(&kept).await?) {
+        assert!(ulps(actual, sum / 3.) <= 1);
+    }
+    assert_eq!(f32_values(&moved).await?, data);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_softmax_uses_packed_rows_and_restores_axis_order() -> Result<()> {
+    let owner = device()?;
+    // Exercise persistent, register and streaming entries with a nonzero
+    // source origin and a trailing partial group of rows.
+    for cols in [1, 3, 113, 129, 2048, 2065, 9217] {
+        let data: Vec<_> = (0..11 * cols + 2).map(|i| (i * 17 % 97) as f32 / 6. - 8.).collect();
+        let backing = Tensor::from_slice_on(&data, &[data.len()], &owner).await?;
+        let input = backing.view(DynLayout::contiguous(&[11, cols])?, 1)?;
+        let result = input.softmax_last_dim().await?;
+        assert!(result.device().same_device(&owner.as_ref()));
+        assert_eq!(result.shape(), [11, cols]);
+        let actual = f32_values(&result).await?;
+        for (row, values) in data[1..=11 * cols].chunks_exact(cols).enumerate() {
+            let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+            let sum: f64 = values.iter().map(|&x| (x as f64 - max).exp()).sum();
+            for (col, &x) in values.iter().enumerate() {
+                let expected = (x as f64 - max).exp() / sum;
+                let value = actual[row * cols + col] as f64;
+                assert!(
+                    (value - expected).abs() <= 1e-7 + 1e-5 * expected,
+                    "{cols} [{row},{col}]: {value} vs {expected}"
+                );
+            }
+        }
+    }
+    let host = Tensor::from_slice(&[3f32, 5., -2., 2., -5., 1.], &[2, 3])?;
+    let result = host.to_device(&owner).await?.softmax(0).await?;
+    assert!(result.device().same_device(&owner.as_ref()));
+    assert_eq!(result.shape(), [2, 3]);
+    let expected = host.softmax(0).await?.contiguous().await?;
+    for (value, &expected) in f32_values(&result.contiguous().await?)
+        .await?
+        .into_iter()
+        .zip(expected.as_slice::<f32>()?.iter())
+    {
+        assert!((value - expected).abs() <= 1e-7 + 1e-5 * expected);
+    }
+    for shape in [[0, 3], [2, 0]] {
+        let empty = Tensor::from_slice_on::<f32>(&[], &shape, &owner)
+            .await?
+            .softmax_last_dim()
+            .await?;
+        assert!(empty.device().same_device(&owner.as_ref()));
+        assert_eq!(empty.shape(), shape);
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_sums_every_element_of_dense_and_strided_layouts() -> Result<()> {
     let owner = device()?;
     if let Device::Dynamic(value) = &owner {
+        use sha2::{
+            Digest,
+            Sha256,
+        };
+        let shaders =
+            clumsy_kernels::catalogue::with_variant(&clumsy_kernels::REDUCE, value.erased().backend(), |_, variant| {
+                variant.and_then(clumsy_kernels::Variant::shaders)
+            })
+            .expect("embedded reduce shaders");
         let features = clumsy_wgpu_backend::device_features(value.erased()).expect("selected WGPU owner");
-        eprintln!("WGPU_SUM features={features:?}");
+        eprintln!(
+            "WGPU_SUM features={features:?} reduce_spirv_sha256={:02x?}",
+            &Sha256::digest(shaders.spirv)[..]
+        );
     }
     // Small integers in a zero-sum cycle: their partial sums stay far below
     // 2^24 in the entry's order and in the loop's below, so both are exact.
@@ -1965,8 +2082,7 @@ async fn wgpu_sums_every_element_of_dense_and_strided_layouts() -> Result<()> {
 async fn wgpu_sums_of_no_elements_are_positive_zero() -> Result<()> {
     let owner = device()?;
     let empty = Tensor::from_slice_on::<f32>(&[], &[0, 3], &owner).await?;
-    // Every output a reduction over no elements has is positive zero, also
-    // where it keeps an axis that a sum of elements could not keep here.
+    // Every output a reduction over no elements has is positive zero.
     for (sum, dims, len) in [
         (empty.sum_all().await?, &[][..], 1),
         (empty.sum_keepdim([0usize, 1]).await?, &[1, 1][..], 1),

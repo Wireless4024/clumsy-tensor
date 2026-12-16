@@ -23,6 +23,8 @@ use clumsy_kernels_reduce::{
         ExtremeWidth,
         FullSumArgs,
         ReduceKernel,
+        RowArgs,
+        RowKernel,
         ScanArgs,
     },
     scan::{
@@ -58,6 +60,40 @@ fn resources() -> KernelResources {
         static_shared_bytes: 0,
         local_bytes: 0,
         max_dynamic_shared_bytes: 98304,
+    }
+}
+
+#[test]
+fn shader_row_admission_counts_invocations_without_reading_pointers() {
+    let mut sum = PreparedReduce::new(&DynLayout::contiguous(&[9, 5, 8]).unwrap(), &[1, 5, 1])
+        .unwrap()
+        .bind::<f32>(core::ptr::null(), core::ptr::null_mut())
+        .with_metadata(core::ptr::null());
+    let admit = f32::KERNEL.admission().unwrap();
+    assert_eq!(admit(&sum), Ok(5 * 32));
+    sum.kept_rank = sum.rank + 1;
+    assert!(admit(&sum).is_err());
+
+    let packet = |cols| RowArgs::<f32> {
+        source: Global::new(core::ptr::null()),
+        output: Global::new_mut(core::ptr::null_mut()),
+        rows: 17,
+        cols,
+    };
+    // With two rows per logical group through width 128, then one.
+    for (cols, work) in [
+        (0, 0),
+        (8, 128),
+        (113, 3 * 128),
+        (129, 5 * 128),
+        (2049, 17 * 1024),
+        (9217, 17 * 1024),
+    ] {
+        let admit = f32::softmax(cols).admission().unwrap();
+        assert_eq!(admit(&packet(cols as u64)), Ok(work), "cols={cols}");
+    }
+    for cols in [128, 3072] {
+        assert!(f32::softmax(cols).admission().unwrap()(&packet(cols as u64 + 1)).is_err());
     }
 }
 

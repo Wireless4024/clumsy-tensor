@@ -47,12 +47,13 @@ See [dynamic backends](../docs/src/backends/dynamic.md) and
 [device selection](../docs/src/getting-started/devices.md).
 
 The optional `wgpu` feature includes `dynamic` and links the separate
-`clumsy-wgpu-backend` provider. Select `CLUMSY_DEVICE='wgpu(adapter=0)'` for native
-Vulkan, or Metal on an Apple platform without MoltenVK, execution of the unary, binary, selection, fused
-multiply-add, cast, fill, copy, full-sum and BF16 matrix-product operations the provider publishes and of its embedded family entries as kernel
-launches. An external application can instead enable only `dynamic` and anchor
-the provider itself. See [WGPU](../docs/src/backends/wgpu.md) for the supported
-slice, exact-byte transfers and runnable example.
+`clumsy-wgpu-backend` provider. Select `CLUMSY_DEVICE='wgpu(adapter=0)'` for
+native Vulkan, or Metal on an Apple platform without MoltenVK. For example,
+untracked F32 inputs can run `softmax`, `sum` and `mean` along a selected axis
+without automatic transfers to the CPU. Check the [Tensor capability table](../docs/src/features/clumsy-tensor.md#reductions-and-normalization)
+and [WGPU guide](../docs/src/backends/wgpu.md) for limits, exact-byte transfers
+and a runnable example. An external application can instead enable only
+`dynamic` and anchor the provider itself.
 
 Use `clumsy_tensor::block_on(async { ... })` at a synchronous application
 boundary. It runs the owned local runtime and returns the future's output

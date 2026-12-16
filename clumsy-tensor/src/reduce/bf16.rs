@@ -110,7 +110,10 @@ pub(crate) async fn bf16_softmax_rows(source: &Tensor) -> Result<Tensor> {
     let gradient = family::bf16_gradient(&[source], "BF16 softmax")?;
     let (rows, cols) = rows_and_cols(source);
     let wide = crate::no_grad(source.to_dtype(DType::F32)).await?;
-    let output = real_softmax::<f32>(&wide, rows, cols)?.to_dtype(DType::BF16).await?;
+    let output = real_softmax::<f32>(&wide, rows, cols)
+        .await?
+        .to_dtype(DType::BF16)
+        .await?;
     if crate::autograd::recording() && source.requires_grad() {
         record_single(output, [source.clone()], Bf16Softmax, gradient)
     } else {

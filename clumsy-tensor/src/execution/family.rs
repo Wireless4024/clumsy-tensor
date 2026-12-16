@@ -24,7 +24,7 @@ pub(crate) enum Family {
     Indexing,
     Conv,
 }
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))]
 impl Family {
     fn module(self) -> &'static clumsy_kernels::Module {
         match self {
@@ -169,6 +169,81 @@ pub(crate) async fn prepare_entries<A>(
     }
     Ok(Some(prepared))
 }
+
+/// One dense source (possibly strided) and a fresh contiguous result of the
+/// same type. `bind` sees logical origins, not allocation bases. It must be
+/// pure: a provider can inspect the packet before metadata moves to it.
+///
+/// # Safety
+/// The caller selects an entry for `T`, checks the source layout, metadata
+/// and output shape against its contract, and binds the same packet on all
+/// owners. The entry must initialize the entire result without reading it.
+/// Capture and gradient admission belong to the enclosing Tensor operation.
+#[allow(clippy::await_holding_refcell_ref)] // Keep both read grants through preparation and submission.
+pub(crate) async unsafe fn launch_dense<T: crate::TensorElement, A>(
+    family: Family,
+    source: &Tensor,
+    output: &crate::DynLayout,
+    metadata: &[u64],
+    entry: TypedKernel<A>,
+    operation: &'static str,
+    bind: impl Fn(*const T, *mut T, *const u64) -> A,
+) -> Result<Allocation> {
+    let bytes = output_bytes(output.numel(), size_of::<T>())?;
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = source.device() {
+        use crate::operation::kernel::{
+            Input,
+            Kernel,
+            Output,
+            Scratch,
+        };
+
+        let owner = source.device().to_owned();
+        let destination = crate::ValueSpec {
+            layout: output.clone(),
+            offset: 0,
+            dtype: T::DTYPE,
+            format: crate::StorageFormat::Dense(T::DTYPE),
+            owner: owner.clone(),
+        };
+        let kernel = Kernel::new(&owner, family.module(), &entry);
+        let packet = |inputs: &[Input<'_>], outputs: &[Output<'_>], _: &[Scratch]| {
+            let axes = match inputs.get(1) {
+                Some(input) => input.dense::<u64>()?,
+                None => core::ptr::null(),
+            };
+            Ok(bind(inputs[0].dense::<T>()?, outputs[0].dense::<T>()?, axes))
+        };
+        let read = source.storage().read()?;
+        let table;
+        let axes;
+        let (inputs, reads): (&[&Tensor], &[&Allocation]) = if metadata.is_empty() || output.is_empty() {
+            (&[source], &[&read])
+        } else {
+            // The table is initialized input, not scratch. Reject a missing
+            // entry before uploading even this small amount of device data.
+            let shape = &[metadata.len()];
+            let host = Tensor::from_slice(metadata, shape)?;
+            kernel.offered_fresh(device, &[source, &host], core::slice::from_ref(&destination), packet)?;
+            table = Tensor::from_slice_on(metadata, shape, &owner).await?;
+            axes = table.storage().read()?;
+            (&[source, &table], &[&read, &axes])
+        };
+        // SAFETY: read and axes grant initialized access, the destination is
+        // fresh, and the caller supplies the entry's complete extent contract.
+        let mut outputs = unsafe {
+            kernel
+                .built_in_fresh(device, inputs, reads, &[destination], packet)
+                .await?
+        };
+        return outputs.pop().ok_or_else(|| anyhow::anyhow!("missing family output"));
+    }
+    launch(family, &[source], bytes, metadata, entry, operation, |p, out, axes| {
+        bind(p[0] as *const T, out as *mut T, axes as *const u64)
+    })
+}
+
 /// `bind` receives the inputs' element addresses (start offsets applied), the
 /// output address and the uploaded metadata address; `metadata` is uploaded when
 /// it is not empty.

@@ -191,13 +191,15 @@ The provider's `supports` and the entry's admission predicate are checked
 and the module loads before any fresh output is allocated; a provider may
 still decline an entry when it prepares the launch. Built-in unary operations,
 selection, fused multiply-add, casts, fills and copies launch their family's
-entries the same way, with the packet the native devices bind. The F32 sum
-of every element launches the reduce family's entry whose packet carries its
-axes inline, which is not the packet the native devices bind; an F32 sum over
-no elements fills the outputs it has with positive zero instead. For BF16 or F32,
+entries the same way, with the packet the native devices bind. Untracked F32
+softmax uses the same row entries as CPU/CUDA/HIP. An untracked F32 sum with
+multiple outputs binds its dimensions and strides as an initialized input
+on the source device, uploaded only after the provider offers the entry.
+A full F32 sum carries axes inline; an F32 sum over no elements fills the
+outputs it has with positive zero instead. For BF16 or F32,
 `rms_norm` selects the reduce family's workgroup entry for that type. Its packet
 is the native one without the bias. A unary
-operation, a selection, a fused multiply-add, a cast, that sum, that
+operation, a selection, a fused multiply-add, a cast, a sum, softmax, that
 normalization and `full`
 admit the launch before allocating the output; a copy
 into fresh storage allocates its destination first and admits each copy
@@ -288,11 +290,11 @@ Provider registration does not imply support for every Tensor operation. The
 semantic bridge exposes binary and matmul descriptions. Built-in unary
 operations, fills and copies, and a binary operation the provider does not
 declare, run through their family's kernel entries where
-the provider's module publishes them, and so does the F32 sum of every
-element, or of none through the fill, and the BF16 matrix products that a
-provider declines, against dense BF16 values or GGML weights with a decoding
-entry; the other reductions and other native-family calls
-currently return unsupported on Dynamic. What a provider declines is the CPU's
+the provider's module publishes them. The same applies to the
+[supported reductions and normalization](../features/clumsy-tensor.md#reductions-and-normalization)
+and BF16 matrix products against dense BF16 values or GGML weights with
+a decoding entry. A compiled shader alone does not admit a Tensor operation.
+What a provider declines is the CPU's
 to compute when
 [implicit transfers are permitted](../runtime/transfers.md#automatic-input-transfers),
 for the operations that page lists. Explicit

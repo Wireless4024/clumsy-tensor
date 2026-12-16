@@ -31,7 +31,7 @@ use crate::{
 
 macro_rules! entries {
     ($($symbol:ident => $ty:ty),+ $(,)?) => { paste::paste! { $(
-        #[clumsy_compute::kernel(launch = sum::plan, shader_workgroup = [32, 1, 1])]
+        #[clumsy_compute::kernel(launch = sum::plan, admit = sum::admit, shader_workgroup = [32, 1, 1])]
         /// # Safety
         /// Arguments satisfy sum::map's full extent, layout and alias contract.
         pub unsafe fn [<clumsy_sum_to_ $symbol>](args: ReduceArgs<$ty>) { sum::map(&args); }
@@ -49,7 +49,7 @@ macro_rules! entries {
         /// # Safety
         /// Arguments satisfy column_sum::map's extent, layout and participation contract.
         pub unsafe fn [<clumsy_sum_columns_ $symbol>](args: ColumnSumArgs<$ty>) { column_sum::map(&args); }
-        #[clumsy_compute::kernel(launch = rows::row_plan, shader_workgroup = [1024, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::row_plan, admit = rows::softmax::admit_stream, shader_workgroup = [1024, 1, 1])]
         /// # Safety
         /// Arguments satisfy rows::softmax's dense-row and alias contract.
         pub unsafe fn [<clumsy_softmax_ $symbol>](args: RowArgs<$ty>) { rows::softmax(&args); }
@@ -167,7 +167,7 @@ extreme_entries!(bf16, clumsy_compute::BF16, 1, 2, 4);
 impl sealed::Reduce for clumsy_compute::BF16 {}
 macro_rules! softmax_entries {
     ($symbol:ident,$ty:ty,$($log:literal),+) => {paste::paste! { $(
-        #[clumsy_compute::kernel(launch = rows::softmax::plan::<$ty,$log>, shader_workgroup = [128, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::softmax::plan::<$ty,$log>, admit = rows::softmax::admit_persistent::<$ty,$log>, shader_workgroup = [128, 1, 1])]
         /// # Safety
         /// The dense row packet and launch satisfy the persistent softmax plan.
         pub unsafe fn [<clumsy_softmax_subgroup_ $log _ $symbol>](args:RowArgs<$ty>) {
@@ -178,7 +178,7 @@ macro_rules! softmax_entries {
 }
 macro_rules! softmax_register_entries {
     ($symbol:ident,$ty:ty,$($regs:literal),+) => {paste::paste! { $(
-        #[clumsy_compute::kernel(launch = rows::softmax::register_plan::<$ty,$regs>, shader_workgroup = [1024, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::softmax::register_plan::<$ty,$regs>, admit = rows::softmax::admit_register::<$ty,$regs>, shader_workgroup = [1024, 1, 1])]
         /// # Safety
         /// The dense row packet and launch satisfy the register softmax plan.
         pub unsafe fn [<clumsy_softmax_reg_ $regs _ $symbol>](args:RowArgs<$ty>) {

@@ -487,6 +487,14 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
     falls_back!("copy", |x, _rows, _weight| x.t()?.contiguous());
     falls_back!("cat", |x, _rows, _weight| Tensor::cat(&[x, x], 0));
     falls_back!("gather_rows", |x, _rows, _weight| x.gather_rows(&[1, 0]));
+    let before = counts();
+    let refusal = moved.sum(1).await.unwrap_err();
+    assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
+    assert_eq!(
+        counts(),
+        before,
+        "a refused sum must not upload axes or allocate output"
+    );
     falls_back!("sum", |x, _rows, _weight| x.sum(1));
     falls_back!("max", |x, _rows, _weight| x.max(1));
     falls_back!("argmax", |x, _rows, _weight| x.argmax(1));

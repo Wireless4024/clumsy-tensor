@@ -127,11 +127,11 @@ hold: its column says what runs on the device, not what the last resort adds.
 
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
 | --- | --- | --- |
-| `sum_to_shape`, `mean` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | A full F32 sum |
+| `sum`, `sum_to_shape`, `mean` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions. Nonempty sums with multiple outputs require untracked inputs |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
 | `min_to_shape`, `max_to_shape` | F32, F64 | No |
 | `argmin`, `argmax` | F32, F64, BF16 | No |
-| `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | No |
+| `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | Untracked F32. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `layer_norm`, `rms_norm` | BF16, F32, F64 | RMS norm for F32 and BF16 |
 | `cumsum` | F32 | No |
 
@@ -460,7 +460,8 @@ positive zero. Broadcast reductions retain the composed rule. Tensor-bound
 clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 
-A tracked unary, matmul or RMS norm input on a WGPU device is refused.
+A tracked unary, matmul, softmax or RMS norm input on a WGPU device is
+refused, as is a nonempty sum that reduces to multiple outputs.
 `where_cond` and F32 `Fma` record there; `backward` then runs each of the
 gradient's operations on the device, within the limits the
 [WGPU page](../backends/wgpu.md) gives for that operation. No tracked input

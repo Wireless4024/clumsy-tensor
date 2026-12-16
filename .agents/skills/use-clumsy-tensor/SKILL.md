@@ -133,12 +133,13 @@ binary/matmul/custom execution do not imply every Tensor family or derivative.
 See [dynamic backends](../../../docs/src/backends/dynamic.md).
 
 Use Tensor's `wgpu` feature to link the separate WGPU provider, or retain that
-crate explicitly beside `dynamic`. Select `wgpu(adapter=N)` and verify its
-actual capability slice: native Vulkan, or Metal on an Apple platform without MoltenVK, the unary,
-binary, selection, fused multiply-add, cast, fill, copy, full-sum and BF16 matrix-product operations its guide lists and the
-embedded family entries as kernel launches. Read the [WGPU guide](../../../docs/src/backends/wgpu.md)
-before extending it; preserve the generic Tensor resource boundary and regenerate
-shaders through the existing LLVM artifact owner. For shared-machine development
+crate explicitly beside `dynamic`. Select `wgpu(adapter=N)` and check the
+[Tensor capability tables](../../../docs/src/features/clumsy-tensor.md) and
+[WGPU guide](../../../docs/src/backends/wgpu.md) for dtype, layout and tracking
+limits. To verify native Tensor execution, disable automatic transfers with
+`CLUMSY_AUTO_TRANSFER=0`. An embedded shader alone does not establish support.
+Preserve the generic Tensor resource boundary and regenerate changed shaders
+through the existing LLVM artifact owner. For shared-machine development
 checks, coordinate the same physical GPU with an explicit shared lock path when
 WGPU and CUDA/HIP indices differ; follow the canonical
 [development coordination guidance](../../../docs/src/getting-started/environment.md#queue-gpu-jobs-across-checkouts).
