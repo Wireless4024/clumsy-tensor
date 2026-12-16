@@ -591,8 +591,8 @@ WGPU encoding needs the corresponding [Data shaders](clumsy-kernels.md#data-shad
 `AbsMax` also needs the SPIR-V F32 maximum reduction. The built-in encoders keep the
 payload on the device and read back a status word. Importing a block-scale grid
 reads that grid for validation, not the codes. Encoding supports a first-order
-straight-through gradient, not capture; import and explicit decode require
-detached inputs.
+straight-through gradient, not capture. Import requires detached inputs.
+To decode a tracked weight, detach it first or run `dequantize` under `no_grad`.
 
 ### Inspecting formats and checkpoint compatibility
 

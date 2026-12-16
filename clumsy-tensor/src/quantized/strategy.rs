@@ -290,6 +290,8 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
 /// initialize header and optionally fit tensor-wide metadata, then encode
 /// the final blocks. `Prepared` stays alive until encode finishes. The output
 /// buffer is never exposed as readable Tensor before successful completion.
+/// The packed source is read-borrowed from planning through encoding so the
+/// fitted parameters and the payload describe the same values.
 pub trait QuantizationStrategy<B: EncodedBlock> {
     type Prepared;
     fn plan(&self, source: &Tensor) -> Result<QuantizePlan>;
@@ -354,6 +356,10 @@ impl Tensor {
     /// Scaled FP8 uses an identity straight-through derivative in logical value
     /// space. Its fitted or fixed scale is metadata, not a trainable parameter.
     /// Other formats require detached inputs.
+    #[allow(
+        clippy::await_holding_refcell_ref,
+        reason = "exclude aliased writes across asynchronous parameter fitting and encoding"
+    )]
     pub async fn quantize_with<B: EncodedBlock>(&self, strategy: impl QuantizationStrategy<B>) -> Result<Self> {
         ensure!(
             B::FORMAT.supports_encode(),
@@ -391,6 +397,7 @@ impl Tensor {
         }
         let result = crate::no_grad(async {
             let source = super::packed_source(self).await?;
+            let _read = source.storage().read()?;
             let plan = strategy.plan(&source)?;
             let mut output = QuantizeBuffers::<B>::allocate(plan, &source).await?;
             let prepared = strategy.prepare(&source, &mut output).await?;
