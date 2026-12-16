@@ -589,6 +589,39 @@ fn a_pinned_event_loop_in_a_domain_leaves_the_helpers_the_domains_cpus() {
 }
 
 #[test]
+fn a_pinned_event_loops_core_gets_no_worker_while_another_core_is_free() {
+    let _turn = turn();
+    let taken: Vec<CpuSet> = usable_cores().into_iter().take(3).collect();
+    let workers = taken.len().saturating_sub(1);
+    // One core has no other to move the workers to, and a quota below the
+    // workers refuses them.
+    if workers == 0 || Topology::snapshot().quota.cpus().is_some_and(|quota| quota < workers) {
+        return;
+    }
+    let cpus = taken.iter().fold(CpuSet::default(), |all, core| all.union(core));
+    // Whichever core holds the event loop, the workers are on the others.
+    for core in &taken {
+        let cpu = core.iter().next().unwrap();
+        let mut runtime = builder()
+            .cpus(cpus.clone())
+            .pool_workers(workers)
+            .event_loop_cpu(cpu)
+            .build()
+            .unwrap();
+        let masks = runtime.block_on(async {
+            spawn_rayon(|| rayon::broadcast(|_| CpuSet::of_current_thread().unwrap()))
+                .await
+                .unwrap()
+        });
+        assert_eq!(masks.len(), workers);
+        assert!(
+            masks.iter().all(|mask| mask.intersection(core).is_empty()),
+            "the event loop is held on CPU {cpu} and the workers are on {masks:?}"
+        );
+    }
+}
+
+#[test]
 fn an_idle_pool_has_time_to_end_under_any_deadline() {
     let _turn = turn();
     let core = cores(0, 1);

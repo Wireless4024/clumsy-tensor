@@ -102,13 +102,13 @@ struct Key {
 /// domain its work is selected to run in, and zero for none.
 ///
 /// An idle CPU block returns only to work selected for the domain it was
-/// acquired for, so a block allocated for one domain, with the pages that
-/// domain's workers wrote or its memory policy placed, is never handed to
-/// another. The home says where the block was asked for and not where its
-/// pages are: an output written inline or imported is first written by the
-/// thread that polls the work, a block under 128 KiB follows first touch
-/// under every policy, and an adopted block keeps the pages it came with.
-/// No CPU domain places GPU memory, whose home is always zero.
+/// acquired for, so a block the pool allocates for one domain, with the
+/// pages that domain's workers wrote or its memory policy placed, is never
+/// handed to another. The home says where the block was asked for and not
+/// where its pages are: an output written inline or imported is first
+/// written by the thread that polls the work, a block under 128 KiB follows
+/// first touch under every policy, and an adopted block keeps the pages it
+/// came with. No CPU domain places GPU memory, whose home is always zero.
 fn home(device: DeviceRef<'_>) -> u64 {
     match device {
         DeviceRef::Cpu => clumsy_runtime::PoolSelector::Inherit
@@ -190,10 +190,10 @@ impl State {
 /// selected to run in when it is acquired, as
 /// [`PoolSelector::domain`](clumsy_runtime::PoolSelector::domain) finds it, or
 /// none. An idle block serves requests of the same home only and is a miss
-/// for every other, so a block allocated for one domain is not handed to
-/// another. Blocks whose domain has ended match no later request: they stay
-/// idle, counted in the budget and among the 128, until the pool is trimmed
-/// or cleared. Clear a pool that outlives the runtime it served.
+/// for every other, so a block the pool allocates for one domain is not
+/// handed to another. Blocks whose domain has ended match no later request:
+/// they stay idle, counted in the budget and among the 128, until the pool
+/// is trimmed or cleared. Clear a pool that outlives the runtime it served.
 ///
 /// Checkout does not clear memory. Initialize all values before publishing a
 /// Storage. A pool hit retains the GPU allocation owner and adds no host wait.

@@ -267,7 +267,7 @@ runtime.block_on(async {
 | `cpus(set)` | none: no pool, submissions end in ambient Rayon | The domain's CPUs. They must be among the CPUs the process may use, and no two open domains may share a core. |
 | `pool_workers(n)` | one per core, less what the event loop and file workers need to fit, and at least one | Workers of the built pool. More than the domain can run at once is refused: its CPUs, or the control group's quota when that allows fewer. |
 | `adopt_pool(pool)` | none | Use a pool you built. Every worker's mask must lie inside `cpus`; without `cpus` the domain is the CPUs the workers may run on. The runtime does not wait for it. |
-| `event_loop_cpu(cpu)` | not pinned | Hold the thread on one CPU while it is inside `block_on`. Rayon's global pool is built first, so it keeps the thread's own mask. |
+| `event_loop_cpu(cpu)` | not pinned | Hold the thread on one CPU while it is inside `block_on`. Rayon's global pool is built first, so it keeps the thread's own mask. A pool the runtime builds gives that CPU's core a worker last. |
 | `pool_shutdown_deadline(d)` | 60 seconds | How long a dropped runtime waits for the pool it built, and never less than one second. |
 | `memory_policy(policy)` | `PagePolicy::FirstTouch` | Where the domain asks the kernel to put the pages of its blocks: see [where a domain's memory goes](#where-a-domains-memory-goes). |
 
@@ -283,7 +283,9 @@ exists.
 `runtime.domain().budget()` lists the threads beside how many can run at
 once. The default worker count leaves room for the event loop and the file
 workers, so eight single-thread cores get five workers with two file workers
-configured; ask with `pool_workers` to use every core. A control group's
+configured; ask with `pool_workers` to use every core. With `event_loop_cpu`
+set, those five sit on five other cores, because the event loop's core is the
+last to get a worker. A control group's
 quota belongs to the whole process: each domain's budget counts it in full,
 so domains that fit one by one can exceed it together.
 

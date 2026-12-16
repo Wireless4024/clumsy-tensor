@@ -224,9 +224,22 @@ impl Plan {
     /// One worker per core by default, fewer when the runtime's other threads
     /// would not fit beside them, and never none. A count that is asked for
     /// is taken as given unless it passes what the domain can run at once.
-    fn new(topology: &Topology, cpus: &CpuSet, workers: Option<usize>, file_workers: usize) -> io::Result<Self> {
+    ///
+    /// The core of `event_loop_cpu`, where the event loop is held, is the
+    /// last to get a worker and the other cores keep their order. Fewer
+    /// workers than cores therefore leave that core to the event loop.
+    fn new(
+        topology: &Topology,
+        cpus: &CpuSet,
+        workers: Option<usize>,
+        file_workers: usize,
+        event_loop_cpu: Option<usize>,
+    ) -> io::Result<Self> {
         check_cpus(topology, cpus)?;
-        let seats = seats(topology, cpus);
+        let mut seats = seats(topology, cpus);
+        if let Some(held) = event_loop_cpu.and_then(|cpu| seats.iter().position(|seat| seat.contains(cpu))) {
+            seats[held..].rotate_left(1);
+        }
         let capacity = capacity(topology, cpus);
         let event_loop = 1;
         let workers = match workers {
@@ -478,16 +491,18 @@ impl Domain {
     }
 
     /// Build a pool over `cpus`: `workers` of them, or one per core, each
-    /// pinned to the domain's part of one core and checked there.
+    /// pinned to the domain's part of one core and checked there. The core
+    /// of `event_loop_cpu` is the last to get one.
     pub(crate) fn build(
         topology: &Topology,
         cpus: CpuSet,
         workers: Option<usize>,
         file_workers: usize,
+        event_loop_cpu: Option<usize>,
         deadline: Duration,
         policy: PagePolicy,
     ) -> io::Result<Self> {
-        let plan = Plan::new(topology, &cpus, workers, file_workers)?;
+        let plan = Plan::new(topology, &cpus, workers, file_workers, event_loop_cpu)?;
         let memory_nodes = memory_nodes(topology, &cpus, policy)?;
         check_placement(policy, &memory_nodes)?;
         let claim = Claim::take(topology, &cpus)?;

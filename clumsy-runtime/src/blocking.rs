@@ -296,6 +296,10 @@ impl RuntimeBuilder {
     /// give it its mask back afterwards. `cpu` must be one of the domain's
     /// CPUs, or of the process's when the runtime is no domain.
     ///
+    /// The pool built for [`Self::cpus`] gives the core of `cpu` a worker
+    /// last, so a pool of fewer workers than cores, as the default often is,
+    /// leaves that core to the event loop.
+    ///
     /// The first pinned `block_on` builds Rayon's global pool if nothing has,
     /// so that its workers take the thread's own mask and not the one CPU.
     /// A [`Runtime::nested`] session leaves its host's thread alone. Linux only.
@@ -341,6 +345,7 @@ impl RuntimeBuilder {
                 cpus,
                 self.pool_workers,
                 self.blocking_workers,
+                self.event_loop_cpu,
                 self.pool_deadline,
                 self.memory_policy,
             )?),

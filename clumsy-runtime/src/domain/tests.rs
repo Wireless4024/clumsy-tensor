@@ -50,7 +50,7 @@ fn masks(plan: &Plan) -> Vec<String> {
 #[test]
 fn a_pool_gets_one_worker_per_core_on_that_cores_cpus() {
     let machine = machine(16, 8);
-    let whole = Plan::new(&machine, &machine.allowed, None, 2).unwrap();
+    let whole = Plan::new(&machine, &machine.allowed, None, 2, None).unwrap();
     assert_eq!(whole.masks.len(), 16);
     // The cores alternate between the two caches, so any prefix covers both.
     assert_eq!(masks(&whole)[..4], ["0,16", "8,24", "1,17", "9,25"]);
@@ -65,7 +65,7 @@ fn a_pool_gets_one_worker_per_core_on_that_cores_cpus() {
     );
     assert!(whole.budget.fits());
     // One thread of each core allowed: a worker keeps to the allowed one.
-    let half = Plan::new(&machine, &set("0-7"), None, 2).unwrap();
+    let half = Plan::new(&machine, &set("0-7"), None, 2, None).unwrap();
     assert_eq!(masks(&half), ["0", "1", "2", "3", "4"]);
     assert_eq!((half.budget.capacity, half.budget.threads()), (8, 8));
 }
@@ -75,14 +75,14 @@ fn fewer_workers_than_cores_spread_over_the_caches_in_proportion() {
     // Eight cores in one cache and one in the other.
     let mut uneven = machine(9, 9);
     uneven.cache_groups = [set("0-7,9-16"), set("8,17")].into();
-    let plan = Plan::new(&uneven, &uneven.allowed, Some(9), 2).unwrap();
+    let plan = Plan::new(&uneven, &uneven.allowed, Some(9), 2, None).unwrap();
     assert_eq!(masks(&plan)[4], "8,17", "the lone core sits in the middle of the order");
-    let four = Plan::new(&uneven, &uneven.allowed, Some(4), 2).unwrap();
+    let four = Plan::new(&uneven, &uneven.allowed, Some(4), 2, None).unwrap();
     assert_eq!(masks(&four), ["0,9", "1,10", "2,11", "3,12"]);
     // Three caches of two cores: six workers take two from each, three take one from each.
     let three = machine(6, 2);
     assert_eq!(
-        masks(&Plan::new(&three, &three.allowed, Some(3), 1).unwrap()),
+        masks(&Plan::new(&three, &three.allowed, Some(3), 1, None).unwrap()),
         ["0,6", "2,8", "4,10"]
     );
 }
@@ -94,17 +94,42 @@ fn the_default_leaves_room_for_the_other_threads_and_an_ask_is_taken_as_given() 
     let mut plain = machine(8, 8);
     plain.online = set("0-7");
     plain.allowed = set("0-7");
-    let default = Plan::new(&plain, &plain.allowed, None, 2).unwrap();
+    let default = Plan::new(&plain, &plain.allowed, None, 2, None).unwrap();
     assert_eq!((default.budget.pool_workers, default.budget.fits()), (5, true));
     // Asked for, every core gets its worker and the budget says it is over.
-    let asked = Plan::new(&plain, &plain.allowed, Some(8), 2).unwrap();
+    let asked = Plan::new(&plain, &plain.allowed, Some(8), 2, None).unwrap();
     assert_eq!((asked.budget.pool_workers, asked.budget.fits()), (8, false));
     // More workers than cores share the cores in turn.
-    let doubled = Plan::new(&machine(2, 2), &set("0-3"), Some(4), 1).unwrap();
+    let doubled = Plan::new(&machine(2, 2), &set("0-3"), Some(4), 1, None).unwrap();
     assert_eq!(masks(&doubled), ["0,2", "1,3", "0,2", "1,3"]);
     // A domain too small for the other threads still computes.
-    let tiny = Plan::new(&plain, &set("3"), None, 2).unwrap();
+    let tiny = Plan::new(&plain, &set("3"), None, 2, None).unwrap();
     assert_eq!((masks(&tiny), tiny.budget.fits()), (vec![String::from("3")], false));
+}
+
+#[test]
+fn the_event_loops_core_is_the_last_to_get_a_worker() {
+    // Eight cores of one thread each, in one cache.
+    let mut plain = machine(8, 8);
+    plain.online = set("0-7");
+    plain.allowed = set("0-7");
+    let plan = |workers, cpu| masks(&Plan::new(&plain, &plain.allowed, workers, 2, cpu).unwrap());
+    assert_eq!(plan(None, None), ["0", "1", "2", "3", "4"]);
+    // The five default workers leave the event loop its core.
+    assert_eq!(plan(None, Some(0)), ["1", "2", "3", "4", "5"]);
+    assert_eq!(plan(None, Some(3)), ["0", "1", "2", "4", "5"]);
+    // A worker for every core still takes that core, after the others.
+    assert_eq!(plan(Some(8), Some(3)), ["0", "1", "2", "4", "5", "6", "7", "3"]);
+    // A CPU outside the domain moves nothing; the runtime refuses it.
+    assert_eq!(plan(None, Some(40)), plan(None, None));
+    // Either thread of a core names the core, and the other cores keep
+    // their order across the caches.
+    let machine = machine(16, 8);
+    for cpu in [0, 16] {
+        let whole = masks(&Plan::new(&machine, &machine.allowed, None, 2, Some(cpu)).unwrap());
+        assert_eq!(whole[..3], ["8,24", "1,17", "9,25"]);
+        assert_eq!(whole[15], "0,16");
+    }
 }
 
 #[test]
@@ -114,13 +139,16 @@ fn a_quota_bounds_what_the_mask_alone_would_allow() {
         quota_us: 600_000,
         period_us: 100_000,
     };
-    let plan = Plan::new(&limited, &limited.allowed, None, 2).unwrap();
+    let plan = Plan::new(&limited, &limited.allowed, None, 2, None).unwrap();
     assert_eq!((plan.budget.capacity, plan.budget.pool_workers), (6, 3));
-    assert!(Plan::new(&limited, &limited.allowed, Some(6), 2).is_ok());
-    let over = Plan::new(&limited, &limited.allowed, Some(7), 2).unwrap_err();
+    assert!(Plan::new(&limited, &limited.allowed, Some(6), 2, None).is_ok());
+    let over = Plan::new(&limited, &limited.allowed, Some(7), 2, None).unwrap_err();
     assert_eq!(over.kind(), io::ErrorKind::InvalidInput);
     // The mask is the bound where it is the smaller one.
-    assert_eq!(Plan::new(&limited, &set("0-1"), None, 2).unwrap().budget.capacity, 2);
+    assert_eq!(
+        Plan::new(&limited, &set("0-1"), None, 2, None).unwrap().budget.capacity,
+        2
+    );
 }
 
 #[test]
@@ -134,7 +162,7 @@ fn cpus_the_process_does_not_have_and_empty_asks_are_refused() {
         ("0-3", Some(0)),
         ("0-3", Some(5)),
     ] {
-        let error = Plan::new(&machine, &set(cpus), workers, 2).unwrap_err();
+        let error = Plan::new(&machine, &set(cpus), workers, 2, None).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{cpus:?} with {workers:?}");
     }
 }
@@ -147,14 +175,14 @@ fn a_machine_that_describes_no_cores_has_one_per_cpu() {
         ..Topology::default()
     };
     assert_eq!(
-        masks(&Plan::new(&bare, &bare.allowed, Some(4), 1).unwrap()),
+        masks(&Plan::new(&bare, &bare.allowed, Some(4), 1, None).unwrap()),
         ["0", "1", "2", "3"]
     );
     // Cores that overlap describe none either.
     let mut overlapping = machine(2, 2);
     overlapping.cores = [set("0-2"), set("2-3")].into();
     assert_eq!(
-        masks(&Plan::new(&overlapping, &overlapping.allowed, Some(4), 1).unwrap()),
+        masks(&Plan::new(&overlapping, &overlapping.allowed, Some(4), 1, None).unwrap()),
         ["0", "1", "2", "3"]
     );
 }
@@ -347,6 +375,7 @@ fn a_built_pool_pins_each_worker_and_seats_it_in_one_cache_group() {
         topology.allowed.clone(),
         None,
         2,
+        None,
         Duration::from_secs(60),
         PagePolicy::FirstTouch,
     )
