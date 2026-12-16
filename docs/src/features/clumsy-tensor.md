@@ -310,6 +310,7 @@ graph/JVP restrictions remain those of that composition.
 | `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP | No | No | No | Rejects |
 | `try_delta_conv4` | No | No | No | No | Returns `None` |
 | `try_delta_norm128` | BF16 input with F32 cotangents, on CUDA/HIP with the matching eager reduction plan | No | No | No | Rejects |
+| `try_delta_gated_norm128` | No | No | No | No | Returns `None` |
 | `try_cached_gated_delta_step` | F32 inputs and cotangents, on CUDA/HIP with the matching eager reduction plan | Yes | Yes | No | Rejects |
 
 `try_cached_rotary64` accepts a contiguous dense BF16 input `[1,H,256]` and
@@ -336,6 +337,11 @@ seeds during backward. Tracked inputs require at least sixteen rows and the
 actual native column-reduction plan, including its device limits. A missing
 transformer image or required entry returns `None`; invalid images and launch
 errors propagate. CPU inputs and other cotangent domains use ordinary operations.
+
+`try_delta_gated_norm128` accepts untracked, contiguous BF16 input and gate
+rows `[N,128]`, F32 weights `[128]` and a positive finite F32 epsilon on CPU,
+CUDA or HIP. It returns fresh BF16 rows or `None` for unsupported inputs,
+forward capture or a missing transformer image or entry.
 
 `try_cached_gated_delta_step` returns fresh readout and next-state tensors for
 dense contiguous F32 state `[1,H,128,128]`, key/query `[1,H,128,1]`, value

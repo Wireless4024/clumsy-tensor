@@ -1730,6 +1730,11 @@ impl Norm {
         output
     }
     async fn gated(&self, input: &Tensor, gate: &Tensor) -> Result<Tensor> {
+        let weight = self.weight.acquire().await?;
+        if let Some(output) = input.try_delta_gated_norm128(&weight, gate, self.epsilon).await? {
+            weight.finish().await?;
+            return Ok(output);
+        }
         let width = input.layout().dim(input.layout().rank() - 1);
         let unit = TensorMut::full(1f32, &[width], &input.device().to_owned())
             .await?
@@ -1739,7 +1744,6 @@ impl Norm {
                 .await?
                 .to_dtype(input.dtype())
                 .await?;
-        let weight = self.weight.acquire().await?;
         let scaled = weight.to_dtype(input.dtype()).await?.mul(&normalized).await?;
         weight.finish().await?;
         scaled

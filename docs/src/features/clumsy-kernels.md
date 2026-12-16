@@ -200,6 +200,7 @@ Bind every packet view, even an unused input such as the weights in QK.
 | `nn` | Strided complex F32 magnitude or power. Requires Float64 and its float controls. | 64 |
 | `transformer` | Four-tap causal delta convolution: token-major BF16 input and output, F32 weights and separate BF16 history buffers in channel-major order. Bind the past buffer even when `has_past` is zero. | 128 |
 | `transformer` | Delta normalization and backward: token-major BF16 input, head-major F32 normalized rows or seeds, token-major F32 input gradient. Width 128. | 32 |
+| `transformer` | Gated output RMS normalization: matching 128-wide BF16 input, gate and output rows, one F32 weight vector, epsilon and SiLU evaluator. | 32 |
 | `transformer` | Single-token F32 gated delta: key-major 128×128 state per head. Bind separate outputs for the new state and readout. Requires nine storage bindings including metadata. | 32 |
 
 For split combine, select the smallest covering dimension bucket (32, 64,

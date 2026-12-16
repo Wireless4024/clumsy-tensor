@@ -275,6 +275,86 @@ async fn cpu_keeps_eager_normalization() -> Result<()> {
     Ok(())
 }
 
+async fn check_gated_norm(device: &Device) -> Result<()> {
+    use clumsy_tensor::{
+        DType,
+        operation::normalization::rms_norm,
+    };
+    let weight = Tensor::from_slice_on(&samples(W + 1, 123), &[W + 1], device)
+        .await?
+        .narrow(0, 1, W)?;
+    let unit = Tensor::from_slice_on(&[1f32; W], &[W], device).await?;
+    // Nonzero origins, a zero row, incomplete groups and a grid-stride revisit.
+    for n in [1, 3, 48, 2049] {
+        let input = rows(device, n, 1).await?.reshape(&[n, W])?;
+        let gate = rows(device, n + 1, 1).await?.reshape(&[n + 1, W])?.narrow(0, 1, n)?;
+        let eps = if n == 3 { 0.01f32 } else { 1e-6f32 };
+        // Compare with the staged operations on this same device. In particular
+        // the weight multiply must occur *after* rounding the normalized input.
+        let norm = rms_norm(&input.to_dtype(DType::F32).await?, &unit, f64::from(eps))
+            .await?
+            .to_dtype(DType::BF16)
+            .await?;
+        let expected = weight
+            .to_dtype(DType::BF16)
+            .await?
+            .mul(&norm)
+            .await?
+            .to_dtype(DType::F32)
+            .await?
+            .mul(&gate.to_dtype(DType::F32).await?.silu().await?)
+            .await?
+            .to_dtype(DType::BF16)
+            .await?;
+        let actual = input
+            .try_delta_gated_norm128(&weight, &gate, eps)
+            .await?
+            .expect("eligible gated rows");
+        assert!(actual.layout().dims().eq([n, W]) && actual.layout().is_contiguous());
+        let actual = actual.to_device(&Device::Cpu).await?;
+        let expected = expected.to_device(&Device::Cpu).await?;
+        for (i, (a, b)) in actual
+            .as_slice::<BF16>()?
+            .iter()
+            .zip(expected.as_slice::<BF16>()?.iter())
+            .enumerate()
+        {
+            assert_eq!(a.to_bits(), b.to_bits(), "{n} rows, element {i}: {a:?} vs {b:?}");
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn cpu_delta_gated_norm_matches_eager() -> Result<()> {
+    check_gated_norm(&Device::Cpu).await?;
+    let x = rows(&Device::Cpu, 2, 1).await?.reshape(&[2, W])?;
+    let w = Tensor::from_slice(&[1f32; W], &[W])?;
+    assert!(x.try_delta_gated_norm128(&w.with_grad()?, &x, 1e-6).await?.is_none());
+    assert!(x.try_delta_gated_norm128(&w, &x.with_grad()?, 1e-6).await?.is_none());
+    assert!(
+        x.try_delta_gated_norm128(&w, &x.narrow(0, 0, 1)?, 1e-6)
+            .await?
+            .is_none()
+    );
+    clumsy_tensor::capture::with_capture(async {
+        clumsy_tensor::capture::input("input", &x)?;
+        assert!(x.try_delta_gated_norm128(&w, &x, 1e-6).await?.is_none());
+        Ok(x.clone())
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "set CLUMSY_DEVICE and supply transformer, reduce, data, binary and unary images"]
+async fn native_delta_gated_norm_matches_eager() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(!matches!(device, Device::Cpu));
+    check_gated_norm(&device).await
+}
+
 #[cfg(any(feature = "cuda", feature = "hip"))]
 #[clumsy_compute_macros::test]
 #[ignore = "set CLUMSY_DEVICE to a native GPU and CLUMSY_KERNEL_IMAGES to matching images"]

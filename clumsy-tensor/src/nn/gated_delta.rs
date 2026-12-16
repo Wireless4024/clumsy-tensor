@@ -23,12 +23,15 @@ use crate::{
 use clumsy_compute::{
     BF16,
     memory::Global,
+    ops::Silu,
 };
 use clumsy_kernels::TRANSFORMER;
 use clumsy_kernels::transformer::{
     delta_norm::{
+        DeltaGatedNormArgs,
         DeltaNormArgs,
         DeltaNormBackwardArgs,
+        clumsy_delta_gated_norm128_bf16,
         clumsy_delta_norm128_bf16_f32,
         clumsy_delta_norm128_bf16_f32_backward,
     },
@@ -113,6 +116,81 @@ impl Tensor {
         };
         match result {
             Ok(output) => Ok(Some(output)),
+            Err(error) if kernel.entry_missing(&error) => Ok(None),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            Err(error) if matches!(error.downcast_ref::<clumsy_kernels::MissingImage>(), Some(e) if e.0 == TRANSFORMER.name()) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Normalize BF16 `[rows, 128]` output heads in F32, scale by F32 `[128]`
+    /// weights and apply the SiLU of a matching BF16 gate. The normalized rows,
+    /// weights and affine product round to BF16 before the F32 gate multiply.
+    /// Returns fresh BF16 rows on the same CPU, CUDA or HIP owner.
+    ///
+    /// Requires untracked, contiguous dense operands and finite positive epsilon.
+    /// Other inputs, forward capture and a missing transformer image or entry
+    /// return `None`. Invalid images and launch errors propagate.
+    pub async fn try_delta_gated_norm128(&self, weight: &Self, gate: &Self, epsilon: f32) -> Result<Option<Self>> {
+        #[cfg(feature = "dynamic")]
+        if matches!(self.device(), crate::DeviceRef::Dynamic(_)) {
+            return Ok(None);
+        }
+        if self.layout().rank() != 2 || self.layout().dim(1) != 128 {
+            return Ok(None);
+        }
+        let Ok(rows) = u32::try_from(self.layout().dim(0)) else {
+            return Ok(None);
+        };
+        let inputs = [self, weight, gate];
+        if rows == 0
+            || !epsilon.is_finite()
+            || epsilon <= 0.
+            || !weight.layout().dims().eq([128])
+            || !gate.layout().dims().eq(self.layout().dims())
+            || !inputs
+                .iter()
+                .zip([DType::BF16, DType::F32, DType::BF16])
+                .all(|(t, dtype)| {
+                    t.format() == StorageFormat::Dense(dtype)
+                        && t.layout().is_contiguous()
+                        && !t.requires_grad()
+                        && self.device().same_device(&t.device())
+                })
+            || crate::capture::if_capture(|| Ok(()))?.is_some()
+        {
+            return Ok(None);
+        }
+        let owner = self.device().to_owned();
+        let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_delta_gated_norm128_bf16::TYPED);
+        // SAFETY: dense bindings include the view origins. Each subgroup reads
+        // one full row and the shared weight vector, and initializes a disjoint
+        // row of the fresh output, including when inputs alias each other.
+        let result = unsafe {
+            kernel
+                .allocate(
+                    &inputs,
+                    [ValueSpec::dense::<BF16>(&[rows as usize, 128], owner.clone())?],
+                    &[],
+                    &(),
+                    |i, o, _| {
+                        Ok(DeltaGatedNormArgs {
+                            input: Global::new(i[0].dense::<BF16>()?),
+                            weight: Global::new(i[1].dense::<f32>()?),
+                            gate: Global::new(i[2].dense::<BF16>()?),
+                            output: Global::new_mut(o[0].dense::<BF16>()?),
+                            rows,
+                            epsilon,
+                            silu: Silu::default(),
+                        })
+                    },
+                )
+                .await
+        };
+        match result {
+            Ok([output]) => Ok(Some(output)),
             Err(error) if kernel.entry_missing(&error) => Ok(None),
             #[cfg(any(feature = "cuda", feature = "hip"))]
             Err(error) if matches!(error.downcast_ref::<clumsy_kernels::MissingImage>(), Some(e) if e.0 == TRANSFORMER.name()) => {

@@ -217,6 +217,11 @@ accumulating in F32. Tracked inputs, speculative blocks that retain each
 prefix, other kernel widths or weight types, and missing native entries
 use the ordinary convolution path.
 
+On those same backends, 128-wide BF16 DeltaNet output heads with F32 weights
+can combine RMS normalization, scaling and the SiLU gate in one operation.
+The normalized values and affine product still round to BF16 before gating.
+Tracked inputs use the original differentiable operations.
+
 On CUDA and HIP the model can also fuse the gated-delta update for a
 cached lane with dense F32 state matrices of size 128×128, writing a new
 state, and normalize a BF16 query or key block of sixteen or more 128-wide rows

@@ -13,10 +13,10 @@ cargo check --release -p clumsy-kernels-transformer --features std --offline --l
 [`delta_conv`](src/delta_conv.rs) computes the four-tap causal convolution
 and the next BF16 history directly from token-major projections, without
 materializing a channel-major prompt. The [`gated_delta`](src/gated_delta.rs)
-entry updates a single token's F32
-recurrent state and returns its readout. [`delta_norm`](src/delta_norm.rs)
-normalizes token-major BF16 query or key rows directly into head-major F32
-output. Select `kernel-transformer` for the
+entry updates a single token's F32 recurrent state and returns its readout.
+[`delta_norm`](src/delta_norm.rs) normalizes token-major BF16 queries or keys
+into head-major F32 rows and provides gated RMS normalization for BF16 output
+heads. Select `kernel-transformer` for the
 built-in image, or build a standalone image with `--family transformer`:
 
 ```sh
