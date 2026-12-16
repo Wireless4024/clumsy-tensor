@@ -32,6 +32,9 @@ use clumsy_kernels::data::block_codec::Codecs as Data;
 #[cfg(feature = "ggml")]
 use clumsy_kernels::ggml::block_codec::Codecs as Ggml;
 
+#[cfg(feature = "dynamic")]
+pub(super) mod shader;
+
 trait CodecFamily {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     const MODULE: &'static clumsy_kernels::Module;

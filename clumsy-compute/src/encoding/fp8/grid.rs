@@ -300,7 +300,7 @@ impl super::super::IndexedDecode<$ty> for BlockScaledF8E4M3FN {
         index: usize,
     ) -> $ty {
         use crate::Cast;
-        (unsafe { source.get(index) }.0.conv::<f32>() * *scale).conv::<$ty>()
+        super::decode_value(unsafe { source.get(index) }.0.conv::<f32>(), *scale).conv::<$ty>()
     }
 }
 )+};}
@@ -428,14 +428,18 @@ unsafe fn encode_geometry<X: crate::memory::MemoryValue + crate::CastImpl<f32>, 
                     // Direct division can select a different E4M3FN tie, so a
                     // weight cell divides only where that multiplier leaves
                     // F32: a peak under about 448 / f32::MAX.
-                    let multiplier = if peak == 0. { 1. } else { (1. / peak) * 448. };
+                    let multiplier = if peak == 0. {
+                        1.
+                    } else {
+                        super::scale_div(1., peak) * 448.
+                    };
                     let multiplies = row_group == 128 && multiplier.is_finite();
                     let scale = if peak == 0. {
                         if full_rows { 0. } else { 1. }
                     } else if multiplies {
-                        1. / multiplier
+                        super::scale_div(1., multiplier)
                     } else {
-                        peak / 448.
+                        super::scale_div(peak, 448.)
                     };
                     let error = if !peak.is_finite() {
                         1
@@ -467,7 +471,7 @@ unsafe fn encode_geometry<X: crate::memory::MemoryValue + crate::CastImpl<f32>, 
                         let scaled = if multiplies {
                             value * multiplier
                         } else {
-                            value / if full_rows { scale.max(1e-12) } else { scale }
+                            super::scale_div(value, if full_rows { scale.max(1e-12) } else { scale })
                         };
                         let code = if error == 0 {
                             if full_rows {

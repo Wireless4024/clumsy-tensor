@@ -28,6 +28,23 @@ mod block;
 #[cfg(test)]
 mod tests;
 
+pub(super) fn e5m2_source(input: &[crate::operation::kernel::Input<'_>]) -> Result<E5M2Source> {
+    use clumsy_compute::memory::Global;
+    let layout = input[0].layout();
+    Ok(E5M2Source {
+        payload: Global::new(input[0].encoded::<ScaledF8E5M2>()?.cast()),
+        scale: Global::new(input[0].encoded_parameters::<ScaledF8E5M2>()?.cast()),
+        axes: Global::new(input[1].dense::<u64>()?),
+        len: layout.numel() as u64,
+        origin: input[0].logical_offset() as u64,
+        rank: if layout.is_contiguous() {
+            0
+        } else {
+            layout.rank() as u64
+        },
+    })
+}
+
 async fn absmax_header(peak: &Tensor, maximum: f32) -> Result<Tensor> {
     use crate::operation::kernel::Kernel;
     use clumsy_compute::memory::Global;
@@ -135,6 +152,21 @@ impl Tensor {
                     .map(|v| v as u64)
                     .collect::<Vec<_>>()
             };
+            let format = QuantizedFormat::ScaledF8E4M3FN;
+            let bytes = format.bytes_for_shape(&dims)?;
+            #[cfg(feature = "dynamic")]
+            if let crate::Device::Dynamic(device) = &owner {
+                let read = source.storage().read_encoded()?;
+                if bytes > i32::MAX as usize
+                    || read.num_bytes() > i32::MAX as usize
+                    || metadata.iter().any(|&word| word > u32::MAX as u64)
+                {
+                    return Err(crate::execution::dynamic::unsupported(
+                        device,
+                        "FP8 transcode outside shader index limits",
+                    ));
+                }
+            }
             let axes = Tensor::from_slice_on(&metadata, &[metadata.len()], &owner).await?;
             let chunks = source.numel().div_ceil(FP8_TRANSCODE_CHUNK);
             let peak = if chunks == 0 {
@@ -152,18 +184,7 @@ impl Tensor {
                             &(),
                             |input, output, _| {
                                 Ok(E5M2PeakArgs {
-                                    source: E5M2Source {
-                                        payload: Global::new(
-                                            input[0].encoded::<ScaledF8E5M2>()?.cast::<crate::F8E5M2>(),
-                                        ),
-                                        scale: Global::new(
-                                            input[0].encoded_parameters::<ScaledF8E5M2>()?.cast::<f32>(),
-                                        ),
-                                        axes: Global::new(input[1].dense::<u64>()?),
-                                        len: source.numel() as u64,
-                                        origin: input[0].logical_offset() as u64,
-                                        rank: (metadata.len() / 2) as u64,
-                                    },
+                                    source: e5m2_source(input)?,
                                     output: Global::new_mut(output[0].dense::<f32>()?),
                                 })
                             },
@@ -173,10 +194,16 @@ impl Tensor {
                 partials.max_all().await?
             };
             let header = absmax_header(&peak, ScaledF8E4M3FN::MAX).await?;
-            let format = QuantizedFormat::ScaledF8E4M3FN;
-            let mut output = Allocation::new(format.bytes_for_shape(&dims)?, source.device())?;
+            let mut output =
+                Allocation::new_format(bytes, crate::StorageFormat::Encoded(format), source.device()).await?;
             crate::data::copy_into(&header, &mut output, 0).await?;
-            super::dispatch::transcode_e5m2(&source, &axes, &mut output)?;
+            match source.device() {
+                #[cfg(feature = "dynamic")]
+                crate::DeviceRef::Dynamic(_) => {
+                    super::dispatch::shader::transcode(&source, &axes, &header, &mut output).await?;
+                }
+                _ => super::dispatch::transcode_e5m2(&source, &axes, &mut output)?,
+            }
             // SAFETY: `output` is exactly 16 + numel bytes: the copied header carries `from_abs_max`'s positive finite
             // scale, and `transcode_e5m2` (capture rejected, so status is checked) wrote every payload byte on the
             // owner's stream.
@@ -214,13 +241,27 @@ impl Tensor {
         header[..4].copy_from_slice(&scale.to_le_bytes());
         format.validate_header_bytes(&header)?;
         let dims: Vec<_> = self.layout().dims().collect();
-        let mut output = Allocation::new(format.bytes_for_shape(&dims)?, self.device())?;
-        crate::data::fill_allocation(&mut output, 0, 1, scale)?;
-        crate::data::fill_allocation(&mut output, 1, 3, 0f32)?;
+        let mut output = Allocation::new_format(
+            format.bytes_for_shape(&dims)?,
+            crate::StorageFormat::Encoded(format),
+            self.device(),
+        )
+        .await?;
+        match self.device() {
+            #[cfg(feature = "dynamic")]
+            crate::DeviceRef::Dynamic(_) => {
+                let bytes = Tensor::from_slice_on(&header, &[header.len()], &self.device().to_owned()).await?;
+                crate::data::copy_into(&bytes, &mut output, 0).await?;
+            }
+            _ => {
+                crate::data::fill_allocation(&mut output, 0, 1, scale)?;
+                crate::data::fill_allocation(&mut output, 1, 3, 0f32)?;
+            }
+        }
         // Both FP8 dtypes occupy one byte, so the copy's element offset is bytes.
         crate::data::copy_into(self, &mut output, format.header_bytes()).await?;
-        // SAFETY: the two fills write the 16-byte header (the validated scale, then zeros) and `copy_into` writes all
-        // numel one-byte codes after it, exactly `bytes_for_shape`; every FP8 bit pattern is a valid scaled-FP8
+        // SAFETY: the fills or copy write the 16-byte header (the validated scale, then zeros) and `copy_into` writes
+        // all numel one-byte codes after it, exactly `bytes_for_shape`; every FP8 bit pattern is a valid scaled-FP8
         // payload.
         Self::from_storage(
             unsafe { Storage::encoded(format, output) },

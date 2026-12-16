@@ -123,6 +123,62 @@ fn builtin_selection_skips_dynamic_discovery_and_opaque_init_keeps_owners_distin
 }
 
 #[clumsy_compute_macros::test]
+async fn fp8_import_keeps_validated_scales_until_copy_or_cancellation() -> Result<()> {
+    let owner = device()?;
+    let codes = Tensor::from_slice_on(&[clumsy_tensor::F8E4M3FN::from_bits(1)], &[1, 1], &owner).await?;
+    let mut scales = TensorMut::from_slice_on(&[1f32], &[1, 1], &owner).await?;
+    let alias = scales.to_tensor();
+    let before = counts();
+    let mut pending = Box::pin(codes.with_fp8_block_scales(&alias));
+    // This provider suspends on allocation after scale readback, before the
+    // validated values have been copied to the private output.
+    for _ in 0..4 {
+        assert!(
+            pending
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        if counts().allocations > before.allocations {
+            break;
+        }
+    }
+    assert_eq!(counts().reads, before.reads + 1);
+    assert_eq!(counts().allocations, before.allocations + 1);
+    let error = scales.set_slice(&[0f32]).await.unwrap_err();
+    assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::StorageBorrow));
+    drop(pending);
+    scales.set_slice(&[0f32]).await?;
+    assert!(codes.with_fp8_block_scales(&alias).await.is_err());
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn refused_fp8_encoders_do_not_pack_fit_or_allocate() -> Result<()> {
+    use clumsy_compute::encoding::ScaledF8E4M3FN;
+    use clumsy_tensor::Fp8Scale;
+    let owner = device()?;
+    let source = Tensor::from_slice_on(&[1f32; 6], &[2, 3], &owner)
+        .await?
+        .permute(&[1, 0])?;
+    for permission in [false, true] {
+        let _scope = auto_transfer_scope(permission);
+        let before = counts();
+        for error in [
+            source
+                .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax)
+                .await
+                .unwrap_err(),
+            source.quantize_fp8_blockwise().await.unwrap_err(),
+        ] {
+            assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+        }
+        assert_eq!(counts(), before);
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn transfers_preserve_views_byte_regions_encoded_storage_and_empty_values() -> Result<()> {
     let owner = device()?;
     let host = Tensor::from_slice(&[99f32, 1., 4., 2., 5., 3., 6., 88.], &[8])?;

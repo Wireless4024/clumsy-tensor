@@ -95,10 +95,10 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
 - **Decimal Tensor arithmetic on a GPU.** The CUDA and HIP kernel catalogues
   have no decimal entries. Use the CPU; no feature flag is needed. See the
   [decimal Li example](clumsy-tensor/examples/decimal_li.rs).
-- **Tensor WGPU FP8 encoding.** The
-  [low-level shader artifacts](docs/src/features/clumsy-kernels.md#data-shader-entries)
-  exist, but the encoders have no Dynamic admission. Some FP8 entries also
-  lack WGSL translation; the capability page distinguishes that from SPIR-V support.
+- **FP8 encoding on WGSL-only adapters for every scale policy.** Tensor WGPU
+  supports [scaled FP8](docs/src/features/clumsy-tensor.md#quantized-storage),
+  but the [grid encoders](docs/src/features/clumsy-kernels.md#data-shader-entries)
+  and the maximum reduction for `Fp8Scale::AbsMax` require SPIR-V.
 - **Automatic Tensor access to every compiled shader.** Building a
   [pointwise](docs/src/features/clumsy-kernels.md#additional-pointwise-shader-builds)
   or [shared-execution shader](docs/src/features/clumsy-kernels.md#shared-execution-shader-builds)

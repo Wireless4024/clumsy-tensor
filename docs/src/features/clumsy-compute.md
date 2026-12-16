@@ -525,11 +525,12 @@ shader can do:
   rejected. Ordinary F64 resource storage and bitcasts lower through U32 words
   without requiring Int64. Tensor admission and published runtime entries are
   separate from this [compiler support](clumsy-kernels.md#shader-storage).
-- Selected [FP8 codec and random kernels](clumsy-kernels.md#data-shader-entries)
-  have low-level shader entries. The additional
-  [pointwise builds](clumsy-kernels.md#additional-pointwise-shader-builds)
-  include E4M3FN/E5M2 FMA. This is selected compilation coverage, not general
-  FP8 arithmetic or Tensor WGPU admission.
+- [Scaled FP8 codecs](clumsy-kernels.md#data-shader-entries) use F32 scales
+  even on adapters with native F16. The shader rounds scale division to
+  nearest-even and preserves tiny decode scales. See
+  [Tensor quantized storage](clumsy-tensor.md#quantized-storage) for WGPU
+  admission. The [pointwise builds](clumsy-kernels.md#additional-pointwise-shader-builds)
+  include E4M3FN/E5M2 FMA, not general Tensor FP8 arithmetic.
 - Full-width seeds and logical counters can use two U32 words in a portable
   record. Supported operations include add, subtract, multiply, bitwise
   operations, logical shifts, comparisons and loop-carried values. This does

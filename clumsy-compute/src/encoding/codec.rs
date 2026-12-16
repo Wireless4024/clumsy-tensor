@@ -79,12 +79,16 @@ pub trait EncodeKernel<B: Block, Family>: MemoryValue {
 pub trait DecodeKernel<B: Block, Family>: MemoryValue {
     const DECODE: clumsy_compute::TypedKernel<DecodeArgs<Self, B>>;
 }
+/// One independent work item per physical block, not per input value.
+pub fn encode_jobs<X, B: Block>(args: &EncodeArgs<X, B>) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    Ok(args.blocks)
+}
 pub fn encode_plan<X, B: Block>(
     args: &EncodeArgs<X, B>,
     _: &(),
     context: &LaunchContext<'_>,
 ) -> clumsy_compute::launch::PlanResult {
-    clumsy_compute::launch::LaunchPlan::linear(args.blocks, 256, 4, context)
+    clumsy_compute::launch::LaunchPlan::linear(encode_jobs(args)?, 256, 4, context)
 }
 /// Metadata-only predicate: one job for each block of a run of whole blocks,
 /// otherwise one for each decoded value. It never dereferences external axes.

@@ -2084,6 +2084,173 @@ async fn wgpu_narrow_float_arithmetic_rounds_as_the_cpu_does() -> Result<()> {
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_fp8_encodes_and_decodes_on_owner() -> Result<()> {
+    use clumsy_compute::encoding::{
+        BlockError,
+        ScaledF8E4M3FN,
+        ScaledF8E5M2,
+    };
+    use clumsy_tensor::Fp8Scale;
+    use sha2::{
+        Digest,
+        Sha256,
+    };
+
+    let owner = device()?;
+    let Device::Dynamic(device) = &owner else {
+        unreachable!()
+    };
+    let shaders =
+        clumsy_kernels::catalogue::with_variant(&clumsy_kernels::DATA, device.erased().backend(), |_, variant| {
+            variant.and_then(clumsy_kernels::Variant::shaders)
+        })
+        .expect("embedded data shaders");
+    eprintln!("WGPU_FP8 data_spirv_sha256={:02x?}", &Sha256::digest(shaders.spirv)[..]);
+
+    async fn compare(cpu: Tensor, gpu: Tensor, owner: &Device) -> Result<()> {
+        assert!(gpu.device().same_device(&owner.as_ref()));
+        assert_eq!(gpu.format(), cpu.format());
+        assert_eq!(gpu.dtype(), cpu.dtype());
+        assert_eq!(gpu.shape(), cpu.shape());
+        assert!(gpu.storage().alignment() >= gpu.format().storage_alignment());
+        assert_eq!(gpu.encoded_bytes().await?, cpu.encoded_bytes().await?);
+        let cpu = cpu.permute(&[1, 0])?;
+        let gpu = gpu.permute(&[1, 0])?;
+        for (decoded, expected) in [
+            (gpu.dequantize::<f32>().await?, cpu.dequantize::<f32>().await?),
+            (gpu.dequantize::<F16>().await?, cpu.dequantize::<F16>().await?),
+            (gpu.dequantize::<BF16>().await?, cpu.dequantize::<BF16>().await?),
+        ] {
+            assert!(decoded.device().same_device(&owner.as_ref()));
+            assert_eq!(decoded.to_le_bytes().await?, expected.to_le_bytes().await?);
+        }
+        Ok(())
+    }
+
+    let mut values = (0..3 * 133).map(|i| ((i * 71) % 257) as f32 - 128.).collect::<Vec<_>>();
+    values[1..6].copy_from_slice(&[-0., 0., 1.0625, -1.1875, 448.]);
+    values[134..263].fill(0.);
+    let host = Tensor::from_slice(&values, &[3, 133])?;
+    for dtype in [DType::F32, DType::BF16, DType::F16] {
+        let cpu = host.to_dtype(dtype).await?.narrow(1, 1, 129)?;
+        let gpu = cpu.to_device(&owner).await?;
+        for scale in [Fp8Scale::Value(0.25), Fp8Scale::AbsMax] {
+            eprintln!("WGPU_FP8 {dtype:?} {scale:?}");
+            compare(
+                cpu.quantize_with::<ScaledF8E4M3FN>(scale).await?,
+                gpu.quantize_with::<ScaledF8E4M3FN>(scale).await?,
+                &owner,
+            )
+            .await?;
+            compare(
+                cpu.quantize_with::<ScaledF8E5M2>(scale).await?,
+                gpu.quantize_with::<ScaledF8E5M2>(scale).await?,
+                &owner,
+            )
+            .await?;
+        }
+        eprintln!("WGPU_FP8 {dtype:?} grid");
+        compare(
+            cpu.quantize_fp8_blockwise().await?,
+            gpu.quantize_fp8_blockwise().await?,
+            &owner,
+        )
+        .await?;
+        compare(
+            cpu.quantize_fp8_groupwise().await?,
+            gpu.quantize_fp8_groupwise().await?,
+            &owner,
+        )
+        .await?;
+        compare(
+            cpu.quantize_fp8_rowwise().await?,
+            gpu.quantize_fp8_rowwise().await?,
+            &owner,
+        )
+        .await?;
+    }
+    // The first peak distinguishes F32 division from a rounded reciprocal;
+    // the second needs a subnormal decode scale and overflows the weight multiplier.
+    for peak in [36f32, 1e-37] {
+        let cpu = Tensor::from_slice(&[peak, -peak / 2., -0.], &[1, 3])?;
+        let gpu = cpu.to_device(&owner).await?;
+        compare(
+            cpu.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await?,
+            gpu.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await?,
+            &owner,
+        )
+        .await?;
+        compare(
+            cpu.quantize_fp8_blockwise().await?,
+            gpu.quantize_fp8_blockwise().await?,
+            &owner,
+        )
+        .await?;
+    }
+    let empty = Tensor::from_slice_on::<f32>(&[], &[2, 0], &owner).await?;
+    assert_eq!(empty.quantize_fp8_rowwise().await?.encoded_bytes().await?.len(), 32);
+    let header = empty
+        .quantize_with::<ScaledF8E5M2>(Fp8Scale::AbsMax)
+        .await?
+        .encoded_bytes()
+        .await?;
+    assert_eq!(&header[..4], &1f32.to_le_bytes());
+    for invalid in [f32::NAN, f32::INFINITY] {
+        let bad = Tensor::from_slice_on(&[0., 1., invalid], &[1, 3], &owner).await?;
+        for error in [
+            bad.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await.unwrap_err(),
+            bad.quantize_with::<ScaledF8E5M2>(Fp8Scale::Value(1.))
+                .await
+                .unwrap_err(),
+            bad.quantize_fp8_blockwise().await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error.downcast_ref::<BlockError>(), Some(BlockError::NonFinite)),
+                "{error:#}"
+            );
+        }
+    }
+    let tracked = Tensor::from_slice_on(&[3f32, 2., 1.], &[1, 3], &owner)
+        .await?
+        .with_grad()?;
+    let encoded = tracked.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await?;
+    let seed = Tensor::from_slice_on(&[1f32, 2., 3.], &[1, 3], &owner).await?;
+    let gradients = encoded.backward_with(&seed).await?;
+    assert_eq!(f32_values(gradients.get(&tracked)?.unwrap()).await?, [1., 2., 3.]);
+    assert!(
+        clumsy_tensor::capture::with_capture(async {
+            clumsy_tensor::capture::input("source", &tracked)?;
+            tracked.quantize_fp8_groupwise().await
+        })
+        .await
+        .is_err()
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_fp8_import_preserves_codes_and_strided_scales() -> Result<()> {
+    use clumsy_tensor::F8E4M3FN;
+    let owner = device()?;
+    let codes = (0..=255).map(F8E4M3FN::from_bits).collect::<Vec<_>>();
+    let codes = Tensor::from_slice_on(&codes, &[1, 256], &owner).await?;
+    let grid = Tensor::from_slice_on(&[0.5f32, 0., 2., 0.], &[2, 2], &owner)
+        .await?
+        .permute(&[1, 0])?
+        .narrow(0, 0, 1)?;
+    let imported = codes.with_fp8_block_scales(&grid).await?;
+    assert_eq!(imported.fp8_block_parts().await?, ((0..=255).collect(), vec![0.5, 2.]));
+    let scaled = codes.reshape(&[2, 128])?.narrow(1, 1, 7)?.with_fp8_scale(0.5).await?;
+    assert_eq!(
+        &scaled.encoded_bytes().await?[16..],
+        &[1, 2, 3, 4, 5, 6, 7, 129, 130, 131, 132, 133, 134, 135]
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Result<()> {
     use sha2::{
         Digest,

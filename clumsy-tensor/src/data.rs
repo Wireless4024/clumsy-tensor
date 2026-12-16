@@ -502,7 +502,13 @@ where
                 .checked_add(source.numel())
                 .and_then(|end| end.checked_mul(size_of::<T>()))
                 .ok_or(TensorError::StorageBounds)?;
-            let format = crate::StorageFormat::Dense(T::DTYPE);
+            // Only a private encoder destination can be writable and encoded.
+            // Copy its header, codes or scales as storage words without ever
+            // changing the backing format or publishing a dense alias.
+            let format = match written.buffer().spec().format() {
+                clumsy_kernels::backend::Format::Encoded(codec) => crate::StorageFormat::Encoded(codec),
+                clumsy_kernels::backend::Format::Dense(_) => crate::StorageFormat::Dense(T::DTYPE),
+            };
             let mut region = Allocation::Dynamic(written.region(offset * size_of::<T>()..end, format)?);
             settle(copy_dynamic(
                 source,

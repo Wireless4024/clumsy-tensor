@@ -327,6 +327,7 @@ are `[X, 1, 1]`.
 | Uniform and normal fill | F32, BF16 | 64 |
 | Dropout | F32, F16, BF16 | 64 |
 | Tensor-scaled E4M3FN and E5M2 encoding | F32, F16 or BF16 source; one supplied F32 scale | 64 |
+| Tensor-scaled E4M3FN and E5M2 decoding | FP8 payload and one F32 scale; F32, F16 or BF16 output | 64 |
 | Grid E4M3FN encoding | F32, F16 or BF16 source; FP8 payload and F32 scales | 32 |
 | Grid E4M3FN decoding | Block-scaled FP8 payload and F32 scales; F32, F16 or BF16 output; flat or inline views | 64 |
 | Scaled E5M2 peak reduction | E5M2 source; F32 peaks | 32 |
@@ -351,12 +352,11 @@ They require native Float64 and the entry's float controls. See
 
 The block-scaled E4M3FN decoders preserve the physical scale grid across logical
 origins and inline strided views. Cell128, Row128, imported Row32 and full-row
-scale sharing are supported, including partial cells and empty work. Both
-SPIR-V records have native execution checks; WGSL translation is available,
-but this qualification does not establish Tensor WGPU admission or other
-standalone FP8 decode formats.
+scale sharing are supported, including partial cells and empty work. See
+[Tensor quantized storage](clumsy-tensor.md#quantized-storage) for the
+corresponding WGPU operations.
 
-The three grid encoders and E5M2 transcode have portable SPIR-V but no WGSL
+The three grid encoders have portable SPIR-V but no WGSL
 translation: Naga rejects an infinite floating-point literal. Shader row
 collectives require the listed workgroup of 32 invocations. Check the
 [Data source declarations](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-kernels/data/src)

@@ -16,13 +16,26 @@ use clumsy_compute::encoding::{
     Fp8Grid,
 };
 
-async fn allocate(layout: Fp8BlockLayout, device: &Device) -> Result<Allocation> {
-    let mut output = Allocation::new(layout.byte_len()?, device.as_ref())?;
+async fn allocate(layout: Fp8BlockLayout, device: &Device) -> Result<(Allocation, Tensor)> {
+    let format = crate::StorageFormat::Encoded(QuantizedFormat::BlockScaledF8E4M3FN(layout));
+    let mut output = Allocation::new_format(layout.byte_len()?, format, device.as_ref()).await?;
     let header = Tensor::from_slice_on(&layout.header()?, &[FP8_GRID_HEADER_BYTES], device).await?;
     crate::data::copy_into(&header, &mut output, 0).await?;
     let payload_end = FP8_GRID_HEADER_BYTES + layout.values()?;
-    crate::data::fill_allocation(&mut output, payload_end, layout.scale_offset()? - payload_end, 0u8)?;
-    Ok(output)
+    let padding = payload_end..layout.scale_offset()?;
+    match &mut output {
+        #[cfg(feature = "dynamic")]
+        Allocation::Dynamic(allocation) if !padding.is_empty() => {
+            let zeros = [0u8; 15];
+            let mut pad = allocation.region(padding.clone(), format)?;
+            // SAFETY: this unpublished allocation owns the entire gap up to
+            // the next 16-byte boundary; no codes or scales are overwritten.
+            unsafe { pad.write(&zeros[..padding.len()]).await? };
+        }
+        _ if padding.is_empty() => {}
+        _ => crate::data::fill_allocation(&mut output, payload_end, padding.len(), 0u8)?,
+    }
+    Ok((output, header))
 }
 
 impl Tensor {
@@ -52,9 +65,9 @@ impl Tensor {
     }
 
     /// Encode each complete logical activation row using the HF tensorwide-weight
-    /// policy. The F32 decode scale evaluates amax * (1f32/448), including zero,
-    /// matching HF's CUDA reciprocal multiplication. Quantization divides by
-    /// max(scale, 1e-12), truncates to F16, then rounds to E4M3FN.
+    /// policy. The F32 decode scale is `amax / 448`, including zero.
+    /// Quantization divides by `max(scale, 1e-12)`, truncates to F16, then
+    /// rounds to E4M3FN.
     /// Input values must be finite. First-order training uses identity STE.
     pub async fn quantize_fp8_rowwise(&self) -> Result<Self> {
         ensure!(
@@ -82,14 +95,23 @@ impl Tensor {
             .try_fold(1usize, |n, &d| n.checked_mul(d))
             .ok_or(crate::TensorError::StorageBounds)?;
         let layout = Fp8BlockLayout::new(rows, columns, grid)?;
+        let format = QuantizedFormat::BlockScaledF8E4M3FN(layout);
+        #[cfg(feature = "dynamic")]
+        super::super::dispatch::shader::offered(self, format)?;
         let result = crate::no_grad(async {
-            let source = self.contiguous().await?;
-            let mut output = allocate(layout, &self.device().to_owned()).await?;
-            super::super::dispatch::encode_fp8_grid(&source, layout, &mut output)?;
-            // SAFETY: `allocate` wrote the layout header and zero padding, and `encode_fp8_grid` (capture rejected,
-            // status checked) wrote every payload code and all `scale_count` scales of this `byte_len` allocation.
+            let source = super::super::packed_source(self).await?;
+            let (mut output, _header) = allocate(layout, &self.device().to_owned()).await?;
+            match self.device() {
+                #[cfg(feature = "dynamic")]
+                crate::DeviceRef::Dynamic(_) => {
+                    super::super::dispatch::shader::encode(&source, &_header, format, &mut output).await?;
+                }
+                _ => super::super::dispatch::encode_fp8_grid(&source, layout, &mut output)?,
+            }
+            // SAFETY: `allocate` wrote the layout header and zero padding. The
+            // checked encoder wrote every code and all `scale_count` scales.
             Tensor::from_storage(
-                unsafe { Storage::encoded(QuantizedFormat::BlockScaledF8E4M3FN(layout), output) },
+                unsafe { Storage::encoded(format, output) },
                 DynLayout::contiguous(&dims)?,
                 0,
             )?
@@ -107,6 +129,10 @@ impl Tensor {
     /// Attach an exact F32 decode-scale grid to plain E4M3FN `[N,K]` codes.
     /// No requantization or dense weight reconstruction occurs. Only the small
     /// scale grid is read back for validation; payload copies stay on their owner.
+    #[allow(
+        clippy::await_holding_refcell_ref,
+        reason = "exclude aliased writes between scale validation and the device copy"
+    )]
     pub async fn with_fp8_block_scales(&self, scales: &Tensor) -> Result<Self> {
         self.storage().require_dense("block FP8 payload import")?;
         scales.storage().require_dense("block FP8 scale import")?;
@@ -133,14 +159,16 @@ impl Tensor {
             "block FP8 scale dtype or grid shape mismatch"
         );
         crate::capture::reject("block FP8 import inside capture")?;
-        let scale_host = scales.contiguous().await?.to_device(&Device::Cpu).await?;
+        let scales = super::super::packed_source(scales).await?;
+        let _read = scales.storage().read()?;
+        let scale_host = scales.to_device(&Device::Cpu).await?;
         ensure!(
             scale_host.as_slice::<f32>()?.iter().all(|s| s.is_finite() && *s > 0.),
             "block FP8 scales must be finite positive decode multipliers"
         );
-        let mut output = allocate(layout, &self.device().to_owned()).await?;
+        let (mut output, _) = allocate(layout, &self.device().to_owned()).await?;
         crate::data::copy_into(self, &mut output, FP8_GRID_HEADER_BYTES).await?;
-        crate::data::copy_into(scales, &mut output, layout.scale_offset()? / 4).await?;
+        crate::data::copy_into(&scales, &mut output, layout.scale_offset()? / 4).await?;
         // SAFETY: `allocate` wrote the header and zero padding; the copies fill the N*K payload and the ceil(N/128) x
         // ceil(K/128) scales, which a host copy showed finite and positive, ending exactly at `byte_len`.
         Tensor::from_storage(

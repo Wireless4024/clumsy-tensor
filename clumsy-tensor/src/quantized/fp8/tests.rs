@@ -146,6 +146,16 @@ async fn cpu_e5_to_e4() -> Result<()> {
     conversion(&Device::Cpu).await
 }
 
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_e5_to_e4() -> Result<()> {
+    let owner = Device::from_env()?;
+    crate::transfer::set_auto_transfer(false);
+    assert!(matches!(&owner, Device::Dynamic(device) if device.erased().backend().name() == "wgpu"));
+    conversion(&owner).await
+}
+
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires current CUDA DATA/REDUCE images"]

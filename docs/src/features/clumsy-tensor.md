@@ -572,7 +572,7 @@ Bernoulli, integer, multinomial or permutation sampler.
 | GGML Q8_0, IQ4_XS, Q4_K, Q5_K, Q6_K | Yes | Yes |
 | GGML IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K | No | Yes |
 | ScaledF8E4M3FN, ScaledF8E5M2 | `quantize_with` and an `Fp8Scale` | Yes |
-| BlockScaledF8E4M3FN | `quantize_fp8_blockwise` | Yes |
+| BlockScaledF8E4M3FN | `quantize_fp8_blockwise`, `quantize_fp8_groupwise` or `quantize_fp8_rowwise` | Yes |
 
 Sources and decode targets are F32, F16 and BF16. The GGML formats need the
 `ggml` feature. TurboQuant is not a Tensor format: it exists as a paged cache
@@ -580,10 +580,19 @@ codec only.
 
 | Operation | CPU, CUDA, HIP | WGPU |
 | --- | --- | --- |
-| `quantize`, `quantize_direct`, `quantize_with`, `quantize_weight_training` | Yes | No |
-| `quantize_fp8_blockwise` | Yes | No |
-| `dequantize` | Yes | GGML to BF16 |
+| `quantize`, `quantize_direct`, `quantize_weight_training` | Yes | No direct encoder |
+| `quantize_with` | Yes | Tensor-scaled E4M3FN and E5M2 with `Fp8Scale::Value` or `Fp8Scale::AbsMax` |
+| `quantize_fp8_blockwise`, `quantize_fp8_groupwise`, `quantize_fp8_rowwise` | Yes | E4M3FN: 128 by 128 cells, groups of 128 columns or full rows |
+| `with_fp8_scale`, `with_fp8_block_scales` | Yes | Import existing codes without requantizing |
+| `dequantize` | Yes | Scaled and block-scaled FP8 to F32, F16 or BF16; GGML to BF16 |
 | `matmul` on an encoded weight | Yes | BF16 activations on a GGML weight |
+
+WGPU encoding needs the corresponding [Data shaders](clumsy-kernels.md#data-shader-entries).
+`AbsMax` also needs the SPIR-V F32 maximum reduction. The built-in encoders keep the
+payload on the device and read back a status word. Importing a block-scale grid
+reads that grid for validation, not the codes. Encoding supports a first-order
+straight-through gradient, not capture; import and explicit decode require
+detached inputs.
 
 ### Inspecting formats and checkpoint compatibility
 

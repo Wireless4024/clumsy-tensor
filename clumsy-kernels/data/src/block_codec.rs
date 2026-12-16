@@ -35,6 +35,18 @@ pub struct Fp8BlockEncodeArgs<X> {
     pub status: Global<u32, ReadWrite>,
     pub groups: u64,
 }
+/// A shader workgroup is one complete logical subgroup per scale cell.
+#[clumsy_compute::kernel(plan)]
+fn fp8_rows(rows: u64) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    rows.checked_mul(32)
+        .ok_or(clumsy_compute::launch::LaunchError::InvalidWork(
+            "FP8 row grid overflow",
+        ))
+}
+#[clumsy_compute::kernel(plan)]
+fn fp8_block_jobs<X>(args: &Fp8BlockEncodeArgs<X>) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    fp8_rows(args.groups)
+}
 #[clumsy_compute::kernel(plan)]
 pub fn fp8_block_encode_plan<X>(
     args: &Fp8BlockEncodeArgs<X>,
@@ -47,7 +59,7 @@ pub trait Fp8BlockEncodeKernel: MemoryValue {
     const FP8_BLOCK_ENCODE: clumsy_compute::TypedKernel<Fp8BlockEncodeArgs<Self>>;
 }
 macro_rules! fp8_block_encoders {($($name:ident=>$ty:ty),+)=>{paste::paste! {$(
-    #[clumsy_compute::kernel(launch=fp8_block_encode_plan,shader_workgroup=[32,1,1])]
+    #[clumsy_compute::kernel(launch=fp8_block_encode_plan,admit=fp8_block_jobs,shader_workgroup=[32,1,1])]
     /// # Safety
     /// The packet satisfies compute::encoding::encode_grid's complete contract.
     pub unsafe fn [<clumsy_fp8_block_encode_ $name>](args:Fp8BlockEncodeArgs<$ty>) {
@@ -63,7 +75,11 @@ fp8_block_encoders!(f32=>f32,f16=>clumsy_compute::F16,bf16=>clumsy_compute::BF16
 pub fn fp8_header_plan(_: &Fp8HeaderArgs, _: &(), context: &LaunchContext<'_>) -> clumsy_compute::launch::PlanResult {
     clumsy_compute::launch::LaunchPlan::linear(1, 1, 1, context)
 }
-#[clumsy_compute::kernel(launch=fp8_header_plan)]
+#[clumsy_compute::kernel(plan)]
+fn fp8_header_jobs(_: &Fp8HeaderArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    Ok(1)
+}
+#[clumsy_compute::kernel(launch=fp8_header_plan,admit=fp8_header_jobs)]
 /// # Safety
 /// Peak covers one initialized F32; output covers 16 disjoint writable bytes,
 /// aligned to four bytes. Maximum is the format's positive finite FP8 limit.
@@ -111,13 +127,21 @@ pub fn e5m2_transcode_plan(
 ) -> clumsy_compute::launch::PlanResult {
     clumsy_compute::launch::LaunchPlan::linear(args.source.len, 256, 4, context)
 }
-#[clumsy_compute::kernel(launch=e5m2_peak_plan,shader_workgroup=[32,1,1])]
+#[clumsy_compute::kernel(plan)]
+fn e5m2_peak_jobs(args: &E5M2PeakArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    fp8_rows(args.source.len.div_ceil(FP8_TRANSCODE_CHUNK as u64))
+}
+#[clumsy_compute::kernel(plan)]
+fn e5m2_transcode_jobs(args: &E5M2TranscodeArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    Ok(args.source.len)
+}
+#[clumsy_compute::kernel(launch=e5m2_peak_plan,admit=e5m2_peak_jobs,shader_workgroup=[32,1,1])]
 /// # Safety
 /// See compute::encoding::e5m2_absmax. All metadata fits the target address space.
 pub unsafe fn clumsy_fp8_e5m2_peak(args: E5M2PeakArgs) {
     unsafe { clumsy_compute::encoding::e5m2_absmax(args.source, &args.output) }
 }
-#[clumsy_compute::kernel(launch=e5m2_transcode_plan)]
+#[clumsy_compute::kernel(launch=e5m2_transcode_plan,admit=e5m2_transcode_jobs)]
 /// # Safety
 /// See compute::encoding::e5m2_to_e4, including initialized validation status.
 pub unsafe fn clumsy_fp8_e5m2_to_e4(args: E5M2TranscodeArgs) {
