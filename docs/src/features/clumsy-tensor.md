@@ -429,7 +429,7 @@ caught by the aliased-mutation guard.
 
 | Path | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| R unary | Yes | Yes, through native backward entries | No |
+| R unary | Yes | Yes, through native backward entries | F32 `div_scalar` (`UDiv`) only |
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | No |
 | F16 and FP8 unary | Yes, with F32 cotangents | No. The entries are forward only | No |
 | Decimals | Yes | No | No |
