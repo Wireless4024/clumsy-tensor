@@ -240,6 +240,8 @@ These return one fresh tensor and take the last resort:
 These keep the refusal under either setting:
 
 - a tracked input, whose backward would run where its forward did;
+- dense matrix product derivatives, even when a supplied seed or direction
+  has a layout the forward product did not need;
 - a capture session, in which no value changes owner;
 - in-place `TensorMut` operations such as `set` and `add_assign`, custom `Kernel`
   launches and the paged KV caches with their attention, which write storage

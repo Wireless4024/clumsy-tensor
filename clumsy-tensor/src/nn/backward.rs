@@ -12,8 +12,12 @@ use crate::{
     Result,
     Tensor,
     autograd::TaylorSeries,
+    execution::without_cpu_fallback,
 };
 
+// Forward admission checks a contiguous cotangent. Actual seeds and directions
+// can have different strides. Keep the device's refusal even in first-order
+// mode, where the derivative operations themselves aren't recorded.
 #[derive(Debug)]
 struct Matmul<const GRAPH: bool>;
 impl<const GRAPH: bool> SingleRule<2> for Matmul<GRAPH> {
@@ -33,76 +37,85 @@ impl<const GRAPH: bool> SingleRule<2> for Matmul<GRAPH> {
         GRAPH
     }
     async fn taylor(&self, [lhs, rhs]: &[TaylorSeries; 2], output: &Tensor, order: usize) -> Result<TaylorSeries> {
-        let mut result = TaylorSeries::constant(output.clone())?;
-        for k in 1..=order {
-            result.push(lhs.matmul_coefficient(rhs, k).await?)?;
-        }
-        Ok(result)
+        without_cpu_fallback(output, async {
+            let mut result = TaylorSeries::constant(output.clone())?;
+            for k in 1..=order {
+                result.push(lhs.matmul_coefficient(rhs, k).await?)?;
+            }
+            Ok(result)
+        })
+        .await
     }
     async fn tangent(
         &self,
         [lhs, rhs]: &[Tensor; 2],
-        _: &Tensor,
+        output: &Tensor,
         [left, right]: &[Option<&Tensor>; 2],
     ) -> Result<Option<Tensor>> {
-        let left = match left {
-            Some(value) => Some(value.matmul(rhs).await?),
-            None => None,
-        };
-        let right = match right {
-            Some(value) => Some(lhs.matmul(value).await?),
-            None => None,
-        };
-        Ok(match (left, right) {
-            (Some(a), Some(b)) => Some(a.add(&b).await?),
-            (a, None) => a,
-            (None, b) => b,
+        without_cpu_fallback(output, async {
+            let left = match left {
+                Some(value) => Some(value.matmul(rhs).await?),
+                None => None,
+            };
+            let right = match right {
+                Some(value) => Some(lhs.matmul(value).await?),
+                None => None,
+            };
+            Ok(match (left, right) {
+                (Some(a), Some(b)) => Some(a.add(&b).await?),
+                (a, None) => a,
+                (None, b) => b,
+            })
         })
+        .await
     }
     async fn backward(
         &self,
         [lhs, rhs]: &[Tensor; 2],
-        _: &Tensor,
+        output: &Tensor,
         grad: &Tensor,
         sink: &mut GradientSink<'_>,
     ) -> Result<()> {
-        let needed = sink.needed::<2>()?;
-        for (i, input) in [lhs, rhs].into_iter().enumerate() {
-            let value = if needed[i] {
-                let dims = input.layout().dims().collect::<Vec<_>>();
-                let value = if GRAPH {
-                    let value = if i == 0 {
-                        activation_gradient(grad, &transpose(rhs)?).await?
+        without_cpu_fallback(output, async {
+            let needed = sink.needed::<2>()?;
+            for (i, input) in [lhs, rhs].into_iter().enumerate() {
+                let value = if needed[i] {
+                    let dims = input.layout().dims().collect::<Vec<_>>();
+                    let value = if GRAPH {
+                        let value = if i == 0 {
+                            activation_gradient(grad, &transpose(rhs)?).await?
+                        } else {
+                            transpose_for_weight_gradient(lhs, grad).await?.matmul(grad).await?
+                        };
+                        value.sum_to_shape(&dims).await?
                     } else {
-                        transpose_for_weight_gradient(lhs, grad).await?.matmul(grad).await?
+                        // Differentiate the logical product at the actual saved storage
+                        // values, not the forward kernel's rounding or accumulator steps.
+                        let dtype = input.backprop().expect("requested tracked input").gradient.dtype;
+                        let work = if input.dtype() == DType::F64 || dtype == DType::F64 {
+                            DType::F64
+                        } else {
+                            DType::F32
+                        };
+                        let grad = grad.detach().to_dtype(work).await?;
+                        let other = if i == 0 { rhs } else { lhs };
+                        let other = transpose_as(other, &grad, i == 1).await?;
+                        let value = if i == 0 {
+                            activation_gradient(&grad, &other).await?
+                        } else {
+                            other.matmul(&grad).await?
+                        };
+                        value.sum_to_shape(&dims).await?.to_dtype(dtype).await?
                     };
-                    value.sum_to_shape(&dims).await?
+                    Contribution::Value(value)
                 } else {
-                    // Differentiate the logical product at the actual saved storage
-                    // values, not the forward kernel's rounding or accumulator steps.
-                    let dtype = input.backprop().expect("requested tracked input").gradient.dtype;
-                    let work = if input.dtype() == DType::F64 || dtype == DType::F64 {
-                        DType::F64
-                    } else {
-                        DType::F32
-                    };
-                    let grad = grad.detach().to_dtype(work).await?;
-                    let other = if i == 0 { rhs } else { lhs };
-                    let other = transpose_as(other, &grad, i == 1).await?;
-                    let value = if i == 0 {
-                        activation_gradient(&grad, &other).await?
-                    } else {
-                        other.matmul(&grad).await?
-                    };
-                    value.sum_to_shape(&dims).await?.to_dtype(dtype).await?
+                    Contribution::Unrequested
                 };
-                Contribution::Value(value)
-            } else {
-                Contribution::Unrequested
-            };
-            sink.contribute(i, value).await?;
-        }
-        Ok(())
+                sink.contribute(i, value).await?;
+            }
+            Ok(())
+        })
+        .await
     }
 }
 

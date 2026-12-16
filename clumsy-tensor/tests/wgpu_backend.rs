@@ -3087,6 +3087,7 @@ async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() ->
         Gemm,
         autograd::{
             ConstantOutputs::Reject,
+            jvp,
             jvp_graph,
             vjp,
         },
@@ -3123,6 +3124,15 @@ async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() ->
         reduced_accumulator_precision: false,
     };
     let configured = x.matmul_with(&w, policy).await?;
+    assert!(
+        capture::with_capture(async {
+            capture::input("x", &x)?;
+            capture::input("w", &w)?;
+            x.matmul_with(&w, policy).await
+        })
+        .await
+        .is_err()
+    );
     for value in [&y, &configured] {
         let grads = value.backward_with(&seed).await?;
         for (leaf, expected) in [(&x, [19., 22., 43., 50.]), (&w, [10., 14., 14., 20.])] {
@@ -3160,11 +3170,25 @@ async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() ->
             0,
         )?
         .with_grad()?;
-    let grads = view.matmul(&scale.detach()).await?.backward().await?;
+    let fixed = scale.detach();
+    let y = view.matmul(&fixed).await?;
+    let grads = y.backward().await?;
     assert_eq!(f32_values(grads.get(&view)?.unwrap()).await?, [2.; 32]);
+    // Reversing the five equal batch axes preserves shape but prevents
+    // folding. Neither an actual adjoint nor a tangent may take a CPU detour.
+    let reversed = y.detach().permute([4, 3, 2, 1, 0, 5, 6])?;
+    let configured = view.matmul_with(&fixed, policy).await?;
+    let right = fixed.matmul(&y.detach().with_grad()?).await?;
     let _permit = clumsy_tensor::transfer::auto_transfer_scope(true);
-    let error = view.matmul(&scale).await.unwrap_err();
-    assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+    for error in [
+        y.backward_with(&reversed).await.unwrap_err(),
+        configured.backward_with(&reversed).await.unwrap_err(),
+        right.backward_with(&reversed).await.unwrap_err(),
+        jvp(&[&y], &[&view], &[&reversed], Reject).await.unwrap_err(),
+        view.matmul(&scale).await.unwrap_err(),
+    ] {
+        assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+    }
 
     // A scalar view costs one word. Its dense zero-batch adjoint would
     // need 2^31 bytes, or even 2^32 elements. Don't allocate either one.

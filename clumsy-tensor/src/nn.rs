@@ -39,7 +39,8 @@ impl Tensor {
     /// transfer::set_auto_transfer(true); execution then follows lhs.
     /// Under that permission the CPU computes a product a dynamic device
     /// declines, with a logged warning, and the result returns to the device;
-    /// a tracked input and a captured forward keep the refusal.
+    /// a tracked input, a captured forward and dense matmul derivatives keep
+    /// the refusal, including for an unsupported seed or direction layout.
     /// WGPU accepts dense F32 or BF16 products with up to four batch axes
     /// after simplification. Both accumulate in F32. Only dense F32 with F32
     /// gradients records for backward; each requested transposed product

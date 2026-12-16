@@ -826,9 +826,10 @@ pub(crate) const NO_DECODER: &str = "dequantize of a format that has no register
 /// only while the calling thread permits implicit transfers
 /// ([`crate::transfer::set_auto_transfer`]), since every input moves to the CPU
 /// and the result moves back to `device`. A tracked input keeps the refusal:
-/// its backward would run where its forward did. So does a capture session,
-/// in which no value changes owner, and so does a refusal the CPU shares. The
-/// first use for each refusal is logged as a warning.
+/// its backward would run where its forward did. So do compositions scoped
+/// by [`super::without_cpu_fallback`], a capture session in which no value
+/// changes owner, and a refusal the CPU shares. The first use for each
+/// refusal is logged as a warning.
 pub(crate) async fn last_resort<const N: usize>(
     device: &DynamicDevice,
     refusal: anyhow::Error,
@@ -856,6 +857,7 @@ pub(crate) async fn last_resort_of(
         return Err(refusal);
     };
     if declined.operation == NO_DECODER
+        || super::NO_CPU_FALLBACK.try_with(|_| ()).is_some()
         || crate::capture::is_recording_session()
         || (crate::autograd::recording() && inputs.iter().any(|input| input.requires_grad()))
     {

@@ -45,6 +45,22 @@ enum Inputs<'a> {
     Dynamic(&'a Allocation, &'a Allocation),
 }
 
+#[cfg(feature = "dynamic")]
+clumsy_runtime::task_local! { static NO_CPU_FALLBACK: (); }
+
+/// Keep a composition on its execution owner even when its individual
+/// operations are untracked. Scope the refusal to this future, not to other
+/// work sharing the thread's transfer permission.
+pub(crate) async fn without_cpu_fallback<F: Future>(owner: &Tensor, work: F) -> F::Output {
+    #[cfg(feature = "dynamic")]
+    if matches!(owner.device(), crate::DeviceRef::Dynamic(_)) {
+        return NO_CPU_FALLBACK.scope((), work).await;
+    }
+    #[cfg(not(feature = "dynamic"))]
+    let _ = owner;
+    work.await
+}
+
 /// `attempt`, unless a dynamic `owner` declined the operation: then what the
 /// CPU computes through `run` from copies of `inputs`, on the terms of the
 /// dynamic module's `last_resort`. Other owners keep their result or error as

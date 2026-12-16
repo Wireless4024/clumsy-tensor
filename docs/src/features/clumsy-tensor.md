@@ -304,7 +304,7 @@ graph/JVP restrictions remain those of that composition.
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
 | `matmul` on F32, F64 and decimals | Yes | Yes | Yes | Yes | Records |
-| `matmul` on narrow types, and the narrow and device TF32 modes of `matmul_with` | BF16, F32 or F64 cotangents | No | No | Yes | The narrow modes reject. TF32 lowers to plain F32 and records |
+| `matmul` on narrow types, and the narrow and device TF32 modes of `matmul_with` | BF16, F32 or F64 cotangents | No | No | Yes | Narrow modes reject. TF32 rejects on dynamic devices, including WGPU. On CPU, CUDA and HIP it records plain F32 |
 | `matmul` with an encoded right operand | Straight-through, BF16 or F32 cotangents. The packed weight gets no gradient | No | No | No | Records |
 | `matmul_bias`, `matmul_fp8` | Yes | No | No | No | Rejects |
 | `solve_lower_unit` | F32 | No | No | No | Rejects |
