@@ -2084,6 +2084,83 @@ async fn wgpu_narrow_float_arithmetic_rounds_as_the_cpu_does() -> Result<()> {
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Result<()> {
+    use sha2::{
+        Digest,
+        Sha256,
+    };
+
+    let owner = device()?;
+    let Device::Dynamic(value) = &owner else { unreachable!() };
+    let shaders =
+        clumsy_kernels::catalogue::with_variant(&clumsy_kernels::REDUCE, value.erased().backend(), |_, variant| {
+            variant.and_then(clumsy_kernels::Variant::shaders)
+        })
+        .expect("embedded reduce shaders");
+    eprintln!(
+        "WGPU_EXTREMA reduce_spirv_sha256={:02x?}",
+        &Sha256::digest(shaders.spirv)[..]
+    );
+    let data: Vec<_> = (0..200_007).map(|i| ((i * 179) % 200_009) as f32 - 100_000.).collect();
+    let host = Tensor::from_slice(&data, &[data.len()])?;
+    let moved = host.to_device(&owner).await?;
+    for (dims, strides, axis) in [
+        (&[200_003usize][..], &[1usize][..], 0),
+        (&[11, 135], &[139, 1], 1),
+        (&[11, 135], &[1, 11], 1),
+        (&[3, 7, 32], &[0, 33, 1], 1),
+        (&[2; 7], &[8192, 2048, 512, 128, 32, 8, 2], 0),
+    ] {
+        let layout = DynLayout::strided(dims, strides)?;
+        let cpu = host.view(layout.clone(), 3)?;
+        let gpu = moved.view(layout, 3)?;
+        for (actual, expected) in [
+            (gpu.max_all().await?, cpu.max_all().await?),
+            (gpu.min(axis).await?, cpu.min(axis).await?),
+            (gpu.max_keepdim(axis).await?, cpu.max_keepdim(axis).await?),
+            (gpu.argmin(axis).await?, cpu.argmin(axis).await?),
+            (gpu.argmax(axis).await?, cpu.argmax(axis).await?),
+        ] {
+            assert!(actual.device().same_device(&owner.as_ref()));
+            assert_eq!(actual.shape(), expected.shape());
+            assert_eq!(actual.dtype(), expected.dtype());
+            assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?, "{dims:?}");
+        }
+    }
+    let narrow = Tensor::from_slice_on(&[BF16::from_f32(3.), BF16::from_f32(-2.)], &[1, 2], &owner).await?;
+    for (index, expected) in [(narrow.argmax(1).await?, 0u32), (narrow.argmin(1).await?, 1)] {
+        assert_eq!(index.to_device(&Device::Cpu).await?.as_slice::<u32>()?, [expected]);
+    }
+    let empty = Tensor::from_slice_on::<f32>(&[], &[2, 0], &owner).await?;
+    assert_eq!(f32_values(&empty.min(1).await?).await?, [f32::INFINITY; 2]);
+    assert_eq!(f32_values(&empty.max(1).await?).await?, [f32::NEG_INFINITY; 2]);
+    assert_eq!(
+        empty
+            .argmin(1)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?
+            .as_slice::<u32>()?,
+        [0; 2]
+    );
+    let scalar = Tensor::from_slice_on(&[3f32], &[], &owner).await?;
+    assert_eq!(f32_values(&scalar.max_all().await?).await?, [3.]);
+    let nan = Tensor::from_slice_on(&[1., f32::NAN, 2.], &[3], &owner).await?;
+    assert!(f32_values(&nan.max_all().await?).await?[0].is_nan());
+    let captured = clumsy_tensor::capture::with_capture(async {
+        clumsy_tensor::capture::input("source", &moved)?;
+        moved.max_all().await
+    })
+    .await?;
+    assert_eq!(captured.trace.nodes.len(), 1);
+    assert_eq!(captured.trace.nodes[0].operation.kind, "clumsy.view.max_to");
+    let error = moved.with_grad()?.max_all().await.unwrap_err();
+    assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_sums_retained_axes_using_the_sources_strides() -> Result<()> {
     let owner = device()?;
     // Small integers keep every partial exact regardless of the reduction tree.

@@ -118,27 +118,27 @@ pub unsafe fn clumsy_rmsnorm_f32_workgroup(args: RmsNormArgs<f32>) {
 }
 macro_rules! extreme_entries {
     ($symbol:ident,$ty:ty,$($vector:literal),+) => {paste::paste! { $(
-        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::values for this output vector width.
         pub unsafe fn [<clumsy_extreme_min_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::values::<$ty,$vector,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::values for this output vector width.
         pub unsafe fn [<clumsy_extreme_max_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::values::<$ty,$vector,true>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmin_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,false,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmax_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,true,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmin_strict_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,false,true>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmax_strict_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,true,true>(&args);}

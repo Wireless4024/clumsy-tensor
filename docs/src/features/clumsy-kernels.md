@@ -151,9 +151,11 @@ Float64 even when 64-bit integer operations use software.
 Use the workgroup `[X, 1, 1]` declared by each entry and dispatch along X.
 Check device limits first: even a record without optional capabilities can
 require 1,024 invocations. F64 arithmetic requires native Float64 and the
-record's float controls, not native Int64. The sum-to-shape, softmax and
-forward LayerNorm entries report shader invocation counts through
-`TypedKernel::admission`.
+record's float controls, not native Int64. The sum-to-shape, tiled extrema,
+softmax and forward LayerNorm entries report shader invocation counts through
+`TypedKernel::admission`. For extrema this admits a single pass over fewer
+than 2^31 nonempty input values. Use `PreparedReduce::shader_extreme_plan`
+for scalar-width tiles and keep the unused partials binding distinct.
 For the subset exposed through Tensor, see
 [reductions and normalization](clumsy-tensor.md#reductions-and-normalization).
 

@@ -173,15 +173,14 @@ fn offer<A, W>(
     })
 }
 
-/// Whether the device takes the entry for these values and fresh outputs,
-/// asked before a value moves to it. Each value stands in as a root of its own
-/// size: the packet is the one the launch then admits, resolved against those
-/// stand-in ranges.
-pub(super) fn offered_fresh<A, W>(
+/// Check support before user inputs or a layout table move. Stand-ins have
+/// the same resource order as `launch_family`: inputs, outputs, then scratch.
+pub(crate) fn offer_family<A, W>(
     kernel: &Kernel<'_, A, W>,
     device: &DynamicDevice,
     inputs: &[&Tensor],
     outputs: &[ValueSpec],
+    scratch: &[usize],
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
 ) -> Result<()> {
     // A launch with nothing to write is skipped, so there is nothing to refuse.
@@ -192,6 +191,7 @@ pub(super) fn offered_fresh<A, W>(
         .iter()
         .map(|input| Ok(Extent::fresh(input.storage().num_bytes())))
         .chain(outputs.iter().map(|value| output_bytes(value).map(Extent::fresh)))
+        .chain(scratch.iter().map(|bytes| Ok(Extent::fresh(*bytes))))
         .collect::<Result<Vec<_>>>()?;
     offer(kernel, device, &extents, || {
         bind_values(inputs, outputs, &extents, false, bind)

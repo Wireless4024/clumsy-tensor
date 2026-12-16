@@ -462,6 +462,36 @@ fn sum_plans_separate_packets_from_device_fit() {
 }
 
 #[test]
+fn shader_extrema_use_one_pass_with_the_exported_tile_width() {
+    for (shape, target) in [([1, 200_003], [1, 1]), ([33, 8], [1, 8]), ([5, 9], [5, 1])] {
+        let layout = DynLayout::contiguous(&shape).unwrap();
+        let prepared = PreparedReduce::new(&layout, &target).unwrap();
+        for index in [false, true] {
+            let plan = prepared.shader_extreme_plan::<f32>(index).unwrap();
+            assert_eq!(plan.scratch_bytes(), 0);
+            let passes = plan.bind(
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                plan.metadata().as_ptr(),
+                core::ptr::null_mut(),
+                true,
+                true,
+            );
+            assert!(passes.second().is_none());
+            let (kernel, mut args) = *passes.first();
+            assert_eq!(kernel.name(), plan.kernel(true, true).name());
+            let admit = kernel.admission().unwrap();
+            assert_eq!(admit(&args).unwrap(), u64::from(args.groups) * 512);
+            args.parts = 2;
+            assert!(admit(&args).is_err());
+            args.parts = 1;
+            args.reduced_len = 1 << 31;
+            assert!(admit(&args).is_err());
+        }
+    }
+}
+
+#[test]
 fn extrema_plans_keep_packet_errors_fatal() {
     let mut args = ExtremeArgs::<f32> {
         source: Global::new(core::ptr::null()),

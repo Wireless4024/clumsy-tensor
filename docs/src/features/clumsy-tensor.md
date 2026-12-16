@@ -62,7 +62,7 @@ Unary and binary dispatch match those 18 and nothing else.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
 | F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | [Random fills and dropout](#random-numbers) with the optional F64 entries |
-| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | A unary subset, `add`, `sub`, `mul`, casts, `where` values, matmul, RMS norm, [random fills and dropout](#random-numbers), and as a decode target |
+| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | A unary subset, `add`, `sub`, `mul`, casts, `where` values, `argmin`, `argmax`, matmul, RMS norm, [random fills and dropout](#random-numbers), and as a decode target |
 | F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts, `where` values and [dropout](#random-numbers) |
 | F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | No |
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | No |
@@ -130,8 +130,8 @@ hold: its column says what runs on the device, not what the last resort adds.
 | --- | --- | --- |
 | `sum`, `sum_to_shape`, `mean` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions. Nonempty sums with multiple outputs require untracked inputs |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
-| `min_to_shape`, `max_to_shape` | F32, F64 | No |
-| `argmin`, `argmax` | F32, F64, BF16 | No |
+| `min`, `max`, including `*_to_shape`, `*_keepdim` and `*_all` | F32, F64 | Untracked F32. See [shader limits](../backends/wgpu.md#supported-execution) |
+| `argmin`, `argmax` | F32, F64, BF16 | F32 and BF16 to U32. Use the async methods, not `extreme_index` |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | Untracked F32. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `layer_norm`, `rms_norm` | BF16, F32, F64 | Untracked F32 for both; also BF16 for RMSNorm. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `cumsum` | F32 | No |

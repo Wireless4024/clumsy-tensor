@@ -39,6 +39,7 @@ pub use prepared::{
 pub(crate) use resources::{
     launch_family,
     launch_reserved,
+    offer_family,
 };
 
 /// A read-only input, valid through the enclosing binding/submission call. GPU
@@ -302,7 +303,7 @@ impl<'a, A, W> Kernel<'a, A, W> {
         outputs: &[ValueSpec],
         bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
     ) -> Result<()> {
-        resources::offered_fresh(self, device, inputs, outputs, bind)
+        resources::offer_family(self, device, inputs, outputs, &[], bind)
     }
     fn resolved<'s>(&'s self, ranges: &'s Option<Vec<(usize, Vec<Range<usize>>)>>) -> Kernel<'s, A, W> {
         Kernel {

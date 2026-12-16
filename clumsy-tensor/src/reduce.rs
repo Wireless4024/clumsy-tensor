@@ -541,50 +541,38 @@ impl Tensor {
     /// backend's reduction schedule. Backward shares the cotangent among equal winners;
     /// a NaN output has no equal winners and produces NaN input gradients.
     pub async fn min_to_shape(&self, dims: impl crate::Axes) -> Result<Self> {
-        let attempt = self.min_to_shape_on_owner(dims).await;
+        let attempt = self.extreme(dims, false).await;
         crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
             Box::pin(input.min_to_shape(dims)).await
         })
         .await
     }
-    async fn min_to_shape_on_owner(&self, dims: impl crate::Axes) -> Result<Self> {
-        self.extreme(dims, false)
-    }
     /// Maximum over the contracted axes; the empty identity is negative infinity.
     pub async fn max_to_shape(&self, dims: impl crate::Axes) -> Result<Self> {
-        let attempt = self.max_to_shape_on_owner(dims).await;
+        let attempt = self.extreme(dims, true).await;
         crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
             Box::pin(input.max_to_shape(dims)).await
         })
         .await
     }
-    async fn max_to_shape_on_owner(&self, dims: impl crate::Axes) -> Result<Self> {
-        self.extreme(dims, true)
-    }
     /// Position of a minimum along `axis` as U32, keeping that axis with extent one.
     /// Strictness defaults to `clumsy_compute::math::STRICT_MATH`; see `extreme_index`.
     pub async fn argmin(&self, axis: impl crate::Dim) -> Result<Self> {
         let axis = axis.to_index(self.layout(), "argmin")?;
-        let attempt = self.argmin_on_owner(axis).await;
+        let attempt = self.arg_extreme(axis, false).await;
         crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
             Box::pin(input.argmin(axis)).await
         })
         .await
     }
-    async fn argmin_on_owner(&self, axis: impl crate::Dim) -> Result<Self> {
-        self.extreme_index(axis, false, clumsy_compute::math::STRICT_MATH)
-    }
     /// Position of a maximum along `axis`; see `argmin`.
     pub async fn argmax(&self, axis: impl crate::Dim) -> Result<Self> {
         let axis = axis.to_index(self.layout(), "argmax")?;
-        let attempt = self.argmax_on_owner(axis).await;
+        let attempt = self.arg_extreme(axis, true).await;
         crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
             Box::pin(input.argmax(axis)).await
         })
         .await
-    }
-    async fn argmax_on_owner(&self, axis: impl crate::Dim) -> Result<Self> {
-        self.extreme_index(axis, true, clumsy_compute::math::STRICT_MATH)
     }
     pub async fn mean_all(&self) -> Result<Self> {
         self.mean_to_shape(&[]).await
@@ -703,12 +691,16 @@ impl Tensor {
         )?;
         Ok(result)
     }
-    fn extreme(&self, dims: impl crate::Axes, maximum: bool) -> Result<Self> {
+    async fn extreme(&self, dims: impl crate::Axes, maximum: bool) -> Result<Self> {
         let operation = if maximum { "max_to_shape" } else { "min_to_shape" };
         require_float(self, operation)?;
         family::track_values(&[self], operation)?;
         let prepared = prepare(self, dims)?;
         let allocation = match self.dtype() {
+            #[cfg(feature = "dynamic")]
+            DType::F32 if matches!(self.device(), crate::DeviceRef::Dynamic(_)) => {
+                dynamic_extreme::<f32>(self, &prepared, maximum, false).await?
+            }
             DType::F32 => launch_extreme::<f32>(self, &prepared, maximum, false, true, operation)?,
             DType::F64 => launch_extreme::<f64>(self, &prepared, maximum, false, true, operation)?,
             _ => unreachable!(),
@@ -739,15 +731,22 @@ impl Tensor {
         )?;
         Ok(result)
     }
-    /// U32 index of an extremum along `axis`, retaining that axis with extent one.
-    /// `maximum` selects argmax rather than argmin. Strict mode selects the lowest
-    /// logical index on ties and the first NaN over other values. Relaxed mode
-    /// permits any tied extremum on NaN-free inputs; NaN selection is unspecified.
-    /// Nonempty reductions return an in-bounds index; empty axes report zero.
-    /// Indices are untracked. This explicit flag overrides the strict-math default.
-    pub fn extreme_index(&self, axis: impl crate::Dim, maximum: bool, strict: bool) -> Result<Self> {
-        let operation = if maximum { "argmax" } else { "argmin" };
-        let axis = axis.to_index(self.layout(), operation)?;
+    async fn arg_extreme(&self, axis: usize, maximum: bool) -> Result<Self> {
+        let strict = clumsy_compute::math::STRICT_MATH;
+        #[cfg(feature = "dynamic")]
+        if matches!(self.device(), crate::DeviceRef::Dynamic(_)) && matches!(self.dtype(), DType::F32 | DType::BF16) {
+            let prepared = self.index_plan(axis, if maximum { "argmax" } else { "argmin" })?;
+            let allocation = match self.dtype() {
+                DType::F32 => dynamic_extreme::<f32>(self, &prepared, maximum, true).await?,
+                DType::BF16 => dynamic_extreme::<crate::BF16>(self, &prepared, maximum, true).await?,
+                _ => unreachable!(),
+            };
+            return self.index_result(axis, maximum, strict, prepared, allocation);
+        }
+        self.extreme_index(axis, maximum, strict)
+    }
+
+    fn index_plan(&self, axis: usize, operation: &'static str) -> Result<PreparedReduce> {
         self.storage().require_dense(operation)?;
         if self.dtype() != DType::BF16 {
             require_float(self, operation)?;
@@ -757,16 +756,40 @@ impl Tensor {
         if prepared.reduced_len() > u32::MAX as usize {
             return Err(TensorError::Layout(LayoutError::ArithmeticOverflow).into());
         }
+        Ok(prepared)
+    }
+
+    /// U32 index of an extremum along `axis`, retaining that axis with extent one.
+    /// `maximum` selects argmax rather than argmin. Strict mode selects the lowest
+    /// logical index on ties and the first NaN over other values. Relaxed mode
+    /// permits any tied extremum on NaN-free inputs; NaN selection is unspecified.
+    /// Nonempty reductions return an in-bounds index; empty axes report zero.
+    /// Indices are untracked. This explicit flag overrides the strict-math default.
+    /// Dynamic devices require the async [`Self::argmin`] or [`Self::argmax`] instead.
+    pub fn extreme_index(&self, axis: impl crate::Dim, maximum: bool, strict: bool) -> Result<Self> {
+        let operation = if maximum { "argmax" } else { "argmin" };
+        let axis = axis.to_index(self.layout(), operation)?;
+        let prepared = self.index_plan(axis, operation)?;
         let allocation = match self.dtype() {
             DType::F32 => launch_extreme::<f32>(self, &prepared, maximum, true, strict, operation)?,
             DType::F64 => launch_extreme::<f64>(self, &prepared, maximum, true, strict, operation)?,
             DType::BF16 => launch_extreme::<clumsy_compute::BF16>(self, &prepared, maximum, true, strict, operation)?,
             _ => unreachable!(),
         };
+        self.index_result(axis, maximum, strict, prepared, allocation)
+    }
+
+    fn index_result(
+        &self,
+        axis: usize,
+        maximum: bool,
+        strict: bool,
+        prepared: PreparedReduce,
+        allocation: Allocation,
+    ) -> Result<Self> {
         let result = Tensor::from_storage(
-            // SAFETY: launch_extreme with index = true returns a fresh allocation of output numel u32 values; the
-            // argmin/argmax entries write every position (0 for an empty axis), inline on CPU or enqueued on
-            // the source owner's stream.
+            // SAFETY: both index launches initialize the entire fresh U32
+            // output on its owner, including zero for an empty axis.
             unsafe { Storage::initialized(DType::U32, allocation) },
             prepared.into_output_layout(),
             0,
@@ -812,6 +835,116 @@ fn rows_and_cols(dense: &Tensor) -> (usize, usize) {
     let cols = dense.layout().dim(dense.layout().rank() - 1);
     (dense.numel().checked_div(cols).unwrap_or(0), cols)
 }
+
+#[cfg(feature = "dynamic")]
+#[allow(clippy::await_holding_refcell_ref)] // Protect the source during table upload and submission.
+async fn dynamic_extreme<T: TensorElement + ExtremeKernel>(
+    source: &Tensor,
+    prepared: &PreparedReduce,
+    maximum: bool,
+    index: bool,
+) -> Result<Allocation> {
+    use crate::execution::dynamic::unsupported;
+    use crate::operation::kernel::{
+        Input,
+        Kernel,
+        Output,
+        Scratch,
+        offer_family,
+    };
+
+    let crate::DeviceRef::Dynamic(device) = source.device() else {
+        return Err(TensorError::BackendMismatch.into());
+    };
+    let output = prepared.output_layout();
+    let dtype = if index { DType::U32 } else { T::DTYPE };
+    let bytes = output_bytes(output.numel(), dtype.size_in_bytes())?;
+    if !index && crate::autograd::recording() && source.requires_grad() {
+        return Err(unsupported(device, "extreme value of a tracked input"));
+    }
+    if bytes > i32::MAX as usize || source.numel() > i32::MAX as usize {
+        return Err(unsupported(device, "extrema outside shader index limits"));
+    }
+    let _read = source.storage().read()?;
+    if prepared.reduced_len() == 0 {
+        return if index {
+            crate::data::filled_dynamic(device, output, 0u32).await
+        } else {
+            let identity = if maximum { f32::NEG_INFINITY } else { f32::INFINITY };
+            crate::data::filled_dynamic(device, output, identity).await
+        };
+    }
+    let plan = prepared.shader_extreme_plan::<T>(index)?;
+    let metadata = plan.metadata();
+    if source.byte_span()?.end > i32::MAX as usize
+        || size_of_val(metadata) > i32::MAX as usize
+        || metadata.iter().any(|&word| word > u32::MAX as u64)
+    {
+        return Err(unsupported(device, "extrema outside shader index limits"));
+    }
+    // Every packet slot names a distinct binding, even for unused partials
+    // in the single pass and an empty table for a scalar.
+    let metadata = if metadata.is_empty() { &[0][..] } else { metadata };
+    let scratch = &[size_of::<u32>()];
+    let strict = clumsy_compute::math::STRICT_MATH;
+    let entry = plan.kernel(maximum, strict);
+    let bind = |inputs: &[Input<'_>], outputs: &[Output<'_>], scratch: &[Scratch]| {
+        let out = if index {
+            outputs[0].dense::<u32>()?.cast::<u8>()
+        } else {
+            outputs[0].dense::<T>()?.cast::<u8>()
+        };
+        let passes = plan.bind(
+            inputs[0].dense::<T>()?,
+            out,
+            inputs[1].dense::<u64>()?,
+            scratch[0].pointer::<u8>()?,
+            maximum,
+            strict,
+        );
+        anyhow::ensure!(passes.second().is_none(), "shader extrema require one pass");
+        Ok(passes.first().1)
+    };
+    let owner = source.device().to_owned();
+    let destination = crate::ValueSpec {
+        layout: output.clone(),
+        offset: 0,
+        format: crate::StorageFormat::Dense(dtype),
+        dtype,
+        owner: owner.clone(),
+    };
+    let shape = &[metadata.len()];
+    let host = Tensor::from_slice(metadata, shape)?;
+    offer_family(
+        &Kernel::new(&owner, &clumsy_kernels::REDUCE, &entry),
+        device,
+        &[source, &host],
+        &[destination],
+        scratch,
+        bind,
+    )?;
+    let axes = Tensor::from_slice_on(metadata, shape, &owner).await?;
+    // SAFETY: the plan describes this validated source. Its scalar tiles
+    // initialize every value or U32 index without touching partial storage.
+    let [result] = unsafe {
+        family::launch_dynamic(
+            family::Family::Reduce,
+            device,
+            &[source, &axes],
+            [(dtype, output)],
+            scratch,
+            |inputs, outputs, scratch| {
+                Ok(clumsy_compute::Passes::new(
+                    (entry, bind(inputs, outputs, scratch)?),
+                    None,
+                ))
+            },
+        )
+        .await?
+    };
+    Ok(result)
+}
+
 fn launch_extreme<T: TensorElement + ExtremeKernel>(
     source: &Tensor,
     prepared: &PreparedReduce,
