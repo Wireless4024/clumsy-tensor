@@ -84,23 +84,30 @@ pub(crate) struct State {
     stats: PoolStats,
 }
 // Every admitted CPU block is at least sixteen-byte aligned. Select an execution
-// owner, a home and an exact byte count once; a hit simply pops its bin, with no
+// owner, an exact byte count and a home once; a hit simply pops its bin, with no
 // block scan. Exact sizes let callers initialize precisely the requested extent
 // before publication; a larger backing would also need its unused tail initialized.
+//
+// The bins are kept in this order, and trimming takes the last one first: an
+// owner's largest blocks go before its smaller ones, whatever their homes.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Key {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     owner: usize,
-    home: u64,
     bytes: usize,
+    home: u64,
 }
 
 /// The home of a block acquired on the calling thread now: the serial of the
 /// domain its work is selected to run in, and zero for none.
 ///
-/// A CPU block keeps the pages of its first use: that domain's workers wrote
-/// them, or its memory policy placed them. An idle block therefore returns
-/// to work of the same home only. No CPU domain places GPU memory, whose home
+/// An idle CPU block returns only to work selected for the domain it was
+/// acquired for, so pages that domain's workers wrote, or its memory policy
+/// placed, are never handed to another domain. The home says where the block
+/// was asked for and not where its pages are: an output written inline or
+/// imported is first written by the thread that polls the work, a block under
+/// 128 KiB follows first touch under every policy, and an adopted block
+/// keeps the pages it came with. No CPU domain places GPU memory, whose home
 /// is always zero.
 fn home(device: DeviceRef<'_>) -> u64 {
     match device {
@@ -182,8 +189,11 @@ impl State {
 /// A CPU block's home is the [domain](clumsy_runtime::Domain) its work is
 /// selected to run in when it is acquired, as
 /// [`PoolSelector::domain`](clumsy_runtime::PoolSelector::domain) finds it, or
-/// none. The block keeps the pages of its first use, so an idle block serves
-/// requests of the same home only and is a miss for every other.
+/// none. An idle block serves requests of the same home only and is a miss
+/// for every other, so pages one domain wrote or placed are not handed to
+/// another. Blocks whose domain has ended match no later request: they stay
+/// idle, counted in the budget and among the 128, until the pool is trimmed
+/// or cleared. Clear a pool that outlives the runtime it served.
 ///
 /// Checkout does not clear memory. Initialize all values before publishing a
 /// Storage. A pool hit retains the GPU allocation owner and adds no host wait.
@@ -241,8 +251,9 @@ impl TensorPool {
     }
     /// Additional native/CPU backing for a batch of exact-size requests after
     /// matching this pool's idle inventory. Each idle allocation is credited at
-    /// most once, on its execution owner. This does not reserve or trim blocks;
-    /// later consumers or import-quota trimming can change the inventory.
+    /// most once, on its execution owner and for the home selected where this
+    /// is called. This does not reserve or trim blocks; later consumers or
+    /// import-quota trimming can change the inventory.
     pub fn additional_allocation_bytes(&self, sizes: &[usize], device: DeviceRef<'_>) -> Result<u64> {
         use anyhow::Context;
         let state = self.0.borrow();

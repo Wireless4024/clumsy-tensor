@@ -45,10 +45,10 @@ fn owns_pages(_: Layout) -> bool {
 /// A nonempty block whose alignment is at least the page size owns its pages:
 /// it is a mapping of its own, which the kernel can place, where every other
 /// block comes from the global allocator and shares its pages. The layout
-/// says which, so no field does. For a page-owned block,
-/// [`clumsy_runtime::pages::placement`] reads the policy it was mapped with
-/// and [`clumsy_runtime::pages::residency`] the memory node of each page.
-/// Page-owned blocks exist on Linux only.
+/// says which, so no field does. Page-owned blocks exist on Linux only,
+/// where `clumsy_runtime::pages::placement` reads the policy such a block
+/// was mapped with and `clumsy_runtime::pages::residency` the memory node of
+/// each of its pages.
 pub struct CpuAllocation {
     pub(crate) pointer: NonNull<u8>,
     pub(crate) layout: Layout,
@@ -57,12 +57,14 @@ impl CpuAllocation {
     /// Allocate exactly bytes with the requested power-of-two alignment.
     /// No initialization or element destructors are implied, including for zero bytes.
     ///
-    /// The block owns its pages when `alignment` is at least the page size,
-    /// and when the work it is allocated for runs in a domain that places
-    /// its memory: [`PoolSelector::Inherit`] finds the domain, and a
-    /// [policy] of `Prefer` or `Bind` maps a block of 128 KiB or more on
-    /// that domain's memory nodes, whichever thread writes it first. Its
-    /// alignment is then the page size, if that is the stronger.
+    /// On Linux the block owns its pages in two cases. One is an `alignment`
+    /// of at least the page size, whatever the caller runs in: such a block
+    /// is a mapping and never the global allocator's. The other is work
+    /// that runs in a domain that places its memory: [`PoolSelector::Inherit`]
+    /// finds the domain, and a [policy] of `Prefer` or `Bind` maps a block of
+    /// 128 KiB or more on that domain's memory nodes, whichever thread
+    /// writes it first. Its alignment is then the page size, if that is the
+    /// stronger.
     ///
     /// [`PoolSelector::Inherit`]: clumsy_runtime::PoolSelector::domain
     /// [policy]: clumsy_runtime::Domain::memory_policy

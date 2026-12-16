@@ -23,6 +23,7 @@ use std::{
     os::unix::process::ExitStatusExt,
     sync::{
         Arc,
+        Condvar,
         Mutex,
         MutexGuard,
         PoisonError,
@@ -33,7 +34,10 @@ use std::{
         },
     },
     thread,
-    time::Duration,
+    time::{
+        Duration,
+        Instant,
+    },
 };
 
 /// Open domains claim their cores for the whole process, so the tests take turns.
@@ -44,16 +48,28 @@ fn turn() -> MutexGuard<'static, ()> {
 
 /// The allowed CPUs of up to `count` cores this process may use, after the first `skip`.
 fn cores(skip: usize, count: usize) -> CpuSet {
-    let topology = Topology::snapshot();
-    let usable = topology
-        .cores
-        .iter()
-        .map(|core| core.intersection(&topology.allowed))
-        .filter(|core| !core.is_empty());
-    usable
+    usable_cores()
+        .into_iter()
         .skip(skip)
         .take(count)
         .fold(CpuSet::default(), |all, core| all.union(&core))
+}
+
+/// The allowed CPUs of each core this process may use. A machine that
+/// describes no cores has one per CPU.
+fn usable_cores() -> Vec<CpuSet> {
+    let topology = Topology::snapshot();
+    let described: Vec<CpuSet> = topology
+        .cores
+        .iter()
+        .map(|core| core.intersection(&topology.allowed))
+        .filter(|core| !core.is_empty())
+        .collect();
+    if described.is_empty() {
+        topology.allowed.iter().map(|cpu| CpuSet::from_iter([cpu])).collect()
+    } else {
+        described
+    }
 }
 
 fn builder() -> clumsy_runtime::RuntimeBuilder {
@@ -103,7 +119,7 @@ fn on_a_restricted_set_the_workers_and_every_share_stay_inside_it() {
         .collect();
     let cpus = match caches.as_slice() {
         [first, _, ..] => first.clone(),
-        _ => cores(0, (cores(0, usize::MAX).len() / 2).max(1)),
+        _ => cores(0, (usable_cores().len() / 2).max(1)),
     };
     let mut runtime = managed(cpus.clone());
     let domain = runtime.domain().unwrap().clone();
@@ -138,6 +154,102 @@ fn on_a_restricted_set_the_workers_and_every_share_stay_inside_it() {
         assert!(
             place.in_pool_of(&cpus),
             "share {share} ran at {place:?}, outside {cpus}"
+        );
+    }
+}
+
+#[test]
+fn each_worker_starts_in_the_part_of_the_work_its_cache_owns() {
+    let _turn = turn();
+    let topology = Topology::snapshot();
+    // The usable cores of each last-level cache, in the topology's order.
+    let caches: Vec<Vec<CpuSet>> = topology
+        .cache_groups
+        .iter()
+        .map(|cache| {
+            usable_cores()
+                .into_iter()
+                .filter(|core| core.is_subset(cache))
+                .collect::<Vec<_>>()
+        })
+        .filter(|cores| !cores.is_empty())
+        .collect();
+    if caches.len() < 2 {
+        return;
+    }
+    // Two cores of the largest cache and one of another, where there are as
+    // many: unequal parts tell this pool's table from one that weighs caches
+    // by all their CPUs.
+    let large = (0..caches.len()).max_by_key(|&cache| caches[cache].len()).unwrap();
+    let small = usize::from(large == 0);
+    let taken: Vec<(usize, &[CpuSet])> = [
+        (large, &caches[large][..caches[large].len().min(2)]),
+        (small, &caches[small][..1]),
+    ]
+    .into_iter()
+    .collect();
+    let cpus = taken
+        .iter()
+        .flat_map(|(_, cores)| cores.iter())
+        .fold(CpuSet::default(), |all, core| all.union(core));
+    let workers: usize = taken.iter().map(|(_, cores)| cores.len()).sum();
+    let shares = 4 * workers;
+    // The shares each taken cache owns: consecutive, in the topology's order
+    // of caches, in proportion to its workers.
+    let mut ordered = taken.clone();
+    ordered.sort_unstable_by_key(|(cache, _)| *cache);
+    let mut before = 0;
+    let parts: Vec<(CpuSet, std::ops::Range<usize>)> = ordered
+        .iter()
+        .map(|(_, cores)| {
+            let first = shares * before / workers;
+            before += cores.len();
+            let members = cores.iter().fold(CpuSet::default(), |all, core| all.union(core));
+            (members, first..first + cores.len())
+        })
+        .collect();
+
+    // One worker a core, also where the event loop and the file worker leave
+    // the budget fewer.
+    let mut runtime = builder().cpus(cpus).pool_workers(workers).build().unwrap();
+    // Each worker stays in its first share until every worker has one, so no
+    // part runs out before its own workers have come for it.
+    let arrived = Arc::new((Mutex::new(Vec::<(String, CpuSet, u32)>::new()), Condvar::new()));
+    let launch = {
+        let arrived = arrived.clone();
+        // Forked from inside the runtime, the work goes to its domain's pool.
+        async move {
+            fork_rayon(1 << 16, 1, move |share, _| {
+                let here = place();
+                let (first, all_arrived) = &*arrived;
+                let mut first = first.lock().unwrap();
+                if first.iter().any(|(name, _, _)| *name == here.name) {
+                    return;
+                }
+                first.push((here.name, here.mask, share));
+                all_arrived.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while first.len() < workers {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        return;
+                    };
+                    first = all_arrived.wait_timeout(first, left).unwrap().0;
+                }
+            })
+            .await
+        }
+    };
+    assert_eq!(runtime.block_on(launch), Ok(()));
+    let first = arrived.0.lock().unwrap();
+    assert_eq!(first.len(), workers, "a worker took no share: {first:?}");
+    for (name, mask, share) in first.iter() {
+        let (_, part) = parts
+            .iter()
+            .find(|(members, _)| mask.is_subset(members))
+            .unwrap_or_else(|| panic!("{name} on {mask} is in none of {parts:?}"));
+        assert!(
+            part.contains(&(*share as usize)),
+            "{name} on {mask} began with share {share}, outside its cache's first shares {part:?}"
         );
     }
 }
@@ -449,6 +561,43 @@ fn the_file_workers_stay_on_the_domains_cpus() {
     let helper = runtime.block_on(async { run_blocking(place).await.unwrap() });
     assert!(helper.name.starts_with("clumsy-file-"), "{helper:?}");
     assert_eq!(helper.mask, cpus);
+}
+
+#[test]
+fn a_pinned_event_loop_in_a_domain_leaves_the_helpers_the_domains_cpus() {
+    let _turn = turn();
+    let cpus = cores(0, 1);
+    let cpu = cpus.iter().last().unwrap();
+    let before = CpuSet::of_current_thread().unwrap();
+    let mut runtime = builder().cpus(cpus.clone()).event_loop_cpu(cpu).build().unwrap();
+    let (event_loop, helper, worker) = runtime.block_on(async {
+        (
+            place(),
+            run_blocking(place).await.unwrap(),
+            spawn_rayon(place).await.unwrap(),
+        )
+    });
+    assert_eq!(event_loop.mask, CpuSet::from_iter([cpu]));
+    assert_eq!(helper.mask, cpus);
+    assert!(worker.in_pool_of(&cpus), "{worker:?}");
+    // Outside `block_on` the thread has its own CPUs again.
+    assert_eq!(CpuSet::of_current_thread().unwrap(), before);
+}
+
+#[test]
+fn an_idle_pool_has_time_to_end_under_any_deadline() {
+    let _turn = turn();
+    let core = cores(0, 1);
+    // A deadline too short for idle workers to return in would end the process.
+    for deadline in [Duration::ZERO, Duration::from_nanos(1)] {
+        drop(
+            builder()
+                .cpus(core.clone())
+                .pool_shutdown_deadline(deadline)
+                .build()
+                .unwrap(),
+        );
+    }
 }
 
 /// Runs only in the child process that the next test starts.

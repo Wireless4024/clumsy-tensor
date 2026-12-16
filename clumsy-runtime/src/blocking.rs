@@ -58,6 +58,16 @@ impl Drop for Runtime {
     }
 }
 
+/// Make sure ambient Rayon exists before the calling thread is narrowed.
+///
+/// Rayon builds its global pool from the first thread to touch it, and the
+/// workers inherit that thread's mask. A thread this crate pins must never be
+/// that thread, so every such thread calls this first, while it still has
+/// the mask it started with. An error means the pool exists already.
+pub(crate) fn keep_ambient_rayon_wide() {
+    let _ = rayon::ThreadPoolBuilder::new().build_global();
+}
+
 /// Holds the calling thread on one CPU and gives its mask back on drop.
 struct Pinned {
     restore: CpuSet,
@@ -65,10 +75,7 @@ struct Pinned {
 
 impl Pinned {
     fn enter(cpu: usize) -> io::Result<Self> {
-        // Rayon builds its global pool from the first thread to touch it, and
-        // the workers inherit that thread's mask. Build it now, while this
-        // thread still has its own. An error means the pool exists already.
-        let _ = rayon::ThreadPoolBuilder::new().build_global();
+        keep_ambient_rayon_wide();
         let restore = CpuSet::of_current_thread()?;
         CpuSet::from_iter([cpu]).pin_current_thread()?;
         Ok(Self { restore })
@@ -275,7 +282,8 @@ impl RuntimeBuilder {
         self
     }
     /// How long a dropped runtime waits for the pool it built; 60 seconds
-    /// unless set.
+    /// unless set. Less than one second is taken as one second: workers with
+    /// nothing to do still have to wake up and return.
     pub fn pool_shutdown_deadline(mut self, deadline: Duration) -> Self {
         self.pool_deadline = deadline;
         self

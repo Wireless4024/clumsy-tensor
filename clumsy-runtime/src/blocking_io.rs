@@ -116,6 +116,7 @@ impl BlockingPool {
                 .spawn(move || {
                     // Best effort: a refused mask costs placement, not correctness.
                     if let Some(cpus) = cpus {
+                        crate::blocking::keep_ambient_rayon_wide();
                         let _ = cpus.pin_current_thread();
                     }
                     loop {

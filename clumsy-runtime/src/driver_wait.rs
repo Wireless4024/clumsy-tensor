@@ -52,6 +52,7 @@ impl Waiter {
         let thread = thread::Builder::new().name("clumsy-events".into()).spawn(move || {
             // Best effort: the helper only sleeps, so a refused mask costs placement, not correctness.
             if let Some(cpus) = cpus {
+                crate::blocking::keep_ambient_rayon_wide();
                 let _ = cpus.pin_current_thread();
             }
             let mut events = Events::new();

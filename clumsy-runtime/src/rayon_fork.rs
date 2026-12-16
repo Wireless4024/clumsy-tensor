@@ -161,19 +161,23 @@ fn share_count(len: usize, grain: usize, workers: usize) -> u32 {
 /// rest of each running share, and longer when a worker waiting for a stolen
 /// share runs other Rayon jobs first.
 ///
-/// Do not drop a running fork, or block on it, from a worker of the pool it
-/// runs on. A worker that waits inside the fork can be the one that picks such
-/// a job up, and the barrier would then wait for a call beneath itself on the
-/// same stack.
+/// Do not drop a running fork, or block on it, from a Rayon worker. On a
+/// worker of the pool it runs on, a worker that waits inside the fork can be
+/// the one that picks such a job up, and the barrier would then wait for a
+/// call beneath itself on the same stack. On a worker of another pool the
+/// barrier holds that worker without letting it steal, and two pools whose
+/// workers wait for each other this way never finish.
 ///
 /// A `body` that reaches memory through addresses it does not own relies on
 /// this barrier. Keep the owners of that memory in the same value as the fork
 /// and declared after it: they then outlive every call when the value is
 /// dropped, and stay alive forever when it is leaked.
 ///
-/// The captures of `body` are destroyed on a Rayon worker: before the barrier
-/// releases for a fork that ran, at some later time for one cancelled in the
-/// queue.
+/// The captures of `body` are destroyed on a Rayon worker for a fork sent to
+/// a pool: before the barrier releases for one that ran, at some later time
+/// for one cancelled in the queue. They are destroyed on the calling thread,
+/// before the fork is returned, for [`PoolSelector::Inline`], for a fork its
+/// pool refused and for one of no work at all.
 #[must_use = "dropping the fork skips unstarted shares and waits for running ones"]
 pub struct RayonFork {
     shared: Arc<Shared>,

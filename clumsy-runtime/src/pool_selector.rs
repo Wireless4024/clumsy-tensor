@@ -17,10 +17,12 @@ crate::task_local! { static SCOPED: PoolSelector; }
 /// use [`Self::Inherit`]; their `_on` forms and [`Self::install`] take any
 /// selector.
 ///
-/// A worker of one pool never waits for another pool: a fork or an
-/// [`install`](Self::install) that would make it wait reports
-/// [`RayonError::ForeignWorker`], so no cycle of waiting pools can form.
-/// Issue work that spans pools from runtime tasks, which await.
+/// A worker of one pool does not issue work it would wait for in another
+/// pool: a fork or an [`install`](Self::install) that would make it wait
+/// reports [`RayonError::ForeignWorker`], because pools that wait for each
+/// other can deadlock. Issue work that spans pools from runtime tasks, which
+/// await. The check is made where the work is issued; a
+/// [`RayonFork`](crate::RayonFork) still waits wherever it is dropped.
 #[derive(Clone, Debug, Default)]
 pub enum PoolSelector {
     /// The calling thread, before the call returns. A fork is one share.
@@ -126,6 +128,9 @@ impl PoolSelector {
     /// second step. The scope covers the future's own polls and its drop. A
     /// task the future spawns is outside it and starts from its runtime's
     /// domain. A scope of `Inherit` lifts an enclosing scope.
+    ///
+    /// The returned future is not `Send`, whatever `future` is: it belongs
+    /// to the thread that polls it, as a Clumsy task does.
     pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
         SCOPED.scope(self, future)
     }

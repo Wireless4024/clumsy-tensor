@@ -20,6 +20,7 @@ use clumsy_runtime::{
     },
 };
 use clumsy_tensor::{
+    CpuAllocation,
     Device,
     DynLayout,
     Result,
@@ -27,6 +28,7 @@ use clumsy_tensor::{
     TensorPool,
 };
 use std::{
+    mem::MaybeUninit,
     sync::{
         Mutex,
         MutexGuard,
@@ -69,6 +71,27 @@ fn halves() -> Option<(CpuSet, CpuSet)> {
     let union = |cores: &[CpuSet]| cores.iter().fold(CpuSet::default(), |all, core| all.union(core));
     let (left, right) = cores.split_at(cores.len() / 2);
     (!left.is_empty()).then(|| (union(left), union(right)))
+}
+
+/// Each memory node a domain here can place pages on, with the allowed CPUs
+/// local to it: a node the process may allocate from that has memory.
+fn placeable() -> Vec<(u32, CpuSet)> {
+    let topology = Topology::snapshot();
+    topology
+        .memory_nodes
+        .iter()
+        .filter(|node| {
+            node.bytes != Some(0)
+                && topology
+                    .allowed_memory_nodes
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&node.id))
+        })
+        .filter_map(|node| {
+            let cpus = node.cpus.as_ref()?.intersection(&topology.allowed);
+            (!cpus.is_empty()).then_some((node.id, cpus))
+        })
+        .collect()
 }
 
 fn ramp(len: usize) -> Vec<f32> {
@@ -118,10 +141,10 @@ impl BinaryOp<f32> for Quotient {
     }
 }
 
-/// Every forked form, as the bit patterns of its outputs: contiguous,
-/// transposed, broadcast and stepped packets, through built-in kernels and
-/// through a caller's operation.
-async fn bits() -> Result<Vec<u32>> {
+/// The output of every forked form: contiguous, transposed, broadcast and
+/// stepped packets, through built-in kernels and through a caller's
+/// operation.
+async fn outputs() -> Result<[Tensor; 6]> {
     let (rows, columns) = (MIN_ELEMENTS.div_ceil(64) * 3 + 1, 64);
     let len = rows * columns;
     let (a, b) = operands(len);
@@ -132,19 +155,27 @@ async fn bits() -> Result<Vec<u32>> {
     let step = DynLayout::strided(&[len / 2], &[2])?;
     let even = flat.view(step.clone(), flat.start_offset())?;
     let odd = flat.view(step, flat.start_offset() + 1)?;
-    let outputs = [
+    Ok([
         lhs.add(&rhs).await?,
         lhs.mul(&rhs).await?,
         lhs.map_binary(&rhs, &Quotient).await?,
         lhs.t()?.add(&rhs.t()?).await?,
         lhs.mul(&row).await?,
         even.mul(&odd).await?,
-    ];
+    ])
+}
+
+fn bit_patterns(outputs: &[Tensor]) -> Result<Vec<u32>> {
     let mut bits = Vec::new();
     for output in outputs {
         bits.extend(output.as_slice::<f32>()?.iter().map(|value| value.to_bits()));
     }
     Ok(bits)
+}
+
+/// Every forked form, as the bit patterns of its outputs.
+async fn bits() -> Result<Vec<u32>> {
+    bit_patterns(&outputs().await?)
 }
 
 #[test]
@@ -194,6 +225,27 @@ fn results_are_the_same_bits_under_every_pool_arrangement() -> Result<()> {
         same("the right of two domains", right.block_on(bits())?);
         let other = PoolSelector::Bound(right.domain().expect("a domain").clone());
         same("work bound to the other domain", left.block_on(other.scope(bits()))?);
+    }
+
+    // A domain that places its memory maps each of these outputs as pages of
+    // its own. Where a value is kept changes no value.
+    if let Some((_, cpus)) = placeable().into_iter().next() {
+        for policy in [PagePolicy::Prefer, PagePolicy::Bind] {
+            let mut runtime = domain(cpus.clone()).memory_policy(policy).build()?;
+            let placed = PagePlacement {
+                policy,
+                nodes: runtime.domain().expect("a domain").memory_nodes().into(),
+            };
+            let seen = runtime.block_on(async {
+                let outputs = outputs().await?;
+                for output in &outputs {
+                    let address = output.as_slice::<f32>()?.as_ptr().cast::<u8>();
+                    assert_eq!(placement(address)?, placed);
+                }
+                bit_patterns(&outputs)
+            })?;
+            same(&format!("a domain that asks for {policy:?}"), seen);
+        }
     }
     Ok(())
 }
@@ -262,26 +314,14 @@ fn a_binding_domain_keeps_its_large_blocks_on_its_own_memory_nodes() -> Result<(
         return Ok(());
     }
     let _turn = turn();
-    let topology = Topology::snapshot();
-    // With two memory nodes this thread is local to one at most. It writes
-    // the smaller output itself, so the other node's domain shows that the
-    // policy placed the pages and the first write did not.
-    for node in &*topology.memory_nodes {
-        let usable = topology
-            .allowed_memory_nodes
-            .as_ref()
-            .is_none_or(|allowed| allowed.contains(&node.id));
-        let cpus = node
-            .cpus
-            .as_ref()
-            .map(|cpus| cpus.intersection(&topology.allowed))
-            .unwrap_or_default();
-        if !usable || cpus.is_empty() {
-            continue;
-        }
+    // The policy read back from each output is what shows the binding. Where
+    // the pages are agrees with it and proves less: the workers that write a
+    // forked output are local to the node already, and the thread that
+    // writes the smaller one may be.
+    for (node, cpus) in placeable() {
         let mut runtime = domain(cpus).memory_policy(PagePolicy::Bind).build()?;
         let nodes = runtime.domain().expect("a domain").memory_nodes().to_vec();
-        assert!(nodes.contains(&node.id), "{nodes:?}");
+        assert!(nodes.contains(&node), "{nodes:?}");
         let bound = PagePlacement {
             policy: PagePolicy::Bind,
             nodes: nodes.clone().into(),
@@ -322,6 +362,46 @@ fn a_binding_domain_keeps_its_large_blocks_on_its_own_memory_nodes() -> Result<(
 }
 
 #[test]
+fn a_bound_block_first_written_from_another_node_stays_on_its_own() -> Result<()> {
+    let _turn = turn();
+    let nodes = placeable();
+    let [(node, near), (_, far), ..] = nodes.as_slice() else {
+        // One node leaves no other to write from.
+        return Ok(());
+    };
+    let home = domain(near.clone()).memory_policy(PagePolicy::Bind).build()?;
+    let away = domain(far.clone()).build()?;
+    let at_home = PoolSelector::Bound(home.domain().expect("a domain").clone());
+    let far_away = PoolSelector::Bound(away.domain().expect("a domain").clone());
+
+    const BYTES: usize = 4 << 20;
+    let mut block = at_home.sync_scope(|| CpuAllocation::new(BYTES, 16))?;
+    assert!(block.owns_pages());
+    // SAFETY: the block owns `BYTES` writable bytes that nothing else refers to, and any byte is a valid
+    // `MaybeUninit<u8>`.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(block.as_mut_ptr().cast::<MaybeUninit<u8>>(), BYTES) };
+    // No page exists yet. A worker pinned to the other node's CPUs writes
+    // every one first, and first touch would keep them all there.
+    let writer = far_away
+        .install(|| {
+            bytes.fill(MaybeUninit::new(1));
+            CpuSet::of_current_thread()
+        })
+        .expect("the other domain is open")?;
+    assert!(writer.is_subset(far), "written from CPUs {writer}, outside {far}");
+    let seen = residency(block.as_ptr(), BYTES)?;
+    let astray: Vec<_> = seen.iter().filter(|seen| **seen != Some(*node)).collect();
+    assert!(
+        astray.is_empty(),
+        "bound to memory node {node} and written from CPUs {writer}: {} of {} pages are elsewhere, the first on {:?}",
+        astray.len(),
+        seen.len(),
+        astray[0]
+    );
+    Ok(())
+}
+
+#[test]
 fn forked_output_stays_on_the_memory_nodes_of_the_allowed_cpus() -> Result<()> {
     if MIN_ELEMENTS > LARGEST_TESTED {
         return Ok(());
@@ -354,7 +434,11 @@ fn forked_output_stays_on_the_memory_nodes_of_the_allowed_cpus() -> Result<()> {
 #[test]
 fn an_idle_block_returns_only_to_work_of_its_home_domain() -> Result<()> {
     let _turn = turn();
-    let mut runtime = domain(Topology::snapshot().allowed.clone()).build()?;
+    let (cpus, other) = match halves() {
+        Some((left, right)) => (left, Some(domain(right).build()?)),
+        None => (Topology::snapshot().allowed.clone(), None),
+    };
+    let mut runtime = domain(cpus).build()?;
     let at_home = PoolSelector::Bound(runtime.domain().expect("a domain").clone());
     let pool = TensorPool::new(1 << 20);
     let cpu = Device::Cpu;
@@ -376,6 +460,20 @@ fn an_idle_block_returns_only_to_work_of_its_home_domain() -> Result<()> {
         (pool.stats().hits, pool.stats().misses, pool.stats().cached_blocks),
         (0, 2, 2)
     );
+    let mut held = None;
+
+    // Another domain is another home, though size and device match.
+    if let Some(other) = &other {
+        let elsewhere = PoolSelector::Bound(other.domain().expect("a domain").clone());
+        let mut away = elsewhere.sync_scope(|| {
+            assert_eq!(pool.additional_allocation_bytes(&[4096], cpu.as_ref())?, 4096);
+            pool.acquire(4096, cpu.as_ref())
+        })?;
+        assert_ne!(address(&mut away)?, home);
+        // Held until the end, so the bins it leaves are the two above.
+        assert_eq!((pool.stats().hits, pool.stats().misses), (0, 3));
+        held = Some(away);
+    }
 
     // Bound to the domain, and inside its runtime, the block is at home.
     let mut again = at_home.sync_scope(|| pool.acquire(4096, cpu.as_ref()))?;
@@ -390,6 +488,9 @@ fn an_idle_block_returns_only_to_work_of_its_home_domain() -> Result<()> {
         assert_ne!(address(&mut ambient)?, home);
         Ok::<_, clumsy_tensor::Error>(())
     })?;
-    assert_eq!((pool.stats().hits, pool.stats().misses), (3, 2));
+    assert_eq!(
+        (pool.stats().hits, pool.stats().misses),
+        (3, 2 + usize::from(held.is_some()))
+    );
     Ok(())
 }

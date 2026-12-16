@@ -52,7 +52,9 @@ fn invalid(message: String) -> io::Error {
 pub struct ThreadBudget {
     /// How many threads can run at once: the domain's CPUs, or the control
     /// group's quota when that allows fewer. The mask says where threads may
-    /// run and the quota how much, and a quota throttles inside a mask.
+    /// run and the quota how much, and a quota throttles inside a mask. The
+    /// quota is the whole process's: every domain in it counts the same
+    /// quota, so domains that each fit can pass it together.
     pub capacity: usize,
     /// The workers of the domain's pool.
     pub pool_workers: usize,
@@ -140,6 +142,9 @@ fn memory_nodes(topology: &Topology, cpus: &CpuSet, policy: PagePolicy) -> io::R
 /// later allocation. A sandbox can deny the call that a bare kernel takes.
 #[cfg(target_os = "linux")]
 fn check_placement(policy: PagePolicy, nodes: &[u32]) -> io::Result<()> {
+    if policy == PagePolicy::FirstTouch {
+        return Ok(());
+    }
     crate::pages::Pages::map(1, 1, policy, nodes)
         .map(drop)
         .map_err(|error| {
@@ -335,6 +340,11 @@ impl Drop for Exit {
     }
 }
 
+/// The least a pool is waited for. Workers with nothing to do still have to
+/// wake up and return, and a shorter wait would end the process over a pool
+/// that was doing nothing.
+const LEAST_WAIT: Duration = Duration::from_secs(1);
+
 /// The workers of a pool the runtime built.
 struct Built {
     exits: Arc<Exits>,
@@ -343,17 +353,17 @@ struct Built {
 }
 
 impl Built {
-    /// Wait for every worker to return. Rayon ends its workers once the pool
-    /// and every job spawned into it are gone, so this is also the wait for
-    /// the work. A worker still running at the deadline may be writing to
-    /// memory the runtime's owner is about to free, and nothing can stop it:
-    /// the process ends.
+    /// Wait for every worker to return, for the deadline and never less than
+    /// [`LEAST_WAIT`]. Rayon ends its workers once the pool and every job
+    /// spawned into it are gone, so this is also the wait for the work. A
+    /// worker still running at the end may be writing to memory the pool's
+    /// owner is about to free, and nothing can stop it: the process ends.
     fn join(&self) {
-        if !self.exits.wait(self.deadline) {
+        let waited = self.deadline.max(LEAST_WAIT);
+        if !self.exits.wait(waited) {
             eprintln!(
-                "clumsy-runtime: a domain's pool was still working {:?} after its runtime ended; \
-                 ending the process, because its workers can touch memory the runtime's owner frees",
-                self.deadline
+                "clumsy-runtime: a domain's pool was still working {waited:?} after it was told to stop; \
+                 ending the process, because its workers can touch memory the pool's owner frees"
             );
             std::process::abort();
         }

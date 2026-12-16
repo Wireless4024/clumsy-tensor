@@ -122,12 +122,13 @@ impl Pages {
         // SAFETY: `head + length + tail` is the mapping just made, and both
         // parts given back are whole pages of it outside the part kept.
         let start = unsafe {
+            let start = base.byte_add(head);
+            let end = start.byte_add(length);
             if head != 0 {
                 libc::munmap(base, head);
             }
-            let start = base.byte_add(head);
             if tail != 0 {
-                libc::munmap(start.byte_add(length), tail);
+                libc::munmap(end, tail);
             }
             start
         };
@@ -259,14 +260,15 @@ pub fn residency(address: *const u8, bytes: usize) -> io::Result<Box<[Option<u32
             // No page of its own: absent, or the shared page of zeros that a
             // read of fresh memory sees.
             Err(_) if status == -libc::ENOENT || status == -libc::EFAULT => Ok(None),
-            Err(_) => Err(io::Error::from_raw_os_error(-status)),
+            Err(_) => Err(io::Error::from_raw_os_error(status.saturating_neg())),
         })
         .collect()
 }
 
-/// The policy the kernel holds for the page at `address`: the one a
-/// [`Pages`] block was mapped with, or the thread's own where no range
-/// policy covers the address.
+/// The policy the kernel holds for the range `address` lies in: the one a
+/// [`Pages`] block was mapped with. An address that no range policy covers
+/// answers [`PagePolicy::FirstTouch`], whatever policy its thread runs
+/// under: the kernel reports a thread's own policy for no address.
 pub fn placement(address: *const u8) -> io::Result<PagePlacement> {
     let mut mode: c_int = 0;
     let mut mask: [c_ulong; MOST_NODES / LONG_BITS] = [0; MOST_NODES / LONG_BITS];

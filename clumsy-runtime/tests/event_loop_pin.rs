@@ -22,6 +22,9 @@ use std::sync::{
 fn pinning_the_event_loop_first_does_not_confine_ambient_rayon() {
     let topology = Topology::snapshot();
     let own = CpuSet::of_current_thread().unwrap();
+    // What Rayon sizes its global pool from, read while this thread is wide:
+    // the mask, or a control group's quota when that allows less.
+    let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
     let cpu = topology.allowed.iter().next().unwrap();
     let mut runtime = Runtime::builder()
         .backend(Backend::Poll)
@@ -57,7 +60,7 @@ fn pinning_the_event_loop_first_does_not_confine_ambient_rayon() {
         assert_eq!(*mask, own);
     }
     if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-        assert_eq!(workers, own.len());
+        assert_eq!(workers, parallelism);
     }
     // A file worker started by the pinned thread has the process's CPUs.
     assert_eq!(helper, topology.allowed);

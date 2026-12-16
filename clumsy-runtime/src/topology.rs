@@ -482,15 +482,19 @@ impl Topology {
         }
     }
 
-    /// The memory nodes local to any of `cpus`, in node order. Empty when
-    /// no node says which CPUs are local to it.
+    /// The memory nodes local to any of `cpus` that have memory, in node
+    /// order. A node with CPUs and no memory holds no page, and the kernel
+    /// drops it from a policy that names it. Empty when no node says which
+    /// CPUs are local to it.
     pub fn memory_nodes_over(&self, cpus: &CpuSet) -> Box<[u32]> {
         self.memory_nodes
             .iter()
             .filter(|node| {
-                node.cpus
-                    .as_ref()
-                    .is_some_and(|local| !local.intersection(cpus).is_empty())
+                node.bytes != Some(0)
+                    && node
+                        .cpus
+                        .as_ref()
+                        .is_some_and(|local| !local.intersection(cpus).is_empty())
             })
             .map(|node| node.id)
             .collect()

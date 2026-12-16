@@ -225,6 +225,45 @@ fn an_adopted_pool_is_a_domain_until_it_is_closed() {
     next.close();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_pool_pinned_inside_the_named_cpus_is_adopted_over_them() {
+    let _turn = serial();
+    let topology = Topology::snapshot();
+    // Two workers on the first CPU this process has.
+    let one = CpuSet::from_iter(topology.allowed.iter().take(1));
+    let pool = {
+        let one = one.clone();
+        let pinned = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .start_handler(move |_| one.pin_current_thread().unwrap());
+        Arc::new(pinned.build().unwrap())
+    };
+    // Named CPUs that hold every worker are the domain, wider than the workers or not.
+    let named = Domain::adopt(
+        topology,
+        pool.clone(),
+        Some(topology.allowed.clone()),
+        1,
+        PagePolicy::FirstTouch,
+    )
+    .unwrap();
+    assert_eq!(named.cpus(), &topology.allowed);
+    named.close();
+    // Unnamed, the domain is the CPUs its workers may run on, and a
+    // placement names the memory nodes local to those.
+    let local = topology.memory_nodes_over(&one);
+    let policy = if memory_nodes(topology, &one, PagePolicy::Bind).is_ok() {
+        PagePolicy::Bind
+    } else {
+        PagePolicy::FirstTouch
+    };
+    let own = Domain::adopt(topology, pool, None, 1, policy).unwrap();
+    assert_eq!(own.cpus(), &one);
+    assert_eq!((own.memory_policy(), own.memory_nodes()), (policy, &*local));
+    own.close();
+}
+
 #[test]
 fn a_placement_names_the_memory_nodes_local_to_the_domain() {
     let machine = with_memory_nodes(machine(16, 8), &["0-7,16-23", "8-15,24-31"]);
@@ -256,6 +295,24 @@ fn a_placement_names_the_memory_nodes_local_to_the_domain() {
     let outside = memory_nodes(&confined, &set("7-8"), PagePolicy::Bind).unwrap_err();
     assert_eq!(outside.kind(), io::ErrorKind::InvalidInput);
     assert!(outside.to_string().contains("memory node 0"), "{outside}");
+}
+
+#[test]
+fn a_node_without_memory_is_not_one_a_domain_can_place_on() {
+    let mut machine = with_memory_nodes(machine(16, 8), &["0-7,16-23", "8-15,24-31"]);
+    machine.memory_nodes[0].bytes = Some(0);
+    machine.memory_nodes[1].bytes = Some(1 << 30);
+    let nodes = |cpus: &str, policy| memory_nodes(&machine, &set(cpus), policy);
+    assert_eq!(*nodes("7-8", PagePolicy::FirstTouch).unwrap(), [1]);
+    assert!(nodes("0-7", PagePolicy::FirstTouch).unwrap().is_empty());
+    if cfg!(target_os = "linux") {
+        // CPUs whose only node holds nothing have no node to name.
+        assert_eq!(
+            nodes("0-7", PagePolicy::Bind).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(*nodes("0-31", PagePolicy::Bind).unwrap(), [1]);
+    }
 }
 
 #[test]
