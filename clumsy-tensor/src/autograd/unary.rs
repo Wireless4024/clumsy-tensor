@@ -130,15 +130,16 @@ pub(crate) fn prepare<T: TensorElement, Op: UnaryOp<T> + 'static>(input: &Tensor
     }
     input.storage().require_dense("unary derivative input")?;
     let local = matches!(input.device(), crate::DeviceRef::Cpu);
-    // Mean and RMSNorm need these F32 recipes. Their derivatives use
-    // only binary operations available on the same device.
+    // Mean and normalization need these F32 recipes. Their derivatives
+    // use only negation and binary operations available on the same device.
     #[cfg(feature = "dynamic")]
     let local = {
         use core::any::TypeId;
         local
             || (matches!(input.device(), crate::DeviceRef::Dynamic(_))
                 && T::DTYPE == DType::F32
-                && (TypeId::of::<Op>() == TypeId::of::<clumsy_compute::ops::UDiv<f32>>()
+                && (TypeId::of::<Op>() == TypeId::of::<clumsy_compute::ops::Neg>()
+                    || TypeId::of::<Op>() == TypeId::of::<clumsy_compute::ops::UDiv<f32>>()
                     || TypeId::of::<Op>() == TypeId::of::<clumsy_compute::ops::Rsqrt>()))
     };
     let factory = if let Some(factory) = <Op as narrow::Capability<T>>::factory(input)? {

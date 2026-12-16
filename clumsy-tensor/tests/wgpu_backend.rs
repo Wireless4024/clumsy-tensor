@@ -2652,6 +2652,11 @@ async fn wgpu_layer_norm_binds_independent_statistics_and_packs_views() -> Resul
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_layer_norm_backward_uses_both_planes_and_reduces_affine_gradients() -> Result<()> {
+    use clumsy_tensor::autograd::{
+        ConstantOutputs::Reject,
+        jvp_graph,
+        vjp,
+    };
     use clumsy_tensor::operation::normalization::layer_norm;
 
     let owner = device()?;
@@ -2686,6 +2691,15 @@ async fn wgpu_layer_norm_backward_uses_both_planes_and_reduces_affine_gradients(
         assert_eq!(grad.shape(), leaf.shape());
         assert_eq!(f32_values(grad).await?, expected);
     }
+    // With eps = 0, J(x)x = 0 by scale invariance. At v = x the two
+    // partials of J(x)v are opposite, not zero: both histories must survive.
+    let v = x.detach().with_grad()?;
+    let tangent = jvp_graph(&[&captured.output], &[&x], &[&v], Reject).await?;
+    assert_eq!(f32_values(&tangent[0]).await?, [0.; 8]);
+    let mixed = vjp(&[(&tangent[0], &seed)], &[&x, &v], Reject).await?;
+    let dx = f32_values(grads.get(&x)?.unwrap()).await?;
+    assert_eq!(f32_values(&mixed[1]).await?, dx);
+    assert_eq!(f32_values(&mixed[0]).await?, dx.iter().map(|g| -g).collect::<Vec<_>>());
     for shape in [[0, 4], [2, 0]] {
         let x = Tensor::from_slice_on::<f32>(&[], &shape, &owner).await?.with_grad()?;
         let w = Tensor::from_slice_on(&vec![1f32; shape[1]], &[shape[1]], &owner)

@@ -429,7 +429,7 @@ caught by the aliased-mutation guard.
 
 | Path | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| R unary | Yes | Yes, through native backward entries | F32 `div_scalar` (`UDiv`) and `rsqrt` |
+| R unary | Yes | Yes, through native backward entries | F32 `neg`, `div_scalar` (`UDiv`) and `rsqrt` |
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | No |
 | F16 and FP8 unary | Yes, with F32 cotangents | No. The entries are forward only | No |
 | Decimals | Yes | No | No |
@@ -461,7 +461,7 @@ positive zero. Broadcast reductions retain the composed rule. Tensor-bound
 clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 
-On WGPU, F32 `div_scalar` and `rsqrt` record for backward; other unary operations,
+On WGPU, F32 `neg`, `div_scalar` and `rsqrt` record for backward; other unary operations,
 matmul and BF16 RMSNorm refuse tracked inputs.
 F32 sums, means, extrema, softmax, LayerNorm and RMSNorm, `where_cond` and F32 `Fma`
 record there. F32 `narrow` restores its gradient by padding the sliced axis with zeros.
