@@ -49,8 +49,8 @@ pub mod epsilon {
 /// then round once to BF16. BF16 supports first-order reverse differentiation
 /// with BF16 or F32 cotangents.
 /// Empty inputs preserve shape and dtype and retain no normalization statistics.
-/// Dynamic devices can run untracked F32 inputs using the published row
-/// entries. The device must support the selected workgroup sizes.
+/// Dynamic devices support F32 forward and backward. The device must
+/// support the selected row and gradient operations' workgroup sizes.
 pub async fn layer_norm(input: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
     let attempt = async {
         let inputs = prepare_inputs([input, weight, bias], "layer_norm").await?;
@@ -192,7 +192,7 @@ fn resolve<const N: usize>(inputs: &[ValueSpec; N], gradients: &[Option<Gradient
     // Reject unsupported derivative signatures before packing or widening.
     #[cfg(feature = "dynamic")]
     if let crate::Device::Dynamic(device) = &input.owner {
-        if gradients.iter().any(Option::is_some) && !(N == 2 && input.dtype == DType::F32) {
+        if gradients.iter().any(Option::is_some) && input.dtype != DType::F32 {
             return Err(crate::execution::dynamic::unsupported(
                 device,
                 "normalization of a tracked input",
@@ -236,6 +236,7 @@ async fn forward<const N: usize>(
     inputs: &[Tensor; N],
     eps: f64,
     name: &'static str,
+    save_statistics: bool,
 ) -> Result<(Tensor, Option<Tensor>)> {
     let output_dtype = inputs[0].dtype();
     let dtype = if N == 3 && output_dtype == DType::BF16 {
@@ -267,13 +268,13 @@ async fn forward<const N: usize>(
             // output values and cols affine parameters. Each statistic has
             // its own rows-element storage. The vector pass writes all three
             // arrays, or moments initializes both statistics before affine.
-            let [output] = unsafe {
+            let ([output], planes) = unsafe {
                 family::launch_dynamic(
                     family::Family::Reduce,
                     device,
                     &inputs,
                     [(DType::F32, &output_layout)],
-                    &[bytes, bytes],
+                    (DType::F32, &[bytes, bytes]),
                     |i, o, s| {
                         Ok(plan.bind_statistics(
                             i[0].dense::<f32>()?,
@@ -287,9 +288,32 @@ async fn forward<const N: usize>(
                 )
                 .await?
             };
-            // Dynamic tracking was rejected before execution. No statistics
-            // escape the operation as an autograd save.
-            (output, None)
+            // The shaders need disjoint writable roots. Only after submission
+            // can we pack their exact Welford values into the shared [2, rows] save.
+            let statistics = if save_statistics && rows != 0 {
+                let planes: [Allocation; 2] = planes
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("expected two LayerNorm statistics planes"))?;
+                let mut packed = Allocation::new_format(
+                    output_bytes(plan.scratch_len(), size_of::<f32>())?,
+                    StorageFormat::Dense(DType::F32),
+                    source.device(),
+                )
+                .await?;
+                for (i, plane) in planes.into_iter().enumerate() {
+                    let value = Tensor::from_storage(
+                        // SAFETY: both schedules initialized every row of each F32 plane.
+                        unsafe { Storage::initialized(DType::F32, plane) },
+                        crate::DynLayout::contiguous(&[rows])?,
+                        0,
+                    )?;
+                    crate::data::copy_into(&value, &mut packed, i * rows).await?;
+                }
+                Some(packed)
+            } else {
+                None
+            };
+            (output, statistics)
         }
         #[cfg(feature = "dynamic")]
         (crate::DeviceRef::Dynamic(device), dtype @ (DType::F32 | DType::BF16)) if N == 2 => {
@@ -322,10 +346,11 @@ async fn forward<const N: usize>(
         0,
     )?;
     let statistics = statistics
+        .filter(|_| save_statistics)
         .map(|allocation| {
             Tensor::from_storage(
-                // SAFETY: nonempty LayerNormPlan dispatches initialize both
-                // planar arrays with the exact statistics used by forward.
+                // SAFETY: the plan or both device copies initialized both
+                // arrays with the exact statistics used by forward.
                 unsafe { Storage::initialized(source.dtype(), allocation) },
                 crate::DynLayout::contiguous(&[2, rows])?,
                 0,
@@ -384,7 +409,8 @@ macro_rules! normalization {
                 inputs: &[Tensor; $arity],
                 cx: ForwardContext<'_>,
             ) -> Result<Forward<Tensor, Backward>> {
-                let (output, statistics) = forward(inputs, self.eps, $name).await?;
+                let save_statistics = cx.recording() && (inputs[0].requires_grad() || inputs[1].requires_grad());
+                let (output, statistics) = forward(inputs, self.eps, $name, save_statistics).await?;
                 cx.finish(output, |save| {
                     Ok(Backward {
                         input: save.input(0)?,

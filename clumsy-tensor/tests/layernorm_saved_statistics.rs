@@ -36,9 +36,11 @@ fn close(actual: &[f32], expected: &[f32], atol: f32, rtol: f32) {
     }
 }
 
-async fn check(device: Device) -> Result<()> {
+const ORIGINS: &[[usize; 3]] = &[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]];
+
+async fn check(device: Device, offsets: &[[usize; 3]]) -> Result<()> {
     for (rows, cols) in [(1, 2048), (3, 513)] {
-        for origins in [[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]] {
+        for origins in offsets {
             let input = (0..rows * cols)
                 .map(|i| {
                     let row = i / cols;
@@ -89,19 +91,30 @@ async fn check(device: Device) -> Result<()> {
 
 #[clumsy_compute_macros::test]
 async fn cpu_layernorm_saved_statistics() -> Result<()> {
-    check(Device::Cpu).await
+    check(Device::Cpu, ORIGINS).await
+}
+
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_layernorm_saved_statistics() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(matches!(&device, Device::Dynamic(value) if value.erased().backend().name() == "wgpu"));
+    clumsy_tensor::transfer::set_auto_transfer(false);
+    // One aligned vector dispatch and one two-pass dispatch with a scalar tail.
+    check(device, &[[0, 0, 0]]).await
 }
 
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires current CUDA reduction and arithmetic artifacts"]
 async fn cuda_layernorm_saved_statistics() -> Result<()> {
-    check(Device::cuda(0)?).await
+    check(Device::cuda(0)?, ORIGINS).await
 }
 
 #[cfg(feature = "hip")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires current HIP reduction and arithmetic artifacts"]
 async fn hip_layernorm_saved_statistics() -> Result<()> {
-    check(Device::hip(0)?).await
+    check(Device::hip(0)?, ORIGINS).await
 }

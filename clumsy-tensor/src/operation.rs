@@ -167,6 +167,12 @@ pub struct ForwardContext<'a> {
     saves: &'a mut SaveSet,
 }
 impl ForwardContext<'_> {
+    /// Whether to prepare auxiliary saves that require asynchronous device work
+    /// before `finish`. Forward itself always runs inside `no_grad`.
+    pub(crate) fn recording(&self) -> bool {
+        self.recording
+    }
+
     /// Saves and rule state are built only for a tracked invocation. Parameter
     /// tensors must be explicit inputs, not hidden trainable closure captures.
     pub fn finish<O: TensorOutputs, B>(

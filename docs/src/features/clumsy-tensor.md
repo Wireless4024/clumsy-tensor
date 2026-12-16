@@ -133,7 +133,7 @@ hold: its column says what runs on the device, not what the last resort adds.
 | `min`, `max`, including `*_to_shape`, `*_keepdim` and `*_all` | F32, F64 | F32, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
 | `argmin`, `argmax` | F32, F64, BF16 | F32 and BF16 to U32. Use the async methods, not `extreme_index` |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, including backward. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
-| `layer_norm`, `rms_norm` | BF16, F32, F64 | F32 RMSNorm including backward; untracked F32 LayerNorm and BF16 RMSNorm. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
+| `layer_norm`, `rms_norm` | BF16, F32, F64 | F32 including backward for both; BF16 RMSNorm forward only. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `cumsum` | F32 | No |
 
 ### Sorting, indexing and loss
@@ -462,8 +462,9 @@ clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 
 On WGPU, F32 `div_scalar` and `rsqrt` record for backward; other unary operations,
-matmul, LayerNorm and BF16 RMSNorm refuse tracked inputs.
-F32 sums, means, extrema, softmax and RMSNorm, `where_cond` and F32 `Fma` record there.
+matmul and BF16 RMSNorm refuse tracked inputs.
+F32 sums, means, extrema, softmax, LayerNorm and RMSNorm, `where_cond` and F32 `Fma`
+record there. F32 `narrow` restores its gradient by padding the sliced axis with zeros.
 `backward` runs each gradient operation on the device, within the limits the
 [WGPU page](../backends/wgpu.md) gives for that operation. No tracked input
 takes the CPU last resort. The derivative code makes no difference between CUDA and HIP. Whether

@@ -915,13 +915,13 @@ async fn dynamic_extreme<T: TensorElement + ExtremeKernel>(
     let axes = Tensor::from_slice_on(metadata, shape, &owner).await?;
     // SAFETY: the plan describes this validated source. Its scalar tiles
     // initialize every value or U32 index without touching partial storage.
-    let [result] = unsafe {
+    let ([result], _) = unsafe {
         family::launch_dynamic(
             family::Family::Reduce,
             device,
             &[source, &axes],
             [(dtype, output)],
-            scratch,
+            (DType::U8, scratch),
             |inputs, outputs, scratch| {
                 Ok(clumsy_compute::Passes::new(
                     (entry, bind(inputs, outputs, scratch)?),
@@ -1097,13 +1097,13 @@ macro_rules! rms_norm_dynamic {
             }
             // SAFETY: dense rows and one weight per column; the entry writes
             // every value of every row into the fresh output.
-            let [output] = unsafe {
+            let ([output], _) = unsafe {
                 family::launch_dynamic(
                     family::Family::Reduce,
                     device,
                     &[source, weight],
                     [($dtype, output_layout)],
-                    &[],
+                    (DType::U8, &[]),
                     |inputs, outputs, _| {
                         let args = packet(
                             inputs[0].dense::<$ty>()?,

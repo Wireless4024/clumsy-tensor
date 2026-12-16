@@ -177,7 +177,8 @@ pub(crate) async fn prepare_entries<A>(
 /// Bind only the declared resources, at the extents each entry requires.
 /// A single pass writes every output and writes scratch before reading it.
 /// In a pair the first initializes all scratch and the second writes every
-/// output. Neither may read a fresh output or modify an input.
+/// output. Neither may read a fresh output or modify an input. Only retain
+/// scratch as a value if all its bytes were written in the declared dtype.
 #[cfg(feature = "dynamic")]
 #[allow(clippy::await_holding_refcell_ref)] // Keep the input leases through both submissions.
 pub(crate) async unsafe fn launch_dynamic<A, const O: usize>(
@@ -185,13 +186,13 @@ pub(crate) async unsafe fn launch_dynamic<A, const O: usize>(
     device: &crate::DynamicDevice,
     inputs: &[&Tensor],
     outputs: [(crate::DType, &crate::DynLayout); O],
-    scratch: &[usize],
+    scratch: (crate::DType, &[usize]),
     bind: impl FnOnce(
         &[crate::operation::kernel::Input<'_>],
         &[crate::operation::kernel::Output<'_>],
         &[crate::operation::kernel::Scratch],
     ) -> Result<Passes<(TypedKernel<A>, A)>>,
-) -> Result<[Allocation; O]> {
+) -> Result<([Allocation; O], Vec<Allocation>)> {
     let owner = crate::Device::Dynamic(device.clone());
     if inputs.iter().any(|input| !input.device().same_device(&owner.as_ref())) {
         return Err(TensorError::BackendMismatch.into());
@@ -214,7 +215,7 @@ pub(crate) async unsafe fn launch_dynamic<A, const O: usize>(
     let reads = leases.iter().map(|lease| &**lease).collect::<Vec<_>>();
     // SAFETY: same-owner reads are held through submission and the caller
     // supplies the selected entries' extent and initialization guarantees.
-    unsafe {
+    let (outputs, scratch) = unsafe {
         crate::operation::kernel::launch_family(
             &owner,
             device,
@@ -226,9 +227,11 @@ pub(crate) async unsafe fn launch_dynamic<A, const O: usize>(
             bind,
         )
         .await?
-    }
-    .try_into()
-    .map_err(|_| anyhow::anyhow!("family output count changed"))
+    };
+    let outputs = outputs
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("family output count changed"))?;
+    Ok((outputs, scratch))
 }
 
 /// One dense source (possibly strided) and a fresh contiguous result of the

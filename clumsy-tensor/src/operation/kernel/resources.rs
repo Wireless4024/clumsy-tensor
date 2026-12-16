@@ -232,10 +232,10 @@ fn ranges(
         .collect()
 }
 
-async fn temporaries(owner: &Device, scratch: &[usize]) -> Result<Vec<Allocation>> {
+async fn temporaries(owner: &Device, scratch: &[usize], dtype: crate::DType) -> Result<Vec<Allocation>> {
     let mut allocations = Vec::with_capacity(scratch.len());
     for bytes in scratch {
-        allocations.push(Allocation::new_format(*bytes, StorageFormat::Dense(crate::DType::U8), owner.as_ref()).await?);
+        allocations.push(Allocation::new_format(*bytes, StorageFormat::Dense(dtype), owner.as_ref()).await?);
     }
     Ok(allocations)
 }
@@ -332,7 +332,7 @@ async unsafe fn launch_fresh<A, W>(
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
 ) -> Result<Vec<Allocation>> {
     // SAFETY: the single pass fulfills the fresh output and scratch contract.
-    unsafe {
+    let (outputs, _) = unsafe {
         launch_family(
             kernel.owner,
             device,
@@ -340,7 +340,7 @@ async unsafe fn launch_fresh<A, W>(
             inputs,
             reads,
             outputs,
-            scratch,
+            (crate::DType::U8, scratch),
             |i, o, s| {
                 // A raw caller must not be asked to bind an unsupported entry.
                 if kernel.entry.shader_form().is_none() || kernel.entry.admission().is_none() {
@@ -349,19 +349,22 @@ async unsafe fn launch_fresh<A, W>(
                 Ok(Passes::new((*kernel.entry, bind(i, o, s)?), None))
             },
         )
-        .await
-    }
+        .await?
+    };
+    Ok(outputs)
 }
 
 /// Bind the selected family passes once. Admit *all* required passes before
 /// allocating anything, then prepare and run each one in order. Preparation
 /// may execute the entry, so a consumer must not even prepare before the
-/// producer has submitted its writes.
+/// producer has submitted its writes. Return scratch in its original physical
+/// format for families that save intermediates. An empty launch has no scratch.
 ///
 /// # Safety
 /// As for `launch_fresh`, across the whole sequence. In a two-pass launch
 /// the first pass initializes every scratch byte and the second writes all
-/// fresh outputs. All leases remain held until the last submission.
+/// fresh outputs. All leases remain held until the last submission. The
+/// caller must prove full initialization before publishing any scratch.
 pub(crate) async unsafe fn launch_family<A, W>(
     owner: &Device,
     device: &DynamicDevice,
@@ -369,11 +372,11 @@ pub(crate) async unsafe fn launch_family<A, W>(
     inputs: &[&Tensor],
     reads: &[&Allocation],
     outputs: &[ValueSpec],
-    scratch: &[usize],
+    (scratch_dtype, scratch): (crate::DType, &[usize]),
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<Passes<(TypedKernel<A, W>, A)>>,
-) -> Result<Vec<Allocation>> {
+) -> Result<(Vec<Allocation>, Vec<Allocation>)> {
     if outputs.iter().all(|v| v.layout.is_empty()) {
-        return fresh(owner, outputs).await;
+        return Ok((fresh(owner, outputs).await?, Vec::new()));
     }
     let destinations = outputs.iter().map(|value| output_bytes(value).map(Extent::fresh));
     let extents = ranges(reads, destinations, scratch)?;
@@ -386,7 +389,7 @@ pub(crate) async unsafe fn launch_family<A, W>(
         extents,
     };
     let mut allocations = fresh(owner, outputs).await?;
-    let scratch = temporaries(owner, scratch).await?;
+    let scratch = temporaries(owner, scratch, scratch_dtype).await?;
     let writes = allocations.iter_mut().collect::<Vec<_>>();
     let mut initialized = Initialized::Neither;
     for launch in passes {
@@ -408,7 +411,7 @@ pub(crate) async unsafe fn launch_family<A, W>(
         }
         initialized = Initialized::Scratch;
     }
-    Ok(allocations)
+    Ok((allocations, scratch))
 }
 
 fn output_bytes(value: &ValueSpec) -> Result<usize> {
@@ -589,7 +592,7 @@ pub(super) async unsafe fn prepare_into<'buffers, A, W>(
             bind,
         )
         .await?;
-        let scratch = temporaries(kernel.owner, scratch).await?;
+        let scratch = temporaries(kernel.owner, scratch, crate::DType::U8).await?;
         // SAFETY: writable_specs checked disjoint destinations. The retained
         // Storage reads/writes grant access through preparation and replay;
         // caller guarantees the packet and entry contract.

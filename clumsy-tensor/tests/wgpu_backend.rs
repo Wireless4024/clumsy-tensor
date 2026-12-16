@@ -2635,15 +2635,68 @@ async fn wgpu_layer_norm_binds_independent_statistics_and_packs_views() -> Resul
             );
         }
     }
-    let x = Tensor::from_slice_on(&[1f32; 4], &[4], &owner).await?;
     let narrow = Tensor::from_slice_on(&[BF16::from_f32(1.); 4], &[4], &owner).await?;
     let wide = Tensor::from_slice_on(&[1f64; 4], &[4], &owner).await?;
     for refusal in [
-        layer_norm(&x, &x, &x.with_grad()?, 1e-6).await.unwrap_err(),
+        layer_norm(&narrow, &narrow, &narrow.with_grad()?, 1e-6)
+            .await
+            .unwrap_err(),
         layer_norm(&narrow, &narrow, &narrow, 1e-6).await.unwrap_err(),
         layer_norm(&wide, &wide, &wide, 1e-6).await.unwrap_err(),
     ] {
         assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_layer_norm_backward_uses_both_planes_and_reduces_affine_gradients() -> Result<()> {
+    use clumsy_tensor::operation::normalization::layer_norm;
+
+    let owner = device()?;
+    log_shaders(&owner, &["reduce", "binary", "unary", "data"]);
+    let x = Tensor::from_slice_on(&[-1f32, -1., 1., 1., 1., 1., 5., 5.], &[2, 4], &owner)
+        .await?
+        .with_grad()?;
+    let w = Tensor::from_slice_on(&[1f32, 2., -1., 0.5], &[4], &owner)
+        .await?
+        .with_grad()?;
+    let b = Tensor::from_slice_on(&[0f32; 4], &[4], &owner).await?.with_grad()?;
+    let captured = clumsy_tensor::capture::with_capture(async {
+        for (name, value) in [("x", &x), ("w", &w), ("b", &b)] {
+            clumsy_tensor::capture::input(name, value)?;
+        }
+        layer_norm(&x, &w, &b, 0.).await
+    })
+    .await?;
+    assert_eq!(captured.trace.nodes.len(), 1);
+    assert_eq!(captured.trace.nodes[0].operation.kind, "clumsy.function.layer_norm");
+    let seed = Tensor::from_slice_on(&[1f32, 2., 3., -4., 2., -1., 0., 2.], &[2, 4], &owner).await?;
+    let grads = captured.output.backward_with(&seed).await?;
+    // Both rows normalize to [-1, -1, 1, 1], with inverse scales 1 and 1/2.
+    // Projection subtracts each pair's mean from the weighted seed.
+    for (leaf, expected) in [
+        (&x, &[-1.5, 1.5, -0.5, 0.5, 1., -1., -0.25, 0.25][..]),
+        (&w, &[-3., -1., 3., -2.][..]),
+        (&b, &[3., 1., 3., -2.][..]),
+    ] {
+        let grad = grads.get(leaf)?.unwrap();
+        assert!(grad.device().same_device(&owner.as_ref()));
+        assert_eq!(grad.shape(), leaf.shape());
+        assert_eq!(f32_values(grad).await?, expected);
+    }
+    for shape in [[0, 4], [2, 0]] {
+        let x = Tensor::from_slice_on::<f32>(&[], &shape, &owner).await?.with_grad()?;
+        let w = Tensor::from_slice_on(&vec![1f32; shape[1]], &[shape[1]], &owner)
+            .await?
+            .with_grad()?;
+        let b = w.detach().with_grad()?;
+        let grads = layer_norm(&x, &w, &b, 1e-5).await?.backward().await?;
+        assert_eq!(grads.get(&x)?.unwrap().shape(), shape);
+        for leaf in [&w, &b] {
+            assert_eq!(f32_values(grads.get(leaf)?.unwrap()).await?, vec![0.; shape[1]]);
+        }
     }
     Ok(())
 }

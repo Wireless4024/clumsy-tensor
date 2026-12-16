@@ -198,12 +198,13 @@ on the source device, uploaded only after the provider offers the entry.
 A full F32 sum carries axes inline; an F32 sum over no elements fills the
 outputs it has with positive zero instead. For BF16 or F32,
 `rms_norm` selects the reduce family's workgroup entry for that type. Its packet
-is the native one without the bias. Untracked F32 `layer_norm` takes the
+is the native one without the bias. F32 `layer_norm` takes the
 input, weight and bias on one owner. For nonempty rows the device must offer
 all entries selected by the [row layout](wgpu.md#supported-execution): the
 vector entry or both moments and affine. In the two-pass case Tensor checks
 both offers before allocating the result and statistics buffers, then submits
 moments before preparing affine, so even preparation trials can read the statistics.
+Input and weight gradients use those same statistics, not a second estimate.
 
 Each of these built-in launches is admitted before allocating its result,
 except for copies into fresh storage, which allocate the destination first
