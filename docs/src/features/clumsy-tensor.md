@@ -156,7 +156,7 @@ matching indexing images on native devices. See [value gradients](../tensors/ind
 | --- | --- | --- |
 | Dense | F16, BF16, F8E4M3FN, F8E5M2, F32, F64 | CPU, CUDA, HIP |
 | Decimal | DECIMAL128, DECIMAL512 | CPU |
-| WGPU | BF16 by BF16, and a GGML weight decoded to BF16 | WGPU |
+| WGPU | F32 or BF16, including [products with decoded weights](#matmul-routes) | WGPU |
 
 ### Convolution family
 
@@ -515,13 +515,18 @@ and labels U8, U16, U24, U32 or I64. The label type's maximum value means
 
 | Call | Element types | CPU | CUDA | HIP | WGPU |
 | --- | --- | --- | --- | --- | --- |
-| `matmul` | F32, F64. F16, BF16, F8E4M3FN and F8E5M2 through the default GEMM policy | Yes | Yes | Yes | BF16 |
+| `matmul` | F32, F64. F16, BF16, F8E4M3FN and F8E5M2 through the default GEMM policy | Yes | Yes | Yes | F32, BF16 |
 | `matmul` | DECIMAL128, DECIMAL512 | Yes | No | No | No |
-| `matmul_with` | F32 as F32 or TF32. F64. F16 accumulating in F32 or F16. BF16 accumulating in F32. FP8 accumulating in F32 or F16 | Yes | Yes. TF32 matrix instructions need `sm_80` or newer | Yes | BF16 |
+| `matmul_with` | F32 as F32 or TF32. F64. F16 accumulating in F32 or F16. BF16 accumulating in F32. FP8 accumulating in F32 or F16 | Yes | Yes. TF32 matrix instructions need `sm_80` or newer | Yes | F32, BF16; TF32 permission keeps full F32 |
 | `matmul_bias` | BF16 | Yes | Yes | Yes | No |
 | `matmul_fp8` | F32, F16 or BF16 activations on scaled FP8 weights | Yes | Yes | Yes | No |
-| `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | BF16 activations on a GGML weight |
+| `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML or scaled FP8 decoded to F32, BF16 or F16, except a matching pair of F16 operands |
 | `solve_lower_unit` | F32 | Yes | Yes | Yes | No |
+
+WGPU products are forward only. Mixed activation and reconstruction types
+widen to F32 and the result converts back to the activation type. Allow for
+the decoded weight and any casts. The [layout limits](../backends/wgpu.md#supported-execution)
+apply to the dense product after decoding.
 
 | Cargo feature | Tried for | Otherwise |
 | --- | --- | --- |
@@ -585,8 +590,8 @@ codec only.
 | `quantize_with` | Yes | Tensor-scaled E4M3FN and E5M2 with `Fp8Scale::Value` or `Fp8Scale::AbsMax` |
 | `quantize_fp8_blockwise`, `quantize_fp8_groupwise`, `quantize_fp8_rowwise` | Yes | E4M3FN: 128 by 128 cells, groups of 128 columns or full rows |
 | `with_fp8_scale`, `with_fp8_block_scales` | Yes | Import existing codes without requantizing |
-| `dequantize` | Yes | Scaled and block-scaled FP8 to F32, F16 or BF16; GGML to BF16 |
-| `matmul` on an encoded weight | Yes | BF16 activations on a GGML weight |
+| `dequantize` | Yes | Scaled and block-scaled FP8 or GGML to F32, F16 or BF16 |
+| `matmul` on an encoded weight | Yes | [GGML and scaled FP8 via dense reconstruction](#matmul-routes) |
 
 WGPU encoding needs the corresponding [Data shaders](clumsy-kernels.md#data-shader-entries).
 `AbsMax` also needs the SPIR-V F32 maximum reduction. The built-in encoders keep the

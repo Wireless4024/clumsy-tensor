@@ -838,11 +838,12 @@ lane-local callbacks are written as for the other devices. The example's
 `clumsy_spirv_workgroup_workers_u32` entry runs both types with each power of
 two from 1 to 64 workers in a workgroup of 64.
 
-The nn family's `clumsy_matmul_bf16_f32_inline` uses `Workgroup` to accumulate
-BF16 matrix products in F32 with the
+The nn family's `clumsy_matmul_bf16_f32_inline` and `clumsy_matmul_f32_f32_inline`
+accumulate BF16 and F32 matrix products in F32 with the
 [dense GEMM](../kernels/alu-gemm.md)'s staged tile. A workgroup of 256
 workers owns one 64 by 128 tile of the output, stages 16 terms of the
-contraction at a time in 6,400 bytes of workgroup memory and keeps its sums
+contraction at a time in 6,400 bytes (BF16) or 12,544 bytes (F32) of
+workgroup memory and keeps its sums
 in F32 until the store. The native entries size that scratch at launch; a
 shader declares it with `shared_memory!`, since its workgroup storage is
 fixed when it is built. The tile takes one product whose left operand is
@@ -862,15 +863,15 @@ shared matrix becomes a single product with more rows, which takes the tile
 when that matrix is one the tile reads. The admission refuses an empty
 output, batch axes kept in a table, more than four of them, an axis of no
 matrices, a batch count the axes do not hold and an output or operand extent
-past 2^31 bytes. Its first record declares `SignedZeroInfNanPreserve` for
-32-bit floats and its second is portable; both convert BF16 through the
+of 2^31 bytes or more. The first BF16 record declares `SignedZeroInfNanPreserve` for
+32-bit floats and the second is portable; both convert BF16 through the
 shared codec, with its integer representation lowered by the compiler.
 
-Encoded weights have no product entry. A device decodes them through the
-ggml family's `clumsy_dequantize_<format>_bf16` entries and this entry
-multiplies the dense values, so a weight format needs a decoder for a BF16
-reconstruction, under a BF16 activation, and no product of its own. The packed
-integer products have no shader entry.
+For an [encoded right operand](../features/clumsy-tensor.md#matmul-routes),
+Tensor first reconstructs the weight with a GGML or scaled FP8 decoder.
+When the reconstruction and activation dtypes differ, the product widens
+both to F32, then converts the result to the activation dtype. This path
+does not multiply the packed codes.
 
 Among the [reduction entries](../features/clumsy-kernels.md#reduction-shader-builds),
 `clumsy_rmsnorm_bf16_workgroup` and
@@ -967,7 +968,7 @@ into scoped atomic instructions.
 | `SubgroupValue` collectives | 32 logical lanes: hardware subgroup operations in the record lowered for `subgroup`, workgroup memory and barriers in the portable record; see [logical and hardware subgroups](#logical-and-hardware-subgroups) |
 | `workgroup::Workgroup` and `WorkgroupValue` | One item's state, or one logical subgroup's local value, in each invocation; see [work-items and workgroup values](#work-items-and-workgroup-values) |
 | Matrix product | [Shared ALU workers](../features/clumsy-kernels.md#shared-execution-shader-builds), [NN MMA tiles](../features/clumsy-kernels.md#additional-nn-matrix-shader-builds) and [GGML packed products](../features/clumsy-kernels.md#ggml-shader-entries). Each record retains its arithmetic capabilities, storage requirements and packet/tile contract; standalone qualification does not enable Tensor WGPU routes |
-| GGML decode | Blocks of every GGML format to dense BF16 values, with flat or inline axes, through the ggml family's dequantize entries. F32/F16 GGML reconstructions have no shader entry |
+| GGML decode | Blocks of every GGML format to dense F32, F16 or BF16 values, with flat or inline axes, through the ggml family's dequantize entries |
 | Random fills, dropout and FP8 codecs | [Data shader entries](../features/clumsy-kernels.md#data-shader-entries), workgroup requirements and WGSL limits. For Tensor WGPU see [random fills and dropout](../features/clumsy-tensor.md#random-numbers) and [scaled FP8 encoding and decoding](../features/clumsy-tensor.md#quantized-storage) |
 | Compare-exchange, eight-byte atomics, `SubgroupValue::sync` and the raw scalar `subgroup::*` collectives | Explicit unsupported markers, rejected by final validation |
 | Pointer-valued dynamic stride metadata or residual pointer aggregates | Requires additional lowering; rejected when the representation survives |

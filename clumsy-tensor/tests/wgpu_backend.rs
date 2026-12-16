@@ -3011,6 +3011,121 @@ async fn wgpu_rms_norm_f32_vjp_keeps_input_weight_and_seed_dependencies() -> Res
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_f32_products_preserve_precision_layout_and_capture() -> Result<()> {
+    use clumsy_tensor::{
+        Gemm,
+        capture,
+    };
+
+    let owner = device()?;
+    log_shaders(&owner, &["nn"]);
+    let matrix = |dims: &[usize], seed: usize| {
+        let values = (0..dims.iter().product())
+            .map(|at| ((at * seed + 3) % 37) as f32 * 0.125 - 2.)
+            .collect::<Vec<_>>();
+        Tensor::from_slice(&values, dims)
+    };
+    // Tile tails in all three dimensions, both right-hand orientations.
+    let host = matrix(&[2, 35, 37], 5)?;
+    let lhs = host.to_device(&owner).await?;
+    for (rows, cols, transpose) in [(37, 131, false), (131, 37, true)] {
+        let stored = matrix(&[rows, cols], 7)?;
+        let rhs = stored.to_device(&owner).await?;
+        let orient = |b: Tensor| if transpose { b.permute(&[1, 0]) } else { Ok(b) };
+        let rhs = orient(rhs)?;
+        let expected = host.matmul(&orient(stored)?).await?;
+        let captured = capture::with_capture(async {
+            capture::input("lhs", &lhs)?;
+            capture::state("rhs", &rhs)?;
+            lhs.matmul(&rhs).await
+        })
+        .await?;
+        assert_eq!(captured.trace.nodes.len(), 1);
+        assert_eq!(captured.trace.nodes[0].operation.shape, capture::ShapeRule::Matmul);
+        let output = captured.output;
+        assert!(output.device().same_device(&owner.as_ref()));
+        assert_eq!(output.shape(), [2, 35, 131]);
+        assert_eq!(f32_values(&output).await?, &*expected.as_slice::<f32>()?);
+    }
+    // Each operand broadcasts a different axis. The left view starts inside
+    // a row, so a worker ignoring the logical origin or pitch reads a guard.
+    let a = matrix(&[2, 1, 3, 7], 5)?;
+    let b = matrix(&[1, 4, 5, 6], 11)?;
+    let expected = a.narrow(3, 1, 5)?.matmul(&b).await?;
+    let left = a.to_device(&owner).await?.narrow(3, 1, 5)?;
+    let right = b.to_device(&owner).await?;
+    let product = left.matmul(&right).await?;
+    assert_eq!(product.shape(), [2, 4, 3, 6]);
+    assert_eq!(f32_values(&product).await?, &*expected.as_slice::<f32>()?);
+
+    // Neither precision permission should discard the low bits of an F32 input.
+    let fine = 1. + f32::EPSILON;
+    let x = Tensor::from_slice_on(&[fine], &[1, 1], &owner).await?;
+    for reduced_precision in [false, true] {
+        let policy = Gemm {
+            reduced_precision,
+            reduced_accumulator_precision: true,
+        };
+        assert_eq!(f32_values(&x.matmul_with(&x, policy).await?).await?, [fine * fine]);
+    }
+    let a = matrix(&[3, 0], 3)?.to_device(&owner).await?;
+    let b = matrix(&[0, 4], 3)?.to_device(&owner).await?;
+    assert_eq!(a.matmul(&b).await?.to_le_bytes().await?, [0; 48]);
+    assert_eq!(
+        b.matmul(&matrix(&[4, 1], 3)?.to_device(&owner).await?).await?.shape(),
+        [0, 1]
+    );
+    let error = x.with_grad()?.matmul(&x).await.unwrap_err();
+    assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_f32_products_decode_scaled_weights_at_the_requested_precision() -> Result<()> {
+    use clumsy_compute::encoding::ScaledF8E4M3FN;
+    use clumsy_tensor::Fp8Scale;
+
+    let owner = device()?;
+    log_shaders(&owner, &["data", "nn"]);
+    let x = Tensor::from_slice(&[1f32, -2., 0.5, 2., 4., 0.25], &[2, 3])?;
+    // Exactly representable in F32 but not F16 or BF16.
+    let scale = 0.25 + 1. / 8192.;
+    let weight = Tensor::from_slice(&[1f32, 2., 4., -8., 6., -3.], &[2, 3])?
+        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(scale))
+        .await?
+        .permute(&[1, 0])?;
+    for (activation, reconstruction) in [
+        (DType::F32, DType::F32),
+        (DType::F32, DType::F16),
+        (DType::F16, DType::BF16),
+        (DType::BF16, DType::F32),
+    ] {
+        let x = x.to_dtype(activation).await?;
+        let weight = weight.with_dequant_dtype(reconstruction)?;
+        let product = x
+            .to_device(&owner)
+            .await?
+            .matmul(&weight.to_device(&owner).await?)
+            .await?;
+        assert_eq!(product.dtype(), activation);
+        assert!(product.device().same_device(&owner.as_ref()));
+        assert_eq!(
+            product.to_le_bytes().await?,
+            x.matmul(&weight).await?.to_le_bytes().await?
+        );
+    }
+    let codes = Tensor::from_slice_on(&[1u32; 3], &[1, 3], &owner).await?;
+    let error = codes.matmul(&weight.to_device(&owner).await?).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<TensorError>(),
+        Some(TensorError::UnsupportedOperation { dtype: DType::U32, .. })
+    ));
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
     let owner = device()?;
     let value = |seed: usize| BF16::from_f32(((seed * 7 + 3) % 33) as f32 * 0.25 - 4.);
@@ -3115,8 +3230,7 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
     assert_eq!(product.layout().dims().collect::<Vec<_>>(), [2, 40, 131]);
     assert_eq!(bits(&product).await?, bits(&expected).await?, "linear layer");
     // The packet holds four batch axes, so five that neither drop nor merge
-    // have no launch. The module publishes the BF16 entry only, and no entry
-    // for the F32 products of its backward.
+    // have no launch. Backward is a separate admission decision.
     let stepped = Tensor::from_slice_on(&vec![value(4); 136_420], &[136_420], &owner)
         .await?
         .view(
@@ -3124,13 +3238,11 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
             0,
         )?;
     let weights = Tensor::from_slice_on(&[value(5); 30], &[5, 6], &owner).await?;
-    let real = Tensor::from_slice_on(&[1f32; 9], &[3, 3], &owner).await?;
     let tracked = Tensor::from_slice_on(&[value(3); 9], &[3, 3], &owner)
         .await?
         .with_grad()?;
     for error in [
         stepped.matmul(&weights).await.unwrap_err(),
-        real.matmul(&real).await.unwrap_err(),
         tracked.matmul(&some).await.unwrap_err(),
     ] {
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
@@ -3151,9 +3263,6 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
         bits(&expected).await?,
         "five batch axes on the CPU"
     );
-    let product = real.matmul(&real).await?;
-    assert!(product.device().same_device(&owner.as_ref()));
-    assert_eq!(f32_values(&product).await?, [3f32; 9]);
     let error = tracked.matmul(&some).await.unwrap_err();
     assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     Ok(())
@@ -3235,26 +3344,80 @@ async fn wgpu_dequantize_decodes_ggml_weights_like_the_cpu() -> Result<()> {
             assert_eq!(bits(&host)?, bits(&expected)?, "{} {name}", format.name());
         }
     }
-    // An F32 reconstruction has no decoding entry: it is refused, and the CPU
-    // decodes it when implicit transfers are permitted.
+    Ok(())
+}
+
+#[cfg(feature = "ggml")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires a WGPU adapter"]
+async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
+    use clumsy_tensor::QuantizedFormat;
+    let owner = device()?;
+    log_shaders(&owner, &["ggml", "data", "nn"]);
+    let (out, hidden) = (6usize, 256usize);
     let bytes = arbitrary_blocks(QuantizedFormat::Q4_K.bytes_for_shape(&[out, hidden])?);
     let encoded = Tensor::from_encoded_format(QuantizedFormat::Q4_K, &bytes, &Device::Cpu)
         .await?
         .reshape(&[out, hidden])?;
     let moved = encoded.to_device(&owner).await?;
-    let error = moved.dequantize::<f32>().await.unwrap_err();
+    let decoded = moved.dequantize::<f32>().await?;
+    assert!(decoded.device().same_device(&owner.as_ref()));
+    assert_eq!(
+        decoded.to_le_bytes().await?,
+        encoded.dequantize::<f32>().await?.to_le_bytes().await?
+    );
+    assert_eq!(
+        moved.dequantize::<F16>().await?.to_le_bytes().await?,
+        encoded.dequantize::<F16>().await?.to_le_bytes().await?
+    );
+    // A non-contiguous seven-axis view exceeds the decoder's inline packet.
+    let view = |w: &Tensor| w.reshape(&[2, 2, 2, 2, 2, 2, 24])?.permute(&[1, 0, 2, 3, 4, 5, 6]);
+    let error = view(&moved)?.dequantize::<f32>().await.unwrap_err();
     assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     assert!(format!("{error:#}").contains("set_auto_transfer(true)"), "{error:#}");
     let decoded = {
         let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
-        moved.dequantize::<f32>().await?
+        view(&moved)?.dequantize::<f32>().await?
     };
     assert!(decoded.device().same_device(&owner.as_ref()));
-    let words = |values: Vec<f32>| values.into_iter().map(f32::to_bits).collect::<Vec<_>>();
     assert_eq!(
-        words(f32_values(&decoded).await?),
-        words(f32_values(&encoded.dequantize::<f32>().await?).await?)
+        decoded.to_le_bytes().await?,
+        view(&encoded)?.dequantize::<f32>().await?.to_le_bytes().await?
     );
+
+    let (out, hidden) = (8usize, 256usize);
+    let bytes = arbitrary_blocks(QuantizedFormat::Q8_0.bytes_for_shape(&[out, hidden])?);
+    let host = Tensor::from_encoded_format(QuantizedFormat::Q8_0, &bytes, &Device::Cpu)
+        .await?
+        .reshape(&[out, hidden])?;
+    let moved = host.to_device(&owner).await?.permute(&[1, 0])?;
+    // Compare against the dense reconstruction. An encoded CPU product can
+    // additionally quantize the activation to Q8_1, unlike this route.
+    for (activation, reconstruction) in [(DType::F32, DType::BF16), (DType::BF16, DType::F32)] {
+        let values = (0..5 * hidden)
+            .map(|at| (at % 23) as f32 * 0.5 - 5.)
+            .collect::<Vec<_>>();
+        let x = Tensor::from_slice(&values, &[5, hidden])?.to_dtype(activation).await?;
+        let weight = match reconstruction {
+            DType::BF16 => host.dequantize::<BF16>().await?.to_dtype(DType::F32).await?,
+            _ => host.dequantize::<f32>().await?,
+        };
+        let expected = x
+            .to_dtype(DType::F32)
+            .await?
+            .matmul(&weight.permute(&[1, 0])?)
+            .await?
+            .to_dtype(activation)
+            .await?;
+        let product = x
+            .to_device(&owner)
+            .await?
+            .matmul(&moved.with_dequant_dtype(reconstruction)?)
+            .await?;
+        assert!(product.device().same_device(&owner.as_ref()));
+        assert_eq!(product.dtype(), activation);
+        assert_eq!(product.to_le_bytes().await?, expected.to_le_bytes().await?);
+    }
     Ok(())
 }
 
@@ -3346,54 +3509,6 @@ async fn wgpu_bf16_products_decode_ggml_weights() -> Result<()> {
                 format.name()
             );
         }
-    }
-    // A weight reconstructed as F32 has no decoding entry, and an F32
-    // activation against a BF16 reconstruction has no product: both are
-    // refused before anything moves.
-    let bytes = blocks(QuantizedFormat::Q8_0.bytes_for_shape(&[out, hidden])?);
-    let layer = |weight: Tensor, dtype| {
-        weight
-            .reshape(&[out, hidden])?
-            .with_dequant_dtype(dtype)?
-            .permute(&[1, 0])
-    };
-    let host = Tensor::from_encoded_format(QuantizedFormat::Q8_0, &bytes, &Device::Cpu).await?;
-    let moved = host.to_device(&owner).await?;
-    let narrow = filled(&[5, hidden], 3)?;
-    let wide = Tensor::from_slice(
-        &(0..5 * hidden)
-            .map(|at| (at % 23) as f32 * 0.5 - 5.)
-            .collect::<Vec<_>>(),
-        &[5, hidden],
-    )?;
-    let cases = [(&narrow, DType::F32), (&wide, DType::BF16)];
-    for (activation, reconstruction) in cases {
-        let error = activation
-            .to_device(&owner)
-            .await?
-            .matmul(&layer(moved.clone(), reconstruction)?)
-            .await
-            .unwrap_err();
-        assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
-        assert!(format!("{error:#}").contains("set_auto_transfer(true)"), "{error:#}");
-    }
-    // With implicit transfers permitted the CPU computes each from the weight
-    // as stored, and the product lands on the device.
-    let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
-    for (activation, reconstruction) in cases {
-        let expected = activation.matmul(&layer(host.clone(), reconstruction)?).await?;
-        let product = activation
-            .to_device(&owner)
-            .await?
-            .matmul(&layer(moved.clone(), reconstruction)?)
-            .await?;
-        assert!(product.device().same_device(&owner.as_ref()));
-        assert_eq!(product.dtype(), activation.dtype());
-        assert_eq!(
-            product.to_device(&Device::Cpu).await?.to_le_bytes().await?,
-            expected.to_le_bytes().await?,
-            "{reconstruction:?} reconstruction on the CPU"
-        );
     }
     Ok(())
 }

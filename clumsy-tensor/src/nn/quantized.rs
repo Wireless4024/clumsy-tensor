@@ -481,6 +481,15 @@ fn storage_order(weight: &Tensor) -> Result<Option<Tensor>> {
 pub(super) fn dense_product_offered(device: &crate::DynamicDevice, lhs: &Tensor, rhs: &Tensor) -> Result<()> {
     use crate::DynLayout;
     use crate::execution::dynamic::dense_matmul_offered;
+    // Widening a mixed product must not turn an arbitrary castable dtype
+    // into a supported activation.
+    if !matches!(lhs.dtype(), DType::F32 | DType::BF16 | DType::F16) {
+        return Err(TensorError::UnsupportedOperation {
+            operation: "matmul",
+            dtype: lhs.dtype(),
+        }
+        .into());
+    }
     let weight = rhs.detach();
     let stored = storage_order(&weight)?;
     let source = stored.as_ref().unwrap_or(&weight);

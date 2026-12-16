@@ -272,6 +272,7 @@ decoding a shader packet does not replace the host algorithm's validation.
 | --- | --- | --- |
 | LayerNorm vector | F32, groups of four columns with 16-byte aligned input, weight, bias and output origins. Writes the output and both statistics; otherwise use [moments and affine](#reduction-shader-builds). | 128 |
 | Ordinary ALU matrix product | F32, including declared external batch metadata | 256 |
+| Inline ALU matrix product | F32 or BF16 storage and F32 accumulation, up to four simplified batch axes | 256 |
 | F64 ALU matrix product | F64 with native Float64; shader K8 panels, edges and both B orientations | 256 |
 | Direct-A ALU matrix product | F32; row-major or physically transposed B; full 64×128×16 tiles | 256 |
 | Two-stage overlap matrix product | F32; full 64×128×16 tiles, staged in shader K8 panels | 256 |
@@ -368,7 +369,8 @@ describes its separate execution coverage.
 
 ## GGML shader entries
 
-Build `ggml` with `--features ggml`. For standalone Q8_0 encoding, supply
+Build `ggml` with `--features ggml`. All thirteen weight formats have F32,
+F16 and BF16 decode entries. For standalone Q8_0 encoding, supply
 complete blocks of 32 F32, F16 or BF16 values. Each 64-worker group strides
 over blocks. The payload contains a binary16 scale and 32 signed bytes per
 block. No header is read; the payload and status retain bindings 2 and 3.
@@ -511,7 +513,7 @@ B[K,N] backed by dense B[N,K], with strides [1,K].
 | Other native dense packets with batch axes remaining | Reference | Qualify cooperative traversal for each remaining product/layout; manually bound packets retain their supplied metadata |
 | Padded or transposed A, or B outside supported dense orientations | Reference | Add stride-aware staging or explicit packing |
 | Q2_K with F32 activation and M5–7 under a cold heuristic | Can decode to dense even though packed recipes exist | Select an eligible existing packed recipe |
-| Dynamic/WGPU BF16 BT below M64 or N128 after inline simplification, or with distinct batches remaining | Reference | Extend shader staged coverage |
+| Dynamic/WGPU F32 or BF16 BT below M64 or N128 after inline simplification, or with distinct batches remaining | Reference | Extend shader staged coverage |
 
 FP64 BT has the same M64/N128 staged-ALU threshold; capture retains its
 reference route. Empty output skips, while K0 requires only zero publication.

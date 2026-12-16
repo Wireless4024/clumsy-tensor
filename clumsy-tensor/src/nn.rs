@@ -38,6 +38,8 @@ impl Tensor {
     /// Under that permission the CPU computes a product a dynamic device
     /// declines, with a logged warning, and the result returns to the device;
     /// a tracked input and a captured forward keep the refusal.
+    /// WGPU accepts untracked dense F32 or BF16 products with up to four
+    /// batch axes after simplification. Both accumulate in F32.
     /// Registered Decimal128/512 use the shared scalar GEMM with 9/33 working
     /// coefficient limbs, I64 working scale and half-even rounding, then round
     /// to the stored precision. Only the CPU image has the decimal entries;

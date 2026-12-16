@@ -41,12 +41,11 @@ pub fn binary_module() -> Module {
 pub fn data_module() -> Module {
     Module::registered("data")
 }
-/// The ggml family entries: GGML weights decoded to dense BF16 values.
+/// The ggml family, including GGML weight decoders for F32, F16 and BF16.
 pub fn ggml_module() -> Module {
     Module::registered("ggml")
 }
-/// The nn family entries: BF16 matrix products accumulated in F32, against
-/// dense BF16 values or GGML weights decoded as BF16.
+/// The nn family, including dense F32 and BF16 products accumulated in F32.
 pub fn nn_module() -> Module {
     Module::registered("nn")
 }

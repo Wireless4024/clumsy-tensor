@@ -9,6 +9,7 @@ use crate::{
     DType,
     DynLayout,
     Gemm,
+    GemmMode,
     Result,
     StorageFormat,
     Tensor,
@@ -686,46 +687,54 @@ fn matmul_operation<'a>(lhs: &'a Tensor, rhs: &'a Tensor, prepared: &'a Prepared
 /// The catalogue module that holds the nn family's entries.
 const NN: clumsy_kernels::Module = clumsy_kernels::Module::registered("nn");
 
-/// The nn family entry that computes a product of dense BF16 operands.
-type FamilyMatmul = clumsy_compute::TypedKernel<InlineMatmulArgs<BF16>>;
+type InlineEntry<T> = clumsy_compute::TypedKernel<InlineMatmulArgs<T>>;
+enum FamilyMatmul {
+    BF16(InlineEntry<BF16>),
+    F32(InlineEntry<f32>),
+}
 
-/// The nn family entry that computes a product its provider declines: dense
-/// BF16 operands, accumulated in F32. The entry's packet carries dimensions,
-/// strides and batch axes inline in 32 bits. A native packet keeps batches in
-/// a table of 64-bit words, which a dynamic device's packet cannot carry, so a
-/// batch that needs more axes than the inline packet holds is refused.
-/// Encoded weights never reach an entry: the caller decodes them first.
+/// Check the same typed packet for dense operands and the values a decode
+/// will produce. Extents are limited in bytes, not in elements.
+fn inline_matmul(
+    device: &DynamicDevice,
+    dtype: DType,
+    prepared: &PreparedMatmul,
+    policy: Gemm,
+) -> Result<FamilyMatmul> {
+    fn entry<T: InlineMatmulKernel>(prepared: &PreparedMatmul) -> Option<InlineEntry<T>> {
+        let packet = prepared.bind_inline::<T>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())?;
+        // An empty output launches nothing, so it has no work to admit.
+        (prepared.output_layout().is_empty() || admit_inline(&packet).is_ok()).then_some(T::INLINE)
+    }
+    match policy.mode(dtype) {
+        // TF32 is permission, not a requirement. The shader keeps full F32.
+        Some(GemmMode::F32 | GemmMode::Tf32) => entry(prepared).map(FamilyMatmul::F32),
+        Some(GemmMode::BF16F32) => entry(prepared).map(FamilyMatmul::BF16),
+        _ => None,
+    }
+    .ok_or_else(|| unsupported(device, NO_FAMILY_MATMUL))
+}
+
+/// The caller decodes encoded weights before binding a family entry.
 fn family_matmul(
     device: &DynamicDevice,
     lhs: &Tensor,
     rhs: &Tensor,
     prepared: &PreparedMatmul,
+    policy: Gemm,
 ) -> Result<FamilyMatmul> {
-    let packet = prepared.bind_inline(
-        core::ptr::null::<BF16>(),
-        core::ptr::null::<BF16>(),
-        core::ptr::null_mut::<BF16>(),
-    );
-    // An empty output launches nothing, so it has no work to admit.
-    let empty = prepared.output_layout().is_empty();
-    // No GEMM policy changes a BF16 product, which accumulates in F32.
-    let dense = |operand: &Tensor| !operand.is_quantized() && operand.dtype() == DType::BF16;
-    let route = (dense(lhs) && dense(rhs))
-        .then_some(packet)
-        .flatten()
-        .filter(|packet| empty || admit_inline(packet).is_ok())
-        .map(|_| <BF16 as InlineMatmulKernel>::INLINE);
-    let Some(route) = route else {
+    if lhs.is_quantized() || rhs.is_quantized() || lhs.dtype() != rhs.dtype() {
         return Err(unsupported(device, NO_FAMILY_MATMUL));
-    };
+    }
+    let route = inline_matmul(device, lhs.dtype(), prepared, policy)?;
     refuse_tracked(device, lhs, rhs)?;
     Ok(route)
 }
 
 /// The refusal of a product that neither the provider nor the family entry
 /// computes.
-const NO_FAMILY_MATMUL: &str = "matrix product other than dense BF16 operands, accumulated in F32 with 32-bit extents \
-                                and strides and at most four batch axes";
+const NO_FAMILY_MATMUL: &str = "matrix product outside the dense F32 or BF16 inline packet's dtype, extent, stride \
+                                or batch limits";
 
 /// Whether this device multiplies dense operands of `dtype` in these layouts,
 /// the left one from `origin`, asked before either operand exists there:
@@ -756,28 +765,16 @@ pub(crate) fn dense_matmul_offered(
     if device.erased().supports(&operation)? {
         return Ok(());
     }
-    let packet = prepared.bind_inline(
-        core::ptr::null::<BF16>(),
-        core::ptr::null::<BF16>(),
-        core::ptr::null_mut::<BF16>(),
-    );
-    let admitted = dtype == DType::BF16
-        && packet.is_some_and(|packet| prepared.output_layout().is_empty() || admit_inline(&packet).is_ok());
-    if admitted {
-        Ok(())
-    } else {
-        Err(unsupported(device, NO_FAMILY_MATMUL))
-    }
+    inline_matmul(device, dtype, &prepared, Gemm::default()).map(drop)
 }
 
-/// The backward of a product this device computes through its entries needs
-/// products that have no entry, so a tracked input is refused when the product
-/// is asked for and not when its gradient is.
+/// Forward admission alone does not guarantee the transposed products and
+/// batch reductions that backward needs.
 pub(crate) fn refuse_tracked(device: &DynamicDevice, lhs: &Tensor, rhs: &Tensor) -> Result<()> {
     if crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad()) {
         return Err(unsupported(
             device,
-            "matrix product of a tracked input, whose backward products have no entry",
+            "matrix product of a tracked input without backward admission",
         ));
     }
     Ok(())
@@ -878,26 +875,26 @@ pub(crate) fn matmul_preflight(
     if provider_multiplies(device, lhs, rhs, prepared, policy)? {
         Ok(())
     } else {
-        family_matmul(device, lhs, rhs, prepared).map(drop)
+        family_matmul(device, lhs, rhs, prepared, policy).map(drop)
     }
 }
 
 /// The product through the nn family's entry, into a fresh allocation.
 #[allow(clippy::await_holding_refcell_ref)]
-async fn matmul_by_entry(
+async fn matmul_by_entry<T: TensorElement>(
     device: &DynamicDevice,
     lhs: &Tensor,
     rhs: &Tensor,
     prepared: &PreparedMatmul,
-    route: FamilyMatmul,
+    route: InlineEntry<T>,
 ) -> Result<Allocation> {
     let owner = crate::Device::Dynamic(device.clone());
     // The result has the activation's dtype.
     let destination = crate::ValueSpec {
         layout: prepared.output_layout().clone(),
         offset: 0,
-        format: StorageFormat::Dense(DType::BF16),
-        dtype: DType::BF16,
+        format: StorageFormat::Dense(T::DTYPE),
+        dtype: T::DTYPE,
         owner: owner.clone(),
     };
     let left = lhs.storage().read()?;
@@ -915,9 +912,9 @@ async fn matmul_by_entry(
                 |inputs, outputs, _| {
                     prepared
                         .bind_inline(
-                            inputs[0].dense::<BF16>()?,
-                            inputs[1].dense::<BF16>()?,
-                            outputs[0].dense::<BF16>()?,
+                            inputs[0].dense::<T>()?,
+                            inputs[1].dense::<T>()?,
+                            outputs[0].dense::<T>()?,
                         )
                         .ok_or_else(|| anyhow::anyhow!("the admitted product has an inline packet"))
                 },
@@ -936,8 +933,10 @@ pub(crate) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul
     if let crate::DeviceRef::Dynamic(device) = lhs.device()
         && !provider_multiplies(device, lhs, rhs, prepared, policy)?
     {
-        let route = family_matmul(device, lhs, rhs, prepared)?;
-        return matmul_by_entry(device, lhs, rhs, prepared, route).await;
+        return match family_matmul(device, lhs, rhs, prepared, policy)? {
+            FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+            FamilyMatmul::BF16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+        };
     }
     let left = lhs.storage().read_encoded()?;
     let right = rhs.storage().read_encoded()?;

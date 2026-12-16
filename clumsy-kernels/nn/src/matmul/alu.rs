@@ -338,37 +338,45 @@ pub trait InlineMatmulKernel: clumsy_compute::Scalar {
     /// Full F32 accumulation, as [`AluMatmulKernel::FULL`] computes.
     const INLINE: Kernel<InlineMatmulArgs<Self>>;
 }
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-impl InlineMatmulKernel for BF16 {
-    const INLINE: Kernel<InlineMatmulArgs<Self>> = clumsy_matmul_bf16_f32_inline::TYPED;
-}
 
-// A native device takes the wide packet, which carries batches, so its image has no use for this entry.
+// Native GPU images use the wide packet, which carries a separate batch table.
 #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
-#[clumsy_compute::kernel(admit = admit_inline, shader_workgroup = [alu::WORKGROUP_SIZE as u32, 1, 1])]
-/// # Safety
-/// The packet passes [`admit_inline`]; its operands are initialized and
-/// readable over the extents their strides reach, and its output is
-/// `batches * m * n` writable elements disjoint from them. A shader runs it
-/// in a one-dimensional workgroup of [`alu::WORKGROUP_SIZE`] invocations.
-pub unsafe fn clumsy_matmul_bf16_f32_inline(args: InlineMatmulArgs<BF16>) {
-    if args.tiled() {
-        #[cfg(clumsy_host)]
-        let mut storage = clumsy_compute::memory::CpuScratch::<BF16, { alu::shared_elements::<BF16>() }>::uninit();
-        #[cfg(clumsy_host)]
-        let scratch = storage.view_mut();
-        // A shader's workgroup storage is sized when it is built, which a launch-sized region is not.
-        #[cfg(clumsy_spirv)]
-        clumsy_compute::shared_memory!(scratch: [BF16; alu::shared_elements::<BF16>()]);
-        if args.transposed() {
-            unsafe { alu::run::<Widen<BF16, f32>, _, true>(&args, scratch) };
-        } else {
-            unsafe { alu::run::<Widen<BF16, f32>, _, false>(&args, scratch) };
+macro_rules! inline_entry {
+    ($name:ident, $storage:ty) => {
+        impl InlineMatmulKernel for $storage {
+            const INLINE: Kernel<InlineMatmulArgs<Self>> = $name::TYPED;
         }
-    } else {
-        unsafe { clumsy_compute::nn::gemm::reference::map_alu::<Widen<BF16, f32>>(&args) };
-    }
+
+        #[clumsy_compute::kernel(admit = admit_inline, shader_workgroup = [alu::WORKGROUP_SIZE as u32, 1, 1])]
+        /// # Safety
+        /// The packet passes [`admit_inline`]; its operands are initialized and
+        /// readable over the extents their strides reach, and its output is
+        /// `batches * m * n` writable elements disjoint from them. A shader runs it
+        /// in a one-dimensional workgroup of [`alu::WORKGROUP_SIZE`] invocations.
+        pub unsafe fn $name(args: InlineMatmulArgs<$storage>) {
+            if args.tiled() {
+                #[cfg(clumsy_host)]
+                let mut storage =
+                    clumsy_compute::memory::CpuScratch::<$storage, { alu::shared_elements::<$storage>() }>::uninit();
+                #[cfg(clumsy_host)]
+                let scratch = storage.view_mut();
+                #[cfg(clumsy_spirv)]
+                clumsy_compute::shared_memory!(scratch: [$storage; alu::shared_elements::<$storage>()]);
+                if args.transposed() {
+                    unsafe { alu::run::<Widen<$storage, f32>, _, true>(&args, scratch) };
+                } else {
+                    unsafe { alu::run::<Widen<$storage, f32>, _, false>(&args, scratch) };
+                }
+            } else {
+                unsafe { clumsy_compute::nn::gemm::reference::map_alu::<Widen<$storage, f32>>(&args) };
+            }
+        }
+    };
 }
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+inline_entry!(clumsy_matmul_bf16_f32_inline, BF16);
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+inline_entry!(clumsy_matmul_f32_f32_inline, f32);
 entry!(clumsy_matmul_f64_f64,f64,Widen<f64,f64>, transposed);
 entry!(clumsy_matmul_f32_f32,f32,Widen<f32,f32>);
 entry!(clumsy_matmul_bf16_f32,BF16,Widen<BF16,f32>);
