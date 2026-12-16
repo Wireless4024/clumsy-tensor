@@ -1998,7 +1998,11 @@ mod tests {
                 return Ok((tokens, cached, processed));
             }
             let step = batcher.step().await?;
-            ensure!(step.failed.is_empty(), "checkpoint generation failed");
+            ensure!(
+                step.failed.is_empty(),
+                "checkpoint generation failed: {:?}",
+                step.failed
+            );
             tokens.extend(step.tokens.into_iter().map(|token| token.token));
             cached.extend(
                 step.admitted
@@ -2270,6 +2274,63 @@ mod tests {
             ));
             assert_eq!(finish_checkpoint_turn(&mut batcher).await?.2, 1);
         }
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
+    async fn text_checkpoint_releases_disk_files_for_a_coalesced_export() -> Result<()> {
+        use crate::decoder::{
+            BackingStore,
+            CacheMode,
+            HostBackupPolicy,
+            disk::tests::Fixture,
+        };
+        let directory = Fixture::new("text-file-pressure");
+        let model = CheckpointModel::default();
+        let config = DecoderConfig {
+            block_size: 1,
+            cache_mode: CacheMode::Disk,
+            host_backup_policy: HostBackupPolicy::Pressure,
+            ..context_config(1)
+        };
+        // Both history pages fit in one file; recurrence needs the other.
+        let mut disk = directory.config(8192);
+        disk.capacity_files = 2;
+        let tokens = [1, 2].map(U24::new);
+        {
+            let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
+            batcher.set_backing_store(BackingStore::disk(disk.clone()).await?)?;
+            let (_, context) = batcher.submit_retained_with_checkpoint(tokens.to_vec(), 1, 1, Sampling::default())?;
+            finish_checkpoint_turn(&mut batcher).await?;
+            let complete = batcher.export_context(context).await?.unwrap();
+            assert_eq!(complete.tokens(), tokens);
+        }
+        let reopened = BackingStore::disk(disk).await?;
+        assert_eq!(reopened.lookup_disk(&tokens).unwrap().manifest().end(), tokens.len());
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
+    async fn text_checkpoint_on_parked_request_yields_to_live_generation() -> Result<()> {
+        let model = CheckpointModel::default();
+        let config = DecoderConfig {
+            block_size: 2,
+            max_cache_bytes: 3 * 128 + 32,
+            max_host_bytes: crate::decoder::CacheBudget::Bytes(2 * 136),
+            ..context_config(2)
+        };
+        let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(2).unwrap()).await?;
+        batcher.set_limits(GenerationLimits {
+            max_batch_tokens: 2,
+            ..Default::default()
+        })?;
+        let sampling = Sampling::default();
+        batcher.submit_retained_with_checkpoint([1, 2, 3, 4].map(U24::new).to_vec(), 2, 2, sampling)?;
+        batcher.submit_retained([4, 3, 2, 1].map(U24::new).to_vec(), 2, sampling)?;
+        let (output, _, _) = finish_checkpoint_turn(&mut batcher).await?;
+        assert_eq!(output.len(), 4);
+        assert!(batcher.generation_usage().park_operations > 0);
+        assert!(batcher.backing_store().usage().peak_bytes <= 2 * 136);
         Ok(())
     }
 

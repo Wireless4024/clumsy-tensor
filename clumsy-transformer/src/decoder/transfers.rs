@@ -200,8 +200,21 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
         self.lanes[lane].snapshot = Some(ready.snapshot);
         Ok(())
     }
-    pub(super) async fn snapshot(&mut self, lane: u32) -> Result<state::StateCheckpoint> {
-        let ready = self.begin_download(lane).await?.await?.into_result()?;
+    pub(super) async fn begin_backup(&mut self, lane: u32, required: bool) -> Result<SnapshotDownload> {
+        match self.begin_download(lane).await {
+            Err(error)
+                if required
+                    && Self::backing_full(&error)
+                    && self.lanes.iter().any(|lane| lane.checkpoint.is_some()) =>
+            {
+                self.reclaim_checkpoints();
+                self.begin_download(lane).await
+            }
+            result => result,
+        }
+    }
+    pub(super) async fn snapshot(&mut self, lane: u32, required: bool) -> Result<state::StateCheckpoint> {
+        let ready = self.begin_backup(lane, required).await?.await?.into_result()?;
         self.validate_boundary(&ready.boundary)?;
         Ok(ready.snapshot)
     }

@@ -397,7 +397,6 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
         for state in &mut self.decoder.lanes {
             if state.resident {
                 state.snapshot = None;
-                state.checkpoint = None;
             }
         }
         for lane in 0..self.lanes.len() {
@@ -405,7 +404,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                 self.evict_retained(lane);
             }
         }
-        self.decoder.host.clear_unused();
+        self.decoder.reclaim_checkpoints();
     }
     async fn start_backup(&mut self, lane: usize, required: bool) -> Result<bool> {
         if required && self.decoder.host.is_disk() && !self.continuation_fits_host(0, None) {
@@ -463,7 +462,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
         }
         let identity = self.decoder.lanes[lane].identity.clone();
         let end = self.decoder.lanes[lane].tokens.len();
-        let job = match self.decoder.begin_download(lane as u32).await {
+        let job = match self.decoder.begin_backup(lane as u32, required).await {
             Ok(job) => job,
             Err(error) if error.is::<clumsy_nn::TransferCapacity>() => return Ok(false),
             Err(error) if !required && error.is::<CapacityError>() => return Ok(false),

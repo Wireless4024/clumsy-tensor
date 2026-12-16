@@ -824,7 +824,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.namespace_bound = true;
         self.info(lane)?;
         if self.lanes[lane as usize].snapshot.is_none() {
-            let snapshot = self.snapshot(lane).await?;
+            let snapshot = self.snapshot(lane, true).await?;
             self.lanes[lane as usize].snapshot = Some(snapshot);
         }
         Ok(())
@@ -872,14 +872,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         request_prepared: Option<&PreparedPrompt>,
     ) -> Result<CheckpointCore> {
         self.export_checkpoint_host_bytes(lane, request_prepared)?;
-        if let Err(error) = self.download(lane).await {
-            // A rewind point must not prevent saving the completed turn. Drop
-            // only its optional lease; the current device state is still valid.
-            if !Self::backing_full(&error) || self.lanes[lane as usize].checkpoint.take().is_none() {
-                return Err(error);
-            }
-            self.download(lane).await?;
-        }
+        self.download(lane).await?;
         let queue = self.cache.storage().transfer_queue()?;
         let state = &self.lanes[lane as usize];
         let mut host_objects = Vec::new();
@@ -1061,6 +1054,15 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             Some(CapacityError::BackingBudget { .. } | CapacityError::BackingFiles { .. })
         )
     }
+    fn reclaim_checkpoints(&mut self) {
+        // Even a parked lane only needs its current snapshot. Clear unused
+        // copies too: reusing a cached page can split one disk run into two
+        // files even after the checkpoint lease has been dropped.
+        for state in &mut self.lanes {
+            state.checkpoint = None;
+        }
+        self.host.clear_unused();
+    }
     /// An optional independent copy at a stable rendered boundary. Replacement
     /// drops the older checkpoint before allocating, so both durable copies and
     /// an in-flight download remain within the configured host payload budget.
@@ -1085,7 +1087,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             return Ok(true);
         }
         self.lanes[lane as usize].checkpoint = None;
-        let snapshot = match self.snapshot(lane).await {
+        let snapshot = match self.snapshot(lane, false).await {
             Ok(snapshot) => snapshot,
             Err(error) if Self::backing_full(&error) || error.is::<clumsy_nn::TransferCapacity>() => return Ok(false),
             Err(error) => return Err(error),
