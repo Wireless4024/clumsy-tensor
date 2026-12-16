@@ -220,6 +220,8 @@ share; the body divides the data. `fork_rayon_on(&pool, ..)` selects a pool.
 The fork offers up to four shares per worker, each representing at least
 `grain` units when `len` permits. On Linux, workers prefer shares in their
 last-level cache domain, without pinning threads or guaranteeing placement.
+The domains cover the CPUs Rayon's workers may use, so a process confined to
+part of the machine splits a launch among its own CPUs only.
 See [fork scheduling and memory ownership](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/rayon_fork.rs)
 and [Tensor's CPU arithmetic](../design/async-execution.md#forked-cpu-arithmetic).
 
@@ -231,6 +233,40 @@ the body relies on in the same value, declared after the fork.
 Never drop a running fork or block on it from a worker of its own pool: the
 worker can end up waiting for itself. A fork created on a worker of its own
 pool runs before the call returns.
+
+## Read the machine
+
+`clumsy_runtime::topology::Topology::snapshot()` describes the machine and
+what this process may use of it: online and allowed CPUs, the cores and
+last-level caches they share, memory nodes with their sizes and distances, the
+allowed memory nodes, the control group's CPU quota and where PCI devices
+attach. It is read once, on the first call, and changes no thread's affinity.
+
+```rust
+use clumsy_runtime::topology::Topology;
+
+let topology = Topology::snapshot();
+for cache in topology.cache_groups.iter() {
+    let usable = cache.intersection(&topology.allowed);
+    println!("cache {cache}: {} of {} CPUs allowed", usable.len(), cache.len());
+}
+if let Some(cpus) = topology.quota.cpus() {
+    println!("the quota allows {cpus} CPUs' worth of time inside the mask");
+}
+```
+
+The allowed CPUs are the main thread's mask, so take the snapshot before that
+thread narrows its own affinity. The mask says where threads may run and the
+quota says how much; a container can have a wide mask and a small quota.
+A value the system does not report stays unknown: a device without a memory
+node has `None`, not node 0, and a system that does not describe its caches has
+no cache groups.
+
+Every field is plain data. Build a `Topology` by hand to describe a machine
+that is not there, or read a saved tree with `Topology::read_from` on Linux.
+Other systems report the CPUs the standard library counts and nothing else.
+See the [topology types](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/topology.rs)
+for each field.
 
 ## Tagged host messages
 

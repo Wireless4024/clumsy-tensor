@@ -57,6 +57,7 @@ mod task;
 pub mod task_local;
 mod teardown;
 pub mod time;
+pub mod topology;
 pub mod transfer;
 #[cfg(target_os = "linux")]
 mod uring;

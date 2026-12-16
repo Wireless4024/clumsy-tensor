@@ -9,6 +9,10 @@
 //! asks where it is running, so placement stays with the scheduler and
 //! whoever configured it.
 
+use crate::topology::{
+    CpuSet,
+    Topology,
+};
 use std::sync::{
     OnceLock,
     atomic::{
@@ -17,7 +21,7 @@ use std::sync::{
     },
 };
 
-/// The CPUs of the machine grouped by the last-level cache they share.
+/// A set of CPUs grouped by the last-level cache they share.
 pub(crate) struct Domains {
     /// The domain of each CPU number. A CPU past the end is in domain 0.
     of_cpu: Box<[u16]>,
@@ -27,11 +31,62 @@ pub(crate) struct Domains {
 }
 
 impl Domains {
-    /// The machine's domains, read once per process. A system that does not
-    /// describe its caches is one domain.
-    pub(crate) fn get() -> &'static Self {
+    /// The domains of ambient Rayon, built once per process from the CPUs the
+    /// first worker to ask may run on. Rayon's workers inherit one mask from
+    /// the thread that built their pool, so that worker speaks for the pool.
+    pub(crate) fn ambient() -> &'static Self {
         static DOMAINS: OnceLock<Domains> = OnceLock::new();
-        DOMAINS.get_or_init(|| read().unwrap_or_else(Self::one))
+        DOMAINS.get_or_init(|| {
+            let topology = Topology::snapshot();
+            #[cfg(target_os = "linux")]
+            let cpus = CpuSet::of_current_thread().unwrap_or_else(|_| topology.allowed.clone());
+            #[cfg(not(target_os = "linux"))]
+            let cpus = topology.allowed.clone();
+            Self::over(topology, &cpus)
+        })
+    }
+
+    /// The domains of `cpus`: each cache group of `topology` that holds any
+    /// of them, in the topology's order, with only those CPUs. A group none
+    /// of them is in is no domain, so it owns no share of a launch.
+    ///
+    /// The CPUs are one domain when the topology does not place every one of
+    /// them in exactly one cache group.
+    pub(crate) fn over(topology: &Topology, cpus: &CpuSet) -> Self {
+        const UNSET: u16 = u16::MAX;
+        let mut of_cpu = vec![UNSET; cpus.iter().last().map_or(0, |last| last + 1)];
+        let mut before = vec![0u32];
+        let mut placed = 0;
+        for group in &topology.cache_groups {
+            let members = group.intersection(cpus);
+            if members.is_empty() {
+                continue;
+            }
+            let Some(domain) = u16::try_from(before.len() - 1).ok().filter(|&domain| domain != UNSET) else {
+                return Self::one();
+            };
+            for cpu in members.iter() {
+                // Two groups that claim one CPU describe no partition.
+                if std::mem::replace(&mut of_cpu[cpu], domain) != UNSET {
+                    return Self::one();
+                }
+            }
+            placed += members.len();
+            before.push(placed as u32);
+        }
+        if placed != cpus.len() || placed == 0 {
+            return Self::one();
+        }
+        // A CPU number between members belongs to no cache here.
+        for slot in &mut of_cpu {
+            if *slot == UNSET {
+                *slot = 0;
+            }
+        }
+        Self {
+            of_cpu: of_cpu.into(),
+            before: before.into(),
+        }
     }
 
     fn one() -> Self {
@@ -62,91 +117,6 @@ impl Domains {
         let total = u64::from(self.before[self.count()]);
         (u64::from(shares) * u64::from(self.before[domain]) / total) as u32
     }
-
-    /// Group the CPUs of `online`, a kernel CPU list such as `0-7,16-23`, by
-    /// the list `shared` names for each CPU that no earlier list held. Domains
-    /// are numbered by their lowest CPU. `None` when a list does not parse or
-    /// does not hold the CPU it was read for.
-    fn group(online: &str, mut shared: impl FnMut(usize) -> Option<String>) -> Option<Self> {
-        const UNSET: u16 = u16::MAX;
-        let online = cpu_list(online)?;
-        let mut of_cpu = vec![UNSET; online.iter().max()? + 1];
-        let mut before = vec![0u32];
-        for &cpu in &online {
-            if of_cpu[cpu] != UNSET {
-                continue;
-            }
-            let domain = u16::try_from(before.len() - 1).ok().filter(|&domain| domain != UNSET)?;
-            let mut size = 0;
-            for member in cpu_list(&shared(cpu)?)? {
-                if let Some(slot) = of_cpu.get_mut(member).filter(|slot| **slot == UNSET) {
-                    *slot = domain;
-                    size += 1;
-                }
-            }
-            if of_cpu[cpu] != domain {
-                return None;
-            }
-            before.push(before[before.len() - 1] + size);
-        }
-        // A CPU number between online ones belongs to no cache yet.
-        for slot in &mut of_cpu {
-            if *slot == UNSET {
-                *slot = 0;
-            }
-        }
-        Some(Self {
-            of_cpu: of_cpu.into(),
-            before: before.into(),
-        })
-    }
-}
-
-/// The CPU numbers of a kernel list such as `0-7,16-23`.
-fn cpu_list(list: &str) -> Option<Vec<usize>> {
-    let mut cpus = Vec::new();
-    for part in list.trim().split(',') {
-        let (first, last) = part.split_once('-').unwrap_or((part, part));
-        let (first, last) = (first.parse::<usize>().ok()?, last.parse::<usize>().ok()?);
-        // The table is indexed by CPU number; refuse one no kernel hands out.
-        if first > last || last >= usize::from(u16::MAX) {
-            return None;
-        }
-        cpus.extend(first..=last);
-    }
-    Some(cpus)
-}
-
-#[cfg(target_os = "linux")]
-fn read() -> Option<Domains> {
-    read_from(std::path::Path::new("/sys/devices/system/cpu"))
-}
-
-/// Read the domains from a tree laid out as `/sys/devices/system/cpu`.
-#[cfg(target_os = "linux")]
-fn read_from(cpus: &std::path::Path) -> Option<Domains> {
-    let online = std::fs::read_to_string(cpus.join("online")).ok()?;
-    Domains::group(&online, |cpu| {
-        // The last-level cache is the entry with the highest level.
-        let cache = cpus.join(format!("cpu{cpu}/cache"));
-        let mut last: Option<(u32, String)> = None;
-        for index in 0.. {
-            let entry = cache.join(format!("index{index}"));
-            let Ok(level) = std::fs::read_to_string(entry.join("level")) else {
-                break;
-            };
-            let level = level.trim().parse::<u32>().ok()?;
-            if last.as_ref().is_none_or(|(known, _)| level > *known) {
-                last = Some((level, std::fs::read_to_string(entry.join("shared_cpu_list")).ok()?));
-            }
-        }
-        last.map(|(_, list)| list)
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read() -> Option<Domains> {
-    None
 }
 
 /// The CPU the calling thread is running on now; 0 where the system does not say.
@@ -221,34 +191,31 @@ impl<'a> Claims<'a> {
 mod tests {
     use super::*;
 
-    /// Two caches of sixteen CPUs, numbered as two-thread cores are: CPU `n`
-    /// and `n + 16` share a core.
-    fn two_by_sixteen() -> Domains {
-        Domains::group("0-31\n", |cpu| {
-            Some(String::from(if cpu % 16 < 8 { "0-7,16-23\n" } else { "8-15,24-31\n" }))
-        })
-        .unwrap()
-    }
-
-    #[test]
-    fn a_cpu_list_names_single_cpus_and_ranges() {
-        assert_eq!(cpu_list("0-2,7,9-10\n"), Some(vec![0, 1, 2, 7, 9, 10]));
-        assert_eq!(cpu_list("5"), Some(vec![5]));
-        for malformed in ["", "\n", "a", "3-1", "1,,2", "0-", "70000"] {
-            assert_eq!(cpu_list(malformed), None, "{malformed:?}");
+    /// A machine whose CPUs are the union of `groups`, one cache each, all allowed.
+    fn caches(groups: &[&str]) -> Topology {
+        let cache_groups: Box<[CpuSet]> = groups.iter().map(|list| CpuSet::from_list(list).unwrap()).collect();
+        let online: CpuSet = cache_groups.iter().flat_map(CpuSet::iter).collect();
+        Topology {
+            online: online.clone(),
+            allowed: online,
+            cache_groups,
+            ..Topology::default()
         }
     }
 
+    fn whole(topology: &Topology) -> Domains {
+        Domains::over(topology, &topology.online)
+    }
+
+    /// Two caches of sixteen CPUs, numbered as two-thread cores are: CPU `n`
+    /// and `n + 16` share a core.
+    fn two_by_sixteen() -> Domains {
+        whole(&caches(&["0-7,16-23", "8-15,24-31"]))
+    }
+
     #[test]
-    fn cpus_group_by_the_cache_list_they_share() {
-        let mut asked = Vec::new();
-        let domains = Domains::group("0-31", |cpu| {
-            asked.push(cpu);
-            Some(String::from(if cpu % 16 < 8 { "0-7,16-23" } else { "8-15,24-31" }))
-        })
-        .unwrap();
-        // One list per domain is enough: it names every member.
-        assert_eq!(asked, [0, 8]);
+    fn cpus_group_by_the_cache_they_share() {
+        let domains = two_by_sixteen();
         assert_eq!(domains.count(), 2);
         assert_eq!(&*domains.before, [0, 16, 32]);
         for cpu in 0..32 {
@@ -261,10 +228,7 @@ mod tests {
     #[test]
     fn offline_cpus_and_uneven_caches_keep_their_proportions() {
         // CPUs 4 to 7 are offline; the second cache serves three times the first.
-        let domains = Domains::group("0-3,8-19", |cpu| {
-            Some(String::from(if cpu < 4 { "0-3" } else { "8-19" }))
-        })
-        .unwrap();
+        let domains = whole(&caches(&["0-3", "8-19"]));
         assert_eq!(&*domains.before, [0, 4, 16]);
         assert_eq!((domains.of(2), domains.of(5), domains.of(19)), (0, 0, 1));
         assert_eq!([0, 1, 2].map(|domain| domains.first_share(domain, 64)), [0, 16, 64]);
@@ -273,53 +237,43 @@ mod tests {
     }
 
     #[test]
-    fn a_system_that_does_not_describe_its_caches_is_refused() {
-        assert!(Domains::group("0-3", |_| None).is_none());
-        assert!(Domains::group("0-3", |_| Some(String::from("x"))).is_none());
-        // A list that leaves out the CPU it was read for.
-        assert!(Domains::group("0-3", |_| Some(String::from("1-3"))).is_none());
-        assert!(Domains::group("", |_| Some(String::from("0"))).is_none());
-        let one = Domains::one();
-        assert_eq!((one.count(), one.of(7), one.first_share(1, 9)), (1, 0, 9));
+    fn a_restricted_set_shares_in_proportion_to_its_own_cpus() {
+        let machine = caches(&["0-7,16-23", "8-15,24-31"]);
+        let over = |list: &str| Domains::over(&machine, &CpuSet::from_list(list).unwrap());
+        // One cache allowed: the other is no domain and owns no share.
+        let one_cache = over("0-7,16-23");
+        assert_eq!((one_cache.count(), &*one_cache.before), (1, &[0, 16][..]));
+        assert_eq!(one_cache.first_share(1, 64), 64);
+        // Eight CPUs of one cache and one of the other: eight parts to one.
+        let uneven = over("0-8");
+        assert_eq!(&*uneven.before, [0, 8, 9]);
+        assert_eq!([0, 1, 2].map(|domain| uneven.first_share(domain, 36)), [0, 32, 36]);
+        assert_eq!((uneven.of(7), uneven.of(8)), (0, 1));
+        // Only the second cache: its CPUs are domain 0, and a CPU below them is too.
+        let second = over("8-15");
+        assert_eq!((second.count(), second.of(8), second.of(3)), (1, 0, 0));
+    }
+
+    #[test]
+    fn cpus_the_topology_does_not_partition_are_one_domain() {
+        let is_one = |domains: Domains| (domains.count(), domains.of(7), domains.first_share(1, 9)) == (1, 0, 9);
+        let cpus = CpuSet::from_list("0-3").unwrap();
+        // No caches described.
+        assert!(is_one(Domains::over(&Topology::default(), &cpus)));
+        // A CPU no cache holds.
+        assert!(is_one(Domains::over(&caches(&["0-2"]), &cpus)));
+        // Two caches that claim the same CPU.
+        let mut overlapping = caches(&["0-1", "2-3"]);
+        overlapping.cache_groups = [CpuSet::from_list("0-2").unwrap(), CpuSet::from_list("2-3").unwrap()].into();
+        assert!(is_one(Domains::over(&overlapping, &cpus)));
+        // No CPU at all.
+        assert!(is_one(Domains::over(&caches(&["0-3"]), &CpuSet::default())));
+        assert!(is_one(Domains::one()));
     }
 
     /// Three caches of one, one and two CPUs.
     fn three_uneven() -> Domains {
-        Domains::group("0-3", |cpu| Some(String::from(["0", "1", "2-3", "2-3"][cpu]))).unwrap()
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_highest_cache_level_of_a_system_tree_names_the_domains() {
-        let root = std::env::temp_dir().join(format!("clumsy-cache-domains-{}", std::process::id()));
-        let write = |path: String, text: &str| {
-            let path = root.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        };
-        write(String::from("online"), "0-3\n");
-        for cpu in 0..4 {
-            let third = if cpu < 2 { "0-1\n" } else { "2-3\n" };
-            // The widest cache is not the last entry: the level decides, not the position.
-            for (index, (level, shared)) in [
-                ("1\n", format!("{cpu}\n")),
-                ("3\n", String::from(third)),
-                ("2\n", format!("{cpu}\n")),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                write(format!("cpu{cpu}/cache/index{index}/level"), level);
-                write(format!("cpu{cpu}/cache/index{index}/shared_cpu_list"), &shared);
-            }
-        }
-        let domains = read_from(&root).unwrap();
-        assert_eq!(&*domains.before, [0, 2, 4]);
-        assert_eq!([0, 1, 2, 3].map(|cpu| domains.of(cpu)), [0, 0, 1, 1]);
-        // A level that does not parse leaves the machine as one domain.
-        write(String::from("cpu2/cache/index1/level"), "three\n");
-        assert!(read_from(&root).is_none());
-        std::fs::remove_dir_all(&root).unwrap();
+        whole(&caches(&["0", "1", "2-3"]))
     }
 
     #[test]
@@ -364,10 +318,7 @@ mod tests {
 
     #[test]
     fn every_share_is_claimed_exactly_once_whoever_asks() {
-        let uneven = Domains::group("0-3,8-19", |cpu| {
-            Some(String::from(if cpu < 4 { "0-3" } else { "8-19" }))
-        })
-        .unwrap();
+        let uneven = whole(&caches(&["0-3", "8-19"]));
         for domains in [two_by_sixteen(), uneven, three_uneven(), Domains::one()] {
             for shares in [1u32, 2, 3, 7, 64, 129] {
                 // Homes that favour one domain, alternate, and stay put.
@@ -415,7 +366,7 @@ mod tests {
 
     #[test]
     fn this_machine_is_at_least_one_domain_and_the_caller_is_in_one() {
-        let domains = Domains::get();
+        let domains = Domains::ambient();
         assert!(domains.count() >= 1);
         assert!(domains.here() < domains.count());
         assert_eq!(domains.first_share(domains.count(), 40), 40);

@@ -90,7 +90,7 @@ impl Shared {
         // share `i`. Otherwise a task claims a share of the domain its worker
         // is in, so one cache's workers are offered the same part in every launch.
         let claims = (shares > 1)
-            .then(Domains::get)
+            .then(Domains::ambient)
             .filter(|domains| domains.count() > 1)
             .map(|domains| (domains, Claims::new(domains, shares)));
         (0..shares).into_par_iter().for_each(|task| {
@@ -217,10 +217,10 @@ impl Drop for RayonFork {
 /// with few shares keeps its places only as far as the same workers turn up.
 ///
 /// No thread is pinned: a worker only asks where it runs. The runs follow the
-/// machine's online CPUs, not the CPUs the process may use, so under a
-/// placement that covers some domains only the other domains' shares are
-/// borrowed, and inside one domain every share goes to that domain. Elsewhere,
-/// and on a machine with one such cache, call `i` simply gets share `i`.
+/// CPUs Rayon's workers may use, as the first worker to fork reports them, so
+/// a cache none of those CPUs is in owns no share, and one that only some are
+/// in owns shares for those. Elsewhere, and where the workers' CPUs share one
+/// such cache, call `i` simply gets share `i`.
 ///
 /// Called on a Rayon worker, the shares run before this returns and the
 /// calling worker takes part: a worker that awaited its own pool could wait for

@@ -104,6 +104,10 @@ for pool selection and scheduling, and the
 [dataset guide](../docs/src/training/datasets.md#pipeline-ownership-and-cancellation)
 for ordered, bounded record preparation.
 
+[`Topology::snapshot`](src/topology.rs) reports the CPUs, caches, memory nodes
+and quota this process may use, as plain data. See
+[Read the machine](../docs/src/runtime/index.md#read-the-machine).
+
 ## File backends and owned buffers
 
 | Selection | Behavior |
