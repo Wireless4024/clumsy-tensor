@@ -637,6 +637,7 @@ pub(crate) fn packing_offered(device: &crate::DynamicDevice, source: &Tensor) ->
     if source.layout().is_contiguous() || source.is_empty() {
         return Ok(());
     }
+    crate::execution::family::output_bytes(source.numel(), source.dtype().size_in_bytes())?;
     check_copy_format(device, source)?;
     macro_rules! dispatch {
         ($($variant:ident => $ty:ty),+ $(,)?) => {
@@ -777,17 +778,14 @@ pub(crate) async fn packed(source: &Tensor) -> Result<Tensor> {
 
 async fn copy_on_owner(source: &Tensor, pool: Option<&crate::TensorPool>) -> Result<Tensor> {
     source.storage().require_dense("dense copy")?;
+    let dims: Vec<_> = source.layout().dims().collect();
+    let layout = DynLayout::contiguous(&dims).map_err(TensorError::from)?;
+    // Only a valid materialization may be offered to another device on refusal.
+    let bytes = crate::execution::family::output_bytes(source.numel(), source.dtype().size_in_bytes())?;
     #[cfg(feature = "dynamic")]
     if let crate::DeviceRef::Dynamic(device) = source.device() {
         check_copy_format(device, source)?;
     }
-    let dims: Vec<_> = source.layout().dims().collect();
-    let layout = DynLayout::contiguous(&dims).map_err(TensorError::from)?;
-    let bytes = source
-        .numel()
-        .checked_mul(source.dtype().size_in_bytes())
-        .filter(|&size| size <= isize::MAX as usize)
-        .ok_or(TensorError::Layout(crate::LayoutError::ArithmeticOverflow))?;
     // A dynamic device's buffer takes its physical format at creation, so it
     // comes from the device and not from the byte pool.
     #[cfg(feature = "dynamic")]

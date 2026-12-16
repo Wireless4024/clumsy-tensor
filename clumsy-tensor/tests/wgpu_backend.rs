@@ -1547,6 +1547,11 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
     assert!(copy.is_empty() && copy.device().same_device(&owner.as_ref()));
     let mask = Tensor::from_slice_on(&[1u8; 128], &[2; 7], &owner).await?;
     let scalar = Tensor::from_slice_on(&[Decimal::ONE], &[], &owner).await?;
+    let oversized = scalar.broadcast_as(&[isize::MAX as usize / size_of::<Decimal>() + 1])?;
+    assert_eq!(
+        oversized.copy().await.unwrap_err().downcast_ref::<TensorError>(),
+        Some(&TensorError::Layout(clumsy_tensor::LayoutError::ArithmeticOverflow))
+    );
     // Seven stepped axes stay seven in any order: no one's extent is the
     // next one's stride.
     let stepped = Tensor::from_slice_on(&[0f32; 10_923], &[10_923], &owner)

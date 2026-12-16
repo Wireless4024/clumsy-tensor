@@ -495,6 +495,18 @@ async fn wide_decimal_selection_only_falls_back_with_permission() -> Result<()> 
     let yes = Tensor::from_slice_on(&[Decimal::ONE], &[], &owner).await?;
     let no = Tensor::from_slice(&[Decimal::ZERO], &[])?;
     let local = no.to_device(&owner).await?;
+    // One readable scalar, but one element more than a dense copy can hold.
+    let oversized = yes.broadcast_as(&[isize::MAX as usize / size_of::<Decimal>() + 1])?;
+    for enabled in [false, true] {
+        let _scope = auto_transfer_scope(enabled);
+        let before = counts();
+        let error = oversized.copy().await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TensorError>(),
+            Some(&TensorError::Layout(clumsy_tensor::LayoutError::ArithmeticOverflow))
+        );
+        assert_eq!(counts(), before);
+    }
     {
         let _deny = auto_transfer_scope(false);
         let before = counts();
