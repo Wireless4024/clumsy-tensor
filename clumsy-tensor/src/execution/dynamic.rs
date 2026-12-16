@@ -59,6 +59,12 @@ async fn pack(input: &Tensor, dims: &[usize]) -> Result<Tensor> {
     crate::data::packed(&input.broadcast_unrecorded(dims)?).await
 }
 
+fn offer_pack(device: &DynamicDevice, input: &Tensor, dims: &[usize]) -> Result<Tensor> {
+    let view = input.broadcast_unrecorded(dims)?;
+    crate::data::packing_offered(device, &view)?;
+    Ok(view)
+}
+
 /// The catalogue module that holds the unary family's entries.
 const UNARY: clumsy_kernels::Module = clumsy_kernels::Module::registered("unary");
 
@@ -450,15 +456,23 @@ where
         let entry = binary_entry::<T, R, Op>(self, device, prepared)?;
         let owner = crate::Device::Dynamic(device.clone());
         let destination = binary_destination::<Op::Output>(&owner, prepared);
+        let views;
+        let inputs = if flat.is_some() {
+            let dims: Vec<_> = prepared.output_layout().dims().collect();
+            views = [offer_pack(device, lhs, &dims)?, offer_pack(device, rhs, &dims)?];
+            views.each_ref()
+        } else {
+            [lhs, rhs]
+        };
         crate::operation::kernel::Kernel::new(&owner, &BINARY, &entry).offered_fresh(
             device,
-            &[lhs, rhs],
+            &inputs,
             &[destination],
             |inputs, outputs, _| {
                 Ok(prepared
                     .bind(
-                        inputs[0].dense::<T>()?,
-                        inputs[1].dense::<R>()?,
+                        inputs[0].after_packing::<T>(flat.is_some())?,
+                        inputs[1].after_packing::<R>(flat.is_some())?,
                         outputs[0].dense::<Op::Output>()?,
                     )
                     .with_parameter(*self))
@@ -531,7 +545,7 @@ const TERNARY: clumsy_kernels::Module = clumsy_kernels::Module::registered("tern
 pub(crate) struct TernaryPlan<A> {
     pub entry: clumsy_compute::TypedKernel<A>,
     pub inline: Option<Axes<6>>,
-    pack: bool,
+    pub pack: bool,
 }
 pub(crate) fn ternary_entry<A>(
     layout: &DynLayout,
@@ -573,19 +587,35 @@ pub(crate) fn ternary_preflight<A, U: TensorElement>(
     device: &DynamicDevice,
     inputs: &[&Tensor; 3],
     layout: &DynLayout,
-    entry: &clumsy_compute::TypedKernel<A>,
+    plan: &TernaryPlan<A>,
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>]) -> Result<A>,
 ) -> Result<()> {
     let owner = crate::Device::Dynamic(device.clone());
     let destination = ternary_destination::<U>(&owner, layout);
-    Kernel::new(&owner, &TERNARY, entry).offered_fresh(device, inputs, &[destination], |inputs, outputs, _| {
+    let _reads = [
+        inputs[0].storage().read()?,
+        inputs[1].storage().read()?,
+        inputs[2].storage().read()?,
+    ];
+    let views;
+    let inputs = if plan.pack {
+        let dims: Vec<_> = layout.dims().collect();
+        views = [
+            offer_pack(device, inputs[0], &dims)?,
+            offer_pack(device, inputs[1], &dims)?,
+            offer_pack(device, inputs[2], &dims)?,
+        ];
+        views.each_ref()
+    } else {
+        *inputs
+    };
+    Kernel::new(&owner, &TERNARY, &plan.entry).offered_fresh(device, &inputs, &[destination], |inputs, outputs, _| {
         bind(inputs, outputs)
     })
 }
 /// A fresh allocation that holds a three-input family launch's output of
 /// `layout`. The future owns the inputs' read grants, which exclude aliased
-/// writes while the device prepares and submits; nothing reborrows those
-/// storage cells meanwhile.
+/// writes while the device packs, prepares and submits.
 ///
 /// # Safety
 /// `plan.entry` writes every value of the output, from the packet `bind` builds for
@@ -600,23 +630,29 @@ pub(crate) async unsafe fn ternary<A, U: TensorElement>(
 ) -> Result<Allocation> {
     let owner = crate::Device::Dynamic(device.clone());
     let destination = ternary_destination::<U>(&owner, layout);
+    let original = [
+        inputs[0].storage().read()?,
+        inputs[1].storage().read()?,
+        inputs[2].storage().read()?,
+    ];
     let packed;
-    let inputs = if plan.pack {
+    let packed_reads;
+    let (inputs, reads) = if plan.pack {
         let dims: Vec<_> = layout.dims().collect();
         packed = [
             pack(inputs[0], &dims).await?,
             pack(inputs[1], &dims).await?,
             pack(inputs[2], &dims).await?,
         ];
-        packed.each_ref()
+        packed_reads = [
+            packed[0].storage().read()?,
+            packed[1].storage().read()?,
+            packed[2].storage().read()?,
+        ];
+        (packed.each_ref(), &packed_reads)
     } else {
-        *inputs
+        (*inputs, &original)
     };
-    let reads = [
-        inputs[0].storage().read()?,
-        inputs[1].storage().read()?,
-        inputs[2].storage().read()?,
-    ];
     // SAFETY: the read grants are held above and the output is fresh; the
     // caller vouches for the entry and its packet.
     let mut output = unsafe {

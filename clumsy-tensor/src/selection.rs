@@ -192,9 +192,9 @@ async fn select_dynamic<I: TensorElement + WhereKernel<T>, T: TensorElement>(
     let len = layout.numel();
     let bind = |inputs: &[crate::operation::kernel::Input<'_>], outputs: &[crate::operation::kernel::Output<'_>]| {
         let args = WhereArgs::new(
-            inputs[0].dense::<I>()?,
-            inputs[1].dense::<T>()?,
-            inputs[2].dense::<T>()?,
+            inputs[0].after_packing::<I>(plan.pack)?,
+            inputs[1].after_packing::<T>(plan.pack)?,
+            inputs[2].after_packing::<T>(plan.pack)?,
             outputs[0].dense::<T>()?,
             len,
         );
@@ -206,7 +206,7 @@ async fn select_dynamic<I: TensorElement + WhereKernel<T>, T: TensorElement>(
     let target = inputs[1];
     if !inputs.iter().all(|value| value.device().same_device(&target.device())) {
         crate::transfer::check_implicit_inputs("where_cond", target, inputs)?;
-        dynamic::ternary_preflight::<_, T>(device, inputs, layout, &plan.entry, bind)?;
+        dynamic::ternary_preflight::<_, T>(device, inputs, layout, &plan, bind)?;
         let mut moved = Vec::with_capacity(inputs.len());
         for value in inputs {
             moved.push(

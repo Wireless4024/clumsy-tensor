@@ -436,6 +436,58 @@ async fn a_standing_refusal_moves_nothing_and_a_permitted_one_goes_to_the_cpu() 
 }
 
 #[clumsy_compute_macros::test]
+async fn wide_inputs_check_grants_and_signatures_before_packing() -> Result<()> {
+    let owner = device()?;
+    let axes = [6, 5, 4, 3, 2, 1, 0];
+    let mut bits = TensorMut::from_slice_on(&[1u8; 128], &[2; 7], &owner).await?;
+    let mask = bits.to_tensor().permute(&axes)?;
+    let wide = Tensor::from_slice_on(&[1f32; 128], &[2; 7], &owner)
+        .await?
+        .permute(&axes)?;
+    let _permit = auto_transfer_scope(true);
+    {
+        let mut write = std::pin::pin!(bits.set_slice(&[0u8; 128]));
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let error = mask.where_cond(&wide, &wide).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::StorageBorrow));
+    }
+    let before = counts();
+    let error = wide.to_dtype(DType::U24).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<TensorError>(),
+        Some(&TensorError::UnsupportedCast {
+            from: DType::F32,
+            to: DType::U24
+        })
+    );
+    assert_eq!(counts(), before, "an invalid signature must not launch a copy");
+    let tracked = wide.with_grad()?;
+    let row = Tensor::from_slice(&[2f32, 3.], &[2])?;
+    // Neither a CPU round trip nor an upload to the destination is allowed
+    // when the provider declines a required packing entry for tracked work.
+    for (error, copy) in [
+        (tracked.mul(&row).await.unwrap_err(), "clumsy_copy_u32_strided64"),
+        (
+            mask.where_cond(&tracked, &row).await.unwrap_err(),
+            "clumsy_copy_u8_strided64",
+        ),
+    ] {
+        assert_eq!(
+            error.downcast_ref::<UnsupportedOperation>().map(|e| e.operation),
+            Some(copy),
+            "{error:#}"
+        );
+        assert_eq!(counts(), before);
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn declined_random_kernels_neither_allocate_nor_advance_the_generator() -> Result<()> {
     let owner = device()?;
     let rng = clumsy_tensor::Rng::new(81);

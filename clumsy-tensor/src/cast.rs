@@ -233,10 +233,6 @@ fn cast_typed<S: TensorElement + CastKernel<D>, D: TensorElement>(source: &Tenso
 /// The data family's cast entries on a dynamic device.
 #[cfg(feature = "dynamic")]
 async fn dispatch_dynamic(device: &crate::DynamicDevice, source: &Tensor, target: DType) -> Result<Allocation> {
-    // The cast packet has no external shader binding. Only the copy entry
-    // sees external axes; the conversion itself reads consecutive values.
-    let packed = crate::data::packed(source).await?;
-    let source = &packed;
     macro_rules! pairs {
         ($($s:ident : $S:ty => [$($d:ident : $D:ty),+ $(,)?]);+ $(;)?) => {
             match (source.dtype(), target) {
@@ -254,9 +250,12 @@ async fn cast_dynamic<S: TensorElement + CastKernel<D>, D: TensorElement>(
     device: &crate::DynamicDevice,
     source: &Tensor,
 ) -> Result<Allocation> {
-    debug_assert!(source.layout().is_contiguous());
     let len = source.numel();
     family::output_bytes(len, size_of::<D>())?;
+    // Only pack after validating the numerical signature. The cast packet
+    // itself reads consecutive values and has no external axes binding.
+    let packed = crate::data::packed(source).await?;
+    let source = &packed;
     let owner = crate::Device::Dynamic(device.clone());
     let destination = crate::ValueSpec {
         layout: crate::DynLayout::contiguous(&source.layout().dims().collect::<Vec<_>>()).map_err(TensorError::from)?,

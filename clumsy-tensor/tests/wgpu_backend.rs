@@ -765,7 +765,7 @@ async fn wgpu_selection_agrees_with_the_cpu() -> Result<()> {
     }
     // A full-width mask must test both halves. An operand on another
     // owner without leave to move it remains a mismatch.
-    let long = Tensor::from_slice(&[1i64 << 40, 0, -1, 0], &[4])?;
+    let long = Tensor::from_slice(&[1i64 << 40, 0, -1, 1], &[4])?;
     let (four_yes, four_no) = (
         device_yes.view(DynLayout::contiguous(&[4])?, 0)?,
         device_no.view(DynLayout::contiguous(&[4])?, 0)?,
@@ -1510,6 +1510,27 @@ async fn wgpu_wide_pointwise_packs_broadcast_views_on_device() -> Result<()> {
     for (index, (actual, expected)) in got.iter().zip(&expected).enumerate() {
         assert_eq!(actual, expected, "operation {index}");
     }
+    let wide = host
+        .to_device(&owner)
+        .await?
+        .view(DynLayout::contiguous(&[2; 7])?, 1)?
+        .permute(&[6, 5, 4, 3, 2, 1, 0])?;
+    let captured = clumsy_tensor::capture::with_capture(async {
+        clumsy_tensor::capture::input("wide", &wide)?;
+        wide.apply(Neg).await
+    })
+    .await?;
+    assert_eq!(captured.trace.nodes.len(), 1);
+    assert_eq!(captured.trace.nodes[0].operation.kind, "clumsy.math.neg");
+    assert_eq!(captured.output.to_le_bytes().await?, expected[2]);
+    assert!(
+        clumsy_tensor::capture::with_capture(async {
+            clumsy_tensor::capture::input("wide", &wide)?;
+            wide.to_device(&Device::Cpu).await
+        })
+        .await
+        .is_err()
+    );
     owner.synchronize().await?;
     Ok(())
 }
