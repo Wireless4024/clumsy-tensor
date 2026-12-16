@@ -74,13 +74,13 @@ async fn graph_feedback(
 ) -> Result<()> {
     for (i, sequence) in sequences.iter().enumerate() {
         let (prefix, input) = sequence.split_at(if i == 0 { sequence.len() } else { depth });
-        generator.evict_prefix(prefix, 0);
         // Prefill emits the first forced ID. The last step consumes the last
         // forced ID and emits one unused token, so N input rows need N+1 outputs.
         let id = generator.submit(prefix.to_vec(), (input.len() + 1).try_into()?)?;
         generator.force_tokens(id, input)?;
         let mut next = next_token(generator, prefix.len()).await?;
         if i == 0 {
+            generator.evict_prefix(sequence, 0);
             continue;
         }
         device.synchronize().await?;
@@ -93,6 +93,9 @@ async fn graph_feedback(
         device.synchronize().await?;
         let elapsed = start.elapsed();
         ensure!(generator.is_idle(), "incomplete feedback run");
+        // Eviction starts at the leaf, including the forced suffix. The
+        // unused final output was never fed back and isn't in `sequence`.
+        generator.evict_prefix(sequence, 0);
         let after = generator.replay_stats();
         let captures = after.captures - before.captures;
         let replays = after.replays - before.replays;
@@ -173,4 +176,13 @@ pub(super) async fn run(args: Args, kv: KvFormat) -> Result<()> {
     }
     println!("forward_replay={:?}", session.replay_stats());
     Ok(())
+}
+
+#[cfg(test)]
+#[clumsy_tensor::test]
+#[ignore = "requires the generated SmolLM3 fixture"]
+async fn feedback_prefix_can_repeat_a_longer_warmup() -> Result<()> {
+    let mut generator = super::prefix_cache_fixture().await?;
+    let sequences: [Box<[U24]>; 2] = std::array::from_fn(|_| Box::from([U24::new(1); 48]));
+    graph_feedback(&mut generator, &Device::Cpu, &sequences, 32).await
 }

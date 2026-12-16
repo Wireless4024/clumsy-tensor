@@ -148,6 +148,18 @@ async fn fixed_plan(
     Ok((plan, device))
 }
 
+#[cfg(test)]
+async fn prefix_cache_fixture() -> Result<AutoGenerator> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/generated/smollm3");
+    let model = PretrainedSource::resolve(path, Default::default())
+        .await?
+        .model_load_plan(load_options(KvFormat::Bf16, 64, 16))
+        .await?
+        .load(Device::Cpu)
+        .await?;
+    model.without_eos_stops().into_generator(NonZeroUsize::new(64).unwrap())
+}
+
 async fn prefill(generator: &mut AutoGenerator, device: &Device) -> Result<()> {
     for len in [512, 2048] {
         let prompt: Vec<_> = (0..len).map(|i| U24::new(1 + (i % 251) as u32)).collect();

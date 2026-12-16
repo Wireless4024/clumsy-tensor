@@ -17,6 +17,8 @@ use anyhow::{
 use clumsy_transformer::{
     DraftOptions,
     Drafter,
+    PretrainedOptions,
+    pretrained::HubReference,
 };
 use std::{
     num::NonZeroUsize,
@@ -120,7 +122,6 @@ impl Measurements {
         prompt: &[U24],
         limit: u32,
     ) -> Result<()> {
-        generator.evict_prefix(prompt, 0);
         let input = prompt.to_vec();
         let mut output = Vec::with_capacity(limit as usize);
         device.synchronize().await?;
@@ -174,6 +175,11 @@ impl Measurements {
         device.synchronize().await?;
         self.decode += first.elapsed();
         ensure!(output.len() == limit as usize, "incomplete continuation");
+        // A cached descendant keeps its prompt blocks alive. The last
+        // emission, unlike the feedback tokens, was never a model input.
+        let mut history = prompt.to_vec();
+        history.extend_from_slice(&output[..output.len() - 1]);
+        generator.evict_prefix(&history, 0);
         self.outputs.push(output.into_boxed_slice());
         // Sample outside the timer. This is device-wide use, not a process allocation counter.
         if let Some(m) = device.memory_info()? {
@@ -283,6 +289,21 @@ fn cell(row: &[Option<Measurements>; 3]) -> Box<str> {
     format!("{:.1} ({}/{})", base.rate(), rate(1), rate(2)).into_boxed_str()
 }
 
+// The control resolved any symbolic Hub revision. Reopen the same file or
+// folder at that commit without submitting the URL's branch a second time.
+fn comparison_target(checkpoint: &str, revision: Option<&str>) -> Result<(Box<str>, PretrainedOptions)> {
+    let mut options = PretrainedOptions::default();
+    if let Some(revision) = revision {
+        revision.clone_into(&mut options.revision);
+        if let Some(url) = HubReference::parse_url(checkpoint)? {
+            let source = url.source();
+            options.subfolder = url.subfolder.unwrap_or_default().into_string();
+            return Ok((source, options));
+        }
+    }
+    Ok((checkpoint.into(), options))
+}
+
 pub(super) async fn run(args: Args, kv: KvFormat) -> Result<()> {
     ensure!(
         args.output_tokens >= 2,
@@ -345,11 +366,8 @@ pub(super) async fn run(args: Args, kv: KvFormat) -> Result<()> {
         let target = match source.take() {
             Some(target) => target,
             None => {
-                let mut lookup = clumsy_transformer::PretrainedOptions::default();
-                if let Some(id) = &revision {
-                    lookup.revision.clone_from(id);
-                }
-                PretrainedSource::resolve(&args.checkpoint, lookup).await?
+                let (target, lookup) = comparison_target(&args.checkpoint, revision.as_deref())?;
+                PretrainedSource::resolve(target, lookup).await?
             }
         };
         let plan = target.model_load_plan(options).await?;
@@ -372,6 +390,33 @@ pub(super) async fn run(args: Args, kv: KvFormat) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparison_pins_the_control_revision_and_keeps_the_hub_location() -> Result<()> {
+        for (path, source, folder) in [
+            ("tree/main/small", "org/model", "small"),
+            ("resolve/main/files/m.gguf", "org/model/files/m.gguf", ""),
+        ] {
+            let url = format!("https://huggingface.co/org/model/{path}");
+            let (id, options) = comparison_target(&url, Some("deadbeef"))?;
+            assert_eq!(&*id, source);
+            assert_eq!(options.revision, "deadbeef");
+            assert_eq!(options.subfolder, folder);
+        }
+        Ok(())
+    }
+
+    #[clumsy_tensor::test]
+    #[ignore = "requires the generated SmolLM3 fixture"]
+    async fn repeated_prompt_stays_uncached_after_generated_blocks() -> Result<()> {
+        let mut generator = super::super::prefix_cache_fixture().await?;
+        let prompt = [U24::new(1); 32];
+        let mut run = Measurements::default();
+        for _ in 0..2 {
+            run.generate(&mut generator, &Device::Cpu, &prompt, 18).await?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn warmup_and_samples_have_disjoint_fixed_offsets() -> Result<()> {

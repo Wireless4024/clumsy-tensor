@@ -24,6 +24,9 @@ keys and four for values.
 
 ## WikiText generation
 
+These rates use the kernels at `74f7979d`, without cooperative BF16 GEMV
+or shared MMVQ activation packs.
+
 Each model's tokenizer encodes the [WikiText-103 raw test split][wiki] without
 chat formatting or added special tokens. The first 512 tokens of each of six
 equal-length token ranges supply one warmup and five measured prompts. Each
