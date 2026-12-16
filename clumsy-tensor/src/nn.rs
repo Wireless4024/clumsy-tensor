@@ -21,6 +21,8 @@ use clumsy_kernels::nn::{
     arguments::MatmulKernel,
 };
 mod backward;
+#[cfg(feature = "dynamic")]
+pub(crate) use backward::matmul_gradients_offered;
 mod bias;
 mod dense;
 mod fp8;
@@ -38,8 +40,10 @@ impl Tensor {
     /// Under that permission the CPU computes a product a dynamic device
     /// declines, with a logged warning, and the result returns to the device;
     /// a tracked input and a captured forward keep the refusal.
-    /// WGPU accepts untracked dense F32 or BF16 products with up to four
-    /// batch axes after simplification. Both accumulate in F32.
+    /// WGPU accepts dense F32 or BF16 products with up to four batch axes
+    /// after simplification. Both accumulate in F32. Only dense F32 with F32
+    /// gradients records for backward; each requested transposed product
+    /// must also fit, including its batch reduction.
     /// Registered Decimal128/512 use the shared scalar GEMM with 9/33 working
     /// coefficient limbs, I64 working scale and half-even rounding, then round
     /// to the stored precision. Only the CPU image has the decimal entries;
@@ -216,8 +220,13 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             // the family entry is asked at its launch. A matmul-only provider
             // never needs a shader module or a native kernel export.
             let admitted = if decoded {
-                crate::execution::dynamic::refuse_tracked(device, lhs, rhs)
-                    .and_then(|()| quantized::dense_product_offered(device, lhs, rhs))
+                if tracked {
+                    return Err(crate::execution::dynamic::unsupported(
+                        device,
+                        "tracked decoded matrix product",
+                    ));
+                }
+                quantized::dense_product_offered(device, lhs, rhs)
             } else {
                 crate::execution::dynamic::matmul_preflight(device, lhs, rhs, &prepared, policy)
             };

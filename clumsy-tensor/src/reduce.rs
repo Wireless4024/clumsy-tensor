@@ -255,14 +255,20 @@ pub(crate) async fn divide_mean(sum: Tensor, count: usize) -> Result<Tensor> {
 /// instead carries its axes inline and folds the partials of a large input
 /// in a second launch.
 #[cfg(feature = "dynamic")]
-async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &PreparedReduce) -> Result<Allocation> {
+enum DynamicSum {
+    Fill,
+    Indexed,
+    Full(clumsy_kernels::reduce::FullSumInlinePlan),
+}
+
+#[cfg(feature = "dynamic")]
+fn sum_plan(device: &crate::DynamicDevice, source: &crate::DynLayout, prepared: &PreparedReduce) -> Result<DynamicSum> {
     use crate::execution::dynamic::unsupported;
 
-    let output = prepared.output_layout();
     if prepared.reduced_len() == 0 {
-        return crate::data::filled_dynamic(device, output, 0f32).await;
+        return Ok(DynamicSum::Fill);
     }
-    if output.numel() != 1 {
+    if prepared.output_layout().numel() != 1 {
         let axes = prepared.metadata();
         if source.numel() > i32::MAX as usize
             || size_of_val(axes) > i32::MAX as usize
@@ -270,20 +276,7 @@ async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &
         {
             return Err(unsupported(device, "axis sum outside shader index limits"));
         }
-        // SAFETY: PreparedReduce derives the ranks, extents and strides from
-        // this validated source. Each retained coordinate owns one output.
-        return unsafe {
-            family::launch_dense(
-                family::Family::Reduce,
-                source,
-                output,
-                axes,
-                <f32 as ReduceKernel>::KERNEL,
-                "sum_to_shape",
-                |input, out, axes| prepared.bind(input, out).with_metadata(axes),
-            )
-            .await
-        };
+        return Ok(DynamicSum::Indexed);
     }
     let entry = <f32 as ReduceKernel>::FULL_SUM_INLINE;
     // The shader fixes the workgroup size; the sum packet can use a smaller prefix.
@@ -295,9 +288,75 @@ async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &
         .and_then(|shaders| shaders.entries.iter().find(|shader| shader.name == entry.name()))
         .map(|shader| shader.workgroup)
         .ok_or_else(|| unsupported(device, "sum without a published shader entry"))?;
-    let plan = prepared
+    prepared
         .full_sum_inline_plan(workgroup_size)
-        .ok_or_else(|| unsupported(device, "full sum outside inline shader index limits"))?;
+        .map(DynamicSum::Full)
+        .ok_or_else(|| unsupported(device, "full sum outside inline shader index limits"))
+}
+
+/// Check an F32 broadcast adjoint before its fresh, zero-origin source exists.
+#[cfg(feature = "dynamic")]
+pub(crate) fn sum_to_offered(
+    device: &crate::DynamicDevice,
+    source: &crate::DynLayout,
+    target: &crate::DynLayout,
+) -> Result<()> {
+    use crate::execution::dynamic::planned_kernel;
+    use clumsy_kernels::REDUCE;
+    use core::ptr::{
+        null,
+        null_mut,
+    };
+
+    if source.dims().eq(target.dims()) || target.is_empty() {
+        return Ok(());
+    }
+    let prepared = PreparedReduce::new(source, target)?;
+    match sum_plan(device, source, &prepared)? {
+        DynamicSum::Fill => {
+            let args = clumsy_kernels::data::arguments::FillArgs::new(null_mut(), target.numel(), 0f32);
+            planned_kernel(device, &crate::data::DATA, args.kernel(), args, &[0])
+        }
+        DynamicSum::Indexed => {
+            // Packet order: source, output, axes. Bind both inputs before the output.
+            let args = prepared.bind::<f32>(null(), null_mut()).with_metadata(null());
+            planned_kernel(device, &REDUCE, args.kernel(), args, &[0, 2, 1])
+        }
+        DynamicSum::Full(plan) => {
+            let entry = <f32 as ReduceKernel>::FULL_SUM_INLINE;
+            planned_kernel(device, &REDUCE, entry, plan.first(null(), null_mut()), &[0, 1])?;
+            if plan.partials() != 0 {
+                planned_kernel(device, &REDUCE, entry, plan.second(null(), null_mut()), &[0, 1])?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "dynamic")]
+async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &PreparedReduce) -> Result<Allocation> {
+    let output = prepared.output_layout();
+    let plan = match sum_plan(device, source.layout(), prepared)? {
+        DynamicSum::Fill => return crate::data::filled_dynamic(device, output, 0f32).await,
+        DynamicSum::Indexed => {
+            // SAFETY: PreparedReduce derives the ranks, extents and strides from
+            // this validated source. Each retained coordinate owns one output.
+            return unsafe {
+                family::launch_dense(
+                    family::Family::Reduce,
+                    source,
+                    output,
+                    prepared.metadata(),
+                    <f32 as ReduceKernel>::KERNEL,
+                    "sum_to_shape",
+                    |input, out, axes| prepared.bind(input, out).with_metadata(axes),
+                )
+                .await
+            };
+        }
+        DynamicSum::Full(plan) => plan,
+    };
+    let entry = <f32 as ReduceKernel>::FULL_SUM_INLINE;
     let first = if plan.partials() == 0 {
         output.clone()
     } else {

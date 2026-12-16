@@ -3075,7 +3075,95 @@ async fn wgpu_f32_products_preserve_precision_layout_and_capture() -> Result<()>
         b.matmul(&matrix(&[4, 1], 3)?.to_device(&owner).await?).await?.shape(),
         [0, 1]
     );
-    let error = x.with_grad()?.matmul(&x).await.unwrap_err();
+    let error = x.with_grad_dtype(DType::F64)?.matmul(&x).await.unwrap_err();
+    assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() -> Result<()> {
+    use clumsy_tensor::{
+        Gemm,
+        autograd::{
+            ConstantOutputs::Reject,
+            jvp_graph,
+            vjp,
+        },
+        capture,
+    };
+
+    let owner = device()?;
+    log_shaders(&owner, &["nn", "reduce", "data", "binary"]);
+    // Each operand broadcasts a different batch axis. Keep guards in the
+    // left rows so the saved transpose must retain both pitch and origin.
+    let x = Tensor::from_slice_on(&[99f32, 1., 2., 99., 3., 4.], &[2, 1, 1, 3], &owner)
+        .await?
+        .narrow(3, 1, 2)?
+        .with_grad()?;
+    let w = Tensor::from_slice_on(&[5f32, 6., 7., 8.], &[1, 2, 2, 1], &owner)
+        .await?
+        .with_grad()?;
+    let seed = Tensor::from_slice_on(&[1f32, 3., 2., 4.], &[2, 2, 1, 1], &owner)
+        .await?
+        .transpose(0, 1)?
+        .with_grad()?;
+    let captured = capture::with_capture(async {
+        capture::input("x", &x)?;
+        capture::input("w", &w)?;
+        x.matmul(&w).await
+    })
+    .await?;
+    assert_eq!(captured.trace.nodes.len(), 1);
+    assert_eq!(captured.trace.nodes[0].operation.shape, capture::ShapeRule::Matmul);
+    let y = captured.output;
+    assert_eq!(f32_values(&y).await?, [17., 23., 39., 53.]);
+    let policy = Gemm {
+        reduced_precision: true,
+        reduced_accumulator_precision: false,
+    };
+    let configured = x.matmul_with(&w, policy).await?;
+    for value in [&y, &configured] {
+        let grads = value.backward_with(&seed).await?;
+        for (leaf, expected) in [(&x, [19., 22., 43., 50.]), (&w, [10., 14., 14., 20.])] {
+            let grad = grads.get(leaf)?.unwrap();
+            assert!(grad.device().same_device(&owner.as_ref()));
+            assert_eq!(grad.shape(), leaf.shape());
+            assert_eq!(f32_values(grad).await?, expected);
+        }
+    }
+    assert!(configured.backward_graph_with(&seed).await.is_err());
+    // Differentiating <dW, W> recovers dX and the product through the seed.
+    let graph = y.backward_graph_with(&seed).await?;
+    let second = vjp(&[(graph.get(&w)?.unwrap(), &w)], &[&x, &seed], Reject).await?;
+    assert_eq!(f32_values(&second[0]).await?, [19., 22., 43., 50.]);
+    assert_eq!(f32_values(&second[1]).await?, [17., 23., 39., 53.]);
+    let direction = x.detach().with_grad()?;
+    let tangent = jvp_graph(&[&y], &[&x], &[&direction], Reject).await?;
+    let mixed = vjp(&[(&tangent[0], &seed)], &[&direction, &w], Reject).await?;
+    assert_eq!(f32_values(&mixed[0]).await?, [19., 22., 43., 50.]);
+    assert_eq!(f32_values(&mixed[1]).await?, [10., 14., 14., 20.]);
+
+    // A shared scalar weight takes a full sum, or a fill for zero batches.
+    let scale = Tensor::from_slice_on(&[2f32], &[1, 1], &owner).await?.with_grad()?;
+    for batches in [0, 3] {
+        let input = Tensor::from_slice_on(&vec![3f32; batches], &[batches, 1, 1], &owner).await?;
+        let grads = input.matmul(&scale).await?.backward().await?;
+        assert_eq!(f32_values(grads.get(&scale)?.unwrap()).await?, [3. * batches as f32]);
+    }
+    // Only dW needs five batch axes: forward can fold the innermost
+    // batch into rows, and dX reads the contiguous cotangent.
+    let view = Tensor::from_slice_on(&[1f32; 342], &[342], &owner)
+        .await?
+        .view(
+            DynLayout::strided(&[2, 2, 2, 2, 2, 1, 1], &[256, 64, 16, 4, 1, 1, 1])?,
+            0,
+        )?
+        .with_grad()?;
+    let grads = view.matmul(&scale.detach()).await?.backward().await?;
+    assert_eq!(f32_values(grads.get(&view)?.unwrap()).await?, [2.; 32]);
+    let _permit = clumsy_tensor::transfer::auto_transfer_scope(true);
+    let error = view.matmul(&scale).await.unwrap_err();
     assert!(error.is::<UnsupportedOperation>(), "{error:#}");
     Ok(())
 }

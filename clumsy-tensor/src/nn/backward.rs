@@ -256,11 +256,47 @@ pub(super) async fn transpose_as(tensor: &Tensor, grad: &Tensor, lhs: bool) -> R
     }
 }
 
-fn transpose(tensor: &Tensor) -> Result<Tensor> {
-    let rank = tensor.layout().rank();
+fn transpose_axes(rank: usize) -> Vec<usize> {
     let mut axes: Vec<_> = (0..rank).collect();
     axes.swap(rank - 2, rank - 1);
-    tensor.permute(&axes)
+    axes
+}
+fn transpose(tensor: &Tensor) -> Result<Tensor> {
+    tensor.permute(transpose_axes(tensor.rank()))
+}
+
+/// Check the two sides of `Matmul::backward` independently. Folding rows in
+/// the forward packet need not be possible after transposition. Use layouts
+/// only: a prospective transpose must not become a node in forward capture.
+#[cfg(feature = "dynamic")]
+pub(crate) fn matmul_gradients_offered(
+    device: &crate::DynamicDevice,
+    lhs: &Tensor,
+    rhs: &Tensor,
+    output: &crate::DynLayout,
+) -> Result<()> {
+    use crate::execution::dynamic;
+
+    let seed = dynamic::output_spec(DType::F32, output);
+    for (left, input, other) in [(true, lhs, rhs), (false, rhs, lhs)] {
+        let Some(node) = input.backprop() else { continue };
+        if input.dtype() != DType::F32 || node.gradient.dtype != DType::F32 {
+            return Err(dynamic::unsupported(
+                device,
+                "matrix product without F32 primals and gradients",
+            ));
+        }
+        let transposed = other.layout().permute(&transpose_axes(other.rank()))?;
+        let mut saved = dynamic::tensor_spec(other);
+        saved.layout = &transposed;
+        let expanded = if left {
+            dynamic::adjoint_product(device, seed, saved)?
+        } else {
+            dynamic::adjoint_product(device, saved, seed)?
+        };
+        crate::reduce::sum_to_offered(device, &expanded, input.layout())?;
+    }
+    Ok(())
 }
 pub(super) fn tracked(lhs: &Tensor, rhs: &Tensor) -> Result<bool> {
     let tracked = crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad());

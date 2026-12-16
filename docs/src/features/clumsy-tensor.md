@@ -433,7 +433,7 @@ caught by the aliased-mutation guard.
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | No |
 | F16 and FP8 unary | Yes, with F32 cotangents | No. The entries are forward only | No |
 | Decimals | Yes | No | No |
-| Tracked `matmul` | Yes | Yes | No |
+| Tracked `matmul` | Yes | Yes | [Dense F32 with F32 gradients](#matmul-routes) |
 | Convolution, pooling, resize, columns | R, and BF16 convolution | The same | No |
 
 BF16 unary first-order rules use direct destinations for BF16 and F32 cotangents
@@ -461,8 +461,8 @@ positive zero. Broadcast reductions retain the composed rule. Tensor-bound
 clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 
-On WGPU, F32 `neg`, `div_scalar` and `rsqrt` record for backward; other unary operations,
-matmul and BF16 RMSNorm refuse tracked inputs.
+On WGPU, F32 `neg`, `div_scalar` and `rsqrt` record for backward; other unary operations
+and BF16 RMSNorm refuse tracked inputs.
 F32 sums, means, extrema, softmax, LayerNorm and RMSNorm, `where_cond` and F32 `Fma`
 record there. F32 `narrow` restores its gradient by padding the sliced axis with zeros.
 `backward` runs each gradient operation on the device, within the limits the
@@ -523,7 +523,10 @@ and labels U8, U16, U24, U32 or I64. The label type's maximum value means
 | `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML or scaled FP8 decoded to F32, BF16 or F16, except a matching pair of F16 operands |
 | `solve_lower_unit` | F32 | Yes | Yes | Yes | No |
 
-WGPU products are forward only. Mixed activation and reconstruction types
+WGPU records dense F32 products with F32 gradients when each requested
+transposed product and any batch reduction fit the device. Ordinary `matmul`
+supports retained derivatives; `matmul_with` with TF32 permission is first-order.
+BF16 and encoded products are forward only. Mixed activation and reconstruction types
 widen to F32 and the result converts back to the activation type. Allow for
 the decoded weight and any casts. The [layout limits](../backends/wgpu.md#supported-execution)
 apply to the dense product after decoding.

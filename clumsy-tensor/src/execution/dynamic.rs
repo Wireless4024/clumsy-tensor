@@ -35,6 +35,7 @@ use clumsy_kernels::{
         Access,
         BinaryOperation,
         Initialization,
+        KernelPacket,
         MatmulOperation,
         Operation,
         PrepareOptions,
@@ -158,7 +159,7 @@ pub(crate) fn tensor_spec(value: &Tensor) -> TensorSpec<'_> {
     }
 }
 
-fn output_spec(dtype: DType, layout: &DynLayout) -> TensorSpec<'_> {
+pub(crate) fn output_spec(dtype: DType, layout: &DynLayout) -> TensorSpec<'_> {
     TensorSpec {
         format: dynamic_format(StorageFormat::Dense(dtype)),
         value_dtype: dtype,
@@ -181,6 +182,25 @@ fn admit(device: &DynamicDevice, operation: &Operation<'_>) -> Result<()> {
     } else {
         Err(unsupported(device, operation.name()))
     }
+}
+
+/// Ask about a nonempty launch whose inputs do not exist yet. The packet
+/// carries byte offsets, not addresses; `resources` is in packet field order.
+/// Actual allocations and binding ranges are still checked at submission.
+pub(crate) fn planned_kernel<A: clumsy_compute::shader_arg::ShaderArg>(
+    device: &DynamicDevice,
+    module: &clumsy_kernels::Module,
+    entry: clumsy_compute::TypedKernel<A>,
+    args: A,
+    resources: &[usize],
+) -> Result<()> {
+    let refusal = || unsupported(device, entry.name());
+    let (Some(_), Some(admission)) = (entry.shader_form(), entry.admission()) else {
+        return Err(refusal());
+    };
+    let work = admission(&args).map_err(|_| refusal())?;
+    let packet = KernelPacket::new(&args, resources)?;
+    admit(device, &packet.operation(Some(module), entry.name(), work))
 }
 
 /// The catalogue module that holds the binary family's entries.
@@ -672,15 +692,16 @@ pub(crate) async unsafe fn ternary<A, U: TensorElement>(
         .ok_or_else(|| anyhow::anyhow!("a ternary launch returns its one output"))
 }
 
-fn matmul_operation<'a>(lhs: &'a Tensor, rhs: &'a Tensor, prepared: &'a PreparedMatmul, policy: Gemm) -> Operation<'a> {
+fn matmul_operation<'a>(
+    lhs: TensorSpec<'a>,
+    rhs: TensorSpec<'a>,
+    prepared: &'a PreparedMatmul,
+    policy: Gemm,
+) -> Operation<'a> {
     Operation::Matmul(MatmulOperation {
         policy,
         prepared,
-        tensors: [
-            tensor_spec(lhs),
-            tensor_spec(rhs),
-            output_spec(lhs.dtype(), prepared.output_layout()),
-        ],
+        tensors: [lhs, rhs, output_spec(lhs.value_dtype, prepared.output_layout())],
     })
 }
 
@@ -727,7 +748,9 @@ fn family_matmul(
         return Err(unsupported(device, NO_FAMILY_MATMUL));
     }
     let route = inline_matmul(device, lhs.dtype(), prepared, policy)?;
-    refuse_tracked(device, lhs, rhs)?;
+    if crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad()) {
+        crate::nn::matmul_gradients_offered(device, lhs, rhs, prepared.output_layout())?;
+    }
     Ok(route)
 }
 
@@ -753,31 +776,27 @@ pub(crate) fn dense_matmul_offered(
         layout,
         logical_offset,
     };
-    let operation = Operation::Matmul(MatmulOperation {
-        policy: Gemm::default(),
-        prepared: &prepared,
-        tensors: [
-            spec(lhs, origin),
-            spec(rhs, 0),
-            output_spec(dtype, prepared.output_layout()),
-        ],
-    });
+    let operation = matmul_operation(spec(lhs, origin), spec(rhs, 0), &prepared, Gemm::default());
     if device.erased().supports(&operation)? {
         return Ok(());
     }
     inline_matmul(device, dtype, &prepared, Gemm::default()).map(drop)
 }
 
-/// Forward admission alone does not guarantee the transposed products and
-/// batch reductions that backward needs.
-pub(crate) fn refuse_tracked(device: &DynamicDevice, lhs: &Tensor, rhs: &Tensor) -> Result<()> {
-    if crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad()) {
-        return Err(unsupported(
-            device,
-            "matrix product of a tracked input without backward admission",
-        ));
+/// The fresh, possibly broadcast result of an F32 adjoint contraction.
+pub(crate) fn adjoint_product(device: &DynamicDevice, lhs: TensorSpec<'_>, rhs: TensorSpec<'_>) -> Result<DynLayout> {
+    let prepared = PreparedMatmul::new(lhs.layout, rhs.layout)?;
+    let operation = matmul_operation(lhs, rhs, &prepared, Gemm::default());
+    if !device.erased().supports(&operation)? {
+        let origin = |value: TensorSpec<'_>| core::ptr::null::<f32>().wrapping_add(value.logical_offset);
+        let args = prepared
+            .bind_inline(origin(lhs), origin(rhs), core::ptr::null_mut())
+            .ok_or_else(|| unsupported(device, NO_FAMILY_MATMUL))?;
+        if !prepared.output_layout().is_empty() {
+            planned_kernel(device, &NN, f32::INLINE, args, &[0, 1, 2])?;
+        }
     }
-    Ok(())
+    Ok(prepared.into_output_layout())
 }
 
 /// The refusal of a format whose decoders this build leaves out. The CPU of
@@ -860,7 +879,9 @@ pub(crate) fn provider_multiplies(
     prepared: &PreparedMatmul,
     policy: Gemm,
 ) -> Result<bool> {
-    device.erased().supports(&matmul_operation(lhs, rhs, prepared, policy))
+    device
+        .erased()
+        .supports(&matmul_operation(tensor_spec(lhs), tensor_spec(rhs), prepared, policy))
 }
 
 /// Whether the provider computes the product itself; otherwise the family
@@ -945,7 +966,7 @@ pub(crate) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul
     };
     anyhow::ensure!(a.device().same_device(b.device()), "matmul execution owner mismatch");
     let device = a.device();
-    let operation = matmul_operation(lhs, rhs, prepared, policy);
+    let operation = matmul_operation(tensor_spec(lhs), tensor_spec(rhs), prepared, policy);
     admit(device, &operation)?;
     let bytes = super::family::output_bytes(prepared.output_layout().numel(), lhs.dtype().size_in_bytes())?;
     let output = DynamicAllocation::new(StorageFormat::Dense(lhs.dtype()), bytes, device).await?;

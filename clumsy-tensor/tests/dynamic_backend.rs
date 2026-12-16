@@ -466,6 +466,26 @@ async fn semantic_add_and_matmul_use_strides_offsets_and_selected_owner() -> Res
 }
 
 #[clumsy_compute_macros::test]
+async fn empty_matmul_checks_nonempty_adjoints_before_moving_the_weight() -> Result<()> {
+    use clumsy_kernels::nn::matmul::alu::InlineMatmulKernel;
+
+    // The example provider declines batched products and has no family entries.
+    // A zero-row forward launches nothing, but dW still needs a contraction.
+    let owner: Device = "example-matmul".parse()?;
+    let x = Tensor::from_slice_on::<f32>(&[], &[2, 0, 1], &owner).await?;
+    let w = Tensor::from_slice(&[1f32], &[1, 1])?.with_grad()?;
+    let _permit = auto_transfer_scope(true);
+    let before = counts();
+    let error = x.matmul(&w).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+        f32::INLINE.name()
+    );
+    assert_eq!(counts(), before);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn a_standing_refusal_moves_nothing_and_a_permitted_one_goes_to_the_cpu() -> Result<()> {
     let owner: Device = "example-matmul".parse()?;
     let left = Tensor::from_slice_on(&[1f32, 2.], &[1, 2], &owner).await?;
