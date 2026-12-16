@@ -590,8 +590,9 @@ impl Tensor {
     }
     /// Softmax along `dim`, preserving the shape. Non-last axes use a packed row
     /// kernel followed by a view restoring axis order; the result may be strided.
-    /// Shader execution supports untracked F32 inputs whose rows can be packed
-    /// on the device and whose selected workgroup fits the adapter.
+    /// Shader execution supports F32 inputs whose rows can be packed on the
+    /// device and whose selected workgroup fits the adapter. Backward uses
+    /// the stored probabilities and device reductions.
     pub async fn softmax(&self, dim: impl crate::Dim) -> Result<Self> {
         let dim = dim.to_index(self.layout(), "softmax")?;
         self.movedim(dim, crate::D::Minus1)?
@@ -624,19 +625,13 @@ impl Tensor {
         }
         // Check the original operand before packing rows or widening BF16.
         #[cfg(feature = "dynamic")]
-        if let crate::DeviceRef::Dynamic(device) = self.device() {
-            if crate::autograd::recording() && self.requires_grad() {
-                return Err(crate::execution::dynamic::unsupported(
-                    device,
-                    "softmax of a tracked input",
-                ));
-            }
-            if self.dtype() != DType::F32 || self.numel() > i32::MAX as usize {
-                return Err(crate::execution::dynamic::unsupported(
-                    device,
-                    "shader softmax requires F32 and fewer than 2^31 values",
-                ));
-            }
+        if let crate::DeviceRef::Dynamic(device) = self.device()
+            && (self.dtype() != DType::F32 || self.numel() > i32::MAX as usize)
+        {
+            return Err(crate::execution::dynamic::unsupported(
+                device,
+                "shader softmax requires F32 and fewer than 2^31 values",
+            ));
         }
         if self.dtype() == DType::BF16 {
             let source = self.contiguous().await?;
@@ -856,9 +851,6 @@ async fn dynamic_extreme<T: TensorElement + ExtremeKernel>(
     let output = prepared.output_layout();
     let dtype = if index { DType::U32 } else { T::DTYPE };
     let bytes = output_bytes(output.numel(), dtype.size_in_bytes())?;
-    if !index && crate::autograd::recording() && source.requires_grad() {
-        return Err(unsupported(device, "extreme value of a tracked input"));
-    }
     if bytes > i32::MAX as usize || source.numel() > i32::MAX as usize {
         return Err(unsupported(device, "extrema outside shader index limits"));
     }

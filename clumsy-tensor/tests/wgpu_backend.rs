@@ -1576,15 +1576,6 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
     ] {
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     }
-    // A compiled forward alone does not admit a tracked input, even with
-    // implicit transfers enabled.
-    {
-        let tracked = dense.with_grad()?;
-        let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
-        let error = tracked.softmax(0).await.unwrap_err();
-        assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
-        assert!(format!("{error:#}").contains("tracked input"), "{error:#}");
-    }
     // Tensor refuses a tracked input for want of a backward entry; the
     // error's type depends on the build's native features.
     let tracked = Tensor::from_slice_on(&[1f32, 2.], &[2], &owner).await?.with_grad()?;
@@ -1605,6 +1596,11 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
         .with_grad()?;
     let error = narrow.apply(Silu::default()).await.unwrap_err();
     assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    {
+        let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
+        let error = narrow.softmax(0).await.unwrap_err();
+        assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    }
     assert_eq!(f32_values(&dense).await?, [1., 2., 3., 4., 5., 6.]);
     Ok(())
 }
@@ -2252,22 +2248,8 @@ async fn wgpu_fp8_import_preserves_codes_and_strided_scales() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Result<()> {
-    use sha2::{
-        Digest,
-        Sha256,
-    };
-
     let owner = device()?;
-    let Device::Dynamic(value) = &owner else { unreachable!() };
-    let shaders =
-        clumsy_kernels::catalogue::with_variant(&clumsy_kernels::REDUCE, value.erased().backend(), |_, variant| {
-            variant.and_then(clumsy_kernels::Variant::shaders)
-        })
-        .expect("embedded reduce shaders");
-    eprintln!(
-        "WGPU_EXTREMA reduce_spirv_sha256={:02x?}",
-        &Sha256::digest(shaders.spirv)[..]
-    );
+    log_shaders(&owner, &["reduce", "binary", "data"]);
     let data: Vec<_> = (0..200_007).map(|i| ((i * 179) % 200_009) as f32 - 100_000.).collect();
     let host = Tensor::from_slice(&data, &[data.len()])?;
     let moved = host.to_device(&owner).await?;
@@ -2321,8 +2303,28 @@ async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Re
     .await?;
     assert_eq!(captured.trace.nodes.len(), 1);
     assert_eq!(captured.trace.nodes[0].operation.kind, "clumsy.view.max_to");
-    let error = moved.with_grad()?.max_all().await.unwrap_err();
-    assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    let x = Tensor::from_slice_on(&[0f32, 1., -2., 3., 3., 3., -2.], &[7], &owner)
+        .await?
+        .view(DynLayout::strided(&[2, 3], &[1, 2])?, 1)?
+        .with_grad()?;
+    assert!(!x.argmax(1).await?.requires_grad());
+    let seed = Tensor::from_slice_on(&[4f32, -8.], &[2], &owner).await?;
+    for (value, expected) in [
+        (x.min(1).await?, [4., 0., 0., -4., 0., -4.]),
+        (x.max(1).await?, [0., 2., 2., 0., -8., 0.]),
+    ] {
+        let grads = value.backward_with(&seed).await?;
+        let dx = grads.get(&x)?.unwrap();
+        assert!(dx.device().same_device(&owner.as_ref()));
+        assert_eq!(dx.shape(), x.shape());
+        assert_eq!(f32_values(dx).await?, expected);
+    }
+    let nan = nan.with_grad()?;
+    let grads = nan.max_all().await?.backward().await?;
+    assert!(f32_values(grads.get(&nan)?.unwrap()).await?.iter().all(|x| x.is_nan()));
+    let empty = empty.with_grad()?;
+    let grads = empty.min(1).await?.backward().await?;
+    assert_eq!(grads.get(&empty)?.unwrap().shape(), [2, 0]);
     Ok(())
 }
 
@@ -2407,6 +2409,7 @@ async fn wgpu_sums_retained_axes_using_the_sources_strides() -> Result<()> {
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_softmax_uses_packed_rows_and_restores_axis_order() -> Result<()> {
     let owner = device()?;
+    log_shaders(&owner, &["reduce", "binary", "data"]);
     // Exercise persistent, register and streaming entries with a nonzero
     // source origin and a trailing partial group of rows.
     for cols in [1, 3, 113, 129, 2048, 2065, 9217] {
@@ -2431,7 +2434,20 @@ async fn wgpu_softmax_uses_packed_rows_and_restores_axis_order() -> Result<()> {
         }
     }
     let host = Tensor::from_slice(&[3f32, 5., -2., 2., -5., 1.], &[2, 3])?;
-    let result = host.to_device(&owner).await?.softmax(0).await?;
+    let x = host.to_device(&owner).await?.with_grad()?;
+    let captured = clumsy_tensor::capture::with_capture(async {
+        clumsy_tensor::capture::input("x", &x)?;
+        x.softmax(0).await
+    })
+    .await?;
+    assert!(
+        captured
+            .trace
+            .nodes
+            .iter()
+            .any(|n| n.operation.kind == "clumsy.view.softmax")
+    );
+    let result = captured.output;
     assert!(result.device().same_device(&owner.as_ref()));
     assert_eq!(result.shape(), [2, 3]);
     let expected = host.softmax(0).await?.contiguous().await?;
@@ -2442,13 +2458,26 @@ async fn wgpu_softmax_uses_packed_rows_and_restores_axis_order() -> Result<()> {
     {
         assert!((value - expected).abs() <= 1e-7 + 1e-5 * expected);
     }
+    let seed = Tensor::from_slice_on(&[1f32, 0., -2., -1., 1., 1.], &[2, 3], &owner).await?;
+    let grads = result.backward_with(&seed).await?;
+    let dx = grads.get(&x)?.unwrap();
+    assert!(dx.device().same_device(&owner.as_ref()));
+    assert_eq!(dx.shape(), [2, 3]);
+    let dx = f32_values(dx).await?;
+    // Each column is an independent two-way softmax.
+    for (col, (gap, delta)) in [(1f64, 2.), (10., -1.), (-3., -3.)].into_iter().enumerate() {
+        let p = 1. / (1. + (-gap).exp());
+        let expected = p * (1. - p) * delta;
+        for actual in [dx[col], -dx[col + 3]] {
+            assert!((actual as f64 - expected).abs() <= 1e-7 + 1e-5 * expected.abs());
+        }
+    }
     for shape in [[0, 3], [2, 0]] {
-        let empty = Tensor::from_slice_on::<f32>(&[], &shape, &owner)
-            .await?
-            .softmax_last_dim()
-            .await?;
+        let x = Tensor::from_slice_on::<f32>(&[], &shape, &owner).await?.with_grad()?;
+        let empty = x.softmax_last_dim().await?;
         assert!(empty.device().same_device(&owner.as_ref()));
         assert_eq!(empty.shape(), shape);
+        assert_eq!(empty.backward().await?.get(&x)?.unwrap().shape(), shape);
     }
     Ok(())
 }

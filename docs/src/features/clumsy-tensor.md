@@ -130,9 +130,9 @@ hold: its column says what runs on the device, not what the last resort adds.
 | --- | --- | --- |
 | `sum`, `sum_to_shape`, `mean` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions, including backward and reduction of broadcast gradients |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
-| `min`, `max`, including `*_to_shape`, `*_keepdim` and `*_all` | F32, F64 | Untracked F32. See [shader limits](../backends/wgpu.md#supported-execution) |
+| `min`, `max`, including `*_to_shape`, `*_keepdim` and `*_all` | F32, F64 | F32, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
 | `argmin`, `argmax` | F32, F64, BF16 | F32 and BF16 to U32. Use the async methods, not `extreme_index` |
-| `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | Untracked F32. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
+| `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, including backward. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `layer_norm`, `rms_norm` | BF16, F32, F64 | Untracked F32 for both; also BF16 for RMSNorm. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `cumsum` | F32 | No |
 
@@ -462,9 +462,9 @@ clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 
 On WGPU, F32 `div_scalar` records for backward; other unary operations,
-matmul, softmax, LayerNorm and RMSNorm refuse tracked inputs.
-F32 sums and means, `where_cond` and F32 `Fma` record there; `backward` runs each of the
-gradient's operations on the device, within the limits the
+matmul, LayerNorm and RMSNorm refuse tracked inputs.
+F32 sums, means, extrema and softmax, `where_cond` and F32 `Fma` record there.
+`backward` runs each gradient operation on the device, within the limits the
 [WGPU page](../backends/wgpu.md) gives for that operation. No tracked input
 takes the CPU last resort. The derivative code makes no difference between CUDA and HIP. Whether
 a rule builds a graph, has a JVP or has a Taylor rule does not depend on the

@@ -49,8 +49,8 @@ See [dynamic backends](../docs/src/backends/dynamic.md) and
 The optional `wgpu` feature includes `dynamic` and links the separate
 `clumsy-wgpu-backend` provider. Select `CLUMSY_DEVICE='wgpu(adapter=0)'` for
 native Vulkan, or Metal on an Apple platform without MoltenVK. For example,
-F32 `sum` and `mean` run along a selected axis, including backward, without
-automatic transfers to the CPU. `softmax` takes untracked F32 inputs.
+F32 `sum`, `mean`, `min`, `max` and `softmax` run along a selected axis,
+including backward, without automatic transfers to the CPU.
 Check the [Tensor capability table](../docs/src/features/clumsy-tensor.md#reductions-and-normalization)
 and [WGPU guide](../docs/src/backends/wgpu.md) for limits, exact-byte transfers
 and a runnable example. An external application can instead enable only

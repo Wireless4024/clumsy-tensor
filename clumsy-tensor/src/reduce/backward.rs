@@ -238,7 +238,10 @@ pub(super) async fn normalise_tangent<const N: usize>(
 }
 
 pub(crate) async fn softmax_vjp(output: &Tensor, grad: &Tensor) -> Result<Tensor> {
-    if crate::autograd::recording() || matches!(output.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
+    let composed = crate::autograd::recording() || matches!(output.dtype(), DType::DECIMAL128 | DType::DECIMAL512);
+    #[cfg(feature = "dynamic")]
+    let composed = composed || matches!(output.device(), crate::DeviceRef::Dynamic(_));
+    if composed {
         graph::softmax(output, grad).await
     } else {
         softmax_backward(output, grad).await
