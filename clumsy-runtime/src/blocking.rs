@@ -297,8 +297,10 @@ impl RuntimeBuilder {
     /// CPUs, or of the process's when the runtime is no domain.
     ///
     /// The pool built for [`Self::cpus`] gives the core of `cpu` a worker
-    /// last, so a pool of fewer workers than cores, as the default often is,
-    /// leaves that core to the event loop.
+    /// last, so a pool of fewer workers than cores leaves that core to the
+    /// event loop. The default is such a pool on cores of one thread, and
+    /// wherever else the budget leaves fewer workers than cores. With a
+    /// worker for every core, that core's worker may run on `cpu` too.
     ///
     /// The first pinned `block_on` builds Rayon's global pool if nothing has,
     /// so that its workers take the thread's own mask and not the one CPU.

@@ -122,6 +122,9 @@ fn the_event_loops_core_is_the_last_to_get_a_worker() {
     assert_eq!(plan(Some(8), Some(3)), ["0", "1", "2", "4", "5", "6", "7", "3"]);
     // A CPU outside the domain moves nothing; the runtime refuses it.
     assert_eq!(plan(None, Some(40)), plan(None, None));
+    // More workers than cores come back to that core last in each round.
+    let doubled = Plan::new(&machine(2, 2), &set("0-3"), Some(4), 1, Some(0)).unwrap();
+    assert_eq!(masks(&doubled), ["1,3", "0,2", "1,3", "0,2"]);
     // Either thread of a core names the core, and the other cores keep
     // their order across the caches.
     let machine = machine(16, 8);
