@@ -334,7 +334,8 @@ are `[X, 1, 1]`.
 For `clumsy_copy_<word>_strided64`, bind the source, output and a read-only
 `BoundAxes<2>` view in that order. The view contains the dimensions followed
 by source strides in words. The U64 metadata still has to fit the shader's
-addressing limits. Tensor WGPU copy retains its inline layout limits.
+addressing limits. [Tensor WGPU copy](../backends/wgpu.md#supported-execution)
+uses this entry for sources that need more than four axes.
 
 Random seeds, streams and logical sample offsets keep all 64 bits, including
 in the portable record. Dropout retains the `2^32` drop-all cutoff. The

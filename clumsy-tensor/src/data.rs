@@ -593,6 +593,7 @@ where
 /// Copy through the data family's copy entries on a dynamic device. The
 /// destination is bound as exactly the bytes written, as a fill's is.
 #[cfg(feature = "dynamic")]
+#[allow(clippy::await_holding_refcell_ref)] // The metadata read grant covers preparation and submission.
 async fn copy_dynamic<T>(
     source: &Tensor,
     from: &Allocation,
@@ -663,13 +664,47 @@ where
                 )
                 .await
         },
-        // Its axes live in host memory, which a dynamic device's packet
-        // cannot name.
-        BoundCopyArgs::Strided64(_) => Err(clumsy_kernels::backend::UnsupportedOperation {
-            backend: device.erased().backend(),
-            operation: "copy of a layout outside four axes of 32-bit extents and strides",
+        BoundCopyArgs::Strided64(args) => {
+            // The external packet has a real storage binding. Never put
+            // PreparedCopy's host pointer in a shader packet.
+            let words = prepared.metadata_words();
+            if words.iter().any(|&word| word > u32::MAX as u64) {
+                return Err(crate::execution::dynamic::unsupported(
+                    device,
+                    "copy axes outside shader index range",
+                ));
+            }
+            let entry = args.kernel();
+            let module = DATA;
+            let kernel = crate::operation::kernel::Kernel::new(&owner, &module, &entry);
+            let bind = |inputs: &[crate::operation::kernel::Input<'_>],
+                        outputs: &[crate::operation::kernel::Output<'_>],
+                        _: &[crate::operation::kernel::Scratch]| {
+                match prepared.bind(inputs[0].dense::<T>()?, outputs[0].dense::<T>()?) {
+                    BoundCopyArgs::Strided64(args) => Ok(args.with_metadata(inputs[1].dense::<u64>()?)),
+                    _ => Err(changed()),
+                }
+            };
+            let host = Tensor::from_slice(words, &[words.len()])?;
+            kernel.offered_fresh(device, &[source, &host], core::slice::from_ref(&written), bind)?;
+            let table = host.to_device(&owner).await?;
+            let axes = table.storage().read()?;
+            // SAFETY: the two planes describe this validated source in storage
+            // words, including any inner word axis. Both read grants outlive
+            // the submission, which initializes the exact target region.
+            unsafe {
+                kernel
+                    .built_in(
+                        device,
+                        &[source, &table],
+                        &[from, &axes],
+                        &[written],
+                        &[&mut destination],
+                        bind,
+                    )
+                    .await
+            }
         }
-        .into()),
     }
 }
 
@@ -686,6 +721,17 @@ pub(crate) async fn copy_new_in(source: &Tensor, pool: Option<&crate::TensorPool
     })
     .await
 }
+/// Pack a kernel input without crossing devices or recording a second public
+/// operation. Capture and derivatives refer to the original view.
+#[cfg(feature = "dynamic")]
+pub(crate) async fn packed(source: &Tensor) -> Result<Tensor> {
+    if source.layout().is_contiguous() {
+        Ok(source.clone())
+    } else {
+        copy_on_owner(source, None).await
+    }
+}
+
 async fn copy_on_owner(source: &Tensor, pool: Option<&crate::TensorPool>) -> Result<Tensor> {
     source.storage().require_dense("dense copy")?;
     let dims: Vec<_> = source.layout().dims().collect();

@@ -559,7 +559,7 @@ async fn wgpu_published_binary_operations_agree_with_the_cpu() -> Result<()> {
                 }
             })+};
         }
-        exact!(f32, f32::to_bits, add, sub, mul);
+        exact!(f32, f32::to_bits, add, sub, mul, maximum, minimum);
         exact!(u8, u32::from, eq, ne, lt, le, gt, ge);
         let actual = f32_values(&device_lhs.div(device_rhs).await?).await?;
         let expected = f32_values(&lhs.div(rhs).await?).await?;
@@ -763,25 +763,14 @@ async fn wgpu_selection_agrees_with_the_cpu() -> Result<()> {
             "{layout} selection past one pass of the grid"
         );
     }
-    // A mask dtype the module publishes no entry for is selected by the CPU
-    // once implicit transfers are permitted, and a mask on another owner
-    // without leave to move it is a mismatch.
-    let long = Tensor::from_slice(&[1i64, 0, 1, 0], &[4])?;
+    // A full-width mask must test both halves. An operand on another
+    // owner without leave to move it remains a mismatch.
+    let long = Tensor::from_slice(&[1i64 << 40, 0, -1, 0], &[4])?;
     let (four_yes, four_no) = (
         device_yes.view(DynLayout::contiguous(&[4])?, 0)?,
         device_no.view(DynLayout::contiguous(&[4])?, 0)?,
     );
-    let refusal = long
-        .to_device(&owner)
-        .await?
-        .where_cond(&four_yes, &four_no)
-        .await
-        .unwrap_err();
-    assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
-    let selected = {
-        let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
-        long.where_cond(&four_yes, &four_no).await?
-    };
+    let selected = long.to_device(&owner).await?.where_cond(&four_yes, &four_no).await?;
     assert!(selected.device().same_device(&four_yes.device()));
     let expected = long
         .where_cond(
@@ -992,8 +981,7 @@ fn dense_words(tensor: &Tensor) -> Result<Vec<u32>> {
 /// contiguous source, bit for bit as on the CPU: values in and out of every
 /// target's range, fractions, and integers wide enough to round into a half,
 /// from the start of a tensor and from partway into it, and for more elements
-/// than one pass of a capped grid covers. A source that is not contiguous is
-/// refused as unsupported.
+/// than one pass of a capped grid covers. Permuted inputs pack on the device.
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_casts_agree_with_the_cpu() -> Result<()> {
@@ -1085,8 +1073,9 @@ async fn wgpu_casts_agree_with_the_cpu() -> Result<()> {
         );
     }
     let turned = host.to_device(&owner).await?.permute(&[1, 0])?;
-    let error = turned.to_dtype(DType::I32).await.unwrap_err();
-    assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    let actual = turned.to_dtype(DType::I32).await?;
+    let expected = host.permute(&[1, 0])?.to_dtype(DType::I32).await?;
+    assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?);
     owner.synchronize().await?;
     Ok(())
 }
@@ -1253,13 +1242,13 @@ async fn wgpu_fill_and_copy_cover_every_word_width() -> Result<()> {
     fill_and_copy_match(&owner, &nibbles, F4E2M1FN::to_bits).await?;
     let scales: Vec<F8E8M0FNU> = (0..73).map(|at| F8E8M0FNU::from_bits(at * 3)).collect();
     fill_and_copy_match(&owner, &scales, F8E8M0FNU::to_bits).await?;
-    // Three bytes to a value leave a strided U24 source three of the four inline axes.
-    let grid = Tensor::from_slice(&triples[..72], &[4, 3, 6])?
+    // Three bytes per value add an inner word axis beyond the four inline axes.
+    let grid = Tensor::from_slice(&triples[..72], &[2, 2, 3, 6])?
         .to_device(&owner)
         .await?;
-    let turned = TensorMut::copy(&grid.permute(&[2, 0, 1])?).await?;
+    let turned = TensorMut::copy(&grid.permute(&[3, 0, 2, 1])?).await?;
     let host = turned.as_tensor().to_device(&Device::Cpu).await?;
-    let expected = Tensor::from_slice(&triples[..72], &[4, 3, 6])?.permute(&[2, 0, 1])?;
+    let expected = Tensor::from_slice(&triples[..72], &[2, 2, 3, 6])?.permute(&[3, 0, 2, 1])?;
     let expected = TensorMut::copy(&expected).await?;
     let actual: Vec<u32> = host.as_slice::<U24>()?.iter().map(|value| value.get()).collect();
     let expected: Vec<u32> = expected
@@ -1464,23 +1453,78 @@ async fn wgpu_copy_runs_the_data_family_entries() -> Result<()> {
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_wide_pointwise_packs_broadcast_views_on_device() -> Result<()> {
+    use clumsy_compute::ops::{
+        Fma,
+        Policy,
+    };
+    use clumsy_tensor::operation;
+    use sha2::{
+        Digest,
+        Sha256,
+    };
+    let owner = device()?;
+    let Device::Dynamic(dynamic) = &owner else {
+        unreachable!()
+    };
+    for family in ["data", "unary", "binary", "ternary"] {
+        let module = Module::registered(family);
+        let shaders = clumsy_kernels::catalogue::with_variant(&module, dynamic.erased().backend(), |_, v| {
+            v.and_then(clumsy_kernels::Variant::shaders)
+        })
+        .expect("embedded shaders");
+        eprintln!(
+            "WGPU_WIDE {family} spirv_sha256={:02x?}",
+            &Sha256::digest(shaders.spirv)[..]
+        );
+    }
+    // Seven axes that neither drop nor merge. Every source starts inside
+    // its backing and the final two-value row broadcasts over six axes.
+    let values: Vec<_> = (0..130).map(|x| x as f32 - 63.).collect();
+    let host = Tensor::from_slice(&values, &[130])?;
+    let run = async |base: &Tensor| -> Result<Vec<Vec<u8>>> {
+        let wide = base
+            .view(DynLayout::contiguous(&[2; 7])?, 1)?
+            .permute(&[6, 5, 4, 3, 2, 1, 0])?;
+        let row = base.view(DynLayout::contiguous(&[2])?, 63)?;
+        let mask = wide.gt(&row).await?;
+        let mut results = Vec::new();
+        for result in [
+            wide.copy().await?,
+            wide.to_dtype(DType::BF16).await?,
+            wide.apply(Neg).await?,
+            wide.add(&row).await?,
+            wide.maximum(&wide).await?,
+            mask.where_cond(&wide, &row).await?,
+            operation::invoke(Fma(Policy::Full), &[wide.clone(), row, wide]).await?,
+        ] {
+            assert!(result.device().same_device(&base.device()));
+            assert!(result.layout().is_contiguous());
+            assert!(result.layout().dims().eq([2; 7]));
+            results.push(result.to_le_bytes().await?);
+        }
+        Ok(results)
+    };
+    let expected = run(&host).await?;
+    let got = run(&host.to_device(&owner).await?).await?;
+    for (index, (actual, expected)) in got.iter().zip(&expected).enumerate() {
+        assert_eq!(actual, expected, "operation {index}");
+    }
+    owner.synchronize().await?;
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -> Result<()> {
     let owner = device()?;
     let dense = Tensor::from_slice_on(&[1f32, 2., 3., 4., 5., 6.], &[2, 3], &owner).await?;
-    // Seven axes that neither drop nor merge need external metadata.
-    let wide = Tensor::from_slice_on(&[0f32; 128], &[2; 7], &owner)
-        .await?
-        .permute(&[6, 5, 4, 3, 2, 1, 0])?;
     // Seven stepped axes stay seven in any order: no one's extent is the
     // next one's stride.
     let stepped = Tensor::from_slice_on(&[0f32; 10_923], &[10_923], &owner)
         .await?
         .view(DynLayout::strided(&[2; 7], &[8192, 2048, 512, 128, 32, 8, 2])?, 0)?;
     for error in [
-        // Pointwise entries still require inline traversal metadata.
-        wide.apply(Neg).await.unwrap_err(),
-        wide.add(&wide).await.unwrap_err(),
-        wide.maximum(&wide).await.unwrap_err(),
         // Full sums still carry at most six axes inline. Tensor doesn't
         // dispatch F64 softmax even on adapters with optional F64 support.
         stepped.sum_all().await.unwrap_err(),

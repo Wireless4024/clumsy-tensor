@@ -475,16 +475,12 @@ fn storage_order(weight: &Tensor) -> Result<Option<Tensor>> {
 /// before the weight moves there: the entry that decodes the weight, with its
 /// packet admitted, and the product of the activation and the decoded values
 /// in the layouts that product reads. Operands of two dtypes are asked as the
-/// F32 product they widen to, and a cast from a strided source, which a
-/// dynamic device has no entry for, is refused here. The cast entries
-/// themselves, and every allocation, are admitted when they are asked for.
+/// F32 product they widen to. Packing and cast entries, and every
+/// allocation, are admitted when they are asked for.
 #[cfg(feature = "dynamic")]
 pub(super) fn dense_product_offered(device: &crate::DynamicDevice, lhs: &Tensor, rhs: &Tensor) -> Result<()> {
     use crate::DynLayout;
-    use crate::execution::dynamic::{
-        dense_matmul_offered,
-        unsupported,
-    };
+    use crate::execution::dynamic::dense_matmul_offered;
     let weight = rhs.detach();
     let stored = storage_order(&weight)?;
     let source = stored.as_ref().unwrap_or(&weight);
@@ -498,26 +494,18 @@ pub(super) fn dense_product_offered(device: &crate::DynamicDevice, lhs: &Tensor,
     if lhs.dtype() == weight.dtype() {
         return dense_matmul_offered(device, weight.dtype(), lhs.layout(), lhs.start_offset(), &dense);
     }
-    // An operand that is F32 already keeps its layout. The other is cast,
-    // from a contiguous source into a fresh contiguous tensor.
-    let cast = |layout: &DynLayout| {
-        if layout.is_contiguous() {
-            Ok(DynLayout::contiguous(layout)?)
-        } else {
-            Err(unsupported(device, crate::cast::STRIDED_SOURCE))
-        }
-    };
+    // An F32 operand keeps its layout. A cast always produces dense storage.
     let widened;
     let (activation, origin) = if lhs.dtype() == DType::F32 {
         (lhs.layout(), lhs.start_offset())
     } else {
-        widened = cast(lhs.layout())?;
+        widened = DynLayout::contiguous(lhs.layout())?;
         (&widened, 0)
     };
     let dense = if weight.dtype() == DType::F32 {
         dense
     } else {
-        cast(&dense)?
+        DynLayout::contiguous(&dense)?
     };
     dense_matmul_offered(device, DType::F32, activation, origin, &dense)
 }

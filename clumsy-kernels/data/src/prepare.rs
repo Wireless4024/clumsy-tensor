@@ -74,6 +74,10 @@ impl<T: Stored> PreparedCopy<T> {
     pub fn metadata(&self) -> &[u8] {
         self.metadata.metadata()
     }
+    /// Dimension and stride planes for a typed, read-only shader binding.
+    pub fn metadata_words(&self) -> &[u64] {
+        self.metadata.words()
+    }
     pub fn bind(&self, source: *const T, output: *mut T) -> BoundCopyArgs<T::Word> {
         let args = CopyArgs::new(source.cast::<T::Word>(), output.cast::<T::Word>(), self.len);
         match &self.metadata {

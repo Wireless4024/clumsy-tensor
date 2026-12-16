@@ -233,6 +233,10 @@ fn cast_typed<S: TensorElement + CastKernel<D>, D: TensorElement>(source: &Tenso
 /// The data family's cast entries on a dynamic device.
 #[cfg(feature = "dynamic")]
 async fn dispatch_dynamic(device: &crate::DynamicDevice, source: &Tensor, target: DType) -> Result<Allocation> {
+    // The cast packet has no external shader binding. Only the copy entry
+    // sees external axes; the conversion itself reads consecutive values.
+    let packed = crate::data::packed(source).await?;
+    let source = &packed;
     macro_rules! pairs {
         ($($s:ident : $S:ty => [$($d:ident : $D:ty),+ $(,)?]);+ $(;)?) => {
             match (source.dtype(), target) {
@@ -243,28 +247,14 @@ async fn dispatch_dynamic(device: &crate::DynamicDevice, source: &Tensor, target
     }
     clumsy_kernels::data::cast_pairs!(pairs)
 }
-/// The refusal of a cast a dynamic device is asked for from a strided source.
-#[cfg(feature = "dynamic")]
-pub(crate) const STRIDED_SOURCE: &str = "to_dtype of a source that is not contiguous";
-
-/// A cast entry's packet names a strided source through axes in host memory,
-/// which a dynamic device's packet cannot carry, so only a contiguous source
-/// is cast there. The future owns the source's read grant, which excludes
-/// aliased writes while the device prepares and submits; nothing reborrows
-/// that storage cell meanwhile.
+/// The future keeps the packed source readable until submission.
 #[cfg(feature = "dynamic")]
 #[allow(clippy::await_holding_refcell_ref)]
 async fn cast_dynamic<S: TensorElement + CastKernel<D>, D: TensorElement>(
     device: &crate::DynamicDevice,
     source: &Tensor,
 ) -> Result<Allocation> {
-    if !source.layout().is_contiguous() {
-        return Err(clumsy_kernels::backend::UnsupportedOperation {
-            backend: device.erased().backend(),
-            operation: STRIDED_SOURCE,
-        }
-        .into());
-    }
+    debug_assert!(source.layout().is_contiguous());
     let len = source.numel();
     family::output_bytes(len, size_of::<D>())?;
     let owner = crate::Device::Dynamic(device.clone());

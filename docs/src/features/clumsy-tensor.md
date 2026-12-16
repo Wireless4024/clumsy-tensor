@@ -66,7 +66,7 @@ Unary and binary dispatch match those 18 and nothing else.
 | F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts, `where` values and [dropout](#random-numbers) |
 | F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | No |
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | No |
-| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Casts (not I64). `where` for U8, U16, U32 |
+| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Casts and `where` for U8, U16, U32. I64 masks with F32 values |
 | I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | Casts for I8, I16, I32. Nothing for U64 |
 | DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
 | U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | No |
@@ -82,8 +82,9 @@ short ones. The integer unary subset is `abs`, `ceil`, `cube`, `floor`,
 `identity`, `neg`, `relu`, `round`, `sign` and `sqr`, with `affine` for U8,
 U16, U32 and I64.
 
-The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU both cover every
-dense scalar of 8, 16, 24 or 32 bits, so not F64, I64 or U64.
+The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU both have
+been tested with dense scalars of 8, 16, 24 and 32 bits. Wider storage
+requires the matching word entry.
 
 Decimal tensors can be allocated on a GPU and moved to and from it. They
 cannot be computed there: no device image holds a decimal entry. The Tensor
@@ -116,10 +117,10 @@ hold: its column says what runs on the device, not what the last resort adds.
 | --- | --- | --- | --- |
 | Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above | F32 and BF16. `sin`, `cos`, `log1p`, `log10` and the derivative helpers are F32 only |
 | `Add`, `Sub`, `Mul`, `Div` | Same-type pairs of any registered type | F16, BF16, F32, F64 | `add`, `sub`, `mul` for F32, BF16, F16. `div` for F32 |
-| `Max`, `Min`, the six comparisons | The same | F16, BF16, F32, F64, U8, U16, U32, I64 | Comparisons for F32 |
+| `Max`, `Min`, the six comparisons | The same | F16, BF16, F32, F64, U8, U16, U32, I64 | F32 |
 | `BitAnd`, `BitOr` | The same | U8 | No |
 | Mixed operands | BF16 with F32 | `Add` of BF16 and F32, giving BF16 | No |
-| `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | Masks U8, U16, U32. Values U8, U16, U32, F16, BF16, F32 |
+| `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | Masks U8, U16, U32 over U8, U16, U32, F16, BF16, F32. Also I64 masks over F32 |
 | `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32 |
 | `clamp` with tensor bounds | BF16, F16, F32, F64 | The same | No |
 
@@ -174,7 +175,7 @@ listed in the generated [convolution entries](https://github.com/Wireless4024/cl
 
 | Operation | Element types | WGPU |
 | --- | --- | --- |
-| Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24 or 32 bits |
+| Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24 or 32 bits. [External axes and pointwise packing](../backends/wgpu.md#supported-execution) for wide views |
 | Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24 or 32 bits |
 | `rand`, `randn`, `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
 | Dropout | F32, F64, F16, BF16 | [Forward and replay](#random-numbers) |
@@ -183,7 +184,7 @@ listed in the generated [convolution entries](https://github.com/Wireless4024/cl
 
 | Pairs | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | 72 pairs among U8, I8, U16, I16, U32, I32, F32, F16, BF16, from a contiguous source |
+| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | 72 pairs among U8, I8, U16, I16, U32, I32, F32, F16, BF16. Strided sources pack on the device |
 | F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | No |
 | `FloatExpansion` to and from F32 and F64, and between expansions | Yes | Yes | No |
 | F32 and F64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |

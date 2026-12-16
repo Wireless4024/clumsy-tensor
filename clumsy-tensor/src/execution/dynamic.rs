@@ -52,6 +52,13 @@ use clumsy_kernels::{
     },
 };
 
+/// Only DATA copy takes external axes through a shader binding. For a
+/// pointwise entry whose inline packet is too small, pack the *broadcast*
+/// views on their owner and run the ordinary contiguous entry.
+async fn pack(input: &Tensor, dims: &[usize]) -> Result<Tensor> {
+    crate::data::packed(&input.broadcast_unrecorded(dims)?).await
+}
+
 /// The catalogue module that holds the unary family's entries.
 const UNARY: clumsy_kernels::Module = clumsy_kernels::Module::registered("unary");
 
@@ -85,6 +92,7 @@ where
     T: TensorElement,
     Op: ops::UnaryOp<T, Output = T> + clumsy_kernels::unary::UnaryKernel<T> + 'static,
 {
+    #[allow(clippy::await_holding_refcell_ref)] // Keep the packed input readable through submission.
     fn execute<'a>(
         &'a self,
         input: &'a Tensor,
@@ -98,16 +106,17 @@ where
             let layout = prepared.output_layout();
             super::family::output_bytes(layout.numel(), size_of::<T>())?;
             let owner = crate::Device::Dynamic(device.clone());
+            let (packed, read, flat);
+            let (input, source, prepared) = if prepared.metadata().is_empty() {
+                (input, source, prepared)
+            } else {
+                packed = crate::data::packed(input).await?;
+                read = packed.storage().read()?;
+                flat = clumsy_kernels::unary::prepare(layout)?;
+                (&packed, &*read, &flat)
+            };
             // Contiguity is a fact of the layout, so null addresses select the entry.
             let bound = prepared.bind(core::ptr::null::<T>(), core::ptr::null_mut::<T>(), self.parameter());
-            // External axes live in host memory, which a dynamic device's
-            // packet cannot name.
-            if bound.is_indirect() {
-                return Err(unsupported(
-                    device,
-                    "unary operation on a layout outside six axes of 32-bit extents and strides",
-                ));
-            }
             let entry = bound.kernel(self);
             let destination = crate::ValueSpec {
                 layout: layout.clone(),
@@ -367,12 +376,19 @@ where
     }
 }
 
+/// The layout after packing, if the two-input packet needs external axes.
+fn packed_binary(prepared: &binary::Prepared) -> Result<Option<binary::Prepared>> {
+    let output = prepared.output_layout();
+    Ok((!prepared.metadata().is_empty())
+        .then(|| binary::prepare(output, output))
+        .transpose()?)
+}
+
 /// The family entry for the prepared layouts: the contiguous one, or the one
 /// that indexes through the packet's inline axes with a grid-stride loop,
 /// which a capped dispatch grid still covers. Broadcast axes arrive there with
 /// stride zero. Contiguity and the axes are facts of the layouts, so null
-/// addresses select the entry. Axes outside the packet live in host memory,
-/// which a dynamic device's packet cannot name.
+/// addresses select the entry.
 fn binary_entry<T, R, Op>(
     op: &Op,
     device: &DynamicDevice,
@@ -429,6 +445,8 @@ where
         if semantic::<T, R, Op>(self, device, lhs, rhs, prepared)?.is_some() {
             return Ok(());
         }
+        let flat = packed_binary(prepared)?;
+        let prepared = flat.as_ref().unwrap_or(prepared);
         let entry = binary_entry::<T, R, Op>(self, device, prepared)?;
         let owner = crate::Device::Dynamic(device.clone());
         let destination = binary_destination::<Op::Output>(&owner, prepared);
@@ -447,6 +465,7 @@ where
             },
         )
     }
+    #[allow(clippy::await_holding_refcell_ref)] // Hold packed buffers until the launch is submitted.
     fn execute<'a>(
         &'a self,
         _: &'static str,
@@ -464,8 +483,20 @@ where
                 config, device, lhs, rhs, a, b, prepared,
             )));
         }
-        let entry = binary_entry::<T, R, Op>(self, device, prepared)?;
+        let flat = packed_binary(prepared)?;
         Ok(Box::pin(async move {
+            let (left, right, left_read, right_read);
+            let (lhs, rhs, a, b, prepared) = if let Some(flat) = &flat {
+                let dims: Vec<_> = flat.output_layout().dims().collect();
+                left = pack(lhs, &dims).await?;
+                right = pack(rhs, &dims).await?;
+                left_read = left.storage().read()?;
+                right_read = right.storage().read()?;
+                (&left, &right, &*left_read, &*right_read, flat)
+            } else {
+                (lhs, rhs, a, b, prepared)
+            };
+            let entry = binary_entry::<T, R, Op>(self, device, prepared)?;
             let owner = crate::Device::Dynamic(device.clone());
             let destination = binary_destination::<Op::Output>(&owner, prepared);
             // SAFETY: the caller holds both inputs' read grants and the output
@@ -495,30 +526,35 @@ where
 /// The catalogue module that holds the ternary family's entries.
 const TERNARY: clumsy_kernels::Module = clumsy_kernels::Module::registered("ternary");
 
-/// The entry and packet axes of a three-input family operation on a dynamic
-/// device. `axes` is empty for equal contiguous layouts, which take the
-/// contiguous entry; otherwise it holds the output's dimensions and then each
-/// input's strides, which the packet carries inline for an entry that indexes
-/// them on a grid-stride loop a capped dispatch grid still covers. Axes
-/// outside the packet live in host memory, which a dynamic device's packet
-/// cannot name: `refused` names that case.
+/// External axes require packing all three inputs into the output shape
+/// before passing them to the contiguous entry.
+pub(crate) struct TernaryPlan<A> {
+    pub entry: clumsy_compute::TypedKernel<A>,
+    pub inline: Option<Axes<6>>,
+    pack: bool,
+}
 pub(crate) fn ternary_entry<A>(
-    device: &DynamicDevice,
-    refused: &'static str,
     layout: &DynLayout,
     axes: &[u64],
     contiguous: clumsy_compute::TypedKernel<A>,
     inline: clumsy_compute::TypedKernel<A>,
-) -> Result<(clumsy_compute::TypedKernel<A>, Option<Axes<6>>)> {
-    if axes.is_empty() {
-        return Ok((contiguous, None));
+) -> TernaryPlan<A> {
+    let mut plan = TernaryPlan {
+        entry: contiguous,
+        inline: None,
+        pack: false,
+    };
+    if !axes.is_empty() {
+        match Axes::<6>::try_prepared::<3>(axes, layout.rank(), layout.numel()) {
+            Some(prepared) if prepared.is_contiguous() => {}
+            Some(prepared) if prepared.has_narrow_dividers() => {
+                plan.entry = inline;
+                plan.inline = Some(prepared);
+            }
+            _ => plan.pack = true,
+        }
     }
-    match Axes::<6>::try_prepared::<3>(axes, layout.rank(), layout.numel()) {
-        // Only singleton axes: each input holds its one element at its origin.
-        Some(prepared) if prepared.is_contiguous() => Ok((contiguous, None)),
-        Some(prepared) if prepared.has_narrow_dividers() => Ok((inline, Some(prepared))),
-        _ => Err(unsupported(device, refused)),
-    }
+    plan
 }
 /// The fresh output of a three-input family launch.
 fn ternary_destination<U: TensorElement>(owner: &crate::Device, layout: &DynLayout) -> crate::ValueSpec {
@@ -552,18 +588,30 @@ pub(crate) fn ternary_preflight<A, U: TensorElement>(
 /// storage cells meanwhile.
 ///
 /// # Safety
-/// `entry` writes every value of the output, from the packet `bind` builds for
+/// `plan.entry` writes every value of the output, from the packet `bind` builds for
 /// the inputs' validated layouts.
 #[allow(clippy::await_holding_refcell_ref)]
 pub(crate) async unsafe fn ternary<A, U: TensorElement>(
     device: &DynamicDevice,
     inputs: &[&Tensor; 3],
     layout: &DynLayout,
-    entry: &clumsy_compute::TypedKernel<A>,
+    plan: &TernaryPlan<A>,
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>]) -> Result<A>,
 ) -> Result<Allocation> {
     let owner = crate::Device::Dynamic(device.clone());
     let destination = ternary_destination::<U>(&owner, layout);
+    let packed;
+    let inputs = if plan.pack {
+        let dims: Vec<_> = layout.dims().collect();
+        packed = [
+            pack(inputs[0], &dims).await?,
+            pack(inputs[1], &dims).await?,
+            pack(inputs[2], &dims).await?,
+        ];
+        packed.each_ref()
+    } else {
+        *inputs
+    };
     let reads = [
         inputs[0].storage().read()?,
         inputs[1].storage().read()?,
@@ -572,10 +620,10 @@ pub(crate) async unsafe fn ternary<A, U: TensorElement>(
     // SAFETY: the read grants are held above and the output is fresh; the
     // caller vouches for the entry and its packet.
     let mut output = unsafe {
-        Kernel::new(&owner, &TERNARY, entry)
+        Kernel::new(&owner, &TERNARY, &plan.entry)
             .built_in_fresh(
                 device,
-                inputs,
+                &inputs,
                 &[&reads[0], &reads[1], &reads[2]],
                 &[destination],
                 |inputs, outputs, _| bind(inputs, outputs),
