@@ -249,6 +249,7 @@ pub(super) fn prepare(
     }
     Ok(engine::GenerationInput {
         prompt: prompt.tokens,
+        stable_prefix_tokens: prompt.image.as_ref().and_then(|image| image.stable_prefix_tokens),
         image: prompt.image,
         limit,
         reasoning: effective,

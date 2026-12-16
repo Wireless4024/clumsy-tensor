@@ -519,16 +519,7 @@ impl<M: TokenModel> ContinuousBatcher<'_, M> {
                 let state = &self.decoder.lanes[lane];
                 let selected = resume.filter(|&(selected, _)| selected == lane);
                 if selected.is_some_and(|(_, rewind)| rewind) {
-                    copies.extend(
-                        state
-                            .checkpoint
-                            .as_ref()?
-                            .snapshot
-                            .history_objects
-                            .iter()
-                            .flatten()
-                            .cloned(),
-                    );
+                    copies.extend(state.checkpoint.as_ref()?.history_objects.iter().flatten().cloned());
                     continue;
                 }
                 // Replacing a request promise does not release the selected

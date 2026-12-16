@@ -926,9 +926,9 @@ Weights are [resident by default](../inference/limitations.md#weight-loading-and
 Both can replay [eligible generated text tokens](decoding.md#native-decode-replay);
 prompt processing stays eager.
 Qwen convolution history/DeltaNet recurrence and Gemma sliding-window state are request-owned, so completed KV
-blocks alone cannot provide global token-only prefix reuse. Stateless and ordinary
-text submissions report zero reused prompt tokens; retained prepared contexts can
-reuse the complete lane, including recurrence/windowed state and image positions.
+blocks alone cannot provide global token-only prefix reuse. [Retained text and
+prepared contexts](decoding.md#retained-generation-contexts) can reuse complete
+lane state, including recurrence, windowed state and any image positions.
 Generation availability does not establish qualification of every
 backend, checkpoint, context length or task.
 See [inference limitations](../inference/limitations.md).

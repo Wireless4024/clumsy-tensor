@@ -164,10 +164,11 @@ an acknowledged API boundary; automatic server parking remains separate. See
 [complete encoded checkpoints](../docs/src/models/decoding.md#complete-encoded-checkpoints).
 
 
-Ordinary generation resets completed lanes. `submit_retained_prepared` returns
-an opaque context handle for an evictable completed lane; `resume_context` accepts
-the full rendered token sequence and reuses only an exact committed prefix,
-preserving the image condition and model positions. `release_context` also
+Ordinary generation resets completed lanes. `submit_retained` and
+`submit_retained_prepared` return opaque handles for evictable completed lanes.
+Their `_with_checkpoint` variants can save an earlier stable prefix.
+`resume_context` accepts the full rendered token sequence and reuses only exact
+committed state, preserving any image condition and model positions. `release_context` also
 cleans queued/running state. This whole-lane continuation is separate from global
 token-only prefix reuse, which remains disabled for Qwen recurrence and Gemma
 windowed state. See [retained contexts](../docs/src/models/decoding.md#retained-generation-contexts)

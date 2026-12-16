@@ -6,6 +6,87 @@ use super::super::tests::service;
 use super::*;
 use std::future::Future;
 const TEMPLATE: &str = "{% for message in messages %}{{ message.content }} {% endfor %}";
+
+#[clumsy_compute_macros::test]
+#[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
+async fn named_text_session_reuses_the_stable_prefix_when_the_assistant_suffix_changes() -> Result<()> {
+    use clumsy_transformer::decoder::CacheMode;
+    let template = concat!(
+        "{% for message in messages %}",
+        "{% if message.role == 'assistant' %}t7 {% else %}{{ message.content }} {% endif %}",
+        "{% endfor %}{% if add_generation_prompt %}t10 t11{% endif %}"
+    );
+    let (mut service, receiver) = service(64, 1, template)?;
+    Rc::get_mut(&mut service).unwrap().cache_mode = CacheMode::Host;
+    let generator = clumsy_transformer::AutoTransformerModel::load(
+        fixtures::fixture("qwen3_5"),
+        Device::Cpu,
+        DecoderConfig {
+            max_seq_len: 64,
+            cache_mode: CacheMode::Host,
+            ..Default::default()
+        },
+    )
+    .await?
+    .into_generator(std::num::NonZeroUsize::new(8).unwrap())?;
+    let worker = clumsy_runtime::spawn(generate(generator, receiver, service.clone()));
+    let id = service.create_session(SessionSettings {
+        max_output_tokens: 16,
+        auto_compact: false,
+        ..Default::default()
+    })?;
+    for (input, expected) in [("t1", 0), ("t3", 1), ("t4", 3)] {
+        let mut output = service.start_session(
+            &id,
+            Turn {
+                input: input.into(),
+                ..Default::default()
+            },
+            false,
+            service.admit()?,
+        )?;
+        let turn = finish(&mut output).await?;
+        assert_eq!(turn.metrics.cached_tokens, expected);
+        assert_eq!(
+            turn.response["usage"]["input_tokens_details"]["cached_tokens"],
+            expected
+        );
+    }
+    service.ready.borrow_mut().take();
+    worker.await??;
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn named_text_session_ignores_empty_failed_and_nonprefix_renderings() -> Result<()> {
+    for alternate in ["", "t3", "{{ raise_exception('no prefix') }}"] {
+        let template = format!("{{% if add_generation_prompt %}}t1 t4{{% else %}}{alternate}{{% endif %}}");
+        let (mut service, mut receiver) = service(64, 1, &template)?;
+        Rc::get_mut(&mut service).unwrap().cache_mode = clumsy_transformer::decoder::CacheMode::Host;
+        let id = service.create_session(SessionSettings {
+            auto_compact: false,
+            ..Default::default()
+        })?;
+        let mut output = service.start_session(
+            &id,
+            Turn {
+                input: "t1".into(),
+                ..Default::default()
+            },
+            false,
+            service.admit()?,
+        )?;
+        let Command::Generate(job) = next(&mut receiver).await else {
+            panic!("expected text job")
+        };
+        assert_eq!(job.prompt, [1, 4].map(U24::new));
+        assert_eq!(job.stable_prefix_tokens, None);
+        answer(job, &[3, 2]);
+        finish(&mut output).await?;
+    }
+    Ok(())
+}
+
 #[test]
 fn capacity_errors_remain_request_local_and_only_waiting_resumes_queue() {
     use clumsy_transformer::decoder::CapacityError;
@@ -154,6 +235,7 @@ fn request(
         meta: operation.meta.clone(),
         reasoning: None,
         prompt,
+        stable_prefix_tokens: None,
         image: None,
         image_result: operation.image.clone(),
         vision_passes: operation.vision_passes.clone(),

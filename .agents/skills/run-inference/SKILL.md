@@ -127,8 +127,9 @@ compaction allowance. Use the same backend-enabled binary and `serve <MODEL>`
 command for SmolLM3, Qwen3.5 text or Gemma4 text; change only the checkpoint
 directory/Hub ID. Gemma text defaults to BF16 KV and has no global token-only prefix reuse.
 For native GPUs, check [decode replay eligibility](../../../docs/src/models/decoding.md#native-decode-replay)
-before choosing a checkpoint. Retained image contexts use a separate
-whole-lane continuation path. See the [switching recipe](../../../docs/src/inference/serving.md#switch-models-without-rebuilding)
+before choosing a checkpoint. For [named text and image sessions](../../../docs/src/inference/sessions.md#conversations-and-runtime-metrics),
+check `cached_tokens` for actual whole-lane or stable-prefix reuse, not just
+host memory occupancy. See the [switching recipe](../../../docs/src/inference/serving.md#switch-models-without-rebuilding)
 and [qualification limits](../../../docs/src/inference/limitations.md); loading
 availability does not establish all backends, checkpoint sizes or quality.
 

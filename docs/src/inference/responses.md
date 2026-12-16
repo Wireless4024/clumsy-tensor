@@ -114,9 +114,9 @@ Input usage includes the complete rendered prompt. Output usage counts sampled
 tokens, including a terminating EOS even when decoding removes it.
 `input_tokens_details.cached_tokens` reports the prefix actually reused by the
 decoder, rather than an estimate from aggregate cache state. Qwen3.5 recurrence
-and Gemma4 windowed state disable global token-only prefix reuse, so their
-stateless requests report zero even when the supplied text repeats. Named image
-sessions can report positive reuse by retaining the complete decoder state.
+and Gemma4 windowed state disable global token-only prefix reuse. Repeating
+text alone does not guarantee a hit. [Named text and image sessions](sessions.md#conversations-and-runtime-metrics)
+can report positive reuse by retaining the complete decoder state.
 Rebuilding a missing or incompatible context from saved image features reports
 zero KV reuse; avoiding a second vision pass is a separate saving.
 `cache_write_tokens` counts the remaining input positions evaluated into local

@@ -180,7 +180,7 @@ representation of supported BF16, packed Q8_0, FP8 and TurboQuant state.
 Resident mode rejects explicit host preservation,
 including an empty snapshot, export/import and the snapshot-based fork. CPU
 execution in resident mode keeps its execution allocation on CPU and creates
-no additional KV backup. Optional prepared-prefix capture skips in this mode.
+no additional KV backup. Optional stable-prefix capture skips in this mode.
 Select BF16 to observe dense cached keys and values; encoded pages do not expose
 that representation. Fork is not merely a page-sharing handle, and general
 partial-page copy-on-write is not promised.
@@ -408,6 +408,7 @@ disk.
 | Method | Result and ownership |
 | --- | --- |
 | `submit_retained(tokens, max_new_tokens, sampling)` | Retains completed ordinary text and returns request/context IDs |
+| `submit_retained_with_checkpoint(tokens, stable_prefix_tokens, max_new_tokens, sampling)` | Also requests a complete numerical checkpoint at a stable text prefix |
 | `submit_retained_prepared(prompt, max_new_tokens, sampling)` | Returns a request ID and opaque `GenerationContextId`; successful completion retains the whole lane and its original prepared context |
 | `submit_retained_prepared_with_checkpoint(prompt, stable_prefix_tokens, max_new_tokens, sampling)` | Also captures one optional image-complete prefix within the host snapshot budget |
 | `resume_context(context, full_tokens, max_new_tokens, sampling)` | Returns `Submitted`, `Missing` or `Incompatible`; typed capacity errors preserve the selected source; a queued/running context is busy |
@@ -427,12 +428,14 @@ handle identifies the original prepared image condition; it cannot be used to
 substitute another image. Handles are issued by the generator and cannot be
 constructed by callers or accidentally match another generator's context.
 
-A stable boundary must include every image span and match the expanded prompt
-exactly. Capture splits prefill at that position and saves the complete numerical
-state before evaluating the remaining tokens when host mode is selected. Each lane owns at most one such
-checkpoint. Its tensor payload counts toward `max_host_bytes`, `CacheUsage` and
-`DecoderInfo` host bytes. A replacement drops the old copy before download;
-insufficient host or transfer capacity skips optional capture. Other snapshot errors propagate.
+A stable boundary is a nonempty prefix of the actual prompt tokens and must
+include every image span, if present. Host and Disk modes split prefill there
+to save the complete numerical state, including recurrence. Each lane holds at
+most one such checkpoint in its configured backing tier. Export and import
+preserve it with the completed turn when capacity allows. A replacement drops
+the old copy before download; insufficient backing or transfer capacity skips
+optional capture. A complete export can evict the earlier checkpoint to make
+room. Other snapshot errors propagate.
 All inference codecs support exact host checkpoints: BF16, Q8_0, FP8 and TurboQuant.
 Library callers can set a finite host budget; automatic capacity is the larger
 of 64 MiB and twice the physical decoder allocation. Host-mode image serving defaults to

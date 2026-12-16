@@ -33,7 +33,7 @@ pub(super) struct RestoreMetadata {
     pub(super) tokens: Vec<U24>,
     pub(super) prepared: Option<PreparedPrompt>,
     pub(super) prepared_prefix: Option<usize>,
-    pub(super) anchor: Option<LaneCheckpoint>,
+    pub(super) anchor: Option<state::StateCheckpoint>,
 }
 impl DownloadedSnapshot {
     pub fn tokens(&self) -> &[U24] {
@@ -164,9 +164,8 @@ impl<M: TokenModel> TokenDecoder<'_, M> {
             )
             .await?;
         plan.retain_pages(pages);
-        let reusable = self.lanes[lane as usize].prepared.is_none()
-            && self.lanes[lane as usize].prepared_prefix.is_none()
-            && self.lanes[lane as usize].checkpoint.is_none();
+        let reusable =
+            self.lanes[lane as usize].prepared.is_none() && self.lanes[lane as usize].prepared_prefix.is_none();
         let backing = self.host.clone();
         Ok(permit.spawn(async move {
             let result = plan.execute(&queue).await;

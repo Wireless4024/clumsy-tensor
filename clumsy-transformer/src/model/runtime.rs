@@ -166,6 +166,13 @@ pub(super) trait Generator {
         max_new_tokens: u32,
         sampling: Sampling,
     ) -> Result<(RequestId, GenerationContextId)>;
+    fn submit_retained_with_checkpoint(
+        &mut self,
+        prompt: Vec<U24>,
+        stable_prefix_tokens: usize,
+        max_new_tokens: u32,
+        sampling: Sampling,
+    ) -> Result<(RequestId, GenerationContextId)>;
     fn export_context_host_bytes(&self, context: GenerationContextId) -> Result<Option<u64>>;
     fn export_context(&mut self, context: GenerationContextId) -> Future<'_, Result<Option<GenerationCheckpoint>>>;
     fn import_context<'a>(
@@ -261,6 +268,15 @@ impl<M: TokenModel> Generator for ContinuousBatcher<'_, M> {
         sampling: Sampling,
     ) -> Result<(RequestId, GenerationContextId)> {
         self.submit_retained(prompt, max_new_tokens, sampling)
+    }
+    fn submit_retained_with_checkpoint(
+        &mut self,
+        prompt: Vec<U24>,
+        stable_prefix_tokens: usize,
+        max_new_tokens: u32,
+        sampling: Sampling,
+    ) -> Result<(RequestId, GenerationContextId)> {
+        self.submit_retained_with_checkpoint(prompt, stable_prefix_tokens, max_new_tokens, sampling)
     }
     fn export_context_host_bytes(&self, context: GenerationContextId) -> Result<Option<u64>> {
         self.export_context_host_bytes(context)

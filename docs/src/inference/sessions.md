@@ -136,9 +136,18 @@ and retained decoder contexts belong to a loaded instance and retire with it.
 A new model renders/tokenizes the history again; an image history needs another
 compatible image-enabled load, which re-encodes the retained source image.
 
-An image session may keep its completed decoder state in an evictable lane.
-The next text turn reuses the complete state or its earlier stable checkpoint
-when the actual rendered tokens extend that prefix exactly. A missing/incompatible context rebuilds from saved
+Each loaded instance can retain its last ordinary text context. The server
+first tries to reuse the full committed turn. In Host and Disk
+modes, named text chats without tools can also save one earlier checkpoint:
+the conversation rendered without the assistant generation suffix, provided
+its tokens exactly prefix the actual prompt. If a template rewrites the
+assistant preamble on the next turn, the decoder can resume there instead.
+These [retained contexts](../models/decoding.md#retained-generation-contexts)
+are evictable. A miss falls back to normal prefill. `cached_tokens` counts
+positions actually skipped, not the size of a saved copy.
+
+An image session can likewise reuse its complete state or an earlier exact
+checkpoint. A missing/incompatible context rebuilds from saved
 image features and reports zero KV reuse, without rerunning the vision tower
 while those features belong to the current instance. `vision_passes` reports
 visual encoding separately from `cached_tokens`. Cancellation preserves the

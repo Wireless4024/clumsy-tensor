@@ -31,8 +31,8 @@ the default 1024-token handover allowance plus template overhead. For a setup ch
 [paged-KV example](../tensors/paged-attention.md#run-a-complete-example).
 
 Qwen's hybrid convolution/DeltaNet state and Gemma's sliding-window state disable
-global token-only prefix reuse. Named image sessions can retain their complete
-decoder state for compatible text continuations. Both Auto serving paths default
+global token-only prefix reuse. [Named text and image sessions](sessions.md#conversations-and-runtime-metrics)
+can reuse complete numerical state for compatible continuations. Both Auto serving paths default
 to [resident weights on one device](limitations.md#weight-loading-and-placement).
 Both can use [native replay for eligible text decode steps](../models/decoding.md#native-decode-replay).
 For [still-image chat](images.md), add the `image-io` build feature and explicitly
@@ -205,8 +205,9 @@ In Host and Disk modes, the detached checkpoint contains committed tokens, exact
 attention history (BF16, Q8_0, FP8 or TurboQuant) and all initialized recurrent
 components. Copies preserve scales, padding and shared codec parameters without
 requantization. Import is bound to the same captured immutable `ModelLoadPlan`.
-The next rendered prompt must extend the committed token prefix; otherwise the
-server releases that cache and evaluates the supplied full prompt normally.
+The next rendered prompt must extend the committed token prefix or the optional
+earlier checkpoint from a named text session. Otherwise the server evaluates
+the supplied full prompt normally.
 This is one bounded performance cache for the most recent text context, not
 conversation persistence. The FIFO currently re-creates visual contexts from
 their source images after suspension. The generation engine supports live Host/Disk

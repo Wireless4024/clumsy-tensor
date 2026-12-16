@@ -202,7 +202,8 @@ model policy. Preserve per-weight storage dtypes. Distinguish
 Check full residency and the
 [weight formats and decode conditions](../../../docs/src/models/decoding.md#native-decode-replay)
 before advertising native replay. Convolution and DeltaNet
-state disable prefix reuse; attention pages alone cannot restore that history.
+state disable global token-only prefix reuse. Test [retained contexts](../../../docs/src/models/decoding.md#retained-generation-contexts)
+with complete numerical checkpoints; attention pages alone cannot restore that history.
 Use explicit BF16 to observe dense history. Gemma defaults to BF16 KV;
 sliding-window state disables global token-only prefix reuse. Keep
 full-checkpoint quality and backend serving qualification explicit. Update the

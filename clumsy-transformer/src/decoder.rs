@@ -416,29 +416,29 @@ struct Lane {
     enabled: bool,
     resident: bool,
     snapshot: Option<state::StateCheckpoint>,
-    checkpoint: Option<LaneCheckpoint>,
+    // Until reset or checkout, appends preserve the committed tokens and the
+    // prepared input's identity. The snapshot end selects that exact prefix;
+    // neither the token history nor the input needs a second owner.
+    checkpoint: Option<state::StateCheckpoint>,
     // A CPU model may restore prepared inputs by aliasing their host backing.
     // Keep the store charge for as long as the lane can retain those inputs.
     host_objects: Vec<backing::CopyLease>,
 }
-#[derive(Clone)]
-struct LaneCheckpoint {
-    tokens: Vec<U24>,
-    prepared: PreparedPrompt,
-    prepared_prefix: usize,
-    snapshot: state::StateCheckpoint,
-}
 impl Lane {
+    fn prepared_prefix_at(&self, end: usize) -> Option<usize> {
+        self.prepared
+            .as_ref()
+            .map(|prompt| self.prepared_prefix.unwrap_or(prompt.tokens().len()).min(end))
+    }
     fn available(&self) -> bool {
         self.enabled && self.restoring.strong_count() == 0
     }
     fn host_bytes(&self) -> u64 {
         Tensor::retained_bytes(
-            self.snapshot.iter().flat_map(|snapshot| snapshot.tensors()).chain(
-                self.checkpoint
-                    .iter()
-                    .flat_map(|checkpoint| checkpoint.snapshot.tensors()),
-            ),
+            self.snapshot
+                .iter()
+                .chain(&self.checkpoint)
+                .flat_map(|copy| copy.tensors()),
         )
         .expect("validated checkpoint allocation extent")
     }
@@ -590,8 +590,8 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.host.protected_bytes_except(self.lanes.iter().flat_map(|lane| {
             lane.snapshot
                 .iter()
+                .chain(&lane.checkpoint)
                 .flat_map(|copy| copy.leases())
-                .chain(lane.checkpoint.iter().flat_map(|copy| copy.snapshot.leases()))
                 .chain(&lane.host_objects)
         }))
     }
@@ -864,16 +864,6 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 )?)
                 .context("checkpoint extent overflow")?;
         }
-        if let Some(anchor) = &state.checkpoint
-            && prepared.is_none_or(|prepared| !prepared.same_prompt(&anchor.prepared))
-        {
-            total = total
-                .checked_add(self.host.input_store().missing_bytes(
-                    &backing::CopyKey::prepared(anchor.prepared.backing_identity()),
-                    anchor.prepared.checkpoint_bytes()?,
-                )?)
-                .context("checkpoint extent overflow")?;
-        }
         Ok(total)
     }
     async fn export_checkpoint(
@@ -882,7 +872,14 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         request_prepared: Option<&PreparedPrompt>,
     ) -> Result<CheckpointCore> {
         self.export_checkpoint_host_bytes(lane, request_prepared)?;
-        self.download(lane).await?;
+        if let Err(error) = self.download(lane).await {
+            // A rewind point must not prevent saving the completed turn. Drop
+            // only its optional lease; the current device state is still valid.
+            if !Self::backing_full(&error) || self.lanes[lane as usize].checkpoint.take().is_none() {
+                return Err(error);
+            }
+            self.download(lane).await?;
+        }
         let queue = self.cache.storage().transfer_queue()?;
         let state = &self.lanes[lane as usize];
         let mut host_objects = Vec::new();
@@ -894,28 +891,13 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             }
             None => None,
         };
-        let mut anchor = state.checkpoint.clone();
-        if let Some(anchor) = &mut anchor {
-            anchor.prepared = if let Some(prepared) = &prepared
-                && prepared.same_prompt(&anchor.prepared)
-            {
-                prepared.clone()
-            } else {
-                let (value, lease) = self.host.prepared(&anchor.prepared, &queue).await?;
-                host_objects.push(lease);
-                value
-            };
-        }
+        let anchor = state.checkpoint.clone();
         let snapshot = state.snapshot.as_ref().unwrap().clone();
         let bytes = Tensor::retained_bytes(
             snapshot
                 .tensors()
                 .chain(prepared.iter().flat_map(PreparedPrompt::tensors))
-                .chain(
-                    anchor
-                        .iter()
-                        .flat_map(|anchor| anchor.snapshot.tensors().chain(anchor.prepared.tensors())),
-                ),
+                .chain(anchor.iter().flat_map(|copy| copy.tensors())),
         )?;
         Ok(CheckpointCore {
             _host_objects: host_objects,
@@ -943,20 +925,10 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         else {
             return Ok(bundle);
         };
-        let mut bytes = checkpoint
+        let bytes = checkpoint
             .prepared
             .as_ref()
             .map_or(Ok(0), PreparedPrompt::checkpoint_bytes)?;
-        if let Some(anchor) = &checkpoint.anchor
-            && !checkpoint
-                .prepared
-                .as_ref()
-                .is_some_and(|prompt| prompt.same_prompt(&anchor.prepared))
-        {
-            bytes = bytes
-                .checked_add(anchor.prepared.checkpoint_bytes()?)
-                .context("restored input extent overflow")?;
-        }
         if bytes != 0 {
             let input = bundle.backing("restored_inputs", Arena::on(device)?, bytes);
             bundle.component("restored_inputs", [input])?;
@@ -1024,36 +996,24 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
                 None
             }
         };
-        let mut anchor = checkpoint.anchor.clone();
-        if let Some(anchor) = &mut anchor {
+        if let Some(anchor) = &checkpoint.anchor {
+            let end = anchor.manifest().end();
             ensure!(
-                checkpoint.tokens.starts_with(&anchor.tokens),
+                end > 0 && end <= checkpoint.tokens.len(),
                 "checkpoint anchor is not a complete prefix"
             );
-            self.cache
-                .storage()
-                .validate_snapshot(&anchor.snapshot, anchor.tokens.len())?;
-            self.cache.storage().validate_parameters(&anchor.snapshot).await?;
-            anchor.prepared = if let Some(prepared) = &prepared
-                && prepared.same_prompt(&anchor.prepared)
-            {
-                prepared.clone()
-            } else {
-                self.restore_prompt(&anchor.prepared, &checkpoint._host_objects).await?
-            };
-            anchor.prepared.validate_append(
-                0,
-                &anchor.tokens,
-                self.model.vocab_size(),
-                Some(anchor.prepared_prefix),
-            )?;
+            if let Some(prompt) = &prepared {
+                prompt.validate_checkpoint_prefix(end)?;
+            }
+            self.cache.storage().validate_snapshot(anchor, end)?;
+            self.cache.storage().validate_parameters(anchor).await?;
         }
         let metadata = transfers::RestoreMetadata {
             host_objects: checkpoint._host_objects.clone(),
             tokens: checkpoint.tokens.clone(),
             prepared: prepared.clone(),
             prepared_prefix: checkpoint.prepared_prefix,
-            anchor,
+            anchor: checkpoint.anchor.clone(),
         };
         let job = self
             .begin_state_restore(lane, checkpoint.snapshot.clone(), metadata)
@@ -1095,6 +1055,12 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.host.clear_unused();
         Ok(())
     }
+    fn backing_full(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<CapacityError>(),
+            Some(CapacityError::BackingBudget { .. } | CapacityError::BackingFiles { .. })
+        )
+    }
     /// An optional independent copy at a stable rendered boundary. Replacement
     /// drops the older checkpoint before allocating, so both durable copies and
     /// an in-flight download remain within the configured host payload budget.
@@ -1108,39 +1074,23 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
             "checkpoint needs a resident lane"
         );
         let state = &self.lanes[lane as usize];
-        let prepared = state.prepared.as_ref().context("checkpoint needs a prepared prompt")?;
-        prepared.validate_checkpoint_prefix(state.tokens.len())?;
+        if let Some(prepared) = &state.prepared {
+            prepared.validate_checkpoint_prefix(state.tokens.len())?;
+        }
         if state
             .checkpoint
             .as_ref()
-            .is_some_and(|checkpoint| checkpoint.tokens == state.tokens)
+            .is_some_and(|checkpoint| checkpoint.manifest().end() == state.tokens.len())
         {
             return Ok(true);
         }
         self.lanes[lane as usize].checkpoint = None;
         let snapshot = match self.snapshot(lane).await {
             Ok(snapshot) => snapshot,
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<CapacityError>(),
-                    Some(CapacityError::BackingBudget { .. } | CapacityError::BackingFiles { .. })
-                ) || error.is::<clumsy_nn::TransferCapacity>() =>
-            {
-                return Ok(false);
-            }
+            Err(error) if Self::backing_full(&error) || error.is::<clumsy_nn::TransferCapacity>() => return Ok(false),
             Err(error) => return Err(error),
         };
-        let state = &mut self.lanes[lane as usize];
-        let prepared = state.prepared.as_ref().unwrap();
-        state.checkpoint = Some(LaneCheckpoint {
-            tokens: state.tokens.clone(),
-            prepared: prepared.clone(),
-            prepared_prefix: state
-                .prepared_prefix
-                .unwrap_or(prepared.tokens().len())
-                .min(state.tokens.len()),
-            snapshot,
-        });
+        self.lanes[lane as usize].checkpoint = Some(snapshot);
         log::debug!(
             "decoder_checkpoint_ready lane={lane} tokens={} bytes={}",
             info.seq_len,
@@ -1158,11 +1108,11 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         self.release(lane);
         let state = &mut self.lanes[lane as usize];
         state.identity = Rc::new(());
-        state.tokens = checkpoint.tokens;
-        state.prepared = Some(checkpoint.prepared);
-        state.prepared_prefix = Some(checkpoint.prepared_prefix);
+        let end = checkpoint.manifest().end();
+        state.tokens.truncate(end);
+        state.prepared_prefix = state.prepared_prefix_at(end);
         state.prefix = None;
-        state.snapshot = Some(checkpoint.snapshot);
+        state.snapshot = Some(checkpoint);
         state.resident = false;
     }
     #[cfg_attr(feature = "fastrace", fastrace::trace(name = "decoder.restore"))]

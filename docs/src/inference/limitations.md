@@ -120,9 +120,8 @@ The first-chat recipe uses Qwen3.5-0.8B on CPU with a 1024-token context and
 one device, preserves per-weight storage dtypes, and executes eagerly.
 Qwen's hybrid
 convolution/DeltaNet state and Gemma's sliding-window state disable global
-token-only prefix reuse, so stateless and ordinary text-session requests
-re-evaluate their rendered prompt. Named image sessions can retain complete
-decoder state and skip its committed prefix on a compatible next turn.
+token-only prefix reuse. [Named text and image sessions](sessions.md#conversations-and-runtime-metrics)
+can instead reuse a complete decoder state at an exact token boundary.
 These retained contexts are evictable within the lane count; feature-only replay
 after a miss reports zero KV reuse. The short context cannot fit the default
 1024-token compaction allowance plus template overhead, and image histories do

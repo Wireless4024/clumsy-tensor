@@ -58,7 +58,7 @@ pub(crate) struct CheckpointCore {
     pub(super) snapshot: super::state::StateCheckpoint,
     pub(super) prepared: Option<crate::PreparedPrompt>,
     pub(super) prepared_prefix: Option<usize>,
-    pub(super) anchor: Option<super::LaneCheckpoint>,
+    pub(super) anchor: Option<super::state::StateCheckpoint>,
     pub(super) live: Option<Box<LiveCursor>>,
     pub(super) bytes: u64,
 }
@@ -479,7 +479,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         max_new_tokens: u32,
         sampling: Sampling,
     ) -> Result<RequestId> {
-        self.submit_inner(prompt, None, max_new_tokens, sampling, None)
+        self.submit_inner(prompt, None, max_new_tokens, sampling)
     }
     /// Retain completed ordinary text for exact-prefix continuation or export.
     /// This uses the same bounded lane slots as prepared contexts.
@@ -489,9 +489,18 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         max_new_tokens: u32,
         sampling: Sampling,
     ) -> Result<(RequestId, GenerationContextId)> {
-        let context = GenerationContextId::new()?;
-        let id = self.submit_inner(prompt, None, max_new_tokens, sampling, Some(context))?;
-        Ok((id, context))
+        self.submit_retained_inner(prompt, None, None, max_new_tokens, sampling)
+    }
+    /// Also save the complete state at a nonempty prefix of the rendered text.
+    /// Capture is optional and shares the decoder's backing budget.
+    pub fn submit_retained_with_checkpoint(
+        &mut self,
+        prompt: Vec<U24>,
+        stable_prefix_tokens: usize,
+        max_new_tokens: u32,
+        sampling: Sampling,
+    ) -> Result<(RequestId, GenerationContextId)> {
+        self.submit_retained_inner(prompt, None, Some(stable_prefix_tokens), max_new_tokens, sampling)
     }
     /// Predict total owned host snapshot payload after export, without copying.
     /// A missing/evicted handle returns None; a busy context is an error.
@@ -672,17 +681,15 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 self.decoder.model.vocab_size(),
                 checkpoint.prepared_prefix,
             )?;
-            Self::validate_checkpoint(prepared, prompt, live.checkpoint)?;
         } else {
             ensure!(
-                live.checkpoint.is_none()
-                    && live
-                        .prompt
-                        .iter()
-                        .all(|t| (t.get() as usize) < self.decoder.model.vocab_size()),
+                live.prompt
+                    .iter()
+                    .all(|t| (t.get() as usize) < self.decoder.model.vocab_size()),
                 "invalid checkpoint replay input"
             );
         }
+        Self::validate_checkpoint(checkpoint.prepared.as_ref(), prompt, live.checkpoint)?;
         let final_tokens = if live.next.is_some() {
             committed as u64 + u64::from(live.remaining)
         } else {
@@ -783,7 +790,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         max_new_tokens: u32,
         sampling: Sampling,
     ) -> Result<RequestId> {
-        self.submit_inner(prompt.tokens().to_vec(), Some(prompt), max_new_tokens, sampling, None)
+        self.submit_inner(prompt.tokens().to_vec(), Some(prompt), max_new_tokens, sampling)
     }
     /// Retain the completed lane's image context and numerical state. The final
     /// sampled token is uncommitted; a continuation supplies the actual rendered
@@ -794,7 +801,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         max_new_tokens: u32,
         sampling: Sampling,
     ) -> Result<(RequestId, GenerationContextId)> {
-        self.submit_retained_inner(prompt, None, max_new_tokens, sampling)
+        self.submit_retained_inner(prompt.tokens().to_vec(), Some(prompt), None, max_new_tokens, sampling)
     }
     /// Also retain one whole-lane checkpoint at an image-complete, stable prefix
     /// of this rendered prompt. Prefill stops at the boundary before proceeding;
@@ -806,26 +813,26 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         max_new_tokens: u32,
         sampling: Sampling,
     ) -> Result<(RequestId, GenerationContextId)> {
-        self.submit_retained_inner(prompt, Some(stable_prefix_tokens), max_new_tokens, sampling)
+        self.submit_retained_inner(
+            prompt.tokens().to_vec(),
+            Some(prompt),
+            Some(stable_prefix_tokens),
+            max_new_tokens,
+            sampling,
+        )
     }
     fn submit_retained_inner(
         &mut self,
-        prompt: crate::PreparedPrompt,
+        prompt: Vec<U24>,
+        prepared: Option<crate::PreparedPrompt>,
         checkpoint: Option<usize>,
         max_new_tokens: u32,
         sampling: Sampling,
     ) -> Result<(RequestId, GenerationContextId)> {
-        Self::validate_checkpoint(&prompt, prompt.tokens().len(), checkpoint)?;
+        Self::validate_checkpoint(prepared.as_ref(), prompt.len(), checkpoint)?;
         let context = GenerationContextId::new()?;
-        let mut request = self.request(
-            prompt.tokens().to_vec(),
-            Some(prompt),
-            max_new_tokens,
-            sampling,
-            Some(context),
-            None,
-        )?;
-        request.checkpoint = checkpoint;
+        let mut request = self.request(prompt, prepared, max_new_tokens, sampling, Some(context), None)?;
+        request.checkpoint = checkpoint.filter(|_| self.host_mode());
         let id = request.id;
         self.enqueue(request)?;
         Ok((id, context))
@@ -879,46 +886,30 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         );
         let state = &self.decoder.lanes[lane];
         // Without an appended token there are no logits for a new sampling stream.
-        let (consumed, prepared, prepared_prefix, rewind) =
-            if prompt.len() > state.tokens.len() && prompt.starts_with(&state.tokens) {
-                let prepared = state.prepared.clone();
-                let prefix = prepared
-                    .as_ref()
-                    .map(|prompt| state.prepared_prefix.unwrap_or(prompt.tokens().len()));
-                (state.tokens.len(), prepared, prefix, false)
-            } else if let Some(saved) = state
-                .checkpoint
-                .as_ref()
-                .filter(|saved| prompt.len() > saved.tokens.len() && prompt.starts_with(&saved.tokens))
-            {
-                (
-                    saved.tokens.len(),
-                    Some(saved.prepared.clone()),
-                    Some(saved.prepared_prefix),
-                    true,
-                )
-            } else {
-                return Ok(ResumeContext::Incompatible);
-            };
-        if let Some(prepared) = &prepared {
-            Self::validate_checkpoint(prepared, prompt.len(), checkpoint)?;
-            prepared.validate_supplied_tail(&prompt[consumed..])?;
+        let matches = |end| prompt.len() > end && prompt.starts_with(&state.tokens[..end]);
+        let (consumed, rewind) = if matches(state.tokens.len()) {
+            (state.tokens.len(), false)
+        } else if let Some(saved) = &state.checkpoint
+            && matches(saved.manifest().end())
+        {
+            (saved.manifest().end(), true)
         } else {
-            ensure!(
-                checkpoint.is_none(),
-                "stable prepared checkpoints require a prepared context"
-            );
+            return Ok(ResumeContext::Incompatible);
+        };
+        Self::validate_checkpoint(state.prepared.as_ref(), prompt.len(), checkpoint)?;
+        if let Some(prepared) = &state.prepared {
+            prepared.validate_supplied_tail(&prompt[consumed..])?;
         }
         let mut request = self.request(
             prompt,
-            prepared,
+            state.prepared.clone(),
             max_new_tokens,
             sampling,
             Some(context),
-            prepared_prefix,
+            state.prepared_prefix_at(consumed),
         )?;
         request.consumed = consumed;
-        request.checkpoint = checkpoint.filter(|&boundary| boundary >= consumed);
+        request.checkpoint = checkpoint.filter(|&boundary| boundary >= consumed && self.host_mode());
         let id = request.id;
         // Immediate resume must not bypass older queued work. A caller holding
         // complete input can submit it through the same FIFO queue instead.
@@ -965,7 +956,7 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         Ok(ResumeContext::Submitted(id))
     }
     fn validate_checkpoint(
-        prepared: &crate::PreparedPrompt,
+        prepared: Option<&crate::PreparedPrompt>,
         prompt_tokens: usize,
         checkpoint: Option<usize>,
     ) -> Result<()> {
@@ -974,7 +965,9 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
                 prefix > 0 && prefix <= prompt_tokens,
                 "retained checkpoint prefix is out of range"
             );
-            prepared.validate_checkpoint_prefix(prefix)?;
+            if let Some(prepared) = prepared {
+                prepared.validate_checkpoint_prefix(prefix)?;
+            }
         }
         Ok(())
     }
@@ -997,9 +990,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         prepared: Option<crate::PreparedPrompt>,
         max_new_tokens: u32,
         sampling: Sampling,
-        context: Option<GenerationContextId>,
     ) -> Result<RequestId> {
-        let request = self.request(prompt, prepared, max_new_tokens, sampling, context, None)?;
+        let request = self.request(prompt, prepared, max_new_tokens, sampling, None, None)?;
         let id = request.id;
         let prompt_tokens = request.prompt.len();
         self.enqueue(request)?;
@@ -2195,6 +2187,122 @@ mod tests {
     }
 
     #[clumsy_compute_macros::test]
+    async fn text_checkpoint_survives_live_prefill_and_rolls_forward_with_exact_state() -> Result<()> {
+        let model = CheckpointModel::default();
+        let config = context_config(1);
+        let chunk = NonZeroUsize::new(2).unwrap();
+        let sampling = Sampling::default();
+        let first = [1, 2, 3, 4, 5].map(U24::new);
+        let mut source = ContinuousBatcher::new(&model, config, chunk).await?;
+        for invalid in [0, first.len() + 1] {
+            assert!(
+                source
+                    .submit_retained_with_checkpoint(first.to_vec(), invalid, 2, sampling)
+                    .is_err()
+            );
+        }
+        let (id, _) = source.submit_retained_with_checkpoint(first.to_vec(), 3, 2, sampling)?;
+        assert_eq!(source.step().await?.processed_tokens, 2);
+        let pending = source.export_request(id, 0, &()).await?;
+        drop(source);
+        let mut batcher = ContinuousBatcher::new(&model, config, chunk).await?;
+        let (_, context) = batcher.import_request(&pending).await?;
+        let context = context.unwrap();
+        drop(pending);
+        finish_checkpoint_turn(&mut batcher).await?;
+        let mut reference = ContinuousBatcher::new(&model, config, chunk).await?;
+        let mut edited = first;
+        edited[2] = U24::new(6);
+        assert_eq!(
+            batcher.resume_context(context, edited.to_vec(), 2, sampling)?,
+            ResumeContext::Incompatible
+        );
+
+        for (prompt, cached) in [(&[1, 2, 3, 6, 5, 4][..], 3), (&[1, 2, 3, 6, 5, 1, 2], 5)] {
+            let prompt = prompt.iter().copied().map(U24::new).collect::<Vec<_>>();
+            let ResumeContext::Submitted(id) =
+                batcher.resume_context_with_checkpoint(context, prompt.clone(), prompt.len() - 1, 2, sampling)?
+            else {
+                panic!("expected an exact text checkpoint");
+            };
+            let (actual, admissions, processed) = finish_checkpoint_turn(&mut batcher).await?;
+            reference.submit_retained(prompt.clone(), 2, sampling)?;
+            assert_eq!(actual, finish_checkpoint_turn(&mut reference).await?.0);
+            assert_eq!(
+                checkpoint_state(&batcher, 0).await?,
+                checkpoint_state(&reference, 0).await?
+            );
+            assert_eq!(admissions, [(id, cached)]);
+            assert_eq!(processed, prompt.len() - cached as usize + 1);
+        }
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
+    async fn text_checkpoint_yields_to_complete_export_under_pressure() -> Result<()> {
+        let model = CheckpointModel::default();
+        let sampling = Sampling::default();
+        let prompt = [1, 2, 3, 4].map(U24::new);
+        // Two window positions and the recurrent pair fit once, not twice.
+        for budget in [0, 136] {
+            let config = DecoderConfig {
+                max_host_bytes: crate::decoder::CacheBudget::Bytes(budget),
+                ..context_config(1)
+            };
+            let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
+            let (_, context) = batcher.submit_retained_with_checkpoint(prompt.to_vec(), 2, 1, sampling)?;
+            finish_checkpoint_turn(&mut batcher).await?;
+            assert_eq!(batcher.decoder().info(0)?.host_bytes, budget);
+            if budget != 0 {
+                let checkpoint = batcher.export_context(context).await?.unwrap();
+                assert_eq!(checkpoint.tokens(), prompt);
+                assert_eq!(checkpoint.host_bytes(), budget);
+            }
+            let changed = [1, 2, 5].map(U24::new).to_vec();
+            assert_eq!(
+                batcher.resume_context(context, changed, 1, sampling)?,
+                ResumeContext::Incompatible
+            );
+            let full = prompt.into_iter().chain([U24::new(5)]).collect();
+            assert!(matches!(
+                batcher.resume_context(context, full, 1, sampling)?,
+                ResumeContext::Submitted(_)
+            ));
+            assert_eq!(finish_checkpoint_turn(&mut batcher).await?.2, 1);
+        }
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
+    async fn text_checkpoint_keeps_complete_disk_restart_eligible() -> Result<()> {
+        use crate::decoder::{
+            BackingStore,
+            CacheMode,
+            HostBackupPolicy,
+            disk::tests::Fixture,
+        };
+        let directory = Fixture::new("text-anchor");
+        let model = CheckpointModel::default();
+        let config = DecoderConfig {
+            cache_mode: CacheMode::Disk,
+            host_backup_policy: HostBackupPolicy::Pressure,
+            ..context_config(1)
+        };
+        let tokens = [1, 2, 3, 4, 5].map(U24::new);
+        {
+            let mut batcher = ContinuousBatcher::new(&model, config, NonZeroUsize::new(8).unwrap()).await?;
+            batcher.set_backing_store(BackingStore::disk(directory.config(8192)).await?)?;
+            let (_, context) = batcher.submit_retained_with_checkpoint(tokens.to_vec(), 3, 1, Sampling::default())?;
+            finish_checkpoint_turn(&mut batcher).await?;
+            batcher.export_context(context).await?.unwrap();
+        }
+        let reopened = BackingStore::disk(directory.config(8192)).await?;
+        assert_eq!(reopened.lookup_disk(&tokens).unwrap().manifest().end(), tokens.len());
+        assert_eq!(reopened.lookup_disk(&tokens[..4]).unwrap().manifest().end(), 3);
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
     async fn detached_text_checkpoint_survives_owner_destruction_and_resumes_full_state() -> Result<()> {
         let config = DecoderConfig {
             max_seq_len: 32,
@@ -2347,10 +2455,6 @@ mod tests {
                 .same_prompt(&initial)
         );
         assert_eq!(
-            batcher.decoder.lanes[0].checkpoint.as_ref().unwrap().tokens,
-            rendered[..6]
-        );
-        assert_eq!(
             batcher.decoder().usage().host_bytes,
             136,
             "replacement must fit without two anchors"
@@ -2381,7 +2485,7 @@ mod tests {
             [(last, completed.len() as u32)]
         );
         assert_eq!(
-            batcher.decoder.lanes[0].checkpoint.as_ref().unwrap().tokens.len(),
+            batcher.decoder.lanes[0].checkpoint.as_ref().unwrap().manifest().end(),
             final_boundary
         );
         assert!(batcher.cancel(last));

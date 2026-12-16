@@ -930,7 +930,7 @@ impl Service {
             image: None,
             context_reserve: reserve,
         });
-        let input = reasoning::prepare(self, operation.meta.reasoning.as_ref(), requested, 0, |state| {
+        let mut input = reasoning::prepare(self, operation.meta.reasoning.as_ref(), requested, 0, |state| {
             if let Some(prompt) = initial.take() {
                 return Ok(prompt);
             }
@@ -952,6 +952,28 @@ impl Service {
                 error
             }
         })?;
+        // Only the final history and thinking mode count. Some templates
+        // rewrite the tail, and tokenization can merge across a string prefix.
+        if self.cache_mode != clumsy_transformer::decoder::CacheMode::Resident {
+            let state = operation
+                .meta
+                .reasoning
+                .as_ref()
+                .filter(|_| input.reasoning.as_ref().is_some_and(|plan| plan.enabled));
+            let messages = session.messages(&turn.input);
+            let ready = self.ready()?;
+            input.stable_prefix_tokens = ready
+                .tokenizer
+                .render_structured_prefix(
+                    &tools::plain_messages(&messages)?,
+                    reasoning::options(state),
+                    session.date,
+                )
+                .ok()
+                .and_then(|text| ready.tokenizer.encode(&text).ok())
+                .filter(|tokens| !tokens.is_empty() && input.prompt.starts_with(tokens))
+                .map(|tokens| tokens.len());
+        }
         let input_tokens = input.prompt.len();
         operation.emit(Event::Phase("generating".into()))?;
         let result = self.generate_input(operation, input, false).await?;

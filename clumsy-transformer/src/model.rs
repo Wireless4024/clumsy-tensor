@@ -1110,6 +1110,18 @@ impl AutoGenerator {
     ) -> Result<(RequestId, GenerationContextId)> {
         self.inner.submit_retained(prompt, max_new_tokens, sampling)
     }
+    /// Retain text and optionally save an exact numerical checkpoint before
+    /// the template's generation suffix. See [`Self::resume_context_with_checkpoint`].
+    pub fn submit_retained_with_checkpoint(
+        &mut self,
+        prompt: Vec<U24>,
+        stable_prefix_tokens: usize,
+        max_new_tokens: u32,
+        sampling: Sampling,
+    ) -> Result<(RequestId, GenerationContextId)> {
+        self.inner
+            .submit_retained_with_checkpoint(prompt, stable_prefix_tokens, max_new_tokens, sampling)
+    }
     /// Predict total owned host snapshot tensor payload after export, without copying.
     pub fn export_context_host_bytes(&self, context: GenerationContextId) -> Result<Option<u64>> {
         self.inner.export_context_host_bytes(context)

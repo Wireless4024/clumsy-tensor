@@ -304,7 +304,10 @@ async fn unhelpful_handover_still_allows_a_shorter_nonthinking_prompt() -> Resul
 
 #[clumsy_compute_macros::test]
 async fn reserve_disabled_session_streams_and_saves_an_ordinary_answer() -> Result<()> {
-    let (service, mut receiver) = thinking_service(8192)?;
+    let (mut service, mut receiver) = thinking_service(8192)?;
+    Rc::get_mut(&mut service).unwrap().cache_mode = clumsy_transformer::decoder::CacheMode::Host;
+    let template = "{% if enable_thinking %}thinking {% endif %}".to_owned() + &thinking_template();
+    service.ready.borrow_mut().as_mut().unwrap().tokenizer = tool_tokenizer(&template, None)?;
     let tokenizer = service.ready()?.tokenizer;
     let id = service.create_session(SessionSettings {
         auto_compact: false,
@@ -325,6 +328,8 @@ async fn reserve_disabled_session_streams_and_saves_an_ordinary_answer() -> Resu
     let job = generate(next(&mut receiver).await);
     assert!(!job.reasoning.as_ref().unwrap().enabled);
     assert!(!tokenizer.decode(&job.prompt)?.trim_end().ends_with("<think>"));
+    let prefix = job.stable_prefix_tokens.unwrap();
+    assert_eq!(job.prompt[prefix..], tokenizer.encode("<|im_start|>assistant\n")?);
     answer_text(job, &tokenizer, "plain answer", FinishReason::Eos).await;
     let listener = clumsy_runtime::net::TcpListener::bind("127.0.0.1:0").await?;
     let _client = clumsy_runtime::net::TcpStream::connect(listener.local_addr()?).await?;

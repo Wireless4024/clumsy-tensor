@@ -1514,7 +1514,7 @@ async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> 
         Ok((tokens, cached))
     }
     let device = Device::from_env()?;
-    let formats = [KvFormat::Bf16, KvFormat::Q8_0];
+    let formats = [KvFormat::Bf16, KvFormat::Q8_0, KvFormat::TurboQuant { k: 6, v: 4 }];
     for format in formats.into_iter().filter(|format| format.is_compiled()) {
         let options = ModelLoadOptions {
             lanes: Some(DecoderConfig {
@@ -1545,7 +1545,7 @@ async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> 
                 .load(device.clone())
                 .await?
                 .into_generator(NonZeroUsize::new(2).unwrap())?;
-            let (_, context) = source.submit_retained(prompt, 4, Sampling::default())?;
+            let (_, context) = source.submit_retained_with_checkpoint(prompt, 3, 4, Sampling::default())?;
             assert_eq!(finish(&mut source).await?.0, reference_first);
             source.export_context(context).await?.unwrap()
         };
@@ -1582,6 +1582,20 @@ async fn detached_qwen_text_checkpoint_reloads_bf16_and_q8_recurrent_state() -> 
         let expected = finish(&mut reference).await?;
         assert_eq!(actual, expected, "{format}");
         assert_eq!(actual.1, vec![checkpoint.tokens().len() as u32]);
+
+        // A rewritten assistant suffix needs the earlier recurrence as well as KV.
+        restored.release_context(context);
+        reference.release_context(reference_context);
+        let context = restored.import_context(&checkpoint).await?;
+        let rewritten = [1, 4, 7, 6, 11].map(U24::new).to_vec();
+        assert!(matches!(
+            restored.resume_context_with_checkpoint(context, rewritten.clone(), 4, 4, Sampling::default())?,
+            ResumeContext::Submitted(_)
+        ));
+        reference.submit(rewritten, 4)?;
+        let (actual, cached) = finish(&mut restored).await?;
+        assert_eq!(actual, finish(&mut reference).await?.0, "{format}");
+        assert_eq!(cached, [3]);
     }
     Ok(())
 }

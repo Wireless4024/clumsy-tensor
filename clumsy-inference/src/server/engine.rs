@@ -1,4 +1,8 @@
 use super::*;
+use clumsy_transformer::decoder::{
+    GenerationContextId,
+    ResumeContext,
+};
 use std::{
     future::poll_fn,
     pin::Pin,
@@ -171,6 +175,7 @@ pub(super) struct Prepared {
 }
 pub(super) struct GenerationInput {
     pub prompt: Vec<U24>,
+    pub stable_prefix_tokens: Option<usize>,
     pub image: Option<media::ImageRequest>,
     pub limit: u32,
     pub reasoning: Option<reasoning::Plan>,
@@ -328,6 +333,7 @@ pub(super) struct Job {
     meta: Rc<ResponseMeta>,
     reasoning: Option<reasoning::Plan>,
     prompt: Vec<U24>,
+    stable_prefix_tokens: Option<usize>,
     image: Option<Box<media::ImageRequest>>,
     image_result: Rc<RefCell<Option<media::ImageState>>>,
     vision_passes: Rc<Cell<u32>>,
@@ -602,6 +608,7 @@ impl Service {
             operation,
             GenerationInput {
                 prompt,
+                stable_prefix_tokens: None,
                 image: None,
                 limit,
                 reasoning: None,
@@ -631,6 +638,7 @@ impl Service {
         let ready = self.ready()?;
         let GenerationInput {
             prompt,
+            stable_prefix_tokens,
             image,
             limit,
             reasoning: plan,
@@ -662,6 +670,7 @@ impl Service {
             meta: operation.meta.clone(),
             reasoning: plan.clone(),
             prompt,
+            stable_prefix_tokens,
             image: image.map(Box::new),
             image_result: operation.image.clone(),
             vision_passes: operation.vision_passes.clone(),
@@ -789,13 +798,33 @@ fn resume_or_queue(error: anyhow::Error) -> Result<clumsy_transformer::decoder::
         Err(error)
     }
 }
+fn resume_retained(
+    generator: &mut AutoGenerator,
+    previous: Option<GenerationContextId>,
+    prompt: &[U24],
+    stable_prefix_tokens: Option<usize>,
+    limit: u32,
+    sampling: Sampling,
+) -> Result<Option<(RequestId, GenerationContextId)>> {
+    let Some(context) = previous else {
+        return Ok(None);
+    };
+    let resumed = match stable_prefix_tokens {
+        Some(prefix) => generator.resume_context_with_checkpoint(context, prompt.to_vec(), prefix, limit, sampling),
+        None => generator.resume_context(context, prompt.to_vec(), limit, sampling),
+    }
+    .or_else(resume_or_queue)?;
+    Ok(match resumed {
+        ResumeContext::Submitted(id) => Some((id, context)),
+        ResumeContext::Missing | ResumeContext::Incompatible => None,
+    })
+}
 async fn submit_image(
     generator: &mut AutoGenerator,
     job: &mut Job,
     image: media::ImageRequest,
     sampling: Sampling,
 ) -> Result<RequestId, ApiError> {
-    use clumsy_transformer::decoder::ResumeContext;
     let owner = generator
         .image_input()
         .ok_or_else(|| ApiError::invalid("input", "image input is not loaded"))?;
@@ -828,30 +857,19 @@ async fn submit_image(
             .map_err(ApiError::generation);
     }
     let previous_context = image.previous.as_ref().map(|previous| previous.context);
-    let resumed = if let Some(previous) = image.previous {
-        let resumed = match image.stable_prefix_tokens {
-            Some(prefix) => generator.resume_context_with_checkpoint(
-                previous.context,
-                prepared.tokens().to_vec(),
-                prefix,
-                job.limit,
-                sampling,
-            ),
-            None => generator.resume_context(previous.context, prepared.tokens().to_vec(), job.limit, sampling),
-        }
-        .or_else(resume_or_queue)
-        .map_err(ApiError::generation)?;
-        match resumed {
-            ResumeContext::Submitted(id) => Some((id, previous.context)),
-            ResumeContext::Missing | ResumeContext::Incompatible => None,
-        }
-    } else {
-        None
-    };
+    let resumed = resume_retained(
+        generator,
+        previous_context,
+        prepared.tokens(),
+        job.stable_prefix_tokens,
+        job.limit,
+        sampling,
+    )
+    .map_err(ApiError::generation)?;
     let (id, context) = match resumed {
         Some(value) => value,
         None => {
-            let submitted = match image.stable_prefix_tokens {
+            let submitted = match job.stable_prefix_tokens {
                 Some(prefix) => {
                     generator.submit_retained_prepared_with_checkpoint(prepared, prefix, job.limit, sampling)
                 }
@@ -990,16 +1008,25 @@ async fn admit(
             } else {
                 job.span
                     .in_scope(|| {
-                        if let Some(context) = service.text_context.get()
-                            && let clumsy_transformer::decoder::ResumeContext::Submitted(id) = generator
-                                .resume_context(context, job.prompt.clone(), job.limit, sampling)
-                                .or_else(resume_or_queue)?
-                        {
+                        let previous = service.text_context.get();
+                        if let Some((id, _)) = resume_retained(
+                            generator,
+                            previous,
+                            &job.prompt,
+                            job.stable_prefix_tokens,
+                            job.limit,
+                            sampling,
+                        )? {
                             return Ok(id);
                         }
-                        let (id, context) =
-                            generator.submit_retained(std::mem::take(&mut job.prompt), job.limit, sampling)?;
-                        if let Some(previous) = service.text_context.get() {
+                        let prompt = std::mem::take(&mut job.prompt);
+                        let (id, context) = match job.stable_prefix_tokens {
+                            Some(prefix) => {
+                                generator.submit_retained_with_checkpoint(prompt, prefix, job.limit, sampling)
+                            }
+                            None => generator.submit_retained(prompt, job.limit, sampling),
+                        }?;
+                        if let Some(previous) = previous {
                             generator.release_context(previous);
                         }
                         service.text_context.set(Some(context));
