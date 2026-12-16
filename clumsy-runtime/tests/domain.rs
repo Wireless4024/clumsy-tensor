@@ -7,6 +7,7 @@ use clumsy_runtime::{
     Runtime,
     fork_rayon,
     fork_rayon_on,
+    pages::PagePolicy,
     run_blocking,
     spawn,
     spawn_rayon,
@@ -336,9 +337,87 @@ fn a_runtime_refuses_cpus_and_workers_it_cannot_have() {
     invalid(builder().cpus(core.clone()).pool_workers(0));
     invalid(builder().cpus(core.clone()).pool_workers(core.len() + 1));
     invalid(builder().pool_workers(1));
+    invalid(builder().memory_policy(PagePolicy::Bind));
     invalid(builder().cpus(core.clone()).event_loop_cpu(beyond));
     // Every refusal gave the core back.
     drop(managed(core));
+}
+
+#[test]
+fn a_domain_names_its_memory_nodes_and_the_policy_it_asks_of_them() {
+    let _turn = turn();
+    let topology = Topology::snapshot();
+    let core = cores(0, 1);
+    let local = topology.memory_nodes_over(&core);
+    let plain = managed(core.clone());
+    let domain = plain.domain().unwrap().clone();
+    assert_eq!(
+        (domain.memory_policy(), domain.memory_nodes()),
+        (PagePolicy::FirstTouch, &*local)
+    );
+    drop(plain);
+    let may_place = !local.is_empty()
+        && topology
+            .allowed_memory_nodes
+            .as_ref()
+            .is_none_or(|allowed| local.iter().all(|node| allowed.contains(node)));
+    for policy in [PagePolicy::Prefer, PagePolicy::Bind] {
+        let built = builder().cpus(core.clone()).memory_policy(policy).build();
+        if !may_place {
+            // Nodes it cannot name, or may not use: refused when it is made.
+            assert!(built.is_err());
+            continue;
+        }
+        let runtime = built.unwrap();
+        let placed = runtime.domain().unwrap();
+        assert_eq!((placed.memory_policy(), placed.memory_nodes()), (policy, &*local));
+        // Every domain is another one, by a number that is never reused.
+        assert!(placed.serial() > domain.serial());
+    }
+}
+
+#[test]
+fn a_selector_names_the_domain_its_work_runs_in() {
+    let _turn = turn();
+    // No runtime, no scope: ambient Rayon, which is no domain.
+    assert_eq!(PoolSelector::Inherit.domain(), None);
+    let mut home = managed(cores(0, 1));
+    let here = home.domain().unwrap().clone();
+    let other = (!cores(1, 1).is_empty()).then(|| managed(cores(1, 1)));
+    let there = other.as_ref().map(|other| other.domain().unwrap().clone());
+    assert_eq!(PoolSelector::Bound(here.clone()).domain(), Some(here.clone()));
+    assert_eq!(
+        PoolSelector::Bound(here.clone()).sync_scope(|| PoolSelector::Inherit.domain()),
+        Some(here.clone())
+    );
+    home.block_on(async {
+        assert_eq!(PoolSelector::Inherit.domain(), Some(here.clone()));
+        assert_eq!(PoolSelector::Inline.domain(), None);
+        assert_eq!(PoolSelector::Ambient.domain(), None);
+        // A scope takes the runtime's place, and a scope of `Inherit` gives it back.
+        for selector in [PoolSelector::Inline, PoolSelector::Ambient] {
+            assert_eq!(selector.scope(async { PoolSelector::Inherit.domain() }).await, None);
+        }
+        if let Some(there) = &there {
+            let bound = PoolSelector::Bound(there.clone());
+            let scoped = bound
+                .scope(async {
+                    let lifted = PoolSelector::Inherit
+                        .scope(async { PoolSelector::Inherit.domain() })
+                        .await;
+                    (PoolSelector::Inherit.domain(), lifted)
+                })
+                .await;
+            assert_eq!(scoped, (Some(there.clone()), Some(here.clone())));
+        }
+        // A worker answers for its own pool, whatever its task was sent from.
+        let on_worker = spawn_rayon(|| PoolSelector::Inherit.domain()).await.unwrap();
+        assert_eq!(on_worker, Some(here.clone()));
+    });
+    // An ended domain keeps its name while something holds it; its pool is gone.
+    drop(home);
+    assert_eq!(PoolSelector::Bound(here.clone()).domain(), Some(here.clone()));
+    assert!(!here.is_open());
 }
 
 #[test]

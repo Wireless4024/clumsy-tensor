@@ -17,7 +17,8 @@
 //! jobs use no file-worker slot, and outside a pool the runtime built they may
 //! outlive Clumsy shutdown. [`fork_rayon`] forks work into shares across that
 //! pool; dropping its handle waits for the shares that are running. A runtime
-//! given CPUs is a [`Domain`] with a pool of its own, pinned inside them.
+//! given CPUs is a [`Domain`] with a pool of its own, pinned inside them, and
+//! [`pages`] places and locates memory by the page for it.
 //!
 //! Files implement [`AsyncReadAt`] and [`AsyncWriteAt`] with absolute offsets.
 //! [`transfer()`] moves an exact byte region from memory or a retained file into
@@ -51,6 +52,7 @@ mod embedded;
 pub mod fs;
 pub mod io;
 pub mod net;
+pub mod pages;
 mod pool_selector;
 mod rayon_fork;
 mod rayon_task;

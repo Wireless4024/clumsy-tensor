@@ -96,6 +96,32 @@ impl PoolSelector {
         }
     }
 
+    /// The domain whose pool this selector sends work to from the calling
+    /// thread, by the same steps as the submission itself. `None` when the
+    /// work stays on the calling thread or goes to ambient Rayon, neither of
+    /// which is a domain.
+    ///
+    /// A block of memory allocated for the work belongs with that domain:
+    /// its workers write the block, and its [memory policy] places it.
+    ///
+    /// [memory policy]: Domain::memory_policy
+    pub fn domain(&self) -> Option<Domain> {
+        match self {
+            Self::Inline | Self::Ambient => None,
+            Self::Bound(domain) => Some(domain.clone()),
+            Self::Inherit => {
+                if rayon::current_thread_index().is_some() {
+                    return crate::domain::seat_domain();
+                }
+                match SCOPED.try_with(Clone::clone) {
+                    Some(Self::Inherit) | None => {}
+                    Some(scoped) => return scoped.domain(),
+                }
+                crate::driver::domain()
+            }
+        }
+    }
+
     /// Run `future` with this selector as what [`Self::Inherit`] finds at its
     /// second step. The scope covers the future's own polls and its drop. A
     /// task the future spawns is outside it and starts from its runtime's

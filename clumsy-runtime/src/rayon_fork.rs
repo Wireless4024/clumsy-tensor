@@ -359,7 +359,14 @@ mod tests {
         // The fork below is sent from this thread into a pool of one worker.
         let _turn = crate::domain::serial();
         let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
-        let domain = crate::Domain::adopt(crate::topology::Topology::snapshot(), pool, None, 1).unwrap();
+        let domain = crate::Domain::adopt(
+            crate::topology::Topology::snapshot(),
+            pool,
+            None,
+            1,
+            crate::pages::PagePolicy::FirstTouch,
+        )
+        .unwrap();
         let pool = PoolSelector::Bound(domain.clone());
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));

@@ -482,6 +482,20 @@ impl Topology {
         }
     }
 
+    /// The memory nodes local to any of `cpus`, in node order. Empty when
+    /// no node says which CPUs are local to it.
+    pub fn memory_nodes_over(&self, cpus: &CpuSet) -> Box<[u32]> {
+        self.memory_nodes
+            .iter()
+            .filter(|node| {
+                node.cpus
+                    .as_ref()
+                    .is_some_and(|local| !local.intersection(cpus).is_empty())
+            })
+            .map(|node| node.id)
+            .collect()
+    }
+
     /// Read the machine from a tree laid out as `/sys`, for `process`.
     ///
     /// A part the tree does not hold, or holds malformed, is left empty or

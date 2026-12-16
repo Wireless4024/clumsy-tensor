@@ -79,6 +79,13 @@ Reuse requires the exact byte count and the same execution owner. Matching GPU
 ordinals alone are insufficient. Shapes and dtypes can differ between successive
 users because every user initializes its own values before publication.
 
+A CPU block also has a home: the [execution domain](../runtime/index.md#where-a-domains-memory-goes)
+its work was selected to run in when it was acquired, or none. The block keeps
+the pages of its first use, which that domain's workers wrote or its memory
+policy placed, so an idle block serves requests of the same home only. One
+pool shared by work in two domains therefore counts a miss where sizes alone
+would have matched.
+
 The budget covers **idle payload**, not live tensors or total memory.
 `TensorPool::new` starts empty and reserves no payload up front. Larger requests
 can still allocate; over-budget backing is freed when returned. A hit does not

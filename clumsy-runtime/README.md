@@ -56,6 +56,7 @@ cannot take it. Another executor alone does not install the Clumsy driver.
 | Submit to a separate CPU compute pool | [`spawn_rayon`, `spawn_rayon_on`](src/rayon_task.rs) |
 | Fork work into shares across that pool and join it locally | [`fork_rayon`, `fork_rayon_on`](src/rayon_fork.rs) |
 | Give a runtime its own CPUs and pool, or name a pool for a submission | [`RuntimeBuilder::cpus`](src/blocking.rs), [`PoolSelector`](src/pool_selector.rs) |
+| Keep a domain's memory on its own memory nodes, or ask where pages are | [`RuntimeBuilder::memory_policy`](src/blocking.rs), [`pages`](src/pages.rs) |
 | Wait for timers or time out a future | [time APIs](src/time.rs) |
 | Retain native work through cancellation and runtime exit | [`Teardown`, `register_teardown`](src/teardown.rs) |
 
@@ -108,7 +109,8 @@ for ordered, bounded record preparation.
 
 A runtime built with [`RuntimeBuilder::cpus`](src/blocking.rs) is a domain: it
 owns a pool pinned inside those CPUs, and work submitted on its thread runs
-there. See [Domains and pool selection](../docs/src/runtime/index.md#domains-and-pool-selection).
+there. Its memory policy can keep large blocks on the memory nodes of those
+CPUs. See [Domains and pool selection](../docs/src/runtime/index.md#domains-and-pool-selection).
 [`Topology::snapshot`](src/topology.rs) reports the machine's CPUs, caches and
 memory nodes beside the CPUs, memory nodes and quota this process may use, as
 plain data. See

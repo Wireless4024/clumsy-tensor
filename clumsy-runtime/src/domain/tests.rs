@@ -1,5 +1,8 @@
 use super::*;
-use crate::topology::CpuQuota;
+use crate::topology::{
+    CpuQuota,
+    MemoryNode,
+};
 
 fn set(list: &str) -> CpuSet {
     CpuSet::from_list(list).unwrap()
@@ -23,6 +26,21 @@ fn machine(cores: usize, per_cache: usize) -> Topology {
             .collect(),
         ..Topology::default()
     }
+}
+
+/// `machine`, with one memory node for each list of local CPUs.
+fn with_memory_nodes(mut machine: Topology, local: &[&str]) -> Topology {
+    machine.memory_nodes = local
+        .iter()
+        .zip(0..)
+        .map(|(cpus, id)| MemoryNode {
+            id,
+            cpus: Some(set(cpus)),
+            bytes: None,
+            distances: Box::default(),
+        })
+        .collect();
+    machine
 }
 
 fn masks(plan: &Plan) -> Vec<String> {
@@ -177,29 +195,67 @@ fn an_adopted_pool_is_a_domain_until_it_is_closed() {
     let _turn = serial();
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
     let topology = Topology::snapshot();
-    let domain = Domain::adopt(topology, pool.clone(), None, 1).unwrap();
+    let domain = Domain::adopt(topology, pool.clone(), None, 1, PagePolicy::FirstTouch).unwrap();
     assert!(domain.is_open() && domain.cpus().is_subset(&topology.allowed));
     // The worker count is the caller's: recorded, even where it does not fit.
     assert_eq!(domain.budget().pool_workers, 2);
     assert_eq!(domain.budget().fits(), domain.budget().capacity >= 4);
     assert!(Arc::ptr_eq(&domain.pool().unwrap(), &pool));
-    // Its workers know the pool's cache groups; this thread is no worker.
-    assert!(seat_groups().is_none());
+    // Its workers know the pool's cache groups and whose they are; this
+    // thread is no worker.
+    assert!(seat_groups().is_none() && seat_domain().is_none());
     assert!(
-        pool.broadcast(|_| seat_groups().is_some())
+        pool.broadcast(|_| seat_groups().is_some() && seat_domain().as_ref() == Some(&domain))
             .into_iter()
             .all(|seated| seated)
     );
     // The same cores cannot open a second domain.
-    let again = Domain::adopt(topology, pool.clone(), None, 1).unwrap_err();
+    let again = Domain::adopt(topology, pool.clone(), None, 1, PagePolicy::FirstTouch).unwrap_err();
     assert_eq!(again.kind(), io::ErrorKind::ResourceBusy);
     let name = domain.clone();
     domain.close();
     assert!(!name.is_open());
     assert_eq!(name.pool().err(), Some(RayonError::PoolGone));
-    // Closing left the caller's pool alone and gave the cores back.
+    // Closing left the caller's pool alone and gave the cores back. The
+    // next domain over it is another domain, and the workers are its.
     assert_eq!(pool.install(|| 7), 7);
-    Domain::adopt(topology, pool, None, 1).unwrap().close();
+    let next = Domain::adopt(topology, pool.clone(), None, 1, PagePolicy::FirstTouch).unwrap();
+    assert!(next != name && next.serial() != name.serial() && name.serial() != 0);
+    assert_eq!(pool.install(seat_domain), Some(next.clone()));
+    next.close();
+}
+
+#[test]
+fn a_placement_names_the_memory_nodes_local_to_the_domain() {
+    let machine = with_memory_nodes(machine(16, 8), &["0-7,16-23", "8-15,24-31"]);
+    let nodes = |cpus: &str, policy| memory_nodes(&machine, &set(cpus), policy);
+    assert_eq!(*nodes("1-3", PagePolicy::FirstTouch).unwrap(), [0]);
+    assert_eq!(*nodes("7-8", PagePolicy::FirstTouch).unwrap(), [0, 1]);
+    // Without a placement, a machine that names no nodes is fine as it is.
+    let silent = self::machine(16, 8);
+    assert!(
+        memory_nodes(&silent, &set("0-3"), PagePolicy::FirstTouch)
+            .unwrap()
+            .is_empty()
+    );
+    if !cfg!(target_os = "linux") {
+        assert_eq!(
+            nodes("1-3", PagePolicy::Bind).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        return;
+    }
+    assert_eq!(*nodes("24-31", PagePolicy::Bind).unwrap(), [1]);
+    assert_eq!(*nodes("0-31", PagePolicy::Prefer).unwrap(), [0, 1]);
+    // A placement has to name nodes, and nodes the process may use.
+    let unknown = memory_nodes(&silent, &set("0-3"), PagePolicy::Bind).unwrap_err();
+    assert_eq!(unknown.kind(), io::ErrorKind::Unsupported);
+    let mut confined = machine.clone();
+    confined.allowed_memory_nodes = Some([1].into());
+    assert_eq!(*memory_nodes(&confined, &set("8-15"), PagePolicy::Bind).unwrap(), [1]);
+    let outside = memory_nodes(&confined, &set("7-8"), PagePolicy::Bind).unwrap_err();
+    assert_eq!(outside.kind(), io::ErrorKind::InvalidInput);
+    assert!(outside.to_string().contains("memory node 0"), "{outside}");
 }
 
 #[test]
@@ -212,11 +268,13 @@ fn a_pool_whose_workers_may_leave_the_domain_is_refused() {
     // Unpinned workers may run on every CPU the process has, not only the first.
     let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
     let one = CpuSet::from_iter(topology.allowed.iter().take(1));
-    let outside = Domain::adopt(topology, pool.clone(), Some(one), 1).unwrap_err();
+    let outside = Domain::adopt(topology, pool.clone(), Some(one), 1, PagePolicy::FirstTouch).unwrap_err();
     assert_eq!(outside.kind(), io::ErrorKind::InvalidInput);
     assert!(outside.to_string().contains("pool worker"), "{outside}");
     // The refusal claimed nothing.
-    Domain::adopt(topology, pool, None, 1).unwrap().close();
+    Domain::adopt(topology, pool, None, 1, PagePolicy::FirstTouch)
+        .unwrap()
+        .close();
 }
 
 #[cfg(target_os = "linux")]
@@ -224,7 +282,15 @@ fn a_pool_whose_workers_may_leave_the_domain_is_refused() {
 fn a_built_pool_pins_each_worker_and_seats_it_in_one_cache_group() {
     let _turn = serial();
     let topology = Topology::snapshot();
-    let domain = Domain::build(topology, topology.allowed.clone(), None, 2, Duration::from_secs(60)).unwrap();
+    let domain = Domain::build(
+        topology,
+        topology.allowed.clone(),
+        None,
+        2,
+        Duration::from_secs(60),
+        PagePolicy::FirstTouch,
+    )
+    .unwrap();
     let pool = domain.pool().unwrap();
     assert_eq!(pool.current_num_threads(), domain.budget().pool_workers);
     let seen = pool.broadcast(|context| {
@@ -245,6 +311,11 @@ fn a_built_pool_pins_each_worker_and_seats_it_in_one_cache_group() {
         );
         assert_eq!(name.as_deref(), Some(format!("clumsy-pool-{index}").as_str()));
     }
+    assert!(
+        pool.broadcast(|_| seat_domain())
+            .into_iter()
+            .all(|seated| seated.as_ref() == Some(&domain))
+    );
     // Inside one core, so inside one cache: every worker knows its group for good.
     let homes = pool.broadcast(|_| (seat_groups().map(|groups| groups.count()), seat_home()));
     for (groups, home) in homes {

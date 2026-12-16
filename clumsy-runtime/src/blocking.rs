@@ -1,6 +1,7 @@
 use crate::{
     Domain,
     driver::Driver,
+    pages::PagePolicy,
     topology::{
         CpuSet,
         Topology,
@@ -176,6 +177,7 @@ pub struct RuntimeBuilder {
     adopted: Option<Arc<rayon::ThreadPool>>,
     pool_deadline: Duration,
     event_loop_cpu: Option<usize>,
+    memory_policy: PagePolicy,
 }
 impl Default for RuntimeBuilder {
     fn default() -> Self {
@@ -191,6 +193,7 @@ impl Default for RuntimeBuilder {
             adopted: None,
             pool_deadline: Duration::from_secs(60),
             event_loop_cpu: None,
+            memory_policy: PagePolicy::FirstTouch,
         }
     }
 }
@@ -288,6 +291,20 @@ impl RuntimeBuilder {
         self.event_loop_cpu = Some(cpu);
         self
     }
+    /// Where the domain asks the kernel to put the pages of its blocks:
+    /// first touch unless set. [`PagePolicy::Prefer`] and
+    /// [`PagePolicy::Bind`] name the memory nodes local to the domain's CPUs,
+    /// so they need [`Self::cpus`] or [`Self::adopt_pool`], a system that
+    /// says which nodes those are, and every one of them among the nodes the
+    /// process may allocate from. Linux only.
+    ///
+    /// The policy is what an allocator reads from [`Domain::memory_policy`]
+    /// for work [selected](crate::PoolSelector::domain) to run in the
+    /// domain; this crate places no block by itself.
+    pub fn memory_policy(mut self, policy: PagePolicy) -> Self {
+        self.memory_policy = policy;
+        self
+    }
     pub fn build(self) -> io::Result<Runtime> {
         if self.budget == 0 || self.entries == 0 || self.blocking_workers == 0 || self.blocking_capacity == 0 {
             return Err(io::Error::new(
@@ -300,16 +317,26 @@ impl RuntimeBuilder {
             (Some(_), _) if self.pool_workers.is_some() => {
                 return Err(invalid("an adopted pool has the workers it was built with"));
             }
-            (Some(pool), cpus) => Some(Domain::adopt(Topology::snapshot(), pool, cpus, self.blocking_workers)?),
+            (Some(pool), cpus) => Some(Domain::adopt(
+                Topology::snapshot(),
+                pool,
+                cpus,
+                self.blocking_workers,
+                self.memory_policy,
+            )?),
             (None, Some(cpus)) => Some(Domain::build(
                 Topology::snapshot(),
                 cpus,
                 self.pool_workers,
                 self.blocking_workers,
                 self.pool_deadline,
+                self.memory_policy,
             )?),
             (None, None) if self.pool_workers.is_some() => {
                 return Err(invalid("pool workers need the CPUs of a domain"));
+            }
+            (None, None) if self.memory_policy != PagePolicy::FirstTouch => {
+                return Err(invalid("a memory policy needs the CPUs of a domain"));
             }
             (None, None) => None,
         };

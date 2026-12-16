@@ -266,6 +266,7 @@ runtime.block_on(async {
 | `adopt_pool(pool)` | none | Use a pool you built. Every worker's mask must lie inside `cpus`; without `cpus` the domain is the CPUs the workers may run on. The runtime does not wait for it. |
 | `event_loop_cpu(cpu)` | not pinned | Hold the thread on one CPU while it is inside `block_on`. Rayon's global pool is built first, so it keeps the thread's own mask. |
 | `pool_shutdown_deadline(d)` | 60 seconds | How long a dropped runtime waits for the pool it built. |
+| `memory_policy(policy)` | `PagePolicy::FirstTouch` | Where the domain asks the kernel to put the pages of its blocks: see [where a domain's memory goes](#where-a-domains-memory-goes). |
 
 A built pool has one worker per core, pinned to the domain's CPUs of that core
 and checked there; the file workers and the events waiter stay on the domain's
@@ -302,6 +303,63 @@ Dropping a runtime ends its domain. It waits for the pool it built: for the
 work spawned into it and for the workers to return. A pool still working at
 the deadline ends the process, because its workers can touch memory the
 runtime's owner is about to free. Await or drop outstanding work first.
+
+### Where a domain's memory goes
+
+By default a domain asks nothing: a page lands on the memory node of the
+thread that first writes it, and blocks come from the global allocator, which
+hands out pages an earlier block has already placed. A pinned pool makes that
+come out well for forked outputs, and it is a habit, not a promise.
+
+`PagePolicy::Prefer` and `PagePolicy::Bind` name the memory nodes local to the
+domain's CPUs, which `runtime.domain().memory_nodes()` lists:
+
+```rust
+use clumsy_runtime::{Runtime, pages::{PagePolicy, residency}, topology::CpuSet};
+
+let mut runtime = Runtime::builder()
+    .cpus(CpuSet::from_list("8-15,24-31").expect("a CPU list"))
+    .memory_policy(PagePolicy::Bind)
+    .build()?;
+runtime.block_on(async {
+    let sum = lhs.add(&rhs).await?; // a million values: pages of its own
+    let values = sum.as_slice::<f32>()?;
+    // One entry per page, each among the domain's memory nodes.
+    let nodes = residency(values.as_ptr().cast(), size_of_val(&values[..]))?;
+    Ok(())
+})?;
+```
+
+| Policy | A CPU block of 128 KiB or more, allocated for work in the domain | When the domain's nodes are full |
+| --- | --- | --- |
+| `FirstTouch` | Global allocator; a page lands where its first writer runs | Nothing was asked |
+| `Prefer` | Pages of its own, on the domain's nodes whichever thread writes them | Another node takes the page |
+| `Bind` | Pages of its own, on the domain's nodes whichever thread writes them | The kernel reclaims memory, and failing that ends a process |
+
+- **Which domain.** Memory follows the pool: a block belongs to the domain
+  that `PoolSelector::Inherit.domain()` names where it is allocated. Work
+  bound to another domain takes that domain's memory. Inline work and ambient
+  Rayon belong to no domain and place nothing.
+- **Which blocks.** Tensor's CPU storage of 128 KiB or more. A smaller block
+  stays in the global allocator under every policy, because a page is the
+  least the kernel places and a mapping per small block costs a system call
+  and a page each. GPU memory is not a CPU domain's to place.
+- **When it is refused.** `Prefer` and `Bind` need `cpus` or `adopt_pool`,
+  Linux, a system that says which memory nodes are local to those CPUs, and
+  every such node among the ones the process may allocate from. The runtime
+  asks the kernel for one page under the policy while it is built, so a
+  sandbox that denies the call fails `build` and not a later allocation.
+- **What is recorded.** Three answers, kept apart. `CpuAllocation::owns_pages`
+  says whether a block is a mapping of its own.
+  `clumsy_runtime::pages::placement(address)` reads the policy the kernel
+  holds for it, which is what was asked. `pages::residency(address, bytes)`
+  reads the node each page is on, which is what happened. Without a policy
+  the kernel may still move a page to follow the threads that use it.
+
+[`TensorPool`](../tensors/pools.md#compatibility-and-retention) keeps an idle
+CPU block for the domain it was first used in. See the
+[pages module](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/pages.rs)
+for `Pages`, the page-owned block itself.
 
 ## Read the machine
 

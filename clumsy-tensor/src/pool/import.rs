@@ -27,7 +27,7 @@ impl TensorPool {
         let hit = {
             let state = self.0.borrow();
             state
-                .bucket(Key::new(bytes, device.as_ref()))
+                .bucket(Key::here(bytes, device.as_ref()))
                 .ok()
                 .is_some_and(|i| !state.free[i].free.is_empty())
         };

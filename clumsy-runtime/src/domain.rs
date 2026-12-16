@@ -12,6 +12,7 @@
 
 use crate::{
     cache_groups::CacheGroups,
+    pages::PagePolicy,
     rayon_task::RayonError,
     topology::{
         CpuSet,
@@ -27,6 +28,11 @@ use std::{
         Mutex,
         MutexGuard,
         PoisonError,
+        Weak,
+        atomic::{
+            AtomicU64,
+            Ordering,
+        },
     },
     thread::JoinHandle,
     time::Duration,
@@ -95,6 +101,57 @@ fn check_workers(workers: usize, capacity: usize) -> io::Result<()> {
             "{workers} pool workers are more than the {capacity} threads the domain can run at once"
         )));
     }
+    Ok(())
+}
+
+/// The memory nodes local to `cpus`, which a placement must be able to name:
+/// known, and all among the nodes the process may allocate from.
+fn memory_nodes(topology: &Topology, cpus: &CpuSet, policy: PagePolicy) -> io::Result<Box<[u32]>> {
+    let nodes = topology.memory_nodes_over(cpus);
+    if policy == PagePolicy::FirstTouch {
+        return Ok(nodes);
+    }
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "placing a domain's memory requires Linux",
+        ));
+    }
+    if nodes.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("the system does not say which memory nodes are local to CPUs {cpus}"),
+        ));
+    }
+    let refused = topology
+        .allowed_memory_nodes
+        .as_ref()
+        .and_then(|allowed| nodes.iter().find(|node| !allowed.contains(node)));
+    if let Some(node) = refused {
+        return Err(invalid(format!(
+            "memory node {node}, local to CPUs {cpus}, is not one this process may allocate from"
+        )));
+    }
+    Ok(nodes)
+}
+
+/// Ask the kernel for one page under the domain's policy, so that a system
+/// that refuses the policy says so when the domain is made and not at some
+/// later allocation. A sandbox can deny the call that a bare kernel takes.
+#[cfg(target_os = "linux")]
+fn check_placement(policy: PagePolicy, nodes: &[u32]) -> io::Result<()> {
+    crate::pages::Pages::map(1, 1, policy, nodes)
+        .map(drop)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("the system refuses memory policy {policy:?} on memory nodes {nodes:?}: {error}"),
+            )
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_placement(_: PagePolicy, _: &[u32]) -> io::Result<()> {
     Ok(())
 }
 
@@ -182,11 +239,12 @@ impl Plan {
     }
 }
 
-/// A pool worker's place: its pool's cache groups and its own, when all its
-/// CPUs are in one.
+/// A pool worker's place: its pool's cache groups, its own when all its CPUs
+/// are in one, and the domain it works for.
 struct Seat {
     groups: Arc<CacheGroups>,
     home: Option<u16>,
+    domain: Weak<Inner>,
 }
 
 thread_local! {
@@ -204,6 +262,13 @@ pub(crate) fn seat_groups() -> Option<Arc<CacheGroups>> {
 pub(crate) fn seat_home() -> Option<usize> {
     SEAT.with(|seat| seat.borrow().as_ref().and_then(|seat| seat.home))
         .map(usize::from)
+}
+
+/// The domain whose pool the calling thread works for, while anything still
+/// holds that domain.
+pub(crate) fn seat_domain() -> Option<Domain> {
+    SEAT.with(|seat| seat.borrow().as_ref().and_then(|seat| seat.domain.upgrade()))
+        .map(|inner| Domain { inner })
 }
 
 /// The cores of every open domain: each claims all CPUs of a core it touches.
@@ -303,9 +368,15 @@ struct Open {
     _claim: Claim,
 }
 
+/// The next domain's [`Domain::serial`].
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+
 struct Inner {
+    serial: u64,
     cpus: CpuSet,
     budget: ThreadBudget,
+    policy: PagePolicy,
+    memory_nodes: Box<[u32]>,
     /// `None` once the runtime that owns the domain has ended.
     open: Mutex<Option<Open>>,
     /// `None` for an adopted pool, which is its caller's to end.
@@ -336,8 +407,11 @@ impl Eq for Domain {}
 impl std::fmt::Debug for Domain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Domain")
+            .field("serial", &self.inner.serial)
             .field("cpus", &self.inner.cpus)
             .field("budget", &self.inner.budget)
+            .field("memory_policy", &self.inner.policy)
+            .field("memory_nodes", &self.inner.memory_nodes)
             .field("open", &self.is_open())
             .finish()
     }
@@ -352,6 +426,24 @@ impl Domain {
     /// The threads the domain's runtime runs and how many can run at once.
     pub fn budget(&self) -> ThreadBudget {
         self.inner.budget
+    }
+
+    /// A number no other domain of this process has or had, and never zero:
+    /// a key for what is kept per domain, which does not hold the domain.
+    pub fn serial(&self) -> u64 {
+        self.inner.serial
+    }
+
+    /// Where the domain asks the kernel to put the pages of its blocks.
+    pub fn memory_policy(&self) -> PagePolicy {
+        self.inner.policy
+    }
+
+    /// The memory nodes local to the domain's CPUs, in node order: the nodes
+    /// its [policy](Self::memory_policy) names. Empty when the system does
+    /// not say.
+    pub fn memory_nodes(&self) -> &[u32] {
+        &self.inner.memory_nodes
     }
 
     /// Whether the runtime that owns the domain is still there.
@@ -374,8 +466,11 @@ impl Domain {
         workers: Option<usize>,
         file_workers: usize,
         deadline: Duration,
+        policy: PagePolicy,
     ) -> io::Result<Self> {
         let plan = Plan::new(topology, &cpus, workers, file_workers)?;
+        let memory_nodes = memory_nodes(topology, &cpus, policy)?;
+        check_placement(policy, &memory_nodes)?;
         let claim = Claim::take(topology, &cpus)?;
         let (groups, homes) = CacheGroups::of_workers(topology, &plan.masks);
         let groups = Arc::new(groups);
@@ -390,6 +485,7 @@ impl Domain {
                 let seat = Seat {
                     groups: groups.clone(),
                     home: homes[index],
+                    domain: Weak::new(),
                 };
                 let mut builder = std::thread::Builder::new();
                 if let Some(name) = thread.name() {
@@ -441,14 +537,26 @@ impl Domain {
             return Err(wrong);
         }
         Ok(Self {
-            inner: Arc::new(Inner {
-                cpus,
-                budget: plan.budget,
-                open: Mutex::new(Some(Open {
-                    pool: Arc::new(pool),
-                    _claim: claim,
-                })),
-                built: Some(built),
+            inner: Arc::new_cyclic(|inner| {
+                pool.broadcast(|_| {
+                    SEAT.with(|slot| {
+                        if let Some(seat) = slot.borrow_mut().as_mut() {
+                            seat.domain = inner.clone();
+                        }
+                    });
+                });
+                Inner {
+                    serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                    cpus,
+                    budget: plan.budget,
+                    policy,
+                    memory_nodes,
+                    open: Mutex::new(Some(Open {
+                        pool: Arc::new(pool),
+                        _claim: claim,
+                    })),
+                    built: Some(built),
+                }
             }),
         })
     }
@@ -462,6 +570,7 @@ impl Domain {
         pool: Arc<rayon::ThreadPool>,
         cpus: Option<CpuSet>,
         file_workers: usize,
+        policy: PagePolicy,
     ) -> io::Result<Self> {
         let mut masks = vec![CpuSet::default(); pool.current_num_threads()];
         for (index, seen) in pool.broadcast(|context| (context.index(), CpuSet::of_current_thread())) {
@@ -486,27 +595,35 @@ impl Domain {
             )));
         }
         let capacity = capacity(topology, &cpus);
+        let memory_nodes = memory_nodes(topology, &cpus, policy)?;
+        check_placement(policy, &memory_nodes)?;
         let claim = Claim::take(topology, &cpus)?;
         let (groups, homes) = CacheGroups::of_workers(topology, &masks);
         let groups = Arc::new(groups);
-        pool.broadcast(|context| {
-            let seat = Seat {
-                groups: groups.clone(),
-                home: homes[context.index()],
-            };
-            SEAT.with(|slot| *slot.borrow_mut() = Some(seat));
-        });
         Ok(Self {
-            inner: Arc::new(Inner {
-                cpus,
-                budget: ThreadBudget {
-                    capacity,
-                    pool_workers: masks.len(),
-                    event_loop: 1,
-                    file_workers,
-                },
-                open: Mutex::new(Some(Open { pool, _claim: claim })),
-                built: None,
+            inner: Arc::new_cyclic(|inner| {
+                pool.broadcast(|context| {
+                    let seat = Seat {
+                        groups: groups.clone(),
+                        home: homes[context.index()],
+                        domain: inner.clone(),
+                    };
+                    SEAT.with(|slot| *slot.borrow_mut() = Some(seat));
+                });
+                Inner {
+                    serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                    cpus,
+                    budget: ThreadBudget {
+                        capacity,
+                        pool_workers: masks.len(),
+                        event_loop: 1,
+                        file_workers,
+                    },
+                    policy,
+                    memory_nodes,
+                    open: Mutex::new(Some(Open { pool, _claim: claim })),
+                    built: None,
+                }
             }),
         })
     }
