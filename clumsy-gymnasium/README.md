@@ -41,7 +41,9 @@ from a time-limit truncation. A learner decides how those endings affect its
 return targets. The detailed reset, cancellation, and channel contracts stay
 with the types above.
 
-`Simulation` can drive concrete environments serially or in Rayon. It exchanges
+`Simulation` can drive concrete environments serially or in Rayon:
+`SimulationConfig::execution` is a
+[`PoolSelector`](../docs/src/runtime/index.md#domains-and-pool-selection). It exchanges
 owned CPU observations and actions through bounded Kanal channels; model tensors
 stay with the learner. The same environment can be driven locally with `step`,
 [`Env::episode`, or `Env::rollout`](src/env.rs).

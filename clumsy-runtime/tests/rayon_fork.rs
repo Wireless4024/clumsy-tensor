@@ -1,5 +1,6 @@
 use clumsy_runtime::{
     Backend,
+    PoolSelector,
     RayonError,
     Runtime,
     fork_rayon,
@@ -13,6 +14,8 @@ use std::{
     sync::{
         Arc,
         Mutex,
+        MutexGuard,
+        PoisonError,
         atomic::{
             AtomicBool,
             AtomicUsize,
@@ -35,8 +38,31 @@ fn runtime() -> Runtime {
         .unwrap()
 }
 
-fn pool(threads: usize) -> rayon::ThreadPool {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
+/// A caller's pool as the domain of a runtime of its own, so a selector can
+/// name it. Open domains claim their cores for the whole process and an
+/// unpinned pool has every core, so the tests that hold one take turns.
+struct Pool {
+    on: PoolSelector,
+    pool: Arc<rayon::ThreadPool>,
+    _owner: Runtime,
+    _turn: MutexGuard<'static, ()>,
+}
+
+fn pool(threads: usize) -> Pool {
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap());
+    let owner = Runtime::builder()
+        .backend(Backend::Poll)
+        .adopt_pool(pool.clone())
+        .build()
+        .unwrap();
+    Pool {
+        on: PoolSelector::Bound(owner.domain().unwrap().clone()),
+        pool,
+        _owner: owner,
+        _turn: turn,
+    }
 }
 
 #[test]
@@ -48,7 +74,7 @@ fn every_share_runs_once_off_the_calling_thread() {
     let foreign = Arc::new(AtomicBool::new(true));
     let fork = {
         let (hits, foreign) = (hits.clone(), foreign.clone());
-        fork_rayon_on(&pool, 1000, 16, move |share, shares| {
+        fork_rayon_on(&pool.on, 1000, 16, move |share, shares| {
             assert_eq!(shares as usize, hits.len());
             foreign.fetch_and(thread::current().id() != owner, Ordering::SeqCst);
             hits[share as usize].fetch_add(1, Ordering::SeqCst);
@@ -65,7 +91,7 @@ fn work_below_two_grains_is_one_share() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let fork = {
         let seen = seen.clone();
-        fork_rayon_on(&pool, 31, 16, move |share, shares| {
+        fork_rayon_on(&pool.on, 31, 16, move |share, shares| {
             seen.lock().unwrap().push((share, shares))
         })
     };
@@ -99,7 +125,7 @@ fn local_futures_progress_while_a_fork_is_running() {
     let (release, waiting) = mpsc::channel();
     let waiting = Mutex::new(waiting);
     runtime().block_on(async {
-        let fork = fork_rayon_on(&pool, 8, 8, move |_, _| {
+        let fork = fork_rayon_on(&pool.on, 8, 8, move |_, _| {
             started.lock().unwrap().take().unwrap().send(()).unwrap();
             waiting.lock().unwrap().recv_timeout(WAIT).unwrap();
         });
@@ -120,7 +146,7 @@ fn dropping_a_queued_fork_returns_at_once_and_never_calls_the_body() {
     let pool = pool(1);
     let (occupied, observed) = mpsc::channel();
     let (release, waiting) = mpsc::channel::<()>();
-    pool.spawn(move || {
+    pool.pool.spawn(move || {
         occupied.send(()).unwrap();
         waiting.recv_timeout(WAIT).unwrap();
     });
@@ -128,7 +154,7 @@ fn dropping_a_queued_fork_returns_at_once_and_never_calls_the_body() {
     let calls = Arc::new(AtomicUsize::new(0));
     let fork = {
         let calls = calls.clone();
-        fork_rayon_on(&pool, 64, 1, move |_, _| {
+        fork_rayon_on(&pool.on, 64, 1, move |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
         })
     };
@@ -137,7 +163,7 @@ fn dropping_a_queued_fork_returns_at_once_and_never_calls_the_body() {
     release.send(()).unwrap();
     // A later job on the one worker runs after the cancelled fork was dequeued.
     let (done, finished) = mpsc::channel();
-    pool.spawn(move || done.send(()).unwrap());
+    pool.pool.spawn(move || done.send(()).unwrap());
     finished.recv_timeout(WAIT).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
@@ -148,7 +174,7 @@ fn a_panicking_share_is_reported_and_stops_unstarted_shares() {
     let calls = Arc::new(AtomicUsize::new(0));
     let fork = {
         let calls = calls.clone();
-        fork_rayon_on(&pool, 4, 1, move |_, _| {
+        fork_rayon_on(&pool.on, 4, 1, move |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             panic!("share failure");
         })
@@ -161,7 +187,7 @@ fn a_panicking_share_is_reported_and_stops_unstarted_shares() {
 fn a_fork_made_on_a_worker_has_run_before_it_returns() {
     let pool = pool(2);
     let total = Arc::new(AtomicUsize::new(0));
-    let fork = pool.install(|| {
+    let fork = pool.pool.install(|| {
         let observed = total.clone();
         let fork = fork_rayon(256, 16, move |_, shares| {
             assert_eq!(shares, 8);
@@ -174,7 +200,7 @@ fn a_fork_made_on_a_worker_has_run_before_it_returns() {
 }
 
 #[test]
-fn an_empty_domain_resolves_without_calling_the_body() {
+fn an_empty_length_resolves_without_calling_the_body() {
     let fork = fork_rayon(0, 8, |_, _| panic!("no share exists"));
     assert_eq!(runtime().block_on(fork), Ok(()));
 }

@@ -1,9 +1,17 @@
 //! Fork-join over the shares of one launch on Rayon, joined from the local executor.
 
 use crate::{
-    cache_domains::{
+    cache_groups::{
+        CacheGroups,
         Claims,
-        Domains,
+    },
+    domain::{
+        seat_groups,
+        seat_home,
+    },
+    pool_selector::{
+        PoolSelector,
+        Target,
     },
     rayon_task::RayonError,
 };
@@ -86,26 +94,38 @@ impl Shared {
         // end is published.
         let body = body;
         let panicked = AtomicBool::new(false);
-        // One share or one cache domain leaves nothing to choose: task `i` is
-        // share `i`. Otherwise a task claims a share of the domain its worker
-        // is in, so one cache's workers are offered the same part in every launch.
-        let claims = (shares > 1)
-            .then(Domains::ambient)
-            .filter(|domains| domains.count() > 1)
-            .map(|domains| (domains, Claims::new(domains, shares)));
-        (0..shares).into_par_iter().for_each(|task| {
-            if self.stop.load(Ordering::Relaxed) {
-                return;
-            }
-            // As many tasks as shares, and a task claims once.
-            let share = claims
-                .as_ref()
-                .map_or(task, |(domains, claims)| claims.take(domains.here()));
+        let call = |share| {
             if catch_unwind(AssertUnwindSafe(|| body(share, shares))).is_err() {
                 panicked.store(true, Ordering::Relaxed);
                 self.stop.store(true, Ordering::Relaxed);
             }
-        });
+        };
+        if shares <= 1 {
+            // Nothing to divide, and no reason to enter Rayon: an inline fork
+            // stays on the thread that made it.
+            (0..shares).for_each(call);
+        } else {
+            // This thread is a worker of the pool that runs the launch, so its
+            // seat names the pool's cache groups; ambient Rayon has one table.
+            let seated = seat_groups();
+            let groups = seated.as_deref().unwrap_or_else(|| CacheGroups::ambient());
+            // One cache group leaves nothing to choose: task `i` is share `i`.
+            // Otherwise a task claims a share of its worker's group, so one
+            // cache's workers are offered the same part in every launch.
+            let claims = (groups.count() > 1).then(|| Claims::new(groups, shares));
+            (0..shares).into_par_iter().for_each(|task| {
+                if self.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                // As many tasks as shares, and a task claims once. A pinned
+                // worker knows its group; any other asks where it runs.
+                call(
+                    claims
+                        .as_ref()
+                        .map_or(task, |claims| claims.take(seat_home().unwrap_or_else(|| groups.here()))),
+                );
+            });
+        }
         drop(body);
         drop(finish);
         let _ = sender.send(if panicked.into_inner() {
@@ -193,8 +213,9 @@ impl Drop for RayonFork {
 }
 
 /// Fork `len` units of work into shares and call `body(share, shares)` once
-/// for each share in the current Rayon pool, or its global pool when called
-/// outside Rayon.
+/// for each share in the pool [`PoolSelector::Inherit`] finds: the current
+/// Rayon pool on a worker, else a scoped selector's, else the entered
+/// runtime's domain, else Rayon's global pool.
 ///
 /// The fork chooses how many shares there are and tells every call which one
 /// it is; dividing the work is the body's side, so the same body serves any
@@ -204,76 +225,91 @@ impl Drop for RayonFork {
 /// No Clumsy file worker or admission slot is occupied, and workers do not
 /// inherit the caller's runtime or task-local context.
 ///
-/// On Linux the shares are handed out by cache domain: the CPUs that share a
-/// last-level cache own a run of consecutive shares in proportion to their
-/// number, and a worker takes a share of the domain it is running in while
-/// one is left, then one from the far end of another domain's run. A body
-/// that maps share `i` to the same part of its data in every launch is
-/// therefore run on that part by the same domain's workers: data that still
-/// sits in their cache, and pages first written from it, are met where they
-/// are. That is all it buys. A part larger than the cache, pages placed
-/// earlier by another thread or memory policy and borrowed shares gain
-/// nothing, and the fork does not choose which workers take part, so a launch
-/// with few shares keeps its places only as far as the same workers turn up.
+/// The shares are handed out by cache group: the workers that share a
+/// last-level cache own a run of consecutive shares, and a worker takes a
+/// share of its own group while one is left, then one from the far end of
+/// another group's run. A body that maps share `i` to the same part of its
+/// data in every launch is therefore run on that part by the same group's
+/// workers: data that still sits in their cache, and pages first written from
+/// it, are met where they are. That is all it buys. A part larger than the
+/// cache, pages placed earlier by another thread or memory policy and borrowed
+/// shares gain nothing, and the fork does not choose which workers take part,
+/// so a launch with few shares keeps its places only as far as the same
+/// workers turn up.
 ///
-/// No thread is pinned: a worker only asks where it runs. The runs follow the
-/// CPUs Rayon's workers may use, as the first worker to fork reports them, so
-/// a cache none of those CPUs is in owns no share, and one that only some are
-/// in owns shares for those. Elsewhere, and where the workers' CPUs share one
-/// such cache, call `i` simply gets share `i`.
+/// In a pool a runtime built for its domain every worker is pinned inside one
+/// cache group, so a worker's group is a fact and each group's run is in
+/// proportion to its workers. Elsewhere, on Linux, a worker asks where it is
+/// running, which the scheduler can change before the share's first write;
+/// the runs then follow the CPUs the workers may use, so a cache none of
+/// those CPUs is in owns no share. That table is one for the process, taken
+/// from the first such worker to fork; a pool with masks of its own gets its
+/// own table when a runtime adopts it. Where the workers share one such
+/// cache, and on other systems, call `i` simply gets share `i`.
 ///
-/// Called on a Rayon worker, the shares run before this returns and the
-/// calling worker takes part: a worker that awaited its own pool could wait for
-/// work only it can run. Global Rayon pool initialization can panic if its
-/// worker threads cannot be created, as with [`rayon::spawn`].
+/// Called on a worker of the pool it selects, the shares run before this
+/// returns and the calling worker takes part: a worker that awaited its own
+/// pool could wait for work only it can run. Global Rayon pool initialization
+/// can panic if its worker threads cannot be created, as with
+/// [`rayon::spawn`].
 ///
 /// See [`RayonFork`] for completion, cancellation and the drop barrier, and
-/// [`fork_rayon_on`] to select a caller-owned pool.
+/// [`fork_rayon_on`] to name the pool.
 pub fn fork_rayon<F>(len: usize, grain: usize, body: F) -> RayonFork
 where
     F: Fn(u32, u32) + Send + Sync + 'static,
 {
-    fork(None, len, grain, body)
+    fork_rayon_on(&PoolSelector::Inherit, len, grain, body)
 }
 
-/// Fork `len` units of work across a caller-owned Rayon pool.
+/// Fork `len` units of work across the pool `pool` selects.
 ///
 /// This has the same sharing, completion and drop contract as
-/// [`fork_rayon`]. The shares run before this returns only when it is called
-/// on a worker of `pool`; a worker of another pool submits like any other
-/// thread. The returned future does not borrow `pool`.
-pub fn fork_rayon_on<F>(pool: &rayon::ThreadPool, len: usize, grain: usize, body: F) -> RayonFork
+/// [`fork_rayon`]. [`PoolSelector::Inline`] calls `body(0, 1)` on the calling
+/// thread before this returns.
+///
+/// A fork that cannot run where it was sent calls nothing and resolves to
+/// the reason: [`RayonError::PoolGone`] for a domain whose runtime has ended,
+/// and [`RayonError::ForeignWorker`] when a worker of one pool forks into
+/// another, since the fork's drop would make that worker wait for the other
+/// pool. The returned future borrows nothing from `pool`.
+pub fn fork_rayon_on<F>(pool: &PoolSelector, len: usize, grain: usize, body: F) -> RayonFork
 where
     F: Fn(u32, u32) + Send + Sync + 'static,
 {
-    fork(Some(pool), len, grain, body)
-}
-
-fn fork<F>(pool: Option<&rayon::ThreadPool>, len: usize, grain: usize, body: F) -> RayonFork
-where
-    F: Fn(u32, u32) + Send + Sync + 'static,
-{
-    let (workers, on_worker) = match pool {
-        Some(pool) => (pool.current_num_threads(), pool.current_thread_index().is_some()),
-        None => (rayon::current_num_threads(), rayon::current_thread_index().is_some()),
-    };
-    let shares = share_count(len, grain, workers);
     let shared = Arc::new(Shared {
         state: Mutex::new(State::Queued),
         finished: Condvar::new(),
         stop: AtomicBool::new(false),
     });
     let (sender, receiver) = oneshot::channel();
-    let job = {
-        let shared = shared.clone();
-        move || shared.run(shares, body, sender)
-    };
-    if shares == 0 || on_worker {
-        job();
-    } else {
-        match pool {
-            Some(pool) => pool.spawn(job),
-            None => rayon::spawn(job),
+    let target = pool.target();
+    let submit = target
+        .as_ref()
+        .map_err(|error| *error)
+        .and_then(|target| Ok((target, target.awaited()?)));
+    match submit {
+        Ok((target, awaited)) => {
+            let shares = match target {
+                Target::Inline => u32::from(len != 0),
+                _ => share_count(len, grain, target.workers()),
+            };
+            let job = {
+                let shared = shared.clone();
+                move || shared.run(shares, body, sender)
+            };
+            // The calling thread runs the launch itself when there is nothing
+            // to run, or when it is the selected pool's worker already.
+            match (target, awaited) {
+                _ if shares == 0 => job(),
+                (Target::Pool(_), Some(pool)) => pool.spawn(job),
+                (Target::Current, _) if rayon::current_thread_index().is_none() => rayon::spawn(job),
+                _ => job(),
+            }
+        }
+        Err(error) => {
+            *shared.state() = State::Cancelled;
+            let _ = sender.send(Err(error));
         }
     }
     RayonFork { shared, receiver }
@@ -320,7 +356,11 @@ mod tests {
         };
         // A broken barrier fails an assertion below instead of hanging the test.
         let deadline = Instant::now() + Duration::from_secs(10);
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        // The fork below is sent from this thread into a pool of one worker.
+        let _turn = crate::domain::serial();
+        let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap());
+        let domain = crate::Domain::adopt(crate::topology::Topology::snapshot(), pool, None, 1).unwrap();
+        let pool = PoolSelector::Bound(domain.clone());
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let returned = Arc::new(AtomicBool::new(false));
@@ -357,5 +397,6 @@ mod tests {
         assert!(returned.load(Ordering::SeqCst));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         releaser.join().unwrap();
+        domain.close();
     }
 }

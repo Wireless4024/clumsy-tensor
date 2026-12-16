@@ -282,10 +282,14 @@ impl<F> MmapLineParser<F> {
         F: Clone + Send + FnMut(&str) -> Result<Option<T>>,
     {
         let partitions = self.partitions(parallelism)?;
-        let parsed = partitions
-            .into_par_iter()
-            .map(|parser| parser.collect::<Result<Vec<T>>>())
-            .collect::<Vec<_>>();
+        // The partitions are parsed where the caller's Rayon work goes, not
+        // in whichever pool Rayon would pick for a thread outside one.
+        let parsed = clumsy_runtime::PoolSelector::Inherit.install(|| {
+            partitions
+                .into_par_iter()
+                .map(|parser| parser.collect::<Result<Vec<T>>>())
+                .collect::<Vec<_>>()
+        })?;
         let rows = parsed.into_iter().collect::<Result<Vec<_>>>()?;
         output.extend(rows.into_iter().flatten());
         Ok(())

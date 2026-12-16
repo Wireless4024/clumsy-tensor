@@ -1,5 +1,6 @@
 use clumsy_runtime::{
     Backend,
+    PoolSelector,
     RayonError,
     Runtime,
     run_blocking,
@@ -18,6 +19,9 @@ use std::{
     rc::Rc,
     sync::{
         Arc,
+        Mutex,
+        MutexGuard,
+        PoisonError,
         atomic::{
             AtomicBool,
             AtomicUsize,
@@ -44,8 +48,31 @@ fn runtime() -> Runtime {
         .unwrap()
 }
 
-fn pool(threads: usize) -> rayon::ThreadPool {
-    rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
+/// A caller's pool as the domain of a runtime of its own, so a selector can
+/// name it. Open domains claim their cores for the whole process and an
+/// unpinned pool has every core, so the tests that hold one take turns.
+struct Pool {
+    on: PoolSelector,
+    pool: Arc<rayon::ThreadPool>,
+    _owner: Runtime,
+    _turn: MutexGuard<'static, ()>,
+}
+
+fn pool(threads: usize) -> Pool {
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap());
+    let owner = Runtime::builder()
+        .backend(Backend::Poll)
+        .adopt_pool(pool.clone())
+        .build()
+        .unwrap();
+    Pool {
+        on: PoolSelector::Bound(owner.domain().unwrap().clone()),
+        pool,
+        _owner: owner,
+        _turn: turn,
+    }
 }
 
 #[test]
@@ -71,12 +98,12 @@ fn two_workers_execute_owned_jobs_concurrently() {
     let second_started = started.clone();
     let (release_first, first_gate) = mpsc::channel();
     let (release_second, second_gate) = mpsc::channel();
-    let first = spawn_rayon_on(&pool, move || {
+    let first = spawn_rayon_on(&pool.on, move || {
         started.send(thread::current().id()).unwrap();
         first_gate.recv_timeout(WAIT).unwrap();
         1
     });
-    let second = spawn_rayon_on(&pool, move || {
+    let second = spawn_rayon_on(&pool.on, move || {
         second_started.send(thread::current().id()).unwrap();
         second_gate.recv_timeout(WAIT).unwrap();
         2
@@ -100,7 +127,7 @@ fn local_futures_progress_while_rayon_work_is_running() {
     let (started, observed) = oneshot::channel();
     let (release, waiting) = mpsc::channel();
     runtime().block_on(async {
-        let task = spawn_rayon_on(&pool, move || {
+        let task = spawn_rayon_on(&pool.on, move || {
             started.send(()).unwrap();
             waiting.recv_timeout(WAIT).unwrap();
             42
@@ -136,7 +163,7 @@ fn rayon_work_does_not_wait_for_a_saturated_file_worker_or_admission() {
         })
         .await;
         observed.await.unwrap();
-        let value = timeout(Duration::from_secs(2), spawn_rayon_on(&pool, || 42))
+        let value = timeout(Duration::from_secs(2), spawn_rayon_on(&pool.on, || 42))
             .await
             .expect("Rayon must finish while the file worker and its only permit remain occupied");
         assert_eq!(value, Ok(42));
@@ -159,7 +186,7 @@ fn dropping_a_queued_task_skips_its_work() {
     let pool = pool(1);
     let (started, observed) = mpsc::channel();
     let (release, waiting) = mpsc::channel();
-    let first = spawn_rayon_on(&pool, move || {
+    let first = spawn_rayon_on(&pool.on, move || {
         started.send(()).unwrap();
         waiting.recv_timeout(WAIT).unwrap();
     });
@@ -169,7 +196,7 @@ fn dropping_a_queued_task_skips_its_work() {
     let captured = DropNotice(dropped);
     let called = Arc::new(AtomicUsize::new(0));
     let worker_called = called.clone();
-    let queued = spawn_rayon_on(&pool, move || {
+    let queued = spawn_rayon_on(&pool.on, move || {
         worker_called.fetch_add(1, Ordering::SeqCst);
         drop(captured);
     });
@@ -189,7 +216,7 @@ fn dropping_running_work_keeps_captures_alive_beyond_clumsy_shutdown() {
     let (dropped, observed_drop) = mpsc::channel();
     let captured = DropNotice(dropped);
     let worker = runtime().block_on(async {
-        let task = spawn_rayon_on(&pool, move || {
+        let task = spawn_rayon_on(&pool.on, move || {
             started.send(thread::current().id()).unwrap();
             waiting.recv_timeout(WAIT).unwrap();
             captured
@@ -212,12 +239,12 @@ fn panics_are_errors_and_application_errors_remain_values() {
     let pool = pool(1);
     runtime().block_on(async {
         assert_eq!(
-            spawn_rayon_on::<(), _>(&pool, || panic!("Rayon fixture panic")).await,
+            spawn_rayon_on::<(), _>(&pool.on, || panic!("Rayon fixture panic")).await,
             Err(RayonError::Panicked)
         );
-        assert_eq!(spawn_rayon_on(&pool, || 42).await, Ok(42));
+        assert_eq!(spawn_rayon_on(&pool.on, || 42).await, Ok(42));
         assert_eq!(
-            spawn_rayon_on(&pool, || Err::<u8, _>("application error")).await,
+            spawn_rayon_on(&pool.on, || Err::<u8, _>("application error")).await,
             Ok(Err("application error"))
         );
     });
@@ -226,7 +253,7 @@ fn panics_are_errors_and_application_errors_remain_values() {
 #[test]
 fn implicit_spawn_uses_the_current_rayon_pool() {
     let pool = pool(2);
-    let task = pool.install(|| spawn_rayon(rayon::current_num_threads));
+    let task = pool.pool.install(|| spawn_rayon(rayon::current_num_threads));
     assert_eq!(runtime().block_on(task), Ok(2));
 }
 
@@ -235,7 +262,7 @@ fn a_submitted_job_survives_dropping_the_custom_pool_handle() {
     let pool = pool(1);
     let (started, observed) = mpsc::channel();
     let (release, waiting) = mpsc::channel();
-    let task = spawn_rayon_on(&pool, move || {
+    let task = spawn_rayon_on(&pool.on, move || {
         started.send(()).unwrap();
         waiting.recv_timeout(WAIT).unwrap();
         42

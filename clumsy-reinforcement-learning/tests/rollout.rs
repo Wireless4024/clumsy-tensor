@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clumsy_gymnasium::{
     Env,
-    Execution,
+    PoolSelector,
     Simulation,
     SimulationConfig,
     Step,
@@ -147,7 +147,7 @@ fn simulation(num_envs: usize) -> Result<Simulation<CounterEnv>> {
         SimulationConfig {
             num_envs,
             seed: 42,
-            execution: Execution::Rayon,
+            execution: PoolSelector::Ambient,
         },
         |lane| {
             Ok(CounterEnv {
@@ -382,7 +382,7 @@ async fn check_cancelled_collection(episodic: bool) -> Result<()> {
         SimulationConfig {
             num_envs: 1,
             seed: 42,
-            execution: Execution::Serial,
+            execution: PoolSelector::Inline,
         },
         move |_| {
             Ok(CounterEnv {

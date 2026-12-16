@@ -138,7 +138,10 @@ impl<F: Future> Nested<F> {
             return Poll::Ready(self.output.take().unwrap());
         }
         if self.waiter.is_none() {
-            self.waiter = Some(Waiter::new(self.driver.poller.clone()).expect("create Clumsy event waiter"));
+            self.waiter = Some(
+                Waiter::new(self.driver.poller.clone(), self.driver.helper_cpus.clone())
+                    .expect("create Clumsy event waiter"),
+            );
         }
         self.waiter
             .as_ref()

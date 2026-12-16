@@ -1,8 +1,16 @@
-use crate::driver::Driver;
+use crate::{
+    Domain,
+    driver::Driver,
+    topology::{
+        CpuSet,
+        Topology,
+    },
+};
 use std::{
     future::Future,
     io,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -30,11 +38,53 @@ pub enum Backend {
 /// owned I/O and registered native teardown when a block_on call returns or
 /// unwinds. Shutdown can wait for uninterruptible disk or device work; task
 /// cancellation is not rollback.
+///
+/// A runtime given CPUs is a [`Domain`]: see [`RuntimeBuilder::cpus`].
+/// Dropping it ends the domain.
 pub struct Runtime {
     driver: Rc<Driver>,
     budget: usize,
     gpu_poll_gap: Duration,
+    event_loop_cpu: Option<usize>,
 }
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        // The runtime is the domain, whatever still holds the driver.
+        if let Some(domain) = &self.driver.domain {
+            domain.close();
+        }
+    }
+}
+
+/// Holds the calling thread on one CPU and gives its mask back on drop.
+struct Pinned {
+    restore: CpuSet,
+}
+
+impl Pinned {
+    fn enter(cpu: usize) -> io::Result<Self> {
+        // Rayon builds its global pool from the first thread to touch it, and
+        // the workers inherit that thread's mask. Build it now, while this
+        // thread still has its own. An error means the pool exists already.
+        let _ = rayon::ThreadPoolBuilder::new().build_global();
+        let restore = CpuSet::of_current_thread()?;
+        CpuSet::from_iter([cpu]).pin_current_thread()?;
+        Ok(Self { restore })
+    }
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        if let Err(error) = self.restore.pin_current_thread() {
+            eprintln!(
+                "clumsy-runtime: cannot give the event loop's thread its CPUs {} back: {error}",
+                self.restore
+            );
+        }
+    }
+}
+
 impl Runtime {
     /// Use the default builder, reading `CLUMSY_GPU_POLL_GAP_NS` as unsigned
     /// nanoseconds (unset or zero: immediate cooperative repolling).
@@ -62,6 +112,13 @@ impl Runtime {
         self.driver.fallback_reason.as_deref()
     }
 
+    /// The runtime's CPUs and pool, when [`RuntimeBuilder::cpus`] or
+    /// [`RuntimeBuilder::adopt_pool`] made it a domain. Clone the handle to
+    /// bind submissions from other threads to this pool.
+    pub fn domain(&self) -> Option<&Domain> {
+        self.driver.domain.as_ref()
+    }
+
     /// Cooperatively enter this runtime from another executor without occupying
     /// its thread while waiting for I/O. See [`crate::nested`] for the local-task,
     /// cancellation and shutdown contract. The exclusive borrow prevents two
@@ -76,6 +133,9 @@ impl Runtime {
     /// context, but a readiness source must be used on the runtime that owns it.
     /// This call occupies its thread. Use [`Self::nested`] inside an async executor.
     pub fn block_on<F: Future>(&mut self, future: F) -> F::Output {
+        let _pinned = self
+            .event_loop_cpu
+            .map(|cpu| Pinned::enter(cpu).expect("pin the Clumsy event loop"));
         self.driver.enter(|| {
             self.driver
                 .resume(crate::driver::Entry::Standalone)
@@ -111,6 +171,11 @@ pub struct RuntimeBuilder {
     gpu_poll_gap: Duration,
     blocking_workers: usize,
     blocking_capacity: usize,
+    cpus: Option<CpuSet>,
+    pool_workers: Option<usize>,
+    adopted: Option<Arc<rayon::ThreadPool>>,
+    pool_deadline: Duration,
+    event_loop_cpu: Option<usize>,
 }
 impl Default for RuntimeBuilder {
     fn default() -> Self {
@@ -121,6 +186,11 @@ impl Default for RuntimeBuilder {
             gpu_poll_gap: Duration::ZERO,
             blocking_workers: 2,
             blocking_capacity: 8,
+            cpus: None,
+            pool_workers: None,
+            adopted: None,
+            pool_deadline: Duration::from_secs(60),
+            event_loop_cpu: None,
         }
     }
 }
@@ -156,6 +226,68 @@ impl RuntimeBuilder {
         self.blocking_capacity = capacity;
         self
     }
+    /// Make the runtime a [`Domain`] over `cpus`, with a Rayon pool it
+    /// builds: one worker per core, each pinned to the domain's CPUs of that
+    /// core and checked there, less the workers that would not fit beside
+    /// the event loop and the file workers in the domain's
+    /// [`ThreadBudget`](crate::ThreadBudget), and never none.
+    ///
+    /// `cpus` must be among the CPUs the process may use, and no two open
+    /// domains may share a core. Work submitted on the runtime's thread then
+    /// runs in this pool, as [`PoolSelector::Inherit`] describes, and the
+    /// file workers and the events waiter stay on `cpus` too.
+    ///
+    /// The runtime waits for the pool it built when it is dropped: until the
+    /// work spawned into it has finished and the workers have returned. A
+    /// pool still working when [`Self::pool_shutdown_deadline`] passes ends
+    /// the process, because its workers can touch memory the runtime's owner
+    /// is about to free.
+    ///
+    /// Without this or [`Self::adopt_pool`] the runtime builds no pool and
+    /// its submissions end in ambient Rayon. Linux only.
+    ///
+    /// [`PoolSelector::Inherit`]: crate::PoolSelector::Inherit
+    pub fn cpus(mut self, cpus: CpuSet) -> Self {
+        self.cpus = Some(cpus);
+        self
+    }
+    /// How many workers the pool built for [`Self::cpus`] has, in place of
+    /// one per core. More than the domain can run at once is refused: its
+    /// CPUs, or the control group's quota when that allows fewer.
+    pub fn pool_workers(mut self, workers: usize) -> Self {
+        self.pool_workers = Some(workers);
+        self
+    }
+    /// Make the runtime a [`Domain`] with a pool the caller built. Every
+    /// worker's mask is read and must lie inside [`Self::cpus`]; without
+    /// `cpus` the domain is the CPUs the workers may run on. The pool stays
+    /// the caller's, worker count included: the runtime does not wait for
+    /// it, and the domain's budget records the count without refusing it.
+    ///
+    /// Where the system has no thread masks to read, a worker is taken to
+    /// run on any CPU the process has, so `cpus` narrower than that are
+    /// refused.
+    pub fn adopt_pool(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
+        self.adopted = Some(pool);
+        self
+    }
+    /// How long a dropped runtime waits for the pool it built; 60 seconds
+    /// unless set.
+    pub fn pool_shutdown_deadline(mut self, deadline: Duration) -> Self {
+        self.pool_deadline = deadline;
+        self
+    }
+    /// Hold the thread on `cpu` while it is inside [`Runtime::block_on`], and
+    /// give it its mask back afterwards. `cpu` must be one of the domain's
+    /// CPUs, or of the process's when the runtime is no domain.
+    ///
+    /// The first pinned `block_on` builds Rayon's global pool if nothing has,
+    /// so that its workers take the thread's own mask and not the one CPU.
+    /// A [`Runtime::nested`] session leaves its host's thread alone. Linux only.
+    pub fn event_loop_cpu(mut self, cpu: usize) -> Self {
+        self.event_loop_cpu = Some(cpu);
+        self
+    }
     pub fn build(self) -> io::Result<Runtime> {
         if self.budget == 0 || self.entries == 0 || self.blocking_workers == 0 || self.blocking_capacity == 0 {
             return Err(io::Error::new(
@@ -163,15 +295,58 @@ impl RuntimeBuilder {
                 "task budget, I/O entries and worker limits must be nonzero",
             ));
         }
-        Ok(Runtime {
-            driver: Driver::new(
+        let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let domain = match (self.adopted, self.cpus) {
+            (Some(_), _) if self.pool_workers.is_some() => {
+                return Err(invalid("an adopted pool has the workers it was built with"));
+            }
+            (Some(pool), cpus) => Some(Domain::adopt(Topology::snapshot(), pool, cpus, self.blocking_workers)?),
+            (None, Some(cpus)) => Some(Domain::build(
+                Topology::snapshot(),
+                cpus,
+                self.pool_workers,
+                self.blocking_workers,
+                self.pool_deadline,
+            )?),
+            (None, None) if self.pool_workers.is_some() => {
+                return Err(invalid("pool workers need the CPUs of a domain"));
+            }
+            (None, None) => None,
+        };
+        // The helper threads follow the domain. A pinned event loop without
+        // one would hand them its single CPU, so they get the process's.
+        let helper_cpus = domain
+            .as_ref()
+            .map(Domain::cpus)
+            .or_else(|| self.event_loop_cpu.map(|_| &Topology::snapshot().allowed));
+        let driver = match self.event_loop_cpu {
+            Some(cpu) if !helper_cpus.is_some_and(|cpus| cpus.contains(cpu)) => {
+                Err(invalid("the event loop's CPU is not one the runtime may use"))
+            }
+            Some(_) if !cfg!(target_os = "linux") => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "pinning the event loop requires Linux",
+            )),
+            _ => Driver::new(
                 self.backend,
                 self.entries,
                 self.blocking_workers,
                 self.blocking_capacity,
-            )?,
+                domain.clone(),
+                helper_cpus.cloned(),
+            ),
+        };
+        let driver = driver.inspect_err(|_| {
+            // No runtime will end the domain this leaves behind.
+            if let Some(domain) = &domain {
+                domain.close();
+            }
+        })?;
+        Ok(Runtime {
+            driver,
             budget: self.budget,
             gpu_poll_gap: self.gpu_poll_gap,
+            event_loop_cpu: self.event_loop_cpu,
         })
     }
 }

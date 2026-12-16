@@ -1,0 +1,128 @@
+//! The selector by which a Rayon submission finds its pool.
+
+use crate::{
+    domain::Domain,
+    rayon_task::RayonError,
+};
+use std::{
+    future::Future,
+    sync::Arc,
+};
+
+crate::task_local! { static SCOPED: PoolSelector; }
+
+/// Which pool runs a submission.
+///
+/// [`fork_rayon`](crate::fork_rayon) and [`spawn_rayon`](crate::spawn_rayon)
+/// use [`Self::Inherit`]; their `_on` forms and [`Self::install`] take any
+/// selector.
+///
+/// A worker of one pool never waits for another pool: a fork or an
+/// [`install`](Self::install) that would make it wait reports
+/// [`RayonError::ForeignWorker`], so no cycle of waiting pools can form.
+/// Issue work that spans pools from runtime tasks, which await.
+#[derive(Clone, Debug, Default)]
+pub enum PoolSelector {
+    /// The calling thread, before the call returns. A fork is one share.
+    Inline,
+    /// The first of these that applies:
+    ///
+    /// 1. on a Rayon worker, that worker's pool;
+    /// 2. the selector of an enclosing [`scope`](Self::scope) or [`sync_scope`](Self::sync_scope), unless it is
+    ///    `Inherit` itself;
+    /// 3. the domain of the entered [`Runtime`](crate::Runtime);
+    /// 4. ambient Rayon, so code without a runtime keeps working.
+    #[default]
+    Inherit,
+    /// The pool of this domain and no other. [`RayonError::PoolGone`] once
+    /// the domain's runtime has ended; it never falls back to another pool.
+    Bound(Domain),
+    /// Ordinary Rayon: the current pool on a Rayon worker, the global pool
+    /// elsewhere. It promises no placement.
+    Ambient,
+}
+
+/// Where a selector sends a submission from the calling thread, now.
+pub(crate) enum Target {
+    Inline,
+    /// Rayon's own choice: the current worker's pool, or the global pool.
+    Current,
+    Pool(Arc<rayon::ThreadPool>),
+}
+
+impl Target {
+    /// How many workers the target has. Asking Rayon starts its global pool
+    /// when the calling thread is no worker.
+    pub(crate) fn workers(&self) -> usize {
+        match self {
+            Self::Inline => 1,
+            Self::Current => rayon::current_num_threads(),
+            Self::Pool(pool) => pool.current_num_threads(),
+        }
+    }
+
+    /// The pool to submit to, when the calling thread may wait for it:
+    /// `None` when the calling thread is one of its workers and runs the
+    /// work itself.
+    pub(crate) fn awaited(&self) -> Result<Option<&rayon::ThreadPool>, RayonError> {
+        match self {
+            Self::Inline | Self::Current => Ok(None),
+            Self::Pool(pool) if pool.current_thread_index().is_some() => Ok(None),
+            Self::Pool(_) if rayon::current_thread_index().is_some() => Err(RayonError::ForeignWorker),
+            Self::Pool(pool) => Ok(Some(pool)),
+        }
+    }
+}
+
+impl PoolSelector {
+    pub(crate) fn target(&self) -> Result<Target, RayonError> {
+        match self {
+            Self::Inline => Ok(Target::Inline),
+            Self::Ambient => Ok(Target::Current),
+            Self::Bound(domain) => domain.pool().map(Target::Pool),
+            Self::Inherit => {
+                if rayon::current_thread_index().is_some() {
+                    return Ok(Target::Current);
+                }
+                match SCOPED.try_with(Clone::clone) {
+                    Some(Self::Inherit) | None => {}
+                    Some(scoped) => return scoped.target(),
+                }
+                match crate::driver::domain() {
+                    Some(domain) => domain.pool().map(Target::Pool),
+                    None => Ok(Target::Current),
+                }
+            }
+        }
+    }
+
+    /// Run `future` with this selector as what [`Self::Inherit`] finds at its
+    /// second step. The scope covers the future's own polls and its drop. A
+    /// task the future spawns is outside it and starts from its runtime's
+    /// domain. A scope of `Inherit` lifts an enclosing scope.
+    pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
+        SCOPED.scope(self, future)
+    }
+
+    /// Run `work` with this selector as what [`Self::Inherit`] finds at its
+    /// second step, as [`Self::scope`] does for a future.
+    pub fn sync_scope<R>(self, work: impl FnOnce() -> R) -> R {
+        SCOPED.sync_scope(self, work)
+    }
+
+    /// Run `work` in the selected pool and wait for it, so that the parallel
+    /// iterators, `join` and `scope` calls inside it use that pool.
+    ///
+    /// The calling thread blocks until `work` returns; a panic in `work`
+    /// resumes on it. [`Self::Inline`] and ambient Rayon call `work` where
+    /// they stand: Rayon then sends its parallel calls to the current pool or
+    /// the global one, so a caller that must not leave its thread makes no
+    /// such calls under `Inline`.
+    pub fn install<R: Send>(&self, work: impl FnOnce() -> R + Send) -> Result<R, RayonError> {
+        let target = self.target()?;
+        Ok(match target.awaited()? {
+            Some(pool) => pool.install(work),
+            None => work(),
+        })
+    }
+}

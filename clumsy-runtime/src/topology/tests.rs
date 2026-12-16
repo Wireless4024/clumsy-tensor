@@ -171,19 +171,19 @@ fn a_system_tree_is_read_into_plain_data() {
         [
             MemoryNode {
                 id: 0,
-                cpus: set("0-1,4-5"),
+                cpus: Some(set("0-1,4-5")),
                 bytes: Some(65_636_620 * 1024),
                 distances: [10, 20, 30].into(),
             },
             MemoryNode {
                 id: 1,
-                cpus: set("2-3,6-7"),
+                cpus: Some(set("2-3,6-7")),
                 bytes: Some(16 * 1024),
                 distances: [20, 10, 30].into(),
             },
             MemoryNode {
                 id: 2,
-                cpus: CpuSet::default(),
+                cpus: Some(CpuSet::default()),
                 bytes: None,
                 distances: [30, 30, 10].into(),
             },
@@ -211,12 +211,24 @@ fn a_system_tree_is_read_into_plain_data() {
     // A cache level that does not parse leaves the caches undescribed; the
     // rest of the machine is still read.
     write(String::from("devices/system/cpu/cpu2/cache/index1/level"), "three\n");
-    // A core without a sibling list is a core of one thread.
-    std::fs::remove_file(root.join("devices/system/cpu/cpu3/topology/thread_siblings_list")).unwrap();
+    // A node without a CPU list or with a distance that does not parse says
+    // nothing about either, which is not the same as a node with no CPU.
+    std::fs::remove_file(root.join("devices/system/node/node1/cpulist")).unwrap();
+    write(String::from("devices/system/node/node1/distance"), "20 ten 30\n");
     let partial = Topology::read_from(&root, process.clone());
     assert!(partial.cache_groups.is_empty());
-    assert_eq!(&*partial.cores, [set("0,4"), set("1,5"), set("2,6"), set("3")]);
-    assert_eq!(partial.memory_nodes, topology.memory_nodes);
+    assert_eq!(partial.cores, topology.cores);
+    assert_eq!(
+        (&partial.memory_nodes[1].cpus, &*partial.memory_nodes[1].distances),
+        (&None, &[][..])
+    );
+    assert_eq!(partial.memory_nodes[2], topology.memory_nodes[2]);
+
+    // Sibling lists that do not split the CPUs describe no cores: here CPU 0
+    // has no list while CPU 4's still names it, and a made-up core of CPU 0
+    // alone would put that CPU in two cores.
+    std::fs::remove_file(root.join("devices/system/cpu/cpu0/topology/thread_siblings_list")).unwrap();
+    assert!(Topology::read_from(&root, process.clone()).cores.is_empty());
 
     // Nor does a cache list that leaves out the CPU it was read for.
     write(String::from("devices/system/cpu/cpu2/cache/index1/level"), "3\n");
@@ -229,7 +241,7 @@ fn a_system_tree_is_read_into_plain_data() {
     // A tree that holds nothing: the allowed CPUs are all that is known.
     let empty = Topology::read_from(&root.join("absent"), process);
     assert_eq!(empty.online, set("0-1,4"));
-    assert_eq!(&*empty.cores, [set("0"), set("1"), set("4")]);
-    assert!(empty.cache_groups.is_empty() && empty.memory_nodes.is_empty() && empty.attachments.is_empty());
+    assert!(empty.cores.is_empty() && empty.cache_groups.is_empty());
+    assert!(empty.memory_nodes.is_empty() && empty.attachments.is_empty());
     std::fs::remove_dir_all(&root).unwrap();
 }

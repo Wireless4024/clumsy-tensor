@@ -15,6 +15,7 @@ use anyhow::{
     bail,
     ensure,
 };
+pub use clumsy_runtime::PoolSelector;
 use rayon::prelude::*;
 use std::{
     future::Future,
@@ -23,28 +24,22 @@ use std::{
         catch_unwind,
     },
     pin::Pin,
-    sync::Arc,
     thread::JoinHandle,
 };
-
-/// Where finite environment operations execute.
-#[derive(Clone, Debug, Default)]
-pub enum Execution {
-    /// Execute each lane on the simulation coordinator, in row order.
-    Serial,
-    /// Use the existing global Rayon pool.
-    #[default]
-    Rayon,
-    /// Use a caller-owned pool without changing the global pool configuration.
-    Pool(Arc<rayon::ThreadPool>),
-}
 
 /// Persistent environment count, experiment seed, and CPU execution policy.
 #[derive(Clone, Debug)]
 pub struct SimulationConfig {
     pub num_envs: usize,
     pub seed: u64,
-    pub execution: Execution,
+    /// Where finite environment operations execute.
+    ///
+    /// [`PoolSelector::Inline`] runs each lane on the simulation coordinator,
+    /// in row order. [`PoolSelector::Ambient`], the default, uses the global
+    /// Rayon pool, and [`PoolSelector::Bound`] the pool of a runtime's domain.
+    /// The selector is resolved on the coordinator's thread, which enters no
+    /// runtime, so [`PoolSelector::Inherit`] ends in ambient Rayon there.
+    pub execution: PoolSelector,
 }
 
 impl Default for SimulationConfig {
@@ -52,7 +47,7 @@ impl Default for SimulationConfig {
         Self {
             num_envs: 64,
             seed: 42,
-            execution: Execution::Rayon,
+            execution: PoolSelector::Ambient,
         }
     }
 }
@@ -493,14 +488,17 @@ where
             .context("reset the simulation before reset_done")
     };
     let observations: Vec<Result<E::Observation>> = match &config.execution {
-        Execution::Serial => lanes.iter_mut().enumerate().map(reset_lane).collect(),
-        Execution::Rayon => lanes.par_iter_mut().enumerate().map(reset_lane).collect(),
-        Execution::Pool(pool) => pool.install(|| lanes.par_iter_mut().enumerate().map(reset_lane).collect()),
+        PoolSelector::Inline => lanes.iter_mut().enumerate().map(reset_lane).collect(),
+        pool => pool.install(|| lanes.par_iter_mut().enumerate().map(reset_lane).collect())?,
     };
     observations.into_iter().collect()
 }
 
-fn step<E>(lanes: &mut [Lane<E>], execution: &Execution, actions: Vec<E::Action>) -> Result<StepBatch<E::Observation>>
+fn step<E>(
+    lanes: &mut [Lane<E>],
+    execution: &PoolSelector,
+    actions: Vec<E::Action>,
+) -> Result<StepBatch<E::Observation>>
 where
     E: Env + Send,
     E::Observation: Clone + Send,
@@ -521,21 +519,15 @@ where
         Ok((result, lane.episode.expect("initialized environment has an episode")))
     };
     let transitions: Vec<Result<_>> = match execution {
-        Execution::Serial => lanes.iter_mut().zip(actions).enumerate().map(step_lane).collect(),
-        Execution::Rayon => lanes
-            .par_iter_mut()
-            .zip(actions.into_par_iter())
-            .enumerate()
-            .map(step_lane)
-            .collect(),
-        Execution::Pool(pool) => pool.install(|| {
+        PoolSelector::Inline => lanes.iter_mut().zip(actions).enumerate().map(step_lane).collect(),
+        pool => pool.install(|| {
             lanes
                 .par_iter_mut()
                 .zip(actions.into_par_iter())
                 .enumerate()
                 .map(step_lane)
                 .collect()
-        }),
+        })?,
     };
     let mut batch = StepBatch {
         observations: Vec::with_capacity(lanes.len()),

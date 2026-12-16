@@ -46,14 +46,17 @@ impl CpuSet {
         Some(index_list(list)?.into_iter().collect())
     }
 
+    /// Whether `cpu` is in the set.
     pub fn contains(&self, cpu: usize) -> bool {
         self.words.get(cpu / 64).is_some_and(|word| word >> (cpu % 64) & 1 == 1)
     }
 
+    /// How many CPUs the set holds.
     pub fn len(&self) -> usize {
         self.words.iter().map(|word| word.count_ones() as usize).sum()
     }
 
+    /// Whether the set holds no CPU.
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
     }
@@ -83,6 +86,21 @@ impl CpuSet {
         )
     }
 
+    /// The CPUs in either set.
+    pub fn union(&self, other: &Self) -> Self {
+        let (long, short) = if self.words.len() >= other.words.len() {
+            (&self.words, &other.words)
+        } else {
+            (&other.words, &self.words)
+        };
+        let mut words = long.to_vec();
+        for (word, more) in words.iter_mut().zip(short.iter()) {
+            *word |= more;
+        }
+        // Neither side ends in a zero word, so the longer one's last word stands.
+        Self { words: words.into() }
+    }
+
     /// Whether `other` holds every CPU of this set.
     pub fn is_subset(&self, other: &Self) -> bool {
         self.words
@@ -91,10 +109,39 @@ impl CpuSet {
             .all(|(index, word)| word & !other.words.get(index).copied().unwrap_or(0) == 0)
     }
 
-    /// The CPUs the calling thread may run on.
-    #[cfg(target_os = "linux")]
+    /// The CPUs the calling thread may run on. Unsupported where the system
+    /// has no such mask to read.
     pub fn of_current_thread() -> std::io::Result<Self> {
-        affinity(0)
+        #[cfg(target_os = "linux")]
+        {
+            affinity(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    /// Confine the calling thread to these CPUs. The kernel refuses a set
+    /// with no CPU the thread is allowed; unsupported where the system has no
+    /// such mask to set.
+    pub(crate) fn pin_current_thread(&self) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let longs = to_longs(&self.words);
+            // SAFETY: the pointer covers `size_of_val` readable bytes of the
+            // kernel's unsigned longs, and the call only reads them.
+            let result = unsafe { libc::sched_setaffinity(0, size_of_val(&*longs), longs.as_ptr().cast()) };
+            if result == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
     }
 
     fn trimmed(mut words: Vec<u64>) -> Self {
@@ -167,27 +214,59 @@ fn index_list(list: &str) -> Option<Vec<usize>> {
     Some(numbers)
 }
 
+/// The kernel's mask words as the set's, lowest CPUs first whatever the
+/// width of an unsigned long.
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::useless_conversion,
+    reason = "an unsigned long is narrower than 64 bits on some targets"
+)]
+fn to_words(longs: &[libc::c_ulong]) -> Vec<u64> {
+    longs
+        .chunks((u64::BITS / libc::c_ulong::BITS) as usize)
+        .map(|chunk| {
+            chunk.iter().enumerate().fold(0, |word, (part, &long)| {
+                word | u64::from(long) << (part as u32 * libc::c_ulong::BITS)
+            })
+        })
+        .collect()
+}
+
+/// The set's words as the kernel's.
+#[cfg(target_os = "linux")]
+fn to_longs(words: &[u64]) -> Vec<libc::c_ulong> {
+    words
+        .iter()
+        .flat_map(|&word| {
+            (0..u64::BITS / libc::c_ulong::BITS)
+                .map(move |part| (word >> (part * libc::c_ulong::BITS)) as libc::c_ulong)
+        })
+        .collect()
+}
+
 /// The affinity mask of thread `tid`; 0 is the calling thread.
 #[cfg(target_os = "linux")]
 fn affinity(tid: libc::pid_t) -> std::io::Result<CpuSet> {
     // The kernel refuses a buffer smaller than its own mask, so grow until it fits.
-    let mut words = vec![0u64; 16];
+    let mut longs: Vec<libc::c_ulong> = vec![0; 1024 / libc::c_ulong::BITS as usize];
     loop {
-        // SAFETY: the buffer holds `size_of_val` writable bytes, aligned for the
-        // kernel's unsigned longs, and the call writes no more than that.
-        let result = unsafe { libc::sched_getaffinity(tid, size_of_val(words.as_slice()), words.as_mut_ptr().cast()) };
+        // SAFETY: the buffer holds `size_of_val` writable bytes of unsigned
+        // longs, and the call writes no more than that.
+        let result = unsafe { libc::sched_getaffinity(tid, size_of_val(longs.as_slice()), longs.as_mut_ptr().cast()) };
         if result == 0 {
-            return Ok(CpuSet::trimmed(words));
+            return Ok(CpuSet::trimmed(to_words(&longs)));
         }
         let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EINVAL) || words.len() * 64 >= MAX_CPUS {
+        if error.raw_os_error() != Some(libc::EINVAL) || longs.len() * libc::c_ulong::BITS as usize >= MAX_CPUS {
             return Err(error);
         }
-        words = vec![0u64; words.len() * 2];
+        longs = vec![0; longs.len() * 2];
     }
 }
 
-/// How much CPU time the process's control group allows.
+/// How much CPU time the process's control group allows. It is read from
+/// the unified (version 2) hierarchy; a system that limits CPU time another
+/// way reports [`Self::Unknown`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CpuQuota {
     /// The system did not say.
@@ -256,11 +335,14 @@ impl CpuQuota {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemoryNode {
     pub id: u32,
-    /// The CPUs local to the node. A node can have none.
-    pub cpus: CpuSet,
+    /// The CPUs local to the node, when the system says. A node can have
+    /// none, which is `Some` of the empty set.
+    pub cpus: Option<CpuSet>,
     /// The node's memory, when the system says.
     pub bytes: Option<u64>,
-    /// The system's relative distance to each node, in node order; 10 is local.
+    /// The system's relative distance from this node to each entry of
+    /// [`Topology::memory_nodes`], in that list's order and not by node
+    /// number; 10 is local. Empty when the system does not say.
     pub distances: Box<[u32]>,
 }
 
@@ -280,7 +362,8 @@ pub struct Attachment {
 /// other process shares.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Process {
-    /// The CPUs the process may run on.
+    /// The CPUs the process may run on. Empty when the system would not say:
+    /// no process has an empty mask.
     pub allowed: CpuSet,
     /// The memory nodes it may allocate from, when the system says.
     pub allowed_memory_nodes: Option<Box<[u32]>>,
@@ -295,8 +378,8 @@ impl Process {
     /// is taken for the whole process's.
     #[cfg(target_os = "linux")]
     pub fn current() -> Self {
-        // SAFETY: the call takes no argument and reads the caller's process ID.
-        let main = unsafe { libc::getpid() };
+        // The main thread's ID is the process's.
+        let main = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         Self {
             allowed: affinity(main).unwrap_or_default(),
@@ -348,12 +431,13 @@ fn cgroup_quota() -> CpuQuota {
 /// question; they never trust one list to bound another.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Topology {
-    /// The CPUs the machine is running.
+    /// The CPUs the machine is running. Where the system does not list
+    /// them, the allowed CPUs stand in: those are running, whatever else is.
     pub online: CpuSet,
     /// The CPUs the process may use: the mask, as opposed to [`Self::quota`].
     pub allowed: CpuSet,
     /// The hardware threads of each core, among the online CPUs, ordered by
-    /// their lowest CPU.
+    /// their lowest CPU. Empty when the system does not describe its cores.
     pub cores: Box<[CpuSet]>,
     /// The CPUs that share each last-level cache, among the online CPUs,
     /// ordered by their lowest CPU. Empty when the system does not describe
@@ -401,7 +485,8 @@ impl Topology {
     /// Read the machine from a tree laid out as `/sys`, for `process`.
     ///
     /// A part the tree does not hold, or holds malformed, is left empty or
-    /// unknown; the rest is still read.
+    /// unknown, and the rest is still read. The online CPUs are the one
+    /// exception: without their list they are the process's allowed CPUs.
     #[cfg(target_os = "linux")]
     pub fn read_from(sys: &std::path::Path, process: Process) -> Self {
         let cpus = sys.join("devices/system/cpu");
@@ -410,14 +495,8 @@ impl Topology {
             .and_then(|list| CpuSet::from_list(&list))
             .filter(|online| !online.is_empty())
             .unwrap_or_else(|| process.allowed.clone());
-        // A core without a sibling list is a core of one thread.
         let cores = partition(&online, |cpu| {
-            Some(
-                text(cpus.join(format!("cpu{cpu}/topology/thread_siblings_list")))
-                    .and_then(|list| CpuSet::from_list(&list))
-                    .filter(|siblings| siblings.contains(cpu))
-                    .unwrap_or_else(|| [cpu].into_iter().collect()),
-            )
+            CpuSet::from_list(&text(cpus.join(format!("cpu{cpu}/topology/thread_siblings_list")))?)
         })
         .unwrap_or_default();
         let cache_groups = partition(&online, |cpu| {
@@ -451,8 +530,9 @@ impl Topology {
 }
 
 /// Split `cpus` into the sets `shared` names, asking once per set, for the
-/// lowest CPU no earlier set held. `None` when a set is missing or leaves out
-/// the CPU it was read for: the system then does not describe this grouping.
+/// lowest CPU no earlier set held. `None` when a set is missing, leaves out
+/// the CPU it was read for or takes in a CPU of an earlier set: the system
+/// then does not describe this grouping.
 #[cfg(target_os = "linux")]
 fn partition(cpus: &CpuSet, mut shared: impl FnMut(usize) -> Option<CpuSet>) -> Option<Box<[CpuSet]>> {
     let mut sets: Vec<CpuSet> = Vec::new();
@@ -461,7 +541,7 @@ fn partition(cpus: &CpuSet, mut shared: impl FnMut(usize) -> Option<CpuSet>) -> 
             continue;
         }
         let set = shared(cpu)?.intersection(cpus);
-        if !set.contains(cpu) {
+        if !set.contains(cpu) || sets.iter().any(|earlier| !earlier.intersection(&set).is_empty()) {
             return None;
         }
         sets.push(set);
@@ -482,9 +562,7 @@ fn memory_nodes(nodes: &std::path::Path) -> Box<[MemoryNode]> {
             let text = |name: &str| std::fs::read_to_string(entry.path().join(name)).ok();
             Some(MemoryNode {
                 id,
-                cpus: text("cpulist")
-                    .and_then(|list| CpuSet::from_list(&list))
-                    .unwrap_or_default(),
+                cpus: text("cpulist").and_then(|list| CpuSet::from_list(&list)),
                 // `Node 0 MemTotal:       65636620 kB`
                 bytes: text("meminfo").and_then(|info| {
                     let line = info.lines().find(|line| line.contains("MemTotal:"))?;
@@ -492,11 +570,7 @@ fn memory_nodes(nodes: &std::path::Path) -> Box<[MemoryNode]> {
                     kib.checked_mul(1024)
                 }),
                 distances: text("distance")
-                    .map(|line| {
-                        line.split_ascii_whitespace()
-                            .map_while(|field| field.parse().ok())
-                            .collect()
-                    })
+                    .and_then(|line| line.split_ascii_whitespace().map(|field| field.parse().ok()).collect())
                     .unwrap_or_default(),
             })
         })

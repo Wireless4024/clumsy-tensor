@@ -1,0 +1,257 @@
+use super::*;
+use crate::topology::CpuQuota;
+
+fn set(list: &str) -> CpuSet {
+    CpuSet::from_list(list).unwrap()
+}
+
+/// A machine of two-thread cores, CPU `n` beside CPU `n + cores`, with the
+/// cores split into last-level caches of `per_cache`.
+fn machine(cores: usize, per_cache: usize) -> Topology {
+    let online: CpuSet = (0..2 * cores).collect();
+    Topology {
+        online: online.clone(),
+        allowed: online,
+        cores: (0..cores).map(|core| CpuSet::from_iter([core, core + cores])).collect(),
+        cache_groups: (0..cores)
+            .step_by(per_cache)
+            .map(|first| {
+                (first..first + per_cache)
+                    .flat_map(|core| [core, core + cores])
+                    .collect()
+            })
+            .collect(),
+        ..Topology::default()
+    }
+}
+
+fn masks(plan: &Plan) -> Vec<String> {
+    plan.masks.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn a_pool_gets_one_worker_per_core_on_that_cores_cpus() {
+    let machine = machine(16, 8);
+    let whole = Plan::new(&machine, &machine.allowed, None, 2).unwrap();
+    assert_eq!(whole.masks.len(), 16);
+    // The cores alternate between the two caches, so any prefix covers both.
+    assert_eq!(masks(&whole)[..4], ["0,16", "8,24", "1,17", "9,25"]);
+    assert_eq!(
+        whole.budget,
+        ThreadBudget {
+            capacity: 32,
+            pool_workers: 16,
+            event_loop: 1,
+            file_workers: 2,
+        }
+    );
+    assert!(whole.budget.fits());
+    // One thread of each core allowed: a worker keeps to the allowed one.
+    let half = Plan::new(&machine, &set("0-7"), None, 2).unwrap();
+    assert_eq!(masks(&half), ["0", "1", "2", "3", "4"]);
+    assert_eq!((half.budget.capacity, half.budget.threads()), (8, 8));
+}
+
+#[test]
+fn fewer_workers_than_cores_spread_over_the_caches_in_proportion() {
+    // Eight cores in one cache and one in the other.
+    let mut uneven = machine(9, 9);
+    uneven.cache_groups = [set("0-7,9-16"), set("8,17")].into();
+    let plan = Plan::new(&uneven, &uneven.allowed, Some(9), 2).unwrap();
+    assert_eq!(masks(&plan)[4], "8,17", "the lone core sits in the middle of the order");
+    let four = Plan::new(&uneven, &uneven.allowed, Some(4), 2).unwrap();
+    assert_eq!(masks(&four), ["0,9", "1,10", "2,11", "3,12"]);
+    // Three caches of two cores: six workers take two from each, three take one from each.
+    let three = machine(6, 2);
+    assert_eq!(
+        masks(&Plan::new(&three, &three.allowed, Some(3), 1).unwrap()),
+        ["0,6", "2,8", "4,10"]
+    );
+}
+
+#[test]
+fn the_default_leaves_room_for_the_other_threads_and_an_ask_is_taken_as_given() {
+    // Eight cores of one thread each: eight CPUs for eight workers, an event
+    // loop and two file workers.
+    let mut plain = machine(8, 8);
+    plain.online = set("0-7");
+    plain.allowed = set("0-7");
+    let default = Plan::new(&plain, &plain.allowed, None, 2).unwrap();
+    assert_eq!((default.budget.pool_workers, default.budget.fits()), (5, true));
+    // Asked for, every core gets its worker and the budget says it is over.
+    let asked = Plan::new(&plain, &plain.allowed, Some(8), 2).unwrap();
+    assert_eq!((asked.budget.pool_workers, asked.budget.fits()), (8, false));
+    // More workers than cores share the cores in turn.
+    let doubled = Plan::new(&machine(2, 2), &set("0-3"), Some(4), 1).unwrap();
+    assert_eq!(masks(&doubled), ["0,2", "1,3", "0,2", "1,3"]);
+    // A domain too small for the other threads still computes.
+    let tiny = Plan::new(&plain, &set("3"), None, 2).unwrap();
+    assert_eq!((masks(&tiny), tiny.budget.fits()), (vec![String::from("3")], false));
+}
+
+#[test]
+fn a_quota_bounds_what_the_mask_alone_would_allow() {
+    let mut limited = machine(16, 8);
+    limited.quota = CpuQuota::Limited {
+        quota_us: 600_000,
+        period_us: 100_000,
+    };
+    let plan = Plan::new(&limited, &limited.allowed, None, 2).unwrap();
+    assert_eq!((plan.budget.capacity, plan.budget.pool_workers), (6, 3));
+    assert!(Plan::new(&limited, &limited.allowed, Some(6), 2).is_ok());
+    let over = Plan::new(&limited, &limited.allowed, Some(7), 2).unwrap_err();
+    assert_eq!(over.kind(), io::ErrorKind::InvalidInput);
+    // The mask is the bound where it is the smaller one.
+    assert_eq!(Plan::new(&limited, &set("0-1"), None, 2).unwrap().budget.capacity, 2);
+}
+
+#[test]
+fn cpus_the_process_does_not_have_and_empty_asks_are_refused() {
+    let mut machine = machine(4, 4);
+    machine.allowed = set("0-3");
+    for (cpus, workers) in [
+        ("", None),
+        ("0-4", None),
+        ("9", None),
+        ("0-3", Some(0)),
+        ("0-3", Some(5)),
+    ] {
+        let error = Plan::new(&machine, &set(cpus), workers, 2).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{cpus:?} with {workers:?}");
+    }
+}
+
+#[test]
+fn a_machine_that_describes_no_cores_has_one_per_cpu() {
+    let bare = Topology {
+        online: set("0-3"),
+        allowed: set("0-3"),
+        ..Topology::default()
+    };
+    assert_eq!(
+        masks(&Plan::new(&bare, &bare.allowed, Some(4), 1).unwrap()),
+        ["0", "1", "2", "3"]
+    );
+    // Cores that overlap describe none either.
+    let mut overlapping = machine(2, 2);
+    overlapping.cores = [set("0-2"), set("2-3")].into();
+    assert_eq!(
+        masks(&Plan::new(&overlapping, &overlapping.allowed, Some(4), 1).unwrap()),
+        ["0", "1", "2", "3"]
+    );
+}
+
+#[test]
+fn open_domains_cannot_share_a_core() {
+    // CPU numbers no real machine in these tests has, so no other test's domain is in the way.
+    let mut far = machine(2, 2);
+    far.cores = [set("60000,60002"), set("60001,60003")].into();
+    let first = Claim::take(&far, &set("60000")).unwrap();
+    // The other thread of the same core is taken with it.
+    let shared = Claim::take(&far, &set("60002")).err().unwrap();
+    assert_eq!(shared.kind(), io::ErrorKind::ResourceBusy);
+    let second = Claim::take(&far, &set("60001,60003")).unwrap();
+    drop(first);
+    drop(Claim::take(&far, &set("60000,60002")).unwrap());
+    drop(second);
+}
+
+#[test]
+fn the_wait_for_a_built_pool_ends_when_its_workers_have_returned_or_the_deadline_passes() {
+    let exits = Arc::new(Exits::default());
+    assert!(exits.wait(Duration::ZERO), "no worker, nothing to wait for");
+    *lock(&exits.running) = 2;
+    assert!(!exits.wait(Duration::from_millis(20)));
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let exit = Exit(exits.clone());
+            std::thread::spawn(move || drop(exit))
+        })
+        .collect();
+    assert!(exits.wait(Duration::from_secs(30)));
+    workers.into_iter().for_each(|worker| worker.join().unwrap());
+}
+
+#[test]
+fn an_adopted_pool_is_a_domain_until_it_is_closed() {
+    let _turn = serial();
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
+    let topology = Topology::snapshot();
+    let domain = Domain::adopt(topology, pool.clone(), None, 1).unwrap();
+    assert!(domain.is_open() && domain.cpus().is_subset(&topology.allowed));
+    // The worker count is the caller's: recorded, even where it does not fit.
+    assert_eq!(domain.budget().pool_workers, 2);
+    assert_eq!(domain.budget().fits(), domain.budget().capacity >= 4);
+    assert!(Arc::ptr_eq(&domain.pool().unwrap(), &pool));
+    // Its workers know the pool's cache groups; this thread is no worker.
+    assert!(seat_groups().is_none());
+    assert!(
+        pool.broadcast(|_| seat_groups().is_some())
+            .into_iter()
+            .all(|seated| seated)
+    );
+    // The same cores cannot open a second domain.
+    let again = Domain::adopt(topology, pool.clone(), None, 1).unwrap_err();
+    assert_eq!(again.kind(), io::ErrorKind::ResourceBusy);
+    let name = domain.clone();
+    domain.close();
+    assert!(!name.is_open());
+    assert_eq!(name.pool().err(), Some(RayonError::PoolGone));
+    // Closing left the caller's pool alone and gave the cores back.
+    assert_eq!(pool.install(|| 7), 7);
+    Domain::adopt(topology, pool, None, 1).unwrap().close();
+}
+
+#[test]
+fn a_pool_whose_workers_may_leave_the_domain_is_refused() {
+    let _turn = serial();
+    let topology = Topology::snapshot();
+    if topology.allowed.len() < 2 {
+        return;
+    }
+    // Unpinned workers may run on every CPU the process has, not only the first.
+    let pool = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
+    let one = CpuSet::from_iter(topology.allowed.iter().take(1));
+    let outside = Domain::adopt(topology, pool.clone(), Some(one), 1).unwrap_err();
+    assert_eq!(outside.kind(), io::ErrorKind::InvalidInput);
+    assert!(outside.to_string().contains("pool worker"), "{outside}");
+    // The refusal claimed nothing.
+    Domain::adopt(topology, pool, None, 1).unwrap().close();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_built_pool_pins_each_worker_and_seats_it_in_one_cache_group() {
+    let _turn = serial();
+    let topology = Topology::snapshot();
+    let domain = Domain::build(topology, topology.allowed.clone(), None, 2, Duration::from_secs(60)).unwrap();
+    let pool = domain.pool().unwrap();
+    assert_eq!(pool.current_num_threads(), domain.budget().pool_workers);
+    let seen = pool.broadcast(|context| {
+        (
+            CpuSet::of_current_thread().unwrap(),
+            std::thread::current().name().map(String::from),
+            context.index(),
+        )
+    });
+    for (mask, name, index) in seen {
+        assert!(
+            !mask.is_empty() && mask.is_subset(domain.cpus()),
+            "worker {index} on {mask}"
+        );
+        assert!(
+            topology.cores.is_empty() || topology.cores.iter().any(|core| mask.is_subset(core)),
+            "worker {index} on {mask} spans cores"
+        );
+        assert_eq!(name.as_deref(), Some(format!("clumsy-pool-{index}").as_str()));
+    }
+    // Inside one core, so inside one cache: every worker knows its group for good.
+    let homes = pool.broadcast(|_| (seat_groups().map(|groups| groups.count()), seat_home()));
+    for (groups, home) in homes {
+        let groups = groups.expect("a worker of a built pool has a seat");
+        assert!(groups == 1 || home.is_some_and(|home| home < groups));
+    }
+    drop(pool);
+    domain.close();
+    assert!(!domain.is_open());
+}

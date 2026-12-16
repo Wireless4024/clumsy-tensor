@@ -55,6 +55,7 @@ cannot take it. Another executor alone does not install the Clumsy driver.
 | Submit finite `Send + 'static` host work | [`run_blocking`](src/worker.rs) |
 | Submit to a separate CPU compute pool | [`spawn_rayon`, `spawn_rayon_on`](src/rayon_task.rs) |
 | Fork work into shares across that pool and join it locally | [`fork_rayon`, `fork_rayon_on`](src/rayon_fork.rs) |
+| Give a runtime its own CPUs and pool, or name a pool for a submission | [`RuntimeBuilder::cpus`](src/blocking.rs), [`PoolSelector`](src/pool_selector.rs) |
 | Wait for timers or time out a future | [time APIs](src/time.rs) |
 | Retain native work through cancellation and runtime exit | [`Teardown`, `register_teardown`](src/teardown.rs) |
 
@@ -93,8 +94,9 @@ drains accepted work and cannot interrupt a running closure.
 Keep Tensor and device owners local. Move only owned `Send + 'static` data into
 [`spawn_rayon`](src/rayon_task.rs) and await its `RayonTask` locally. Submission
 is eager and independent of file-worker capacity. Bound outstanding work:
-dropping the handle may skip queued work but does not interrupt a running job,
-and Clumsy shutdown does not drain Rayon.
+dropping the handle may skip queued work but does not interrupt a running job.
+Clumsy shutdown does not drain ambient Rayon or an adopted pool; a runtime
+that built its own pool waits for it.
 
 Use [`fork_rayon`](src/rayon_fork.rs) to split one operation into shares.
 Dropping its `RayonFork` skips unstarted shares and **waits for running ones**.
@@ -104,8 +106,12 @@ for pool selection and scheduling, and the
 [dataset guide](../docs/src/training/datasets.md#pipeline-ownership-and-cancellation)
 for ordered, bounded record preparation.
 
-[`Topology::snapshot`](src/topology.rs) reports the CPUs, caches, memory nodes
-and quota this process may use, as plain data. See
+A runtime built with [`RuntimeBuilder::cpus`](src/blocking.rs) is a domain: it
+owns a pool pinned inside those CPUs, and work submitted on its thread runs
+there. See [Domains and pool selection](../docs/src/runtime/index.md#domains-and-pool-selection).
+[`Topology::snapshot`](src/topology.rs) reports the machine's CPUs, caches and
+memory nodes beside the CPUs, memory nodes and quota this process may use, as
+plain data. See
 [Read the machine](../docs/src/runtime/index.md#read-the-machine).
 
 ## File backends and owned buffers
