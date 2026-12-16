@@ -944,6 +944,7 @@ macro_rules! rms_norm_dynamic {
             device: &crate::DynamicDevice,
             source: &Tensor,
             weight: &Tensor,
+            output_layout: &crate::DynLayout,
             rows: usize,
             cols: usize,
             eps: $accum,
@@ -979,7 +980,7 @@ macro_rules! rms_norm_dynamic {
                     family::Family::Reduce,
                     device,
                     &[source, weight],
-                    [($dtype, source.layout())],
+                    [($dtype, output_layout)],
                     &[],
                     |inputs, outputs, _| {
                         let args = packet(

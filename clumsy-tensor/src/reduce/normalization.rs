@@ -250,6 +250,9 @@ async fn forward<const N: usize>(
         None
     };
     let (rows, cols) = rows_and_cols(&source);
+    // A contiguous view can keep arbitrary singleton or empty-axis strides.
+    // The fresh result has the canonical dense layout declared by resolve.
+    let output_layout = crate::DynLayout::contiguous(source.layout())?;
     let mut inputs = vec![&source, &weight];
     if let Some(bias) = &bias {
         inputs.push(bias);
@@ -268,7 +271,7 @@ async fn forward<const N: usize>(
                     family::Family::Reduce,
                     device,
                     &inputs,
-                    [(DType::F32, source.layout())],
+                    [(DType::F32, &output_layout)],
                     &[bytes, bytes],
                     |i, o, s| {
                         Ok(plan.bind_statistics(
@@ -290,9 +293,9 @@ async fn forward<const N: usize>(
         #[cfg(feature = "dynamic")]
         (crate::DeviceRef::Dynamic(device), dtype @ (DType::F32 | DType::BF16)) if N == 2 => {
             let allocation = if dtype == DType::F32 {
-                rms_norm_dynamic_f32(device, &source, &weight, rows, cols, eps as f32).await?
+                rms_norm_dynamic_f32(device, &source, &weight, &output_layout, rows, cols, eps as f32).await?
             } else {
-                rms_norm_dynamic_bf16(device, &source, &weight, rows, cols, eps as f32).await?
+                rms_norm_dynamic_bf16(device, &source, &weight, &output_layout, rows, cols, eps as f32).await?
             };
             (allocation, None)
         }
@@ -314,7 +317,7 @@ async fn forward<const N: usize>(
         // entries (row, moments+affine or BF16) write all rows*cols outputs of the contiguous source, inline
         // on CPU, enqueued on the source owner's stream or submitted to its dynamic device.
         unsafe { Storage::initialized(source.dtype(), allocation) },
-        source.layout().clone(),
+        output_layout,
         0,
     )?;
     let statistics = statistics

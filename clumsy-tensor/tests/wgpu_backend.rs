@@ -2120,6 +2120,9 @@ async fn wgpu_layer_norm_binds_independent_statistics_and_packs_views() -> Resul
         (3, 516, 1, false),
         (5, 513, 0, false),
         (7, 33, 0, true),
+        // Contiguous transposes with noncanonical singleton or empty strides.
+        (1, 4, 0, true),
+        (0, 32, 0, true),
         (0, 32, 0, false),
         (3, 0, 0, false),
     ] {
@@ -2145,7 +2148,7 @@ async fn wgpu_layer_norm_binds_independent_statistics_and_packs_views() -> Resul
         )
         .await?;
         assert!(result.device().same_device(&owner.as_ref()));
-        assert_eq!(result.shape(), [rows, cols]);
+        assert_eq!(result.layout(), &DynLayout::contiguous(&[rows, cols])?);
         assert!(!result.shares_storage(&moved));
         let actual = f32_values(&result).await?;
         for (i, (&a, &b)) in actual.iter().zip(expected.as_slice::<f32>()?.iter()).enumerate() {
