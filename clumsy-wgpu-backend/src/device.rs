@@ -354,6 +354,20 @@ pub(crate) struct Buffer {
     pub padded: u64,
 }
 
+/// Every storage buffer is bound as a whole, including its private word padding.
+pub(crate) fn storage_size(bytes: usize, limits: &wgpu::Limits) -> Result<u64> {
+    let padded = u64::try_from(bytes)?
+        .checked_add(3)
+        .context("WGPU allocation size overflows")?
+        & !3;
+    let padded = padded.max(4);
+    ensure!(
+        padded <= limits.max_buffer_size && padded <= limits.max_storage_buffer_binding_size,
+        "WGPU allocation exceeds storage-buffer limits"
+    );
+    Ok(padded)
+}
+
 impl Device {
     pub(crate) fn open(arguments: &str) -> Result<Self> {
         let Arguments {
@@ -519,15 +533,7 @@ impl Device {
             spec.alignment() <= limits.min_storage_buffer_offset_alignment as usize,
             "WGPU allocation alignment exceeds the portable storage-buffer guarantee"
         );
-        let padded = u64::try_from(spec.bytes())?
-            .checked_add(3)
-            .context("WGPU allocation size overflows")?
-            & !3;
-        let padded = padded.max(4);
-        ensure!(
-            padded <= limits.max_buffer_size && padded <= limits.max_storage_buffer_binding_size,
-            "WGPU allocation exceeds storage-buffer limits"
-        );
+        let padded = storage_size(spec.bytes(), &limits)?;
         let raw = self
             .checked(|| {
                 self.raw.create_buffer(&wgpu::BufferDescriptor {
@@ -1089,8 +1095,8 @@ mod tests {
             ] {
                 // The entry table answers before the module loads, as loading then does.
                 anyhow::ensure!(
-                    crate::artifact::offers(&device, &module, entry)?
-                        && !crate::artifact::offers(&device, &module, "clumsy_no_such_entry")?,
+                    crate::artifact::published(&device, &module, entry)?.is_some()
+                        && crate::artifact::published(&device, &module, "clumsy_no_such_entry")?.is_none(),
                     "the entry table of {} disagrees with its loaded entries",
                     module.name()
                 );

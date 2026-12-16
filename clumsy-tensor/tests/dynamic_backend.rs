@@ -466,21 +466,26 @@ async fn semantic_add_and_matmul_use_strides_offsets_and_selected_owner() -> Res
 }
 
 #[clumsy_compute_macros::test]
-async fn empty_matmul_checks_nonempty_adjoints_before_moving_the_weight() -> Result<()> {
+async fn empty_matmul_checks_tracking_before_moving_the_weight() -> Result<()> {
     use clumsy_kernels::nn::matmul::alu::InlineMatmulKernel;
 
     // The example provider declines batched products and has no family entries.
-    // A zero-row forward launches nothing, but dW still needs a contraction.
+    // A zero-row forward launches nothing. dW needs a contraction, while dX
+    // is empty. Neither case makes this provider a batched matmul backend.
     let owner: Device = "example-matmul".parse()?;
     let x = Tensor::from_slice_on::<f32>(&[], &[2, 0, 1], &owner).await?;
     let w = Tensor::from_slice(&[1f32], &[1, 1])?.with_grad()?;
     let _permit = auto_transfer_scope(true);
     let before = counts();
-    let error = x.matmul(&w).await.unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
-        f32::INLINE.name()
-    );
+    for error in [
+        x.matmul(&w).await.unwrap_err(),
+        x.with_grad()?.matmul(&w.detach()).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+            f32::INLINE.name()
+        );
+    }
     assert_eq!(counts(), before);
     Ok(())
 }

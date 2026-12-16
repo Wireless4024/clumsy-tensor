@@ -214,11 +214,9 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             let decoded = rhs.is_quantized()
                 && !lhs.is_quantized()
                 && !crate::execution::dynamic::provider_multiplies(device, lhs, rhs, &prepared, policy)?;
-            // A capability error of the provider, of the family entry's
-            // admission, of the decode or of the product of decoded values
-            // precedes transfer and allocation; whether the module publishes
-            // the family entry is asked at its launch. A matmul-only provider
-            // never needs a shader module or a native kernel export.
+            // Check the product, any decode and required adjoints before
+            // transfer and allocation. A provider accepting the semantic
+            // product needs neither a shader module nor a native export.
             let admitted = if decoded {
                 if tracked {
                     return Err(crate::execution::dynamic::unsupported(

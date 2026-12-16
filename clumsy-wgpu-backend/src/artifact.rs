@@ -502,19 +502,54 @@ fn untranslated(name: &str) -> anyhow::Error {
     )
 }
 
-/// Whether `module` publishes `entry`, read from the embedded entry table:
-/// nothing is extracted or compiled. A module this build cannot load at all
-/// is the error its loading reports. An entry the table holds in no form the
-/// device runs is still offered, so that [`Loaded::entry`] declines it with
-/// the reason.
-pub(crate) fn offers(device: &Device, module: &clumsy_kernels::Module, entry: &str) -> Result<bool> {
+/// Read the embedded entry table without extracting or compiling a shader.
+/// A module this build cannot load at all is the error its loading reports.
+pub(crate) fn published(
+    device: &Device,
+    module: &clumsy_kernels::Module,
+    entry: &str,
+) -> Result<Option<&'static ShaderEntry>> {
     let shaders = catalogue::with_variant(module, KEY, |_, variant| variant.and_then(Variant::shaders))
         .ok_or_else(|| missing(module.name()))?;
     ensure!(
         device.passthrough || shaders.wgsl.is_some(),
         untranslated(module.name())
     );
-    Ok(shaders.entries.binary_search_by_key(&entry, |entry| entry.name).is_ok())
+    Ok(shaders
+        .entries
+        .binary_search_by_key(&entry, |entry| entry.name)
+        .ok()
+        .map(|at| &shaders.entries[at]))
+}
+
+/// WGSL translates the last record, with one unsuffixed archive member.
+fn translated(entry: &ShaderEntry, grants: &Grants) -> Result<Result<usize, String>> {
+    if !entry.wgsl {
+        return Ok(Err(
+            "it has no WGSL translation and this adapter cannot load SPIR-V directly".into(),
+        ));
+    }
+    let record = entry.records.last().context("missing translated shader record")?;
+    Ok(storage_refusal(record, grants).map_or(Ok(0), Err))
+}
+
+/// A required future pass cannot count on a successful subgroup probe that
+/// has not run yet. A compatible software record suffices in that case.
+pub(crate) fn eligible(
+    entry: &ShaderEntry,
+    limits: &wgpu::Limits,
+    grants: &Grants,
+    passthrough: bool,
+    ordered: bool,
+) -> Result<bool> {
+    if geometry_refusal(entry.workgroup, entry.writable.len(), limits).is_some() {
+        return Ok(false);
+    }
+    if passthrough {
+        Ok(granted(entry, grants, ordered).is_ok())
+    } else {
+        Ok(translated(entry, grants)?.is_ok())
+    }
 }
 
 /// A module compiled for one device. Clones share the pipelines.
@@ -563,12 +598,8 @@ impl Loaded {
             }
             let record = if device.passthrough {
                 selected(device, entry).await?
-            } else if entry.wgsl {
-                // WGSL translates the last record, with one unsuffixed archive member.
-                let translated = entry.records.last().context("missing translated shader record")?;
-                storage_refusal(translated, &device.grants).map_or(Ok(0), Err)
             } else {
-                Err("it has no WGSL translation and this adapter cannot load SPIR-V directly".into())
+                translated(entry, &device.grants)?
             };
             let member = match record {
                 Ok(record) => member(entry.name, record),
@@ -628,6 +659,40 @@ mod tests {
         assert!(geometry_refusal(512, 0, &limits).is_some());
         limits.max_compute_invocations_per_workgroup = 512;
         assert!(geometry_refusal(512, 3, &limits).is_none());
+    }
+
+    #[test]
+    fn required_pass_must_fit_before_the_module_loads() -> Result<()> {
+        let mut limits = wgpu::Limits {
+            max_compute_workgroup_size_x: 512,
+            max_compute_invocations_per_workgroup: 256,
+            ..Default::default()
+        };
+        let grants = Grants {
+            workgroup_bytes: 1024,
+            ..Default::default()
+        };
+        let entry = |workgroup| ShaderEntry {
+            name: "required",
+            workgroup,
+            writable: &[false, true],
+            records: &[ShaderRecord {
+                version: [1, 4],
+                workgroup_bytes: 1024,
+                capabilities: &[],
+                extensions: &[],
+                modes: &[],
+            }],
+            wgsl: true,
+        };
+        for spirv in [true, false] {
+            assert!(eligible(&entry(256), &limits, &grants, spirv, false)?);
+            assert!(!eligible(&entry(512), &limits, &grants, spirv, false)?);
+        }
+        limits.max_compute_invocations_per_workgroup = 512;
+        assert!(eligible(&entry(512), &limits, &grants, true, false)?);
+        assert!(!eligible(&entry(512), &limits, &Grants::default(), true, false)?);
+        Ok(())
     }
 
     #[test]

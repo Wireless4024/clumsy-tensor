@@ -36,16 +36,30 @@ pub(crate) struct Dispatch {
     workgroups: u32,
 }
 
-/// The provider runs kernel launches only: an entry its module's embedded
-/// shaders publish. A launch that names no module has no shaders to run.
+/// Ordinary launches let the loaded module explain an incompatible record
+/// at preparation. A dependent pass must fit before its producer commits.
 pub(crate) fn supports(device: &Device, operation: &Operation<'_>) -> Result<bool> {
-    match operation {
-        Operation::Kernel(call) => match call.module {
-            Some(module) => artifact::offers(device, module, call.entry),
-            None => Ok(false),
-        },
-        Operation::Binary(_) | Operation::Matmul(_) => Ok(false),
+    let Operation::Kernel(call) = operation else {
+        return Ok(false);
+    };
+    let Some(module) = call.module else { return Ok(false) };
+    let Some(entry) = artifact::published(device, module, call.entry)? else {
+        return Ok(false);
+    };
+    let Some(bytes) = call.required_output_bytes else {
+        return Ok(true);
+    };
+    let limits = device.raw.limits();
+    if bytes > MAX_EXTENT || crate::device::storage_size(bytes, &limits).is_err() || !call.decodes(call.packet) {
+        return Ok(false);
     }
+    artifact::eligible(
+        entry,
+        &limits,
+        &device.grants,
+        device.passthrough,
+        device.subgroup_order(entry.workgroup).unwrap_or(false),
+    )
 }
 
 /// Called only after SDK owner/type/format recovery and caller access admission.

@@ -3165,6 +3165,18 @@ async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() ->
     let _permit = clumsy_tensor::transfer::auto_transfer_scope(true);
     let error = view.matmul(&scale).await.unwrap_err();
     assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+
+    // A scalar view costs one word. Its dense zero-batch adjoint would
+    // need 2^31 bytes, or even 2^32 elements. Don't allocate either one.
+    let empty = Tensor::from_slice_on::<f32>(&[], &[0, 1, 65536], &owner).await?;
+    for columns in [8192, 65536] {
+        let weight = scale.detach().broadcast_as(&[65536, columns])?.with_grad()?;
+        let error = empty.matmul(&weight).await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+            "clumsy_fill_u32"
+        );
+    }
     Ok(())
 }
 

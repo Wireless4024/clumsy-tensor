@@ -182,6 +182,11 @@ hands the bytes to a shader also calls `KernelOperation::decodes` on the
 rebased packet, because an entry that cannot rebuild its packet returns
 without running.
 
+For a required later pass, `KernelPacket::requirement` includes the size of
+its fresh output. Check static device limits in `supports` for these queries:
+the caller may have to refuse the whole operation if that pass cannot run.
+This does not reserve storage or replace preparation.
+
 Tensor reaches these entries through the ordinary `operation::kernel::Kernel`
 surface: `allocate`, `allocate_mut`, `write_into` and `prepare_into` invoke the same binding
 callback as CPU/CUDA/HIP and encode the packet it returns. The entry needs a

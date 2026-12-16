@@ -301,7 +301,7 @@ pub(crate) fn sum_to_offered(
     source: &crate::DynLayout,
     target: &crate::DynLayout,
 ) -> Result<()> {
-    use crate::execution::dynamic::planned_kernel;
+    use crate::execution::dynamic::planned_f32_kernel;
     use clumsy_kernels::REDUCE;
     use core::ptr::{
         null,
@@ -315,18 +315,26 @@ pub(crate) fn sum_to_offered(
     match sum_plan(device, source, &prepared)? {
         DynamicSum::Fill => {
             let args = clumsy_kernels::data::arguments::FillArgs::new(null_mut(), target.numel(), 0f32);
-            planned_kernel(device, &crate::data::DATA, args.kernel(), args, &[0])
+            // Even an empty batch can expand a scalar view into a large, dense dW.
+            planned_f32_kernel(device, &crate::data::DATA, args.kernel(), args, &[0], target.numel())
         }
         DynamicSum::Indexed => {
             // Packet order: source, output, axes. Bind both inputs before the output.
             let args = prepared.bind::<f32>(null(), null_mut()).with_metadata(null());
-            planned_kernel(device, &REDUCE, args.kernel(), args, &[0, 2, 1])
+            planned_f32_kernel(device, &REDUCE, args.kernel(), args, &[0, 2, 1], target.numel())
         }
         DynamicSum::Full(plan) => {
             let entry = <f32 as ReduceKernel>::FULL_SUM_INLINE;
-            planned_kernel(device, &REDUCE, entry, plan.first(null(), null_mut()), &[0, 1])?;
+            planned_f32_kernel(
+                device,
+                &REDUCE,
+                entry,
+                plan.first(null(), null_mut()),
+                &[0, 1],
+                plan.partials().max(1),
+            )?;
             if plan.partials() != 0 {
-                planned_kernel(device, &REDUCE, entry, plan.second(null(), null_mut()), &[0, 1])?;
+                planned_f32_kernel(device, &REDUCE, entry, plan.second(null(), null_mut()), &[0, 1], 1)?;
             }
             Ok(())
         }

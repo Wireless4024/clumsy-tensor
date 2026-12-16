@@ -184,23 +184,25 @@ fn admit(device: &DynamicDevice, operation: &Operation<'_>) -> Result<()> {
     }
 }
 
-/// Ask about a nonempty launch whose inputs do not exist yet. The packet
-/// carries byte offsets, not addresses; `resources` is in packet field order.
+/// Ask about a required launch whose fresh F32 output does not exist yet.
+/// The packet carries byte offsets; `resources` is in packet field order.
 /// Actual allocations and binding ranges are still checked at submission.
-pub(crate) fn planned_kernel<A: clumsy_compute::shader_arg::ShaderArg>(
+pub(crate) fn planned_f32_kernel<A: clumsy_compute::shader_arg::ShaderArg>(
     device: &DynamicDevice,
     module: &clumsy_kernels::Module,
     entry: clumsy_compute::TypedKernel<A>,
     args: A,
     resources: &[usize],
+    elements: usize,
 ) -> Result<()> {
     let refusal = || unsupported(device, entry.name());
     let (Some(_), Some(admission)) = (entry.shader_form(), entry.admission()) else {
         return Err(refusal());
     };
     let work = admission(&args).map_err(|_| refusal())?;
+    let bytes = DType::F32.storage_bytes(elements).ok_or_else(refusal)?;
     let packet = KernelPacket::new(&args, resources)?;
-    admit(device, &packet.operation(Some(module), entry.name(), work))
+    admit(device, &packet.requirement(module, entry.name(), work, bytes))
 }
 
 /// The catalogue module that holds the binary family's entries.
@@ -721,19 +723,33 @@ fn inline_matmul(
     dtype: DType,
     prepared: &PreparedMatmul,
     policy: Gemm,
+    tracked: bool,
 ) -> Result<FamilyMatmul> {
-    fn entry<T: InlineMatmulKernel>(prepared: &PreparedMatmul) -> Option<InlineEntry<T>> {
-        let packet = prepared.bind_inline::<T>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())?;
-        // An empty output launches nothing, so it has no work to admit.
-        (prepared.output_layout().is_empty() || admit_inline(&packet).is_ok()).then_some(T::INLINE)
+    fn entry<T: InlineMatmulKernel>(
+        device: &DynamicDevice,
+        prepared: &PreparedMatmul,
+        tracked: bool,
+    ) -> Result<InlineEntry<T>> {
+        let refusal = || unsupported(device, NO_FAMILY_MATMUL);
+        let args = prepared
+            .bind_inline::<T>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())
+            .ok_or_else(refusal)?;
+        if !prepared.output_layout().is_empty() {
+            admit_inline(&args).map_err(|_| refusal())?;
+        } else if tracked {
+            // No launch will check the entry. A provider that declined the
+            // semantic product still needs a family route to record it.
+            let packet = KernelPacket::new(&args, &[0, 1, 2])?;
+            admit(device, &packet.operation(Some(&NN), T::INLINE.name(), 0))?;
+        }
+        Ok(T::INLINE)
     }
     match policy.mode(dtype) {
         // TF32 is permission, not a requirement. The shader keeps full F32.
-        Some(GemmMode::F32 | GemmMode::Tf32) => entry(prepared).map(FamilyMatmul::F32),
-        Some(GemmMode::BF16F32) => entry(prepared).map(FamilyMatmul::BF16),
-        _ => None,
+        Some(GemmMode::F32 | GemmMode::Tf32) => entry(device, prepared, tracked).map(FamilyMatmul::F32),
+        Some(GemmMode::BF16F32) => entry(device, prepared, tracked).map(FamilyMatmul::BF16),
+        _ => Err(unsupported(device, NO_FAMILY_MATMUL)),
     }
-    .ok_or_else(|| unsupported(device, NO_FAMILY_MATMUL))
 }
 
 /// The caller decodes encoded weights before binding a family entry.
@@ -747,8 +763,9 @@ fn family_matmul(
     if lhs.is_quantized() || rhs.is_quantized() || lhs.dtype() != rhs.dtype() {
         return Err(unsupported(device, NO_FAMILY_MATMUL));
     }
-    let route = inline_matmul(device, lhs.dtype(), prepared, policy)?;
-    if crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad()) {
+    let tracked = crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad());
+    let route = inline_matmul(device, lhs.dtype(), prepared, policy, tracked)?;
+    if tracked {
         crate::nn::matmul_gradients_offered(device, lhs, rhs, prepared.output_layout())?;
     }
     Ok(route)
@@ -780,7 +797,7 @@ pub(crate) fn dense_matmul_offered(
     if device.erased().supports(&operation)? {
         return Ok(());
     }
-    inline_matmul(device, dtype, &prepared, Gemm::default()).map(drop)
+    inline_matmul(device, dtype, &prepared, Gemm::default(), false).map(drop)
 }
 
 /// The fresh, possibly broadcast result of an F32 adjoint contraction.
@@ -792,8 +809,9 @@ pub(crate) fn adjoint_product(device: &DynamicDevice, lhs: TensorSpec<'_>, rhs: 
         let args = prepared
             .bind_inline(origin(lhs), origin(rhs), core::ptr::null_mut())
             .ok_or_else(|| unsupported(device, NO_FAMILY_MATMUL))?;
-        if !prepared.output_layout().is_empty() {
-            planned_kernel(device, &NN, f32::INLINE, args, &[0, 1, 2])?;
+        let elements = prepared.output_layout().numel();
+        if elements != 0 {
+            planned_f32_kernel(device, &NN, f32::INLINE, args, &[0, 1, 2], elements)?;
         }
     }
     Ok(prepared.into_output_layout())
