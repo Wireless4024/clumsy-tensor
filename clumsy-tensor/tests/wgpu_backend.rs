@@ -1540,12 +1540,20 @@ async fn wgpu_wide_pointwise_packs_broadcast_views_on_device() -> Result<()> {
 async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -> Result<()> {
     let owner = device()?;
     let dense = Tensor::from_slice_on(&[1f32, 2., 3., 4., 5., 6.], &[2, 3], &owner).await?;
+    type Decimal = clumsy_compute::BigDecimal<3>;
+    let empty = Tensor::from_slice_on::<Decimal>(&[], &[0, 2, 2, 2, 2, 2, 2], &owner).await?;
+    let copy = empty.copy().await?;
+    assert_eq!(copy.dtype(), DType::DECIMAL128);
+    assert!(copy.is_empty() && copy.device().same_device(&owner.as_ref()));
+    let mask = Tensor::from_slice_on(&[1u8; 128], &[2; 7], &owner).await?;
+    let scalar = Tensor::from_slice_on(&[Decimal::ONE], &[], &owner).await?;
     // Seven stepped axes stay seven in any order: no one's extent is the
     // next one's stride.
     let stepped = Tensor::from_slice_on(&[0f32; 10_923], &[10_923], &owner)
         .await?
         .view(DynLayout::strided(&[2; 7], &[8192, 2048, 512, 128, 32, 8, 2])?, 0)?;
     for error in [
+        mask.where_cond(&scalar, &scalar).await.unwrap_err(),
         // Full sums still carry at most six axes inline. Tensor doesn't
         // dispatch F64 softmax even on adapters with optional F64 support.
         stepped.sum_all().await.unwrap_err(),

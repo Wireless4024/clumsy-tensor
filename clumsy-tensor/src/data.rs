@@ -430,14 +430,31 @@ macro_rules! copy_types {
     };
 }
 
+fn component_copy(dtype: DType) -> bool {
+    matches!(
+        dtype,
+        DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. } | DType::BigDecimal { .. }
+    )
+}
+
+/// A dynamic buffer keeps its physical format. The native component-copy
+/// adapter would have to bind that buffer as a writable U32 or U64 region.
+#[cfg(feature = "dynamic")]
+fn check_copy_format(device: &crate::DynamicDevice, source: &Tensor) -> Result<()> {
+    if !source.is_empty() && component_copy(source.dtype()) {
+        return Err(crate::execution::dynamic::unsupported(
+            device,
+            "copy of composite storage",
+        ));
+    }
+    Ok(())
+}
+
 /// Copy `source`'s values in logical order into `target` from element
 /// `offset`. A CPU or native owner has copied or enqueued by the first poll;
 /// only a dynamic device suspends.
 pub(crate) async fn copy_into(source: &Tensor, target: &mut Allocation, offset: usize) -> Result<()> {
-    if matches!(
-        source.dtype(),
-        DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. } | DType::BigDecimal { .. }
-    ) {
+    if component_copy(source.dtype()) {
         let (components, limbs) = source.composite_components()?;
         let offset = offset.checked_mul(limbs).ok_or(TensorError::StorageBounds)?;
         return match components.dtype() {
@@ -472,6 +489,11 @@ where
     if let (Allocation::Dynamic(read), Allocation::Dynamic(written)) = (&*source_storage, &*target)
         && read.device().same_device(written.device())
     {
+        // Empty copies still require matching owners and a source grant, but
+        // never bind a destination (in particular, not a component view).
+        if source.is_empty() {
+            return Ok(Either::Left(()));
+        }
         return Ok(Either::Right(Box::pin(async move {
             let Allocation::Dynamic(written) = &*target else {
                 return Err(TensorError::BackendMismatch.into());
@@ -612,9 +634,10 @@ where
 /// The caller supplies the broadcast view, not the original operand.
 #[cfg(feature = "dynamic")]
 pub(crate) fn packing_offered(device: &crate::DynamicDevice, source: &Tensor) -> Result<()> {
-    if source.layout().is_contiguous() {
+    if source.layout().is_contiguous() || source.is_empty() {
         return Ok(());
     }
+    check_copy_format(device, source)?;
     macro_rules! dispatch {
         ($($variant:ident => $ty:ty),+ $(,)?) => {
             match source.dtype() {
@@ -639,9 +662,6 @@ fn copy_dynamic<'a, T: TensorElement + Stored>(
     grants: Option<(&'a Allocation, &'a mut Allocation)>,
 ) -> Result<Pending<'a, ()>> {
     use clumsy_kernels::data::arguments::BoundCopyArgs;
-    if source.layout().is_empty() {
-        return Ok(Either::Left(()));
-    }
     // The layout fixes the packet type before binding any addresses.
     macro_rules! form {
         ($variant:ident, $args:ident) => {
@@ -757,6 +777,10 @@ pub(crate) async fn packed(source: &Tensor) -> Result<Tensor> {
 
 async fn copy_on_owner(source: &Tensor, pool: Option<&crate::TensorPool>) -> Result<Tensor> {
     source.storage().require_dense("dense copy")?;
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = source.device() {
+        check_copy_format(device, source)?;
+    }
     let dims: Vec<_> = source.layout().dims().collect();
     let layout = DynLayout::contiguous(&dims).map_err(TensorError::from)?;
     let bytes = source

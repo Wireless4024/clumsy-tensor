@@ -488,6 +488,40 @@ async fn wide_inputs_check_grants_and_signatures_before_packing() -> Result<()> 
 }
 
 #[clumsy_compute_macros::test]
+async fn wide_decimal_selection_only_falls_back_with_permission() -> Result<()> {
+    type Decimal = clumsy_compute::BigDecimal<3>;
+    let owner = device()?;
+    let mask = Tensor::from_slice_on(&[1u8; 128], &[2; 7], &owner).await?;
+    let yes = Tensor::from_slice_on(&[Decimal::ONE], &[], &owner).await?;
+    let no = Tensor::from_slice(&[Decimal::ZERO], &[])?;
+    let local = no.to_device(&owner).await?;
+    {
+        let _deny = auto_transfer_scope(false);
+        let before = counts();
+        let error = mask.where_cond(&yes, &local).await.unwrap_err();
+        assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+        assert_eq!(counts(), before);
+    }
+    let _permit = auto_transfer_scope(true);
+    for other in [&local, &no] {
+        let output = mask.where_cond(&yes, other).await?;
+        assert!(output.device().same_device(&owner.as_ref()));
+        assert_eq!(
+            output.to_device(&Device::Cpu).await?.as_slice::<Decimal>()?,
+            [Decimal::ONE; 128]
+        );
+    }
+    let empty = Tensor::from_slice_on::<Decimal>(&[], &[0, 2, 2, 2, 2, 2, 2], &owner).await?;
+    let _deny = auto_transfer_scope(false);
+    let copy = empty.copy().await?;
+    assert!(copy.device().same_device(&empty.device()));
+    assert_eq!(copy.format(), empty.format());
+    assert_eq!(copy.layout(), empty.layout());
+    assert!(!copy.shares_storage(&empty));
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn declined_random_kernels_neither_allocate_nor_advance_the_generator() -> Result<()> {
     let owner = device()?;
     let rng = clumsy_tensor::Rng::new(81);
