@@ -2861,7 +2861,7 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
             );
         }
     }
-    // Rows below the workgroup entry's minimum width and a tracked input have no entry:
+    // Rows below the workgroup entry's minimum width and a tracked BF16 input have no entry:
     // the device declines them, and the CPU computes the short rows where
     // transfers are permitted.
     let short = narrow((0..3 * 127).map(|at| (at as f32 * 0.11).cos()).collect(), &[3, 127]).await?;
@@ -2897,6 +2897,48 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
         rms_norm(&short, &scale, 1e-6).await?.to_le_bytes().await?
     );
     owner.synchronize().await?;
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_rms_norm_f32_vjp_keeps_input_weight_and_seed_dependencies() -> Result<()> {
+    use clumsy_tensor::autograd::{
+        ConstantOutputs::Reject,
+        vjp,
+        vjp_graph,
+    };
+    use clumsy_tensor::operation::normalization::rms_norm;
+    let owner = device()?;
+    log_shaders(&owner, &["reduce", "binary", "unary", "data"]);
+    // With eps = 15 the two inverse scales are exactly 1/4 and 1/8.
+    // The transposed input requires packing; the weight adjoint sums both rows.
+    let host = Tensor::from_slice(&[1f32, -7., -1., 7.].repeat(64), &[128, 2])?.t()?;
+    let weights = Tensor::from_slice(&[1f32, -0.5, 2., 1.].repeat(32), &[128])?;
+    let incoming = Tensor::from_slice(&[2f32, -1., 0., 3.].repeat(64), &[2, 128])?;
+    let x = host.to_device(&owner).await?.with_grad()?;
+    let w = weights.to_device(&owner).await?.with_grad()?;
+    let seed = incoming.to_device(&owner).await?.with_grad()?;
+    let host = host.with_grad()?;
+    let weights = weights.with_grad()?;
+    let expected = rms_norm(&host, &weights, 15.).await?;
+    let reference = vjp(&[(&expected, &incoming)], &[&host, &weights], Reject).await?;
+    let y = rms_norm(&x, &w, 15.).await?;
+    assert!(y.requires_grad() && y.device().same_device(&owner.as_ref()));
+    let first = vjp(&[(&y, &seed)], &[&x, &w], Reject).await?;
+    // Differentiating <dw, w> must recover dx through rsqrt and y through the seed.
+    let graph = vjp_graph(&[(&y, &seed)], &[&w], Reject).await?;
+    let second = vjp(&[(&graph[0], &w)], &[&x, &seed], Reject).await?;
+    for (actual, expected) in [
+        (&first[0], &reference[0]),
+        (&first[1], &reference[1]),
+        (&second[0], &reference[0]),
+        (&second[1], &expected),
+    ] {
+        assert!(actual.device().same_device(&owner.as_ref()));
+        assert_eq!(actual.shape(), expected.shape());
+        assert_eq!(f32_values(actual).await?, f32_values(expected).await?);
+    }
     Ok(())
 }
 

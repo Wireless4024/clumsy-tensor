@@ -221,7 +221,10 @@ pub(super) async fn normalise(
     input_needed: bool,
     weight_needed: bool,
 ) -> Result<(Option<Tensor>, Option<Tensor>)> {
-    if crate::autograd::recording() {
+    let composed = crate::autograd::recording();
+    #[cfg(feature = "dynamic")]
+    let composed = composed || matches!(input.device(), crate::DeviceRef::Dynamic(_));
+    if composed {
         graph::normalise(input, weight, grad, statistics, eps, layer, input_needed, weight_needed).await
     } else {
         normalise_backward(input, weight, grad, statistics, eps, layer, input_needed, weight_needed).await

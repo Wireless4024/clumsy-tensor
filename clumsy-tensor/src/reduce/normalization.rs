@@ -65,6 +65,8 @@ pub async fn layer_norm(input: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64
 /// RMS normalization: `x * rsqrt(mean(x * x) + eps) * weight` over the last dimension.
 /// BF16 uses F32 working values and rounds to BF16 before the weight multiply.
 /// Its first-order VJP retains that rounding boundary and the declared BF16/F32 cotangents.
+/// Dynamic devices support F32 backward and BF16 forward only, for nonempty rows
+/// of at least 128 columns and fewer than 2^31 values in total.
 pub async fn rms_norm(input: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     let attempt = async {
         let inputs = prepare_inputs([input, weight], "rms_norm").await?;
@@ -187,11 +189,10 @@ fn resolve<const N: usize>(inputs: &[ValueSpec; N], gradients: &[Option<Gradient
             "normalization requires matching cotangents or BF16 values with F32 cotangents"
         );
     }
-    // A compiled entry alone does not admit a normalization VJP. Reject
-    // tracking and unsupported LayerNorm signatures before packing or widening.
+    // Reject unsupported derivative signatures before packing or widening.
     #[cfg(feature = "dynamic")]
     if let crate::Device::Dynamic(device) = &input.owner {
-        if gradients.iter().any(Option::is_some) {
+        if gradients.iter().any(Option::is_some) && !(N == 2 && input.dtype == DType::F32) {
             return Err(crate::execution::dynamic::unsupported(
                 device,
                 "normalization of a tracked input",

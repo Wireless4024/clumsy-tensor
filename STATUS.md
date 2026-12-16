@@ -53,7 +53,7 @@ over it.
 | CUDA | The main optimization target. |
 | HIP | Works for the supported operations, with less performance tuning. |
 | CPU | An unoptimized correctness oracle. It runs the same algorithms the devices do. |
-| WGPU | A prototype provider with its own narrower [shader profile](docs/src/backends/spirv.md#current-profile-and-numerical-policy). [F32 sums, means, extrema and softmax](docs/src/features/clumsy-tensor.md#reductions-and-normalization) support backward, including broadcast gradients. LayerNorm and RMSNorm are forward only. This is not a qualified training workload. |
+| WGPU | A prototype provider with its own narrower [shader profile](docs/src/backends/spirv.md#current-profile-and-numerical-policy). [F32 sums, means, extrema, softmax and RMSNorm](docs/src/features/clumsy-tensor.md#reductions-and-normalization) support backward, including broadcast gradients. LayerNorm and BF16 RMSNorm are forward only. This is not a qualified training workload. |
 
 Support depends on the operation, the element type and the differentiation
 mode, so check the operation before assuming a backend has it.
