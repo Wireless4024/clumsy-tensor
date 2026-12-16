@@ -158,6 +158,61 @@ fn plan_with_launch<T, const ALLOW_BT: bool>(
     Ok(decision)
 }
 
+// A full packet per worker amortizes the cross-subgroup reduction. Check
+// the bound view origins, not just the allocation alignment.
+fn gemv_layout<T>(args: &WideMatmulArgs<T>) -> bool {
+    use clumsy_compute::memory::MemoryInfo;
+    args.batch_rank == 0
+        && args.m == 1
+        && args.n > 0
+        && args.len == args.n
+        && args.lhs_strides[1] == 1
+        && args.rhs_strides == [1, args.k]
+        && args.k >= (4 * alu::WORKGROUP_SIZE) as u64
+        && args.k.is_multiple_of(4)
+        && args.lhs.is_aligned_by(8)
+        && args.rhs.is_aligned_by(8)
+}
+
+#[clumsy_compute::kernel(plan)]
+fn plan_gemv(
+    args: &WideMatmulArgs<BF16>,
+    tuning: &GemmLaunch,
+    context: &clumsy_compute::launch::LaunchContext<'_>,
+) -> clumsy_compute::launch::PlanResult {
+    use clumsy_compute::launch::{
+        LaunchDecision,
+        LaunchError,
+    };
+    if !gemv_layout(args) {
+        return Err(LaunchError::InvalidWork(
+            "BF16 GEMV requires aligned dense transposed weights",
+        ));
+    }
+    let work = args
+        .n
+        .checked_mul(alu::WORKGROUP_SIZE as u64)
+        .ok_or(LaunchError::ArithmeticOverflow)?;
+    let mut decision = super::plan_simt(work, context)?;
+    if let LaunchDecision::Run(plan) = &mut decision
+        && tuning.workgroup_count != 0
+    {
+        plan.config.workgroup_count[0] = tuning.workgroup_count;
+        context.validate(&plan.config)?;
+    }
+    Ok(decision)
+}
+
+#[clumsy_compute::kernel(launch=plan_gemv,work=GemmLaunch,shader_workgroup=[alu::WORKGROUP_SIZE as u32,1,1])]
+/// # Safety
+/// The plan admits the packet, both inputs stay readable and the fresh
+/// output is disjoint from them. Every workgroup participates in full.
+pub unsafe fn clumsy_gemv_bf16_f32_bt(args: WideMatmulArgs<BF16>) {
+    clumsy_compute::with_workgroup_scratch!(|scratch: [f32; alu::gemv::PARTIALS]| {
+        unsafe { alu::gemv::run(&args.noalias_inputs(), scratch) };
+    });
+}
+
 /// Storage-specific ALU exports. Reduced F32 permission may retain full F32.
 pub trait AluMatmulKernel: clumsy_compute::Scalar {
     const FULL: Kernel<WideMatmulArgs<Self>, GemmLaunch>;
@@ -167,6 +222,7 @@ pub trait AluMatmulKernel: clumsy_compute::Scalar {
     const HALF_BT: Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> = None;
     const FULL_BT_SMALL: Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> = None;
     const HALF_BT_SMALL: Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> = None;
+    const GEMV_BT: Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> = None;
     fn alu_kernel(operation: Gemm) -> Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> {
         match operation.mode(Self::DTYPE)? {
             GemmMode::F16F16 | GemmMode::FP8F16 => Self::HALF,
@@ -178,6 +234,13 @@ pub trait AluMatmulKernel: clumsy_compute::Scalar {
         args: &WideMatmulArgs<Self>,
         operation: Gemm,
     ) -> Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> {
+        use clumsy_compute::ops::NumericalPolicy;
+        if let Some(kernel) = Self::GEMV_BT
+            && matches!(NumericalPolicy::default(), NumericalPolicy::Fast)
+            && gemv_layout(args)
+        {
+            return Some(kernel);
+        }
         let (full, half) = if alu::tiled::<true, _>(args) {
             (Self::FULL_BT, Self::HALF_BT)
         } else if alu::small::tiled(args) {
@@ -355,7 +418,7 @@ macro_rules! storage {
     ($ty:ty,$full:ident,$half:expr) => {
         storage!($ty, $full, $half, None, None, None, None);
     };
-    ($ty:ty,$full:ident,$half:expr,$full_bt:expr,$half_bt:expr,$full_small:expr,$half_small:expr) => {
+    ($ty:ty,$full:ident,$half:expr,$full_bt:expr,$half_bt:expr,$full_small:expr,$half_small:expr $(,$gemv:expr)?) => {
         impl AluMatmulKernel for $ty {
             const FULL: Kernel<WideMatmulArgs<Self>, GemmLaunch> = $full::TYPED;
             const HALF: Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> = $half;
@@ -363,6 +426,7 @@ macro_rules! storage {
             const HALF_BT: Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> = $half_bt;
             const FULL_BT_SMALL: Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> = $full_small;
             const HALF_BT_SMALL: Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> = $half_small;
+            $(const GEMV_BT: Option<Kernel<WideMatmulArgs<Self>, GemmLaunch>> = Some($gemv);)?
         }
     };
 }
@@ -375,7 +439,8 @@ storage!(
     Some(clumsy_matmul_bf16_f32_bt::TYPED),
     None,
     Some(clumsy_matmul_bf16_f32_bt_small::TYPED),
-    None
+    None,
+    clumsy_gemv_bf16_f32_bt::TYPED
 );
 storage!(
     F16,

@@ -107,7 +107,7 @@ impl<T: matmul::alu::AluMatmulKernel + 'static> ImageFact for DenseAluTransposed
     type Value = Box<[&'static str]>;
     fn read(image: &ImageReader<'_>) -> Result<Self::Value> {
         let mut entries = Vec::new();
-        for kernel in [T::FULL_BT, T::HALF_BT, T::FULL_BT_SMALL, T::HALF_BT_SMALL]
+        for kernel in [T::FULL_BT, T::HALF_BT, T::FULL_BT_SMALL, T::HALF_BT_SMALL, T::GEMV_BT]
             .into_iter()
             .flatten()
         {
@@ -170,7 +170,10 @@ impl ModuleRuntime<'_> {
                 {
                     return Ok(false);
                 }
-                if clumsy_compute::nn::gemm::alu::small::tiled(args)
+                if [T::FULL_BT_SMALL, T::HALF_BT_SMALL]
+                    .into_iter()
+                    .flatten()
+                    .any(|small| small.name() == kernel.name())
                     && !matmul::alu::small_parallel_work(args, self.gpu().compute_unit_count)
                 {
                     return Ok(false);

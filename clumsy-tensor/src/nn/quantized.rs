@@ -28,10 +28,77 @@ use clumsy_kernels::nn::{
 };
 
 #[cfg(feature = "ggml")]
+struct ProjectionInput {
+    input: Tensor,
+    cpu: std::cell::RefCell<Option<CpuAllocation>>,
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    native: std::rc::Rc<clumsy_kernels::packed_ggml::VectorPack>,
+}
+
+#[cfg(feature = "ggml")]
+clumsy_runtime::task_local! { static PROJECTION: ProjectionInput; }
+
+#[cfg(feature = "ggml")]
+fn with_projection<T, R>(
+    lhs: &Tensor,
+    rhs: &Tensor,
+    args: &QuantizedMatmulArgs<T>,
+    use_pack: impl FnOnce(&ProjectionInput) -> R,
+) -> Option<R> {
+    // A batched weight broadcasts even a [1, K] input into multiple packed
+    // rows. Only a single contiguous row has the group's scratch extent.
+    PROJECTION
+        .try_with(|group| {
+            (group.input.same_handle(lhs)
+                && args.batch_rank == 0
+                && args.m == 1
+                && args.len == args.n
+                && args.lhs_strides[1] == 1
+                && args.k == lhs.numel() as u64
+                && !rhs.requires_grad()
+                && !crate::capture::is_recording_session())
+            .then(|| use_pack(group))
+        })
+        .flatten()
+}
+
+impl Tensor {
+    /// Run projections of this input in one forward, sharing the Q8 vector
+    /// across GGML weights. Only the exact untracked single-row BF16 handle
+    /// participates. Other inputs, layouts and matrix recipes pack independently.
+    /// Keep the group inside one native recording, capture or eager execution.
+    /// Writable aliases cannot mutate the input until the group finishes.
+    #[allow(
+        clippy::await_holding_refcell_ref,
+        reason = "the read guard keeps the packed row valid across projections"
+    )]
+    pub async fn with_shared_activation<R>(&self, projections: impl Future<Output = Result<R>>) -> Result<R> {
+        #[cfg(feature = "ggml")]
+        if self.dtype() == DType::BF16
+            && !self.is_quantized()
+            && !self.requires_grad()
+            && self.layout().rank() == 2
+            && self.layout().dim(0) == 1
+            && self.layout().is_contiguous()
+            && !crate::capture::is_recording_session()
+        {
+            let _read = self.storage().read()?;
+            let group = ProjectionInput {
+                input: self.clone(),
+                cpu: Default::default(),
+                #[cfg(any(feature = "cuda", feature = "hip"))]
+                native: Default::default(),
+            };
+            return PROJECTION.scope(group, projections).await;
+        }
+        projections.await
+    }
+}
+
+#[cfg(feature = "ggml")]
 impl Tensor {
     /// For a frozen Linear weight `[out, in]`, select a physical-scale view
-    /// for small-row MMVQ or native MMQ without changing storage. Activation
-    /// packing is private to the product; autograd sees the original input
+    /// for small-row MMVQ or native MMQ without changing storage. Autograd sees the original input
     /// and applies the straight-through input adjoint with this weight view.
     pub fn packed_decode_view(&self, input: &Tensor) -> Result<Option<Self>> {
         if !self.quantization().is_some_and(crate::QuantizedFormat::is_ggml)
@@ -576,11 +643,11 @@ fn execute<T: TensorElement + QuantizedMatmulKernel>(
                         && rhs.dtype() == DType::F32
                         && let Some(format) = rhs.quantization().filter(|format| format.is_ggml())
                     {
-                        // SAFETY: inputs, fresh output and device axes remain guarded
-                        // through every pack/compute/reduction enqueue. The packed
-                        // family owns its invocation-local, stream-ordered scratch.
+                        let vector = with_projection(lhs, rhs, &args, |group| group.native.clone());
+                        // SAFETY: guards cover every stage. A shared vector refers
+                        // to this exact read-locked row on its owning stream.
                         let selected = unsafe {
-                            device.packed_ggml(format, rhs.dtype(), &args, prepared.metadata())?
+                            device.packed_ggml(format, rhs.dtype(), &args, prepared.metadata(), vector)?
                         };
                         if selected.is_some() {
                             break 'product;
@@ -619,12 +686,27 @@ fn execute<T: TensorElement + QuantizedMatmulKernel>(
             if _operand == Operand::Activation
                 && let Some(product) = packed_product(lhs, rhs, prepared, &args)?
             {
-                let mut packed = CpuAllocation::new(product.scratch_bytes, 64)?;
-                for (entry, packet) in product.stages(&args, packed.as_mut_ptr().cast()) {
-                    // SAFETY: all stages share the same aligned scratch and complete synchronously.
-                    unsafe {
-                        entry.dispatch(packet);
+                let run = |scratch: &mut Option<CpuAllocation>| -> Result<()> {
+                    let skip = usize::from(scratch.is_some());
+                    if scratch.is_none() {
+                        *scratch = Some(CpuAllocation::new(product.scratch_bytes, 64)?);
                     }
+                    let ptr = scratch.as_mut().expect("allocated pack").as_mut_ptr();
+                    for (entry, packet) in product.stages(&args, ptr).skip(skip) {
+                        // SAFETY: the same guarded row initialized a reused vector;
+                        // a fresh pack runs before its multiply on this CPU.
+                        unsafe { entry.dispatch(packet) };
+                    }
+                    Ok(())
+                };
+                if matches!(
+                    product.layout,
+                    clumsy_compute::nn::quantized::ggml::OperandLayout::Vector
+                ) && let Some(result) = with_projection(lhs, rhs, &args, |group| run(&mut group.cpu.borrow_mut()))
+                {
+                    result?;
+                } else {
+                    run(&mut None)?;
                 }
                 return Ok(Some(Allocation::Cpu(output)));
             }

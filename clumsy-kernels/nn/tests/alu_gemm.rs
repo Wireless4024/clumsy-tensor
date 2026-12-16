@@ -240,6 +240,47 @@ fn selector_allows_full_f32_fallback_and_ignores_irrelevant_accumulator_flags() 
 }
 
 #[test]
+fn bf16_gemv_reduces_long_weight_rows_and_rejects_unaligned_views() {
+    use clumsy_compute::ops::NumericalPolicy;
+    let kernel = BF16::GEMV_BT.unwrap();
+    for (n, k) in [(48, 5120), (3, 1028)] {
+        let prepared = PreparedMatmul::new(
+            &DynLayout::contiguous(&[1, k]).unwrap(),
+            &DynLayout::strided(&[k, n], &[1, k]).unwrap(),
+        )
+        .unwrap();
+        // Dyadic terms keep every partial exact regardless of the reduction tree.
+        let x: Vec<_> = (0..k + 4)
+            .map(|i| BF16::from_f32((i % 13) as f32 / 8. - 0.75))
+            .collect();
+        let w: Vec<_> = (0..k * n + 4)
+            .map(|i| BF16::from_f32((i % 17) as f32 / 8. - 1.))
+            .collect();
+        let x = &x[x.as_ptr().align_offset(8)..];
+        let w = &w[w.as_ptr().align_offset(8)..];
+        let guard = BF16::from_f32(-999.);
+        let mut y = vec![guard; n + 2];
+        let out = y.as_mut_ptr().wrapping_add(1);
+        let args = prepared.bind(x.as_ptr(), w.as_ptr(), out);
+        let unaligned = prepared.bind(x.as_ptr(), w.as_ptr().wrapping_add(1), out);
+        let selected = |args: &_| BF16::alu_transposed_kernel(args, Gemm::default()).map(|entry| entry.name());
+        assert_ne!(selected(&unaligned), Some(kernel.name()));
+        assert_eq!(
+            selected(&args) == Some(kernel.name()),
+            matches!(NumericalPolicy::default(), NumericalPolicy::Fast)
+        );
+        // SAFETY: aligned unbatched inputs cover each four-value load. The output
+        // starts after the guard and is disjoint from both inputs.
+        unsafe { kernel.dispatch(args) };
+        assert_eq!((y[0], y[n + 1]), (guard, guard));
+        for (col, row) in w[..n * k].chunks_exact(k).enumerate() {
+            let sum: f32 = x.iter().zip(row).map(|(a, b)| a.to_f32() * b.to_f32()).sum();
+            assert_eq!(y[col + 1], BF16::from_f32(sum));
+        }
+    }
+}
+
+#[test]
 fn transposed_alu_candidates_require_admission_and_availability() {
     use clumsy_compute::nn::GemmKernelMode;
     use clumsy_kernels_nn::matmul::{

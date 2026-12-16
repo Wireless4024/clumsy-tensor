@@ -643,7 +643,8 @@ impl PackedProduct {
             .bytes(a.m as usize, a.k as usize, batches as usize)
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or(LaunchError::ArithmeticOverflow)?;
-        // Each recipe owns its pack. Vector and matrix activation scaling differ.
+        // MMVQ packs depend on the activation, not the weight format. Matrix
+        // recipes use different activation scaling and need separate scratch.
         // Every stage overwrites its live output/partial slots; repeated dispatch
         // needs no zero reset. Unread boundary slots may retain arbitrary bytes.
         let scratch_bytes = if parts > 1 {

@@ -114,8 +114,12 @@ accumulation before the output cast, so recipe outputs need not be
 bit-identical. Validate a forced recipe against its matching packed CPU
 execution and the format's numerical contract.
 
-Preparation resolves and retains every stage and allocates invocation-local
-scratch. Every timed repetition runs the complete pack/compute/fixup sequence
+Preparation resolves and retains every stage. With `without_tuning` or effort
+0, [grouped projections](../tensors/quantization.md#shared-cpucudahip-quantized-products)
+may share the first MMVQ pack on the same stream. A group lives inside one
+forward, not across recording and capture. Graph replay runs the pack before
+the projections on every step. Matrix recipes and measured searches keep
+private scratch. Every timed repetition runs the complete pack/compute/fixup sequence
 with current operands; packing is not hidden in untimed preparation. Scratch
 allocation, input upload and host preparation remain outside the native-event
 measurement. The shared scheduler holds one candidate's scratch at a time and
@@ -126,7 +130,7 @@ The existing execution-owner cache retains the typed family bucket. Records
 contain only the recipe and completed effort. The exact key covers format,
 reconstruction and activation/output dtype, shape, input strides, batch axes,
 weight origin and relevant alignment classes. Raw pointers, scratch and retained
-entry handles belong to each new invocation. Another invocation with compatible
+entry handles never enter the cache. Another invocation with compatible
 facts rebinds its current resources before running the saved recipe.
 
 `CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR` enables the shared versioned disk namespace.

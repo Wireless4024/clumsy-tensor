@@ -16,6 +16,7 @@ use clumsy_tensor::{
     QuantizedFormat,
     Result,
     Tensor,
+    TensorMut,
 };
 #[path = "../../clumsy-compute/tests/common/ggml_reference.rs"]
 mod reference;
@@ -310,6 +311,72 @@ async fn q8_0_vector_rounding(device: &Device) -> Result<()> {
 #[clumsy_compute_macros::test]
 async fn cpu_q8_0_vector_rounding() -> Result<()> {
     q8_0_vector_rounding(&Device::Cpu).await
+}
+
+async fn shared_activation(device: &Device) -> Result<()> {
+    const K: usize = 256;
+    let cases = reference::cases(include_bytes!("../../clumsy-compute/tests/fixtures/ggml-reference.bin"));
+    let block = |format| cases.iter().find(|c| c.format == format).unwrap().bytes;
+    let first = Tensor::from_encoded_format(QuantizedFormat::IQ3_S, block(QuantizedFormat::IQ3_S), device)
+        .await?
+        .reshape(&[1, K])?
+        .permute(&[1, 0])?;
+    let rows =
+        Tensor::from_encoded_format(QuantizedFormat::Q4_K, &block(QuantizedFormat::Q4_K).repeat(2), device).await?;
+    let second = rows.reshape(&[2, K])?.permute(&[1, 0])?;
+    let batched = rows.reshape(&[2, 1, K])?.permute(&[0, 2, 1])?;
+    let data: [_; K] = std::array::from_fn(|i| BF16::from_f32((i % 17) as f32 - 8.));
+    let mut storage = TensorMut::from_slice_on(&data, &[1, K], device).await?;
+    let x = storage.to_tensor();
+    let zeros = [BF16::from_f32(0.); K];
+    let other = Tensor::from_slice_on(&zeros, &[1, K], device).await?;
+    let expected = x.matmul(&second).await?.to_device(&Device::Cpu).await?;
+    let expected = expected.as_slice::<BF16>()?;
+    assert_ne!(expected[0], zeros[0]);
+
+    let (broadcast, unrelated, shared) = x
+        .with_shared_activation(async {
+            x.matmul(&first).await?;
+            assert!(storage.set_slice(&zeros).await.is_err());
+            // A batched RHS needs its own larger pack, even for this same x.
+            let broadcast = x.matmul(&batched).await?;
+            let unrelated = other.matmul(&second).await?;
+            Ok((broadcast, unrelated, x.matmul(&second).await?))
+        })
+        .await?;
+    for result in [broadcast, shared] {
+        assert_eq!(&*result.to_device(&Device::Cpu).await?.as_slice::<BF16>()?, &*expected);
+    }
+    assert_eq!(
+        &*unrelated.to_device(&Device::Cpu).await?.as_slice::<BF16>()?,
+        &zeros[..2]
+    );
+
+    // The same handle can hold a different token on the next forward.
+    storage.set_slice(&zeros).await?;
+    let next = clumsy_tensor::without_tuning(|| {
+        x.with_shared_activation(async {
+            x.matmul(&first).await?;
+            x.matmul(&second).await
+        })
+    })
+    .await?;
+    assert_eq!(&*next.to_device(&Device::Cpu).await?.as_slice::<BF16>()?, &zeros[..2]);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn cpu_shared_activation() -> Result<()> {
+    shared_activation(&Device::Cpu).await
+}
+
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[clumsy_compute_macros::test]
+#[ignore = "requires CLUMSY_DEVICE and current GGML kernels"]
+async fn native_shared_activation() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(!matches!(device, Device::Cpu));
+    shared_activation(&device).await
 }
 
 async fn iq1_m_packed_rows(device: &Device) -> Result<()> {

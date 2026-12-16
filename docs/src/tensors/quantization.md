@@ -149,6 +149,13 @@ decoders. This applies to forward products and input gradients.
   ineligible layouts use the dequantized dense product instead. The packed
   paths never allocate a dense weight matrix.
 
+`input.with_shared_activation(async { ... }).await` lets several unbatched
+MMVQ projections of the same untracked, contiguous BF16 `[1, K]` tensor
+share one Q8_1 pack, even across weight formats. Qwen3.5 uses this for
+DeltaNet QKV/Z, full attention Q/K/V and MLP gate/up. The input stays
+read-only for the group; a later token gets a fresh pack. This shares
+neither weights nor projection outputs. See [packing and reuse](../kernels/packed-ggml.md#packing-timing-and-reuse).
+
 Eligible native GGML products participate in the shared `do_tuning` scope.
 Explicit recipes separate kernel legality from the heuristic above, allowing
 MMVQ, whole MMQ, static split-K and Stream-K to compete where each is valid.

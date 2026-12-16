@@ -200,12 +200,17 @@ for reproducible inputs, unchanged gates and the current qualification boundary.
 
 ## Benchmark a request across context lengths
 
-For throughput without chat formatting, [`auto_bench`](examples/auto_bench.rs)
-measures uncached prompt prefill or warmed decode with a selectable KV format.
-Decode keeps sampling past EOS so the timed interval is ten steps on every model;
-normal generation still uses the checkpoint's stop tokens.
+[`auto_bench`](examples/auto_bench.rs) measures generation without chat formatting.
+Use `wikitext` for greedy continuations from real passages, `prefill` and
+`decode` for fixed synthetic workloads, or [`forward`](examples/auto_bench/forward.rs)
+for a JSON file of token IDs. `forward` returns logits to the host by default.
+With `--depth 512 --graph-feedback` it forces the same suffix through the
+generator and reports a rate only when native replay occurs. The WikiText
+comparison can load MTP and DSpark heads separately and measures emitted tokens,
+not speculative rows.
+The fixed-length runs ignore EOS; normal generation still honors stop tokens.
 See the [development machine benchmarks](../docs/src/machines/development-machine.md)
-for CUDA and HIP commands and results.
+for CUDA and HIP commands, the `baseline (MTP/DSpark)` notation and results.
 
 [`tools/bench-contexts.sh`](tools/bench-contexts.sh) drives `auto_bench request`
 with synthetic input token IDs and a fixed number of output tokens. From the

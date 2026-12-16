@@ -1889,7 +1889,7 @@ impl Layer {
             &format!("model.layers.{index}.post_attention_layernorm.output"),
             &normalized,
         );
-        let mlp = self.mlp.forward(&normalized).await?;
+        let mlp = normalized.with_shared_activation(self.mlp.forward(&normalized)).await?;
         observe(&format!("model.layers.{index}.mlp.down_proj.output"), &mlp);
         Ok((hidden.add(&mlp).await?, state))
     }
@@ -1957,13 +1957,18 @@ impl Attention {
         let h = c.num_attention_heads;
         let kv = c.num_key_value_heads;
         let d = c.head_dim;
-        let projection = self.query.forward_single(input).await?.reshape(&[n, h, d * 2])?;
-        let gate = projection.narrow(2, d, d)?.contiguous().await?.reshape(&[n, h * d])?;
-        let query = self.query_norm.forward(&projection.narrow(2, 0, d)?).await?;
-        let query = rotary.apply(&query).await?;
-        let key = self.key.forward_single(input).await?.reshape(&[n, kv, d])?;
-        let key = rotary.apply(&self.key_norm.forward(&key).await?).await?;
-        let value = self.value.forward_single(input).await?.reshape(&[n, kv, d])?;
+        let (gate, query, key, value) = input
+            .with_shared_activation(async {
+                let projection = self.query.forward_single(input).await?.reshape(&[n, h, d * 2])?;
+                let gate = projection.narrow(2, d, d)?.contiguous().await?.reshape(&[n, h * d])?;
+                let query = self.query_norm.forward(&projection.narrow(2, 0, d)?).await?;
+                let query = rotary.apply(&query).await?;
+                let key = self.key.forward_single(input).await?.reshape(&[n, kv, d])?;
+                let key = rotary.apply(&self.key_norm.forward(&key).await?).await?;
+                let value = self.value.forward_single(input).await?.reshape(&[n, kv, d])?;
+                Ok((gate, query, key, value))
+            })
+            .await?;
         let scale = (d as f64).powf(-0.5) as f32;
         let output = if let Some((cache, layer, batch)) = history {
             cache.append_kv(layer, batch, &key, &value).await?;
@@ -2084,8 +2089,13 @@ impl Delta {
         let mut project = project;
         // Pack history and lane outputs in token-major order so concatenation copies
         // whole token ranges, not a short time slice for each convolution channel.
-        let mixed = project(&self.qkv, "in_proj_qkv").await?.reshape(&[1, n, conv_width])?;
-        let z = project(&self.z, "in_proj_z").await?;
+        let (mixed, z) = input
+            .with_shared_activation(async {
+                let mixed = project(&self.qkv, "in_proj_qkv").await?.reshape(&[1, n, conv_width])?;
+                let z = project(&self.z, "in_proj_z").await?;
+                Ok((mixed, z))
+            })
+            .await?;
         let b = project(&self.b, "in_proj_b").await?;
         let a = project(&self.a, "in_proj_a").await?;
         let kernel = c.linear_conv_kernel_dim;

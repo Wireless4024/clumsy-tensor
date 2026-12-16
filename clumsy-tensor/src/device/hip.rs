@@ -287,6 +287,8 @@ impl HipDevice {
     /// # Safety
     /// The caller guards the current initialized inputs, batch metadata and
     /// disjoint output on this owner's stream through every stage enqueue.
+    /// A shared pack is bound to one unchanged, unbatched BF16 input row
+    /// for the duration of this forward on this stream.
     #[cfg(feature = "ggml")]
     pub(crate) unsafe fn packed_ggml<T: clumsy_compute::Scalar>(
         &self,
@@ -294,6 +296,7 @@ impl HipDevice {
         reconstruction: clumsy_compute::DType,
         args: &clumsy_compute::nn::quantized::QuantizedMatmulArgs<T>,
         host_axes: &[u64],
+        vector: Option<Rc<clumsy_kernels::packed_ggml::VectorPack>>,
     ) -> Result<Option<clumsy_kernels::ggml::PackedRecipe>> {
         use clumsy_kernels::{
             GGML,
@@ -309,17 +312,23 @@ impl HipDevice {
                 // SAFETY: the caller retains current resources for the complete
                 // heuristic. No tuning request or owner bucket is constructed.
                 return self.with_module(&GGML, |runtime| unsafe {
-                    execute_bypassed(runtime, format, reconstruction, args, host_axes)
+                    execute_bypassed(runtime, format, reconstruction, args, host_axes, vector.as_ref())
                 });
             }
             crate::TuningPolicy::Enabled(level) => level,
         };
-        let Some(invocation) = self.with_module(&GGML, |runtime| {
+        let Some(mut invocation) = self.with_module(&GGML, |runtime| {
             PackedInvocation::new(runtime, format, reconstruction, args, host_axes)
         })?
         else {
             return Ok(None);
         };
+        if level == crate::TuningLevel::Heuristic
+            && let Some(vector) = vector
+        {
+            // SAFETY: the caller guards the same activation for the entire group.
+            unsafe { invocation.share_vector(vector) };
+        }
         let cache = match self.0.packed_tuning.get() {
             Some(cache) => cache,
             None => {
@@ -327,8 +336,8 @@ impl HipDevice {
                 self.0.packed_tuning.get_or_init(|| cache)
             }
         };
-        // SAFETY: every recipe prepares the same guarded invocation and its own
-        // scratch. The retained bucket belongs to this loaded GGML namespace.
+        // SAFETY: every recipe prepares the same guarded invocation; timed
+        // candidates always have private scratch in this GGML namespace.
         let selected = self.with_module(&GGML, |runtime| unsafe {
             crate::tuning::execute_packed(runtime, cache, &invocation, level)
         });

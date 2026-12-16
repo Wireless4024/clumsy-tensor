@@ -16,6 +16,7 @@ use crate::{
     workgroup::Workgroup,
 };
 
+pub mod gemv;
 pub mod small;
 
 pub const BM: usize = 64;

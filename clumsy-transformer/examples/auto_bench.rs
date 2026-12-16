@@ -1,6 +1,10 @@
-//! Benchmark uncached prefill, warmed decode, or a complete single-lane request through AutoGenerator.
+//! Benchmark single-lane forward passes, synthetic generation or greedy WikiText continuations.
+#[path = "auto_bench/forward.rs"]
+mod forward;
 #[path = "auto_bench/request.rs"]
 mod request;
+#[path = "auto_bench/wikitext.rs"]
+mod wikitext;
 use anyhow::{
     Result,
     ensure,
@@ -28,7 +32,7 @@ use std::num::NonZeroUsize;
 use std::time::Instant;
 
 #[derive(Parser)]
-#[command(about = "Measure single-lane generation on CLUMSY_DEVICE with deterministic token IDs")]
+#[command(about = "Measure single-lane inference on CLUMSY_DEVICE")]
 struct Args {
     /// KV cache format: bf16, fp8, q8_0, or turboquant:K:V (widths 1–8).
     #[arg(long, global = true, default_value = "bf16")]
@@ -39,6 +43,10 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Workload {
+    /// Compare ordinary, MTP and DSpark decode on the same held-out text.
+    Wikitext(wikitext::Args),
+    /// Time fixed token IDs through host logits or native graph feedback.
+    Forward(forward::Args),
     /// Measure one fixed ISL/OSL pair, or print a capacity skip before running it.
     Request(request::Args),
     /// Measure uncached 512- and 2048-token prompts in 512-token chunks.
@@ -67,6 +75,8 @@ enum Graph {
 async fn main() -> Result<()> {
     let args = Args::parse();
     match args.workload {
+        Workload::Wikitext(case) => wikitext::run(case, args.kv_format).await?,
+        Workload::Forward(case) => forward::run(case, args.kv_format).await?,
         Workload::Request(case) => request::run(&case, args.kv_format).await?,
         Workload::Prefill { checkpoint } => {
             let (plan, device) = fixed_plan(&checkpoint, args.kv_format, 2048, 16).await?;
@@ -111,7 +121,7 @@ fn load_options(kv: KvFormat, max_seq_len: u32, block_size: u32) -> ModelLoadOpt
             ..Default::default()
         }),
         kv_format: Some(kv),
-        // Measure individual output tokens, not speculative batches.
+        // Synthetic workloads and the WikiText control measure single-token steps.
         drafting: clumsy_transformer::DraftOptions {
             drafter: clumsy_transformer::Drafter::None,
             ..Default::default()

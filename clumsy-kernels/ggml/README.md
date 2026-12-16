@@ -9,7 +9,9 @@ decoders and multiplies the dense values. Block formats and numerical workers li
 [`block_codec`](src/block_codec.rs) registers the supported conversions.
 [`PackedProduct::prepare`](src/packed.rs) selects a compatible packer and
 multiply entry together: vector and matrix products use different scratch
-layouts. The vector packer maps unbatched contiguous F32 rows directly to a
+layouts. [Grouped BF16 projections](../../docs/src/kernels/packed-ggml.md#packing-timing-and-reuse)
+can reuse one vector pack across different GGML weight formats. The vector
+packer maps unbatched contiguous F32 rows directly to a
 2-D grid when they fit; other vector layouts use the general grid-stride packer.
 Packed products take F32 or BF16 activations and aligned weights with
 F32 reconstruction; native MMQ requires a 32-lane image. The default chooses

@@ -444,7 +444,7 @@ zero shared scratch.
 BF16/F32, F16/F16 and raw E4M3FN/E5M2 with F32 or F16 accumulation have separate `_bt`
 exports so adding transposed staging does not alter the native compilation of
 their ordinary NN/reference entries. The automatic selector tries eligible
-native MMA first, then an eligible staged BT entry, then the ordinary ALU entry.
+native MMA first, then an eligible transposed-weight entry, then the ordinary ALU entry.
 Separate `_bt_small` exports cover the smaller-output policy, including F16/F32,
 without changing the reference or wide-tile bodies. The optional entry is checked
 against the selected executable, including an embedded archive's selected target, and its
@@ -452,6 +452,12 @@ actual function resources. Missing
 optional exports or unsupported launch geometry retain the ordinary fallback;
 image, ABI and invalid-work errors propagate. Older hosts can continue to use
 the original exports in new images.
+
+Under `Fast`, a single BF16 row against unbatched, contiguous weight rows can
+use [cooperative GEMV](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/nn/gemm/alu/gemv.rs).
+Each 256-thread workgroup reduces a dot product across K in F32 before rounding
+once to BF16. This changes the addition order. Both views must start on an
+8-byte boundary with unit K stride. K must be at least 1024 and divisible by four.
 
 Wide BT worker legality requires dense unbatched A with strides [K,1], B with strides
 [1,K], positive K, M>=64 and N>=128. N/K need not be tile multiples. Each input

@@ -1,5 +1,5 @@
 //! Native packed GGML recipes using the shared tuning cache and measurement loop.
-//! Every prepared invocation binds current resources and retains only its own scratch.
+//! Matrix workspace is private; projections of one immutable vector may share its Q8 pack.
 use super::NativeI8Mmq;
 use crate::{
     MissingImage,
@@ -51,6 +51,11 @@ use serde::{
 };
 use std::{
     boxed::Box,
+    cell::{
+        Cell,
+        OnceCell,
+    },
+    rc::Rc,
     string::String,
     vec::Vec,
 };
@@ -210,6 +215,7 @@ pub struct PackedInvocation {
     gpu: Gpu,
     native_mmq: bool,
     heuristic: Option<PackedRecipe>,
+    vector: Option<Rc<VectorPack>>,
 }
 
 type Entries = [Option<ResolvedKernel<ProductArgs>>; 3];
@@ -219,13 +225,26 @@ struct Preferred {
     entries: Entries,
 }
 
-/// Retained stage handles and scratch for one current invocation. Repeated
-/// execution repacks activations and computes the complete result every time.
+/// A single activation's pack, not a lookup by device address. The caller
+/// keeps the input immutable and uses one stream and capture scope. A new
+/// group starts empty even if the allocator recycles an earlier address.
+#[derive(Default)]
+pub struct VectorPack {
+    scratch: OnceCell<Scratch>,
+    ready: Cell<bool>,
+}
+
+enum Workspace {
+    Private(Scratch),
+    Shared(Rc<VectorPack>),
+}
+
+/// Retained stage handles and workspace for one current invocation.
 pub struct PreparedPacked {
     args: Arguments,
     product: PackedProduct,
     entries: Entries,
-    scratch: Scratch,
+    scratch: Workspace,
 }
 
 fn accepts(format: QuantizedFormat, reconstruction: DType, dtype: DType) -> bool {
@@ -353,13 +372,41 @@ impl PackedInvocation {
             gpu,
             native_mmq,
             heuristic,
+            vector: None,
         }))
+    }
+
+    /// Reuse the activation for heuristic execution, never for timed candidates.
+    /// # Safety
+    /// All users of `vector` must bind the same unchanged single BF16 row
+    /// on the same stream within one forward (including graph recording).
+    pub unsafe fn share_vector(&mut self, vector: Rc<VectorPack>) {
+        self.vector = Some(vector);
     }
 }
 
-fn materialize(runtime: &ModuleRuntime<'_>, args: Arguments, preferred: Preferred) -> Result<Option<PreparedPacked>> {
-    let Some(scratch) = runtime.scratch(preferred.product.scratch_bytes)? else {
-        return Ok(None);
+fn materialize(
+    runtime: &ModuleRuntime<'_>,
+    args: Arguments,
+    preferred: Preferred,
+    vector: Option<&Rc<VectorPack>>,
+) -> Result<Option<PreparedPacked>> {
+    let bytes = preferred.product.scratch_bytes;
+    let scratch = if let Some(vector) = vector
+        && matches!(preferred.product.recipe(), PackedRecipe::Mmvq { .. })
+    {
+        if vector.scratch.get().is_none() {
+            let Some(scratch) = runtime.scratch(bytes)? else {
+                return Ok(None);
+            };
+            vector.scratch.set(scratch).ok().expect("first vector projection");
+        }
+        Workspace::Shared(vector.clone())
+    } else {
+        let Some(scratch) = runtime.scratch(bytes)? else {
+            return Ok(None);
+        };
+        Workspace::Private(scratch)
     };
     Ok(Some(PreparedPacked {
         args,
@@ -374,12 +421,14 @@ fn materialize(runtime: &ModuleRuntime<'_>, args: Arguments, preferred: Preferre
 /// # Safety
 /// Current operand/output/metadata bindings and guards satisfy every stage's
 /// contract on this runtime's stream through enqueue and ordered completion.
+/// A supplied `vector` obeys [`PackedInvocation::share_vector`].
 pub unsafe fn execute_bypassed<T: Scalar>(
     runtime: &mut ModuleRuntime<'_>,
     format: QuantizedFormat,
     reconstruction: DType,
     args: &QuantizedMatmulArgs<T>,
     host_axes: &[u64],
+    vector: Option<&Rc<VectorPack>>,
 ) -> Result<Option<PackedRecipe>> {
     if !accepts(format, reconstruction, T::DTYPE) {
         return Ok(None);
@@ -391,8 +440,13 @@ pub unsafe fn execute_bypassed<T: Scalar>(
         return Ok(None);
     };
     let recipe = preferred.product.recipe();
-    let mut prepared = materialize(runtime, Arguments::new(args).expect("accepted packed dtype"), preferred)?
-        .ok_or_else(|| anyhow::anyhow!("packed GGML heuristic scratch is unavailable"))?;
+    let mut prepared = materialize(
+        runtime,
+        Arguments::new(args).expect("accepted packed dtype"),
+        preferred,
+        vector,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("packed GGML heuristic scratch is unavailable"))?;
     unsafe { recipe.run(runtime, &mut prepared)? };
     Ok(Some(recipe))
 }
@@ -647,7 +701,7 @@ impl AutotunableImpl for PackedRecipe {
         else {
             return Ok(None);
         };
-        materialize(runtime, invocation.args.copy(), preferred)
+        materialize(runtime, invocation.args.copy(), preferred, invocation.vector.as_ref())
     }
 
     unsafe fn run(&self, runtime: &mut ModuleRuntime<'_>, prepared: &mut Self::Prepared) -> Result<()> {
@@ -655,15 +709,23 @@ impl AutotunableImpl for PackedRecipe {
             *self == prepared.product.recipe(),
             "packed recipe and prepared invocation differ"
         );
-        let (address, _guard) = prepared.scratch.pointer(runtime)?;
+        let (scratch, ready) = match &prepared.scratch {
+            Workspace::Private(scratch) => (scratch, None),
+            Workspace::Shared(vector) => (vector.scratch.get().expect("prepared vector"), Some(&vector.ready)),
+        };
+        let (address, _guard) = scratch.pointer(runtime)?;
+        let skip = usize::from(ready.is_some_and(Cell::get));
         with_args!(&prepared.args, |a| {
-            for (index, (_, packet)) in prepared.product.stages(a, address as *mut u8).enumerate() {
+            for (index, (_, packet)) in prepared.product.stages(a, address as *mut u8).enumerate().skip(skip) {
                 let entry = prepared.entries[index].as_ref().expect("all packed stages preflighted");
                 // SAFETY: preparation validated the matching retained stage and
                 // scratch extent; caller guards retain every current operand.
                 unsafe { runtime.launch_resolved(entry, &packet, &())? };
             }
         });
+        if let Some(ready) = ready {
+            ready.set(true);
+        }
         Ok(())
     }
 }
