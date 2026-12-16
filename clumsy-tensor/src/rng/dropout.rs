@@ -62,9 +62,9 @@ impl DropoutReplay {
     /// Matching F32/F64 cotangents can retain a graph for repeated derivatives
     /// conditional on this replay; F16/BF16 keep their F32 first-order rule.
     pub async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        self.apply_with(input, || Ok(self.stream)).await.map(|(value, _)| value)
+        self.apply_with(input, None).await.map(|(value, _)| value)
     }
-    async fn apply_with(&self, input: &Tensor, reserve: impl Fn() -> Result<u64>) -> Result<(Tensor, Self)> {
+    async fn apply_with(&self, input: &Tensor, rng: Option<&Rng>) -> Result<(Tensor, Self)> {
         input.storage().require_dense("dropout")?;
         ensure!(input.numel() == self.len, "dropout replay element count differs");
         ensure!(
@@ -76,6 +76,13 @@ impl DropoutReplay {
             return Ok((input.clone(), *self));
         }
         let gradient = if crate::autograd::recording() && input.requires_grad() {
+            #[cfg(feature = "dynamic")]
+            if let crate::DeviceRef::Dynamic(device) = input.device() {
+                return Err(crate::execution::dynamic::unsupported(
+                    device,
+                    "dropout of a tracked input",
+                ));
+            }
             let gradient = if input.dtype() == DType::F64 {
                 crate::spec::services::<f64>()
             } else {
@@ -105,67 +112,94 @@ impl DropoutReplay {
         } else {
             1. / (1. - self.probability)
         };
-        let used = Cell::new(self.stream);
-        let reserve = || {
-            let id = if self.len != 0 && self.probability < 1. {
-                reserve()?
-            } else {
-                self.stream
-            };
-            used.set(id);
-            Ok(id)
-        };
-        fn run<T: TensorElement + DropoutKernel>(
+        let rng = rng.filter(|_| self.len != 0 && self.probability < 1.);
+        async fn run<T: TensorElement + DropoutKernel>(
             input: &Tensor,
             replay: &DropoutReplay,
             cutoff: u64,
             scale: f64,
-            reserve: impl Fn() -> Result<u64>,
-        ) -> Result<Tensor>
+            rng: Option<&Rng>,
+        ) -> Result<(Tensor, DropoutReplay)>
         where
             f64: CastImpl<T::Compute>,
         {
-            let a = family::launch_fallible(
-                family::Family::Data,
-                &[input],
-                family::output_bytes(input.numel(), size_of::<T>())?,
-                &[],
-                T::KERNEL,
-                "dropout",
-                |p, out, _| {
-                    Ok(DropoutArgs {
-                        source: Global::new(p[0] as *const T),
-                        output: Global::new_mut(out as *mut T),
-                        len: input.numel() as u64,
-                        seed: replay.seed,
-                        stream: reserve()?,
+            let used = Cell::new(rng.map_or(replay.stream, Rng::position));
+            let reserve = || {
+                if let Some(rng) = rng {
+                    used.set(rng.reserve()?);
+                }
+                Ok(used.get())
+            };
+            let packet = |source, output, stream| DropoutArgs::<T, _> {
+                source: Global::new(source),
+                output: Global::new_mut(output),
+                len: input.numel() as u64,
+                seed: replay.seed,
+                stream,
+                offset: 0,
+                cutoff,
+                scale: scale.conv::<T::Compute>(),
+            };
+            let layout = DynLayout::contiguous(input.layout())?;
+            let a = match input.device() {
+                #[cfg(feature = "dynamic")]
+                crate::DeviceRef::Dynamic(device) => {
+                    let output = crate::ValueSpec {
+                        layout: layout.clone(),
                         offset: 0,
-                        cutoff,
-                        scale: scale.conv::<T::Compute>(),
-                    })
-                },
-            )?;
-            let shape = input.layout().dims().collect::<Vec<_>>();
-            Tensor::from_storage(
-                // SAFETY: launch_fallible returns a fresh allocation of numel T values; the dropout entry's
-                // four-lane groups from offset 0 write every index below len (+0 for dropped lanes), inline on
-                // CPU or enqueued on the input owner's stream.
+                        dtype: T::DTYPE,
+                        format: crate::StorageFormat::Dense(T::DTYPE),
+                        owner: input.device().to_owned(),
+                    };
+                    let entry = T::KERNEL;
+                    let kernel = crate::operation::kernel::Kernel::new(&output.owner, &clumsy_kernels::DATA, &entry);
+                    // SAFETY: source is contiguous unless cutoff is 2^32,
+                    // when no source lane is read. Every output is written.
+                    unsafe {
+                        crate::operation::kernel::launch_reserved(
+                            &kernel,
+                            device,
+                            &[input],
+                            &output,
+                            used.get(),
+                            reserve,
+                            |i, o, stream| Ok(packet(i[0].dense()?, o.dense()?, stream)),
+                        )
+                        .await?
+                    }
+                }
+                _ => family::launch_fallible(
+                    family::Family::Data,
+                    &[input],
+                    family::output_bytes(input.numel(), size_of::<T>())?,
+                    &[],
+                    T::KERNEL,
+                    "dropout",
+                    |p, out, _| Ok(packet(p[0] as *const T, out as *mut T, reserve()?)),
+                )?,
+            };
+            let result = Tensor::from_storage(
+                // SAFETY: both launches write all len values, including +0
+                // for discarded lanes, before publication on the input owner.
                 unsafe { Storage::initialized(T::DTYPE, a) },
-                DynLayout::contiguous(&shape)?,
+                layout,
                 0,
-            )
+            )?;
+            Ok((
+                result,
+                DropoutReplay {
+                    stream: used.get(),
+                    ..*replay
+                },
+            ))
         }
-        let result = match input.dtype() {
-            DType::F32 => run::<f32>(&source, self, cutoff, scale, reserve),
-            DType::F64 => run::<f64>(&source, self, cutoff, scale, reserve),
-            DType::F16 => run::<crate::F16>(&source, self, cutoff, scale, reserve),
-            DType::BF16 => run::<crate::BF16>(&source, self, cutoff, scale, reserve),
+        let (result, replay) = match input.dtype() {
+            DType::F32 => run::<f32>(&source, self, cutoff, scale, rng).await,
+            DType::F64 => run::<f64>(&source, self, cutoff, scale, rng).await,
+            DType::F16 => run::<crate::F16>(&source, self, cutoff, scale, rng).await,
+            DType::BF16 => run::<crate::BF16>(&source, self, cutoff, scale, rng).await,
             _ => unreachable!(),
         }?;
-        let replay = Self {
-            stream: used.get(),
-            ..*self
-        };
         let result = if let Some(gradient) = gradient {
             let rule = DropoutBackward {
                 replay,
@@ -220,9 +254,11 @@ impl Rng {
     /// for nonempty 0<p<1 after validation/input preparation/output allocation.
     /// Empty inputs and p=0/1 consume none. A failed submission may consume its
     /// reservation. Evaluation mode should skip this call; no global train flag.
+    /// On dynamic providers, non-identity dropout and replay require an
+    /// untracked input or `no_grad` and the corresponding DATA entry.
     pub async fn dropout(&self, input: &Tensor, probability: f64) -> Result<(Tensor, DropoutReplay)> {
         DropoutReplay::new(self.seed(), 0, input.numel(), probability)?
-            .apply_with(input, || self.reserve())
+            .apply_with(input, Some(self))
             .await
     }
 }

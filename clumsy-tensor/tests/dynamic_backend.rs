@@ -435,6 +435,34 @@ async fn a_standing_refusal_moves_nothing_and_a_permitted_one_goes_to_the_cpu() 
     Ok(())
 }
 
+#[clumsy_compute_macros::test]
+async fn declined_random_kernels_neither_allocate_nor_advance_the_generator() -> Result<()> {
+    let owner = device()?;
+    let rng = clumsy_tensor::Rng::new(81);
+    let input = Tensor::from_slice_on(&[1f32; 3], &[3], &owner).await?;
+    for enabled in [false, true] {
+        let _permit = auto_transfer_scope(enabled);
+        let before = counts();
+        for error in [
+            rng.uniform(&[3], DType::BF16, &owner, -1., 1.).await.unwrap_err(),
+            rng.normal(&[3], DType::F32, &owner, 1., 2.).await.unwrap_err(),
+            rng.dropout(&input, 0.5).await.unwrap_err(),
+            rng.dropout(&input.with_grad()?, 0.5).await.unwrap_err(),
+        ] {
+            assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+        }
+        assert_eq!(rng.position(), 0);
+        assert_eq!(counts(), before);
+    }
+    let empty = rng.uniform(&[0, 3], DType::F32, &owner, -1., 1.).await?;
+    let (result, replay) = rng.dropout(empty.as_tensor(), 0.5).await?;
+    assert_eq!(result.shape(), [0, 3]);
+    assert!(result.device().same_device(&owner.as_ref()));
+    assert!(replay.is_empty());
+    assert_eq!(rng.position(), 0);
+    Ok(())
+}
+
 /// One operation of each family the provider declines: refused while implicit
 /// transfers are not permitted, and computed by the CPU once they are.
 #[clumsy_compute_macros::test]

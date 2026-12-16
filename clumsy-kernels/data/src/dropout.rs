@@ -47,12 +47,15 @@ pub trait DropoutKernel: Scalar {
     const KERNEL: TypedKernel<DropoutArgs<Self, Self::Compute>>;
 }
 #[clumsy_compute::kernel(plan)]
-pub fn plan<T: DropoutKernel>(a: &DropoutArgs<T, T::Compute>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+fn admit<T: DropoutKernel>(a: &DropoutArgs<T, T::Compute>) -> Result<u64, LaunchError> {
     if a.cutoff > 1u64 << 32 || a.len > (isize::MAX as usize / size_of::<T>()) as u64 {
         return Err(LaunchError::ArithmeticOverflow);
     }
-    let count = rng::groups(a.offset, a.len, 4).ok_or(LaunchError::ArithmeticOverflow)?;
-    LaunchPlan::linear(count, 256, 4, context)
+    rng::groups(a.offset, a.len, 4).ok_or(LaunchError::ArithmeticOverflow)
+}
+#[clumsy_compute::kernel(plan)]
+pub fn plan<T: DropoutKernel>(a: &DropoutArgs<T, T::Compute>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    LaunchPlan::linear(admit(a)?, 256, 4, context)
 }
 /// # Safety
 /// Output covers len scalar elements, disjoint from the source. Unless cutoff
@@ -151,7 +154,7 @@ where
 }
 macro_rules! exports {
     ($($name:ident=>$ty:ty,$compute:ty),+)=>{paste::paste! {$(
-        #[clumsy_compute::kernel(launch=plan)]
+        #[clumsy_compute::kernel(launch=plan, admit=admit)]
         /// # Safety
         /// See apply's exclusive dense-source and logical-sample contract.
         pub unsafe fn [<clumsy_dropout_ $name>](a:DropoutArgs<$ty,$compute>) {apply(&a);}

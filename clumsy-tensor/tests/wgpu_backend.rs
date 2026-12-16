@@ -71,9 +71,11 @@ use clumsy_kernels_data::{
 use clumsy_tensor::{
     DType,
     Device,
+    DropoutReplay,
     DynLayout,
     Module,
     Result,
+    Rng,
     StorageFormat,
     Tensor,
     TensorElement,
@@ -1301,6 +1303,92 @@ async fn wgpu_fill_runs_the_data_family_entry() -> Result<()> {
         "{error:#}"
     );
     owner.synchronize().await?;
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_random_constructors_and_dropout_share_full_width_streams() -> Result<()> {
+    use sha2::{
+        Digest,
+        Sha256,
+    };
+
+    let owner = device()?;
+    let Device::Dynamic(dynamic) = &owner else {
+        unreachable!()
+    };
+    let shaders = clumsy_kernels::catalogue::with_variant(&clumsy_kernels::DATA, dynamic.erased().backend(), |_, v| {
+        v.and_then(clumsy_kernels::Variant::shaders)
+    })
+    .expect("embedded DATA shaders");
+    eprintln!("WGPU_RNG data_spirv_sha256={:02x?}", &Sha256::digest(shaders.spirv)[..]);
+
+    let seed = 0x1234_5678_9abc_def0;
+    Rng::seed_thread_default(seed);
+    let rng = Rng::thread_default();
+    let cpu = Rng::new(seed);
+    let shape = &[37, 7];
+    let uniform = Tensor::rand(shape, DType::F32, &owner).await?;
+    let host = cpu.uniform(shape, DType::F32, &Device::Cpu, 0., 1.).await?;
+    assert!(uniform.device().same_device(&owner.as_ref()));
+    assert_eq!(uniform.to_le_bytes().await?, host.to_le_bytes().await?);
+    let normal = Tensor::randn(shape, DType::BF16, &owner).await?;
+    let reference = cpu.normal(shape, DType::BF16, &Device::Cpu, 0., 1.).await?;
+    let actual = normal.to_device(&Device::Cpu).await?;
+    for (&a, &b) in actual
+        .as_slice::<BF16>()?
+        .iter()
+        .zip(reference.as_slice::<BF16>()?.iter())
+    {
+        assert!((a.to_f32() - b.to_f32()).abs() <= 0.03125);
+    }
+    assert_eq!(rng.position(), 2);
+
+    // Logical order, including a partial Philox block at the end.
+    let source = uniform.permute(&[1, 0])?;
+    let (dropped, replay) = rng.clone().dropout(&source, 0.3).await?;
+    assert_eq!(replay.stream(), 2);
+    assert!(dropped.device().same_device(&owner.as_ref()));
+    let expected = replay.apply(&host.permute(&[1, 0])?).await?;
+    assert_eq!(dropped.to_le_bytes().await?, expected.to_le_bytes().await?);
+    assert_eq!(
+        replay.apply(&source).await?.to_le_bytes().await?,
+        expected.to_le_bytes().await?
+    );
+
+    // Replay also accepts stream IDs above 32 bits. These contiguous views
+    // start one element into the allocation and use the packed output path.
+    let high = DropoutReplay::new(seed, (1 << 40) + 2, 256, 0.5)?;
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let base = host.to_dtype(dtype).await?;
+        let view = |x: &Tensor| x.view(DynLayout::contiguous(&[256])?, 1);
+        let expected = high.apply(&view(&base)?).await?;
+        let actual = high.apply(&view(&base.to_device(&owner).await?)?).await?;
+        assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?, "{dtype:?}");
+    }
+    let special = Tensor::from_slice_on(&[f32::NAN, f32::INFINITY, -0.], &[3], &owner).await?;
+    assert!(rng.dropout(&special, 0.).await?.0.shares_storage(&special));
+    assert_eq!(rng.dropout(&special, 1.).await?.0.to_le_bytes().await?, [0; 12]);
+    let empty = rng.uniform(&[0, 3], DType::F32, &owner, 0., 1.).await?;
+    assert!(rng.dropout(&empty, 0.3).await?.1.is_empty());
+    let constant = rng.normal(&[3], DType::F32, &owner, 2., 0.).await?;
+    assert_eq!(f32_values(&constant).await?, [2.; 3]);
+    let error = rng.dropout(&source.with_grad()?, 0.3).await.unwrap_err();
+    assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    let features = clumsy_wgpu_backend::device_features(dynamic.erased()).unwrap();
+    if !features.intersects(clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES) {
+        // A published entry with no runnable record is refused at preparation,
+        // after allocation but before the stream is reserved.
+        let wide = Tensor::from_slice_on(&[1f64; 3], &[3], &owner).await?;
+        for error in [
+            rng.normal(&[3], DType::F64, &owner, 0., 1.).await.unwrap_err(),
+            rng.dropout(&wide, 0.5).await.unwrap_err(),
+        ] {
+            assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+        }
+    }
+    assert_eq!(rng.position(), 3);
     Ok(())
 }
 

@@ -61,9 +61,9 @@ Unary and binary dispatch match those 18 and nothing else.
 | Element type | Registered | Store, view, move | Copy | Fill | Compute on CPU | Compute on CUDA and HIP | Compute on WGPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
-| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | No |
-| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | A unary subset, `add`, `sub`, `mul`, casts, `where` values, matmul, RMS norm, and as a decode target |
-| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts and `where` values |
+| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | [Random fills and dropout](#random-numbers) with the optional F64 entries |
+| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | A unary subset, `add`, `sub`, `mul`, casts, `where` values, matmul, RMS norm, [random fills and dropout](#random-numbers), and as a decode target |
+| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts, `where` values and [dropout](#random-numbers) |
 | F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | No |
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | No |
 | U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Casts (not I64). `where` for U8, U16, U32 |
@@ -176,8 +176,8 @@ listed in the generated [convolution entries](https://github.com/Wireless4024/cl
 | --- | --- | --- |
 | Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24 or 32 bits |
 | Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24 or 32 bits |
-| `rand`, `randn`, `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | No |
-| Dropout | F32, F64, F16, BF16 | No |
+| `rand`, `randn`, `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
+| Dropout | F32, F64, F16, BF16 | [Forward and replay](#random-numbers) |
 
 ### Casts
 
@@ -550,9 +550,16 @@ element type.
 
 | Operation | Element types | CPU, CUDA, HIP | WGPU |
 | --- | --- | --- | --- |
-| `Tensor::rand`, `Rng::uniform` | F32, F64, BF16 | Yes | No |
-| `Tensor::randn`, `Rng::normal` | F32, F64, BF16 | Yes | No |
-| `Rng::dropout`, `DropoutReplay::apply` | F32, F64, F16, BF16 | Yes | No |
+| `Tensor::rand`, `Rng::uniform` | F32, F64, BF16 | Yes | F32, BF16; optional F64 |
+| `Tensor::randn`, `Rng::normal` | F32, F64, BF16 | Yes | F32, BF16; optional F64 |
+| `Rng::dropout`, `DropoutReplay::apply` | F32, F64, F16, BF16 | Yes | F32, F16, BF16; optional F64. Forward only |
+
+On WGPU, F64 needs the [Data shaders](clumsy-kernels.md#data-shader-entries)
+with native Float64 and their required float controls. A zero-standard-deviation
+normal uses ordinary [fill](#data), not a random shader. Dropout at `p = 0` is
+the identity. Otherwise use an untracked input or `no_grad`; for `0 < p < 1`
+a noncontiguous input also needs a [copy](#data) into logical order. A declined
+random or dropout kernel has no CPU fallback.
 
 `Rng` is not `Send`, and the default generator is per thread. There is no
 Bernoulli, integer, multinomial or permutation sampler.

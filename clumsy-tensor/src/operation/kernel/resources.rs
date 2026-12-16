@@ -199,7 +199,7 @@ pub(super) fn offered_fresh<A, W>(
     .map(drop)
 }
 
-/// Admit a single entry over existing destinations before allocating scratch.
+/// Admit a single entry over its destination extents, before allocating scratch.
 async fn admit<A, W>(
     kernel: &Kernel<'_, A, W>,
     device: &DynamicDevice,
@@ -426,6 +426,80 @@ async fn fresh(owner: &Device, outputs: &[ValueSpec]) -> Result<Vec<Allocation>>
         allocations.push(Allocation::new_format(output_bytes(value)?, value.format, owner.as_ref()).await?);
     }
     Ok(allocations)
+}
+
+/// Reserve a stream only after the provider has prepared the launch: a
+/// published entry can still lack a variant the device can run. Another
+/// caller may advance a shared generator while we wait.
+///
+/// # Safety
+/// The entry reads only initialized input values and writes the entire
+/// destination without reading it, for every stream ID. `bind` is pure.
+#[allow(clippy::await_holding_refcell_ref)] // Lease inputs through submission.
+pub(crate) async unsafe fn launch_reserved<A>(
+    kernel: &Kernel<'_, A>,
+    device: &DynamicDevice,
+    inputs: &[&Tensor],
+    output: &ValueSpec,
+    predicted: u64,
+    reserve: impl FnOnce() -> Result<u64>,
+    bind: impl Fn(&[Input<'_>], &Output<'_>, u64) -> Result<A>,
+) -> Result<Allocation> {
+    let bytes = output_bytes(output)?;
+    if bytes == 0 {
+        return Allocation::new_format(0, output.format, kernel.owner.as_ref()).await;
+    }
+    let leases = inputs
+        .iter()
+        .map(|input| input.storage().read())
+        .collect::<Result<Vec<_>>>()?;
+    let reads = leases.iter().map(|lease| &**lease).collect::<Vec<_>>();
+    let outputs = core::slice::from_ref(output);
+    let destination = core::iter::once(Ok(Extent::fresh(bytes)));
+    let (launch, bindings) = admit(
+        kernel,
+        device,
+        inputs,
+        &reads,
+        outputs,
+        destination,
+        &[],
+        false,
+        |i, o, _| bind(i, &o[0], predicted),
+    )
+    .await?;
+    let mut allocation = Allocation::new_format(bytes, output.format, kernel.owner.as_ref()).await?;
+    let mut prepare = async |launch: &Launch| {
+        // SAFETY: leases cover every preparation trial. For either stream
+        // the entry writes the entire fresh output without reading it.
+        unsafe {
+            dispatch(
+                device,
+                kernel.module,
+                &bindings,
+                launch,
+                &reads,
+                &[&mut allocation],
+                &[],
+                Initialized::Neither,
+            )
+            .await
+        }
+    };
+    let mut command = prepare(&launch).await?;
+    let stream = reserve()?;
+    if stream != predicted {
+        drop(command);
+        let actual = offer(kernel, device, &bindings.extents, || {
+            bind_values(inputs, outputs, &bindings.extents, false, |i, o, _| {
+                bind(i, &o[0], stream)
+            })
+        })?;
+        command = prepare(&actual).await?;
+    }
+    // SAFETY: the prepared resources and access grants remain live.
+    unsafe { command.run()? };
+    Ok(allocation)
 }
 
 pub(super) async unsafe fn allocate<A, W, const O: usize>(

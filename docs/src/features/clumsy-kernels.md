@@ -342,6 +342,10 @@ in the portable record. Dropout retains the `2^32` drop-all cutoff. The
 still bounds lengths and buffer views; a wide logical sample index does not
 allow a wider memory access.
 
+Uniform, normal and dropout also have F64 entries, with no portable record.
+They require native Float64 and the entry's float controls. See
+[Tensor random numbers](clumsy-tensor.md#random-numbers) for WGPU support.
+
 The block-scaled E4M3FN decoders preserve the physical scale grid across logical
 origins and inline strided views. Cell128, Row128, imported Row32 and full-row
 scale sharing are supported, including partial cells and empty work. Both

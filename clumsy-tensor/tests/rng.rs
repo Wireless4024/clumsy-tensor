@@ -191,11 +191,25 @@ async fn capture_rejects_rng_advancement_even_when_caught_or_inside_opaque_work(
 #[clumsy_compute_macros::test]
 #[ignore = "requires a CUDA driver/device; run explicitly with --ignored"]
 async fn cuda_all_six_fills_match_cpu_and_bf16_stores_round_f32() -> Result<()> {
-    all_six_fills(Device::Cuda(clumsy_tensor::CudaDevice::with_images(0, images()?)?)).await
+    check_distributions(Device::Cuda(clumsy_tensor::CudaDevice::with_images(0, images()?)?)).await
 }
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
-async fn all_six_fills(device: Device) -> Result<()> {
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires CLUMSY_DEVICE=wgpu with the optional F64 DATA shaders"]
+async fn wgpu_all_six_fills_and_f64_dropout_match_cpu() -> Result<()> {
+    let device = Device::from_env()?;
+    clumsy_tensor::transfer::set_auto_transfer(false);
+    let Device::Dynamic(owner) = &device else {
+        anyhow::bail!("select the WGPU provider");
+    };
+    let adapter = clumsy_wgpu_backend::adapter_info(owner.erased()).expect("WGPU adapter");
+    eprintln!("WGPU_RNG_ADAPTER {adapter:?}");
+    check_distributions(device).await
+}
+
+#[cfg(any(feature = "cuda", feature = "hip", feature = "wgpu"))]
+async fn check_distributions(device: Device) -> Result<()> {
     for dtype in [DType::F32, DType::F64, DType::BF16] {
         for len in [0, 1, 2, 3, 4, 17, 32, 256, 257, 4096, 4099, 131072, 131075] {
             for normal in [false, true] {
@@ -210,6 +224,7 @@ async fn all_six_fills(device: Device) -> Result<()> {
                 };
                 let cpu = fill(&host_rng, dtype, &Device::Cpu).await?;
                 let gpu = fill(&device_rng, dtype, &device).await?;
+                assert!(gpu.device().same_device(&device.as_ref()));
                 assert_eq!(gpu.storage().num_bytes(), len * dtype.size_in_bytes());
                 let host = gpu.to_device(&Device::Cpu).await?;
                 if !normal {
@@ -248,6 +263,12 @@ async fn all_six_fills(device: Device) -> Result<()> {
             }
         }
     }
+    let rng = Rng::new(123);
+    let input = rng.uniform(&[259], DType::F64, &device, -1., 1.).await?;
+    let (dropped, replay) = rng.dropout(&input, 0.5).await?;
+    let host = replay.apply(&input.to_device(&Device::Cpu).await?).await?;
+    assert_eq!(replay.stream(), 1);
+    assert_eq!(dropped.to_le_bytes().await?, host.to_le_bytes().await?);
     device.synchronize().await?;
     Ok(())
 }
@@ -589,5 +610,5 @@ native_ranges!(
 #[clumsy_compute_macros::test]
 #[ignore = "requires native HIP data family"]
 async fn hip_all_six_fills_match_cpu() -> Result<()> {
-    all_six_fills(Device::Hip(clumsy_tensor::HipDevice::with_images(0, images()?)?)).await
+    check_distributions(Device::Hip(clumsy_tensor::HipDevice::with_images(0, images()?)?)).await
 }

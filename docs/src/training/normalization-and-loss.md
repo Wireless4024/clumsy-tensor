@@ -152,6 +152,8 @@ fault.
 inverted dropout: retained values are multiplied by `1 / (1 - probability)`.
 F32/F64 retain their arithmetic dtype. F16/BF16 multiply in F32 and round once
 to the input dtype. Their cotangents use F32; F64 inputs use F64 cotangents.
+On [WGPU](../features/clumsy-tensor.md#random-numbers), use dropout and replay
+for forward execution only. The differentiation rules below apply to CPU, CUDA and HIP.
 
 ```rust
 use clumsy_tensor::{Result, Rng, Tensor};
@@ -201,7 +203,7 @@ Probability must be finite and in `[0, 1]`. Zero returns an identity handle.
 One returns positive zeros without reading input values, including NaNs/infinities.
 Neither endpoint nor an empty input advances RNG state. A nonempty interior
 probability reserves one stream after validation and allocation; a failed kernel
-submission may consume that reservation. Cloned RNGs share request ordering.
+submission may consume that reservation. Cloned RNGs share reservation order.
 Dropout has no hidden training flag: evaluation should skip the call.
 
 ## Gradient and execution limits

@@ -23,7 +23,7 @@ fn shader_dropout_packet_keeps_full_width_cutoff_and_bounded_views() {
             let form = <$ty>::KERNEL.shader_form().expect("dropout shader packet form");
             assert_eq!(form.views(), 2);
             for cutoff in [0, u32::MAX as u64, 1u64 << 32] {
-                let packet = Packet {
+                let mut packet = Packet {
                     source: Global::new(core::ptr::without_provenance(16)),
                     output: Global::new_mut(core::ptr::without_provenance_mut(32)),
                     len: 17,
@@ -33,6 +33,11 @@ fn shader_dropout_packet_keeps_full_width_cutoff_and_bounded_views() {
                     cutoff,
                     scale: 1.,
                 };
+                let admit = <$ty>::KERNEL.admission().expect("dropout admission");
+                assert_eq!(admit(&packet).unwrap(), 5);
+                packet.cutoff = (1u64 << 32) + 1;
+                assert!(admit(&packet).is_err());
+                packet.cutoff = cutoff;
                 let mut bytes = vec![0; size_of::<Packet>().next_multiple_of(4)];
                 packet.encode(bytes.as_mut_slice(), 0);
                 assert!(form.decodes(&bytes), "cutoff={cutoff}");
