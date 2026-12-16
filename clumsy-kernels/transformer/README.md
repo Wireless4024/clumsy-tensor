@@ -12,7 +12,9 @@ cargo check --release -p clumsy-kernels-transformer --features std --offline --l
 
 [`delta_conv`](src/delta_conv.rs) computes the four-tap causal convolution
 and the next BF16 history directly from token-major projections, without
-materializing a channel-major prompt. [`delta_gates`](src/delta_gates.rs)
+materializing a channel-major prompt. [`delta_qkv`](src/delta_qkv.rs)
+applies SiLU while splitting these rows and expanding query and key groups.
+[`delta_gates`](src/delta_gates.rs)
 prepares the decay and update gates together. The
 [`gated_delta`](src/gated_delta.rs) entry updates a single token's F32
 recurrent state and returns its readout.

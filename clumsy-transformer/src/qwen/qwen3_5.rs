@@ -2106,6 +2106,36 @@ impl Delta {
         decay.finish().await?;
         Ok(gates)
     }
+    async fn split_qkv(&self, mixed: &Tensor, c: &DeltaConfig) -> Result<(Tensor, Tensor, Tensor)> {
+        let n = mixed.layout().dim(1);
+        let kh = c.linear_num_key_heads;
+        let vh = c.linear_num_value_heads;
+        let kd = c.linear_key_head_dim;
+        let vd = c.linear_value_head_dim;
+        let [a, b] = self.heads;
+        if c.hidden_act == clumsy_nn::Activation::Silu
+            && let Some(qkv) = mixed.try_delta_silu_qkv([a, b, kd], [vh, vd]).await?
+        {
+            return Ok(qkv);
+        }
+        let mixed = c.hidden_act.forward_single(mixed).await?;
+        let repeat = async |x: Tensor| -> Result<Tensor> {
+            let [ar, br] = self.expanded_heads;
+            x.reshape(&[n, a, b, kd])?
+                .broadcast_as(&[n, ar, br, kd])?
+                .contiguous()
+                .await?
+                .reshape(&[1, n, vh, kd])
+        };
+        let query = repeat(mixed.narrow(2, 0, kh * kd)?.contiguous().await?).await?;
+        let key = repeat(mixed.narrow(2, kh * kd, kh * kd)?.contiguous().await?).await?;
+        let value = mixed
+            .narrow(2, kh * kd * 2, vh * vd)?
+            .contiguous()
+            .await?
+            .reshape(&[1, n, vh, vd])?;
+        Ok((query, key, value))
+    }
     async fn forward(
         &self,
         input: &Tensor,
@@ -2205,23 +2235,7 @@ impl Delta {
             ([output], None) => output.clone(),
             _ => Tensor::cat(&convolutions.iter().collect::<Vec<_>>(), 1).await?,
         };
-        let mixed = c.hidden_act.forward_single(&mixed).await?;
-        let repeat = async |x: Tensor| -> Result<Tensor> {
-            let [a, b] = self.heads;
-            let [ar, br] = self.expanded_heads;
-            x.reshape(&[n, a, b, kd])?
-                .broadcast_as(&[n, ar, br, kd])?
-                .contiguous()
-                .await?
-                .reshape(&[1, n, vh, kd])
-        };
-        let query = repeat(mixed.narrow(2, 0, kh * kd)?.contiguous().await?).await?;
-        let key = repeat(mixed.narrow(2, kh * kd, kh * kd)?.contiguous().await?).await?;
-        let value = mixed
-            .narrow(2, kh * kd * 2, vh * vd)?
-            .contiguous()
-            .await?
-            .reshape(&[1, n, vh, vd])?;
+        let (query, key, value) = self.split_qkv(&mixed, c).await?;
         let (g, beta) = self.gates(&a, &b).await?;
         let g = g.reshape(&[1, n, vh])?;
         let beta = beta.reshape(&[1, n, vh])?;

@@ -309,6 +309,7 @@ graph/JVP restrictions remain those of that composition.
 | `solve_lower_unit` | F32 | No | No | No | Rejects |
 | `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP | No | No | No | Rejects |
 | `try_delta_conv4` | No | No | No | No | Returns `None` |
+| `try_delta_silu_qkv` | No | No | No | No | Returns `None` |
 | `try_delta_gates` | No | No | No | No | Returns `None` |
 | `try_delta_norm128` | BF16 input with F32 cotangents, on CUDA/HIP with the matching eager reduction plan | No | No | No | Rejects |
 | `try_delta_gated_norm128` | No | No | No | No | Returns `None` |
@@ -328,6 +329,11 @@ HIP device. It accepts untracked, contiguous BF16 `[1,N,C]` input, F32
 `[C,1,4]` weights and optional BF16 `[1,C,4]` history. It returns the BF16
 output before activation and fresh history, or `None` for unsupported inputs,
 forward capture or a missing transformer image or entry.
+
+`try_delta_silu_qkv` applies SiLU and splits packed BF16 `[1,N,C]` rows
+into contiguous query, key and value tensors. It repeats each Q/K group
+to match the value head count. The same device, tracking and fallback
+rules as `try_delta_conv4` apply.
 
 `try_delta_gates` takes two BF16 `[N,H]` projections and F32 `[H]` bias
 and signed rate vectors. It returns fresh F32 `g` and BF16 `beta` in the

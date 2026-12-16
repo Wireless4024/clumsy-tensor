@@ -217,6 +217,11 @@ accumulating in F32. Tracked inputs, speculative blocks that retain each
 prefix, other kernel widths or weight types, and missing native entries
 use the ordinary convolution path.
 
+For untracked BF16 rows with SiLU activation, `Tensor::try_delta_silu_qkv`
+writes the three token-major tensors directly. HF repeats each query and
+key head individually; GGML repeats the whole sequence of heads. Value
+heads stay in file order.
+
 On those same backends, `Tensor::try_delta_gates` can prepare both recurrent
 gates from untracked BF16 projections and F32 per-head parameters. The bias
 rounds through BF16; the signed rate stays in F32. Other inputs use the
