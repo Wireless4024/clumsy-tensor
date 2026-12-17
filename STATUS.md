@@ -64,7 +64,7 @@ mode, so check the operation before assuming a backend has it.
   dependency overrides and is not published. Start from a
   [local checkout](README.md#develop-in-a-local-devcontainer) or a
   [Codespace](README.md#try-in-github-codespaces).
-- **Nightly Rust, permanently.** The checked-in `nightly-2026-11-13` is the last
+- **Nightly Rust, permanently.** The checked-in `nightly-2026-12-16` is the last
   known working toolchain. Each release updates the pin after validating a
   newer nightly. Newer nightlies are intended to work; the date is a
   reproducible baseline. AMDGPU needs LLVM 23, and the current lowering plugin

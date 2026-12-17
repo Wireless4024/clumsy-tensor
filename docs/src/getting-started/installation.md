@@ -80,9 +80,9 @@ MSVC, Windows SDK and PowerShell setup.
 ## Rust toolchain
 
 Install Rust with [rustup](https://rustup.rs/). The checked-in toolchain file
-selects `nightly-2026-11-13`, the last known working baseline: Rust
-`1.102.0-nightly` (`8eb778d04`, compiler commit dated 2026-11-12), with LLVM
-`23.1.5`. The nightly distribution date and compiler commit date differ.
+selects `nightly-2026-12-16`, the last known working baseline: Rust
+`1.102.0-nightly` (`2c3183f9c`, compiler commit dated 2026-12-15), with LLVM
+`23.1.7`. The nightly distribution date and compiler commit date differ.
 
 The pinned nightly is the tested compiler: the project's checks and numerical
 comparisons run on it. Each release moves the pin after validating a newer

@@ -25,7 +25,7 @@ const INV_LN2: f32 = constants::LOG2_E_F32; /* 0x3fb8aa3b */
  * Scaled coefficients: Qn_here = 2**n * Qn_for_q (see s_expm1.c):
  */
 const Q1: f32 = -3.3333212137e-2; /* -0x888868.0p-28 */
-const Q2: f32 = 1.5807170421e-3; /*  0xcf3010.0p-33 */
+const Q2: f32 = 1.5807170421e-3; /* 0xcf3010.0p-33 */
 
 /// Exponential, base *e*, of x-1 (f32)
 ///

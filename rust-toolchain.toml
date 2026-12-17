@@ -1,7 +1,7 @@
 [toolchain]
 # Last known working nightly; update and validate this baseline for each release.
 # Newer nightlies are expected to work; see the installation guide.
-channel = "nightly-2026-11-13"
+channel = "nightly-2026-12-16"
 profile = "minimal"
 components = [
     "rust-src",

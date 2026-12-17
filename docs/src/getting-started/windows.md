@@ -82,8 +82,8 @@ Invoke-WebRequest -UseBasicParsing `
 & F:\SDK\downloads\rustup-init.exe -y --default-host x86_64-pc-windows-msvc `
   --default-toolchain none
 $env:Path = "$env:CARGO_HOME\bin;$env:Path"
-rustup toolchain install nightly-2026-11-13 --profile minimal --component llvm-tools
-rustup default nightly-2026-11-13
+rustup toolchain install nightly-2026-12-16 --profile minimal --component llvm-tools
+rustup default nightly-2026-12-16
 rustc --version --verbose
 cargo --version
 ```
@@ -93,7 +93,7 @@ service or terminal may retain its old environment; explicitly set the process
 variables above in that session. See
 [rustup's custom installation guidance](https://rust-lang.github.io/rustup/installation/index.html).
 
-The workspace pins `nightly-2026-11-13` as its last known working baseline and
+The workspace pins `nightly-2026-12-16` as its last known working baseline and
 updates the pin for each release after validating a newer nightly. Nightly is
 an ongoing requirement; newer nightlies are intended to work subject to the
 [backend toolchain requirements](installation.md#rust-toolchain).
@@ -516,7 +516,7 @@ than selecting an LLVM library from PATH or linking a second LLVM statically.
 The following uses the same F: installation layout as the preceding sections:
 
 ```powershell
-$hipToolchain = 'nightly-2026-11-13-x86_64-pc-windows-gnullvm'
+$hipToolchain = 'nightly-2026-12-16-x86_64-pc-windows-gnullvm'
 rustup toolchain install $hipToolchain --profile minimal `
   --component rust-src --component llvm-tools
 rustc +$hipToolchain --version --verbose
@@ -528,9 +528,9 @@ if (-not $rustRevision) { throw 'rustc did not report its revision' }
 $rustDevUrl = "https://ci-artifacts.rust-lang.org/rustc-builds/$rustRevision/rust-dev-nightly-x86_64-pc-windows-gnullvm.tar.xz"
 Invoke-WebRequest -UseBasicParsing $rustDevUrl `
   -OutFile F:\SDK\downloads\rust-dev-gnullvm.tar.xz
-New-Item -ItemType Directory -Force F:\SDK\RustLLVM-20261113 | Out-Null
+New-Item -ItemType Directory -Force F:\SDK\RustLLVM-20261216 | Out-Null
 tar.exe -xf F:\SDK\downloads\rust-dev-gnullvm.tar.xz `
-  -C F:\SDK\RustLLVM-20261113 --strip-components 1
+  -C F:\SDK\RustLLVM-20261216 --strip-components 1
 if ($LASTEXITCODE -ne 0) { throw 'Rust LLVM extraction failed' }
 
 # C++ compiler/runtime used by the tested Rust CI build.
@@ -542,7 +542,7 @@ if ($LASTEXITCODE -ne 0) { throw 'LLVM-MinGW extraction failed' }
 ```
 
 The HIP recipe selects the `gnullvm` host of the pinned nightly with
-LLVM 23.1.5. Its [CI compiler setup](https://github.com/rust-lang/rust/blob/8eb778d04094d3af4b26580cab327e0413eb1e02/src/ci/scripts/install-mingw.sh)
+LLVM 23.1.7. Its [CI compiler setup](https://github.com/rust-lang/rust/blob/2c3183f9cef74f42992e26affac98c07c2e24ac2/src/ci/scripts/install-mingw.sh)
 uses LLVM-MinGW 20251104, whose C++ compiler is Clang 21.1.5. This compiler
 builds the pass against **LLVM 23 headers and the LLVM 23 DLL**; it does not
 change the device optimizer to LLVM 21.
@@ -583,8 +583,8 @@ Run from `F:\workspaces\clumsy-tensor`. These settings are local to this
 PowerShell session and replace the earlier MSVC TableGen settings:
 
 ```powershell
-$hipToolchain = 'nightly-2026-11-13-x86_64-pc-windows-gnullvm'
-$rustLlvm = 'F:\SDK\RustLLVM-20261113\rust-dev'
+$hipToolchain = 'nightly-2026-12-16-x86_64-pc-windows-gnullvm'
+$rustLlvm = 'F:\SDK\RustLLVM-20261216\rust-dev'
 $pluginCxx = 'F:\SDK\llvm-mingw-20251104-ucrt-x86_64'
 $env:LLVM_CONFIG = "$rustLlvm\bin\llvm-config.exe"
 $env:OPT = "$rustLlvm\bin\opt.exe"

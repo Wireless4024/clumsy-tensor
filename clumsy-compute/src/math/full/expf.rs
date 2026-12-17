@@ -23,7 +23,7 @@ const INV_LN2: f32 = constants::LOG2_E_F32; /* 0x3fb8aa3b */
  * Domain [-0.34568, 0.34568], range ~[-4.278e-9, 4.447e-9]:
  * |x*(exp(x)+1)/(exp(x)-1) - p(x)| < 2**-27.74
  */
-const P1: f32 = 1.6666625440e-1; /*  0xaaaa8f.0p-26 */
+const P1: f32 = 1.6666625440e-1; /* 0xaaaa8f.0p-26 */
 const P2: f32 = -2.7667332906e-3; /* -0xb55215.0p-32 */
 
 /// Exponential, base *e* (f32)
