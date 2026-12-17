@@ -815,13 +815,14 @@ So `cargo build` compiles your kernels for the GPU and embeds them in the host
 binary. No Makefile, no CMake, no "first install the SDK and run this
 script".
 
-So how big is the binary if I bring the whole lot? In one `x86-64-v3`
-release build of `clumsy-inference` with CUDA, HIP, `bundle` and `image-io`,
-the [compressed kernel archives](../kernels/build-configuration.md#distribution-archives)
-for all eleven families came to 45.53 MiB. That covered eight CUDA targets
-and four HIP targets. The stripped executable, **including** those archives,
-was 206.81 MiB. No second download for kernels. You still supply the model
-weights and the appropriate driver or runtime.
+So how big is the binary if I bring the whole lot? In one Linux build of
+`clumsy-inference` that embeds the
+[full default bundle](../development/distribution.md), the
+[compressed kernel archives](../kernels/build-configuration.md#distribution-archives)
+for all eleven families came to 134.04 MiB. That covered eleven CUDA
+architectures and twenty-eight HIP architectures. The stripped executable,
+**including** those archives, was 303.25 MiB. No second download for kernels.
+You still supply the model weights and the appropriate driver or runtime.
 
 Honesty corner: the AMD images do not ride on artifact dependencies yet. They
 were meant to, exactly like the CUDA ones. The obstacle is Cargo, not AMD.

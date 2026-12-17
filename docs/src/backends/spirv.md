@@ -1080,8 +1080,9 @@ CLUMSY_SPIRV_ARTIFACT_DIR="$PWD/target/spirv-example/artifacts" \
 That command runs every ignored test of the target. The others read entries the
 example build does not produce: further hand-written entries such as
 `clumsy_spirv_shift_right_i64` and `clumsy_spirv_private_arrays`, and further
-unary, binary, ternary, data and nn entries such as `clumsy_abs_i64_contiguous`,
-`clumsy_cast_f32_f16` and `clumsy_dropout_f32`. Name the tests to run, as the
+unary, binary, ternary, data, nn, reduce, indexing, conv, ggml and transformer
+entries such as `clumsy_abs_i64_contiguous`, `clumsy_cast_f32_f16`,
+`clumsy_dropout_f32` and `clumsy_delta_conv4_bf16`. Name the tests to run, as the
 subgroup command below does, or build those entries into the same directory first.
 
 Use the agreed lock file for the physical GPU selected by the test; the CUDA-0
