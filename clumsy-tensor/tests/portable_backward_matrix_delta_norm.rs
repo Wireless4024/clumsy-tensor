@@ -307,8 +307,9 @@ async fn check(device: Device, native: bool) -> Result<()> {
                     v.to_bits() == 0
                 }));
             }
-            if pattern == 9 && clumsy_compute::math::STRICT_MATH {
-                // Strict square backward doubles the maximal finite input before multiplying by zero.
+            if pattern == 9 && clumsy_compute::math::STRICT_MATH && !native {
+                // Strict square backward doubles the maximal finite input before multiplying by zero. The
+                // native reference comes from device images, which are built with default arithmetic.
                 assert!(
                     expected
                         .to_device(&Device::Cpu)

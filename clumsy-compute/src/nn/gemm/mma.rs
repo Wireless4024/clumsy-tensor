@@ -407,7 +407,6 @@ unsafe fn run<
 #[cfg(all(test, target_pointer_width = "64"))]
 mod tests {
     use super::*;
-    use crate::memory::Global;
     use product::{
         AtomProduct,
         AtomStaging,
@@ -461,7 +460,10 @@ mod tests {
     fn bf16_atom_staging_and_grouped_tiles_match_exact_contraction() {
         use crate::{
             BF16,
-            memory::CpuScratch,
+            memory::{
+                CpuScratch,
+                Global,
+            },
         };
         struct Matrix<'a> {
             a: &'a [BF16],

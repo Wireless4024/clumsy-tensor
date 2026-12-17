@@ -75,8 +75,15 @@ macro_rules! cases {
                         for policy in [Policy::Full, Policy::Approx] {
                             same(Sqrt(policy).backward(x, y, g), g / (2. * y));
                         }
+                        // Strict math halves the seed first. Default arithmetic is written output first and
+                        // an optimized build may regroup it, so it may round either way.
                         for policy in [Policy::Full, Policy::Approx] {
-                            same(Rsqrt(policy).backward(x, y, g), ((-0.5 * g) * y) / x);
+                            let actual = Rsqrt(policy).backward(x, y, g);
+                            let seed_first = ((-0.5 * g) * y) / x;
+                            let output_first = ((y * -0.5) * g) / x;
+                            let default_order =
+                                !clumsy_compute::math::STRICT_MATH && actual.to_bits() == output_first.to_bits();
+                            same(actual, if default_order { output_first } else { seed_first });
                         }
                         for policy in [Policy::Full, Policy::Approx] {
                             same(Recip(policy).backward(x, y, g), -(g * y) * y);
