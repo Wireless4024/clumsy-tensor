@@ -51,9 +51,10 @@ and settings together, so you do not have to assemble the model by hand.
 4. In **Images**, enter a prompt, choose the size and generate. The result appears
    with the job's progress and a download action.
 
-For editing, select an edit-capable recipe and attach the reference image(s)
-in the image playground. A generation-only recipe does not become an editor
-just because an image is attached.
+For editing, load an edit-capable recipe and send the reference images to
+[`/v1/images/edits`](image-generation.md#edit-reference-images) or through
+[Open WebUI's Images playground](openwebui.md#edit-reference-images); the dashboard's
+image playground only generates. A generation-only recipe cannot serve edits.
 
 These are large, multi-component downloads. Check the reported sizes and choose
 a device with room for the recipe; downloaded bytes are not a VRAM estimate.

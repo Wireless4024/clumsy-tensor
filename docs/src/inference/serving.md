@@ -1151,7 +1151,7 @@ A minimal hand-edited settings file is:
 }
 ```
 
-Other saved fields are `lanes`, `max_cache_bytes`, `max_host_bytes`, `disk_cache_dir`,
+Other saved fields are `tuning`, `phase_memory`, `lanes`, `max_cache_bytes`, `max_host_bytes`, `disk_cache_dir`,
 `max_disk_bytes`, `max_disk_files`, `cache_mode`, `host_backup_policy`,
 `max_batch_tokens`, `max_queued_tokens`, `compaction_max_tokens`, `spec_type`,
 `spec_draft_n_max`, `spec_draft_model`, source metadata
@@ -1563,6 +1563,7 @@ Model preferences in this table show the built-in defaults, before profile mergi
 | `--placement` | `CLUMSY_PLACEMENT`, then saved policy, otherwise empty | Replace group-prefix compute routing |
 | `--weight-block-mib` | `256`, or `0` with `unpacked-weights` | Resident packing cap; `0` keeps individual allocations |
 | `--phase-memory` | Saved policy, otherwise uncapped host/pinned and zero headroom | JSON byte limits on declared managed phase backing; resident inference only |
+| `--tuning` | Saved settings, otherwise `{"mode":"off"}` | Workload tuning JSON (`mode`, `effort`, `max_cases`, `max_tokens`, `max_lanes`); see [workload observation and preparation](#workload-observation-and-preparation) |
 | `--weight-budget-mib` | Unset: resident loading | SmolLM3 default-device weight ceiling; enables streaming |
 | `--weight-slots` | `2` | Reusable streaming slots, at least two |
 | `--host-weight-budget-mib` | Unset | Explicit compact pinned-source limit for streaming |

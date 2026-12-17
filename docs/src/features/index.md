@@ -11,7 +11,7 @@ promise before 1.0.
 | Crate | Page | Lists |
 | --- | --- | --- |
 | `clumsy-compute` | [Clumsy's Compute](clumsy-compute.md) | Operations by element type, math routing, build settings, conversions, packed values, SIMD packets, size limits, `SubgroupValue`, shared memory and atomics, matrix atoms, instruction gates and allocation; written by hand |
-| `clumsy-kernels` | [Clumsy's Kernels](clumsy-kernels.md) | Native dense and packed GEMM route conditions and scalar fallback boundaries; written by hand |
+| `clumsy-kernels` | [Clumsy's Kernels](clumsy-kernels.md) | Shader storage and standalone shader entries by family, accumulation and gradient-destination entries, selection adjoints, and native dense and packed GEMM route conditions and scalar fallback boundaries; written by hand |
 | `clumsy-gpu-intrinsics` | [Clumsy's GPU Intrinsics](clumsy-gpu-intrinsics.md) | Every bound LLVM intrinsic with its signature and processor gate, the HIP capability constants and what happens below a gate; the binding tables are generated from the selection lists |
 | `clumsy-gpu-driver` | [Clumsy's GPU Driver](clumsy-gpu-driver.md) | Cargo features, CUDA against HIP by capability, error classification and platforms; written by hand |
 | `clumsy-tensor` | [Clumsy's Tensor](clumsy-tensor.md) | Element types, operations by backend, differentiation by operation and mode, mixed precision, optimizers, loss, matmul routes, spectral, random numbers, quantized storage, paged attention, devices, transfers, pools, capture, tuning and Cargo features; written by hand |

@@ -25,7 +25,8 @@ F64-to-F32 narrowing, CPU reciprocal approximation, reassociation, or FTZ is
 introduced.
 
 Rust's primitive `f32 / f32` cannot be replaced by a library. Use `ops::Div`
-with a policy, or the bare leaves. Owned narrow and SIMD `/` are full. Integer
+with a policy, or the bare leaves. Owned narrow `/` is full. SIMD `/` uses
+`ops::Div::default()`, so it follows `clumsy.math.div.policy` and `clumsy.math.policy`. Integer
 and downstream custom-output default operators keep their own value rules.
 Import `Division` to use the bare value methods.
 

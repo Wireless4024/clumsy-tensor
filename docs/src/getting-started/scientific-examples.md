@@ -109,8 +109,9 @@ CLUMSY_DEVICE='cuda(0)' cargo run --release --locked -j 2 -p clumsy-tensor \
   --example scientific -- hamiltonian-verify --dtype f32
 ```
 
-`hamiltonian-kernels` enables autograd and the UNARY, BINARY, DATA and REDUCE
-operations needed by this workload. The build embeds selected PTX; first use
+`hamiltonian-kernels` selects the UNARY and BINARY operations this workload
+needs, for F32 and F64, and the whole DATA and REDUCE families; autograd is part
+of every Tensor build. The build embeds selected PTX; first use
 assembles each required family and stores the result under `CARGO_HOME/cudaforge`
 (or `HOME/.cargo/cudaforge` when CARGO_HOME is absent).
 A first run therefore includes compilation and assembly. Subsequent runs can
@@ -132,9 +133,10 @@ hamiltonian_gpu=gfx1201
 hamiltonian_wave=32
 ```
 
-Build the four required image families serially. The selected UNARY/BINARY
-builds include both floating dtypes. DATA and REDUCE currently use whole-family
-selection; their decimal entries are host-only.
+Build the four required image families. The selected UNARY and BINARY builds
+include both floating dtypes and pass their own features, so each takes its own
+call. DATA and REDUCE use whole-family selection, so one call builds both; their
+decimal entries are host-only.
 
 ```sh
 CARGO_BUILD_JOBS=2 cargo run --release --locked -p xtask -- amdgpu \
@@ -146,10 +148,7 @@ CARGO_BUILD_JOBS=2 cargo run --release --locked -p xtask -- amdgpu \
   --features kernel-add,kernel-sub,kernel-mul,dtype-f32,dtype-f64
 
 CARGO_BUILD_JOBS=2 cargo run --release --locked -p xtask -- amdgpu \
-  --family data --gfx "$hamiltonian_gpu" --wave "$hamiltonian_wave"
-
-CARGO_BUILD_JOBS=2 cargo run --release --locked -p xtask -- amdgpu \
-  --family reduce --gfx "$hamiltonian_gpu" --wave "$hamiltonian_wave"
+  --family data,reduce --gfx "$hamiltonian_gpu" --wave "$hamiltonian_wave"
 ```
 
 Collect the newly built code objects in one immediate directory. The links point

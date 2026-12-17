@@ -1,13 +1,16 @@
 # Sorting tensor rows
 
-Sort along the last dimension with explicit direction and stability. The input
-is unchanged, and results are independent, contiguous tensors on the same owner.
+Sort along one axis with explicit direction and stability. The input is
+unchanged, and results are independent tensors on the same owner: the
+`_last_dim` methods return contiguous tensors, and a non-last axis keeps axis
+order and may return strided views.
 
 | Method | Result |
 | --- | --- |
 | `x.arg_sort_last_dim(options)` | U32 column indices with the same shape as `x`. |
 | `x.sort_keys_last_dim(options)` | Sorted values only; untracked execution allocates no index tensor. |
 | `x.sort_last_dim(options)` | `(sorted_values, indices)`, using argsort followed by checked gather. |
+| `x.arg_sort(options, axis)`, `x.sort_keys(options, axis)`, `x.sort(options, axis)` | The same results along any axis. |
 
 ```rust
 use clumsy_tensor::{Result, Sort, SortOrder, SortStability, Tensor};

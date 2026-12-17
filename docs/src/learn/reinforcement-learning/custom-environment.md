@@ -24,13 +24,13 @@ settings will solve a more complex control problem.
 
 ```rust
 clumsy_nn::discrete_actions! {
-    pub enum Move { Left, Stay, Right }
+    pub enum Movement { Left, Stay, Right }
 }
 ```
 
 The macro implements the shared
 [`clumsy_nn::DiscreteAction`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/action.rs)
-contract. The model converts a selected output index into `Move`; the environment
+contract. The model converts a selected output index into `Movement`; the environment
 can match the named actions directly.
 
 Implement [`clumsy_gymnasium::Env`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-gymnasium/src/env.rs)
@@ -38,7 +38,7 @@ with an observation type and that action type. `reset(seed)` returns the initial
 observation. `step(action)` advances the state and returns the next observation,
 reward, and episode-ending flags. Preserve the final observation before reset.
 
-The example's `DiscreteModel<Move, 2>` connects its action enum to two observation
+The example's `DiscreteModel<Movement, 2>` connects its action enum to two observation
 features. `ContinuousModel<FEATURES, ACTIONS>` supports bounded array actions.
 These models live in the
 [learning crate's policy module](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-reinforcement-learning/src/policy.rs);
@@ -46,7 +46,7 @@ the simulation remains independent of the chosen learner.
 
 ## Connect collection and learning
 
-The example constructs Gym's `Simulation` from concrete environments and passes
+The example constructs `clumsy-gymnasium`'s `Simulation` from concrete environments and passes
 it to the learning crate's `RolloutCollector`. Its own `ppo_loss` contains the
 actual learning expression and is passed to
 `PpoTrainer::new(&policy, ppo_loss, ppo_config, seed)`. Collection and update then

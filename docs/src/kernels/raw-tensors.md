@@ -152,9 +152,9 @@ pointer-offset controls. Use its generated-code comparison to inspect the select
 compiler and target; source-level inlining alone does not establish instruction
 identity or performance. CPU and native evidence remain separate.
 
-Built-in `BinaryOp` implementations own their packed arithmetic. CUDA F16
-Add/Sub/Mul specialize `vector128` only with `target_feature="sm_70"`, matching
-the existing native F16x2 implementation. Both FP8 formats take the pair path
+Built-in `BinaryOp` implementations own their packed arithmetic. F16
+Add/Sub/Mul specialize `vector128` on CUDA with `target_feature="sm_70"` and on HIP,
+whose pair leaves follow `FP16_NATIVE`, matching the existing native F16x2 implementation. Both FP8 formats take the pair path
 with `target_feature="sm_89"`, including when their arithmetic widens to half;
 the image's PTX level decides whether its pair conversions are
 [instructions or lane-wise](conversions.md#compile-time-native-leaves).

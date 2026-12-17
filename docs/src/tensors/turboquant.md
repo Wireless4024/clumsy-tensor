@@ -60,7 +60,7 @@ cargo run --locked --release -p clumsy-transformer --no-default-features \
 CLUMSY_DEVICE=cpu CLUMSY_KV_CACHE_TYPE=q8_0 \
 cargo run --locked --release -p clumsy-transformer --no-default-features --features ggml \
   --example smollm3_decode -- \
-  target/smollm3-fixture eager 1 2 1 4
+  clumsy-transformer/tests/fixtures/generated/smollm3 eager 1 2 1 4
 ```
 
 Arguments select eager execution, one lane, two decode steps, one repetition and

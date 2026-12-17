@@ -94,7 +94,7 @@ sign. F64 inputs use the direct scalar converter, never an unconditional F32
 intermediate. The arithmetic policy changes neither the representation nor
 these conversion rules.
 
-## CPU and NVPTX execution
+## CPU, NVPTX and AMDGPU execution
 
 CPU implementations use scalar converters and fixed-size arrays.
 There is no allocation or target-feature query in a lane loop. All eight types
@@ -105,6 +105,9 @@ SM89+ FP8 pair conversion uses integer-only NVVM functions, at the
 encoding and F16-pair encoding/decoding. The packed array order is low lane
 first, whereas the two-F32 intrinsic takes high lane first; the adapter orders
 the arguments explicitly. Both result lanes are retained.
+
+On HIP gfx1200/gfx1201, F32-pair FP8 encoding uses the native pair conversion;
+F16 pairs widen to F32 first. Decoding converts each lane.
 
 FP4 pairs use native encoding/decoding only on the selected Blackwell `a`
 targets. Other targets use scalar conversion. FP8/FP4 x4 F32 and

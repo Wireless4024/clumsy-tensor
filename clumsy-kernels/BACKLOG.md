@@ -87,8 +87,7 @@ native-half arithmetic. Scalar multiplication and division retain their own
 policy owners. Do not describe every packed or scalar path as using the same
 intermediate precision.
 
-Decimal GPU exports remain explicit opt-ins. Use selective unary/binary/ternary
-builds and the [build controls](../docs/src/kernels/build-configuration.md);
+Decimal kernels are host-only: no selector exports them to CUDA or HIP (see the [build controls](../docs/src/kernels/build-configuration.md));
 CPU numerical checks alone do not establish native decimal execution or compiler
 performance.
 

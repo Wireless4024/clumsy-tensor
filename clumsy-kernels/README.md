@@ -281,7 +281,7 @@ cooperative extent. The CUDA build also requires its explicit PTX level. The
 author-side builders supply those settings. Data, NN, optimizer and reduction
 arguments show these patterns directly.
 
-A host build with `hip` and `built-in` requires every family's HIP image and the
+A host build with `hip` and `built-in` requires the HIP image of every family it embeds (GGML only with `ggml`) and the
 receipt `cargo xtask amdgpu` publishes beside it, and stops when either is missing
 or the receipt [does not match the build](../docs/src/backends/hip.md#build-images-for-your-gpu).
 The image's manifest must also record package selections covering the requested

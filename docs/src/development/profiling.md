@@ -336,9 +336,7 @@ structs are duplicated in Rust, and cudarc is not used.
 There is no `libnvToolsExt.so` deployment or `LD_LIBRARY_PATH` requirement for NVTX.
 The CUDA driver's existing dynamic-loading policy is unchanged.
 
-Headers are selected by `NVTX_INCLUDE_DIR`, or by the `include` directory under
-`CUDA_HOME`, `CUDA_PATH`, `CUDA_ROOT`, or `CUDA_TOOLKIT_ROOT_DIR`, in that order. The fallback is
-`/usr/local/cuda/include`. `NVTX_INCLUDE_DIR` must contain the `nvtx3` directory:
+Headers are selected by `NVTX_INCLUDE_DIR`; otherwise, with `vendor-library`, from the managed vendor bundle; otherwise by the [SDK header search](../getting-started/environment.md#visibility-and-sdk-roots). There the first nonempty of `CUDA_HOME`, `CUDA_PATH`, `CUDA_ROOT` or `CUDA_TOOLKIT_ROOT_DIR` is used alone; with none set, the search starts at `/usr/local/cuda` and continues through the other usual CUDA roots. `NVTX_INCLUDE_DIR` must contain the `nvtx3` directory:
 
 ```sh
 export NVTX_INCLUDE_DIR=/usr/local/cuda/include

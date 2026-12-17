@@ -291,7 +291,8 @@ signature.validate()?;
 Compute's `Operation` owns static `INPUTS`/`OUTPUTS`; `INPUTS.len()` gives the
 input count. Generic NN bindings use those lists rather than another port definition.
 UPowf has one `base` input; its exponent remains configuration. Fma describes three
-inputs but this does not implement its pending Tensor binding.
+inputs; its Tensor binding in `clumsy_tensor::operation::fma` runs through `operation::invoke`,
+but `ModuleRegistry::with_builtins` registers no NN module for it.
 
 Loaded graphs own runtime names through shared PortNames. Signature clones share
 those allocations. GraphConfig's output_names supplies public result labels;

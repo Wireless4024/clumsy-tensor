@@ -278,7 +278,7 @@ The gates are reviewed instruction requirements, not inferred from TableGen's ty
 signatures. Generated gates and the crate boundary use `cfg_if!`. The intrinsic
 API is absent on CPU; no fake CPU implementations are supplied.
 The NVVM warp bindings preserve compute's existing architecture obligations;
-in particular matching requires SM70+. Integer reductions remain SM80-gated.
+in particular the `match_any_sync` and `match_all_sync` instructions need SM70+, although their bindings are declared for every `nvptx64` processor. Integer reductions remain SM80-gated.
 Reduction arguments are **value, mask**, unlike mask-first shuffle/vote/match.
 
 For the two-F32 encoders, the first argument supplies the high lane and the

@@ -286,13 +286,14 @@ cargo test --locked --release -p clumsy-tensor --no-default-features \
 
 Provider registration does not imply support for every Tensor operation. The
 semantic bridge exposes binary and matmul descriptions. Built-in unary
-operations, fills and copies, and a binary operation the provider does not
-declare, run through their family's kernel entries where
-the provider's module publishes them, and so does the F32 sum of every
-element, or of none through the fill, and the BF16 matrix products that a
-provider declines, against dense BF16 values or GGML weights with a decoding
-entry; the other reductions and other native-family calls
-currently return unsupported on Dynamic. What a provider declines is the CPU's
+operations, fills and copies, selections, fused multiply-adds, casts from a
+contiguous source, dequantization and a binary operation the provider does not
+declare run through their family's kernel entries where
+the provider's module publishes them, and so do the F32 sum of every
+element, or of none through the fill, RMSNorm, and the BF16 matrix products
+that a provider declines, against dense BF16 values or GGML weights with a
+decoding entry; the other reductions and other native-family calls
+return unsupported on Dynamic. What a provider declines is the CPU's
 to compute when
 [implicit transfers are permitted](../runtime/transfers.md#automatic-input-transfers),
 for the operations that page lists. Explicit

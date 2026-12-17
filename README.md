@@ -306,7 +306,7 @@ scalar execution under Miri and on GPU targets.
   them over. That is not a formal audit.
 - **Tracks upstream:** the GPU intrinsics, the driver bindings and the vendor
   SDK packaging follow LLVM, NVIDIA and AMD.
-- **Prototype:** Tensor, `clumsy-nn`, the transformer and inference crates, the
+- **Prototype:** Tensor, `clumsy-nn` and `clumsy-nn-macros`, the transformer and inference crates, the
   runtime, the WGPU backend, the data loader, the driver's resource layer, `clumsy-compute-macros`,
   `clumsy-simd` and `clumsy-rustflags`. Clumsy wrote them unsupervised. They work for the documented workloads and will be
   refactored as the layers under them settle.

@@ -1,7 +1,7 @@
 # Clumsy's Tensor
 
 Clumsy's Tensor is a Rust tensor and neural-network workspace for CPU, CUDA and
-HIP. It provides tensor views, explicit device ownership, named model state,
+HIP, with an optional WGPU provider for a subset of operations. It provides tensor views, explicit device ownership, named model state,
 reference training operations, quantized weights, and bounded inference-weight
 residency. Backend and dtype support is operation-specific.
 

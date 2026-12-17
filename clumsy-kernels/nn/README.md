@@ -1,6 +1,7 @@
 # Clumsy's Neural Network Kernels
 
-The NN family exports typed matmul and quantized NN kernels. GEMM computation
+The NN family exports typed dense and scaled-FP8 matmul, quantized products,
+paged attention, rotary embedding, spectral and triangular-solve kernels. GEMM computation
 lives in `clumsy-compute/src/nn/gemm/`, while
 `clumsy-kernels/nn/src/matmul/` owns concrete kernel entrypoints, launch
 plans, typed arguments and shared-memory declarations. See the
@@ -28,9 +29,11 @@ extents past 2^31 bytes. The CUDA and HIP images do not hold it.
 
 `AluGemm<T>` derives the logical workgroup shape. Each worker owns its actual
 padded scratch footprint, reused by the entrypoint.
-The host `clumsy_kernels::gemm` operation measures eligible F32 CUDA workers
-on first use and caches the choice per execution device, including bounded
-split-K. The fused reducer runs in the last arriving workgroup and requires stream-zeroed counters
+The host `clumsy_kernels::gemm` operation selects among the eligible F32 CUDA and HIP
+workers of a nonbatched product and caches the choice per execution device. At the
+`Heuristic` tuning level, Tensor's default, it reuses a recorded winner or takes the
+first worker of its heuristic order that fits, without timing; from `Plans` up it
+measures the eligible workers, including bounded split-K. The fused reducer runs in the last arriving workgroup and requires stream-zeroed counters
 on every invocation. Direct-A replaces the separate staged FMA and
 transposed-A specializations; small/skinny fragment tiles remain distinct.
 

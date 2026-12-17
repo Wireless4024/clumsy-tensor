@@ -119,8 +119,8 @@ All variants also provide:
   ROCm variants keep their bundled LLVM separate.
 - CMake, GDB and the MPFR reference library.
 
-The native variants add their selected GPU SDKs and Rust's LLVM tools and bitcode
-linker. CUDA variants also install the NVPTX target. AMD builds rebuild
+The native variants add their selected GPU SDKs and Rust's `llvm-bitcode-linker`
+component. CUDA variants also install the NVPTX target. AMD builds rebuild
 `core`/`alloc` through the dedicated kernel builder. ROCm variants include
 hipBLASLt for the optional `hipblaslt` GEMM path. The AMD-only image starts from
 [AMD's official development image](https://hub.docker.com/r/rocm/dev-ubuntu-24.04),

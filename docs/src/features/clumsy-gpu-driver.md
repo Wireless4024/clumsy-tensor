@@ -38,7 +38,7 @@ driver path still loads the host's `libcuda` at run time.
 
 | Capability | CUDA | HIP |
 | --- | --- | --- |
-| Library lookup | `CLUMSY_CUDA_LIBRARY`, else the platform loader: `libcuda.so.1`, `libcuda.so` or `nvcuda.dll`. No SDK root is searched | `CLUMSY_HIP_LIBRARY`, else the SDK roots `ROCM_HOME`, `ROCM_PATH`, `HIP_PATH` and, on Unix, `/opt/rocm`, then the loader: `libamdhip64.so.7`, `.so.6`, `.so`, or `amdhip64_7.dll`, `amdhip64.dll`. With `vendor-library` the managed bundle comes right after the override and nothing else is searched |
+| Library lookup | `CLUMSY_CUDA_LIBRARY`, else the platform loader: `libcuda.so.1`, `libcuda.so` or `nvcuda.dll`. No SDK root is searched | `CLUMSY_HIP_LIBRARY`, else the SDK roots `ROCM_HOME`, `ROCM_PATH`, `HIP_PATH` and, on Unix, `/opt/rocm`, then the loader: `libamdhip64.so.7`, `.so.6`, `.so`, or `amdhip64_7.dll`, `amdhip64.dll`. With `vendor-library` the runtime of the SDK selected at build time, a managed bundle or an explicit SDK root, comes right after the override and nothing else is searched |
 | Symbols | Every bound symbol must resolve, or loading fails | The same |
 | Version check | None. A missing symbol is the only signal | None. `Context::runtime_version` reports the runtime's version on request |
 | Device listing | Name, `sm_XY` target and total device-memory capacity, without creating a context. `integrated` is always false | Name, processor (`gcnArchName`), total device-memory capacity and `integrated` from ordinal properties, without creating an execution owner |

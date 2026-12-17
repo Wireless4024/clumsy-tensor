@@ -189,6 +189,9 @@ near-zero teacher logits at the strict F32 gate, including when the decoder
 receives saved HF encoder states. A separate CPU CLI run reproduces the exact
 reference greedy IDs, text and EOS; transcript agreement does not waive the
 teacher-logit gate. The CPU BF16 perplexity policy does not waive this F32 result.
-HIP has not been executed. See the
+Recorded native HIP runs passed the seeded model checks and the selected trained
+English transcript, tokens and EOS, but missed the F32 gate in low-energy frontend
+log-mel bins and in the trained teacher-logit comparison; see the
+[HIP checks](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/MANUAL_TESTS.md#native-hip-non-text-checks). See the
 [reference recipes and current results](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/manual-tests/whisper.md#whisper-f32)
 before treating the overall Whisper numerical qualification as complete.

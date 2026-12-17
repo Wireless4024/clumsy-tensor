@@ -173,23 +173,24 @@ one executed. This complete example can be placed in
 use clumsy_kernels::{Image, Target};
 use clumsy_tensor::{Device, Tensor};
 
-fn main() -> clumsy_tensor::Result<()> {
+#[clumsy_tensor::main]
+async fn main() -> clumsy_tensor::Result<()> {
     let path = std::env::args_os().nth(1)
         .ok_or_else(|| anyhow::anyhow!("pass the SM89 binary cubin path"))?;
     let bytes = std::fs::read(path)?;
     // This image was built from this source tree for SM89 with the current
     // binary ABI and matching numerical features. Arbitrary code is not safe.
-    let image = Image {
+    let image = Image::Raw {
         module: clumsy_kernels::BINARY.name().into(),
         target: Target::Sm(89),
         bytes: bytes.into(),
     };
     let device = Device::cuda_with_images(0, vec![image])?;
 
-    let a = Tensor::from_slice_on(&[1.0f32, 2.0, 3.0], &[3], &device)?;
-    let b = Tensor::from_slice_on(&[10.0f32], &[], &device)?;
-    let output = a.add(&b)?.to_device(&Device::Cpu)?;
-    assert_eq!(output.as_slice::<f32>()?, &[11.0, 12.0, 13.0]);
+    let a = Tensor::from_slice_on(&[1.0f32, 2.0, 3.0], &[3], &device).await?;
+    let b = Tensor::from_slice_on(&[10.0f32], &[], &device).await?;
+    let output = a.add(&b).await?.to_device(&Device::Cpu).await?;
+    assert_eq!(output.as_slice::<f32>()?, [11.0, 12.0, 13.0]);
     Ok(())
 }
 ```
@@ -305,7 +306,7 @@ source tools/cuda-env.sh            # Automatic only when nvidia-smi reports one
 source tools/cuda-env.sh --gpu 0
 
 cargo check --workspace --exclude xtask --all-targets --features clumsy-tensor/cuda
-cargo run -p clumsy-tensor --features cuda --bin tensor_api
+cargo run -p clumsy-tensor --features cuda --bin tensor_api -- cuda:0
 ```
 
 #### CUDA scheduler

@@ -339,8 +339,7 @@ from transcript text.
 `busy`, loading progress and the latest job. The configured alias appears in
 `GET /v1/models` and its equivalent mounts with
 `capabilities.task = "audio_transcription"`. Audio configuration does not make
-the text worker ready: `/health` still reflects text readiness. There is no
-speech dashboard or persistent audio job store in this interface.
+the text worker ready: `/health` still reflects text readiness. There is no transcription dashboard page or persistent audio job store in this interface.
 
 Status and model discovery expose the same selected-backend capabilities:
 `architecture`, `languages`, `language_detection`, `prompt`, `dtype`,

@@ -25,7 +25,7 @@ algorithm, not a call to Powf with a converted exponent.
 | Operation | Base/value types exported | Additional operand | Output |
 |---|---|---|---|
 | Sqr, Cube | F32/F64/F16/BF16/E4M3FN/E5M2; U8/I8/U16/I16/U32/I32/U64/I64 | None | Same dtype |
-| Sqr, Cube | BigDecimal<3>/BigDecimal<15> (`bigdecimal` feature; host only) | None | Same dtype |
+| Sqr, Cube | BigDecimal<3>/BigDecimal<15> (`clumsy-kernels-unary`'s `bigdecimal` feature, which `clumsy-kernels` always enables; host only) | None | Same dtype |
 | Powf | F32/F16/BF16/E4M3FN/E5M2 | F32 | Base dtype |
 | Powf | F64 | F64 | F64 |
 | Powi | F32/F64/F16/BF16/E4M3FN/E5M2 | U32 only | Base dtype |

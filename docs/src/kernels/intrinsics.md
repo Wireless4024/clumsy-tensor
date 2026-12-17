@@ -16,10 +16,10 @@ separate regeneration command exists for the bindings; the
 [capability table](../features/clumsy-gpu-intrinsics.md#regenerating-the-tables)
 has its own.
 
-Removed: handwritten signature TSV, resolved TSV, separate generator workspace,
-Python generation driver, and handwritten `src/types.rs`.
+There is no intermediate signature table, standalone generator, Python step or
+handwritten type module.
 
-The conversion API contains eleven primitive-only functions in `clumsy_gpu_intrinsics::nvvm`;
+The conversion bindings in `clumsy_gpu_intrinsics::nvvm` are primitive-only: `f2h_rn`, `f2bf16_rn`, `f2tf32_rna`, `f2i_rn` and nine FP8, FP4 and E8M0 pack and unpack forms;
 two half-FMA bindings are also available (see [Narrow arithmetic](narrow-arithmetic.md)):
 inputs are f32/u16/u32 and all results are u16/u32. Neither standard SIMD nor
 CudaPacked nor public half/packed datatypes are introduced. LLVM's required
@@ -27,9 +27,9 @@ vector signatures are represented by a private generated repr(simd) type with
 inline bitcasts. These are ABI adapters, not arithmetic or a packed-math API.
 The nvvm module and generated instruction gates use cfg_if!.
 
-The compute F16/BF16/FP8/FP4 wrappers, conversion policies, lane handling and CPU
-fallbacks are unchanged. FP4 remains one byte per scalar, and E8M0 remains a
-scale outside Float. No tensor packing or arithmetic was implemented.
+The F16/BF16/FP8/FP4 wrappers, conversion policies, lane handling and CPU
+fallbacks live in `clumsy-compute`. FP4 is one byte per scalar, and E8M0 is a
+scale outside Float. The conversion bindings perform no tensor packing or arithmetic.
 
 ## Build requirements
 

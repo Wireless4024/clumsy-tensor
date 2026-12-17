@@ -52,7 +52,8 @@ magnitude then square, matching the intended complex-absolute power contract.
 The Whisper frontend exposes those two boundaries separately. F32 `log10`
 has a direct scalar/native leaf; it is not implemented as `ln(x)/ln(10)`.
 
-The initial implementation is forward-only and unnormalized. It does not
-provide inverse transforms, arbitrary primes, complex-input FFT, streaming
-overlap state, audio resampling or codec decoding. CPU and CUDA execution need
-their focused reference checks; shared source alone does not qualify HIP.
+The transforms are forward-only and unnormalized. They do not provide inverse
+transforms, arbitrary primes, complex-input FFT, streaming overlap state, audio
+resampling or codec decoding. `clumsy-tensor/tests/spectral.rs` checks the same
+reference contract on the CPU and, as ignored tests that need rebuilt NN and
+unary images, on CUDA and HIP; shared source alone does not qualify HIP.

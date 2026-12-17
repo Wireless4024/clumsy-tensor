@@ -25,7 +25,7 @@ access stay synchronous; applications choose their executor.
 | `hip` | HIP storage and native AMD execution. |
 | `hipblaslt` | Use hipBLASLt for supported HIP GEMM variants; includes `hip`. |
 | Tensor `dynamic` | Generic erased device/storage/dispatch integration. The application separately links its provider; this feature includes no WGPU implementation. See [Dynamic backends](../backends/dynamic.md). |
-| Tensor `wgpu` | Includes `dynamic` and retains the separately registered `clumsy-wgpu-backend` provider. Native Vulkan, or Metal on an Apple platform without MoltenVK, with the data, binary, ggml, nn, reduce, ternary and unary shader entries the profile qualifies; see [WGPU](../backends/wgpu.md). |
+| Tensor `wgpu` | Includes `dynamic` and retains the separately registered `clumsy-wgpu-backend` provider. Native Vulkan, or Metal on an Apple platform without MoltenVK, with the shader entries `cargo xtask spirv` builds for every kernel family; see [WGPU](../backends/wgpu.md). |
 | `vendor-header` | Replace selected native ABI declarations with bindings generated from installed SDK headers; no downloads. |
 | `vendor-library` | Forwarded to the [driver](#driver): managed acquisition of vendor headers and runtimes. |
 | `vendor-math` | Route selected device math to CUDA libdevice or HIP OCML; see [vendor math](../backends/vendor-math.md). The host is unchanged. |
@@ -65,8 +65,13 @@ These features belong to `clumsy-kernels`; they do not add Tensor device variant
 | Transformer `fastrace` | Instrumentation; executable enables collection and installs a reporter |
 | Transformer / inference `unpacked-weights` | Default to individual weight allocations; explicit packing options can still enable packing |
 | Transformer / inference `fast-cpu-compile` | Forward the opt-in [CPU compilation tradeoff](#fast-cpu-compilation) to participating kernel families |
+| Transformer `image-io` | PNG, JPEG and WebP decoding into the RGB8 image boundary (`RgbImage::decode`, `RgbImage::open`); raw RGB8 input needs no codec. Required by the `qwen_image_decode`, `qwen_image_pipeline` and `parquet_train` examples |
+| Transformer `parquet` | Parquet sources through `clumsy-data-loader`, required by the `auto_ppl`, `dspark_train`, `smollm3_draft_train`, `quantized_models_ppl`, `weight_qat` and `parquet_train` examples |
+| Transformer `cublaslt` / `hipblaslt` | Include `cuda` / `hip` and forward Tensor's [vendor GEMM selection](#tensor-and-nn) |
 | Inference defaults | `hf-hub,logforth,ggml,audio-io`; local Clumsy execution nested in current-thread Tokio, CPU and the text model's KV default |
-| Inference `audio-io` | Default-enabled bounded Whisper WAV/WebM-Opus transcription and Qwen3-TTS F32 WAV synthesis, with separate HTTP APIs; independent of Responses audio input and text KV formats |
+| Inference `audio-io` | Default-enabled bounded Whisper/Qwen3-ASR WAV/WebM-Opus transcription and Qwen3-TTS synthesis (F32 WAV, or PCM16 raw/SSE streaming), with separate HTTP APIs; independent of Responses audio input and text KV formats |
+| Inference `image-io` | Image attachments for `--images` loads and the image generation/edit APIs; without it image loads are rejected and the image routes return `501 image_generation_unavailable` |
+| Inference `openai-client` | Builds the [`openai_client` example](../inference/openai-clients.md) |
 | Inference `ggml` | GGML weight codecs and `export --quantize-weight FORMAT` for direct block encoders. KV format remains independent. |
 | Inference `fastrace` | Collector/library instrumentation; combine `--trace` for console records, `--trace-summary` for bounded host/GPU totals, and `CLUMSY_TRACE_FILE` for streamed JSON Lines as needed |
 | Inference backend / `built-in` | Select native execution and image packaging explicitly |

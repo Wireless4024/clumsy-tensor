@@ -104,7 +104,12 @@ newly encoded canonical values. Transformer callers should use the
 The source generation must remain immutable. This API is not a mutable optimizer
 snapshot or a writeback system. A placement whose weights `materialize_training`
 made trainable rejects this source-only exporter; save the authoritative returned `VarStore`
-instead, so updates are not replaced by old archive values. A LoRA load keeps
+instead, so updates are not replaced by old archive values. A QAT placement
+saves its selected projections with
+`Placement::export_weight_qat(path, mode, metadata)` (`ggml`): `QatExport::Full`
+also copies the frozen weights, while `QatExport::TrainableOnly` writes only the
+updated projections and requires an original GGUF. See
+[QAT training and export](quantized-models.md#training-and-export). A LoRA load keeps
 its base immutable and is accepted: the exporters above write that base without
 the adapters, and the merged export folds them in. See [streamed_experts.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/examples/streamed_experts.rs) and
 `clumsy-nn/tests/streamed_export.rs` for consumers and failure contracts.

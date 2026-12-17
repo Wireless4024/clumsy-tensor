@@ -49,7 +49,7 @@ See [dynamic backends](../docs/src/backends/dynamic.md) and
 The optional `wgpu` feature includes `dynamic` and links the separate
 `clumsy-wgpu-backend` provider. Select `CLUMSY_DEVICE='wgpu(adapter=0)'` for native
 Vulkan, or Metal on an Apple platform without MoltenVK, execution of the unary, binary, selection, fused
-multiply-add, cast, fill, copy, full-sum and BF16 matrix-product operations the provider publishes and of its embedded family entries as kernel
+multiply-add, cast, fill, copy, full-sum, RMSNorm, BF16 matrix-product and GGML dequantize operations the provider publishes and of its embedded family entries as kernel
 launches. An external application can instead enable only `dynamic` and anchor
 the provider itself. See [WGPU](../docs/src/backends/wgpu.md) for the supported
 slice, exact-byte transfers and runnable example.

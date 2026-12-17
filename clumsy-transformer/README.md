@@ -111,6 +111,7 @@ the gate, projections and any operations their architecture fixes.
 | Whisper F32 encoder/decoder | [`whisper`](src/whisper/mod.rs), with separate audio-conditioned transcription |
 | Qwen3-ASR native HF BF16 | [`qwen::qwen3_asr`](src/qwen/qwen3_asr.rs), bounded multilingual transcription with request-owned paged decoding; [dense, LoRA and projector QAT transcript training](../docs/src/models/qwen3-asr.md#library-boundaries) |
 | Qwen3-TTS 12 Hz | [`qwen::qwen3_tts`](src/qwen/qwen3_tts/mod.rs), CustomVoice presets, 1.7B VoiceDesign descriptions and Base speaker prompts; BF16 generation, native speaker preparation and F32 codec for bounded offline/streaming 24 kHz synthesis |
+| Qwen-Image 2.1 | [`qwen::image2_1`](src/qwen/image2_1.rs), with [`qwen::qwen3_vl`](src/qwen/qwen3_vl.rs) text/image conditioning, DiT velocity, FlowMatch Euler denoising, VAE RGBA encoding/decoding and a serial pipeline |
 
 `AutoTransformerModel` selects a registered model from its configuration.
 Conditional-generation names select the supported decoder tower. Qwen3.5 and

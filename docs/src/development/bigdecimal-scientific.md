@@ -580,6 +580,7 @@ an exported CUDA/HIP decimal kernel.
 | Add/Sub/Mul/Div | Scalar arithmetic with broadcasting | Terminal/graph VJP, JVP, Taylor |
 | Identity/Neg/Sqr/Cube | Scalar arithmetic | Terminal/graph VJP, JVP, Taylor/jet |
 | Recip/Rsqrt/Log1p/Log2/Log10/Sin/Cos/Sqrt/Cbrt/Log/Exp/Exp2/Expm1/Tanh/TanhSlope | Certified scalar elementary evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
+| Gamma/LogGammaCoefficient/Polygamma/ZetaCoefficient | Certified decimal special-function evaluation | Terminal/graph VJP, JVP, automatic Taylor and retained derivative graphs |
 | Full-value bound Add/Sub/Mul/Div | Decimal parameter ABI | Terminal/graph VJP, JVP, Taylor |
 | Comparisons | EQ/NE/LT/LE/GT/GE | Predicate metadata |
 | Abs, binary min/max | Decimal comparison and value selection | VJP, JVP, Taylor under fixed-subgradient conventions |

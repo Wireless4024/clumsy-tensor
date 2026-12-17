@@ -279,8 +279,8 @@ decoding a shader packet does not replace the host algorithm's validation.
 | Wide-stride ALU matrix products | BF16/F32 BT, F16/F32, F16/F16 BT, and E4M3FN/E5M2 with F32 or F16 accumulation BT | 256 |
 | Small transposed ALU matrix product | BF16 storage, F32 accumulation | 32 |
 | Real FFT/STFT | F32; supported radix lengths through 1024 | 128 |
-| Heap argsort | U8 and I64 keys, U32 indices | 64 |
-| Heap keys-only sort | U32 | 64 |
+| Heap argsort | U8, U16, F16, BF16, U32 and I64 keys, U32 indices | 64 |
+| Heap keys-only sort | U32, I64 | 64 |
 
 These workers stride across groups or rows, so a capped grid can reuse their
 scratch while preserving ownership. LayerNorm's moments entry still requires

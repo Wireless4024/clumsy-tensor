@@ -191,7 +191,7 @@ module, adapted from libm, SLEEF and Norbert Juffa's FMA trigonometry.
 *libm* is the `libm` crate.
 *Vendor* is CUDA libdevice or HIP OCML, selected by the opt-in
 [`vendor-math`](../backends/vendor-math.md) feature. With
-`CLUMSY_CUDA_PORTABLE_MATH=1`, read the CUDA column even when the feature is
+`CLUMSY_CUDA_PORTABLE_MATH=1` or `CLUMSY_CUDA_PORTABLE=1`, read the CUDA column even when the feature is
 enabled; HIP still uses the vendor column. `tanh.approx.f32` names a PTX instruction.
 
 | Operation (variant) | CPU | CUDA | HIP | CUDA or HIP with vendor math active | SPIR-V |
@@ -283,7 +283,7 @@ Two Cargo features do the same kind of thing:
 | Feature | Changes |
 | --- | --- |
 | `strict-math` | F32 and F64 `Add`, `Sub` and `Mul` and every formula the source marks algebraic, the default activation formulas among them, are evaluated as written. On HIP an F32-to-F16 conversion no longer fuses with the arithmetic before it. Forces `clumsy.math.algebraic_on_accurate` off |
-| `vendor-math` | Selects the vendor column of the [routing](#routing) table on HIP and, unless `CLUMSY_CUDA_PORTABLE_MATH=1`, on CUDA. The host is unchanged |
+| `vendor-math` | Selects the vendor column of the [routing](#routing) table on HIP and, unless `CLUMSY_CUDA_PORTABLE_MATH=1` or `CLUMSY_CUDA_PORTABLE=1`, on CUDA. The host is unchanged |
 
 `clumsy.gemm.mode`, `clumsy.quantization.strategy` and
 `clumsy.layout.inline_rank` are compute settings too, but they choose a GEMM
@@ -504,6 +504,8 @@ feature changes that per target:
 | HIP | Owned layouts on the device | The device heap, through the OCKL allocator | The same |
 | SPIR-V | Nothing: a shader has no device heap | — | Not applicable |
 
+`alloc` also enables the `accuracy` ULP reports and `encoding::turboquant::Mse`.
+
 The device allocator has no arena or size cap of its own; the heap is the
 driver's, and its size is not set anywhere in this repository. `std` implies
 `alloc` and adds host CPU detection; it changes nothing on CUDA or HIP. Packed
@@ -528,7 +530,9 @@ shader can do:
 - Selected [FP8 codec and random kernels](clumsy-kernels.md#data-shader-entries)
   have low-level shader entries. The additional
   [pointwise builds](clumsy-kernels.md#additional-pointwise-shader-builds)
-  include E4M3FN/E5M2 FMA. This is selected compilation coverage, not general
+  include E4M3FN/E5M2 FMA, and Tensor's `Fma` dispatches E4M3FN/E5M2 to those
+  ternary entries on a WGPU device whose module publishes them. This is selected
+  compilation coverage, not general FP8 arithmetic.
   FP8 arithmetic or Tensor WGPU admission.
 - Full-width seeds and logical counters can use two U32 words in a portable
   record. Supported operations include add, subtract, multiply, bitwise

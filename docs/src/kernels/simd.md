@@ -167,7 +167,8 @@ Integers and downstream-owned element types inherit their existing operations.
 Overflow, zero-divisor and invalid-shift behavior stays with the element operator
 and compilation settings; the packet does not substitute wrapping or saturation.
 F32/F64 Add/Sub/Mul keep their ordinary floating rules. SIMD `/` forwards
-`ops::Div::default()`, the full leaf on every target.
+`ops::Div::default()`: the full leaf unless `clumsy.math.div.policy` selects
+Approx, or leaves the default to a `clumsy.math.policy` of Approx.
 This adds no global reassociation or fusion permission. `div_full` and
 `div_approx` on the packet are explicit; see [Division](division.md). Arithmetic does not promise
 NaN payload/sign preservation.

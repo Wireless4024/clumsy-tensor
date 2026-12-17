@@ -111,10 +111,10 @@ create, move or push tags.
 | `cpu-ggml-trace` | CPU GGML decode/matmul against the tracked reference and `fastrace` span assertions. No model fixture setup required. |
 | `cuda-cublaslt` | Native Tensor vendor GEMM and custom fallback on the CUDA card. Requires cuBLASLt with its `cublasLt.h` and libclang for the generated bindings, and `ptxas` for the cubin directory the run builds. |
 | `cuda-families` | [Native family qualification](#native-family-qualification) on the CUDA card. |
-| `cuda-math` | The `cuda_` device tests of the Tensor math targets: pointwise, reductions, indexing, normalization, spatial, packed, attention and GEMM. |
+| `cuda-math` | The `cuda_` device tests of the Tensor math targets: pointwise, reductions, indexing, normalization, spatial, packed, attention, GEMM and AdamW, plus the CUDA-only `division`, `jvp_extrema` and `unary_shortcuts` targets. |
 | `hip-hipblaslt` | Native Tensor vendor GEMM and custom fallback on the HIP card. Requires hipBLASLt and the AMDGPU image toolchain. |
 | `hip-families` | [Native family qualification](#native-family-qualification) on the HIP card. |
-| `hip-math` | The `hip_` device tests of the same Tensor math targets. |
+| `hip-math` | The `hip_` device tests of the shared Tensor math targets, without the three CUDA-only ones. |
 | `cuda-vendor-sdk` | Driver build with `cublaslt,vendor-header,vendor-library`. Requires libclang and the prefetched managed CUDA SDK payloads. No GPU dispatch. |
 | `hip-vendor-sdk` | Driver build with `hipblaslt,vendor-header,vendor-library`. Requires libclang, the managed ROCm selection and prefetched payloads. No GPU dispatch. |
 

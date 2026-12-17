@@ -171,7 +171,7 @@ results. Policy owners must consume their results before waiting for retirement.
 Runtime `BufferAllocation` identifies and retains the original stable host
 mapping independently of its temporary split regions. GPU registration follows
 that mapping and survives until its last owner retires. This identity is also
-available to future fixed-buffer I/O; KV disk transfers are not implemented here.
+available to [registered file I/O](file-io.md#optional-registered-file-io), which deduplicates registrations by that identity; KV disk transfers are not implemented here.
 
 ## Ownership and failure
 

@@ -498,6 +498,17 @@ pub unsafe fn mmvq<B: VectorWeight, const M: usize, const W: usize, const R: usi
 
 Nearly every row of the table above is in there.
 
+**The letters in the signature.** `B`, `M`, `W` and `R` are sizes fixed when
+the kernel is compiled, one copy of the worker for each combination, which is
+what lets the real thing unroll every loop over them. `B` is the weight block
+format, such as Q4_K. `M` and `R` are the tile: `M` activation rows by `R`
+weight rows. A workgroup therefore produces `M × R` outputs, and
+`[[0.0; R]; M]` is one partial sum for each of them. `W` is how many subgroups
+make up the workgroup, each `DEFAULT_LANES` wide; it is no relation to the `W`
+alias in the toy above. The exported entry `clumsy_ggml_mmvq_q4_k_2x2` is this
+worker with `M = 2` and `R = 2`, run by `W = 4` subgroups: on a 32-lane card,
+128 work-items computing four outputs per tile.
+
 **The grid.** Workgroups stride over tiles using `workgroup_id_x` and `num_workgroups_x`,
 in the iterator spelling.
 

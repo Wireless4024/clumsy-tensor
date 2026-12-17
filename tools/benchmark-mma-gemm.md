@@ -35,7 +35,7 @@ native reduction order bitwise.
 
 The Tensor binding preserves views, start offsets, strides, batch broadcasting
 and empty contractions through `PreparedMatmul`. Complete aligned dense tiles use
-MMA; tails, other strides, batches and K=0 use ALU. Narrow modes require the same
+MMA, and an M edge uses the `_m_tail` entry when the loaded image has it; N/K tails, other strides, batches and K=0 use ALU. Narrow modes require the same
 device and reject capture. Ordinary `Tensor::matmul` also accepts dense
 F16/BF16/FP8 with the default numerical policy; `matmul_with` selects explicit
 forward precision flags.

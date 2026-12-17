@@ -302,9 +302,9 @@ impl Tensor {
     /// CPU accepts supported UnaryOp tuples; GPUs require a stock unary export.
     /// The actual owned operation is retained only for tracked inputs. Its
     /// UnaryBackward rule supplies first-order gradients on admitted owners.
-    /// Polynomial/affine, Exp, Log, Sqrt, Rsqrt, Recip, Sin and Cos F32/F64
-    /// recipes also retain derivative graphs and seed dependencies. Other unary
-    /// rules reject graph-producing backward.
+    /// F32, F64 and decimal rules with a shared compute recipe also retain
+    /// derivative graphs and seed dependencies; the Tensor capability page
+    /// lists them. Other unary rules reject graph-producing backward.
     ///
     /// ```
     /// use clumsy_tensor::Tensor;

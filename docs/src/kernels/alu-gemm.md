@@ -35,8 +35,8 @@ accumulation, and FP16/E4M3FN/E5M2 with FP32 or FP16 accumulation. Storage and
 register arithmetic are separate policies. Inputs and output currently share
 one storage dtype; FP8 scaling and mixed input/output storage are not added.
 These exports can be loaded and benchmarked directly. `Tensor::matmul_with`
-now dispatches the narrow forward modes on CPU/CUDA/HIP. Ordinary `matmul`
-retains its existing dtype surface. See [ALU precision variants](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/benchmark-alu-gemm.md)
+dispatches the narrow forward modes on CPU/CUDA/HIP, and ordinary `matmul`
+takes dense F16, BF16, F8E4M3FN and F8E5M2 with the default policy. See [ALU precision variants](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/benchmark-alu-gemm.md)
 and [native MMA benchmarks](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/benchmark-mma-gemm.md).
 
 ## Workers and dispatch
@@ -174,8 +174,7 @@ work or native graph capture.
 HIP uses the same cache and reads the compiled wave width from the loaded code
 object. A specialized F32 worker is eligible only if the shape, layout and
 alignment fit, its entries are present, their launch plans are supported, and
-any required scratch is available. Batched requests use the general traversal
-or qualified vendor route. New operation
+any required scratch is available. Batched requests use the general traversal, the [batched Shared64 route](../features/clumsy-kernels.md#batched-f32-policy) or a qualified vendor route. New operation
 families provide their own keys, candidate set and repeated-execution contract;
 they do not duplicate timing or add another backend submission path.
 
@@ -293,10 +292,8 @@ the rounding schedule only under its existing numerical contract.
 
 The forward Tensor binding uses that metadata with the original views and
 offsets, so the ALU route still handles broadcasting and empty K. Narrow modes
-require both inputs on the same device and reject autograd/capture until those
-contracts have implementations. Inputs and output share one storage dtype;
-mixed operand types, distinct output dtype and application FP8 scales remain
-separate work.
+require both inputs on the same device and reject graph capture; their backward is first-order. Inputs and output share one storage dtype;
+mixed operand types and a distinct output dtype are not supported. Scaled FP8 operands use `Tensor::matmul_fp8`.
 
 Shared allocation is dynamic and derived from the same compiled geometry used
 by the worker. The three-stage Deep configuration requests 72 KiB and has been

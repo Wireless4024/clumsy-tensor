@@ -41,7 +41,7 @@ cargo xtask amdgpu --gfx gfx1036 --family data
 Outputs are in `target/kernels/data/sm_89-ptx87/release-line-info/`. `--release`
 alone strips the line information; without `--release` the CUDA builder keeps it
 and writes to `dev/`. `--panic-messages` is supported; both builders turn device
-assertions off. Fill/copy
+assertions off unless `--debug-assertions` is given. Fill/copy
 preserve bits, and RNG has its own fixed arithmetic contract. These separate
 images do not replace embedded PTX automatically; see the [artifact guide](../README.md).
 
@@ -168,7 +168,7 @@ materialization through the APIs in
 
 ### Radix pairs and prefix scan
 
-Six entries on HIP and CUDA only: `clumsy_sort_count`, `clumsy_sort_scan` and
+Six entries on CPU (with `alloc`), CUDA and HIP: `clumsy_sort_count`, `clumsy_sort_scan` and
 `clumsy_sort_scatter` are the three phases of one pass of a stable
 least-significant-digit radix sort of `u32` keys carrying `u32` values, four key
 bits per pass; `clumsy_scan_sums`, `clumsy_scan_tiles` and `clumsy_scan_apply`

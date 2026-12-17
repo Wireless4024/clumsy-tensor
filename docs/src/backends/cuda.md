@@ -101,9 +101,7 @@ artifact; downstream users keep selecting `cuda` with no additional flag.
 
 `Box`, `Vec`, and `DynLayout` use CUDA device malloc/free, including over-aligned
 Rust layouts. There is no Clumsy allocation-size cap or fixed private arena.
-CUDA's native heap limit still applies; configure `CU_LIMIT_MALLOC_HEAP_SIZE`
-with `cuCtxSetLimit` before loading/using an allocating module if a larger heap
-is needed. These pointers are not ordinary driver allocations: keep their use
+CUDA's native heap limit still applies. `clumsy-gpu-driver` does not bind `cuCtxSetLimit`: to raise `CU_LIMIT_MALLOC_HEAP_SIZE`, call it through your own `libcuda` binding while the owner's primary context is current, before loading or using an allocating module. These pointers are not ordinary driver allocations: keep their use
 and deallocation on the device rather than passing them to driver buffer APIs.
 Without `clumsy-compute/alloc`, kernels retain their allocator-free default.
 

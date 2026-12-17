@@ -90,9 +90,10 @@ one positive byte limit: `{"compact": n}` charges the populated extent, while
 `{"fixed": n}` charges the full block. Omit it or use `null` for individual
 allocations. See [weight blocks](streaming.md#fixed-capacity-weight-blocks).
 
-Rules use an exact `group`
-or a `kind` selector plus `compute` and optional `residency`. Exact group rules
-win over kind rules, then defaults apply. Omitted rule residency means resident.
+Rules use an exact `group`, a group `prefix`, or a `kind` selector plus `compute`
+and optional `residency`. Exact group rules win over prefix rules, prefix rules
+win over kind rules, then defaults apply. Two prefixes that select the same group
+are an error. Omitted rule residency means resident.
 Unknown or ambiguous selectors fail. A member cannot be split out of an indivisible
 group by a profile.
 

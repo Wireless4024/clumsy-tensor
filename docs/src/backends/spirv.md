@@ -244,7 +244,7 @@ have their own launch requirements and are not added to that catalogue.
 | `clumsy_<op>_f32_strided` for the same operations | The same `UnaryArgs<f32, P>` with flat or inline axes; external axes have no shader form |
 | `clumsy_<op>_bf16_contiguous` and `clumsy_<op>_bf16_strided` for the F32 list without `cos`, `derivative_exp`, `derivative_sign`, `log10`, `log1p` and `sin` | `UnaryArgs<BF16, P>`, flat for the first and with flat or inline axes for the second |
 | `clumsy_add_f32_contiguous` | `BinaryArgs<f32, f32, Add>` |
-| `clumsy_where_<M>_<V>_contiguous` and `clumsy_where_<M>_<V>_inline_grid_stride1` for the masks `u8`, `u16`, `u32` and the values `f32`, `f16`, `bf16`, `u8`, `u16`, `u32` | `WhereArgs<M, V>`, flat for the first and with inline axes for the second |
+| `clumsy_where_<M>_<V>_contiguous` and `clumsy_where_<M>_<V>_inline_grid_stride1` for the masks `u8`, `u16`, `u32`, `i64` and the values `f32`, `f64`, `f16`, `bf16`, `u8`, `u16`, `u32`, `i64` | `WhereArgs<M, V>`, flat for the first and with inline axes for the second |
 | `clumsy_fma_f32_contiguous` and `clumsy_fma_f32_inline_grid_stride1` | `FmaArgs<f32>`, flat for the first and with inline axes for the second |
 | `clumsy_cast_<S>_<D>` between `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f16`, `bf16` and `f32` | `CastArgs<S, D, Axes<2, 0>>` with a flat layout; external axes have no shader form |
 | `clumsy_dequantize_<format>_bf16` for `q8_0`, `q2_k`, `q4_k`, `q5_k`, `q6_k`, `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s` and `iq4_xs` | `DecodeArgs<BF16, B>` for the format's block `B`, with a flat or inline layout; external axes have no shader form |
@@ -265,8 +265,8 @@ formats are [constant tables](#constant-tables) of the shader, read where the
 native devices read the same statics. With `--int64 native`, the first record of a format whose
 codes are eight bytes to an entry, `iq1_s`, `iq1_m`, `iq2_xxs`, `iq2_xs` and
 `iq2_s`, also declares `Int64`. The default software policy and the portable
-fallback take each entry as [two words](#multiply-high-and-number-extrema). F32 and F16
-GGML reconstructions have no shader entry. The Data family separately supplies
+fallback take each entry as [two words](#multiply-high-and-number-extrema). The ggml
+family's dequantize entries decode every GGML format to F32, F16 and BF16. The Data family separately supplies
 block-scaled E4M3FN decoders to F32, F16 and BF16 with flat or inline views;
 see [Data shader entries](../features/clumsy-kernels.md#data-shader-entries).
 The additional unaligned-U32 entry qualifies `load_unaligned::<u32>` and
@@ -962,12 +962,12 @@ into scoped atomic instructions.
 | Full/Approx F32 transcendental selection | Supported leaves use native shader semantics |
 | F32 fused multiply-add | The shader's `Fma` under both policies. A shader environment may evaluate it as a multiplication and an addition, so whether it rounds once is the device's choice |
 | Static `shared_memory!` and `workgroup::barrier()` | A workgroup variable of packed U32 words and a workgroup barrier; see [workgroup memory](#workgroup-memory-and-barriers) |
-| Row sort | Not offered yet: the F32/F64 tile path needs one workgroup per row and has not been built on the workgroup barrier, and narrow-key heap sorting re-reads packed output words that another row's invocation may be writing |
+| Row sort | Heap argsort to U32 indices and wide-key keys-only sorting as [standalone entries](../features/clumsy-kernels.md#shared-execution-shader-builds). The F32/F64 tile path needs one workgroup per row and is not built for shaders, and narrow keys-only sorting is excluded because it re-reads packed output words that another row's invocation may be writing. These entries do not by themselves enable Tensor WGPU routes |
 | `Memory` atomics on U32 words | Load, store and read-modify-write on writable storage and workgroup words; see [atomics](#atomics) |
 | `SubgroupValue` collectives | 32 logical lanes: hardware subgroup operations in the record lowered for `subgroup`, workgroup memory and barriers in the portable record; see [logical and hardware subgroups](#logical-and-hardware-subgroups) |
 | `workgroup::Workgroup` and `WorkgroupValue` | One item's state, or one logical subgroup's local value, in each invocation; see [work-items and workgroup values](#work-items-and-workgroup-values) |
 | Matrix product | [Shared ALU workers](../features/clumsy-kernels.md#shared-execution-shader-builds), [NN MMA tiles](../features/clumsy-kernels.md#additional-nn-matrix-shader-builds) and [GGML packed products](../features/clumsy-kernels.md#ggml-shader-entries). Each record retains its arithmetic capabilities, storage requirements and packet/tile contract; standalone qualification does not enable Tensor WGPU routes |
-| GGML decode | Blocks of every GGML format to dense BF16 values, with flat or inline axes, through the ggml family's dequantize entries. F32/F16 GGML reconstructions have no shader entry |
+| GGML decode | Blocks of every GGML format to dense F32, F16 or BF16 values, with flat or inline axes, through the ggml family's dequantize entries |
 | Random fills, dropout and FP8 codecs | Selected [Data shader entries](../features/clumsy-kernels.md#data-shader-entries), including block-scaled E4M3FN decoding to F32/F16/BF16, workgroup requirements and WGSL limits. Other standalone FP8 decode forms are not qualified here. These low-level entries have no Tensor WGPU admission |
 | Compare-exchange, eight-byte atomics, `SubgroupValue::sync` and the raw scalar `subgroup::*` collectives | Explicit unsupported markers, rejected by final validation |
 | Pointer-valued dynamic stride metadata or residual pointer aggregates | Requires additional lowering; rejected when the representation survives |

@@ -12,6 +12,7 @@ Choose which state the optimizer should own:
 | --- | --- |
 | Frozen protected weights | Use ordinary `materialize_resident` or acquire a deferred group. Tracked activations differentiate through the unchanged frozen weights. |
 | Frozen resident base, trainable Linear adapters | Select [exact Linear scopes](lora.md#resident-adapters-through-auto-or-placement) before building. `materialize_training()` returns only their factors. |
+| Trainable projection masters (QAT) | Call `placement.configure_qat_projections(&targets, format)` before declaring weights. `materialize_training()` returns only the selected masters, with F32 gradients; save them with `export_weight_qat` (`ggml`). See [QAT training and export](../models/quantized-models.md#training-and-export). |
 | Trainable protected state | Call `materialize_training()` after `resolve`, before ordinary acquisition or concurrent loader setup. It returns the authoritative `VarStore` used by the logical groups. |
 
 Both `Resident` and `Deferred` policies protect loaded weights from eviction.

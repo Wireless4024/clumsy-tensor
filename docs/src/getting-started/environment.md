@@ -14,7 +14,7 @@ CLUMSY-prefixed qualification variables.
 | `DeviceSelector::open_with_env_images()` | Explicit selector; `CLUMSY_KERNEL_IMAGES` for CUDA/HIP | None | None |
 | `Device::cuda/hip`, selector `open()`, native parsing | Explicit selector; embedded/default images | None | None |
 | Dynamic `Device` parsing or `Device::dynamic(name, args)` | Explicit linked provider; arguments passed to its initializer | None | None |
-| `clumsy-inference serve` | `--device`, then saved device; no device/image env lookup | `--placement`, then `CLUMSY_PLACEMENT`, then saved policy | `--kv-format`, then saved format; no KV env lookup |
+| `clumsy-inference serve` | `--device`, then saved device, then the first listed device in CUDA, HIP, CPU order; no device env lookup. The text owner ignores `CLUMSY_KERNEL_IMAGES`; image, speech, transcription and embedding workers read it through `open_with_env_images()` | `--placement`, then `CLUMSY_PLACEMENT`, then saved policy | `--kv-format`, then saved format; no KV env lookup |
 | `Placement::from_env()` | Explicit supplied owner | `CLUMSY_PLACEMENT` | None |
 | Transformer library loading | Explicit device/options | Explicit `ModelLoadOptions::placement` or `placement_profile` | Explicit `kv_format` or format default |
 | `smollm3_decode` example | `Device::from_env()` | Its own model path | `KvFormat::from_env()` |
@@ -90,6 +90,8 @@ been reproduced. There is no atomic reservation of several cards.
 | `CLUMSY_KERNEL_AUTOTUNE_CACHE_DIR` | Optional directory; unset or empty means memory only | Reuse [native autotuning winners](../kernels/autotune.md#compatibility-and-persistence) across processes with matching GPU properties and kernel images |
 | `CLUMSY_KERNEL_AUTOTUNE_EFFORT` | `0` heuristic, `1` plans, `2` parameters, `9` the longest search; unset leaves the caller's default; any other value fails | Explicit `TuningLevel::from_env()`, which the inference CLI calls for every command but `serve`; it reads the [autotuning effort](../kernels/autotune.md#scope-and-bypass) and installs no Tensor scope by itself |
 | `CLUMSY_GPU_COMPLETION` | `cooperative` (default) or `blocking` | Default CUDA/HIP owner construction reads once; explicit completion options bypass it; CPU/dynamic ignore it; invalid values fail |
+| `CLUMSY_GPU_POLL_GAP_NS` | Unsigned nanoseconds; unset or `0` repolls pending GPU events immediately; other values fail runtime construction | `clumsy_runtime::run`, `block_on`, `nested` and `Runtime::new` read it once per runtime; `Runtime::builder()` ignores it. Minimum gap between shared passes over pending CUDA/HIP events; see [GPU completion](../runtime/completion.md#cudahip-event-completion) |
+| `CLUMSY_RUNTIME_DETACHED_PANIC` | Exact `1` enables; otherwise the spawn site is printed and the runtime continues | A panic while polling a `spawn_detached` or `spawn_local_detached` task resumes on the thread driving the runtime; see the [runtime guide](../runtime/index.md#start-from-synchronous-code) |
 | `CLUMSY_PLACEMENT` | Default empty; group-prefix placement specification | Explicit `Placement::from_env()` and inference startup; in the CLI, `--placement` wins even when empty |
 | `CLUMSY_KV_CACHE_TYPE` | `bf16`, `fp8`, `q8_0`, `turboquant:K:V`; widths 1–8 | Explicit environment-aware examples/helpers; `KvFormat::from_env()` defaults to Q8_0 with `ggml`, BF16 otherwise; checkpoint PPL defaults to BF16 |
 | `CLUMSY_GRAPH_CAPTURE` | `0/false` or `1/true`; absent permits replay | See [native replay eligibility](../models/decoding.md#native-decode-replay). `0` or `false` disables replay even when explicitly requested. |
@@ -253,7 +255,7 @@ SDK root aliases skip empty values. Exact `CLUMSY_LIBDEVICE` and
 | `CLUMSY_ROCM_BITCODE` | ROCm bitcode directory for AMD allocation/vendor math; otherwise `amdgcn/bitcode` under the first nonempty [ROCm SDK root](#visibility-and-sdk-roots), default `/opt/rocm` |
 | `CLUMSY_AMDGPU_<FAMILY>` | Exact core-family HSACO for HIP `built-in`, with its receipt; replaces that processor's image in the store |
 | `CLUMSY_AMDGPU_MISC` | Extension package image file or directory; separate from core families |
-| `CLUMSY_KERNEL_BUNDLE` | Image store for HIP images and the shader archives of the WGPU variants; default `target/kernels/images` (`target/kernels/vendor-math/images` for HIP vendor math) |
+| `CLUMSY_KERNEL_BUNDLE` | Image store for HIP images, CUDA distribution archives (`<module>.cuda.tar.zst`, embedded in place of that family's current PTX) and the shader archives of the WGPU variants; default `target/kernels/images` (`target/kernels/vendor-math/images` for CUDA and HIP builds with `vendor-math`; shader archives keep the default) |
 | `CLUMSY_BUNDLE_SMS` | Comma-separated SM targets, e.g. `89,90` or `sm_89`; sorted/deduplicated |
 
 Core family names are `UNARY DATA NN OPTIM REDUCE INDEXING CONV BINARY TERNARY TRANSFORMER`.
@@ -272,8 +274,9 @@ override or at its conventional path; explicit invalid files or store
 directories fail.
 
 With ordinary bundling, current PTX is assembled for `CLUMSY_BUNDLE_SMS`; absent/empty
-means no bundled cubins and runtime PTX compilation. Stored CUDA cubins in the
-image store are ignored in favor of current PTX; HIP code objects are
+means no bundled cubins and runtime PTX compilation. Loose CUDA cubins in the
+image store are ignored in favor of current PTX, while a family's CUDA
+distribution archive there is embedded in its place; HIP code objects are
 embedded. Normal packaging does not automatically choose the local GPU.
 See [kernel build selection](../kernels/build-configuration.md).
 
@@ -298,7 +301,7 @@ shared defaults under `CARGO_HOME/cudaforge`, or `HOME/.cargo/cudaforge` when
 `CARGO_HOME` is absent. The assembler cache remains separate from the NVIDIA
 driver cache controlled by `CUDA_CACHE_PATH`.
 
-Both `cargo xtask amdgpu` and the installed `amdgpu` command accept
+Both `cargo xtask amdgpu` and the installed `clumsy-kernels-artifact amdgpu` command accept
 `PYTORCH_ROCM_ARCH` when `--gfx` is absent. Author tools also honor their documented
 `CARGO`/`RUSTC` executables and explicit toolchain selection. Cargo-generated
 `OUT_DIR`, `TARGET`, feature and artifact-dependency variables are build
@@ -335,6 +338,7 @@ settings are also native controls. Configure them before runtime initialization.
 Source owners: `clumsy-tensor/src/device/discovery.rs`, `clumsy-tensor/src/transfer.rs`,
 `clumsy-transformer/src/decoder/state.rs`, `clumsy-transformer/src/model.rs`,
 `clumsy-inference/src/{server,observability}.rs`,
+`clumsy-runtime/src/{blocking,task}.rs`,
 `clumsy-gpu-driver/src/{sys,resource,hip,vendor,environment}.rs`,
 `clumsy-compute{,-macros}/build.rs`, `clumsy-kernels/build/`,
 and `clumsy-vendor/src/`.

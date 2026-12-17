@@ -21,7 +21,7 @@ ones included.
 | Crates | Label | Notes |
 | --- | --- | --- |
 | `clumsy-compute` | Eyeballed | Element types, scalar and packet math, layouts, memory access and the cooperative primitives. The [capability tables](docs/src/features/index.md) list what exists. |
-| `clumsy-kernels` and its kernel families | Eyeballed | One algorithm shared by CPU, CUDA and HIP. The provider SDK behind its `backend` feature is the exception, listed below. |
+| `clumsy-kernels` and its kernel families | Eyeballed | One algorithm shared by CPU, CUDA, HIP and the SPIR-V shader profile. The provider SDK behind its `backend` feature is the exception, listed below. |
 | `clumsy-gpu-intrinsics` | Tracks upstream | LLVM's NVVM and AMDGPU intrinsics, generated from pinned LLVM 23 definitions. |
 | `clumsy-vendor` | Tracks upstream | Optional acquisition of NVIDIA and AMD SDK components. |
 | `clumsy-gpu-driver`, the bindings | Tracks upstream | The bound CUDA, HIP and hipBLASLt declarations. cuBLASLt bindings are generated at build time from the SDK header. |
@@ -30,8 +30,8 @@ ones included.
 | `clumsy-tensor` | Prototype | Storage, views, dispatch and autograd. |
 | `clumsy-nn`, `clumsy-nn-macros` | Prototype | Modules, named state, optimizers and checkpoints. |
 | `clumsy-transformer` | Prototype | Model integration and decoder state. |
-| `clumsy-inference` | Prototype | Serving with [optional HTTP bearer auth](docs/src/inference/serving.md#optional-http-bearer-key), sessions and the command line. |
-| `clumsy-runtime` | Prototype | The local cooperative runtime, owned-buffer I/O, [Linux DMA-BUF reads](docs/src/runtime/file-io.md#linux-dma-buf-reads) and [tagged messages](docs/src/runtime/index.md#tagged-host-messages) over libfabric (OFI) or framed TCP. |
+| `clumsy-inference` | Prototype | OpenAI-compatible text serving with [optional HTTP bearer auth](docs/src/inference/serving.md#optional-http-bearer-key), sessions, image generation, transcription, speech, embeddings and the command line. |
+| `clumsy-runtime` | Prototype | The local cooperative runtime, owned-buffer I/O, [Linux DMA-BUF reads](docs/src/runtime/file-io.md#linux-dma-buf-reads), [tagged messages](docs/src/runtime/index.md#tagged-host-messages) over libfabric (OFI) or framed TCP, and [CPU domains](docs/src/runtime/index.md#domains-and-pool-selection): on Linux, a Rayon pool pinned to a CPU set, with optional page placement on the domain's memory nodes. |
 | `clumsy-wgpu-backend` and the [backend SDK](docs/src/backends/dynamic.md) | Prototype | Registered execution providers, and WGPU as the first one. |
 | `clumsy-data-loader` | Prototype | Dataset readers. |
 | `clumsy-gymnasium`, `clumsy-reinforcement-learning` | Smoke test | Environments, policies and trainers small enough to learn from. Reinforcement learning may grow later, toward language models for one. |
@@ -110,8 +110,9 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
 - **A compiler or fusion layer.** Operations run as written.
 - **`vmap` over an arbitrary closure.** [`vmap`](docs/src/development/vmap.md)
   lifts a batch axis through an explicit callback and the supported
-  operations.
-- **Every derivative for every operation.** Some operations lack Taylor rules.
+  operations. Nested `vmap` and an inner `vmap(grad(...))` for per-example
+  shared-parameter gradients are not supplied.
+- **Every derivative for every operation.** Some operations have no derivative rule, some only first-order rules and some no Taylor rules; support also depends on the element type.
   The [Tensor capability page](docs/src/features/clumsy-tensor.md#differentiation)
   has the table. See also [backward coverage](docs/src/tensors/backward-coverage.md),
   [derivative support](docs/src/tensors/derivative-transforms.md) and
@@ -127,7 +128,7 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   native registration nor hardware RDMA has been verified.
 - **Everything else that no table lists.** The
   [capability tables](docs/src/features/index.md) cover `clumsy-compute`, the GPU
-  intrinsics, the GPU driver, Tensor and two kernel families so far. Anything missing from them is undocumented, which is
+  intrinsics, the GPU driver, Tensor, the `clumsy-kernels` GEMM routes and selected shader entries, and two kernel families. Anything missing from them is undocumented, which is
   not the same as unsupported.
 
 ## Planned
@@ -140,12 +141,14 @@ for the live list. Examples include:
 - Splitting the transformer kernels, `clumsy-transformer` and
   `clumsy-inference` into their own repository after 1.0, so they can evolve
   independently ([#22](https://github.com/Wireless4024/clumsy-tensor/issues/22)).
-- CPU execution of the same SIMT kernel code ([#21](https://github.com/Wireless4024/clumsy-tensor/issues/21)).
+- Sharing unary and ternary CPU work among Rayon workers through the same SIMT
+  kernel traversal, as eligible binary mappings do
+  ([#21](https://github.com/Wireless4024/clumsy-tensor/issues/21)).
 - TMEM, WGMMA, NVFP4 and their relatives for Hopper and Blackwell
   ([#20](https://github.com/Wireless4024/clumsy-tensor/issues/20)).
 - Faster dense GEMM, measured against cuBLASLt and hipBLASLt
   ([#18](https://github.com/Wireless4024/clumsy-tensor/issues/18)).
-- Backends beyond CUDA and HIP through the dynamic backend
+- Wider dynamic backend support and WGPU shader coverage
   ([#13](https://github.com/Wireless4024/clumsy-tensor/issues/13)).
 - Faster TurboQuant decode ([#10](https://github.com/Wireless4024/clumsy-tensor/issues/10)).
 

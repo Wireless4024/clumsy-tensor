@@ -17,7 +17,7 @@ packaging API available to independent downstream crates; no catalogue edit is
 required. See [the artifact builder](../clumsy-kernels/artifact/README.md) and the
 [standalone example](../tools/downstream-kernel-example/README.md).
 
-CUDA builds only misc's own artifact: backend features no longer compile the five
+CUDA builds only misc's own artifact: backend features do not compile the built-in
 Tensor GPU families. HIP accepts `CLUMSY_AMDGPU_MISC` or this package's `artifacts`
 directory, rather than assuming a sibling Clumsy target directory, and the `hip`
 build fails when neither holds the image. For example,
@@ -35,11 +35,12 @@ also delegates to the shared builder and explicitly supplies the produced image
 to its tests. It publishes `target/kernels/images/misc.<gfx>.hsaco`, or directly
 to another image store with `--out-dir`. Different processors coexist.
 
-`clumsy_misc::open` uses ordinary Tensor device constructors, now load-on-first-use.
-`Device::launch` still validates and caches the extension module on the same stream
+`clumsy_misc::open` uses the ordinary Tensor device constructors, which load modules on first use.
+`Device::launch` validates and caches the extension module on the same stream
 as Tensor work. `default-features=false` is inherited from the workspace; this
 crate does not request built-in Tensor images. Another consumer may enable them
-through Cargo feature unification. The existing buffer wrapper remains for now.
+through Cargo feature unification. With `cuda` or `hip`, `clumsy_misc::buffer::Buffer`
+holds the device bytes of launches that use no tensor.
 
 ## Features
 

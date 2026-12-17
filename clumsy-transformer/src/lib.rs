@@ -6,9 +6,10 @@
 //!
 //! [`AutoTransformerModel`] selects a supported architecture from a local HF-style
 //! directory. [`TransformerModel`] shares full-sequence inference/training forward;
-//! cached requests retain each concrete model's state. Model weights remain BF16.
+//! cached requests retain each concrete model's state. Weight storage follows the
+//! checkpoint and load options.
 //!
-//! Concrete models live under [`gemma`], [`qwen`] and [`smollm`].
+//! Concrete models live under [`gemma`], [`qwen`], [`smollm`] and [`whisper`].
 
 mod audio;
 pub mod catalog;

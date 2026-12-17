@@ -4,7 +4,7 @@ Different choices need to happen at different times:
 
 | Mechanism | When it takes effect | Examples |
 | --- | --- | --- |
-| Cargo features | Compilation and dependency selection. | Backends, optional decimal support, differentiation and bundled kernel images. |
+| Cargo features | Compilation and dependency selection. | Backends, kernel-family and dtype selection, GGML codecs and bundled kernel images. |
 | `clumsy_config_*` macros | Compilation of the consuming code. | Configured defaults, branch selection and numerical policy settings. |
 | Runtime configuration | Application setup or the documented runtime consumer. | Device selection, placement and diagnostics. |
 

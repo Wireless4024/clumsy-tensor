@@ -117,9 +117,10 @@ and [atomics](../docs/src/backends/spirv.md#atomics) sections state their limits
 using hardware subgroup operations or workgroup memory. `workgroup::Workgroup`
 and `WorkgroupValue` keep one item's state and one subgroup's local value in
 each invocation. Compare-exchange, eight-byte atomics and
-`SubgroupValue::sync` emit unsupported markers that the artifact builder rejects. Launch-sized shared
-allocations, device allocation and a host shader runtime are not supplied by
-this adapter.
+`SubgroupValue::sync` emit unsupported markers that the artifact builder rejects.
+`LaunchShared::with_scratch::<CAP>` supplies a fixed `CAP`-element region at offset
+zero; launch-sized shared allocations, device allocation and a host shader runtime
+are not supplied by this adapter.
 
 Supported F32 math leaves select native shader semantics: sin, cos, exp, exp2,
 tanh, log, log2, log10, pow, asin and sqrt. Both Tanh variants use the shader
@@ -128,7 +129,7 @@ with Clumsy's software policy. Other functions retain their implementation and
 must pass the same artifact checks. F16, BF16, F64 and wide-integer Rust APIs
 remain available, but native shader capabilities are checked on live emitted
 operations; their presence in Compute does not enable Float16/Float64/Int64 in
-the baseline shader profile. No opt-in wider shader profile exists yet.
+the portable shader record. The preferred [shader record](../docs/src/backends/spirv.md) enables `float16`, `subgroup` and `float64`; `--int64 native` also enables Int64.
 
 ## Decimal and encoded storage
 

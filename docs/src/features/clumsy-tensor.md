@@ -61,13 +61,13 @@ Unary and binary dispatch match those 18 and nothing else.
 | Element type | Registered | Store, view, move | Copy | Fill | Compute on CPU | Compute on CUDA and HIP | Compute on WGPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
-| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | No |
-| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | A unary subset, `add`, `sub`, `mul`, casts, `where` values, matmul, RMS norm, and as a decode target |
-| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts and `where` values |
-| F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | No |
-| F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | No |
-| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Casts (not I64). `where` for U8, U16, U32 |
-| I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | Casts for I8, I16, I32. Nothing for U64 |
+| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | The CUDA and HIP unary operations, arithmetic, comparisons, `max`, `min`, `where` values, `Fma` and casts. An entry that computes in F64 needs a device that grants 64-bit floats |
+| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, matmul, RMS norm, and as a decode target |
+| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, and as a decode target. `affine` needs a device that grants 64-bit floats |
+| F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | `sqr`, `cube`, `powf`, `powi`, `Fma` and casts |
+| F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | Casts only |
+| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Comparisons, `max`, `min`, `where` masks and values, casts and the integer unary subset. U8 also has `BitAnd` and `BitOr` |
+| I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | The integer unary subset and casts |
 | DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
 | U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | No |
 | `FloatExpansion32`, `FloatExpansion64`, two and four components | No | Yes | Yes | No | Casts to and from F32 and F64, and between expansions | Casts to and from F32 and F64, and between expansions | No |
@@ -82,8 +82,10 @@ short ones. The integer unary subset is `abs`, `ceil`, `cube`, `floor`,
 `identity`, `neg`, `relu`, `round`, `sign` and `sqr`, with `affine` for U8,
 U16, U32 and I64.
 
-The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU both cover every
-dense scalar of 8, 16, 24 or 32 bits, so not F64, I64 or U64.
+The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU copies cover every
+dense scalar of 8, 16, 24, 32 or 64 bits, and fills those of 8, 16, 24 or 32 bits.
+A 64-bit fill runs there only when the value's upper 32 bits are zero, such as
+`0.0` or a non-negative integer below 2^32; any other value is refused.
 
 Decimal tensors can be allocated on a GPU and moved to and from it. They
 cannot be computed there: no device image holds a decimal entry. The Tensor
@@ -114,14 +116,16 @@ hold: its column says what runs on the device, not what the last resort adds.
 
 | Operation | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above | F32 and BF16. `sin`, `cos`, `log1p`, `log10` and the derivative helpers are F32 only |
-| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs of any registered type | F16, BF16, F32, F64 | `add`, `sub`, `mul` for F32, BF16, F16. `div` for F32 |
-| `Max`, `Min`, the six comparisons | The same | F16, BF16, F32, F64, U8, U16, U32, I64 | Comparisons for F32 |
-| `BitAnd`, `BitOr` | The same | U8 | No |
-| Mixed operands | BF16 with F32 | `Add` of BF16 and F32, giving BF16 | No |
-| `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | Masks U8, U16, U32. Values U8, U16, U32, F16, BF16, F32 |
-| `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32 |
+| Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above | As CUDA and HIP |
+| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs of any registered type | F16, BF16, F32, F64 | F16, BF16, F32, F64 |
+| `Max`, `Min`, the six comparisons | The same | F16, BF16, F32, F64, U8, U16, U32, I64 | F16, BF16, F32, F64, U8, U16, U32, I64 |
+| `BitAnd`, `BitOr` | The same | U8 | U8 |
+| Mixed operands | BF16 with F32 | `Add` of BF16 and F32, giving BF16 | `Add` of BF16 and F32, giving BF16 |
+| `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | The same without the decimals |
+| `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32, F64, F8E4M3FN, F8E5M2 |
 | `clamp` with tensor bounds | BF16, F16, F32, F64 | The same | No |
+
+On WGPU an entry that computes in F64, and F16 `affine`, runs only on a device that grants 64-bit floats.
 
 ### Reductions and normalization
 
@@ -139,7 +143,7 @@ hold: its column says what runs on the device, not what the last resort adds.
 
 | Operation | Element types | WGPU |
 | --- | --- | --- |
-| `sort`, `argsort` | U8, U16, U32, I64, F16, BF16, F32, F64 | No |
+| `sort`, `sort_keys`, `arg_sort` and their `_last_dim` forms | U8, U16, U32, I64, F16, BF16, F32, F64 | No |
 | `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | Values F32, F64, F16, BF16, U8, U16, U32, I64. Indices U8, U16, U24, U32, I64 | No |
 | Cross-entropy | Logits F32, F64. Labels U8, U16, U24, U32, I64 | No |
 
@@ -167,15 +171,15 @@ matching indexing images on native devices. See [value gradients](../tensors/ind
 | Linear resize | F32, F64, F16, BF16, U8, U32 | see differentiation |
 | Bicubic resize | F32, F64, U8 | see differentiation |
 
-CPU, CUDA and HIP. WGPU has no entry. The kernel entries behind these rows are
+CPU, CUDA and HIP. The conv family's shader entries are embedded for WGPU, but Tensor does not route these operations to a Dynamic device; they are refused there, or computed by the CPU when implicit transfers are permitted. The kernel entries behind these rows are
 listed in the generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/conv/CAPABILITIES.md).
 
 ### Data
 
 | Operation | Element types | WGPU |
 | --- | --- | --- |
-| Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24 or 32 bits |
-| Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24 or 32 bits |
+| Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24, 32 or 64 bits |
+| Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24 or 32 bits. A 64-bit value only when its upper 32 bits are zero |
 | `rand`, `randn`, `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | No |
 | Dropout | F32, F64, F16, BF16 | No |
 
@@ -183,8 +187,8 @@ listed in the generated [convolution entries](https://github.com/Wireless4024/cl
 
 | Pairs | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | 72 pairs among U8, I8, U16, I16, U32, I32, F32, F16, BF16, from a contiguous source |
-| F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | No |
+| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | Yes, from a contiguous source. A pair with an F64 endpoint needs a device that grants 64-bit floats |
+| F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | Yes, from a contiguous source. A pair with an F64 endpoint needs a device that grants 64-bit floats |
 | `FloatExpansion` to and from F32 and F64, and between expansions | Yes | Yes | No |
 | F32 and F64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
 | U24, `BigInteger`, `UBigInteger`, other decimal widths | No | No | No |
@@ -236,19 +240,21 @@ and nothing else.
 | `identity`, `neg`, `abs`, `sqr`, `cube`, `exp`, `log`, the four `_scalar` forms | R, D, Narrow, BF16 | R, D | R, D | Yes. The `_scalar` forms through `apply` | Records |
 | `sqrt`, `rsqrt`, `recip` | R, D, Narrow, BF16 | R, D | D. R with the full-accuracy policy | Yes | Records |
 | `tanh` | R, D, Narrow, BF16 | R, D | D. R with the accurate variant | Yes | Records |
+| `apply(TanhSlope)` | D | D | D | `tanh_slope` | Records |
 | `sin`, `cos` | R, D | R, D | R, D | Yes | Records |
 | `log1p` | F32, D | F32, D | F32, D | Yes | Records |
 | `exp2`, `cbrt`, `expm1`, `log2`, `log10` | D | D | D | Yes | Records |
 | `relu`, `sign`, `ceil`, `floor`, `round` | R, Narrow, BF16 | R | No | Through `apply` | Records |
 | `gelu`, `gelu_erf`, `sigmoid`, `silu`, `powf`, `powi` | R, Narrow, BF16 | R | No | Through `apply` | Records |
 | `erf`, `normcdf`, `elu`, `affine` | R, F16, BF16 | R | No | Through `apply` | Records |
-| `gamma`, `log_gamma`, `log_gamma_coefficient`, `digamma`, `polygamma` | R, D | R, D | R, D | Yes | Records |
+| `gamma`, `log_gamma`, `log_gamma_coefficient`, `digamma`, `polygamma` | D. R on the CPU only | The same | The same | Yes | Records |
 | `zeta`, `deflated_zeta`, `zeta_coefficient` | D | D | D | Yes | Records |
 | `log_gamma_coefficients` | D. R on the CPU only | The same | The same | No | Rejects |
 | `zeta_coefficients` | D | D | D | No | Rejects |
 | `apply` with an operation that has no rule | No | | | Yes | Needs an `OperationConfig` |
 | `where_cond` | R, D, BF16. The mask is a constant | R, D | R, D | Yes | Rejects |
 | `clamp` with tensor bounds | R, BF16 | No | No | No | Rejects |
+| `apply(Clamp::new(min, max)?)` | R, F16, BF16 | R | No | Through `apply` | Records |
 | `Fma` | R. F8E4M3FN and F8E5M2 with F32 cotangents, on the CPU | R | R | No | Records |
 
 The piecewise operations use a zero gradient where they are flat, not a
@@ -269,7 +275,7 @@ a gradient.
 | `to_dtype` | To R and D. To BF16 from F32 | R and D sources, not to BF16 | The same | Yes | Records. Decimal and expansion casts reject |
 | `narrow`, `cat`, `stack`, `split`, `chunk` | R, D, BF16 | R, D | R, D | `narrow`, `cat` | Rejects |
 | `gather_rows` | R | R | R | No | Rejects |
-| `detach`, `no_grad`, `ones_like`, `zeros_like`, `full_like` | Constant by design | | | | |
+| `detach`, `no_grad`, `ones_like`, `zeros_like`, `full_like` | Constant by design | | | `detach`, `ones_like` | |
 | `view`, `reinterpret`, `with_dequant_dtype`, `set_rows` | No. A tracked input is refused | | | | |
 
 ### Reductions, normalization and loss
@@ -543,10 +549,13 @@ entries are in the generated
 
 ### Loss
 
-Cross-entropy is the only loss: `cross_entropy`, `cross_entropy_mean`,
+Cross-entropy is the only classification loss: `cross_entropy`, `cross_entropy_mean`,
 `cross_entropy_last_dim` and `cross_entropy_unreduced`. Logits are F32 or F64
 and labels U8, U16, U24, U32 or I64. The label type's maximum value means
 "ignore". There are no class weights, label smoothing or probability targets.
+For residual fitting, `optim::newton_cg::least_squares_loss` computes
+`0.5 * sum(r^2)` over F32, F64, DECIMAL128 or DECIMAL512 residual blocks; see
+[optimizers](../training/optimizers.md#residual-based-gaussnewton).
 
 ### Matmul routes
 
@@ -613,7 +622,7 @@ codec only.
 | --- | --- | --- |
 | `quantize`, `quantize_direct`, `quantize_with`, `quantize_weight_training` | Yes | No |
 | `quantize_fp8_blockwise` | Yes | No |
-| `dequantize` | Yes | GGML to BF16 |
+| `dequantize` | Yes | GGML (with `ggml`) and FP8 formats to F32, F16 or BF16 |
 | `matmul` on an encoded weight | Yes | BF16 activations on a GGML weight |
 
 ### Inspecting formats and checkpoint compatibility
@@ -676,11 +685,11 @@ before widening it for an F32 cotangent request.
 
 | Capability | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| Text selector | `cpu` | `cuda`, `cuda:N`, `hip`, `hip:N` | `name(arguments)` |
+| Text selector | `cpu` | `cuda`, `cuda:N`, `cuda(N)`, `hip`, `hip:N`, `hip(N)` | `name(arguments)` |
 | Ordered startup selection | Explicit `cpu` candidate | `Device::from_env()` tries a quoted semicolon-separated list until an owner opens | Provider candidates use the same ordered list |
 | `Device::list()` | Listed; no device-memory capacity | Name, target and total memory without opening an execution owner | Not listed |
 | Development device lock | Not taken | Optional, off by default | Optional, off by default |
-| `memory_info()` | No | Free and total bytes | No |
+| `memory_info()` | Returns `None` | Free and total bytes | Returns `None` |
 | Memory preflight | Reported as unmeasured | Measured, with the driver pool credited | No |
 | `preload`, raw `launch` and `plan`, `with_module` | No | Yes | No. `DynamicDevice::load_module` instead |
 | Transfer staging cache | None | 32 slots of 64 KiB per device | None |

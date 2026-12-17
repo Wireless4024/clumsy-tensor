@@ -403,7 +403,7 @@ Feature combinations:
 
 | Crate | Default | Optional |
 |---|---|---|
-| `clumsy-inference` | `hf-hub`, `logforth`, `ggml` | `image-io`, `fastrace` plus backend features |
+| `clumsy-inference` | `hf-hub`, `logforth`, `ggml`, `audio-io` | `image-io`, `fastrace`, `openai-client` plus backend features |
 | `clumsy-transformer` | `built-in,ggml`; `log` facade available | `image-io`, `hf-hub`, `fastrace` instrumentation |
 
 The inference `fastrace` feature activates the collector and forwards

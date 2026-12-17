@@ -391,7 +391,7 @@ jq -c 'select(.case.dtype == "f64" and .status == "measured") |
 
 Keep regenerable development runs under `target`. For a retained baseline, copy
 the **whole reviewed run directory** into the task's owned
-`.codex/scratchpad/.../kernel-baselines/<baseline-id>/` and leave it immutable.
+`.agents/scratchpad/<slug>/kernel-baselines/<baseline-id>/` and leave it immutable.
 Keep associated timing/correctness run directories together; retain both
 manifests rather than mixing rows under another run's manifest. Baselines contain
 records/hashes by default, not multi-gigabyte input/output tensors. Later

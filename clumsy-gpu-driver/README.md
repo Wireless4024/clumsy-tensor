@@ -199,10 +199,10 @@ cannot add an absent runtime symbol or unsupported GPU operation.
 
 | Enabled component | Runtime library / exact override | Installation |
 | --- | --- | --- |
-| `cuda` | `libcuda.so.1`; `CLUMSY_CUDA_LIBRARY` | [NVIDIA driver](https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/latest/index.html) |
-| `hip` | `libamdhip64.so`; `CLUMSY_HIP_LIBRARY` | [ROCm 7.2.4 packages](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.4/install/install-methods/package-manager-index.html); the `rocm-hip-runtime` package supplies the runtime, development packages supply headers |
-| `cublaslt` | `libcublasLt.so`; `CLUMSY_CUBLASLT_LIBRARY` | [NVIDIA component archives](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#tarball-and-zip-archive-deliverables) |
-| `hipblaslt` | `libhipblaslt.so`; `CLUMSY_HIPBLASLT_LIBRARY` | [hipBLASLt installation](https://rocm.docs.amd.com/projects/hipBLASLt/en/docs-7.2.4/install/building-installing-hipblaslt.html) |
+| `cuda` | `libcuda.so.1` or `.so`; `CLUMSY_CUDA_LIBRARY` | [NVIDIA driver](https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/latest/index.html) |
+| `hip` | `libamdhip64.so.7`, `.so.6` or `.so`; `CLUMSY_HIP_LIBRARY` | [ROCm 7.2.4 packages](https://rocm.docs.amd.com/projects/install-on-linux/en/docs-7.2.4/install/install-methods/package-manager-index.html); the `rocm-hip-runtime` package supplies the runtime, development packages supply headers |
+| `cublaslt` | `libcublasLt.so`, `.so.13` or `.so.12`; `CLUMSY_CUBLASLT_LIBRARY` | [NVIDIA component archives](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/index.html#tarball-and-zip-archive-deliverables) |
+| `hipblaslt` | `libhipblaslt.so.1` or `.so`; `CLUMSY_HIPBLASLT_LIBRARY` | [hipBLASLt installation](https://rocm.docs.amd.com/projects/hipBLASLt/en/docs-7.2.4/install/building-installing-hipblaslt.html) |
 
 An exact library override is strict and should name the real runtime, never an
 SDK linker stub. The runtime's dependent libraries must also be discoverable by
@@ -246,7 +246,7 @@ GPU resources stay on their owning thread. File workers receive `Send` staging;
 host-slot ownership and copy-back remain local. Transfer pools allocate anonymous
 host mappings and register them with `cuMemHostRegister_v2` or `hipHostRegister`.
 They do not allocate through `cudaMallocHost`. Native io_uring can read directly
-into a leased slot; fixed-buffer ring registration is not currently implemented.
+into a leased slot. `RegisteredBuffers::new(pool.allocations())` registers the pool's mappings with the ring once for [fixed-buffer reads and writes](../docs/src/runtime/file-io.md#optional-registered-file-io).
 HIP uses `hipMalloc`/`hipFree` for device allocations by default; asynchronous
 host waiting does not require stream-ordered allocation.
 

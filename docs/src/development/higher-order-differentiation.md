@@ -275,6 +275,7 @@ separate in [BigDecimal scientific execution](bigdecimal-scientific.md).
 | General indexing/scatter | No decimal registration | No | No |
 | Decimal GEMM | Same-width matrix adjoints | Yes, with broadcast reductions | Matrix Cauchy convolution |
 | Exp, Exp2, Expm1, Tanh, TanhSlope, Sin, Cos, Sqrt, Cbrt, Log, Recip, Rsqrt, Log1p, Log2, Log10 | Stable same-width rules | Yes, including returned derivative graphs | Exact decimal degree scaling |
+| Gamma, LogGammaCoefficient, Polygamma, ZetaCoefficient | Same-width rules | Yes, including returned derivative graphs | Normalized-coefficient composition |
 | Remaining elementary functions | Not registered | Not registered | Not registered |
 
 Checkpoint graph VJP, terminal/graph JVP and automatic Taylor replay admit
@@ -365,8 +366,8 @@ cargo test -p clumsy-tensor --no-default-features \
 ```
 
 When a shared rule changes, run primitive selection, piecewise JVP, composition,
-Jacobian, Taylor and gradient-store regressions. Check autograd-disabled and
-combined CUDA/WebGPU builds.
+Jacobian, Taylor and gradient-store regressions. Check combined `cuda,wgpu`
+builds.
 
 Native qualification must execute the same checks against rebuilt artifacts,
 recording exact source candidate and artifact identity. A host test or source

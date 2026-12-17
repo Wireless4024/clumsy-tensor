@@ -440,7 +440,7 @@ lengths, not dynamic slices, mutable inputs, synchronous methods, or arbitrary r
 containers. These restrictions concern automatic metadata derivation; the lower
 `Module` interface supports dynamic results such as Graph's `Vec<Tensor>`.
 
-Custom dynamic executor implementations now implement `Module::forward_into` and
+Custom dynamic executor implementations implement `Module::forward_into` and
 set `type Output`, usually `Vec<Tensor>`. DynModule's private adapter erases that
 type; no application trait object needs to describe every possible result shape.
 Existing SerializableModule implementations retain their configuration/factory

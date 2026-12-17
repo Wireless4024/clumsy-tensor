@@ -15,7 +15,7 @@ let packet = Sqrt::default().vector128(Simd128::<f32>::from_buffer([1., 4., 9., 
 
 Tensor execution uses `tensor.apply(Exp)?`, and captured operation identities
 are registered with `clumsy_nn::ModuleRegistry::with_builtins()`.
-CPU and CUDA use the existing layout, Memory, kernel argument and launch paths.
+CPU, CUDA and HIP use the existing layout, Memory, kernel argument and launch paths.
 All existing unary operations also have named Tensor shortcuts such as `exp()`,
 `sqrt()` and `relu()`. Configured activations expose default/custom pairs.
 See [unary backward](unary-backward.md) for the complete shortcut and VJP catalogue.

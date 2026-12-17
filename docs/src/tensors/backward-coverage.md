@@ -192,7 +192,7 @@ Saved operands and configurations use the existing local Tensor owners. Do not
 mutate them between forward and backward. Repeated operand positions accumulate
 separately, and `GradStore::reset()` retains its reusable leaf buffers.
 
-The four unary rules write through the existing shared unary VJP traversal.
+The unary rules above write through the existing shared unary VJP traversal.
 Selection, extrema and casts compose existing native operations; this is not a
 promise of one fused gradient kernel or zero temporary allocations. No numerical
 payload is silently downloaded for a CPU backward fallback. See [autograd](autograd.md)

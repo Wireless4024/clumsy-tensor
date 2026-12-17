@@ -57,8 +57,9 @@ cargo run --release --locked -j 2 -p clumsy-tensor \
 ```
 
 Use `--dtype f32` for the other floating dtype. The `hamiltonian-kernels`
-feature enables autograd and the selected floating operations without requesting
-the full kernel catalogue or decimal GPU exports.
+feature selects the floating operations this workload needs, without requesting
+the full kernel catalogue or decimal GPU exports; autograd is part of every
+Tensor build.
 
 The `hamiltonian` integration test also provides the ignored `native_floats`
 entry. It rejects CPU selection and checks that states and derivative results
@@ -279,8 +280,8 @@ Dedicated decimal consumers do not imply support for every controller,
 operation or backend. General decimal indexing/scatter, mixed-owner decimal
 transport and large scientific GPU learning studies remain separate work.
 
-Decimal Exp2/Cbrt are already implemented alongside the other registered
-elementary functions; see the
+Decimal Exp2 and Cbrt are registered elementary functions with derivative
+rules; see the
 [elementary contracts](bigdecimal-scientific.md#base-two-exponential-and-real-cube-root).
 Extend applications using supported operations and derivative rules, preserve
 exact decimal inputs, and compare against independent high-precision references.

@@ -12,9 +12,12 @@ a successful build alone does not prove that a key was consumed.
 The [SPIR-V artifact path](../backends/spirv.md) sets `cfg(clumsy_spirv)` across a
 WASM32 LLVM donor graph. It is separate from Cargo dtype selection and Rust's
 `target_arch`. Its supported F32 transcendental leaves use native shader math
-independently of Full/Approx, `vendor-math` and `strict-math`; the current baseline
-profile rejects live native F16/F64/wide-integer operations rather than enabling
-them through a dtype selector. No wider opt-in shader profile exists yet.
+independently of Full/Approx, `vendor-math` and `strict-math`. Native F16, F64
+and Int64 are chosen per [shader record](../backends/spirv.md#entry-records),
+not through a dtype selector: the preferred record enables `float16`,
+`subgroup` and `float64`, `--int64 native` also enables Int64, and a portable
+record, when the entry has one, follows for devices that refuse the preferred
+one.
 
 ## Device debug assertions
 

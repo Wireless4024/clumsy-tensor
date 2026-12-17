@@ -132,7 +132,7 @@ By default training keeps mutable individual parameters and ignores inference
 weight packing. Select `ModelLoadOptions::lora` for a frozen resident checkpoint
 and [trainable Linear factors](../training/lora.md#resident-adapters-through-auto-or-placement). These are first-order training
 paths, not a guarantee of higher-order differentiation or training quality.
-A Qwen3.5 inference load takes the same selection with `ModelLoadOptions::lora_factors`
+A SmolLM3, Qwen3.5 or Gemma 4 text inference load takes the same selection with `ModelLoadOptions::lora_factors`
 and [applies the saved factors](../training/lora.md#apply-saved-factors-without-training) unmerged.
 `ModelLoadOptions::adapter` supplies both from a [PEFT adapter](../training/lora.md#load-a-peft-adapter)
 named like a model source.
@@ -195,8 +195,10 @@ independent Qwen3-VL visual owner and DeepStack features; the
 [Whisper](whisper.md) has a separate F32 audio encoder/decoder and bounded
 English transcriber. It shares archive/loading/device owners while retaining
 explicit encoder conditioning and audio-specific decoding controls.
-[Qwen3-TTS](qwen3-tts.md) likewise owns its BF16 CustomVoice generator and paired
-F32 codec outside Auto/TokenModel, with bounded native 24 kHz synthesis.
+[Qwen3-TTS](qwen3-tts.md) likewise owns its BF16 CustomVoice, VoiceDesign and Base
+generator, Base speaker encoder and paired F32 codec outside Auto/TokenModel, with
+bounded native 24 kHz synthesis. [Qwen3-ASR](qwen3-asr.md) has its own transcription
+owner outside Auto as well.
 
 ### Qwen3.5 native decode paths
 
@@ -761,9 +763,9 @@ to select a text importer by the file's `general.architecture`, not its name
 or Hub repository. A `gemma4` file with supported dense PLE geometry uses the
 Gemma decoder. Its token and per-layer embedding tables stay packed when
 encoded, and its global attention uses the file's rotary frequency divisors.
-Gemma GGUF accepts token IDs for eager text generation and
-[resident text LoRA](../training/lora.md#resident-adapters-through-auto-or-placement).
-The base stays frozen. Embedded Gemma chat tokenization, vision and native
+Gemma GGUF accepts token IDs for eager text generation,
+[resident text LoRA](../training/lora.md#resident-adapters-through-auto-or-placement)
+on a frozen base and [full-rank QAT on selected projections](quantized-models.md#training-and-export). Embedded Gemma chat tokenization, vision and native
 graph replay are not supported on this path.
 
 A `qwen35` file uses the Qwen3.5 decoder. Its importer validates the

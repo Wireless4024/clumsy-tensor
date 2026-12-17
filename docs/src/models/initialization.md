@@ -212,7 +212,7 @@ The callback runs once per selected A after strict discovery. B stays zero,
 preserving the initial dense output. Ordinary resume never runs an initializer.
 The runnable `lora_pipeline` example uses this path, trains, resumes, and merges.
 
-F32/F64/BF16 random storage works on CPU and CUDA. This does not expand the
+F32/F64/BF16 random storage works on CPU, CUDA and HIP. This does not expand the
 current autograd or Linear dtype support, introduce full autocast, or implement
 FP8/F16 sampling. The storage/working-type boundary allows later kernels to use
 F32 arithmetic for narrow storage without inserting a tensor-wide cast.

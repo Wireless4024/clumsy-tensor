@@ -70,7 +70,10 @@ The default CPU baseline is `x86-64-v3`; `--avx512` selects `x86-64-v4`. Both ov
 checkout's `target-cpu=native` setting without passing host CPU flags to CUDA
 artifact dependencies. The archive name and `build.json` identify the CPU
 requirement. Model downloading and logging are enabled, including in CPU-only
-archives. Local model directories work without a Hub download.
+archives. Local model directories work without a Hub download. Archives are
+built without the `ggml`, `audio-io` and `image-io` features: GGUF checkpoints
+and Q8_0 KV are unavailable, the KV default is BF16, and the transcription,
+speech and image endpoints answer that the executable lacks their feature.
 
 CPU, CUDA and HIP backends are selected by default;
 `--cpu-only` omits GPU backends, and `--features` chooses a subset. The initial

@@ -80,10 +80,10 @@ their original broadcast shapes. Repeated operand identities accumulate normally
 Use `transfer::prepare_inputs` before `invoke` for inputs on different owners, so transfer
 VJPs remain outside the opaque forward and return gradients to the original owners.
 
-Forward calls compute's existing `Fma` and preserves `Policy::Full`/`Approx`. When
-the device compilation has `FP16_NATIVE`, FP8 operands use F16 working FMA before
-the finite-saturating FP8 conversion. Otherwise they use F32 FMA with direct FP8
-conversion. The native-half intermediate can change the final FP8 rounding; F32
+Forward calls compute's existing `Fma` and preserves `Policy::Full`/`Approx`. FP8
+`Full` uses F32 FMA with direct, finite-saturating FP8 conversion on every target.
+FP8 `Approx` uses F16 working FMA when the device compilation has `FP16_NATIVE`,
+and the `Full` path otherwise. The native-half intermediate can change the final FP8 rounding; F32
 gradient storage must not silently change that forward choice. NaN payload/sign
 are not guaranteed. This is reference execution, not FP8 Tensor Core throughput.
 

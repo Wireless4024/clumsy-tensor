@@ -8,7 +8,7 @@ links `clumsy-wgpu-backend` as a separate dependency. It does not enable Tensor'
 extern crate clumsy_wgpu_backend as _;
 ```
 
-That reference keeps the provider and its backend-scoped module registrations in
+That reference keeps the provider's backend registration in
 the final executable. The rest of [main.rs](src/main.rs) uses ordinary `Device`
 and `Tensor` APIs. It does not access a WGPU device, buffer, pipeline or dispatch
 type, and the provider has no Tensor dependency.
@@ -46,7 +46,9 @@ hardware execution has already been qualified in every environment.
 
 ## Current provider scope
 
-The provider uses portable default device limits. On a Vulkan 1.2 or newer
+The provider requests default device limits except the workgroup width, up to
+1024 invocations, and the adapter's full workgroup storage; see
+[device limits](../../docs/src/backends/wgpu.md#device-limits). On a Vulkan 1.2 or newer
 adapter it requests shader passthrough and the optional shader features that
 adapter offers (16 and 64-bit integers, 16 and 64-bit floats). Every
 embedded linked-LLVM shader has a record that uses only U32/F32 computation

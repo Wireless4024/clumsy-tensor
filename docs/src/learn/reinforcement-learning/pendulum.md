@@ -3,7 +3,7 @@
 Pendulum observes the sine and cosine of its angle and its angular velocity.
 Its action is a one-element array, `[torque]`. The environment applies the torque
 and rewards moving toward upright, reducing angular speed, and limiting effort.
-The exact dynamics and bounds belong to Gym's
+The exact dynamics and bounds belong to `clumsy-gymnasium`'s
 [`Pendulum`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-gymnasium/src/envs.rs).
 
 This example uses PPO. Read [the simple CartPole lesson](cartpole.md) and

@@ -856,16 +856,17 @@ custom/checkpoint counts. Batch error/panic injection is CPU-only. General
 mixed/narrow transforms and new backend qualification remain separate. See
 [Taylor coefficients](taylor.md) for polynomial-path extraction.
 
-The newly admitted unary graph rules are `Identity`, `Neg`, `Abs`, `Relu`, `Sign`,
+The unary graph rules for same-domain F32/F64 are `Identity`, `Neg`, `Abs`, `Relu`, `Sign`,
 `Ceil`, `Floor`, `Round`, `Sqr`, `Cube`,
 `UAdd`, `USub`, `UMul`, `UDiv`, `Affine`, `Clamp`, `Exp`, `Log`, `Sqrt`, `Rsqrt`, `Recip`, `Sin`,
-`Cos`, configured `Sigmoid`, `Silu`, `Tanh`, `Gelu`, `NormCdf`, `Erf`, `Elu`,
-`UPowf` and `UPowi`, for same-domain F32/F64. Their
+`Cos`, configured `Sigmoid`, `Silu`, `Tanh`, `Gelu`, `NormCdf`, `Erf`, `Elu`, `DerivativeExp`,
+`UPowf` and `UPowi`, with `Log1p` for F32 only and `Gamma`, `LogGammaCoefficient` and
+`Polygamma`, which run on the CPU. Their
 operation-owned recipes are shared by the scalar first-order kernels and Tensor
 graph evaluator, preserving parameter values and arithmetic grouping. Existing
 binary arithmetic, matmul, semantic shape rules and sums supply the other
-operations in the polynomial model tests. Other unary operations, mixed/narrow
-cotangents remain separate work. [Polynomial jets](taylor.md) compose the
+operations in the polynomial model tests. Other F32/F64 unary operations and mixed/narrow
+cotangents have no graph-producing rule. [Polynomial jets](taylor.md) compose the
 supported JVP rules along polynomial input paths; automatic Taylor requires its
 own whole-series rule for each active producer.
 
@@ -1251,8 +1252,8 @@ below explain what the rules compute:
 
 Graph-producing backward records derivative expressions even inside `no_grad`,
 but every participating rule must support that mode. The unary set
-listed above now has shared graph-producing recipes. Other unary rules, the remaining
-indexing adjoints and the precision proofs retain their documented first-order
+listed above has shared graph-producing recipes. Other unary rules, BF16 indexing
+adjoints and the precision proofs retain their documented first-order
 boundaries; a capability flag does not create derivatives for an opaque native kernel.
 
 Raw `view(layout, absolute_offset)` can select unrelated backing, so tracked raw

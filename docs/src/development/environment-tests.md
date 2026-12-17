@@ -16,6 +16,7 @@ ignored still need matching hardware/images and their declared fixtures.
 | `CLUMSY_COMPLETION_CUDA_IMAGE`, `CLUMSY_COMPLETION_HIP_IMAGE` | Individual compiled driver completion fixtures |
 | `CLUMSY_HANDOFF_CUDA_IMAGE`, `CLUMSY_HANDOFF_HIP_IMAGE` | Individual driver stream-handoff fixtures |
 | `CLUMSY_IO_FIXTURE_DIR` | File I/O fixtures; set explicitly to control their filesystem |
+| `CLUMSY_TEST_DMA_BUF_SOURCE` | Read-only source file for the ignored HIP `hip_native` test in `clumsy-gpu-driver/tests/byte_transfer.rs`; the test reads it through native io_uring DMA-BUF reads |
 | `CLUMSY_MODEL_TRACE` | Presence enables trace inspection in Qwen/Gemma model-reference tests |
 | `CLUMSY_CHECKPOINT_BACKEND` | Custom-MLP checkpoint memory test; default CPU, selected compiled native backend otherwise |
 | `CLUMSY_CHECKPOINT_MODE` | That test selects checkpointing only for exact `checkpoint` |
@@ -30,8 +31,8 @@ build-family override that the report also records.
 
 Fixture entry points own model URLs and persistent paths. Pass a supported Hub
 URL or local directory to the owning crate's `tests/fixture.py`; see
-[setup](testing.md#generated-binary-fixtures). No model/reference-path environment
-variables are needed. `QWEN35_TRACE_OUTPUT` and `GEMMA4_TRACE_OUTPUT` remain optional
+[setup](testing.md#generated-binary-fixtures). The standard fixture recipes need no model or reference-path environment
+variables. Some ignored tests read a local checkpoint or reference path instead and name it in their `#[ignore]` reason, for example `CLUMSY_QWEN_MODEL`, `CLUMSY_IMAGE_MODEL` with `CLUMSY_IMAGE_REFERENCE`, `CLUMSY_QWEN_GGUF` with `CLUMSY_QWEN_HF_CONFIG`, and `CLUMSY_SMOLLM3_MODEL` with `CLUMSY_SMOLLM3_DRAFTERS`. `QWEN35_TRACE_OUTPUT` and `GEMMA4_TRACE_OUTPUT` remain optional
 diagnostic-output paths, not input selectors.
 
 ## Quantized-model evaluation controls

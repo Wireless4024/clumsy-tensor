@@ -13,12 +13,12 @@ establish different things.
 | Routing from config architectures | Supported | Text tower and opt-in visual component | Text tower and opt-in causal E2B visual component |
 | Pretrained/Hub model loading | Supported | Text tower and opt-in visual component | Text tower and opt-in causal E2B visual component |
 | Continuous generation | Supported | Eager or [native decode replay](../models/decoding.md#native-decode-replay) | Eager or [native decode replay](../models/decoding.md#native-decode-replay) |
-| YaRN rotary scaling | Unsupported | `rope_parameters` or a GGUF's `rope.scaling` fields; the longest sequence stays `max_position_embeddings` | Unsupported |
+| YaRN rotary scaling | HF `rope_parameters` or `rope_scaling`, applied only on rotating layers; GGUF stays unscaled | `rope_parameters` or a GGUF's `rope.scaling` fields; the longest sequence stays `max_position_embeddings` | HF `rope_parameters` per attention kind, whole-head rotation only; GGUF has no explicit scaling |
 | Projected-image library input | Unsupported | Still-image features with MRoPE | Causal E2B features with PAD/PLE |
 | Native RGB8 patch preparation | Unsupported | Shared library/service processor | Shared library/service processor |
 | Native still-image tower and projector | Unsupported | Dense BF16 encoder | Dense BF16 causal E2B encoder |
 | Service image attachments | Unsupported | Opt-in, one initial image | Opt-in causal E2B, one initial image |
-| First-order training | Supported | Supported text tower | Unsupported backward |
+| First-order training | Supported | Supported text tower | Supported text decoder |
 | CLI, dashboard and Responses serving | Supported | Text and opt-in still-image input on one device | Text and opt-in causal E2B still-image input on one device |
 | [Served PEFT LoRA adapter](serving.md#serve-a-lora-adapter) | Plain LoRA factors, applied unmerged | Plain LoRA factors, applied unmerged | Text decoder only, applied unmerged |
 | Auto budgeted weights with explicit CPU placement | Supported | Not integrated | Not integrated |
@@ -28,7 +28,7 @@ The same backend-enabled binary and `serve <MODEL>` command select any of these
 architectures from checkpoint metadata. Switching models changes the path/Hub
 ID, not source code. The persistent server can load, unload and replace models
 through the [management API](serving.md#start-idle-and-manage-models), with one
-selected logical text model. Configured image, Whisper/Qwen3-ASR transcription
+selected logical text model. Configured image, Whisper/Qwen3-ASR transcription,
 Qwen3-TTS synthesis and Qwen3 embedding tasks use the same
 serial inference FIFO. The embedding task can retain weights alongside a
 supported resident text worker under combined memory admission; this does not
@@ -49,8 +49,11 @@ qualification. Visual-weight quantization and native HIP image execution remain
 unqualified. Audio/video input to these chat models remains unimplemented.
 Qwen3.5 can draft with its own MTP head, an external MTP head or an attached
 DSpark model. Resident SmolLM3 can draft with a one-step MTP head, external or
-kept by a native export, or with an attached DSpark model. Draft heads do not
-select the target KV codec.
+kept by a native export, or with an attached DSpark model. A resident Gemma 4
+safetensors target can draft with an attached
+[Gemma assistant](../models/decoding.md#gemma-4-assisted-decoding), such as
+`google/gemma-4-E2B-it-assistant` through `--spec-draft-model`, except with FP8 KV.
+Draft heads do not select the target KV codec.
 Generation drafts only for
 [a lone greedy text request](../models/decoding.md#drafted-rounds) that is not
 under reasoning control; rolling loads have no head, and no request drafts
@@ -91,11 +94,7 @@ First-load source/admission failures create no registry record or profile files.
 The registry does not restore active jobs, prove that
 cached files still exist or provide byte-range recovery. Named remote GGUF
 selectors are accepted, but their architecture, tokenizer and weight layout must
-be supported by the shared loader. Automatic companion-shard resolution remains
-unimplemented and belongs with complete-set acquisition, validation, recovery
-and deletion. Entries report `can_remove: false`; `DELETE /models` returns
-`409 model_removal_unsupported` without deleting files. Ownership-aware shared
-cache deletion and a Hub search/file chooser are not implemented.
+be supported by the shared loader. A selected split-GGUF shard resolves its numbered siblings; see [file selection](model-library.md#select-repository-files). Clumsy-owned download allocations report `can_remove: true` and `DELETE /models` deletes them; externally managed files report `can_remove: false` and return `409 model_removal_unsupported` without deleting anything. The Library offers Hub repository search and a file chooser; see [model library](model-library.md).
 
 The [stock Open WebUI 0.13.4 connection](openwebui.md#install-an-isolated-client)
 uses provider `llama.cpp` with API type Responses and dynamic discovery. Its
@@ -115,8 +114,7 @@ is rejected because native export cannot retain its dynamic activation policy.
 processor assets for a supported image-enabled load. A default text export does
 not create that complete visual bundle; see [portable image bundles](images.md#portable-image-bundles).
 
-The first-chat recipe uses Qwen3.5-0.8B on CPU with a 1024-token context and
-32-token prefill chunks. Its serving path keeps checkpoint weights resident on
+The [command-line start recipe](serving.md#start-a-server) uses Qwen3.5-0.8B on CPU with a 1024-token context and 32-token prefill chunks. Its serving path keeps checkpoint weights resident on
 one device, preserves per-weight storage dtypes, and executes eagerly.
 Qwen's hybrid
 convolution/DeltaNet state and Gemma's sliding-window state disable global
@@ -180,15 +178,16 @@ multimodal document extraction are outside this integration's qualification.
 
 ## Qwen3-TTS synthesis
 
-The separate [CustomVoice CLI and speech API](audio-speech.md) support the dense
-BF16 12 Hz 0.6B generator and its paired F32 decoder. Output stays mono 24 kHz
+The separate [speech CLI and API](audio-speech.md) support dense BF16 12 Hz
+CustomVoice and Base generators at 0.6B or 1.7B, 1.7B VoiceDesign previews and
+the paired F32 decoder. The `synthesize` CLI uses stock CustomVoice presets. Output stays mono 24 kHz
 IEEE F32 WAV by default; explicit PCM requests use signed PCM16 audio or
 standard speech SSE. Stock voice/language selection, separate stage sampling
 controls, native seed replay and greedy generation are exposed. Both completed
 and streamed requests are bounded to 300 complete frames / 24 seconds, also
-constrained by model context. Longer speech, Base voice cloning,
-VoiceDesign/style prompts, compressed formats, speed conversion and Responses
-audio input are not supported. Open WebUI read-aloud uses completed WAV;
+constrained by model context. Saved voices use x-vector-only Base speaker prompts. Longer speech, full ICL
+reference-code cloning, per-request style instructions, compressed formats,
+speed conversion and Responses audio input are not supported. Open WebUI read-aloud uses completed WAV;
 progressive playback remains separate integration work.
 
 Seeded CPU/CUDA waveform and service lifecycle checks pass, and short stock CUDA
@@ -214,8 +213,7 @@ an explicit `stop` or `length` result. It
 uses F32 eager attention and retains no decoder KV cache or cross-request audio
 state. There is no streaming, translation, language detection, timestamp output,
 general-purpose media decoder, quantized Whisper loading or native decode
-replay. Audio configuration is process-local, without a saved profile or speech
-dashboard. These entry points do not extend Responses content types.
+replay. Transcription configuration is process-local, without a saved profile or dashboard page. These entry points do not extend Responses content types.
 
 Audio captures metadata before execution, waits for the shared FIFO head,
 suspends text, and retains admission through native cleanup on completion,
@@ -228,7 +226,8 @@ CUDA speech case passes feature, encoder, teacher-logit and exact greedy-output
 checks. Synthetic pure-tone frontend cases still fail low-energy log-mel parity
 on CPU/CUDA, and the real CPU case fails some near-zero teacher logits. The
 unchanged gates remain failing; transcript agreement alone does not waive them.
-HIP execution is unverified. See [Whisper qualification limits](../models/whisper.md#numerical-qualification-limits).
+Manual HIP runs pass the seeded model and a selected trained English transcript,
+but fail the low-energy frontend and trained teacher-logit comparisons. See [Whisper qualification limits](../models/whisper.md#numerical-qualification-limits).
 
 ## Qwen3-ASR transcription
 
@@ -387,8 +386,8 @@ The text-serving owner is opened from `--device` without reading `CLUMSY_DEVICE`
 or `CLUMSY_KERNEL_IMAGES`. Serving builds need matching embedded images.
 External directories work in applications/examples explicitly calling
 `Device::from_env()` or `DeviceSelector::open_with_env_images()`; text-serving
-integration remains open. The audio HTTP worker explicitly uses
-`open_with_env_images()` for its configured device.
+integration remains open. The image, speech, transcription and embedding HTTP workers explicitly use
+`open_with_env_images()` for their configured devices.
 
 Auto native decode replay requires resident weights on a single CUDA or HIP
 device. See [eligible decode steps and weight formats](../models/decoding.md#native-decode-replay)

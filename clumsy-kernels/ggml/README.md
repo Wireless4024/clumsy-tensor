@@ -36,9 +36,11 @@ Saved choices are revalidated and rebound to current buffers and scratch.
 See [packed GGML selection](../../docs/src/kernels/packed-ggml.md) for supported
 parameter search, reconstruction restrictions and exact-shape cache behavior.
 
-The decoders to BF16 of every GGML format are also listed under
-`[package.metadata.clumsy.spirv]`, so `cargo xtask spirv` publishes them as the
-family's [shader entries](../../docs/src/backends/spirv.md#entry-records). A
+With the `ggml` feature that `[package.metadata.clumsy.spirv]` activates,
+`cargo xtask spirv` discovers the family's kernel exports from source and
+publishes each one whose packet has a shader form and no `shader_exclude`
+reason as one of the family's [shader entries](../../docs/src/backends/spirv.md#entry-records).
+These include the decoders of every GGML format to F32, F16 and BF16. A
 shader holds the IQ codebooks as constants.
 
 Build an independently loadable CUDA image with

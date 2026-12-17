@@ -249,7 +249,7 @@ index temporary, see [sorting tensor rows](sorting.md).
 For grouped/dilated `conv1d`, `conv2d` and their transposed forms, including asymmetric
 padding/cropping, see [convolution](convolution.md). These read strided input/weights directly
 through the CPU/CUDA/HIP reference family. F32/F64 first-order input/weight
-gradients are available.
+gradients are available, and BF16 with BF16 or F32 cotangents.
 
 ## Pooling
 

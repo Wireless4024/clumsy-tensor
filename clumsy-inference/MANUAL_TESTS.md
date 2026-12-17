@@ -56,9 +56,9 @@ CLUMSY_DEVICE=cpu cargo test --locked --release -p clumsy-inference --features i
   --bin clumsy-inference resident_barrier_and_failed_enqueue -- --ignored --test-threads=1
 ```
 
-Default resident mode recreates completed numerical KV from the full next-turn
-input after a media transition. Host and Disk preserve exact encoded state within
-their backing limits. The Disk lifecycle case releases a real generation worker,
+Resident mode (`--cache-mode resident`) recreates completed numerical KV from the
+full next-turn input after a media transition. The default Host mode and Disk
+preserve exact encoded state within their backing limits. The Disk lifecycle case releases a real generation worker,
 cancels before and during reload, rejects an incompatible live namespace, then
 restores the same saved checkpoint on retry. These paths do not preempt a live turn.
 

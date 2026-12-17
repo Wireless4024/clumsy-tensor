@@ -154,6 +154,8 @@ other processors remain portable until separately qualified. Encoders explicitly
 clamp finite overflow and infinities before conversion, preserving finite
 saturation independently of `MODE.FP16_OVFL`. Packed inputs remain low-lane first.
 Non-saturating FP8 constructors, direct F64 conversions and integer conversions
-retain their existing portable rounding. There is no new scalar FP8 FMA: FP8
-arithmetic uses half working precision there; targets without native half use
-F32 directly. These are capability-selected working contracts, not native FP8 FMA.
+retain their existing portable rounding. There is no scalar FP8 FMA instruction: FP8 `Add`, `Sub` and `mul_add` follow
+`clumsy.fp8.fma.policy` (Full rounds from F32; Approx keeps half working
+precision on native-half targets), and `Mul` rounds a half product on native-half
+targets. Targets without native half use F32 directly. These are
+capability-selected working contracts, not native FP8 FMA.

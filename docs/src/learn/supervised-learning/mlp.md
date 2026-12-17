@@ -18,7 +18,7 @@ From the workspace root:
 CLUMSY_DEVICE=cpu cargo run --release --locked -p clumsy-nn --example train_mlp
 ```
 
-The package's default features include the Tensor kernels needed by this example.
+CPU needs no Cargo feature; the default `built-in` feature selects the GPU kernel images used by the CUDA and HIP commands.
 CPU is also the default device when `CLUMSY_DEVICE` is unset. To choose the output
 file, pass one positional argument:
 

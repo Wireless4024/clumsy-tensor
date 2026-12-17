@@ -55,7 +55,9 @@ adapter nor an optimizer checkpoint. HTTP serving does not enable training.
 model and returns one vector per independent input, in input order.
 `Embedder::load_for_batch` admits the first batch before reading weight payloads
 and returns a reusable `Model`. `Model::embed` admits each later batch while
-keeping its weights and execution owner. `resident_resources()` describes
+keeping its weights and execution owner. `Embedder::with_adapter` attaches saved
+PEFT factors for `layers.N.self_attn.q_proj` and `v_proj` without changing the
+base weights; every target and width is validated before the source accepts it. `resident_resources()` describes
 persistent weight and staging backing separately from request activations;
 `LoadOptions` can include already-live peer resources and their device owners.
 A local

@@ -2,7 +2,9 @@
 
 Two tensor inputs with independent broadcast layouts, compact prepared axes,
 three ordinary execution roles, explicit tuning recipes, arithmetic, extrema,
-comparisons and U8 mask conjunction/disjunction.
+comparisons and U8 mask conjunction/disjunction. It also exports initialized
+accumulation and multiplication/division gradient-destination entries; see
+[Clumsy's Kernels](../../docs/src/features/clumsy-kernels.md).
 
 This crate builds independently as a host library or a native device artifact.
 Numerical implementations remain in `clumsy-compute`; no sibling kernel crate

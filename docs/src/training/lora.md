@@ -636,10 +636,10 @@ Fresh adaptation through `Model::load_with_lora` requires F32. CPU, CUDA and HIP
 same model, Tensor graph, kernel exports and numerical bodies for this
 lifecycle. The required GPU backward subset is Add/Sub/Mul/Div, matmul, copies
 and semantic views, broadcast reductions, and scalar `UMul`. The native
-CPU/CUDA/HIP unary backward path now also supports every stock F32/F64 unary
-type, including configured activations; see
-[Unary derivatives](../kernels/unary-backward.md) for its support limits.
-Graph-building backward through a unary node remains unsupported. This
+CPU/CUDA/HIP unary backward path also supports every stock F32/F64 unary
+type, including configured activations. Graph-building backward through a unary
+node needs an admitted graph recipe; see
+[Unary derivatives](../kernels/unary-backward.md) for both limits. This
 establishes the reference Linear LoRA pipeline, not arbitrary model/operator
 coverage.
 
@@ -657,5 +657,4 @@ Transparent NN capture emits explicit detaches for base parameters. The resultin
 primitive Graph is a separate recipe without a native LoRA plan; retain the native
 Model checkpoint for adapter resume and merge. Opaque capture inside automatic
 adaptation, raw capture that bypasses NN lowering, and merge during capture are
-rejected. Dropout, quantized base weights, mixed-precision adapters, and a separate
-adapter-only checkpoint format are not part of this API.
+rejected. Dropout, quantized base weights and mixed-precision adapters are not part of this API, and a native `Model` cannot load an adapter-only file; `peft::save` writes factors for a Placement LoRA load.
