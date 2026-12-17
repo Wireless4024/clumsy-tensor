@@ -63,8 +63,8 @@ Unary and binary dispatch match those 18 and nothing else.
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
 | F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | [Random fills and dropout](#random-numbers) with the optional F64 entries |
 | BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | A unary subset, `add`, `sub`, `mul`, casts, `where` values, `argmin`, `argmax`, matmul, RMS norm, [random fills and dropout](#random-numbers), and as a decode target |
-| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts, `where` values and [dropout](#random-numbers) |
-| F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | No |
+| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts, `where` values, [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
+| F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | Casts and [dense matmul with F32 accumulation](#matmul-routes) |
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | No |
 | U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Casts and `where` for U8, U16, U32. I64 masks with F32 values |
 | I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | Casts for I8, I16, I32. Nothing for U64 |
