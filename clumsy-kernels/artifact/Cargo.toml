@@ -33,6 +33,7 @@ clumsy-kernels-data.workspace = true
 clumsy-kernels-nn.workspace = true
 clumsy-kernels-reduce.workspace = true
 clumsy-kernels-ternary.workspace = true
+clumsy-kernels-transformer.workspace = true
 clumsy-kernels-unary.workspace = true
 
 [features]

@@ -942,6 +942,290 @@ fn transformer_rows_keep_head_order_and_disjoint_recurrence_outputs() {
     );
 }
 
+fn halves(values: &[BF16]) -> Vec<u8> {
+    padded(
+        values.iter().flat_map(|value| value.to_bits().to_le_bytes()).collect(),
+        0x5a,
+    )
+}
+
+/// BF16 codes within `slack` of the host's inside `range` and the host's bytes
+/// outside it. Returns the largest distance it met.
+fn check_halves(actual: &[u8], expected: &[BF16], range: Range<usize>, slack: u16, entry: &str) -> u16 {
+    let bytes = halves(expected);
+    assert_eq!(actual.len(), bytes.len(), "{entry}");
+    assert_eq!(
+        &actual[..range.start * 2],
+        &bytes[..range.start * 2],
+        "{entry}: prefix guard"
+    );
+    assert_eq!(
+        &actual[range.end * 2..],
+        &bytes[range.end * 2..],
+        "{entry}: suffix guard"
+    );
+    range
+        .map(|index| {
+            let code = u16::from_le_bytes(actual[index * 2..index * 2 + 2].try_into().unwrap());
+            let host = expected[index].to_bits();
+            let distance = code.abs_diff(host);
+            assert!(
+                distance <= slack,
+                "{entry}: element {index}: {code:#06x} versus {host:#06x}"
+            );
+            distance
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+#[test]
+#[ignore = "requires prequalified Vulkan float controls and prebuilt Transformer entries"]
+fn delta_conv_gates_and_qkv_match_the_host_kernels() {
+    use clumsy_compute::ops::{
+        Sigmoid,
+        Silu,
+    };
+    use clumsy_kernels_transformer::{
+        delta_conv::{
+            DeltaConv4Args,
+            clumsy_delta_conv4_bf16,
+        },
+        delta_gates::{
+            DeltaGatesArgs,
+            clumsy_delta_gates_bf16,
+        },
+        delta_qkv::{
+            DeltaQkvArgs,
+            clumsy_delta_silu_qkv_bf16,
+        },
+    };
+
+    // Every view starts this many elements into its binding, between guards.
+    const ORIGIN: usize = 3;
+    fn framed<T: Copy>(len: usize, guard: T, value: impl Fn(usize) -> T) -> Vec<T> {
+        let mut values = vec![guard; ORIGIN + len + ORIGIN];
+        for (i, slot) in values[ORIGIN..ORIGIN + len].iter_mut().enumerate() {
+            *slot = value(i);
+        }
+        values
+    }
+
+    let (info, gpu) = passthrough();
+    eprintln!("SPIRV_TRANSFORMER {}", info.name);
+    let guard = BF16::from_bits(0x5a5a);
+    // Exact BF16 values from -8 to 8, ordered so that neighbours differ.
+    let half = |i: usize| BF16::from_f32((i * 29 % 129) as f32 * 0.125 - 8.);
+    // One workgroup repeats its grid stride over these lengths; three leave idle workers.
+    let group_counts = [1, 3];
+
+    let shaders = arithmetic_records(&gpu, &info, "clumsy_delta_conv4_bf16");
+    // A long prompt without and with history, a short fresh prompt that pads
+    // to four rows, and one decoded token wider than a workgroup.
+    for (tokens, channels, has_past) in [(5usize, 37usize, 0u32), (5, 37, 1), (2, 37, 0), (1, 150, 1)] {
+        let input = framed(tokens * channels, guard, half);
+        let weight = framed(channels * 4, 9.5f32, |i| (i * 7 % 23) as f32 * 0.0625 - 0.6875);
+        let past = framed(channels * 4, guard, |i| half(i + 5));
+        let output = vec![guard; ORIGIN + tokens * channels + ORIGIN];
+        let next = vec![guard; ORIGIN + channels * 4 + ORIGIN];
+        let args = |input: *const BF16, weight: *const f32, past: *const BF16, output: *mut BF16, next: *mut BF16| {
+            DeltaConv4Args {
+                input: Global::new(input),
+                weight: Global::new(weight),
+                past: Global::new(past),
+                output: Global::new_mut(output),
+                next: Global::new_mut(next),
+                tokens: tokens as u32,
+                channels: channels as u32,
+                has_past,
+            }
+        };
+        let (mut host_output, mut host_next) = (output.clone(), next.clone());
+        // SAFETY: initialized token-major input, channel-major weights and
+        // history, and two disjoint outputs of the contract's extents.
+        unsafe {
+            clumsy_delta_conv4_bf16(args(
+                input.as_ptr().add(ORIGIN),
+                weight.as_ptr().add(ORIGIN),
+                past.as_ptr().add(ORIGIN),
+                host_output.as_mut_ptr().add(ORIGIN),
+                host_next.as_mut_ptr().add(ORIGIN),
+            ));
+        }
+        let packet = args(
+            at(ORIGIN * 2),
+            at(ORIGIN * 4),
+            at(ORIGIN * 2),
+            at_mut(ORIGIN * 2),
+            at_mut(ORIGIN * 2),
+        );
+        for shader in &shaders {
+            assert_eq!(shader.workgroup_x, 128);
+            for groups in group_counts {
+                let result = gpu.dispatch_packet_outputs(
+                    shader,
+                    &packet,
+                    &[
+                        &halves(&input),
+                        &floats(&weight),
+                        &halves(&past),
+                        &halves(&output),
+                        &halves(&next),
+                    ],
+                    &[3, 4],
+                    groups,
+                );
+                let case = format!("tokens={tokens}, channels={channels}, has_past={has_past}, groups={groups}");
+                assert_eq!(result[0], halves(&host_output), "convolution output: {case}");
+                assert_eq!(result[1], halves(&host_next), "next history: {case}");
+            }
+        }
+    }
+
+    // The gates and the QKV split evaluate the device's exponential, which need
+    // not round like the host's. A few F32 ULPs move a BF16 result by one code
+    // at most, so these gate on that distance and print what they measured.
+    let shaders = arithmetic_records(&gpu, &info, "clumsy_delta_gates_bf16");
+    let (mut decay_ulps, mut update_codes) = (0, 0);
+    for (tokens, heads) in [(7usize, 23usize), (1, 150)] {
+        let len = tokens * heads;
+        // Every eleventh projection takes the linear branch above 20.
+        let a = framed(len, guard, |i| if i % 11 == 10 { BF16::from_f32(24.) } else { half(i) });
+        let b = framed(len, guard, |i| half(i + 3));
+        let bias = framed(heads, 9.5f32, |i| (i % 5) as f32 * 0.3 - 0.6);
+        let rate = framed(heads, 9.5f32, |i| (i % 7) as f32 * 0.25 - 0.75);
+        let decay = vec![-77.5f32; ORIGIN + len + ORIGIN];
+        let update = vec![guard; ORIGIN + len + ORIGIN];
+        let args =
+            |a: *const BF16, b: *const BF16, bias: *const f32, rate: *const f32, g: *mut f32, beta: *mut BF16| {
+                DeltaGatesArgs {
+                    a: Global::new(a),
+                    b: Global::new(b),
+                    dt_bias: Global::new(bias),
+                    rate: Global::new(rate),
+                    g: Global::new_mut(g),
+                    beta: Global::new_mut(beta),
+                    tokens: tokens as u32,
+                    heads: heads as u32,
+                    sigmoid: Sigmoid::default(),
+                }
+            };
+        let (mut host_decay, mut host_update) = (decay.clone(), update.clone());
+        // SAFETY: initialized token-major projections, per-head bias and rate,
+        // and two disjoint outputs of the contract's extents.
+        unsafe {
+            clumsy_delta_gates_bf16(args(
+                a.as_ptr().add(ORIGIN),
+                b.as_ptr().add(ORIGIN),
+                bias.as_ptr().add(ORIGIN),
+                rate.as_ptr().add(ORIGIN),
+                host_decay.as_mut_ptr().add(ORIGIN),
+                host_update.as_mut_ptr().add(ORIGIN),
+            ));
+        }
+        let packet = args(
+            at(ORIGIN * 2),
+            at(ORIGIN * 2),
+            at(ORIGIN * 4),
+            at(ORIGIN * 4),
+            at_mut(ORIGIN * 4),
+            at_mut(ORIGIN * 2),
+        );
+        for shader in &shaders {
+            assert_eq!(shader.workgroup_x, 128);
+            for groups in group_counts {
+                let result = gpu.dispatch_packet_outputs(
+                    shader,
+                    &packet,
+                    &[
+                        &halves(&a),
+                        &halves(&b),
+                        &floats(&bias),
+                        &floats(&rate),
+                        &floats(&decay),
+                        &halves(&update),
+                    ],
+                    &[4, 5],
+                    groups,
+                );
+                check_floats(&result[0], &host_decay, ORIGIN..ORIGIN + len, 1e-5);
+                for (i, host) in host_decay[ORIGIN..ORIGIN + len].iter().enumerate() {
+                    let byte = (ORIGIN + i) * 4;
+                    let value = f32::from_le_bytes(result[0][byte..byte + 4].try_into().unwrap());
+                    decay_ulps = decay_ulps.max(super::ordered_f32(value).abs_diff(super::ordered_f32(*host)));
+                }
+                update_codes = update_codes.max(check_halves(
+                    &result[1],
+                    &host_update,
+                    ORIGIN..ORIGIN + len,
+                    1,
+                    &shader.name,
+                ));
+            }
+        }
+    }
+    eprintln!("SPIRV_DELTA_GATES decay_max_ulp={decay_ulps} update_max_codes={update_codes}");
+
+    let shaders = arithmetic_records(&gpu, &info, "clumsy_delta_silu_qkv_bf16");
+    let mut codes = 0;
+    // Two copies of three groups beside a narrow V slice, then a single group
+    // whose row is wider than a workgroup.
+    for (tokens, key_width, group_width, copies, value_width) in
+        [(3usize, 24usize, 8usize, 2usize, 17usize), (1, 8, 8, 1, 140)]
+    {
+        let width = 2 * key_width + value_width;
+        let input = framed(tokens * width, guard, half);
+        let expanded = vec![guard; ORIGIN + tokens * key_width * copies + ORIGIN];
+        let value = vec![guard; ORIGIN + tokens * value_width + ORIGIN];
+        let args = |input: *const BF16, query: *mut BF16, key: *mut BF16, value: *mut BF16| DeltaQkvArgs {
+            input: Global::new(input),
+            query: Global::new_mut(query),
+            key: Global::new_mut(key),
+            value: Global::new_mut(value),
+            tokens: tokens as u32,
+            key_width: key_width as u32,
+            width: width as u32,
+            group_width: group_width as u32,
+            copies: copies as u32,
+            silu: Silu::default(),
+        };
+        let (mut host_query, mut host_key, mut host_value) = (expanded.clone(), expanded.clone(), value.clone());
+        // SAFETY: initialized packed rows of two key slices and a nonempty V
+        // slice, a group width dividing the key width, and three disjoint
+        // outputs of the contract's extents.
+        unsafe {
+            clumsy_delta_silu_qkv_bf16(args(
+                input.as_ptr().add(ORIGIN),
+                host_query.as_mut_ptr().add(ORIGIN),
+                host_key.as_mut_ptr().add(ORIGIN),
+                host_value.as_mut_ptr().add(ORIGIN),
+            ));
+        }
+        let packet = args(
+            at(ORIGIN * 2),
+            at_mut(ORIGIN * 2),
+            at_mut(ORIGIN * 2),
+            at_mut(ORIGIN * 2),
+        );
+        for shader in &shaders {
+            assert_eq!(shader.workgroup_x, 128);
+            for groups in group_counts {
+                let result = gpu.dispatch_packet_outputs(
+                    shader,
+                    &packet,
+                    &[&halves(&input), &halves(&expanded), &halves(&expanded), &halves(&value)],
+                    &[1, 2, 3],
+                    groups,
+                );
+                for (actual, host) in result.iter().zip([&host_query, &host_key, &host_value]) {
+                    codes = codes.max(check_halves(actual, host, ORIGIN..host.len() - ORIGIN, 1, &shader.name));
+                }
+            }
+        }
+    }
+    eprintln!("SPIRV_DELTA_QKV max_codes={codes}");
+}
+
 #[test]
 #[ignore = "requires prebuilt indexing shaders and Vulkan"]
 fn indexing_uses_external_planes_and_preserves_packed_neighbors() {

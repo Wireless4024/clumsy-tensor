@@ -697,6 +697,7 @@ dependencies = [
  "clumsy-kernels-nn",
  "clumsy-kernels-reduce",
  "clumsy-kernels-ternary",
+ "clumsy-kernels-transformer",
  "clumsy-kernels-unary",
  "clumsy-runtime",
  "clumsy-rustflags",
