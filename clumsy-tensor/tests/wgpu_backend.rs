@@ -1900,6 +1900,9 @@ async fn wgpu_kernel_allocation_and_prepared_replay_retain_guards_and_queued_res
         assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::StorageBorrow));
         let error = output.to_device(&Device::Cpu).await.unwrap_err();
         assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::StorageBorrow));
+        let ids = Tensor::from_slice_on(&[0u32], &[1], &owner).await?;
+        let error = output.index_select(&ids, 0).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::StorageBorrow));
         #[cfg(feature = "fastrace")]
         let before = clumsy_kernels::profiling::discovery_counters();
         prepared.run()?;

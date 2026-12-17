@@ -4,8 +4,8 @@ use clumsy_nn::*;
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_embedding_uses_the_selected_owner() -> Result<()> {
-    clumsy_tensor::transfer::set_auto_transfer(false);
     let device = Device::from_env()?;
+    clumsy_tensor::transfer::set_auto_transfer(false);
     assert!(matches!(&device, Device::Dynamic(d) if d.erased().backend().name() == "wgpu"));
     let store = VarStore::for_training()?;
     store.insert_parameter(

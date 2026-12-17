@@ -489,8 +489,8 @@ async fn wgpu_indexing() -> Result<()> {
         Digest,
         Sha256,
     };
-    clumsy_tensor::transfer::set_auto_transfer(false);
     let owner = Device::from_env()?;
+    clumsy_tensor::transfer::set_auto_transfer(false);
     let Device::Dynamic(device) = &owner else {
         anyhow::bail!("select a WGPU device")
     };

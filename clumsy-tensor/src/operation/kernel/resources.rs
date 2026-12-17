@@ -189,7 +189,7 @@ pub(crate) fn offer_family<A, W>(
     }
     let extents = inputs
         .iter()
-        .map(|input| Ok(Extent::fresh(input.storage().num_bytes())))
+        .map(|input| input.storage().try_num_bytes().map(Extent::fresh))
         .chain(outputs.iter().map(|value| output_bytes(value).map(Extent::fresh)))
         .chain(scratch.iter().map(|bytes| Ok(Extent::fresh(*bytes))))
         .collect::<Result<Vec<_>>>()?;

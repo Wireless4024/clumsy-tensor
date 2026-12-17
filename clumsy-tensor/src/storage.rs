@@ -246,14 +246,17 @@ impl Storage {
         self.require_dense("dense storage read")?;
         self.read_encoded()
     }
-    // Representation-aware consumers and byte-preserving transfers only.
-    pub(crate) fn read_encoded(&self) -> Result<Ref<'_, Allocation>> {
-        let bytes = self
+    pub(crate) fn try_num_bytes(&self) -> Result<usize> {
+        Ok(self
             .allocation
             .try_borrow()
             .map_err(|_| TensorError::StorageBorrow)?
             .allocation()
-            .num_bytes();
+            .num_bytes())
+    }
+    // Representation-aware consumers and byte-preserving transfers only.
+    pub(crate) fn read_encoded(&self) -> Result<Ref<'_, Allocation>> {
+        let bytes = self.try_num_bytes()?;
         self.read_encoded_ranges(core::slice::from_ref(&(0..bytes)))
     }
     pub(crate) fn read_encoded_ranges(&self, ranges: &[core::ops::Range<usize>]) -> Result<Ref<'_, Allocation>> {
@@ -264,12 +267,7 @@ impl Storage {
             .map_err(|_| TensorError::StorageBorrow.into())
     }
     pub(crate) fn write(&self) -> Result<RefMut<'_, Allocation>> {
-        let bytes = self
-            .allocation
-            .try_borrow()
-            .map_err(|_| TensorError::StorageBorrow)?
-            .allocation()
-            .num_bytes();
+        let bytes = self.try_num_bytes()?;
         self.write_ranges(core::slice::from_ref(&(0..bytes)))
     }
     pub(crate) fn write_ranges(&self, ranges: &[core::ops::Range<usize>]) -> Result<RefMut<'_, Allocation>> {
