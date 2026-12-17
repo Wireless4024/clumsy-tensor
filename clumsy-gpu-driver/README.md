@@ -191,7 +191,7 @@ Select only the backends you need. `vendor-header` does not enable a backend or
 download anything. It requires libclang plus the selected SDK's complete include
 tree; hipBLASLt headers also require C++17 parsing. `LIBCLANG_PATH` can select
 libclang.
-The feature is forwarded by Tensor, kernels, NN, Transformer and tensor-benchmark.
+The feature is forwarded by Tensor, kernels, NN and Transformer.
 Cargo unifies it across the driver's consumers. It replaces the selected
 declarations at build time, rather than retrying a failed native call with a
 different ABI. Use a matching SDK/runtime combination; regenerating declarations

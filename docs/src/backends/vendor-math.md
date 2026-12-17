@@ -34,8 +34,8 @@ Native GELU/QuickGELU retain their existing logistic evaluation formulas; vendor
 selection alone is not a promise of ATen operation-sequence or bitwise parity.
 Enabling it on a host-only build does not require either GPU SDK. It is available
 on `clumsy-compute`, the ten built-in device-family packages, `clumsy-kernels`,
-`clumsy-tensor`, `clumsy-nn`, `clumsy-transformer`, `clumsy-inference`, and
-`clumsy-tensor-benchmark`. Selecting `cuda`, `hip` or both on the transformer
+`clumsy-tensor`, `clumsy-nn`, `clumsy-transformer` and `clumsy-inference`.
+Selecting `cuda`, `hip` or both on the transformer
 or inference crate does not enable vendor math.
 
 ## CUDA

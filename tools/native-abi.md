@@ -14,8 +14,8 @@ cache.
 `vendor-header` replaces these declarations with bindings generated from the
 installed SDK. Normal builds with that feature do not compile the selected
 tables. The maintainer conformance test deliberately compiles both sets to
-compare them. The feature is forwarded by Tensor, kernels, NN, Transformer and
-tensor-benchmark, without selecting a backend or downloading a dependency.
+compare them. The feature is forwarded by Tensor, kernels, NN and Transformer, without
+selecting a backend or downloading a dependency.
 
 This is a build-time ABI choice. There is no automatic retry after an invalid
 native call. A matching header tree can address declaration differences; it

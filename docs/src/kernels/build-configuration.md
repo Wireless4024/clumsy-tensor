@@ -260,7 +260,7 @@ Use `--no-default-features` with a real operation/dtype selection to reduce
 native build scope:
 
 ```sh
-cargo build --locked -p clumsy-tensor-benchmark --no-default-features \
+cargo build --locked -p clumsy-tensor --no-default-features \
   --features cuda,clumsy-kernels/kernel-udiv,clumsy-kernels/dtype-f64
 ```
 

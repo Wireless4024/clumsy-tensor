@@ -31,7 +31,6 @@ cargo build -p clumsy-tensor --features hipblaslt
 cargo build -p clumsy-tensor --features cublaslt,hipblaslt
 ```
 
-Both features are also forwarded by `clumsy-tensor-benchmark`.
 The setting is compile-time, not a runtime environment switch after compilation.
 The existing configuration file and `CLUMSY_CONFIG_SET` mechanisms both apply.
 

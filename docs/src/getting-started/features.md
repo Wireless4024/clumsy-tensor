@@ -141,7 +141,7 @@ feature disabled throughout the graph for normal CPU performance benchmarks.
 | `vendor-header` | Generate bindings from installed SDK headers with bindgen/libclang, replacing the selected CUDA, HIP and hipBLASLt declarations. Does not enable a backend. |
 
 `vendor-header` is build-wide for the driver and is forwarded through Tensor,
-kernels, NN, Transformer and tensor-benchmark. See
+kernels, NN and Transformer. See
 [native setup](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-gpu-driver/README.md#native-setup) for ABI baselines,
 fallback limits and installation links.
 

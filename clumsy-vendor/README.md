@@ -5,7 +5,7 @@ libraries, tools and notices retain their original licenses and EULAs. They are
 stored in the build cache, not included in Clumsy's source distribution.
 
 `vendor-library` is an optional build dependency of `clumsy-gpu-driver`, forwarded
-by Tensor, kernels, NN, Transformer and tensor-benchmark. It does not select a
+by Tensor, kernels, NN and Transformer. It does not select a
 backend. `vendor-header` independently chooses generated bindings; using both
 features generates bindings from the acquired headers. The selected ABI remains
 the default for CUDA, HIP and hipBLASLt. cuBLASLt bindings are always generated,

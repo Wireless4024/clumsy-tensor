@@ -993,22 +993,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clumsy-tensor-benchmark"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "clumsy-compute",
- "clumsy-kernels",
- "clumsy-runtime",
- "clumsy-simd",
- "clumsy-tensor",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
 name = "clumsy-transformer"
 version = "0.1.0"
 dependencies = [

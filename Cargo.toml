@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "./clumsy-tensor",
-    "./clumsy-tensor-benchmark",
     "./clumsy-nn",
     "./clumsy-data-loader",
     "./clumsy-gymnasium",
@@ -44,7 +43,6 @@ members = [
 # A bare Cargo command at the workspace root must not build the release-only xtask.
 default-members = [
     "./clumsy-tensor",
-    "./clumsy-tensor-benchmark",
     "./clumsy-nn",
     "./clumsy-data-loader",
     "./clumsy-gymnasium",

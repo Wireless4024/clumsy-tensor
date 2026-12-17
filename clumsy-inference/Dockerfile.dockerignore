@@ -26,7 +26,6 @@
 !clumsy-rustflags/
 !clumsy-simd/
 !clumsy-tensor/
-!clumsy-tensor-benchmark/
 !clumsy-transformer/
 !clumsy-vendor/
 !clumsy-wgpu-backend/

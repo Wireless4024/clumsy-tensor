@@ -37,8 +37,7 @@ ones included.
 | `clumsy-gymnasium`, `clumsy-reinforcement-learning` | Smoke test | Environments, policies and trainers small enough to learn from. Reinforcement learning may grow later, toward language models for one. |
 | `clumsy-misc` | Smoke test | Non-tensor work on the same device runtime, such as Zstandard compression. |
 
-`xtask`, `tools/` and `clumsy-tensor-benchmark` are development tooling and
-examples. They carry no label.
+`xtask` and `tools/` are development tooling and examples. They carry no label.
 
 A prototype is not a polite word for broken. Several of those crates are
 usable today, and the book documents the workloads that were checked. The

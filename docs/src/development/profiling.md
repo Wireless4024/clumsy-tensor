@@ -173,8 +173,8 @@ or a measurement of NVTX overhead. See NVIDIA's
 First verify that the diagnostic image has the same executable code as the
 optimized image under investigation. Source information is not proof of equivalent
 code: see the [debug-label pitfall](cuda-debugging.md#4-verify-the-generated-information).
-Freeze the runner and device images before rebuilding; verify the loaded cubin
-identity in the run manifest. Reuse unchanged support-family images rather than
+Freeze the runner and device images before rebuilding, and verify the identity
+of the cubin the run loads. Reuse unchanged support-family images rather than
 rebuilding the whole catalogue.
 
 Match the effective input and output pointer alignment as well as shape and
@@ -187,26 +187,24 @@ byte offsets. When investigating alignment sensitivity, move only the output
 origin within one backing allocation and interleave the measurements; changing
 allocations can also change cache behavior.
 
-Use the [native LibTorch collector](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/libtorch-kernel-baseline.md)
-for actual ATen calls on the suite's saved input bytes. Its binary and bridge must
-belong to the intended build; a default bridge path can still contain an older
-build. Check the recorded tool, bridge, native-library and reference identities.
+Take the reference from actual ATen calls on the same input bytes, made by a
+program you can run under the profiler: for example a PyTorch script that loads
+the saved inputs. Record the PyTorch build and the native libraries it loads.
 For value-only max the reference is `at::amax_out`, not pair-valued `at::max`.
 
-This focused Bash recipe captures F32 max at 4,096 elements. Set `CLUMSY` to the
-qualified benchmark executable, `IMAGES` to its supplied image directory (including
-support families), `ATEN` to the matching native collector, and
-`LIBTORCH_BASELINE_LIBRARY` to that collector's bridge. Reserve the GPU externally
-and select its UUID with `CUDA_VISIBLE_DEVICES`; run the captures serially. All
-paths below are generated outputs, not files shipped in the repository.
+The repository ships no runner for either side. This focused Bash recipe
+captures F32 max at 4,096 elements with two commands of your own: set the
+`CLUMSY` array to a command that launches the Clumsy kernel on the saved inputs,
+such as a test binary or an example, and the `ATEN` array to the command that
+makes the matching ATen call. Reserve the GPU externally and select its UUID
+with `CUDA_VISIBLE_DEVICES`; run the captures serially. All paths below are
+generated outputs, not files shipped in the repository.
 
 ```sh
-: "${CLUMSY:?set the qualified Clumsy benchmark executable}"
-: "${IMAGES:?set the matching supplied kernel-image directory}"
-: "${ATEN:?set the native LibTorch collector executable}"
-: "${LIBTORCH_BASELINE_LIBRARY:?set the matching native bridge}"
+: "${CLUMSY[0]:?set the command that launches the Clumsy kernel}"
+: "${ATEN[0]:?set the command that makes the matching ATen call}"
 : "${CUDA_VISIBLE_DEVICES:?select the reserved GPU}"
-export LIBTORCH_BASELINE_LIBRARY CUDA_VISIBLE_DEVICES
+export CUDA_VISIBLE_DEVICES
 R=target/profiling/extrema-max-001 # Choose a new directory for each experiment.
 mkdir -p "$(dirname "$R")"
 mkdir "$R"
@@ -218,13 +216,10 @@ common=(--config-file off --target-processes all --replay-mode kernel
 ncu "${common[@]}" --kernel-name-base function \
     --kernel-name clumsy_extreme_max_v1_f32 --launch-count 1 \
     --import-source yes --export "$R/clumsy" \
-    "$CLUMSY" run --backend cuda --kernel-images "$IMAGES" \
-    --mode correctness --operations max --sizes 4096 --dtypes f32 \
-    --layouts contiguous --seed 44 --export-assets --output "$R/clumsy-correctness"
+    "${CLUMSY[@]}"
 ncu "${common[@]}" --kernel-name-base function \
     --kernel-name 'regex:.*reduce_kernel.*' --launch-count 3 --export "$R/aten" \
-    "$ATEN" collect "$R/clumsy-correctness" --backend cuda \
-    --mode correctness --output "$R/aten-correctness"
+    "${ATEN[@]}"
 for side in clumsy aten; do
     ncu --import "$R/$side.ncu-rep" --page raw --csv > "$R/$side.csv"
     ncu --import "$R/$side.ncu-rep" --page source --print-source sass \
@@ -234,11 +229,10 @@ ncu --import "$R/clumsy.ncu-rep" --page source --print-source cuda,sass \
     --metrics inst_executed,thread_inst_executed_true --csv > "$R/clumsy-source.csv"
 ```
 
-The suite emits full, axis-0 and axis-1 reductions. The ATen collector groups
-workloads, so its first launch need not be the full reduction. Match the saved
-workload, source comparisons and launch geometry, not report order or a similar
-kernel name. Require every native
-`source_comparisons[].passed` and the unchanged numerical criterion; a Clumsy
+A reference program can launch several kernels before the one under study, so
+its first launch need not be the reduction you want. Match the workload and
+launch geometry, not report order or a similar kernel name. Establish numerical
+parity with the reference separately, under the unchanged criterion; a Clumsy
 finite-output check alone is not reference parity.
 
 Compare executed instruction mix, memory requests/sectors, spills, registers,
@@ -317,7 +311,7 @@ modification (one explicit F32 instantiation instead of the host dtype dispatche
 beside the fixture. Keep the copied license with it. Inspect the actual entry set:
 the tested headers also instantiate CUB's unrelated `EmptyKernel`; that is not a
 second extrema specialization. Do not reconstruct private kernel arguments to
-turn this compile-only fixture into a substitute for the actual ATen benchmark.
+turn this compile-only fixture into a substitute for an actual ATen run.
 
 Compare the actual compiler/toolkit versions and PTX targets on both sides.
 A locally rebuilt ATen fixture explains compiler stages; it does not reproduce
