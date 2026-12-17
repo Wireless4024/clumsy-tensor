@@ -156,7 +156,7 @@ matching indexing images on native devices. See [value gradients](../tensors/ind
 | --- | --- | --- |
 | Dense | F16, BF16, F8E4M3FN, F8E5M2, F32, F64 | CPU, CUDA, HIP |
 | Decimal | DECIMAL128, DECIMAL512 | CPU |
-| WGPU | F32 or BF16, including [products with decoded weights](#matmul-routes) | WGPU |
+| WGPU | F32, BF16, F16, F8E4M3FN, F8E5M2. See [products with decoded weights](#matmul-routes) for the separate activation limits. | WGPU |
 
 ### Convolution family
 
@@ -433,7 +433,7 @@ caught by the aliased-mutation guard.
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | No |
 | F16 and FP8 unary | Yes, with F32 cotangents | No. The entries are forward only | No |
 | Decimals | Yes | No | No |
-| Tracked `matmul` | Yes | Yes | [Dense F32 and BF16 with F32 or BF16 gradients](#matmul-routes) |
+| Tracked `matmul` | Yes | Yes | [Dense products with F32 or BF16 gradients](#matmul-routes) |
 | Convolution, pooling, resize, columns | R, and BF16 convolution | The same | No |
 
 BF16 unary first-order rules use direct destinations for BF16 and F32 cotangents
@@ -515,20 +515,20 @@ and labels U8, U16, U24, U32 or I64. The label type's maximum value means
 
 | Call | Element types | CPU | CUDA | HIP | WGPU |
 | --- | --- | --- | --- | --- | --- |
-| `matmul` | F32, F64. F16, BF16, F8E4M3FN and F8E5M2 through the default GEMM policy | Yes | Yes | Yes | F32, BF16 |
+| `matmul` | F32, F64. F16, BF16, F8E4M3FN and F8E5M2 through the default GEMM policy | Yes | Yes | Yes | F32, BF16, F16, F8E4M3FN, F8E5M2 |
 | `matmul` | DECIMAL128, DECIMAL512 | Yes | No | No | No |
-| `matmul_with` | F32 as F32 or TF32. F64. F16 accumulating in F32 or F16. BF16 accumulating in F32. FP8 accumulating in F32 or F16 | Yes | Yes. TF32 matrix instructions need `sm_80` or newer | Yes | F32, BF16; TF32 permission keeps full F32 |
+| `matmul_with` | F32 as F32 or TF32. F64. F16 accumulating in F32 or F16. BF16 accumulating in F32. FP8 accumulating in F32 or F16 | Yes | Yes. TF32 matrix instructions need `sm_80` or newer | Yes | Same inputs as `matmul` with F32 accumulation only; TF32 permission keeps full F32 |
 | `matmul_bias` | BF16 | Yes | Yes | Yes | No |
 | `matmul_fp8` | F32, F16 or BF16 activations on scaled FP8 weights | Yes | Yes | Yes | No |
-| `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML or scaled FP8 decoded to F32, BF16 or F16, except a matching pair of F16 operands |
+| `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML or scaled FP8 decoded to F32, BF16 or F16 |
 | `solve_lower_unit` | F32 | Yes | Yes | Yes | No |
 
-WGPU records dense F32 and BF16 products when the required casts, transposed
+WGPU records dense products when the required casts, transposed
 products and batch reductions fit the device. Gradients default to F32.
 An explicit BF16 gradient rounds **after** the F32 product and batch reduction.
 Only a BF16 product whose tracked inputs all request BF16 takes a BF16 seed.
 Ordinary F32 `matmul` with F32 gradients supports retained derivatives;
-BF16 operands or gradients and TF32 permission are first-order only.
+F16, BF16 or FP8 operands, BF16 gradients and TF32 permission are first-order only.
 
 Encoded products are forward only on WGPU. Mixed activation and reconstruction types
 widen to F32 and the result converts back to the activation type. Allow for

@@ -8,6 +8,9 @@ use crate::{
     BF16,
     DType,
     DynLayout,
+    F8E4M3FN,
+    F8E5M2,
+    F16,
     Gemm,
     GemmMode,
     Result,
@@ -713,6 +716,9 @@ const NN: clumsy_kernels::Module = clumsy_kernels::Module::registered("nn");
 type InlineEntry<T> = clumsy_compute::TypedKernel<InlineMatmulArgs<T>>;
 enum FamilyMatmul {
     BF16(InlineEntry<BF16>),
+    F8E4M3FN(InlineEntry<F8E4M3FN>),
+    F8E5M2(InlineEntry<F8E5M2>),
+    F16(InlineEntry<F16>),
     F32(InlineEntry<f32>),
 }
 
@@ -744,10 +750,14 @@ fn inline_matmul(
         }
         Ok(T::INLINE)
     }
-    match policy.mode(dtype) {
-        // TF32 is permission, not a requirement. The shader keeps full F32.
-        Some(GemmMode::F32 | GemmMode::Tf32) => entry(device, prepared, tracked).map(FamilyMatmul::F32),
-        Some(GemmMode::BF16F32) => entry(device, prepared, tracked).map(FamilyMatmul::BF16),
+    // TF32 is permission, not a requirement. An F16 accumulator, on the
+    // other hand, cannot be replaced by one of these F32 entries.
+    match (policy.mode(dtype), dtype) {
+        (Some(GemmMode::F32 | GemmMode::Tf32), _) => entry(device, prepared, tracked).map(FamilyMatmul::F32),
+        (Some(GemmMode::BF16F32), _) => entry(device, prepared, tracked).map(FamilyMatmul::BF16),
+        (Some(GemmMode::F16F32), _) => entry(device, prepared, tracked).map(FamilyMatmul::F16),
+        (Some(GemmMode::FP8F32), DType::F8E4M3FN) => entry(device, prepared, tracked).map(FamilyMatmul::F8E4M3FN),
+        (Some(GemmMode::FP8F32), DType::F8E5M2) => entry(device, prepared, tracked).map(FamilyMatmul::F8E5M2),
         _ => Err(unsupported(device, NO_FAMILY_MATMUL)),
     }
 }
@@ -773,8 +783,7 @@ fn family_matmul(
 
 /// The refusal of a product that neither the provider nor the family entry
 /// computes.
-const NO_FAMILY_MATMUL: &str = "matrix product outside the dense F32 or BF16 inline packet's dtype, extent, stride \
-                                or batch limits";
+const NO_FAMILY_MATMUL: &str = "matrix product outside the inline packet's precision, extent, stride or batch limits";
 
 /// Whether this device multiplies dense operands of `dtype` in these layouts,
 /// the left one from `origin`, asked before either operand exists there:
@@ -977,6 +986,9 @@ pub(crate) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul
         return match family_matmul(device, lhs, rhs, prepared, policy)? {
             FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
             FamilyMatmul::BF16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+            FamilyMatmul::F16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+            FamilyMatmul::F8E4M3FN(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+            FamilyMatmul::F8E5M2(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
         };
     }
     let left = lhs.storage().read_encoded()?;

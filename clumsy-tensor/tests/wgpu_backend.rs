@@ -3222,6 +3222,7 @@ async fn wgpu_f32_products_decode_scaled_weights_at_the_requested_precision() ->
     for (activation, reconstruction) in [
         (DType::F32, DType::F32),
         (DType::F32, DType::F16),
+        (DType::F16, DType::F16),
         (DType::F16, DType::BF16),
         (DType::BF16, DType::F32),
     ] {
@@ -3250,7 +3251,37 @@ async fn wgpu_f32_products_decode_scaled_weights_at_the_requested_precision() ->
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
-async fn wgpu_bf16_matmul_backward_reduces_before_rounding() -> Result<()> {
+async fn wgpu_narrow_matmul_preserves_the_requested_accumulator() -> Result<()> {
+    use clumsy_tensor::Gemm;
+
+    let owner = device()?;
+    log_shaders(&owner, &["nn"]);
+    // The middle term in 2048 + 1 - 2048 disappears in an F16 accumulator.
+    // Cross both tile edges and leave the last storage word partly filled.
+    let left = Tensor::from_slice(&[64f32, 1., 64.].repeat(65), &[65, 3])?;
+    let right = Tensor::from_slice(&[32f32, 1., -32.].repeat(131), &[131, 3])?;
+    for dtype in [DType::F16, DType::F8E4M3FN, DType::F8E5M2] {
+        let lhs = left.to_dtype(dtype).await?.to_device(&owner).await?;
+        let rhs = right.to_dtype(dtype).await?.to_device(&owner).await?.transpose(0, 1)?;
+        let product = lhs.matmul_with(&rhs, Gemm::default()).await?;
+        assert!(product.device().same_device(&owner.as_ref()));
+        assert_eq!(product.shape(), [65, 131]);
+        assert_eq!(product.dtype(), dtype);
+        let host = product.to_device(&Device::Cpu).await?.to_dtype(DType::F32).await?;
+        assert!(host.as_slice::<f32>()?.iter().all(|&v| v == 1.), "{dtype:?}");
+        let half = Gemm {
+            reduced_accumulator_precision: true,
+            ..Gemm::default()
+        };
+        let error = lhs.matmul_with(&rhs, half).await.unwrap_err();
+        assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_narrow_matmul_backward_reduces_before_rounding() -> Result<()> {
     use DType::{
         BF16 as Narrow,
         F32,
@@ -3261,21 +3292,37 @@ async fn wgpu_bf16_matmul_backward_reduces_before_rounding() -> Result<()> {
     log_shaders(&owner, &["nn", "data", "reduce"]);
     // Each input broadcasts one axis. The left cast must pack pitched
     // rows, while the right cast reads directly from a nonzero offset.
-    let x = Tensor::from_slice_on(&[99., 1., 2., 99., -1., 4.].map(BF16::from_f32), &[6], &owner)
-        .await?
-        .view(DynLayout::strided(&[2, 1, 1, 2], &[3, 2, 2, 1])?, 1)?;
-    let w = Tensor::from_slice_on(&[99., 5., 6., 7., 8.].map(BF16::from_f32), &[5], &owner)
-        .await?
-        .view(DynLayout::contiguous(&[1, 2, 2, 1])?, 1)?;
+    let x = Tensor::from_slice(&[99f32, 1., 2., 99., -1., 4.], &[6])?;
+    let w = Tensor::from_slice(&[99f32, 5., 6., 7., 8.], &[5])?;
+    let expected = Tensor::from_slice(&[17f32, 23., 19., 25.], &[2, 2, 1, 1])?;
     for (primal, dx, dw, dy) in [
         (Narrow, F32, F32, F32),
         (Narrow, F32, Narrow, F32),
         (Narrow, Narrow, Narrow, Narrow),
         (F32, Narrow, Narrow, F32),
+        (DType::F16, Narrow, Narrow, F32),
+        (DType::F8E4M3FN, F32, Narrow, F32),
+        (DType::F8E5M2, F32, F32, F32),
     ] {
-        let x = x.to_dtype(primal).await?.with_grad_dtype(dx)?;
-        let w = w.to_dtype(primal).await?.with_grad_dtype(dw)?;
+        let x = x
+            .to_dtype(primal)
+            .await?
+            .to_device(&owner)
+            .await?
+            .view(DynLayout::strided(&[2, 1, 1, 2], &[3, 2, 2, 1])?, 1)?
+            .with_grad_dtype(dx)?;
+        let w = w
+            .to_dtype(primal)
+            .await?
+            .to_device(&owner)
+            .await?
+            .view(DynLayout::contiguous(&[1, 2, 2, 1])?, 1)?
+            .with_grad_dtype(dw)?;
         let y = x.matmul(&w).await?;
+        assert_eq!(
+            y.to_le_bytes().await?,
+            expected.to_dtype(primal).await?.to_le_bytes().await?
+        );
         assert_eq!(y.gradient_spec().unwrap().dtype(), dy);
         // The first dW value is 1 + 2^-8 minus 1. Narrowing each batch
         // separately would erase the residual even with an F32 seed.

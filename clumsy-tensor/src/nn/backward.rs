@@ -306,16 +306,23 @@ pub(crate) fn matmul_gradients_offered(
                 "matrix product with a gradient outside F32 or BF16",
             ));
         }
-        // `transpose_as` widens a saved BF16 view in logical order first.
+        // `transpose_as` widens a saved narrow view in logical order first.
         // Its transpose therefore has dense-source strides, not the view's.
         let dense;
-        let mut saved = if other.dtype() == DType::BF16 {
+        let mut saved = if other.dtype() == DType::F32 {
+            dynamic::tensor_spec(other)
+        } else {
+            let widen = match other.dtype() {
+                DType::BF16 => contiguous_cast_offered::<BF16, f32>,
+                DType::F16 => contiguous_cast_offered::<crate::F16, f32>,
+                DType::F8E4M3FN => contiguous_cast_offered::<crate::F8E4M3FN, f32>,
+                DType::F8E5M2 => contiguous_cast_offered::<crate::F8E5M2, f32>,
+                _ => return Err(dynamic::unsupported(device, "matmul saved operand cast")),
+            };
             let origin = crate::data::packing_offered(device, other)?;
-            contiguous_cast_offered::<BF16, f32>(device, origin, other.numel())?;
+            widen(device, origin, other.numel())?;
             dense = crate::DynLayout::contiguous(other.layout())?;
             dynamic::output_spec(DType::F32, &dense)
-        } else {
-            dynamic::tensor_spec(other)
         };
         let transposed = saved.layout.permute(&transpose_axes(other.rank()))?;
         saved.layout = &transposed;

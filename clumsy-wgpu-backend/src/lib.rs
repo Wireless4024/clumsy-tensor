@@ -45,7 +45,7 @@ pub fn data_module() -> Module {
 pub fn ggml_module() -> Module {
     Module::registered("ggml")
 }
-/// The nn family, including dense F32 and BF16 products accumulated in F32.
+/// The nn family, including dense F32, BF16, F16 and FP8 products accumulated in F32.
 pub fn nn_module() -> Module {
     Module::registered("nn")
 }

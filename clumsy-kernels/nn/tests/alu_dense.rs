@@ -205,6 +205,9 @@ fn inline<T>(m: u32, n: u32, k: u32, lhs: [u32; 2], rhs: [u32; 2]) -> InlineMatm
 fn inline_packet_runs_the_tile_or_the_reference_worker() {
     check_inline::<BF16>();
     check_inline::<f32>();
+    check_inline::<F16>();
+    check_inline::<F8E4M3FN>();
+    check_inline::<F8E5M2>();
 }
 
 fn check_inline<T: InlineMatmulKernel + CastImpl<f32>>()

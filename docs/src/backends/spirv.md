@@ -842,11 +842,11 @@ lane-local callbacks are written as for the other devices. The example's
 `clumsy_spirv_workgroup_workers_u32` entry runs both types with each power of
 two from 1 to 64 workers in a workgroup of 64.
 
-The nn family's `clumsy_matmul_bf16_f32_inline` and `clumsy_matmul_f32_f32_inline`
-accumulate BF16 and F32 matrix products in F32 with the
+The nn family's `clumsy_matmul_<type>_f32_inline` entries for `f32`, `bf16`,
+`f16`, `f8e4m3fn` and `f8e5m2` accumulate matrix products in F32 with the
 [dense GEMM](../kernels/alu-gemm.md)'s staged tile. A workgroup of 256
 workers owns one 64 by 128 tile of the output, stages 16 terms of the
-contraction at a time in 6,400 bytes (BF16) or 12,544 bytes (F32) of
+contraction at a time in 3,328 bytes (FP8), 6,400 bytes (F16 or BF16) or 12,544 bytes (F32) of
 workgroup memory and keeps its sums
 in F32 until the store. The native entries size that scratch at launch; a
 shader declares it with `shared_memory!`, since its workgroup storage is

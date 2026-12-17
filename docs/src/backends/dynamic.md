@@ -302,7 +302,7 @@ operations, fills and copies, and a binary operation the provider does not
 declare, run through their family's kernel entries where
 the provider's module publishes them. The same applies to the
 [supported reductions and normalization](../features/clumsy-tensor.md#reductions-and-normalization)
-and [dense F32 and BF16 matrix products](../features/clumsy-tensor.md#matmul-routes),
+and [dense matrix products](../features/clumsy-tensor.md#matmul-routes),
 including products of decoded weights. A compiled shader alone does not
 admit a Tensor operation.
 What a provider declines is the CPU's

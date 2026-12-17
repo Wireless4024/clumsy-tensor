@@ -377,6 +377,12 @@ macro_rules! inline_entry {
 inline_entry!(clumsy_matmul_bf16_f32_inline, BF16);
 #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
 inline_entry!(clumsy_matmul_f32_f32_inline, f32);
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+inline_entry!(clumsy_matmul_f16_f32_inline, F16);
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+inline_entry!(clumsy_matmul_f8e4m3fn_f32_inline, F8E4M3FN);
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+inline_entry!(clumsy_matmul_f8e5m2_f32_inline, F8E5M2);
 entry!(clumsy_matmul_f64_f64,f64,Widen<f64,f64>, transposed);
 entry!(clumsy_matmul_f32_f32,f32,Widen<f32,f32>);
 entry!(clumsy_matmul_bf16_f32,BF16,Widen<BF16,f32>);
