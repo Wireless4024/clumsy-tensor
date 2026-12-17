@@ -1,11 +1,15 @@
 # ![Clumsy's Tensor](docs/assets/clumsys-tensor-banner.svg)
 
-## The last tensor library you'll ever want.
+**A tensor library in Rust: one kernel source, one process and one driving
+thread across CPU, CUDA and HIP, plus a prototype SPIR-V path. Autodiff,
+quantized weights and inference are built on it.**
 
-Not because it already does everything. Because when it doesn't, you change it:
-the kernel, the numerical policy, the derivative rule, the model, all in one
-nightly-Rust repository you can read end to end. Clumsy wrote it. The tests check
-it. From here on, it's yours.
+## Yours all the way down.
+
+It does not do everything, and it does not have to. When it falls short, you
+change it: the kernel, the numerical policy, the derivative rule, the model, all
+in one nightly-Rust repository you can read end to end. Clumsy wrote it. The
+tests check it. From here on, it's yours.
 
 The goal is the common 80% out of the box and the remaining 20% yours to build.
 Whether you're adding an operation, a kernel, a derivative rule or a model, you
@@ -27,12 +31,17 @@ Help us learn, build, and make that promise real.
 
 - **Use it at the layer you need.** Work with tensors, train a model, serve a
   supported transformer, or change the kernel and its derivative rule.
+- **Mix devices in one process.** CPU, CUDA and HIP run the same kernel source.
+  One model can keep its
+  [parameters on different devices](docs/src/runtime/transfers.md#complete-mixed-owner-training-example)
+  or [spread its weights across their memory budgets](docs/src/models/placement.md).
 - **Explore the math.** Forward, reverse and Taylor-mode autodiff, quantized
   weights and extended-precision arithmetic share the same tensor stack.
-- **Develop in a local devcontainer.** [Clone locally](#develop-in-a-local-devcontainer)
-  for regular builds and example runs, then start with the small CPU fixture below.
-  It needs no model download or GPU. Small [Codespaces](#try-in-github-codespaces)
-  are convenient for reading code, editing and lightweight checks.
+- **Start small, on CPU.** The [first example](#run-a-small-cpu-example) needs no
+  model download and no GPU. Build in a
+  [local devcontainer](#develop-in-a-local-devcontainer); a small
+  [Codespace](#try-in-github-codespaces) suits reading code, editing and
+  lightweight checks.
 - **Expect an alpha, nightly-Rust workspace.** APIs may change before 1.0, and
   [dependency use may not work out of the box yet](STATUS.md#ground-rules). CUDA is the main
   optimization target; HIP has less tuning, and CPU is an unoptimized correctness
