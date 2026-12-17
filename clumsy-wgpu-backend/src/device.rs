@@ -519,10 +519,7 @@ impl Device {
         let internal = internal.pop();
         let allocation = allocation.pop();
         let errors = [validation.await, internal.await, allocation.await];
-        if let Some(error) = errors.into_iter().flatten().next() {
-            return Err(error.into());
-        }
-        self.check_error()?;
+        check_scopes(self.check_error(), errors)?;
         Ok(value)
     }
 
@@ -591,6 +588,19 @@ impl Device {
     }
 }
 
+/// An unhealthy device or a bad descriptor wins over a simultaneous OOM.
+/// Only the scoped WGPU shortage preserves a usable execution owner.
+fn check_scopes(health: Result<()>, errors: [Option<wgpu::Error>; 3]) -> Result<()> {
+    health?;
+    match errors.into_iter().flatten().next() {
+        Some(error @ wgpu::Error::OutOfMemory { .. }) => {
+            Err(error).context(clumsy_kernels::backend::AllocationPressure { backend: crate::KEY })
+        }
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,6 +639,34 @@ mod tests {
     const ORDER_CHECK_OPERATIONS: u32 = 0b1_1001;
     /// The `SignedZeroInfNanPreserve` execution mode for 32-bit floats.
     const NAN_PRESERVED_F32: [u32; 2] = [4461, 32];
+
+    #[test]
+    fn only_isolated_scoped_oom_is_recoverable() {
+        use clumsy_kernels::backend::AllocationPressure;
+        let oom = || {
+            Some(wgpu::Error::OutOfMemory {
+                source: "allocation".into(),
+            })
+        };
+        let error = check_scopes(Ok(()), [None, None, oom()]).unwrap_err();
+        assert_eq!(error.downcast_ref::<AllocationPressure>().unwrap().backend, KEY);
+        assert!(error.is::<wgpu::Error>());
+        let invalid = wgpu::Error::Validation {
+            source: "validation".into(),
+            description: "out of memory".into(),
+        };
+        let internal = wgpu::Error::Internal {
+            source: "internal".into(),
+            description: "out of memory".into(),
+        };
+        for result in [
+            check_scopes(Ok(()), [Some(invalid), None, oom()]),
+            check_scopes(Ok(()), [None, Some(internal), oom()]),
+            check_scopes(Err(anyhow::anyhow!("device lost")), [None, None, oom()]),
+        ] {
+            assert!(!result.unwrap_err().is::<AllocationPressure>());
+        }
+    }
 
     #[test]
     fn workgroup_storage_follows_the_adapter() {

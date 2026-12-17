@@ -5,6 +5,10 @@ selection adjoints and the built-in dense and packed GEMM routes. Native
 selection requires a compatible loaded image and a launch that fits the
 device's reported resources.
 
+The `backend` SDK supports optional [memory domains, capacity snapshots
+and recoverable allocation errors](../backends/dynamic.md#capacity-and-allocation-errors).
+WGPU reports a domain when PCI information is available, but not free bytes.
+
 ## Author build commands
 
 The installable `clumsy-kernels-artifact` command compiles CUDA cubins and AMDGPU

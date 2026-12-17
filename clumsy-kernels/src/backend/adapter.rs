@@ -181,6 +181,19 @@ impl<B: Backend> ErasedDevice for Adapter<B> {
     fn backend(&self) -> BackendKey {
         B::KEY
     }
+    fn memory_domain(&self) -> Option<u64> {
+        B::memory_domain(&self.device)
+    }
+    fn memory_info(&self) -> Result<Option<super::MemoryInfo>> {
+        let info = B::memory_info(&self.device)?;
+        if let Some(info) = info {
+            ensure!(
+                info.free_bytes <= info.total_bytes,
+                "provider free memory exceeds total memory"
+            );
+        }
+        Ok(info)
+    }
     fn catalogue_backend(&self) -> Option<BackendId> {
         self.backend
     }

@@ -105,6 +105,20 @@ resolves its key to an optional catalogue `BackendId` once; a semantic-only
 provider can have no catalogue row. Allocation, prepared execution and destruction
 retain their owner directly and do not rediscover it through the registry.
 
+## Capacity and allocation errors
+
+Providers can return a stable, backend-local `Backend::memory_domain` shared
+by owners spending the same capacity. It grants no access to another owner's
+buffers. `Backend::memory_info` can report current free and total bytes, or
+`None` if unmeasured. Propagate a failed query as an error. WGPU uses a PCI
+address when reported and leaves availability unmeasured: a storage-buffer
+limit isn't free memory.
+
+Use `AllocationPressure` as error context only for a recoverable shortage.
+WGPU attaches it to a scoped out-of-memory error on a healthy device, not to
+validation, internal, device-loss or shader admission errors. Inspect the
+typed error, not the diagnostic text.
+
 ## Physical storage and logical views
 
 `BufferSpec` declares a lowered physical `Format`, byte extent and alignment.

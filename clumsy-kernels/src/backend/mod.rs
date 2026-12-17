@@ -88,6 +88,28 @@ impl core::fmt::Display for UnsupportedOperation {
 }
 impl std::error::Error for UnsupportedOperation {}
 
+/// Current availability across the entire memory domain, net of live allocations.
+/// A per-buffer limit or the size of the provider's own allocations is not this.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryInfo {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// A provider could not allocate memory but the device remains usable. Attach
+/// as typed error context only for a recoverable shortage, never for invalid
+/// descriptors, unsupported operations, query failures or a lost device.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AllocationPressure {
+    pub backend: BackendKey,
+}
+impl core::fmt::Display for AllocationPressure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} allocation ran out of memory", self.backend)
+    }
+}
+impl std::error::Error for AllocationPressure {}
+
 /// Concrete resources for one backend implementation. An initialized device is
 /// a local execution/ordering owner, not just a hardware ordinal. Implementations
 /// may support only transfers and selected semantic operations, using `()` for
@@ -112,6 +134,16 @@ pub unsafe trait Backend: Sized + 'static {
     type Dispatch: 'static;
 
     fn init(arguments: &str) -> Result<Self::Device>;
+    /// Stable provider-local ID shared by owners spending the same capacity.
+    /// Return None if sharing is unknown. Never use this for resource access.
+    fn memory_domain(_device: &Self::Device) -> Option<u64> {
+        None
+    }
+    /// Non-synchronizing snapshot, or None when unavailable. Query errors
+    /// must not be reported as unknown capacity or allocation pressure.
+    fn memory_info(_device: &Self::Device) -> Result<Option<MemoryInfo>> {
+        Ok(None)
+    }
     fn allocate(device: Rc<Self::Device>, spec: BufferSpec) -> impl Future<Output = Result<Self::Buffer>> + 'static;
     fn buffer_spec(buffer: &Self::Buffer) -> BufferSpec;
 
@@ -222,6 +254,9 @@ pub trait ErasedDevice: Any {
     fn as_any(&self) -> &dyn Any;
     fn owner(&self) -> &Owner;
     fn backend(&self) -> BackendKey;
+    /// See [`Backend::memory_domain`]. Scope the ID to this backend.
+    fn memory_domain(&self) -> Option<u64>;
+    fn memory_info(&self) -> Result<Option<MemoryInfo>>;
     /// None is valid for a semantic-only provider without registered shaders.
     fn catalogue_backend(&self) -> Option<BackendId>;
     fn supports(&self, operation: &Operation<'_>) -> Result<bool>;

@@ -106,6 +106,23 @@ unsafe impl Backend for Wgpu {
     fn init(arguments: &str) -> Result<Self::Device> {
         device::Device::open(arguments)
     }
+    fn memory_domain(device: &Self::Device) -> Option<u64> {
+        // Adapter indices can change with selection options. Use a reported
+        // PCI address, not vendor/model or the string passed to open().
+        let info = device.raw.adapter_info();
+        let (domain, rest) = info.device_pci_bus_id.split_once(':')?;
+        let (bus, rest) = rest.split_once(':')?;
+        let (slot, function) = rest.split_once('.')?;
+        let domain = u32::from_str_radix(domain, 16).ok()?;
+        let bus = u8::from_str_radix(bus, 16).ok()?;
+        let slot = u8::from_str_radix(slot, 16).ok()?;
+        let function = function.parse::<u8>().ok()?;
+        Some((u64::from(domain) << 24) | (u64::from(bus) << 16) | (u64::from(slot) << 8) | u64::from(function))
+    }
+    fn memory_info(device: &Self::Device) -> Result<Option<clumsy_kernels::backend::MemoryInfo>> {
+        device.check_error()?;
+        Ok(None)
+    }
     async fn allocate(device: Rc<Self::Device>, spec: BufferSpec) -> Result<Self::Buffer> {
         device.allocate(spec).await
     }
