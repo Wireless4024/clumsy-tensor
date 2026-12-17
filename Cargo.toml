@@ -327,8 +327,8 @@ debug = false
 opt-level = 2
 # The kernel families instantiate compute's generic algorithms, so the CPU kernels the
 # Tensor, NN and transformer suites launch are compiled in these crates; at opt-level 0
-# those suites run about ten times slower. Generic compute code that `clumsy-tensor`
-# instantiates itself, such as the scalar unary adjoints, takes that crate's level.
+# those suites run about ten times slower. `clumsy-tensor` instantiates the CPU unary
+# forward map and its backward loops itself, so those take that crate's level.
 [profile.dev.package.clumsy-kernels-unary]
 opt-level = 2
 [profile.dev.package.clumsy-kernels-binary]
