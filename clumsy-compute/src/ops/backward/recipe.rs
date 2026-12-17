@@ -317,11 +317,11 @@ macro_rules! recipes {
         recipe!($ty, Ceil, |_op, a, _x, _y, g| a.constant_like(0., g).await);
         recipe!($ty, Floor, |_op, a, _x, _y, g| a.constant_like(0., g).await);
         recipe!($ty, Round, |_op, a, _x, _y, g| a.constant_like(0., g).await);
-        // Sqr and Rsqrt each carry two orders. Optimized default arithmetic settles on the doubled cotangent
-        // and the half-scaled inverse; writing that order out makes an unoptimized instantiation round the
-        // same way and match the fused kernels. Strict math scales the other operand first: it doubles the
-        // input, which overflows at the largest finite values, and halves the cotangent, which rounds a
-        // subnormal one.
+        // Sqr and Rsqrt each carry two orders, and each matches the same-mode branch of
+        // `clumsy_delta_norm128_bf16_f32_backward`. Default arithmetic doubles the cotangent and halves the
+        // saved output, so an unoptimized instantiation rounds like that kernel; an optimized one may still
+        // regroup. Strict math doubles the input, which overflows at the largest finite values, and halves
+        // the cotangent, which rounds a subnormal one.
         recipe!($ty, Sqr, |_op, a, x, _y, g| if STRICT_MATH {
             a.mul(g, &a.mul(&a.constant(2.).await?, x).await?).await
         } else {

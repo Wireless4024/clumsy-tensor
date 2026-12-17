@@ -545,7 +545,8 @@ fn poll_ready<F: Future + ?Sized>(future: Pin<&mut F>, wake: &Arc<TaskWake>) -> 
     future.poll(&mut Context::from_waker(&waker_ref(wake)))
 }
 
-/// Ready slots each queue reserves when the runner starts, so waking one of its first tasks does not allocate.
+/// Ready slots each queue reserves when the runner starts. Queueing a woken task does not allocate while the
+/// queue holds at most this many task IDs, counting the root task the scheduler queue starts with.
 const READY_SLOTS: usize = 64;
 
 impl Runner {
