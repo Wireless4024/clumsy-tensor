@@ -534,10 +534,9 @@ shader can do:
   admission. The [pointwise builds](clumsy-kernels.md#additional-pointwise-shader-builds)
   include E4M3FN/E5M2 FMA, not general Tensor FP8 arithmetic.
 - Full-width seeds and logical counters can use two U32 words in a portable
-  record. Supported operations include add, subtract, multiply, bitwise
-  operations, logical shifts, comparisons and loop-carried values. This does
-  not enable 64-bit tensor dtypes or full-width resource accesses. Ordinary
-  packet dimensions and buffer views retain their existing bounds.
+  record. [Shader storage](clumsy-kernels.md#shader-storage) lists the U64/I64
+  storage and arithmetic the portable lowering supports. Ordinary packet
+  dimensions and buffer views retain their existing bounds.
 - FloatExpansion and BigDecimal have no published shader entry and are
   excluded from the shader profile. Use their CPU implementations.
 

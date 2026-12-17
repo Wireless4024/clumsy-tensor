@@ -51,6 +51,8 @@ impl Tensor {
     /// strided views on the device to merge axes. All accumulate in F32.
     /// F32 and BF16 gradients require the casts, transposed F32 products and
     /// batch reductions to fit. Narrow operands or gradients are first-order only.
+    /// Encoded right operands decode on the device first, and those products are
+    /// forward only on WGPU.
     /// Registered Decimal128/512 use the shared scalar GEMM with 9/33 working
     /// coefficient limbs, I64 working scale and half-even rounding, then round
     /// to the stored precision. Only the CPU image has the decimal entries;

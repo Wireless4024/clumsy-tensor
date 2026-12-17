@@ -41,8 +41,10 @@ then use `Device::dynamic(name, args)?`, `"name(args)".parse::<Device>()?`, or
 `Device::from_env()`. Clones share one initialized owner; reopening the same
 provider creates another. Upload/readback and admitted binary, matmul, and custom
 kernel calls use ordinary Tensor guards and publication rules. Providers may
-support only selected operations. Native `DeviceSelector` discovery, byte-only
-pooling, and physical memory admission do not become dynamic capabilities.
+support only selected operations. Native `DeviceSelector` discovery and byte-only
+pooling do not become dynamic capabilities. A provider can report a shared
+memory domain, and free and total bytes, for
+[capacity preflight](../docs/src/models/resource-preflight.md#allocator-aware-gpu-capacity).
 See [dynamic backends](../docs/src/backends/dynamic.md) and
 [device selection](../docs/src/getting-started/devices.md).
 

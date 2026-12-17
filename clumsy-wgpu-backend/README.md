@@ -245,11 +245,11 @@ uploads at byte origins 1, 2, and 3, queued adjacent byte updates with dropped
 completion futures, final-owner shutdown after a submitted write, exact unaligned
 readback, and complete backing canaries
 through the erased SDK. Tensor's ignored `wgpu_backend` integration
-tests cover registered selection, native Add, the published unary operations
-through their contiguous and strided entries, `where_cond`, fused
-multiply-add and casts through theirs, the data family copies through
-kernel launches, a refused packet, retained replay,
-and transfer cancellation. The ignored `native_` unit tests in `src/device.rs`
+tests cover registered selection, binary, unary, selection, fused multiply-add,
+cast, fill, copy and random-number launches, device packing of wide views, sums,
+extrema, softmax, LayerNorm, RMSNorm and matrix products with their gradients,
+scaled FP8, GGML decoding, cached rotary and attention, refused operations and
+packets, byte transfers, retained replay and transfer cancellation. The ignored `native_` unit tests in `src/device.rs`
 cover local callback execution, live outputs, runtime reuse, waiter-free replay,
 nested cancellation, external-executor teardown, record selection and the subgroup order check. They open the adapter
 `CLUMSY_DEVICE='wgpu(adapter=N)'` names, the first one when it is unset, and

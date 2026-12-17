@@ -235,9 +235,10 @@ the packet's bytes in the next binding; the receipt records the bindings.
 A packet without a shader argument form still gets an entry, which the builder rejects
 when selected.
 
-The following are examples from the runtime catalogue. Additional standalone
-[pointwise builds](../features/clumsy-kernels.md#additional-pointwise-shader-builds)
-have their own launch requirements and are not added to that catalogue.
+The following are examples from the runtime catalogue that `cargo xtask spirv`
+publishes. It holds every source-eligible wrapper of a family, including the
+[additional pointwise builds](../features/clumsy-kernels.md#additional-pointwise-shader-builds),
+each with its own launch requirements.
 
 | Shader entry | Packet |
 | --- | --- |
@@ -1043,8 +1044,12 @@ CLUMSY_SPIRV_BUILD_DIR="$PWD/target/spirv-example/build" \
   --test spirv_lowering -- --ignored --nocapture
 ```
 
-The hardware tests consume the emitted WGSL from a separate prebuilt
-artifact directory. They request no optional GPU features and exercise zero
+The hardware tests read prebuilt entries from the directory
+`CLUMSY_SPIRV_ARTIFACT_DIR` names; a missing entry file fails its test. Tests
+that load an entry's WGSL open the device without optional features. Tests that
+hand an entry's SPIR-V records to the driver open it with shader passthrough and
+the optional shader and subgroup features the adapter offers. With the example
+build above they exercise zero
 and single-element work, tails, multiple workgroups, repeated grid-stride iterations, guarded
 outputs, adjacent narrow stores, U32 accesses spanning physical words, U32 and
 U8 accesses before their storage root, signed right shifts of negative I32
@@ -1069,6 +1074,13 @@ CLUMSY_SPIRV_ARTIFACT_DIR="$PWD/target/spirv-example/artifacts" \
   cargo test --locked -p clumsy-kernels-artifact --features spirv-tests \
   --test spirv_native -- --ignored --nocapture --test-threads=1
 ```
+
+That command runs every ignored test of the target. The others read entries the
+example build does not produce: further hand-written entries such as
+`clumsy_spirv_shift_right_i64` and `clumsy_spirv_private_arrays`, and further
+unary, binary, ternary, data and nn entries such as `clumsy_abs_i64_contiguous`,
+`clumsy_cast_f32_f16` and `clumsy_dropout_f32`. Name the tests to run, as the
+subgroup command below does, or build those entries into the same directory first.
 
 Use the agreed lock file for the physical GPU selected by the test; the CUDA-0
 path above is an example for a card shared with that Clumsy execution owner.
@@ -1103,7 +1115,7 @@ under the same conditions. It compares the six words of every invocation of
 three rows with a plain loop, for 1, 2, 4, 8, 16, 32 and 64 workers, with a
 tail and a workgroup past the rows that may write nothing.
 
-The matrix product's test, `matmul_bf16_inline`, hands the driver each of
+The matrix product's test, `matmul_bf16_inline_matches_a_scalar_product_in_both_records`, hands the driver each of
 the entry's two records as built. It compares every output byte, with guard
 elements before and after, against a fused multiply-add in the contraction's
 order rounded once to BF16: products that fill one tile, overhang it in each

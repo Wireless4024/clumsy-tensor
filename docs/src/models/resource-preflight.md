@@ -107,8 +107,10 @@ to `preflight_with` or `Bundle::evaluate`. For example, for one domain:
 ```rust
 use clumsy_tensor::{Result, memory::{Capacity, MemoryRequirements}};
 
-fn check(demand: &MemoryRequirements, limit: u64) -> Result<bool> {
-    Ok(demand.preflight_with(|_| Ok(Capacity::Budget(limit)))?.verified_fit())
+/// Fails with a `memory::MemoryShortfall`, carrying its report, when the demand exceeds the budget.
+fn check(demand: &MemoryRequirements, limit: u64) -> Result<()> {
+    demand.preflight_with(|_| Ok(Capacity::Budget(limit)))?;
+    Ok(())
 }
 ```
 

@@ -37,7 +37,8 @@ pub const KEY: BackendKey = BackendKey::WGPU;
 pub fn binary_module() -> Module {
     Module::registered("binary")
 }
-/// The data family entries: copies, fills and casts.
+/// The data family entries: copies, fills, casts, random fills, dropout and
+/// FP8 block codecs.
 pub fn data_module() -> Module {
     Module::registered("data")
 }
@@ -49,8 +50,9 @@ pub fn ggml_module() -> Module {
 pub fn nn_module() -> Module {
     Module::registered("nn")
 }
-/// The reduce family entries: the sum of every element of an F32 layout and
-/// workgroup RMSNorm for BF16 and F32 rows.
+/// The reduce family entries: sums, extrema, softmax, cumulative sums, cross
+/// entropy, RMSNorm and LayerNorm, with backward entries for softmax, extrema,
+/// cross entropy and the normalizations.
 pub fn reduce_module() -> Module {
     Module::registered("reduce")
 }
@@ -58,7 +60,8 @@ pub fn reduce_module() -> Module {
 pub fn ternary_module() -> Module {
     Module::registered("ternary")
 }
-/// The unary family entries: F32 and BF16 activations.
+/// The unary family entries: activations and elementwise math over integer,
+/// F16, BF16, F32, F64 and FP8 values.
 pub fn unary_module() -> Module {
     Module::registered("unary")
 }
@@ -73,10 +76,14 @@ pub fn adapter_info(device: &dyn ErasedDevice) -> Option<wgpu::AdapterInfo> {
 /// Loading SPIR-V without WGPU's translation, which the provider requests on
 /// a Vulkan 1.2 or newer adapter.
 pub const SHADER_PASSTHROUGH: wgpu::Features = wgpu::Features::PASSTHROUGH_SHADERS;
-/// What a shader record's SPIR-V may ask of the device. A passthrough device
-/// opens with those its adapter offers, or with none under `features=none`.
-/// An entry runs its first record that needs no other and whose float
-/// controls the driver honors, and does not load where it has no such record.
+/// What a shader record's SPIR-V may ask of the device through WGPU features. A
+/// passthrough device opens with those its adapter offers, or with none under
+/// `features=none`. On such a device an entry runs its first record that needs
+/// no other feature, declares no SPIR-V extension and no version newer than
+/// 1.5, fits the device's workgroup storage, uses float controls the driver
+/// honors and, if it uses subgroup operations, uses ones the driver offers in
+/// whole 32-lane groups seen to run in invocation order. It does not load where
+/// it has no such record.
 pub const OPTIONAL_SHADER_FEATURES: wgpu::Features = artifact::OPTIONAL_SHADER_FEATURES;
 
 /// Features requested by this initialized owner: at most [`SHADER_PASSTHROUGH`]

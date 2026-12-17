@@ -19,8 +19,8 @@ everything its entry reads, with 32-bit dimensions and strides and up to four
 batch axes inline in place of the batch table. It drops axes of one matrix,
 merges neighbouring axes that are contiguous in both operands, and turns a
 stack of rows against one shared matrix into a single product with more rows.
-The [F32 and BF16 shader entries](../../docs/src/backends/spirv.md#work-items-and-workgroup-values)
-accumulate in F32. Both use the shared tile for dense row-major operands and
+The [F32, BF16, F16, E4M3FN and E5M2 shader entries](../../docs/src/backends/spirv.md#work-items-and-workgroup-values)
+accumulate in F32. Each uses the shared tile for dense row-major operands and
 for a dense transposed right operand under an output of at least one tile.
 Other layouts and batches use the reference worker.
 `matmul::alu::admit_inline` counts the invocations and refuses an empty

@@ -20,8 +20,9 @@ The separate [`clumsy-wgpu-backend`](wgpu.md) crate is a native Vulkan and Metal
 provider over the same public SDK. Tensor's optional `wgpu` feature links and retains it;
 an application can instead use only `dynamic` and anchor that provider directly.
 Its shader entries come from the existing Compute/kernel LLVM artifact path.
-The provider owns its concrete buffers, pipelines, bounded argument codecs and
-local completion/teardown owner. Tensor has no WGPU-specific allocation or
+The provider owns its concrete buffers, pipelines and local completion/teardown
+owner; it rebases each kernel packet onto its buffers and refuses one the entry
+cannot decode. Tensor has no WGPU-specific allocation or
 dispatch variant.
 
 ## Use a provider from Tensor
@@ -312,13 +313,16 @@ cargo test --locked --release -p clumsy-tensor --no-default-features \
 
 Provider registration does not imply support for every Tensor operation. The
 semantic bridge exposes binary and matmul descriptions. Built-in unary
-operations, fills and copies, and a binary operation the provider does not
-declare, run through their family's kernel entries where
+operations, fills and copies, selections, fused multiply-adds, casts, random
+fills, dropout of untracked inputs, indexing, and a binary operation the
+provider does not declare run through their family's kernel entries where
 the provider's module publishes them. The same applies to the
-[supported reductions and normalization](../features/clumsy-tensor.md#reductions-and-normalization)
-and [dense matrix products](../features/clumsy-tensor.md#matmul-routes),
-including products of decoded weights. A compiled shader alone does not
-admit a Tensor operation.
+[supported reductions and normalization](../features/clumsy-tensor.md#reductions-and-normalization),
+[dense matrix products](../features/clumsy-tensor.md#matmul-routes),
+including products of decoded weights, FP8 encoding and
+[quantized decoding](../features/clumsy-tensor.md#quantized-storage), cached
+rotary and forward [dense and paged attention](../features/clumsy-tensor.md#paged-attention).
+A compiled shader alone does not admit a Tensor operation.
 What a provider declines is the CPU's
 to compute when
 [implicit transfers are permitted](../runtime/transfers.md#automatic-input-transfers),

@@ -136,8 +136,10 @@ Use Tensor's `wgpu` feature to link the separate WGPU provider, or retain that
 crate explicitly beside `dynamic`. Select `wgpu(adapter=N)` and check the
 [Tensor capability tables](../../../docs/src/features/clumsy-tensor.md) and
 [WGPU guide](../../../docs/src/backends/wgpu.md) for dtype, layout and tracking
-limits. To verify native Tensor execution, disable automatic transfers with
-`CLUMSY_AUTO_TRANSFER=0`. An embedded shader alone does not establish support.
+limits. To verify native Tensor execution, keep automatic transfers off: leave
+`CLUMSY_AUTO_TRANSFER` unset or `0`, and check that the code under test does not
+call `set_auto_transfer(true)` or `auto_transfer_scope(true)`; the variable does
+not revoke a permission the program grants. An embedded shader alone does not establish support.
 Preserve the generic Tensor resource boundary and regenerate changed shaders
 through the existing LLVM artifact owner. For shared-machine development
 checks, coordinate the same physical GPU with an explicit shared lock path when
@@ -148,8 +150,10 @@ Dynamic transfers keep physical format/range and logical view metadata separate,
 hold Tensor storage guards, and use owned completion staging. The byte-only
 TensorPool cache and registered host upload streams remain native facilities;
 format-aware `TensorPool::load_bytes` uploads Dynamic buffers directly. Native
-physical accounting uses fallible `device.selector()?` and `Arena::on(&device)?`
-and rejects Dynamic rather than inventing a hardware identity.
+physical selection uses fallible `device.selector()?`, which rejects Dynamic
+rather than inventing a hardware identity. Budgets that include providers key on
+`device.memory_domain()`; `Arena::on(&device)?` records a Dynamic owner as
+`Arena::Provider` with its owner ID and memory domain.
 
 Use `with_grad()` before the forward expression.
 `TensorMut` supplies writable operations, not differentiable optimizer steps.
