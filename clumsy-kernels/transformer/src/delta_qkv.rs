@@ -52,8 +52,9 @@ pub unsafe fn clumsy_delta_silu_qkv_bf16(args: DeltaQkvArgs) {
     let k = args.key_width as usize;
     let width = args.width as usize;
     let group = args.group_width as usize;
-    // A zero width or group leaves nothing to lay out. Returning also keeps the divisions below free of a
-    // panic path, which a shader cannot hold.
+    // A zero width is empty work, and the safety contract excludes a zero
+    // group. Returning keeps the divisions below free of a panic path, which
+    // a shader cannot retain.
     if width == 0 || group == 0 {
         return;
     }

@@ -92,8 +92,8 @@ pub unsafe fn clumsy_delta_conv4_slots_bf16(a: DeltaConvSlotsArgs) {
 unsafe fn convolve(a: DeltaConv4Args) {
     let n = a.tokens as usize;
     let width = a.channels as usize;
-    // No channels means no work. Returning also keeps the divisions below free of a panic path, which a
-    // shader cannot hold.
+    // No channels means no work. Returning also keeps the divisions below
+    // free of a panic path, which a shader cannot retain.
     if width == 0 {
         return;
     }
