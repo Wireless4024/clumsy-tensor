@@ -298,7 +298,7 @@ async fn configured_preflight_rejects_before_payload_and_remains_retryable() -> 
 
 async fn pageable_loading_backing(retained: bool) -> Result<()> {
     let device = Device::from_env()?;
-    let native = !matches!(device, Device::Cpu);
+    let provider = device.provider_owner().is_some();
     let file = File(std::env::temp_dir().join(format!(
         "clumsy-pageable-plan-{}-{retained}.safetensors",
         std::process::id()
@@ -347,15 +347,17 @@ async fn pageable_loading_backing(retained: bool) -> Result<()> {
     }))?;
     let bundle = placement.resource_bundle()?;
     let phases = [crate::resource::Phase::new("load", bundle.all_components())];
-    // A native upload copies at most the largest populated block (16 bytes)
-    // into pageable driver staging. CPU backing itself also counts as host.
-    let expected = if native {
-        if retained { 40 } else { 32 }
-    } else if retained {
-        48
-    } else {
-        40
-    };
+    // Retaining both weights replaces the largest source scratch (16 bytes).
+    // CPU backing counts as host; providers hold two upload buffers.
+    let source = if retained { 24 } else { 16 };
+    let expected = source
+        + if provider {
+            2 * 16
+        } else if matches!(device, Device::Cpu) {
+            24
+        } else {
+            16
+        };
     let policy = crate::resource::MemoryPolicy {
         host_bytes: Some(expected),
         pinned_bytes: Some(0),
@@ -379,6 +381,13 @@ async fn pageable_loading_backing(retained: bool) -> Result<()> {
     assert_eq!(placement.stats()?.source.payload_bytes, 0);
     assert_eq!(placement.stats()?.cache.allocated_bytes, [0]);
     if let Some(loader) = loader {
+        if provider {
+            // The configured loader opens a native stream before reading the source.
+            let error = loader.materialize_host().await.unwrap_err();
+            assert!(error.to_string().contains("upload streams require a native backend"));
+            assert_eq!(placement.stats()?.source.requested_bytes, 0);
+            return Ok(());
+        }
         loader.materialize_host().await?;
         assert_eq!(placement.stats()?.cache.host_bytes, 24);
         loader.materialize_resident().await?;
