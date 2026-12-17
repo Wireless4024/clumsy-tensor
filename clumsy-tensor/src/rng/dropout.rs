@@ -125,7 +125,7 @@ impl DropoutReplay {
         {
             let position = || rng.map_or(replay.stream, Rng::position);
             let used = Cell::new(position());
-            let reserve = || {
+            let reserve = || -> Result<u64> {
                 if let Some(rng) = rng {
                     used.set(rng.reserve()?);
                 }
