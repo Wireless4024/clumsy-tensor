@@ -51,8 +51,13 @@ fn plan(
 pub unsafe fn clumsy_delta_silu_qkv_bf16(args: DeltaQkvArgs) {
     let k = args.key_width as usize;
     let width = args.width as usize;
-    let v = width - 2 * k;
     let group = args.group_width as usize;
+    // A zero width or group leaves nothing to lay out. Returning also keeps the divisions below free of a
+    // panic path, which a shader cannot hold.
+    if width == 0 || group == 0 {
+        return;
+    }
+    let v = width - 2 * k;
     let copies = args.copies as usize;
     let mut i = execution::global_id_x();
     while i < args.tokens as usize * width {

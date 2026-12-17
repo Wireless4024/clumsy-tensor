@@ -48,6 +48,11 @@ fn plan(
 #[clumsy_compute::kernel(launch=plan, shader_workgroup=[128,1,1])]
 pub unsafe fn clumsy_delta_gates_bf16(args: DeltaGatesArgs) {
     let heads = args.heads as usize;
+    // No heads means no work. Returning also keeps the remainder below free of a panic path, which a
+    // shader cannot hold.
+    if heads == 0 {
+        return;
+    }
     let mut i = execution::global_id_x();
     while i < args.tokens as usize * heads {
         let head = i % heads;
