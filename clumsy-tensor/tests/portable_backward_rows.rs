@@ -127,9 +127,7 @@ async fn raw_backward(device: &Device) -> Result<()> {
                         .await?
                 };
                 prepared.run()?;
-                if !matches!(device, Device::Cpu) {
-                    prepared.time(2)?;
-                }
+                prepared.time(2)?;
                 drop(prepared);
                 let host = output.as_tensor().to_device(&Device::Cpu).await?;
                 let actual = host.as_slice::<$ty>()?;

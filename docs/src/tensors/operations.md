@@ -241,7 +241,7 @@ and return fresh output storage.
 
 ## Sorting
 
-For last-axis argsort, stable/unstable ordering, and sorting values without an
+For argsort along an axis, stable/unstable ordering, and sorting values without an
 index temporary, see [sorting tensor rows](sorting.md).
 
 ## Convolution

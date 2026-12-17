@@ -498,7 +498,7 @@ pub unsafe fn mmvq<B: VectorWeight, const M: usize, const W: usize, const R: usi
 
 Nearly every row of the table above is in there.
 
-**The letters in the signature.** `B`, `M`, `W` and `R` are sizes fixed when
+**The letters in the signature.** `B`, `M`, `W` and `R` are fixed when
 the kernel is compiled, one copy of the worker for each combination, which is
 what lets the real thing unroll every loop over them. `B` is the weight block
 format, such as Q4_K. `M` and `R` are the tile: `M` activation rows by `R`

@@ -337,6 +337,10 @@ mod tests {
         }
         #[cfg(unix)]
         let _unreadable = Unreadable::create(root.join("unreadable"));
+        #[cfg(unix)]
+        if fs::read_dir(root.join("unreadable")).is_ok() {
+            eprintln!("this user lists a mode-000 directory, so the unreadable-directory case is not exercised");
+        }
         for dry_run in [true, false] {
             let args = if dry_run {
                 vec!["xtask", "clean", "--dry-run"]

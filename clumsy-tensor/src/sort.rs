@@ -1,4 +1,5 @@
-//! Last-axis row sorting through the existing data-family launch boundary.
+//! Row sorting along one axis through the existing data-family launch boundary.
+//! The launch sorts last-axis rows; another axis moves there and back.
 use crate::execution::family;
 use crate::{
     DType,

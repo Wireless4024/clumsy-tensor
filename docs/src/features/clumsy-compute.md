@@ -533,7 +533,6 @@ shader can do:
   include E4M3FN/E5M2 FMA, and Tensor's `Fma` dispatches E4M3FN/E5M2 to those
   ternary entries on a WGPU device whose module publishes them. This is selected
   compilation coverage, not general FP8 arithmetic.
-  FP8 arithmetic or Tensor WGPU admission.
 - Full-width seeds and logical counters can use two U32 words in a portable
   record. Supported operations include add, subtract, multiply, bitwise
   operations, logical shifts, comparisons and loop-carried values. This does

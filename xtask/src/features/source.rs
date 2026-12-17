@@ -60,8 +60,8 @@ struct Selection {
 
 /// The parameters one `macro_rules!` rule accepts.
 struct Matcher {
-    owner: String,
-    parameters: Tokens,
+    owner: Box<str>,
+    parameters: Box<[TokenTree]>,
 }
 
 struct Source {
@@ -155,7 +155,7 @@ impl Source {
                         && rules.get(position + 2).is_some_and(|t| punct(t, '>'))
                     {
                         self.matchers.push(Matcher {
-                            owner: owner.clone(),
+                            owner: owner.as_str().into(),
                             parameters: matcher.stream().into_iter().collect(),
                         });
                     }
@@ -401,7 +401,7 @@ fn selection_rows(
     used: &mut BTreeSet<usize>,
 ) -> Result<()> {
     source.variable("entries", "selection", used)?;
-    let mut matchers = source.matchers.iter().filter(|matcher| matcher.owner == "entries");
+    let mut matchers = source.matchers.iter().filter(|matcher| &*matcher.owner == "entries");
     let (Some(matcher), None) = (matchers.next(), matchers.next()) else {
         bail!("entries! requires exactly one rule")
     };
