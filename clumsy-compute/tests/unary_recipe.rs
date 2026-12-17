@@ -81,8 +81,9 @@ macro_rules! cases {
                             let actual = Rsqrt(policy).backward(x, y, g);
                             let seed_first = ((-0.5 * g) * y) / x;
                             let output_first = ((y * -0.5) * g) / x;
-                            let default_order =
-                                !clumsy_compute::math::STRICT_MATH && actual.to_bits() == output_first.to_bits();
+                            let default_order = !clumsy_compute::math::STRICT_MATH
+                                && (actual.to_bits() == output_first.to_bits()
+                                    || (actual.is_nan() && output_first.is_nan()));
                             same(actual, if default_order { output_first } else { seed_first });
                         }
                         for policy in [Policy::Full, Policy::Approx] {

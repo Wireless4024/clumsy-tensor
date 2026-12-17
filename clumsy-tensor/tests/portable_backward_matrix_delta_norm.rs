@@ -309,7 +309,7 @@ async fn check(device: Device, native: bool) -> Result<()> {
             }
             if pattern == 9 && clumsy_compute::math::STRICT_MATH && !native {
                 // Strict square backward doubles the maximal finite input before multiplying by zero. The
-                // native reference comes from device images, which are built with default arithmetic.
+                // native reference comes from device images, which the host's strict-math feature does not reach.
                 assert!(
                     expected
                         .to_device(&Device::Cpu)
