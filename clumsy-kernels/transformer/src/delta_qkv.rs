@@ -2,11 +2,6 @@
 use clumsy_compute::{
     BF16,
     execution,
-    launch::{
-        LaunchContext,
-        LaunchPlan,
-        PlanResult,
-    },
     memory::{
         Global,
         Memory,
@@ -34,8 +29,12 @@ pub struct DeltaQkvArgs {
 }
 
 #[clumsy_compute::kernel(plan)]
-fn plan(args: &DeltaQkvArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
-    LaunchPlan::linear(u64::from(args.tokens) * u64::from(args.width), 128, 8, context)
+fn plan(
+    args: &DeltaQkvArgs,
+    _: &(),
+    context: &clumsy_compute::launch::LaunchContext<'_>,
+) -> clumsy_compute::launch::PlanResult {
+    clumsy_compute::launch::LaunchPlan::linear(u64::from(args.tokens) * u64::from(args.width), 128, 8, context)
 }
 
 /// Each worker evaluates one packed input, not one expanded output.

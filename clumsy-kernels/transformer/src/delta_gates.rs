@@ -2,11 +2,6 @@
 use clumsy_compute::{
     BF16,
     execution,
-    launch::{
-        LaunchContext,
-        LaunchPlan,
-        PlanResult,
-    },
     memory::{
         Global,
         Memory,
@@ -35,8 +30,12 @@ pub struct DeltaGatesArgs {
 }
 
 #[clumsy_compute::kernel(plan)]
-fn plan(args: &DeltaGatesArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult {
-    LaunchPlan::linear(u64::from(args.tokens) * u64::from(args.heads), 128, 8, context)
+fn plan(
+    args: &DeltaGatesArgs,
+    _: &(),
+    context: &clumsy_compute::launch::LaunchContext<'_>,
+) -> clumsy_compute::launch::PlanResult {
+    clumsy_compute::launch::LaunchPlan::linear(u64::from(args.tokens) * u64::from(args.heads), 128, 8, context)
 }
 
 /// Compute both gates from the projections and per-head bias and signed rate.

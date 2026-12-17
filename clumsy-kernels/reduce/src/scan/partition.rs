@@ -31,6 +31,7 @@ use clumsy_compute::{
 };
 
 const TILE: u64 = 2048;
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
 const MAX_PARTS: u32 = 512;
 
 /// Fast two-pass scan of one dense row. Partitions contain whole register tiles;

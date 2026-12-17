@@ -17,6 +17,7 @@ use clumsy_compute::launch::{
 
 /// The invocations a shader launch asks for each row. An entry built with a
 /// workgroup of this size gets one row per group. A capped grid strides over rows.
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
 pub(crate) const SHADER_ROW_INVOCATIONS: u64 = 256;
 
 pub(crate) fn rms_workgroup<T>(cols: u64) -> bool {

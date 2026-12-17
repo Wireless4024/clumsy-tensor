@@ -4,17 +4,18 @@ use crate::row_execution::phased::{
     reduce,
 };
 use crate::rows::rms;
+#[cfg(clumsy_host)]
+use clumsy_compute::launch::{
+    LaunchConfig,
+    LaunchContext,
+    LaunchDecision,
+    LaunchPlan,
+    PlanResult,
+};
 use clumsy_compute::{
     BF16,
     encoding::ggml::activation::vector_operand,
     execution,
-    launch::{
-        LaunchConfig,
-        LaunchContext,
-        LaunchDecision,
-        LaunchPlan,
-        PlanResult,
-    },
     memory::{
         Global,
         Memory,
