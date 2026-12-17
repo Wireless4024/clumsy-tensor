@@ -61,15 +61,15 @@ Unary and binary dispatch match those 18 and nothing else.
 | Element type | Registered | Store, view, move | Copy | Fill | Compute on CPU | Compute on CUDA and HIP | Compute on WGPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
-| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | [Random fills and dropout](#random-numbers) with the optional F64 entries |
-| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | A unary subset, `add`, `sub`, `mul`, casts, `where` values, `argmin`, `argmax`, matmul, RMS norm, [random fills and dropout](#random-numbers), and as a decode target |
-| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts, `where` values, [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
+| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Indexing, [random fills and dropout](#random-numbers) with the optional F64 entries |
+| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | A unary subset, `add`, `sub`, `mul`, casts, `where` values, indexing, `argmin`, `argmax`, matmul, RMS norm, [random fills and dropout](#random-numbers), and as a decode target |
+| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts, `where` values, indexing, [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
 | F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | Casts and [dense matmul with F32 accumulation](#matmul-routes) |
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | No |
-| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Casts and `where` for U8, U16, U32. I64 masks with F32 values |
+| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Indexing. Casts and `where` for U8, U16, U32. I64 masks with F32 values |
 | I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | Casts for I8, I16, I32. Nothing for U64 |
 | DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
-| U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | No |
+| U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | As an index only |
 | `FloatExpansion32`, `FloatExpansion64`, two and four components | No | Yes | Yes | No | Casts to and from F32 and F64, and between expansions | Casts to and from F32 and F64, and between expansions | No |
 | `BigInteger`, `UBigInteger` | No | Yes | No | No | No | No | No |
 | `BigDecimal` of another width | No | Yes | Yes | No | No | No | No |
@@ -141,7 +141,7 @@ hold: its column says what runs on the device, not what the last resort adds.
 | Operation | Element types | WGPU |
 | --- | --- | --- |
 | `sort`, `argsort` | U8, U16, U32, I64, F16, BF16, F32, F64 | No |
-| `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | Values F32, F64, F16, BF16, U8, U16, U32, I64. Indices U8, U16, U24, U32, I64 | No |
+| `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | Values F32, F64, F16, BF16, U8, U16, U32, I64. Indices U8, U16, U24, U32, I64 | Same types with matching [indexing shaders](clumsy-kernels.md#indexing-shader-builds); F64 optional. F32 and BF16 first-order value gradients tested. No index gradients or capture |
 | Cross-entropy | Logits F32, F64. Labels U8, U16, U24, U32, I64 | No |
 
 First-order vector selection backward on CPU/CUDA/HIP uses bounded membership

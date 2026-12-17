@@ -1,7 +1,7 @@
 # Indexing tensors
 
 Use integer index tensors to select values or update a copy along one axis.
-The five operations below run on CPU/CUDA/HIP and always return a fresh dense
+The five operations below run on CPU, CUDA, HIP and [WGPU](../backends/wgpu.md#supported-execution) and return a fresh dense
 Tensor on the input owner. They do not modify the source, indices, or base.
 
 | Call | Shape and meaning |
@@ -36,7 +36,8 @@ async fn run() -> Result<()> {
 ## Dtypes, duplicate indices, and sentinels
 
 Index dtypes are U8, U16, U24, U32 and I64. Value dtypes are U8, U16, U32, I64,
-F16, BF16, F32 and F64 on CPU/CUDA/HIP. Update source and base must have the same
+F16, BF16, F32 and F64. On WGPU use matching [shader entries](../features/clumsy-tensor.md#sorting-indexing-and-loss)
+and put all operands on the same initialized device. Update source and base must have the same
 dtype. CPU/CUDA/HIP retain their existing explicit or permitted automatic input
 preparation; updates execute on the base owner.
 

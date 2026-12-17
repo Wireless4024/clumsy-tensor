@@ -53,7 +53,7 @@ over it.
 | CUDA | The main optimization target. |
 | HIP | Works for the supported operations, with less performance tuning. |
 | CPU | An unoptimized correctness oracle. It runs the same algorithms the devices do. |
-| WGPU | A prototype provider with its own narrower [shader profile](docs/src/backends/spirv.md#current-profile-and-numerical-policy). [F32 sums, means, extrema, softmax, LayerNorm and RMSNorm](docs/src/features/clumsy-tensor.md#reductions-and-normalization) and [dense matrix products](docs/src/features/clumsy-tensor.md#matmul-routes) support backward, including broadcast gradients. F16, BF16 and FP8 matrix products are first-order only and require F32 accumulation. Encoded products and BF16 RMSNorm are forward only. This is not a qualified training workload. |
+| WGPU | A prototype provider with its own narrower [shader profile](docs/src/backends/spirv.md#current-profile-and-numerical-policy). [F32 sums, means, extrema, softmax, LayerNorm and RMSNorm](docs/src/features/clumsy-tensor.md#reductions-and-normalization) and [dense matrix products](docs/src/features/clumsy-tensor.md#matmul-routes) support backward, including broadcast gradients. [Indexing](docs/src/features/clumsy-tensor.md#sorting-indexing-and-loss) includes embedding lookup and value gradients. F16, BF16 and FP8 matrix products are first-order only and require F32 accumulation. Encoded products and BF16 RMSNorm are forward only. This is not a qualified training workload. |
 
 Support depends on the operation, the element type and the differentiation
 mode, so check the operation before assuming a backend has it.

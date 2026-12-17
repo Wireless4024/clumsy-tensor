@@ -169,6 +169,7 @@ impl SingleRule<2> for IndexAdjoint {
     fn supports_jvp(&self, _: bool) -> bool {
         true
     }
+    #[allow(clippy::await_holding_refcell_ref)] // Keep validation and the seeded adjoint on the same IDs.
     async fn tangent(
         &self,
         [seed, indices]: &[Tensor; 2],
@@ -196,6 +197,7 @@ impl SingleRule<2> for IndexAdjoint {
             )?,
             _ => unreachable!("recorded gather/overwrite adjoint"),
         };
+        let _ids = indices.storage().read()?;
         validate_saved(indices, &prepared).await?;
         // This rule is linear in seed: its tangent uses the SAME fused map,
         // with the actual tangent's strides/history, rather than its transpose.
@@ -204,9 +206,11 @@ impl SingleRule<2> for IndexAdjoint {
                 match tangent.dtype() {
                     DType::F32 => {
                         run_adjoint::<$I, f32, f32>(indices, tangent, output.layout(), self.axis, self.mode, false)
+                            .await
                     }
                     DType::F64 => {
                         run_adjoint::<$I, f64, f64>(indices, tangent, output.layout(), self.axis, self.mode, false)
+                            .await
                     }
                     _ => unreachable!("validated JVP domain"),
                 }
@@ -303,6 +307,7 @@ async fn gradients(
     };
     Ok((source_grad, base_grad))
 }
+#[allow(clippy::await_holding_refcell_ref)] // Hold saved IDs across validation and both gradient writes.
 async fn typed<I>(
     source: &Tensor,
     indices: &Tensor,
@@ -327,6 +332,7 @@ where
     }
     // Saved index tensors can have writable aliases. Revalidate before any
     // gradient write instead of treating forward-time validation as a snapshot.
+    let _ids = indices.storage().read()?;
     super::validate::<I>(indices, prepared, "index backward").await?;
     if graph && matches!(op, IndexOp::IndexSelect | IndexOp::IndexAdd | IndexOp::ScatterAdd) {
         // The vector-index pair is closed under reverse differentiation. Reuse
@@ -351,10 +357,10 @@ where
         let base_grad = base.filter(|value| value.requires_grad()).map(|_| grad.clone());
         return Ok((source_grad, base_grad));
     }
-    let run = |target: &Tensor, mode: u32| {
+    let run = async |target: &Tensor, mode: u32| {
         macro_rules! run {
             ($G:ty, $O:ty) => {
-                run_adjoint::<I, $G, $O>(indices, grad, target.layout(), axis, mode, op.vector_indices())
+                run_adjoint::<I, $G, $O>(indices, grad, target.layout(), axis, mode, op.vector_indices()).await
             };
         }
         match (
@@ -374,14 +380,17 @@ where
         }
     };
     let source_grad = if source.requires_grad() {
-        Some(run(
-            source,
-            match op {
-                IndexOp::IndexSelect | IndexOp::Gather => 0,
-                IndexOp::Scatter => 2,
-                _ => 1,
-            },
-        )?)
+        Some(
+            run(
+                source,
+                match op {
+                    IndexOp::IndexSelect | IndexOp::Gather => 0,
+                    IndexOp::Scatter => 2,
+                    _ => 1,
+                },
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -389,7 +398,7 @@ where
         && base.requires_grad()
     {
         Some(if op == IndexOp::Scatter {
-            run(base, 3)?
+            run(base, 3).await?
         } else {
             grad.clone()
         })
@@ -398,7 +407,11 @@ where
     };
     Ok((source_grad, base_grad))
 }
-fn run_adjoint<I: TensorElement + FlatKernel<T, O>, T: TensorElement + IndexValue, O: TensorElement + IndexValue>(
+async fn run_adjoint<
+    I: TensorElement + FlatKernel<T, O>,
+    T: TensorElement + IndexValue,
+    O: TensorElement + IndexValue,
+>(
     indices: &Tensor,
     grad: &Tensor,
     target: &DynLayout,
@@ -478,8 +491,31 @@ fn run_adjoint<I: TensorElement + FlatKernel<T, O>, T: TensorElement + IndexValu
     } else {
         false
     };
-    let allocation = if use_flat {
-        family::launch(
+    let layout = DynLayout::contiguous(&target.dims().collect::<Vec<_>>())?;
+    let allocation = match grad.device() {
+        #[cfg(feature = "dynamic")]
+        crate::DeviceRef::Dynamic(device) => {
+            // SAFETY: every target gathers its own validated contributions
+            // from the seed and writes exactly one result, including zeros.
+            unsafe {
+                super::launch_shader::<O, _>(
+                    device,
+                    &[indices, grad],
+                    &layout,
+                    &axes,
+                    I::BACKWARD,
+                    |reads, out, axes| {
+                        Ok(bind(
+                            &[reads[0].dense::<I>()? as usize, reads[1].dense::<T>()? as usize],
+                            out as usize,
+                            axes as usize,
+                        ))
+                    },
+                )
+                .await?
+            }
+        }
+        _ if use_flat => family::launch(
             family::Family::Indexing,
             &[indices, grad],
             bytes,
@@ -490,9 +526,8 @@ fn run_adjoint<I: TensorElement + FlatKernel<T, O>, T: TensorElement + IndexValu
                 selection: bind(p, out, metadata),
                 destinations: target.dim(axis) as u64,
             },
-        )?
-    } else {
-        family::launch(
+        )?,
+        _ => family::launch(
             family::Family::Indexing,
             &[indices, grad],
             bytes,
@@ -500,14 +535,14 @@ fn run_adjoint<I: TensorElement + FlatKernel<T, O>, T: TensorElement + IndexValu
             I::BACKWARD,
             "index backward",
             bind,
-        )?
+        )?,
     };
     let output = Tensor::from_storage(
         // SAFETY: the index backward entry generates all len = target numel O values of this fresh allocation
         // (zero for absent contributors), inline on CPU or enqueued on the grad owner's stream by
         // family::launch.
         unsafe { Storage::initialized(O::DTYPE, allocation) },
-        DynLayout::contiguous(&target.dims().collect::<Vec<_>>())?,
+        layout,
         0,
     )?;
     // Mode 0 owns gather's smaller off-axis domains; modes 2/3 own the
