@@ -37,8 +37,8 @@ pub const KEY: BackendKey = BackendKey::WGPU;
 pub fn binary_module() -> Module {
     Module::registered("binary")
 }
-/// The data family entries: copies, fills, casts, random fills, dropout and
-/// FP8 block codecs.
+/// The data family entries: copies, fills, casts, random fills, dropout,
+/// FP8 block codecs and the U32 and I64 row sorts.
 pub fn data_module() -> Module {
     Module::registered("data")
 }

@@ -117,7 +117,7 @@ hold: its column says what runs on the device, not what the last resort adds.
 
 | Operation | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above | As CUDA and HIP. An entry that computes in F64, including F16 `affine`, needs a device that grants 64-bit floats |
+| Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos`, `log1p`, `log10` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above | As CUDA and HIP. An entry that computes in F64, including F16 `affine`, needs a device that grants 64-bit floats |
 | `Add`, `Sub`, `Mul`, `Div` | Same-type pairs of any registered type | F16, BF16, F32, F64 | F16, BF16, F32, F64 |
 | `Max`, `Min`, the six comparisons | The same | F16, BF16, F32, F64, U8, U16, U32, I64 | F16, BF16, F32, F64, U8, U16, U32, I64 |
 | `BitAnd`, `BitOr` | The same | U8 | U8 |
@@ -188,8 +188,8 @@ listed in the generated [convolution entries](https://github.com/Wireless4024/cl
 
 | Pairs | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | Yes. Pairs with F64 need a device that grants 64-bit floats. Strided sources pack on the device |
-| F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | Yes. Pairs with F64 need a device that grants 64-bit floats |
+| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | Yes. A pair whose entry computes in F64 needs a device that grants 64-bit floats. Strided sources pack on the device |
+| F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | Yes. A pair whose entry computes in F64 needs a device that grants 64-bit floats |
 | `FloatExpansion` to and from F32 and F64, and between expansions | Yes | Yes | No |
 | F32 and F64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
 | U24, `BigInteger`, `UBigInteger`, other decimal widths | No | No | No |

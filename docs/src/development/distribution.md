@@ -26,11 +26,25 @@ portable binaries, or a finding that any particular release is legally cleared.
 **Separate binaries are another option.** Publish a CUDA build intended for
 systems with NVIDIA GPUs and a HIP build made without the NVIDIA SDK. Users
 need only the build for their hardware, but the distributor ships the common
-server code twice. For scale, one stripped Linux x86-64-v3 inference executable
-was **206.81 MiB total**, including **28.39 MiB** of compressed CUDA kernels
-(eight SM targets) and **17.14 MiB** of compressed HIP kernels (four wave32
-GFX targets). Those archives are included in the total, not added to a 200 MiB
-base. Measure each single-backend build before quoting its download size.
+server code twice. For scale, one Linux inference executable that embeds the
+[full default bundle](../inference/docker.md#choose-an-image) measured:
+
+| Build | Exact size | Approximate size |
+| --- | ---: | ---: |
+| Unstripped, with debug information | 1,487,583,552 bytes | 1.49 GB (1.39 GiB) |
+| Release, without debug information | 395,288,160 bytes | 395 MB (377 MiB) |
+| Fully stripped | 317,984,128 bytes | 318 MB (303 MiB) |
+
+| Backend | Architectures | Kernel families | Compiled images |
+| --- | ---: | ---: | ---: |
+| CUDA, portable PTX | 11 | 11 | 121 |
+| HIP, native AMD code objects | 28 | 11 | 308 |
+| Both | 39 | 11 for each backend | 429 |
+
+The compressed kernel payloads are **140.56 MB (134.04 MiB)** of every size
+above, not an addition to it, and debug information is about 1.09 GB of the
+unstripped executable. Measure each single-backend build before quoting its
+download size.
 
 **Downloading a library at run time is a separate decision.** For example, a
 user installing `libcublasLt.so` directly from NVIDIA is different from your
