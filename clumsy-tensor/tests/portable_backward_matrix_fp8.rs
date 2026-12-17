@@ -75,7 +75,8 @@ fn fp8_weight_adjoint_keeps_negative_zero_at_contraction_boundaries() -> Result<
         };
         for m in [32, 42] {
             let mut values = vec![0f32; m * k];
-            values[(m - 1) * k..].fill(2f32.powi(-129));
+            // 2^-129. `powi` takes the reciprocal of 2^129, which is infinite in F32 unless the call is folded.
+            values[(m - 1) * k..].fill(f32::MIN_POSITIVE / 8.);
             let input = Tensor::from_slice_on(&values, &[m, k], &device).await?;
             let master = Tensor::from_slice_on(&vec![1f32; n * k], &[n, k], &device)
                 .await?
