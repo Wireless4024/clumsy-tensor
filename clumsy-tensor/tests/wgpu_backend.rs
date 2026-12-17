@@ -1086,6 +1086,7 @@ async fn wgpu_dense_attention_streams_visible_keys_on_owner() -> Result<()> {
     use clumsy_tensor::paged::{
         sdpa,
         sdpa_masked_noncausal,
+        sdpa_masked_window,
         sdpa_noncausal,
     };
     let owner = device()?;
@@ -1114,6 +1115,7 @@ async fn wgpu_dense_attention_streams_visible_keys_on_owner() -> Result<()> {
         let v = rows(139, 1.3).await?.to_device(device).await?.narrow(1, 1, 1)?;
         Ok(vec![
             sdpa(&q.to_dtype(DType::F32).await?, &k, &v, 130, 0.125, Some(13)).await?,
+            sdpa_masked_window(&q, &k, &v, 0.125, 4).await?,
             sdpa_noncausal(&q, &k, &v, 0.125).await?,
             sdpa_masked_noncausal(&q, &k, &v, 0.125).await?,
         ])

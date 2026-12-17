@@ -645,12 +645,14 @@ be accepted. See [model loading](../models/loading.md) and
 | `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes | No | First order, straight-through |
 | `TurboQuantPagedKv` | BF16 projections, 1 to 8 bits each for keys and values | Yes | No | No |
 | `Q8PagedKv`, with `ggml` | BF16 projections | Yes | No | No |
-| `sdpa` and its masked and non-causal forms | BF16 keys and values, BF16 or F32 queries | Yes | Forward | First order on CPU/CUDA/HIP. A tracked query must be BF16 |
+| `sdpa`, `sdpa_masked_window`, `sdpa_noncausal` | BF16 keys and values, BF16 or F32 queries | Yes | Forward | First order on CPU/CUDA/HIP. A tracked query must be BF16 |
+| `sdpa_masked_noncausal` | BF16 queries, keys and values | Yes | Forward | First order on CPU/CUDA/HIP |
 
 The head dimension is at most 512 for every entry except `F32PagedKv`, which
 has no such cap. On WGPU, BF16 attention streams keys through a fixed workgroup
 buffer instead of allocating a score matrix. It requires a compatible SPIR-V
 entry, not just WGSL. The F32 cache uses a separate F32 score tensor and softmax.
+KV append has WGSL entries, but F32 attention needs compatible SPIR-V softmax shaders.
 Keep the batch, cache and projections on one initialized owner.
 
 BF16 attention backward prepares raw Q, K and V gradient buffers together.

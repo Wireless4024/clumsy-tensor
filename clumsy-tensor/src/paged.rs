@@ -1126,13 +1126,14 @@ async fn sdpa_dense_on_owner(
     } else {
         heads as usize
     };
-    // Decide split-KV on its original row geometry before constructing metadata.
-    // Halving the job count after selecting M128 must not trigger a new split.
     #[cfg(feature = "dynamic")]
     if matches!(device, Device::Dynamic(_)) && !tracked {
-        let batch = dense_batch(position, count, length, reference_rows, &device).await?;
+        // Build only host metadata until the provider admits the operation.
+        let batch = dense_batch(position, count, length, reference_rows, &Device::Cpu).await?;
         return stream_attention(&device, &batch, query, key, value, scale, window, padding_mask).await;
     }
+    // Decide split-KV on its original row geometry before constructing metadata.
+    // Halving the job count after selecting M128 must not trigger a new split.
     let mut selection = select_flash(
         &device,
         padded,
@@ -1254,38 +1255,58 @@ async fn stream_attention(
     )?
     .columns;
     let dtype = query.dtype();
-    let query = query.to_dtype(DType::BF16).await?;
-    let inputs = [&query, key, value, &batch.tables, &batch.queries];
     let spec = ValueSpec::dense::<BF16>(&[batch.tokens, heads, dim], device.clone())?;
+    let kernel = Kernel::new(device, &MODULE, &clumsy_attention_stream_bf16::TYPED);
+    use crate::operation::kernel::{
+        Input,
+        Output,
+        Scratch,
+    };
+    let packet = |i: &[Input<'_>], o: &[Output<'_>], _: &[Scratch]| {
+        // Only preflight can see an F32 query. Its eventual BF16 conversion
+        // has a fresh, contiguous extent, just like the result.
+        let (q, layout) = if i[0].dtype() == DType::F32 {
+            (o[1].dense::<BF16>()?.cast_const(), &spec.layout)
+        } else {
+            (i[0].dense()?, i[0].layout())
+        };
+        Ok(StreamArgs {
+            query: Global::new(q),
+            key: Global::new(i[1].dense()?),
+            value: Global::new(i[2].dense()?),
+            tables: Global::new(i[3].dense()?),
+            queries: Global::new(i[4].dense()?),
+            output: Global::new_mut(o[0].dense()?),
+            strides: [layout, i[1].layout(), i[2].layout()].map(|l| std::array::from_fn(|a| l.stride(a) as u64)),
+            tokens: u32::try_from(batch.tokens)?,
+            heads: heads as u32,
+            kv_heads: key.layout().dim(1) as u32,
+            dim: dim as u32,
+            block_size: batch.block_size,
+            max_len: batch.max_len,
+            window: window.unwrap_or(0),
+            causal: u32::from(causal),
+            ascending: u32::from(padding_mask),
+            columns: columns as u32,
+            scale,
+        })
+    };
+    if let Device::Dynamic(provider) = device {
+        kernel.offered_fresh(
+            provider,
+            &[query, key, value, &batch.tables, &batch.queries],
+            &[spec.clone(), spec.clone()],
+            packet,
+        )?;
+    }
+    let query = query.to_dtype(DType::BF16).await?;
+    let tables = batch.tables.to_device(device).await?;
+    let queries = batch.queries.to_device(device).await?;
+    let inputs = [&query, key, value, &tables, &queries];
     // SAFETY: dense SDPA or the cache checked shape, grouping, owner and visible
     // positions. The batch maps each visible position to a readable K/V row.
     // Each query head initializes its entire disjoint output row.
-    let [output] = unsafe {
-        Kernel::new(device, &MODULE, &clumsy_attention_stream_bf16::TYPED)
-            .allocate(&inputs, [spec], &[], &(), |i, o, _| {
-                Ok(StreamArgs {
-                    query: Global::new(i[0].dense()?),
-                    key: Global::new(i[1].dense()?),
-                    value: Global::new(i[2].dense()?),
-                    tables: Global::new(i[3].dense()?),
-                    queries: Global::new(i[4].dense()?),
-                    output: Global::new_mut(o[0].dense()?),
-                    strides: std::array::from_fn(|t| std::array::from_fn(|a| inputs[t].layout().stride(a) as u64)),
-                    tokens: u32::try_from(batch.tokens)?,
-                    heads: heads as u32,
-                    kv_heads: key.layout().dim(1) as u32,
-                    dim: dim as u32,
-                    block_size: batch.block_size,
-                    max_len: batch.max_len,
-                    window: window.unwrap_or(0),
-                    causal: u32::from(causal),
-                    ascending: u32::from(padding_mask),
-                    columns: columns as u32,
-                    scale,
-                })
-            })
-            .await?
-    };
+    let [output] = unsafe { kernel.allocate(&inputs, [spec.clone()], &[], &(), packet).await? };
     output.to_dtype(dtype).await
 }
 

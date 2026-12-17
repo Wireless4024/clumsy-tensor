@@ -197,7 +197,7 @@ Bind every packet view, even an unused input such as the weights in QK.
 | --- | --- | --- |
 | `nn` | KV append: F32 to F32 or BF16, or BF16 to BF16. Use distinct physical slots and element offsets into the cache. | 64 |
 | `nn` | Paged F32 QK and AV. Map query heads to KV groups; the block table need only cover visible keys. | 32 |
-| `nn` | Streaming BF16 forward, dense or paged. One workgroup per query head; dimensions 1–512, key tiles of 16, 32, 64 or 128. Requires 2,568 bytes of workgroup memory. | 64 |
+| `nn` | Streaming BF16 forward, dense or paged. One workgroup per query head; dimensions 1–512, key tiles of 16, 32, 64 or 128. Requires 2,576 bytes of workgroup memory. | 64 |
 | `nn` | Flash split combine: 2–128 splits, head widths 1–512. F32 partials, BF16-rounded F32 or BF16 output, or unrounded F32 basis output. | 128 |
 | `nn` | Attention backward preparation: BF16 output and BF16 or F32 upstream gradient. Bind separate F32 row deltas and dQ scratch. Only the BF16 gradient permits a padded scratch count. | 32 |
 | `nn` | Attention backward finalization: optionally scale each physical K or V gradient and round to BF16 before summing groups of 1–127 query heads. | 32 |
