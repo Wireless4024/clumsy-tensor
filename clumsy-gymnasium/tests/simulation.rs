@@ -10,7 +10,7 @@ use clumsy_gymnasium::{
     },
     random::derive_seed,
     simulation::{
-        Execution,
+        PoolSelector,
         Simulation,
         SimulationConfig,
         StepBatch,
@@ -84,7 +84,7 @@ impl Env for Counter {
     }
 }
 
-fn config(execution: Execution, num_envs: usize) -> SimulationConfig {
+fn config(execution: PoolSelector, num_envs: usize) -> SimulationConfig {
     SimulationConfig {
         num_envs,
         seed: 1337,
@@ -92,7 +92,7 @@ fn config(execution: Execution, num_envs: usize) -> SimulationConfig {
     }
 }
 
-async fn trajectory(execution: Execution) -> Result<Vec<StepBatch<[u64; 3]>>> {
+async fn trajectory(execution: PoolSelector) -> Result<Vec<StepBatch<[u64; 3]>>> {
     let mut simulation = Simulation::new(config(execution, 7), |id| Ok(Counter::new(id)))?;
     let initial = simulation.reset().await?;
     for (id, observation) in initial.iter().enumerate() {
@@ -125,19 +125,22 @@ async fn trajectory(execution: Execution) -> Result<Vec<StepBatch<[u64; 3]>>> {
 
 #[clumsy_tensor::test]
 async fn scheduling_preserves_seeded_trajectories_and_partial_resets() -> Result<()> {
-    let serial = trajectory(Execution::Serial).await?;
+    let serial = trajectory(PoolSelector::Inline).await?;
     for threads in [1, 3] {
+        // A caller's pool is named through the runtime that adopts it.
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build()?;
-        let parallel = trajectory(Execution::Pool(Arc::new(pool))).await?;
+        let owner = clumsy_runtime::Runtime::builder().adopt_pool(Arc::new(pool)).build()?;
+        let bound = PoolSelector::Bound(owner.domain().expect("an adopted pool makes a domain").clone());
+        let parallel = trajectory(bound).await?;
         assert_eq!(serial, parallel, "different trajectory with {threads} workers");
     }
-    assert_eq!(serial, trajectory(Execution::Rayon).await?);
+    assert_eq!(serial, trajectory(PoolSelector::Ambient).await?);
     Ok(())
 }
 
 #[clumsy_tensor::test]
 async fn precondition_errors_do_not_advance_or_invalidate_environments() -> Result<()> {
-    let mut simulation = Simulation::new(config(Execution::Rayon, 2), |id| Ok(Counter::new(id)))?;
+    let mut simulation = Simulation::new(config(PoolSelector::Ambient, 2), |id| Ok(Counter::new(id)))?;
     assert!(simulation.step(vec![1, 1]).await.is_err());
     simulation.reset().await?;
     assert!(simulation.step(vec![1]).await.is_err());
@@ -161,7 +164,7 @@ async fn precondition_errors_do_not_advance_or_invalidate_environments() -> Resu
 #[clumsy_tensor::test]
 async fn environment_failure_and_panic_invalidate_the_session() -> Result<()> {
     for bad_action in [99, 98] {
-        let mut simulation = Simulation::new(config(Execution::Rayon, 3), |id| Ok(Counter::new(id)))?;
+        let mut simulation = Simulation::new(config(PoolSelector::Ambient, 3), |id| Ok(Counter::new(id)))?;
         simulation.reset().await?;
         let error = simulation.step(vec![1, bad_action, 1]).await.unwrap_err();
         assert!(format!("{error:#}").contains("deliberate environment"));
@@ -174,7 +177,7 @@ async fn environment_failure_and_panic_invalidate_the_session() -> Result<()> {
 
 #[clumsy_tensor::test]
 async fn factory_failure_is_reported_by_reset() -> Result<()> {
-    let mut simulation = Simulation::<Counter>::new(config(Execution::Serial, 2), |id| {
+    let mut simulation = Simulation::<Counter>::new(config(PoolSelector::Inline, 2), |id| {
         ensure!(id == 0, "factory failed on second environment");
         Ok(Counter::new(id))
     })?;
@@ -249,7 +252,9 @@ async fn cancelled_wait_keeps_the_step_and_resume_does_not_duplicate_it() -> Res
         calls: calls.clone(),
         dropped: dropped.clone(),
     });
-    let mut simulation = Simulation::new(config(Execution::Rayon, 1), move |_| Ok(environment.take().unwrap()))?;
+    let mut simulation = Simulation::new(config(PoolSelector::Ambient, 1), move |_| {
+        Ok(environment.take().unwrap())
+    })?;
     // This guard is declared after the simulation so assertion unwinds release
     // the worker before Simulation::drop tries to join its coordinator.
     let mut release = ReleaseOnDrop(Some(release_tx));
@@ -285,7 +290,9 @@ async fn shutdown_releases_an_unconsumed_reply_and_joins_the_environment_owner()
         calls: Arc::new(AtomicUsize::new(0)),
         dropped: dropped.clone(),
     });
-    let mut simulation = Simulation::new(config(Execution::Rayon, 1), move |_| Ok(environment.take().unwrap()))?;
+    let mut simulation = Simulation::new(config(PoolSelector::Ambient, 1), move |_| {
+        Ok(environment.take().unwrap())
+    })?;
     let mut release = ReleaseOnDrop(Some(release_tx));
     simulation.reset().await?;
     let mut wait = Box::pin(simulation.step(vec![()]));
@@ -305,5 +312,5 @@ async fn shutdown_releases_an_unconsumed_reply_and_joins_the_environment_owner()
 
 #[test]
 fn empty_configuration_is_rejected_without_a_coordinator() {
-    assert!(Simulation::new(config(Execution::Rayon, 0), |id| Ok(Counter::new(id))).is_err());
+    assert!(Simulation::new(config(PoolSelector::Ambient, 0), |id| Ok(Counter::new(id))).is_err());
 }

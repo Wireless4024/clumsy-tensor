@@ -89,7 +89,13 @@ pub(crate) struct BlockingPool {
     next_id: u64,
 }
 impl BlockingPool {
-    pub(crate) fn new(workers: usize, capacity: usize, notify: Waker) -> io::Result<Self> {
+    /// `cpus` confines the workers; without them they inherit their spawner's mask.
+    pub(crate) fn new(
+        workers: usize,
+        capacity: usize,
+        notify: Waker,
+        cpus: Option<crate::topology::CpuSet>,
+    ) -> io::Result<Self> {
         if workers == 0 || capacity == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -104,9 +110,15 @@ impl BlockingPool {
             let receiver = receiver.clone();
             let completed = completed_tx.clone();
             let notify = notify.clone();
+            let cpus = cpus.clone();
             let worker = thread::Builder::new()
                 .name(format!("clumsy-file-{index}"))
                 .spawn(move || {
+                    // Best effort: a refused mask costs placement, not correctness.
+                    if let Some(cpus) = cpus {
+                        crate::blocking::keep_ambient_rayon_wide();
+                        let _ = cpus.pin_current_thread();
+                    }
                     loop {
                         // The receive lock covers queue access only, never the file call.
                         let job = receiver.lock().expect("file worker queue poisoned").recv();
@@ -384,7 +396,7 @@ mod tests {
     fn abandoned_worker_retains_local_owner_and_file_admission() {
         let notice = Arc::new(Notified::default());
         let pool = Rc::new(RefCell::new(
-            BlockingPool::new(1, 1, Waker::from(notice.clone())).unwrap(),
+            BlockingPool::new(1, 1, Waker::from(notice.clone()), None).unwrap(),
         ));
         let files = Pool::new([()]);
         let dropped = Rc::new(Cell::new(false));
@@ -421,7 +433,7 @@ mod tests {
     fn staging_preparation_waits_for_completed_result_budget() {
         let notice = Arc::new(Notified::default());
         let pool = Rc::new(RefCell::new(
-            BlockingPool::new(1, 1, Waker::from(notice.clone())).unwrap(),
+            BlockingPool::new(1, 1, Waker::from(notice.clone()), None).unwrap(),
         ));
         let mut first = std::pin::pin!(execute(pool.clone(), (), |_| Ok(|| Ok(vec![1u8; TRANSFER_BYTES]))));
         assert!(first.as_mut().now_or_never().is_none());

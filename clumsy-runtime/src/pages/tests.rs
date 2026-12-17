@@ -1,0 +1,147 @@
+use super::*;
+use crate::topology::Topology;
+use std::io;
+
+/// The memory nodes this process may put pages on: allowed, and with memory.
+fn usable_nodes() -> Vec<u32> {
+    let topology = Topology::snapshot();
+    topology
+        .memory_nodes
+        .iter()
+        .filter(|node| node.bytes != Some(0))
+        .map(|node| node.id)
+        .filter(|id| {
+            topology
+                .allowed_memory_nodes
+                .as_ref()
+                .is_none_or(|allowed| allowed.contains(id))
+        })
+        .collect()
+}
+
+fn write_every_page(pages: &Pages) {
+    for offset in (0..pages.bytes()).step_by(page_size()) {
+        // SAFETY: the offset is inside the mapping, which nothing else uses.
+        unsafe { pages.as_ptr().add(offset).write(1) };
+    }
+}
+
+#[test]
+fn a_block_is_whole_zeroed_pages_at_its_alignment() {
+    let page = page_size();
+    let pages = Pages::map(3 * page + 1, 64, PagePolicy::FirstTouch, &[]).unwrap();
+    assert_eq!(pages.bytes(), 4 * page);
+    assert!(pages.as_ptr().addr().is_multiple_of(page));
+    // SAFETY: the mapping is readable for its whole length and unshared.
+    let bytes = unsafe { core::slice::from_raw_parts(pages.as_ptr(), pages.bytes()) };
+    assert!(bytes.iter().all(|&byte| byte == 0));
+
+    // A stronger alignment keeps the size and gives the slack back.
+    let wide = Pages::map(page, 64 * page, PagePolicy::FirstTouch, &[]).unwrap();
+    assert!(wide.as_ptr().addr().is_multiple_of(64 * page));
+    assert_eq!(wide.bytes(), page);
+    write_every_page(&wide);
+
+    // Any size that rounds to the same pages takes the mapping back.
+    let pointer = wide.into_raw();
+    // SAFETY: `pointer` came from `into_raw` on a mapping of one page.
+    let back = unsafe { Pages::from_raw(pointer, 1) };
+    assert_eq!((back.as_ptr(), back.bytes()), (pointer.as_ptr(), page));
+}
+
+#[test]
+fn a_page_has_a_node_once_it_is_written() {
+    let page = page_size();
+    let pages = Pages::map(4 * page, page, PagePolicy::FirstTouch, &[]).unwrap();
+    assert_eq!(*residency(pages.as_ptr(), pages.bytes()).unwrap(), [None; 4]);
+    // SAFETY: the offset is inside the mapping.
+    unsafe { pages.as_ptr().add(2 * page + 5).write(1) };
+    let seen = residency(pages.as_ptr(), pages.bytes()).unwrap();
+    assert!(seen[2].is_some(), "{seen:?}");
+    assert_eq!([seen[0], seen[1], seen[3]], [None; 3]);
+
+    // A range is the pages it touches, whole or not.
+    assert!(residency(pages.as_ptr(), 0).unwrap().is_empty());
+    assert_eq!(
+        *residency(pages.as_ptr().wrapping_add(2 * page + 1), 1).unwrap(),
+        [seen[2]]
+    );
+    assert_eq!(
+        *residency(pages.as_ptr().wrapping_add(2 * page - 1), 2).unwrap(),
+        [None, seen[2]]
+    );
+}
+
+#[test]
+fn a_bound_block_lands_on_its_node_whichever_thread_writes_it() {
+    // With two nodes the writing thread is local to one at most, so the
+    // other shows that the policy placed the pages and the first write did not.
+    for node in usable_nodes() {
+        let pages = Pages::map(64 * page_size(), 1, PagePolicy::Bind, &[node]).unwrap();
+        assert_eq!(
+            placement(pages.as_ptr()).unwrap(),
+            PagePlacement {
+                policy: PagePolicy::Bind,
+                nodes: [node].into(),
+            }
+        );
+        write_every_page(&pages);
+        let seen = residency(pages.as_ptr(), pages.bytes()).unwrap();
+        assert!(seen.iter().all(|&seen| seen == Some(node)), "node {node}: {seen:?}");
+    }
+}
+
+#[test]
+fn a_preferred_block_keeps_every_node_it_prefers() {
+    let nodes = usable_nodes();
+    let Some(&first) = nodes.first() else {
+        return;
+    };
+    let one = Pages::map(page_size(), 1, PagePolicy::Prefer, &[first]).unwrap();
+    assert_eq!(
+        placement(one.as_ptr()).unwrap(),
+        PagePlacement {
+            policy: PagePolicy::Prefer,
+            nodes: [first].into(),
+        }
+    );
+    if nodes.len() > 1 {
+        let many = Pages::map(page_size(), 1, PagePolicy::Prefer, &nodes).unwrap();
+        assert_eq!(
+            placement(many.as_ptr()).unwrap(),
+            PagePlacement {
+                policy: PagePolicy::Prefer,
+                nodes: nodes.into(),
+            }
+        );
+    }
+}
+
+#[test]
+fn what_cannot_be_mapped_or_placed_is_refused() {
+    let refused = |result: io::Result<Pages>| result.unwrap_err().kind();
+    let page = page_size();
+    assert_eq!(
+        refused(Pages::map(0, 1, PagePolicy::FirstTouch, &[])),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        refused(Pages::map(page, 3, PagePolicy::FirstTouch, &[])),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        refused(Pages::map(usize::MAX, 1, PagePolicy::FirstTouch, &[])),
+        io::ErrorKind::InvalidInput
+    );
+    // A placement names its nodes, and the kernel has to know them.
+    assert_eq!(
+        refused(Pages::map(page, 1, PagePolicy::Bind, &[])),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        refused(Pages::map(page, 1, PagePolicy::Bind, &[1024])),
+        io::ErrorKind::InvalidInput
+    );
+    let absent = (0..1024).rev().find(|node| !usable_nodes().contains(node)).unwrap();
+    assert!(Pages::map(page, 1, PagePolicy::Bind, &[absent]).is_err());
+}

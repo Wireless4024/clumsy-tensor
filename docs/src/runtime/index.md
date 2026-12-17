@@ -198,17 +198,19 @@ uses it for Parquet decoding and explicit blocking transforms.
 ## CPU preparation on Rayon
 
 Use `clumsy_runtime::spawn_rayon(work)` for one owned CPU job. It submits
-immediately to the current Rayon pool, or the global pool outside Rayon.
-`spawn_rayon_on(&pool, work)` chooses a caller-owned pool. Neither needs a
-Clumsy runtime or a file-worker slot. Bound outstanding jobs yourself: a thread
+immediately to the pool its thread [inherits](#domains-and-pool-selection):
+the current Rayon pool on a worker, the entered runtime's own pool when it has
+one, and otherwise Rayon's global pool. `spawn_rayon_on(&selector, work)` names
+the pool. Neither needs a Clumsy runtime or a file-worker slot. Bound outstanding jobs yourself: a thread
 count is not a limit on queued bytes. The `RayonTask<T>` future wakes
 the awaiting executor and returns `Result<T, RayonError>`. Application errors can
 remain inside `T`; ordinary unwinding closure panics return `Panicked`.
 
 Owned `Send + 'static` captures/results cross this boundary. Rayon's workers do
 not inherit Clumsy's task-local or driver context. Dropping an awaiter can skip a
-queued task but cannot stop running work. Rayon owns that work independently;
-Clumsy shutdown does not join it. Await when completion is required. See the
+queued task but cannot stop running work. Rayon owns that work independently:
+Clumsy shutdown does not join ambient Rayon or an adopted pool, and a runtime
+that built its own pool waits for it. Await when completion is required. See the
 [Rayon task contract](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/rayon_task.rs)
 and, for ordered records and bounded prefetch, the
 [dataset guide](../training/datasets.md#pipeline-ownership-and-cancellation).
@@ -216,10 +218,14 @@ and, for ordered records and bounded prefetch, the
 ### Split one operation across workers
 
 `fork_rayon(len, grain, body).await` calls `body(share, shares)` once per
-share; the body divides the data. `fork_rayon_on(&pool, ..)` selects a pool.
-The fork offers up to four shares per worker, each representing at least
-`grain` units when `len` permits. On Linux, workers prefer shares in their
-last-level cache domain, without pinning threads or guaranteeing placement.
+share; the body divides the data. `fork_rayon_on(&selector, ..)` names the
+pool. The fork offers up to four shares per worker, each representing at least
+`grain` units when `len` permits. Workers take shares of their own last-level
+cache group first. In a pool a runtime built, every worker is pinned inside
+one group, so that is exact. In ambient Rayon on Linux a worker asks where it
+is running, which is a preference with no placement guarantee; the groups
+cover the CPUs the workers may use, so a process confined to part of the
+machine splits a launch among its own CPUs only.
 See [fork scheduling and memory ownership](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/rayon_fork.rs)
 and [Tensor's CPU arithmetic](../design/async-execution.md#forked-cpu-arithmetic).
 
@@ -231,6 +237,190 @@ the body relies on in the same value, declared after the fork.
 Never drop a running fork or block on it from a worker of its own pool: the
 worker can end up waiting for itself. A fork created on a worker of its own
 pool runs before the call returns.
+
+## Domains and pool selection
+
+A runtime given CPUs is a domain: it builds a Rayon pool on those CPUs, and
+work submitted on its thread runs there. Building the pool needs Linux;
+`adopt_pool` makes a domain of a pool you built, on any system.
+
+```rust
+use clumsy_runtime::{PoolSelector, Runtime, fork_rayon, spawn_rayon_on, topology::CpuSet};
+
+let mut runtime = Runtime::builder()
+    .cpus(CpuSet::from_list("0-7,16-23").expect("a CPU list"))
+    .build()?;
+// Any thread may hold the handle and send work to this pool by name.
+let here = PoolSelector::Bound(runtime.domain().expect("a domain").clone());
+runtime.block_on(async {
+    // Inherited: the entered runtime's pool.
+    fork_rayon(1 << 20, 1 << 16, |_share, _shares| { /* divide the data */ }).await?;
+    // Named: this pool, from wherever the handle is.
+    let answer = spawn_rayon_on(&here, || 41).await?;
+    // Named: ordinary Rayon, by explicit opt-out.
+    spawn_rayon_on(&PoolSelector::Ambient, move || answer + 1).await
+})?;
+```
+
+| Builder option | Default | Effect |
+| --- | --- | --- |
+| `cpus(set)` | none: no pool, submissions end in ambient Rayon | The domain's CPUs. They must be among the CPUs the process may use, and no two open domains may share a core. |
+| `pool_workers(n)` | one per core, less what the event loop and file workers need to fit, and at least one | Workers of the built pool. More than the domain can run at once is refused: its CPUs, or the control group's quota when that allows fewer. |
+| `adopt_pool(pool)` | none | Use a pool you built. Every worker's mask must lie inside `cpus`; without `cpus` the domain is the CPUs the workers may run on. The runtime does not wait for it. |
+| `event_loop_cpu(cpu)` | not pinned | Hold the thread on one CPU while it is inside `block_on`. Rayon's global pool is built first, so it keeps the thread's own mask. A pool the runtime builds gives that CPU's core a worker last. |
+| `pool_shutdown_deadline(d)` | 60 seconds | How long a dropped runtime waits for the pool it built, and never less than one second. |
+| `memory_policy(policy)` | `PagePolicy::FirstTouch` | Where the domain asks the kernel to put the pages of its blocks: see [where a domain's memory goes](#where-a-domains-memory-goes). |
+
+A built pool has one worker per core, pinned to the domain's CPUs of that core
+and checked there; the file workers and the events waiter stay on the domain's
+CPUs too. A file worker or the events waiter builds Rayon's global pool
+before it is pinned, if nothing has built it. Ambient Rayon then takes the
+CPUs of the thread that drives the runtime, which started that helper, and
+not the domain's. A program that configures Rayon's global pool itself does
+so before it starts a domain's runtime: `build_global` fails once the pool
+exists.
+
+`runtime.domain().budget()` lists the threads beside how many can run at
+once. The default worker count leaves room for the event loop and the file
+workers, so eight single-thread cores get five workers with two file workers
+configured; ask with `pool_workers` to use every core. With `event_loop_cpu`
+set, those five sit on five other cores, because the event loop's core is the
+last to get a worker. A control group's
+quota belongs to the whole process: each domain's budget counts it in full,
+so domains that fit one by one can exceed it together.
+
+`PoolSelector` chooses the pool of a submission:
+
+| Selector | Pool |
+| --- | --- |
+| `Inherit`, which `fork_rayon` and `spawn_rayon` use | The first that applies: the current Rayon worker's pool; the selector of an enclosing `scope` or `sync_scope`; the entered runtime's domain; ambient Rayon. |
+| `Bound(domain)` | That domain's pool and no other. |
+| `Ambient` | Ordinary Rayon: the current pool on a worker, else the global pool. No placement promise. |
+| `Inline` | The calling thread, before the call returns; a fork is one share. |
+
+`selector.scope(future)` sets what `Inherit` finds for that future. A task the
+future spawns starts again from its runtime's domain. `selector.install(work)`
+runs synchronous work in the pool and waits, so Rayon's own `par_iter`, `join`
+and `scope` inside it use that pool.
+
+Two errors keep a submission where it was sent, and neither runs anything:
+
+- `RayonError::PoolGone`: the domain's runtime has ended. A bound submission
+  never falls back to another pool.
+- `RayonError::ForeignWorker`: a worker of one pool forked into, or called
+  `install` on, another pool. It would have waited for that pool, and pools
+  that wait for each other can deadlock. `spawn_rayon_on` from a worker is
+  allowed, because sending does not wait. Issue work that spans pools from
+  runtime tasks, which await.
+
+The refusal covers issuing a fork or an `install`. A fork's handle still
+waits for its running shares wherever it is dropped, so do not move one into
+a job of another pool and drop it there.
+
+Dropping a runtime ends its domain. It waits for the pool it built: for the
+work spawned into it and for the workers to return. A pool still working at
+the deadline ends the process, because its workers can touch memory the
+runtime's owner is about to free. Await or drop outstanding work first.
+
+### Where a domain's memory goes
+
+By default a domain asks nothing: a page lands on the memory node of the
+thread that first writes it, unless the process runs under a memory policy of
+its own, and blocks come from the global allocator, which hands out pages an
+earlier block has already placed. A pinned pool makes that come out well for
+forked outputs, and it is a habit, not a promise.
+
+`PagePolicy::Prefer` and `PagePolicy::Bind` name the memory nodes local to the
+domain's CPUs that have memory, which `runtime.domain().memory_nodes()` lists:
+
+```rust
+use clumsy_runtime::{Runtime, pages::{PagePolicy, residency}, topology::CpuSet};
+
+let mut runtime = Runtime::builder()
+    .cpus(CpuSet::from_list("8-15,24-31").expect("a CPU list"))
+    .memory_policy(PagePolicy::Bind)
+    .build()?;
+runtime.block_on(async {
+    let sum = lhs.add(&rhs).await?; // a million values: pages of its own
+    let values = sum.as_slice::<f32>()?;
+    // One entry per page, each among the domain's memory nodes.
+    let nodes = residency(values.as_ptr().cast(), size_of_val(&values[..]))?;
+    Ok(())
+})?;
+```
+
+| Policy | A CPU block of 128 KiB or more, allocated for work in the domain | When the domain's nodes are full |
+| --- | --- | --- |
+| `FirstTouch` | Global allocator; a page lands where its first writer runs | Nothing was asked |
+| `Prefer` | Pages of its own, on the domain's nodes whichever thread writes them. Several nodes need Linux 5.15 or later | Another node takes the page |
+| `Bind` | Pages of its own, on the domain's nodes whichever thread writes them | The kernel reclaims memory, and failing that ends a process |
+
+- **Which domain.** Memory follows the pool: a block belongs to the domain
+  that `PoolSelector::Inherit.domain()` names where it is allocated. Work
+  bound to another domain takes that domain's memory. Inline work and ambient
+  Rayon belong to no domain and place nothing.
+- **Which blocks.** Tensor's CPU storage of 128 KiB or more. A smaller block
+  of ordinary alignment stays in the global allocator under every policy,
+  because a page is the least the kernel places and a mapping per small block
+  costs a system call and a page each. GPU memory is not a CPU domain's to
+  place.
+- **Page-aligned blocks.** `CpuAllocation::new` with an alignment of the page
+  size or more is a mapping of its own on Linux whatever its size, under
+  every policy and with no runtime at all. It is placed only as the two rules
+  above say.
+- **When it is refused.** `Prefer` and `Bind` need `cpus` or `adopt_pool`,
+  Linux, a system that says which memory nodes are local to those CPUs, one
+  of them at least with memory, and every one that has memory among the nodes
+  the process may allocate from. The runtime asks the kernel for one page
+  under the policy while it is built, so a sandbox that denies the call fails
+  `build` and not a later allocation.
+- **What is recorded.** Three answers, kept apart. `CpuAllocation::owns_pages`
+  says whether a block is a mapping of its own.
+  `clumsy_runtime::pages::placement(address)` reads the policy the kernel
+  holds for that range of addresses, which is what was asked of the block; it
+  answers `FirstTouch` for a block nothing was asked of, also in a process
+  that runs under a policy of its own. `pages::residency(address, bytes)`
+  reads the node each page is on, which is what happened. Without a policy
+  the kernel may still move a page to follow the threads that use it.
+
+[`TensorPool`](../tensors/pools.md#compatibility-and-retention) keeps an idle
+CPU block for the domain it was acquired for. See the
+[pages module](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/pages.rs)
+for `Pages`, the page-owned block itself.
+
+## Read the machine
+
+`clumsy_runtime::topology::Topology::snapshot()` describes the machine and
+what this process may use of it: online and allowed CPUs, the cores and
+last-level caches they share, memory nodes with their sizes and distances, the
+allowed memory nodes, the control group's CPU quota (from the unified, version
+2 hierarchy) and where PCI devices attach. It is read once, on the first call, and changes no thread's affinity.
+
+```rust
+use clumsy_runtime::topology::Topology;
+
+let topology = Topology::snapshot();
+for cache in topology.cache_groups.iter() {
+    let usable = cache.intersection(&topology.allowed);
+    println!("cache {cache}: {} of {} CPUs allowed", usable.len(), cache.len());
+}
+if let Some(cpus) = topology.quota.cpus() {
+    println!("the quota allows {cpus} CPUs' worth of time inside the mask");
+}
+```
+
+The allowed CPUs are the main thread's mask, so take the snapshot before that
+thread narrows its own affinity. The mask says where threads may run and the
+quota says how much; a container can have a wide mask and a small quota.
+A value the system does not report stays unknown: a device without a memory
+node has `None`, not node 0, and a system that does not describe its caches has
+no cache groups.
+
+Every field is plain data. Build a `Topology` by hand to describe a machine
+that is not there, or read a saved tree with `Topology::read_from` on Linux.
+Other systems report the CPUs the standard library counts and nothing else.
+See the [topology types](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/topology.rs)
+for each field.
 
 ## Tagged host messages
 

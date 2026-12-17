@@ -13,9 +13,12 @@
 //! if an awaiting future is dropped. Task cancellation is not I/O rollback.
 //! Runtime shutdown drains its accepted I/O, blocking jobs and [`Teardown`]
 //! registrations before releasing their owners. [`spawn_rayon`] submits CPU work
-//! directly to an external Rayon pool; those owned jobs may outlive Clumsy
-//! shutdown and use no file-worker slot. [`fork_rayon`] forks work into shares
-//! across that pool; dropping its handle waits for the shares that are running.
+//! directly to a Rayon pool, chosen as [`PoolSelector`] describes; those owned
+//! jobs use no file-worker slot, and outside a pool the runtime built they may
+//! outlive Clumsy shutdown. [`fork_rayon`] forks work into shares across that
+//! pool; dropping its handle waits for the shares that are running. A runtime
+//! given CPUs is a [`Domain`] with a pool of its own, pinned inside them, and
+//! [`pages`] places and locates memory by the page for it.
 //!
 //! Files implement [`AsyncReadAt`] and [`AsyncWriteAt`] with absolute offsets.
 //! [`transfer()`] moves an exact byte region from memory or a retained file into
@@ -39,15 +42,18 @@ mod bare;
 mod blocking;
 mod blocking_io;
 pub mod buf;
-mod cache_domains;
+mod cache_groups;
 mod completion;
 mod cooperative;
+mod domain;
 mod driver;
 mod driver_wait;
 mod embedded;
 pub mod fs;
 pub mod io;
 pub mod net;
+pub mod pages;
+mod pool_selector;
 mod rayon_fork;
 mod rayon_task;
 pub mod signal;
@@ -57,6 +63,7 @@ mod task;
 pub mod task_local;
 mod teardown;
 pub mod time;
+pub mod topology;
 pub mod transfer;
 #[cfg(target_os = "linux")]
 mod uring;
@@ -85,6 +92,10 @@ pub use cooperative::{
     spin_poll,
     yield_now,
 };
+pub use domain::{
+    Domain,
+    ThreadBudget,
+};
 pub use embedded::nested;
 pub use io::{
     AsyncRead,
@@ -92,6 +103,7 @@ pub use io::{
     AsyncWrite,
     AsyncWriteAt,
 };
+pub use pool_selector::PoolSelector;
 pub use rayon_fork::{
     RayonFork,
     fork_rayon,

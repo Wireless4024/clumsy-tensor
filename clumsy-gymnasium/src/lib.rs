@@ -27,7 +27,7 @@ pub use reward::{
     WithReward,
 };
 pub use simulation::{
-    Execution,
+    PoolSelector,
     Simulation,
     SimulationConfig,
     StepBatch,

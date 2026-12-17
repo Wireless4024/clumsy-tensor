@@ -64,7 +64,8 @@ const CPU_ALIGNMENT: usize = 16;
 /// and a GPU driver's own allocation cache are outside these byte/block counts.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PoolStats {
-    /// Nonempty requests satisfied by an idle block of the exact size and owner.
+    /// Nonempty requests satisfied by an idle block of the exact size, owner
+    /// and home domain.
     pub hits: usize,
     /// Validated nonempty requests without a matching idle block, before allocation.
     /// A subsequent allocation failure still counts as a miss.
@@ -83,19 +84,49 @@ pub(crate) struct State {
     stats: PoolStats,
 }
 // Every admitted CPU block is at least sixteen-byte aligned. Select an execution
-// owner and exact byte count once; a hit simply pops its bin, with no block scan.
-// Exact sizes let callers initialize precisely the requested extent before
-// publication; a larger backing would also need its unused tail initialized.
+// owner, an exact byte count and a home once; a hit simply pops its bin, with no
+// block scan. Exact sizes let callers initialize precisely the requested extent
+// before publication; a larger backing would also need its unused tail initialized.
+//
+// The bins are kept in this order, and trimming takes the last one first: an
+// owner's largest blocks go before its smaller ones, whatever their homes.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Key {
     #[cfg(any(feature = "cuda", feature = "hip"))]
     owner: usize,
     bytes: usize,
+    home: u64,
+}
+
+/// The home of a block acquired on the calling thread now: the serial of the
+/// domain its work is selected to run in, and zero for none.
+///
+/// An idle CPU block returns only to work selected for the domain it was
+/// acquired for, so a block the pool allocates for one domain, with the
+/// pages that domain's workers wrote or its memory policy placed, is never
+/// handed to another. The home says where the block was asked for and not
+/// where its pages are: an output written inline or imported is first
+/// written by the thread that polls the work, a block under 128 KiB follows
+/// first touch under every policy, and an adopted block keeps the pages it
+/// came with. No CPU domain places GPU memory, whose home is always zero.
+fn home(device: DeviceRef<'_>) -> u64 {
+    match device {
+        DeviceRef::Cpu => clumsy_runtime::PoolSelector::Inherit
+            .domain()
+            .map_or(0, |domain| domain.serial()),
+        #[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))]
+        _ => 0,
+    }
 }
 impl Key {
-    fn new(bytes: usize, _device: DeviceRef<'_>) -> Self {
+    /// The bin of a request made here, now.
+    fn here(bytes: usize, device: DeviceRef<'_>) -> Self {
+        Self::new(bytes, device, home(device))
+    }
+    fn new(bytes: usize, _device: DeviceRef<'_>, home: u64) -> Self {
         Self {
             bytes,
+            home,
             #[cfg(any(feature = "cuda", feature = "hip"))]
             owner: match _device {
                 DeviceRef::Cpu => 0,
@@ -151,9 +182,18 @@ impl State {
 ///
 /// CPU blocks have at least sixteen-byte base alignment, CUDA blocks keep
 /// 256-byte alignment, and HIP alignment is checked from its address. Sizes are
-/// never padded. Bins select byte count and execution owner, not dtype/shape.
+/// never padded. Bins select byte count, execution owner and home, not dtype/shape.
 /// The same GPU ordinal is not the same execution owner. At most 128 idle blocks
 /// are retained; a request beyond the budget can still allocate normally.
+///
+/// A CPU block's home is the [domain](clumsy_runtime::Domain) its work is
+/// selected to run in when it is acquired, as
+/// [`PoolSelector::domain`](clumsy_runtime::PoolSelector::domain) finds it, or
+/// none. An idle block serves requests of the same home only and is a miss
+/// for every other, so a block the pool allocates for one domain is not
+/// handed to another. Blocks whose domain has ended match no later request:
+/// they stay idle, counted in the budget and among the 128, until the pool
+/// is trimmed or cleared. Clear a pool that outlives the runtime it served.
 ///
 /// Checkout does not clear memory. Initialize all values before publishing a
 /// Storage. A pool hit retains the GPU allocation owner and adds no host wait.
@@ -211,18 +251,20 @@ impl TensorPool {
     }
     /// Additional native/CPU backing for a batch of exact-size requests after
     /// matching this pool's idle inventory. Each idle allocation is credited at
-    /// most once, on its execution owner. This does not reserve or trim blocks;
-    /// later consumers or import-quota trimming can change the inventory.
+    /// most once, on its execution owner and for the home selected where this
+    /// is called. This does not reserve or trim blocks; later consumers or
+    /// import-quota trimming can change the inventory.
     pub fn additional_allocation_bytes(&self, sizes: &[usize], device: DeviceRef<'_>) -> Result<u64> {
         use anyhow::Context;
         let state = self.0.borrow();
         let mut remaining = state.free.iter().map(|bucket| bucket.free.len()).collect::<Vec<_>>();
         let mut bytes = 0u64;
+        let home = home(device);
         for &size in sizes {
             if size == 0 {
                 continue;
             }
-            if let Ok(index) = state.bucket(Key::new(size, device))
+            if let Ok(index) = state.bucket(Key::new(size, device, home))
                 && remaining[index] > 0
             {
                 remaining[index] -= 1;
@@ -307,11 +349,12 @@ impl TensorPool {
             }
             .into());
         }
+        let home = home(device);
         let allocation = if bytes == 0 {
             None
         } else {
             let mut state = self.0.borrow_mut();
-            let allocation = state.bucket(Key::new(bytes, device)).ok().and_then(|bucket| {
+            let allocation = state.bucket(Key::new(bytes, device, home)).ok().and_then(|bucket| {
                 state.recent = bucket;
                 state.free[bucket].free.pop()
             });
@@ -347,6 +390,7 @@ impl TensorPool {
             } else {
                 Rc::downgrade(&self.0)
             },
+            home,
         })
     }
 
@@ -354,12 +398,14 @@ impl TensorPool {
     /// deallocation Layout. A sixteen-byte-aligned nonempty address is eligible
     /// even if allocated with weaker alignment. Other owners remain usable but
     /// unpooled. Old users must already have released ownership; arbitrary live
-    /// Tensor views cannot donate their backing through this API.
+    /// Tensor views cannot donate their backing through this API. The block's
+    /// home is the domain selected where it is adopted.
     pub fn adopt_cpu(&self, allocation: CpuAllocation) -> PooledAllocation {
         let eligible = allocation.num_bytes() != 0 && allocation.as_ptr().addr().is_multiple_of(CPU_ALIGNMENT);
         PooledAllocation {
             allocation: Some(Allocation::Cpu(allocation)),
             recycler: if eligible { Rc::downgrade(&self.0) } else { Weak::new() },
+            home: home(DeviceRef::Cpu),
         }
     }
 }
@@ -373,12 +419,15 @@ pub struct PooledAllocation {
     // A lease must not keep the cache alive. The external cache can retain GPU
     // owners without a device -> pool -> allocation -> device ownership cycle.
     recycler: Weak<RefCell<State>>,
+    // The bin the block came from and returns to; see `home`.
+    home: u64,
 }
 impl PooledAllocation {
     pub(crate) fn unpooled(allocation: Allocation) -> Self {
         Self {
             allocation: Some(allocation),
             recycler: Weak::new(),
+            home: 0,
         }
     }
     pub(crate) fn allocation_mut(&mut self) -> &mut Allocation {
@@ -482,12 +531,12 @@ impl PooledAllocation {
 impl Drop for PooledAllocation {
     fn drop(&mut self) {
         if let Some(allocation) = self.allocation.take() {
-            recycle(&self.recycler, allocation);
+            recycle(&self.recycler, allocation, self.home);
         }
     }
 }
 
-pub(crate) fn recycle(recycler: &Weak<RefCell<State>>, allocation: Allocation) {
+fn recycle(recycler: &Weak<RefCell<State>>, allocation: Allocation, home: u64) {
     // An uncertain native drain deliberately retains its range permission. Do
     // not return that backing to an idle bucket, even after the last Tensor dies.
     let pending = match &allocation {
@@ -537,7 +586,7 @@ pub(crate) fn recycle(recycler: &Weak<RefCell<State>>, allocation: Allocation) {
     }
     // Returning a buffer must not panic on capacity allocation failure, including
     // while unwinding a partially initialized writer. Fall back to normal drop.
-    let key = Key::new(bytes, allocation.device());
+    let key = Key::new(bytes, allocation.device(), home);
     let bucket = match state.bucket(key) {
         Ok(at) => at,
         Err(mut at) => {

@@ -44,11 +44,17 @@ pub(crate) struct Waiter {
     thread: Option<JoinHandle<()>>,
 }
 impl Waiter {
-    pub(crate) fn new(poller: Arc<Poller>) -> io::Result<Self> {
+    /// `cpus` confines the helper; without them it inherits its spawner's mask.
+    pub(crate) fn new(poller: Arc<Poller>, cpus: Option<crate::topology::CpuSet>) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
         let worker_shared = shared.clone();
         let worker_poller = poller.clone();
         let thread = thread::Builder::new().name("clumsy-events".into()).spawn(move || {
+            // Best effort: the helper only sleeps, so a refused mask costs placement, not correctness.
+            if let Some(cpus) = cpus {
+                crate::blocking::keep_ambient_rayon_wide();
+                let _ = cpus.pin_current_thread();
+            }
             let mut events = Events::new();
             loop {
                 let deadline = {

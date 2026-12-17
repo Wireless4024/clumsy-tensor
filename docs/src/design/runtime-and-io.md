@@ -104,9 +104,11 @@ and fallback transfers. Synchronous Parquet readers use finite jobs there.
 an owned `Send + 'static` boundary and executor-independent completion wakeups.
 They do not consume file-worker capacity or inherit Clumsy driver/task-local state.
 
-Rayon owns its submitted jobs; Clumsy shutdown only drains runtime-owned work.
-Dropping a Rayon awaiter can skip a queued task, while running work keeps its
-captures until completion. Callers that need a completion barrier must await it,
+Rayon owns its submitted jobs, and Clumsy shutdown drains runtime-owned work.
+A runtime that built its domain's pool also waits for that pool when it is
+dropped; an adopted pool and ambient Rayon are left running. Dropping a Rayon
+awaiter can skip a queued task, while running work keeps its captures until
+completion. Callers that need a completion barrier must await it,
 or use `fork_rayon`, whose handle waits for running shares when dropped.
 Raw spawning is unbounded, so the data loader's ordered `map_rayon` /
 `map_rayon_init` stages cap outstanding records independently of Rayon threads.

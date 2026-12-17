@@ -66,6 +66,11 @@ pub(crate) struct Driver {
     pub(crate) poller: Arc<Poller>,
     pub(crate) backend: Backend,
     pub(crate) fallback_reason: Option<String>,
+    /// The runtime's CPUs and pool, when it is a domain.
+    pub(crate) domain: Option<crate::Domain>,
+    /// Where the file workers and the events waiter run: they would otherwise
+    /// inherit whatever mask the event loop has when it starts them.
+    pub(crate) helper_cpus: Option<crate::topology::CpuSet>,
     blocking: RefCell<Option<Rc<RefCell<crate::blocking_io::BlockingPool>>>>,
     blocking_workers: usize,
     blocking_capacity: usize,
@@ -99,6 +104,8 @@ impl Driver {
         entries: u32,
         blocking_workers: usize,
         blocking_capacity: usize,
+        domain: Option<crate::Domain>,
+        helper_cpus: Option<crate::topology::CpuSet>,
     ) -> io::Result<Rc<Self>> {
         let poller = Arc::new(Poller::new()?);
         let mut selected = Backend::Poll;
@@ -139,6 +146,8 @@ impl Driver {
             poller,
             backend: selected,
             fallback_reason,
+            domain,
+            helper_cpus,
             blocking: RefCell::new(None),
             blocking_workers,
             blocking_capacity,
@@ -498,6 +507,11 @@ impl Driver {
     }
 }
 
+/// The domain of the runtime the calling thread has entered.
+pub(crate) fn domain() -> Option<crate::Domain> {
+    CURRENT.try_with(|driver| driver.domain.clone()).flatten()
+}
+
 pub(crate) fn teardown_registry() -> Option<Rc<crate::teardown::Registry>> {
     CURRENT.try_with(|driver| driver.teardown.borrow().clone()).flatten()
 }
@@ -582,6 +596,7 @@ pub(crate) fn blocking() -> io::Result<Rc<RefCell<crate::blocking_io::BlockingPo
                 driver.blocking_workers,
                 driver.blocking_capacity,
                 notify,
+                driver.helper_cpus.clone(),
             )?));
             *driver.blocking.borrow_mut() = Some(pool.clone());
             Ok(pool)

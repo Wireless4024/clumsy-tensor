@@ -292,8 +292,9 @@ stage, and prefetches `n` windows. The current document, upstream reader buffers
 and every stage's in-flight work are additional. Use
 `preparer.dataset_parallel(records, n, parallelism)` to choose the document bound.
 
-Rayon's thread pool (`RAYON_NUM_THREADS` or `ThreadPoolBuilder`) controls CPU
-threads. Dataset parallelism controls records, and `blocking_workers` /
+The pool the preparations [inherit](../runtime/index.md#domains-and-pool-selection)
+controls CPU threads: the runtime's own pool when it was built with CPUs, and
+otherwise Rayon's (`RAYON_NUM_THREADS` or `ThreadPoolBuilder`). Dataset parallelism controls records, and `blocking_workers` /
 `blocking_capacity` control filesystem/blocking jobs. With two near-limit
 8 MiB JSONL records, raw input alone can approach 16 MiB, before parser scratch,
 decoded values or downstream queues. Increasing file workers does not increase
