@@ -308,7 +308,8 @@ graph/JVP restrictions remain those of that composition.
 | `matmul` with an encoded right operand | Straight-through, BF16 or F32 cotangents. The packed weight gets no gradient | No | No | No | Records |
 | `matmul_bias`, `matmul_fp8` | Yes | No | No | No | Rejects |
 | `solve_lower_unit` | F32 | No | No | No | Rejects |
-| `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP/WGPU | No | No | No | Rejects |
+| `try_cached_rotary64` on WGPU | BF16 input with F32 cotangents and frozen factors. Returns `None` if the provider declines the forward or required backward launch | No | No | No | Rejects |
+| `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP | No | No | No | Rejects |
 | `try_delta_norm128` | BF16 input with F32 cotangents, on CUDA/HIP with the matching eager reduction plan | No | No | No | Rejects |
 | `try_cached_gated_delta_step` | F32 inputs and cotangents, on CUDA/HIP with the matching eager reduction plan | Yes | Yes | No | Rejects |
 
