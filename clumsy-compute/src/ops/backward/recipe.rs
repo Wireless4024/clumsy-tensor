@@ -316,9 +316,9 @@ macro_rules! recipes {
         recipe!($ty, Ceil, |_op, a, _x, _y, g| a.constant_like(0., g).await);
         recipe!($ty, Floor, |_op, a, _x, _y, g| a.constant_like(0., g).await);
         recipe!($ty, Round, |_op, a, _x, _y, g| a.constant_like(0., g).await);
-        recipe!($ty, Sqr, |_op, a, x, _y, g| a
-            .mul(g, &a.mul(&a.constant(2.).await?, x).await?)
-            .await);
+        // The doubled cotangent and the half-scaled inverse below are written in the order optimized code
+        // settles on, so an unoptimized instantiation rounds the same way and matches the fused kernels.
+        recipe!($ty, Sqr, |_op, a, x, _y, g| a.mul(x, &a.add(g, g).await?).await);
         recipe!($ty, Cube, |_op, a, x, _y, g| a
             .mul(g, &a.mul(&a.mul(&a.constant(3.).await?, x).await?, x).await?)
             .await);
@@ -346,7 +346,7 @@ macro_rules! recipes {
             .div(g, &a.mul(&a.constant(2.).await?, y).await?)
             .await);
         recipe!($ty, Rsqrt, |_op, a, x, y, g| a
-            .div(&a.mul(&a.mul(&a.constant(-0.5).await?, g).await?, y).await?, x)
+            .div(&a.mul(&a.mul(y, &a.constant(-0.5).await?).await?, g).await?, x)
             .await);
         recipe!($ty, Recip, |_op, a, _x, y, g| a
             .mul(&a.neg(&a.mul(g, y).await?).await?, y)
