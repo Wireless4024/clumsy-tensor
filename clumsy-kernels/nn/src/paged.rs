@@ -26,6 +26,8 @@ use clumsy_compute::{
 pub mod backward;
 pub mod flash;
 pub mod fp8;
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+pub mod portable;
 #[cfg(feature = "ggml")]
 pub mod q8;
 pub mod turboquant;
@@ -51,7 +53,16 @@ pub struct AppendArgs<T = f32, I = f32> {
 fn append_plan<T, I>(args: &AppendArgs<T, I>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     clumsy_compute::launch::LaunchPlan::linear(args.len, 256, 4, context)
 }
-#[clumsy_compute::kernel(launch=append_plan)]
+#[clumsy_compute::kernel(plan)]
+fn admit_append<T, I>(args: &AppendArgs<T, I>) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    if args.heads == 0 || args.dim == 0 || !args.len.is_multiple_of(u64::from(args.heads) * u64::from(args.dim)) {
+        return Err(clumsy_compute::launch::LaunchError::InvalidWork(
+            "invalid KV projection dimensions",
+        ));
+    }
+    Ok(args.len)
+}
+#[clumsy_compute::kernel(launch=append_plan, admit=admit_append)]
 /// # Safety
 /// Projections and slots are readable for the declared domains. Slots are unique
 /// and in range; cache offsets address initialized, exclusively writable storage.
@@ -61,7 +72,7 @@ pub unsafe fn clumsy_kv_append_f32(args: AppendArgs) {
         append(args);
     }
 }
-#[clumsy_compute::kernel(launch=append_plan)]
+#[clumsy_compute::kernel(launch=append_plan, admit=admit_append)]
 /// # Safety
 /// The append packet's unique slots and mapped regions satisfy clumsy_kv_append_f32.
 pub unsafe fn clumsy_kv_append_bf16(args: AppendArgs<BF16>) {
@@ -69,7 +80,7 @@ pub unsafe fn clumsy_kv_append_bf16(args: AppendArgs<BF16>) {
         append(args);
     }
 }
-#[clumsy_compute::kernel(launch=append_plan)]
+#[clumsy_compute::kernel(launch=append_plan, admit=admit_append)]
 /// # Safety
 /// The append packet's unique slots and mapped regions satisfy clumsy_kv_append_f32.
 pub unsafe fn clumsy_kv_append_native_bf16(args: AppendArgs<BF16, BF16>) {
@@ -158,7 +169,19 @@ impl AttentionArgs {
         self.queries.get(token * 2 + 1) as usize
     }
 }
-#[clumsy_compute::kernel(launch=attention_plan, shader_workgroup=[32,1,1])]
+#[clumsy_compute::kernel(plan)]
+fn admit_attention(args: &AttentionArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    if args.heads_per_kv().is_none() || !args.heads.is_multiple_of(args.kv_heads) {
+        return Err(clumsy_compute::launch::LaunchError::InvalidWork(
+            "invalid paged attention dimensions",
+        ));
+    }
+    // Each indexed row uses one complete logical subgroup.
+    args.len
+        .checked_mul(32)
+        .ok_or(clumsy_compute::launch::LaunchError::ArithmeticOverflow)
+}
+#[clumsy_compute::kernel(launch=attention_plan, admit=admit_attention, shader_workgroup=[32,1,1])]
 /// # Safety
 /// Packet domains and all block mappings are valid; each readable KV position is
 /// initialized. Complete logical subgroups participate. Output is fresh and disjoint.
@@ -197,7 +220,7 @@ pub unsafe fn clumsy_paged_qk_f32(args: AttentionArgs) {
         }
     });
 }
-#[clumsy_compute::kernel(launch=attention_plan, shader_workgroup=[32,1,1])]
+#[clumsy_compute::kernel(launch=attention_plan, admit=admit_attention, shader_workgroup=[32,1,1])]
 /// # Safety
 /// Same mapping/participation contract as QK. Weights are contiguous softmax
 /// probabilities `[token, head, max_len]`. Output is fresh and disjoint.

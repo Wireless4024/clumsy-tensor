@@ -56,3 +56,45 @@ fn grouped_queries_read_only_the_appended_prefix() {
     assert_eq!(scores, [3., f32::NEG_INFINITY, 4., f32::NEG_INFINITY]);
     assert_eq!(values, [5.; 2]);
 }
+
+#[test]
+fn streaming_attention_masks_page_padding_and_rescales_prior_tiles() {
+    use clumsy_compute::BF16;
+    use clumsy_kernels_nn::paged::portable::{
+        StreamArgs,
+        clumsy_attention_stream_bf16,
+    };
+    // The latest page comes first in memory. The largest score in the
+    // window is in the earlier tile; masked values must never contribute.
+    let mut keys = [BF16::ZERO; 32];
+    let mut values = [BF16::from_f32(f32::NAN); 32];
+    keys[31] = BF16::from_f32(1.);
+    values[31] = BF16::from_f32(3.);
+    values[0] = BF16::from_f32(6.);
+    let mut output = [BF16::ZERO; 2];
+    // SAFETY: both heads read the same two valid positions of the one KV
+    // head and write distinct output elements. The supplied table covers both.
+    unsafe {
+        clumsy_attention_stream_bf16(StreamArgs {
+            query: Global::new([BF16::from_f32(1.), BF16::ZERO].as_ptr()),
+            key: Global::new(keys.as_ptr()),
+            value: Global::new(values.as_ptr()),
+            tables: Global::new([1, 0].as_ptr()),
+            queries: Global::new([0, 16].as_ptr()),
+            output: Global::new_mut(output.as_mut_ptr()),
+            strides: [[1; 3]; 3],
+            tokens: 1,
+            heads: 2,
+            kv_heads: 1,
+            dim: 1,
+            block_size: 16,
+            max_len: 32,
+            window: 2,
+            causal: 1,
+            ascending: 0,
+            columns: 16,
+            scale: core::f32::consts::LN_2,
+        });
+    }
+    assert_eq!(output.map(BF16::to_f32), [4., 4.5]);
+}

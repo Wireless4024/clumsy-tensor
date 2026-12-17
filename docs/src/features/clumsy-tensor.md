@@ -308,7 +308,7 @@ graph/JVP restrictions remain those of that composition.
 | `matmul` with an encoded right operand | Straight-through, BF16 or F32 cotangents. The packed weight gets no gradient | No | No | No | Records |
 | `matmul_bias`, `matmul_fp8` | Yes | No | No | No | Rejects |
 | `solve_lower_unit` | F32 | No | No | No | Rejects |
-| `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP | No | No | No | Rejects |
+| `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP/WGPU | No | No | No | Rejects |
 | `try_delta_norm128` | BF16 input with F32 cotangents, on CUDA/HIP with the matching eager reduction plan | No | No | No | Rejects |
 | `try_cached_gated_delta_step` | F32 inputs and cotangents, on CUDA/HIP with the matching eager reduction plan | Yes | Yes | No | Rejects |
 
@@ -640,15 +640,18 @@ be accepted. See [model loading](../models/loading.md) and
 
 | Entry | Element types | CPU, CUDA, HIP | WGPU | Training |
 | --- | --- | --- | --- | --- |
-| `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | No | First order, for BF16 projections |
-| `F32PagedKv` | F32 | Yes | No | No |
+| `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | Append and forward | First order on CPU/CUDA/HIP, for BF16 projections |
+| `F32PagedKv` | F32 | Yes | Append and forward, no sliding window | No |
 | `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes | No | First order, straight-through |
 | `TurboQuantPagedKv` | BF16 projections, 1 to 8 bits each for keys and values | Yes | No | No |
 | `Q8PagedKv`, with `ggml` | BF16 projections | Yes | No | No |
-| `sdpa` and its masked and non-causal forms | BF16 keys and values, BF16 or F32 queries | Yes | No | First order. A tracked query must be BF16 |
+| `sdpa` and its masked and non-causal forms | BF16 keys and values, BF16 or F32 queries | Yes | Forward | First order on CPU/CUDA/HIP. A tracked query must be BF16 |
 
 The head dimension is at most 512 for every entry except `F32PagedKv`, which
-has no such cap.
+has no such cap. On WGPU, BF16 attention streams keys through a fixed workgroup
+buffer instead of allocating a score matrix. It requires a compatible SPIR-V
+entry, not just WGSL. The F32 cache uses a separate F32 score tensor and softmax.
+Keep the batch, cache and projections on one initialized owner.
 
 BF16 attention backward prepares raw Q, K and V gradient buffers together.
 Fast tiled attention skips matrix products and publication for unrequested
