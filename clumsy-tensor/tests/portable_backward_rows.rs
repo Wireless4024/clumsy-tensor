@@ -1,4 +1,6 @@
 //! Cross-entropy backward ownership, raw row contracts and recorded seed tangents.
+//! The raw row contracts run against the device images only.
+#[cfg(any(feature = "cuda", feature = "hip"))]
 use clumsy_compute::{
     TypedKernel,
     launch::{
@@ -8,6 +10,7 @@ use clumsy_compute::{
     },
     memory::Global,
 };
+#[cfg(any(feature = "cuda", feature = "hip"))]
 use clumsy_kernels::reduce::cross_entropy::{
     CrossEntropyArgs,
     CrossEntropyKernel,
@@ -18,14 +21,18 @@ use clumsy_tensor::{
     DynLayout,
     Result,
     Tensor,
-    TensorMut,
     autograd::{
         ConstantOutputs,
         jvp,
     },
+};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use clumsy_tensor::{
+    TensorMut,
     operation::kernel::Kernel,
 };
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 fn limited_grid<T, I>(args: &CrossEntropyArgs<T, I>, work: &(), context: &LaunchContext<'_>) -> PlanResult {
     let mut decision = backward_plan(args, work, context)?;
     if let LaunchDecision::Run(plan) = &mut decision {
@@ -34,6 +41,7 @@ fn limited_grid<T, I>(args: &CrossEntropyArgs<T, I>, work: &(), context: &Launch
     Ok(decision)
 }
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
 async fn raw_backward(device: &Device) -> Result<()> {
     macro_rules! check {
         ($ty:ty, $atol:expr, $rtol:expr) => {{

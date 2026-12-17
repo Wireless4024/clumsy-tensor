@@ -578,7 +578,8 @@ cargo xtask clean
 This removes the root `target/` and nested `target/` directories beside a
 `Cargo.toml`, including standalone examples and excluded vendor crates. It does
 not recurse into build directories, follow symlinks, enter `.git`, or clean
-sibling worktrees. Custom paths configured with `CARGO_TARGET_DIR`,
+sibling worktrees. A directory you have no permission to list is reported and
+skipped. Custom paths configured with `CARGO_TARGET_DIR`,
 `build.target-dir`, or `--target-dir` are not discovered; custom outputs already
 inside a selected `target/` are removed with it.
 

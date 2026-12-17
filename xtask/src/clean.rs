@@ -8,6 +8,7 @@ use anyhow::{
 use clap::Args;
 use std::{
     fs,
+    io,
     path::{
         Path,
         PathBuf,
@@ -38,7 +39,17 @@ pub struct Options {
 
 fn collect(directory: &Path, targets: &mut Vec<PathBuf>) -> Result<()> {
     let cargo = directory.join("Cargo.toml").is_file();
-    for entry in fs::read_dir(directory).with_context(|| format!("read {}", directory.display()))? {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        // Another user's directory, such as a container's data root, holds no
+        // build output this user can remove.
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            eprintln!("Skipping {}: {error}", directory.display());
+            return Ok(());
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", directory.display())),
+    };
+    for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() || entry.file_name() == ".git" {
             continue;
@@ -197,6 +208,27 @@ mod tests {
         }
     }
 
+    /// A directory its owner cannot list, made listable again on drop so the
+    /// fixture around it can be removed.
+    #[cfg(unix)]
+    struct Unreadable(PathBuf);
+    #[cfg(unix)]
+    impl Unreadable {
+        fn create(path: PathBuf) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            Self(path)
+        }
+    }
+    #[cfg(unix)]
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
     #[test]
     fn stale_units_are_selected_by_their_newest_fingerprint_write() {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("target");
@@ -303,6 +335,8 @@ mod tests {
             fs::write(root.join("linked-target/Cargo.toml"), "fixture").unwrap();
             std::os::unix::fs::symlink(outside.join("target"), root.join("linked-target/target")).unwrap();
         }
+        #[cfg(unix)]
+        let _unreadable = Unreadable::create(root.join("unreadable"));
         for dry_run in [true, false] {
             let args = if dry_run {
                 vec!["xtask", "clean", "--dry-run"]
@@ -329,6 +363,7 @@ mod tests {
             assert_eq!(fs::read_to_string(outside.join("target/keep")).unwrap(), "fixture");
             #[cfg(unix)]
             {
+                assert!(root.join("unreadable").is_dir());
                 assert!(root.join("linked-repo").is_symlink());
                 assert!(root.join("linked-target/target").is_symlink());
             }

@@ -58,10 +58,17 @@ struct Selection {
     value: Tokens,
 }
 
+/// The parameters one `macro_rules!` rule accepts.
+struct Matcher {
+    owner: String,
+    parameters: Tokens,
+}
+
 struct Source {
     path: String,
     calls: Vec<Call>,
     selections: Vec<Selection>,
+    matchers: Vec<Matcher>,
 }
 
 fn ident(token: &TokenTree, name: &str) -> bool {
@@ -129,6 +136,7 @@ impl Source {
             path: path.into(),
             calls: Vec::new(),
             selections: Vec::new(),
+            matchers: Vec::new(),
         };
         source.walk(tokens.into_iter().collect(), None)?;
         Ok(source)
@@ -139,7 +147,20 @@ impl Source {
         while index < tokens.len() {
             if index + 3 < tokens.len() && ident(&tokens[index], "macro_rules") && punct(&tokens[index + 1], '!') {
                 let owner = name(&tokens[index + 2..index + 3])?;
-                self.walk(group(&tokens[index + 3], Delimiter::Brace)?, Some(&owner))?;
+                let rules = group(&tokens[index + 3], Delimiter::Brace)?;
+                // A rule reads `matcher => transcriber`, so only a matcher is followed by an arrow.
+                for (position, rule) in rules.iter().enumerate() {
+                    if let TokenTree::Group(matcher) = rule
+                        && rules.get(position + 1).is_some_and(|t| punct(t, '='))
+                        && rules.get(position + 2).is_some_and(|t| punct(t, '>'))
+                    {
+                        self.matchers.push(Matcher {
+                            owner: owner.clone(),
+                            parameters: matcher.stream().into_iter().collect(),
+                        });
+                    }
+                }
+                self.walk(rules, Some(&owner))?;
                 index += 4;
                 continue;
             }
@@ -365,6 +386,40 @@ fn forwarding(source: &Source, owner: &str, callee: &str, index: usize, variable
             "{owner}! -> {callee}!: unsupported selector binding {}",
             display(argument)
         );
+    }
+    Ok(())
+}
+
+/// The rows of a file-local `entries!` table whose kernels bind
+/// `selection=$selection`. The table's one rule declares `$selection:ident`
+/// among its comma-separated parameters, and each row names its selection as a
+/// literal entry in that position.
+fn selection_rows(
+    source: &Source,
+    coverage: &mut Coverage,
+    decimals: &BTreeSet<String>,
+    used: &mut BTreeSet<usize>,
+) -> Result<()> {
+    source.variable("entries", "selection", used)?;
+    let mut matchers = source.matchers.iter().filter(|matcher| matcher.owner == "entries");
+    let (Some(matcher), None) = (matchers.next(), matchers.next()) else {
+        bail!("entries! requires exactly one rule")
+    };
+    let position = split(&matcher.parameters, ',')
+        .iter()
+        .position(|parameter| {
+            matches!(parameter, [dollar, variable, colon, fragment]
+                if punct(dollar, '$') && ident(variable, "selection") && punct(colon, ':') && ident(fragment, "ident"))
+        })
+        .context("entries! declares no $selection:ident parameter")?;
+    let rows = source.calls("entries", None);
+    ensure!(!rows.is_empty(), "entries! has no rows");
+    for row in rows {
+        let fields = split(&row.args, ',');
+        let selection = fields
+            .get(position)
+            .with_context(|| format!("entries! row has no selection: {}", display(&row.args)))?;
+        coverage.add(&Expression::parse(selection)?.resolve(&[])?, decimals)?;
     }
     Ok(())
 }
@@ -677,7 +732,10 @@ fn inspect(source: &Source, family: &str, coverage: &mut Coverage, decimals: &BT
             ("unary", "registered_decimal_widths") => filename == "special_prefix.rs" && call.owner.is_none(),
             ("binary", "binary_exports" | "comparison_exports" | "entry") => filename == "exports.rs",
             ("binary", "packet_entry") => filename == "exports.rs" && call.owner.as_deref() == Some("entry"),
-            ("ternary", "entries") => matches!(filename, "ternary.rs" | "fma.rs" | "clamp.rs"),
+            ("ternary", "entries") => matches!(
+                filename,
+                "ternary.rs" | "fma.rs" | "clamp.rs" | "backward.rs" | "transpose.rs"
+            ),
             ("ternary", "values" | "decimals") => filename == "ternary.rs",
             _ => true,
         };
@@ -694,6 +752,8 @@ fn inspect(source: &Source, family: &str, coverage: &mut Coverage, decimals: &BT
         ("unary", "unary.rs") => source.variable("grouped_entry", "name", &mut used)?,
         ("unary", "special_prefix.rs") => special_prefix(source, coverage, decimals, &mut used)?,
         ("binary", "exports.rs") => binary(source, coverage, decimals, &mut used)?,
+        ("binary", "accumulate.rs" | "backward.rs" | "division.rs" | "transpose.rs")
+        | ("ternary", "backward.rs" | "transpose.rs") => selection_rows(source, coverage, decimals, &mut used)?,
         ("ternary", "ternary.rs") => where_entries(source, coverage, decimals, &mut used)?,
         ("ternary", "fma.rs" | "clamp.rs") => typed_entries(source, coverage, decimals, &mut used)?,
         _ => {}
@@ -804,6 +864,16 @@ mod tests {
         decimals!(i64:i64);
     "#;
 
+    const ROWS: &str = r#"
+        macro_rules! entries {
+            ($saved:ty, $name:ident, $selection:ident, $g:ident => $value:expr) => {
+                #[kernel(selection=$selection)] fn emit() {}
+            };
+        }
+        entries!(f32, clumsy_first_backward_f32, clumsy_first_f32, g => g);
+        entries!(Pair<BF16, f64>, clumsy_second_backward_bf16_f64, clumsy_second_bf16, g => g.to_f64());
+    "#;
+
     fn parse(family: &str, path: &str, text: &str) -> Result<Coverage> {
         let source = Source::parse(path, text)?;
         let mut coverage = Coverage::default();
@@ -885,6 +955,22 @@ mod tests {
     }
 
     #[test]
+    fn row_selections_are_read_from_the_position_the_rule_declares() {
+        for (family, file) in [("binary", "backward.rs"), ("ternary", "transpose.rs")] {
+            let coverage = parse(family, file, ROWS).unwrap();
+            assert_eq!(coverage.kernels, set(&["kernel-first", "kernel-second"]));
+            assert_eq!(coverage.dtypes, set(&["dtype-f32", "dtype-bf16"]));
+        }
+        let moved = ROWS.replace("$name:ident, $selection:ident", "$selection:ident, $name:ident");
+        let coverage = parse("binary", "backward.rs", &moved).unwrap();
+        assert_eq!(
+            coverage.kernels,
+            set(&["kernel-first-backward", "kernel-second-backward-bf16"])
+        );
+        assert_eq!(coverage.dtypes, set(&["dtype-f32", "dtype-f64"]));
+    }
+
+    #[test]
     fn decimal_registry_and_prefix_callbacks_do_not_add_native_dtypes() {
         let source = Source::parse(
             "registry.rs",
@@ -944,6 +1030,24 @@ mod tests {
                 "ternary.rs",
                 WHERE.replace("$mask:$I", "$different:$I"),
                 "mask binding",
+            ),
+            (
+                "binary",
+                "backward.rs",
+                ROWS.replace("$selection:ident,", "$selection:path,"),
+                "$selection:ident",
+            ),
+            (
+                "binary",
+                "backward.rs",
+                ROWS.replace(", clumsy_first_f32, g => g", ""),
+                "row has no selection",
+            ),
+            (
+                "ternary",
+                "transpose.rs",
+                ROWS.replace("};\n        }", "}; () => {};\n        }"),
+                "exactly one rule",
             ),
             (
                 "unary",
