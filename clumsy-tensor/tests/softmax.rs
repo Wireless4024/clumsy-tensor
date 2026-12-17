@@ -1,5 +1,4 @@
-//! Forward row boundaries, special values and prepared-output replay. Native
-//! CUDA/HIP/ATen comparisons on saved identical inputs live in the benchmark suite.
+//! Forward row boundaries, special values and prepared-output replay.
 use clumsy_tensor::{
     Device,
     DynLayout,

@@ -23,9 +23,6 @@ ignored still need matching hardware/images and their declared fixtures.
 
 Some native tests also call the ordinary `Device::from_env()` helper.
 Inspect the selected test before assuming a common image variable is honored.
-`CLUMSY_KERNEL_LIBRARY` is recorded by the benchmark provenance report but
-does not select its runtime image loader. `CLUMSY_AMDGPU_REDUCE` is a real
-build-family override that the report also records.
 
 ## Model reference fixtures
 

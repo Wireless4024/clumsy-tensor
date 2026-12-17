@@ -192,8 +192,10 @@ program you can run under the profiler: for example a PyTorch script that loads
 the saved inputs. Record the PyTorch build and the native libraries it loads.
 For value-only max the reference is `at::amax_out`, not pair-valued `at::max`.
 
-The repository ships no runner for either side. This focused Bash recipe
-captures F32 max at 4,096 elements with two commands of your own: set the
+The [PyTorch parity corpus](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/pytorch-parity.md)
+saves inputs and replays them on both sides, but it holds no full reduction of
+4,096 elements. This focused Bash recipe captures F32 max at that size with two
+commands of your own, which must read the same saved input bytes: set the
 `CLUMSY` array to a command that launches the Clumsy kernel on the saved inputs,
 such as a test binary or an example, and the `ATEN` array to the command that
 makes the matching ATen call. Reserve the GPU externally and select its UUID
@@ -203,6 +205,7 @@ generated outputs, not files shipped in the repository.
 ```sh
 : "${CLUMSY[0]:?set the command that launches the Clumsy kernel}"
 : "${ATEN[0]:?set the command that makes the matching ATen call}"
+: "${ATEN_LAUNCHES:?set how many matching launches that command makes}"
 : "${CUDA_VISIBLE_DEVICES:?select the reserved GPU}"
 export CUDA_VISIBLE_DEVICES
 R=target/profiling/extrema-max-001 # Choose a new directory for each experiment.
@@ -218,7 +221,7 @@ ncu "${common[@]}" --kernel-name-base function \
     --import-source yes --export "$R/clumsy" \
     "${CLUMSY[@]}"
 ncu "${common[@]}" --kernel-name-base function \
-    --kernel-name 'regex:.*reduce_kernel.*' --launch-count 3 --export "$R/aten" \
+    --kernel-name 'regex:.*reduce_kernel.*' --launch-count "$ATEN_LAUNCHES" --export "$R/aten" \
     "${ATEN[@]}"
 for side in clumsy aten; do
     ncu --import "$R/$side.ncu-rep" --page raw --csv > "$R/$side.csv"
@@ -271,7 +274,7 @@ attributing a performance gap to a compiler stage:
 A full PyTorch rebuild is unnecessary for a compiler-side comparison. Instantiate
 just the profiled device template using the installed, version-matched ATen
 headers. Obtain `ReduceMaxValuesKernel.cu` and the complete upstream license from
-the exact revision recorded by the native reference; the donor files and notices
+the exact revision of the PyTorch build you recorded; the donor files and notices
 are listed in the [reduce attribution inventory](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/reduce/THIRD_PARTY_NOTICES.md).
 Set `MAX_CU` to that source, `PYTORCH_LICENSE` to its license and `LIBTORCH` to the
 installed torch/LibTorch directory. The following creates a compile-only fixture:

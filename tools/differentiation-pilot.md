@@ -1,9 +1,8 @@
 # Differentiation correctness pilot
 
 This is a saved-input validity check, **not a differentiation benchmark**. JAX/jet
-is an independent correctness oracle. Performance work remains limited to forward
-kernel execution in the separate kernel-baseline tools. No derivative, jet, or
-Taylor timing is collected here.
+is an independent correctness oracle. No derivative, jet, or Taylor timing is
+collected here.
 
 The pilot exercises Clumsy's public VJP, JVP, `jet`, and direct-DAG `taylor` APIs,
 including their `_graph` variants. It uses F32 and F64 for three forward recipes:
