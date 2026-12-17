@@ -160,6 +160,15 @@ unsafe impl Backend for LocalBackend {
         ensure!(arguments == "same-hardware", "unexpected mock device arguments");
         Ok(MockDevice { state: Rc::default() })
     }
+    fn memory_domain(_: &MockDevice) -> Option<u64> {
+        Some(7)
+    }
+    fn memory_info(_: &MockDevice) -> Result<Option<clumsy_kernels::backend::MemoryInfo>> {
+        Ok(Some(clumsy_kernels::backend::MemoryInfo {
+            free_bytes: 16,
+            total_bytes: 16,
+        }))
+    }
     async fn allocate(device: Rc<MockDevice>, spec: BufferSpec) -> Result<MockBuffer> {
         ensure!(spec.alignment() == 1, "byte-vector mock supports alignment 1");
         device.state.allocations.set(device.state.allocations.get() + 1);
@@ -406,6 +415,10 @@ fn same_backend_does_not_merge_independently_initialized_owners() {
     let (other, _) = adapter();
     assert_eq!(local.backend(), other.backend());
     assert!(!local.owner().same(other.owner()));
+    assert_ne!(local.owner().id(), other.owner().id());
+    assert_eq!(local.memory_domain(), Some(7));
+    assert_eq!(local.memory_domain(), other.memory_domain());
+    assert_eq!(local.memory_info().unwrap().unwrap().free_bytes, 16);
     let buffer = complete(other.allocate(spec(4))).unwrap();
     let module = complete(local.load_module(&direct_program(0, false))).unwrap();
     let values = fill_packet(0, 3);

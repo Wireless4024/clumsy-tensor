@@ -33,7 +33,7 @@ fn grid_weight_scale(grid: clumsy_compute::encoding::Fp8Grid) -> Result<Option<c
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ProjectionPolicy {
-    Fp8Encoded(crate::Fp8Scale),
+    EncodedFp8(crate::Fp8Scale),
     #[cfg(feature = "ggml")]
     WeightTraining(QuantizedFormat),
     Fp8BlockTraining,
@@ -46,7 +46,7 @@ pub(crate) enum ProjectionPolicy {
 impl ProjectionPolicy {
     pub(crate) fn encoded(scale: crate::Fp8Scale) -> Result<Self> {
         Self::validate_scale(scale)?;
-        Ok(Self::Fp8Encoded(scale))
+        Ok(Self::EncodedFp8(scale))
     }
     pub(crate) fn training(
         format: QuantizedFormat,
@@ -334,7 +334,7 @@ async fn build_linear(in_features: usize, out_features: usize, bias: bool, varia
         _ => variables,
     };
     match variables.projection_policy() {
-        Some(ProjectionPolicy::Fp8Encoded(scale))
+        Some(ProjectionPolicy::EncodedFp8(scale))
             if matches!(
                 layer.weight.quantization(),
                 Some(
@@ -489,16 +489,19 @@ async fn forward_with(
         _ => None,
     };
     let weight = prepared_weight.as_ref().unwrap_or(weight).permute(&[1, 0])?;
-    let explicit_scale = policy.and_then(|policy| match policy {
-        ProjectionPolicy::Fp8Encoded(scale)
-        | ProjectionPolicy::Fp8Training {
-            activation_scale: scale,
-            ..
-        } => Some(scale),
-        ProjectionPolicy::Fp8BlockTraining => Some(crate::Fp8Scale::DynamicGroups),
+    let explicit_scale = match policy {
+        Some(
+            ProjectionPolicy::EncodedFp8(scale)
+            | ProjectionPolicy::Fp8Training {
+                activation_scale: scale,
+                ..
+            },
+        ) => Some(scale),
+        Some(ProjectionPolicy::Fp8BlockTraining) => Some(crate::Fp8Scale::DynamicGroups),
         #[cfg(feature = "ggml")]
-        ProjectionPolicy::WeightTraining(_) => None,
-    });
+        Some(ProjectionPolicy::WeightTraining(_)) => None,
+        None => None,
+    };
     let activation_scale = match (explicit_scale, weight.quantization()) {
         (Some(scale), _) => Some(scale),
         (_, Some(QuantizedFormat::BlockScaledF8E4M3FN(layout))) => grid_weight_scale(layout.grid)?,

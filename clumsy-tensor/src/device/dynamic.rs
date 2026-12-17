@@ -30,6 +30,20 @@ impl DynamicDevice {
     pub fn same_device(&self, other: &Self) -> bool {
         self.erased().owner().same(other.erased().owner())
     }
+    pub(crate) fn memory_owner(&self) -> crate::memory::ProviderOwner {
+        use crate::memory::{
+            MemoryDomain,
+            ProviderOwner,
+        };
+        let device = self.erased();
+        let backend = device.backend().name();
+        let id = device.owner().id();
+        let domain = match device.memory_domain() {
+            Some(id) => MemoryDomain::Shared { backend, id },
+            None => MemoryDomain::Owner { backend, id },
+        };
+        ProviderOwner { id, domain }
+    }
     /// Load this exact module description. Prepared invocations retain the
     /// result, so replay performs no module lookup. Direct modules with equal
     /// names remain independent descriptions.

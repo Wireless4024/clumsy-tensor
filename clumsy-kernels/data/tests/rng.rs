@@ -83,6 +83,45 @@ fn shader_random_packets_keep_full_width_state_and_bounded_views() {
 }
 
 #[test]
+fn random_admission_counts_intersecting_philox_blocks() {
+    macro_rules! check {
+        ($ty:ty, $lanes:literal) => {{
+            for (offset, len, groups) in [
+                (u64::MAX, 0, Some(0)),
+                (u64::MAX, 1, Some(1)),
+                (u64::MAX, 2, None),
+                (1, $lanes, Some(2)),
+                (0, $lanes * 65, Some(65)),
+            ] {
+                let uniform = UniformArgs::<$ty, _> {
+                    output: Global::new_mut(core::ptr::null_mut()),
+                    len,
+                    seed: 0,
+                    stream: 0,
+                    offset,
+                    min: 0.,
+                    max: 1.,
+                };
+                let normal = NormalArgs::<$ty, _> {
+                    output: uniform.output,
+                    len,
+                    seed: 0,
+                    stream: 0,
+                    offset,
+                    mean: 0.,
+                    std: 1.,
+                };
+                assert_eq!(uniform.kernel().admission().unwrap()(&uniform).ok(), groups);
+                assert_eq!(normal.kernel().admission().unwrap()(&normal).ok(), groups);
+            }
+        }};
+    }
+    check!(f32, 4);
+    check!(BF16, 4);
+    check!(f64, 2);
+}
+
+#[test]
 fn f64_unit_and_scaled_uniform_preserve_the_original_bits() {
     use clumsy_compute::rng;
     let guard = f64::from_bits(0x7ff8_0000_0000_0001);

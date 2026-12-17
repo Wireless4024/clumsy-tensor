@@ -14,7 +14,13 @@ use anyhow::{
     Context,
     ensure,
 };
-use clumsy_tensor::DeviceSelector;
+use clumsy_tensor::{
+    DeviceSelector,
+    memory::{
+        Capacity,
+        MemoryDomain,
+    },
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -83,20 +89,30 @@ pub enum Arena {
         device: DeviceSelector,
         pooled: bool,
     },
+    Provider {
+        owner: usize,
+        #[serde(serialize_with = "serialize_device")]
+        domain: MemoryDomain,
+    },
     Host {
         pinned: bool,
     },
 }
 fn serialize_device<S: serde::Serializer>(
-    device: &DeviceSelector,
+    device: &impl std::fmt::Display,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
     serializer.collect_str(device)
 }
 impl Arena {
-    /// Native physical-device accounting. Dynamic execution owners cannot be
-    /// assigned a native arena without a provider-specific capacity contract.
+    /// Keep the provider owner distinct even if several owners spend one budget.
     pub fn on(device: &Device) -> Result<Self> {
+        if let Some(owner) = device.provider_owner() {
+            return Ok(Self::Provider {
+                owner: owner.id,
+                domain: owner.domain,
+            });
+        }
         Ok(Self::Device {
             device: device.selector()?,
             pooled: device.allocation_kind() == Some(memory::AllocationKind::StreamOrdered),
@@ -226,6 +242,16 @@ impl Bundle {
             );
         }
         for backing in &self.backings {
+            if let Arena::Provider { owner, domain } = backing.arena {
+                ensure!(
+                    match domain {
+                        MemoryDomain::Native(_) => false,
+                        MemoryDomain::Owner { id, .. } => id == owner,
+                        MemoryDomain::Shared { .. } => true,
+                    },
+                    "invalid provider memory domain"
+                );
+            }
             ensure!(
                 !matches!(
                     backing.arena,
@@ -240,28 +266,30 @@ impl Bundle {
         Ok(())
     }
 
-    /// Check every phase against the same captured availability per device.
+    /// Check every phase against the same captured availability per domain.
+    /// A [`Capacity::Budget`] includes live backing; measured free bytes do not.
     /// `live` contains backing IDs still owned now. They do not need a second
     /// allocation, and remain charged to the host cap even if a phase omits
     /// them. Clear retired IDs only after their completed teardown boundary.
     /// Detached plans conservatively omit idle execution-owner TensorPool reuse;
     /// native-pool credit is applied once per physical device and phase.
-    pub fn evaluate(
+    pub fn evaluate<C: Into<Capacity>>(
         &self,
         phases: &[Phase],
         live: &[usize],
         policy: MemoryPolicy,
-        mut availability: impl FnMut(DeviceSelector) -> Result<Option<memory::AllocationMemory>>,
+        mut availability: impl FnMut(MemoryDomain) -> Result<C>,
     ) -> Result<Report> {
         policy.validate()?;
         self.validate()?;
         ensure!(!phases.is_empty(), "resource plan has no phases");
         ensure!(live.iter().all(|&id| id < self.backings.len()), "unknown live backing");
         let live: BTreeSet<_> = live.iter().copied().collect();
-        let mut snapshots = Vec::<(DeviceSelector, Option<memory::AllocationMemory>)>::new();
+        let mut snapshots = Vec::<(MemoryDomain, Capacity)>::new();
         let mut report = Report {
             policy,
             accepted: true,
+            verified_fit: true,
             phases: Vec::new(),
             peaks: Vec::new(),
             peak_host_bytes: 0,
@@ -276,7 +304,7 @@ impl Bundle {
             let mut host = 0u64;
             let mut pinned = 0u64;
             let mut additional_host = 0u64;
-            let mut devices = Vec::<(DeviceSelector, u64, u64, u64)>::new();
+            let mut devices = Vec::<(MemoryDomain, u64, u64, u64)>::new();
             for &id in desired.union(&live) {
                 let backing = &self.backings[id];
                 let additional = if live.contains(&id) && !backing.reservation {
@@ -284,30 +312,33 @@ impl Bundle {
                 } else {
                     backing.bytes
                 };
-                match backing.arena {
+                let (device, pooled) = match backing.arena {
                     Arena::Host { pinned: is_pinned } => {
                         add(&mut host, backing.bytes)?;
                         add(&mut additional_host, additional)?;
                         if is_pinned {
                             add(&mut pinned, backing.bytes)?;
                         }
+                        continue;
                     }
                     Arena::Device { device, pooled } => {
                         if device == DeviceSelector::Cpu {
                             add(&mut host, backing.bytes)?;
                             add(&mut additional_host, additional)?;
                         }
-                        let index = devices.iter().position(|entry| entry.0 == device).unwrap_or_else(|| {
-                            devices.push((device, 0, 0, 0));
-                            devices.len() - 1
-                        });
-                        let (_, total, required, pool_required) = &mut devices[index];
-                        add(total, backing.bytes)?;
-                        add(required, additional)?;
-                        if pooled {
-                            add(pool_required, additional)?;
-                        }
+                        (MemoryDomain::Native(device), pooled)
                     }
+                    Arena::Provider { domain, .. } => (domain, false),
+                };
+                let index = devices.iter().position(|entry| entry.0 == device).unwrap_or_else(|| {
+                    devices.push((device, 0, 0, 0));
+                    devices.len() - 1
+                });
+                let (_, total, required, pool_required) = &mut devices[index];
+                add(total, backing.bytes)?;
+                add(required, additional)?;
+                if pooled {
+                    add(pool_required, additional)?;
                 }
             }
             let mut checked = PhaseReport {
@@ -320,20 +351,27 @@ impl Bundle {
                 pinned_shortfall_bytes: policy.pinned_bytes.map(|limit| pinned.saturating_sub(limit)),
             };
             for (device, total, mut required, pooled) in devices {
-                if device != DeviceSelector::Cpu {
+                let live_bytes = total - required;
+                if device != MemoryDomain::Native(DeviceSelector::Cpu) {
                     add(&mut required, policy.device_headroom_bytes)?;
                 }
-                let snapshot = match snapshots.iter().find(|entry| entry.0 == device) {
+                let capacity = match snapshots.iter().find(|entry| entry.0 == device) {
                     Some(entry) => entry.1,
                     None => {
-                        let value = availability(device)?;
+                        let value = availability(device)?.into();
                         snapshots.push((device, value));
                         value
                     }
                 };
-                let evaluated = memory::DeviceMemoryReport::evaluate(device, required, pooled, snapshot)?;
+                let evaluated = memory::DeviceMemoryReport::evaluate(device, required, pooled, live_bytes, capacity)?;
+                let (snapshot, budget_bytes) = match capacity {
+                    Capacity::Unmeasured => (None, None),
+                    Capacity::Budget(bytes) => (None, Some(bytes)),
+                    Capacity::Measured(snapshot) => (Some(snapshot), None),
+                };
                 let device_report = DeviceReport {
                     device: device.to_string(),
+                    budget_bytes,
                     backing_bytes: total,
                     additional_bytes: required,
                     free_bytes: snapshot.map(|s| s.device.free_bytes),
@@ -355,6 +393,9 @@ impl Bundle {
                 checked.devices.push(device_report);
             }
             report.accepted &= checked.fits();
+            report.verified_fit &= report.accepted
+                && (host == 0 || policy.host_bytes.is_some())
+                && checked.devices.iter().all(|device| device.shortfall_bytes == Some(0));
             report.peak_host_bytes = report.peak_host_bytes.max(host);
             report.peak_pinned_bytes = report.peak_pinned_bytes.max(pinned);
             report.phases.push(checked);
@@ -370,6 +411,7 @@ fn add(total: &mut u64, bytes: u64) -> Result<()> {
 #[derive(Clone, Debug, Serialize)]
 pub struct DeviceReport {
     pub device: String,
+    pub budget_bytes: Option<u64>,
     pub backing_bytes: u64,
     /// Includes explicit device headroom; excludes already-live backing.
     pub additional_bytes: u64,
@@ -405,7 +447,10 @@ impl PhaseReport {
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
     pub policy: MemoryPolicy,
+    /// No known shortfall; this allows unmeasured domains.
     pub accepted: bool,
+    /// Every domain was checked and any declared host backing had a host cap.
+    pub verified_fit: bool,
     pub phases: Vec<PhaseReport>,
     pub peaks: Vec<Peak>,
     pub peak_host_bytes: u64,

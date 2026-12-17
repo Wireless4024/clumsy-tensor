@@ -19,13 +19,13 @@ everything its entry reads, with 32-bit dimensions and strides and up to four
 batch axes inline in place of the batch table. It drops axes of one matrix,
 merges neighbouring axes that are contiguous in both operands, and turns a
 stack of rows against one shared matrix into a single product with more rows.
-`clumsy_matmul_bf16_f32_inline` takes it, runs the same BF16 tile, on a
-row-major right operand or a transposed one under an output of at least one
-tile, or the reference worker, and is the family's
-[shader entry](../../docs/src/backends/spirv.md#work-items-and-workgroup-values);
-`matmul::alu::admit_inline` counts its invocations and refuses an empty
+The [F32 and BF16 shader entries](../../docs/src/backends/spirv.md#work-items-and-workgroup-values)
+accumulate in F32. Both use the shared tile for dense row-major operands and
+for a dense transposed right operand under an output of at least one tile.
+Other layouts and batches use the reference worker.
+`matmul::alu::admit_inline` counts the invocations and refuses an empty
 output, batch axes kept in a table or that do not hold the batch count, and
-extents past 2^31 bytes. The CUDA and HIP images do not hold it.
+extents of 2^31 bytes or more. The CUDA and HIP images use the wide packet.
 
 `AluGemm<T>` derives the logical workgroup shape. Each worker owns its actual
 padded scratch footprint, reused by the entrypoint.

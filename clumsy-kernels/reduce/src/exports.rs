@@ -31,7 +31,7 @@ use crate::{
 
 macro_rules! entries {
     ($($symbol:ident => $ty:ty),+ $(,)?) => { paste::paste! { $(
-        #[clumsy_compute::kernel(launch = sum::plan, shader_workgroup = [32, 1, 1])]
+        #[clumsy_compute::kernel(launch = sum::plan, admit = sum::admit, shader_workgroup = [32, 1, 1])]
         /// # Safety
         /// Arguments satisfy sum::map's full extent, layout and alias contract.
         pub unsafe fn [<clumsy_sum_to_ $symbol>](args: ReduceArgs<$ty>) { sum::map(&args); }
@@ -49,7 +49,7 @@ macro_rules! entries {
         /// # Safety
         /// Arguments satisfy column_sum::map's extent, layout and participation contract.
         pub unsafe fn [<clumsy_sum_columns_ $symbol>](args: ColumnSumArgs<$ty>) { column_sum::map(&args); }
-        #[clumsy_compute::kernel(launch = rows::row_plan, shader_workgroup = [1024, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::row_plan, admit = rows::softmax::admit_stream, shader_workgroup = [1024, 1, 1])]
         /// # Safety
         /// Arguments satisfy rows::softmax's dense-row and alias contract.
         pub unsafe fn [<clumsy_softmax_ $symbol>](args: RowArgs<$ty>) { rows::softmax(&args); }
@@ -57,11 +57,11 @@ macro_rules! entries {
         /// # Safety
         /// Arguments satisfy rows::rmsnorm's dense-row, parameter and alias contract.
         pub unsafe fn [<clumsy_rmsnorm_ $symbol>](args: NormArgs<$ty>) { rows::rmsnorm(&args); }
-        #[clumsy_compute::kernel(launch = rows::layer::moments_plan, shader_workgroup = [512, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::layer::moments_plan, admit = rows::layer::admit::<$ty, 512>, shader_workgroup = [512, 1, 1])]
         /// # Safety
         /// Workgroup-owned moments initialize rows mean/rstd elements.
         pub unsafe fn [<clumsy_layernorm_moments_ $symbol>](args:LayerNormArgs<$ty>) { rows::layer::moments(&args); }
-        #[clumsy_compute::kernel(launch = rows::layer::affine_plan, shader_workgroup = [256, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::layer::affine_plan, admit = rows::layer::admit::<$ty, 256>, shader_workgroup = [256, 1, 1])]
         /// # Safety
         /// Workgroup-owned affine reads moments initialized by the preceding phase.
         pub unsafe fn [<clumsy_layernorm_affine_ $symbol>](args:LayerNormArgs<$ty>) { rows::layer::affine(&args); }
@@ -118,27 +118,27 @@ pub unsafe fn clumsy_rmsnorm_f32_workgroup(args: RmsNormArgs<f32>) {
 }
 macro_rules! extreme_entries {
     ($symbol:ident,$ty:ty,$($vector:literal),+) => {paste::paste! { $(
-        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::values for this output vector width.
         pub unsafe fn [<clumsy_extreme_min_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::values::<$ty,$vector,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::value_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::values for this output vector width.
         pub unsafe fn [<clumsy_extreme_max_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::values::<$ty,$vector,true>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmin_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,false,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmax_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,true,false>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmin_strict_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,false,true>(&args);}
-        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
+        #[clumsy_compute::kernel(launch = extremes::aten::index_plan::<$ty,$vector>, admit = extremes::aten::admit::<$ty,$vector>, shader_workgroup = [512 / $vector, 1, 1])]
         /// # Safety
         /// Arguments satisfy extremes::aten::indices for this output vector width.
         pub unsafe fn [<clumsy_extreme_argmax_strict_v $vector _ $symbol>](args:ExtremeArgs<$ty>) {extremes::aten::indices::<$ty,$vector,true,true>(&args);}
@@ -167,7 +167,7 @@ extreme_entries!(bf16, clumsy_compute::BF16, 1, 2, 4);
 impl sealed::Reduce for clumsy_compute::BF16 {}
 macro_rules! softmax_entries {
     ($symbol:ident,$ty:ty,$($log:literal),+) => {paste::paste! { $(
-        #[clumsy_compute::kernel(launch = rows::softmax::plan::<$ty,$log>, shader_workgroup = [128, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::softmax::plan::<$ty,$log>, admit = rows::softmax::admit_persistent::<$ty,$log>, shader_workgroup = [128, 1, 1])]
         /// # Safety
         /// The dense row packet and launch satisfy the persistent softmax plan.
         pub unsafe fn [<clumsy_softmax_subgroup_ $log _ $symbol>](args:RowArgs<$ty>) {
@@ -178,7 +178,7 @@ macro_rules! softmax_entries {
 }
 macro_rules! softmax_register_entries {
     ($symbol:ident,$ty:ty,$($regs:literal),+) => {paste::paste! { $(
-        #[clumsy_compute::kernel(launch = rows::softmax::register_plan::<$ty,$regs>, shader_workgroup = [1024, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::softmax::register_plan::<$ty,$regs>, admit = rows::softmax::admit_register::<$ty,$regs>, shader_workgroup = [1024, 1, 1])]
         /// # Safety
         /// The dense row packet and launch satisfy the register softmax plan.
         pub unsafe fn [<clumsy_softmax_reg_ $regs _ $symbol>](args:RowArgs<$ty>) {
@@ -186,7 +186,7 @@ macro_rules! softmax_register_entries {
         }
     )+}};
 }
-#[clumsy_compute::kernel(launch = rows::layer::vector_plan, shader_workgroup = [rows::layer::VECTOR_WORKGROUP_SIZE, 1, 1])]
+#[clumsy_compute::kernel(launch = rows::layer::vector_plan, admit = rows::layer::admit_vector, shader_workgroup = [rows::layer::VECTOR_WORKGROUP_SIZE, 1, 1])]
 /// # Safety
 /// F32 rows and all four operand addresses satisfy the vector dispatch predicate.
 /// Mean/rstd each cover rows disjoint elements, including on prepared replay.

@@ -61,15 +61,15 @@ Unary and binary dispatch match those 18 and nothing else.
 | Element type | Registered | Store, view, move | Copy | Fill | Compute on CPU | Compute on CUDA and HIP | Compute on WGPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
-| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | The CUDA and HIP unary operations, arithmetic, comparisons, `max`, `min`, `where` values, `Fma` and casts. An entry that computes in F64 needs a device that grants 64-bit floats |
-| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, matmul, RMS norm, and as a decode target |
-| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, and as a decode target. `affine` needs a device that grants 64-bit floats |
-| F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | `sqr`, `cube`, `powf`, `powi`, `Fma` and casts |
-| F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | Casts only |
-| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Comparisons, `max`, `min`, `where` masks and values, casts and the integer unary subset. U8 also has `BitAnd` and `BitOr` |
-| I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | The integer unary subset and casts |
+| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Indexing, [random fills and dropout](#random-numbers) with the optional F64 entries |
+| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | A unary subset, `add`, `sub`, `mul`, casts, `where` values, indexing, `argmin`, `argmax`, matmul, RMS norm, [random fills and dropout](#random-numbers), and as a decode target |
+| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | `add`, `sub`, `mul`, casts, `where` values, indexing, [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
+| F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | Casts and [dense matmul with F32 accumulation](#matmul-routes) |
+| F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | No |
+| U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Indexing. Casts and `where` for U8, U16, U32. I64 masks with F32 values |
+| I8, I16, I32, U64 | Yes | Yes | Yes | Yes | Every operation | The integer unary subset and casts | Casts for I8, I16, I32. Nothing for U64 |
 | DECIMAL128, DECIMAL512 | Yes | Yes | Yes | CPU only | Arithmetic, comparisons, unary including the decimal-only functions, matmul, `sum`, `softmax`, `where`, Newton-CG | No | No |
-| U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | No |
+| U24 | No | Yes | Yes | By copy | As an index or label type only | As an index or label type only | As an index only |
 | `FloatExpansion32`, `FloatExpansion64`, two and four components | No | Yes | Yes | No | Casts to and from F32 and F64, and between expansions | Casts to and from F32 and F64, and between expansions | No |
 | `BigInteger`, `UBigInteger` | No | Yes | No | No | No | No | No |
 | `BigDecimal` of another width | No | Yes | Yes | No | No | No | No |
@@ -82,10 +82,9 @@ short ones. The integer unary subset is `abs`, `ceil`, `cube`, `floor`,
 `identity`, `neg`, `relu`, `round`, `sign` and `sqr`, with `affine` for U8,
 U16, U32 and I64.
 
-The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU copies cover every
-dense scalar of 8, 16, 24, 32 or 64 bits, and fills those of 8, 16, 24 or 32 bits.
-A 64-bit fill runs there only when the value's upper 32 bits are zero, such as
-`0.0` or a non-negative integer below 2^32; any other value is refused.
+The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU both have
+been tested with dense scalars of 8, 16, 24 and 32 bits. Wider storage
+requires the matching word entry.
 
 Decimal tensors can be allocated on a GPU and moved to and from it. They
 cannot be computed there: no device image holds a decimal entry. The Tensor
@@ -116,27 +115,25 @@ hold: its column says what runs on the device, not what the last resort adds.
 
 | Operation | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above | As CUDA and HIP |
-| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs of any registered type | F16, BF16, F32, F64 | F16, BF16, F32, F64 |
-| `Max`, `Min`, the six comparisons | The same | F16, BF16, F32, F64, U8, U16, U32, I64 | F16, BF16, F32, F64, U8, U16, U32, I64 |
-| `BitAnd`, `BitOr` | The same | U8 | U8 |
-| Mixed operands | BF16 with F32 | `Add` of BF16 and F32, giving BF16 | `Add` of BF16 and F32, giving BF16 |
-| `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | The same without the decimals |
-| `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32, F64, F8E4M3FN, F8E5M2 |
+| Unary | Any compute unary operation on a registered type | F32: 36 operations. F64: those without `log1p` and `log10`. F16 and BF16: 30, without `sin`, `cos` and the two derivative helpers. F8E4M3FN and F8E5M2: `sqr`, `cube`, `powf`, `powi`. Integers: the subset above | F32 and BF16. `sin`, `cos`, `log1p`, `log10` and the derivative helpers are F32 only |
+| `Add`, `Sub`, `Mul`, `Div` | Same-type pairs of any registered type | F16, BF16, F32, F64 | `add`, `sub`, `mul` for F32, BF16, F16. `div` for F32 |
+| `Max`, `Min`, the six comparisons | The same | F16, BF16, F32, F64, U8, U16, U32, I64 | F32 |
+| `BitAnd`, `BitOr` | The same | U8 | No |
+| Mixed operands | BF16 with F32 | `Add` of BF16 and F32, giving BF16 | No |
+| `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | Masks U8, U16, U32 over U8, U16, U32, F16, BF16, F32. Also I64 masks over F32 |
+| `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32 |
 | `clamp` with tensor bounds | BF16, F16, F32, F64 | The same | No |
-
-On WGPU an entry that computes in F64, and F16 `affine`, runs only on a device that grants 64-bit floats.
 
 ### Reductions and normalization
 
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
 | --- | --- | --- |
-| `sum_to_shape`, `mean` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | A full F32 sum |
+| `sum`, `sum_to_shape`, `mean` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions, including backward and reduction of broadcast gradients |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
-| `min_to_shape`, `max_to_shape` | F32, F64 | No |
-| `argmin`, `argmax` | F32, F64, BF16 | No |
-| `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | No |
-| `layer_norm`, `rms_norm` | BF16, F32, F64 | RMS norm for F32 and BF16 |
+| `min`, `max`, including `*_to_shape`, `*_keepdim` and `*_all` | F32, F64 | F32, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
+| `argmin`, `argmax` | F32, F64, BF16 | F32 and BF16 to U32. Use the async methods, not `extreme_index` |
+| `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, including backward. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
+| `layer_norm`, `rms_norm` | BF16, F32, F64 | F32 including backward for both; BF16 RMSNorm forward only. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `cumsum` | F32 | No |
 
 ### Sorting, indexing and loss
@@ -144,7 +141,7 @@ On WGPU an entry that computes in F64, and F16 `affine`, runs only on a device t
 | Operation | Element types | WGPU |
 | --- | --- | --- |
 | `sort`, `sort_keys`, `arg_sort` and their `_last_dim` forms | U8, U16, U32, I64, F16, BF16, F32, F64 | No |
-| `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | Values F32, F64, F16, BF16, U8, U16, U32, I64. Indices U8, U16, U24, U32, I64 | No |
+| `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | Values F32, F64, F16, BF16, U8, U16, U32, I64. Indices U8, U16, U24, U32, I64 | Same types with matching [indexing shaders](clumsy-kernels.md#indexing-shader-builds); F64 optional. F32 and BF16 first-order value gradients tested. No index gradients or capture |
 | Cross-entropy | Logits F32, F64. Labels U8, U16, U24, U32, I64 | No |
 
 First-order vector selection backward on CPU/CUDA/HIP uses bounded membership
@@ -159,7 +156,7 @@ matching indexing images on native devices. See [value gradients](../tensors/ind
 | --- | --- | --- |
 | Dense | F16, BF16, F8E4M3FN, F8E5M2, F32, F64 | CPU, CUDA, HIP |
 | Decimal | DECIMAL128, DECIMAL512 | CPU |
-| WGPU | BF16 by BF16, and a GGML weight decoded to BF16 | WGPU |
+| WGPU | F32, BF16, F16, F8E4M3FN, F8E5M2. See [products with decoded weights](#matmul-routes) for the separate activation limits. | WGPU |
 
 ### Convolution family
 
@@ -178,17 +175,17 @@ listed in the generated [convolution entries](https://github.com/Wireless4024/cl
 
 | Operation | Element types | WGPU |
 | --- | --- | --- |
-| Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24, 32 or 64 bits |
-| Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24 or 32 bits. A 64-bit value only when its upper 32 bits are zero |
-| `rand`, `randn`, `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | No |
-| Dropout | F32, F64, F16, BF16 | No |
+| Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24 or 32 bits. [External axes and pointwise packing](../backends/wgpu.md#supported-execution) for wide views |
+| Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24 or 32 bits |
+| `rand`, `randn`, `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
+| Dropout | F32, F64, F16, BF16 | [Forward and replay](#random-numbers) |
 
 ### Casts
 
 | Pairs | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | Yes, from a contiguous source. A pair with an F64 endpoint needs a device that grants 64-bit floats |
-| F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | Yes, from a contiguous source. A pair with an F64 endpoint needs a device that grants 64-bit floats |
+| Any ordered pair among U8, I8, U16, I16, U32, I32, U64, I64, F32, F64, F16, BF16, F8E4M3FN, F8E5M2, F4E2M1FN | Yes | Yes | 72 pairs among U8, I8, U16, I16, U32, I32, F32, F16, BF16. Strided sources pack on the device |
+| F32, F64, F16, BF16 to F8E8M0FNU. F8E8M0FNU to F32, F64 | Yes | Yes | No |
 | `FloatExpansion` to and from F32 and F64, and between expansions | Yes | Yes | No |
 | F32 and F64 to and from DECIMAL128 and DECIMAL512 | Yes | No | No |
 | U24, `BigInteger`, `UBigInteger`, other decimal widths | No | No | No |
@@ -309,10 +306,11 @@ graph/JVP restrictions remain those of that composition.
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
 | `matmul` on F32, F64 and decimals | Yes | Yes | Yes | Yes | Records |
-| `matmul` on narrow types, and the narrow and device TF32 modes of `matmul_with` | BF16, F32 or F64 cotangents | No | No | Yes | The narrow modes reject. TF32 lowers to plain F32 and records |
+| `matmul` on narrow types, and the narrow and device TF32 modes of `matmul_with` | BF16, F32 or F64 cotangents | No | No | Yes | Narrow modes reject. TF32 rejects on dynamic devices, including WGPU. On CPU, CUDA and HIP it records plain F32 |
 | `matmul` with an encoded right operand | Straight-through, BF16 or F32 cotangents. The packed weight gets no gradient | No | No | No | Records |
 | `matmul_bias`, `matmul_fp8` | Yes | No | No | No | Rejects |
 | `solve_lower_unit` | F32 | No | No | No | Rejects |
+| `try_cached_rotary64` on WGPU | BF16 input with F32 cotangents and frozen factors. Returns `None` if the provider declines the forward or required backward launch | No | No | No | Rejects |
 | `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP | No | No | No | Rejects |
 | `try_rms_norm_projection` (`ggml`) | No | No | No | No | Returns `None` |
 | `TensorMut::delta_conv4_slots`, `TensorMut::gated_delta_slots128` | No | No | No | No | Rejects |
@@ -474,11 +472,11 @@ caught by the aliased-mutation guard.
 
 | Path | CPU | CUDA and HIP | WGPU |
 | --- | --- | --- | --- |
-| R unary | Yes | Yes, through native backward entries | No |
+| R unary | Yes | Yes, through native backward entries | F32 `neg`, `div_scalar` (`UDiv`) and `rsqrt` |
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | No |
 | F16 and FP8 unary | Yes, with F32 cotangents | No. The entries are forward only | No |
 | Decimals | Yes | No | No |
-| Tracked `matmul` | Yes | Yes | No |
+| Tracked `matmul` | Yes | Yes | [Dense products with F32 or BF16 gradients](#matmul-routes) |
 | Convolution, pooling, resize, columns | R, and BF16 convolution | The same | No |
 
 BF16 unary first-order rules use direct destinations for BF16 and F32 cotangents
@@ -506,9 +504,11 @@ positive zero. Broadcast reductions retain the composed rule. Tensor-bound
 clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
 see the [kernel contract](clumsy-kernels.md#clamp-gradient-destinations).
 
-A tracked unary, matmul or RMS norm input on a WGPU device is refused.
-`where_cond` and F32 `Fma` record there; `backward` then runs each of the
-gradient's operations on the device, within the limits the
+On WGPU, F32 `neg`, `div_scalar` and `rsqrt` record for backward; other unary operations
+and BF16 RMSNorm refuse tracked inputs.
+F32 sums, means, extrema, softmax, LayerNorm and RMSNorm, `where_cond` and F32 `Fma`
+record there. F32 `narrow` restores its gradient by padding the sliced axis with zeros.
+`backward` runs each gradient operation on the device, within the limits the
 [WGPU page](../backends/wgpu.md) gives for that operation. No tracked input
 takes the CPU last resort. The derivative code makes no difference between CUDA and HIP. Whether
 a rule builds a graph, has a JVP or has a Taylor rule does not depend on the
@@ -561,13 +561,28 @@ For residual fitting, `optim::newton_cg::least_squares_loss` computes
 
 | Call | Element types | CPU | CUDA | HIP | WGPU |
 | --- | --- | --- | --- | --- | --- |
-| `matmul` | F32, F64. F16, BF16, F8E4M3FN and F8E5M2 through the default GEMM policy | Yes | Yes | Yes | BF16 |
+| `matmul` | F32, F64. F16, BF16, F8E4M3FN and F8E5M2 through the default GEMM policy | Yes | Yes | Yes | F32, BF16, F16, F8E4M3FN, F8E5M2 |
 | `matmul` | DECIMAL128, DECIMAL512 | Yes | No | No | No |
-| `matmul_with` | F32 as F32 or TF32. F64. F16 accumulating in F32 or F16. BF16 accumulating in F32. FP8 accumulating in F32 or F16 | Yes | Yes. TF32 matrix instructions need `sm_80` or newer | Yes | BF16 |
+| `matmul_with` | F32 as F32 or TF32. F64. F16 accumulating in F32 or F16. BF16 accumulating in F32. FP8 accumulating in F32 or F16 | Yes | Yes. TF32 matrix instructions need `sm_80` or newer | Yes | Same inputs as `matmul` with F32 accumulation only; TF32 permission keeps full F32 |
 | `matmul_bias` | BF16 | Yes | Yes | Yes | No |
 | `matmul_fp8` | F32, F16 or BF16 activations on scaled FP8 weights | Yes | Yes | Yes | No |
-| `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | BF16 activations on a GGML weight |
+| `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML or scaled FP8 decoded to F32, BF16 or F16 |
 | `solve_lower_unit` | F32 | Yes | Yes | Yes | No |
+
+WGPU accepts four batch axes after simplification. Dense operands whose
+strides prevent merging can pack on the device without expanding broadcasts.
+Alternating broadcasts that still need more than four axes are unsupported.
+WGPU records dense products when the required casts, transposed
+products and batch reductions fit the device. Gradients default to F32.
+An explicit BF16 gradient rounds **after** the F32 product and batch reduction.
+Only a BF16 product whose tracked inputs all request BF16 takes a BF16 seed.
+Ordinary F32 `matmul` with F32 gradients supports retained derivatives;
+F16, BF16 or FP8 operands, BF16 gradients and TF32 permission are first-order only.
+
+Encoded products are forward only on WGPU. Mixed activation and reconstruction types
+widen to F32 and the result converts back to the activation type. Allow for
+the decoded weight and any casts. The [layout limits](../backends/wgpu.md#supported-execution)
+apply to the dense product after decoding.
 
 | Cargo feature | Tried for | Otherwise |
 | --- | --- | --- |
@@ -598,9 +613,16 @@ element type.
 
 | Operation | Element types | CPU, CUDA, HIP | WGPU |
 | --- | --- | --- | --- |
-| `Tensor::rand`, `Rng::uniform` | F32, F64, BF16 | Yes | No |
-| `Tensor::randn`, `Rng::normal` | F32, F64, BF16 | Yes | No |
-| `Rng::dropout`, `DropoutReplay::apply` | F32, F64, F16, BF16 | Yes | No |
+| `Tensor::rand`, `Rng::uniform` | F32, F64, BF16 | Yes | F32, BF16; optional F64 |
+| `Tensor::randn`, `Rng::normal` | F32, F64, BF16 | Yes | F32, BF16; optional F64 |
+| `Rng::dropout`, `DropoutReplay::apply` | F32, F64, F16, BF16 | Yes | F32, F16, BF16; optional F64. Forward only |
+
+On WGPU, F64 needs the [Data shaders](clumsy-kernels.md#data-shader-entries)
+with native Float64 and their required float controls. A zero-standard-deviation
+normal uses ordinary [fill](#data), not a random shader. Dropout at `p = 0` is
+the identity. Otherwise use an untracked input or `no_grad`; for `0 < p < 1`
+a noncontiguous input also needs a [copy](#data) into logical order. A declined
+random or dropout kernel has no CPU fallback.
 
 `Rng` is not `Send`, and the default generator is per thread. There is no
 Bernoulli, integer, multinomial or permutation sampler.
@@ -612,7 +634,7 @@ Bernoulli, integer, multinomial or permutation sampler.
 | GGML Q8_0, IQ4_XS, Q4_K, Q5_K, Q6_K | Yes | Yes |
 | GGML IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K | No | Yes |
 | ScaledF8E4M3FN, ScaledF8E5M2 | `quantize_with` and an `Fp8Scale` | Yes |
-| BlockScaledF8E4M3FN | `quantize_fp8_blockwise` | Yes |
+| BlockScaledF8E4M3FN | `quantize_fp8_blockwise`, `quantize_fp8_groupwise` or `quantize_fp8_rowwise` | Yes |
 
 Sources and decode targets are F32, F16 and BF16. The GGML formats need the
 `ggml` feature. TurboQuant is not a Tensor format: it exists as a paged cache
@@ -620,10 +642,19 @@ codec only.
 
 | Operation | CPU, CUDA, HIP | WGPU |
 | --- | --- | --- |
-| `quantize`, `quantize_direct`, `quantize_with`, `quantize_weight_training` | Yes | No |
-| `quantize_fp8_blockwise` | Yes | No |
-| `dequantize` | Yes | GGML (with `ggml`) and FP8 formats to F32, F16 or BF16 |
-| `matmul` on an encoded weight | Yes | BF16 activations on a GGML weight |
+| `quantize`, `quantize_direct`, `quantize_weight_training` | Yes | No direct encoder |
+| `quantize_with` | Yes | Tensor-scaled E4M3FN and E5M2 with `Fp8Scale::Value` or `Fp8Scale::AbsMax` |
+| `quantize_fp8_blockwise`, `quantize_fp8_groupwise`, `quantize_fp8_rowwise` | Yes | E4M3FN: 128 by 128 cells, groups of 128 columns or full rows |
+| `with_fp8_scale`, `with_fp8_block_scales` | Yes | Import existing codes without requantizing |
+| `dequantize` | Yes | Scaled and block-scaled FP8 or GGML to F32, F16 or BF16 |
+| `matmul` on an encoded weight | Yes | [GGML and scaled FP8 via dense reconstruction](#matmul-routes) |
+
+WGPU encoding needs the corresponding [Data shaders](clumsy-kernels.md#data-shader-entries).
+`AbsMax` also needs the SPIR-V F32 maximum reduction. The built-in encoders keep the
+payload on the device and read back a status word. Importing a block-scale grid
+reads that grid for validation, not the codes. Encoding supports a first-order
+straight-through gradient, not capture. Import requires detached inputs.
+To decode a tracked weight, detach it first or run `dequantize` under `no_grad`.
 
 ### Inspecting formats and checkpoint compatibility
 
@@ -655,15 +686,20 @@ be accepted. See [model loading](../models/loading.md) and
 
 | Entry | Element types | CPU, CUDA, HIP | WGPU | Training |
 | --- | --- | --- | --- | --- |
-| `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | No | First order, for BF16 projections |
-| `F32PagedKv` | F32 | Yes | No | No |
+| `Bf16PagedKv` | BF16 or F32 projections and queries | Yes | Append and forward | First order on CPU/CUDA/HIP, for BF16 projections |
+| `F32PagedKv` | F32 | Yes | Append and forward, no sliding window | No |
 | `Fp8PagedKv`, `sdpa_fp8` | BF16 or F32 projections, scaled FP8 storage | Yes | No | First order, straight-through |
 | `TurboQuantPagedKv` | BF16 projections, 1 to 8 bits each for keys and values | Yes | No | No |
 | `Q8PagedKv`, with `ggml` | BF16 projections | Yes | No | No |
-| `sdpa` and its masked and non-causal forms | BF16 keys and values, BF16 or F32 queries | Yes | No | First order. A tracked query must be BF16 |
+| `sdpa`, `sdpa_masked_window`, `sdpa_noncausal` | BF16 keys and values, BF16 or F32 queries | Yes | Forward | First order on CPU/CUDA/HIP. A tracked query must be BF16 |
+| `sdpa_masked_noncausal` | BF16 queries, keys and values | Yes | Forward | First order on CPU/CUDA/HIP |
 
 The head dimension is at most 512 for every entry except `F32PagedKv`, which
-has no such cap.
+has no such cap. On WGPU, BF16 attention streams keys through a fixed workgroup
+buffer instead of allocating a score matrix. It requires a compatible SPIR-V
+entry, not just WGSL. The F32 cache uses a separate F32 score tensor and softmax.
+KV append has WGSL entries, but F32 attention needs compatible SPIR-V softmax shaders.
+Keep the batch, cache and projections on one initialized owner.
 
 BF16 attention backward prepares raw Q, K and V gradient buffers together.
 Fast tiled attention skips matrix products and publication for unrequested
@@ -690,7 +726,7 @@ before widening it for an F32 cotangent request.
 | `Device::list()` | Listed; no device-memory capacity | Name, target and total memory without opening an execution owner | Not listed |
 | Development device lock | Not taken | Optional, off by default | Optional, off by default |
 | `memory_info()` | Returns `None` | Free and total bytes | Returns `None` |
-| Memory preflight | Reported as unmeasured | Measured, with the driver pool credited | No |
+| [Memory preflight](../models/resource-preflight.md#allocator-aware-gpu-capacity) | Unmeasured or explicit budget | Measured, with eligible driver pool credit, or explicit budget | Unmeasured or explicit budget. Shared per reported PCI address, otherwise per owner |
 | `preload`, raw `launch` and `plan`, `with_module` | No | Yes | No. `DynamicDevice::load_module` instead |
 | Transfer staging cache | None | 32 slots of 64 KiB per device | None |
 | Vendor GEMM | No | cuBLASLt, hipBLASLt | No |

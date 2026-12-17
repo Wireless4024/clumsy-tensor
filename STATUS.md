@@ -32,7 +32,7 @@ ones included.
 | `clumsy-transformer` | Prototype | Model integration and decoder state. |
 | `clumsy-inference` | Prototype | OpenAI-compatible text serving with [optional HTTP bearer auth](docs/src/inference/serving.md#optional-http-bearer-key), sessions, image generation, transcription, speech, embeddings and the command line. |
 | `clumsy-runtime` | Prototype | The local cooperative runtime, owned-buffer I/O, [Linux DMA-BUF reads](docs/src/runtime/file-io.md#linux-dma-buf-reads), [tagged messages](docs/src/runtime/index.md#tagged-host-messages) over libfabric (OFI) or framed TCP, and [CPU domains](docs/src/runtime/index.md#domains-and-pool-selection): on Linux, a Rayon pool pinned to a CPU set, with optional page placement on the domain's memory nodes. |
-| `clumsy-wgpu-backend` and the [backend SDK](docs/src/backends/dynamic.md) | Prototype | Registered execution providers, and WGPU as the first one. |
+| `clumsy-wgpu-backend` and the [backend SDK](docs/src/backends/dynamic.md) | Prototype | Registered execution providers, with WGPU as the first one. [Tensor and NN preflight](docs/src/models/resource-preflight.md#allocator-aware-gpu-capacity) accepts provider snapshots or explicit budgets. WGPU leaves free memory unmeasured. |
 | `clumsy-data-loader` | Prototype | Dataset readers. |
 | `clumsy-gymnasium`, `clumsy-reinforcement-learning` | Smoke test | Environments, policies and trainers small enough to learn from. Reinforcement learning may grow later, toward language models for one. |
 | `clumsy-misc` | Smoke test | Non-tensor work on the same device runtime, such as Zstandard compression. |
@@ -52,7 +52,7 @@ over it.
 | CUDA | The main optimization target. |
 | HIP | Works for the supported operations, with less performance tuning. |
 | CPU | An unoptimized correctness oracle. It runs the same algorithms the devices do. |
-| WGPU | A prototype provider with its own narrower [shader profile](docs/src/backends/spirv.md#current-profile-and-numerical-policy). |
+| WGPU | A prototype provider with its own narrower [shader profile](docs/src/backends/spirv.md#current-profile-and-numerical-policy). [F32 sums, means, extrema, softmax, LayerNorm and RMSNorm](docs/src/features/clumsy-tensor.md#reductions-and-normalization) and [dense matrix products](docs/src/features/clumsy-tensor.md#matmul-routes) support backward, including broadcast gradients. [Indexing](docs/src/features/clumsy-tensor.md#sorting-indexing-and-loss) includes embedding lookup and value gradients. F16, BF16 and FP8 matrix products are first-order only and require F32 accumulation. Cached BF16 rotary supports F32 input gradients. Encoded products, BF16 RMSNorm and [dense and paged attention](docs/src/features/clumsy-tensor.md#paged-attention) are forward only. This is not a qualified training workload. |
 
 Support depends on the operation, the element type and the differentiation
 mode, so check the operation before assuming a backend has it.
@@ -94,10 +94,10 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
 - **Decimal Tensor arithmetic on a GPU.** The CUDA and HIP kernel catalogues
   have no decimal entries. Use the CPU; no feature flag is needed. See the
   [decimal Li example](clumsy-tensor/examples/decimal_li.rs).
-- **Tensor WGPU random fills, dropout and FP8 encoding.** Their
-  [low-level shader artifacts](docs/src/features/clumsy-kernels.md#data-shader-entries)
-  exist, but the operations have no Dynamic admission. Some FP8 entries also
-  lack WGSL translation; the capability page distinguishes that from SPIR-V support.
+- **FP8 encoding on WGSL-only adapters for every scale policy.** Tensor WGPU
+  supports [scaled FP8](docs/src/features/clumsy-tensor.md#quantized-storage),
+  but the [grid encoders](docs/src/features/clumsy-kernels.md#data-shader-entries)
+  and the maximum reduction for `Fp8Scale::AbsMax` require SPIR-V.
 - **Automatic Tensor access to every compiled shader.** Building a
   [pointwise](docs/src/features/clumsy-kernels.md#additional-pointwise-shader-builds)
   or [shared-execution shader](docs/src/features/clumsy-kernels.md#shared-execution-shader-builds)

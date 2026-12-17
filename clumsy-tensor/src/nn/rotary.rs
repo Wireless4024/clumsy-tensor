@@ -65,29 +65,47 @@ impl Tensor {
             return Ok(None);
         };
         let result = if self.requires_grad() {
-            #[cfg(feature = "dynamic")]
-            if matches!(self.device(), crate::DeviceRef::Dynamic(_)) {
-                return Ok(None);
-            }
             if self.gradient_spec().is_none_or(|spec| spec.dtype() != DType::F32) {
                 return Ok(None);
             }
             let entry = &clumsy_rotary64_head256_bf16_backward_f32::TYPED;
             let backward = Kernel::new(&owner, &NN, entry);
-            // The planner reads only the head count. Resolve the backward entry before recording a forward so
-            // an older forward-only image can decline the specialization without leaving an unusable producer.
-            if let Err(error) = owner.plan(
-                &NN,
-                entry,
-                &Rotary64BackwardArgs {
-                    gradient: Global::new(core::ptr::null()),
-                    cos: Global::new(core::ptr::null()),
-                    sin: Global::new(core::ptr::null()),
-                    output: Global::new_mut(core::ptr::null_mut()),
-                    heads: count,
-                },
-                &(),
-            ) {
+            // Resolve the adjoint before recording the producer. Shader offers
+            // need resource offsets even for the future contiguous cotangent.
+            let planned = match &owner {
+                #[cfg(feature = "dynamic")]
+                crate::Device::Dynamic(device) => {
+                    let grad = ValueSpec::dense::<f32>(&[1, heads, 256], owner.clone())?;
+                    backward.offered_fresh(device, &[cos, sin], &[grad.clone(), grad], |i, o, _| {
+                        Ok(Rotary64BackwardArgs {
+                            gradient: Global::new(o[0].dense::<f32>()?),
+                            cos: Global::new(i[0].dense()?),
+                            sin: Global::new(i[1].dense()?),
+                            output: Global::new_mut(o[1].dense()?),
+                            heads: count,
+                        })
+                    })
+                }
+                _ => owner
+                    .plan(
+                        &NN,
+                        entry,
+                        &Rotary64BackwardArgs {
+                            gradient: Global::new(core::ptr::null()),
+                            cos: Global::new(core::ptr::null()),
+                            sin: Global::new(core::ptr::null()),
+                            output: Global::new_mut(core::ptr::null_mut()),
+                            heads: count,
+                        },
+                        &(),
+                    )
+                    .map(drop),
+            };
+            if let Err(error) = planned {
+                #[cfg(feature = "dynamic")]
+                if error.is::<clumsy_kernels::backend::UnsupportedOperation>() {
+                    return Ok(None);
+                }
                 return if backward.entry_missing(&error) {
                     Ok(None)
                 } else {
@@ -106,6 +124,8 @@ impl Tensor {
         match result {
             Ok(output) => Ok(Some(output)),
             Err(error) if kernel.entry_missing(&error) => Ok(None),
+            #[cfg(feature = "dynamic")]
+            Err(error) if error.is::<clumsy_kernels::backend::UnsupportedOperation>() => Ok(None),
             Err(error) => Err(error),
         }
     }

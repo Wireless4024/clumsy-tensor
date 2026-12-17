@@ -35,6 +35,12 @@ pub use prepared::{
     DeviceTiming,
     Prepared,
 };
+#[cfg(feature = "dynamic")]
+pub(crate) use resources::{
+    launch_family,
+    launch_reserved,
+    offer_family,
+};
 
 /// A read-only input, valid through the enclosing binding/submission call. GPU
 /// pointers are device addresses, never host references. On a dynamic device
@@ -66,16 +72,26 @@ impl Input<'_> {
     }
     /// Dense pointer with the Tensor origin already applied. Strides are not packed.
     pub fn dense<T: TensorElement>(&self) -> Result<*const T> {
+        self.dense_at::<T>(self.logical_offset())
+    }
+    /// Preflight a dense packet over a broadcast view. Only a materialized
+    /// copy has a fresh, zero-origin backing. A contiguous view keeps its offset.
+    #[cfg(feature = "dynamic")]
+    pub(crate) fn after_packing<T: TensorElement>(&self, pack: bool) -> Result<*const T> {
+        if pack && !self.layout().is_contiguous() {
+            self.dense_at::<T>(0)
+        } else {
+            self.dense::<T>()
+        }
+    }
+    fn dense_at<T: TensorElement>(&self, origin: usize) -> Result<*const T> {
         ensure!(
             self.format() == StorageFormat::Dense(T::DTYPE),
             "dense input requires {:?}, got {:?}",
             T::DTYPE,
             self.format()
         );
-        let offset = self
-            .logical_offset()
-            .checked_mul(size_of::<T>())
-            .ok_or(TensorError::StorageBounds)?;
+        let offset = origin.checked_mul(size_of::<T>()).ok_or(TensorError::StorageBounds)?;
         ensure!(offset <= self.bytes, "dense input origin exceeds storage");
         let address = self.base.checked_add(offset).ok_or(TensorError::StorageBounds)?;
         ensure!(
@@ -287,7 +303,7 @@ impl<'a, A, W> Kernel<'a, A, W> {
         outputs: &[ValueSpec],
         bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
     ) -> Result<()> {
-        resources::offered_fresh(self, device, inputs, outputs, bind)
+        resources::offer_family(self, device, inputs, outputs, &[], bind)
     }
     fn resolved<'s>(&'s self, ranges: &'s Option<Vec<(usize, Vec<Range<usize>>)>>) -> Kernel<'s, A, W> {
         Kernel {

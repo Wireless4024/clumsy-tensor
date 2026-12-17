@@ -17,6 +17,7 @@ use clumsy_compute::launch::{
     GridCap,
     LaunchContext,
     LaunchDecision,
+    LaunchError,
     LaunchPlan,
     PlanResult,
 };
@@ -38,6 +39,33 @@ use clumsy_compute::{
 
 /// Preferred native indexing-update capacity; CUDA callers opt in before planning.
 pub const SCATTER_SHARED_BYTES: usize = 65536;
+
+// Shader launches have one X grid: one invocation per read element or
+// single-writer update lane. Slice tiling and atomic phases are native only.
+#[clumsy_compute::kernel(plan)]
+pub fn admit_read<I, T>(args: &IndexArgs<I, T>) -> Result<u64, LaunchError> {
+    if args.axis >= args.axes.rank() as u64 || args.read_slice != 0 || args.update_phase != 0 {
+        return Err(LaunchError::InvalidWork("invalid scalar indexing packet"));
+    }
+    args.left
+        .checked_mul(args.output_dim)
+        .and_then(|n| n.checked_mul(args.right))
+        .ok_or(LaunchError::ArithmeticOverflow)
+}
+
+#[clumsy_compute::kernel(plan)]
+pub fn admit_update<I, T>(args: &IndexArgs<I, T>) -> Result<u64, LaunchError> {
+    if admit_read(args)? == 0 {
+        return Ok(0);
+    }
+    Ok(args.left * args.right)
+}
+
+#[clumsy_compute::kernel(plan)]
+pub fn admit_validate<I>(args: &ValidateArgs<I>) -> Result<u64, LaunchError> {
+    let len = usize::try_from(args.len).map_err(|_| LaunchError::ArithmeticOverflow)?;
+    Ok(crate::arguments::validation_status_count(len) as u64 * DEFAULT_LANES as u64)
+}
 
 #[clumsy_compute::kernel(plan)]
 pub fn read_plan<I, T>(args: &IndexArgs<I, T>, _: &(), context: &LaunchContext<'_>) -> PlanResult {

@@ -119,6 +119,10 @@ pub struct KernelOperation<'a> {
     pub packet: &'a [u8],
     pub views: &'a [KernelView],
     pub work_items: u64,
+    /// A required future launch, with a fresh output of this many bytes.
+    /// Check static device limits during `supports`, not just whether the
+    /// entry is published. This is not a reservation of memory or resources.
+    pub required_output_bytes: Option<usize>,
     decodes: fn(&[u8]) -> bool,
 }
 impl KernelOperation<'_> {
@@ -242,12 +246,33 @@ impl KernelPacket {
         entry: &'static str,
         work_items: u64,
     ) -> Operation<'a> {
+        self.describe(module, entry, work_items, None)
+    }
+    /// Ask whether this device can run a later pass before committing to it.
+    /// An ordinary launch can defer capability checks until preparation.
+    pub fn requirement<'a>(
+        &'a self,
+        module: &'a crate::Module,
+        entry: &'static str,
+        work_items: u64,
+        output_bytes: usize,
+    ) -> Operation<'a> {
+        self.describe(Some(module), entry, work_items, Some(output_bytes))
+    }
+    fn describe<'a>(
+        &'a self,
+        module: Option<&'a crate::Module>,
+        entry: &'static str,
+        work_items: u64,
+        required_output_bytes: Option<usize>,
+    ) -> Operation<'a> {
         Operation::Kernel(KernelOperation {
             module,
             entry,
             packet: &self.bytes,
             views: &self.views,
             work_items,
+            required_output_bytes,
             decodes: self.decodes,
         })
     }

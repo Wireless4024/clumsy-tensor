@@ -23,10 +23,17 @@ use std::task::{
 fn unaligned_partial_uploads_preserve_canaries_and_queue_order() -> Result<()> {
     clumsy_runtime::block_on_bare(async {
         let device = initialize(clumsy_wgpu_backend::KEY.name(), "")?.context("WGPU registration missing")?;
-        eprintln!(
-            "WGPU_SDK_ADAPTER {:?}",
-            clumsy_wgpu_backend::adapter_info(device.as_ref()).context("not WGPU")?
-        );
+        let info = clumsy_wgpu_backend::adapter_info(device.as_ref()).context("not WGPU")?;
+        eprintln!("WGPU_SDK_ADAPTER {info:?} domain={:?}", device.memory_domain());
+        assert_eq!(device.memory_domain().is_some(), !info.device_pci_bus_id.is_empty());
+        assert_eq!(device.memory_info()?, None);
+        let oversized = BufferSpec::new(Format::Dense(DType::U8), isize::MAX as usize, 1)?;
+        let error = device
+            .allocate(oversized)
+            .await
+            .err()
+            .context("unexpected oversized buffer")?;
+        assert!(!error.is::<clumsy_kernels::backend::AllocationPressure>());
         assert!(
             (clumsy_wgpu_backend::SHADER_PASSTHROUGH | clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES)
                 .contains(clumsy_wgpu_backend::device_features(device.as_ref()).context("not WGPU")?)

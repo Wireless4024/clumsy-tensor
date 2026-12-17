@@ -12,8 +12,12 @@ use crate::{
     Result,
     Tensor,
     autograd::TaylorSeries,
+    execution::without_cpu_fallback,
 };
 
+// Forward admission checks a contiguous cotangent. Actual seeds and directions
+// can have different strides. Keep the device's refusal even in first-order
+// mode, where the derivative operations themselves aren't recorded.
 #[derive(Debug)]
 struct Matmul<const GRAPH: bool>;
 impl<const GRAPH: bool> SingleRule<2> for Matmul<GRAPH> {
@@ -33,76 +37,85 @@ impl<const GRAPH: bool> SingleRule<2> for Matmul<GRAPH> {
         GRAPH
     }
     async fn taylor(&self, [lhs, rhs]: &[TaylorSeries; 2], output: &Tensor, order: usize) -> Result<TaylorSeries> {
-        let mut result = TaylorSeries::constant(output.clone())?;
-        for k in 1..=order {
-            result.push(lhs.matmul_coefficient(rhs, k).await?)?;
-        }
-        Ok(result)
+        without_cpu_fallback(output, async {
+            let mut result = TaylorSeries::constant(output.clone())?;
+            for k in 1..=order {
+                result.push(lhs.matmul_coefficient(rhs, k).await?)?;
+            }
+            Ok(result)
+        })
+        .await
     }
     async fn tangent(
         &self,
         [lhs, rhs]: &[Tensor; 2],
-        _: &Tensor,
+        output: &Tensor,
         [left, right]: &[Option<&Tensor>; 2],
     ) -> Result<Option<Tensor>> {
-        let left = match left {
-            Some(value) => Some(value.matmul(rhs).await?),
-            None => None,
-        };
-        let right = match right {
-            Some(value) => Some(lhs.matmul(value).await?),
-            None => None,
-        };
-        Ok(match (left, right) {
-            (Some(a), Some(b)) => Some(a.add(&b).await?),
-            (a, None) => a,
-            (None, b) => b,
+        without_cpu_fallback(output, async {
+            let left = match left {
+                Some(value) => Some(value.matmul(rhs).await?),
+                None => None,
+            };
+            let right = match right {
+                Some(value) => Some(lhs.matmul(value).await?),
+                None => None,
+            };
+            Ok(match (left, right) {
+                (Some(a), Some(b)) => Some(a.add(&b).await?),
+                (a, None) => a,
+                (None, b) => b,
+            })
         })
+        .await
     }
     async fn backward(
         &self,
         [lhs, rhs]: &[Tensor; 2],
-        _: &Tensor,
+        output: &Tensor,
         grad: &Tensor,
         sink: &mut GradientSink<'_>,
     ) -> Result<()> {
-        let needed = sink.needed::<2>()?;
-        for (i, input) in [lhs, rhs].into_iter().enumerate() {
-            let value = if needed[i] {
-                let dims = input.layout().dims().collect::<Vec<_>>();
-                let value = if GRAPH {
-                    let value = if i == 0 {
-                        activation_gradient(grad, &transpose(rhs)?).await?
+        without_cpu_fallback(output, async {
+            let needed = sink.needed::<2>()?;
+            for (i, input) in [lhs, rhs].into_iter().enumerate() {
+                let value = if needed[i] {
+                    let dims = input.layout().dims().collect::<Vec<_>>();
+                    let value = if GRAPH {
+                        let value = if i == 0 {
+                            activation_gradient(grad, &transpose(rhs)?).await?
+                        } else {
+                            transpose_for_weight_gradient(lhs, grad).await?.matmul(grad).await?
+                        };
+                        value.sum_to_shape(&dims).await?
                     } else {
-                        transpose_for_weight_gradient(lhs, grad).await?.matmul(grad).await?
+                        // Differentiate the logical product at the actual saved storage
+                        // values, not the forward kernel's rounding or accumulator steps.
+                        let dtype = input.backprop().expect("requested tracked input").gradient.dtype;
+                        let work = if input.dtype() == DType::F64 || dtype == DType::F64 {
+                            DType::F64
+                        } else {
+                            DType::F32
+                        };
+                        let grad = grad.detach().to_dtype(work).await?;
+                        let other = if i == 0 { rhs } else { lhs };
+                        let other = transpose_as(other, &grad, i == 1).await?;
+                        let value = if i == 0 {
+                            activation_gradient(&grad, &other).await?
+                        } else {
+                            other.matmul(&grad).await?
+                        };
+                        value.sum_to_shape(&dims).await?.to_dtype(dtype).await?
                     };
-                    value.sum_to_shape(&dims).await?
+                    Contribution::Value(value)
                 } else {
-                    // Differentiate the logical product at the actual saved storage
-                    // values, not the forward kernel's rounding or accumulator steps.
-                    let dtype = input.backprop().expect("requested tracked input").gradient.dtype;
-                    let work = if input.dtype() == DType::F64 || dtype == DType::F64 {
-                        DType::F64
-                    } else {
-                        DType::F32
-                    };
-                    let grad = grad.detach().to_dtype(work).await?;
-                    let other = if i == 0 { rhs } else { lhs };
-                    let other = transpose_as(other, &grad, i == 1).await?;
-                    let value = if i == 0 {
-                        activation_gradient(&grad, &other).await?
-                    } else {
-                        other.matmul(&grad).await?
-                    };
-                    value.sum_to_shape(&dims).await?.to_dtype(dtype).await?
+                    Contribution::Unrequested
                 };
-                Contribution::Value(value)
-            } else {
-                Contribution::Unrequested
-            };
-            sink.contribute(i, value).await?;
-        }
-        Ok(())
+                sink.contribute(i, value).await?;
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -256,11 +269,74 @@ pub(super) async fn transpose_as(tensor: &Tensor, grad: &Tensor, lhs: bool) -> R
     }
 }
 
-fn transpose(tensor: &Tensor) -> Result<Tensor> {
-    let rank = tensor.layout().rank();
+fn transpose_axes(rank: usize) -> Vec<usize> {
     let mut axes: Vec<_> = (0..rank).collect();
     axes.swap(rank - 2, rank - 1);
-    tensor.permute(&axes)
+    axes
+}
+fn transpose(tensor: &Tensor) -> Result<Tensor> {
+    tensor.permute(transpose_axes(tensor.rank()))
+}
+
+/// Check the two sides of `Matmul::backward` independently. Folding rows in
+/// the forward packet need not be possible after transposition. Use layouts
+/// only: a prospective transpose must not become a node in forward capture.
+#[cfg(feature = "dynamic")]
+pub(crate) fn matmul_gradients_offered(
+    device: &crate::DynamicDevice,
+    lhs: &Tensor,
+    rhs: &Tensor,
+    output: &crate::DynLayout,
+) -> Result<()> {
+    use crate::{
+        BF16,
+        cast::contiguous_cast_offered,
+        execution::dynamic,
+    };
+
+    if bf16_output_cotangent(lhs, rhs) {
+        contiguous_cast_offered::<BF16, f32>(device, 0, output.numel())?;
+    }
+    let seed = dynamic::output_spec(DType::F32, output);
+    for (left, input, other) in [(true, lhs, rhs), (false, rhs, lhs)] {
+        let Some(node) = input.backprop() else { continue };
+        if !matches!(node.gradient.dtype, DType::F32 | DType::BF16) {
+            return Err(dynamic::unsupported(
+                device,
+                "matrix product with a gradient outside F32 or BF16",
+            ));
+        }
+        // `transpose_as` widens a saved narrow view in logical order first.
+        // Its transpose therefore has dense-source strides, not the view's.
+        let dense;
+        let mut saved = if other.dtype() == DType::F32 {
+            dynamic::tensor_spec(other)
+        } else {
+            let widen = match other.dtype() {
+                DType::BF16 => contiguous_cast_offered::<BF16, f32>,
+                DType::F16 => contiguous_cast_offered::<crate::F16, f32>,
+                DType::F8E4M3FN => contiguous_cast_offered::<crate::F8E4M3FN, f32>,
+                DType::F8E5M2 => contiguous_cast_offered::<crate::F8E5M2, f32>,
+                _ => return Err(dynamic::unsupported(device, "matmul saved operand cast")),
+            };
+            let origin = crate::data::packing_offered(device, other)?;
+            widen(device, origin, other.numel())?;
+            dense = crate::DynLayout::contiguous(other.layout())?;
+            dynamic::output_spec(DType::F32, &dense)
+        };
+        let transposed = saved.layout.permute(&transpose_axes(other.rank()))?;
+        saved.layout = &transposed;
+        let expanded = if left {
+            dynamic::adjoint_product(device, seed, saved)?
+        } else {
+            dynamic::adjoint_product(device, saved, seed)?
+        };
+        crate::reduce::sum_to_offered(device, &expanded, input.layout())?;
+        if node.gradient.dtype == DType::BF16 {
+            contiguous_cast_offered::<f32, BF16>(device, 0, input.numel())?;
+        }
+    }
+    Ok(())
 }
 pub(super) fn tracked(lhs: &Tensor, rhs: &Tensor) -> Result<bool> {
     let tracked = crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad());
@@ -295,14 +371,16 @@ pub(super) fn record(output: Tensor, lhs: &Tensor, rhs: &Tensor) -> Result<Tenso
         record_single(output, [lhs.clone(), rhs.clone()], Matmul::<false>, gradient)
     }
 }
-/// Explicit BF16 input cotangents propagate BF16 outputs; other configurable
-/// GEMMs retain F32 output cotangents. Contractions accumulate in F32 or F64.
-pub(super) fn configured(output: Tensor, lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    let narrow = output.dtype() == DType::BF16
+/// Only a BF16 product whose tracked inputs all request BF16 keeps a
+/// BF16 output cotangent. The contractions still accumulate in F32 or F64.
+fn bf16_output_cotangent(lhs: &Tensor, rhs: &Tensor) -> bool {
+    lhs.dtype() == DType::BF16
         && [lhs, rhs]
             .iter()
-            .all(|value| value.gradient_spec().is_none_or(|g| g.dtype() == DType::BF16));
-    let gradient = if narrow {
+            .all(|value| value.backprop().is_none_or(|node| node.gradient.dtype == DType::BF16))
+}
+pub(super) fn configured(output: Tensor, lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    let gradient = if bf16_output_cotangent(lhs, rhs) {
         crate::spec::services::<crate::BF16>()
     } else {
         crate::spec::services::<f32>()

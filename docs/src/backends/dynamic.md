@@ -52,8 +52,8 @@ Built-in names resolve first, including their malformed-selector and
 disabled-feature errors. Selecting CPU/CUDA/HIP does not construct the dynamic
 provider registry. `Device::list` and `DeviceSelector` describe native hardware;
 they do not enumerate provider-specific devices or invent native ordinals for
-them. Querying a dynamic owner's native selector returns an error, and its
-`memory_info()` currently returns `None`.
+them. Querying a dynamic owner's native selector returns an error. Use
+`Device::memory_domain()` for [capacity accounting](../models/resource-preflight.md#allocator-aware-gpu-capacity).
 
 Reuse or clone an initialized owner for a group of tensors. Transfers to that
 same owner can reuse storage. CPU upload/readback preserves physical storage
@@ -104,6 +104,20 @@ hardware ordinals do not make their resources interchangeable. The adapter
 resolves its key to an optional catalogue `BackendId` once; a semantic-only
 provider can have no catalogue row. Allocation, prepared execution and destruction
 retain their owner directly and do not rediscover it through the registry.
+
+## Capacity and allocation errors
+
+Providers can return a stable, backend-local `Backend::memory_domain` shared
+by owners spending the same capacity. It grants no access to another owner's
+buffers. `Backend::memory_info` can report current free and total bytes, or
+`None` if unmeasured. Propagate a failed query as an error. WGPU uses a PCI
+address when reported and leaves availability unmeasured: a storage-buffer
+limit isn't free memory.
+
+Use `AllocationPressure` as error context only for a recoverable shortage.
+WGPU attaches it to a scoped out-of-memory error on a healthy device, not to
+validation, internal, device-loss or shader admission errors. Inspect the
+typed error, not the diagnostic text.
 
 ## Physical storage and logical views
 
@@ -182,6 +196,11 @@ hands the bytes to a shader also calls `KernelOperation::decodes` on the
 rebased packet, because an entry that cannot rebuild its packet returns
 without running.
 
+For a required later pass, `KernelPacket::requirement` includes the size of
+its fresh output. Check static device limits in `supports` for these queries:
+the caller may have to refuse the whole operation if that pass cannot run.
+This does not reserve storage or replace preparation.
+
 Tensor reaches these entries through the ordinary `operation::kernel::Kernel`
 surface: `allocate`, `allocate_mut`, `write_into` and `prepare_into` invoke the same binding
 callback as CPU/CUDA/HIP and encode the packet it returns. The entry needs a
@@ -191,17 +210,24 @@ The provider's `supports` and the entry's admission predicate are checked
 and the module loads before any fresh output is allocated; a provider may
 still decline an entry when it prepares the launch. Built-in unary operations,
 selection, fused multiply-add, casts, fills and copies launch their family's
-entries the same way, with the packet the native devices bind. The F32 sum
-of every element launches the reduce family's entry whose packet carries its
-axes inline, which is not the packet the native devices bind; an F32 sum over
-no elements fills the outputs it has with positive zero instead. For BF16 or F32,
+entries the same way, with the packet the native devices bind. F32 softmax
+uses the same forward row entries as CPU/CUDA/HIP. An F32 sum with
+multiple outputs binds its dimensions and strides as an initialized input
+on the source device, uploaded only after the provider offers the entry.
+A full F32 sum carries axes inline; an F32 sum over no elements fills the
+outputs it has with positive zero instead. For BF16 or F32,
 `rms_norm` selects the reduce family's workgroup entry for that type. Its packet
-is the native one without the bias. A unary
-operation, a selection, a fused multiply-add, a cast, that sum, that
-normalization and `full`
-admit the launch before allocating the output; a copy
-into fresh storage allocates its destination first and admits each copy
-after. Native multi-entry preparation and `Prepared::time`
+is the native one without the bias. F32 `layer_norm` takes the
+input, weight and bias on one owner. For nonempty rows the device must offer
+all entries selected by the [row layout](wgpu.md#supported-execution): the
+vector entry or both moments and affine. In the two-pass case Tensor checks
+both offers before allocating the result and statistics buffers, then submits
+moments before preparing affine, so even preparation trials can read the statistics.
+Input and weight gradients use those same statistics, not a second estimate.
+
+Each of these built-in launches is admitted before allocating its result,
+except for copies into fresh storage, which allocate the destination first
+and admit each copy after. Native multi-entry preparation and `Prepared::time`
 currently report unsupported for Dynamic. Tensor's
 [dynamic backend test](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/dynamic_backend.rs)
 shows the full calling pattern for the example provider's `example_scale`
@@ -286,14 +312,14 @@ cargo test --locked --release -p clumsy-tensor --no-default-features \
 
 Provider registration does not imply support for every Tensor operation. The
 semantic bridge exposes binary and matmul descriptions. Built-in unary
-operations, fills and copies, selections, fused multiply-adds, casts from a
-contiguous source, dequantization and a binary operation the provider does not
-declare run through their family's kernel entries where
-the provider's module publishes them, and so do the F32 sum of every
-element, or of none through the fill, RMSNorm, and the BF16 matrix products
-that a provider declines, against dense BF16 values or GGML weights with a
-decoding entry; the other reductions and other native-family calls
-return unsupported on Dynamic. What a provider declines is the CPU's
+operations, fills and copies, and a binary operation the provider does not
+declare, run through their family's kernel entries where
+the provider's module publishes them. The same applies to the
+[supported reductions and normalization](../features/clumsy-tensor.md#reductions-and-normalization)
+and [dense matrix products](../features/clumsy-tensor.md#matmul-routes),
+including products of decoded weights. A compiled shader alone does not
+admit a Tensor operation.
+What a provider declines is the CPU's
 to compute when
 [implicit transfers are permitted](../runtime/transfers.md#automatic-input-transfers),
 for the operations that page lists. Explicit

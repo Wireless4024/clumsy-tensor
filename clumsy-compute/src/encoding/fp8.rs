@@ -24,6 +24,30 @@ use crate::{
     },
 };
 
+#[cfg(any(clumsy_spirv, test))]
+mod shader;
+#[cfg(clumsy_spirv)]
+use shader::{
+    decode_value,
+    finite_input,
+    scale_div,
+};
+#[cfg(not(clumsy_spirv))]
+#[inline(always)]
+fn finite_input(value: f32) -> bool {
+    value.is_finite()
+}
+#[cfg(not(clumsy_spirv))]
+#[inline(always)]
+fn decode_value(value: f32, scale: f32) -> f32 {
+    value * scale
+}
+#[cfg(not(clumsy_spirv))]
+#[inline(always)]
+fn scale_div(value: f32, divisor: f32) -> f32 {
+    value / divisor
+}
+
 /// Fixed little-endian F32 decode scale and reserved bytes. Writers zero the
 /// reserved bytes; readers ignore them. The payload begins on a 16-byte boundary.
 #[derive(Clone, Copy, Debug)]
@@ -41,7 +65,7 @@ impl Fp8Header {
         // Nonfinite peaks use a valid provisional header; the checked payload
         // encoder reports the invalid source, including during graph replay.
         let scale = if peak.is_finite() && peak > 0. {
-            (peak / maximum).max(f32::from_bits(1))
+            scale_div(peak, maximum).max(f32::from_bits(1))
         } else {
             1.
         };
@@ -74,7 +98,7 @@ macro_rules! codec {
                 _: usize,
             ) -> $ty {
                 let value = unsafe { source.cast::<$fp8>().get(0) }.to_f32();
-                ($cast)(value * *scale)
+                ($cast)(decode_value(value, *scale))
             }
         }
         impl Encode<$ty> for $name {
@@ -90,10 +114,10 @@ macro_rules! codec {
                     return Err(BlockError::Scale);
                 }
                 let value = unsafe { input.load::<$ty>() }.conv::<f32>();
-                if !value.is_finite() {
+                if !finite_input(value) {
                     return Err(BlockError::NonFinite);
                 }
-                let code = <$fp8>::from_f32_saturating(value / scale);
+                let code = <$fp8>::from_f32_saturating(scale_div(value, scale));
                 unsafe {
                     output.cast::<$fp8>().store(code);
                 }
@@ -183,7 +207,7 @@ impl E5M2Source {
         }
         // The reconstruction dtype is deliberately F32. A working F16/BF16
         // preference must not round or overflow this conversion's source values.
-        unsafe { self.payload.get(offset) }.to_f32() * scale
+        decode_value(unsafe { self.payload.get(offset) }.to_f32(), scale)
     }
 }
 
@@ -248,13 +272,13 @@ pub unsafe fn e5m2_to_e4(
             let value = unsafe { source.value(index, source_scale) };
             let error = if !source_scale.is_finite() || source_scale <= 0. || !scale.is_finite() || scale <= 0. {
                 2
-            } else if !value.is_finite() {
+            } else if !finite_input(value) {
                 1
             } else {
                 0
             };
             let code = if error == 0 {
-                F8E4M3FN::from_f32_saturating(value / scale)
+                F8E4M3FN::from_f32_saturating(scale_div(value, scale))
             } else {
                 unsafe {
                     KernelStatus::from_raw(error).accumulate(status);

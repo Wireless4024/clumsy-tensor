@@ -296,7 +296,12 @@ impl crate::operation::record::SingleRule<1> for Slice {
         if grad.numel() == 0 {
             return sink.contribute(0, Contribution::Zero).await;
         }
-        if matches!(grad.dtype(), crate::DType::DECIMAL128 | crate::DType::DECIMAL512) {
+        // Restore the sliced axis with copies when there is no index-add
+        // kernel, including the two columns of retained LayerNorm statistics.
+        let pad = matches!(grad.dtype(), crate::DType::DECIMAL128 | crate::DType::DECIMAL512);
+        #[cfg(feature = "dynamic")]
+        let pad = pad || (grad.dtype() == crate::DType::F32 && matches!(grad.device(), crate::DeviceRef::Dynamic(_)));
+        if pad {
             let zero = super::scalar_like(grad, 0.).await?;
             let mut shape = input.layout().dims().collect::<Vec<_>>();
             let length = shape[self.dim];

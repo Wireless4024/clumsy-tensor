@@ -88,6 +88,10 @@ fn validate_attention_scale(scale: f32) -> Result<()> {
 /// cap this by their admitted context limit; physical page size is independent.
 pub fn attention_capacity_limit(device: &Device, layout: EncodedLayout, required_end: u32) -> Result<u32> {
     ensure!(required_end > 0, "attention capacity needs a visible token");
+    #[cfg(feature = "dynamic")]
+    if layout.codec == EncodedCodec::Bf16 && matches!(device, Device::Dynamic(_)) {
+        return Ok(required_end);
+    }
     if layout.codec == EncodedCodec::F32 {
         return Ok(required_end);
     }
@@ -896,7 +900,8 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
             Kernel::new(&self.device, &MODULE, &clumsy_paged_qk_f32::TYPED)
                 .read_ranges_with(&|| cache_reads(key_offset))
                 .allocate(&inputs, [scores], &[], &(), |input, output, _| {
-                    packet(input, &output[0], std::ptr::null(), score_len)
+                    // QK never reads weights, but every shader field must name a bound resource.
+                    packet(input, &output[0], input[0].dense()?, score_len)
                 })
                 .await?
         };
@@ -981,14 +986,15 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
         Ok(())
     }
 }
-/// Causal SDPA with independent readable strides, using the same FA2 algorithm
+/// Causal SDPA with independent readable strides, using the same online softmax
 /// as paged attention. Shapes are `[tokens,heads,dim]`; query
 /// heads are a multiple of KV heads. Query row zero is at `position` relative to
 /// key row zero. K/V length is the visible extent, not necessarily the Q length.
 /// `window` counts visible positions including the query; None is unbounded.
 /// Dense execution requires BF16 K/V and BF16 or F32 Q. Q is narrowed for BF16
 /// matrix arithmetic; output rounds to BF16 and is stored in Q's dtype. Tracked
-/// dense execution requires BF16 Q. If any input is encoded, uses [`sdpa_fp8`]
+/// dense execution requires BF16 Q. Shader providers support forward only.
+/// If any input is encoded, uses [`sdpa_fp8`]
 /// and its input conversion instead.
 /// `scale` follows the [attention-scale contract](crate::paged#attention-scale).
 pub async fn sdpa(
@@ -1110,9 +1116,6 @@ async fn sdpa_dense_on_owner(
         "SDPA inputs belong to different devices"
     );
     ensure!(window != Some(0), "invalid SDPA window");
-    // A dynamic device has no flash attention and declines here, before the
-    // batch would upload.
-    flash_device_limits(&device)?;
     let tracked = crate::autograd::recording() && [query, key, value].iter().any(|v| v.requires_grad());
     let padded = dim.next_power_of_two().max(32) as usize;
     let reference_rows = flash::tile_rows(padded);
@@ -1123,6 +1126,12 @@ async fn sdpa_dense_on_owner(
     } else {
         heads as usize
     };
+    #[cfg(feature = "dynamic")]
+    if matches!(device, Device::Dynamic(_)) && !tracked {
+        // Build only host metadata until the provider admits the operation.
+        let batch = dense_batch(position, count, length, reference_rows, &Device::Cpu).await?;
+        return stream_attention(&device, &batch, query, key, value, scale, window, padding_mask).await;
+    }
     // Decide split-KV on its original row geometry before constructing metadata.
     // Halving the job count after selecting M128 must not trigger a new split.
     let mut selection = select_flash(
@@ -1157,24 +1166,7 @@ async fn sdpa_dense_on_owner(
             multiprocessors,
         );
     }
-    let mut batch = if let Some(position) = position {
-        PagedBatch::new(
-            &[KvSequence {
-                position,
-                count,
-                blocks: &[0],
-            }],
-            1,
-            length,
-            length,
-            selection.rows,
-            &device,
-        )
-        .await?
-    } else {
-        PagedBatch::noncausal(count, length, selection.rows, &device).await?
-    };
-    batch.block_size = 0;
+    let mut batch = dense_batch(position, count, length, selection.rows, &device).await?;
     batch.flash.as_mut().context("missing dense tile metadata")?.selection = Some(selection);
     if position.is_none() && round_probability {
         batch
@@ -1201,6 +1193,123 @@ async fn sdpa_dense_on_owner(
         .0)
     }
 }
+async fn dense_batch(
+    position: Option<u32>,
+    count: usize,
+    length: u32,
+    rows: usize,
+    device: &Device,
+) -> Result<PagedBatch> {
+    let Some(position) = position else {
+        return PagedBatch::noncausal(count, length, rows, device).await;
+    };
+    let mut batch = PagedBatch::new(
+        &[KvSequence {
+            position,
+            count,
+            blocks: &[0],
+        }],
+        1,
+        length,
+        length,
+        rows,
+        device,
+    )
+    .await?;
+    batch.block_size = 0;
+    Ok(batch)
+}
+
+#[cfg(feature = "dynamic")]
+async fn stream_attention(
+    device: &Device,
+    batch: &PagedBatch,
+    query: &Tensor,
+    key: &Tensor,
+    value: &Tensor,
+    scale: f32,
+    window: Option<u32>,
+    padding_mask: bool,
+) -> Result<Tensor> {
+    use clumsy_kernels::nn::paged::portable::{
+        StreamArgs,
+        clumsy_attention_stream_bf16,
+    };
+
+    let causal = batch.flash.as_ref().context("missing attention metadata")?.causal;
+    let heads = query.layout().dim(1);
+    let dim = query.layout().dim(2);
+    let padded = dim.next_power_of_two().max(32);
+    // The streamed row uses the unsplit reference key order, without staging
+    // entire Q/K/V tiles in shared memory.
+    let columns = select_flash_limits(
+        padded,
+        query.dtype() == DType::BF16,
+        false,
+        0,
+        batch.max_len,
+        padding_mask,
+        short_flash_keys(device, padded, batch.max_len),
+        0,
+        usize::MAX,
+    )?
+    .columns;
+    let dtype = query.dtype();
+    let spec = ValueSpec::dense::<BF16>(&[batch.tokens, heads, dim], device.clone())?;
+    let kernel = Kernel::new(device, &MODULE, &clumsy_attention_stream_bf16::TYPED);
+    use crate::operation::kernel::{
+        Input,
+        Output,
+        Scratch,
+    };
+    let packet = |i: &[Input<'_>], o: &[Output<'_>], _: &[Scratch]| {
+        // Only preflight can see an F32 query. Its eventual BF16 conversion
+        // has a fresh, contiguous extent, just like the result.
+        let (q, layout) = if i[0].dtype() == DType::F32 {
+            (o[1].dense::<BF16>()?.cast_const(), &spec.layout)
+        } else {
+            (i[0].dense()?, i[0].layout())
+        };
+        Ok(StreamArgs {
+            query: Global::new(q),
+            key: Global::new(i[1].dense()?),
+            value: Global::new(i[2].dense()?),
+            tables: Global::new(i[3].dense()?),
+            queries: Global::new(i[4].dense()?),
+            output: Global::new_mut(o[0].dense()?),
+            strides: [layout, i[1].layout(), i[2].layout()].map(|l| std::array::from_fn(|a| l.stride(a) as u64)),
+            tokens: u32::try_from(batch.tokens)?,
+            heads: heads as u32,
+            kv_heads: key.layout().dim(1) as u32,
+            dim: dim as u32,
+            block_size: batch.block_size,
+            max_len: batch.max_len,
+            window: window.unwrap_or(0),
+            causal: u32::from(causal),
+            ascending: u32::from(padding_mask),
+            columns: columns as u32,
+            scale,
+        })
+    };
+    if let Device::Dynamic(provider) = device {
+        kernel.offered_fresh(
+            provider,
+            &[query, key, value, &batch.tables, &batch.queries],
+            &[spec.clone(), spec.clone()],
+            packet,
+        )?;
+    }
+    let query = query.to_dtype(DType::BF16).await?;
+    let tables = batch.tables.to_device(device).await?;
+    let queries = batch.queries.to_device(device).await?;
+    let inputs = [&query, key, value, &tables, &queries];
+    // SAFETY: dense SDPA or the cache checked shape, grouping, owner and visible
+    // positions. The batch maps each visible position to a readable K/V row.
+    // Each query head initializes its entire disjoint output row.
+    let [output] = unsafe { kernel.allocate(&inputs, [spec.clone()], &[], &(), packet).await? };
+    output.to_dtype(dtype).await
+}
+
 /// Causal SDPA with E4M3FN matrix arithmetic. Shape, position, grouping and window
 /// semantics match [`sdpa`]. Each input may be dense BF16/F32 or scaled E4M3FN/E5M2.
 /// E4M3FN views retain their payload, strides and scale; other inputs prepare
@@ -1237,6 +1346,11 @@ async fn flash_attention<T: TensorElement + flash::Element>(
     window: Option<u32>,
     save_lse: bool,
 ) -> Result<(Tensor, Option<Tensor>)> {
+    #[cfg(feature = "dynamic")]
+    if matches!(device, Device::Dynamic(_)) && !save_lse {
+        let output = stream_attention(device, batch, query, key, value, scale, window, false).await?;
+        return Ok((output, None));
+    }
     flash_attention_from::<T, Global<BF16>>(
         device,
         &[key, value],

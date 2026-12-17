@@ -5,6 +5,10 @@ selection adjoints and the built-in dense and packed GEMM routes. Native
 selection requires a compatible loaded image and a launch that fits the
 device's reported resources.
 
+The `backend` SDK supports optional [memory domains, capacity snapshots
+and recoverable allocation errors](../backends/dynamic.md#capacity-and-allocation-errors).
+WGPU reports a domain when PCI information is available, but not free bytes.
+
 ## Author build commands
 
 The installable `clumsy-kernels-artifact` command compiles CUDA cubins and AMDGPU
@@ -151,8 +155,13 @@ Float64 even when 64-bit integer operations use software.
 Use the workgroup `[X, 1, 1]` declared by each entry and dispatch along X.
 Check device limits first: even a record without optional capabilities can
 require 1,024 invocations. F64 arithmetic requires native Float64 and the
-record's float controls, not native Int64. These are standalone entries;
-they do not enable additional Tensor routes.
+record's float controls, not native Int64. The sum-to-shape, tiled extrema,
+softmax and forward LayerNorm entries report shader invocation counts through
+`TypedKernel::admission`. For extrema this admits a single pass over fewer
+than 2^31 nonempty input values. Use `PreparedReduce::shader_extreme_plan`
+for scalar-width tiles and keep the unused partials binding distinct.
+For the subset exposed through Tensor, see
+[reductions and normalization](clumsy-tensor.md#reductions-and-normalization).
 
 | Entry | Values and packet contract | X |
 | --- | --- | --- |
@@ -164,7 +173,7 @@ they do not enable additional Tensor routes.
 | Softmax | Dense F32, F64. Select a subgroup or register entry covering the entire row, or the streaming entry. | 128; 1,024; 1,024 |
 | Inclusive cumulative sum | F32 rows, forward and reverse. Partitioned scans use at most 512 totals, one per contiguous partition in scan order. | 512 |
 | RMSNorm and RMS statistics | BF16 with F32 accumulation, F32, F64. The separate BF16/F32 workgroup entries use the wide-row packet. | 32; 256 |
-| LayerNorm moments and affine | F32, F64. Produce separate mean and reciprocal standard deviation arrays before affine. | 512; 256 |
+| LayerNorm moments and affine | F32, F64. Moments writes separate mean and reciprocal standard deviation arrays; affine reads both. WGPU needs a distinct buffer for each array and the output. | 512; 256 |
 | Softmax, RMSNorm and LayerNorm gradients | F32, F64. Normalization input and weight gradients read interleaved `[rows, 2]` statistics, not the two affine inputs above. | 32 |
 | BF16 backward reductions | Softmax uses stored BF16 probabilities and seeds with at least 128 columns. RMSNorm weight sum accepts BF16 or F32 seeds and produces F32 columns. | 128; 512 |
 | Dense backward maps | BF16 RMSNorm weight and projection terms and input finalization; F32 softmax output from saved terms and row dots; F32 extrema mask from strided inputs. | 64 |
@@ -192,6 +201,7 @@ Bind every packet view, even an unused input such as the weights in QK.
 | --- | --- | --- |
 | `nn` | KV append: F32 to F32 or BF16, or BF16 to BF16. Use distinct physical slots and element offsets into the cache. | 64 |
 | `nn` | Paged F32 QK and AV. Map query heads to KV groups; the block table need only cover visible keys. | 32 |
+| `nn` | Streaming BF16 forward, dense or paged. One workgroup per query head; dimensions 1–512, key tiles of 16, 32, 64 or 128. Requires 2,576 bytes of workgroup memory. | 64 |
 | `nn` | Flash split combine: 2–128 splits, head widths 1–512. F32 partials, BF16-rounded F32 or BF16 output, or unrounded F32 basis output. | 128 |
 | `nn` | Attention backward preparation: BF16 output and BF16 or F32 upstream gradient. Bind separate F32 row deltas and dQ scratch. Only the BF16 gradient permits a padded scratch count. | 32 |
 | `nn` | Attention backward finalization: optionally scale each physical K or V gradient and round to BF16 before summing groups of 1–127 query heads. | 32 |
@@ -211,7 +221,7 @@ entry name, not the packet. Supply initialized partials and natural-log LSE
 in split-major order. Bind a writable F32 final LSE for every row, including
 inference: byte offset zero is not a null pointer. Empty splits carry
 negative infinity; a completely empty row publishes positive infinity.
-These are separate stages, not a full attention pipeline. Tiled attention,
+The split and backward entries are separate stages. Matrix-engine tiled attention,
 the main adjoint, matrix-layout dQ conversion, FP8 and TurboQuant cache
 encoding and TF32 tiled rotations are not shader exports.
 
@@ -269,8 +279,9 @@ decoding a shader packet does not replace the host algorithm's validation.
 
 | Entry | Values | Workgroup X |
 | --- | --- | --- |
-| LayerNorm vector | F32; see also [moments and affine](#reduction-shader-builds) | 128 |
+| LayerNorm vector | F32, groups of four columns with 16-byte aligned input, weight, bias and output origins. Writes the output and both statistics; otherwise use [moments and affine](#reduction-shader-builds). | 128 |
 | Ordinary ALU matrix product | F32, including declared external batch metadata | 256 |
+| Inline ALU matrix product | F32, BF16, F16, E4M3FN or E5M2 storage and F32 accumulation, up to four simplified batch axes | 256 |
 | F64 ALU matrix product | F64 with native Float64; shader K8 panels, edges and both B orientations | 256 |
 | Direct-A ALU matrix product | F32; row-major or physically transposed B; full 64×128×16 tiles | 256 |
 | Two-stage overlap matrix product | F32; full 64×128×16 tiles, staged in shader K8 panels | 256 |
@@ -326,6 +337,7 @@ are `[X, 1, 1]`.
 | Uniform and normal fill | F32, BF16 | 64 |
 | Dropout | F32, F16, BF16 | 64 |
 | Tensor-scaled E4M3FN and E5M2 encoding | F32, F16 or BF16 source; one supplied F32 scale | 64 |
+| Tensor-scaled E4M3FN and E5M2 decoding | FP8 payload and one F32 scale; F32, F16 or BF16 output | 64 |
 | Grid E4M3FN encoding | F32, F16 or BF16 source; FP8 payload and F32 scales | 32 |
 | Grid E4M3FN decoding | Block-scaled FP8 payload and F32 scales; F32, F16 or BF16 output; flat or inline views | 64 |
 | Scaled E5M2 peak reduction | E5M2 source; F32 peaks | 32 |
@@ -335,7 +347,8 @@ are `[X, 1, 1]`.
 For `clumsy_copy_<word>_strided64`, bind the source, output and a read-only
 `BoundAxes<2>` view in that order. The view contains the dimensions followed
 by source strides in words. The U64 metadata still has to fit the shader's
-addressing limits. Tensor WGPU copy retains its inline layout limits.
+addressing limits. [Tensor WGPU copy](../backends/wgpu.md#supported-execution)
+uses this entry for sources that need more than four axes.
 
 Random seeds, streams and logical sample offsets keep all 64 bits, including
 in the portable record. Dropout retains the `2^32` drop-all cutoff. The
@@ -343,14 +356,17 @@ in the portable record. Dropout retains the `2^32` drop-all cutoff. The
 still bounds lengths and buffer views; a wide logical sample index does not
 allow a wider memory access.
 
+Uniform, normal and dropout also have F64 entries, with no portable record.
+They require native Float64 and the entry's float controls. See
+[Tensor random numbers](clumsy-tensor.md#random-numbers) for WGPU support.
+
 The block-scaled E4M3FN decoders preserve the physical scale grid across logical
 origins and inline strided views. Cell128, Row128, imported Row32 and full-row
-scale sharing are supported, including partial cells and empty work. Both
-SPIR-V records have native execution checks; WGSL translation is available,
-but this qualification does not establish Tensor WGPU admission or other
-standalone FP8 decode formats.
+scale sharing are supported, including partial cells and empty work. See
+[Tensor quantized storage](clumsy-tensor.md#quantized-storage) for the
+corresponding WGPU operations.
 
-The three grid encoders and E5M2 transcode have portable SPIR-V but no WGSL
+The three grid encoders have portable SPIR-V but no WGSL
 translation: Naga rejects an infinite floating-point literal. Shader row
 collectives require the listed workgroup of 32 invocations. Check the
 [Data source declarations](https://github.com/Wireless4024/clumsy-tensor/tree/main/clumsy-kernels/data/src)
@@ -362,7 +378,8 @@ describes its separate execution coverage.
 
 ## GGML shader entries
 
-Build `ggml` with `--features ggml`. For standalone Q8_0 encoding, supply
+Build `ggml` with `--features ggml`. All thirteen weight formats have F32,
+F16 and BF16 decode entries. For standalone Q8_0 encoding, supply
 complete blocks of 32 F32, F16 or BF16 values. Each 64-worker group strides
 over blocks. The payload contains a binary16 scale and 32 signed bytes per
 block. No header is read; the payload and status retain bindings 2 and 3.
@@ -512,7 +529,7 @@ B[K,N] backed by dense B[N,K], with strides [1,K].
 | Other native dense packets with batch axes remaining | Reference | Qualify cooperative traversal for each remaining product/layout; manually bound packets retain their supplied metadata |
 | Padded or transposed A, or B outside supported dense orientations | Reference | Add stride-aware staging or explicit packing |
 | Q2_K with F32 activation and M5–7 under a cold heuristic | Can decode to dense even though packed recipes exist | Select an eligible existing packed recipe |
-| Dynamic/WGPU BF16 BT below M64 or N128 after inline simplification, or with distinct batches remaining | Reference | Extend shader staged coverage |
+| Dynamic/WGPU inline BT below M64 or N128 after simplification, or with distinct batches remaining | Reference | Extend shader staged coverage |
 
 FP64 BT has the same M64/N128 staged-ALU threshold; capture retains its
 reference route. Empty output skips, while K0 requires only zero publication.

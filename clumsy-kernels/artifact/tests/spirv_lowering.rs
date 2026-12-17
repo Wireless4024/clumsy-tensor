@@ -153,6 +153,31 @@ define void @ordinary_helper() { ret void }
     assert!(ir.contains("define void @ordinary_helper"));
 }
 
+#[test]
+#[ignore = "requires the built LLVM shader pass"]
+fn discovery_keeps_anonymous_constant_values_not_donor_identities() {
+    let discover = |donor: &str, guid: u64, value: u32| {
+        let body = format!(
+            r#"
+@anon.{donor}.0 = private unnamed_addr constant i32 {value}, !guid !0
+@anon.export = unnamed_addr constant i32 7
+define i32 @read() {{
+  %x = load i32, ptr @anon.{donor}.0
+  ret i32 %x
+}}
+!0 = !{{i64 {guid}}}
+"#
+        );
+        let output = lower("clumsy-spirv-discover,verify", &body);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let initial = discover("first", 31, 9);
+    assert!(initial.contains("@anon.export = unnamed_addr constant i32 7"));
+    assert_eq!(initial, discover("second", 32, 9));
+    assert_ne!(initial, discover("second", 32, 10));
+}
+
 /// Return both output words without a wide function ABI. The reference is
 /// appended after legalization, so the DUT cannot also rewrite its oracle.
 fn conversion_return(wide: bool) -> &'static str {

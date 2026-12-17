@@ -21,6 +21,8 @@ use clumsy_kernels::nn::{
     arguments::MatmulKernel,
 };
 mod backward;
+#[cfg(feature = "dynamic")]
+pub(crate) use backward::matmul_gradients_offered;
 mod bias;
 mod delta_conv;
 mod delta_gates;
@@ -42,7 +44,13 @@ impl Tensor {
     /// transfer::set_auto_transfer(true); execution then follows lhs.
     /// Under that permission the CPU computes a product a dynamic device
     /// declines, with a logged warning, and the result returns to the device;
-    /// a tracked input and a captured forward keep the refusal.
+    /// a tracked input, a captured forward and dense matmul derivatives keep
+    /// the refusal, including for an unsupported seed or direction layout.
+    /// WGPU accepts dense F32, BF16, F16, F8E4M3FN and F8E5M2 products with
+    /// up to four batch axes after simplification. A dense product can pack
+    /// strided views on the device to merge axes. All accumulate in F32.
+    /// F32 and BF16 gradients require the casts, transposed F32 products and
+    /// batch reductions to fit. Narrow operands or gradients are first-order only.
     /// Registered Decimal128/512 use the shared scalar GEMM with 9/33 working
     /// coefficient limbs, I64 working scale and half-even rounding, then round
     /// to the stored precision. Only the CPU image has the decimal entries;
@@ -107,6 +115,7 @@ impl Tensor {
     /// kernel when the NVIDIA target and shape qualify. Unsupported MMA
     /// geometry/backend uses full-F32 FMA when available.
     /// `reduced_accumulator_precision` does not affect F32/F64/BF16.
+    /// WGPU has no F16 accumulator for F16 or FP8 inputs.
     /// Dense F16/BF16/FP8 prefer the enabled vendor library, otherwise custom
     /// kernels selected by `clumsy.gemm.mode=Alu|Mma` (default Mma). Mma uses
     /// qualified NVIDIA tiles, otherwise ALU. Inputs/output share storage dtype.
@@ -213,14 +222,17 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             let decoded = rhs.is_quantized()
                 && !lhs.is_quantized()
                 && !crate::execution::dynamic::provider_multiplies(device, lhs, rhs, &prepared, policy)?;
-            // A capability error of the provider, of the family entry's
-            // admission, of the decode or of the product of decoded values
-            // precedes transfer and allocation; whether the module publishes
-            // the family entry is asked at its launch. A matmul-only provider
-            // never needs a shader module or a native kernel export.
+            // Check the product, any decode and required adjoints before
+            // transfer and allocation. A provider accepting the semantic
+            // product needs neither a shader module nor a native export.
             let admitted = if decoded {
-                crate::execution::dynamic::refuse_tracked(device, lhs, rhs)
-                    .and_then(|()| quantized::dense_product_offered(device, lhs, rhs))
+                if tracked {
+                    return Err(crate::execution::dynamic::unsupported(
+                        device,
+                        "tracked decoded matrix product",
+                    ));
+                }
+                quantized::dense_product_offered(device, lhs, rhs)
             } else {
                 crate::execution::dynamic::matmul_preflight(device, lhs, rhs, &prepared, policy)
             };

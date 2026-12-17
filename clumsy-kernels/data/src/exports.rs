@@ -99,13 +99,13 @@ impl Stored for clumsy_compute::U24 {
 
 macro_rules! random_entries {
     ($($symbol:ident => $ty:ty, $compute:ident, $lanes:literal),+ $(,)?) => { paste::paste! { $(
-        #[clumsy_compute::kernel(launch = crate::rng::uniform_plan)]
+        #[clumsy_compute::kernel(launch = crate::rng::uniform_plan, admit = crate::rng::admit_uniform)]
         /// # Safety
         /// The argument satisfies the contiguous uniform-fill contract.
         pub unsafe fn [<clumsy_uniform_ $symbol>](args: crate::arguments::UniformArgs<$ty, $compute>) {
             crate::rng::[<uniform_ $symbol>](&args);
         }
-        #[clumsy_compute::kernel(launch = crate::rng::normal_plan)]
+        #[clumsy_compute::kernel(launch = crate::rng::normal_plan, admit = crate::rng::admit_normal)]
         /// # Safety
         /// The argument satisfies the contiguous normal-fill contract.
         pub unsafe fn [<clumsy_normal_ $symbol>](args: crate::arguments::NormalArgs<$ty, $compute>) {

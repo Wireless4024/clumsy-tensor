@@ -64,10 +64,23 @@ impl BufferSpec {
 /// Initialized execution-owner identity. Equal backend names or hardware
 /// ordinals do not make independently initialized owners interchangeable.
 #[derive(Clone, Debug)]
-pub struct Owner(Rc<()>);
+pub struct Owner(Rc<usize>);
 impl Owner {
     pub(super) fn new() -> Self {
-        Self(Rc::new(()))
+        use core::sync::atomic::{
+            AtomicUsize,
+            Ordering,
+        };
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("initialized owner identity exhausted");
+        Self(Rc::new(id))
+    }
+    /// Process-local identity for detached plans. Unlike an address, it
+    /// cannot be recycled while a report outlives the execution owner.
+    pub fn id(&self) -> usize {
+        *self.0
     }
     pub fn same(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)

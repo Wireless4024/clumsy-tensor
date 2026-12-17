@@ -36,6 +36,11 @@ fn plan(
     clumsy_compute::launch::LaunchPlan::linear(u64::from(args.heads) * 128, 128, 4, context)
 }
 
+#[clumsy_compute::kernel(plan)]
+fn admit(args: &Rotary64Args) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    Ok(u64::from(args.heads) * 128)
+}
+
 /// Rotate the first 64 channels; copy the remaining 192 without conversion.
 /// Each pair of products rounds to BF16 before addition, just as the separate
 /// Tensor operations do. The factor row is reused across heads.
@@ -43,7 +48,7 @@ fn plan(
 /// Input and output cover `heads * 256` contiguous BF16 elements; cos and sin
 /// each cover 32. All inputs are initialized. Output is exclusively writable
 /// and disjoint from all inputs; extents fit usize. Use a one-dimensional launch.
-#[clumsy_compute::kernel(launch=plan)]
+#[clumsy_compute::kernel(launch=plan, admit=admit)]
 pub unsafe fn clumsy_rotary64_head256_bf16(args: Rotary64Args) {
     let mut job = execution::global_id_x();
     while job < args.heads as usize * 128 {
@@ -87,13 +92,18 @@ fn backward_plan(
     clumsy_compute::launch::LaunchPlan::linear(u64::from(args.heads) * 128, 128, 4, context)
 }
 
+#[clumsy_compute::kernel(plan)]
+fn admit_backward(args: &Rotary64BackwardArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    Ok(u64::from(args.heads) * 128)
+}
+
 /// First-order adjoint of the staged BF16 forward with frozen factors and F32 cotangents.
 /// Products round separately in F32. Addition order follows the eager graph's reverse producer order, including
 /// positive-zero additions from narrow-backward initialization and publication of the three channel regions.
 /// # Safety
 /// Gradient and output cover `heads * 256` contiguous F32 values; cos and sin each cover 32 initialized BF16 values.
 /// Output is exclusively writable and disjoint from all inputs; extents fit usize. Use a one-dimensional launch.
-#[clumsy_compute::kernel(launch=backward_plan)]
+#[clumsy_compute::kernel(launch=backward_plan, admit=admit_backward)]
 pub unsafe fn clumsy_rotary64_head256_bf16_backward_f32(args: Rotary64BackwardArgs) {
     let mut job = execution::global_id_x();
     while job < args.heads as usize * 128 {

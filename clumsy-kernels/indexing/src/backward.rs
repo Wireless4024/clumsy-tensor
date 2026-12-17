@@ -51,14 +51,18 @@ pub trait IndexBackwardKernel<T: IndexValue, O = T>: IndexElement {
     const BACKWARD: TypedKernel<IndexBackwardArgs<Self, T, O>>;
 }
 #[clumsy_compute::kernel(plan)]
-pub fn plan<I, T, O>(args: &IndexBackwardArgs<I, T, O>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+pub fn admit<I, T, O>(args: &IndexBackwardArgs<I, T, O>) -> Result<u64, LaunchError> {
     if args.mode > 3 || args.axis >= args.axes.rank() as u64 || args.vector_indices > 1 {
         return Err(LaunchError::InvalidWork("invalid indexing adjoint mode/axis"));
     }
     if args.len > (isize::MAX as usize / size_of::<O>()) as u64 {
         return Err(LaunchError::ArithmeticOverflow);
     }
-    let mut decision = LaunchPlan::linear(args.len, 256, 4, context)?;
+    Ok(args.len)
+}
+#[clumsy_compute::kernel(plan)]
+pub fn plan<I, T, O>(args: &IndexBackwardArgs<I, T, O>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    let mut decision = LaunchPlan::linear(admit(args)?, 256, 4, context)?;
     if args.mode != 0 || args.len > i32::MAX as u64 {
         return Ok(decision);
     }
@@ -355,6 +359,10 @@ where
             let mut gbase = 0usize;
             let mut ibase = 0usize;
             let mut at = 0usize;
+            // Keep one loop exit in shaders: LLVM's structurizer can
+            // otherwise drop the backedge of a cropped or duplicate scan.
+            // Finish the scan, but still branch before reading the seed.
+            let mut cropped = 0usize;
             for a in (0..rank).rev() {
                 let dim = core::num::NonZeroUsize::new_unchecked(axes.get(a) as usize).get();
                 let coordinate = remaining % dim;
@@ -362,13 +370,38 @@ where
                 if a == axis {
                     at = coordinate;
                 } else {
-                    if mode == 0 && coordinate >= axes.get(rank + a) as usize {
-                        return O::zero();
-                    }
+                    let coordinate = if cfg!(clumsy_spirv) {
+                        let outside = coordinate >= axes.get(rank + a) as usize;
+                        cropped += usize::from(outside);
+                        if outside { 0 } else { coordinate }
+                    } else {
+                        if mode == 0 && coordinate >= axes.get(rank + a) as usize {
+                            return O::zero();
+                        }
+                        coordinate
+                    };
                     gbase += coordinate * axes.get(2 * rank + a) as usize;
                     ibase += coordinate * axes.get(3 * rank + a) as usize;
                 }
             }
+            if cropped != 0 {
+                return O::zero();
+            }
+            let overwritten = |start, destination| {
+                // Count in whole words: reducing a packed predicate vector
+                // would require sub-byte arithmetic in the shader.
+                let mut matches = 0usize;
+                for j in start..count {
+                    let id = args.indices().get(ibase + j * is);
+                    if !id.masked() && id.position() == destination {
+                        if !cfg!(clumsy_spirv) {
+                            return true;
+                        }
+                        matches += 1;
+                    }
+                }
+                matches != 0
+            };
             if mode == 0 {
                 let mut sum = A::zero();
                 for j in 0..count {
@@ -379,11 +412,8 @@ where
                 }
                 sum.conv::<O>()
             } else if mode == 3 {
-                for j in 0..count {
-                    let id = args.indices().get(ibase + j * is);
-                    if !id.masked() && id.position() == at {
-                        return O::zero();
-                    }
+                if overwritten(0, at) {
+                    return O::zero();
                 }
                 args.gradient().get(gbase + at * gs).conv::<A>().conv::<O>()
             } else {
@@ -397,13 +427,8 @@ where
                 if !id.valid(bound as u64) {
                     return O::zero();
                 }
-                if mode == 2 {
-                    for j in at + 1..count {
-                        let later = args.indices().get(ibase + j * is);
-                        if !later.masked() && later.position() == selected {
-                            return O::zero();
-                        }
-                    }
+                if mode == 2 && overwritten(at + 1, selected) {
+                    return O::zero();
                 }
                 args.gradient().get(gbase + selected * gs).conv::<A>().conv::<O>()
             }
@@ -411,7 +436,7 @@ where
     );
 }
 macro_rules! value {($id:ident,$I:ty,$name:ident,$T:ty,$O:ty,$A:ty) => {paste::paste! {
-    #[clumsy_compute::kernel(launch=plan)]
+    #[clumsy_compute::kernel(launch=plan, admit=admit)]
     /// # Safety
     /// backward::map's validated shape/index, address and lifetime contract.
     pub unsafe fn [<clumsy_index_backward_ $id _ $name>](args:IndexBackwardArgs<$I,$T,$O>) {map::<$I,$T,$O,$A>(&args);}

@@ -35,13 +35,21 @@ use clumsy_compute::memory::{
     Memory,
 };
 
+/// One job per Philox block, including any partially covered first and last blocks.
 #[clumsy_compute::kernel(plan)]
-fn plan<T: RandomKernel>(len: u64, offset: u64, context: &LaunchContext<'_>) -> PlanResult {
+fn blocks<T: RandomKernel>(len: u64, offset: u64) -> Result<u64, LaunchError> {
     if len > (isize::MAX as usize / size_of::<T>()) as u64 {
         return Err(LaunchError::ArithmeticOverflow);
     }
-    let groups = rng::groups(offset, len, T::LANES).ok_or(LaunchError::ArithmeticOverflow)?;
-    LaunchPlan::linear(groups, 256, 4, context)
+    rng::groups(offset, len, T::LANES).ok_or(LaunchError::ArithmeticOverflow)
+}
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit_uniform<T: RandomKernel>(args: &UniformArgs<T, T::Compute>) -> Result<u64, LaunchError> {
+    blocks::<T>(args.len, args.offset)
+}
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit_normal<T: RandomKernel>(args: &NormalArgs<T, T::Compute>) -> Result<u64, LaunchError> {
+    blocks::<T>(args.len, args.offset)
 }
 #[clumsy_compute::kernel(plan)]
 pub fn uniform_plan<T: RandomKernel>(
@@ -49,7 +57,7 @@ pub fn uniform_plan<T: RandomKernel>(
     _: &(),
     context: &LaunchContext<'_>,
 ) -> PlanResult {
-    plan::<T>(args.len, args.offset, context)
+    LaunchPlan::linear(admit_uniform(args)?, 256, 4, context)
 }
 #[clumsy_compute::kernel(plan)]
 pub fn normal_plan<T: RandomKernel>(
@@ -57,7 +65,7 @@ pub fn normal_plan<T: RandomKernel>(
     _: &(),
     context: &LaunchContext<'_>,
 ) -> PlanResult {
-    plan::<T>(args.len, args.offset, context)
+    LaunchPlan::linear(admit_normal(args)?, 256, 4, context)
 }
 
 /// # Safety

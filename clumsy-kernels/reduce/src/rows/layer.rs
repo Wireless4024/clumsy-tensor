@@ -12,12 +12,29 @@ use clumsy_compute::launch::{
     PlanResult,
 };
 
+/// Each shader workgroup owns a row and strides over rows beyond the grid cap.
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit<T, const WORKERS: u32>(args: &LayerNormArgs<T>) -> Result<u64, LaunchError> {
+    if args.rows == 0 || args.cols == 0 {
+        return Ok(0);
+    }
+    args.rows
+        .checked_mul(u64::from(WORKERS))
+        .ok_or(LaunchError::ArithmeticOverflow)
+}
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit_vector(args: &LayerNormArgs<f32>) -> Result<u64, LaunchError> {
+    let work = admit::<_, VECTOR_WORKGROUP_SIZE>(args)?;
+    if work != 0 && vector_entry(args).is_none() {
+        return Err(LaunchError::InvalidWork(
+            "vector LayerNorm needs aligned, complete packets",
+        ));
+    }
+    Ok(work)
+}
 #[clumsy_compute::kernel(plan)]
 fn plan<T>(args: &LayerNormArgs<T>, context: &LaunchContext<'_>, workgroup_size: [u32; 3], shared: u32) -> PlanResult {
     let gpu = context.gpu;
-    if args.rows == 0 || args.cols == 0 {
-        return Ok(LaunchDecision::Skip);
-    }
     gpu.lanes()?;
     if args.rows > u64::from(gpu.max_grid(0, workgroup_size[0])) {
         return Err(LaunchError::InvalidGeometry(
@@ -39,7 +56,7 @@ fn plan<T>(args: &LayerNormArgs<T>, context: &LaunchContext<'_>, workgroup_size:
 #[clumsy_compute::kernel(plan)]
 pub(crate) fn vector_plan(args: &LayerNormArgs<f32>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     let gpu = context.gpu;
-    if args.rows == 0 || args.cols == 0 {
+    if admit_vector(args)? == 0 {
         return Ok(LaunchDecision::Skip);
     }
     let lanes = gpu.lanes()?.get();
@@ -48,10 +65,16 @@ pub(crate) fn vector_plan(args: &LayerNormArgs<f32>, _: &(), context: &LaunchCon
 }
 #[clumsy_compute::kernel(plan)]
 pub(crate) fn moments_plan<T>(args: &LayerNormArgs<T>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    if admit::<_, 512>(args)? == 0 {
+        return Ok(LaunchDecision::Skip);
+    }
     plan(args, context, [512, 1, 1], 0)
 }
 #[clumsy_compute::kernel(plan)]
 pub(crate) fn affine_plan<T>(args: &LayerNormArgs<T>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    if admit::<_, 256>(args)? == 0 {
+        return Ok(LaunchDecision::Skip);
+    }
     plan(args, context, [256, 1, 1], 0)
 }
 

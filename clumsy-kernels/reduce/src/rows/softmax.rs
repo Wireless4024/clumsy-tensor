@@ -57,20 +57,56 @@ impl Element for f64 {
 }
 
 #[clumsy_compute::kernel(plan)]
+fn persistent_rows<const LOG: usize>(lanes: u32) -> u64 {
+    let width = (1u32 << LOG).min(lanes);
+    let batch = if LOG <= 7 { 2 } else { 1 };
+    u64::from(128 / width * batch)
+}
+
+#[clumsy_compute::kernel(plan)]
 pub(crate) fn plan<T, const LOG: usize>(args: &RowArgs<T>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
-    let gpu = context.gpu;
-    if args.rows == 0 || args.cols == 0 {
+    if admit_persistent::<T, LOG>(args)? == 0 {
         return Ok(LaunchDecision::Skip);
+    }
+    let rows_per_workgroup = persistent_rows::<LOG>(context.gpu.lanes()?.get());
+    grid_plan(args.rows, args.rows.div_ceil(rows_per_workgroup), 128, context)
+}
+
+/// Shader grids stride over row groups. Persistent entries pack several
+/// rows into 128 invocations; register and stream entries use 1024 per row.
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit_persistent<T, const LOG: usize>(args: &RowArgs<T>) -> Result<u64, LaunchError> {
+    if args.rows == 0 || args.cols == 0 {
+        return Ok(0);
     }
     if args.cols > 1 << LOG || args.cols > 8192 / size_of::<T>() as u64 {
         return Err(LaunchError::InvalidWork(
             "persistent softmax specialization does not cover this row",
         ));
     }
-    let width = (1u32 << LOG).min(gpu.lanes()?.get());
-    let batch = if LOG <= 7 { 2 } else { 1 };
-    let rows_per_workgroup = u64::from(128 / width * batch);
-    grid_plan(args.rows, args.rows.div_ceil(rows_per_workgroup), 128, context)
+    let per_group = persistent_rows::<LOG>(DEFAULT_LANES as u32);
+    args.rows
+        .div_ceil(per_group)
+        .checked_mul(128)
+        .ok_or(LaunchError::ArithmeticOverflow)
+}
+
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit_stream<T>(args: &RowArgs<T>) -> Result<u64, LaunchError> {
+    if args.cols == 0 {
+        return Ok(0);
+    }
+    args.rows.checked_mul(1024).ok_or(LaunchError::ArithmeticOverflow)
+}
+
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit_register<T, const REGS: usize>(args: &RowArgs<T>) -> Result<u64, LaunchError> {
+    if args.rows != 0 && args.cols > 1024 * REGS as u64 {
+        return Err(LaunchError::InvalidWork(
+            "register softmax specialization does not cover this row",
+        ));
+    }
+    admit_stream(args)
 }
 
 #[clumsy_compute::kernel(plan)]
@@ -117,13 +153,8 @@ pub(crate) fn register_plan<T, const REGS: usize>(
     context: &LaunchContext<'_>,
 ) -> PlanResult {
     let gpu = context.gpu;
-    if args.rows == 0 || args.cols == 0 {
+    if admit_register::<T, REGS>(args)? == 0 {
         return Ok(LaunchDecision::Skip);
-    }
-    if args.cols > 1024 * REGS as u64 {
-        return Err(LaunchError::InvalidWork(
-            "register softmax specialization does not cover this row",
-        ));
     }
     gpu.lanes()?;
     grid_plan(args.rows, args.rows, 1024, context)
@@ -214,7 +245,7 @@ struct RegisterWorker<T: Copy, const REGS: usize> {
 #[clumsy_compute::kernel(plan)]
 pub(crate) fn stream_plan<T>(args: &RowArgs<T>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     let gpu = context.gpu;
-    if args.rows == 0 || args.cols == 0 {
+    if admit_stream(args)? == 0 {
         return Ok(LaunchDecision::Skip);
     }
     gpu.lanes()?;

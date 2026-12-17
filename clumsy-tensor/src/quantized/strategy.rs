@@ -93,6 +93,10 @@ impl QuantizePlan {
 pub struct QuantizeBuffers<B: EncodedBlock> {
     plan: QuantizePlan,
     output: Allocation,
+    // The shader reads a private, initialized header, never an alias of
+    // the writable payload or a view still owned by a strategy.
+    #[cfg(feature = "dynamic")]
+    header: Option<Tensor>,
     workspace: Option<TensorMut>,
     header_ready: bool,
     payload_ready: bool,
@@ -109,7 +113,12 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
             plan == original,
             "quantization plan changed registered physical geometry"
         );
-        let output = Allocation::new(plan.output_bytes(), source.device())?;
+        let output = Allocation::new_format(
+            plan.output_bytes(),
+            crate::StorageFormat::Encoded(plan.format()),
+            source.device(),
+        )
+        .await?;
         ensure!(
             plan.alignment() <= output.alignment(),
             "shared quantization header requires stronger allocation alignment"
@@ -122,6 +131,8 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
         Ok(Self {
             plan,
             output,
+            #[cfg(feature = "dynamic")]
+            header: None,
             workspace,
             header_ready: plan.header_bytes() == 0,
             payload_ready: plan.payload_bytes() == 0,
@@ -162,6 +173,11 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
         self.verify_bytes(source, self.plan.header_bytes())?;
         if self.plan.header_bytes() != 0 {
             let host = source.to_device(&crate::Device::Cpu).await?;
+            #[cfg(feature = "dynamic")]
+            if matches!(source.device(), crate::DeviceRef::Dynamic(_)) {
+                let bytes = host.as_slice::<u8>()?.to_vec();
+                return self.write_header_bytes(&bytes).await;
+            }
             self.plan.format().validate_header_bytes(&host.as_slice::<u8>()?)?;
         }
         self.write_prepared_header(source).await
@@ -176,6 +192,10 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
         );
         if self.plan.header_bytes() != 0 {
             crate::data::copy_into(source, &mut self.output, 0).await?;
+            #[cfg(feature = "dynamic")]
+            if matches!(source.device(), crate::DeviceRef::Dynamic(_)) {
+                self.header = Some(source.clone());
+            }
         }
         self.header_ready = true;
         Ok(())
@@ -238,7 +258,14 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
             source.device().same_device(&self.output.device()),
             "codec source and destination must share an owner"
         );
-        dispatch::encode_into(source, self.plan.format(), &mut self.output)?;
+        match source.device() {
+            #[cfg(feature = "dynamic")]
+            crate::DeviceRef::Dynamic(_) => {
+                let header = self.header.as_ref().ok_or(crate::TensorError::StorageBounds)?;
+                dispatch::shader::encode(source, header, self.plan.format(), &mut self.output).await?;
+            }
+            _ => dispatch::encode_into(source, self.plan.format(), &mut self.output)?,
+        }
         self.payload_ready = true;
         Ok(())
     }
@@ -263,6 +290,8 @@ impl<B: EncodedBlock> QuantizeBuffers<B> {
 /// initialize header and optionally fit tensor-wide metadata, then encode
 /// the final blocks. `Prepared` stays alive until encode finishes. The output
 /// buffer is never exposed as readable Tensor before successful completion.
+/// The packed source is read-borrowed from planning through encoding so the
+/// fitted parameters and the payload describe the same values.
 pub trait QuantizationStrategy<B: EncodedBlock> {
     type Prepared;
     fn plan(&self, source: &Tensor) -> Result<QuantizePlan>;
@@ -327,6 +356,10 @@ impl Tensor {
     /// Scaled FP8 uses an identity straight-through derivative in logical value
     /// space. Its fitted or fixed scale is metadata, not a trainable parameter.
     /// Other formats require detached inputs.
+    #[allow(
+        clippy::await_holding_refcell_ref,
+        reason = "exclude aliased writes across asynchronous parameter fitting and encoding"
+    )]
     pub async fn quantize_with<B: EncodedBlock>(&self, strategy: impl QuantizationStrategy<B>) -> Result<Self> {
         ensure!(
             B::FORMAT.supports_encode(),
@@ -349,8 +382,22 @@ impl Tensor {
         );
         crate::capture::reject("device quantization inside capture")?;
         let dims: Vec<_> = self.layout().dims().collect();
+        #[cfg(feature = "dynamic")]
+        if matches!(self.device(), crate::DeviceRef::Dynamic(_)) {
+            if !matches!(
+                B::FORMAT,
+                QuantizedFormat::ScaledF8E4M3FN | QuantizedFormat::ScaledF8E5M2
+            ) {
+                return Err(crate::TensorError::UnsupportedBackend {
+                    operation: "non-FP8 shader encoding",
+                }
+                .into());
+            }
+            dispatch::shader::offered(self, B::FORMAT)?;
+        }
         let result = crate::no_grad(async {
-            let source = self.detach().contiguous().await?;
+            let source = super::packed_source(self).await?;
+            let _read = source.storage().read()?;
             let plan = strategy.plan(&source)?;
             let mut output = QuantizeBuffers::<B>::allocate(plan, &source).await?;
             let prepared = strategy.prepare(&source, &mut output).await?;

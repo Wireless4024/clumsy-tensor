@@ -23,6 +23,8 @@ use clumsy_kernels_reduce::{
         ExtremeWidth,
         FullSumArgs,
         ReduceKernel,
+        RowArgs,
+        RowKernel,
         ScanArgs,
     },
     scan::{
@@ -58,6 +60,75 @@ fn resources() -> KernelResources {
         static_shared_bytes: 0,
         local_bytes: 0,
         max_dynamic_shared_bytes: 98304,
+    }
+}
+
+#[test]
+fn shader_row_admission_counts_invocations_without_reading_pointers() {
+    let mut sum = PreparedReduce::new(&DynLayout::contiguous(&[9, 5, 8]).unwrap(), &[1, 5, 1])
+        .unwrap()
+        .bind::<f32>(core::ptr::null(), core::ptr::null_mut())
+        .with_metadata(core::ptr::null());
+    let admit = f32::KERNEL.admission().unwrap();
+    assert_eq!(admit(&sum), Ok(5 * 32));
+    sum.kept_rank = sum.rank + 1;
+    assert!(admit(&sum).is_err());
+
+    let packet = |cols| RowArgs::<f32> {
+        source: Global::new(core::ptr::null()),
+        output: Global::new_mut(core::ptr::null_mut()),
+        rows: 17,
+        cols,
+    };
+    // With two rows per logical group through width 128, then one.
+    for (cols, work) in [
+        (0, 0),
+        (8, 128),
+        (113, 3 * 128),
+        (129, 5 * 128),
+        (2049, 17 * 1024),
+        (9217, 17 * 1024),
+    ] {
+        let admit = f32::softmax(cols).admission().unwrap();
+        assert_eq!(admit(&packet(cols as u64)), Ok(work), "cols={cols}");
+    }
+    for cols in [128, 3072] {
+        assert!(f32::softmax(cols).admission().unwrap()(&packet(cols as u64 + 1)).is_err());
+    }
+}
+
+#[test]
+fn layernorm_shader_admission_follows_the_bound_row_plan() {
+    use clumsy_kernels_reduce::LayerNormPlan;
+    let vector = f32::LAYERNORM_VECTOR.unwrap();
+    for (cols, offset) in [(32, 0), (32, 1), (33, 0), (0, 0)] {
+        // Stand-ins only: the last affine parameter can independently
+        // disqualify vector loads, even when the row width is a multiple of four.
+        let input = core::ptr::without_provenance::<f32>(16);
+        let passes = LayerNormPlan::new(3, cols).unwrap().bind_statistics(
+            input,
+            input,
+            input.wrapping_add(offset),
+            core::ptr::without_provenance_mut(1024),
+            [
+                core::ptr::without_provenance_mut(2048),
+                core::ptr::without_provenance_mut(4096),
+            ],
+            1e-6,
+        );
+        let (entry, args) = passes.first();
+        let work = entry.admission().unwrap()(args).unwrap();
+        if cols == 0 {
+            assert_eq!(work, 0);
+        } else if cols == 32 && offset == 0 {
+            assert_eq!(work, 3 * 128);
+            assert!(passes.second().is_none());
+        } else {
+            let (affine, packet) = passes.second().unwrap();
+            assert_eq!(work, 3 * 512);
+            assert_eq!(affine.admission().unwrap()(packet), Ok(3 * 256));
+            assert!(vector.admission().unwrap()(packet).is_err());
+        }
     }
 }
 
@@ -386,6 +457,36 @@ fn sum_plans_separate_packets_from_device_fit() {
             ),
         ] {
             assert!(matches!(result, Err(LaunchError::InvalidWork(_))), "{result:?}");
+        }
+    }
+}
+
+#[test]
+fn shader_extrema_use_one_pass_with_the_exported_tile_width() {
+    for (shape, target) in [([1, 200_003], [1, 1]), ([33, 8], [1, 8]), ([5, 9], [5, 1])] {
+        let layout = DynLayout::contiguous(&shape).unwrap();
+        let prepared = PreparedReduce::new(&layout, &target).unwrap();
+        for index in [false, true] {
+            let plan = prepared.shader_extreme_plan::<f32>(index).unwrap();
+            assert_eq!(plan.scratch_bytes(), 0);
+            let passes = plan.bind(
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                plan.metadata().as_ptr(),
+                core::ptr::null_mut(),
+                true,
+                true,
+            );
+            assert!(passes.second().is_none());
+            let (kernel, mut args) = *passes.first();
+            assert_eq!(kernel.name(), plan.kernel(true, true).name());
+            let admit = kernel.admission().unwrap();
+            assert_eq!(admit(&args).unwrap(), u64::from(args.groups) * 512);
+            args.parts = 2;
+            assert!(admit(&args).is_err());
+            args.parts = 1;
+            args.reduced_len = 1 << 31;
+            assert!(admit(&args).is_err());
         }
     }
 }

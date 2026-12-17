@@ -437,6 +437,33 @@ async fn cpu_reductions_preserve_layout_order_empty_sums_and_dtype() -> Result<(
 }
 
 #[clumsy_compute_macros::test]
+async fn cpu_normalization_returns_canonical_layouts_for_contiguous_views() -> Result<()> {
+    let x = Tensor::from_slice(&[-1f32, -1., 1., 1.], &[4, 1])?.t()?;
+    let weight = Tensor::from_slice(&[1f32; 4], &[4])?;
+    let bias = Tensor::from_slice(&[0f32; 4], &[4])?;
+    let canonical = DynLayout::contiguous(&[1, 4])?;
+    assert!(x.layout().is_contiguous());
+    assert_ne!(x.layout(), &canonical);
+    let dense = x.view(canonical.clone(), 0)?;
+    for (output, reference) in [
+        (
+            layer_norm(&x, &weight, &bias, 0.).await?,
+            layer_norm(&dense, &weight, &bias, 0.).await?,
+        ),
+        (rms_norm(&x, &weight, 0.).await?, rms_norm(&dense, &weight, 0.).await?),
+    ] {
+        assert_eq!(output.layout(), &canonical);
+        assert_eq!(output.to_le_bytes().await?, reference.to_le_bytes().await?);
+    }
+    let empty = x.view(DynLayout::strided(&[0, 4], &[4, 1])?, 0)?;
+    assert_eq!(
+        layer_norm(&empty, &weight, &bias, 0.).await?.layout(),
+        &DynLayout::contiguous(&[0, 4])?
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn cpu_extrema_multi_partition_tensor_and_prepared_replay() -> Result<()> {
     use clumsy_kernels::reduce::PreparedReduce;
     use clumsy_tensor::{

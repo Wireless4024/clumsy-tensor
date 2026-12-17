@@ -389,6 +389,16 @@ impl Tensor {
     }
 }
 
+/// Encoding does not opt into implicit CPU execution, even for packing.
+async fn packed_source(input: &Tensor) -> Result<Tensor> {
+    let source = input.detach();
+    #[cfg(feature = "dynamic")]
+    if matches!(source.device(), crate::DeviceRef::Dynamic(_)) {
+        return crate::data::packed(&source).await;
+    }
+    source.contiguous().await
+}
+
 fn straight_through(input: &Tensor, output: Tensor, operation: &'static str) -> Result<Tensor> {
     use crate::operation::{
         Contribution,

@@ -129,9 +129,22 @@ pub(crate) fn prepare<T: TensorElement, Op: UnaryOp<T> + 'static>(input: &Tensor
         return Ok(None);
     }
     input.storage().require_dense("unary derivative input")?;
+    let local = matches!(input.device(), crate::DeviceRef::Cpu);
+    // Mean and normalization need these F32 recipes. Their derivatives
+    // use only negation and binary operations available on the same device.
+    #[cfg(feature = "dynamic")]
+    let local = {
+        use core::any::TypeId;
+        local
+            || (matches!(input.device(), crate::DeviceRef::Dynamic(_))
+                && T::DTYPE == DType::F32
+                && (TypeId::of::<Op>() == TypeId::of::<clumsy_compute::ops::Neg>()
+                    || TypeId::of::<Op>() == TypeId::of::<clumsy_compute::ops::UDiv<f32>>()
+                    || TypeId::of::<Op>() == TypeId::of::<clumsy_compute::ops::Rsqrt>()))
+    };
     let factory = if let Some(factory) = <Op as narrow::Capability<T>>::factory(input)? {
         Some(factory)
-    } else if matches!(input.device(), crate::DeviceRef::Cpu) {
+    } else if local {
         <Op as Capability<T>>::factory()
     } else {
         <Op as GpuCapability<T>>::factory(input)?

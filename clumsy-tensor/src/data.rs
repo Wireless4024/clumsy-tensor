@@ -419,14 +419,42 @@ pub(crate) async fn copy(source: &Tensor, target: &Tensor) -> Result<()> {
     copy_into(source, &mut target_storage, target.start_offset()).await
 }
 
+macro_rules! copy_types {
+    ($dispatch:ident) => {
+        $dispatch!(
+            U8 => u8, I8 => i8, U16 => u16, I16 => i16, U24 => crate::U24, U32 => u32, I32 => i32,
+            U64 => u64, I64 => i64, F32 => f32, F64 => f64, F16 => crate::F16,
+            BF16 => crate::BF16, F8E4M3FN => crate::F8E4M3FN, F8E5M2 => crate::F8E5M2,
+            F8E8M0FNU => crate::F8E8M0FNU, F4E2M1FN => crate::F4E2M1FN,
+        )
+    };
+}
+
+fn component_copy(dtype: DType) -> bool {
+    matches!(
+        dtype,
+        DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. } | DType::BigDecimal { .. }
+    )
+}
+
+/// A dynamic buffer keeps its physical format. The native component-copy
+/// adapter would have to bind that buffer as a writable U32 or U64 region.
+#[cfg(feature = "dynamic")]
+fn check_copy_format(device: &crate::DynamicDevice, source: &Tensor) -> Result<()> {
+    if !source.is_empty() && component_copy(source.dtype()) {
+        return Err(crate::execution::dynamic::unsupported(
+            device,
+            "copy of composite storage",
+        ));
+    }
+    Ok(())
+}
+
 /// Copy `source`'s values in logical order into `target` from element
 /// `offset`. A CPU or native owner has copied or enqueued by the first poll;
 /// only a dynamic device suspends.
 pub(crate) async fn copy_into(source: &Tensor, target: &mut Allocation, offset: usize) -> Result<()> {
-    if matches!(
-        source.dtype(),
-        DType::FloatExpansion32 { .. } | DType::FloatExpansion64 { .. } | DType::BigDecimal { .. }
-    ) {
+    if component_copy(source.dtype()) {
         let (components, limbs) = source.composite_components()?;
         let offset = offset.checked_mul(limbs).ok_or(TensorError::StorageBounds)?;
         return match components.dtype() {
@@ -442,12 +470,7 @@ pub(crate) async fn copy_into(source: &Tensor, target: &mut Allocation, offset: 
             }
         };
     }
-    dispatch!(
-        U8 => u8, I8 => i8, U16 => u16, I16 => i16, U24 => crate::U24, U32 => u32, I32 => i32,
-        U64 => u64, I64 => i64, F32 => f32, F64 => f64, F16 => crate::F16,
-        BF16 => crate::BF16, F8E4M3FN => crate::F8E4M3FN, F8E5M2 => crate::F8E5M2,
-        F8E8M0FNU => crate::F8E8M0FNU, F4E2M1FN => crate::F4E2M1FN,
-    )
+    copy_types!(dispatch)
 }
 
 // A CPU or native owner has copied or enqueued on return. A dynamic device's
@@ -466,11 +489,34 @@ where
     if let (Allocation::Dynamic(read), Allocation::Dynamic(written)) = (&*source_storage, &*target)
         && read.device().same_device(written.device())
     {
+        // Empty copies still require matching owners and a source grant, but
+        // never bind a destination (in particular, not a component view).
+        if source.is_empty() {
+            return Ok(Either::Left(()));
+        }
         return Ok(Either::Right(Box::pin(async move {
             let Allocation::Dynamic(written) = &*target else {
                 return Err(TensorError::BackendMismatch.into());
             };
-            copy_dynamic::<T>(source, &source_storage, written, offset, &prepared).await
+            let end = offset
+                .checked_add(source.numel())
+                .and_then(|end| end.checked_mul(size_of::<T>()))
+                .ok_or(TensorError::StorageBounds)?;
+            // Only a private encoder destination can be writable and encoded.
+            // Copy its header, codes or scales as storage words without ever
+            // changing the backing format or publishing a dense alias.
+            let format = match written.buffer().spec().format() {
+                clumsy_kernels::backend::Format::Encoded(codec) => crate::StorageFormat::Encoded(codec),
+                clumsy_kernels::backend::Format::Dense(_) => crate::StorageFormat::Dense(T::DTYPE),
+            };
+            let mut region = Allocation::Dynamic(written.region(offset * size_of::<T>()..end, format)?);
+            settle(copy_dynamic(
+                source,
+                written.device(),
+                &prepared,
+                Some((&source_storage, &mut region)),
+            ))
+            .await
         })));
     }
     #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -590,87 +636,129 @@ where
     copied.map(Either::Left)
 }
 
-/// Copy through the data family's copy entries on a dynamic device. The
-/// destination is bound as exactly the bytes written, as a fill's is.
+/// Check the copy `packed` needs for this view and return the resulting
+/// element offset. Only a contiguous view keeps its original storage.
 #[cfg(feature = "dynamic")]
-async fn copy_dynamic<T>(
-    source: &Tensor,
-    from: &Allocation,
-    target: &crate::storage::DynamicAllocation,
-    offset: usize,
-    prepared: &PreparedCopy<T>,
-) -> Result<()>
-where
-    T: TensorElement + Stored,
-{
+pub(crate) fn packing_offered(device: &crate::DynamicDevice, source: &Tensor) -> Result<usize> {
+    if source.layout().is_contiguous() {
+        return Ok(source.start_offset());
+    }
+    if source.is_empty() {
+        return Ok(0);
+    }
+    crate::execution::family::output_bytes(source.numel(), source.dtype().size_in_bytes())?;
+    check_copy_format(device, source)?;
+    macro_rules! dispatch {
+        ($($variant:ident => $ty:ty),+ $(,)?) => {
+            match source.dtype() {
+                $(DType::$variant => {
+                    let prepared = PreparedCopy::<$ty>::new(source.layout()).map_err(TensorError::from)?;
+                    copy_dynamic(source, device, &prepared, None).map(|_| 0)
+                },)+
+                dtype => Err(TensorError::UnsupportedOperation { operation: "copy", dtype }.into()),
+            }
+        };
+    }
+    copy_types!(dispatch)
+}
+
+/// Use the same packet for admission and execution. With no storage grants
+/// this only checks the entry; no device allocation or transfer takes place.
+#[cfg(feature = "dynamic")]
+fn copy_dynamic<'a, T: TensorElement + Stored>(
+    source: &'a Tensor,
+    device: &'a crate::DynamicDevice,
+    prepared: &'a PreparedCopy<T>,
+    grants: Option<(&'a Allocation, &'a mut Allocation)>,
+) -> Result<Pending<'a, ()>> {
     use clumsy_kernels::data::arguments::BoundCopyArgs;
-    let len = source.numel();
-    if len == 0 {
-        return Ok(());
+    // The layout fixes the packet type before binding any addresses.
+    macro_rules! form {
+        ($variant:ident, $args:ident) => {
+            copy_entry(
+                source,
+                device,
+                prepared,
+                grants,
+                $args.kernel(),
+                |packet| match packet {
+                    BoundCopyArgs::$variant(args) => Ok(args),
+                    _ => anyhow::bail!("a copy's packet form changed between selection and binding"),
+                },
+            )
+        };
     }
-    let end = offset
-        .checked_add(len)
-        .and_then(|end| end.checked_mul(size_of::<T>()))
-        .ok_or(TensorError::StorageBounds)?;
-    let format = crate::StorageFormat::Dense(T::DTYPE);
-    let mut destination = Allocation::Dynamic(target.region(offset * size_of::<T>()..end, format)?);
-    let device = target.device();
-    let owner = crate::Device::Dynamic(device.clone());
-    let written = crate::ValueSpec {
-        layout: DynLayout::contiguous(&[len]).map_err(TensorError::from)?,
-        offset: 0,
-        format,
-        dtype: T::DTYPE,
-        owner: owner.clone(),
+    match prepared.bind(core::ptr::null(), core::ptr::null_mut()) {
+        BoundCopyArgs::Flat(args) => form!(Flat, args),
+        BoundCopyArgs::Inline32(args) => form!(Inline32, args),
+        BoundCopyArgs::Strided64(args) => form!(Strided64, args),
+    }
+}
+
+#[cfg(feature = "dynamic")]
+#[allow(clippy::await_holding_refcell_ref)] // Hold the metadata read through submission.
+fn copy_entry<'a, T: TensorElement + Stored, A: 'a>(
+    source: &'a Tensor,
+    device: &'a crate::DynamicDevice,
+    prepared: &'a PreparedCopy<T>,
+    grants: Option<(&'a Allocation, &'a mut Allocation)>,
+    entry: clumsy_compute::TypedKernel<A>,
+    packet: fn(clumsy_kernels::data::arguments::BoundCopyArgs<T::Word>) -> Result<A>,
+) -> Result<Pending<'a, ()>> {
+    use crate::operation::kernel::{
+        Input,
+        Kernel,
+        Output,
+        Scratch,
     };
-    let changed = || anyhow::anyhow!("a copy's packet form changed between selection and binding");
-    // The layout alone decides the packet form, so null addresses select the
-    // entry.
-    match prepared.bind(core::ptr::null::<T>(), core::ptr::null_mut::<T>()) {
-        // SAFETY: the caller holds the source's read grant and exclusive
-        // access to the destination bytes, which the entry writes in full
-        // from the source's validated layout; the packet is the one the
-        // native devices bind.
-        BoundCopyArgs::Flat(args) => unsafe {
-            crate::operation::kernel::Kernel::new(&owner, &DATA, &args.kernel())
-                .built_in(
-                    device,
-                    &[source],
-                    &[from],
-                    &[written],
-                    &[&mut destination],
-                    |inputs, outputs, _| match prepared.bind(inputs[0].dense::<T>()?, outputs[0].dense::<T>()?) {
-                        BoundCopyArgs::Flat(args) => Ok(args),
-                        _ => Err(changed()),
-                    },
-                )
-                .await
-        },
-        // SAFETY: as for the flat form; the inline axes come from the same
-        // validated layout.
-        BoundCopyArgs::Inline32(args) => unsafe {
-            crate::operation::kernel::Kernel::new(&owner, &DATA, &args.kernel())
-                .built_in(
-                    device,
-                    &[source],
-                    &[from],
-                    &[written],
-                    &[&mut destination],
-                    |inputs, outputs, _| match prepared.bind(inputs[0].dense::<T>()?, outputs[0].dense::<T>()?) {
-                        BoundCopyArgs::Inline32(args) => Ok(args),
-                        _ => Err(changed()),
-                    },
-                )
-                .await
-        },
-        // Its axes live in host memory, which a dynamic device's packet
-        // cannot name.
-        BoundCopyArgs::Strided64(_) => Err(clumsy_kernels::backend::UnsupportedOperation {
-            backend: device.erased().backend(),
-            operation: "copy of a layout outside four axes of 32-bit extents and strides",
-        }
-        .into()),
+    let owner = crate::Device::Dynamic(device.clone());
+    let written = crate::ValueSpec::dense::<T>(&[source.numel()], owner.clone())?;
+    let words = prepared.metadata_words();
+    if words.iter().any(|&word| word > u32::MAX as u64) {
+        return Err(crate::execution::dynamic::unsupported(
+            device,
+            "copy axes outside shader index range",
+        ));
     }
+    let bind = move |inputs: &[Input<'_>], outputs: &[Output<'_>], _: &[Scratch]| {
+        let mut args = prepared.bind(inputs[0].dense::<T>()?, outputs[0].dense::<T>()?);
+        if let Some(table) = inputs.get(1) {
+            // Substitute the table binding for PreparedCopy's host pointer.
+            args = args.with_metadata(table.dense::<u64>()?.cast());
+        }
+        packet(args)
+    };
+    if grants.is_none() || !words.is_empty() {
+        let table;
+        let inputs: &[&Tensor] = if words.is_empty() {
+            &[source]
+        } else {
+            table = Tensor::from_slice(words, &[words.len()])?;
+            &[source, &table]
+        };
+        Kernel::new(&owner, &DATA, &entry).offered_fresh(device, inputs, core::slice::from_ref(&written), bind)?;
+    }
+    let Some((from, destination)) = grants else {
+        return Ok(Either::Left(()));
+    };
+    Ok(Either::Right(Box::pin(async move {
+        let (table, axes);
+        let (inputs, reads): (&[&Tensor], &[&Allocation]) = if words.is_empty() {
+            (&[source], &[from])
+        } else {
+            table = Tensor::from_slice_on(words, &[words.len()], &owner).await?;
+            axes = table.storage().read()?;
+            (&[source, &table], &[from, &axes])
+        };
+        // SAFETY: the caller holds the source read and exclusive exact destination
+        // region. The validated source layout counts storage words; any external
+        // axes are initialized and read-granted until submission.
+        unsafe {
+            Kernel::new(&owner, &DATA, &entry)
+                .built_in(device, inputs, reads, &[written], &[destination], bind)
+                .await
+        }
+    })))
 }
 
 pub(crate) async fn copy_new(source: &Tensor) -> Result<Tensor> {
@@ -686,15 +774,27 @@ pub(crate) async fn copy_new_in(source: &Tensor, pool: Option<&crate::TensorPool
     })
     .await
 }
+/// Pack a kernel input without crossing devices or recording a second public
+/// operation. Capture and derivatives refer to the original view.
+#[cfg(feature = "dynamic")]
+pub(crate) async fn packed(source: &Tensor) -> Result<Tensor> {
+    if source.layout().is_contiguous() {
+        Ok(source.clone())
+    } else {
+        copy_on_owner(source, None).await
+    }
+}
+
 async fn copy_on_owner(source: &Tensor, pool: Option<&crate::TensorPool>) -> Result<Tensor> {
     source.storage().require_dense("dense copy")?;
     let dims: Vec<_> = source.layout().dims().collect();
     let layout = DynLayout::contiguous(&dims).map_err(TensorError::from)?;
-    let bytes = source
-        .numel()
-        .checked_mul(source.dtype().size_in_bytes())
-        .filter(|&size| size <= isize::MAX as usize)
-        .ok_or(TensorError::Layout(crate::LayoutError::ArithmeticOverflow))?;
+    // Only a valid materialization may be offered to another device on refusal.
+    let bytes = crate::execution::family::output_bytes(source.numel(), source.dtype().size_in_bytes())?;
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = source.device() {
+        check_copy_format(device, source)?;
+    }
     // A dynamic device's buffer takes its physical format at creation, so it
     // comes from the device and not from the byte pool.
     #[cfg(feature = "dynamic")]

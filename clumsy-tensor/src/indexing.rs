@@ -196,6 +196,89 @@ async fn execute_on_owner(
     }?;
     Ok(result)
 }
+/// Bind an indexing entry's external axes as a final, initialized input.
+/// # Safety
+/// `bind` must use the checked layouts of these inputs and initialize all
+/// output elements, without writing the inputs or relying on prior output.
+#[cfg(feature = "dynamic")]
+async unsafe fn launch_shader<O: TensorElement, A>(
+    device: &crate::DynamicDevice,
+    inputs: &[&Tensor],
+    output: &DynLayout,
+    axes: &[u64],
+    entry: clumsy_compute::TypedKernel<A>,
+    bind: impl Fn(&[crate::operation::kernel::Input<'_>], *mut O, *const u64) -> Result<A>,
+) -> Result<crate::storage::Allocation> {
+    use crate::operation::kernel::{
+        Input,
+        Kernel,
+        Output,
+        Scratch,
+    };
+
+    let owner = Device::Dynamic(device.clone());
+    let mut values = inputs.to_vec();
+    let packet = |reads: &[Input<'_>], writes: &[Output<'_>], _: &[Scratch]| {
+        let (table, operands) = reads.split_last().expect("external axes");
+        bind(operands, writes[0].dense::<O>()?, table.dense::<u64>()?)
+    };
+    let (host, table);
+    if !output.is_empty() {
+        // A broadcast view can have far more logical coordinates than the
+        // provider's physical byte limit. Keep shader loop counters in range.
+        if inputs
+            .iter()
+            .map(|t| t.layout())
+            .chain([output])
+            .any(|layout| layout.numel() > i32::MAX as usize || layout.dims().any(|dim| dim > i32::MAX as usize))
+        {
+            return Err(clumsy_kernels::backend::UnsupportedOperation {
+                backend: device.erased().backend(),
+                operation: entry.name(),
+            }
+            .into());
+        }
+        let destination = crate::ValueSpec {
+            layout: output.clone(),
+            offset: 0,
+            dtype: O::DTYPE,
+            format: crate::StorageFormat::Dense(O::DTYPE),
+            owner: owner.clone(),
+        };
+        let shape = &[axes.len()];
+        host = Tensor::from_slice(axes, shape)?;
+        values.push(&host);
+        Kernel::new(&owner, &clumsy_kernels::INDEXING, &entry).offered_fresh(
+            device,
+            &values,
+            &[destination],
+            packet,
+        )?;
+        table = host.to_device(&owner).await?;
+        values[inputs.len()] = &table;
+    }
+    // SAFETY: the caller supplies the extent proof. No scratch or auxiliary
+    // passes; the family adapter skips binding entirely for an empty result.
+    let ([allocation], _) = unsafe {
+        family::launch_dynamic(
+            family::Family::Indexing,
+            device,
+            &values,
+            [(O::DTYPE, output)],
+            (O::DTYPE, &[]),
+            |reads, writes, scratch| {
+                Ok(clumsy_compute::Passes::new(
+                    (entry, packet(reads, writes, scratch)?),
+                    None,
+                ))
+            },
+        )
+        .await?
+    };
+    Ok(allocation)
+}
+
+#[allow(clippy::await_holding_refcell_ref)] // Do not let aliases change IDs between validation and use.
 async fn typed<I: TensorElement + IndexKernel<T>, T: TensorElement + IndexValue>(
     inputs: &[&Tensor],
     prepared: &PreparedIndex,
@@ -203,6 +286,7 @@ async fn typed<I: TensorElement + IndexKernel<T>, T: TensorElement + IndexValue>
     checked: bool,
 ) -> Result<Tensor> {
     let bytes = family::output_bytes(prepared.output_layout().numel(), size_of::<T>())?;
+    let _indices = inputs[1].storage().read()?;
     if checked {
         validate::<I>(inputs[1], prepared, name).await?;
     }
@@ -239,7 +323,34 @@ async fn typed<I: TensorElement + IndexKernel<T>, T: TensorElement + IndexValue>
             },
         )
     };
-    let allocation = launch()?;
+    let allocation = match inputs[0].device() {
+        #[cfg(feature = "dynamic")]
+        crate::DeviceRef::Dynamic(device) => {
+            // SAFETY: PreparedIndex checked every layout. A read doesn't
+            // access the base slot; bind the source there, not a null view.
+            // Updates initialize each full lane from base before applying IDs.
+            unsafe {
+                launch_shader::<T, _>(
+                    device,
+                    inputs,
+                    prepared.output_layout(),
+                    prepared.metadata(),
+                    I::kernel(prepared.operation()),
+                    |reads, out, axes| {
+                        let source = reads[0].dense::<T>()?;
+                        let base = reads.get(2).map_or(Ok(source), |input| input.dense::<T>())?;
+                        let mut args = prepared
+                            .bind(source, reads[1].dense::<I>()?, base, out)
+                            .with_metadata(axes);
+                        args.read_slice = 0;
+                        Ok(args)
+                    },
+                )
+                .await?
+            }
+        }
+        _ => launch()?,
+    };
     Tensor::from_storage(
         // SAFETY: `allocation` holds output numel T values. The read entry writes every element (zero for
         // masked or invalid ids) and update entries copy the whole base before applying sources; CPU runs
@@ -263,32 +374,44 @@ async fn validate<I: TensorElement + ValidateKernel>(
             .chain(indices.layout().strides())
             .map(|n| n as u64)
             .collect::<Vec<_>>();
-        let launch = || {
-            family::launch(
+        let layout = DynLayout::contiguous(&[status_count])?;
+        let bind = |ids, out, metadata| {
+            ValidateArgs::new(
+                ids,
+                out,
+                metadata,
+                indices.layout().rank(),
+                indices.numel(),
+                prepared.index_bound(),
+            )
+        };
+        let allocation = match indices.device() {
+            #[cfg(feature = "dynamic")]
+            crate::DeviceRef::Dynamic(device) => {
+                // SAFETY: the validated view covers every logical ID, and
+                // the validator writes exactly one status per chunk.
+                unsafe {
+                    launch_shader::<u64, _>(device, &[indices], &layout, &axes, I::VALIDATE, |reads, out, axes| {
+                        Ok(bind(reads[0].dense::<I>()?, out, axes))
+                    })
+                    .await?
+                }
+            }
+            _ => family::launch(
                 family::Family::Indexing,
                 &[indices],
                 status_bytes,
                 &axes,
                 I::VALIDATE,
                 name,
-                |p, out, metadata| {
-                    ValidateArgs::new(
-                        p[0] as *const I,
-                        out as *mut u64,
-                        metadata as *const u64,
-                        indices.layout().rank(),
-                        indices.numel(),
-                        prepared.index_bound(),
-                    )
-                },
-            )
+                |p, out, metadata| bind(p[0] as *const I, out as *mut u64, metadata as *const u64),
+            )?,
         };
-        let allocation = launch()?;
         let status = Tensor::from_storage(
             // SAFETY: each validator row writes its complete u64 status, initializing this allocation,
             // ordered on the indices' owner stream before the CPU readback below.
             unsafe { Storage::initialized(DType::U64, allocation) },
-            DynLayout::contiguous(&[status_count])?,
+            layout,
             0,
         )?
         .to_device(&Device::Cpu)

@@ -9,7 +9,56 @@ use clumsy_tensor::{
     QuantizePlan,
     Result,
     Tensor,
+    TensorError,
+    TensorMut,
 };
+
+// Interleave an aliased write exactly between fitting and encoding, without
+// depending on which provider operations happen to suspend.
+struct CheckedAbsMax<'a>(&'a std::cell::Cell<Option<TensorMut>>);
+impl QuantizationStrategy<ScaledF8E4M3FN> for CheckedAbsMax<'_> {
+    type Prepared = ();
+    fn plan(&self, source: &Tensor) -> Result<QuantizePlan> {
+        QuantizePlan::new::<ScaledF8E4M3FN>(source, 0)
+    }
+    async fn prepare(&self, source: &Tensor, buffers: &mut QuantizeBuffers<ScaledF8E4M3FN>) -> Result<()> {
+        Fp8Scale::AbsMax.prepare(source, buffers).await
+    }
+    async fn encode(&self, source: &Tensor, _: &(), buffers: &mut QuantizeBuffers<ScaledF8E4M3FN>) -> Result<()> {
+        let mut writer = self.0.take().unwrap();
+        let error = writer.set_slice(&[0f32; 2]).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::StorageBorrow));
+        self.0.set(Some(writer));
+        buffers.encode_direct(source).await
+    }
+}
+
+async fn consistent_fit(device: &Device) -> Result<()> {
+    let writer = TensorMut::from_slice_on(&[896f32, 0.], &[2], device).await?;
+    let source = writer.to_tensor();
+    let writer = std::cell::Cell::new(Some(writer));
+    let encoded = source.quantize_with::<ScaledF8E4M3FN>(CheckedAbsMax(&writer)).await?;
+    writer.take().unwrap().set_slice(&[0f32; 2]).await?;
+    let bytes = encoded.encoded_bytes().await?;
+    assert_eq!(&bytes[..4], &2f32.to_le_bytes());
+    assert_eq!(&bytes[16..], &[0x7e, 0]);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn cpu_fp8_consistent_fit() -> Result<()> {
+    consistent_fit(&Device::Cpu).await
+}
+
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_fp8_consistent_fit() -> Result<()> {
+    let owner = Device::from_env()?;
+    assert!(matches!(&owner, Device::Dynamic(device) if device.erased().backend().name() == "wgpu"));
+    let _scope = clumsy_tensor::transfer::auto_transfer_scope(false);
+    consistent_fit(&owner).await
+}
 
 struct StagedDirect;
 impl QuantizationStrategy<ScaledF8E4M3FN> for StagedDirect {

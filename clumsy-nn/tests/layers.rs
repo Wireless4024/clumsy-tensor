@@ -1,5 +1,38 @@
 use clumsy_nn::*;
 
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_embedding_uses_the_selected_owner() -> Result<()> {
+    let device = Device::from_env()?;
+    clumsy_tensor::transfer::set_auto_transfer(false);
+    assert!(matches!(&device, Device::Dynamic(d) if d.erased().backend().name() == "wgpu"));
+    let store = VarStore::for_training()?;
+    store.insert_parameter(
+        "weight",
+        TensorMut::from_slice_on(&[1f32, 2., 3., 4., 5., 6.], &[3, 2], &device).await?,
+    )?;
+    let tokens = embedding(3, 2, VarBuilder::from_store(store, DType::F32, device.clone())).await?;
+    let ids = Tensor::from_slice_on(&[2u32, u32::MAX, 1, 2], &[2, 2], &device)
+        .await?
+        .permute(&[1, 0])?;
+    let output = tokens.forward_single(&ids).await?;
+    assert!(output.device().same_device(&device.as_ref()));
+    assert!(output.layout().dims().eq([2, 2, 2]));
+    assert_eq!(
+        output.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
+        [5., 6., 3., 4., 0., 0., 5., 6.]
+    );
+    let gradients = output.backward().await?;
+    let weight = gradients.get(tokens.weight().as_tensor()?)?.unwrap();
+    assert!(weight.device().same_device(&device.as_ref()));
+    assert_eq!(
+        weight.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
+        [0., 0., 1., 1., 2., 2.]
+    );
+    Ok(())
+}
+
 #[test]
 fn norm_configuration_preserves_epsilon() -> Result<()> {
     for eps in [

@@ -38,16 +38,16 @@ fn data_registration_encodes_with_the_supplied_scale() {
     };
     let mut output = [ScaledF8E4M3FN::default(); 2];
     let mut status = 0;
-    // Two disjoint scalar blocks share the initialized header and status word.
-    unsafe {
-        kernel.dispatch(EncodeArgs {
-            source: Global::from(&source),
-            parameters: Global::new(&header),
-            output: Global::new_mut(output.as_mut_ptr()),
-            status: Global::new_mut(&raw mut status),
-            blocks: 2,
-        })
+    let args = EncodeArgs {
+        source: Global::from(&source),
+        parameters: Global::new(&header),
+        output: Global::new_mut(output.as_mut_ptr()),
+        status: Global::new_mut(&raw mut status),
+        blocks: 2,
     };
+    assert_eq!(kernel.admission().unwrap()(&args), Ok(2));
+    // SAFETY: two disjoint scalar blocks share the initialized header and status word.
+    unsafe { kernel.dispatch(args) };
     assert_eq!(status, 0);
     assert_eq!(output.map(|x| x.0.to_f32()), [1., -2.]);
 }

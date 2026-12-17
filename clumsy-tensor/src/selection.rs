@@ -188,24 +188,17 @@ async fn select_dynamic<I: TensorElement + WhereKernel<T>, T: TensorElement>(
     axes: &[u64],
 ) -> Result<Dynamic> {
     use crate::execution::dynamic;
-    let (entry, inline) = dynamic::ternary_entry(
-        device,
-        "where_cond on layouts its packet cannot carry inline with 32-bit extents and strides",
-        layout,
-        axes,
-        I::CONTIGUOUS,
-        I::INLINE_GRID_STRIDE1,
-    )?;
+    let plan = dynamic::ternary_entry(layout, axes, I::CONTIGUOUS, I::INLINE_GRID_STRIDE1);
     let len = layout.numel();
     let bind = |inputs: &[crate::operation::kernel::Input<'_>], outputs: &[crate::operation::kernel::Output<'_>]| {
         let args = WhereArgs::new(
-            inputs[0].dense::<I>()?,
-            inputs[1].dense::<T>()?,
-            inputs[2].dense::<T>()?,
+            inputs[0].after_packing::<I>(plan.pack)?,
+            inputs[1].after_packing::<T>(plan.pack)?,
+            inputs[2].after_packing::<T>(plan.pack)?,
             outputs[0].dense::<T>()?,
             len,
         );
-        Ok(match inline {
+        Ok(match plan.inline {
             Some(axes) => args.with_inline(axes),
             None => args,
         })
@@ -213,7 +206,7 @@ async fn select_dynamic<I: TensorElement + WhereKernel<T>, T: TensorElement>(
     let target = inputs[1];
     if !inputs.iter().all(|value| value.device().same_device(&target.device())) {
         crate::transfer::check_implicit_inputs("where_cond", target, inputs)?;
-        dynamic::ternary_preflight::<_, T>(device, inputs, layout, &entry, bind)?;
+        dynamic::ternary_preflight::<_, T>(device, inputs, layout, &plan, bind)?;
         let mut moved = Vec::with_capacity(inputs.len());
         for value in inputs {
             moved.push(
@@ -227,7 +220,7 @@ async fn select_dynamic<I: TensorElement + WhereKernel<T>, T: TensorElement>(
     // SAFETY: the where entries write every output value from the selected
     // operand, and the packet is the one the native devices bind for these
     // validated layouts.
-    let allocation = unsafe { dynamic::ternary::<_, T>(device, inputs, layout, &entry, bind).await? };
+    let allocation = unsafe { dynamic::ternary::<_, T>(device, inputs, layout, &plan, bind).await? };
     // SAFETY: the launch above initialized all `len` values of its fresh output.
     let storage = unsafe { Storage::initialized(T::DTYPE, allocation) };
     Tensor::from_storage(storage, layout.clone(), 0).map(Dynamic::Selected)

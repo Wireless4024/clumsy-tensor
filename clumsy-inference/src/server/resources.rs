@@ -193,7 +193,7 @@ impl Service {
                 residency::combined_policy(self.resources.policy, policy)
             });
         let report = bundle
-            .evaluate(phases, &live, policy, |device| self.resource_capacity(device))
+            .evaluate(phases, &live, policy, |domain| self.resource_capacity(domain.native()?))
             .map_err(ApiError::internal)?;
         self.status.borrow_mut().memory_admission = Some(report.clone());
         accounting.borrow_mut().memory_admissions.push(report.clone());

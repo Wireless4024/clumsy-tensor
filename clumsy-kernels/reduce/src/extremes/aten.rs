@@ -73,19 +73,12 @@ pub fn simple_index_plan<T>(args: &ExtremeArgs<T>, _: &(), context: &LaunchConte
     }))
 }
 #[clumsy_compute::kernel(plan)]
-fn plan<T, const V: usize>(args: &ExtremeArgs<T>, context: &LaunchContext<'_>, accumulator_bytes: usize) -> PlanResult {
-    let gpu = context.gpu;
-    if args.len == 0 {
-        return Ok(LaunchDecision::Skip);
-    }
-    if args.reduced_len == 0 {
-        return LaunchPlan::linear(args.len, 256, 4, context);
-    }
+fn check_tile<T, const V: usize>(args: &ExtremeArgs<T>) -> Result<(), LaunchError> {
     if !args.workgroup_size_x.is_power_of_two()
         || !args.workgroup_size_y.is_power_of_two()
         || !matches!(V, 1 | 2 | 4)
         || args.output_vec != V as u32
-        || args.workgroup_size_x as u64 * args.workgroup_size_y as u64 * args.output_vec as u64 > WIDTH as u64
+        || u64::from(args.workgroup_size_x) * u64::from(args.workgroup_size_y) > (WIDTH / V) as u64
         || args.parts == 0
         || args.groups == 0
         || args.reduce_x > 1
@@ -99,6 +92,40 @@ fn plan<T, const V: usize>(args: &ExtremeArgs<T>, context: &LaunchContext<'_>, a
             "extrema require power-of-two workgroups, bounded vector storage and nonempty partitions",
         ));
     }
+    Ok(())
+}
+
+/// One logical tile per group. Shaders run the active X/Y prefix of a
+/// fixed-width workgroup and stride over tiles when the grid is capped.
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit<T, const V: usize>(args: &ExtremeArgs<T>) -> Result<u64, LaunchError> {
+    check_tile::<T, V>(args)?;
+    if args.len == 0
+        || args.reduced_len == 0
+        || args
+            .len
+            .checked_mul(args.reduced_len)
+            .is_none_or(|n| n > i32::MAX as u64)
+        || args.reduced_rank > args.rank
+        || args.parts != 1
+    {
+        return Err(LaunchError::InvalidWork(
+            "shader extrema require one pass over fewer than 2^31 nonempty values",
+        ));
+    }
+    Ok(u64::from(args.groups) * (WIDTH / V) as u64)
+}
+
+#[clumsy_compute::kernel(plan)]
+fn plan<T, const V: usize>(args: &ExtremeArgs<T>, context: &LaunchContext<'_>, accumulator_bytes: usize) -> PlanResult {
+    let gpu = context.gpu;
+    if args.len == 0 {
+        return Ok(LaunchDecision::Skip);
+    }
+    if args.reduced_len == 0 {
+        return LaunchPlan::linear(args.len, 256, 4, context);
+    }
+    check_tile::<T, V>(args)?;
     let shared = shared_len(args, gpu.lanes()?.get() as usize) * accumulator_bytes;
     let config = LaunchConfig {
         workgroup_count: [args.groups, if args.final_pass != 0 { 1 } else { args.parts }, 1],

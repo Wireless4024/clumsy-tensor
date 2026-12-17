@@ -294,7 +294,9 @@ impl<T, A: Copy> Clone for RmsNormArgs<T, A> {
 }
 /// Shared LayerNorm phases. Mean and rstd each cover rows disjoint elements of
 /// the input dtype. The vector phase writes both; scalar moments initializes
-/// both before affine reads them. All six buffers are disjoint except reads.
+/// both before affine reads them. Only the vector and affine phases access
+/// `output`; the unused slot in moments can name the source. Writes never
+/// overlap each other or any reads.
 #[repr(C)]
 #[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct LayerNormArgs<T> {

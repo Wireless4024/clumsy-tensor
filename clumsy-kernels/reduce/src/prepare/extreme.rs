@@ -69,6 +69,22 @@ impl PreparedReduce {
         gpu: Option<&Gpu>,
         index: bool,
     ) -> Result<ExtremePlan<T>, ExtremeError> {
+        self.prepare_extreme(gpu, index, false)
+    }
+
+    /// One shader workgroup tile owns each output, with no partial values
+    /// crossing dispatches. Scalar outputs avoid assuming vector alignment
+    /// before a provider rebases the source onto its physical buffer.
+    pub fn shader_extreme_plan<T: ExtremeKernel>(&self, index: bool) -> Result<ExtremePlan<T>, ExtremeError> {
+        self.prepare_extreme(None, index, true)
+    }
+
+    fn prepare_extreme<T: ExtremeKernel>(
+        &self,
+        gpu: Option<&Gpu>,
+        index: bool,
+        shader: bool,
+    ) -> Result<ExtremePlan<T>, ExtremeError> {
         if index && self.reduced_len > u32::MAX as usize {
             return Err(LayoutError::ArithmeticOverflow.into());
         }
@@ -132,7 +148,7 @@ impl PreparedReduce {
         let reduced_len = self.reduced_len as u64;
         let reduce_x = retained.is_empty() || reduced.first().is_none_or(|r| r[1] < retained[0][1]);
         let input_vec = reduce_x && reduced.len() == 1 && reduced[0][1] == 1 && reduced_len >= 128;
-        let mut max_vector = if !reduce_x && retained[0][1] == 1 {
+        let mut max_vector = if !shader && !reduce_x && retained[0][1] == 1 {
             [4, 2, 1]
                 .into_iter()
                 .find(|&v| {
@@ -158,7 +174,10 @@ impl PreparedReduce {
             if vector > max_vector || len == 0 || reduced_len == 0 {
                 continue;
             }
-            let g = geometry_for(len, reduced_len, reduce_x, input_vec, vector, gpu)?;
+            let mut g = geometry_for(len, reduced_len, reduce_x, input_vec, vector, gpu)?;
+            if shader {
+                g.parts = 1;
+            }
             if g.parts > 1 {
                 let slots = u64::from(g.groups)
                     .checked_mul(u64::from(g.parts))
@@ -176,7 +195,8 @@ impl PreparedReduce {
         // A single output keeps the existing multi-workgroup reduction when needed.
         // Otherwise one workgroup per output needs no logical-coordinate decode in its scan.
         let simple_x = reduced_len.min(1024).next_power_of_two() as u32;
-        let simple_index = index
+        let simple_index = !shader
+            && index
             && reduced_rank == 1
             && len != 0
             && reduced_len != 0

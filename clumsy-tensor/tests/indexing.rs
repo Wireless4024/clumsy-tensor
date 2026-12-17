@@ -481,6 +481,64 @@ async fn cpu_indexing() -> Result<()> {
     scatter_layouts(&Device::Cpu).await
 }
 
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_indexing() -> Result<()> {
+    use sha2::{
+        Digest,
+        Sha256,
+    };
+    let owner = Device::from_env()?;
+    clumsy_tensor::transfer::set_auto_transfer(false);
+    let Device::Dynamic(device) = &owner else {
+        anyhow::bail!("select a WGPU device")
+    };
+    eprintln!("WGPU {:?}", clumsy_wgpu_backend::adapter_info(device.erased()).unwrap());
+    let shaders =
+        clumsy_kernels::catalogue::with_variant(&clumsy_kernels::INDEXING, device.erased().backend(), |_, v| {
+            v.and_then(clumsy_kernels::Variant::shaders)
+        })
+        .expect("embedded indexing shaders");
+    eprintln!("WGPU indexing spirv_sha256={:02x?}", &Sha256::digest(shaders.spirv)[..]);
+    operations(&owner).await?;
+    chunked_validation_and_grouped_adjoint(&owner).await?;
+    // Crop both off-axis dimensions. The untouched rows must not read
+    // outside either the indices or the supplied cotangent.
+    let table = Tensor::from_slice_on(&[BF16::from_f32(3.); 12], &[2, 3, 2], &owner)
+        .await?
+        .with_grad()?;
+    let cropped = Tensor::from_slice_on(&[2u16, 0, 2], &[1, 3, 1], &owner).await?;
+    let seed = Tensor::from_slice_on(&[2f32, 4., 6.], &[1, 3, 1], &owner).await?;
+    let gradients = table.gather(&cropped, 1).await?.backward_with(&seed).await?;
+    assert_eq!(
+        host(gradients.get(&table)?.unwrap()).await?,
+        [4., 0., 0., 0., 8., 0., 0., 0., 0., 0., 0., 0.]
+    );
+    let base = Tensor::from_slice_on(&[1f32, 2., 3.], &[3], &owner)
+        .await?
+        .with_grad()?;
+    let src = Tensor::from_slice_on(&[4f32, 5., 6., 7.], &[4], &owner)
+        .await?
+        .with_grad()?;
+    let ids = Tensor::from_slice_on(&[2u32, 0, 2, u32::MAX], &[4], &owner).await?;
+    let seed = Tensor::from_slice_on(&[8f32, 9., 10.], &[3], &owner).await?;
+    for (value, ds, db) in [
+        (base.scatter(&ids, &src, 0).await?, [0., 8., 10., 0.], [0., 9., 0.]),
+        (
+            base.scatter_add(&ids, &src, 0).await?,
+            [10., 8., 10., 0.],
+            [8., 9., 10.],
+        ),
+        (base.index_add(&ids, &src, 0).await?, [10., 8., 10., 0.], [8., 9., 10.]),
+    ] {
+        let gradients = value.backward_with(&seed).await?;
+        assert_eq!(host(gradients.get(&src)?.unwrap()).await?, ds);
+        assert_eq!(host(gradients.get(&base)?.unwrap()).await?, db);
+    }
+    Ok(())
+}
+
 async fn chunked_validation_and_grouped_adjoint(device: &Device) -> Result<()> {
     let base = Tensor::from_slice_on(&[10f32, 11., 12., 20., 21., 22.], &[2, 3], device)
         .await?

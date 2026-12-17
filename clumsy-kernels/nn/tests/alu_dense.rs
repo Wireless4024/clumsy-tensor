@@ -180,7 +180,7 @@ fn half_transposed_tiles_keep_order_fusion_overflow_and_subnormals() {
     }
 }
 
-fn inline(m: u32, n: u32, k: u32, lhs: [u32; 2], rhs: [u32; 2]) -> InlineMatmulArgs<BF16> {
+fn inline<T>(m: u32, n: u32, k: u32, lhs: [u32; 2], rhs: [u32; 2]) -> InlineMatmulArgs<T> {
     InlineMatmulArgs {
         lhs: Global::new(core::ptr::null()),
         rhs: Global::new(core::ptr::null()),
@@ -203,7 +203,18 @@ fn inline(m: u32, n: u32, k: u32, lhs: [u32; 2], rhs: [u32; 2]) -> InlineMatmulA
 
 #[test]
 fn inline_packet_runs_the_tile_or_the_reference_worker() {
-    let value = |seed: usize| BF16::from_f32(((seed * 7 + 3) % 33) as f32 * 0.25 - 4.);
+    check_inline::<BF16>();
+    check_inline::<f32>();
+    check_inline::<F16>();
+    check_inline::<F8E4M3FN>();
+    check_inline::<F8E5M2>();
+}
+
+fn check_inline<T: InlineMatmulKernel + CastImpl<f32>>()
+where
+    f32: CastImpl<T>,
+{
+    let value = |seed: usize| (((seed * 7 + 3) % 33) as f32 * 0.25 - 4.).conv::<T>();
     // m, n, k, whether the right operand is stored as [n, k], and elements
     // between the left operand's rows. Dense row-major operands take the tile:
     // one exact tile, edges in every direction, a fragment and several tiles.
@@ -228,9 +239,9 @@ fn inline_packet_runs_the_tile_or_the_reference_worker() {
         (4, 6, 0, false, 0),
     ] {
         let row = k + pad;
-        let a: Vec<BF16> = (0..m * row).map(|at| value(at * 3 + 1)).collect();
-        let b: Vec<BF16> = (0..k * n).map(|at| value(at * 5 + 2)).collect();
-        let guard = BF16::from_f32(31.);
+        let a: Vec<T> = (0..m * row).map(|at| value(at * 3 + 1)).collect();
+        let b: Vec<T> = (0..k * n).map(|at| value(at * 5 + 2)).collect();
+        let guard = 31f32.conv::<T>();
         let mut c = vec![guard; m * n + 2];
         let mut packet = inline(
             m as u32,
@@ -262,18 +273,18 @@ fn inline_packet_runs_the_tile_or_the_reference_worker() {
         );
         // SAFETY: the packet is admitted, the operands cover the extents
         // their strides reach and the output is `m * n` elements past a guard.
-        unsafe { BF16::INLINE.dispatch(packet) };
-        assert_eq!(c[0].to_bits(), guard.to_bits());
-        assert_eq!(c[m * n + 1].to_bits(), guard.to_bits());
+        unsafe { T::INLINE.dispatch(packet) };
+        assert_eq!(c[0].conv::<f32>(), guard.conv::<f32>());
+        assert_eq!(c[m * n + 1].conv::<f32>(), guard.conv::<f32>());
         for r in 0..m {
             for col in 0..n {
                 let sum = (0..k).fold(0f32, |sum, p| {
                     let right = if transposed { b[col * k + p] } else { b[p * n + col] };
-                    a[r * row + p].to_f32().mul_add(right.to_f32(), sum)
+                    a[r * row + p].conv::<f32>().mul_add(right.conv::<f32>(), sum)
                 });
                 assert_eq!(
-                    c[1 + r * n + col].to_bits(),
-                    BF16::from_f32(sum).to_bits(),
+                    c[1 + r * n + col].conv::<f32>().to_bits(),
+                    sum.conv::<T>().conv::<f32>().to_bits(),
                     "{m}x{n}x{k} ({r},{col})"
                 );
             }
@@ -285,7 +296,8 @@ fn inline_packet_runs_the_tile_or_the_reference_worker() {
 fn inline_admission_refuses_what_a_32_bit_index_cannot_reach() {
     // BF16 elements below 2^31 bytes.
     let limit = i32::MAX as u32 / 2;
-    assert!(admit_inline(&inline(1, limit, 1, [1, 1], [limit, 1])).is_ok());
+    assert!(admit_inline(&inline::<BF16>(1, limit, 1, [1, 1], [limit, 1])).is_ok());
+    assert!(admit_inline(&inline::<f32>(1, limit, 1, [1, 1], [limit, 1])).is_err());
     for refused in [
         // An empty output launches nothing.
         inline(0, 4, 3, [3, 1], [4, 1]),

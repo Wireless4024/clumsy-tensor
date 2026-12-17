@@ -243,30 +243,42 @@ async fn dispatch_dynamic(device: &crate::DynamicDevice, source: &Tensor, target
     }
     clumsy_kernels::data::cast_pairs!(pairs)
 }
-/// The refusal of a cast a dynamic device is asked for from a strided source.
-#[cfg(feature = "dynamic")]
-pub(crate) const STRIDED_SOURCE: &str = "to_dtype of a source that is not contiguous";
 
-/// A cast entry's packet names a strided source through axes in host memory,
-/// which a dynamic device's packet cannot carry, so only a contiguous source
-/// is cast there. The future owns the source's read grant, which excludes
-/// aliased writes while the device prepares and submits; nothing reborrows
-/// that storage cell meanwhile.
+/// The dynamic cast reads consecutive elements after any packing. Its
+/// destination is always fresh, including when the source has an offset.
+#[cfg(feature = "dynamic")]
+pub(crate) fn contiguous_cast_offered<S: TensorElement + CastKernel<D>, D: TensorElement>(
+    device: &crate::DynamicDevice,
+    origin: usize,
+    len: usize,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let args = CastArgs::new(core::ptr::null::<S>().wrapping_add(origin), core::ptr::null_mut(), len);
+    crate::execution::dynamic::planned_kernel::<D, _>(
+        device,
+        &crate::data::DATA,
+        <S as CastKernel<D>>::KERNEL,
+        args,
+        &[0, 1],
+        len,
+    )
+}
+
+/// The future keeps the packed source readable until submission.
 #[cfg(feature = "dynamic")]
 #[allow(clippy::await_holding_refcell_ref)]
 async fn cast_dynamic<S: TensorElement + CastKernel<D>, D: TensorElement>(
     device: &crate::DynamicDevice,
     source: &Tensor,
 ) -> Result<Allocation> {
-    if !source.layout().is_contiguous() {
-        return Err(clumsy_kernels::backend::UnsupportedOperation {
-            backend: device.erased().backend(),
-            operation: STRIDED_SOURCE,
-        }
-        .into());
-    }
     let len = source.numel();
     family::output_bytes(len, size_of::<D>())?;
+    // Only pack after validating the numerical signature. The cast packet
+    // itself reads consecutive values and has no external axes binding.
+    let packed = crate::data::packed(source).await?;
+    let source = &packed;
     let owner = crate::Device::Dynamic(device.clone());
     let destination = crate::ValueSpec {
         layout: crate::DynLayout::contiguous(&source.layout().dims().collect::<Vec<_>>()).map_err(TensorError::from)?,

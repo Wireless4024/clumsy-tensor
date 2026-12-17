@@ -133,20 +133,13 @@ async fn execute<T: TensorElement + FmaKernel>(
     #[cfg(feature = "dynamic")]
     if let crate::DeviceRef::Dynamic(device) = inputs[0].device() {
         use crate::execution::dynamic;
-        let (entry, inline) = dynamic::ternary_entry(
-            device,
-            "FMA on layouts its packet cannot carry inline with 32-bit extents and strides",
-            &layout,
-            axes,
-            T::CONTIGUOUS,
-            T::INLINE_GRID_STRIDE1,
-        )?;
+        let plan = dynamic::ternary_entry(&layout, axes, T::CONTIGUOUS, T::INLINE_GRID_STRIDE1);
         let len = layout.numel();
         family::output_bytes(len, size_of::<T>())?;
         // SAFETY: the FMA entries write every output value, and the packet is
         // the one the native devices bind for these validated layouts.
         let allocation = unsafe {
-            dynamic::ternary::<_, T>(device, &inputs.each_ref(), &layout, &entry, |inputs, outputs| {
+            dynamic::ternary::<_, T>(device, &inputs.each_ref(), &layout, &plan, |inputs, outputs| {
                 let args = FmaArgs::new(
                     inputs[0].dense::<T>()?,
                     inputs[1].dense::<T>()?,
@@ -155,7 +148,7 @@ async fn execute<T: TensorElement + FmaKernel>(
                     len,
                     parameter,
                 );
-                Ok(match inline {
+                Ok(match plan.inline {
                     Some(axes) => args.with_inline(axes),
                     None => args,
                 })

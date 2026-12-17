@@ -1,4 +1,5 @@
 //! Explicit seeded construction state and shared host/device distribution fills.
+use crate::operation::kernel::Kernel;
 use crate::storage::Allocation;
 use crate::{
     BF16,
@@ -11,8 +12,13 @@ use crate::{
     TensorElement,
     TensorError,
     TensorMut,
+    ValueSpec,
 };
 use anyhow::ensure;
+use clumsy_compute::{
+    TypedKernel,
+    memory::Global,
+};
 use clumsy_kernels::data::arguments::{
     NormalArgs,
     RandomKernel,
@@ -51,6 +57,8 @@ fn entropy_seed() -> u64 {
 /// allocation. Empty tensors and zero-std normals consume none. Failed kernel
 /// submissions may consume their reservation; stream IDs are never rolled back.
 /// Reproducibility requires the same request order, shapes, and working dtype.
+/// Dynamic providers need the corresponding DATA entry. Shared generators
+/// assign streams in reservation order, not in the order futures are created.
 #[derive(Clone, Debug)]
 pub struct Rng {
     seed: u64,
@@ -124,7 +132,7 @@ impl Rng {
             "uniform requires finite min < max and a finite span"
         );
         if dtype == DType::F64 {
-            return self.generate::<f64>(shape, device, Samples::Uniform { min, max });
+            return self.generate::<f64>(shape, device, Samples::Uniform { min, max }).await;
         }
         let (min, max) = (min as f32, max as f32);
         ensure!(
@@ -132,8 +140,11 @@ impl Rng {
             "uniform bounds must remain distinct and finite in F32"
         );
         match dtype {
-            DType::F32 => self.generate::<f32>(shape, device, Samples::Uniform { min, max }),
-            DType::BF16 => self.generate::<BF16>(shape, device, Samples::Uniform { min, max }),
+            DType::F32 => self.generate::<f32>(shape, device, Samples::Uniform { min, max }).await,
+            DType::BF16 => {
+                self.generate::<BF16>(shape, device, Samples::Uniform { min, max })
+                    .await
+            }
             _ => Err(TensorError::UnsupportedOperation {
                 operation: "random uniform",
                 dtype,
@@ -162,7 +173,7 @@ impl Rng {
             return if std == 0. {
                 TensorMut::full(mean, shape, device).await
             } else {
-                self.generate::<f64>(shape, device, Samples::Normal { mean, std })
+                self.generate::<f64>(shape, device, Samples::Normal { mean, std }).await
             };
         }
         let requested_std = std;
@@ -176,7 +187,7 @@ impl Rng {
                 if std == 0. {
                     TensorMut::full(mean, shape, device).await
                 } else {
-                    self.generate::<f32>(shape, device, Samples::Normal { mean, std })
+                    self.generate::<f32>(shape, device, Samples::Normal { mean, std }).await
                 }
             }
             DType::BF16 => {
@@ -184,6 +195,7 @@ impl Rng {
                     TensorMut::full(mean.conv::<BF16>(), shape, device).await
                 } else {
                     self.generate::<BF16>(shape, device, Samples::Normal { mean, std })
+                        .await
                 }
             }
             _ => Err(TensorError::UnsupportedOperation {
@@ -194,7 +206,7 @@ impl Rng {
         }
     }
 
-    fn generate<T: TensorElement + RandomKernel>(
+    async fn generate<T: TensorElement + RandomKernel>(
         &self,
         shape: &[usize],
         device: &Device,
@@ -202,111 +214,94 @@ impl Rng {
     ) -> Result<TensorMut> {
         let layout = DynLayout::contiguous(shape).map_err(TensorError::from)?;
         let len = layout.numel();
-        let bytes = len
-            .checked_mul(size_of::<T>())
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or(TensorError::Layout(crate::LayoutError::ArithmeticOverflow))?;
-        let mut allocation = Allocation::new(bytes, device.as_ref())?;
-        if len != 0 {
-            let stream_id = self.reserve()?;
-            macro_rules! submit {
-                ($output:expr, $submit:ident) => {
-                    match samples {
-                        Samples::Uniform { min, max } => {
-                            let args = UniformArgs::<T, _> {
-                                output: clumsy_compute::memory::Global::new_mut($output),
-                                len: len as u64,
-                                seed: self.seed,
-                                stream: stream_id,
-                                offset: 0,
-                                min,
-                                max,
-                            };
-                            $submit!(args);
-                        }
-                        Samples::Normal { mean, std } => {
-                            let args = NormalArgs::<T, _> {
-                                output: clumsy_compute::memory::Global::new_mut($output),
-                                len: len as u64,
-                                seed: self.seed,
-                                stream: stream_id,
-                                offset: 0,
-                                mean,
-                                std,
-                            };
-                            $submit!(args);
-                        }
-                    }
-                };
-            }
-            match &mut allocation {
-                #[cfg(feature = "dynamic")]
-                Allocation::Dynamic(_) => {
-                    return Err(TensorError::UnsupportedBackend {
-                        operation: "random fill",
-                    }
-                    .into());
+        crate::execution::family::output_bytes(len, size_of::<T>())?;
+        if len == 0 {
+            // No kernel or RNG effect, including during graph capture.
+            let allocation = Allocation::new_format(0, crate::StorageFormat::Dense(T::DTYPE), device.as_ref()).await?;
+            // SAFETY: there are no values to initialize.
+            return TensorMut::from_storage(unsafe { Storage::initialized(T::DTYPE, allocation) }, shape);
+        }
+        crate::capture::reject("RNG sequence advancement")?;
+        let output = ValueSpec {
+            layout,
+            offset: 0,
+            dtype: T::DTYPE,
+            format: crate::StorageFormat::Dense(T::DTYPE),
+            owner: device.clone(),
+        };
+        // SAFETY: these entries generate the entire contiguous destination from
+        // sample zero. Parameters have been checked in the working precision.
+        unsafe {
+            match samples {
+                Samples::Uniform { min, max } => {
+                    self.fill(&output, T::UNIFORM, |out, stream| UniformArgs::<T, _> {
+                        output: Global::new_mut(out),
+                        len: len as u64,
+                        seed: self.seed,
+                        stream,
+                        offset: 0,
+                        min,
+                        max,
+                    })
+                    .await
                 }
-                #[cfg(feature = "hip")]
-                Allocation::Hip(allocation) => {
-                    let device = allocation.device.clone();
-                    device.context().bind_to_thread()?;
-                    {
-                        let (output, _guard) = allocation.write();
-                        macro_rules! hip {
-                            ($args:ident) => {
-                                // SAFETY: `output` addresses this fresh, exclusive `len`-value allocation, and
-                                // its write guard stays alive through the enqueue on the allocation's stream.
-                                unsafe {
-                                    device.launch(&clumsy_kernels::DATA, &$args.kernel(), &$args, &())?;
-                                }
-                            };
-                        }
-                        submit!(output as *mut T, hip);
-                    }
-                    device.context().check_err()?;
-                }
-                Allocation::Cpu(allocation) => {
-                    macro_rules! cpu {
-                        ($args:ident) => {
-                            // SAFETY: `output` starts this fresh, exclusive, 64-byte-aligned allocation
-                            // of `len` T values.
-                            unsafe {
-                                $args.kernel().dispatch($args);
-                            }
-                        };
-                    }
-                    submit!(allocation.as_mut_ptr().cast::<T>(), cpu);
-                }
-                #[cfg(feature = "cuda")]
-                Allocation::Cuda(allocation) => {
-                    let device = allocation.device.clone();
-                    let stream = device.stream();
-                    device.context().bind_to_thread()?;
-                    let (output, _guard) = allocation.write();
-                    macro_rules! cuda {
-                        ($args:ident) => {
-                            // SAFETY: `output` addresses this fresh, exclusive `len`-value allocation, and
-                            // its write guard stays alive through the enqueue on the allocation's stream.
-                            unsafe {
-                                device.modules().borrow_mut().launch(
-                                    &clumsy_kernels::DATA,
-                                    stream,
-                                    &$args.kernel(),
-                                    &$args,
-                                    &(),
-                                )?;
-                            }
-                        };
-                    }
-                    submit!(output as *mut T, cuda);
-                    device.context().check_err()?;
+                Samples::Normal { mean, std } => {
+                    self.fill(&output, T::NORMAL, |out, stream| NormalArgs::<T, _> {
+                        output: Global::new_mut(out),
+                        len: len as u64,
+                        seed: self.seed,
+                        stream,
+                        offset: 0,
+                        mean,
+                        std,
+                    })
+                    .await
                 }
             }
         }
-        // SAFETY: the kernel wrote, or enqueued on the owner stream, all `len` values, and any error above
-        // dropped the allocation unpublished.
-        TensorMut::from_storage(unsafe { Storage::initialized(T::DTYPE, allocation) }, shape)
+    }
+
+    /// # Safety
+    /// `bind` must build this entry's packet, initializing all of `output`
+    /// without reading it, for any stream ID.
+    async unsafe fn fill<T: TensorElement, A>(
+        &self,
+        output: &ValueSpec,
+        entry: TypedKernel<A>,
+        bind: impl Fn(*mut T, u64) -> A,
+    ) -> Result<TensorMut> {
+        let kernel = Kernel::new(&output.owner, &clumsy_kernels::DATA, &entry);
+        #[cfg(feature = "dynamic")]
+        if let Device::Dynamic(device) = &output.owner {
+            // SAFETY: the entry writes the full fresh output; there are no reads.
+            let allocation = unsafe {
+                crate::operation::kernel::launch_reserved(
+                    &kernel,
+                    device,
+                    &[],
+                    output,
+                    || self.position(),
+                    || self.reserve(),
+                    |_, out, stream| Ok(bind(out.dense()?, stream)),
+                )
+                .await?
+            };
+            // SAFETY: successful submission initializes all values on this owner.
+            return TensorMut::from_storage(
+                unsafe { Storage::initialized(T::DTYPE, allocation) },
+                &output.layout.dims().collect::<Vec<_>>(),
+            );
+        }
+        // SAFETY: the same packet initializes the full allocation. Native
+        // bindings already run once, after allocation and before submission.
+        let [result] = unsafe {
+            kernel
+                .allocate_mut(&[], [output.clone()], &[], &(), |_, out, _| {
+                    Ok(bind(out[0].dense()?, self.reserve()?))
+                })
+                .await?
+        };
+        Ok(result)
     }
 }
 

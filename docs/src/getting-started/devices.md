@@ -135,13 +135,13 @@ support for every Tensor method, autograd rule, native graph, or model placement
 See the [dynamic backend guide](../backends/dynamic.md) and its separate provider
 example for the registration and operation contracts.
 
-The optional [WGPU provider](../backends/wgpu.md) executes the unary, binary,
-selection, fused multiply-add, cast, fill, copy, full-sum, RMSNorm, BF16
-matrix-product and GGML dequantize Tensor operations its guide lists, and its embedded family entries as kernel launches, through this interface. Its
-adapter indices belong to WGPU, so do not assume that they match CUDA/HIP
+The optional [WGPU provider](../backends/wgpu.md) runs embedded kernels
+through this interface. Check the [Tensor capability tables](../features/clumsy-tensor.md)
+for supported operations and dtypes, including F32 reductions and softmax.
+Adapter indices belong to WGPU, so do not assume that they match CUDA/HIP
 ordinals. Use an explicit shared lock path when both select the same physical GPU.
 
 `device.selector()?` exposes a native physical selection and returns an error
-for Dynamic. Dynamic memory queries return unmeasured availability; native
-[physical allocation admission](../models/resource-preflight.md) is not inferred
-from a provider name or initialized owner.
+for Dynamic. For [memory preflight](../models/resource-preflight.md#allocator-aware-gpu-capacity),
+use `device.memory_domain()`. A provider can report availability or leave
+it unmeasured; WGPU needs an explicit budget to verify a fit.

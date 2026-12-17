@@ -8,7 +8,11 @@ use crate::{
     BF16,
     DType,
     DynLayout,
+    F8E4M3FN,
+    F8E5M2,
+    F16,
     Gemm,
+    GemmMode,
     Result,
     StorageFormat,
     Tensor,
@@ -34,6 +38,7 @@ use clumsy_kernels::{
         Access,
         BinaryOperation,
         Initialization,
+        KernelPacket,
         MatmulOperation,
         Operation,
         PrepareOptions,
@@ -51,6 +56,19 @@ use clumsy_kernels::{
         },
     },
 };
+
+/// Only DATA copy takes external axes through a shader binding. For a
+/// pointwise entry whose inline packet is too small, pack the *broadcast*
+/// views on their owner and run the ordinary contiguous entry.
+async fn pack(input: &Tensor, dims: &[usize]) -> Result<Tensor> {
+    crate::data::packed(&input.broadcast_unrecorded(dims)?).await
+}
+
+fn offer_pack(device: &DynamicDevice, input: &Tensor, dims: &[usize]) -> Result<Tensor> {
+    let view = input.broadcast_unrecorded(dims)?;
+    crate::data::packing_offered(device, &view)?;
+    Ok(view)
+}
 
 /// The catalogue module that holds the unary family's entries.
 const UNARY: clumsy_kernels::Module = clumsy_kernels::Module::registered("unary");
@@ -85,6 +103,7 @@ where
     T: TensorElement,
     Op: ops::UnaryOp<T, Output = T> + clumsy_kernels::unary::UnaryKernel<T> + 'static,
 {
+    #[allow(clippy::await_holding_refcell_ref)] // Keep the packed input readable through submission.
     fn execute<'a>(
         &'a self,
         input: &'a Tensor,
@@ -98,16 +117,17 @@ where
             let layout = prepared.output_layout();
             super::family::output_bytes(layout.numel(), size_of::<T>())?;
             let owner = crate::Device::Dynamic(device.clone());
+            let (packed, read, flat);
+            let (input, source, prepared) = if prepared.metadata().is_empty() {
+                (input, source, prepared)
+            } else {
+                packed = crate::data::packed(input).await?;
+                read = packed.storage().read()?;
+                flat = clumsy_kernels::unary::prepare(layout)?;
+                (&packed, &*read, &flat)
+            };
             // Contiguity is a fact of the layout, so null addresses select the entry.
             let bound = prepared.bind(core::ptr::null::<T>(), core::ptr::null_mut::<T>(), self.parameter());
-            // External axes live in host memory, which a dynamic device's
-            // packet cannot name.
-            if bound.is_indirect() {
-                return Err(unsupported(
-                    device,
-                    "unary operation on a layout outside six axes of 32-bit extents and strides",
-                ));
-            }
             let entry = bound.kernel(self);
             let destination = crate::ValueSpec {
                 layout: layout.clone(),
@@ -142,7 +162,7 @@ pub(crate) fn tensor_spec(value: &Tensor) -> TensorSpec<'_> {
     }
 }
 
-fn output_spec(dtype: DType, layout: &DynLayout) -> TensorSpec<'_> {
+pub(crate) fn output_spec(dtype: DType, layout: &DynLayout) -> TensorSpec<'_> {
     TensorSpec {
         format: dynamic_format(StorageFormat::Dense(dtype)),
         value_dtype: dtype,
@@ -165,6 +185,27 @@ fn admit(device: &DynamicDevice, operation: &Operation<'_>) -> Result<()> {
     } else {
         Err(unsupported(device, operation.name()))
     }
+}
+
+/// Ask about a required launch whose fresh output of `T` does not exist yet.
+/// The packet carries byte offsets; `resources` is in packet field order.
+/// Actual allocations and binding ranges are still checked at submission.
+pub(crate) fn planned_kernel<T: TensorElement, A: clumsy_compute::shader_arg::ShaderArg>(
+    device: &DynamicDevice,
+    module: &clumsy_kernels::Module,
+    entry: clumsy_compute::TypedKernel<A>,
+    args: A,
+    resources: &[usize],
+    elements: usize,
+) -> Result<()> {
+    let refusal = || unsupported(device, entry.name());
+    let (Some(_), Some(admission)) = (entry.shader_form(), entry.admission()) else {
+        return Err(refusal());
+    };
+    let work = admission(&args).map_err(|_| refusal())?;
+    let bytes = T::DTYPE.storage_bytes(elements).ok_or_else(refusal)?;
+    let packet = KernelPacket::new(&args, resources)?;
+    admit(device, &packet.requirement(module, entry.name(), work, bytes))
 }
 
 /// The catalogue module that holds the binary family's entries.
@@ -367,12 +408,19 @@ where
     }
 }
 
+/// The layout after packing, if the two-input packet needs external axes.
+fn packed_binary(prepared: &binary::Prepared) -> Result<Option<binary::Prepared>> {
+    let output = prepared.output_layout();
+    Ok((!prepared.metadata().is_empty())
+        .then(|| binary::prepare(output, output))
+        .transpose()?)
+}
+
 /// The family entry for the prepared layouts: the contiguous one, or the one
 /// that indexes through the packet's inline axes with a grid-stride loop,
 /// which a capped dispatch grid still covers. Broadcast axes arrive there with
 /// stride zero. Contiguity and the axes are facts of the layouts, so null
-/// addresses select the entry. Axes outside the packet live in host memory,
-/// which a dynamic device's packet cannot name.
+/// addresses select the entry.
 fn binary_entry<T, R, Op>(
     op: &Op,
     device: &DynamicDevice,
@@ -429,24 +477,35 @@ where
         if semantic::<T, R, Op>(self, device, lhs, rhs, prepared)?.is_some() {
             return Ok(());
         }
+        let flat = packed_binary(prepared)?;
+        let prepared = flat.as_ref().unwrap_or(prepared);
         let entry = binary_entry::<T, R, Op>(self, device, prepared)?;
         let owner = crate::Device::Dynamic(device.clone());
         let destination = binary_destination::<Op::Output>(&owner, prepared);
+        let views;
+        let inputs = if flat.is_some() {
+            let dims: Vec<_> = prepared.output_layout().dims().collect();
+            views = [offer_pack(device, lhs, &dims)?, offer_pack(device, rhs, &dims)?];
+            views.each_ref()
+        } else {
+            [lhs, rhs]
+        };
         crate::operation::kernel::Kernel::new(&owner, &BINARY, &entry).offered_fresh(
             device,
-            &[lhs, rhs],
+            &inputs,
             &[destination],
             |inputs, outputs, _| {
                 Ok(prepared
                     .bind(
-                        inputs[0].dense::<T>()?,
-                        inputs[1].dense::<R>()?,
+                        inputs[0].after_packing::<T>(flat.is_some())?,
+                        inputs[1].after_packing::<R>(flat.is_some())?,
                         outputs[0].dense::<Op::Output>()?,
                     )
                     .with_parameter(*self))
             },
         )
     }
+    #[allow(clippy::await_holding_refcell_ref)] // Hold packed buffers until the launch is submitted.
     fn execute<'a>(
         &'a self,
         _: &'static str,
@@ -464,8 +523,20 @@ where
                 config, device, lhs, rhs, a, b, prepared,
             )));
         }
-        let entry = binary_entry::<T, R, Op>(self, device, prepared)?;
+        let flat = packed_binary(prepared)?;
         Ok(Box::pin(async move {
+            let (left, right, left_read, right_read);
+            let (lhs, rhs, a, b, prepared) = if let Some(flat) = &flat {
+                let dims: Vec<_> = flat.output_layout().dims().collect();
+                left = pack(lhs, &dims).await?;
+                right = pack(rhs, &dims).await?;
+                left_read = left.storage().read()?;
+                right_read = right.storage().read()?;
+                (&left, &right, &*left_read, &*right_read, flat)
+            } else {
+                (lhs, rhs, a, b, prepared)
+            };
+            let entry = binary_entry::<T, R, Op>(self, device, prepared)?;
             let owner = crate::Device::Dynamic(device.clone());
             let destination = binary_destination::<Op::Output>(&owner, prepared);
             // SAFETY: the caller holds both inputs' read grants and the output
@@ -495,30 +566,35 @@ where
 /// The catalogue module that holds the ternary family's entries.
 const TERNARY: clumsy_kernels::Module = clumsy_kernels::Module::registered("ternary");
 
-/// The entry and packet axes of a three-input family operation on a dynamic
-/// device. `axes` is empty for equal contiguous layouts, which take the
-/// contiguous entry; otherwise it holds the output's dimensions and then each
-/// input's strides, which the packet carries inline for an entry that indexes
-/// them on a grid-stride loop a capped dispatch grid still covers. Axes
-/// outside the packet live in host memory, which a dynamic device's packet
-/// cannot name: `refused` names that case.
+/// External axes require packing all three inputs into the output shape
+/// before passing them to the contiguous entry.
+pub(crate) struct TernaryPlan<A> {
+    pub entry: clumsy_compute::TypedKernel<A>,
+    pub inline: Option<Axes<6>>,
+    pub pack: bool,
+}
 pub(crate) fn ternary_entry<A>(
-    device: &DynamicDevice,
-    refused: &'static str,
     layout: &DynLayout,
     axes: &[u64],
     contiguous: clumsy_compute::TypedKernel<A>,
     inline: clumsy_compute::TypedKernel<A>,
-) -> Result<(clumsy_compute::TypedKernel<A>, Option<Axes<6>>)> {
-    if axes.is_empty() {
-        return Ok((contiguous, None));
+) -> TernaryPlan<A> {
+    let mut plan = TernaryPlan {
+        entry: contiguous,
+        inline: None,
+        pack: false,
+    };
+    if !axes.is_empty() {
+        match Axes::<6>::try_prepared::<3>(axes, layout.rank(), layout.numel()) {
+            Some(prepared) if prepared.is_contiguous() => {}
+            Some(prepared) if prepared.has_narrow_dividers() => {
+                plan.entry = inline;
+                plan.inline = Some(prepared);
+            }
+            _ => plan.pack = true,
+        }
     }
-    match Axes::<6>::try_prepared::<3>(axes, layout.rank(), layout.numel()) {
-        // Only singleton axes: each input holds its one element at its origin.
-        Some(prepared) if prepared.is_contiguous() => Ok((contiguous, None)),
-        Some(prepared) if prepared.has_narrow_dividers() => Ok((inline, Some(prepared))),
-        _ => Err(unsupported(device, refused)),
-    }
+    plan
 }
 /// The fresh output of a three-input family launch.
 fn ternary_destination<U: TensorElement>(owner: &crate::Device, layout: &DynLayout) -> crate::ValueSpec {
@@ -537,45 +613,79 @@ pub(crate) fn ternary_preflight<A, U: TensorElement>(
     device: &DynamicDevice,
     inputs: &[&Tensor; 3],
     layout: &DynLayout,
-    entry: &clumsy_compute::TypedKernel<A>,
+    plan: &TernaryPlan<A>,
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>]) -> Result<A>,
 ) -> Result<()> {
     let owner = crate::Device::Dynamic(device.clone());
     let destination = ternary_destination::<U>(&owner, layout);
-    Kernel::new(&owner, &TERNARY, entry).offered_fresh(device, inputs, &[destination], |inputs, outputs, _| {
+    let _reads = [
+        inputs[0].storage().read()?,
+        inputs[1].storage().read()?,
+        inputs[2].storage().read()?,
+    ];
+    let views;
+    let inputs = if plan.pack {
+        let dims: Vec<_> = layout.dims().collect();
+        views = [
+            offer_pack(device, inputs[0], &dims)?,
+            offer_pack(device, inputs[1], &dims)?,
+            offer_pack(device, inputs[2], &dims)?,
+        ];
+        views.each_ref()
+    } else {
+        *inputs
+    };
+    Kernel::new(&owner, &TERNARY, &plan.entry).offered_fresh(device, &inputs, &[destination], |inputs, outputs, _| {
         bind(inputs, outputs)
     })
 }
 /// A fresh allocation that holds a three-input family launch's output of
 /// `layout`. The future owns the inputs' read grants, which exclude aliased
-/// writes while the device prepares and submits; nothing reborrows those
-/// storage cells meanwhile.
+/// writes while the device packs, prepares and submits.
 ///
 /// # Safety
-/// `entry` writes every value of the output, from the packet `bind` builds for
+/// `plan.entry` writes every value of the output, from the packet `bind` builds for
 /// the inputs' validated layouts.
 #[allow(clippy::await_holding_refcell_ref)]
 pub(crate) async unsafe fn ternary<A, U: TensorElement>(
     device: &DynamicDevice,
     inputs: &[&Tensor; 3],
     layout: &DynLayout,
-    entry: &clumsy_compute::TypedKernel<A>,
+    plan: &TernaryPlan<A>,
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>]) -> Result<A>,
 ) -> Result<Allocation> {
     let owner = crate::Device::Dynamic(device.clone());
     let destination = ternary_destination::<U>(&owner, layout);
-    let reads = [
+    let original = [
         inputs[0].storage().read()?,
         inputs[1].storage().read()?,
         inputs[2].storage().read()?,
     ];
+    let packed;
+    let packed_reads;
+    let (inputs, reads) = if plan.pack {
+        let dims: Vec<_> = layout.dims().collect();
+        packed = [
+            pack(inputs[0], &dims).await?,
+            pack(inputs[1], &dims).await?,
+            pack(inputs[2], &dims).await?,
+        ];
+        packed_reads = [
+            packed[0].storage().read()?,
+            packed[1].storage().read()?,
+            packed[2].storage().read()?,
+        ];
+        (packed.each_ref(), &packed_reads)
+    } else {
+        (*inputs, &original)
+    };
     // SAFETY: the read grants are held above and the output is fresh; the
     // caller vouches for the entry and its packet.
     let mut output = unsafe {
-        Kernel::new(&owner, &TERNARY, entry)
+        Kernel::new(&owner, &TERNARY, &plan.entry)
             .built_in_fresh(
                 device,
-                inputs,
+                &inputs,
                 &[&reads[0], &reads[1], &reads[2]],
                 &[destination],
                 |inputs, outputs, _| bind(inputs, outputs),
@@ -587,61 +697,122 @@ pub(crate) async unsafe fn ternary<A, U: TensorElement>(
         .ok_or_else(|| anyhow::anyhow!("a ternary launch returns its one output"))
 }
 
-fn matmul_operation<'a>(lhs: &'a Tensor, rhs: &'a Tensor, prepared: &'a PreparedMatmul, policy: Gemm) -> Operation<'a> {
+fn matmul_operation<'a>(
+    lhs: TensorSpec<'a>,
+    rhs: TensorSpec<'a>,
+    prepared: &'a PreparedMatmul,
+    policy: Gemm,
+) -> Operation<'a> {
     Operation::Matmul(MatmulOperation {
         policy,
         prepared,
-        tensors: [
-            tensor_spec(lhs),
-            tensor_spec(rhs),
-            output_spec(lhs.dtype(), prepared.output_layout()),
-        ],
+        tensors: [lhs, rhs, output_spec(lhs.value_dtype, prepared.output_layout())],
     })
 }
 
 /// The catalogue module that holds the nn family's entries.
 const NN: clumsy_kernels::Module = clumsy_kernels::Module::registered("nn");
 
-/// The nn family entry that computes a product of dense BF16 operands.
-type FamilyMatmul = clumsy_compute::TypedKernel<InlineMatmulArgs<BF16>>;
+type InlineEntry<T> = clumsy_compute::TypedKernel<InlineMatmulArgs<T>>;
+enum FamilyMatmul {
+    BF16(InlineEntry<BF16>),
+    F8E4M3FN(InlineEntry<F8E4M3FN>),
+    F8E5M2(InlineEntry<F8E5M2>),
+    F16(InlineEntry<F16>),
+    F32(InlineEntry<f32>),
+}
 
-/// The nn family entry that computes a product its provider declines: dense
-/// BF16 operands, accumulated in F32. The entry's packet carries dimensions,
-/// strides and batch axes inline in 32 bits. A native packet keeps batches in
-/// a table of 64-bit words, which a dynamic device's packet cannot carry, so a
-/// batch that needs more axes than the inline packet holds is refused.
-/// Encoded weights never reach an entry: the caller decodes them first.
+/// Check the same typed packet for dense operands and the values a decode
+/// will produce. Extents are limited in bytes, not in elements.
+fn inline_matmul(
+    device: &DynamicDevice,
+    dtype: DType,
+    prepared: &PreparedMatmul,
+    policy: Gemm,
+    tracked: bool,
+) -> Result<FamilyMatmul> {
+    fn entry<T: InlineMatmulKernel>(
+        device: &DynamicDevice,
+        prepared: &PreparedMatmul,
+        tracked: bool,
+    ) -> Result<InlineEntry<T>> {
+        let refusal = || unsupported(device, NO_FAMILY_MATMUL);
+        let args = prepared
+            .bind_inline::<T>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())
+            .ok_or_else(refusal)?;
+        if !prepared.output_layout().is_empty() {
+            admit_inline(&args).map_err(|_| refusal())?;
+        } else if tracked {
+            // No launch will check the entry. A provider that declined the
+            // semantic product still needs a family route to record it.
+            let packet = KernelPacket::new(&args, &[0, 1, 2])?;
+            admit(device, &packet.operation(Some(&NN), T::INLINE.name(), 0))?;
+        }
+        Ok(T::INLINE)
+    }
+    // TF32 is permission, not a requirement. An F16 accumulator, on the
+    // other hand, cannot be replaced by one of these F32 entries.
+    match (policy.mode(dtype), dtype) {
+        (Some(GemmMode::F32 | GemmMode::Tf32), _) => entry(device, prepared, tracked).map(FamilyMatmul::F32),
+        (Some(GemmMode::BF16F32), _) => entry(device, prepared, tracked).map(FamilyMatmul::BF16),
+        (Some(GemmMode::F16F32), _) => entry(device, prepared, tracked).map(FamilyMatmul::F16),
+        (Some(GemmMode::FP8F32), DType::F8E4M3FN) => entry(device, prepared, tracked).map(FamilyMatmul::F8E4M3FN),
+        (Some(GemmMode::FP8F32), DType::F8E5M2) => entry(device, prepared, tracked).map(FamilyMatmul::F8E5M2),
+        _ => Err(unsupported(device, NO_FAMILY_MATMUL)),
+    }
+}
+
+/// The caller decodes encoded weights before binding a family entry.
 fn family_matmul(
     device: &DynamicDevice,
     lhs: &Tensor,
     rhs: &Tensor,
     prepared: &PreparedMatmul,
-) -> Result<FamilyMatmul> {
-    let packet = prepared.bind_inline(
-        core::ptr::null::<BF16>(),
-        core::ptr::null::<BF16>(),
-        core::ptr::null_mut::<BF16>(),
-    );
-    // An empty output launches nothing, so it has no work to admit.
-    let empty = prepared.output_layout().is_empty();
-    // No GEMM policy changes a BF16 product, which accumulates in F32.
-    let dense = |operand: &Tensor| !operand.is_quantized() && operand.dtype() == DType::BF16;
-    let route = (dense(lhs) && dense(rhs))
-        .then_some(packet)
-        .flatten()
-        .filter(|packet| empty || admit_inline(packet).is_ok())
-        .map(|_| <BF16 as InlineMatmulKernel>::INLINE);
-    let Some(route) = route else {
+    policy: Gemm,
+) -> Result<(FamilyMatmul, Option<PreparedMatmul>)> {
+    if lhs.is_quantized() || rhs.is_quantized() || lhs.dtype() != rhs.dtype() {
         return Err(unsupported(device, NO_FAMILY_MATMUL));
+    }
+    let tracked = crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad());
+    // A stepped batch can have too many independent strides for the packet.
+    // Pack the original views, not their broadcast expansion. Alternating
+    // broadcasts that still do not fit have no such route.
+    let packed = if prepared
+        .bind_inline::<u8>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())
+        .is_none()
+        && (!lhs.layout().is_contiguous() || !rhs.layout().is_contiguous())
+    {
+        let layout = |value: &Tensor| {
+            if value.layout().is_contiguous() {
+                Ok(value.layout().clone())
+            } else {
+                DynLayout::contiguous(value.layout())
+            }
+        };
+        Some(PreparedMatmul::new(&layout(lhs)?, &layout(rhs)?)?)
+    } else {
+        None
     };
-    refuse_tracked(device, lhs, rhs)?;
-    Ok(route)
+    let route = inline_matmul(
+        device,
+        lhs.dtype(),
+        packed.as_ref().unwrap_or(prepared),
+        policy,
+        tracked,
+    )?;
+    if packed.is_some() {
+        crate::data::packing_offered(device, lhs)?;
+        crate::data::packing_offered(device, rhs)?;
+    }
+    if tracked {
+        crate::nn::matmul_gradients_offered(device, lhs, rhs, prepared.output_layout())?;
+    }
+    Ok((route, packed))
 }
 
 /// The refusal of a product that neither the provider nor the family entry
 /// computes.
-const NO_FAMILY_MATMUL: &str = "matrix product other than dense BF16 operands, accumulated in F32 with 32-bit extents \
-                                and strides and at most four batch axes";
+const NO_FAMILY_MATMUL: &str = "matrix product outside the inline packet's precision, extent, stride or batch limits";
 
 /// Whether this device multiplies dense operands of `dtype` in these layouts,
 /// the left one from `origin`, asked before either operand exists there:
@@ -660,43 +831,28 @@ pub(crate) fn dense_matmul_offered(
         layout,
         logical_offset,
     };
-    let operation = Operation::Matmul(MatmulOperation {
-        policy: Gemm::default(),
-        prepared: &prepared,
-        tensors: [
-            spec(lhs, origin),
-            spec(rhs, 0),
-            output_spec(dtype, prepared.output_layout()),
-        ],
-    });
+    let operation = matmul_operation(spec(lhs, origin), spec(rhs, 0), &prepared, Gemm::default());
     if device.erased().supports(&operation)? {
         return Ok(());
     }
-    let packet = prepared.bind_inline(
-        core::ptr::null::<BF16>(),
-        core::ptr::null::<BF16>(),
-        core::ptr::null_mut::<BF16>(),
-    );
-    let admitted = dtype == DType::BF16
-        && packet.is_some_and(|packet| prepared.output_layout().is_empty() || admit_inline(&packet).is_ok());
-    if admitted {
-        Ok(())
-    } else {
-        Err(unsupported(device, NO_FAMILY_MATMUL))
-    }
+    inline_matmul(device, dtype, &prepared, Gemm::default(), false).map(drop)
 }
 
-/// The backward of a product this device computes through its entries needs
-/// products that have no entry, so a tracked input is refused when the product
-/// is asked for and not when its gradient is.
-pub(crate) fn refuse_tracked(device: &DynamicDevice, lhs: &Tensor, rhs: &Tensor) -> Result<()> {
-    if crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad()) {
-        return Err(unsupported(
-            device,
-            "matrix product of a tracked input, whose backward products have no entry",
-        ));
+/// The fresh, possibly broadcast result of an F32 adjoint contraction.
+pub(crate) fn adjoint_product(device: &DynamicDevice, lhs: TensorSpec<'_>, rhs: TensorSpec<'_>) -> Result<DynLayout> {
+    let prepared = PreparedMatmul::new(lhs.layout, rhs.layout)?;
+    let operation = matmul_operation(lhs, rhs, &prepared, Gemm::default());
+    if !device.erased().supports(&operation)? {
+        let origin = |value: TensorSpec<'_>| core::ptr::null::<f32>().wrapping_add(value.logical_offset);
+        let args = prepared
+            .bind_inline(origin(lhs), origin(rhs), core::ptr::null_mut())
+            .ok_or_else(|| unsupported(device, NO_FAMILY_MATMUL))?;
+        let elements = prepared.output_layout().numel();
+        if elements != 0 {
+            planned_kernel::<f32, _>(device, &NN, f32::INLINE, args, &[0, 1, 2], elements)?;
+        }
     }
-    Ok(())
+    Ok(prepared.into_output_layout())
 }
 
 /// The refusal of a format whose decoders this build leaves out. The CPU of
@@ -708,9 +864,10 @@ pub(crate) const NO_DECODER: &str = "dequantize of a format that has no register
 /// only while the calling thread permits implicit transfers
 /// ([`crate::transfer::set_auto_transfer`]), since every input moves to the CPU
 /// and the result moves back to `device`. A tracked input keeps the refusal:
-/// its backward would run where its forward did. So does a capture session,
-/// in which no value changes owner, and so does a refusal the CPU shares. The
-/// first use for each refusal is logged as a warning.
+/// its backward would run where its forward did. So do compositions scoped
+/// by [`super::without_cpu_fallback`], a capture session in which no value
+/// changes owner, and a refusal the CPU shares. The first use for each
+/// refusal is logged as a warning.
 pub(crate) async fn last_resort<const N: usize>(
     device: &DynamicDevice,
     refusal: anyhow::Error,
@@ -738,6 +895,7 @@ pub(crate) async fn last_resort_of(
         return Err(refusal);
     };
     if declined.operation == NO_DECODER
+        || super::NO_CPU_FALLBACK.try_with(|_| ()).is_some()
         || crate::capture::is_recording_session()
         || (crate::autograd::recording() && inputs.iter().any(|input| input.requires_grad()))
     {
@@ -779,7 +937,9 @@ pub(crate) fn provider_multiplies(
     prepared: &PreparedMatmul,
     policy: Gemm,
 ) -> Result<bool> {
-    device.erased().supports(&matmul_operation(lhs, rhs, prepared, policy))
+    device
+        .erased()
+        .supports(&matmul_operation(tensor_spec(lhs), tensor_spec(rhs), prepared, policy))
 }
 
 /// Whether the provider computes the product itself; otherwise the family
@@ -794,26 +954,26 @@ pub(crate) fn matmul_preflight(
     if provider_multiplies(device, lhs, rhs, prepared, policy)? {
         Ok(())
     } else {
-        family_matmul(device, lhs, rhs, prepared).map(drop)
+        family_matmul(device, lhs, rhs, prepared, policy).map(drop)
     }
 }
 
 /// The product through the nn family's entry, into a fresh allocation.
 #[allow(clippy::await_holding_refcell_ref)]
-async fn matmul_by_entry(
+async fn matmul_by_entry<T: TensorElement>(
     device: &DynamicDevice,
     lhs: &Tensor,
     rhs: &Tensor,
     prepared: &PreparedMatmul,
-    route: FamilyMatmul,
+    route: InlineEntry<T>,
 ) -> Result<Allocation> {
     let owner = crate::Device::Dynamic(device.clone());
     // The result has the activation's dtype.
     let destination = crate::ValueSpec {
         layout: prepared.output_layout().clone(),
         offset: 0,
-        format: StorageFormat::Dense(DType::BF16),
-        dtype: DType::BF16,
+        format: StorageFormat::Dense(T::DTYPE),
+        dtype: T::DTYPE,
         owner: owner.clone(),
     };
     let left = lhs.storage().read()?;
@@ -831,9 +991,9 @@ async fn matmul_by_entry(
                 |inputs, outputs, _| {
                     prepared
                         .bind_inline(
-                            inputs[0].dense::<BF16>()?,
-                            inputs[1].dense::<BF16>()?,
-                            outputs[0].dense::<BF16>()?,
+                            inputs[0].dense::<T>()?,
+                            inputs[1].dense::<T>()?,
+                            outputs[0].dense::<T>()?,
                         )
                         .ok_or_else(|| anyhow::anyhow!("the admitted product has an inline packet"))
                 },
@@ -852,8 +1012,22 @@ pub(crate) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul
     if let crate::DeviceRef::Dynamic(device) = lhs.device()
         && !provider_multiplies(device, lhs, rhs, prepared, policy)?
     {
-        let route = family_matmul(device, lhs, rhs, prepared)?;
-        return matmul_by_entry(device, lhs, rhs, prepared, route).await;
+        let (route, packed) = family_matmul(device, lhs, rhs, prepared, policy)?;
+        let operands;
+        let (lhs, rhs, prepared) = if let Some(ref dense) = packed {
+            let _leases = [lhs.storage().read()?, rhs.storage().read()?];
+            operands = [crate::data::packed(lhs).await?, crate::data::packed(rhs).await?];
+            (&operands[0], &operands[1], dense)
+        } else {
+            (lhs, rhs, prepared)
+        };
+        return match route {
+            FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+            FamilyMatmul::BF16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+            FamilyMatmul::F16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+            FamilyMatmul::F8E4M3FN(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+            FamilyMatmul::F8E5M2(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+        };
     }
     let left = lhs.storage().read_encoded()?;
     let right = rhs.storage().read_encoded()?;
@@ -862,7 +1036,7 @@ pub(crate) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul
     };
     anyhow::ensure!(a.device().same_device(b.device()), "matmul execution owner mismatch");
     let device = a.device();
-    let operation = matmul_operation(lhs, rhs, prepared, policy);
+    let operation = matmul_operation(tensor_spec(lhs), tensor_spec(rhs), prepared, policy);
     admit(device, &operation)?;
     let bytes = super::family::output_bytes(prepared.output_layout().numel(), lhs.dtype().size_in_bytes())?;
     let output = DynamicAllocation::new(StorageFormat::Dense(lhs.dtype()), bytes, device).await?;

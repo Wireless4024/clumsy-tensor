@@ -124,7 +124,18 @@ struct Discover : PassInfoMixin<Discover> {
         report_fatal_error("Clumsy shader registration is used by executable code", false);
       G->eraseFromParent();
     }
-    return Registrations.empty() ? PreservedAnalyses::all() : PreservedAnalyses::none();
+    // Fat LTO names anonymous constants after the entire donor. Adding an
+    // unrelated export changes both that name and its GUID. Restore anonymity
+    // before selective linking so the cache hashes exactly what we optimize,
+    // including the initializer and every reference to it.
+    for (GlobalVariable &G : M.globals()) {
+      if (G.hasPrivateLinkage() && G.hasGlobalUnnamedAddr() && G.isConstant() &&
+          G.getName().starts_with("anon.")) {
+        G.setName("");
+        G.setMetadata(LLVMContext::MD_unique_id, nullptr);
+      }
+    }
+    return PreservedAnalyses::none();
   }
 };
 

@@ -116,9 +116,80 @@ fn builtin_selection_skips_dynamic_discovery_and_opaque_init_keeps_owners_distin
     assert!(!owner.same_device(&second));
     assert!(owner.selector().is_err());
     assert!(owner.memory_info()?.is_none());
+    assert_eq!(owner.memory_domain(), owner.clone().memory_domain());
+    assert_ne!(owner.memory_domain(), second.memory_domain());
+    let mut demand = clumsy_tensor::memory::MemoryRequirements::default();
+    demand.add(&owner, 16)?;
+    demand.add(&second, 32)?;
+    let report = demand.preflight()?;
+    assert_eq!(report.devices.len(), 2);
+    assert!(!report.verified_fit());
+    assert!(report.devices.iter().all(|d| d.shortfall_bytes.is_none()));
+    let error = demand
+        .preflight_with::<clumsy_tensor::memory::Capacity>(|_| anyhow::bail!("query failed"))
+        .unwrap_err();
+    assert!(!error.is::<clumsy_tensor::memory::MemoryShortfall>());
+    assert!(!error.is::<clumsy_tensor::memory::AllocationPressure>());
+    assert_eq!(error.to_string(), "query failed");
     assert!(format!("example-dynamic({})", opaque.trim()).parse::<Device>().is_err());
     assert!("example-dynamic(adapter=99)".parse::<Device>().is_err());
     assert!("not-a-linked-backend()".parse::<Device>().is_err());
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn fp8_import_keeps_validated_scales_until_copy_or_cancellation() -> Result<()> {
+    let owner = device()?;
+    let codes = Tensor::from_slice_on(&[clumsy_tensor::F8E4M3FN::from_bits(1)], &[1, 1], &owner).await?;
+    let mut scales = TensorMut::from_slice_on(&[1f32], &[1, 1], &owner).await?;
+    let alias = scales.to_tensor();
+    let before = counts();
+    let mut pending = Box::pin(codes.with_fp8_block_scales(&alias));
+    // This provider suspends on allocation after scale readback, before the
+    // validated values have been copied to the private output.
+    for _ in 0..4 {
+        assert!(
+            pending
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        if counts().allocations > before.allocations {
+            break;
+        }
+    }
+    assert_eq!(counts().reads, before.reads + 1);
+    assert_eq!(counts().allocations, before.allocations + 1);
+    let error = scales.set_slice(&[0f32]).await.unwrap_err();
+    assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::StorageBorrow));
+    drop(pending);
+    scales.set_slice(&[0f32]).await?;
+    assert!(codes.with_fp8_block_scales(&alias).await.is_err());
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn refused_fp8_encoders_do_not_pack_fit_or_allocate() -> Result<()> {
+    use clumsy_compute::encoding::ScaledF8E4M3FN;
+    use clumsy_tensor::Fp8Scale;
+    let owner = device()?;
+    let source = Tensor::from_slice_on(&[1f32; 6], &[2, 3], &owner)
+        .await?
+        .permute(&[1, 0])?;
+    for permission in [false, true] {
+        let _scope = auto_transfer_scope(permission);
+        let before = counts();
+        for error in [
+            source
+                .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax)
+                .await
+                .unwrap_err(),
+            source.quantize_fp8_blockwise().await.unwrap_err(),
+        ] {
+            assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+        }
+        assert_eq!(counts(), before);
+    }
     Ok(())
 }
 
@@ -410,6 +481,31 @@ async fn semantic_add_and_matmul_use_strides_offsets_and_selected_owner() -> Res
 }
 
 #[clumsy_compute_macros::test]
+async fn empty_matmul_checks_tracking_before_moving_the_weight() -> Result<()> {
+    use clumsy_kernels::nn::matmul::alu::InlineMatmulKernel;
+
+    // The example provider declines batched products and has no family entries.
+    // A zero-row forward launches nothing. dW needs a contraction, while dX
+    // is empty. Neither case makes this provider a batched matmul backend.
+    let owner: Device = "example-matmul".parse()?;
+    let x = Tensor::from_slice_on::<f32>(&[], &[2, 0, 1], &owner).await?;
+    let w = Tensor::from_slice(&[1f32], &[1, 1])?.with_grad()?;
+    let _permit = auto_transfer_scope(true);
+    let before = counts();
+    for error in [
+        x.matmul(&w).await.unwrap_err(),
+        x.with_grad()?.matmul(&w.detach()).await.unwrap_err(),
+    ] {
+        assert_eq!(
+            error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+            f32::INLINE.name()
+        );
+    }
+    assert_eq!(counts(), before);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn a_standing_refusal_moves_nothing_and_a_permitted_one_goes_to_the_cpu() -> Result<()> {
     let owner: Device = "example-matmul".parse()?;
     let left = Tensor::from_slice_on(&[1f32, 2.], &[1, 2], &owner).await?;
@@ -432,6 +528,132 @@ async fn a_standing_refusal_moves_nothing_and_a_permitted_one_goes_to_the_cpu() 
     assert!(product.device().same_device(&owner.as_ref()));
     assert_eq!(values(&product).await?, [3., 8.]);
     assert_eq!(values(&left.div(&right).await?).await?, [1. / 3., 0.5]);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn wide_inputs_check_grants_and_signatures_before_packing() -> Result<()> {
+    let owner = device()?;
+    let axes = [6, 5, 4, 3, 2, 1, 0];
+    let mut bits = TensorMut::from_slice_on(&[1u8; 128], &[2; 7], &owner).await?;
+    let mask = bits.to_tensor().permute(&axes)?;
+    let wide = Tensor::from_slice_on(&[1f32; 128], &[2; 7], &owner)
+        .await?
+        .permute(&axes)?;
+    let _permit = auto_transfer_scope(true);
+    {
+        let mut write = std::pin::pin!(bits.set_slice(&[0u8; 128]));
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let error = mask.where_cond(&wide, &wide).await.unwrap_err();
+        assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::StorageBorrow));
+    }
+    let before = counts();
+    let error = wide.to_dtype(DType::U24).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<TensorError>(),
+        Some(&TensorError::UnsupportedCast {
+            from: DType::F32,
+            to: DType::U24
+        })
+    );
+    assert_eq!(counts(), before, "an invalid signature must not launch a copy");
+    let tracked = wide.with_grad()?;
+    let row = Tensor::from_slice(&[2f32, 3.], &[2])?;
+    // Neither a CPU round trip nor an upload to the destination is allowed
+    // when the provider declines a required packing entry for tracked work.
+    for (error, copy) in [
+        (tracked.mul(&row).await.unwrap_err(), "clumsy_copy_u32_strided64"),
+        (
+            mask.where_cond(&tracked, &row).await.unwrap_err(),
+            "clumsy_copy_u8_strided64",
+        ),
+    ] {
+        assert_eq!(
+            error.downcast_ref::<UnsupportedOperation>().map(|e| e.operation),
+            Some(copy),
+            "{error:#}"
+        );
+        assert_eq!(counts(), before);
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn wide_decimal_selection_only_falls_back_with_permission() -> Result<()> {
+    type Decimal = clumsy_compute::BigDecimal<3>;
+    let owner = device()?;
+    let mask = Tensor::from_slice_on(&[1u8; 128], &[2; 7], &owner).await?;
+    let yes = Tensor::from_slice_on(&[Decimal::ONE], &[], &owner).await?;
+    let no = Tensor::from_slice(&[Decimal::ZERO], &[])?;
+    let local = no.to_device(&owner).await?;
+    // One readable scalar, but one element more than a dense copy can hold.
+    let oversized = yes.broadcast_as(&[isize::MAX as usize / size_of::<Decimal>() + 1])?;
+    for enabled in [false, true] {
+        let _scope = auto_transfer_scope(enabled);
+        let before = counts();
+        let error = oversized.copy().await.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<TensorError>(),
+            Some(&TensorError::Layout(clumsy_tensor::LayoutError::ArithmeticOverflow))
+        );
+        assert_eq!(counts(), before);
+    }
+    {
+        let _deny = auto_transfer_scope(false);
+        let before = counts();
+        let error = mask.where_cond(&yes, &local).await.unwrap_err();
+        assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+        assert_eq!(counts(), before);
+    }
+    let _permit = auto_transfer_scope(true);
+    for other in [&local, &no] {
+        let output = mask.where_cond(&yes, other).await?;
+        assert!(output.device().same_device(&owner.as_ref()));
+        assert_eq!(
+            output.to_device(&Device::Cpu).await?.as_slice::<Decimal>()?,
+            [Decimal::ONE; 128]
+        );
+    }
+    let empty = Tensor::from_slice_on::<Decimal>(&[], &[0, 2, 2, 2, 2, 2, 2], &owner).await?;
+    let _deny = auto_transfer_scope(false);
+    let copy = empty.copy().await?;
+    assert!(copy.device().same_device(&empty.device()));
+    assert_eq!(copy.format(), empty.format());
+    assert_eq!(copy.layout(), empty.layout());
+    assert!(!copy.shares_storage(&empty));
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn declined_random_kernels_neither_allocate_nor_advance_the_generator() -> Result<()> {
+    let owner = device()?;
+    let rng = clumsy_tensor::Rng::new(81);
+    let input = Tensor::from_slice_on(&[1f32; 3], &[3], &owner).await?;
+    for enabled in [false, true] {
+        let _permit = auto_transfer_scope(enabled);
+        let before = counts();
+        for error in [
+            rng.uniform(&[3], DType::BF16, &owner, -1., 1.).await.unwrap_err(),
+            rng.normal(&[3], DType::F32, &owner, 1., 2.).await.unwrap_err(),
+            rng.dropout(&input, 0.5).await.unwrap_err(),
+            rng.dropout(&input.with_grad()?, 0.5).await.unwrap_err(),
+        ] {
+            assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
+        }
+        assert_eq!(rng.position(), 0);
+        assert_eq!(counts(), before);
+    }
+    let empty = rng.uniform(&[0, 3], DType::F32, &owner, -1., 1.).await?;
+    let (result, replay) = rng.dropout(empty.as_tensor(), 0.5).await?;
+    assert_eq!(result.shape(), [0, 3]);
+    assert!(result.device().same_device(&owner.as_ref()));
+    assert!(replay.is_empty());
+    assert_eq!(rng.position(), 0);
     Ok(())
 }
 
@@ -487,6 +709,19 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
     falls_back!("copy", |x, _rows, _weight| x.t()?.contiguous());
     falls_back!("cat", |x, _rows, _weight| Tensor::cat(&[x, x], 0));
     falls_back!("gather_rows", |x, _rows, _weight| x.gather_rows(&[1, 0]));
+    let before = counts();
+    for refusal in [
+        moved.sum(1).await.unwrap_err(),
+        moved.max(1).await.unwrap_err(),
+        moved.argmin(1).await.unwrap_err(),
+    ] {
+        assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
+    }
+    assert_eq!(
+        counts(),
+        before,
+        "a refused reduction must not upload axes or allocate output"
+    );
     falls_back!("sum", |x, _rows, _weight| x.sum(1));
     falls_back!("max", |x, _rows, _weight| x.max(1));
     falls_back!("argmax", |x, _rows, _weight| x.argmax(1));
@@ -496,6 +731,16 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
     falls_back!("cumsum", |x, _rows, _weight| x.cumsum(1));
     falls_back!("argmin", |x, _rows, _weight| x.argmin(1));
     falls_back!("clamp", |x, _rows, weight| x.clamp(weight, weight));
+    let before = counts();
+    let refusal = layer_norm(&moved, &moved_weight, &moved_weight, 1e-5)
+        .await
+        .unwrap_err();
+    assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
+    assert_eq!(
+        counts(),
+        before,
+        "refused LayerNorm must not allocate output or statistics"
+    );
     falls_back!("layer_norm", |x, _rows, weight| layer_norm(x, weight, weight, 1e-5));
     falls_back!("arg_sort", |x, _rows, _weight| x
         .arg_sort_last_dim(clumsy_tensor::Sort::default()));

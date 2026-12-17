@@ -724,12 +724,7 @@ impl Tensor {
     pub fn broadcast_as(&self, dims: &[usize]) -> Result<Self> {
         self.broadcast_with_shape(dims, &[], || crate::capture::ShapeRule::BroadcastLiteral)
     }
-    pub(crate) fn broadcast_with_shape(
-        &self,
-        dims: &[usize],
-        shape_inputs: &[&Tensor],
-        shape: impl FnOnce() -> crate::capture::ShapeRule,
-    ) -> Result<Self> {
+    pub(crate) fn broadcast_unrecorded(&self, dims: &[usize]) -> Result<Self> {
         if dims.len() < self.layout().rank() {
             return Err(TensorError::ShapeMismatch.into());
         }
@@ -744,7 +739,15 @@ impl Tensor {
             strides[axis] = if dim == 1 { 0 } else { self.layout().stride(source) };
         }
         let layout = DynLayout::strided(dims, &strides).map_err(TensorError::from)?;
-        let output = self.view_unrecorded(layout, self.start_offset())?;
+        self.view_unrecorded(layout, self.start_offset())
+    }
+    pub(crate) fn broadcast_with_shape(
+        &self,
+        dims: &[usize],
+        shape_inputs: &[&Tensor],
+        shape: impl FnOnce() -> crate::capture::ShapeRule,
+    ) -> Result<Self> {
+        let output = self.broadcast_unrecorded(dims)?;
         let output = if crate::autograd::recording() && self.requires_grad() {
             crate::autograd::builtin::shape(output, self, crate::autograd::builtin::Shape::Broadcast)?
         } else {

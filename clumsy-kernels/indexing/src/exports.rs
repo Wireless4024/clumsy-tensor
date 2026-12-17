@@ -12,23 +12,23 @@ use clumsy_compute::TypedKernel;
 
 macro_rules! values {
     ($id:ident:$I:ty;$($tag:ident:$T:ty $(=> $atomic:expr)?),+) => {$(paste::paste! {
-        #[clumsy_compute::kernel(launch=operations::read_plan)]
+        #[clumsy_compute::kernel(launch=operations::read_plan, admit=operations::admit_read)]
         /// # Safety
         /// operations::map's extent, metadata and disjoint output contract.
         pub unsafe fn [<clumsy_index_select_ $id _ $tag>](args:IndexArgs<$I,$T>) {operations::map(&args,IndexOp::IndexSelect);}
-        #[clumsy_compute::kernel(launch=operations::read_plan)]
+        #[clumsy_compute::kernel(launch=operations::read_plan, admit=operations::admit_read)]
         /// # Safety
         /// operations::map's extent, metadata and disjoint output contract.
         pub unsafe fn [<clumsy_gather_ $id _ $tag>](args:IndexArgs<$I,$T>) {operations::map(&args,IndexOp::Gather);}
-        #[clumsy_compute::kernel(launch=operations::scatter_plan)]
+        #[clumsy_compute::kernel(launch=operations::scatter_plan, admit=operations::admit_update)]
         /// # Safety
         /// operations::map's extent, metadata and disjoint output contract.
         pub unsafe fn [<clumsy_scatter_ $id _ $tag>](args:IndexArgs<$I,$T>) {operations::map(&args,IndexOp::Scatter);}
-        #[clumsy_compute::kernel(launch=operations::additive_plan)]
+        #[clumsy_compute::kernel(launch=operations::additive_plan, admit=operations::admit_update)]
         /// # Safety
         /// operations::map's extent, metadata and disjoint output contract.
         pub unsafe fn [<clumsy_scatter_add_ $id _ $tag>](args:IndexArgs<$I,$T>) {operations::map(&args,IndexOp::ScatterAdd);}
-        #[clumsy_compute::kernel(launch=operations::index_add_plan)]
+        #[clumsy_compute::kernel(launch=operations::index_add_plan, admit=operations::admit_update)]
         /// # Safety
         /// operations::map's extent, metadata and disjoint output contract.
         pub unsafe fn [<clumsy_index_add_ $id _ $tag>](args:IndexArgs<$I,$T>) {operations::map(&args,IndexOp::IndexAdd);}
@@ -52,7 +52,7 @@ macro_rules! atomic_values {($id:ident:$I:ty;$($tag:ident:$T:ty),+) => {$(paste:
     pub unsafe fn [<clumsy_scatter_add_atomic_ $id _ $tag>](args:IndexArgs<$I,$T>) {operations::atomic_scatter_add(&args);}
 })+};}
 macro_rules! indices {($($tag:ident:$I:ty),+) => {$(paste::paste! {
-    #[clumsy_compute::kernel(launch=operations::validate_plan, shader_workgroup=[32,1,1])]
+    #[clumsy_compute::kernel(launch=operations::validate_plan, admit=operations::admit_validate, shader_workgroup=[32,1,1])]
     /// # Safety
     /// operations::validate's index metadata and per-chunk output contract.
     pub unsafe fn [<clumsy_validate_indices_ $tag>](args:ValidateArgs<$I>) {operations::validate(&args);}

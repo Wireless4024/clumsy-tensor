@@ -237,8 +237,7 @@ pub(crate) struct Device {
     pub passthrough: bool,
     /// What a passthrough module may declare on this device.
     pub grants: Grants,
-    /// What this device compiled, by shader table, so a module compiles once
-    /// however many launches load it.
+    /// One extracted archive and lazy pipeline table per shader table.
     modules: RefCell<Vec<(&'static Shaders, Loaded)>>,
     /// Whether this device runs whole logical subgroups in invocation order, for each
     /// workgroup size [`crate::subgroup_order::ordered`] has checked.
@@ -352,6 +351,20 @@ pub(crate) struct Buffer {
     pub raw: wgpu::Buffer,
     pub spec: BufferSpec,
     pub padded: u64,
+}
+
+/// Every storage buffer is bound as a whole, including its private word padding.
+pub(crate) fn storage_size(bytes: usize, limits: &wgpu::Limits) -> Result<u64> {
+    let padded = u64::try_from(bytes)?
+        .checked_add(3)
+        .context("WGPU allocation size overflows")?
+        & !3;
+    let padded = padded.max(4);
+    ensure!(
+        padded <= limits.max_buffer_size && padded <= limits.max_storage_buffer_binding_size,
+        "WGPU allocation exceeds storage-buffer limits"
+    );
+    Ok(padded)
 }
 
 impl Device {
@@ -506,10 +519,7 @@ impl Device {
         let internal = internal.pop();
         let allocation = allocation.pop();
         let errors = [validation.await, internal.await, allocation.await];
-        if let Some(error) = errors.into_iter().flatten().next() {
-            return Err(error.into());
-        }
-        self.check_error()?;
+        check_scopes(self.check_error(), errors)?;
         Ok(value)
     }
 
@@ -519,15 +529,7 @@ impl Device {
             spec.alignment() <= limits.min_storage_buffer_offset_alignment as usize,
             "WGPU allocation alignment exceeds the portable storage-buffer guarantee"
         );
-        let padded = u64::try_from(spec.bytes())?
-            .checked_add(3)
-            .context("WGPU allocation size overflows")?
-            & !3;
-        let padded = padded.max(4);
-        ensure!(
-            padded <= limits.max_buffer_size && padded <= limits.max_storage_buffer_binding_size,
-            "WGPU allocation exceeds storage-buffer limits"
-        );
+        let padded = storage_size(spec.bytes(), &limits)?;
         let raw = self
             .checked(|| {
                 self.raw.create_buffer(&wgpu::BufferDescriptor {
@@ -543,23 +545,14 @@ impl Device {
         Ok(Buffer { raw, spec, padded })
     }
 
-    /// The module this device compiled from `shaders`, if it has.
-    pub(crate) fn loaded(&self, shaders: &'static Shaders) -> Option<Loaded> {
-        self.modules
-            .borrow()
-            .iter()
-            .find(|(known, _)| core::ptr::eq(*known, shaders))
-            .map(|(_, loaded)| loaded.clone())
-    }
-
-    /// Keep `loaded` as the compiled form of `shaders`, unless the device
-    /// already holds one, and return the one it holds.
-    pub(crate) fn retain(&self, shaders: &'static Shaders, loaded: Loaded) -> Loaded {
-        if let Some(first) = self.loaded(shaders) {
-            return first;
+    pub(crate) fn module(&self, name: &'static str, shaders: &'static Shaders) -> Result<Loaded> {
+        let mut modules = self.modules.borrow_mut();
+        if let Some((_, loaded)) = modules.iter().find(|(known, _)| core::ptr::eq(*known, shaders)) {
+            return Ok(loaded.clone());
         }
-        self.modules.borrow_mut().push((shaders, loaded.clone()));
-        loaded
+        let loaded = Loaded::extract(self.passthrough, name, shaders)?;
+        modules.push((shaders, loaded.clone()));
+        Ok(loaded)
     }
 
     /// What the subgroup order check found for a workgroup of this size, if it ran.
@@ -592,6 +585,19 @@ impl Device {
         )
         .await?;
         Ok(self.copy.get_or_init(|| Rc::new(pipeline)).clone())
+    }
+}
+
+/// An unhealthy device or a bad descriptor wins over a simultaneous OOM.
+/// Only the scoped WGPU shortage preserves a usable execution owner.
+fn check_scopes(health: Result<()>, errors: [Option<wgpu::Error>; 3]) -> Result<()> {
+    health?;
+    match errors.into_iter().flatten().next() {
+        Some(error @ wgpu::Error::OutOfMemory { .. }) => {
+            Err(error).context(clumsy_kernels::backend::AllocationPressure { backend: crate::KEY })
+        }
+        Some(error) => Err(error.into()),
+        None => Ok(()),
     }
 }
 
@@ -633,6 +639,34 @@ mod tests {
     const ORDER_CHECK_OPERATIONS: u32 = 0b1_1001;
     /// The `SignedZeroInfNanPreserve` execution mode for 32-bit floats.
     const NAN_PRESERVED_F32: [u32; 2] = [4461, 32];
+
+    #[test]
+    fn only_isolated_scoped_oom_is_recoverable() {
+        use clumsy_kernels::backend::AllocationPressure;
+        let oom = || {
+            Some(wgpu::Error::OutOfMemory {
+                source: "allocation".into(),
+            })
+        };
+        let error = check_scopes(Ok(()), [None, None, oom()]).unwrap_err();
+        assert_eq!(error.downcast_ref::<AllocationPressure>().unwrap().backend, KEY);
+        assert!(error.is::<wgpu::Error>());
+        let invalid = wgpu::Error::Validation {
+            source: "validation".into(),
+            description: "out of memory".into(),
+        };
+        let internal = wgpu::Error::Internal {
+            source: "internal".into(),
+            description: "out of memory".into(),
+        };
+        for result in [
+            check_scopes(Ok(()), [Some(invalid), None, oom()]),
+            check_scopes(Ok(()), [None, Some(internal), oom()]),
+            check_scopes(Err(anyhow::anyhow!("device lost")), [None, None, oom()]),
+        ] {
+            assert!(!result.unwrap_err().is::<AllocationPressure>());
+        }
+    }
 
     #[test]
     fn workgroup_storage_follows_the_adapter() {
@@ -681,7 +715,7 @@ mod tests {
         }
     }
 
-    /// This device's compiled form of a registered module.
+    /// This device's loaded form of a registered module.
     async fn load(device: &Rc<Device>, descriptor: &Module) -> Result<Loaded> {
         catalogue::with_variant(descriptor, KEY, |_, variant| {
             let variant = variant.ok_or_else(|| crate::artifact::missing(descriptor.name()))?;
@@ -881,7 +915,7 @@ mod tests {
         })
     }
 
-    /// Open a device with `arguments`, compile `module` on it and return the
+    /// Open a device with `arguments`, compile the named entries and return the
     /// record each named witness runs, with what the device grants. Other
     /// source-discovered entries may require unsupported geometry or features.
     fn compiled(
@@ -906,8 +940,7 @@ mod tests {
                     .iter()
                     .find(|entry| entry.name == *name)
                     .with_context(|| format!("record witness {name} is not published"))?;
-                // The record `Loaded::load` compiled, on a driver that took it.
-                loaded.entry(entry.name)?;
+                loaded.entry(&device, entry.name).await?;
                 let record = crate::artifact::selected(&device, entry)
                     .await?
                     .map_err(anyhow::Error::msg)?;
@@ -1089,29 +1122,28 @@ mod tests {
             ] {
                 // The entry table answers before the module loads, as loading then does.
                 anyhow::ensure!(
-                    crate::artifact::offers(&device, &module, entry)?
-                        && !crate::artifact::offers(&device, &module, "clumsy_no_such_entry")?,
+                    crate::artifact::published(&device, &module, entry)?.is_some()
+                        && crate::artifact::published(&device, &module, "clumsy_no_such_entry")?.is_none(),
                     "the entry table of {} disagrees with its loaded entries",
                     module.name()
                 );
-                // Loading compiles admitted entries; unexpected driver refusal
-                // remains an error, while capability/geometry refusals are per entry.
-                let pipeline = load(&device, &module).await?.entry(entry)?;
+                let pipeline = load(&device, &module).await?.entry(&device, entry).await?;
                 // A second load shares what the first compiled.
+                let loaded = load(&device, &module).await?;
                 anyhow::ensure!(
-                    Rc::ptr_eq(&pipeline, &load(&device, &module).await?.entry(entry)?),
-                    "module {} compiled twice on one device",
+                    Rc::ptr_eq(&pipeline, &loaded.entry(&device, entry).await?),
+                    "entry {entry} of {} compiled twice on one device",
                     module.name()
                 );
                 // A name the module lacks declines the launch.
-                let missing = load(&device, &module).await?.entry("clumsy_no_such_entry").err();
+                let missing = loaded.entry(&device, "clumsy_no_such_entry").await.err();
                 anyhow::ensure!(
                     missing.is_some_and(|error| error.is::<clumsy_kernels::backend::UnsupportedOperation>()),
                     "a missing entry of {} is not a capability refusal",
                     module.name()
                 );
                 eprintln!(
-                    "WGPU_MODULE_COMPILED {} passthrough={}",
+                    "WGPU_ENTRY_COMPILED {}::{entry} passthrough={}",
                     module.name(),
                     device.passthrough
                 );

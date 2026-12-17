@@ -1,0 +1,195 @@
+//! Streaming attention for targets without a BF16 matrix engine. One workgroup
+//! owns a query head. A block of scores, its online normalization and the output
+//! row fit in fixed workgroup storage, independently of the history length.
+use clumsy_compute::{
+    BF16,
+    FusedMulAdd,
+    execution,
+    math::exp2_f32_approx as exp2,
+    memory::{
+        Global,
+        Memory,
+        ReadWrite,
+    },
+    workgroup::{
+        WorkItemDomain,
+        shared_barrier,
+    },
+};
+
+#[repr(C)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
+pub struct StreamArgs {
+    pub query: Global<BF16>,
+    pub key: Global<BF16>,
+    pub value: Global<BF16>,
+    pub tables: Global<u32>,
+    pub queries: Global<u32>,
+    pub output: Global<BF16, ReadWrite>,
+    pub strides: [[u64; 3]; 3],
+    pub tokens: u32,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub dim: u32,
+    /// Zero selects dense K/V; otherwise use the per-query page table.
+    pub block_size: u32,
+    pub max_len: u32,
+    pub window: u32,
+    pub causal: u32,
+    pub ascending: u32,
+    pub columns: u32,
+    pub scale: f32,
+}
+
+const WIDTH: u32 = 64;
+const OUTPUT: usize = 128;
+const FACTOR: usize = OUTPUT + 512;
+const MASS: usize = FACTOR + 1;
+
+#[clumsy_compute::kernel(plan)]
+fn admit(args: &StreamArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    use clumsy_compute::launch::LaunchError;
+    if !(1..=512).contains(&args.dim)
+        || args.heads == 0
+        || args.kv_heads == 0
+        || !args.heads.is_multiple_of(args.kv_heads)
+        || args.max_len == 0
+        || !matches!(args.columns, 16 | 32 | 64 | 128)
+    {
+        return Err(LaunchError::InvalidWork("invalid streaming attention dimensions"));
+    }
+    let rows = u64::from(args.tokens) * u64::from(args.heads);
+    if rows > i32::MAX as u64 / 2 / u64::from(args.dim) {
+        return Err(LaunchError::ArithmeticOverflow);
+    }
+    Ok(rows * u64::from(WIDTH))
+}
+
+#[inline(always)]
+fn offset(strides: [u64; 3], token: usize, head: usize, channel: usize) -> usize {
+    token * strides[0] as usize + head * strides[1] as usize + channel * strides[2] as usize
+}
+
+/// # Safety
+/// The validated packet covers readable Q/K/V and `[table, position]` per query.
+/// Each visible position has a valid initialized slot. Causal positions are below
+/// `max_len`. Output covers all query elements, exclusively and disjointly.
+/// Launch a one-dimensional grid of complete workgroups.
+#[clumsy_compute::kernel(admit=admit, shader_workgroup=[WIDTH,1,1])]
+pub unsafe fn clumsy_attention_stream_bf16(args: StreamArgs) {
+    let scale = args.scale * core::f32::consts::LOG2_E;
+    let dim = args.dim as usize;
+    let heads = args.heads as usize;
+    let columns = args.columns as usize;
+    if heads == 0 || args.kv_heads == 0 || columns == 0 {
+        return;
+    }
+    let Some(group) = core::num::NonZeroUsize::new(heads / args.kv_heads as usize) else {
+        return;
+    };
+    clumsy_compute::with_workgroup_scratch!(|scratch: [f32; MASS + 1]| {
+        let mut row = execution::workgroup_id_x() as usize;
+        while row < args.tokens as usize * heads {
+            let token = row / heads;
+            let head = row % heads;
+            let kv_head = head / group;
+            let table = args.queries.get(token * 2) as usize;
+            let end = if args.causal != 0 {
+                args.queries.get(token * 2 + 1) + 1
+            } else {
+                args.max_len
+            } as usize;
+            let start = if args.window == 0 {
+                0
+            } else {
+                end.saturating_sub(args.window as usize)
+            };
+            let slot = #[inline(always)]
+            |position: usize| {
+                if let Some(size) = core::num::NonZeroUsize::new(args.block_size as usize) {
+                    args.tables.get(table + position / size) as usize * size.get() + position % size
+                } else {
+                    position
+                }
+            };
+            let first = start / columns;
+            let last = (end - 1) / columns;
+            let mut maximum = f32::NEG_INFINITY;
+            let mut low = 0f32;
+            let mut high = 0f32;
+            for step in 0..=last - first {
+                let block = if args.ascending != 0 { first + step } else { last - step };
+                let begin = block * columns;
+                let from = start.saturating_sub(begin);
+                let to = columns.min(end - begin);
+                WorkItemDomain::Virtual(args.columns).for_each_item(|i| {
+                    let i = i as usize;
+                    let mut score = f32::NEG_INFINITY;
+                    if i >= from && i < to {
+                        let k = slot(begin + i);
+                        score = 0.;
+                        for d in 0..dim {
+                            let q = args.query.get(offset(args.strides[0], token, head, d));
+                            let key = args.key.get(offset(args.strides[1], k, kv_head, d));
+                            score = FusedMulAdd::mul_add(q.to_f32(), key.to_f32(), score);
+                        }
+                    }
+                    scratch.set(i, score);
+                });
+                shared_barrier();
+                // Keep the two eight-column halves of each 16-column fragment
+                // separate until normalization, as in the portable matrix engine.
+                WorkItemDomain::Prefix(1).for_each_item(|_| {
+                    let old = maximum;
+                    for i in 0..columns {
+                        maximum = maximum.max(scratch.get(i));
+                    }
+                    let current = if maximum == f32::NEG_INFINITY { 0. } else { maximum };
+                    let factor = if step == 0 { 1. } else { exp2((old - current) * scale) };
+                    scratch.set(FACTOR, factor);
+                    for i in 0..columns {
+                        let p = exp2(scratch.get(i) * scale - current * scale);
+                        if i % 16 < 8 {
+                            low = if i == 0 {
+                                FusedMulAdd::mul_add(low, factor, p)
+                            } else {
+                                low + p
+                            };
+                        } else {
+                            high = if i == 8 {
+                                FusedMulAdd::mul_add(high, factor, p)
+                            } else {
+                                high + p
+                            };
+                        }
+                        scratch.set(i, BF16::from_f32(p).to_f32());
+                    }
+                    scratch.set(MASS, low + high);
+                });
+                shared_barrier();
+                WorkItemDomain::Virtual(args.dim).for_each_item(|d| {
+                    let d = d as usize;
+                    let mut sum = if step == 0 {
+                        0.
+                    } else {
+                        scratch.get(OUTPUT + d) * scratch.get(FACTOR)
+                    };
+                    for i in from..to {
+                        let value = args.value.get(offset(args.strides[2], slot(begin + i), kv_head, d));
+                        sum = FusedMulAdd::mul_add(scratch.get(i), value.to_f32(), sum);
+                    }
+                    if step == last - first {
+                        let mass = scratch.get(MASS);
+                        let inverse = if mass == 0. || mass.is_nan() { 1. } else { 1. / mass };
+                        args.output.set(row * dim + d, BF16::from_f32(sum * inverse));
+                    } else {
+                        scratch.set(OUTPUT + d, sum);
+                    }
+                });
+                // Finish consuming the probabilities before the next score tile.
+                shared_barrier();
+            }
+            row += execution::num_workgroups_x() as usize;
+        }
+    });
+}

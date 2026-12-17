@@ -67,9 +67,10 @@ Packed imports currently require little-endian CPU/CUDA/HIP owners.
 
 The cache reserves, loads, accounts for, and evicts physical blocks. Loading one
 member also loads the other members of its block. Full allocation capacity counts
-toward the device budget. Host retention and uploads use only the populated extent,
-including necessary inter-member alignment; an unused tail is zeroed on the device,
-not allocated in a host buffer or transferred.
+toward the device budget. Host retention and native uploads use only the populated
+extent, including necessary inter-member alignment. Native imports zero the unused
+tail on the device. Dynamic provider staging instead accounts for the full block
+in [resource preflight](resource-preflight.md#host-and-loading-policy).
 Resolution checks these physical footprints before reading payload. Use
 `Placement::report().blocks` to inspect capacities, `payload_bytes` and canonical member offsets.
 An escaped leaf keeps its whole block unavailable for reuse. After all views are

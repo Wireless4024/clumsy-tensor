@@ -11,7 +11,10 @@ use crate::row_execution::{
     each_row,
 };
 #[cfg(clumsy_host)]
-use clumsy_compute::launch::LaunchContext;
+use clumsy_compute::launch::{
+    LaunchContext,
+    LaunchError,
+};
 use clumsy_compute::{
     Contiguous,
     FloatConstants,
@@ -26,7 +29,19 @@ use core::ops::Add;
 
 #[clumsy_compute::kernel(plan)]
 pub fn plan<T>(args: &ReduceArgs<T>, _: &(), context: &LaunchContext<'_>) -> clumsy_compute::launch::PlanResult {
+    admit(args)?;
     row_execution::plan(args.len, context)
+}
+
+/// One logical subgroup per output on a shader. The grid can be capped:
+/// `each_row` strides over the remaining outputs. The caller still owns the
+/// contents and bounds of the axes table, which admission cannot dereference.
+#[clumsy_compute::kernel(plan)]
+pub(crate) fn admit<T>(args: &ReduceArgs<T>) -> Result<u64, LaunchError> {
+    if args.kept_rank > args.rank {
+        return Err(LaunchError::InvalidWork("retained rank exceeds reduction rank"));
+    }
+    args.len.checked_mul(32).ok_or(LaunchError::ArithmeticOverflow)
 }
 
 /// # Safety

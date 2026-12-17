@@ -122,9 +122,10 @@ compatible siblings remain loadable.
 An `Operation::Kernel` carries the module's descriptor, the packet, the
 resource behind each view in field order and the entry's logical work. The
 provider answers `supports` from that module's embedded entry table, without
-extracting or compiling a shader; an entry the table holds in no form the
-device runs is declined with the reason when the launch is prepared. Tensor
-builds the operation from the binding
+extracting or compiling a shader. Ordinary launches report incompatible entries
+at preparation. `KernelPacket::requirement` also checks device grants, the
+packet and the fresh output size before a caller commits to a later pass.
+Tensor builds the operation from the binding
 callback of an ordinary `Kernel` call, the same callback a native device uses.
 A direct SDK caller encodes a packet whose view handles hold byte offsets:
 

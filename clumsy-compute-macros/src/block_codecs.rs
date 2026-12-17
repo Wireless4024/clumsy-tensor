@@ -65,8 +65,9 @@ pub(crate) fn expand(input: ParseStream<'_>) -> syn::Result<TokenStream> {
             if direct.value {
                 let encode = format_ident!("clumsy_quantize_{stem}_{suffix}");
                 if !custom.iter().any(|entry| entry == &encode) {
+                    let admission = (family == "Fp8").then(|| quote!(, admit = #codec::encode_jobs));
                     entries.extend(quote! {
-                        #[#compute::kernel(launch = #codec::encode_plan #exclusion)]
+                        #[#compute::kernel(launch = #codec::encode_plan #admission #exclusion)]
                         /// # Safety
                         /// The packet must satisfy `clumsy_compute::encoding::codec::encode`.
                         pub unsafe fn #encode(args: #codec::EncodeArgs<#ty, #block>) { unsafe { #codec::encode(&args) } }
