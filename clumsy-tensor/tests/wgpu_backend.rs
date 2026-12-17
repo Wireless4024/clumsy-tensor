@@ -3174,21 +3174,22 @@ async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() ->
     let y = view.matmul(&fixed).await?;
     let grads = y.backward().await?;
     assert_eq!(f32_values(grads.get(&view)?.unwrap()).await?, [2.; 32]);
-    // Reversing the five equal batch axes preserves shape but prevents
-    // folding. Neither an actual adjoint nor a tangent may take a CPU detour.
+    // Reversing the five equal batch axes prevents folding until the
+    // cotangent or direction is packed. Keep implicit transfers disabled.
     let reversed = y.detach().permute([4, 3, 2, 1, 0, 5, 6])?;
     let configured = view.matmul_with(&fixed, policy).await?;
-    let right = fixed.matmul(&y.detach().with_grad()?).await?;
-    let _permit = clumsy_tensor::transfer::auto_transfer_scope(true);
-    for error in [
-        y.backward_with(&reversed).await.unwrap_err(),
-        configured.backward_with(&reversed).await.unwrap_err(),
-        right.backward_with(&reversed).await.unwrap_err(),
-        jvp(&[&y], &[&view], &[&reversed], Reject).await.unwrap_err(),
-        view.matmul(&scale).await.unwrap_err(),
-    ] {
-        assert!(error.is::<UnsupportedOperation>(), "{error:#}");
+    let right_input = y.detach().with_grad()?;
+    let right = fixed.matmul(&right_input).await?;
+    for (product, input) in [(&y, &view), (&configured, &view), (&right, &right_input)] {
+        let grads = product.backward_with(&reversed).await?;
+        assert_eq!(f32_values(grads.get(input)?.unwrap()).await?, [4.; 32]);
     }
+    let tangent = jvp(&[&y], &[&view], &[&reversed], Reject).await?;
+    assert_eq!(f32_values(&tangent[0]).await?, [4.; 32]);
+    // The prospective weight adjoint must still fit before recording.
+    let _permit = clumsy_tensor::transfer::auto_transfer_scope(true);
+    let error = view.matmul(&scale).await.unwrap_err();
+    assert!(error.is::<UnsupportedOperation>(), "{error:#}");
 
     // A scalar view costs one word. Its dense zero-batch adjoint would
     // need 2^31 bytes, or even 2^32 elements. Don't allocate either one.
@@ -3469,20 +3470,28 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
     let product = host_a.to_device(&owner).await?.matmul(&weight).await?;
     assert_eq!(product.layout().dims().collect::<Vec<_>>(), [2, 40, 131]);
     assert_eq!(bits(&product).await?, bits(&expected).await?, "linear layer");
-    // The packet holds four batch axes, so five that neither drop nor merge
-    // have no launch. Backward is a separate admission decision.
-    let stepped = Tensor::from_slice_on(&vec![value(4); 136_420], &[136_420], &owner)
-        .await?
-        .view(
-            DynLayout::strided(&[2, 2, 2, 2, 2, 4, 5], &[102_400, 25_600, 6_400, 1_600, 400, 5, 1])?,
-            0,
-        )?;
+    // Five non-coalescing strides become one packed stack of rows.
+    let stepped = filled(&[136_420], 3)?.to_device(&owner).await?.view(
+        DynLayout::strided(&[2, 2, 2, 2, 2, 4, 5], &[102_400, 25_600, 6_400, 1_600, 400, 5, 1])?,
+        0,
+    )?;
     let weights = Tensor::from_slice_on(&[value(5); 30], &[5, 6], &owner).await?;
+    let product = stepped.matmul(&weights).await?;
+    let expected = stepped
+        .to_device(&Device::Cpu)
+        .await?
+        .matmul(&weights.to_device(&Device::Cpu).await?)
+        .await?;
+    assert!(product.device().same_device(&owner.as_ref()));
+    assert_eq!(bits(&product).await?, bits(&expected).await?);
+    // Packing does not expand alternating broadcasts.
+    let left = filled(&[1, 2, 1, 2, 1, 4, 5], 3)?.to_device(&owner).await?;
+    let right = filled(&[2, 1, 2, 1, 2, 5, 6], 5)?.to_device(&owner).await?;
     let tracked = Tensor::from_slice_on(&[value(3); 9], &[3, 3], &owner)
         .await?
         .with_grad_dtype(DType::F64)?;
     for error in [
-        stepped.matmul(&weights).await.unwrap_err(),
+        left.matmul(&right).await.unwrap_err(),
         tracked.matmul(&some).await.unwrap_err(),
     ] {
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
@@ -3491,12 +3500,12 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
     // no launch and the result lands on the device. A tracked input keeps
     // its refusal.
     let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
-    let expected = stepped
+    let expected = left
         .to_device(&Device::Cpu)
         .await?
-        .matmul(&weights.to_device(&Device::Cpu).await?)
+        .matmul(&right.to_device(&Device::Cpu).await?)
         .await?;
-    let product = stepped.matmul(&weights).await?;
+    let product = left.matmul(&right).await?;
     assert!(product.device().same_device(&owner.as_ref()));
     assert_eq!(
         bits(&product).await?,

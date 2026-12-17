@@ -769,16 +769,45 @@ fn family_matmul(
     rhs: &Tensor,
     prepared: &PreparedMatmul,
     policy: Gemm,
-) -> Result<FamilyMatmul> {
+) -> Result<(FamilyMatmul, Option<PreparedMatmul>)> {
     if lhs.is_quantized() || rhs.is_quantized() || lhs.dtype() != rhs.dtype() {
         return Err(unsupported(device, NO_FAMILY_MATMUL));
     }
     let tracked = crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad());
-    let route = inline_matmul(device, lhs.dtype(), prepared, policy, tracked)?;
+    // A stepped batch can have too many independent strides for the packet.
+    // Pack the original views, not their broadcast expansion. Alternating
+    // broadcasts that still do not fit have no such route.
+    let packed = if prepared
+        .bind_inline::<u8>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())
+        .is_none()
+        && (!lhs.layout().is_contiguous() || !rhs.layout().is_contiguous())
+    {
+        let layout = |value: &Tensor| {
+            if value.layout().is_contiguous() {
+                Ok(value.layout().clone())
+            } else {
+                DynLayout::contiguous(value.layout())
+            }
+        };
+        Some(PreparedMatmul::new(&layout(lhs)?, &layout(rhs)?)?)
+    } else {
+        None
+    };
+    let route = inline_matmul(
+        device,
+        lhs.dtype(),
+        packed.as_ref().unwrap_or(prepared),
+        policy,
+        tracked,
+    )?;
+    if packed.is_some() {
+        crate::data::packing_offered(device, lhs)?;
+        crate::data::packing_offered(device, rhs)?;
+    }
     if tracked {
         crate::nn::matmul_gradients_offered(device, lhs, rhs, prepared.output_layout())?;
     }
-    Ok(route)
+    Ok((route, packed))
 }
 
 /// The refusal of a product that neither the provider nor the family entry
@@ -983,7 +1012,16 @@ pub(crate) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul
     if let crate::DeviceRef::Dynamic(device) = lhs.device()
         && !provider_multiplies(device, lhs, rhs, prepared, policy)?
     {
-        return match family_matmul(device, lhs, rhs, prepared, policy)? {
+        let (route, packed) = family_matmul(device, lhs, rhs, prepared, policy)?;
+        let operands;
+        let (lhs, rhs, prepared) = if let Some(ref dense) = packed {
+            let _leases = [lhs.storage().read()?, rhs.storage().read()?];
+            operands = [crate::data::packed(lhs).await?, crate::data::packed(rhs).await?];
+            (&operands[0], &operands[1], dense)
+        } else {
+            (lhs, rhs, prepared)
+        };
+        return match route {
             FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
             FamilyMatmul::BF16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
             FamilyMatmul::F16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,

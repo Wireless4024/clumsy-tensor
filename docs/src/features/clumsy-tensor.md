@@ -523,6 +523,9 @@ and labels U8, U16, U24, U32 or I64. The label type's maximum value means
 | `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML or scaled FP8 decoded to F32, BF16 or F16 |
 | `solve_lower_unit` | F32 | Yes | Yes | Yes | No |
 
+WGPU accepts four batch axes after simplification. Dense operands whose
+strides prevent merging can pack on the device without expanding broadcasts.
+Alternating broadcasts that still need more than four axes are unsupported.
 WGPU records dense products when the required casts, transposed
 products and batch reductions fit the device. Gradients default to F32.
 An explicit BF16 gradient rounds **after** the F32 product and batch reduction.
