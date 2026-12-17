@@ -165,7 +165,7 @@ for products and retained graphs.
 ## Run and locate a small example
 
 ```sh
-CLUMSY_DEVICE=cpu cargo run --release --locked -j 2 -p clumsy-tensor \
+CLUMSY_DEVICE=cpu cargo run --locked -j 2 -p clumsy-tensor \
   --no-default-features --example device
 ```
 

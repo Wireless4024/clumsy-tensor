@@ -99,7 +99,7 @@ with `cuda,clumsy-gpu-driver/profiling`, without opening a CUDA context.
 Run the focused native range integration tests with:
 
 ```sh
-cargo test --locked -p clumsy-tensor --release --features cuda,clumsy-gpu-driver/profiling \
+cargo test --locked -p clumsy-tensor --features cuda,clumsy-gpu-driver/profiling \
     --test profiling_cpu --test profiling -- --include-ignored
 ```
 

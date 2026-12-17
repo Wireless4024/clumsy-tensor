@@ -75,7 +75,7 @@ For a focused CPU setting/behavior check:
 
 ```sh
 CLUMSY_CONFIG_SET='clumsy.gemm.mode=Alu' \
-  cargo test --release --locked -j 2 -p clumsy-tensor \
+  cargo test --locked -j 2 -p clumsy-tensor \
   --no-default-features --test gemm_policy -- --nocapture
 ```
 

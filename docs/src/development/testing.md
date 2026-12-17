@@ -394,25 +394,25 @@ across intermediates that the recorded graph materializes, changing overflow,
 underflow or nonfinite results. For focused CPU checks of both policies:
 
 ```sh
-cargo test --locked --release -p clumsy-tensor --no-default-features \
+cargo test --locked -p clumsy-tensor --no-default-features \
   --test higher_order_smooth --test higher_order_unary
-cargo test --locked --release -p clumsy-tensor --no-default-features \
+cargo test --locked -p clumsy-tensor --no-default-features \
   --features clumsy-compute/strict-math \
   --test higher_order_smooth --test higher_order_unary
 ```
 
 ## Native qualification
 
-Use release builds and one backend at a time. Match the target to the attached
+Use Cargo's default profile and one backend at a time; a run on a card is a correctness check, not release qualification. Match the target to the attached
 [CUDA](../backends/cuda.md) or [HIP](../backends/hip.md) device and ensure the
 runner loads the matching kernel images. For example, run the Tensor and NN
 checks that exercise configured activations and model execution on CUDA:
 
 ```sh
-CLUMSY_DEVICE='cuda(0)' cargo test --locked --release -p clumsy-tensor \
+CLUMSY_DEVICE='cuda(0)' cargo test --locked -p clumsy-tensor \
   --features cuda --test activation_unswitch \
   -- --ignored --exact cuda_configured_activations_and_views --test-threads=1
-CLUMSY_DEVICE='cuda(0)' cargo test --locked --release -p clumsy-nn \
+CLUMSY_DEVICE='cuda(0)' cargo test --locked -p clumsy-nn \
   --features cuda --test cuda -- --ignored --test-threads=1
 ```
 
@@ -434,9 +434,9 @@ loads code objects published by `cargo xtask amdgpu --gfx <gfx> --all-families`;
 run that before building the HIP test. Decimal Tensor kernels are host-only.
 
 ```sh
-cargo test --locked --release -p clumsy-kernels --features cuda \
+cargo test --locked -p clumsy-kernels --features cuda \
   --test families -- --ignored --test-threads=1
-cargo test --locked --release -p clumsy-kernels --features hip \
+cargo test --locked -p clumsy-kernels --features hip \
   --test families -- --ignored --test-threads=1
 ```
 

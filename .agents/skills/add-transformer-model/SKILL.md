@@ -176,7 +176,7 @@ Use [auto tests](../../../clumsy-transformer/tests/auto.rs),
 architecture's own numerical tests. A current small reference check is:
 
 ```sh
-cargo test --locked --release -p clumsy-transformer --no-default-features \
+cargo test --locked -p clumsy-transformer --no-default-features \
   --test auto --test smollm3
 ```
 
