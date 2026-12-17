@@ -177,7 +177,7 @@ report; an accepted CPU policy check is not a measurement of free host RAM.
 | --- | --- | --- |
 | `host_bytes` | `null` | Cap on declared live CPU and host backing |
 | `pinned_bytes` | `null` | Additional cap on the registered subset of host backing |
-| `device_headroom_bytes` | `0` | Additional raw capacity required on each used native device |
+| `device_headroom_bytes` | `0` | Additional raw capacity required in each used device memory domain |
 
 Zero host/pinned caps prohibit those declared allocations; they do not mean
 unlimited. Pinned bytes count toward the host total once, then against the pinned
@@ -185,10 +185,12 @@ sub-limit. Extent arithmetic is checked even when availability is unmeasured.
 
 The placement loading component covers configured slot capacity or ordinary
 source/upload staging, plus the selected retained-host cache ceiling. Ordinary
-staging uses populated block extents, excluding unused fixed-capacity tails.
-Ordinary native uploads use a pageable driver copy, so they add to host backing
-without consuming the pinned sub-limit. Configured loaders with retained pageable
-sources also include that copy in addition to their retained-source ceiling.
+staging reserves the largest populated source extent plus the largest upload.
+Native uploads use a pageable driver copy of the populated bytes only. Dynamic
+providers need two full-capacity host buffers: the zero-extended block and its
+owned upload copy. Neither upload consumes the pinned sub-limit.
+Configured native loaders with retained pageable sources also include the driver
+copy in addition to their retained-source ceiling.
 The native resident file loader configures two 16 MiB registered slots per used
 owner. Those slots remain owned by the placement after loading and therefore
 remain in its retained plan. Synchronous staging/cache amounts are conservative

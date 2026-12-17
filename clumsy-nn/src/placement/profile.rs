@@ -90,7 +90,8 @@ impl<'de> Deserialize<'de> for PlacementFormat {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WeightBlocks {
-    /// Charge the full block to the execution owner, but only upload the populated extent.
+    /// Charge the full block to the execution owner. Native uploads omit the
+    /// unused tail; Dynamic providers upload the full zero-extended block.
     Fixed(NonZeroU64),
     /// Allocate and charge only the populated extent, including alignment gaps.
     Compact(NonZeroU64),

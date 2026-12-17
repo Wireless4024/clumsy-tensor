@@ -133,6 +133,32 @@ async fn wgpu_placement_preserves_owners_and_checks_shared_capacity() -> Result<
         assert_eq!(unknown.devices.len(), 2);
     }
     assert_eq!(placement.stats()?.source.requested_bytes, 0);
+
+    let fixed = Placement::from_archive(
+        SourceArchive::from_bytes(&bytes)?.into_owned(),
+        vec![PlacementOwner::new("weights", first, 64)],
+    )?;
+    let _fixed_layer = crate::linear_b(2, 2, false, fixed.builder(DType::F32)?).await?;
+    fixed.resolve(Some(&PlacementProfile {
+        weight_blocks: Some(WeightBlocks::Fixed(64u64.try_into()?)),
+        ..Default::default()
+    }))?;
+    let bundle = fixed.resource_bundle()?;
+    let report = bundle.evaluate(
+        &[Phase::new("load", bundle.all_components())],
+        &[],
+        crate::resource::MemoryPolicy {
+            host_bytes: Some(32),
+            ..Default::default()
+        },
+        |_| Ok(Capacity::Budget(64)),
+    )?;
+    let expected = 16 + 2 * 64;
+    assert_eq!(report.peak_host_bytes, expected);
+    assert_eq!(report.phases[0].host_shortfall_bytes, Some(expected - 32));
+    assert!(!report.accepted && !report.verified_fit);
+    assert_eq!(fixed.stats()?.source.requested_bytes, 0);
+    assert_eq!(fixed.stats()?.cache.allocated_bytes, [0]);
     Ok(())
 }
 

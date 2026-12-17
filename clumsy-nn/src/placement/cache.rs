@@ -246,14 +246,20 @@ impl Runtime {
         pin_host_cache: bool,
         staging_limit: Option<u64>,
     ) -> Result<()> {
-        let largest = self.blocks.iter().map(|block| block.used).max().unwrap_or(0);
-        let upload = self
-            .blocks
-            .iter()
-            .filter(|block| !matches!(owners[block.owner].device, Device::Cpu))
-            .map(|block| block.used)
-            .max()
-            .unwrap_or(0);
+        let mut largest = 0;
+        let mut upload = 0;
+        for block in &self.blocks {
+            largest = largest.max(block.used);
+            let device = &owners[block.owner].device;
+            if device.provider_owner().is_some() {
+                // Dynamic imports hold the zero-extended block alongside the
+                // owned upload copy. Both include the fixed-capacity tail.
+                let bytes = block.bytes.checked_mul(2).context("provider upload staging overflow")?;
+                upload = upload.max(bytes);
+            } else if !matches!(device, Device::Cpu) {
+                upload = upload.max(block.used);
+            }
+        }
         let stage = largest.checked_add(upload).context("staging reservation overflow")?;
         let stage = if cfg!(target_endian = "big") {
             stage
