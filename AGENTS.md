@@ -31,8 +31,7 @@ Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUT
 
 ## Working rules
 
-- **Use the shortest check that can decide the next edit.** Start with the recorded failure if it still applies; reproduce it only when evidence is missing or stale. Test one suspected cause at its owner. Stop that experiment when the check disproves it; do not run the rest of the suite.
-  Reuse passing results while the relevant code, inputs, build settings and loaded artifact are unchanged. Widen a check only to another path the change itself reaches. Acceptance is the [pre-commit run](#candidate-review-commits-and-independent-context), not a broader one.
+- **Minimize total wall-clock time to the agreed deliverable.** Follow [focused verification](#focused-verification) for development and [review every explicit release command](#explicit-release-commands) before running it.
 - **Implement the agreed scope.** Follow the operator’s request, the approved plan and documented commitments. Existing code, tests and review findings are evidence, not authority to add requirements.
   Fix concrete correctness or safety defects. Don’t redesign for a hypothetical caller or turn a reviewer’s proposed stronger guarantee into an acceptance gate.
   Keep approved numerical contracts. Fix stale assertions and docs when intended behavior changes.
@@ -47,6 +46,36 @@ Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUT
   Members use `workspace = true`, including for build, dev and target-specific dependencies. Set consumer features and optionality locally.
   Inherit a separate workspace alias with the full spec for each distinct artifact/target configuration. Keep host-library dependencies separate.
 - **Bound searches.** Use `rg` in the checkout or a known dependency path. Do not recursively scan system, home or mount roots.
+
+## Focused verification
+
+1. Name the missing evidence. Start from the recorded failure; reproduce it only if stale or insufficient. Test one suspected cause at its owner and stop when the result decides the next edit. Do not inherit a command list from a previous chunk.
+2. Use Cargo's default incremental profiles for routine builds, Clippy and correctness tests, **including native GPU tests**. Running on a card is not release qualification. Keep one minimal feature set for the changed path; do not add unrelated backends.
+3. Reuse results while the relevant code, inputs, build settings and loaded artifact are unchanged. Widen only to a path the change reaches. The [pre-commit checks](#candidate-review-commits-and-independent-context) are the acceptance boundary.
+
+### Three-minute focused test threshold
+
+A **focused test** answers one question: **does this one behavior work?** Run only the smallest test or reproducer that exercises it, then stop. Do not run formatting, Clippy, separate compile checks, documentation checks, unrelated tests or a suite as part of it.
+
+**Three minutes is a diagnostic threshold, not an automatic stop.** After the first build, aim to answer within 180 seconds end to end, including incremental builds, image generation, linking, device waits, setup and execution. An ordinary edit triggering a full rebuild is not another first build. The initial cold build and [pre-commit verification](#candidate-review-commits-and-independent-context) are outside this threshold.
+
+- Let an occasional, explained overrun finish if the check is progressing. Investigate an unexpected delay before repeating the check.
+- If delays recur, assess their cumulative cost even when each run takes less than three minutes. Fix the demonstrated cause within scope without weakening coverage or tolerances.
+- If the remedy requires broader work, pause before another costly run. Explain the bottleneck, proposed change, estimated savings and option to continue as planned. **Wait for the operator's decision** before expanding scope.
+
+For separately requested work outside focused verification, explain the cost and obtain operator approval before a run expected to exceed five minutes.
+
+### Explicit release commands
+
+**Implicit release needs no reason file or review.** A tool, script or alias may select release mode internally, as the [`cargo xtask` alias](.cargo/config.toml) does for `cargo xtask amdgpu` when building HSACO objects.
+
+**Explicit release requires prior review.** If you supply `--release` or Cargo's `-r`, `--profile release` or `--profile=release`, follow these steps for each invocation. Passing the flag through a variable or writing a wrapper to supply it still counts as explicit.
+
+1. Create a new ignored `.agents/scratchpad/<slug>/release-<id>.md` with the exact command (omit secrets), expected wall time, evidence needed and why a default-profile run cannot provide it. Reserve release for requested performance measurements, release qualification or a tool that requires it.
+2. Have a fresh independent agent read the file and approve or reject the command based on necessity, scope and cheaper alternatives **without running it**. Record the reviewer's identity and verdict in the file before execution.
+3. Run only the exact command approved, once. If review is missing, blocked or negative, do not run it. Use an adequate default-profile check or report the blocker. A retry or changed command needs a new file and review.
+
+For example, `cargo xtask cuda … --release` and `cargo build --release -p xtask` both require review. The [release suite](#candidate-review-commits-and-independent-context) still requires an explicit operator request.
 
 ## Durable comments and documentation
 
@@ -72,7 +101,7 @@ Its Planned list is public intent. The working queue stays in the ignored task f
 For development checks and timing runs sharing GPUs on one machine, run Clumsy
 jobs with `CLUMSY_DEVICE_LOCK=wait`. This coordinates development jobs; normal
 workloads leave the optional lock off.
-Submit checks immediately in the background, even if the GPU is busy, and retain the task/log handle.
+Once authorized, submit checks immediately in the background, even if the GPU is busy, and retain the task/log handle.
 Compilation can proceed before device creation waits on the [shared device lock](docs/src/getting-started/environment.md#queue-gpu-jobs-across-checkouts).
 Do not poll for idle hardware before submitting cooperating jobs.
 If another participating development job or handoff names a custom lock, set `CLUMSY_DEVICE_LOCK_PATH` to that same absolute path. Use `fail` only when an immediate busy error is requested.
@@ -136,17 +165,14 @@ Stop and ask if the owner or completion is unclear, the archive destination exis
 
 ## Candidate-review commits and independent context
 
-Use the agreed chunk as the unit of commit and independent review. A one-line fix can be a whole chunk, or several formats can belong to one chunk. If the boundary is unclear, clarify it before splitting the work.
+Use the agreed chunk as the unit of commit and independent review. Group related changes that share implementation and verification costs into one reviewable chunk. If the boundary is unclear, clarify it before splitting the work.
 Keep intermediate edits and tuning gains uncommitted. For performance work, measure the agreed workload; a faster benchmark alone does not trigger a commit or review.
 
-**Before every commit:** Run `cargo fmt --all --check`, strict Clippy for the touched packages in one feature set that compiles the change, and the [focused tests](docs/src/development/testing.md).
-Focused means the owning crate's test targets whose files changed or that call the changed code directly: on CPU always, on a native device only when a native path changed.
+**Before every commit:** Run `cargo fmt --all --check`, strict Clippy for the touched packages in one feature set that compiles the change, and the [owning crate's tests](docs/src/development/testing.md).
+Select test targets whose files changed or that call the changed code directly: on CPU always, on a native device only when a native path changed.
 
-**Test the layer that changed, not the stack above it.** Changing one thing and then testing the whole repository is forbidden. Do not run Tensor, model or sibling-family suites to see whether a lower-layer change still works.
-The one target allowed from another layer is a recorded failure the change fixes, rerun where it failed.
-Keep the run to one short pass, in proportion to the edit: a five-minute change does not earn a long verification. Rebuild only the device families the change can reach, and run on a card only what exercises a moved image or a changed host path.
-Don't rerun checks on byte-identical artifacts, check untouched docs, or add profiles, feature sets and backends the change cannot reach. A suite list inherited from an earlier task is not a requirement.
-A review follow-up re-verifies only what its fix touches. Report what was skipped instead of running it to be safe. A verification that takes hours for one change is a defect in the verification.
+**Test the layer that changed, not the stack above it.** Make one pre-commit pass. Do not run Tensor, model or sibling-family suites for a lower-layer change. The only cross-layer target allowed is a recorded failure the change fixes, rerun where it failed.
+Rebuild only affected device families; exercise only changed images or host paths on a card. Skip untouched docs. On review follow-up, recheck only what the fix touches and report what was skipped.
 
 Full-size model runs are measurements for the task note. The one broad sweep is `cargo xtask test` under [release-procedure](.agents/skills/release-procedure/SKILL.md), run at release qualification. Do not approximate it for a commit, a chunk or a task.
 **The release suite runs only on the operator's explicit request.** Do not run `cargo xtask test` for a commit, a review follow-up or a task, and do not carry permission over from an earlier run.

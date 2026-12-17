@@ -9,8 +9,9 @@ description: >-
 
 # Build and verify a Clumsy change
 
-Use the user-selected implementation checkout and its `AGENTS.md` for scope and
-link resolution. Start with the affected owner and its nearest check. Use the
+Use the selected checkout's [focused verification rules](../../../AGENTS.md#focused-verification).
+The [review requirement for explicit release commands](../../../AGENTS.md#explicit-release-commands)
+also applies to recipes in linked guides. Use the
 [installation guide](../../../docs/src/getting-started/installation.md) for setup
 or missing prerequisites, the [testing guide](../../../docs/src/development/testing.md)
 for check selection, and [build configuration](../../../docs/src/kernels/build-configuration.md)
@@ -27,10 +28,9 @@ for image or feature selection. Run only the checks relevant to the task.
    the LLVM development SDK; intrinsic generation and native kernel builds do.
    Report missing tools directly. Do not silently change compiler versions,
    dependency versions or numerical tolerances to obtain a pass.
-   For a diagnostic script that uses `tools/device_rustflags.py`, prepare its
-   prebuilt xtask flag query before running the script. Build it once with
-   `cargo build --release --locked -p xtask --target-dir target`; add `--offline` when its
-   dependencies are cached. `CLUMSY_XTASK` may name another prebuilt executable.
+   For a diagnostic script that uses `tools/device_rustflags.py`, reuse a matching
+   prebuilt xtask (`CLUMSY_XTASK` may name it). If missing, get the required review
+   before `cargo build --release --locked -p xtask --target-dir target`.
    See the [flag query contract](../../../docs/src/kernels/build-configuration.md#device-compiler-flags).
 4. Keep generated outputs in the selected checkout and respect its storage
    policy. Follow the [CPU budget and family batching rule](../../../AGENTS.md#working-rules):
@@ -40,6 +40,11 @@ for image or feature selection. Run only the checks relevant to the task.
 
 ## Start with a focused check
 
+When checking one behavior after the initial build, apply the
+[focused test threshold](../../../AGENTS.md#three-minute-focused-test-threshold)
+to the whole edit-to-result check, not just the test harness's `finished in`
+line. Pre-commit verification is separate.
+
 A small CPU execution check:
 
 ```sh
@@ -47,19 +52,19 @@ CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor \
   --no-default-features --example paged_kv
 ```
 
-Run Cargo directly: `cargo check`, `cargo clippy`, or `cargo test` for the
-affected package and the features it actually uses. For `-p xtask`, pass
-`--release` to Cargo; the `cargo xtask` alias already does. Start with its named
-integration target or unit tests. Select a native or generated-reference
-check explicitly when the change needs it; see the
-[testing guide](../../../docs/src/development/testing.md).
-Only for requested pre-release qualification or manual tag handoff, use
-[release-procedure](../release-procedure/SKILL.md).
-Do not enumerate feature combinations, wrap Cargo, or schedule rustc. Fix
-redundant build configurations instead of batching them.
+Run the smallest reproducer or use `cargo test -p <owner>` with `--lib` or
+`--test <target>` and `-- --exact <test-name>`. Confirm the intended case ran
+and stop. Keep pre-commit checks separate. Use the default
+incremental profile for CPU and native correctness. For example, a WGPU-only
+Tensor check needs `--no-default-features --features wgpu`, not CUDA and HIP.
+Use `--locked`; add `--offline` only when dependencies are already cached.
+Do not enumerate feature combinations, wrap Cargo or schedule rustc.
 
-Use `--locked`. Add `--offline` only when dependencies are already cached.
-Use release builds for device qualification and performance measurements.
+Use `cargo xtask <command>` for its built-in tasks. Its automatic release
+selection needs no reason file. Direct Cargo checks of `-p xtask` require
+release and therefore [prior review](../../../AGENTS.md#explicit-release-commands).
+Use [release-procedure](../release-procedure/SKILL.md) only for requested
+pre-release qualification or manual tag handoff.
 
 ## Build and load the changed device code
 
@@ -98,9 +103,12 @@ when submitting native checks, including while the GPU is busy.
 Keep these results separate: source/generator checks, host compilation, CPU
 execution, native correctness, numerical reference comparisons, and performance.
 Use the same input bits and unchanged acceptance criteria for a comparison.
-Select ignored GPU tests explicitly; do not call a skipped test a pass.
+Select ignored GPU tests explicitly. Verify the intended cases actually ran;
+a successful exit with zero matching cases is not evidence.
 
-For docs, run the documented mdBook/link checks. For a performance claim, use
+Check changed prose and links directly. Run the documented mdBook/link checks
+when the change needs rendered or book-wide validation, not for every wording
+or table edit. For a performance claim, use
 [optimize-kernel](../optimize-kernel/SKILL.md). Finish with commands, feature and
 device scope, observed results, and remaining unverified surfaces. Review the
 actual diff with `git diff --check`; avoid unrelated formatting or cleanup.

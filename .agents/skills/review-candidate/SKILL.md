@@ -23,7 +23,7 @@ the [contribution guide](../../../CONTRIBUTING.md#opening-a-pull-request).
 
 ## Prepare one cohesive candidate
 
-1. Finish the agreed chunk and its focused checks. Check the actual diff for [symptom-only fixes](#reject-symptom-only-fixes)
+1. Finish the agreed chunk and its pre-commit checks. Check the actual diff for [symptom-only fixes](#reject-symptom-only-fixes)
    and [benchmark-only dispatch](#reject-benchmark-only-dispatch); resolve known defects before review. Use
    [build-and-verify](../build-and-verify/SKILL.md) for the relevant checks, and
    pass the [pre-commit formatting and lint gates](../../../AGENTS.md#candidate-review-commits-and-independent-context)
