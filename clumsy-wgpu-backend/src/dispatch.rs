@@ -75,7 +75,8 @@ pub(crate) async unsafe fn prepare(
     };
     let pipeline = module
         .context("a WGPU kernel launch requires its loaded module")?
-        .entry(call.entry)?;
+        .entry(device, call.entry)
+        .await?;
     let (selected, packet) = kernel(resources, call)?;
     let work_items = call.work_items;
     ensure!(

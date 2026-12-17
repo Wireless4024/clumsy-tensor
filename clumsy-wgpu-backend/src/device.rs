@@ -237,8 +237,7 @@ pub(crate) struct Device {
     pub passthrough: bool,
     /// What a passthrough module may declare on this device.
     pub grants: Grants,
-    /// What this device compiled, by shader table, so a module compiles once
-    /// however many launches load it.
+    /// One extracted archive and lazy pipeline table per shader table.
     modules: RefCell<Vec<(&'static Shaders, Loaded)>>,
     /// Whether this device runs whole logical subgroups in invocation order, for each
     /// workgroup size [`crate::subgroup_order::ordered`] has checked.
@@ -549,23 +548,14 @@ impl Device {
         Ok(Buffer { raw, spec, padded })
     }
 
-    /// The module this device compiled from `shaders`, if it has.
-    pub(crate) fn loaded(&self, shaders: &'static Shaders) -> Option<Loaded> {
-        self.modules
-            .borrow()
-            .iter()
-            .find(|(known, _)| core::ptr::eq(*known, shaders))
-            .map(|(_, loaded)| loaded.clone())
-    }
-
-    /// Keep `loaded` as the compiled form of `shaders`, unless the device
-    /// already holds one, and return the one it holds.
-    pub(crate) fn retain(&self, shaders: &'static Shaders, loaded: Loaded) -> Loaded {
-        if let Some(first) = self.loaded(shaders) {
-            return first;
+    pub(crate) fn module(&self, name: &'static str, shaders: &'static Shaders) -> Result<Loaded> {
+        let mut modules = self.modules.borrow_mut();
+        if let Some((_, loaded)) = modules.iter().find(|(known, _)| core::ptr::eq(*known, shaders)) {
+            return Ok(loaded.clone());
         }
-        self.modules.borrow_mut().push((shaders, loaded.clone()));
-        loaded
+        let loaded = Loaded::extract(self.passthrough, name, shaders)?;
+        modules.push((shaders, loaded.clone()));
+        Ok(loaded)
     }
 
     /// What the subgroup order check found for a workgroup of this size, if it ran.
@@ -687,7 +677,7 @@ mod tests {
         }
     }
 
-    /// This device's compiled form of a registered module.
+    /// This device's loaded form of a registered module.
     async fn load(device: &Rc<Device>, descriptor: &Module) -> Result<Loaded> {
         catalogue::with_variant(descriptor, KEY, |_, variant| {
             let variant = variant.ok_or_else(|| crate::artifact::missing(descriptor.name()))?;
@@ -887,7 +877,7 @@ mod tests {
         })
     }
 
-    /// Open a device with `arguments`, compile `module` on it and return the
+    /// Open a device with `arguments`, compile the named entries and return the
     /// record each named witness runs, with what the device grants. Other
     /// source-discovered entries may require unsupported geometry or features.
     fn compiled(
@@ -912,8 +902,7 @@ mod tests {
                     .iter()
                     .find(|entry| entry.name == *name)
                     .with_context(|| format!("record witness {name} is not published"))?;
-                // The record `Loaded::load` compiled, on a driver that took it.
-                loaded.entry(entry.name)?;
+                loaded.entry(&device, entry.name).await?;
                 let record = crate::artifact::selected(&device, entry)
                     .await?
                     .map_err(anyhow::Error::msg)?;
@@ -1100,24 +1089,23 @@ mod tests {
                     "the entry table of {} disagrees with its loaded entries",
                     module.name()
                 );
-                // Loading compiles admitted entries; unexpected driver refusal
-                // remains an error, while capability/geometry refusals are per entry.
-                let pipeline = load(&device, &module).await?.entry(entry)?;
+                let pipeline = load(&device, &module).await?.entry(&device, entry).await?;
                 // A second load shares what the first compiled.
+                let loaded = load(&device, &module).await?;
                 anyhow::ensure!(
-                    Rc::ptr_eq(&pipeline, &load(&device, &module).await?.entry(entry)?),
-                    "module {} compiled twice on one device",
+                    Rc::ptr_eq(&pipeline, &loaded.entry(&device, entry).await?),
+                    "entry {entry} of {} compiled twice on one device",
                     module.name()
                 );
                 // A name the module lacks declines the launch.
-                let missing = load(&device, &module).await?.entry("clumsy_no_such_entry").err();
+                let missing = loaded.entry(&device, "clumsy_no_such_entry").await.err();
                 anyhow::ensure!(
                     missing.is_some_and(|error| error.is::<clumsy_kernels::backend::UnsupportedOperation>()),
                     "a missing entry of {} is not a capability refusal",
                     module.name()
                 );
                 eprintln!(
-                    "WGPU_MODULE_COMPILED {} passthrough={}",
+                    "WGPU_ENTRY_COMPILED {}::{entry} passthrough={}",
                     module.name(),
                     device.passthrough
                 );

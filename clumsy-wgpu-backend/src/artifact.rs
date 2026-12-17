@@ -17,6 +17,7 @@ use clumsy_kernels::{
 };
 use std::{
     borrow::Cow,
+    cell::OnceCell,
     collections::BTreeMap,
     io::Read,
     rc::Rc,
@@ -95,7 +96,7 @@ impl Pipeline {
             .checked(|| {
                 let module = match module {
                     // SAFETY: `Variant::with_shaders`' caller vouches for the module
-                    // and for the requirements its record lists, `Loaded::load`
+                    // and for the requirements its record lists, `Loaded::entry`
                     // compiles only a record whose requirements this device grants,
                     // and the device was opened with the passthrough feature.
                     Module::Spirv(words) => unsafe {
@@ -184,7 +185,7 @@ fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>> {
 
 /// The members of one embedded archive, by file name without the extension:
 /// a zstd-compressed tar whose files are named `<member>.<extension>`.
-fn members(archive: &[u8], extension: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+fn members(archive: &[u8], extension: &str) -> Result<BTreeMap<Box<str>, Box<[u8]>>> {
     ensure!(!archive.is_empty(), "shader archive is not a zstd frame");
     let mut decoder = libzstd::stream::read::Decoder::new(archive).context("open shader zstd archive")?;
     decoder.window_log_max(27)?;
@@ -196,11 +197,11 @@ fn members(archive: &[u8], extension: &str) -> Result<BTreeMap<String, Vec<u8>>>
             .to_str()
             .and_then(|path| path.strip_suffix(extension)?.strip_suffix('.'))
             .with_context(|| format!("shader archive member {} is not a .{extension} file", path.display()))?
-            .to_owned();
+            .into();
         let mut bytes = Vec::new();
         member.read_to_end(&mut bytes)?;
         ensure!(
-            members.insert(name, bytes).is_none(),
+            members.insert(name, bytes.into_boxed_slice()).is_none(),
             "shader archive names {} twice",
             path.display()
         );
@@ -552,90 +553,77 @@ pub(crate) fn eligible(
     }
 }
 
-/// A module compiled for one device. Clones share the pipelines.
+/// One device's archive and its pipelines. The device owns the cache, so
+/// it must not hold a reference back to the device.
 #[derive(Clone)]
 pub(crate) struct Loaded {
-    /// Each entry's pipeline, or why this device cannot run it.
-    entries: Rc<[(&'static str, Result<Rc<Pipeline>, Box<str>>)]>,
+    name: &'static str,
+    entries: &'static [ShaderEntry],
+    sources: Rc<BTreeMap<Box<str>, Box<[u8]>>>,
+    pipelines: Rc<[OnceCell<Rc<Pipeline>>]>,
 }
 impl Loaded {
-    /// This device's compiled form of a module. The device keeps what it
-    /// compiled, so each launch after the first shares those pipelines.
     pub(crate) fn load(
         device: Rc<Device>,
         name: &'static str,
         variant: &Variant,
     ) -> impl std::future::Future<Output = Result<Self>> + 'static + use<> {
         let shaders = variant.shaders();
-        async move {
-            let shaders: &'static Shaders = shaders.ok_or_else(|| missing(name))?;
-            if let Some(loaded) = device.loaded(shaders) {
-                return Ok(loaded);
-            }
-            let loaded = Self::compile(&device, name, shaders).await?;
-            // Another task may have compiled this module while this one yielded.
-            Ok(device.retain(shaders, loaded))
-        }
+        async move { device.module(name, shaders.ok_or_else(|| missing(name))?) }
     }
-    /// Extract the one form this device loads and compile every entry it
-    /// can run in that form. A device whose driver takes SPIR-V directly
-    /// runs, of each entry, the first record whose declared requirements it
-    /// grants; any other device runs the WGSL translations that fit its
-    /// limits. An entry refused in the device's form does not fall back
-    /// to the other.
-    async fn compile(device: &Rc<Device>, name: &'static str, shaders: &'static Shaders) -> Result<Self> {
-        let sources = if device.passthrough {
+    /// Extract one compressed stream per module, not once per requested entry.
+    pub(crate) fn extract(passthrough: bool, name: &'static str, shaders: &'static Shaders) -> Result<Self> {
+        let sources = if passthrough {
             members(shaders.spirv, "spv")
         } else {
             members(shaders.wgsl.ok_or_else(|| untranslated(name))?, "wgsl")
         }
         .with_context(|| format!("extract the shaders of {name}"))?;
-        let mut entries = Vec::with_capacity(shaders.entries.len());
-        for entry in shaders.entries {
-            if let Some(reason) = geometry_refusal(entry.workgroup, entry.writable.len(), &device.raw.limits()) {
-                entries.push((entry.name, Err(reason)));
-                continue;
-            }
-            let record = if device.passthrough {
-                selected(device, entry).await?
-            } else {
-                translated(entry, &device.grants)?
-            };
-            let member = match record {
-                Ok(record) => member(entry.name, record),
-                Err(reason) => {
-                    entries.push((entry.name, Err(reason.into_boxed_str())));
-                    continue;
-                }
-            };
-            let bytes = sources
-                .get(&*member)
-                .with_context(|| format!("the shader archive of {name} has no member {member}"))?;
-            let source = if device.passthrough {
-                Source::Spirv(bytes)
-            } else {
-                Source::Wgsl(std::str::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", entry.name))?)
-            };
-            let pipeline = Pipeline::create(device, entry.name, source, entry.workgroup, entry.writable)
-                .await
-                .with_context(|| format!("{name}::{}", entry.name))?;
-            entries.push((entry.name, Ok(Rc::new(pipeline))));
-        }
-        // `Variant::with_shaders` keeps the table sorted by name.
         Ok(Self {
-            entries: entries.into(),
+            name,
+            entries: shaders.entries,
+            sources: Rc::new(sources),
+            pipelines: shaders.entries.iter().map(|_| OnceCell::new()).collect(),
         })
     }
-    /// The entry's pipeline. A module that lacks the entry, or holds it in no
-    /// form this device runs, declines the launch: the error is the capability
-    /// answer, with the reason as its context.
-    pub(crate) fn entry(&self, name: &'static str) -> Result<Rc<Pipeline>> {
-        let Ok(at) = self.entries.binary_search_by_key(&name, |entry| entry.0) else {
+    /// Only the requested entry may probe subgroup ordering or reach the
+    /// driver. The SDK has checked that `device` owns this module.
+    pub(crate) async fn entry(&self, device: &Rc<Device>, name: &'static str) -> Result<Rc<Pipeline>> {
+        let Ok(at) = self.entries.binary_search_by_key(&name, |entry| entry.name) else {
             return Err(crate::unsupported(name).context(format!("WGPU module has no entry {name}")));
         };
-        self.entries[at].1.clone().map_err(|reason| {
+        let slot = &self.pipelines[at];
+        if let Some(pipeline) = slot.get() {
+            return Ok(pipeline.clone());
+        }
+        let entry = &self.entries[at];
+        let refused = |reason: &str| {
             crate::unsupported(name).context(format!("WGPU entry {name} cannot run on this device: {reason}"))
-        })
+        };
+        if let Some(reason) = geometry_refusal(entry.workgroup, entry.writable.len(), &device.raw.limits()) {
+            return Err(refused(&reason));
+        }
+        let record = if device.passthrough {
+            selected(device, entry).await?
+        } else {
+            translated(entry, &device.grants)?
+        }
+        .map_err(|reason| refused(&reason))?;
+        let member = member(name, record);
+        let bytes = self
+            .sources
+            .get(&*member)
+            .with_context(|| format!("the shader archive of {} has no member {member}", self.name))?;
+        let source = if device.passthrough {
+            Source::Spirv(bytes)
+        } else {
+            Source::Wgsl(std::str::from_utf8(bytes).with_context(|| format!("{name} is not UTF-8"))?)
+        };
+        let pipeline = Pipeline::create(device, name, source, entry.workgroup, entry.writable)
+            .await
+            .with_context(|| format!("{}::{name}", self.name))?;
+        // A concurrent preparation may have finished while this one yielded.
+        Ok(slot.get_or_init(|| Rc::new(pipeline)).clone())
     }
 }
 
@@ -722,6 +710,7 @@ mod tests {
             header.set_size(bytes.len() as u64);
             header.set_mode(0o644);
             tar.append_data(&mut header, "compatible.spv", &bytes[..])?;
+            tar.append_data(&mut header, "other.spv", &bytes[..])?;
             let archive = Box::leak(tar.into_inner()?.finish()?.into_boxed_slice());
             const BASELINE: &[ShaderRecord] = &[ShaderRecord {
                 version: [1, 4],
@@ -753,6 +742,7 @@ mod tests {
             }];
             let mut entries = vec![
                 good,
+                ShaderEntry { name: "other", ..good },
                 ShaderEntry {
                     name: "rejected_0_width",
                     workgroup: oversized,
@@ -783,15 +773,24 @@ mod tests {
             }));
             // Refused entries deliberately have no archive members. Their
             // metadata must be rejected before probing or reading their code.
-            let loaded = Loaded::compile(&device, "geometry_fixture", shaders).await?;
-            let pipeline = loaded.entry(good.name)?;
-            assert!(Rc::ptr_eq(&pipeline, &loaded.entry(good.name)?));
+            let loaded = device.module("geometry_fixture", shaders)?;
+            assert!(loaded.pipelines.iter().all(|slot| slot.get().is_none()));
+            let pipeline = loaded.entry(&device, good.name).await?;
+            assert!(Rc::ptr_eq(&pipeline, &loaded.entry(&device, good.name).await?));
+            assert_eq!(loaded.pipelines.iter().filter(|slot| slot.get().is_some()).count(), 1);
+            let other = loaded.entry(&device, "other").await?;
+            assert_eq!(other.entry, "other");
+            assert!(!Rc::ptr_eq(&pipeline, &other));
             for (name, reason) in [
                 ("rejected_0_width", "workgroup width"),
                 ("rejected_1_bindings", "storage-binding limit"),
                 ("rejected_2_storage", "workgroup storage"),
             ] {
-                let error = loaded.entry(name).err().context("unsupported sibling was admitted")?;
+                let error = loaded
+                    .entry(&device, name)
+                    .await
+                    .err()
+                    .context("unsupported sibling was admitted")?;
                 ensure!(
                     error.is::<clumsy_kernels::backend::UnsupportedOperation>() && error.to_string().contains(reason),
                     "{error:#}"
@@ -1100,7 +1099,7 @@ mod tests {
             let bytes = tar.into_inner().unwrap().finish().unwrap();
             let decoded = members(&bytes, "spv").unwrap();
             assert_eq!(decoded.len(), 1);
-            assert_eq!(decoded["probe"], payload);
+            assert_eq!(&*decoded["probe"], payload);
             assert!(members(&bytes, "wgsl").is_err());
         }
     }
