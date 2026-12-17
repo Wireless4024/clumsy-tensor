@@ -35,6 +35,7 @@ use super::super::{
     USub,
     UnaryOp,
 };
+use crate::math::STRICT_MATH;
 use core::convert::Infallible;
 mod activation;
 mod leaves;
@@ -316,9 +317,16 @@ macro_rules! recipes {
         recipe!($ty, Ceil, |_op, a, _x, _y, g| a.constant_like(0., g).await);
         recipe!($ty, Floor, |_op, a, _x, _y, g| a.constant_like(0., g).await);
         recipe!($ty, Round, |_op, a, _x, _y, g| a.constant_like(0., g).await);
-        // The doubled cotangent and the half-scaled inverse below are written in the order optimized code
-        // settles on, so an unoptimized instantiation rounds the same way and matches the fused kernels.
-        recipe!($ty, Sqr, |_op, a, x, _y, g| a.mul(x, &a.add(g, g).await?).await);
+        // Sqr and Rsqrt each carry two orders. Optimized default arithmetic settles on the doubled cotangent
+        // and the half-scaled inverse; writing that order out makes an unoptimized instantiation round the
+        // same way and match the fused kernels. Strict math scales the other operand first: it doubles the
+        // input, which overflows at the largest finite values, and halves the cotangent, which rounds a
+        // subnormal one.
+        recipe!($ty, Sqr, |_op, a, x, _y, g| if STRICT_MATH {
+            a.mul(g, &a.mul(&a.constant(2.).await?, x).await?).await
+        } else {
+            a.mul(x, &a.add(g, g).await?).await
+        });
         recipe!($ty, Cube, |_op, a, x, _y, g| a
             .mul(g, &a.mul(&a.mul(&a.constant(3.).await?, x).await?, x).await?)
             .await);
@@ -345,9 +353,14 @@ macro_rules! recipes {
         recipe!($ty, Sqrt, |_op, a, _x, y, g| a
             .div(g, &a.mul(&a.constant(2.).await?, y).await?)
             .await);
-        recipe!($ty, Rsqrt, |_op, a, x, y, g| a
-            .div(&a.mul(&a.mul(y, &a.constant(-0.5).await?).await?, g).await?, x)
-            .await);
+        recipe!($ty, Rsqrt, |_op, a, x, y, g| {
+            let scaled = if STRICT_MATH {
+                a.mul(&a.mul(&a.constant(-0.5).await?, g).await?, y).await?
+            } else {
+                a.mul(&a.mul(y, &a.constant(-0.5).await?).await?, g).await?
+            };
+            a.div(&scaled, x).await
+        });
         recipe!($ty, Recip, |_op, a, _x, y, g| a
             .mul(&a.neg(&a.mul(g, y).await?).await?, y)
             .await);
