@@ -1016,7 +1016,8 @@ fn delta_conv_gates_and_qkv_match_the_host_kernels() {
     let guard = BF16::from_bits(0x5a5a);
     // Exact BF16 values from -8 to 8, ordered so that neighbours differ.
     let half = |i: usize| BF16::from_f32((i * 29 % 129) as f32 * 0.125 - 8.);
-    // One workgroup repeats its grid stride over these lengths; three leave idle workers.
+    // One workgroup repeats its grid stride over the longer cases; three
+    // leave idle workers in every case.
     let group_counts = [1, 3];
 
     let shaders = arithmetic_records(&gpu, &info, "clumsy_delta_conv4_bf16");
@@ -1059,7 +1060,7 @@ fn delta_conv_gates_and_qkv_match_the_host_kernels() {
             at_mut(ORIGIN * 2),
             at_mut(ORIGIN * 2),
         );
-        for shader in &shaders {
+        for (record, shader) in shaders.iter().enumerate() {
             assert_eq!(shader.workgroup_x, 128);
             for groups in group_counts {
                 let result = gpu.dispatch_packet_outputs(
@@ -1075,7 +1076,9 @@ fn delta_conv_gates_and_qkv_match_the_host_kernels() {
                     &[3, 4],
                     groups,
                 );
-                let case = format!("tokens={tokens}, channels={channels}, has_past={has_past}, groups={groups}");
+                let case = format!(
+                    "tokens={tokens}, channels={channels}, has_past={has_past}, record={record}, groups={groups}"
+                );
                 assert_eq!(result[0], halves(&host_output), "convolution output: {case}");
                 assert_eq!(result[1], halves(&host_next), "next history: {case}");
             }
@@ -1083,14 +1086,15 @@ fn delta_conv_gates_and_qkv_match_the_host_kernels() {
     }
 
     // The gates and the QKV split evaluate the device's exponential, which need
-    // not round like the host's. A few F32 ULPs move a BF16 result by one code
-    // at most, so these gate on that distance and print what they measured.
+    // not round like the host's. The decay gates on 1e-5 of the host's value,
+    // and a few F32 ULPs move a BF16 result by one code at most.
     let shaders = arithmetic_records(&gpu, &info, "clumsy_delta_gates_bf16");
     let (mut decay_ulps, mut update_codes) = (0, 0);
     for (tokens, heads) in [(7usize, 23usize), (1, 150)] {
         let len = tokens * heads;
-        // Every eleventh projection takes the linear branch above 20.
-        let a = framed(len, guard, |i| if i % 11 == 10 { BF16::from_f32(24.) } else { half(i) });
+        // Every eleventh projection takes the linear branch above 20. Its
+        // exponential overflows F32, so the other branch would return infinity.
+        let a = framed(len, guard, |i| if i % 11 == 10 { BF16::from_f32(96.) } else { half(i) });
         let b = framed(len, guard, |i| half(i + 3));
         let bias = framed(heads, 9.5f32, |i| (i % 5) as f32 * 0.3 - 0.6);
         let rate = framed(heads, 9.5f32, |i| (i % 7) as f32 * 0.25 - 0.75);
@@ -1131,7 +1135,7 @@ fn delta_conv_gates_and_qkv_match_the_host_kernels() {
             at_mut(ORIGIN * 4),
             at_mut(ORIGIN * 2),
         );
-        for shader in &shaders {
+        for (record, shader) in shaders.iter().enumerate() {
             assert_eq!(shader.workgroup_x, 128);
             for groups in group_counts {
                 let result = gpu.dispatch_packet_outputs(
@@ -1148,19 +1152,21 @@ fn delta_conv_gates_and_qkv_match_the_host_kernels() {
                     &[4, 5],
                     groups,
                 );
+                let case = format!(
+                    "{}: tokens={tokens}, heads={heads}, record={record}, groups={groups}",
+                    shader.name
+                );
                 check_floats(&result[0], &host_decay, ORIGIN..ORIGIN + len, 1e-5);
                 for (i, host) in host_decay[ORIGIN..ORIGIN + len].iter().enumerate() {
                     let byte = (ORIGIN + i) * 4;
                     let value = f32::from_le_bytes(result[0][byte..byte + 4].try_into().unwrap());
+                    assert!(
+                        (value - host).abs() <= 1e-5 * host.abs(),
+                        "{case}: decay {i}: {value} versus {host}"
+                    );
                     decay_ulps = decay_ulps.max(super::ordered_f32(value).abs_diff(super::ordered_f32(*host)));
                 }
-                update_codes = update_codes.max(check_halves(
-                    &result[1],
-                    &host_update,
-                    ORIGIN..ORIGIN + len,
-                    1,
-                    &shader.name,
-                ));
+                update_codes = update_codes.max(check_halves(&result[1], &host_update, ORIGIN..ORIGIN + len, 1, &case));
             }
         }
     }
@@ -1207,7 +1213,7 @@ fn delta_conv_gates_and_qkv_match_the_host_kernels() {
             at_mut(ORIGIN * 2),
             at_mut(ORIGIN * 2),
         );
-        for shader in &shaders {
+        for (record, shader) in shaders.iter().enumerate() {
             assert_eq!(shader.workgroup_x, 128);
             for groups in group_counts {
                 let result = gpu.dispatch_packet_outputs(
@@ -1217,8 +1223,12 @@ fn delta_conv_gates_and_qkv_match_the_host_kernels() {
                     &[1, 2, 3],
                     groups,
                 );
+                let case = format!(
+                    "{}: tokens={tokens}, key_width={key_width}, copies={copies}, record={record}, groups={groups}",
+                    shader.name
+                );
                 for (actual, host) in result.iter().zip([&host_query, &host_key, &host_value]) {
-                    codes = codes.max(check_halves(actual, host, ORIGIN..host.len() - ORIGIN, 1, &shader.name));
+                    codes = codes.max(check_halves(actual, host, ORIGIN..host.len() - ORIGIN, 1, &case));
                 }
             }
         }
