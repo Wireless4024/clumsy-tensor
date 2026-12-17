@@ -545,6 +545,9 @@ fn poll_ready<F: Future + ?Sized>(future: Pin<&mut F>, wake: &Arc<TaskWake>) -> 
     future.poll(&mut Context::from_waker(&waker_ref(wake)))
 }
 
+/// Ready slots each queue reserves when the runner starts, so waking one of its first tasks does not allocate.
+const READY_SLOTS: usize = 64;
+
 impl Runner {
     pub(crate) fn new(
         driver: &Rc<crate::driver::Driver>,
@@ -552,7 +555,7 @@ impl Runner {
         gpu_poll_gap: Duration,
     ) -> Self {
         let inbox = Arc::new(Inbox {
-            ready: Mutex::new(VecDeque::new()),
+            ready: Mutex::new(VecDeque::with_capacity(READY_SLOTS)),
             has_ready: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             poller: driver.poller.clone(),
@@ -561,7 +564,11 @@ impl Runner {
         let scheduler = Rc::new(Scheduler {
             queries: (!gpu_poll_gap.is_zero()).then(|| Rc::new(crate::CompletionQueue::new(gpu_poll_gap))),
             incoming: RefCell::new(Vec::new()),
-            ready: RefCell::new(VecDeque::from([0])),
+            ready: RefCell::new({
+                let mut ready = VecDeque::with_capacity(READY_SLOTS);
+                ready.push_back(0);
+                ready
+            }),
             parked: Cell::new(false),
             inbox: inbox.clone(),
             next_id: Cell::new(1),
