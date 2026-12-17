@@ -32,7 +32,7 @@ ones included.
 | `clumsy-transformer` | Prototype | Model integration and decoder state. |
 | `clumsy-inference` | Prototype | Serving with [optional HTTP bearer auth](docs/src/inference/serving.md#optional-http-bearer-key), sessions and the command line. |
 | `clumsy-runtime` | Prototype | The local cooperative runtime, owned-buffer I/O, [Linux DMA-BUF reads](docs/src/runtime/file-io.md#linux-dma-buf-reads) and [tagged messages](docs/src/runtime/index.md#tagged-host-messages) over libfabric (OFI) or framed TCP. |
-| `clumsy-wgpu-backend` and the [backend SDK](docs/src/backends/dynamic.md) | Prototype | Registered execution providers, and WGPU as the first one. |
+| `clumsy-wgpu-backend` and the [backend SDK](docs/src/backends/dynamic.md) | Prototype | Registered execution providers, with WGPU as the first one. [Tensor and NN preflight](docs/src/models/resource-preflight.md#allocator-aware-gpu-capacity) accepts provider snapshots or explicit budgets. WGPU leaves free memory unmeasured. |
 | `clumsy-data-loader` | Prototype | Dataset readers. |
 | `clumsy-gymnasium`, `clumsy-reinforcement-learning` | Smoke test | Environments, policies and trainers small enough to learn from. Reinforcement learning may grow later, toward language models for one. |
 | `clumsy-misc` | Smoke test | Non-tensor work on the same device runtime, such as Zstandard compression. |

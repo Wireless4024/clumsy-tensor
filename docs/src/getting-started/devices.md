@@ -142,6 +142,6 @@ Adapter indices belong to WGPU, so do not assume that they match CUDA/HIP
 ordinals. Use an explicit shared lock path when both select the same physical GPU.
 
 `device.selector()?` exposes a native physical selection and returns an error
-for Dynamic. Dynamic memory queries return unmeasured availability; native
-[physical allocation admission](../models/resource-preflight.md) is not inferred
-from a provider name or initialized owner.
+for Dynamic. For [memory preflight](../models/resource-preflight.md#allocator-aware-gpu-capacity),
+use `device.memory_domain()`. A provider can report availability or leave
+it unmeasured; WGPU needs an explicit budget to verify a fit.

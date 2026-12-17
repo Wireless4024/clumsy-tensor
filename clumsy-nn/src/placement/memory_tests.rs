@@ -36,7 +36,9 @@ async fn transfer_staging_counts_execution_owners_without_materializing() -> Res
     assert_eq!(stats.cache.allocated_bytes, [0]);
     if !matches!(device, Device::Cpu) {
         let separate = Device::from_env()?;
-        assert_eq!(separate.selector()?, device.selector()?);
+        if device.provider_owner().is_none() {
+            assert_eq!(separate.selector()?, device.selector()?);
+        }
         assert!(!separate.same_device(&device));
         let combined = reserve + separate.transfer_staging_bytes();
         assert_eq!(placement.transfer_staging_bytes(&separate)?, combined);
@@ -50,6 +52,87 @@ async fn transfer_staging_counts_execution_owners_without_materializing() -> Res
         assert_eq!(placement.transfer_staging_bytes(&device)?, combined);
         assert_eq!(placement.transfer_staging_bytes(&Device::Cpu)?, combined);
     }
+    Ok(())
+}
+
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires WGPU hardware"]
+async fn wgpu_placement_preserves_owners_and_checks_shared_capacity() -> Result<()> {
+    use crate::{
+        memory::{
+            Capacity,
+            MemoryDomain,
+        },
+        resource::{
+            Arena,
+            Phase,
+        },
+    };
+    let first = Device::from_env()?;
+    let second = Device::from_env()?;
+    let owner = first.provider_owner().context("select a WGPU adapter")?;
+    assert_ne!(first.provider_owner(), second.provider_owner());
+    assert_ne!(Arena::on(&first)?, Arena::on(&second)?);
+    assert_eq!(first.provider_owner(), first.clone().provider_owner());
+    eprintln!("WGPU_MEMORY first={owner:?} second={:?}", second.provider_owner());
+    let weight = [1f32, 2., 3., 4.].map(f32::to_le_bytes);
+    let bytes = safetensors::serialize(
+        [(
+            "weight",
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![2, 2], weight.as_flattened())?,
+        )],
+        None,
+    )?;
+    let placement = Placement::from_archive(
+        SourceArchive::from_bytes(&bytes)?.into_owned(),
+        vec![PlacementOwner::new("weights", first.clone(), 16)],
+    )?;
+    let _layer = crate::linear_b(2, 2, false, placement.builder(DType::F32)?).await?;
+    placement.resolve(None)?;
+    let bundle = placement.resource_bundle()?;
+    assert!(bundle.backings.iter().any(|backing| backing.arena
+        == Arena::Provider {
+            owner: owner.id,
+            domain: owner.domain
+        }));
+    let report = bundle.evaluate(
+        &[Phase::new("load", bundle.all_components())],
+        &[],
+        Default::default(),
+        |domain| placement.resource_capacity(domain),
+    )?;
+    assert!(report.accepted && !report.verified_fit);
+    assert_eq!(report.phases[0].devices[0].shortfall_bytes, None);
+    let mut demand = placement.resident_memory_requirements()?;
+    assert!(demand.entries()[0].device.same_device(&first));
+    demand.add(&first.clone(), 4)?;
+    demand.add(&second, 12)?;
+    assert_eq!(demand.entries().len(), 2);
+    let unknown = demand.preflight()?;
+    assert!(!unknown.verified_fit());
+    if let MemoryDomain::Shared { backend, .. } = owner.domain {
+        assert_eq!(backend, "wgpu");
+        assert_eq!(owner.domain, second.memory_domain());
+        assert_eq!(unknown.devices.len(), 1);
+        let mut calls = 0;
+        let error = demand
+            .preflight_with(|device| {
+                assert!(device.same_device(&first));
+                calls += 1;
+                Ok(Capacity::Budget(31))
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            error.downcast_ref::<MemoryShortfall>().unwrap().report.devices[0].shortfall_bytes,
+            Some(1)
+        );
+        assert!(demand.preflight_with(|_| Ok(Capacity::Budget(32)))?.verified_fit());
+    } else {
+        assert_eq!(unknown.devices.len(), 2);
+    }
+    assert_eq!(placement.stats()?.source.requested_bytes, 0);
     Ok(())
 }
 

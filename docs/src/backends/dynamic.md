@@ -52,8 +52,8 @@ Built-in names resolve first, including their malformed-selector and
 disabled-feature errors. Selecting CPU/CUDA/HIP does not construct the dynamic
 provider registry. `Device::list` and `DeviceSelector` describe native hardware;
 they do not enumerate provider-specific devices or invent native ordinals for
-them. Querying a dynamic owner's native selector returns an error, and its
-`memory_info()` currently returns `None`.
+them. Querying a dynamic owner's native selector returns an error. Use
+`Device::memory_domain()` for [capacity accounting](../models/resource-preflight.md#allocator-aware-gpu-capacity).
 
 Reuse or clone an initialized owner for a group of tensors. Transfers to that
 same owner can reuse storage. CPU upload/readback preserves physical storage

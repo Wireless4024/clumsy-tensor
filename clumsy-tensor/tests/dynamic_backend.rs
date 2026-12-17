@@ -116,6 +116,21 @@ fn builtin_selection_skips_dynamic_discovery_and_opaque_init_keeps_owners_distin
     assert!(!owner.same_device(&second));
     assert!(owner.selector().is_err());
     assert!(owner.memory_info()?.is_none());
+    assert_eq!(owner.memory_domain(), owner.clone().memory_domain());
+    assert_ne!(owner.memory_domain(), second.memory_domain());
+    let mut demand = clumsy_tensor::memory::MemoryRequirements::default();
+    demand.add(&owner, 16)?;
+    demand.add(&second, 32)?;
+    let report = demand.preflight()?;
+    assert_eq!(report.devices.len(), 2);
+    assert!(!report.verified_fit());
+    assert!(report.devices.iter().all(|d| d.shortfall_bytes.is_none()));
+    let error = demand
+        .preflight_with::<clumsy_tensor::memory::Capacity>(|_| anyhow::bail!("query failed"))
+        .unwrap_err();
+    assert!(!error.is::<clumsy_tensor::memory::MemoryShortfall>());
+    assert!(!error.is::<clumsy_tensor::memory::AllocationPressure>());
+    assert_eq!(error.to_string(), "query failed");
     assert!(format!("example-dynamic({})", opaque.trim()).parse::<Device>().is_err());
     assert!("example-dynamic(adapter=99)".parse::<Device>().is_err());
     assert!("not-a-linked-backend()".parse::<Device>().is_err());

@@ -47,10 +47,8 @@ synchronous owners return no pool credit. Queries do not synchronize pending
 frees or alter retention. Tensor combines these snapshots with requirements for
 [persistent allocation preflight](../models/resource-preflight.md).
 
-Those physical capacity and pool queries are native contracts. Dynamic owners
-return `None` from Tensor memory queries, and `Device::selector()` returns an
-unsupported error because provider identity does not identify a native physical
-arena. Provider-aware capacity accounting requires its own explicit contract.
+Dynamic owners can report [free and total bytes](../backends/dynamic.md#capacity-and-allocation-errors)
+but receive no native pool credit. `Device::selector()` remains native-only.
 
 Destructors bind the retained owner and establish safe release ordering. Failed
 cleanup is reported and uncertain resources are retained rather than reset or

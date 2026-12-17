@@ -279,11 +279,11 @@ pub(super) fn admit_resources(
         &live,
         options.phase_memory,
         |selector| {
-            if selector == device.selector()? {
+            if selector == device.memory_domain() {
                 return placement.resource_capacity(selector);
             }
             for owner in &options.retained_devices {
-                if owner.selector()? == selector {
+                if owner.memory_domain() == selector {
                     return owner.allocation_memory();
                 }
             }

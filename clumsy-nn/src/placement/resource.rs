@@ -155,15 +155,15 @@ impl Placement {
         Ok(bundle)
     }
 
-    /// Query the actual allocation pool of a supplied execution owner. Metadata
+    /// Query a supplied execution owner in this domain. Metadata
     /// plans do not open replacement devices or retain old owners to obtain it.
     pub fn resource_capacity(
         &self,
-        selector: clumsy_tensor::DeviceSelector,
+        domain: crate::memory::MemoryDomain,
     ) -> Result<Option<crate::memory::AllocationMemory>> {
         let mut selected: Option<&PlacementOwner> = None;
         for owner in &self.inner.owners {
-            if owner.device.selector()? == selector
+            if owner.device.memory_domain() == domain
                 && selected.is_none_or(|current| {
                     current.device.allocation_kind() != Some(crate::memory::AllocationKind::StreamOrdered)
                 })

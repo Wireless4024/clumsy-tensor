@@ -680,7 +680,7 @@ before widening it for an F32 cotangent request.
 | `Device::list()` | Listed; no device-memory capacity | Name, target and total memory without opening an execution owner | Not listed |
 | Development device lock | Not taken | Optional, off by default | Optional, off by default |
 | `memory_info()` | No | Free and total bytes | No |
-| Memory preflight | Reported as unmeasured | Measured, with the driver pool credited | No |
+| [Memory preflight](../models/resource-preflight.md#allocator-aware-gpu-capacity) | Unmeasured or explicit budget | Measured, with eligible driver pool credit, or explicit budget | Unmeasured or explicit budget. Shared per reported PCI address, otherwise per owner |
 | `preload`, raw `launch` and `plan`, `with_module` | No | Yes | No. `DynamicDevice::load_module` instead |
 | Transfer staging cache | None | 32 slots of 64 KiB per device | None |
 | Vendor GEMM | No | cuBLASLt, hipBLASLt | No |

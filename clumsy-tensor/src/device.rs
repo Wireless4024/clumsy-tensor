@@ -126,8 +126,8 @@ impl Device {
             Self::Dynamic(_) => anyhow::bail!("native GPU module runtime requires CUDA or HIP"),
         }
     }
-    /// Query native device memory without synchronizing. CPU and dynamic owners return None;
-    /// callers must not substitute model accounts for device usage.
+    /// Query device memory without synchronizing. CPU and providers without
+    /// telemetry return None; a failed query remains an error.
     pub fn memory_info(&self) -> Result<Option<DeviceMemory>> {
         let values = match self {
             Self::Cpu => None,
@@ -136,7 +136,12 @@ impl Device {
             #[cfg(feature = "hip")]
             Self::Hip(device) => Some(device.context().memory_info()?),
             #[cfg(feature = "dynamic")]
-            Self::Dynamic(_) => None,
+            Self::Dynamic(owner) => {
+                return Ok(owner.erased().memory_info()?.map(|info| DeviceMemory {
+                    free_bytes: info.free_bytes,
+                    total_bytes: info.total_bytes,
+                }));
+            }
         };
         Ok(values.map(|(free, total): (usize, usize)| DeviceMemory {
             free_bytes: free as u64,

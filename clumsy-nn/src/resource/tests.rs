@@ -21,6 +21,49 @@ fn gpu(pooled: bool) -> Arena {
 }
 
 #[test]
+fn provider_owners_share_one_domain_budget_but_not_live_backing() -> Result<()> {
+    let domain = MemoryDomain::Shared { backend: "test", id: 7 };
+    let mut bundle = Bundle::default();
+    let a = bundle.backing("live", Arena::Provider { owner: 1, domain }, 80);
+    let b = bundle.backing("additional", Arena::Provider { owner: 2, domain }, 32);
+    let work = bundle.reserve("scratch", Arena::Provider { owner: 2, domain }, 8);
+    let load = bundle.component("load", [a, b, work])?;
+    let phases = [Phase::new("load", [load]), Phase::new("idle", [])];
+    let policy = MemoryPolicy {
+        device_headroom_bytes: 4,
+        ..Default::default()
+    };
+    let check = |capacity: Capacity| {
+        let mut queries = 0;
+        let report = bundle.evaluate(&phases, &[a, work], policy, |key| {
+            assert_eq!(key, domain);
+            queries += 1;
+            Ok(capacity)
+        })?;
+        assert_eq!(queries, 1);
+        assert_eq!(report.peaks.len(), 1);
+        assert_eq!(report.peaks[0].additional_bytes, 44);
+        assert_eq!(report.peaks[0].backing_bytes, 120);
+        Ok::<_, anyhow::Error>(report)
+    };
+    let unknown = check(Capacity::Unmeasured)?;
+    assert!(unknown.accepted && !unknown.verified_fit);
+    assert_eq!(unknown.phases[0].devices[0].shortfall_bytes, None);
+    let measured = check(Capacity::Measured(capacity(44, 200)))?;
+    assert!(measured.verified_fit);
+    assert_eq!(measured.phases[0].devices[0].pool_credit_bytes, 0);
+    assert!(check(Capacity::Budget(124))?.verified_fit);
+    let denied = check(Capacity::Budget(123))?;
+    assert!(!denied.verified_fit);
+    assert!(denied.require().unwrap_err().is::<Denied>());
+    let device = &denied.phases[0].devices[0];
+    assert_eq!(device.budget_bytes, Some(123));
+    assert_eq!(device.free_bytes, None);
+    assert_eq!(device.shortfall_bytes, Some(1));
+    Ok(())
+}
+
+#[test]
 fn phase_peaks_follow_physical_device_and_overlap() -> Result<()> {
     let mut bundle = Bundle::default();
     let first = bundle.backing("owner_a", gpu(true), 88);
@@ -148,8 +191,12 @@ fn headroom_and_synchronous_demand_cannot_spend_unrelated_pool_credit() -> Resul
     assert_eq!(report.phases[0].devices[0].additional_bytes, 105);
     assert_eq!(report.phases[0].devices[0].pool_credit_bytes, 20);
     assert_eq!(report.phases[0].devices[0].shortfall_bytes, Some(1));
-    assert!(memory::DeviceMemoryReport::evaluate(DeviceSelector::Cpu, 10, 1, None).is_err());
-    assert!(memory::DeviceMemoryReport::evaluate(DeviceSelector::Cuda(0), 10, 11, None).is_err());
+    for (device, pooled) in [(DeviceSelector::Cpu, 1), (DeviceSelector::Cuda(0), 11)] {
+        assert!(
+            memory::DeviceMemoryReport::evaluate(MemoryDomain::Native(device), 10, pooled, 0, Capacity::Unmeasured)
+                .is_err()
+        );
+    }
     Ok(())
 }
 

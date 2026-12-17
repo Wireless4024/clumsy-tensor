@@ -91,19 +91,39 @@ owner uses stream-ordered allocation. A retained CUDA pool can have reusable
 backing even when OS-visible free memory is low. Synchronous allocation receives
 no credit from that pool; HIP's normal policy remains synchronous.
 
-Native physical identity is fallible: use `device.selector()?` and
-`resource::Arena::on(&device)?`. A Dynamic provider has an initialized execution
-identity, but no native physical selector. These APIs and native memory preflight
-reject that owner explicitly; they do not group it with CPU or with another
-instance sharing its provider name. `memory_info` and `allocation_memory` return
-`None` for Dynamic. Supporting selected Tensor operations does not imply provider
-capacity accounting or model-placement admission.
+Use `device.memory_domain()` for capacity, `device.same_device(&other)` for
+execution and `device.selector()?` only for native selection. Tensor keeps
+requirements by owner; `resource::Arena::on(&device)?` records a provider
+owner's process-local ID without retaining the device. Capacity is checked once
+per native backend and ordinal or per provider and shared domain. Without a
+reported domain, owners stay separate. Reuse one owner when sharing cannot be
+identified. Aliases across different backends are not detected.
 
-Requirements are combined by backend and ordinal, independently of execution
-owner identity. The evaluator queries that physical selection once and credits
-idle pool backing once. It queries the current pool, which native interop can
-change, rather than assuming allocation uses the default pool. CUDA/HIP aliases
-of the same hardware across different backends are not identified.
+Dynamic providers may report free and total bytes but receive no native pool
+credit. WGPU uses a reported PCI address to group owners and has no free-memory
+query. To check a known limit instead, supply `memory::Capacity::Budget(bytes)`
+to `preflight_with` or `Bundle::evaluate`. For example, for one domain:
+
+```rust
+use clumsy_tensor::{Result, memory::{Capacity, MemoryRequirements}};
+
+fn check(demand: &MemoryRequirements, limit: u64) -> Result<bool> {
+    Ok(demand.preflight_with(|_| Ok(Capacity::Budget(limit)))?.verified_fit())
+}
+```
+
+A budget caps the declared backing, including live IDs in a bundle and
+headroom. Deduct unrelated allocations first. Tensor's additional-only plan
+needs the remaining budget after live allocations. A measured free-space
+snapshot already accounts for live allocations. For detached placement use
+`|domain| placement.resource_capacity(domain)` to query the initialized owners.
+
+`MemoryReport::verified_fit()` and the NN report's `verified_fit` distinguish
+checked fits from unmeasured admission. NN `accepted` means no **known**
+shortfall; a verified fit also needs a host cap if host backing is declared.
+Query errors propagate. A provider can signal recoverable allocation failure
+with `memory::AllocationPressure` (feature `dynamic`); do not infer it from
+other errors. Resource checks do not qualify a model or training workload.
 
 Counters are non-atomic snapshots. Pending frees can still be counted in use;
 the query does not synchronize the device, trim pools or change retention policy.

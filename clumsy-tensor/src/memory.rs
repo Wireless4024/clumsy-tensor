@@ -1,5 +1,5 @@
 //! Composable preflight for additional persistent allocations. Requirements are
-//! kept by execution owner, then checked together by physical backend/ordinal.
+//! kept by execution owner, then checked together by shared memory domain.
 //! A check is a snapshot, not a reservation: retain allocation error handling,
 //! serialize competing admissions, and include any separately known workspace
 //! or headroom requirements. CPU availability is unmeasured by default.
@@ -14,6 +14,44 @@ pub use clumsy_gpu_driver::{
     AllocationKind,
     AllocationPoolMemory,
 };
+#[cfg(feature = "dynamic")]
+pub use clumsy_kernels::backend::AllocationPressure;
+
+/// An accounting key, never an execution handle or a way to open a device.
+/// Different backends are separate even if they address the same hardware.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryDomain {
+    Native(DeviceSelector),
+    Shared { backend: &'static str, id: u64 },
+    Owner { backend: &'static str, id: usize },
+}
+impl MemoryDomain {
+    pub fn native(self) -> Result<DeviceSelector> {
+        match self {
+            Self::Native(selector) => Ok(selector),
+            _ => Err(crate::TensorError::UnsupportedBackend {
+                operation: "native physical-device selection",
+            }
+            .into()),
+        }
+    }
+}
+impl std::fmt::Display for MemoryDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Native(selector) => write!(f, "{selector}"),
+            Self::Shared { backend, id } => write!(f, "{backend}/domain/{id}"),
+            Self::Owner { backend, id } => write!(f, "{backend}/owner/{id}"),
+        }
+    }
+}
+
+/// Detached provider execution identity and the capacity it consumes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderOwner {
+    pub id: usize,
+    pub domain: MemoryDomain,
+}
 
 /// Raw device availability and idle backing in the current allocation pool.
 /// Pool credit applies only to stream-ordered allocations using that pool.
@@ -23,27 +61,47 @@ pub struct AllocationMemory {
     pub pool: Option<AllocationPoolMemory>,
 }
 
+/// Measured free space already excludes live backing. An explicit limit caps
+/// *all declared backing* in the domain, including live IDs in an NN bundle.
+/// Deduct unrelated allocations before supplying the limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capacity {
+    Unmeasured,
+    Measured(AllocationMemory),
+    Budget(u64),
+}
+impl From<Option<AllocationMemory>> for Capacity {
+    fn from(snapshot: Option<AllocationMemory>) -> Self {
+        snapshot.map_or(Self::Unmeasured, Self::Measured)
+    }
+}
+
 impl Device {
     /// Physical selection, independent of this execution owner's stream/cache.
     /// This does not identify aliases of hardware exposed by different backends.
-    /// Dynamic providers have no native physical-device descriptor and return
-    /// an unsupported-backend error; their initialized identity remains usable
-    /// through `same_device` and does not imply any shared hardware budget.
+    /// Use [`Device::memory_domain`] for budgets that include providers.
     pub fn selector(&self) -> Result<DeviceSelector> {
-        Ok(match self {
-            Self::Cpu => DeviceSelector::Cpu,
+        self.memory_domain().native()
+    }
+    pub fn memory_domain(&self) -> MemoryDomain {
+        match self {
+            Self::Cpu => MemoryDomain::Native(DeviceSelector::Cpu),
             #[cfg(feature = "cuda")]
-            Self::Cuda(device) => DeviceSelector::Cuda(device.ordinal()),
+            Self::Cuda(device) => MemoryDomain::Native(DeviceSelector::Cuda(device.ordinal())),
             #[cfg(feature = "hip")]
-            Self::Hip(device) => DeviceSelector::Hip(device.ordinal()),
+            Self::Hip(device) => MemoryDomain::Native(DeviceSelector::Hip(device.ordinal())),
             #[cfg(feature = "dynamic")]
-            Self::Dynamic(_) => {
-                return Err(crate::TensorError::UnsupportedBackend {
-                    operation: "native physical-device selection",
-                }
-                .into());
-            }
-        })
+            Self::Dynamic(device) => device.memory_owner().domain,
+        }
+    }
+    /// A process-local identifier, retained even when a plan does not retain
+    /// the initialized provider. Clones share this ID, fresh opens never do.
+    pub fn provider_owner(&self) -> Option<ProviderOwner> {
+        match self {
+            #[cfg(feature = "dynamic")]
+            Self::Dynamic(device) => Some(device.memory_owner()),
+            _ => None,
+        }
     }
     /// Ordinary native allocation policy; CPU has no native memory pool.
     pub fn allocation_kind(&self) -> Option<AllocationKind> {
@@ -127,25 +185,24 @@ impl MemoryRequirements {
         Ok(())
     }
 
-    /// Check each physical device once, combining all execution owners and
+    /// Check each memory domain once, combining all execution owners and
     /// crediting its current native pool once. Unknown availability is reported
-    /// explicitly; it does not reject otherwise valid CPU workloads.
-    /// Dynamic providers are not part of this native physical accounting API.
+    /// explicitly; it does not reject otherwise valid workloads.
     pub fn preflight(&self) -> Result<MemoryReport> {
         self.preflight_with(Device::allocation_memory)
     }
 
     /// Use a caller-supplied availability provider, for example a host-memory
     /// policy or a deterministic capacity snapshot. The provider is called once
-    /// per physical device, on a stream-ordered owner if any requirement uses one.
+    /// per domain, on a stream-ordered owner if any requirement uses one.
     /// Supplied pool credit must describe that owner's actual allocation pool.
-    pub fn preflight_with(
+    pub fn preflight_with<C: Into<Capacity>>(
         &self,
-        mut availability: impl FnMut(&Device) -> Result<Option<AllocationMemory>>,
+        mut availability: impl FnMut(&Device) -> Result<C>,
     ) -> Result<MemoryReport> {
-        let mut groups: Vec<(DeviceSelector, &Device, u64, u64)> = Vec::new();
+        let mut groups: Vec<(MemoryDomain, &Device, u64, u64)> = Vec::new();
         for entry in &self.entries {
-            let selector = entry.device.selector()?;
+            let selector = entry.device.memory_domain();
             let pooled = entry.device.allocation_kind() == Some(AllocationKind::StreamOrdered);
             if let Some((_, owner, required, pool_required)) =
                 groups.iter_mut().find(|(device, _, _, _)| *device == selector)
@@ -170,9 +227,13 @@ impl MemoryRequirements {
         }
         let mut report = MemoryReport::default();
         for (selector, owner, required, pool_required) in groups {
-            report
-                .devices
-                .push(evaluate(selector, required, pool_required, availability(owner)?));
+            report.devices.push(DeviceMemoryReport::evaluate(
+                selector,
+                required,
+                pool_required,
+                0,
+                availability(owner)?.into(),
+            )?);
         }
         if report
             .devices
@@ -185,39 +246,73 @@ impl MemoryRequirements {
     }
 }
 
-/// One physical device's snapshot. `None` availability/shortfall means unmeasured,
-/// not a verified fit. `pool_credit_bytes` is capped to pooled demand: synchronous
-/// allocations cannot spend idle backing in an unrelated native pool.
+/// One domain's snapshot. `None` shortfall means unmeasured, not a verified fit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceMemoryReport {
-    pub device: DeviceSelector,
+    pub device: MemoryDomain,
     pub required_bytes: u64,
-    pub availability: Option<AllocationMemory>,
+    pub capacity: Capacity,
     pub pool_credit_bytes: u64,
     pub shortfall_bytes: Option<u64>,
 }
 impl DeviceMemoryReport {
-    /// Evaluate detached additional demand against one physical-device snapshot.
-    /// The caller must aggregate simultaneous owners before calling this method;
-    /// pool credit cannot be spent separately by each component. No owner or
-    /// numerical allocation is retained by the returned report.
+    /// Aggregate all simultaneous owners first. `required_bytes` includes any
+    /// headroom but excludes `live_bytes`. Only native pooled demand can spend
+    /// idle backing, and only against a measured snapshot, never a policy limit.
     pub fn evaluate(
-        device: DeviceSelector,
+        device: MemoryDomain,
         required_bytes: u64,
         pooled_bytes: u64,
-        availability: Option<AllocationMemory>,
+        live_bytes: u64,
+        capacity: Capacity,
     ) -> Result<Self> {
         anyhow::ensure!(pooled_bytes <= required_bytes, "pooled demand exceeds total demand");
         anyhow::ensure!(
-            device != DeviceSelector::Cpu || pooled_bytes == 0,
-            "CPU demand cannot use a native pool"
+            pooled_bytes == 0
+                || matches!(
+                    device,
+                    MemoryDomain::Native(DeviceSelector::Cuda(_) | DeviceSelector::Hip(_))
+                ),
+            "only native GPUs can use a native pool"
         );
-        Ok(evaluate(device, required_bytes, pooled_bytes, availability))
+        let total = required_bytes
+            .checked_add(live_bytes)
+            .context("total memory demand overflow")?;
+        let mut pool_credit_bytes = 0;
+        let shortfall_bytes = match capacity {
+            Capacity::Unmeasured => None,
+            Capacity::Budget(limit) => Some(total.saturating_sub(limit)),
+            Capacity::Measured(snapshot) => {
+                let DeviceMemory {
+                    free_bytes,
+                    total_bytes,
+                } = snapshot.device;
+                pool_credit_bytes = snapshot
+                    .pool
+                    .map_or(0, AllocationPoolMemory::reusable_bytes)
+                    .min(pooled_bytes)
+                    .min(total_bytes.saturating_sub(free_bytes));
+                Some((required_bytes - pool_credit_bytes).saturating_sub(free_bytes.min(total_bytes)))
+            }
+        };
+        Ok(Self {
+            device,
+            required_bytes,
+            capacity,
+            pool_credit_bytes,
+            shortfall_bytes,
+        })
     }
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemoryReport {
     pub devices: Vec<DeviceMemoryReport>,
+}
+impl MemoryReport {
+    /// All declared demand fits a snapshot or explicit budget. Not a reservation.
+    pub fn verified_fit(&self) -> bool {
+        self.devices.iter().all(|device| device.shortfall_bytes == Some(0))
+    }
 }
 #[derive(Clone, Debug)]
 pub struct MemoryShortfall {
@@ -228,45 +323,27 @@ impl std::fmt::Display for MemoryShortfall {
         f.write_str("memory preflight failed")?;
         for device in &self.report.devices {
             if let Some(shortfall) = device.shortfall_bytes.filter(|bytes| *bytes > 0) {
-                let free = device.availability.expect("measured shortfall").device.free_bytes;
                 write!(
                     f,
-                    "; {} needs {} additional bytes, free {free}, usable pool credit {}, shortfall {shortfall}",
-                    device.device, device.required_bytes, device.pool_credit_bytes
+                    "; {} needs {} additional bytes",
+                    device.device, device.required_bytes
                 )?;
+                match device.capacity {
+                    Capacity::Budget(limit) => write!(f, ", budget {limit}")?,
+                    Capacity::Measured(snapshot) => write!(
+                        f,
+                        ", free {}, usable pool credit {}",
+                        snapshot.device.free_bytes, device.pool_credit_bytes
+                    )?,
+                    Capacity::Unmeasured => {}
+                }
+                write!(f, ", shortfall {shortfall}")?;
             }
         }
         Ok(())
     }
 }
 impl std::error::Error for MemoryShortfall {}
-
-fn evaluate(
-    device: DeviceSelector,
-    required: u64,
-    pooled: u64,
-    availability: Option<AllocationMemory>,
-) -> DeviceMemoryReport {
-    let credit = availability.map_or(0, |snapshot| {
-        snapshot
-            .pool
-            .map_or(0, AllocationPoolMemory::reusable_bytes)
-            .min(pooled)
-            .min(snapshot.device.total_bytes.saturating_sub(snapshot.device.free_bytes))
-    });
-    DeviceMemoryReport {
-        device,
-        required_bytes: required,
-        availability,
-        pool_credit_bytes: credit,
-        shortfall_bytes: availability.map(|snapshot| {
-            required
-                .saturating_sub(credit)
-                .saturating_sub(snapshot.device.free_bytes.min(snapshot.device.total_bytes))
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,8 +365,10 @@ mod tests {
         requirements.add(&Device::Cpu, 60)?;
         let unknown = requirements.preflight()?;
         assert_eq!(unknown.devices[0].shortfall_bytes, None);
+        assert!(!unknown.verified_fit());
         let fit = requirements.preflight_with(|_| Ok(Some(snapshot(60, 0))))?;
         assert_eq!(fit.devices[0].shortfall_bytes, Some(0));
+        assert!(fit.verified_fit());
         let error = requirements.preflight_with(|_| Ok(Some(snapshot(59, 0)))).unwrap_err();
         assert_eq!(
             error.downcast_ref::<MemoryShortfall>().unwrap().report.devices[0].shortfall_bytes,
@@ -299,6 +378,9 @@ mod tests {
     }
     #[test]
     fn pooled_credit_is_shared_and_not_available_to_synchronous_demand() {
+        let evaluate = |device, required, pooled, snapshot: Option<AllocationMemory>| {
+            DeviceMemoryReport::evaluate(MemoryDomain::Native(device), required, pooled, 0, snapshot.into()).unwrap()
+        };
         let report = evaluate(DeviceSelector::Cuda(0), 100, 100, Some(snapshot(30, 60)));
         assert_eq!(report.shortfall_bytes, Some(10));
         let mixed = evaluate(DeviceSelector::Hip(0), 100, 20, Some(snapshot(30, 60)));
