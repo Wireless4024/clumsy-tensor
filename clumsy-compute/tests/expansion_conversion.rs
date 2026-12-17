@@ -80,8 +80,10 @@ fn checked_conversion_reencodes_exact_residual() {
     .try_conv::<E32<2>>()
     .unwrap();
     assert_eq!(value.limbs, [1.0, 2f32.powi(-30)]);
+    // The third limb is 2^-140. `powi` would compute 2^140, which overflows F32, and return its reciprocal +0
+    // unless the compiler folds the call.
     let value = E32 {
-        limbs: [1.0, 2f32.powi(-70), 2f32.powi(-140), 0.0],
+        limbs: [1.0, 2f32.powi(-70), f32::MIN_POSITIVE / 16384., 0.0],
     }
     .try_conv::<E64<2>>()
     .unwrap();
