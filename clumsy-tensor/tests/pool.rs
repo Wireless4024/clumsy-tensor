@@ -165,15 +165,6 @@ fn idle_budget_and_block_bound_do_not_invalidate_live_allocations() -> Result<()
 
 #[test]
 fn invalid_requests_empty_allocations_and_pool_drop_preserve_ownership() -> Result<()> {
-    // The header is exactly its parts: the RefCell borrow flag plus the inline
-    // CPU owner, the storage format and the read-only flag, padded to 8.
-    #[cfg(all(not(any(feature = "cuda", feature = "hip")), target_pointer_width = "64"))]
-    assert_eq!(
-        size_of::<clumsy_tensor::Storage>(),
-        (8 + size_of::<clumsy_tensor::CpuAllocation>() + size_of::<clumsy_tensor::StorageFormat>() + 1)
-            .next_multiple_of(8),
-        "unpooled headers must not carry a weak return link"
-    );
     println!(
         "POOL_OWNER_LAYOUT storage={} cpu={} lease={} pool={} cuda={}",
         size_of::<clumsy_tensor::Storage>(),

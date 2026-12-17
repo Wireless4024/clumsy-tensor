@@ -69,6 +69,26 @@ pub struct Storage {
     cpu_access: OnceCell<Box<clumsy_runtime::buf::RangeAccess>>,
 }
 
+#[cfg(all(not(any(feature = "cuda", feature = "hip")), target_pointer_width = "64"))]
+#[test]
+fn pooling_does_not_enlarge_storage() {
+    // Without a pool, storage still distinguishes direct owners from regions
+    // and keeps a lazy CPU range registry. Only the sidecar pays for the return link.
+    #[expect(dead_code, reason = "only the layout of the unpooled variants matters")]
+    enum UnpooledBacking {
+        Direct(Allocation),
+        Region(Box<region::Region>),
+    }
+    type UnpooledHeader = (
+        StorageFormat,
+        Cell<bool>,
+        RefCell<UnpooledBacking>,
+        Device,
+        OnceCell<Box<clumsy_runtime::buf::RangeAccess>>,
+    );
+    assert_eq!(size_of::<Storage>(), size_of::<UnpooledHeader>());
+}
+
 // Keep the ordinary owner inline. Only a pooled Storage needs a return-link
 // sidecar; raw checkout/return never allocates it. The CPU owner niche keeps
 // this representation the same size as the non-pooling Storage.
