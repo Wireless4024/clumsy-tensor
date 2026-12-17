@@ -239,8 +239,8 @@ The following are examples from the runtime catalogue that `cargo xtask spirv`
 publishes. It holds every source-eligible wrapper of a family, including the
 [additional pointwise builds](../features/clumsy-kernels.md#additional-pointwise-shader-builds),
 each with its own launch requirements. A row shows how one kind of entry is
-named and what packet it takes; the words and element types it names are a
-sample of that kind, not its whole list.
+named and what packet it takes; the words and element types it names may be
+a sample of that kind, not its whole list.
 
 | Shader entry | Packet |
 | --- | --- |

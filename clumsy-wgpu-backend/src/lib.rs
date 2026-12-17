@@ -38,7 +38,8 @@ pub fn binary_module() -> Module {
     Module::registered("binary")
 }
 /// The data family entries: copies, fills, casts, random fills, dropout,
-/// FP8 block codecs and the U32 and I64 row sorts.
+/// FP8 block codecs, the U32 and I64 row sorts and the U8, U16, F16 and BF16
+/// argsorts.
 pub fn data_module() -> Module {
     Module::registered("data")
 }
