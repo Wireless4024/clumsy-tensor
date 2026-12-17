@@ -119,6 +119,10 @@ for the individual shader files and receipts. The builder checks the plugin's
 source, compiler, LLVM SDK settings and binary hash before reuse. Concurrent
 families in `cargo xtask spirv` can share one plugin compilation.
 
+The builder disables rustc incremental compilation only for the WASM donor.
+It needs the non-incremental inlining choices for shader legalization. Host
+builds and tests keep their own Cargo settings.
+
 Each build discovers the family's exports once. An unchanged donor and
 matching build inputs let an entry skip linking. After a Rust edit, LLVM
 links just the definitions needed by each selected entry. If that bitcode

@@ -1306,6 +1306,11 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
     cargo
         .args(["--crate-type=cdylib", "--", "-Clto=fat"])
         .arg(format!("--emit=llvm-bc={}", bitcode.display()))
+        // This bitcode is input to the shader passes, not a host executable.
+        // Incremental rustc changes MIR inlining even with one codegen unit,
+        // leaving wide arithmetic and byte arrays the passes cannot legalize.
+        // Reuse happens at the selective LLVM link below.
+        .env("CARGO_INCREMENTAL", "0")
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS")
         .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
