@@ -60,9 +60,9 @@ impl Tensor {
         if first == second {
             return Ok(self.clone());
         }
-        let mut axes = (0..self.rank()).collect::<Vec<_>>();
+        let mut axes = (0..self.rank()).collect::<crate::ShapeVec>();
         axes.swap(first, second);
-        self.permute(axes)
+        self.permute(axes.as_slice())
     }
 
     /// Insert a size-one axis at `axis`, which may equal the rank; `-1` appends.
@@ -78,12 +78,12 @@ impl Tensor {
     /// ```
     pub fn unsqueeze(&self, axis: impl Dim) -> Result<Self> {
         let axis = insertion_axis(self.layout(), axis, "unsqueeze")?;
-        let mut dims = self.shape();
+        let mut dims = self.layout().dims().collect::<crate::ShapeVec>();
         dims.insert(axis, 1);
         if self.layout().is_contiguous() {
-            return self.reshape_with_shape(&dims, &[], || ShapeRule::Unsqueeze { axis });
+            return self.reshape_with_shape(dims.as_slice(), &[], || ShapeRule::Unsqueeze { axis });
         }
-        let mut strides = self.layout().strides().collect::<Vec<_>>();
+        let mut strides = self.layout().strides().collect::<crate::ShapeVec>();
         let stride = if axis < self.rank() {
             dims[axis + 1]
                 .checked_mul(strides[axis])
@@ -100,12 +100,12 @@ impl Tensor {
         if self.layout().dim(axis) != 1 {
             return self.capture_shape_alias(|| ShapeRule::Squeeze { axis });
         }
-        let mut dims = self.shape();
+        let mut dims = self.layout().dims().collect::<crate::ShapeVec>();
         dims.remove(axis);
         if self.layout().is_contiguous() {
-            return self.reshape_with_shape(&dims, &[], || ShapeRule::Squeeze { axis });
+            return self.reshape_with_shape(dims.as_slice(), &[], || ShapeRule::Squeeze { axis });
         }
-        let mut strides = self.layout().strides().collect::<Vec<_>>();
+        let mut strides = self.layout().strides().collect::<crate::ShapeVec>();
         strides.remove(axis);
         self.strided_view(dims, strides, "squeeze of a non-contiguous view")
     }
@@ -114,14 +114,14 @@ impl Tensor {
         if !self.layout().dims().any(|dim| dim == 1) {
             return self.capture_shape_alias(|| ShapeRule::SqueezeAll);
         }
-        let (dims, strides): (Vec<_>, Vec<_>) = self
+        let (dims, strides): (crate::ShapeVec, crate::ShapeVec) = self
             .layout()
             .dims()
             .zip(self.layout().strides())
             .filter(|&(dim, _)| dim != 1)
             .unzip();
         if self.layout().is_contiguous() {
-            return self.reshape_with_shape(&dims, &[], || ShapeRule::SqueezeAll);
+            return self.reshape_with_shape(dims.as_slice(), &[], || ShapeRule::SqueezeAll);
         }
         self.strided_view(dims, strides, "squeeze of a non-contiguous view")
     }
@@ -155,18 +155,18 @@ impl Tensor {
         if start == end {
             return Ok(self.clone());
         }
-        let dims = self.shape();
+        let dims = self.layout().dims().collect::<crate::ShapeVec>();
         let merged = dims[start..=end]
             .iter()
             .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
             .ok_or(TensorError::StorageBounds)?;
-        let mut output_dims = dims[..start].to_vec();
+        let mut output_dims = crate::ShapeVec::from_slice(&dims[..start]);
         output_dims.push(merged);
         output_dims.extend_from_slice(&dims[end + 1..]);
         if self.layout().is_contiguous() {
-            return self.reshape_with_shape(&output_dims, &[], || ShapeRule::Flatten { start, end });
+            return self.reshape_with_shape(output_dims.as_slice(), &[], || ShapeRule::Flatten { start, end });
         }
-        let strides = self.layout().strides().collect::<Vec<_>>();
+        let strides = self.layout().strides().collect::<crate::ShapeVec>();
         // The merged axes must form one strided run. Size-one axes and empty
         // domains impose no constraint on their strides.
         let mut run_stride = strides[end];
@@ -193,7 +193,7 @@ impl Tensor {
                 next = Some(axis);
             }
         }
-        let mut output_strides = strides[..start].to_vec();
+        let mut output_strides = crate::ShapeVec::from_slice(&strides[..start]);
         output_strides.push(run_stride);
         output_strides.extend_from_slice(&strides[end + 1..]);
         self.strided_view(output_dims, output_strides, "flatten of a non-contiguous view")
@@ -211,7 +211,7 @@ impl Tensor {
     }
     /// A strided view with reshape semantics: the same values in a new logical
     /// shape without reading or copying them.
-    fn strided_view(&self, dims: Vec<usize>, strides: Vec<usize>, action: &'static str) -> Result<Self> {
+    fn strided_view(&self, dims: crate::ShapeVec, strides: crate::ShapeVec, action: &'static str) -> Result<Self> {
         crate::reject_capture(action)?;
         let layout = DynLayout::strided(&dims, &strides).map_err(TensorError::from)?;
         let output = self.view_unrecorded(layout, self.start_offset())?;

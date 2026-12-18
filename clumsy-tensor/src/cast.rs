@@ -90,7 +90,7 @@ async fn cast_on_owner(input: Tensor, dtype: DType) -> Result<Tensor> {
             _ => dispatch(input, dtype)?,
         }
     };
-    let layout = DynLayout::contiguous(&input.layout().dims().collect::<Vec<_>>())?;
+    let layout = DynLayout::contiguous(input.layout())?;
     // SAFETY: each dispatch path returns a fresh allocation of numel `dtype` values whose cast or checked-cast
     // entry writes every logical element, inline on CPU or enqueued on the source owner's stream; checked
     // casts return it only after a clean status readback.
@@ -279,7 +279,7 @@ async fn cast_dynamic<S: TensorElement + CastKernel<D>, D: TensorElement>(
     let source = &packed;
     let owner = crate::Device::Dynamic(device.clone());
     let destination = crate::ValueSpec {
-        layout: crate::DynLayout::contiguous(&source.layout().dims().collect::<Vec<_>>()).map_err(TensorError::from)?,
+        layout: crate::DynLayout::contiguous(source.layout()).map_err(TensorError::from)?,
         offset: 0,
         format: crate::StorageFormat::Dense(D::DTYPE),
         dtype: D::DTYPE,

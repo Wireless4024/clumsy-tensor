@@ -23,6 +23,9 @@ extern crate clumsy_wgpu_backend as _;
 pub mod bytes;
 mod capabilities;
 mod data;
+// Temporary per-axis metadata only. Keep buffers spanning suspension points
+// out of the future when the configured inline rank can be large.
+type ShapeVec = smallvec::SmallVec<[usize; DynLayout::INLINE_RANK]>;
 mod device;
 #[cfg(feature = "dynamic")]
 pub use device::DynamicDevice;

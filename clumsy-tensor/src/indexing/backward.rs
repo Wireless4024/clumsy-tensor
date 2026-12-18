@@ -84,7 +84,7 @@ impl<const N: usize> SingleRule<N> for Index {
         let zero = async |value: &Tensor| {
             crate::data::scalar_like(value, 0.)
                 .await?
-                .broadcast_as(&value.layout().dims().collect::<Vec<_>>())
+                .broadcast_as(&value.layout().dims().collect::<crate::ShapeVec>())
         };
         let source = match source {
             Some(value) => value.clone(),
@@ -133,7 +133,11 @@ pub(super) fn record(
 ) -> Result<Tensor> {
     let narrow = source.dtype() == DType::BF16;
     let gradient = if narrow {
-        family::bf16_gradient(&core::iter::once(source).chain(base).collect::<Vec<_>>(), name)?
+        let values: &[&Tensor] = match base {
+            Some(base) => &[source, base],
+            None => &[source],
+        };
+        family::bf16_gradient(values, name)?
     } else {
         family::float_gradient(output.dtype(), name)?
     };
@@ -491,7 +495,7 @@ async fn run_adjoint<
     } else {
         false
     };
-    let layout = DynLayout::contiguous(&target.dims().collect::<Vec<_>>())?;
+    let layout = DynLayout::contiguous(target)?;
     let allocation = match grad.device() {
         #[cfg(feature = "dynamic")]
         crate::DeviceRef::Dynamic(device) => {

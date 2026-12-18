@@ -68,6 +68,21 @@ async fn values(tensor: &Tensor) -> Result<Vec<f32>> {
 }
 
 #[clumsy_compute_macros::test]
+async fn indexing_retries_reads_and_updates_on_cpu() -> Result<()> {
+    let owner: Device = "example-matmul".parse()?;
+    let base = Tensor::from_slice_on(&[3f32, 7.], &[2], &owner).await?;
+    let ids = Tensor::from_slice_on(&[1u32], &[1], &owner).await?;
+    let _permit = auto_transfer_scope(true);
+    let selected = base.index_select(&ids, 0).await?;
+    assert!(selected.device().same_device(&owner.as_ref()));
+    assert_eq!(values(&selected).await?, [7.]);
+    let updated = base.index_add(&ids, &selected, 0).await?;
+    assert!(updated.device().same_device(&owner.as_ref()));
+    assert_eq!(values(&updated).await?, [3., 14.]);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn async_uploads_hold_all_grants_and_recover_after_cancellation() -> Result<()> {
     use clumsy_tensor::{
         Upload,

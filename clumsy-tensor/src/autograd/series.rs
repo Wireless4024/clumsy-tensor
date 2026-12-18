@@ -49,7 +49,7 @@ fn compatible(value: &Tensor, first: &Tensor) -> Result<()> {
 async fn zero(value: &Tensor) -> Result<Tensor> {
     crate::data::scalar_like(value, 0.)
         .await?
-        .broadcast_as(&value.layout().dims().collect::<Vec<_>>())
+        .broadcast_as(&value.layout().dims().collect::<crate::ShapeVec>())
 }
 async fn scale(value: &Tensor, factor: f64) -> Result<Tensor> {
     match value.dtype() {

@@ -288,7 +288,7 @@ async fn evaluate(
                 row.push(
                     crate::data::scalar_like(output, 0.)
                         .await?
-                        .broadcast_as(&output.layout().dims().collect::<Vec<_>>())?,
+                        .broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>())?,
                 );
             }
         }

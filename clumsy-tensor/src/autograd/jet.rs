@@ -95,7 +95,7 @@ async fn jet_mode(
                 paths.push(primal.clone());
                 continue;
             };
-            let t = t.broadcast_as(&primal.layout().dims().collect::<Vec<_>>())?;
+            let t = t.broadcast_as(&primal.layout().dims().collect::<crate::ShapeVec>())?;
             let mut value = (*row[order - 1]).clone();
             for coefficient in row[..order - 1].iter().rev() {
                 value = value.mul(&t).await?.add(coefficient).await?;

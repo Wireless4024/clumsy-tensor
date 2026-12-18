@@ -90,7 +90,7 @@ impl<T: TensorElement> AsyncUnaryVjpAlgebra<T> for Algebra<'_> {
     async fn constant_like(&self, value: T, like: &Tensor) -> Result<Tensor> {
         self.constant(value)
             .await?
-            .broadcast_as(&like.layout().dims().collect::<Vec<_>>())
+            .broadcast_as(&like.layout().dims().collect::<crate::ShapeVec>())
     }
     async fn freeze(&self, value: &Tensor) -> Result<Tensor> {
         Ok(value.detach())

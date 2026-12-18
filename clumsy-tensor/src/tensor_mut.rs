@@ -369,9 +369,9 @@ async fn copy_blocks(source: &Tensor, target: &Tensor) -> Result<()> {
 
 /// The unit-extent slice of `tensor` at `index` along `axis`, as an unrecorded view.
 fn block(tensor: &Tensor, axis: usize, index: usize) -> Result<Tensor> {
-    let mut dims = tensor.layout().dims().collect::<Vec<_>>();
+    let mut dims = tensor.layout().dims().collect::<crate::ShapeVec>();
     dims[axis] = 1;
-    let strides = tensor.layout().strides().collect::<Vec<_>>();
+    let strides = tensor.layout().strides().collect::<crate::ShapeVec>();
     let layout = crate::DynLayout::strided(&dims, &strides)?;
     let offset = index
         .checked_mul(tensor.layout().stride(axis))

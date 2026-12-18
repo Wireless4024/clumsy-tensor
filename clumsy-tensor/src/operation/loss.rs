@@ -148,9 +148,7 @@ async fn supervised_rows(x: &Tensor, labels: &Tensor) -> Result<Tensor> {
     let cols = x.layout().dim(x.layout().rank() - 1);
     let ones = crate::data::scalar_like(x, 1.).await?.broadcast_as(&[cols])?;
     let indices = labels.contiguous().await?.reshape(&[labels.numel()])?;
-    ones.index_select(&indices, 0)
-        .await?
-        .reshape(&labels.layout().dims().collect::<Vec<_>>())
+    ones.index_select(&indices, 0).await?.reshape(labels.layout())
 }
 async fn forward<T: TensorElement + CrossEntropyKernel<I>, I: TensorElement + ClassKernel>(
     x: &Tensor,

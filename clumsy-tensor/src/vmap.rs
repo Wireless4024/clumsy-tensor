@@ -199,10 +199,10 @@ fn move_axis(value: &Tensor, source: usize, target: usize) -> Result<Tensor> {
     if source == target {
         return Ok(value.clone());
     }
-    let mut axes = (0..value.layout().rank()).collect::<Vec<_>>();
+    let mut axes = (0..value.layout().rank()).collect::<crate::ShapeVec>();
     let axis = axes.remove(source);
     axes.insert(target, axis);
-    value.permute(&axes)
+    value.permute(axes.as_slice())
 }
 // Insert singleton logical axes without a raw view or a payload copy, even for
 // strided/offset inputs. Broadcast's and permute's existing adjoints own history.
@@ -210,13 +210,14 @@ fn insert_ones(value: &Tensor, position: usize, count: usize) -> Result<Tensor> 
     if count == 0 {
         return Ok(value.clone());
     }
-    let mut dims = vec![1; count];
+    let mut dims = crate::ShapeVec::new();
+    dims.resize(count, 1);
     dims.extend(value.layout().dims());
     let value = value.broadcast_as(&dims)?;
-    let mut axes = (count..count + position).collect::<Vec<_>>();
+    let mut axes = (count..count + position).collect::<crate::ShapeVec>();
     axes.extend(0..count);
     axes.extend(count + position..dims.len());
-    value.permute(&axes)
+    value.permute(axes.as_slice())
 }
 macro_rules! binary {
     ($($name:ident=>$op:ident),+ $(,)?) => {$(

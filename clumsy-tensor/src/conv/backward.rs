@@ -311,7 +311,7 @@ fn adjoint(source: &Tensor, weight: &Tensor, grad: &Tensor, kind: Kind, input: b
     } else {
         source.dtype()
     };
-    let layout = crate::DynLayout::contiguous(&target.layout().dims().collect::<Vec<_>>())?;
+    let layout = crate::DynLayout::contiguous(target.layout())?;
     macro_rules! launch {
         ($ty:ty,$grad:ty,$out:ty) => {{
             let bytes = family::output_bytes(layout.numel(), size_of::<$out>())?;

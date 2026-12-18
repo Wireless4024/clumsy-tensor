@@ -332,7 +332,7 @@ pub(super) async fn normalise_tangent<const N: usize>(
     if N == 3
         && let Some(direction) = tangents[2]
     {
-        let term = direction.broadcast_as(&input.layout().dims().collect::<Vec<_>>())?;
+        let term = direction.broadcast_as(&input.layout().dims().collect::<crate::ShapeVec>())?;
         value = Some(if let Some(value) = value {
             value.add(&term).await?
         } else {

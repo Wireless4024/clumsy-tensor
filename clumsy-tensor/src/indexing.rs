@@ -86,14 +86,17 @@ async fn execute(
     checked: bool,
 ) -> Result<Tensor> {
     let dim = dim.to_index(base.unwrap_or(source).layout(), name)?;
-    let attempt = execute_on_owner(source, indices, base, dim, op, name, checked).await;
+    let inputs: &[&Tensor] = match base {
+        Some(base) => &[source, indices, base],
+        None => &[source, indices],
+    };
+    let attempt = execute_on_owner(inputs, dim, op, name, checked).await;
     #[cfg(feature = "dynamic")]
     if let crate::DeviceRef::Dynamic(device) = base.unwrap_or(source).device() {
         return match attempt {
             Err(refusal) => {
-                let inputs: Vec<&Tensor> = [Some(source), Some(indices), base].into_iter().flatten().collect();
-                crate::execution::dynamic::last_resort_of(device, refusal, &inputs, async |moved: Vec<Tensor>| {
-                    execute_on_owner(&moved[0], &moved[1], moved.get(2), dim, op, name, checked).await
+                crate::execution::dynamic::last_resort_of(device, refusal, inputs, |moved: Vec<Tensor>| {
+                    execute_on_owner(moved, dim, op, name, checked)
                 })
                 .await
             }
@@ -103,28 +106,32 @@ async fn execute(
     attempt
 }
 async fn execute_on_owner(
-    source: &Tensor,
-    indices: &Tensor,
-    base: Option<&Tensor>,
+    handles: impl crate::operation::shape::TensorSlice,
     dim: usize,
     op: IndexOp,
     name: &'static str,
     checked: bool,
 ) -> Result<Tensor> {
-    let mut inputs = vec![source, indices];
-    if let Some(base) = base {
-        inputs.push(base);
-    }
-    for input in &inputs {
+    let source = handles.get(0).expect("indexing source");
+    let indices = handles.get(1).expect("indexing indices");
+    let base = handles.get(2);
+    let inputs: &[&Tensor] = match base {
+        Some(base) => &[source, indices, base],
+        None => &[source, indices],
+    };
+    for input in inputs {
         input.storage().require_dense(name)?;
     }
     let tracked = {
-        let values = core::iter::once(source).chain(base).collect::<Vec<_>>();
+        let values: &[&Tensor] = match base {
+            Some(base) => &[source, base],
+            None => &[source],
+        };
         if source.dtype() == DType::BF16 && crate::autograd::recording() && values.iter().any(|v| v.requires_grad()) {
-            family::bf16_gradient(&values, name)?;
+            family::bf16_gradient(values, name)?;
             true
         } else {
-            family::track_values(&values, name)?
+            family::track_values(values, name)?
         }
     };
     crate::capture::reject("indexing capture is not implemented")?;
@@ -145,16 +152,19 @@ async fn execute_on_owner(
             let moved = family::prepare(
                 family::Family::Indexing,
                 target,
-                &inputs,
+                inputs,
                 bytes,
                 <$I as IndexKernel<$T>>::kernel(op),
                 name,
             )
             .await?;
-            let inputs = moved
-                .as_ref()
-                .map_or(inputs, |values| values.iter().collect::<Vec<_>>());
-            let result = typed::<$I, $T>(&inputs, &prepared, name, checked).await?;
+            let inputs: &[&Tensor] = match moved.as_deref() {
+                None => inputs,
+                Some([source, indices]) => &[source, indices],
+                Some([source, indices, base]) => &[source, indices, base],
+                Some(_) => unreachable!("one transfer per indexing input"),
+            };
+            let result = typed::<$I, $T>(inputs, &prepared, name, checked).await?;
             let result = if tracked {
                 backward::record(result, inputs[0], inputs[1], inputs.get(2).copied(), dim, op, name)?
             } else {

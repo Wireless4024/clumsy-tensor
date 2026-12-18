@@ -698,7 +698,8 @@ impl Tensor {
             return Err(TensorError::ShapeMismatch.into());
         }
         let leading = dims.len() - self.layout().rank();
-        let mut strides = vec![0; dims.len()];
+        let mut strides = crate::ShapeVec::new();
+        strides.resize(dims.len(), 0);
         for axis in leading..dims.len() {
             let source = axis - leading;
             let dim = self.layout().dim(source);
@@ -759,10 +760,10 @@ impl Tensor {
         if source == destination {
             return Ok(self.clone());
         }
-        let mut axes = (0..rank).collect::<Vec<_>>();
+        let mut axes = (0..rank).collect::<crate::ShapeVec>();
         axes.remove(source);
         axes.insert(destination, source);
-        self.permute(axes)
+        self.permute(axes.as_slice())
     }
     #[inline]
     pub fn layout(&self) -> &DynLayout {

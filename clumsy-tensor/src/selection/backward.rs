@@ -50,7 +50,7 @@ impl SingleRule<2> for Where {
                 .mask
                 .where_cond(&on_true.coefficient(k).await?, &on_false.coefficient(k).await?)
                 .await?;
-            result.push(value.broadcast_as(&output.layout().dims().collect::<Vec<_>>())?)?;
+            result.push(value.broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>())?)?;
         }
         Ok(result)
     }
@@ -68,7 +68,9 @@ impl SingleRule<2> for Where {
             .mask
             .where_cond(on_true.unwrap_or(&zero), on_false.unwrap_or(&zero))
             .await?;
-        Ok(Some(value.broadcast_as(&output.layout().dims().collect::<Vec<_>>())?))
+        Ok(Some(
+            value.broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>())?,
+        ))
     }
     async fn backward(
         &self,

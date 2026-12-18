@@ -92,7 +92,7 @@ fn gradients(
     if !p.output_layout().dims().eq(grad.layout().dims()) {
         return Err(TensorError::ShapeMismatch.into());
     }
-    let layout = crate::DynLayout::contiguous(&target.dims().collect::<Vec<_>>())?;
+    let layout = crate::DynLayout::contiguous(target)?;
     // Average's kernel never reads source. Supply an existing owner binding;
     // retain only geometry and the actual seed in its differentiable adjoint.
     let input = source.unwrap_or(grad);

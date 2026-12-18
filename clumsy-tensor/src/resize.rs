@@ -87,7 +87,7 @@ fn gradients(target: &crate::DynLayout, grad: &Tensor, mode: Resize2dMode) -> Re
     if !p.output_layout().dims().eq(grad.layout().dims()) {
         return Err(TensorError::ShapeMismatch.into());
     }
-    let layout = crate::DynLayout::contiguous(&target.dims().collect::<Vec<_>>())?;
+    let layout = crate::DynLayout::contiguous(target)?;
     macro_rules! run {
         ($ty:ty) => {{
             crate::execution::conv::launch(

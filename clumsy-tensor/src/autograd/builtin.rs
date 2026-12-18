@@ -136,12 +136,9 @@ impl SingleRule<1> for Shape {
         for k in 1..=order {
             let value = input.coefficient(k).await?;
             let value = match self {
-                Self::Reshape => value
-                    .contiguous()
-                    .await?
-                    .reshape(&output.layout().dims().collect::<Vec<_>>())?,
+                Self::Reshape => value.contiguous().await?.reshape(output.layout())?,
                 Self::Permute(axes) => value.permute(axes)?,
-                Self::Broadcast => value.broadcast_as(&output.layout().dims().collect::<Vec<_>>())?,
+                Self::Broadcast => value.broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>())?,
                 Self::SumTo => crate::reduce::sum_to_shape(&value, &output.layout().dims().collect::<Vec<_>>()).await?,
                 Self::Copy => value,
             };
@@ -159,12 +156,9 @@ impl SingleRule<1> for Shape {
             return Ok(None);
         };
         Ok(Some(match self {
-            Self::Reshape => value
-                .contiguous()
-                .await?
-                .reshape(&output.layout().dims().collect::<Vec<_>>()),
+            Self::Reshape => value.contiguous().await?.reshape(output.layout()),
             Self::Permute(axes) => value.permute(axes),
-            Self::Broadcast => value.broadcast_as(&output.layout().dims().collect::<Vec<_>>()),
+            Self::Broadcast => value.broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>()),
             Self::SumTo => crate::reduce::sum_to_shape(value, &output.layout().dims().collect::<Vec<_>>()).await,
             Self::Copy => Ok((*value).clone()),
         }?))
@@ -177,10 +171,7 @@ impl SingleRule<1> for Shape {
         sink: &mut GradientSink<'_>,
     ) -> Result<()> {
         let value = match self {
-            Self::Reshape => grad
-                .contiguous()
-                .await?
-                .reshape(&input.layout().dims().collect::<Vec<_>>())?,
+            Self::Reshape => grad.contiguous().await?.reshape(input.layout())?,
             Self::Permute(axes) => {
                 let mut inverse = vec![0; axes.len()];
                 for (i, &axis) in axes.iter().enumerate() {
@@ -199,7 +190,7 @@ impl SingleRule<1> for Shape {
                     crate::reduce::sum_to_shape(grad, &dims).await?
                 }
             }
-            Self::SumTo => grad.broadcast_as(&input.layout().dims().collect::<Vec<_>>())?,
+            Self::SumTo => grad.broadcast_as(&input.layout().dims().collect::<crate::ShapeVec>())?,
             Self::Copy => grad.clone(),
         };
         sink.contribute(0, Contribution::Value(value)).await
@@ -405,7 +396,7 @@ impl SingleRule<2> for Arithmetic {
                 }
                 _ => anyhow::bail!("automatic Taylor arithmetic unsupported for {}", self.key()),
             };
-            result.push(value.broadcast_as(&output.layout().dims().collect::<Vec<_>>())?)?;
+            result.push(value.broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>())?)?;
         }
         Ok(result)
     }
@@ -449,7 +440,9 @@ impl SingleRule<2> for Arithmetic {
                     .await?;
                 right.add(&factor.mul(&left.sub(right).await?).await?).await?
             };
-            return Ok(Some(value.broadcast_as(&output.layout().dims().collect::<Vec<_>>())?));
+            return Ok(Some(
+                value.broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>())?,
+            ));
         }
         if self.0 == Binary::Div {
             // `(left - right * quotient) / rhs`: PyTorch's forward rule, and
@@ -467,7 +460,9 @@ impl SingleRule<2> for Arithmetic {
                 (None, None) => return Ok(None),
             };
             let value = numerator.div_custom(rhs, Policy::Full).await?;
-            return Ok(Some(value.broadcast_as(&output.layout().dims().collect::<Vec<_>>())?));
+            return Ok(Some(
+                value.broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>())?,
+            ));
         }
         let left = if let Some(v) = left {
             Some(match self.0 {
@@ -494,7 +489,7 @@ impl SingleRule<2> for Arithmetic {
             (None, b) => b,
         };
         value
-            .map(|v| v.broadcast_as(&output.layout().dims().collect::<Vec<_>>()))
+            .map(|v| v.broadcast_as(&output.layout().dims().collect::<crate::ShapeVec>()))
             .transpose()
     }
     async fn backward(

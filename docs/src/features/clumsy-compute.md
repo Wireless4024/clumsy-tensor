@@ -388,8 +388,9 @@ which trade range for a smaller argument packet and 32-bit index arithmetic.
 | Launch-sized shared memory | End offset ≤ `u32::MAX` | Assertion |
 | SPIR-V | Fewer than 2^31 elements and bytes, 32-bit extents and strides. Ordinary `Axes` accepts flat or inline geometry within capacity, never external addresses. `BoundAxes` requires an external read-only binding with an aligned U64 offset and all metadata planes within the byte limit. | The WGPU provider refuses packets outside the shader representation before dispatch |
 
-1. The build setting `clumsy.layout.inline_rank`, 0 to 255, default 6. The
-   rank of the kernel axes is fixed at 6.
+1. The build setting `clumsy.layout.inline_rank`, 0 to 255, default 6.
+   `DynLayout::INLINE_RANK` exposes this capacity to Tensor's temporary shape
+   and stride buffers. Larger ranks spill to the heap. Kernel axes stay fixed at 6.
 
 So a tensor past two billion elements still works on CPU, CUDA and HIP: it
 takes the wide path instead of the compact one. On CUDA and HIP a strided loop

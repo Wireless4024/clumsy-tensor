@@ -31,9 +31,9 @@ impl Tensor {
         if crate::autograd::recording() && self.requires_grad() {
             gradient_owner(self, "narrow")?;
         }
-        let mut shape = self.layout().dims().collect::<Vec<_>>();
+        let mut shape = self.layout().dims().collect::<crate::ShapeVec>();
         shape[dim] = length;
-        let strides = self.layout().strides().collect::<Vec<_>>();
+        let strides = self.layout().strides().collect::<crate::ShapeVec>();
         let layout = DynLayout::strided(&shape, &strides)?;
         let offset = if layout.numel() == 0 {
             self.start_offset()
@@ -156,63 +156,65 @@ async fn concatenate_on_owner(inputs: impl TensorSlice, dim: usize) -> Result<Te
     crate::reject_capture("concatenation capture is not implemented")?;
     let first = inputs.get(0).context("cat needs at least one input")?;
     ensure!(dim < first.layout().rank(), "cat axis out of bounds");
-    let mut shape = first.layout().dims().collect::<Vec<_>>();
-    shape[dim] = 0;
-    for value in inputs.tensors() {
-        value.storage().require_dense("cat")?;
-        ensure!(value.dtype() == first.dtype(), "cat input dtype mismatch");
-        ensure!(
-            value.layout().rank() == shape.len()
-                && value
-                    .layout()
-                    .dims()
-                    .enumerate()
-                    .all(|(i, n)| i == dim || n == shape[i]),
-            "cat non-axis shape mismatch"
-        );
-        shape[dim] = shape[dim]
-            .checked_add(value.layout().dim(dim))
-            .context("cat axis extent overflow")?;
-    }
-    let layout = DynLayout::contiguous(&shape)?;
-    let bytes = crate::execution::family::output_bytes(layout.numel(), first.dtype().size_in_bytes())?;
-    let gradient = if crate::autograd::recording() {
-        let mut selected: Option<&'static crate::spec::GradientServices> = None;
+    let (bytes, gradient, packed_layout, axes) = {
+        let mut shape = first.layout().dims().collect::<crate::ShapeVec>();
+        shape[dim] = 0;
         for value in inputs.tensors() {
-            if let Some(node) = value.backprop() {
-                gradient_owner(value, "cat")?;
-                selected = Some(match selected {
-                    Some(g) if g.dtype != node.gradient.dtype => {
-                        ensure!(
-                            first.dtype() == crate::DType::BF16
-                                && matches!(g.dtype, crate::DType::BF16 | crate::DType::F32)
-                                && matches!(node.gradient.dtype, crate::DType::BF16 | crate::DType::F32),
-                            "cat input cotangent dtypes differ"
-                        );
-                        crate::spec::services::<f32>()
-                    }
-                    _ => node.gradient,
-                });
-            }
+            value.storage().require_dense("cat")?;
+            ensure!(value.dtype() == first.dtype(), "cat input dtype mismatch");
+            ensure!(
+                value.layout().rank() == shape.len()
+                    && value
+                        .layout()
+                        .dims()
+                        .enumerate()
+                        .all(|(i, n)| i == dim || n == shape[i]),
+                "cat non-axis shape mismatch"
+            );
+            shape[dim] = shape[dim]
+                .checked_add(value.layout().dim(dim))
+                .context("cat axis extent overflow")?;
         }
-        selected
-    } else {
-        None
-    };
-    if let Some(other) = inputs.tensors().find(|v| !v.device().same_device(&first.device())) {
-        crate::transfer::check_implicit("cat", first, other)?;
-    }
-    let pack_axis = bytes != 0
-        && shape[..dim].iter().any(|&n| n > 1)
-        && inputs.tensors().filter(|value| value.numel() != 0).count() > 1;
-    let axes = std::iter::once(dim)
-        .chain(0..dim)
-        .chain(dim + 1..shape.len())
-        .collect::<Vec<_>>();
-    let packed_layout = if pack_axis {
-        DynLayout::contiguous(&axes.iter().map(|&axis| shape[axis]).collect::<Vec<_>>())?
-    } else {
-        layout.clone()
+        let layout = DynLayout::contiguous(shape.as_slice())?;
+        let bytes = crate::execution::family::output_bytes(layout.numel(), first.dtype().size_in_bytes())?;
+        let gradient = if crate::autograd::recording() {
+            let mut selected: Option<&'static crate::spec::GradientServices> = None;
+            for value in inputs.tensors() {
+                if let Some(node) = value.backprop() {
+                    gradient_owner(value, "cat")?;
+                    selected = Some(match selected {
+                        Some(g) if g.dtype != node.gradient.dtype => {
+                            ensure!(
+                                first.dtype() == crate::DType::BF16
+                                    && matches!(g.dtype, crate::DType::BF16 | crate::DType::F32)
+                                    && matches!(node.gradient.dtype, crate::DType::BF16 | crate::DType::F32),
+                                "cat input cotangent dtypes differ"
+                            );
+                            crate::spec::services::<f32>()
+                        }
+                        _ => node.gradient,
+                    });
+                }
+            }
+            selected
+        } else {
+            None
+        };
+        if let Some(other) = inputs.tensors().find(|v| !v.device().same_device(&first.device())) {
+            crate::transfer::check_implicit("cat", first, other)?;
+        }
+        let pack_axis = bytes != 0
+            && shape[..dim].iter().any(|&n| n > 1)
+            && inputs.tensors().filter(|value| value.numel() != 0).count() > 1;
+        let (packed_layout, axes) = if pack_axis {
+            shape[..=dim].rotate_right(1);
+            let mut axes = (0..shape.len()).collect::<Vec<_>>();
+            axes[..=dim].rotate_right(1);
+            (DynLayout::contiguous(shape.as_slice())?, Some(axes))
+        } else {
+            (layout, None)
+        };
+        (bytes, gradient, packed_layout, axes)
     };
     let format = crate::StorageFormat::Dense(first.dtype());
     let mut allocation = Allocation::new_format(bytes, format, first.device()).await?;
@@ -230,9 +232,9 @@ async fn concatenate_on_owner(inputs: impl TensorSlice, dim: usize) -> Result<Te
         }
         // Moving the joined axis first lets one copy consume each complete
         // input. Copying each outer row separately can launch once per scalar.
-        let part = if pack_axis {
+        let part = if let Some(axes) = &axes {
             value.view_unrecorded(
-                value.layout().permute(&axes).map_err(TensorError::from)?,
+                value.layout().permute(axes).map_err(TensorError::from)?,
                 value.start_offset(),
             )?
         } else {
@@ -243,20 +245,23 @@ async fn concatenate_on_owner(inputs: impl TensorSlice, dim: usize) -> Result<Te
             .checked_add(part.numel())
             .context("cat output extent overflow")?;
     }
-    ensure!(destination == layout.numel(), "cat did not cover its output");
+    ensure!(destination == packed_layout.numel(), "cat did not cover its output");
     // All disjoint output segments were initialized through the copy owner.
-    // SAFETY: the copies cover exactly `0..layout.numel()` of this `first.dtype()` allocation (checked above).
+    // SAFETY: the copies cover exactly `0..numel` of this `first.dtype()` allocation (checked above).
     let mut output = Tensor::from_storage(
         unsafe { Storage::initialized(first.dtype(), allocation) },
         packed_layout,
         0,
     )?;
-    if pack_axis {
-        let mut inverse = vec![0; axes.len()];
-        for (position, &axis) in axes.iter().enumerate() {
-            inverse[axis] = position;
-        }
-        let view = output.view_unrecorded(output.layout().permute(&inverse).map_err(TensorError::from)?, 0)?;
+    if let Some(axes) = axes {
+        let view = {
+            let mut inverse = crate::ShapeVec::new();
+            inverse.resize(axes.len(), 0);
+            for (position, axis) in axes.into_iter().enumerate() {
+                inverse[axis] = position;
+            }
+            output.view_unrecorded(output.layout().permute(&inverse).map_err(TensorError::from)?, 0)?
+        };
         // Preserve contiguous output and value bits with one final strided
         // copy. This keeps one output-sized temporary live through enqueue.
         output = super::copy_new(&view).await?;
@@ -355,7 +360,7 @@ impl crate::operation::record::SingleRule<1> for Slice {
         let pad = pad || (grad.dtype() == crate::DType::F32 && matches!(grad.device(), crate::DeviceRef::Dynamic(_)));
         if pad {
             let zero = super::scalar_like(grad, 0.).await?;
-            let mut shape = input.layout().dims().collect::<Vec<_>>();
+            let mut shape = input.layout().dims().collect::<crate::ShapeVec>();
             let length = shape[self.dim];
             let mut parts = Vec::with_capacity(3);
             if self.start != 0 {
@@ -450,7 +455,7 @@ impl crate::operation::record::Recorded for Concat {
                     Some(value) => (*value).clone(),
                     None => super::scalar_like(input, 0.)
                         .await?
-                        .broadcast_as(&input.layout().dims().collect::<Vec<_>>())?,
+                        .broadcast_as(&input.layout().dims().collect::<crate::ShapeVec>())?,
                 });
             }
             Ok(vec![Some(cat(&values, self.dim).await?)])

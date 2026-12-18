@@ -85,6 +85,9 @@ fn count(mut dims: impl Iterator<Item = usize> + Clone) -> Result<usize, LayoutE
 }
 
 impl DynLayout {
+    /// Configured maximum rank for inline metadata. Larger ranks use indirect storage.
+    pub const INLINE_RANK: usize = INLINE_RANK;
+
     pub fn contiguous(dims: impl Axes) -> Result<Self, LayoutError> {
         if !dims.valid() {
             return Err(LayoutError::RankMismatch);

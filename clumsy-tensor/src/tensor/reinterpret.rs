@@ -109,7 +109,7 @@ impl Tensor {
                     "changing element width requires contiguous input; call contiguous() first",
                 ));
             }
-            let mut dims = self.layout().dims().collect::<Vec<_>>();
+            let mut dims = self.layout().dims().collect::<crate::ShapeVec>();
             if dims.is_empty() {
                 dims.push(1);
             }
@@ -124,7 +124,7 @@ impl Tensor {
                 ));
             }
             *last = bytes / target_width;
-            DynLayout::contiguous(&dims).map_err(TensorError::from)?
+            DynLayout::contiguous(dims.as_slice()).map_err(TensorError::from)?
         };
         self.reinterpret_view(dtype, layout, source_width, target_width)
     }
@@ -182,7 +182,7 @@ impl Tensor {
             }
         };
         self.storage().require_dense("composite components")?;
-        let mut dims = self.layout().dims().collect::<Vec<_>>();
+        let mut dims = self.layout().dims().collect::<crate::ShapeVec>();
         dims.push(limbs);
         let empty = self.layout().is_empty();
         // Unused strides cannot affect an address and need not be representable
@@ -200,7 +200,7 @@ impl Tensor {
                         .ok_or(TensorError::Layout(LayoutError::ArithmeticOverflow))
                 }
             })
-            .collect::<core::result::Result<Vec<_>, _>>()?;
+            .collect::<core::result::Result<crate::ShapeVec, _>>()?;
         strides.push(1);
         let layout = DynLayout::strided(&dims, &strides)?;
         let offset = self

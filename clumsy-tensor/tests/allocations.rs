@@ -72,7 +72,7 @@ async fn measured<T>(f: impl AsyncFnOnce() -> T) -> (T, usize) {
 #[clumsy_compute_macros::test]
 async fn inline_metadata_and_tensor_clones_have_no_hidden_allocations() {
     let _cache = uncached();
-    const INLINE_RANK: usize = clumsy_compute::clumsy_config_literal!("clumsy.layout.inline_rank", [0..=255], 6);
+    const INLINE_RANK: usize = DynLayout::INLINE_RANK;
     let mut shape = [1; INLINE_RANK];
     for (dim, size) in shape.iter_mut().rev().zip([3, 2]) {
         *dim = size;
@@ -93,12 +93,24 @@ async fn inline_metadata_and_tensor_clones_have_no_hidden_allocations() {
     assert_eq!(n, 0);
     let (view, views) = measured(async || tensor.permute(&axes).unwrap()).await;
     assert_eq!(views, 1, "new header only; no numerical or metadata allocation");
+    let (_, n) = measured(async || tensor.broadcast_as(&shape).unwrap()).await;
+    assert_eq!(n, 1, "broadcast only allocates a header");
+    if INLINE_RANK > 0 {
+        let (_, n) = measured(async || tensor.narrow(0, 0, 1).unwrap()).await;
+        assert_eq!(n, 1, "narrow only allocates a header");
+    }
+    if INLINE_RANK > 1 {
+        let (_, n) = measured(async || tensor.transpose(0, 1).unwrap()).await;
+        assert_eq!(n, 1, "transpose only allocates a header");
+    }
     let (_, n) = measured(async || std::hint::black_box(tensor.as_slice::<f32>().unwrap())).await;
     assert_eq!(n, 0);
     assert!(clone.shares_storage(&view));
     let (large, n) = measured(async || DynLayout::contiguous(&[1; INLINE_RANK + 1]).unwrap()).await;
     assert_eq!(n, 1);
     assert!(!large.is_inline());
+    let wide = Tensor::from_slice(&[1f32], &[1; INLINE_RANK + 1]).unwrap();
+    assert_eq!(wide.narrow(INLINE_RANK, 0, 1).unwrap().layout(), &large);
     println!(
         "HOST_ALLOCATIONS inline_layout=0 clone=0 small_view={views} from_exact_vec={construction} indirect_layout=1"
     );

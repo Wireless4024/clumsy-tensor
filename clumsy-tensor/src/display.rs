@@ -297,7 +297,7 @@ fn format(tensor: &Tensor, f: &mut fmt::Formatter<'_>, debug: bool) -> fmt::Resu
         return f
             .debug_struct("Tensor")
             .field("format", &tensor.format())
-            .field("shape", &tensor.layout().dims().collect::<Vec<_>>())
+            .field("shape", &tensor.layout().dims().collect::<crate::ShapeVec>())
             .field("bytes", &tensor.storage().num_bytes())
             .field("device", &tensor.device())
             .finish();
@@ -306,7 +306,7 @@ fn format(tensor: &Tensor, f: &mut fmt::Formatter<'_>, debug: bool) -> fmt::Resu
         if #[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))] {
             if !matches!(tensor.device(), crate::DeviceRef::Cpu) {
                 return f.debug_struct("Tensor").field("dtype",&tensor.dtype())
-                    .field("shape",&tensor.layout().dims().collect::<Vec<_>>())
+                    .field("shape",&tensor.layout().dims().collect::<crate::ShapeVec>())
                     .field("device",&tensor.device()).finish();
             }
         }
