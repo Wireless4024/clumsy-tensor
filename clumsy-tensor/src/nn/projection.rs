@@ -62,24 +62,21 @@ impl Projection<'_> {
             crate::tuning::unenrolled(crate::tuning::ProfileFamily::Matmul);
             return Ok(output);
         }
-        let output = self.affine(input, autocast).await?;
+        let output = if autocast && let Some(bias) = self.bias {
+            input.matmul_bias(self.weight, bias).await?
+        } else {
+            let product = match self.fp8_scale {
+                Some(scale) => input.matmul_fp8(self.weight, scale).await?,
+                None => input.matmul(self.weight).await?,
+            };
+            match self.bias {
+                Some(bias) => product.add(bias).await?,
+                None => product,
+            }
+        };
         match activation {
             Some(op) => output.apply(op).await,
             None => Ok(output),
-        }
-    }
-
-    async fn affine(&self, input: &Tensor, autocast: bool) -> Result<Tensor> {
-        if autocast && let Some(bias) = self.bias {
-            return input.matmul_bias(self.weight, bias).await;
-        }
-        let product = match self.fp8_scale {
-            Some(scale) => input.matmul_fp8(self.weight, scale).await?,
-            None => input.matmul(self.weight).await?,
-        };
-        match self.bias {
-            Some(bias) => product.add(bias).await,
-            None => Ok(product),
         }
     }
 
