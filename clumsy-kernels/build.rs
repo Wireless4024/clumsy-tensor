@@ -77,7 +77,7 @@ fn embed(out: &Path) {
         enabled
     };
     #[cfg(feature = "cuda")]
-    let sms = if portable || FAMILIES.iter().any(|name| clumsy_kernels_builtin::ptx(name).is_some()) {
+    let sms = if portable || FAMILIES.iter().any(|name| carrier_ptx(name).is_some()) {
         bundle_sms()
     } else {
         Vec::new()
@@ -356,11 +356,24 @@ fn bundle_sms() -> Vec<u32> {
     sms
 }
 
+// The PTX the carrier built for one family. A registry package has no carrier,
+// so it embeds no CUDA image and the loader reads them at run time.
+#[cfg(feature = "cuda")]
+fn carrier_ptx(name: &str) -> Option<&'static str> {
+    #[cfg(feature = "cuda-carrier")]
+    return clumsy_kernels_builtin::ptx(name);
+    #[cfg(not(feature = "cuda-carrier"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
 // Direct Cargo builds provide one PTX target. Portable packaging preserves that
 // target; the ordinary bundler may also assemble cubins for the requested SMs.
 #[cfg(feature = "cuda")]
 fn cuda_images(name: &str, sms: &[u32], out: &Path, module: &mut ModuleBuilder, portable: bool) -> String {
-    let Some(text) = clumsy_kernels_builtin::ptx(name) else {
+    let Some(text) = carrier_ptx(name) else {
         return String::from("&[]\n");
     };
     let ptx = clumsy_kernels_artifact::PtxModule::parse(text).unwrap_or_else(|error| panic!("{name} PTX: {error}"));

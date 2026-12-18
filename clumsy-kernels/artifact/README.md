@@ -526,8 +526,10 @@ remain available. The helper packages CUDA PTX and AMD HSA.
 Both `clumsy-kernels` and `clumsy-tensor` default to `built-in`; that feature alone
 never builds CUDA kernels. With `default-features = false`, `cuda`/`hip` enables
 execution and external modules without selecting built-in family images. The
-`cuda` feature activates the build-only `clumsy-kernels-builtin` carrier;
-`kernel-*` selectors weakly forward the chosen artifacts to it. `built-in` is the
+`cuda` feature activates the build-only `clumsy-kernels-builtin` carrier through
+`cuda-carrier`; `kernel-*` selectors weakly forward the chosen artifacts to it. A
+registry package has [no carrier](../builtin/README.md#registry-packages) and loads
+its CUDA images at run time. `built-in` is the
 catalogue convenience selection, while individual selectors can choose a smaller
 set. [The family catalogue](../families.rs) owns the module identities, including
 the optional GGML family. Host kernel argument/preparation types are compiled
