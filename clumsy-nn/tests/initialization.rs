@@ -411,6 +411,7 @@ async fn lora_uses_common_seeded_initializers_and_resume_does_not_call_them() ->
             in_features: 4,
             out_features: 3,
             bias: true,
+            activation: Default::default(),
         })?,
         DType::F32,
     );

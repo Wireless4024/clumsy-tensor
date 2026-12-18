@@ -144,6 +144,7 @@ async fn legacy_linear_policies_restore_without_relaxing_explicit_declarations()
             in_features: 2,
             out_features: 1,
             bias: true,
+            activation: Default::default(),
         })?
         .scoped("linear"),
         DType::F32,

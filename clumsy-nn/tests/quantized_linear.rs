@@ -121,6 +121,11 @@ async fn run(device: Device) {
         .await
         .unwrap();
     let output = layer.forward_single(&x).await.unwrap();
+    let activated = layer.clone().with_activation(clumsy_nn::Activation::Silu);
+    assert_eq!(
+        activated.forward_single(&x).await.unwrap().to_le_bytes().await.unwrap(),
+        expected.silu().await.unwrap().to_le_bytes().await.unwrap()
+    );
     let scoped = clumsy_nn::amp::autocast_bf16(layer.forward_single(&x)).await.unwrap();
     assert_eq!(scoped.dtype(), x.dtype());
     assert_eq!(scoped.to_le_bytes().await.unwrap(), output.to_le_bytes().await.unwrap());
@@ -171,6 +176,7 @@ async fn run(device: Device) {
             in_features: 64,
             out_features: 3,
             bias: true,
+            activation: Default::default(),
         })
         .unwrap()
         .scoped("proj"),

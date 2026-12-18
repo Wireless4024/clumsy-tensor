@@ -1,6 +1,6 @@
 use clumsy_nn::*;
 
-async fn fixture(device: &Device, bias: bool) -> Result<Model> {
+async fn fixture(device: &Device, bias: bool, activation: Activation) -> Result<Model> {
     let registry = ModuleRegistry::with_builtins()?;
     let store = VarStore::new();
     store.insert_parameter(
@@ -14,6 +14,7 @@ async fn fixture(device: &Device, bias: bool) -> Result<Model> {
         in_features: 3,
         out_features: 2,
         bias,
+        activation,
     })?
     .scoped("proj");
     let dense = Model::build(
@@ -55,7 +56,7 @@ async fn forward_shapes(device: &Device) -> Result<()> {
     // Independently expanded W + 1.5*B*A is
     // [[9.25,7.125,8.375],[9.875,4.28125,15.75]].
     for bias in [false, true] {
-        let model = fixture(device, bias).await?;
+        let model = fixture(device, bias, Activation::Linear).await?;
         let expected = if bias {
             [49.125f32, 64.6875, 123.375, 154.40625]
         } else {
@@ -116,8 +117,18 @@ async fn lora_matches_dense_update_for_vectors_batches_and_strides() -> Result<(
 }
 
 #[clumsy_compute_macros::test]
+async fn linear_activation_follows_the_adapter_residual() -> Result<()> {
+    let model = fixture(&Device::Cpu, true, Activation::Relu).await?;
+    // The base is negative in both columns. Applying ReLU before the update
+    // would discard [-1.5, -3] instead of including it in the sum.
+    let x = Tensor::from_slice(&[1f32, -1., 0.], &[3])?;
+    assert_eq!(model.forward_single(&x).await?[0].as_slice::<f32>()?, [2.625, 4.59375]);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn invalid_input_rank_features_and_dtype_are_rejected() -> Result<()> {
-    let model = fixture(&Device::Cpu, false).await?;
+    let model = fixture(&Device::Cpu, false, Activation::Linear).await?;
     for input in [
         Tensor::from_slice(&[1f32], &[])?,
         Tensor::from_slice(&[1f32; 4], &[2, 2])?,
@@ -143,6 +154,7 @@ async fn frozen_base_keeps_input_derivatives_and_capture_replays_them() -> Resul
         in_features: 2,
         out_features: 2,
         bias: true,
+        activation: Default::default(),
     })?;
     let dense = Model::build(
         ModelSpec::new(root, DType::F32),
@@ -230,7 +242,7 @@ async fn cuda_lora_uses_existing_device_operations_and_capture() -> Result<()> {
     let device = Device::cuda(0)?;
     forward_shapes(&device).await?;
     {
-        let model = fixture(&device, true).await?;
+        let model = fixture(&device, true, Activation::Linear).await?;
         let input = Tensor::from_slice_on(&[1f32, 2., 3.], &[3], &device).await?;
         let captured = capture::with_capture(async { model.forward_single(&input).await }).await?;
         let registry = ModuleRegistry::with_builtins()?;

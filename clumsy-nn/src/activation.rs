@@ -3,12 +3,18 @@ use crate::{
     Result,
     Tensor,
 };
-use clumsy_tensor::{
+use clumsy_compute::ops::{
     Gelu,
     GeluVariant,
+    Identity,
+    Relu,
+    Sigmoid,
     Silu,
     SiluVariant,
+    Tanh,
+    UnaryOp,
 };
+use clumsy_tensor::operation::Projection;
 use serde::{
     Deserialize,
     Serialize,
@@ -17,7 +23,7 @@ use serde::{
 /// A checkpoint's element-wise activation, usable as a single-input [`crate::Module`].
 /// GELU names select explicit formulas, independently of the build's default GELU variant.
 /// Gating (for example, multiplying a SiLU result by an up projection) belongs to the layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Activation {
@@ -37,7 +43,35 @@ pub enum Activation {
     Sigmoid,
     Tanh,
     /// Identity.
+    #[default]
     Linear,
+}
+
+impl Activation {
+    /// Resolve the recipe once, whether applied alone or on a projection.
+    pub(crate) async fn apply(self, input: &Tensor, projection: Option<Projection<'_>>) -> Result<Tensor> {
+        async fn run<Op>(input: &Tensor, projection: Option<Projection<'_>>, op: Option<Op>) -> Result<Tensor>
+        where
+            Op: UnaryOp<f32, Output = f32> + UnaryOp<f64, Output = f64> + 'static,
+        {
+            match (projection, op) {
+                (Some(projection), op) => projection.apply(input, op).await,
+                (None, Some(op)) => input.apply(op).await,
+                (None, None) => Ok(input.clone()),
+            }
+        }
+        match self {
+            Self::Gelu => run(input, projection, Some(Gelu::new(GeluVariant::Full))).await,
+            Self::GeluTanh => run(input, projection, Some(Gelu::new(GeluVariant::Tanh))).await,
+            Self::QuickGelu => run(input, projection, Some(Gelu::new(GeluVariant::Quick))).await,
+            Self::Silu => run(input, projection, Some(Silu::default())).await,
+            Self::SiluNative => run(input, projection, Some(Silu::new(SiluVariant::Native))).await,
+            Self::Relu => run(input, projection, Some(Relu)).await,
+            Self::Sigmoid => run(input, projection, Some(Sigmoid::default())).await,
+            Self::Tanh => run(input, projection, Some(Tanh::default())).await,
+            Self::Linear => run(input, projection, None::<Identity>).await,
+        }
+    }
 }
 
 impl ModuleImpl for Activation {
@@ -48,16 +82,6 @@ impl ModuleImpl for Activation {
         &["input"]
     }
     async fn forward_impl_t(&self, [x]: &Self::Parameters, _: bool) -> Result<Tensor> {
-        match self {
-            Self::Gelu => x.gelu_erf().await,
-            Self::GeluTanh => x.apply(Gelu::new(GeluVariant::Tanh)).await,
-            Self::QuickGelu => x.apply(Gelu::new(GeluVariant::Quick)).await,
-            Self::Silu => x.silu().await,
-            Self::SiluNative => x.apply(Silu::new(SiluVariant::Native)).await,
-            Self::Relu => x.relu().await,
-            Self::Sigmoid => x.sigmoid().await,
-            Self::Tanh => x.tanh().await,
-            Self::Linear => Ok(x.clone()),
-        }
+        self.apply(x, None).await
     }
 }

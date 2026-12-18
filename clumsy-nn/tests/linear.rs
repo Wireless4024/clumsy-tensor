@@ -94,12 +94,93 @@ async fn linear_accepts_vectors_batches_and_strided_features() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
+async fn linear_activation_matches_explicit_projection_in_sequence_and_recipe() -> Result<()> {
+    use clumsy_tensor::tuning::ProfileFamily;
+    let config: LinearConfig = serde_json::from_str(r#"{"in_features":3,"out_features":2,"bias":true}"#)?;
+    assert_eq!(config.activation, Activation::Linear);
+    let x = Tensor::from_slice(&[0.125f32, -0.125, 0., 0., 0., 0.], &[1, 3, 2])?.permute(&[0, 2, 1])?;
+    for bias in [false, true] {
+        let (store, layer) = fixture(&Device::Cpu, bias).await?;
+        let product = x.matmul(&store.get("proj.weight")?.transpose(0, 1)?).await?;
+        let affine = if bias {
+            product.add(&store.get("proj.bias")?).await?
+        } else {
+            product
+        };
+        let expected = affine.gelu_erf().await?;
+        let layer = layer.with_activation(Activation::Gelu);
+        let loaded = ModuleRegistry::with_builtins()?
+            .load(
+                &layer.spec()?.scoped("proj"),
+                VarBuilder::from_existing(store, DType::F32, Device::Cpu),
+            )
+            .await?;
+        let model = seq().add(layer);
+        assert_eq!(model.len(), 1);
+        let profile = tuning::ModelProfile::new();
+        let actual = profile.context().scope(|| no_grad(model.forward_single(&x))).await?;
+        // Check execution, not just equivalence: no separate bias or GELU pass.
+        let report = profile.report();
+        let mut calls = report.groups.iter().flat_map(|group| &group.families);
+        let product = calls.next().unwrap();
+        assert_eq!(product.family, ProfileFamily::Matmul);
+        assert_eq!(product.counts.unenrolled, 1);
+        assert!(calls.next().is_none());
+        assert!(actual.layout().dims().eq([1, 2, 2]));
+        assert_eq!(actual.as_slice::<f32>()?, expected.as_slice::<f32>()?);
+        assert_eq!(
+            loaded.forward_single(&x).await?[0].as_slice::<f32>()?,
+            expected.as_slice::<f32>()?
+        );
+    }
+
+    let vb = VarBuilder::from_store(VarStore::new(), DType::F64, Device::Cpu);
+    let layer = linear(0, 2, vb).await?.with_activation(Activation::Sigmoid);
+    let empty = Tensor::from_slice::<f64>(&[], &[0])?;
+    assert_eq!(layer.forward_single(&empty).await?.as_slice::<f64>()?, [0.5, 0.5]);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn linear_activation_preserves_gradients_capture_and_autocast() -> Result<()> {
+    let (store, layer) = fixture(&Device::Cpu, true).await?;
+    let activated = layer.clone().with_activation(Activation::Relu);
+    let x = Tensor::from_slice(&[0f32; 3], &[3])?.with_grad()?;
+    let y = activated.forward_single(&x).await?;
+    assert_eq!(y.as_slice::<f32>()?, [0.5, 0.]);
+    let gradients = y.sum_all().await?.backward().await?;
+    assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f32>()?, [7., 9., 11.]);
+
+    let inputs = [Tensor::from_slice(&[0.113f32, -0.08, 0.], &[1, 3])?];
+    let captured = activated.capture(&inputs).await?;
+    let replay = Model::build(
+        captured.spec,
+        store,
+        Device::Cpu,
+        &ModuleRegistry::with_builtins()?,
+        Rng::new(0),
+    )
+    .await?;
+    let expected = layer.forward(&inputs).await?.relu().await?;
+    assert_eq!(
+        replay.forward(&inputs).await?[0].as_slice::<f32>()?,
+        expected.as_slice::<f32>()?
+    );
+    let actual = amp::autocast_bf16(activated.forward(&inputs)).await?;
+    let rounded = amp::autocast_bf16(layer.forward(&inputs)).await?;
+    assert_eq!(actual.dtype(), DType::BF16);
+    assert_eq!(actual.to_le_bytes().await?, rounded.relu().await?.to_le_bytes().await?);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn constructor_reuses_canonical_parameters_and_native_checkpoints_restore_live_handles() -> Result<()> {
     let (store, layer) = fixture(&Device::Cpu, true).await?;
     let config = LinearConfig {
         in_features: 3,
         out_features: 2,
         bias: true,
+        activation: Default::default(),
     };
     let builder = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu).pp("proj");
     let again = linear(3, 2, builder.clone()).await?;

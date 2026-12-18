@@ -1,16 +1,17 @@
 ---
 name: add-new-op
 description: >-
-  Add or extend a Clumsy scalar operation, typed TensorOperation, native kernel
-  export or Tensor convenience method. Use when implementing custom math or
-  deciding which operation, capture and dispatch contracts a new API needs.
+  Add or extend a Clumsy scalar operation, typed TensorOperation or native kernel
+  export. Use when implementing custom math or deciding where a proposed Tensor
+  operation belongs and which capture and dispatch contracts it needs.
 ---
 
 # Add an operation at the smallest complete layer
 
-Use the user-selected implementation checkout and its `AGENTS.md` for scope and
-link resolution. Establish shape, dtype, layout, numerical and differentiation
-requirements, then choose the extension level below. Use
+Follow [Tensor API ownership](../../../AGENTS.md#tensor-api-ownership) in the
+selected checkout. A missing method name is not a missing operation. Establish
+shape, dtype, layout, numerical and differentiation requirements, then choose
+the smallest owner below. Use
 [custom operations](../../../docs/src/tensors/custom-operations.md) for typed
 producers and Tensor integration, or
 [scalar operations](../../../docs/src/kernels/scalar-operations.md) for scalar/packet math.
@@ -19,13 +20,15 @@ producers and Tensor integration, or
 
 | Need | Existing owner or example |
 | --- | --- |
-| Compose existing differentiable operations | An ordinary async function using Tensor APIs |
+| Compose existing differentiable operations | An ordinary async function in the consuming module or on the type that owns the state |
 | Apply an existing compute operation to Tensor values | [use-clumsy-tensor](../use-clumsy-tensor/SKILL.md), unary `apply` and binary `map_binary` |
+| Forward one common math operation, with optional input checks | [`sqr` and `affine`](../../../clumsy-tensor/src/tensor/unary.rs) or [`add_same_shape`](../../../clumsy-tensor/src/tensor.rs), which retains its shape check on replay |
+| Specialize an ordinary operation | Keep selection and equivalent fallback together. For example, [`Linear::with_activation`](../../../clumsy-nn/src/linear.rs) uses the [matrix projection](../../../clumsy-tensor/src/nn/projection.rs), not a `Tensor::try_*` probe |
 | Add scalar mathematics | [ops.rs](../../../clumsy-compute/src/ops.rs), `UnaryOp`, `BinaryOp`, `TernaryOp` |
 | Inspect a small arithmetic leaf | [power.rs](../../../clumsy-compute/src/ops/power.rs), `Sqr` and `Cube` |
 | Give a computation explicit inputs, saved state and derivative rules | [operation.rs](../../../clumsy-tensor/src/operation.rs), `TensorOperation` and `invoke` |
 | Add a native pointwise operation | [unary exports](../../../clumsy-kernels/unary/src/unary_exports.rs), [binary exports](../../../clumsy-kernels/binary/src/exports.rs) or [ternary family](../../../clumsy-kernels/ternary/src/ternary.rs) |
-| Expose the Tensor method and dtype dispatch | [tensor/unary.rs](../../../clumsy-tensor/src/tensor/unary.rs), [execution/unary.rs](../../../clumsy-tensor/src/execution/unary.rs) and [capabilities.rs](../../../clumsy-tensor/src/capabilities.rs) |
+| Extend supported signatures for an existing operation | [Unary dispatch](../../../clumsy-tensor/src/execution/unary.rs), [binary dispatch](../../../clumsy-tensor/src/execution.rs) and [capabilities](../../../clumsy-tensor/src/capabilities.rs) |
 | Give an operation a persistence/capture identity | [configuration.rs](../../../clumsy-compute/src/ops/configuration.rs), `Operation` and `OperationConfig` |
 
 Prefer composition when existing operations already express the required behavior.

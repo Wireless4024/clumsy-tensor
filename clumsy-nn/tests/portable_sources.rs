@@ -75,6 +75,7 @@ async fn model_and_state_savers_do_not_embed_groups() -> Result<()> {
             in_features: 2,
             out_features: 2,
             bias: true,
+            activation: Default::default(),
         })?
         .scoped("proj"),
         DType::F32,
@@ -150,6 +151,7 @@ fn plain_fixture(label: &str) -> Result<Files> {
             in_features: 2,
             out_features: 2,
             bias: true,
+            activation: Default::default(),
         })?,
     )?;
     Ok(f)

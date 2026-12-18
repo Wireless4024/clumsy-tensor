@@ -47,6 +47,14 @@ Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUT
   Inherit a separate workspace alias with the full spec for each distinct artifact/target configuration. Keep host-library dependencies separate.
 - **Bound searches.** Use `rg` in the checkout or a known dependency path. Do not recursively scan system, home or mount roots.
 
+### Tensor API ownership
+
+**Fix the problem at its owner, not with a `Tensor::*` shortcut.** Keep handle contracts and checked forwards to common, complete operations.
+Use the [operation guide](.agents/skills/add-new-op/SKILL.md) to place chains and caller policy outside `impl Tensor`. The operation owns fusion and fallback; never expose an optimization probe.
+
+Check new methods and associated functions, including private and macro-generated ones, against the [PR rule](CONTRIBUTING.md#tensor-api-ownership).
+An unjustified shortcut means rejecting the entire PR and requiring a full reimplementation.
+
 ## Focused verification
 
 1. Name the missing evidence. Start from the recorded failure; reproduce it only if stale or insufficient. Test one suspected cause at its owner and stop when the result decides the next edit. Do not inherit a command list from a previous chunk.

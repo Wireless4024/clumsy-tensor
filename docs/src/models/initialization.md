@@ -116,7 +116,8 @@ complete moment lookup without a separate resume flag.
 
 `linear(in_features, out_features, vb)` includes bias;
 `linear_b(in_features, out_features, bias, vb)` makes the switch explicit.
-`LinearConfig` remains the serialized geometry, not a required construction step.
+`LinearConfig` stores the geometry and [output activation](modules.md#sequential-models);
+neither factory requires a configuration object.
 Fresh Linear weights use Kaiming normal, fan-in, ReLU gain `sqrt(2)`; bias uses
 uniform with bound `1 / sqrt(in_features)`. A zero input fan uses zeros. This
 matches Candle's weight/bias recipes, not its random sequence. Bias still disables

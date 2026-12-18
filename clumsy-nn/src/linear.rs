@@ -1,5 +1,6 @@
-//! Dense affine layer over the reference matmul and ordinary broadcast addition.
+//! Linear projection, optional adapter and output activation.
 use crate::{
+    Activation,
     DType,
     ExecutionGroup,
     ModuleImpl,
@@ -11,7 +12,10 @@ use crate::{
     Weight,
 };
 use anyhow::ensure;
-use clumsy_tensor::QuantizedFormat;
+use clumsy_tensor::{
+    QuantizedFormat,
+    operation::Projection,
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -83,12 +87,15 @@ impl ProjectionPolicy {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-/// Serialized geometry for native model recipes and adapter bindings.
-/// Ordinary construction uses linear or linear_b, not a configuration object.
+/// Serialized projection for native model recipes and adapter bindings.
+/// Ordinary construction uses [`linear`] or [`linear_b`] and [`Linear::with_activation`].
 pub struct LinearConfig {
     pub in_features: usize,
     pub out_features: usize,
     pub bias: bool,
+    /// Applied after bias and any adapter residual. Defaults to identity.
+    #[serde(default)]
+    pub activation: Activation,
 }
 
 /// `[..., in_features] -> [..., out_features]`, including a single input vector.
@@ -106,7 +113,7 @@ pub struct LinearConfig {
 /// E4M3FN sources select DynamicRows through their placement builder. The 128x128
 /// E4M3FN weight layout selects DynamicGroups and requires FP8 execution without
 /// that fallback. Imported 1x32 weights retain dense activations with ordinary matmul.
-/// Output matches input; the existing separate bias add runs in that output dtype. Tracked encoded weights
+/// Encoded projections add bias in the input dtype. Tracked encoded weights
 /// receive dense BF16/F32 logical-value gradients; activations default to F32
 /// gradients with BF16 opt-in. Narrow-output bias training needs its own
 /// supported addition signature. Dense resident training uses F32/F64 state.
@@ -140,6 +147,26 @@ pub struct Linear {
     packed_decode: bool,
 }
 impl Linear {
+    /// Apply `activation` to the complete projection, including bias and any
+    /// LoRA update. The default is [`Activation::Linear`] (identity). Execution
+    /// may combine the activation with the matrix product when equivalent.
+    ///
+    /// ```
+    /// use clumsy_nn::*;
+    /// # clumsy_runtime::block_on(async {
+    /// let vb = VarBuilder::from_store(VarStore::new(), DType::F32, Device::Cpu);
+    /// let model = seq()
+    ///     .add(linear(4, 32, vb.pp("hidden")).await?.with_activation(Activation::Gelu))
+    ///     .add(linear(32, 2, vb.pp("output")).await?);
+    /// # Ok::<(), clumsy_nn::Error>(())
+    /// # })?;
+    /// # Ok::<(), clumsy_nn::Error>(())
+    /// ```
+    pub fn with_activation(mut self, activation: Activation) -> Self {
+        self.config.activation = activation;
+        self
+    }
+
     /// Select AbsMax/Value for tensorwide FP8 weights, DynamicRows for tensorwide
     /// E4M3FN, or DynamicGroups for block-scaled E4M3FN. The original dense output
     /// dtype is retained. This execution policy is separate from serialized
@@ -252,15 +279,28 @@ pub async fn linear(in_features: usize, out_features: usize, variables: VarBuild
 }
 
 /// The same factory with an explicit bias switch. False does not request or
-/// initialize a bias. JSON loading and startup adapters use this path too.
+/// initialize a bias.
 pub async fn linear_b(in_features: usize, out_features: usize, bias: bool, variables: VarBuilder) -> Result<Linear> {
+    let config = LinearConfig {
+        in_features,
+        out_features,
+        bias,
+        activation: Activation::Linear,
+    };
+    build_linear(config, variables).await
+}
+async fn build_linear(config: LinearConfig, variables: VarBuilder) -> Result<Linear> {
     variables
-        .with_group("linear", async |variables| {
-            build_linear(in_features, out_features, bias, variables).await
-        })
+        .with_group("linear", async |variables| bind_linear(config, variables).await)
         .await
 }
-async fn build_linear(in_features: usize, out_features: usize, bias: bool, variables: VarBuilder) -> Result<Linear> {
+async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Linear> {
+    let LinearConfig {
+        in_features,
+        out_features,
+        bias,
+        ..
+    } = config;
     ensure!(
         matches!(variables.dtype(), DType::F32 | DType::F64 | DType::F16 | DType::BF16),
         "unsupported Linear value dtype"
@@ -289,11 +329,6 @@ async fn build_linear(in_features: usize, out_features: usize, bias: bool, varia
             min: -bound,
             max: bound,
         }
-    };
-    let config = LinearConfig {
-        in_features,
-        out_features,
-        bias,
     };
     let bias = if bias {
         Some(
@@ -401,7 +436,7 @@ impl ModuleImpl for Linear {
     fn validate_placement_inputs(&self, [input]: &Self::Parameters) -> Result<()> {
         let rank = input.layout().rank();
         ensure!(
-            rank >= 1 && input.layout().dim(rank - 1) == self.weight.layout().dim(1),
+            rank >= 1 && input.dim(-1)? == self.weight.layout().dim(1),
             "Linear input feature dimension mismatch"
         );
         ensure!(!input.is_quantized(), "Linear activations must remain dense");
@@ -441,29 +476,40 @@ impl ModuleImpl for Linear {
         };
         #[cfg(feature = "ggml")]
         let weight = decode_view.as_ref().unwrap_or(weight);
+        // A residual belongs inside the activation, not on top of it.
+        let activation = if self.adapter.is_some() {
+            Activation::Linear
+        } else {
+            self.config.activation
+        };
         let base = if self.frozen {
             let weight = weight.detach();
             let bias = bias.as_deref().map(Tensor::detach);
-            forward_with(input, &weight, bias.as_ref(), self.projection_policy).await?
+            forward_with(input, &weight, bias.as_ref(), self.projection_policy, activation).await?
         } else {
-            forward_with(input, weight, bias.as_deref(), self.projection_policy).await?
+            forward_with(input, weight, bias.as_deref(), self.projection_policy, activation).await?
         };
-        self.apply_adapter(input, base).await
+        if self.adapter.is_none() {
+            return Ok(base);
+        }
+        let adapted = self.apply_adapter(input, base).await?;
+        self.config.activation.apply(&adapted, None).await
     }
 }
 pub(crate) async fn forward(input: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
-    forward_with(input, weight, bias, None).await
+    forward_with(input, weight, bias, None, Activation::Linear).await
 }
 async fn forward_with(
     input: &Tensor,
     weight: &Tensor,
     bias: Option<&Tensor>,
     policy: Option<ProjectionPolicy>,
+    activation: Activation,
 ) -> Result<Tensor> {
     let rank = input.layout().rank();
     ensure!(rank >= 1, "Linear input must have rank at least one");
     ensure!(
-        input.layout().dim(rank - 1) == weight.layout().dim(1),
+        input.dim(-1)? == weight.layout().dim(1),
         "Linear input feature dimension mismatch"
     );
     let out_features = weight.layout().dim(0);
@@ -519,30 +565,16 @@ async fn forward_with(
     } else {
         input
     };
-    let (output, bias) = match (activation_scale, bias) {
-        (None, Some(bias))
-            if !weight.is_quantized()
-                && policy.is_none()
-                && crate::amp::casts_dense_projection(input.dtype(), weight.dtype(), Some(bias.dtype())) =>
-        {
-            (input.matmul_bias(&weight, bias).await?, None)
-        }
-        (scale, bias) => {
-            let product = match scale {
-                Some(scale) => input.matmul_fp8(&weight, scale).await?,
-                None => input.matmul(&weight).await?,
-            };
-            (product, bias)
-        }
+    let projection = Projection {
+        weight: &weight,
+        bias,
+        fp8_scale: activation_scale,
     };
-    let output = if rank == 1 {
-        output.reshape(&[out_features])?
+    let output = activation.apply(input, Some(projection)).await?;
+    if rank == 1 {
+        output.reshape(&[out_features])
     } else {
-        output
-    };
-    match bias {
-        Some(bias) => output.add(bias).await,
-        None => Ok(output),
+        Ok(output)
     }
 }
 impl SerializableModule for Linear {
@@ -552,6 +584,6 @@ impl SerializableModule for Linear {
         &self.config
     }
     async fn load(config: Self::Config, _: &ModuleRegistry, variables: VarBuilder) -> Result<Self> {
-        linear_b(config.in_features, config.out_features, config.bias, variables).await
+        build_linear(config, variables).await
     }
 }

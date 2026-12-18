@@ -33,6 +33,7 @@ pub mod checkpoint;
 pub mod fma;
 pub mod kernel;
 pub mod pointwise;
+pub use crate::nn::Projection;
 pub use crate::reduce::normalization;
 pub mod gradcheck;
 pub(crate) mod record;

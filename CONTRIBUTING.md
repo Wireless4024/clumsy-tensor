@@ -146,6 +146,36 @@ Participation restrictions govern project-controlled review and discussion
 channels. They do not revoke permissions already granted by the published
 open-source licenses.
 
+## Tensor API ownership
+
+`Tensor` owns the handle and exposes common, complete operations. It is not
+the default home for code that takes a tensor. Fix a problem where the
+behavior is defined. For each new method or associated function, explain
+which handle invariant or recurring mathematical need justifies it. Getting
+one caller working is not a justification.
+
+- **Prefer the ordinary operation.** Generalize it when callers repeatedly
+  need the same computation. A thin forward may validate inputs, as
+  `add_same_shape` does. `affine` is one multiply-add operation. Use the
+  dimension argument (`-1` for the last axis), not new `*_last_dim` aliases.
+- **Promise a result, not an optimization attempt.** The operation must work
+  throughout its documented domain. Its implementation selects a fused,
+  packed or other specialized path when eligible and supplies an equivalent
+  fallback otherwise. Preserve rounding and gradient contracts. Propagate
+  invalid inputs and execution failures; do not treat them as missed
+  optimizations. Never expose kernel probes as `Tensor::try_*` or make
+  callers choose a second API or implement fallback.
+- **Keep chains and caller policy off `Tensor`.** Put reusable compositions
+  such as cross-entropy in the standalone operation catalogue. Let a layer
+  own its semantics: `Linear::with_activation` requests activation after
+  bias and any adapter update. A dedicated matrix operation handles fusion;
+  neither a new `Tensor` method nor a `Sequential` rewrite is needed.
+
+**If review finds an unjustified `Tensor` shortcut, we reject the entire PR
+and require a full reimplementation of the PR before resubmission.** Renaming
+the method, moving the `impl` to another file or hiding the shortcut behind a
+macro or extension trait does not fix the ownership problem.
+
 ## API stability
 
 **All APIs are subject to change before 1.0.0.** During the 0.x releases, APIs may

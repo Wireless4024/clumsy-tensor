@@ -114,7 +114,10 @@ assert_eq!(z.as_slice::<f32>()?, &[3.0, 6.0]);
 
 Follow [trace-compute-operation](../trace-compute-operation/SKILL.md) from
 these adapters into scalar rules, traversal and kernel exports.
-Use [add-new-op](../add-new-op/SKILL.md) only when the required operation is missing.
+Use the [dimension API](../../../clumsy-tensor/src/dims.rs) for the last axis (`-1`).
+For a projection with activation, configure [the Linear layer](../../../docs/src/models/modules.md#sequential-models).
+If the behavior is missing, follow [Tensor API ownership](../../../AGENTS.md#tensor-api-ownership)
+and use [add-new-op](../add-new-op/SKILL.md) to choose the implementation layer.
 
 ## Keep ownership and differentiation explicit
 

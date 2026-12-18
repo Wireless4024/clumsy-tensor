@@ -514,6 +514,7 @@ async fn mixed_owner_registered_model_matches_cpu_and_first_owner_defaults() -> 
                 in_features: 2,
                 out_features: 2,
                 bias: true,
+                activation: Default::default(),
             })?
             .scoped(name),
             inputs: vec![edge],

@@ -409,6 +409,7 @@ async fn native_sharded_linear(device: Device) -> Result<()> {
             in_features: 32,
             out_features: 2,
             bias: true,
+            activation: Default::default(),
         })?
         .scoped("proj"),
         DType::F32,

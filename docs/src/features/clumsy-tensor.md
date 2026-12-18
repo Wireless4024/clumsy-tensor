@@ -573,6 +573,11 @@ For residual fitting, `optim::newton_cg::least_squares_loss` computes
 | `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML, scaled or block-scaled FP8 decoded to F32, BF16 or F16 |
 | `solve_lower_unit` | F32 | Yes | Yes | Yes | No |
 
+[`Linear::with_activation`](../models/modules.md#sequential-models) uses
+`operation::Projection`. Untracked dense F32/F64 CPU products can apply column
+bias and activation before the output store. Other routes use the underlying
+matrix, bias and activation operations with their usual support limits.
+
 WGPU accepts four batch axes after simplification. Dense operands whose
 strides prevent merging can pack on the device without expanding broadcasts.
 Alternating broadcasts that still need more than four axes are unsupported.

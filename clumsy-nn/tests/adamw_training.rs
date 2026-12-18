@@ -6,6 +6,7 @@ fn config() -> LinearConfig {
         in_features: 2,
         out_features: 1,
         bias: true,
+        activation: Default::default(),
     }
 }
 fn optimizer_config() -> AdamWConfig {

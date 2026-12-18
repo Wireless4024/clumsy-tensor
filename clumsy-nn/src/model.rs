@@ -141,7 +141,7 @@ impl Model {
     /// # clumsy_runtime::block_on(async {
     /// let registry = ModuleRegistry::with_builtins()?;
     /// let model = Model::for_training::<Linear>(
-    ///     LinearConfig { in_features: 4, out_features: 2, bias: true },
+    ///     LinearConfig { in_features: 4, out_features: 2, bias: true, activation: Activation::Linear },
     ///     DType::F32, Device::Cpu, &registry, Rng::new(42),
     /// ).await?;
     /// assert_eq!(model.parameters().len(), 2);

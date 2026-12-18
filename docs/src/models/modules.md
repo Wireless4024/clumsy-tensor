@@ -61,14 +61,13 @@ parameter a stable name for the optimizer and checkpoint.
 
 ```rust
 # clumsy_runtime::block_on(async {
-use clumsy_nn::{builtin::Tanh, *};
+use clumsy_nn::*;
 
 let store = VarStore::for_training()?;
 let vb = VarBuilder::from_store(store.clone(), DType::F32, Device::Cpu)
     .with_rng(Rng::new(42));
 let model = seq()
-    .add(linear(4, 32, vb.pp("hidden")).await?)
-    .add(Tanh::default())
+    .add(linear(4, 32, vb.pp("hidden")).await?.with_activation(Activation::Gelu))
     .add(linear(32, 2, vb.pp("output")).await?);
 
 let observations = Tensor::from_slice(&[0f32; 8], &[2, 4])?;
@@ -79,6 +78,12 @@ assert_eq!(store.parameters().len(), 4);
 # Ok::<(), clumsy_nn::Error>(())
 # }).unwrap();
 ```
+
+`with_activation` applies GELU after bias and any LoRA update. The default is
+identity. An untracked dense F32/F64 CPU projection can compute the activation
+before storing its output. Other paths use the ordinary operations, including
+when recording gradients or capturing a graph. `Sequential` runs the layers you
+give it; a separately added activation stays a separate layer.
 
 `Sequential` has a stable type, so it can be a field in a larger model or be
 constructed with a loop. `add` accepts typed `ModuleImpl` layers with one input
@@ -116,7 +121,7 @@ use clumsy_nn::*;
 
 let registry = ModuleRegistry::with_builtins()?;
 let model = Model::for_training::<Linear>(
-    LinearConfig { in_features: 4, out_features: 2, bias: true },
+    LinearConfig { in_features: 4, out_features: 2, bias: true, activation: Activation::Linear },
     DType::F32,
     Device::Cpu,
     &registry,

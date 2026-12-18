@@ -22,7 +22,6 @@ use crate::{
 use anyhow::ensure;
 use clumsy_compute::memory::Global;
 use clumsy_kernels::nn::{
-    PrepareError,
     PreparedMatmul,
     matmul::bias::{
         MatmulBiasArgs,
@@ -71,12 +70,7 @@ impl Tensor {
             inputs.iter().all(|value| self.device().same_device(&value.device())),
             "matmul_bias requires the same execution owner"
         );
-        let prepared = PreparedMatmul::new(self.layout(), rhs.layout()).map_err(|error| match error {
-            PrepareError::Layout(error) => TensorError::Layout(error),
-            PrepareError::Rank { lhs, rhs } => TensorError::MatmulRank { lhs, rhs },
-            PrepareError::Inner { lhs, rhs } => TensorError::MatmulInner { lhs, rhs },
-            PrepareError::Broadcast { axis, lhs, rhs } => TensorError::Broadcast { axis, lhs, rhs },
-        })?;
+        let prepared = super::prepare(self, rhs)?;
         let output_layout = prepared.output_layout();
         let columns = output_layout.dim(output_layout.rank() - 1);
         ensure!(

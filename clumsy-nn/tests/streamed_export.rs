@@ -215,6 +215,7 @@ async fn regions_and_export(device: Device, label: &str) -> Result<()> {
             in_features: 32,
             out_features: 2,
             bias: false,
+            activation: Default::default(),
         })?
         .scoped("experts.0"),
         DType::BF16,

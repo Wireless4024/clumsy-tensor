@@ -43,7 +43,24 @@ pub unsafe fn map<T: FloatConstants + FusedMulAdd + MemoryValue + Add<Output = T
     args: &impl Dense<T, Dim = u64>,
 ) {
     unsafe {
-        generate(args, |left, right, k, strides| dot(left, right, k, strides));
+        map_with_epilogue(args, |_, value| value);
+    }
+}
+
+/// Apply `finish(column, product)` after the ordered dot product, before its
+/// only store. An empty contraction still calls `finish` with positive zero.
+///
+/// # Safety
+/// The complete [`map`] contract applies. `finish` must allow independent
+/// evaluation per output. Its operands must stay readable and disjoint from
+/// the output for the entire traversal.
+#[inline(always)]
+pub unsafe fn map_with_epilogue<T>(args: &impl Dense<T, Dim = u64>, finish: impl Fn(usize, T) -> T)
+where
+    T: FloatConstants + FusedMulAdd + MemoryValue + Add<Output = T> + Mul<Output = T>,
+{
+    unsafe {
+        generate_with(args, |left, right, k, strides| dot(left, right, k, strides), finish);
     }
 }
 
@@ -75,15 +92,24 @@ pub(super) unsafe fn generate<
     args: &A,
     reduction: F,
 ) {
+    unsafe { generate_with(args, reduction, |_, value| value) }
+}
+
+#[inline(always)]
+unsafe fn generate_with<T: ArithmeticIdentity + MemoryValue, A: Dense<T, Dim = u64>>(
+    args: &A,
+    reduction: impl Fn(A::LhsMemory, A::RhsMemory, usize, [usize; 2]) -> T,
+    finish: impl Fn(usize, T) -> T,
+) {
     if args.len() == 0 {
         return;
     }
     let output = RawTensor::new(args.output(), Contiguous::new(args.len() as usize));
-    if args.k() == 0 {
-        output.fill(T::ZERO);
+    let (m, n, k) = (args.m() as usize, args.n() as usize, args.k() as usize);
+    if k == 0 {
+        output.generate(|index| finish(index % n, T::ZERO));
         return;
     }
-    let (m, n, k) = (args.m() as usize, args.n() as usize, args.k() as usize);
     let m = core::num::NonZeroUsize::new_unchecked(m).get();
     let n = core::num::NonZeroUsize::new_unchecked(n).get();
     output.generate(
@@ -96,12 +122,13 @@ pub(super) unsafe fn generate<
             let rhs = column * args.rhs_strides()[1] as usize + rhs_batch;
             let left = args.lhs().offset_elements(lhs);
             let right = args.rhs().offset_elements(rhs);
-            reduction(
+            let product = reduction(
                 left,
                 right,
                 k,
                 [args.lhs_strides()[1] as usize, args.rhs_strides()[0] as usize],
-            )
+            );
+            finish(column, product)
         },
     );
 }

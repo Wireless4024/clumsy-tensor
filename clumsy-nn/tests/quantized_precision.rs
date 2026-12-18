@@ -73,6 +73,7 @@ where
             in_features: 32,
             out_features: 2,
             bias: true,
+            activation: Default::default(),
         })
         .unwrap()
         .scoped("proj"),

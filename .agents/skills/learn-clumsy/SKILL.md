@@ -85,7 +85,7 @@ or the intrinsic generator.
 | Build, select checks or diagnose a missing device artifact | [build-and-verify](../build-and-verify/SKILL.md) |
 | Bump workspace versions or selected third-party dependencies | [bump-dependencies](../bump-dependencies/SKILL.md) |
 | Expose an intrinsic or change backend lowering | [add-gpu-intrinsic-lowering](../add-gpu-intrinsic-lowering/SKILL.md) |
-| Add scalar math, a typed operation or a Tensor method | [add-new-op](../add-new-op/SKILL.md) |
+| Add scalar math, define a typed operation or choose its owner | [add-new-op](../add-new-op/SKILL.md) |
 | Add backward, JVP, retained graphs or Taylor rules | [extend-autograd](../extend-autograd/SKILL.md) |
 | Add a numeric representation or supported width | [add-or-update-dtype](../add-or-update-dtype/SKILL.md) |
 | Add an architecture, loading policy or decoder state | [add-transformer-model](../add-transformer-model/SKILL.md) |

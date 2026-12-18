@@ -79,6 +79,7 @@ async fn instance_specs_preserve_construction_configs_after_preparation() -> Res
         in_features: 2,
         out_features: 3,
         bias: false,
+        activation: Default::default(),
     };
     let linear = Linear::load(config.clone(), &registry, variables.pp("projection")).await?;
     assert_eq!(linear.config(), &config);

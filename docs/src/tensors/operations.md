@@ -114,6 +114,8 @@ not promise to preserve NaN payloads. See the [Rust float contract](https://doc.
 `matmul` accepts `[..., M, K] @ [..., K, N]` and broadcasts batch axes, not the
 contracted axes. Dense F32/F64 paths support checked strided inputs. A Linear layer
 stores `[out_features, in_features]` and transposes its weight for forward use.
+For a projection followed by an activation, configure
+[`Linear::with_activation`](../models/modules.md#sequential-models).
 Q8 uses a separate encoded-right operand contract described in
 [quantization](quantization.md).
 
@@ -134,8 +136,9 @@ rebound on every call and a 1 MiB heuristic workspace budget. As with ordinary
 BF16 matmul, the vendor may round partial reductions through BF16. CPU, HIP,
 and unsupported CUDA layouts use the shared ordered F32 fallback, which adds
 bias after its complete dot product. These reduction schedules do not promise
-identical rounding across backends. Ordinary `matmul` and `Linear` retain their
-existing behavior.
+identical rounding across backends. `Linear` uses this bias rounding under
+[BF16 autocast](precision-contracts.md#opt-in-bf16-projection-autocast).
+Outside autocast, a BF16 `Linear` adds bias to the rounded product.
 
 First-order gradients follow configurable BF16 matrix multiplication's declared
 cotangent dtypes and reduce broadcast dimensions, including the bias gradient.

@@ -31,6 +31,8 @@ mod delta_slots;
 mod dense;
 mod fp8;
 mod gated_delta;
+mod projection;
+pub use projection::Projection;
 mod quantized;
 pub use quantized::ProjectionInput;
 mod rotary;
@@ -186,6 +188,15 @@ impl Tensor {
     }
 }
 
+fn prepare(lhs: &Tensor, rhs: &Tensor) -> Result<PreparedMatmul, TensorError> {
+    PreparedMatmul::new(lhs.layout(), rhs.layout()).map_err(|error| match error {
+        PrepareError::Layout(error) => TensorError::Layout(error),
+        PrepareError::Rank { lhs, rhs } => TensorError::MatmulRank { lhs, rhs },
+        PrepareError::Inner { lhs, rhs } => TensorError::MatmulInner { lhs, rhs },
+        PrepareError::Broadcast { axis, lhs, rhs } => TensorError::Broadcast { axis, lhs, rhs },
+    })
+}
+
 async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
     #[cfg(not(feature = "dynamic"))]
     let _ = policy;
@@ -202,12 +213,7 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             }
             .into());
         }
-        let prepared = PreparedMatmul::new(lhs.layout(), rhs.layout()).map_err(|e| match e {
-            PrepareError::Layout(e) => TensorError::Layout(e),
-            PrepareError::Rank { lhs, rhs } => TensorError::MatmulRank { lhs, rhs },
-            PrepareError::Inner { lhs, rhs } => TensorError::MatmulInner { lhs, rhs },
-            PrepareError::Broadcast { axis, lhs, rhs } => TensorError::Broadcast { axis, lhs, rhs },
-        })?;
+        let prepared = prepare(lhs, rhs)?;
         #[cfg(feature = "dynamic")]
         if let crate::DeviceRef::Dynamic(device) = lhs.device() {
             let encoded = lhs.is_quantized() || rhs.is_quantized();

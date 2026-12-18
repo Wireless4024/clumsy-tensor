@@ -521,6 +521,7 @@ async fn native_recipe_uses_persisted_gguf_weight_bindings() -> Result<()> {
             in_features: 1,
             out_features: 1,
             bias: false,
+            activation: Default::default(),
         })?
         .scoped("lm_head"),
         DType::F32,

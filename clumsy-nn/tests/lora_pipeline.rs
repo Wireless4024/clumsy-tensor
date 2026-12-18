@@ -759,6 +759,7 @@ async fn adapter_aliases_cannot_overlap_the_base_or_tie_both_factors() -> Result
             in_features: 2,
             out_features: 2,
             bias: false,
+            activation: Default::default(),
         })?
         .scoped("proj");
         match kind {
@@ -821,6 +822,7 @@ async fn canonical_bindings_and_an_empty_root_scope_survive_dense_export() -> Re
         in_features: 2,
         out_features: 2,
         bias: false,
+        activation: Default::default(),
     })?
     .bind("weight", "weight_alias")
     .bind("lora.a.weight", "adapter.down")
@@ -882,6 +884,7 @@ async fn a_weight_shared_by_adapted_and_dense_uses_rejects_merge() -> Result<()>
         in_features: 2,
         out_features: 2,
         bias: false,
+        activation: Default::default(),
     };
     let graph = GraphConfig {
         inputs: vec![InputSpec::new("input")],

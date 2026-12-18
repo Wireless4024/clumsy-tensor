@@ -1,17 +1,19 @@
 use clumsy_nn::*;
-use clumsy_runtime::block_on;
+use clumsy_runtime::{
+    block_on,
+    yield_now,
+};
 use std::{
-    future::{
-        Future,
-        poll_fn,
-    },
+    future::Future,
     pin::pin,
     task::{
         Context,
-        Poll,
         Waker,
     },
 };
+
+#[path = "support/panic.rs"]
+mod panic;
 
 const DEFAULT: Init = Init::KaimingNormal {
     fan: Fan::In,
@@ -93,16 +95,7 @@ async fn nested_scopes_restore_enclosing_recipe_then_default() -> Result<()> {
 async fn interleaved_scopes_restore_the_caller_after_cancellation() -> Result<()> {
     async fn work(init: Init) -> Result<()> {
         check(init).await?;
-        let mut yielded = false;
-        poll_fn(|cx| {
-            if yielded {
-                return Poll::Ready(());
-            }
-            yielded = true;
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        })
-        .await;
+        yield_now().await;
         check(init).await
     }
     let mut cancelled = Box::pin(with_linear_init(UNIFORM, work(UNIFORM)));
@@ -125,10 +118,7 @@ async fn interleaved_scopes_restore_the_caller_after_cancellation() -> Result<()
     })
     .await?;
     check(DEFAULT).await?;
-    let Poll::Ready(result) = survivor.as_mut().poll(&mut cx) else {
-        panic!("initializer scope did not resume");
-    };
-    result?;
+    survivor.await?;
     check(DEFAULT).await
 }
 
@@ -142,15 +132,16 @@ async fn errors_and_unwinding_restore_the_enclosing_scope() -> Result<()> {
         .await;
         assert!(failure.is_err());
         check(UNIFORM).await?;
-        assert!(
-            std::panic::catch_unwind(|| {
-                let mut panicking = pin!(with_linear_init(Init::Zeros, async {
-                    check(Init::Zeros).await.unwrap();
-                    panic!("intentional initializer-scope unwind");
-                }));
-                let _ = panicking.as_mut().poll(&mut Context::from_waker(Waker::noop()));
-            })
-            .is_err()
+        let panic = panic::catch(with_linear_init(Init::Zeros, async {
+            yield_now().await;
+            check(Init::Zeros).await.unwrap();
+            panic!("intentional initializer-scope unwind");
+        }))
+        .await
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"intentional initializer-scope unwind")
         );
         check(UNIFORM).await
     })
@@ -271,6 +262,7 @@ async fn native_model_factory_and_checkpoint_loading_share_the_same_scope_contra
             in_features: 2,
             out_features: 1,
             bias: false,
+            activation: Default::default(),
         })?,
         DType::F32,
     );
