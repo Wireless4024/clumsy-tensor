@@ -57,7 +57,7 @@ pub enum ShapeRule {
     SameShape,
     /// Input zero has a feature axis; remaining inputs are vectors of that size.
     Normalize,
-    /// Broadcasted `[..., M, K] x [..., K, N]` into contiguous storage.
+    /// Broadcasted `[..., M, K] x [..., K, N]` with optional `[N]` bias.
     Matmul,
     /// Preserve the exact input layout and offset.
     Alias,
@@ -720,7 +720,10 @@ fn derive(
             fresh(shape.clone(), guards)
         }
         ShapeRule::Matmul => {
-            ensure!(inputs.len() == 2, "node {index} matmul shape rule requires two inputs");
+            ensure!(
+                matches!(inputs.len(), 2 | 3),
+                "node {index} matmul shape rule requires two matrices and an optional bias"
+            );
             let lhs = &input(0)?.shape;
             let rhs = &input(1)?.shape;
             ensure!(
@@ -738,6 +741,15 @@ fn derive(
                 rhs[rhs.len() - 2].clone(),
                 "matmul contracted dimensions",
             );
+            if let Some(bias) = inputs.get(2) {
+                ensure!(bias.shape.len() == 1, "node {index} matmul bias must be a vector");
+                equal(
+                    guards,
+                    bias.shape[0].clone(),
+                    rhs[rhs.len() - 1].clone(),
+                    "matmul bias width",
+                );
+            }
             shape.push(lhs[lhs.len() - 2].clone());
             shape.push(rhs[rhs.len() - 1].clone());
             fresh(shape, guards)

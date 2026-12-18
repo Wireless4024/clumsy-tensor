@@ -182,7 +182,7 @@ fn vendor_event_samples<B: clumsy_gpu_driver::GpuBackend>(
     repeats: usize,
 ) -> Result<Option<Vec<f64>>> {
     for _ in 0..3 {
-        if !unsafe { handle.matmul(args, None)? } {
+        if !unsafe { handle.matmul(args)? } {
             return Ok(None);
         }
     }
@@ -193,7 +193,7 @@ fn vendor_event_samples<B: clumsy_gpu_driver::GpuBackend>(
         start.record(stream)?;
         for _ in 0..repeats {
             anyhow::ensure!(
-                unsafe { handle.matmul(args, None)? },
+                unsafe { handle.matmul(args)? },
                 "warmed FP8 vendor plan became unavailable"
             );
         }

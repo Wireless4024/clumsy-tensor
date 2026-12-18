@@ -100,6 +100,32 @@ impl Tensor {
 
 #[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::nn::matmul"))]
 async fn product(lhs: &Tensor, rhs: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+    let work = multiply(lhs, rhs, bias);
+    if let Some(bias) = bias
+        && let Some(description) = crate::capture::if_capture(|| {
+            // A broadcast add alone loses the exact column-width check on replay.
+            Ok(crate::capture::Description::new(
+                "clumsy.nn.matmul_bias",
+                1,
+                serde_json::json!({}),
+                &["lhs", "rhs", "bias"],
+                &["output"],
+            )
+            .with_shape_rule(crate::capture::ShapeRule::Matmul))
+        })?
+    {
+        // Keep the extra capture state out of ordinary model futures.
+        return Box::pin(crate::capture::opaque_prepared(
+            description,
+            &[lhs.clone(), rhs.clone(), bias.clone()],
+            work,
+        ))
+        .await;
+    }
+    work.await
+}
+
+async fn multiply(lhs: &Tensor, rhs: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
     let dense = lhs.quantization().is_none() && rhs.quantization().is_none();
     if let Some(bias) = bias {
         bias.storage().require_dense("matmul bias")?;
@@ -126,9 +152,9 @@ async fn product(lhs: &Tensor, rhs: &Tensor, bias: Option<&Tensor>) -> Result<Te
     default_matmul(lhs, rhs).await
 }
 
-async fn default_matmul(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
-    let _span = clumsy_gpu_driver::profiling::Span::start(c"clumsy.tensor.matmul", lhs.numel() as u64);
-    crate::tuning::observe(crate::tuning::ProfileFamily::Matmul, || async {
+fn default_matmul(lhs: &Tensor, rhs: &Tensor) -> impl Future<Output = Result<Tensor>> {
+    crate::tuning::observe(crate::tuning::ProfileFamily::Matmul, move || async move {
+        let _span = clumsy_gpu_driver::profiling::Span::start(c"clumsy.tensor.matmul", lhs.numel() as u64);
         if lhs.quantization().is_none()
             && rhs.quantization().is_none()
             && matches!(lhs.dtype(), DType::F16 | DType::BF16 | DType::F8E4M3FN | DType::F8E5M2)
@@ -137,7 +163,6 @@ async fn default_matmul(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
         }
         matmul(lhs, rhs, Gemm::default()).await
     })
-    .await
 }
 
 /// GEMM with an explicit numerical policy. F32/TF32 selects the native MMA

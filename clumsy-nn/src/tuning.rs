@@ -284,7 +284,7 @@ impl AxisSweep {
             // A matmul's varying row coordinate must be the first dimension of
             // an actual rank-two input, not a leading batch that happens to have
             // the same captured extent. Dependencies retain original value IDs.
-            let [lhs, rhs] = operation.input_values.as_slice() else {
+            let [lhs, rhs, ..] = operation.input_values.as_slice() else {
                 continue;
             };
             let [output] = operation.output_values.as_slice() else {

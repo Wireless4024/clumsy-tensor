@@ -471,7 +471,7 @@ mod native {
                     if let Some(s) = scaled {
                         h.matmul_scaled_fp8(s)?
                     } else {
-                        h.matmul(dense, None)?
+                        h.matmul(dense)?
                     }
                 },
                 #[cfg(feature = "hipblaslt")]
@@ -479,7 +479,7 @@ mod native {
                     if let Some(s) = scaled {
                         h.matmul_scaled_fp8(s)?
                     } else {
-                        h.matmul(dense, None)?
+                        h.matmul(dense)?
                     }
                 },
             })

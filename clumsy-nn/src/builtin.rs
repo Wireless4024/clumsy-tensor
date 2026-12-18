@@ -204,6 +204,28 @@ tensor_binary_bindings!(
     Matmul => matmul(None), "clumsy.nn.matmul";
 );
 
+struct BiasedMatmul;
+impl ModuleImpl for BiasedMatmul {
+    type Parameters = [Tensor; 3];
+    type Output = Tensor;
+    fn parameter_names() -> &'static [&'static str] {
+        &["lhs", "rhs", "bias"]
+    }
+    async fn forward_impl_t(&self, [lhs, rhs, bias]: &Self::Parameters, _train: bool) -> Result<Tensor> {
+        lhs.matmul(rhs, Some(bias)).await
+    }
+}
+impl SerializableModule for BiasedMatmul {
+    type Config = Empty;
+    const KEY: &'static str = "clumsy.nn.matmul_bias";
+    fn config(&self) -> &Self::Config {
+        &Empty {}
+    }
+    async fn load(_: Empty, _: &ModuleRegistry, _: VarBuilder) -> Result<Self> {
+        Ok(Self)
+    }
+}
+
 pub struct Identity;
 impl ModuleImpl for Identity {
     type Parameters = [Tensor; 1];
@@ -332,6 +354,7 @@ pub(crate) fn register(registry: &mut ModuleRegistry) -> Result<()> {
     register_math(registry)?;
     registry.register::<Unary<ops::Identity>>()?;
     register_tensor_binary(registry)?;
+    registry.register::<BiasedMatmul>()?;
     registry.register::<crate::Linear>()?;
     registry.register::<crate::RmsNorm>()?;
     registry.register::<crate::LayerNorm>()?;

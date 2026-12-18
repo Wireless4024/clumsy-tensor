@@ -1,6 +1,58 @@
 use clumsy_nn::*;
 
 #[clumsy_compute_macros::test]
+async fn matmul_bias_guards_columns_on_capture_specialization_and_replay() -> Result<()> {
+    use clumsy_tensor::capture::shapes::InputAxis;
+
+    let x = Tensor::from_slice(&[2f32, 3.], &[1, 2])?;
+    let w = Tensor::from_slice(&[1f32, 2.], &[2, 1])?;
+    let b = Tensor::from_slice(&[4f32], &[1])?;
+    let invalid = Tensor::from_slice(&[1f32; 3], &[3])?;
+    let failed = capture::with_capture(async {
+        capture::input("x", &x)?;
+        capture::input("w", &w)?;
+        capture::input("bias", &invalid)?;
+        assert!(x.matmul(&w, Some(&invalid)).await.is_err());
+        Ok(x.clone())
+    })
+    .await;
+    assert!(failed.is_err());
+
+    let captured = capture::with_capture(async {
+        capture::input("x", &x)?;
+        capture::input("w", &w)?;
+        capture::input("bias", &b)?;
+        drop(x.matmul(&w, Some(&invalid)));
+        x.matmul(&w, Some(&b)).await
+    })
+    .await?;
+    let analysis = captured.trace.infer_shapes(&[InputAxis {
+        input: "bias".into(),
+        axis: 0,
+        name: "width".into(),
+    }])?;
+    let output = captured.trace.outputs[0].value;
+    assert_eq!(analysis.specialize(&[("width", 1)])?.value(output)?.shape, [1, 1]);
+    assert!(analysis.specialize(&[("width", 3)]).is_err());
+
+    let mut graph: GraphConfig = serde_json::from_value(captured.spec.root.config)?;
+    graph.inputs[2].shape = None;
+    let replay = Model::build(
+        ModelSpec::new(ModuleSpec::typed::<Graph>(graph)?, DType::F32),
+        VarStore::new(),
+        Device::Cpu,
+        &ModuleRegistry::with_builtins()?,
+        Rng::new(0),
+    )
+    .await?;
+    let y = replay.forward(&[x.clone(), w.clone(), b]).await?;
+    assert_eq!(y[0].as_slice::<f32>()?, [12.]);
+    let error = replay.forward(&[x, w, invalid]).await.unwrap_err();
+    assert!(format!("{error:#}").contains("matmul requires bias shape [N]"));
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn captured_same_shape_contract_survives_relaxed_input_boundaries() -> Result<()> {
     for name in ["add", "sub", "mul", "div"] {
         let operation = async |lhs: &Tensor, rhs: &Tensor| match name {
