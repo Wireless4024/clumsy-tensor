@@ -85,8 +85,8 @@ they carry indices. Keys-only sorting writes just values.
 For contiguous untracked rows, `argsort` and `sort_values` submit
 these numerical passes without downloading the values. Rows outside the wide
 F32/F64 path each need one kernel dispatch. `sort` also
-uses [checked gather](indexing.md), including its eight-byte native bounds-status
-readback. For untracked inputs, `sort_values` avoids both the index
+uses [checked gather](indexing.md). On native GPUs, the host reads one bounds
+status per nonempty chunk of indices. Untracked `sort_values` avoids the index
 allocation and that validation wait. Strided inputs can add a device copy before
 sorting. No hidden CPU sorting fallback is used: the one CPU route is a WGPU
 owner's opt-in [last resort](../runtime/transfers.md#automatic-input-transfers),
