@@ -40,6 +40,7 @@ use clumsy_nn::{
     Weight,
     linear_b,
 };
+use clumsy_tensor::operation::shape;
 use serde::Deserialize;
 use std::cell::OnceCell;
 
@@ -264,7 +265,7 @@ impl Head {
         let table = self.table.acquire().await?;
         let rows = table.index_select(&ix, 0).await?;
         table.finish().await?;
-        let scores = hidden.matmul(&rows.t()?, None).await?;
+        let scores = hidden.matmul(&rows.transpose(-2, -1)?, None).await?;
         let best = scores.argmax(1).await?.to_device(&Device::Cpu).await?;
         Ok(U24::new(ids[best.as_slice::<u32>()?[0] as usize]))
     }
@@ -309,7 +310,7 @@ impl Head {
             let embedding = scale_embedding(&embedding, model.config.embedding.hidden_size).await?;
             hidden = self
                 .pre
-                .forward_single(&Tensor::cat(&[&embedding, &hidden], 1).await?)
+                .forward_single(&shape::cat(&[&embedding, &hidden], 1).await?)
                 .await?;
             for (i, layer) in self.layers.iter().enumerate() {
                 let kind = &c.attention.layer_types[i];

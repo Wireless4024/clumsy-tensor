@@ -11,6 +11,10 @@ use clumsy_tensor::autograd::{
     taylor_with,
 };
 use clumsy_tensor::operation::reduction;
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -217,7 +221,7 @@ async fn callback_form_rows_and_direction_seeds() -> Result<()> {
     let direction = make(dtype, &[1., 2.], &[2]).await?;
     let seeds = direction_coefficients(&direction, 3).await?;
     assert_eq!(seeds.len(), 3);
-    compare(&seeds[1], &direction.zeros_like().await?).await?;
+    compare(&seeds[1], &creation::full_like(&direction, 0.).await?).await?;
     assert!(seeds[2].layout().is_contiguous() && !seeds[2].requires_grad());
     let refs = seeds.iter().collect::<Vec<_>>();
     let rows = TaylorRows::new(
@@ -320,9 +324,9 @@ async fn typed_fma_cat_slice_gather_and_multioutput_dag() -> Result<()> {
         let x1 = make(dtype, &[0., 0.01, 0.01, 0.02, 0.02, 0.03], &[3, 2]).await?;
         let zero = make(dtype, &[0.; 6], &[3, 2]).await?;
         let output = async |x: &Tensor, y: &Tensor| -> Result<Vec<Tensor>> {
-            let a = x.narrow(0, 1, 2)?.gather_rows(&[1, 0, 1]).await?;
-            let b = y.narrow(0, 0, 2)?.gather_rows(&[0, 1, 0]).await?;
-            let c = Tensor::cat(&[&a, &b], 0).await?;
+            let a = shape::gather_rows(&x.narrow(0, 1, 2)?, &[1, 0, 1]).await?;
+            let b = shape::gather_rows(&y.narrow(0, 0, 2)?, &[0, 1, 0]).await?;
+            let c = shape::cat(&[&a, &b], 0).await?;
             let f = operation::invoke(Fma(Policy::Full), &[c.clone(), c.clone(), c.clone()]).await?;
             let q = reduction::sum_to_shape(&f.narrow(0, 1, 3)?, &[1, 2]).await?;
             Ok(vec![q.clone(), q.add(&q).await?])

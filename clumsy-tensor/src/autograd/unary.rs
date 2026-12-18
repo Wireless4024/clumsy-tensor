@@ -7,6 +7,7 @@ use super::{
     TanhSeries,
     TaylorSeries,
 };
+use crate::operation::creation;
 use crate::spec::{
     GradientServices,
     services,
@@ -524,7 +525,7 @@ impl TaylorCapability for clumsy_compute::ops::Log1p {
         Box::pin(async move {
             let mut y = TaylorSeries::constant(output.clone())?;
             let input = &x.coefficients()[0];
-            let shifted = input.ones_like().await?.add(input).await?;
+            let shifted = creation::ones_like(input).await?.add(input).await?;
             // (1+x)*y'=x'. The tracked sum retains later derivatives even if it rounds to one.
             for k in 1..=order {
                 let mut numerator = degree_scale(&x.coefficient(k).await?, k, false).await?;
@@ -677,8 +678,7 @@ impl TaylorCapability for clumsy_compute::ops::Log {
         Box::pin(async move {
             let input = &x.coefficients()[0];
             let base = if matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
-                input
-                    .ones_like()
+                creation::ones_like(input)
                     .await?
                     .div_custom(input, clumsy_compute::ops::Policy::Full)
                     .await?

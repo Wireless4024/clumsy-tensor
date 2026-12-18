@@ -64,9 +64,11 @@ that every operation is nonblocking.
 | Copy borrowed CPU values | `Tensor::from_slice`; the Rust element type chooses dtype |
 | Adopt CPU values | `Tensor::from_vec`; exact capacity is adopted, spare capacity takes a copy |
 | Construct on an explicit owner | `Tensor::from_slice_on(..., &device).await` |
-| Allocate constants, identity or ranges | `Tensor::zeros::<T>`, `ones::<T>`, `full`, `eye::<T>`, `arange`; `rand`/`randn` use the thread default `Rng` (`Rng::seed_thread_default`, `Rng::thread_default`) |
-| Share a logical view | `clone`, `reshape`, `permute`, `transpose`/`t`, `unsqueeze`/`squeeze`, `flatten`, `broadcast_as`, `narrow` |
-| Join or split along an axis | `Tensor::stack`/`cat` copy into fresh storage; `split`/`chunk` return `narrow` views |
+| Allocate constants, identity or ranges | `operation::creation::{full, eye, arange}`; `full(0f32, &dims, &device)` is dense, `full_like(&x, 0.)` and `ones_like(&x)` broadcast one independent scalar |
+| Draw random values | `Rng::new(seed)` or `Rng::thread_default()`, then `uniform` or `normal`; use `into_tensor()` for read-only values |
+| Share a logical view | `clone`, `reshape`, `permute`, `transpose(-2, -1)`, `unsqueeze`/`squeeze`, `flatten(0, -1)`, `broadcast_as`, `narrow` |
+| Join or split along an axis | In `operation::shape`, `stack`/`cat` and `gather_rows` pack fresh storage; `split`/`chunk` return `narrow` views |
+| Keep a shape dependency for capture | `operation::shape::{reshape_like, broadcast_like, unflatten_like}` use the reference's shape, not its values |
 | Pack logical order | `contiguous().await`; may reuse storage when already contiguous |
 | Obtain independent dense values | `copy().await`; preserves a supported copy adjoint |
 | Remove derivative history | `detach()`; still shares numerical storage |

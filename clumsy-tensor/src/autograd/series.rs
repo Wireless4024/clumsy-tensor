@@ -1,4 +1,8 @@
 //! Explicit ordinary-coefficient algebra; no graph traversal or operator inference.
+use crate::operation::{
+    creation,
+    shape,
+};
 use crate::{
     DType,
     Result,
@@ -258,7 +262,7 @@ impl TaylorSeries {
             for value in inputs {
                 values.push(value.get_or_zero(degree).await?);
             }
-            Tensor::cat(&values.iter().collect::<Vec<_>>(), axis).await
+            shape::cat(&values.iter().collect::<Vec<_>>(), axis).await
         })
         .await
     }
@@ -352,7 +356,7 @@ impl TanhSeries {
                 }
                 let square = square.expect("degree-zero term");
                 Some(if k == 0 {
-                    y.ones_like().await?.sub(&square).await?
+                    creation::ones_like(&y).await?.sub(&square).await?
                 } else if decimal {
                     square.neg().await?
                 } else {

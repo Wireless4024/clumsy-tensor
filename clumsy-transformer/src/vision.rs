@@ -22,6 +22,7 @@ use clumsy_nn::{
     VarBuilder,
     Weight,
 };
+use clumsy_tensor::operation::shape;
 
 pub(crate) async fn linear(input: usize, output: usize, bias: bool, variables: VarBuilder) -> Result<Linear> {
     let layer = clumsy_nn::linear_b(input, output, bias, variables).await?;
@@ -145,7 +146,7 @@ pub(crate) async fn angles(positions: &[[f32; 2]], inverse: &[f32], device: &Dev
 }
 pub(crate) async fn rotate_half(input: &Tensor) -> Result<Tensor> {
     let half = input.layout().dims().last().context("rotary input rank")? / 2;
-    Tensor::cat(
+    shape::cat(
         &[&input.narrow(-1, half, half)?.neg().await?, &input.narrow(-1, 0, half)?],
         -1,
     )

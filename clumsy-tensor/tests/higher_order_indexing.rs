@@ -6,6 +6,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     Device,
@@ -477,7 +478,7 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
         close(
             &values(
                 &vjp(
-                    &[(&g, &scalar.ones_like().await?)],
+                    &[(&g, &creation::ones_like(&scalar).await?)],
                     &[&seed_scalar],
                     ConstantOutputs::Allow,
                 )
@@ -506,7 +507,7 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
                 } else {
                     b.scatter(&i, &s, axis).await?
                 };
-                let seed = y.ones_like().await?.with_grad()?;
+                let seed = creation::ones_like(&y).await?.with_grad()?;
                 let graph = y.backward_graph_with(&seed).await?;
                 let terminal = y.backward_with(&seed).await?;
                 for input in [&source, &base] {
@@ -685,16 +686,20 @@ async fn saved_indices(device: &Device, dtypes: &[DType]) -> Result<()> {
                     1 => x.scatter(&ids, &source, 1).await?,
                     _ => x.scatter_add(&ids, &source, 1).await?,
                 };
-                let seed = x.ones_like().await?.with_grad()?;
+                let seed = creation::ones_like(&x).await?.with_grad()?;
                 let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
                 // Additive base-only derivatives are the seed identity and need no later
                 // index reads; every retained indexing map must revalidate its aliases.
                 if kind != 2 || !base_only {
                     ids.fill(99u32).await?;
                     invalid(
-                        vjp(&[(&g, &x.ones_like().await?)], &[&seed], ConstantOutputs::Allow)
-                            .await
-                            .unwrap_err(),
+                        vjp(
+                            &[(&g, &creation::ones_like(&x).await?)],
+                            &[&seed],
+                            ConstantOutputs::Allow,
+                        )
+                        .await
+                        .unwrap_err(),
                     );
                 }
             }
@@ -716,10 +721,15 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
                 x.scatter(&ids, &x, 1).await?,
                 x.scatter_add(&ids, &x, 1).await?,
             ] {
-                let seed = y.ones_like().await?.with_grad()?;
+                let seed = creation::ones_like(&y).await?.with_grad()?;
                 let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
                 metadata(&g, &x);
-                let second = vjp_graph(&[(&g, &x.ones_like().await?)], &[&seed, &x], ConstantOutputs::Allow).await?;
+                let second = vjp_graph(
+                    &[(&g, &creation::ones_like(&x).await?)],
+                    &[&seed, &x],
+                    ConstantOutputs::Allow,
+                )
+                .await?;
                 for value in second {
                     assert_eq!(value.numel(), 0);
                 }
@@ -732,7 +742,7 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
             empty.scatter(&ids, &source, 1).await?,
             empty.scatter_add(&ids, &source, 1).await?,
         ] {
-            let seed = y.ones_like().await?.with_grad()?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             let g = y.backward_graph_with(&seed).await?;
             exact(&values(g.get(&source)?.unwrap()).await?, &[0.; 4]);
             assert_eq!(g.get(&empty)?.unwrap().numel(), 0);
@@ -744,7 +754,15 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         let seed = source.detach().with_grad()?;
         let g = y.backward_graph_with(&seed).await?.get(&empty)?.unwrap().clone();
         exact(
-            &values(&vjp(&[(&g, &empty.ones_like().await?)], &[&seed], ConstantOutputs::Allow).await?[0]).await?,
+            &values(
+                &vjp(
+                    &[(&g, &creation::ones_like(&empty).await?)],
+                    &[&seed],
+                    ConstantOutputs::Allow,
+                )
+                .await?[0],
+            )
+            .await?,
             &[0.; 4],
         );
         let base = make(dtype, &[1., 2., 3., 4., 5., 6.], &[2, 3], device)
@@ -755,7 +773,7 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
             base.scatter(&empty_ids, &empty, 1).await?,
             base.scatter_add(&empty_ids, &empty, 1).await?,
         ] {
-            let seed = base.ones_like().await?.with_grad()?;
+            let seed = creation::ones_like(&base).await?.with_grad()?;
             let g = y.backward_graph_with(&seed).await?;
             parity(g.get(&base)?.unwrap(), &seed).await?;
             parity(

@@ -1,4 +1,5 @@
 //! Rebuild live row statistics with the compute-owned numerical expressions.
+use crate::operation::shape;
 use crate::operation::{
     Contribution,
     GradientSink,
@@ -159,7 +160,7 @@ impl SingleRule<1> for LayerStatistics {
         let (dm, dr) = layer_statistics_tangent(&input.sub(&mean).await?, &rstd, tangent, &dims).await?;
         let shape = [output.layout().dim(0), 1];
         Ok(Some(
-            Tensor::cat(&[&dm.reshape(&shape)?, &dr.reshape(&shape)?], 1).await?,
+            shape::cat(&[&dm.reshape(&shape)?, &dr.reshape(&shape)?], 1).await?,
         ))
     }
     async fn backward(

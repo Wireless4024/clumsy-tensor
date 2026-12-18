@@ -6,6 +6,7 @@ use clumsy_kernels::nn::rotary::{
     Rotary64BackwardArgs,
     clumsy_rotary64_head256_bf16_backward_f32,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     DType,
     Device,
@@ -20,7 +21,7 @@ async fn eager(x: &Tensor, c: &Tensor, s: &Tensor) -> Result<Tensor> {
     let r = x.narrow(2, 32, 32)?;
     let a = l.mul(c).await?.add(&r.neg().await?.mul(s).await?).await?;
     let b = r.mul(c).await?.add(&l.mul(s).await?).await?;
-    Tensor::cat(&[&a, &b, &x.narrow(2, 64, 192)?], 2).await
+    shape::cat(&[&a, &b, &x.narrow(2, 64, 192)?], 2).await
 }
 
 fn same_f32(actual: &[f32], expected: &[f32]) {

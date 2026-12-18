@@ -29,6 +29,10 @@ use clumsy_nn::{
         StftConfig,
     },
 };
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 
 pub const SAMPLE_RATE: usize = 16_000;
 pub const N_FFT: usize = 400;
@@ -103,8 +107,8 @@ impl LogMelFrontend {
         let audio = if waveform.numel() == samples {
             waveform.clone()
         } else {
-            let zero = Tensor::zeros::<f32>(&[samples - waveform.numel()], &self.device().to_owned()).await?;
-            Tensor::cat(&[waveform, &zero], 0).await?
+            let zero = creation::full(0f32, &[samples - waveform.numel()], &self.device().to_owned()).await?;
+            shape::cat(&[waveform, &zero], 0).await?
         };
         let features = self.extract(&audio, observe).await?;
         ensure!(
@@ -114,12 +118,13 @@ impl LogMelFrontend {
         if frames == features.layout().dim(1) {
             return Ok(features);
         }
-        let zero = Tensor::zeros::<f32>(
+        let zero = creation::full(
+            0f32,
             &[self.mel_bins(), frames - features.layout().dim(1)],
             &self.device().to_owned(),
         )
         .await?;
-        Tensor::cat(&[&features, &zero], 1).await
+        shape::cat(&[&features, &zero], 1).await
     }
 
     fn validate_waveform(&self, waveform: &Tensor) -> Result<()> {

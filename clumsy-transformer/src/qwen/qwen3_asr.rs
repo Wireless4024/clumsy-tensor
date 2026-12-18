@@ -38,6 +38,7 @@ use clumsy_nn::{
     embedding,
     linear_b,
 };
+use clumsy_tensor::operation::shape;
 use std::path::Path;
 mod config;
 mod encoder;
@@ -449,7 +450,7 @@ impl Model {
             if end < tokens.len() {
                 pieces.push(embeddings.narrow(0, end, tokens.len() - end)?);
             }
-            Tensor::cat(&pieces.iter().collect::<Vec<_>>(), 0).await
+            shape::cat(&pieces.iter().collect::<Vec<_>>(), 0).await
         }
         .await;
         execution.finish().await?;

@@ -12,6 +12,7 @@ use anyhow::{
     ensure,
 };
 use clumsy_tensor::DynLayout;
+use clumsy_tensor::operation::shape;
 use std::collections::BTreeMap;
 mod asynchronous;
 mod pipelined;
@@ -214,7 +215,7 @@ impl Batch {
         }
         Ok(Some(Job {
             id,
-            input: input.gather_rows(&tokens).await?,
+            input: shape::gather_rows(input, &tokens).await?,
             destinations,
         }))
     }

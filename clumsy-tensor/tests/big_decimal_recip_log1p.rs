@@ -11,6 +11,7 @@ use clumsy_tensor::autograd::{
     self,
     ConstantOutputs,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     Device,
@@ -175,7 +176,7 @@ async fn primitive_rsqrt_taylor_and_approx_policy() -> Result<()> {
             Tensor::from_slice_on(&[4f64], &[], &Device::Cpu).await?
         };
         let x = x.with_grad()?;
-        let one = x.ones_like().await?;
+        let one = creation::ones_like(&x).await?;
         let zero = one.sub(&one).await?;
         let output = x.apply(Rsqrt(Policy::Full)).await?;
         let coefficients = [&one, &zero, &zero];

@@ -4,6 +4,7 @@ use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     BF16,
     Clamp,
@@ -137,7 +138,7 @@ async fn bf16_mixed_binary_and_cat_return_each_parents_dtype() -> Result<()> {
             close(gx, &dx).await?;
             close(gr, &[dr]).await?;
         }
-        let y = Tensor::cat(&[&x, &r, &r], 0).await?;
+        let y = shape::cat(&[&x, &r, &r], 0).await?;
         let grad = Tensor::from_slice_on(&[1., 2., 3., 4., 5.003f32], &[5], &device).await?;
         let grads = y.backward_with(&grad).await?;
         let gx = grads.get(&x)?.unwrap();

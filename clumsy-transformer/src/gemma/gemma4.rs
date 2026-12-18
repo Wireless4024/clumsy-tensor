@@ -94,6 +94,7 @@ use clumsy_nn::{
     Weight,
     linear_b,
 };
+use clumsy_tensor::operation::shape;
 use serde::{
     Deserialize,
     Serialize,
@@ -1877,7 +1878,7 @@ impl Rotary {
         let right = input.narrow(2, half, half)?;
         let first = left.mul(&self.cos).await?.sub(&right.mul(&self.sin).await?).await?;
         let second = right.mul(&self.cos).await?.add(&left.mul(&self.sin).await?).await?;
-        Tensor::cat(&[&first, &second], 2).await
+        shape::cat(&[&first, &second], 2).await
     }
 }
 

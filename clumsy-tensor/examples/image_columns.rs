@@ -1,4 +1,5 @@
 //! Patch extraction and overlap reconstruction; select CLUMSY_DEVICE normally.
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     Device,
@@ -19,7 +20,12 @@ async fn main() -> Result<()> {
     );
     let sums = spatial::fold1d(&columns, 4, config).await?;
     assert_eq!(sums.to_device(&Device::Cpu).await?.as_slice::<f32>()?, [1., 4., 6., 4.]);
-    let coverage = spatial::fold1d(&spatial::unfold1d(&input.ones_like().await?, config).await?, 4, config).await?;
+    let coverage = spatial::fold1d(
+        &spatial::unfold1d(&creation::ones_like(&input).await?, config).await?,
+        4,
+        config,
+    )
+    .await?;
     assert_eq!(
         sums.div(&coverage)
             .await?

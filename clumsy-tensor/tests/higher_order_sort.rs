@@ -6,6 +6,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     BF16,
@@ -149,7 +150,7 @@ async fn family_graph_admission() -> Result<()> {
                 metadata(&g, &x);
                 close(&values(&g).await?, &[1.; 6], 0.);
                 assert!(!g.requires_grad());
-                let direction = x.ones_like().await?;
+                let direction = creation::ones_like(&x).await?;
                 assert!(vjp(&[(&g, &direction)], &[&x], ConstantOutputs::Reject).await.is_err());
                 let h = vjp_graph(&[(&g, &direction)], &[&x], ConstantOutputs::Allow)
                     .await?
@@ -450,7 +451,8 @@ async fn cpu_layouts_and_broadcast() -> Result<()> {
                     tolerance(dtype),
                 );
                 close(
-                    &values(&vjp(&[(&h, &x.ones_like().await?)], &[&x], ConstantOutputs::Allow).await?[0]).await?,
+                    &values(&vjp(&[(&h, &creation::ones_like(&x).await?)], &[&x], ConstantOutputs::Allow).await?[0])
+                        .await?,
                     &[6. * 0.25 * 6., -6. * 15.],
                     tolerance(dtype),
                 );
@@ -662,11 +664,15 @@ async fn cpu_empty_and_admission_boundaries() -> Result<()> {
                     let x = make(dtype, &[], shape).await?.with_grad()?;
                     let y = sorted(&x, sort, keys).await?;
                     metadata(&y, &x);
-                    let seed = y.ones_like().await?.with_grad()?;
+                    let seed = creation::ones_like(&y).await?.with_grad()?;
                     let first = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
                     metadata(&first, &x);
-                    let second =
-                        vjp_graph(&[(&first, &x.ones_like().await?)], &[&seed, &x], ConstantOutputs::Allow).await?;
+                    let second = vjp_graph(
+                        &[(&first, &creation::ones_like(&x).await?)],
+                        &[&seed, &x],
+                        ConstantOutputs::Allow,
+                    )
+                    .await?;
                     for value in second {
                         assert_eq!(value.numel(), 0);
                     }

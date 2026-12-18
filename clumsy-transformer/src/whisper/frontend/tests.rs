@@ -5,6 +5,7 @@ use clumsy_nn::{
     Device,
 };
 use clumsy_tensor::DynLayout;
+use clumsy_tensor::operation::creation;
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -200,37 +201,37 @@ async fn isolated_nonfinite_coefficient_contract() -> Result<()> {
 
 #[clumsy_compute_macros::test]
 async fn bounded_frontend_and_coefficient_contract() -> Result<()> {
-    let bank = Tensor::ones::<f32>(&[80, 201], &Device::Cpu).await?;
+    let bank = creation::full(1f32, &[80, 201], &Device::Cpu).await?;
     let frontend = WhisperFrontend::new(bank).await?;
-    let silence = Tensor::zeros::<f32>(&[1], &Device::Cpu).await?;
+    let silence = creation::full(0f32, &[1], &Device::Cpu).await?;
     let features = frontend.log_mel(&silence).await?;
     assert_eq!(features.shape(), [80, 3000]);
     assert!(features.as_slice::<f32>()?.iter().all(|&v| v == -1.5));
     let empty = Tensor::from_slice::<f32>(&[], &[0])?;
     assert!(frontend.log_mel(&empty).await.is_err());
-    let long = Tensor::zeros::<f32>(&[MAX_SAMPLES + 1], &Device::Cpu).await?;
+    let long = creation::full(0f32, &[MAX_SAMPLES + 1], &Device::Cpu).await?;
     assert!(frontend.log_mel(&long).await.is_err());
     assert!(frontend.log_mel(&silence.reshape(&[1, 1])?).await.is_err());
     assert!(frontend.log_mel(&silence.with_grad()?).await.is_err());
     for shape in [[79, 201], [80, 200], [129, 201]] {
         assert!(
-            WhisperFrontend::new(Tensor::ones::<f32>(&shape, &Device::Cpu).await?)
+            WhisperFrontend::new(creation::full(1f32, &shape, &Device::Cpu).await?)
                 .await
                 .is_err()
         );
     }
     assert!(
-        WhisperFrontend::new(Tensor::full(-1.0f32, &[80, 201], &Device::Cpu).await?)
+        WhisperFrontend::new(creation::full(-1.0f32, &[80, 201], &Device::Cpu).await?)
             .await
             .is_err()
     );
     assert!(
-        WhisperFrontend::new(Tensor::full(f32::NAN, &[80, 201], &Device::Cpu).await?)
+        WhisperFrontend::new(creation::full(f32::NAN, &[80, 201], &Device::Cpu).await?)
             .await
             .is_err()
     );
     assert_eq!(
-        WhisperFrontend::new(Tensor::ones::<f32>(&[128, 201], &Device::Cpu).await?)
+        WhisperFrontend::new(creation::full(1f32, &[128, 201], &Device::Cpu).await?)
             .await?
             .mel_bins(),
         128

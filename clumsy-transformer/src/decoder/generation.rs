@@ -1705,7 +1705,7 @@ mod tests {
                     });
                 }
             }
-            Tensor::from_vec(values, &[self.vocab_size(), step.lanes.len()])?.t()
+            Tensor::from_vec(values, &[self.vocab_size(), step.lanes.len()])?.transpose(-2, -1)
         }
         async fn forward_generated_token(&self, cache: &mut LaneStorage, step: &DecoderStep<'_>) -> Result<Tensor> {
             self.feedback_count.set(self.feedback_count.get() + 1);

@@ -5,6 +5,7 @@ use super::coefficients::{
 };
 use super::ode::Cost;
 use super::*;
+use clumsy_tensor::operation::shape;
 
 pub async fn diagnostics(ctx: &Execution) -> Result<Value> {
     let mut accepted = Vec::new();
@@ -85,7 +86,7 @@ async fn measured(ctx: &Execution, name: &str, order: usize, steps: usize) -> Re
         _ => {
             let negative = p[0].mul_scalar(-1.).await?.reshape(&[1])?;
             let rotation = p[1].reshape(&[1])?;
-            matrix = Tensor::cat(&[&negative, &rotation.mul_scalar(-1.).await?, &rotation, &negative], 0)
+            matrix = shape::cat(&[&negative, &rotation.mul_scalar(-1.).await?, &rotation, &negative], 0)
                 .await?
                 .reshape(&[2, 2])?;
             Field::Matrix(&matrix)

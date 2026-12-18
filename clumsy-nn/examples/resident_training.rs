@@ -1,5 +1,6 @@
 //! Two resident owners, ordinary autograd and one existing AdamW per owner.
 use clumsy_nn::*;
+use clumsy_tensor::operation::shape;
 use std::{
     fs,
     path::PathBuf,
@@ -22,11 +23,11 @@ impl Drop for Source {
     }
 }
 async fn prediction(a: &Linear, b: &Linear, input: &Tensor) -> Result<Tensor> {
-    let rows = input.gather_rows(&[2, 0, 3, 1]).await?;
+    let rows = shape::gather_rows(input, &[2, 0, 3, 1]).await?;
     let y = b
         .forward_single_t(&a.forward_single_t(&rows, true).await?, true)
         .await?;
-    Tensor::cat(&[&y.narrow(0, 0, 2)?, &y.narrow(0, 2, 2)?], 0).await
+    shape::cat(&[&y.narrow(0, 0, 2)?, &y.narrow(0, 2, 2)?], 0).await
 }
 async fn objective(a: &Linear, b: &Linear, input: &Tensor, target: &Tensor) -> Result<Tensor> {
     let d = prediction(a, b, input).await?.sub(target).await?;
@@ -97,8 +98,7 @@ async fn main() -> Result<()> {
     // Group placement is explicit, so the convenience switch remains off.
     clumsy_tensor::transfer::set_auto_transfer(false);
     let input = Tensor::from_slice(&[1f32, 0., -1., 0., 0., 1., 0., -1.], &[4, 2])?.with_grad()?;
-    let target = Tensor::from_slice(&[2.5f32, -1.5, -2.5, 3.5], &[4, 1])?
-        .gather_rows(&[2, 0, 3, 1])
+    let target = shape::gather_rows(&Tensor::from_slice(&[2.5f32, -1.5, -2.5, 3.5], &[4, 1])?, &[2, 0, 3, 1])
         .await?
         .to_device(&second)
         .await?;

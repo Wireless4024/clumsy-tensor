@@ -32,6 +32,10 @@ use clumsy_nn::{
     Result,
     Tensor,
 };
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -207,14 +211,14 @@ impl ImageProcessor {
                 .reshape(&[geometry.patch_rows, plan.pixel_shape[2]])?;
             let padding = max_patches - geometry.patch_rows;
             let packed = if padding > 0 {
-                let zero = Tensor::zeros::<f32>(&[padding, plan.pixel_shape[2]], device).await?;
-                Tensor::cat(&[&packed, &zero], 0).await?
+                let zero = creation::full(0f32, &[padding, plan.pixel_shape[2]], device).await?;
+                shape::cat(&[&packed, &zero], 0).await?
             } else {
                 packed
             };
             patches.push(packed);
         }
-        let pixel_values = Tensor::stack(&patches.iter().collect::<Vec<_>>(), 0).await?;
+        let pixel_values = shape::stack(&patches.iter().collect::<Vec<_>>(), 0).await?;
         Ok(PreparedImages { pixel_values, plan })
     }
 }

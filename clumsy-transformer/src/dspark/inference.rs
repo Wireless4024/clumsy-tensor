@@ -41,6 +41,7 @@ use clumsy_nn::{
     Tensor,
     VarBuilder,
 };
+use clumsy_tensor::operation::shape;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use {
     crate::decoder::ReplayStats,
@@ -97,7 +98,7 @@ impl Attached {
     }
     pub(crate) async fn context_from_layers(&self, layers: &[Tensor]) -> Result<Tensor> {
         self.drafter
-            .context(&Tensor::cat(&layers.iter().collect::<Vec<_>>(), 1).await?)
+            .context(&shape::cat(&layers.iter().collect::<Vec<_>>(), 1).await?)
             .await
     }
     /// Propose after the lane's newest token. Query KV from its position on is
@@ -189,7 +190,7 @@ impl Query {
         markov: &Markov,
     ) -> Result<Tensor> {
         let rows = match &self.masks {
-            Some(masks) => Tensor::cat(&[&self.anchor, masks], 0).await?,
+            Some(masks) => shape::cat(&[&self.anchor, masks], 0).await?,
             None => self.anchor.clone(),
         };
         let mut history = History {

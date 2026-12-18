@@ -6,6 +6,7 @@ use super::{
     jvp,
     jvp_graph,
 };
+use crate::operation::creation;
 use crate::{
     DType,
     Result,
@@ -128,7 +129,7 @@ async fn jet_mode(
                 .collect(),
         );
         if let Some(t) = parameter {
-            let one = t.ones_like().await?;
+            let one = creation::ones_like(&t).await?;
             for k in 1..=order {
                 // Intermediate coefficient graphs are required even for terminal jets.
                 // Only t is selected; caller coefficient histories remain unseeded.

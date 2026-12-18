@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::normalization::{
     layer_norm,
     rms_norm,
@@ -20,7 +21,7 @@ use clumsy_tensor::{
 #[clumsy_compute_macros::test]
 async fn bf16_softmax_uses_stored_probabilities() -> Result<()> {
     let device = Device::Cpu;
-    let logits = Tensor::zeros::<clumsy_tensor::BF16>(&[2, 3], &device).await?;
+    let logits = creation::full(clumsy_tensor::BF16::from_f32(0.), &[2, 3], &device).await?;
     let seed = Tensor::from_slice_on(&[1f32, 1., 1., 0.75, -1.125, 0.5], &[2, 3], &device).await?;
     for dtype in [DType::BF16, DType::F32] {
         let x = logits.with_grad_dtype(dtype)?;
@@ -453,7 +454,7 @@ async fn cpu_reductions_preserve_layout_order_empty_sums_and_dtype() -> Result<(
 
 #[clumsy_compute_macros::test]
 async fn cpu_normalization_returns_canonical_layouts_for_contiguous_views() -> Result<()> {
-    let x = Tensor::from_slice(&[-1f32, -1., 1., 1.], &[4, 1])?.t()?;
+    let x = Tensor::from_slice(&[-1f32, -1., 1., 1.], &[4, 1])?.transpose(-2, -1)?;
     let weight = Tensor::from_slice(&[1f32; 4], &[4])?;
     let bias = Tensor::from_slice(&[0f32; 4], &[4])?;
     let canonical = DynLayout::contiguous(&[1, 4])?;

@@ -10,6 +10,7 @@ use clumsy_compute::{
         ReadWrite,
     },
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::kernel::Kernel;
 use clumsy_tensor::{
     Device,
@@ -124,7 +125,7 @@ async fn kernel_stages_preserve_dependencies_and_reject_invalid_results() -> Res
         })
     };
     assert!(square(&x, x.clone()).is_err());
-    assert!(square(&x, Tensor::zeros::<f64>(&[2], &Device::Cpu).await?).is_err());
+    assert!(square(&x, creation::full(0f64, &[2], &Device::Cpu).await?).is_err());
     assert!(
         !clumsy_tensor::no_grad(async { square(&x, a.clone()) })
             .await?

@@ -4,6 +4,7 @@ use crate::execution::family::{
     self,
     Family,
 };
+use crate::operation::creation;
 use crate::{
     DType,
     Device,
@@ -303,10 +304,10 @@ pub async fn hann_window(length: usize, periodic: bool, device: &Device) -> Resu
         "Hann length must be 1..=1024"
     );
     if length == 1 {
-        return Tensor::ones::<f32>(&[1], device).await;
+        return creation::full(1f32, &[1], device).await;
     }
     let denominator = if periodic { length } else { length - 1 };
-    Tensor::arange(0.0f32, length as f32, 1.0, device)
+    creation::arange(0.0f32, length as f32, 1.0, device)
         .await?
         .mul_scalar((core::f64::consts::TAU / denominator as f64) as f32)
         .await?

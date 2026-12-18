@@ -10,6 +10,7 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_transformer::{
     denoising::FlowMatchEuler,
     qwen::image2_1::{
@@ -320,7 +321,7 @@ async fn state_contract(device: Device) -> Result<()> {
     let second = schedule.start(initial.clone())?;
     let before = values(&initial).await?;
     for invalid in [
-        Tensor::zeros::<f32>(&[1, 3], &device).await?,
+        creation::full(0f32, &[1, 3], &device).await?,
         initial.to_dtype(DType::BF16).await?,
         initial.with_grad()?,
     ] {
@@ -333,8 +334,8 @@ async fn state_contract(device: Device) -> Result<()> {
         assert_eq!(first.step_index(), 0);
     }
     for invalid in [
-        Tensor::zeros::<f32>(&[], &device).await?,
-        Tensor::zeros::<f32>(&[0, 3], &device).await?,
+        creation::full(0f32, &[], &device).await?,
+        creation::full(0f32, &[0, 3], &device).await?,
         initial.to_dtype(DType::F64).await?,
         initial.with_grad()?,
     ] {

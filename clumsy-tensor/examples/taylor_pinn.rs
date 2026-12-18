@@ -21,6 +21,7 @@ use clumsy_tensor::autograd::{
     jet_graph,
     taylor_graph_with,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::optim::newton_cg::{
     NewtonCgConfig,
     NewtonCgStatus,
@@ -161,7 +162,7 @@ async fn taylor_rows(
     x: &Tensor,
     order: usize,
 ) -> Result<TaylorRows> {
-    let seeds = direction_coefficients(&x.ones_like().await?, order).await?;
+    let seeds = direction_coefficients(&creation::ones_like(x).await?, order).await?;
     let seeds = seeds.iter().collect::<Vec<_>>();
     TaylorRows::new(
         taylor_graph_with(&[x], &[seeds.as_slice()], REJECT, async |q| {
@@ -172,7 +173,7 @@ async fn taylor_rows(
 }
 /// The same coefficients by repeated JVP (reference composition, cost grows with order).
 async fn jet_rows(field: impl AsyncFnOnce(&Tensor) -> Result<Tensor>, x: &Tensor, order: usize) -> Result<TaylorRows> {
-    let seeds = direction_coefficients(&x.ones_like().await?, order).await?;
+    let seeds = direction_coefficients(&creation::ones_like(x).await?, order).await?;
     let seeds = seeds.iter().collect::<Vec<_>>();
     TaylorRows::new(
         jet_graph(&[x], &[seeds.as_slice()], REJECT, async |q| {

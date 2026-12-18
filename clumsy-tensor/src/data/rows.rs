@@ -28,72 +28,73 @@ fn row(value: &Tensor, index: usize) -> Result<Tensor> {
     };
     value.view_unrecorded(DynLayout::strided(&[1, width], &[0, value.layout().stride(1)])?, offset)
 }
-impl Tensor {
-    /// Pack selected matrix rows in the supplied order into independent storage
-    /// on this owner. Repeated indices are allowed. All indices are checked before
-    /// allocation; strided input rows use the shared data-copy kernels. No payload
-    /// is read on the host. First-order F32/F64 cotangents use index_add to sum
-    /// repeated reads into the original logical rows. Matching F32/F64 graph
-    /// backward is qualified on CPU. Native derivatives require
-    /// matching F32/F64 values and cotangents. Capture is not implemented.
-    pub async fn gather_rows(&self, indices: &[usize]) -> Result<Self> {
-        let attempt = self.gather_rows_on_owner(indices).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.gather_rows(indices)).await
-        })
-        .await
-    }
-    async fn gather_rows_on_owner(&self, indices: &[usize]) -> Result<Self> {
-        check(self)?;
-        ensure!(
-            indices.iter().all(|&i| i < self.layout().dim(0)),
-            "row index out of bounds"
-        );
-        if crate::autograd::recording() && self.requires_grad() {
-            ensure!(
-                matches!(
-                    self.backprop().expect("tracked rows").gradient.dtype,
-                    crate::DType::F32 | crate::DType::F64
-                ),
-                "gather_rows needs F32/F64 cotangents"
-            );
-        }
-        let width = self.layout().dim(1);
-        let layout = DynLayout::contiguous(&[indices.len(), width])?;
-        let bytes = layout
-            .numel()
-            .checked_mul(self.dtype().size_in_bytes())
-            .filter(|&n| n <= isize::MAX as usize)
-            .ok_or(TensorError::StorageBounds)?;
-        let format = crate::StorageFormat::Dense(self.dtype());
-        let mut allocation = Allocation::new_format(bytes, format, self.device()).await?;
-        if bytes != 0 {
-            for (destination, &source) in indices.iter().enumerate() {
-                super::copy_into(&row(self, source)?, &mut allocation, destination * width).await?;
-            }
-        }
-        // Every output row was copied, or its initialization enqueued, before
-        // publishing Storage. Failure drops the ordinary owner, not pooled bytes.
-        // SAFETY: in-bounds row `destination` fills `destination * width..`, so the rows cover all `numel` values.
-        let output = Tensor::from_storage(unsafe { Storage::initialized(self.dtype(), allocation) }, layout, 0)?;
-        let output = if crate::autograd::recording() && self.requires_grad() {
-            let gradient = self.backprop().expect("tracked rows").gradient;
-            let graph = matches!(self.dtype(), crate::DType::F32 | crate::DType::F64) && gradient.dtype == self.dtype();
-            crate::operation::record::record_single(
-                output,
-                [self.clone()],
-                Rows {
-                    indices: indices.to_vec(),
-                    graph,
-                },
-                gradient,
-            )?
-        } else {
-            output
-        };
-        Ok(output)
-    }
+
+/// Pack selected matrix rows in the supplied order into independent storage
+/// on this owner. Repeated indices are allowed. All indices are checked before
+/// allocation; strided input rows use the shared data-copy kernels. No payload
+/// is read on the host. First-order F32/F64 cotangents use index_add to sum
+/// repeated reads into the original logical rows. Matching F32/F64 graph
+/// backward is qualified on CPU. Native derivatives require
+/// matching F32/F64 values and cotangents. Capture is not implemented.
+pub async fn gather_rows(input: &Tensor, indices: &[usize]) -> Result<Tensor> {
+    let attempt = gather_rows_on_owner(input, indices).await;
+    crate::execution::or_last_resort(input, attempt, [input], async |[input]| {
+        gather_rows_on_owner(&input, indices).await
+    })
+    .await
 }
+
+async fn gather_rows_on_owner(input: &Tensor, indices: &[usize]) -> Result<Tensor> {
+    check(input)?;
+    ensure!(
+        indices.iter().all(|&i| i < input.layout().dim(0)),
+        "row index out of bounds"
+    );
+    if crate::autograd::recording() && input.requires_grad() {
+        ensure!(
+            matches!(
+                input.backprop().expect("tracked rows").gradient.dtype,
+                crate::DType::F32 | crate::DType::F64
+            ),
+            "gather_rows needs F32/F64 cotangents"
+        );
+    }
+    let width = input.layout().dim(1);
+    let layout = DynLayout::contiguous(&[indices.len(), width])?;
+    let bytes = layout
+        .numel()
+        .checked_mul(input.dtype().size_in_bytes())
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(TensorError::StorageBounds)?;
+    let format = crate::StorageFormat::Dense(input.dtype());
+    let mut allocation = Allocation::new_format(bytes, format, input.device()).await?;
+    if bytes != 0 {
+        for (destination, &source) in indices.iter().enumerate() {
+            super::copy_into(&row(input, source)?, &mut allocation, destination * width).await?;
+        }
+    }
+    // Every output row was copied, or its initialization enqueued, before
+    // publishing Storage. Failure drops the ordinary owner, not pooled bytes.
+    // SAFETY: in-bounds row `destination` fills `destination * width..`, so the rows cover all `numel` values.
+    let output = Tensor::from_storage(unsafe { Storage::initialized(input.dtype(), allocation) }, layout, 0)?;
+    let output = if crate::autograd::recording() && input.requires_grad() {
+        let gradient = input.backprop().expect("tracked rows").gradient;
+        let graph = matches!(input.dtype(), crate::DType::F32 | crate::DType::F64) && gradient.dtype == input.dtype();
+        crate::operation::record::record_single(
+            output,
+            [input.clone()],
+            Rows {
+                indices: indices.into(),
+                graph,
+            },
+            gradient,
+        )?
+    } else {
+        output
+    };
+    Ok(output)
+}
+
 impl TensorMut {
     /// Copy packed source rows into this matrix at the supplied row indices.
     /// All metadata is checked before writing. Repeated destinations are applied
@@ -148,7 +149,7 @@ impl TensorMut {
 
 #[derive(Debug)]
 struct Rows {
-    indices: Vec<usize>,
+    indices: Box<[usize]>,
     graph: bool,
 }
 impl crate::operation::record::SingleRule<1> for Rows {
@@ -175,13 +176,13 @@ impl crate::operation::record::SingleRule<1> for Rows {
     ) -> Result<crate::autograd::TaylorSeries> {
         let mut result = crate::autograd::TaylorSeries::constant(output.clone())?;
         for k in 1..=order {
-            result.push(input.coefficient(k).await?.gather_rows(&self.indices).await?)?;
+            result.push(gather_rows(&input.coefficient(k).await?, &self.indices).await?)?;
         }
         Ok(result)
     }
     async fn tangent(&self, _: &[Tensor; 1], _: &Tensor, [tangent]: &[Option<&Tensor>; 1]) -> Result<Option<Tensor>> {
         match tangent {
-            Some(value) => Ok(Some(value.gather_rows(&self.indices).await?)),
+            Some(value) => Ok(Some(gather_rows(value, &self.indices).await?)),
             None => Ok(None),
         }
     }

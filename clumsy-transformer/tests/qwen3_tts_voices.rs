@@ -17,6 +17,7 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_transformer::qwen::qwen3_tts::{
     ModelIdentity,
     PreparedSpeaker,
@@ -421,7 +422,7 @@ async fn check(root: &Path, kind: ModelKind, device: Device, strict: bool) -> Re
             offset += chunk;
             ensure!(session.len() == offset, "{}: published cache length", case.name);
         }
-        let cached = Tensor::cat(&pieces.iter().collect::<Vec<_>>(), 0).await?;
+        let cached = shape::cat(&pieces.iter().collect::<Vec<_>>(), 0).await?;
         let key = format!("{}.cached_logits", case.name);
         let expected = answers.load_tensor(&key, &Device::Cpu).await?;
         if let Err(error) = compare(&cached, &expected, &key, strict).await {

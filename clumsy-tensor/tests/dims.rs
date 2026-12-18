@@ -7,6 +7,7 @@ use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     D,
@@ -229,7 +230,7 @@ async fn negative_indexing_and_views() -> Result<()> {
     let left = x.narrow(-1, 0, 1)?;
     let right = x.narrow(D::Minus1, 1, 2)?;
     assert_eq!(
-        values(&Tensor::cat(&[&left, &right], -1).await?).await?,
+        values(&shape::cat(&[&left, &right], -1).await?).await?,
         values(&x).await?
     );
     assert!(x.permute((D::Minus1, 0))?.layout().dims().eq([3, 2]));

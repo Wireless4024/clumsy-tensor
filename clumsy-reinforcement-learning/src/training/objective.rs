@@ -11,6 +11,7 @@ use clumsy_nn::{
     Device,
     Tensor,
 };
+use clumsy_tensor::operation::creation;
 
 /// Fixed collection data for the selected minibatch, each with shape `[rows]`.
 ///
@@ -63,7 +64,7 @@ impl PpoLoss {
     /// Wrap a custom scalar objective without a PPO-specific metric breakdown.
     /// Auxiliary metrics start at zero and can be replaced with meaningful terms.
     pub async fn from_total(total: Tensor) -> Result<Self> {
-        let zero = Tensor::full(0f32, &[], &total.device().to_owned()).await?;
+        let zero = creation::full(0f32, &[], &total.device().to_owned()).await?;
         Ok(Self {
             total,
             policy: zero.clone(),

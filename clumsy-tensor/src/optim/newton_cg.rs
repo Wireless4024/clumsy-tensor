@@ -14,6 +14,7 @@ use crate::autograd::{
     self,
     ConstantOutputs,
 };
+use crate::operation::creation;
 use crate::{
     DType,
     DeviceRef,
@@ -175,7 +176,7 @@ async fn axpy<T: OptimizerElement>(base: &[Tensor], scale: T, direction: &[Tenso
 async fn zeros(values: &[Tensor]) -> Result<Vec<Tensor>> {
     let mut result = Vec::with_capacity(values.len());
     for value in values {
-        result.push(value.zeros_like().await?);
+        result.push(creation::full_like(value, 0.).await?);
     }
     Ok(result)
 }
@@ -448,7 +449,7 @@ pub async fn gauss_newton_step<T: OptimizerElement>(
         async |leaves: &[Tensor], loss: &Tensor| {
             // Take ownership before awaiting: no RefCell borrow spans an async call.
             let values = retained.borrow_mut().take().expect("initial residual evaluation");
-            let ones = loss.ones_like().await?;
+            let ones = creation::ones_like(loss).await?;
             let gradients = autograd::vjp(
                 &[(loss, &ones)],
                 &leaves.iter().collect::<Vec<_>>(),

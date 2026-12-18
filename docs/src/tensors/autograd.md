@@ -249,6 +249,7 @@ retaining dependencies on both the coordinate and captured model parameters:
 use clumsy_tensor::{Result, Tensor};
 use clumsy_tensor::autograd::ConstantOutputs;
 use clumsy_tensor::dynamics::{energy_gradient_graph, verlet_step};
+use clumsy_tensor::operation::creation::ones_like;
 
 async fn pendulum_step(q: &Tensor, p: &Tensor, h: &Tensor, theta: &Tensor)
     -> Result<(Tensor, Tensor)>
@@ -257,7 +258,7 @@ async fn pendulum_step(q: &Tensor, p: &Tensor, h: &Tensor, theta: &Tensor)
         async |p: &Tensor| Ok(p.clone()),
         async |q: &Tensor| {
             energy_gradient_graph(q, ConstantOutputs::Reject, async |x: &Tensor| {
-                x.ones_like().await?.sub(&x.cos().await?).await?
+                ones_like(x).await?.sub(&x.cos().await?).await?
                     .mul(theta).await?.sum(.., false).await
             }).await
         },

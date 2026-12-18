@@ -32,6 +32,7 @@ use clumsy_nn::{
     embedding,
     linear_b,
 };
+use clumsy_tensor::operation::shape;
 use std::path::Path;
 mod config;
 mod generation;
@@ -502,7 +503,7 @@ impl Model {
                 Voice::Design(_) => None,
             };
             let meta = if let Some(speaker) = speaker {
-                Tensor::cat(&[&tags, &speaker], 0).await?
+                shape::cat(&[&tags, &speaker], 0).await?
             } else {
                 tags
             }
@@ -510,7 +511,7 @@ impl Model {
             .await?;
             let codec_pad = self.lookup(&self.codec_embedding, &[c.codec_pad_id]).await?;
             let before_text = codec_pad.add(&bos).await?;
-            let content = Tensor::cat(&[&self.text(content).await?, &eos], 0)
+            let content = shape::cat(&[&self.text(content).await?, &eos], 0)
                 .await?
                 .add(&codec_pad)
                 .await?;
@@ -532,7 +533,7 @@ impl Model {
                 rows.push(instruction);
             }
             rows.extend([role, meta, before_text, content, last]);
-            let input = Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0).await?;
+            let input = shape::cat(&rows.iter().collect::<Vec<_>>(), 0).await?;
             observe("input", &input);
             Ok(Conditioning { input, pad })
         }
@@ -601,7 +602,7 @@ impl Model {
                         .await?,
                 );
             }
-            let input = Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0).await?;
+            let input = shape::cat(&rows.iter().collect::<Vec<_>>(), 0).await?;
             observe("input", &input);
             let input = self.project_predictor(&input).await?;
             observe("projected_input", &input);
@@ -620,7 +621,7 @@ impl Model {
                 observe(&format!("head.{i}"), &value);
                 logits.push(value);
             }
-            let output = Tensor::cat(&logits.iter().collect::<Vec<_>>(), 0).await?;
+            let output = shape::cat(&logits.iter().collect::<Vec<_>>(), 0).await?;
             observe("logits", &output);
             Ok(output)
         }
@@ -656,7 +657,7 @@ impl Model {
             let mut logits = Vec::new();
             for i in 0..15 {
                 let input = if i == 0 {
-                    Tensor::cat(
+                    shape::cat(
                         &[
                             previous_hidden,
                             &self.lookup(&self.codec_embedding, &codes.0[..1]).await?,
@@ -684,7 +685,7 @@ impl Model {
                 cache.publish(input.layout().dim(0))?;
                 logits.push(output);
             }
-            Tensor::cat(&logits.iter().collect::<Vec<_>>(), 0).await
+            shape::cat(&logits.iter().collect::<Vec<_>>(), 0).await
         }
         .await;
         execution.finish().await?;
@@ -719,7 +720,7 @@ impl Model {
                     .await?,
             );
         }
-        Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0)
+        shape::cat(&rows.iter().collect::<Vec<_>>(), 0)
             .await?
             .to_dtype(DType::F32)
             .await?

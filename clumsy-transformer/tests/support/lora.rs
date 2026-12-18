@@ -14,6 +14,7 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::operation::creation;
 
 pub fn config(scope: &str) -> LoraConfig {
     LoraConfig {
@@ -70,7 +71,7 @@ pub async fn qualify(
         ensure!(optimizer.step(&grads).await? == 2, "{scope}: incomplete update");
     }
     ensure!(forward().await?.to_le_bytes().await? != baseline, "{scope}: no effect");
-    b.mutable().set(&b.tensor().zeros_like().await?).await?;
+    b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
     ensure!(
         forward().await?.to_le_bytes().await? == baseline,
         "{scope}: reset differs"

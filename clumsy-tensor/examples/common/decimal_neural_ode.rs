@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     TanhSeries,
     TaylorSeries,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     Device,
@@ -86,7 +87,8 @@ pub async fn rollout(parameters: &[Tensor], device: &Device) -> Result<Vec<Tenso
     let mut output = Vec::new();
     for _ in 0..STEPS {
         let mut state_series = TaylorSeries::constant(state.clone())?;
-        let time_series = TaylorSeries::new(vec![time.clone(), time.ones_like().await?])?.broadcast_as(&[1, 1])?;
+        let time_series =
+            TaylorSeries::new(vec![time.clone(), creation::ones_like(&time).await?])?.broadcast_as(&[1, 1])?;
         let mut inputs = None;
         let mut hidden = None;
         let mut activation = TanhSeries::new(ORDER - 1)?;

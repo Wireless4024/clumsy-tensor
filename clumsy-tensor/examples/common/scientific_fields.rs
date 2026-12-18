@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     ConstantOutputs,
     jet_graph,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     DType,
     Result,
@@ -95,7 +96,7 @@ pub async fn residual(j: &FieldJet, nu: &Tensor) -> Result<Tensor> {
             .sub(&nu.mul(&column(&j.dxx, k)?.add(&column(&j.dyy, k)?).await?).await?)
             .await
     };
-    Tensor::cat(
+    shape::cat(
         &[
             &momentum(0).await?,
             &momentum(1).await?,
@@ -134,7 +135,7 @@ pub async fn taylor_green_with_decay(x: &Tensor, decay: &Tensor) -> Result<Tenso
         2,
     )
     .await?;
-    Tensor::cat(&[&u, &v, &p], 1).await
+    shape::cat(&[&u, &v, &p], 1).await
 }
 /// A tensor viscosity retains its producer history through the field and all jets.
 pub async fn taylor_green(x: &Tensor, nu: &Tensor) -> Result<Tensor> {

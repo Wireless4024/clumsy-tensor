@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     Device,
     DynLayout,
@@ -137,7 +138,7 @@ async fn contract(device: &Device) -> Result<()> {
         .await
         .is_err()
     );
-    let short = Tensor::zeros::<f32>(&[200], device).await?;
+    let short = creation::full(0f32, &[200], device).await?;
     assert!(plan.stft(&short, &window, config).await.is_err());
     assert!(plan.rfft(&short).await.is_err());
     assert!(plan.rfft(&input.with_grad()?).await.is_err());

@@ -9,6 +9,10 @@ use clumsy_tensor::autograd::{
     vjp_graph,
 };
 use clumsy_tensor::operation::sorting;
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -52,12 +56,12 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         let vector = Tensor::from_slice_on(&[2u32, 0, 2, u32::MAX], &[4], device).await?;
         let partial = vector.reshape(&[1, 4])?;
         let indices = Tensor::from_slice_on(&[2u32, 0, 2, u32::MAX, 1, 1, u32::MAX, 0], &[2, 4], device).await?;
-        let dx = x.ones_like().await?;
-        let ds = source.ones_like().await?;
+        let dx = creation::ones_like(&x).await?;
+        let ds = creation::ones_like(&source).await?;
         for (name, y) in [
             ("narrow", x.narrow(1, 1, 2)?),
-            ("cat", Tensor::cat(&[&x, &x], 0).await?),
-            ("rows", x.gather_rows(&[1, 0, 1]).await?),
+            ("cat", shape::cat(&[&x, &x], 0).await?),
+            ("rows", shape::gather_rows(&x, &[1, 0, 1]).await?),
             ("index_select", x.index_select(&vector, 1).await?),
             ("index_add", x.index_add(&vector, &source, 1).await?),
             ("gather", x.gather(&partial, 1).await?),
@@ -85,8 +89,8 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
                 vec![&source, &x],
             ),
         ] {
-            let seed = y.ones_like().await?.with_grad()?;
-            let direction = seed.ones_like().await?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
+            let direction = creation::ones_like(&seed).await?;
             let gradients = vjp_graph(&[(&y, &seed)], &inputs, REJECT).await?;
             for (slot, value) in gradients.iter().enumerate() {
                 for graph in [false, true] {
@@ -215,8 +219,8 @@ async fn apply(kind: usize, inputs: &[Tensor]) -> Result<Tensor> {
     let device = x.device().to_owned();
     match kind {
         0 => x.narrow(1, 1, 2),
-        1 => Tensor::cat(&[x, &inputs[1], x], 1).await,
-        2 => x.gather_rows(&[1, 0, 1]).await,
+        1 => shape::cat(&[x, &inputs[1], x], 1).await,
+        2 => shape::gather_rows(x, &[1, 0, 1]).await,
         3 => {
             x.index_select(&index(&[2, 0, 2, u32::MAX], &[4], &device).await?, 1)
                 .await
@@ -320,7 +324,7 @@ async fn linear_maps(device: &Device, dtypes: &[DType]) -> Result<()> {
             metadata(&graph, &y);
             close(&values(&plain).await?, &project(&map, &vd), 0.);
             close(&values(&graph).await?, &values(&plain).await?, 0.);
-            let ones = graph.ones_like().await?;
+            let ones = creation::ones_like(&graph).await?;
             let history = vjp(&[(&graph, &ones)], &dr, REJECT).await?;
             close(
                 &flat(&history).await?,
@@ -403,7 +407,7 @@ async fn branches(device: &Device, dtypes: &[DType]) -> Result<()> {
                     exact(&values(&result[0]).await?, &expected);
                 }
             }
-            let seed = y.ones_like().await?.with_grad()?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             let q = strided(dtype, &[11., 19., f64::NAN, 17.], &[4], device, 3)
                 .await?
                 .with_grad()?;
@@ -415,7 +419,7 @@ async fn branches(device: &Device, dtypes: &[DType]) -> Result<()> {
             let again = jvp(
                 &replay.iter().collect::<Vec<_>>(),
                 &[&q],
-                &[&q.ones_like().await?],
+                &[&creation::ones_like(&q).await?],
                 REJECT,
             )
             .await?;
@@ -461,7 +465,7 @@ async fn branches(device: &Device, dtypes: &[DType]) -> Result<()> {
             18014398509481984.
         };
         let ds = make(dtype, &[magnitude, -magnitude], &[2], device).await?;
-        let db = b.ones_like().await?;
+        let db = creation::ones_like(&b).await?;
         for y in [b.index_add(&ids, &s, 0).await?, b.scatter_add(&ids, &s, 0).await?] {
             exact(
                 &values(&jvp(&[&y], &[&s, &b], &[&ds, &db], REJECT).await?[0]).await?,
@@ -494,7 +498,7 @@ async fn partial_adjoint(device: &Device, dtypes: &[DType]) -> Result<()> {
             &values(&jvp(&[&y], &[&x], &[&v], REJECT).await?[0]).await?,
             &[4., 2., 2., 5., 7., 0.],
         );
-        let seed = y.ones_like().await?.with_grad()?;
+        let seed = creation::ones_like(&y).await?.with_grad()?;
         let q = strided(dtype, &[10., 20., 30., 40., 50., f64::NAN], &[2, 3], device, 3)
             .await?
             .with_grad()?;
@@ -513,7 +517,7 @@ async fn partial_adjoint(device: &Device, dtypes: &[DType]) -> Result<()> {
             if graph {
                 let next = vjp(&[(&tangent[0], &v)], &[&q], REJECT).await?;
                 exact(&values(&next[0]).await?, &[4., 2., 2., 5., 7., 0.]);
-                let replay = jvp(&[&tangent[0]], &[&q], &[&q.ones_like().await?], REJECT).await?;
+                let replay = jvp(&[&tangent[0]], &[&q], &[&creation::ones_like(&q).await?], REJECT).await?;
                 exact(
                     &values(&replay[0]).await?,
                     &[0., 2., 0., 1., 1., 0., 1., 0., 0., 0., 0., 0.],
@@ -584,18 +588,18 @@ async fn higher_orders(device: &Device, dtypes: &[DType]) -> Result<()> {
         ] {
             let actual = jvp_graph(&[&y], &[&x], &[&direction], REJECT).await?.remove(0);
             close(&values(&actual).await?, &expected, 0.);
-            let derivative = vjp(&[(&actual, &actual.ones_like().await?)], &[&x], REJECT).await?;
+            let derivative = vjp(&[(&actual, &creation::ones_like(&actual).await?)], &[&x], REJECT).await?;
             close(&values(&derivative[0]).await?, &gradient, 0.);
             assert!(!jvp(&[&y], &[&x], &[&direction], REJECT).await?[0].requires_grad());
         }
         let x = make(dtype, &[1., 2.], &[2], device).await?.with_grad()?;
         let v = make(dtype, &[5., 7.], &[2], device).await?.with_grad()?;
         let constant = make(dtype, &[f64::NAN, -0.], &[2], device).await?;
-        let y = Tensor::cat(&[&x, &constant, &x], 0).await?;
+        let y = shape::cat(&[&x, &constant, &x], 0).await?;
         let tangent = jvp_graph(&[&y], &[&x], &[&v], REJECT).await?.remove(0);
         exact(&values(&tangent).await?, &[5., 7., 0., 0., 5., 7.]);
         exact(
-            &values(&vjp(&[(&tangent, &tangent.ones_like().await?)], &[&v], REJECT).await?[0]).await?,
+            &values(&vjp(&[(&tangent, &creation::ones_like(&tangent).await?)], &[&v], REJECT).await?[0]).await?,
             &[2., 2.],
         );
     }
@@ -623,10 +627,10 @@ async fn saved_indices(device: &Device, dtypes: &[DType]) -> Result<()> {
                 3 => x.scatter(&ids, &source, 0).await?,
                 _ => x.scatter_add(&ids, &source, 0).await?,
             };
-            let seed = y.ones_like().await?.with_grad()?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             let gradients = vjp_graph(&[(&y, &seed)], &[&source, &x], REJECT).await?;
-            let dx = x.ones_like().await?;
-            let ds = source.ones_like().await?;
+            let dx = creation::ones_like(&x).await?;
+            let ds = creation::ones_like(&source).await?;
             ids.fill(99u32).await?;
             let selected = if kind < 2 {
                 vec![(vec![&x], vec![&dx])]
@@ -648,15 +652,15 @@ async fn saved_indices(device: &Device, dtypes: &[DType]) -> Result<()> {
                 } else {
                     gradients.iter().collect()
                 };
-                invalid(jvp(&selected, &[&seed], &[&seed.ones_like().await?], REJECT).await);
-                invalid(jvp_graph(&selected, &[&seed], &[&seed.ones_like().await?], REJECT).await);
+                invalid(jvp(&selected, &[&seed], &[&creation::ones_like(&seed).await?], REJECT).await);
+                invalid(jvp_graph(&selected, &[&seed], &[&creation::ones_like(&seed).await?], REJECT).await);
             }
         }
         let x = make(dtype, &[1., 2.], &[2], device).await?.with_grad()?;
         let mut ids = TensorMut::from_slice_on(&[0i64, 1], &[2], device).await?;
         let y = x.index_select(&ids, 0).await?;
         ids.fill(-1i64).await?;
-        invalid(jvp(&[&y], &[&x], &[&x.ones_like().await?], REJECT).await);
+        invalid(jvp(&[&y], &[&x], &[&creation::ones_like(&x).await?], REJECT).await);
     }
     Ok(())
 }
@@ -727,7 +731,12 @@ async fn sort_maps(device: &Device, dtypes: &[DType]) -> Result<()> {
                         if graph {
                             exact(
                                 &values(
-                                    &vjp(&[(&tangent[0], &tangent[0].ones_like().await?)], &[&v], REJECT).await?[0],
+                                    &vjp(
+                                        &[(&tangent[0], &creation::ones_like(&tangent[0]).await?)],
+                                        &[&v],
+                                        REJECT,
+                                    )
+                                    .await?[0],
                                 )
                                 .await?,
                                 &[1.; 8],
@@ -769,23 +778,23 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         for shape in [[2, 0], [0, 3]] {
             let x = make(dtype, &[], &shape, device).await?.with_grad()?;
             let ids = Tensor::from_slice_on::<u32>(&[], &shape, device).await?;
-            let v = x.ones_like().await?.with_grad()?;
+            let v = creation::ones_like(&x).await?.with_grad()?;
             for y in [
                 x.gather(&ids, 1).await?,
                 x.scatter(&ids, &x, 1).await?,
                 x.scatter_add(&ids, &x, 1).await?,
                 x.narrow(1, 0, 0)?,
-                Tensor::cat(&[&x, &x], 0).await?,
-                x.gather_rows(&[]).await?,
+                shape::cat(&[&x, &x], 0).await?,
+                shape::gather_rows(&x, &[]).await?,
                 sorting::sort(&x, -1, sort()).await?.0,
                 sorting::sort_values(&x, -1, sort()).await?,
             ] {
                 let tangent = jvp_graph(&[&y], &[&x], &[&v], REJECT).await?.remove(0);
                 metadata(&tangent, &y);
                 assert_eq!(tangent.numel(), 0);
-                let seed = y.ones_like().await?.with_grad()?;
+                let seed = creation::ones_like(&y).await?.with_grad()?;
                 let g = vjp_graph(&[(&y, &seed)], &[&x], REJECT).await?.remove(0);
-                let replay = jvp(&[&g], &[&seed], &[&seed.ones_like().await?], ALLOW)
+                let replay = jvp(&[&g], &[&seed], &[&creation::ones_like(&seed).await?], ALLOW)
                     .await?
                     .remove(0);
                 metadata(&replay, &x);
@@ -796,7 +805,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         let ids = Tensor::from_slice_on(&[u32::MAX; 4], &[2, 2], device).await?;
         let y = empty.gather(&ids, 1).await?;
         exact(
-            &values(&jvp(&[&y], &[&empty], &[&empty.ones_like().await?], REJECT).await?[0]).await?,
+            &values(&jvp(&[&y], &[&empty], &[&creation::ones_like(&empty).await?], REJECT).await?[0]).await?,
             &[0.; 4],
         );
         let source = make(dtype, &[f64::NAN; 4], &[2, 2], device).await?.with_grad()?;
@@ -804,15 +813,20 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             empty.scatter(&ids, &source, 1).await?,
             empty.scatter_add(&ids, &source, 1).await?,
         ] {
-            let tangent = jvp_graph(&[&y], &[&source, &empty], &[&source, &empty.ones_like().await?], REJECT)
-                .await?
-                .remove(0);
+            let tangent = jvp_graph(
+                &[&y],
+                &[&source, &empty],
+                &[&source, &creation::ones_like(&empty).await?],
+                REJECT,
+            )
+            .await?
+            .remove(0);
             metadata(&tangent, &empty);
             assert_eq!(tangent.numel(), 0);
-            let seed = y.ones_like().await?.with_grad()?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             let g = vjp_graph(&[(&y, &seed)], &[&source], REJECT).await?.remove(0);
             exact(
-                &values(&jvp_graph(&[&g], &[&seed], &[&seed.ones_like().await?], REJECT).await?[0]).await?,
+                &values(&jvp_graph(&[&g], &[&seed], &[&creation::ones_like(&seed).await?], REJECT).await?[0]).await?,
                 &[0.; 4],
             );
         }
@@ -824,8 +838,8 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             .await?
             .broadcast_as(&[2, 3])?
             .with_grad()?;
-        let rows = x.gather_rows(&[1, 0, 1]).await?;
-        let y = Tensor::cat(&[&rows.narrow(1, 1, 2)?, &rows.narrow(1, 0, 1)?], 1).await?;
+        let rows = shape::gather_rows(&x, &[1, 0, 1]).await?;
+        let y = shape::cat(&[&rows.narrow(1, 1, 2)?, &rows.narrow(1, 0, 1)?], 1).await?;
         exact(
             &values(&jvp_graph(&[&y], &[&x], &[&v], REJECT).await?[0]).await?,
             &[5.; 9],
@@ -834,7 +848,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         if matches!(device, Device::Cpu) {
             let mixed = x.detach().with_grad_dtype(other)?;
             let output = mixed.narrow(1, 0, 1)?;
-            let error = jvp(&[&output], &[&mixed], &[&mixed.ones_like().await?], REJECT)
+            let error = jvp(&[&output], &[&mixed], &[&creation::ones_like(&mixed).await?], REJECT)
                 .await
                 .unwrap_err();
             assert_eq!(

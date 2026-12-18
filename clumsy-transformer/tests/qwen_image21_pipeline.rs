@@ -8,6 +8,7 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_transformer::{
     progress::LoadProgress,
     qwen::{
@@ -362,7 +363,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     assert!(pipeline.generate(PROMPT, f32, options()).await.is_err());
     assert!(progress.snapshot().resource_bundle.is_none());
     drop(aliased);
-    let parent = Tensor::zeros::<BF16>(&[512 * 1024], &Device::Cpu).await?;
+    let parent = creation::full(BF16::from_f32(0.), &[512 * 1024], &Device::Cpu).await?;
     // SAFETY: this CPU allocation contains initialized dense BF16 zeros.
     let region =
         unsafe { parent.storage_region(0..1024, clumsy_tensor::StorageFormat::Dense(DType::BF16), &[64, 2, 4])? };
@@ -373,7 +374,7 @@ async fn cpu_pipeline_rejection_and_retry() -> Result<()> {
     assert!(error.to_string().contains("independent copy"), "{error:#}");
     assert!(progress.snapshot().resource_bundle.is_none());
     // An ordinary strided view still reports its complete parent storage.
-    let parent = Tensor::zeros::<BF16>(&[64, 4, 4], &Device::Cpu).await?;
+    let parent = creation::full(BF16::from_f32(0.), &[64, 4, 4], &Device::Cpu).await?;
     let view = parent.narrow(1, 0, 2)?;
     drop(parent);
     let error = pipeline
@@ -700,7 +701,7 @@ async fn pipeline_rejects_packed_vae_at_construction() -> Result<()> {
     let path = dir.0.join("vae.safetensors");
     let store = clumsy_nn::VarStore::new();
     let kernel = clumsy_tensor::quantized::quantize_direct(
-        &Tensor::zeros::<BF16>(&[64, 64, 1, 1], &Device::Cpu).await?,
+        &creation::full(BF16::from_f32(0.), &[64, 64, 1, 1], &Device::Cpu).await?,
         clumsy_nn::QuantizedFormat::Q8_0,
     )
     .await?;

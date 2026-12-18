@@ -46,6 +46,7 @@ use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
 };
+use clumsy_tensor::operation::shape;
 
 pub(super) struct Mtp {
     fc: Linear,
@@ -203,7 +204,7 @@ impl Mtp {
         model.placement.trim_evictable().await?;
         match drafts.as_slice() {
             [single] => Ok(single.clone()),
-            _ => Tensor::cat(&drafts.iter().collect::<Vec<_>>(), 0).await,
+            _ => shape::cat(&drafts.iter().collect::<Vec<_>>(), 0).await,
         }
     }
 }
@@ -224,7 +225,7 @@ impl Mtp {
         let c = &model.config;
         let n = embedding.layout().dim(0);
         let stop = position + u32::try_from(n)?;
-        let input = Tensor::cat(
+        let input = shape::cat(
             &[
                 &self.embedding_norm.forward(embedding).await?,
                 &self.hidden_norm.forward(hidden).await?,

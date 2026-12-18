@@ -31,6 +31,7 @@ use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_transformer::{
     Logits,
     decoder::{
@@ -179,7 +180,7 @@ async fn capture(model: &Model, prompt: &[u32], generate: usize, keep_prefill_lo
         }
     }
     async fn rows(v: Vec<Tensor>) -> Result<Tensor> {
-        Tensor::cat(&v.iter().collect::<Vec<_>>(), 0).await
+        shape::cat(&v.iter().collect::<Vec<_>>(), 0).await
     }
     Ok(Trace {
         hidden: rows(hidden).await?,
@@ -204,7 +205,7 @@ impl Head {
     async fn scores(&self, tr: &Trace, first: usize, n: usize) -> Result<Tensor> {
         let hidden = tr.hidden.narrow(0, first - 1, n)?;
         let embedded = tr.seq.embeddings.narrow(0, first, n)?;
-        let input = Tensor::cat(&[&hidden, &embedded], 1).await?;
+        let input = shape::cat(&[&hidden, &embedded], 1).await?;
         let prediction = self.norm.forward_single(&self.fc.forward_single(&input).await?).await?;
         prediction.matmul(&self.vocab, None).await
     }
@@ -440,7 +441,7 @@ async fn main() -> Result<()> {
         let head = Head {
             fc: linear_b(2 * width, width, false, vb.pp("fc")).await?,
             norm: clumsy_nn::rms_norm(width, 1e-6, vb.pp("norm")).await?,
-            vocab: table.t()?,
+            vocab: table.transpose(-2, -1)?,
         };
         let mut optimizer = opt(store.parameters()).await?;
         report("MTP", "before", clumsy_nn::no_grad(head.accepted(&held)).await?);

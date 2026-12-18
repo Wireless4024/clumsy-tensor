@@ -12,6 +12,7 @@ use clumsy_tensor::dynamics::{
     energy_gradient_graph,
     verlet_step,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     Device,
@@ -116,7 +117,7 @@ fn close(actual: f64, expected: f64, tolerance: f64) -> Result<()> {
     Ok(())
 }
 pub(super) async fn scaled(value: &Tensor, factor: f64) -> Result<Tensor> {
-    value.mul(&value.full_like(factor).await?).await
+    value.mul(&creation::full_like(value, factor).await?).await
 }
 async fn quadratic_gradient(input: &Tensor, weight: &Tensor, energies: bool) -> Result<Tensor> {
     if energies {
@@ -368,7 +369,7 @@ async fn pendulum_step(q: &Tensor, p: &Tensor, h: &Tensor, theta: &Tensor, energ
         async |q: &Tensor| {
             if energies {
                 energy_gradient_graph(q, ConstantOutputs::Reject, async |x: &Tensor| {
-                    x.ones_like()
+                    creation::ones_like(x)
                         .await?
                         .sub(&x.cos().await?)
                         .await?

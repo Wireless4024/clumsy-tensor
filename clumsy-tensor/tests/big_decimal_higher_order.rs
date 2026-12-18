@@ -2,6 +2,10 @@ use clumsy_compute::{
     BigDecimal,
     BigInteger,
 };
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -49,7 +53,7 @@ macro_rules! width {
                     .await?
                     .sum(.., false)
                     .await?;
-                let one = x.ones_like().await?;
+                let one = creation::ones_like(&x).await?;
                 let zero = make(&[Decimal::ZERO; 2], &[2], device).await?;
                 let input = [&one, &zero, &zero];
                 let series = autograd::taylor(&[&loss], &[&x], &[&input], REJECT).await?;
@@ -244,7 +248,7 @@ macro_rules! width {
                     } else {
                         [Decimal::ZERO, Decimal::ONE, Decimal::ZERO]
                     };
-                    let seed = tangent[0].ones_like().await?;
+                    let seed = creation::ones_like(&tangent[0]).await?;
                     values(
                         &autograd::vjp(&[(&tangent[0], &seed)], &[&da], REJECT).await?[0],
                         &weights,
@@ -325,7 +329,7 @@ macro_rules! width {
                 let transposed = x.permute(&[1, 0])?;
                 let part = transposed.narrow(0, 1, 1)?;
                 let empty = transposed.narrow(0, 3, 0)?;
-                let y = Tensor::cat(&[&part, &empty, &part], 0)
+                let y = shape::cat(&[&part, &empty, &part], 0)
                     .await?
                     .sqr()
                     .await?
@@ -361,7 +365,7 @@ macro_rules! width {
                     &[Decimal::ZERO; 6],
                 )
                 .await?;
-                let one = x.ones_like().await?;
+                let one = creation::ones_like(&x).await?;
                 let taylor = autograd::taylor(&[&y], &[&x], &[&[&one]], REJECT).await?;
                 values(&taylor[1][0], &[integer(28)]).await?;
                 Ok(())
@@ -376,7 +380,7 @@ macro_rules! width {
                     .await?
                     .add(&a.mul(&b).await?.mul_scalar(Decimal::TWO).await?)
                     .await?;
-                let y = Tensor::cat(&[&left.reshape(&[1])?, &b.sqr().await?.reshape(&[1])?], 0).await?;
+                let y = shape::cat(&[&left.reshape(&[1])?, &b.sqr().await?.reshape(&[1])?], 0).await?;
                 let expected = [near(7, 4), near(2, 2), Decimal::ZERO, near(4, -2)];
                 for forward in [true, false] {
                     for graph in [false, true] {

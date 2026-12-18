@@ -5,6 +5,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -540,9 +541,13 @@ async fn views_and_empty(device: &Device, dtype: DType) -> Result<()> {
         &(0..12).map(|i| c[map(i)] * direction[i]).collect::<Vec<_>>(),
         tolerance(dtype),
     );
-    let third = vjp(&[(&ds, &root.ones_like().await?)], &[&v], ConstantOutputs::Allow)
-        .await?
-        .remove(0);
+    let third = vjp(
+        &[(&ds, &creation::ones_like(&root).await?)],
+        &[&v],
+        ConstantOutputs::Allow,
+    )
+    .await?
+    .remove(0);
     close(
         &values(&third).await?,
         &(0..12).map(|i| c[map(i)]).collect::<Vec<_>>(),
@@ -564,9 +569,13 @@ async fn views_and_empty(device: &Device, dtype: DType) -> Result<()> {
         .get(&z)?
         .unwrap()
         .clone();
-    let ds = vjp(&[(&first, &z.ones_like().await?)], &[&g], ConstantOutputs::Allow)
-        .await?
-        .remove(0);
+    let ds = vjp(
+        &[(&first, &creation::ones_like(&z).await?)],
+        &[&g],
+        ConstantOutputs::Allow,
+    )
+    .await?
+    .remove(0);
     close(&values(&ds).await?, &c2, tolerance(dtype));
     metadata(&ds, &g);
     // Broadcast accumulation needs the squared replay coefficient in the Hessian.
@@ -593,7 +602,7 @@ async fn views_and_empty(device: &Device, dtype: DType) -> Result<()> {
         tolerance(dtype),
     );
     close(
-        &values(&vjp(&[(&h, &a.ones_like().await?)], &[&v], ConstantOutputs::Allow).await?[0]).await?,
+        &values(&vjp(&[(&h, &creation::ones_like(&a).await?)], &[&v], ConstantOutputs::Allow).await?[0]).await?,
         &sums.map(|s| 2. * s),
         tolerance(dtype),
     );
@@ -604,12 +613,20 @@ async fn views_and_empty(device: &Device, dtype: DType) -> Result<()> {
             let x = make(dtype, &[], &dims, device).await?.with_grad()?;
             let (y, replay) = empty_rng.dropout(&x, p).await?;
             let first = grad_graph(&y.sum(.., false).await?, &[&x]).await?.remove(0);
-            let second = vjp_graph(&[(&first, &first.ones_like().await?)], &[&x], ConstantOutputs::Allow)
-                .await?
-                .remove(0);
-            let third = vjp(&[(&second, &second.ones_like().await?)], &[&x], ConstantOutputs::Allow)
-                .await?
-                .remove(0);
+            let second = vjp_graph(
+                &[(&first, &creation::ones_like(&first).await?)],
+                &[&x],
+                ConstantOutputs::Allow,
+            )
+            .await?
+            .remove(0);
+            let third = vjp(
+                &[(&second, &creation::ones_like(&second).await?)],
+                &[&x],
+                ConstantOutputs::Allow,
+            )
+            .await?
+            .remove(0);
             for value in [first, second, third] {
                 metadata(&value, &x);
                 assert!(values(&value).await?.is_empty());

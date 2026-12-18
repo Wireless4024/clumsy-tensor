@@ -215,8 +215,8 @@ Structural view helpers preserve intent: `flatten`, `unsqueeze`, `squeeze` and
 specialization rejects a binding that would change whether an axis is removed.
 The alias/copy choice in `contiguous()` is guarded too, including a permuted
 singleton layout that would need materialization at a larger extent.
-Use `reshape_like`, `broadcast_like` or
-`unflatten_like(axis, reference, start, end)` when a target shape comes from
+Use `reshape_like(&x, &reference)`, `broadcast_like(&x, &reference)` or
+`unflatten_like(&x, axis, &reference, start, end)` from `operation::shape` when a target shape comes from
 another value. The inclusive reference range in `unflatten_like` must multiply
 to the replaced source axis. These helpers retain a shape-only dependency,
 without a numerical input or gradient for the reference. During capture that

@@ -1,6 +1,7 @@
 //! Batch prevalidation, shared producers, consumed checkpoint plans and recovery.
 use super::*;
 use clumsy_tensor::operation::checkpoint::region;
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::{
     self as api,
     BackwardContext,
@@ -202,7 +203,7 @@ pub(super) async fn shared(dtype: DType, device: &Device) -> Result<()> {
         for graph in [false, true] {
             for kind in 0..3 {
                 let f = fixture::<0>(dtype, device, nested).await?;
-                let one = f.x.ones_like().await?.with_grad()?;
+                let one = creation::ones_like(&f.x).await?.with_grad()?;
                 let zero = make(dtype, device, &[0.], &[]).await?.with_grad()?;
                 let result = if kind == 2 {
                     let x = f.x.detach().with_grad()?;
@@ -253,7 +254,7 @@ pub(super) async fn shared(dtype: DType, device: &Device) -> Result<()> {
 
 pub(super) async fn prevalidation(dtype: DType, device: &Device) -> Result<()> {
     let f = fixture::<0>(dtype, device, true).await?;
-    let one = f.x.ones_like().await?;
+    let one = creation::ones_like(&f.x).await?;
     let shape = one.reshape(&[1])?;
     let wrong = make(
         if dtype == DType::F32 { DType::F64 } else { DType::F32 },
@@ -317,7 +318,7 @@ pub(super) async fn prevalidation(dtype: DType, device: &Device) -> Result<()> {
 
 pub(super) async fn capabilities(dtype: DType, device: &Device) -> Result<()> {
     let f = fixture::<1>(dtype, device, false).await?;
-    let one = f.x.ones_like().await?;
+    let one = creation::ones_like(&f.x).await?;
     let zero = make(dtype, device, &[0.], &[]).await?;
     request(&f, false, false, &one, &zero).await?;
     assert_eq!(f.calls.forward.get(), 3);
@@ -386,7 +387,7 @@ async fn failures(dtype: DType, device: &Device) -> Result<()> {
             for replay in [false, true] {
                 for fault in [1, 2] {
                     let f = fixture::<0>(dtype, device, true).await?;
-                    let one = f.x.ones_like().await?;
+                    let one = creation::ones_like(&f.x).await?;
                     let zero = make(dtype, device, &[0.], &[]).await?;
                     f.calls.fault.set(fault);
                     if replay {

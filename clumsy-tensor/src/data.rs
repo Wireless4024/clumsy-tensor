@@ -8,8 +8,8 @@ use crate::{
     TensorElement,
     TensorError,
 };
-mod composition;
-mod rows;
+pub(crate) mod composition;
+pub(crate) mod rows;
 use clumsy_kernels::data::{
     PreparedCopy,
     arguments::{
@@ -45,37 +45,6 @@ pub(crate) async fn scalar_like(tensor: &Tensor, value: f64) -> Result<Tensor> {
             dtype: tensor.dtype(),
         }
         .into()),
-    }
-}
-impl Tensor {
-    /// Independent ones on the same owner and with the same shape.
-    /// Stores one scalar and broadcasts it with zero strides; no input values
-    /// are read and no derivative connection to this Tensor is created.
-    pub async fn ones_like(&self) -> Result<Self> {
-        crate::capture::if_capture(|| crate::capture::reject("ones_like scalar construction"))?;
-        let one = match self.dtype() {
-            DType::DECIMAL128 => {
-                Tensor::from_slice_on(&[clumsy_compute::BigDecimal::<3>::ONE], &[], &self.device().to_owned()).await?
-            }
-            DType::DECIMAL512 => {
-                Tensor::from_slice_on(&[clumsy_compute::BigDecimal::<15>::ONE], &[], &self.device().to_owned()).await?
-            }
-            _ => scalar_like(self, 1.).await?,
-        };
-        one.broadcast_as(&self.layout().dims().collect::<Vec<_>>())
-    }
-    /// Independent zeros on the same owner and with the same shape; see `ones_like`.
-    pub async fn zeros_like(&self) -> Result<Self> {
-        self.full_like(0.).await
-    }
-    /// Independent constant on the same owner and with the same shape, converted from
-    /// f64 to this dtype. Stores one scalar and broadcasts it with zero strides; no
-    /// input values are read and no derivative connection to this Tensor is created.
-    pub async fn full_like(&self, value: f64) -> Result<Self> {
-        crate::capture::if_capture(|| crate::capture::reject("full_like scalar construction"))?;
-        scalar_like(self, value)
-            .await?
-            .broadcast_as(&self.layout().dims().collect::<Vec<_>>())
     }
 }
 

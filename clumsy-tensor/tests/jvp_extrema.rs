@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
@@ -41,7 +42,7 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
             .await?
             .with_grad()?;
         let rhs = make(dtype, &[1., 1., 4.], &[3], device).await?.with_grad()?;
-        let direction = x.ones_like().await?;
+        let direction = creation::ones_like(&x).await?;
         for (name, y) in [
             ("maximum", x.maximum(&rhs).await?),
             ("minimum", x.minimum(&rhs).await?),
@@ -50,7 +51,7 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
             ("max_all", x.max(.., false).await?),
             ("min_all", x.min(.., false).await?),
         ] {
-            let seed = y.ones_like().await?.with_grad()?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             for (mode, result) in [
                 ("jvp", jvp(&[&y], &[&x], &[&direction], REJECT).await),
                 ("jvp_graph", jvp_graph(&[&y], &[&x], &[&direction], REJECT).await),
@@ -66,8 +67,8 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         for (from, to) in [(DType::F32, DType::F64), (DType::F64, DType::F32)] {
             let x = make(from, &[0.5, -1., 2.], &[3], device).await?.with_grad()?;
             let y = x.to_dtype(to).await?;
-            let direction = x.ones_like().await?;
-            let seed = y.ones_like().await?.with_grad()?;
+            let direction = creation::ones_like(&x).await?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             for (mode, result) in [
                 ("jvp", jvp(&[&y], &[&x], &[&direction], REJECT).await),
                 ("jvp_graph", jvp_graph(&[&y], &[&x], &[&direction], REJECT).await),
@@ -243,7 +244,7 @@ async fn casts(device: &Device, dtypes: &[DType]) -> Result<()> {
             assert_eq!(values(&tangent).await?[3].to_bits(), (-0f64).to_bits());
         }
         let empty = make(from, &[], &[2, 0, 3], device).await?.with_grad()?;
-        let empty_v = empty.ones_like().await?.with_grad()?;
+        let empty_v = creation::ones_like(&empty).await?.with_grad()?;
         assert_eq!(
             modes(&empty.to_dtype(to).await?, &[&empty], &[&empty_v], &[])
                 .await?
@@ -452,7 +453,7 @@ async fn reduction_case(x: &Tensor, direction: &Tensor, target: &[usize], maximu
         close(&values(&g).await?, &want, tol(x.dtype()));
     }
     if direction.requires_grad() {
-        let history = vjp(&[(&actual, &actual.ones_like().await?)], &[direction], REJECT)
+        let history = vjp(&[(&actual, &creation::ones_like(&actual).await?)], &[direction], REJECT)
             .await?
             .remove(0);
         let expected: Vec<_> = weights.iter().map(|&w| if w.is_nan() { 0. } else { w }).collect();
@@ -551,7 +552,7 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
                 &factors,
                 0.,
             );
-            let seed = y.ones_like().await?.with_grad()?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             let g = vjp_graph(&[(&y, &seed)], &[&x], REJECT).await?.remove(0);
             let c: Vec<_> = (0..8).map(|i| binary_weights(a[i], b[i], maximum).0).collect();
             close(
@@ -585,7 +586,7 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
                 (vec![0], vec![]),
             ] {
                 let x = make(dtype, &[], &shape, device).await?.with_grad()?;
-                let v = x.ones_like().await?.with_grad()?;
+                let v = creation::ones_like(&x).await?.with_grad()?;
                 reduction_case(&x, &v, &target, maximum).await?;
             }
             let x = make(dtype, &[1.], &[], device).await?.with_grad()?;
@@ -624,7 +625,7 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
             } else {
                 reduction::min_to_shape(&empty, &[2, 1]).await?
             };
-            let seed = y.ones_like().await?.with_grad()?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             let g = vjp_graph(&[(&y, &seed)], &[&empty], REJECT).await?.remove(0);
             close(
                 &values(&grad(&g.sum(.., false).await?, &[&seed]).await?.remove(0)).await?,
@@ -660,7 +661,7 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
                     &[1.],
                     0.,
                 );
-                modes(&g, &[&x], &[&x.ones_like().await?], &[0.; 3]).await?;
+                modes(&g, &[&x], &[&creation::ones_like(&x).await?], &[0.; 3]).await?;
             }
             let zero = x.sub(&x.detach()).await?;
             let tangent = modes(&y, &[&x], &[&zero], &[0.]).await?;
@@ -679,14 +680,19 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
             );
             let seed = make(dtype, &[f64::NAN; 3], &[3], device).await?.with_grad()?;
             let g = vjp_graph(&[(&binary, &seed)], &[&x], REJECT).await?.remove(0);
-            modes(&g, &[&seed], &[&x.ones_like().await?], &[0.5; 3]).await?;
-            let constant = jvp_graph(&[&y], &[&x], &[&x.ones_like().await?], REJECT)
+            modes(&g, &[&seed], &[&creation::ones_like(&x).await?], &[0.5; 3]).await?;
+            let constant = jvp_graph(&[&y], &[&x], &[&creation::ones_like(&x).await?], REJECT)
                 .await?
                 .remove(0);
             assert!(!constant.requires_grad());
-            let next = jvp_graph(&[&constant], &[&x], &[&x.ones_like().await?], ConstantOutputs::Allow)
-                .await?
-                .remove(0);
+            let next = jvp_graph(
+                &[&constant],
+                &[&x],
+                &[&creation::ones_like(&x).await?],
+                ConstantOutputs::Allow,
+            )
+            .await?
+            .remove(0);
             close(&values(&next).await?, &[0.], 0.);
             let x = make(dtype, &[2., 2., if maximum { 1. } else { 3. }], &[3], device)
                 .await?
@@ -775,7 +781,7 @@ async fn cpu_cast_policy_and_transform_boundaries() -> Result<()> {
 async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
     for &dtype in dtypes {
         let x = make(dtype, &[1., 2.], &[2], device).await?.with_grad()?;
-        let v = x.ones_like().await?;
+        let v = creation::ones_like(&x).await?;
         let y = x.max(.., false).await?;
         assert!(
             jvp(&[&y], &[&x], &[&v.contiguous().await?.reshape(&[1, 2])?], REJECT)
@@ -846,7 +852,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         );
         assert!(y.backward_graph_with(&seed).await.is_err());
         assert!(
-            jvp(&[&y], &[&mixed], &[&mixed.ones_like().await?], REJECT)
+            jvp(&[&y], &[&mixed], &[&creation::ones_like(&mixed).await?], REJECT)
                 .await
                 .is_err()
         );

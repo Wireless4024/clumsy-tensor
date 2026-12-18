@@ -168,7 +168,7 @@ async fn linear_rows_remain_distinct_from_leading_batch_dimensions() -> Result<(
 
 #[clumsy_compute_macros::test]
 async fn inference_retains_source_layout_before_anonymous_snapshot_canonicalization() -> Result<()> {
-    let weight = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[3, 2])?.t()?;
+    let weight = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[3, 2])?.transpose(-2, -1)?;
     let input = activations(&[1, 2])?;
     let captured = capture::with_capture(async {
         capture::input("activations", &input)?;

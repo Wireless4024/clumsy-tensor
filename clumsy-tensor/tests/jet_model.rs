@@ -10,6 +10,7 @@ use clumsy_tensor::autograd::{
     vjp,
 };
 use clumsy_tensor::operation::checkpoint::region;
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -62,7 +63,7 @@ async fn check(value: &Tensor, dims: &[usize], expected: &[f64]) -> Result<()> {
     Ok(())
 }
 async fn later(value: &Tensor, inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
-    vjp(&[(value, &value.ones_like().await?)], inputs, ALLOW).await
+    vjp(&[(value, &creation::ones_like(value).await?)], inputs, ALLOW).await
 }
 async fn request(
     graph: bool,
@@ -98,7 +99,7 @@ async fn scalar_tuple(dtype: DType, device: &Device, graph: bool) -> Result<()> 
     let calls = Cell::new(0);
     let result = request(graph, &[&x], &[&[&a, &b, &zero, &zero]], async |p| {
         calls.set(calls.get() + 1);
-        let positive = p[0].add(&p[0].ones_like().await?).await?;
+        let positive = p[0].add(&creation::ones_like(&p[0]).await?).await?;
         Ok(vec![
             p[0].exp().await?,
             positive.log().await?,

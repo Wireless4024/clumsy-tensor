@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     DType,
@@ -87,7 +88,7 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
             Ok(g) => {
                 assert!(g[0].requires_grad());
                 assert_eq!(values(&g[0]).await?, [0., 0., 0., 0., 18., 0.]);
-                let q = seed.ones_like().await?.with_grad()?;
+                let q = creation::ones_like(&seed).await?.with_grad()?;
                 assert_eq!(
                     values(&jvp_graph(&[&g[0]], &[&seed], &[&q], REJECT).await?.remove(0)).await?,
                     [0., 0., 0., 0., 2., 0.]
@@ -252,7 +253,7 @@ async fn oracles(device: &Device, dtypes: &[DType]) -> Result<()> {
                     .await?
                     .requires_grad()
             );
-            let h = v.ones_like().await?.with_grad()?;
+            let h = creation::ones_like(&v).await?.with_grad()?;
             assert!(modes(&t, &v, &h, &vec![1.; indices.len()]).await?.requires_grad());
             close(
                 &values(&reverse(&adjoint, &v, &seed).await?).await?,
@@ -376,17 +377,17 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
         let zero = x.sub(&x.detach()).await?;
         let t = modes(&y, &x, &zero, &[0.; 2]).await?;
         close(
-            &values(&reverse(&t, &t.ones_like().await?, &x).await?).await?,
+            &values(&reverse(&t, &creation::ones_like(&t).await?, &x).await?).await?,
             &[0., 2., 0.],
             0.,
         );
         let t = modes(&y, &x, &x.sqr().await?, &[9.; 2]).await?;
         close(
-            &values(&reverse(&t, &t.ones_like().await?, &x).await?).await?,
+            &values(&reverse(&t, &creation::ones_like(&t).await?, &x).await?).await?,
             &[0., 12., 0.],
             0.,
         );
-        let constant = x.ones_like().await?;
+        let constant = creation::ones_like(&x).await?;
         assert!(!modes(&y, &x, &constant, &[1.; 2]).await?.requires_grad());
         let leaf = make(dtype, &[2., 5.], &[1, 1, 1, 2], device).await?.with_grad()?;
         let g = reverse(&y, &leaf.sqr().await?, &x).await?;
@@ -419,14 +420,14 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
     Ok(())
 }
 async fn zero_map(x: &Tensor, y: &Tensor) -> Result<()> {
-    let v = x.ones_like().await?.with_grad()?;
+    let v = creation::ones_like(x).await?.with_grad()?;
     let t = modes(y, x, &v, &vec![0.; y.numel()]).await?;
     assert!(t.requires_grad());
-    let seed = y.ones_like().await?.with_grad()?;
+    let seed = creation::ones_like(y).await?.with_grad()?;
     let g = reverse(y, &seed, x).await?;
     assert!(g.requires_grad());
     close(&values(&g).await?, &vec![0.; x.numel()], 0.);
-    let q = seed.ones_like().await?.with_grad()?;
+    let q = creation::ones_like(&seed).await?.with_grad()?;
     assert!(modes(&g, &seed, &q, &vec![0.; x.numel()]).await?.requires_grad());
     close(&values(&reverse(&g, &v, &seed).await?).await?, &vec![0.; y.numel()], 0.);
     close(&values(&reverse(&t, &q, &v).await?).await?, &vec![0.; x.numel()], 0.);
@@ -479,18 +480,18 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
         let y = spatial::max_pool2d(&x, pool()).await?;
         let t = modes(&y, &x, &v, &[1., 2., 4., 5., 7., 8.]).await?;
         close(
-            &values(&reverse(&t, &t.ones_like().await?, &v).await?).await?,
+            &values(&reverse(&t, &creation::ones_like(&t).await?, &v).await?).await?,
             &[1., 1., 0., 1., 1., 0., 1., 1., 0., 0., 0., 0.],
             0.,
         );
         let leaf = make(dtype, &[2.], &[1; 4], device).await?.with_grad()?;
         let y = spatial::max_pool2d(&leaf.broadcast_as(&[1, 1, 3, 4])?.permute(&[0, 1, 3, 2])?, pool()).await?;
         close(
-            &values(&reverse(&y, &y.ones_like().await?, &leaf).await?).await?,
+            &values(&reverse(&y, &creation::ones_like(&y).await?, &leaf).await?).await?,
             &[6.],
             0.,
         );
-        modes(&y, &leaf, &leaf.ones_like().await?, &[1.; 6]).await?;
+        modes(&y, &leaf, &creation::ones_like(&leaf).await?, &[1.; 6]).await?;
     }
     Ok(())
 }
@@ -557,10 +558,10 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             let data = vec![1.; shape.iter().product()];
             let x = make(dtype, &data, &shape, device).await?.with_grad()?;
             let y = spatial::max_pool2d(&x, pool()).await?;
-            let v = x.ones_like().await?.with_grad()?;
+            let v = creation::ones_like(&x).await?.with_grad()?;
             let wrong = v.contiguous().await?.reshape(&[v.numel()])?;
             assert!(jvp_graph(&[&y], &[&x], &[&wrong], REJECT).await.is_err());
-            let seed = y.ones_like().await?.with_grad()?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             let g = reverse(&y, &seed, &x).await?;
             let t = jvp_graph(&[&y], &[&x], &[&v], REJECT).await?.remove(0);
             if !matches!(device, Device::Cpu) {
@@ -595,7 +596,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             let other = x.detach().with_grad()?;
             close(
                 &values(
-                    &jvp_graph(&[&y], &[&other], &[&other.ones_like().await?], ALLOW)
+                    &jvp_graph(&[&y], &[&other], &[&creation::ones_like(&other).await?], ALLOW)
                         .await?
                         .remove(0),
                 )
@@ -637,7 +638,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
     let y = spatial::conv2d(&x, &w, Default::default()).await?;
     close(
         &values(
-            &jvp_graph(&[&y], &[&x], &[&x.ones_like().await?], REJECT)
+            &jvp_graph(&[&y], &[&x], &[&creation::ones_like(&x).await?], REJECT)
                 .await?
                 .remove(0),
         )
@@ -645,7 +646,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         &[2.; 4],
         0.,
     );
-    let g = y.backward_graph_with(&y.ones_like().await?).await?;
+    let g = y.backward_graph_with(&creation::ones_like(&y).await?).await?;
     close(&values(g.get(&x)?.unwrap()).await?, &[1., 2., 1., 1., 2., 1.], 0.);
     Ok(())
 }

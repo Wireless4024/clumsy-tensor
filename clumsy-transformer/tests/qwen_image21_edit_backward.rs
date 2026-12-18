@@ -15,6 +15,7 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_transformer::{
     U24,
     image::RgbImage,
@@ -189,7 +190,7 @@ async fn fixed_rgba_decoder_adapter_reload() -> Result<()> {
     );
     let factors = clumsy_nn::LoraFactors::from_parameters(&config, &params).await?;
     clumsy_nn::peft::save(&dir.0, &config, &factors, None, None).await?;
-    b.mutable().set(&b.tensor().zeros_like().await?).await?;
+    b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
     assert_eq!(decoder.decode(&latents).await?.to_le_bytes().await?, base);
     let file = clumsy_nn::peft::AdapterFile::open(&dir.0).await?;
     let frozen = Decoder::load_with_adapter(&vae, device, &file).await?;

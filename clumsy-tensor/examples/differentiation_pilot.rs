@@ -14,6 +14,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     Device,
@@ -137,7 +138,7 @@ async fn sum(values: &[Tensor]) -> Result<Tensor> {
 }
 async fn gradient(values: &[Tensor], inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
     let total = sum(values).await?;
-    vjp(&[(&total, &total.ones_like().await?)], inputs, ALLOW).await
+    vjp(&[(&total, &creation::ones_like(&total).await?)], inputs, ALLOW).await
 }
 async fn evaluate(root: &Path, case: &Value, device: &Device) -> Result<BTreeMap<String, Value>> {
     let dtype = case["dtype"].as_str().context("dtype")?;

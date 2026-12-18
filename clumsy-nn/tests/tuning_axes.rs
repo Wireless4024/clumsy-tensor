@@ -8,6 +8,7 @@ use clumsy_tensor::capture::{
     ShapeRule,
     shapes::InputAxis,
 };
+use clumsy_tensor::operation::shape;
 
 fn axis(input: &str, axis: usize, name: &str) -> InputAxis {
     InputAxis {
@@ -59,7 +60,7 @@ async fn sweep_keeps_shape_only_dependencies_and_fixed_coincident_extents_separa
         capture::input("fixed", &fixed)?;
         capture::input("row", &row)?;
         let independent = fixed.neg().await?;
-        let expanded = row.broadcast_like(&dynamic)?;
+        let expanded = shape::broadcast_like(&row, &dynamic)?;
         Ok([independent, expanded])
     })
     .await?;

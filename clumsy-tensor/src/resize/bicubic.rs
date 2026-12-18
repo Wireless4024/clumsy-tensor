@@ -1,4 +1,5 @@
 //! Separable antialiased cubic resizing and its sparse linear transpose.
+use crate::operation::creation;
 use crate::{
     DType,
     DynLayout,
@@ -100,9 +101,9 @@ impl Resize {
         let result = if layout.is_empty() || source.numel() == 0 {
             let device = source.device().to_owned();
             match source.dtype() {
-                DType::F32 => Tensor::zeros::<f32>(&dims, &device).await?,
-                DType::F64 => Tensor::zeros::<f64>(&dims, &device).await?,
-                DType::U8 => Tensor::zeros::<u8>(&dims, &device).await?,
+                DType::F32 => creation::full(0f32, &dims, &device).await?,
+                DType::F64 => creation::full(0f64, &dims, &device).await?,
+                DType::U8 => creation::full(0u8, &dims, &device).await?,
                 _ => unreachable!(),
             }
         } else {

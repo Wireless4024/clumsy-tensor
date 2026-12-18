@@ -235,12 +235,12 @@ requests a strict maximum index on CPU, CUDA or HIP. Empty blocks return zero. S
 cross-entropy, replayable dropout, gradient limits and examples, and
 `clumsy-kernels/reduce/README.md` for the numerical contracts.
 
-`gather_rows(indices)` makes compact independent matrix rows, preserving index
+`operation::shape::gather_rows(&matrix, &indices)` packs independent rows, preserving index
 order and duplicates. `TensorMut::set_rows` writes to an existing matrix, with
 last-write-wins semantics for repeated destination indices. It rejects shared
 source/destination backing. Row gathering has first-order F32/F64 cotangents;
 row mutation remains nondifferentiable and neither API is capturable. Semantic
-`narrow` and `Tensor::cat` are described in [slicing and joining](composition.md).
+`narrow` and `operation::shape::cat` are described in [slicing and joining](composition.md).
 
 ## Indexing
 

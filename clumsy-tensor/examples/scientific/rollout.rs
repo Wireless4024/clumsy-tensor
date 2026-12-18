@@ -4,6 +4,7 @@ use clumsy_tensor::autograd::{
     TaylorSeries,
     hvp,
 };
+use clumsy_tensor::operation::creation;
 
 #[derive(Clone, Copy)]
 enum Path {
@@ -237,7 +238,7 @@ async fn sample(ctx: &Execution, case: Case, path: Path, engine: CoefficientEngi
     let second = if second {
         let mut direction = Vec::new();
         for (i, v) in raw.iter().enumerate() {
-            direction.push(v.ones_like().await?.mul_scalar(0.03 * (i + 1) as f64).await?);
+            direction.push(creation::ones_like(v).await?.mul_scalar(0.03 * (i + 1) as f64).await?);
         }
         let second = hvp(&value.total, &refs, &direction.iter().collect::<Vec<_>>()).await?;
         finite(&second).await?;

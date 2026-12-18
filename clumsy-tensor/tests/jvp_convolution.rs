@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     Conv1dConfig,
@@ -326,7 +327,7 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
             let w = make(dtype, &[3.], &shape, device).await?.with_grad()?;
             let y = op.run(&x, &w).await?;
             let t = modes(&y, &[&x, &w], &[&x.sqr().await?, &w.cube().await?], &[66.]).await?;
-            let g = vjp_graph(&[(&t, &t.ones_like().await?)], &[&x, &w], REJECT).await?;
+            let g = vjp_graph(&[(&t, &creation::ones_like(&t).await?)], &[&x, &w], REJECT).await?;
             close(&values(&g[0]).await?, &[39.], 0.);
             close(&values(&g[1]).await?, &[58.], 0.);
             let zero = modes(
@@ -336,7 +337,7 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
                 &[0.],
             )
             .await?;
-            let g = vjp_graph(&[(&zero, &zero.ones_like().await?)], &[&x, &w], REJECT).await?;
+            let g = vjp_graph(&[(&zero, &creation::ones_like(&zero).await?)], &[&x, &w], REJECT).await?;
             close(&values(&g[0]).await?, &[3.], 0.);
             close(&values(&g[1]).await?, &[2.], 0.);
             let leaf = make(dtype, &[5.], &shape, device).await?.with_grad()?;
@@ -344,7 +345,7 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
             for (value, want) in g.iter().zip([30., 20.]) {
                 close(
                     &values(
-                        &vjp_graph(&[(value, &value.ones_like().await?)], &[&leaf], REJECT)
+                        &vjp_graph(&[(value, &creation::ones_like(value).await?)], &[&leaf], REJECT)
                             .await?
                             .remove(0),
                     )
@@ -362,10 +363,10 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
                 (op.run(&x, &w.detach()).await?, &x, 3.),
                 (op.run(&x.detach(), &w).await?, &w, 2.),
             ] {
-                let seed = yf.ones_like().await?.with_grad()?;
+                let seed = creation::ones_like(&yf).await?.with_grad()?;
                 let a = vjp_graph(&[(&yf, &seed)], &[leaf], REJECT).await?.remove(0);
                 assert!(
-                    !modes(&a, &[&seed], &[&seed.ones_like().await?], &[expected])
+                    !modes(&a, &[&seed], &[&creation::ones_like(&seed).await?], &[expected])
                         .await?
                         .requires_grad(),
                     "geometry output must not create a false edge"
@@ -379,15 +380,24 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
             assert!(x.shares_storage(&alias));
             let separate = op.run(&x, &alias).await?;
             modes(&separate, &[&x], &[&dx], &[10.]).await?;
-            let g = vjp_graph(&[(&separate, &separate.ones_like().await?)], &[&x, &alias], REJECT).await?;
+            let g = vjp_graph(
+                &[(&separate, &creation::ones_like(&separate).await?)],
+                &[&x, &alias],
+                REJECT,
+            )
+            .await?;
             for t in g {
                 close(&values(&t).await?, &[2.], 0.);
             }
             close(
                 &values(
-                    &vjp(&[(&g_for_x(op, &x, &w).await?, &x.ones_like().await?)], &[&x], ALLOW)
-                        .await?
-                        .remove(0),
+                    &vjp(
+                        &[(&g_for_x(op, &x, &w).await?, &creation::ones_like(&x).await?)],
+                        &[&x],
+                        ALLOW,
+                    )
+                    .await?
+                    .remove(0),
                 )
                 .await?,
                 &[0.],
@@ -399,7 +409,9 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
 }
 async fn g_for_x(op: Operation, x: &Tensor, w: &Tensor) -> Result<Tensor> {
     let y = op.run(x, w).await?;
-    Ok(vjp_graph(&[(&y, &y.ones_like().await?)], &[x], REJECT).await?.remove(0))
+    Ok(vjp_graph(&[(&y, &creation::ones_like(&y).await?)], &[x], REJECT)
+        .await?
+        .remove(0))
 }
 #[clumsy_compute_macros::test]
 async fn cpu_convolution_absence_nonfinite_and_order() -> Result<()> {
@@ -486,7 +498,7 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
                     .await
                 }
             }?;
-            modes(&y, &[&x], &[&x.ones_like().await?], &[3.]).await?;
+            modes(&y, &[&x], &[&creation::ones_like(&x).await?], &[3.]).await?;
         }
         let high = if dtype == DType::F32 {
             2f64.powi(30)
@@ -498,16 +510,16 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
         modes(
             &spatial::conv1d(&x, &w, Default::default()).await?,
             &[&x],
-            &[&x.ones_like().await?],
+            &[&creation::ones_like(&x).await?],
             &[1.],
         )
         .await?;
         let x = make(dtype, &[1.], &[1, 1, 1], device).await?.with_grad()?;
         let y = spatial::conv_transpose1d(&x, &w, Default::default()).await?;
-        let g = y.ones_like().await?.with_grad()?;
+        let g = creation::ones_like(&y).await?.with_grad()?;
         let a = vjp_graph(&[(&y, &g)], &[&x], REJECT).await?.remove(0);
         close(&values(&a).await?, &[1.], 0.);
-        modes(&a, &[&g], &[&g.ones_like().await?], &[1.]).await?;
+        modes(&a, &[&g], &[&creation::ones_like(&g).await?], &[1.]).await?;
         let x = make(dtype, &[1.; 3], &[1, 1, 3], device).await?.with_grad()?;
         let w = make(dtype, &[1.], &[1, 1, 1], device).await?.with_grad()?;
         let y = spatial::conv1d(&x, &w, Default::default()).await?;
@@ -582,9 +594,9 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
                 let y = c.run(&x, &w).await?;
                 assert!(y.layout().dims().eq(sy));
                 close(&values(&y).await?, &vec![0.; y.numel()], 0.);
-                let dx = x.ones_like().await?.with_grad()?;
-                let dw = w.ones_like().await?.with_grad()?;
-                let g = y.ones_like().await?.with_grad()?;
+                let dx = creation::ones_like(&x).await?.with_grad()?;
+                let dw = creation::ones_like(&w).await?.with_grad()?;
+                let g = creation::ones_like(&y).await?.with_grad()?;
                 let t = modes(&y, &[&x, &w], &[&dx, &dw], &vec![0.; y.numel()]).await?;
                 assert!(t.requires_grad());
                 let a = vjp_graph(&[(&y, &g)], &[&x, &w], REJECT).await?;
@@ -595,13 +607,18 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
                         modes(
                             &a[index],
                             &[opposite, &g],
-                            &[direction, &g.ones_like().await?.with_grad()?],
+                            &[direction, &creation::ones_like(&g).await?.with_grad()?],
                             &vec![0.; leaf.numel()]
                         )
                         .await?
                         .requires_grad()
                     );
-                    let reversed = vjp_graph(&[(&a[index], &leaf.ones_like().await?)], &[opposite, &g], REJECT).await?;
+                    let reversed = vjp_graph(
+                        &[(&a[index], &creation::ones_like(leaf).await?)],
+                        &[opposite, &g],
+                        REJECT,
+                    )
+                    .await?;
                     close(&values(&reversed[0]).await?, &vec![0.; opposite.numel()], 0.);
                     close(&values(&reversed[1]).await?, &vec![0.; g.numel()], 0.);
                 }
@@ -625,7 +642,7 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
             let dy = modes(
                 &y,
                 &[&leaf, &weight],
-                &[&leaf.ones_like().await?, &weight.ones_like().await?],
+                &[&creation::ones_like(&leaf).await?, &creation::ones_like(&weight).await?],
                 &scale(&values(&y).await?, 5. / 6.),
             )
             .await?;
@@ -637,12 +654,12 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
                 let tangent = jvp_graph(
                     &[&y],
                     &[&x, &w],
-                    &[&x.ones_like().await?, &w.ones_like().await?],
+                    &[&creation::ones_like(&x).await?, &creation::ones_like(&w).await?],
                     REJECT,
                 )
                 .await?
                 .remove(0);
-                let g = vjp_graph(&[(&y, &y.ones_like().await?)], &[&x, &w], REJECT).await?;
+                let g = vjp_graph(&[(&y, &creation::ones_like(&y).await?)], &[&x, &w], REJECT).await?;
                 close(
                     &[values(&tangent).await?.iter().sum()],
                     &[values(&g[0]).await?.iter().sum::<f64>() + values(&g[1]).await?.iter().sum::<f64>()],
@@ -673,19 +690,19 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             let h = hvp(&loss, &[&x, &w], &[&dx, &dw]).await?;
             close(&values(&h[0]).await?, &[258.], 0.);
             close(&values(&h[1]).await?, &[176.], 0.);
-            let second = vjp_graph(&[(&g[0], &x.ones_like().await?)], &[&x], REJECT)
+            let second = vjp_graph(&[(&g[0], &creation::ones_like(&x).await?)], &[&x], REJECT)
                 .await?
                 .remove(0);
-            let third = vjp_graph(&[(&second, &second.ones_like().await?)], &[&w], REJECT)
+            let third = vjp_graph(&[(&second, &creation::ones_like(&second).await?)], &[&w], REJECT)
                 .await?
                 .remove(0);
-            let fourth = vjp_graph(&[(&third, &third.ones_like().await?)], &[&w], REJECT)
+            let fourth = vjp_graph(&[(&third, &creation::ones_like(&third).await?)], &[&w], REJECT)
                 .await?
                 .remove(0);
             close(&values(&fourth).await?, &[4.], 0.);
             close(
                 &values(
-                    &vjp(&[(&fourth, &fourth.ones_like().await?)], &[&x, &w], ALLOW)
+                    &vjp(&[(&fourth, &creation::ones_like(&fourth).await?)], &[&x, &w], ALLOW)
                         .await?
                         .remove(0),
                 )
@@ -715,8 +732,8 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             .await
         };
         let loss = model(&x, &w).await?;
-        let dx = x.ones_like().await?;
-        let dw = w.ones_like().await?;
+        let dx = creation::ones_like(&x).await?;
+        let dw = creation::ones_like(&w).await?;
         let h = hvp(&loss, &[&x, &w], &[&dx, &dw]).await?;
         let g = grad_graph(&loss, &[&x, &w]).await?;
         let forward = jvp_graph(&[&g[0], &g[1]], &[&x, &w], &[&dx, &dw], REJECT).await?;
@@ -768,9 +785,9 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                     .with_grad()?;
                 let w = make(dtype, &[3.], &op.shape(), device).await?.with_grad()?;
                 let y = op.run(&x, &w).await?;
-                let dx = x.ones_like().await?;
-                let dw = w.ones_like().await?;
-                let seed = y.ones_like().await?.with_grad()?;
+                let dx = creation::ones_like(&x).await?;
+                let dw = creation::ones_like(&w).await?;
+                let seed = creation::ones_like(&y).await?.with_grad()?;
                 let g = vjp_graph(&[(&y, &seed)], &[&x, &w], REJECT).await?;
                 let t = jvp_graph(&[&y], &[&x, &w], &[&dx, &dw], REJECT).await?.remove(0);
                 let wrong_shape = make(dtype, &[1., 2.], &[2], device).await?;
@@ -796,7 +813,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                     assert!(op.run(&mixed, &w.detach()).await.is_err());
                     assert!(op.run(&x.detach(), &mixed_weight).await.is_err());
                     for output in [&y, &t, &g[0], &g[1]] {
-                        let seed = output.ones_like().await?.with_grad_dtype(other)?;
+                        let seed = creation::ones_like(output).await?.with_grad_dtype(other)?;
                         assert!(
                             output.backward_with(&seed).await.is_ok(),
                             "unused terminal seed history remains accepted"
@@ -812,7 +829,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                 let alias = x.detach().with_grad()?;
                 close(
                     &values(
-                        &jvp_graph(&[&y], &[&alias], &[&alias.ones_like().await?], ALLOW)
+                        &jvp_graph(&[&y], &[&alias], &[&creation::ones_like(&alias).await?], ALLOW)
                             .await?
                             .remove(0),
                     )

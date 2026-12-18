@@ -19,6 +19,7 @@ use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_transformer::qwen::qwen3_tts::generator::{
     CodeFrame,
     Config,
@@ -1056,7 +1057,7 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
             position += rows;
         }
         assert_eq!(session.len(), count);
-        let logits = Tensor::cat(&pieces.iter().collect::<Vec<_>>(), 0).await?;
+        let logits = shape::cat(&pieces.iter().collect::<Vec<_>>(), 0).await?;
         let expected = answers
             .load_tensor(&format!("{}.cached_logits", case.name), &Device::Cpu)
             .await?;
@@ -1400,7 +1401,7 @@ async fn cuda_stock_final_norm_same_input_diagnostic() -> Result<()> {
     compare(&actual, &expected, "same_input.nine.norm", false).await?;
     // Shape-only control selects one physical warp. It is diagnostic evidence,
     // not a padded production path or a relaxation of the strict model test.
-    let padded = Tensor::cat(&[&input, &input.narrow(0, 0, 7)?], 0).await?;
+    let padded = shape::cat(&[&input, &input.narrow(0, 0, 7)?], 0).await?;
     let padded = clumsy_tensor::operation::normalization::rms_norm(&padded, &weight, 1e-6)
         .await?
         .narrow(0, 0, 9)?;
@@ -1558,7 +1559,7 @@ async fn cuda_stock_predictor_frame13_diagnostic() -> Result<()> {
         .await?;
     let actual = clumsy_tensor::operation::normalization::rms_norm(&input, &weight, 1e-6).await?;
     compare(&actual, &reference, "frame13.same_input.post_norm", false).await?;
-    let padded = Tensor::cat(&[&input; 16], 0).await?;
+    let padded = shape::cat(&[&input; 16], 0).await?;
     let padded = clumsy_tensor::operation::normalization::rms_norm(&padded, &weight, 1e-6)
         .await?
         .narrow(0, 0, 1)?;

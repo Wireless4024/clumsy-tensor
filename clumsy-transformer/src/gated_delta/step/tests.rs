@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
@@ -132,7 +133,7 @@ async fn alias_contracts(device: &Device) -> Result<()> {
     store.reset();
     pair.1.backward_into(Some(&seed), &mut store).await?;
     is_sparse(store.get(&x[4])?.unwrap(), -2.).await?;
-    let zeros = seed.zeros_like().await?;
+    let zeros = creation::full_like(&seed, 0.).await?;
     let zero_store = pair.1.backward_with(&zeros).await?;
     is_sparse(zero_store.get(&x[4])?.unwrap(), 0.).await?;
     let repeat = pair.1.backward_with(&seed).await?;
@@ -267,7 +268,7 @@ async fn taylor_activity_and_degree(device: &Device) -> Result<()> {
     let tangent = jvp(&[&pair.1], &[&x[3]], &[&dv], REJECT).await?;
     assert_eq!(first(&tangent[0]).await?, 1.);
     x[0] = x[0].with_grad()?;
-    let ds = x[0].zeros_like().await?;
+    let ds = creation::full_like(&x[0], 0.).await?;
     let pair = step(&x).await?;
     let series = taylor(&[&pair.1], &[&x[0], &x[3]], &[&[&ds], &[&dv]], REJECT).await?;
     assert!(first(&series[1][0]).await?.is_nan());

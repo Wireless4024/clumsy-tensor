@@ -16,6 +16,7 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -375,7 +376,7 @@ async fn one_clip_projector_lora() -> Result<()> {
     assert!(!actual.requires_grad());
     assert_eq!(actual.to_le_bytes().await?, trained);
     let b = &factors[1];
-    b.mutable().set(&b.tensor().zeros_like().await?).await?;
+    b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
     assert_eq!(
         transcript_logits(&model, &model.encode(&mel, 50).await?)
             .await?

@@ -10,6 +10,7 @@ use super::controls::{
 };
 use super::*;
 use clumsy_tensor::autograd::TaylorSeries;
+use clumsy_tensor::operation::creation;
 
 async fn scalar_leaves(ctx: &Execution, x: &[f64]) -> Result<Vec<Tensor>> {
     ctx.scalars(x)
@@ -291,7 +292,7 @@ async fn matrix(ctx: &Execution) -> Result<Vec<Value>> {
             let mut direction = Vec::new();
             for (i, x) in raw.iter().enumerate() {
                 direction.push(if i == index {
-                    x.ones_like().await?
+                    creation::ones_like(x).await?
                 } else {
                     zeros(x).await?
                 });
@@ -411,7 +412,11 @@ async fn neural(ctx: &Execution) -> Result<Vec<Value>> {
     let mut v = vec![random];
     let mut direction = Vec::new();
     for (i, x) in base.iter().enumerate() {
-        direction.push(if i == 7 { x.ones_like().await? } else { zeros(x).await? });
+        direction.push(if i == 7 {
+            creation::ones_like(x).await?
+        } else {
+            zeros(x).await?
+        });
     }
     v.push(direction);
     let mut previous: Option<Sample> = None;

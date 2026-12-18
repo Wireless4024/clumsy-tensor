@@ -69,6 +69,7 @@ use clumsy_kernels_data::{
     },
 };
 use clumsy_tensor::operation::reduction;
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     DType,
     Device,
@@ -1439,11 +1440,17 @@ async fn wgpu_random_constructors_and_dropout_share_full_width_streams() -> Resu
     let rng = Rng::thread_default();
     let cpu = Rng::new(seed);
     let shape = &[37, 7];
-    let uniform = Tensor::rand(shape, DType::F32, &owner).await?;
+    let uniform = Rng::thread_default()
+        .uniform(shape, DType::F32, &owner, 0., 1.)
+        .await?
+        .into_tensor();
     let host = cpu.uniform(shape, DType::F32, &Device::Cpu, 0., 1.).await?;
     assert!(uniform.device().same_device(&owner.as_ref()));
     assert_eq!(uniform.to_le_bytes().await?, host.to_le_bytes().await?);
-    let normal = Tensor::randn(shape, DType::BF16, &owner).await?;
+    let normal = Rng::thread_default()
+        .normal(shape, DType::BF16, &owner, 0., 1.)
+        .await?
+        .into_tensor();
     let reference = cpu.normal(shape, DType::BF16, &Device::Cpu, 0., 1.).await?;
     let actual = normal.to_device(&Device::Cpu).await?;
     for (&a, &b) in actual
@@ -1543,7 +1550,7 @@ async fn wgpu_copy_runs_the_data_family_entries() -> Result<()> {
         .collect();
     assert_eq!(f32_values(target.as_tensor()).await?, written);
     // Row gathers, row writes and concatenation are copies into one output.
-    let rows = dense.gather_rows(&[3, 0, 3]).await?;
+    let rows = shape::gather_rows(&dense, &[3, 0, 3]).await?;
     assert!(rows.device().same_device(&owner.as_ref()));
     let gathered: Vec<f32> = [3, 0, 3]
         .iter()
@@ -1557,11 +1564,11 @@ async fn wgpu_copy_runs_the_data_family_entries() -> Result<()> {
         expected_rows[row * 6..row * 6 + 6].copy_from_slice(&gathered[source * 6..source * 6 + 6]);
     }
     assert_eq!(f32_values(rewritten.as_tensor()).await?, expected_rows);
-    let joined = Tensor::cat(&[&dense, &rows], 0).await?;
+    let joined = shape::cat(&[&dense, &rows], 0).await?;
     assert_eq!(joined.layout().dims().collect::<Vec<_>>(), [7, 6]);
     assert_eq!(f32_values(&joined).await?, [&values[..], &gathered[..]].concat());
     // Joining along the last axis packs through a strided copy.
-    let beside = Tensor::cat(&[&dense, &dense], 1).await?;
+    let beside = shape::cat(&[&dense, &dense], 1).await?;
     let doubled: Vec<f32> = values
         .chunks(6)
         .flat_map(|row| row.iter().chain(row).copied())
@@ -2980,7 +2987,7 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
         &[131, 3],
     )
     .await?
-    .t()?;
+    .transpose(-2, -1)?;
     let scale = narrow((0..131).map(|at| 1. + (at % 5) as f32 * 0.25).collect(), &[131]).await?;
     let turned = host.to_device(&owner).await?;
     assert!(!turned.layout().is_contiguous());
@@ -3127,7 +3134,7 @@ async fn wgpu_rms_norm_f32_vjp_keeps_input_weight_and_seed_dependencies() -> Res
     log_shaders(&owner, &["reduce", "binary", "unary", "data"]);
     // With eps = 15 the two inverse scales are exactly 1/4 and 1/8.
     // The transposed input requires packing; the weight adjoint sums both rows.
-    let host = Tensor::from_slice(&[1f32, -7., -1., 7.].repeat(64), &[128, 2])?.t()?;
+    let host = Tensor::from_slice(&[1f32, -7., -1., 7.].repeat(64), &[128, 2])?.transpose(-2, -1)?;
     let weights = Tensor::from_slice(&[1f32, -0.5, 2., 1.].repeat(32), &[128])?;
     let incoming = Tensor::from_slice(&[2f32, -1., 0., 3.].repeat(64), &[2, 128])?;
     let x = host.to_device(&owner).await?.with_grad()?;

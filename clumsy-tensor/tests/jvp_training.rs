@@ -9,6 +9,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -50,9 +51,9 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         let b = w.detach().with_grad()?;
         let labels = Tensor::from_slice_on(&[1u32, 2], &[2], device).await?;
         let replay = DropoutReplay::new(73, 1, 6, 0.3)?;
-        let dx = x.ones_like().await?;
-        let dw = w.ones_like().await?;
-        let db = b.ones_like().await?;
+        let dx = creation::ones_like(&x).await?;
+        let dw = creation::ones_like(&w).await?;
+        let db = creation::ones_like(&b).await?;
         for (name, y) in [
             ("softmax", x.softmax(-1).await?),
             ("layer_norm", layer_norm(&x, &w, &b, 0.25).await?),
@@ -79,8 +80,8 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
                 cross_entropy(&x, &labels, -1, Reduction::None).await?,
             ),
         ] {
-            let seed = y.ones_like().await?.with_grad()?;
-            let ds = seed.ones_like().await?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
+            let ds = creation::ones_like(&seed).await?;
             let g = vjp_graph(&[(&y, &seed)], &[&x], REJECT).await?.remove(0);
             let cases = if name == "dropout_adjoint" {
                 vec![("seed", vec![&seed], vec![&ds])]
@@ -232,7 +233,7 @@ async fn dropout(device: &Device, dtypes: &[DType]) -> Result<()> {
         let tangent = modes(&y, &[&x], &[&v], &expected).await?;
         close(
             &values(
-                &vjp(&[(&tangent, &tangent.ones_like().await?)], &[&v], REJECT)
+                &vjp(&[(&tangent, &creation::ones_like(&tangent).await?)], &[&v], REJECT)
                     .await?
                     .remove(0),
             )
@@ -249,7 +250,7 @@ async fn dropout(device: &Device, dtypes: &[DType]) -> Result<()> {
         let tangent = modes(&y, &[&x], &[&zero], &[0.; 6]).await?;
         close(
             &values(
-                &vjp(&[(&tangent, &tangent.ones_like().await?)], &[&x], REJECT)
+                &vjp(&[(&tangent, &creation::ones_like(&tangent).await?)], &[&x], REJECT)
                     .await?
                     .remove(0),
             )
@@ -285,7 +286,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
     for &dtype in dtypes {
         let x = make(dtype, &[0.; 3], &[3], device).await?.with_grad()?;
         let v = make(dtype, &[1., -2., 1.], &[3], device).await?;
-        let w = x.ones_like().await?;
+        let w = creation::ones_like(&x).await?;
         let b = make(dtype, &[0.; 3], &[3], device).await?;
         let label = Tensor::from_slice_on(&[1u32], &[], device).await?;
         let rng = Rng::new(0);
@@ -368,8 +369,8 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                 .await?
                 .with_grad()?;
             let b = w.detach().with_grad()?;
-            let v = x.ones_like().await?;
-            let z = w.ones_like().await?;
+            let v = creation::ones_like(&x).await?;
+            let z = creation::ones_like(&w).await?;
             for y in [
                 x.softmax(-1).await?,
                 layer_norm(&x, &w, &b, 0.25).await?,
@@ -418,11 +419,11 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         }
         let w = make(dtype, &[3.], &[1], device).await?.with_grad()?;
         let b = w.detach().with_grad()?;
-        let db = w.ones_like().await?;
+        let db = creation::ones_like(&w).await?;
         modes(
             &layer_norm(&x, &w, &b, 0.25).await?,
             &[&x, &w, &b],
-            &[&x.ones_like().await?, &db, &db],
+            &[&creation::ones_like(&x).await?, &db, &db],
             &[1., 1.],
         )
         .await?;
@@ -433,7 +434,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         let v = make(dtype, &[1., -2., 1.], &[3], device).await?;
         let mut label = TensorMut::from_slice_on(&[1u32], &[], device).await?;
         let y = cross_entropy(&x, &label, -1, Reduction::Mean).await?;
-        let seed = y.ones_like().await?.with_grad()?;
+        let seed = creation::ones_like(&y).await?.with_grad()?;
         let k = vjp_graph(&[(&y, &seed)], &[&x], REJECT).await?.remove(0);
         for graph in [false, true] {
             let run = async |output: &Tensor, inputs: &[&Tensor], dirs: &[&Tensor]| {
@@ -460,18 +461,22 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             };
             assert!(values(&run(&y, &[&x], &[&v]).await?.remove(0)).await?[0].is_nan());
             assert!(
-                values(&run(&k, &[&seed], &[&seed.ones_like().await?]).await?.remove(0))
-                    .await?
-                    .iter()
-                    .all(|x| x.is_nan())
+                values(
+                    &run(&k, &[&seed], &[&creation::ones_like(&seed).await?])
+                        .await?
+                        .remove(0)
+                )
+                .await?
+                .iter()
+                .all(|x| x.is_nan())
             );
             let error = run(&k, &[&x], &[&v]).await.unwrap_err();
             assert!(format!("{error:#}").contains("index_select"), "{error:#}");
         }
-        let wrong = x
-            .ones_like()
-            .await?
-            .with_grad_dtype(if dtype == DType::F32 { DType::F64 } else { DType::F32 });
+        let wrong =
+            creation::ones_like(&x)
+                .await?
+                .with_grad_dtype(if dtype == DType::F32 { DType::F64 } else { DType::F32 });
         if matches!(device, Device::Cpu) {
             let wrong = wrong?;
             let error = jvp_graph(&[&x.softmax(-1).await?], &[&x], &[&wrong], REJECT)
@@ -875,7 +880,7 @@ async fn norm_history(device: &Device, dtypes: &[DType]) -> Result<()> {
         let tangent = modes(&y, &[&b], &[&db], &[1., -2., 3., 1., -2., 3.]).await?;
         close(
             &values(
-                &vjp(&[(&tangent, &tangent.ones_like().await?)], &[&db], REJECT)
+                &vjp(&[(&tangent, &creation::ones_like(&tangent).await?)], &[&db], REJECT)
                     .await?
                     .remove(0),
             )

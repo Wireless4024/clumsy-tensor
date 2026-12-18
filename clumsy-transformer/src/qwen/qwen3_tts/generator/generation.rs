@@ -37,6 +37,7 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::operation::shape;
 use std::hash::{
     BuildHasher,
     RandomState,
@@ -307,7 +308,7 @@ impl Model {
         for index in 0..15 {
             check()?;
             let input = if index == 0 {
-                Tensor::cat(&[previous, &self.lookup(&self.codec_embedding, &[semantic]).await?], 0).await?
+                shape::cat(&[previous, &self.lookup(&self.codec_embedding, &[semantic]).await?], 0).await?
             } else {
                 self.lookup(&self.predictor_embeddings[index - 1], &codes[index..index + 1])
                     .await?

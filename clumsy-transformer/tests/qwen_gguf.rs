@@ -437,9 +437,9 @@ async fn external_gguf_lora_sft_step() -> Result<()> {
             .to_device(&device)
             .await?;
         let delta = x
-            .matmul(&a.t()?, None)
+            .matmul(&a.transpose(-2, -1)?, None)
             .await?
-            .matmul(&b.tensor().detach().t()?, None)
+            .matmul(&b.tensor().detach().transpose(-2, -1)?, None)
             .await?
             .mul_scalar(2f32)
             .await?

@@ -1,3 +1,8 @@
+#[cfg(all(feature = "hip", not(feature = "hipblaslt")))]
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use clumsy_tensor::{
     BF16,
     Cast,
@@ -259,14 +264,13 @@ async fn hip_configurable_dense_storage_and_layouts() -> Result<()> {
 async fn hip_bf16_large_activation_projection() -> Result<()> {
     let device = hip()?;
     let (m, n, k) = (262144, 11008, 4096);
-    let a = Tensor::full(BF16::from_f32(0.5), &[m, k], &device).await?;
-    let w = Tensor::full(BF16::from_f32(-0.5), &[n, k], &device).await?;
+    let a = creation::full(BF16::from_f32(0.5), &[m, k], &device).await?;
+    let w = creation::full(BF16::from_f32(-0.5), &[n, k], &device).await?;
     let b = w.view(DynLayout::strided(&[k, n], &[1, k])?, 0)?;
     let out = clumsy_tensor::operation::linalg::gemm(&a, &b, Gemm::default()).await?;
     assert!(out.layout().dims().eq([m, n]));
     // Sample both ends of the multi-GiB backing without transferring it to CPU.
-    let rows = out
-        .gather_rows(&[0, m / 2, m - 1])
+    let rows = shape::gather_rows(&out, &[0, m / 2, m - 1])
         .await?
         .to_device(&Device::Cpu)
         .await?;

@@ -6,6 +6,10 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -35,8 +39,8 @@ async fn graph_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         let ids = Tensor::from_slice_on(&[2u32, 0, 2], &[3], device).await?;
         for (name, y) in [
             ("narrow", x.narrow(0, 1, 2)?),
-            ("cat", Tensor::cat(&[&x, &x], 0).await?),
-            ("gather_rows", x.gather_rows(&[2, 0, 2]).await?),
+            ("cat", shape::cat(&[&x, &x], 0).await?),
+            ("gather_rows", shape::gather_rows(&x, &[2, 0, 2]).await?),
             ("index_select", x.index_select(&ids, 0).await?),
             ("index_add", x.index_add(&ids, &x, 0).await?),
         ] {
@@ -129,8 +133,8 @@ fn transpose(map: &[Vec<usize>], x: &[f64], len: usize) -> Vec<f64> {
 async fn mapped(kind: usize, x: &Tensor) -> Result<Tensor> {
     match kind {
         0 => x.narrow(0, 1, 2),
-        1 => Tensor::cat(&[x, x], 0).await,
-        2 => x.gather_rows(&[2, 0, 2]).await,
+        1 => shape::cat(&[x, x], 0).await,
+        2 => shape::gather_rows(x, &[2, 0, 2]).await,
         3 => {
             x.index_select(
                 &Tensor::from_slice_on(&[2u32, 0, 2], &[3], &x.device().to_owned()).await?,
@@ -232,10 +236,7 @@ async fn mapping_seed_history(device: &Device, dtypes: &[DType]) -> Result<()> {
 async fn composed(x: &Tensor) -> Result<Tensor> {
     let tail = x.narrow(0, 1, 2)?;
     let head = x.narrow(0, 0, 1)?;
-    Tensor::cat(&[&tail, &head, &tail], 0)
-        .await?
-        .gather_rows(&[4, 0, 2, 4])
-        .await
+    shape::gather_rows(&shape::cat(&[&tail, &head, &tail], 0).await?, &[4, 0, 2, 4]).await
 }
 #[clumsy_compute_macros::test]
 async fn cpu_composed_polynomial() -> Result<()> {
@@ -321,7 +322,7 @@ async fn joint_leaves(device: &Device, dtypes: &[DType]) -> Result<()> {
         let b = make(dtype, &bv, &[3], device).await?.with_grad()?;
         let da = make(dtype, &ad, &[2], device).await?.with_grad()?;
         let db = make(dtype, &bd, &[3], device).await?.with_grad()?;
-        let total = Tensor::cat(&[&a, &b, &a], 0).await?.sum(.., false).await?;
+        let total = shape::cat(&[&a, &b, &a], 0).await?.sum(.., false).await?;
         let loss = total.mul(&total).await?.mul(&total).await?;
         let s = 2. * av.iter().sum::<f64>() + bv.iter().sum::<f64>();
         let t = 2. * ad.iter().sum::<f64>() + bd.iter().sum::<f64>();
@@ -352,7 +353,7 @@ async fn joint_leaves(device: &Device, dtypes: &[DType]) -> Result<()> {
         parity(&history[0], &h[0]).await?;
         parity(&history[1], &h[1]).await?;
         let frozen = b.detach();
-        let joined = Tensor::cat(&[&a, &frozen, &a], 0).await?;
+        let joined = shape::cat(&[&a, &frozen, &a], 0).await?;
         let gradients = joined.backward_graph().await?;
         close(&values(gradients.get(&a)?.unwrap()).await?, &[2.; 2], 0.);
         assert!(gradients.get(&frozen)?.is_none());
@@ -426,7 +427,7 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
                 .with_grad()?;
             let tail = x.narrow(axis, 1, shape[axis] - 1)?;
             let head = x.narrow(axis, 0, 1)?;
-            let y = Tensor::cat(&[&tail, &head, &tail], axis).await?;
+            let y = shape::cat(&[&tail, &head, &tail], axis).await?;
             let mut output_shape = shape;
             output_shape[axis] = 2 * shape[axis] - 1;
             let map = (0..y.numel())
@@ -475,7 +476,15 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
             metadata(&ds, &seed);
             close(&values(&ds).await?, &project(&map, &direction), 0.);
             close(
-                &values(&vjp(&[(&ds, &seed.ones_like().await?)], &[&v], ConstantOutputs::Allow).await?[0]).await?,
+                &values(
+                    &vjp(
+                        &[(&ds, &creation::ones_like(&seed).await?)],
+                        &[&v],
+                        ConstantOutputs::Allow,
+                    )
+                    .await?[0],
+                )
+                .await?,
                 &transpose(&map, &vec![1.; y.numel()], 24),
                 0.,
             );
@@ -484,7 +493,7 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
             .await?
             .with_grad()?;
         let x = root.permute(&[1, 0])?;
-        let y = Tensor::cat(&[&x.narrow(1, 1, 2)?, &x.narrow(1, 0, 1)?], 1).await?;
+        let y = shape::cat(&[&x.narrow(1, 1, 2)?, &x.narrow(1, 0, 1)?], 1).await?;
         let incoming = [1., 2., 3., 4., 5., 6.];
         let direction = [0.5, -1., 0.25, 0.75, -0.5, 2.];
         let seed_root = make(dtype, &incoming, &[3, 2], device).await?.with_grad()?;
@@ -508,14 +517,14 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
         let a = make(dtype, &[0.5, -1.], &[1, 2], device).await?.with_grad()?;
         let v = make(dtype, &[0.25, 0.75], &[1, 2], device).await?.with_grad()?;
         let slice = a.broadcast_as(&[3, 2])?.narrow(0, 1, 2)?;
-        let y = Tensor::cat(&[&slice, &slice], 0).await?;
+        let y = shape::cat(&[&slice, &slice], 0).await?;
         let loss = y.mul(&y).await?.sum(.., false).await?;
         let g = grad_graph(&loss, &[&a]).await?.remove(0);
         let h = hvp_graph(&loss, &[&a], &[&v]).await?.remove(0);
         close(&values(&g).await?, &[4., -8.], 0.);
         close(&values(&h).await?, &[2., 6.], 0.);
         close(
-            &values(&vjp(&[(&h, &a.ones_like().await?)], &[&v], ConstantOutputs::Allow).await?[0]).await?,
+            &values(&vjp(&[(&h, &creation::ones_like(&a).await?)], &[&v], ConstantOutputs::Allow).await?[0]).await?,
             &[8.; 2],
             0.,
         );
@@ -596,7 +605,15 @@ async fn index_contract(device: &Device, dtypes: &[DType]) -> Result<()> {
             let g = out.backward_graph_with(&seed).await?.get(&empty)?.unwrap().clone();
             assert_eq!(g.numel(), 0);
             close(
-                &values(&vjp(&[(&g, &g.ones_like().await?)], &[&seed], ConstantOutputs::Allow).await?[0]).await?,
+                &values(
+                    &vjp(
+                        &[(&g, &creation::ones_like(&g).await?)],
+                        &[&seed],
+                        ConstantOutputs::Allow,
+                    )
+                    .await?[0],
+                )
+                .await?,
                 &[0.; 4],
                 0.,
             );
@@ -664,12 +681,16 @@ async fn saved_mapping_validation(device: &Device, dtypes: &[DType]) -> Result<(
         let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
         ids.fill(99u32).await?;
         invalid_index(
-            vjp(&[(&g, &x.ones_like().await?)], &[&seed], ConstantOutputs::Allow)
-                .await
-                .unwrap_err(),
+            vjp(
+                &[(&g, &creation::ones_like(&x).await?)],
+                &[&seed],
+                ConstantOutputs::Allow,
+            )
+            .await
+            .unwrap_err(),
         );
         let mut rows = vec![2, 0, 2];
-        let y = x.gather_rows(&rows).await?;
+        let y = shape::gather_rows(&x, &rows).await?;
         rows.fill(99);
         let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
         close(&values(&g).await?, &[1., 1., 0., 0., 2., 2.], 0.);
@@ -683,12 +704,20 @@ async fn saved_mapping_validation(device: &Device, dtypes: &[DType]) -> Result<(
 }
 async fn zero_continuation(x: &Tensor, y: &Tensor) -> Result<()> {
     let first = grad_graph(&y.sum(.., false).await?, &[x]).await?.remove(0);
-    let second = vjp_graph(&[(&first, &first.ones_like().await?)], &[x], ConstantOutputs::Allow)
-        .await?
-        .remove(0);
-    let third = vjp(&[(&second, &second.ones_like().await?)], &[x], ConstantOutputs::Allow)
-        .await?
-        .remove(0);
+    let second = vjp_graph(
+        &[(&first, &creation::ones_like(&first).await?)],
+        &[x],
+        ConstantOutputs::Allow,
+    )
+    .await?
+    .remove(0);
+    let third = vjp(
+        &[(&second, &creation::ones_like(&second).await?)],
+        &[x],
+        ConstantOutputs::Allow,
+    )
+    .await?
+    .remove(0);
     for value in [first, second, third] {
         metadata(&value, x);
         close(&values(&value).await?, &vec![0.; x.numel()], 0.);
@@ -707,8 +736,8 @@ async fn empty_continuation(device: &Device, dtypes: &[DType]) -> Result<()> {
         let empty = x.narrow(0, 3, 0)?;
         for y in [
             empty.clone(),
-            x.gather_rows(&[]).await?,
-            Tensor::cat(&[&empty, &empty], 0).await?,
+            shape::gather_rows(&x, &[]).await?,
+            shape::cat(&[&empty, &empty], 0).await?,
         ] {
             zero_continuation(&x, &y).await?;
         }
@@ -717,18 +746,18 @@ async fn empty_continuation(device: &Device, dtypes: &[DType]) -> Result<()> {
             let rows = if shape[0] == 0 { vec![] } else { vec![2, 0, 2] };
             for y in [
                 x.narrow(0, 0, 0)?,
-                x.gather_rows(&rows).await?,
-                Tensor::cat(&[&x, &x], 0).await?,
+                shape::gather_rows(&x, &rows).await?,
+                shape::cat(&[&x, &x], 0).await?,
             ] {
                 zero_continuation(&x, &y).await?;
             }
-            assert!(x.gather_rows(&[shape[0]]).await.is_err());
+            assert!(shape::gather_rows(&x, &[shape[0]]).await.is_err());
             assert!(x.narrow(0, shape[0], 1).is_err());
         }
         let a = make(dtype, &[1., 2.], &[1, 2], device).await?.with_grad()?;
         let e = make(dtype, &[], &[0, 2], device).await?.with_grad()?;
         let b = make(dtype, &[3., 4.], &[1, 2], device).await?.with_grad()?;
-        let y = Tensor::cat(&[&a, &e, &b], 0).await?;
+        let y = shape::cat(&[&a, &e, &b], 0).await?;
         let loss = y.mul(&y).await?.sum(.., false).await?;
         let g = grad_graph(&loss, &[&a, &e, &b]).await?;
         close(&values(&g[0]).await?, &[2., 4.], 0.);
@@ -738,7 +767,11 @@ async fn empty_continuation(device: &Device, dtypes: &[DType]) -> Result<()> {
         let h = hvp_graph(
             &loss,
             &[&a, &e, &b],
-            &[&a.ones_like().await?, &e.ones_like().await?, &b.ones_like().await?],
+            &[
+                &creation::ones_like(&a).await?,
+                &creation::ones_like(&e).await?,
+                &creation::ones_like(&b).await?,
+            ],
         )
         .await?;
         close(&values(&h[0]).await?, &[2.; 2], 0.);
@@ -746,14 +779,14 @@ async fn empty_continuation(device: &Device, dtypes: &[DType]) -> Result<()> {
         close(&values(&h[2]).await?, &[2.; 2], 0.);
         let ids = Tensor::from_slice_on::<u32>(&[], &[0], device).await?;
         let y = a.index_add(&ids, &e, 0).await?;
-        let seed = a.ones_like().await?.with_grad()?;
+        let seed = creation::ones_like(&a).await?.with_grad()?;
         let g = y.backward_graph_with(&seed).await?;
         parity(g.get(&a)?.unwrap(), &seed).await?;
         metadata(g.get(&e)?.unwrap(), &e);
         close(
             &values(
                 &vjp(
-                    &[(g.get(&a)?.unwrap(), &a.ones_like().await?)],
+                    &[(g.get(&a)?.unwrap(), &creation::ones_like(&a).await?)],
                     &[&seed],
                     ConstantOutputs::Allow,
                 )
@@ -813,8 +846,8 @@ async fn cpu_admission_boundaries() -> Result<()> {
         let empty = x.narrow(0, 3, 0)?;
         for y in [
             empty.clone(),
-            x.gather_rows(&[]).await?,
-            Tensor::cat(&[&empty, &empty], 0).await?,
+            shape::gather_rows(&x, &[]).await?,
+            shape::cat(&[&empty, &empty], 0).await?,
         ] {
             let seed = make(dtype, &[], &y.layout().dims().collect::<Vec<_>>(), device)
                 .await?
@@ -851,7 +884,7 @@ async fn cpu_admission_boundaries() -> Result<()> {
                 .await
                 .unwrap_err(),
         );
-        assert!(Tensor::cat(&[&x, &mixed], 0).await.is_err());
+        assert!(shape::cat(&[&x, &mixed], 0).await.is_err());
         assert!(x.view(x.layout().clone(), x.start_offset()).is_err());
         let matrix = Tensor::from_slice(&[2u32, 0, 2, 0, 2, 0], &[3, 2])?;
         for y in [

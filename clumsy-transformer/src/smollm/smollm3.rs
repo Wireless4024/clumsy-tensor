@@ -67,6 +67,7 @@ use clumsy_nn::{
     KvSequence,
     PagedBatch,
 };
+use clumsy_tensor::operation::shape;
 use serde::{
     Deserialize,
     Serialize,
@@ -1286,7 +1287,7 @@ impl Rotary {
         let second = input.narrow(axis, half, half)?;
         let left = first.mul(&self.cos).await?.sub(&second.mul(&self.sin).await?).await?;
         let right = second.mul(&self.cos).await?.add(&first.mul(&self.sin).await?).await?;
-        Tensor::cat(&[&left, &right], axis).await
+        shape::cat(&[&left, &right], axis).await
     }
 }
 

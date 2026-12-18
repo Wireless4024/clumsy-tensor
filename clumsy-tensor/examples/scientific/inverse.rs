@@ -1,5 +1,6 @@
 //! Fixed-observation inverse dynamics with live constrained parameters and initial states.
 use super::*;
+use clumsy_tensor::operation::shape;
 #[path = "decimal_inverse.rs"]
 mod decimal_verification;
 #[path = "inverse_verify.rs"]
@@ -296,7 +297,7 @@ async fn matrix(p: &[Tensor], initial: &Tensor) -> Result<Tensor> {
         let negative = damping.neg().await?.reshape(&[1])?;
         let rotation = p[1].reshape(&[1])?;
         let clockwise = rotation.neg().await?;
-        return Tensor::cat(&[&negative, &clockwise, &rotation, &negative], 0)
+        return shape::cat(&[&negative, &clockwise, &rotation, &negative], 0)
             .await?
             .reshape(&[2, 2]);
     }
@@ -305,7 +306,7 @@ async fn matrix(p: &[Tensor], initial: &Tensor) -> Result<Tensor> {
     let negative = damping.mul_scalar(-1.).await?.reshape(&[1])?;
     let rotation = p[1].reshape(&[1])?;
     let clockwise = rotation.mul_scalar(-1.).await?;
-    Tensor::cat(&[&negative, &clockwise, &rotation, &negative], 0)
+    shape::cat(&[&negative, &clockwise, &rotation, &negative], 0)
         .await?
         .reshape(&[2, 2])
 }

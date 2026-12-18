@@ -2,6 +2,7 @@
 use super::coefficients::Field;
 use super::ode::Cost;
 use super::*;
+use clumsy_tensor::operation::shape;
 #[path = "rollout.rs"]
 mod rollout;
 pub async fn verify_rollouts(ctx: &Execution) -> Result<Value> {
@@ -550,10 +551,10 @@ pub async fn verify(ctx: &Execution, engine: CoefficientEngine) -> Result<Value>
                 error = error.max((a - b).abs());
             }
         }
-        let duplicated = Tensor::cat(&[&initial, &initial], 0).await?;
+        let duplicated = shape::cat(&[&initial, &initial], 0).await?;
         let mut repeated_targets = Vec::new();
         for t in &targets {
-            repeated_targets.push(Tensor::cat(&[t, t], 0).await?);
+            repeated_targets.push(shape::cat(&[t, t], 0).await?);
         }
         let base = objective(&p, &initial, &targets, 0.05, 4, reg, &mut Cost::for_engine(engine)).await?;
         let doubled = objective(

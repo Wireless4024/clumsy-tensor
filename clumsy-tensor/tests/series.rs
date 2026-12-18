@@ -7,6 +7,7 @@ use clumsy_tensor::autograd::{
     hvp,
     vjp,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     Device,
@@ -45,7 +46,12 @@ async fn check(value: &Tensor, dims: &[usize], expected: &[f64]) -> Result<()> {
     Ok(())
 }
 async fn later(value: &Tensor, inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
-    vjp(&[(value, &value.ones_like().await?)], inputs, ConstantOutputs::Allow).await
+    vjp(
+        &[(value, &creation::ones_like(value).await?)],
+        inputs,
+        ConstantOutputs::Allow,
+    )
+    .await
 }
 
 #[clumsy_compute_macros::test]

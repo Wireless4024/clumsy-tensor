@@ -289,7 +289,6 @@ pub use rng::{
 #[cfg(feature = "hip")]
 pub use storage::HipAllocation;
 pub use tensor::{
-    ConstantElement,
     Pending,
     Tensor,
     TensorError,

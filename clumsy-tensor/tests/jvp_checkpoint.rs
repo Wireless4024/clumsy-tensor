@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::creation;
 #[path = "common/unsupported.rs"]
 mod unsupported;
 use clumsy_tensor::autograd::{
@@ -63,7 +64,7 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
     for &dtype in dtypes {
         let x = make(dtype, device, &[2.], &[]).await?.with_grad()?;
         let a = x.sqr().await?;
-        let one = x.ones_like().await?;
+        let one = creation::ones_like(&x).await?;
         let [nonleaf] = region(&[a], [spec(dtype, device, &[])?], async |[a]: &[Tensor; 1]| {
             Ok([a.sqr().await?])
         })
@@ -123,7 +124,7 @@ async fn modes(y: &Tensor, inputs: &[&Tensor], directions: &[&Tensor], want: &[f
 async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
     for &dtype in dtypes {
         let x = make(dtype, device, &[2.], &[]).await?.with_grad()?;
-        let one = x.ones_like().await?;
+        let one = creation::ones_like(&x).await?;
         let [y] = region(
             std::array::from_ref(&x),
             [spec(dtype, device, &[])?],
@@ -311,7 +312,7 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
             async |[x]: &[Tensor; 1]| Ok([x.sqr().await?]),
         )
         .await?;
-        let t = modes(&y, &[&empty], &[&empty.ones_like().await?], &[]).await?;
+        let t = modes(&y, &[&empty], &[&creation::ones_like(&empty).await?], &[]).await?;
         assert!(t.requires_grad());
         assert_eq!(grad_graph(&y.sum(.., false).await?, &[&empty]).await?[0].numel(), 0);
         let scalar = make(dtype, device, &[2.], &[]).await?.with_grad()?;
@@ -348,7 +349,7 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
         })
         .await?;
         assert!(!discrete.requires_grad());
-        modes(&y, &[&x], &[&x.ones_like().await?], &[4., 6.]).await?;
+        modes(&y, &[&x], &[&creation::ones_like(&x).await?], &[4., 6.]).await?;
     }
     Ok(())
 }
@@ -389,7 +390,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             .await?
             .with_grad()?;
         let dx = x.sqr().await?;
-        let dw = w.ones_like().await?.with_grad()?;
+        let dw = creation::ones_like(&w).await?.with_grad()?;
         let ordinary = spatial_model(&x, &w).await?;
         let [checkpoint] = region(
             &[x.clone(), w.clone()],
@@ -429,7 +430,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             let b = w.detach().to_device(&Device::Cpu).await?.with_grad()?;
             let cpu = spatial_model(&a, &b).await?;
             let da = a.sqr().await?;
-            let db = b.ones_like().await?;
+            let db = creation::ones_like(&b).await?;
             let selected = [&a, &b];
             let directions_cpu = [&da, &db];
             close(&checkpoint, &cpu).await?;

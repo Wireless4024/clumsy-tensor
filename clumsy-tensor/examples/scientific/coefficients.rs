@@ -6,6 +6,7 @@ use clumsy_tensor::autograd::{
     TaylorSeries,
     hvp,
 };
+use clumsy_tensor::operation::creation;
 
 #[derive(Clone, Copy)]
 pub(super) enum Field<'a> {
@@ -104,7 +105,7 @@ impl<'a> PreparedField<'a> {
         let mut inputs = None;
         let mut hidden = None;
         let mut activation = TanhSeries::new(order - 1)?;
-        let time_series = TaylorSeries::new(vec![time.clone(), time.ones_like().await?])?;
+        let time_series = TaylorSeries::new(vec![time.clone(), creation::ones_like(time).await?])?;
         let time_column = if matches!(field, Field::Neural(_)) {
             ensure!(state.numel().is_multiple_of(2), "neural coefficient field");
             Some(time_series.broadcast_as(&[state.numel() / 2, 1])?)
@@ -281,7 +282,7 @@ pub async fn verify(ctx: &Execution) -> Result<Value> {
         let second_order = if order == 4 {
             let mut direction = Vec::new();
             for v in &leaves {
-                direction.push(v.ones_like().await?.mul_scalar(0.03).await?);
+                direction.push(creation::ones_like(v).await?.mul_scalar(0.03).await?);
             }
             let dr = direction.iter().collect::<Vec<_>>();
             let second = hvp(&direct, &refs, &dr).await?;

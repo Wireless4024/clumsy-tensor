@@ -6,6 +6,7 @@ use clumsy_tensor::autograd::{
     hvp_many,
     jvp,
 };
+use clumsy_tensor::operation::creation;
 
 // Ordinary f64 product/chain rules. No Tensor, TaylorSeries or AD-engine calls
 // enter the reference arithmetic. Full tiny Hessians provide componentwise H v.
@@ -478,7 +479,7 @@ async fn neural(ctx: &Execution) -> Result<Vec<Value>> {
             let mut direction = Vec::new();
             for (i, x) in base.iter().enumerate() {
                 direction.push(if i == index {
-                    x.ones_like().await?
+                    creation::ones_like(x).await?
                 } else {
                     zeros(x).await?
                 });

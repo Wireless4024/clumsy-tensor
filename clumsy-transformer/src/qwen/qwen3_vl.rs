@@ -18,6 +18,7 @@
 // Changes: Rust NN composition, resident component loading and explicit pre-norm
 // output; fresh text/image sequences with explicit DeepStack feature handoffs,
 // without generation or persistent decoder state.
+use clumsy_tensor::operation::shape;
 pub mod vision;
 
 pub(crate) const DISCOVERY: crate::catalog::TaskFamily = crate::catalog::TaskFamily {
@@ -804,7 +805,7 @@ async fn replace_rows(input: &Tensor, range: &Range<usize>, rows: &Tensor) -> Re
     if range.end < count {
         parts.push(input.narrow(0, range.end, count - range.end)?);
     }
-    Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0).await
+    shape::cat(&parts.iter().collect::<Vec<_>>(), 0).await
 }
 
 fn visual_positions(count: usize, image_ranges: &[Range<usize>], features: &[VisualFeatures]) -> Result<Vec<[u32; 3]>> {
@@ -1020,7 +1021,7 @@ impl Rotary {
             .add(&right.neg().await?.mul(&self.sin).await?)
             .await?;
         let second = right.mul(&self.cos).await?.add(&left.mul(&self.sin).await?).await?;
-        Tensor::cat(&[&first, &second], 2).await
+        shape::cat(&[&first, &second], 2).await
     }
 }
 

@@ -5,6 +5,7 @@ use clumsy_tensor::autograd::{
     hvp_graph,
     vjp,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::normalization::{
     layer_norm,
     rms_norm,
@@ -527,7 +528,7 @@ async fn shapes_and_isolation(device: &Device, dtype: DType) -> Result<()> {
             }
             let mut ones = Vec::with_capacity(first.len());
             for value in &first {
-                ones.push(value.ones_like().await?);
+                ones.push(creation::ones_like(value).await?);
             }
             let roots = first.iter().zip(&ones).collect::<Vec<_>>();
             for value in vjp(&roots, &inputs, ConstantOutputs::Allow).await? {
@@ -544,7 +545,7 @@ async fn shapes_and_isolation(device: &Device, dtype: DType) -> Result<()> {
     close(&values(first.get(&w)?.unwrap()).await?, &[0.], tol);
     close(&values(first.get(&b)?.unwrap()).await?, &[-0.5], tol);
     let dg = vjp(
-        &[(first.get(&b)?.unwrap(), &b.ones_like().await?)],
+        &[(first.get(&b)?.unwrap(), &creation::ones_like(&b).await?)],
         &[&g],
         ConstantOutputs::Allow,
     )
@@ -583,7 +584,7 @@ async fn shapes_and_isolation(device: &Device, dtype: DType) -> Result<()> {
         .await?;
     close(&values(first.get(&b)?.unwrap()).await?, &[0.5, 2.25, 2.], tol);
     let next = vjp(
-        &[(first.get(&b)?.unwrap(), &b.ones_like().await?)],
+        &[(first.get(&b)?.unwrap(), &creation::ones_like(&b).await?)],
         &[&seed],
         ConstantOutputs::Allow,
     )

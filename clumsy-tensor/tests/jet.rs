@@ -5,6 +5,7 @@ use clumsy_tensor::autograd::{
     jet_graph,
     vjp,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     Device,
@@ -61,7 +62,7 @@ async fn request(
     }
 }
 async fn later(value: &Tensor, inputs: &[&Tensor]) -> Result<Vec<Tensor>> {
-    vjp(&[(value, &value.ones_like().await?)], inputs, ALLOW).await
+    vjp(&[(value, &creation::ones_like(value).await?)], inputs, ALLOW).await
 }
 async fn polynomial(dtype: DType, device: &Device, all_orders: bool) -> Result<()> {
     let x = make(dtype, device, &[2.], &[]).await?.with_grad()?;

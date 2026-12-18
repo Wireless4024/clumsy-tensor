@@ -1,6 +1,7 @@
 //! A custom MLP boundary and first-order VJP, built only from public Tensor APIs.
 //! No fused kernel, alternate graph walker or optimizer. Checkpointing reuses this VJP.
 use anyhow::ensure;
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::operation::{
     BackwardContext,
@@ -184,7 +185,7 @@ impl Vjp<5, 1> for MlpBackward {
             let ratio = e
                 .add(&e)
                 .await?
-                .div(&e.ones_like().await?.add(&e.sqr().await?).await?)
+                .div(&creation::ones_like(&e).await?.add(&e.sqr().await?).await?)
                 .await?;
             let dz = dh.mul(&ratio.sqr().await?).await?;
             if needed[0] {

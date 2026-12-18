@@ -193,10 +193,15 @@ let losses = cross_entropy(&logits, &targets, -1, Reduction::None).await?;
 `sum`, `mean`, `min`, and `max` take `(dims, keepdim)`. Pass `false` to remove
 selected axes or `true` to retain them with extent one. `argmin` and `argmax`
 always retain their selected axis. Softmax,
-cumulative sum, sorting, indexing, `narrow`, `cat`, `stack`, `split`, `chunk`,
+cumulative sum, sorting, indexing, `narrow`, the `operation::shape` functions
+`cat`, `stack`, `split` and `chunk`,
 `permute`, `transpose`, `unsqueeze`, `squeeze`, `flatten` and `movedim` also
 accept axis selectors. Non-last row operations reuse the row kernels and restore
 axis order; their outputs may be strided.
+
+For [construction and shape operations](../docs/src/tensors/composition.md),
+use `operation::creation::full(0f32, &dims, &device)` for dense zeros and
+`operation::creation::full_like(&x, 0.)` for a broadcast scalar.
 
 Shape extents are separate from axis selections. `reshape` and the
 [`operation::reduction` functions](../docs/src/tensors/operations.md#reductions-and-row-access)

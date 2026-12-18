@@ -22,6 +22,7 @@ use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
 };
+use clumsy_tensor::operation::shape;
 use std::rc::Rc;
 
 /// The tensors of the one-step head under its `mtp.` scope: the projection of
@@ -268,7 +269,7 @@ impl<M: Module> Model<M> {
                     .await?
                     .to_device(&self.device)
                     .await?;
-                let input = Tensor::cat(&[&rows[0], &embedded], 1).await?;
+                let input = shape::cat(&[&rows[0], &embedded], 1).await?;
                 let predicted = head.norm.forward_single(&head.fc.forward_single(&input).await?).await?;
                 extreme_index(&self.lm_head.forward_single(&predicted).await?, 1, Extremum::Max, true)?.reshape(&[1])?
             }

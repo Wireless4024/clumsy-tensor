@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::shape;
 #[path = "common/unsupported.rs"]
 mod unsupported;
 use clumsy_tensor::autograd::{
@@ -75,7 +76,7 @@ async fn rectangular(dtype: DType, device: &Device) -> Result<()> {
     let x = strided(dtype, device, &[2., 3.]).await?.with_grad()?;
     let a = x.narrow(0, 0, 1)?.contiguous().await?.reshape(&[])?;
     let b = x.narrow(0, 1, 1)?.contiguous().await?.reshape(&[])?;
-    let y = Tensor::cat(
+    let y = shape::cat(
         &[
             &a.sqr().await?.add(&b).await?.reshape(&[1])?,
             &a.mul(&b).await?.reshape(&[1])?,

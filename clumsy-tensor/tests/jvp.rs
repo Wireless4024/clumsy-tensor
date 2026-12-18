@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 #[path = "common/unsupported.rs"]
 mod unsupported;
@@ -203,7 +204,7 @@ async fn history_case(dtype: DType, device: &Device) -> Result<()> {
     let y = x.cube().await?;
     let tangent = jvp_graph(&[&y], &[&x], &[&v], REJECT).await?.remove(0);
     close(&values(&tangent).await?, &[0.84375, 0., 0.], 0.);
-    let next = vjp(&[(&tangent, &tangent.ones_like().await?)], &[&x, &v], REJECT).await?;
+    let next = vjp(&[(&tangent, &creation::ones_like(&tangent).await?)], &[&x, &v], REJECT).await?;
     close(&values(&next[0]).await?, &[-2.25, 0., 0.], 0.);
     close(&values(&next[1]).await?, &[1.6875, 0., 12.], 0.);
     let dependent = x.sqr().await?;
@@ -212,7 +213,7 @@ async fn history_case(dtype: DType, device: &Device) -> Result<()> {
     let total = grad(&product.sum(.., false).await?, &[&x]).await?;
     close(&values(&total[0]).await?, &[-5.0625, 0., 96.], 0.);
     let x = make(dtype, device, &[2.], &[]).await?.with_grad()?;
-    let one = x.ones_like().await?;
+    let one = creation::ones_like(&x).await?;
     let mut output = x.sqr().await?.sqr().await?;
     for expected in [32., 48., 48., 24., 0., 0.] {
         output = jvp_graph(&[&output], &[&x], &[&one], ALLOW).await?.remove(0);
@@ -312,7 +313,7 @@ async fn shapes_case(dtype: DType, device: &Device) -> Result<()> {
     let zero = make(dtype, device, &[0.], &[]).await?.with_grad()?;
     assert!(values(&jvp(&[&bad_log], &[&bad], &[&zero], REJECT).await?[0]).await?[0].is_nan());
     let empty = make(dtype, device, &[], &[0, 3]).await?.with_grad()?;
-    let direction = empty.ones_like().await?;
+    let direction = creation::ones_like(&empty).await?;
     let y = empty.sqr().await?;
     let result = jvp_graph(&[&y, &y.sum(.., false).await?], &[&empty], &[&direction], REJECT).await?;
     assert_eq!(result[0].numel(), 0);
@@ -320,8 +321,8 @@ async fn shapes_case(dtype: DType, device: &Device) -> Result<()> {
     let left = make(dtype, device, &[], &[2, 0]).await?.with_grad()?;
     let right = make(dtype, device, &[], &[0, 3]).await?.with_grad()?;
     let output = left.matmul(&right, None).await?;
-    let a = left.ones_like().await?;
-    let b = right.ones_like().await?;
+    let a = creation::ones_like(&left).await?;
+    let b = creation::ones_like(&right).await?;
     close(
         &values(&jvp(&[&output], &[&left, &right], &[&a, &b], REJECT).await?[0]).await?,
         &[0.; 6],
@@ -361,7 +362,7 @@ async fn unary_case(dtype: DType, device: &Device) -> Result<()> {
         close(&values(&direct).await?, &values(&reverse).await?, tolerance(dtype));
         let graph = jvp_graph(&[&output], &[&x], &[&v], REJECT).await?.remove(0);
         let dependence = grad(&graph.sum(.., false).await?, &[&v]).await?.remove(0);
-        let expected = vjp(&[(&output, &output.ones_like().await?)], &[&x], REJECT)
+        let expected = vjp(&[(&output, &creation::ones_like(&output).await?)], &[&x], REJECT)
             .await?
             .remove(0);
         close(&values(&dependence).await?, &values(&expected).await?, tolerance(dtype));
@@ -407,7 +408,7 @@ async fn cpu_shared_unary_recipes() -> Result<()> {
 #[clumsy_compute_macros::test]
 async fn validation_and_failure_restore_recording() -> Result<()> {
     let x = make(DType::F64, &Device::Cpu, &[2.], &[]).await?.with_grad()?;
-    let v = x.ones_like().await?;
+    let v = creation::ones_like(&x).await?;
     let y = x.sqr().await?;
     // A value selected as its own input is an independent variable: its tangent is the direction.
     assert_eq!(values(&jvp(&[&y], &[&y], &[&v], REJECT).await?[0]).await?, [1.]);

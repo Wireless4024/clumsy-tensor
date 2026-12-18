@@ -9,6 +9,7 @@ use clumsy_nn::{
     Device,
     SourceArchive,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_transformer::{
     U24,
     image::RgbImage,
@@ -282,7 +283,7 @@ async fn still_image_conditioner_adapters() -> Result<()> {
             assert!(!actual.requires_grad());
             assert_eq!(actual.to_le_bytes().await?, trained);
         }
-        b.mutable().set(&b.tensor().zeros_like().await?).await?;
+        b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
         ensure!(
             forward(&vision, &text).await?.to_le_bytes().await? == baseline,
             "{scope}: reset did not restore base"

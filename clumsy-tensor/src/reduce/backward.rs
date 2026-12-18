@@ -1,6 +1,7 @@
 //! Operation-owned row VJPs over the existing dense reference adjoints.
 //! Statistics are two scalars per row, not a full normalized copy.
 use super::*;
+use crate::operation::creation;
 use crate::operation::{
     Contribution,
     GradientSink,
@@ -150,7 +151,7 @@ async fn extreme_parts(input: &Tensor, output: &Tensor) -> Result<(Tensor, Tenso
     // Empty reductions are an extension with zero derivatives; nonempty NaN
     // buckets retain the reference's zero count and nonfinite arithmetic.
     let count = if input.numel() == 0 {
-        count.ones_like().await?
+        creation::ones_like(&count).await?
     } else {
         count
     };
@@ -341,12 +342,12 @@ async fn normalise_backward(
     if input.numel() == 0 {
         return Ok((
             if input_needed {
-                Some(input.zeros_like().await?)
+                Some(creation::full_like(input, 0.).await?)
             } else {
                 None
             },
             if weight_needed {
-                Some(weight.zeros_like().await?)
+                Some(creation::full_like(weight, 0.).await?)
             } else {
                 None
             },

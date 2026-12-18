@@ -10,6 +10,7 @@ use clumsy_tensor::autograd::{
     self,
     ConstantOutputs,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     Device,
@@ -150,7 +151,7 @@ async fn cpu() -> Result<()> {
 #[clumsy_compute_macros::test]
 async fn primitive_approx_sqrt_remains_rejected() -> Result<()> {
     let x = Tensor::from_slice_on(&[4f64], &[], &Device::Cpu).await?.with_grad()?;
-    let one = x.ones_like().await?;
+    let one = creation::ones_like(&x).await?;
     let output = x.apply(Sqrt(Policy::Approx)).await?;
     assert!(autograd::taylor(&[&output], &[&x], &[&[&one]], REJECT).await.is_err());
     Ok(())

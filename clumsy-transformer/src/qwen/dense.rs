@@ -35,6 +35,7 @@ use clumsy_nn::{
     VarBuilder,
     linear_b,
 };
+use clumsy_tensor::operation::shape;
 
 /// Full-causal dense Qwen arithmetic; wrappers validate checkpoint-specific
 /// metadata. The norms and the rotary refuse an epsilon, base or head width
@@ -475,8 +476,8 @@ impl Rotary {
     pub async fn paired(stack: &Transformer, start: usize, count: usize, device: &Device) -> Result<Self> {
         let Self { cos, sin, .. } = Self::new(&stack.frequencies.inverse, start, count, device).await?;
         Ok(Self {
-            cos: Tensor::cat(&[&cos, &cos], 2).await?,
-            sin: Tensor::cat(&[&sin.neg().await?, &sin], 2).await?,
+            cos: shape::cat(&[&cos, &cos], 2).await?,
+            sin: shape::cat(&[&sin.neg().await?, &sin], 2).await?,
             paired: true,
         })
     }
@@ -492,7 +493,7 @@ impl Rotary {
     async fn apply(&self, input: &Tensor) -> Result<Tensor> {
         if self.paired {
             let half = self.cos.layout().dim(2) / 2;
-            let swapped = Tensor::cat(&[&input.narrow(2, half, half)?, &input.narrow(2, 0, half)?], 2).await?;
+            let swapped = shape::cat(&[&input.narrow(2, half, half)?, &input.narrow(2, 0, half)?], 2).await?;
             return input.mul(&self.cos).await?.add(&swapped.mul(&self.sin).await?).await;
         }
         let half = self.cos.layout().dim(2);
@@ -504,7 +505,7 @@ impl Rotary {
             .add(&right.neg().await?.mul(&self.sin).await?)
             .await?;
         let second = right.mul(&self.cos).await?.add(&left.mul(&self.sin).await?).await?;
-        Tensor::cat(&[&first, &second], 2).await
+        shape::cat(&[&first, &second], 2).await
     }
 }
 

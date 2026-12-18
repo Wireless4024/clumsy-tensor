@@ -27,6 +27,10 @@ use clumsy_kernels::{
     },
 };
 use clumsy_tensor::operation::spatial;
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use clumsy_tensor::{
     Conv1dConfig,
     Conv1dPadding,
@@ -72,7 +76,7 @@ pub(crate) async fn conv(
         return Ok(pair);
     }
     let rows = if let Some(past) = past {
-        Tensor::cat(&[&past.transpose(1, 2)?, input], 1).await?
+        shape::cat(&[&past.transpose(1, 2)?, input], 1).await?
     } else {
         let padding = if history == History::All {
             k
@@ -84,11 +88,11 @@ pub(crate) async fn conv(
         } else {
             let owner = input.device().to_owned();
             let zeros = if input.dtype() == DType::BF16 {
-                Tensor::zeros::<BF16>(&[1, padding, c], &owner).await?
+                creation::full(BF16::from_f32(0.), &[1, padding, c], &owner).await?
             } else {
-                Tensor::zeros::<f32>(&[1, padding, c], &owner).await?
+                creation::full(0f32, &[1, padding, c], &owner).await?
             };
-            Tensor::cat(&[&zeros, input], 1).await?
+            shape::cat(&[&zeros, input], 1).await?
         }
     }
     .transpose(1, 2)?;

@@ -46,6 +46,10 @@ use clumsy_nn::{
     linear_b,
     normalization,
 };
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -648,7 +652,7 @@ impl Transformer {
                 parts.push(pack_latents(reference.latents, c.in_channels).await?);
             }
             parts.push(packed);
-            Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0).await?
+            shape::cat(&parts.iter().collect::<Vec<_>>(), 0).await?
         };
         observe("packed_latents", &packed);
         let image = self.inputs.image.forward_single(&packed).await?;
@@ -669,7 +673,7 @@ impl Transformer {
             let text = self.inputs.text_out.forward_single(&text).await?;
             observe("txt_in.out_layer", &text);
             if layout.references.is_empty() {
-                Tensor::cat(&[&text, &image], 0).await?
+                shape::cat(&[&text, &image], 0).await?
             } else {
                 let mut parts = Vec::with_capacity(layout.references.len() * 2 + 2);
                 let (mut text_cursor, mut image_cursor) = (0, 0);
@@ -687,7 +691,7 @@ impl Transformer {
                     parts.push(text.narrow(0, text_cursor, suffix)?);
                 }
                 parts.push(image.narrow(0, image_cursor, image_rows)?);
-                Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0).await?
+                shape::cat(&parts.iter().collect::<Vec<_>>(), 0).await?
             }
         } else {
             image
@@ -718,8 +722,8 @@ impl Transformer {
             gate2: modulation.narrow(1, 3 * d, d)?.tanh().await?,
         };
         let norm = NonAffineNorm {
-            one: Tensor::ones::<BF16>(&[d], &self.device).await?,
-            zero: Tensor::zeros::<BF16>(&[d], &self.device).await?,
+            one: creation::full(BF16::from_f32(1.), &[d], &self.device).await?,
+            zero: creation::full(BF16::from_f32(0.), &[d], &self.device).await?,
             epsilon: c.eps,
         };
         let segments = if cached.is_some() {
@@ -827,7 +831,7 @@ async fn modulate(input: &Tensor, rows: &Tensor, prefix_rows: usize) -> Result<T
         .narrow(0, prefix_rows, input.layout().dim(0) - prefix_rows)?
         .mul(&rows.narrow(0, 0, 1)?)
         .await?;
-    Tensor::cat(&[&prefix, &target], 0).await
+    shape::cat(&[&prefix, &target], 0).await
 }
 struct Block {
     query: Linear,
@@ -975,8 +979,8 @@ impl Block {
         };
         let (k, v) = if let Some(prefix) = cached {
             (
-                Tensor::cat(&[&prefix.key, &k], 0).await?,
-                Tensor::cat(&[&prefix.value, &v], 0).await?,
+                shape::cat(&[&prefix.key, &k], 0).await?,
+                shape::cat(&[&prefix.value, &v], 0).await?,
             )
         } else {
             (k, v)
@@ -1006,7 +1010,7 @@ impl Block {
             target
         } else {
             attention.push(target);
-            Tensor::cat(&attention.iter().collect::<Vec<_>>(), 0).await?
+            shape::cat(&attention.iter().collect::<Vec<_>>(), 0).await?
         };
         observe("attn.attention", &attention);
         let attention = self.output.forward_single(&attention.reshape(&[n, c.width])?).await?;
@@ -1048,7 +1052,7 @@ async fn time_embedding(timestep: f32, device: &Device) -> Result<Tensor> {
     let angles = time
         .mul(&Tensor::from_slice_on(&frequencies, &[1, 128], device).await?)
         .await?;
-    Tensor::cat(&[&angles.cos().await?, &angles.sin().await?], 1).await
+    shape::cat(&[&angles.cos().await?, &angles.sin().await?], 1).await
 }
 struct Rotary {
     cos: Tensor,
@@ -1096,7 +1100,7 @@ impl Rotary {
         let imaginary = pairs.narrow(3, 1, 1)?.squeeze(3)?;
         let re = real.mul(&self.cos).await?.sub(&imaginary.mul(&self.sin).await?).await?;
         let im = real.mul(&self.sin).await?.add(&imaginary.mul(&self.cos).await?).await?;
-        Tensor::stack(&[&re, &im], 3)
+        shape::stack(&[&re, &im], 3)
             .await?
             .reshape(&shape)?
             .to_dtype(DType::BF16)

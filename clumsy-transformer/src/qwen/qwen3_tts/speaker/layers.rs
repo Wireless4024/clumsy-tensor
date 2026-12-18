@@ -25,6 +25,10 @@ use clumsy_nn::{
     Weight,
 };
 use clumsy_tensor::operation::spatial;
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 
 use super::Config;
 
@@ -52,7 +56,7 @@ pub(super) async fn reflect(input: &Tensor, axis: usize, padding: [usize; 2]) ->
     let edges = unsafe { input.index_select_unchecked(&indices, axis).await? };
     let before = edges.narrow(axis, 0, left)?;
     let after = edges.narrow(axis, left, right)?;
-    Tensor::cat(&[&before, input, &after], axis).await
+    shape::cat(&[&before, input, &after], axis).await
 }
 
 pub(super) struct Conv {
@@ -232,7 +236,7 @@ impl Res2Net {
             };
             parts.push(block.forward(&next, &format!("{name}.blocks.{index}"), observe).await?);
         }
-        let output = Tensor::cat(&parts.iter().collect::<Vec<_>>(), 1).await?;
+        let output = shape::cat(&parts.iter().collect::<Vec<_>>(), 1).await?;
         observe(name, &output);
         Ok(output)
     }
@@ -337,7 +341,7 @@ impl Pool {
     }
     pub(super) async fn forward(&self, input: &Tensor, observe: &mut impl FnMut(&str, &Tensor)) -> Result<Tensor> {
         let time = input.layout().dim(2);
-        let mask = Tensor::ones::<f32>(&[1, 1, time], &input.device().to_owned())
+        let mask = creation::full(1f32, &[1, 1, time], &input.device().to_owned())
             .await?
             .to_dtype(input.dtype())
             .await?;
@@ -349,7 +353,7 @@ impl Pool {
         observe("asp.global_std", &global_std);
         let mean = global_mean.unsqueeze(2)?.broadcast_as(&input.shape())?;
         let std = global_std.unsqueeze(2)?.broadcast_as(&input.shape())?;
-        let context = Tensor::cat(&[input, &mean, &std], 1).await?;
+        let context = shape::cat(&[input, &mean, &std], 1).await?;
         let hidden = self.tdnn.forward(&context, "asp.tdnn", observe).await?.tanh().await?;
         observe("asp.tanh", &hidden);
         let attention = self.conv.forward(&hidden, "asp.conv", observe).await?;
@@ -360,7 +364,7 @@ impl Pool {
         let (mean, std) = statistics(input, &attention).await?;
         observe("asp.mean", &mean);
         observe("asp.std", &std);
-        let output = Tensor::cat(&[&mean, &std], 1).await?.unsqueeze(2)?;
+        let output = shape::cat(&[&mean, &std], 1).await?.unsqueeze(2)?;
         observe("asp", &output);
         Ok(output)
     }

@@ -2,6 +2,10 @@
 use super::*;
 use clumsy_compute::DecimalElementary;
 use clumsy_tensor::autograd::TaylorSeries;
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 #[derive(Default)]
 pub(super) struct Cost {
     pub rhs: usize,
@@ -46,7 +50,7 @@ where
             tc.push(zeros(time).await?);
         }
         if k > 0 {
-            tc[0] = time.ones_like().await?;
+            tc[0] = creation::ones_like(time).await?;
         }
         let tr = tc.iter().collect::<Vec<_>>();
         let sr = a[1..].iter().collect::<Vec<_>>();
@@ -409,7 +413,7 @@ pub(super) fn matrix_reference(
 }
 pub(super) async fn neural_rhs(p: &[Tensor], time: &Tensor, z: &Tensor) -> Result<Tensor> {
     let n = z.numel() / 2;
-    let input = Tensor::cat(&[&time.broadcast_as(&[n, 1])?, z], 1).await?;
+    let input = shape::cat(&[&time.broadcast_as(&[n, 1])?, z], 1).await?;
     mlp(p, &input).await
 }
 pub(super) async fn initial_states(ctx: &Execution, n: usize, seed: u64) -> Result<Tensor> {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::operation::shape;
 use crate::{
     DType,
     Tensor,
@@ -118,9 +119,9 @@ async fn structural_views_keep_products_shape_references_and_offsets() -> Result
     let captured = capture::with_capture(async {
         capture::input("x", &x)?;
         let flat = x.flatten(0, 1)?;
-        let restored = flat.unflatten_like(0, &x, 0, 1)?;
+        let restored = shape::unflatten_like(&flat, 0, &x, 0, 1)?;
         let permuted = restored.permute([1, 0, 2])?;
-        let reshaped = flat.reshape_like(&x)?;
+        let reshaped = shape::reshape_like(&flat, &x)?;
         Ok([flat, restored, permuted, reshaped])
     })
     .await?;
@@ -157,7 +158,7 @@ async fn broadcast_like_carries_reference_axes_without_numerical_dependency() ->
     let bias = Tensor::from_slice(&[1f32; 4], &[4])?;
     let captured = capture::with_capture(async {
         capture::input("x", &x)?;
-        bias.broadcast_like(&x)
+        shape::broadcast_like(&bias, &x)
     })
     .await?;
     let trace = &captured.trace;

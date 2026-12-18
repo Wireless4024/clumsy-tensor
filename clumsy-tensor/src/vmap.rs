@@ -2,6 +2,10 @@
 //! BatchedTensor exposes a logical sample shape and keeps its physical value
 //! private. Every supported operation protects the mapped axis explicitly;
 //! numerical kernels and derivative recording remain owned by Tensor.
+use crate::operation::{
+    creation,
+    shape,
+};
 use crate::{
     DType,
     DeviceRef,
@@ -400,7 +404,7 @@ impl BatchedTensor {
     }
     pub async fn ones_like(&self) -> Result<Self> {
         self.check()?;
-        self.result(self.value.ones_like().await?)
+        self.result(creation::ones_like(&self.value).await?)
     }
     /// Reshape the logical sample. Pack only when the physical batch view is
     /// not contiguous; the existing copy and reshape rules preserve history.
@@ -480,7 +484,7 @@ impl BatchedTensor {
                 None => Ok(input.value.clone()),
             })
             .collect::<Result<Vec<_>>>()?;
-        let result = Tensor::cat(&values.iter().collect::<Vec<_>>(), dim + usize::from(batch.is_some())).await?;
+        let result = shape::cat(&values.iter().collect::<Vec<_>>(), dim + usize::from(batch.is_some())).await?;
         Self::new(result, batch.as_ref().map(|_| 0), batch)
     }
     pub async fn where_cond(&self, on_true: &Self, on_false: &Self) -> Result<Self> {

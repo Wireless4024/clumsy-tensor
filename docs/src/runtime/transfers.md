@@ -227,7 +227,7 @@ Without the permission the refusal stands and names the switch.
 These return one fresh tensor and take the last resort:
 
 - unary and binary operations, comparisons, `to_dtype`, `contiguous`/`copy`,
-  `cat`/`stack`, `gather_rows` and `zeros`/`ones`/`full`;
+  `shape::cat`/`shape::stack`, `shape::gather_rows` and `creation::full`;
 - `sum`/`mean`, `min`/`max`, `argmin`/`argmax`, `softmax`, `cumsum`, `argsort`
   and `sort_values`;
 - `where_cond`, `clamp`, `index_select`, `gather`, `scatter`, `scatter_add` and

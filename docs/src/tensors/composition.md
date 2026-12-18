@@ -1,6 +1,7 @@
 # Slicing and joining tensors
 
-`narrow`, `cat`, and `gather_rows` compose logical values without deriving gradient
+`Tensor::narrow`, `operation::shape::cat`, and `operation::shape::gather_rows`
+compose logical values without deriving gradient
 relationships from raw storage addresses. Their first-order backward paths use the
 ordinary producer, gradient store, and existing copy/indexing kernels on CPU, CUDA
 and HIP. They do not require a new numerical-kernel family.
@@ -23,7 +24,7 @@ before creating the view. An empty slice keeps a valid origin and has no payload
 work. Frozen encoded views can cross block boundaries where the consuming codec
 supports the resulting logical mapping.
 
-`Tensor::cat(&[&a, &b], axis)` packs dense values into independent, contiguous
+`shape::cat(&[&a, &b], axis)` packs dense values into independent, contiguous
 storage. Every input has the same rank and forward dtype; non-axis dimensions
 must agree. Inputs can have offsets or arbitrary readable strides. One input
 still produces an independent copy. BF16 inputs may mix BF16 and F32 gradient
@@ -37,23 +38,23 @@ It preserves value bits and needs one temporary as large as the output. Leading-
 joins, joins with only singleton outer dimensions, and a single nonempty input
 copy directly without that temporary. Empty outputs launch no copy kernels.
 
-`matrix.gather_rows(&indices)` packs rank-two rows in the requested order. Indices
+`shape::gather_rows(&matrix, &indices)` packs rank-two rows in the requested order. Indices
 are host metadata, checked before output allocation; the matrix payload is not
 downloaded. Repeated rows remain repeated output positions. The untracked forward
 keeps the existing data-copy implementation.
 
 ```rust
-use clumsy_tensor::{Result, Tensor};
+use clumsy_tensor::{Result, Tensor, operation::shape};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let x = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[3, 2])?;
     let tail = x.narrow(0, 1, 2)?;
     assert!(tail.shares_storage(&x));
-    let joined = Tensor::cat(&[&tail, &x.narrow(0, 0, 1)?], 0).await?;
+    let joined = shape::cat(&[&tail, &x.narrow(0, 0, 1)?], 0).await?;
     assert_eq!(joined.as_slice::<f32>()?, [3., 4., 5., 6., 1., 2.]);
     assert!(!joined.shares_storage(&x));
-    assert_eq!(x.gather_rows(&[2, 0, 2]).await?.as_slice::<f32>()?, [5., 6., 1., 2., 5., 6.]);
+    assert_eq!(shape::gather_rows(&x, &[2, 0, 2]).await?.as_slice::<f32>()?, [5., 6., 1., 2., 5., 6.]);
     Ok(())
 }
 ```
@@ -61,24 +62,27 @@ async fn run() -> Result<()> {
 ## Shape conveniences and constructors
 
 `shape()`, `rank()` and `dim(axis)` read the logical layout; `dim` accepts
-negative axes. `transpose(a, b)` and `t()` are `permute` with two axes swapped.
+negative axes. `transpose(a, b)` swaps two axes; `transpose(-2, -1)` swaps the
+last two and requires a rank of at least two.
 `unsqueeze(axis)` inserts a size-one axis (the axis may equal the rank, and `-1`
 appends), `squeeze(axis)` removes one, `squeeze_all` removes every size-one axis,
-and `flatten(start, end)` or `flatten_all` merge axes. Contiguous inputs take the
+and `flatten(start, end)` merges an inclusive range. `flatten(0, -1)` makes a
+vector, even from a scalar (length one). Contiguous inputs take the
 `reshape` path. Other layouts keep their strides as a view, record the ordinary
 reshape derivative rule, and are rejected inside capture; `flatten` of axes that
 are not adjacent in memory fails with `IncompatibleReshape`, so call
 `contiguous()` first.
 
-`Tensor::stack(&[&a, &b], axis)` unsqueezes each input and packs them with `cat`.
-`split(size, axis)` and `chunk(count, axis)` return `narrow` views; the last view
+`shape::stack(&[&a, &b], axis)` unsqueezes each input and packs them with `cat`.
+`shape::split(&x, size, axis)` and `shape::chunk(&x, count, axis)` return
+`narrow` views; the last view
 may be shorter, and an empty axis yields one empty view.
 
-`Tensor::zeros::<T>`, `ones::<T>`, `full(value, ..)`, `eye::<T>` and
-`arange(start, end, step, ..)` allocate dense values on an owner. `rand` and
-`randn` draw from the thread's default [`Rng`](../models/initialization.md),
-seeded from process entropy unless `Rng::seed_thread_default` is called;
-explicit generators remain the reproducible path for training code.
+In `operation::creation`, `full(0f32, &dims, &device)`, `eye::<T>` and
+`arange(start, end, step, &device)` allocate dense values. `full_like(&x, 0.)`
+and `ones_like(&x)` instead broadcast an independent scalar on `x`'s device.
+For random values, draw from an [`Rng`](../models/initialization.md) and use
+`into_tensor()` to freeze the result.
 
 ## Gradients and owners
 
@@ -96,13 +100,13 @@ signatures of operations used before or after the composition.
 With tracked inputs:
 
 ```rust
-use clumsy_tensor::{DType, Result, Tensor};
+use clumsy_tensor::{DType, Result, Tensor, operation::shape};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let x = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[3, 2])?
         .with_grad_dtype(DType::F64)?;
-    let y = x.gather_rows(&[2, 0, 2]).await?;
+    let y = shape::gather_rows(&x, &[2, 0, 2]).await?;
     let gradients = y.backward().await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f64>()?, [1., 1., 0., 0., 2., 2.]);
     Ok(())

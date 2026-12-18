@@ -14,6 +14,7 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_transformer::qwen::qwen3_tts::{
     ModelIdentity,
     PreparedSpeaker,
@@ -471,7 +472,7 @@ async fn fixed_clip_output_adapter_reload() -> Result<()> {
         )));
         let factors = clumsy_nn::LoraFactors::from_parameters(&config, &params).await?;
         clumsy_nn::peft::save(&dir.0, &config, &factors, None, None).await?;
-        b.mutable().set(&b.tensor().zeros_like().await?).await?;
+        b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
         assert_eq!(model.encode(&wave, SAMPLE_RATE).await?.to_le_bytes().await?, bare);
         let file = clumsy_nn::peft::AdapterFile::open(&dir.0).await?;
         let frozen = Encoder::load_with_adapter(&path, device.clone(), &file).await?;

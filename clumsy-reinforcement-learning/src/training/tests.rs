@@ -9,6 +9,7 @@ use clumsy_nn::{
     TensorMut,
     VarStore,
 };
+use clumsy_tensor::operation::creation;
 use std::{
     cell::Cell,
     rc::Rc,
@@ -144,7 +145,7 @@ impl TrainablePolicy for ToyPolicy {
         Ok(PolicyEvaluation {
             log_probability,
             values,
-            entropy: Tensor::full(
+            entropy: creation::full(
                 0.5f32 * (2.0 * std::f32::consts::PI * std::f32::consts::E).ln(),
                 &[rows],
                 &self.device,

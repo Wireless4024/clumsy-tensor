@@ -2,6 +2,10 @@ use clumsy_compute::{
     BigDecimal,
     BigInteger,
 };
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use clumsy_tensor::{
     Device,
     DynLayout,
@@ -201,7 +205,7 @@ macro_rules! width {
                     }
                     values(&gradient[0], &da).await?;
                     values(&gradient[1], &db).await?;
-                    let one = a.ones_like().await?;
+                    let one = creation::ones_like(&a).await?;
                     let tangent = autograd::jvp(&[&output], &[&a], &[&one], ConstantOutputs::Reject).await?;
                     let mut expected = Vec::new();
                     for _ in 0..2 {
@@ -244,9 +248,9 @@ macro_rules! width {
                 let y = input.narrow(0, 1, 1)?.reshape(&[1, 1])?;
                 let one = make(&[Decimal::ONE], &[1, 1], &device).await?;
                 let zero = make(&[Decimal::ZERO], &[1, 1], &device).await?;
-                let upper = Tensor::cat(&[&x, &one], 1).await?;
-                let lower = Tensor::cat(&[&zero, &y], 1).await?;
-                let matrix = Tensor::cat(&[&upper, &lower], 0).await?;
+                let upper = shape::cat(&[&x, &one], 1).await?;
+                let lower = shape::cat(&[&zero, &y], 1).await?;
+                let matrix = shape::cat(&[&upper, &lower], 0).await?;
                 let result = matrix.matmul(&matrix, None).await?.matmul(&matrix, None).await?;
                 let weights = make(&[1, 2, 0, 3].map(integer), &[2, 2], &device).await?;
                 let loss = result.mul(&weights).await?.sum(.., false).await?;

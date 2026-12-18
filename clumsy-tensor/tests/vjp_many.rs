@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::creation;
 #[path = "common/unsupported.rs"]
 mod unsupported;
 use clumsy_tensor::autograd::{
@@ -183,7 +184,7 @@ async fn hessians(dtype: DType, device: &Device) -> Result<()> {
     let dependent = x.sqr().await?;
     let zero = make(dtype, device, &[0.], &[]).await?.with_grad()?;
     let other_zero = make(dtype, device, &[0.], &[]).await?.with_grad()?;
-    let unused = x.ones_like().await?;
+    let unused = creation::ones_like(&x).await?;
     let loss = x
         .cube()
         .await?
@@ -257,7 +258,7 @@ async fn continuation(dtype: DType, device: &Device) -> Result<()> {
             check(&next[1], &[if lane == 0 { seed } else { 0. }]).await?;
         }
     }
-    let one = x.ones_like().await?;
+    let one = creation::ones_like(&x).await?;
     let two = make(dtype, device, &[2.], &[]).await?;
     let mut output = x.sqr().await?.sqr().await?;
     for expected in [32., 48., 48., 24., 0., 0.] {
@@ -300,11 +301,11 @@ async fn structures(dtype: DType, device: &Device) -> Result<()> {
             assert!(!row[0].requires_grad());
         }
         let empty = make(dtype, device, &[], &[0, 3]).await?.with_grad()?;
-        let d = empty.ones_like().await?.with_grad()?;
+        let d = creation::ones_like(&empty).await?.with_grad()?;
         let e = make(dtype, device, &[], &[0, 3]).await?;
         let y = empty.sqr().await?;
         let sum = y.sum(.., false).await?;
-        let unit = sum.ones_like().await?;
+        let unit = creation::ones_like(&sum).await?;
         let rows = batch(graph, &[&y, &sum], &[&empty], &[&[&d, &unit], &[&e, &unit]], REJECT).await?;
         for row in rows {
             assert_eq!(row[0].layout().dims().collect::<Vec<_>>(), [0, 3]);

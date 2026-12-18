@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::{
     self,
     BackwardContext,
@@ -198,7 +199,7 @@ async fn checkpoint(device: &Device) -> Result<()> {
 async fn preflight(device: &Device) -> Result<()> {
     let x = make(device, &[2.], &[]).await?.with_grad()?;
     let inactive = make(device, &[3.], &[]).await?.with_grad()?;
-    let direction = x.ones_like().await?;
+    let direction = creation::ones_like(&x).await?;
     let callbacks = Rc::new(Cell::new(0));
     let counted = operation::invoke(Count(callbacks.clone()), std::array::from_ref(&x)).await?;
     let replays = Rc::new(Cell::new(0));
@@ -291,7 +292,13 @@ async fn transfers(origin: &Device, target: &Device) -> Result<()> {
     assert_eq!(read(&gradient[0]).await?, [8., 10.]);
     let empty = make(origin, &[], &[0, 3]).await?.with_grad()?;
     let empty_target = empty.to_device(target).await?;
-    let rows = autograd::taylor(&[&empty_target], &[&empty], &[&[&empty.ones_like().await?]], REJECT).await?;
+    let rows = autograd::taylor(
+        &[&empty_target],
+        &[&empty],
+        &[&[&creation::ones_like(&empty).await?]],
+        REJECT,
+    )
+    .await?;
     assert_eq!(rows[1][0].numel(), 0);
     assert!(rows[1][0].device().same_device(&target.as_ref()));
     Ok(())
@@ -309,7 +316,7 @@ async fn inactive_outputs(device: &Device) -> Result<()> {
     let callbacks = Rc::new(Cell::new(0));
     let counted = operation::invoke(Count(callbacks.clone()), std::array::from_ref(&constant)).await?;
     let outputs = [counted.mul(&infinity).await?, inactive.mul(&infinity).await?];
-    let one = x.ones_like().await?;
+    let one = creation::ones_like(&x).await?;
     let coefficients = [&one, &one];
     for graph in [false, true] {
         let rows = if graph {

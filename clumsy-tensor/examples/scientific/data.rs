@@ -1,5 +1,6 @@
 //! Checked offline cylinder pack, complete-frame holdouts and a velocity-data PINN.
 use super::*;
+use clumsy_tensor::operation::shape;
 use sha2::{
     Digest,
     Sha256,
@@ -242,7 +243,7 @@ async fn objective(p: &[Tensor], batch: &Batch, norm: physics::Normalize) -> Res
     // One pressure anchor at (x,y)=(1,-2) per sampled time fixes only the spatial gauge.
     let t = batch.x.narrow(1, 0, 1)?;
     let zero = zeros(&t).await?;
-    let anchors = Tensor::cat(&[&t, &zero.add_scalar(1f64).await?, &zero.add_scalar(-2f64).await?], 1).await?;
+    let anchors = shape::cat(&[&t, &zero.add_scalar(1f64).await?, &zero.add_scalar(-2f64).await?], 1).await?;
     let gauge = physics::model(p, &anchors, norm)
         .await?
         .narrow(1, 2, 1)?

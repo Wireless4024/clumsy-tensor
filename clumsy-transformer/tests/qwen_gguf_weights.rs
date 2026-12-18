@@ -1,5 +1,6 @@
 #![cfg(feature = "ggml")]
 
+use clumsy_tensor::operation::creation;
 #[path = "support/metrics.rs"]
 mod metrics;
 #[path = "support/peft.rs"]
@@ -878,7 +879,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
     let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../target/qwen-peft-{}-{format:?}", std::process::id()));
     peft::save(&model, &directory, "tiny-qwen-text", peft::HfTextTower::CausalLm).await?;
-    b.mutable().set(&b.tensor().zeros_like().await?).await?;
+    b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
     ensure!(model.forward(&tokens, Logits::All).await?.to_le_bytes().await? == baseline);
     drop((model, opt));
     // The written directory names the decoder as the standalone HF text model does. A

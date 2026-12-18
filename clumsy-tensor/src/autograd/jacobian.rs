@@ -8,6 +8,7 @@ use super::{
     vjp_many,
     vjp_many_graph,
 };
+use crate::operation::shape;
 use crate::{
     DType,
     DynLayout,
@@ -183,7 +184,7 @@ async fn jacobian(
                 }
                 // Forward columns are packed as rows, then transposed once. Packing
                 // [m,1] along axis 1 would make cat issue m copies per input column.
-                let packed = Tensor::cat(&pieces[o][i].iter().collect::<Vec<_>>(), 0).await?;
+                let packed = shape::cat(&pieces[o][i].iter().collect::<Vec<_>>(), 0).await?;
                 let packed = if forward {
                     packed.permute(&[1, 0])?.contiguous().await?
                 } else {

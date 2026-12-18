@@ -1,4 +1,5 @@
 use super::*;
+use clumsy_tensor::operation::creation;
 use std::{
     collections::BTreeSet,
     path::PathBuf,
@@ -318,9 +319,9 @@ async fn structure(device: Device) -> Result<()> {
     let acquisitions = model.placement().stats()?.outer_acquisitions;
     for invalid in [
         input.to_dtype(DType::F32).await?,
-        Tensor::zeros::<BF16>(&[64, 0, 2], &device).await?,
-        Tensor::zeros::<BF16>(&[32, 3, 2], &device).await?,
-        Tensor::zeros::<BF16>(&[1, 64, 3, 2], &device).await?,
+        creation::full(BF16::from_f32(0.), &[64, 0, 2], &device).await?,
+        creation::full(BF16::from_f32(0.), &[32, 3, 2], &device).await?,
+        creation::full(BF16::from_f32(0.), &[1, 64, 3, 2], &device).await?,
     ] {
         assert!(model.decode(&invalid).await.is_err());
     }

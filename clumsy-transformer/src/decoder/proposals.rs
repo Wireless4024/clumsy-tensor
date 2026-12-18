@@ -9,6 +9,7 @@ use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
 };
+use clumsy_tensor::operation::shape;
 
 pub enum Proposals {
     Host(Vec<U24>),
@@ -59,7 +60,7 @@ impl DeviceProposals {
             let ids = match anchor {
                 Some(t) => {
                     let first = Tensor::from_slice_on(&[t.get()], &[1], &device).await?;
-                    Tensor::cat(&[&first, &ids], 0).await?
+                    shape::cat(&[&first, &ids], 0).await?
                 }
                 None => ids,
             };
@@ -101,7 +102,7 @@ impl Proposals {
             Self::Device(d) => {
                 let n = d.ids.numel();
                 let rows = winners.reshape(&[n + 1])?;
-                let packed = Tensor::cat(&[&d.ids.to_device(&rows.device().to_owned()).await?, &rows], 0).await?;
+                let packed = shape::cat(&[&d.ids.to_device(&rows.device().to_owned()).await?, &rows], 0).await?;
                 let host = packed.to_device(&Device::Cpu).await?;
                 let values = host.as_slice::<u32>()?;
                 let (ids, choices) = values.split_at(n);

@@ -34,6 +34,7 @@ use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
 };
+use clumsy_tensor::operation::shape;
 use std::path::{
     Path,
     PathBuf,
@@ -156,7 +157,7 @@ impl Trainer {
         let execution = self.placement.prepare_execution(&self.device).await?;
         let markov = self.drafter.markov(&self.device).await?;
         let result = async {
-            let features = Tensor::cat(&sequence.taps.iter().collect::<Vec<_>>(), 1).await?;
+            let features = shape::cat(&sequence.taps.iter().collect::<Vec<_>>(), 1).await?;
             let context = self.drafter.context(&features).await?;
             let masks = vec![mask; block - 1];
             let (mut scores, mut labels) = (Vec::new(), Vec::new());
@@ -206,7 +207,7 @@ impl Trainer {
                 let first = sequence.embeddings.narrow(0, anchor, 1)?;
                 let mut rows = vec![&first];
                 rows.extend(masks.iter().copied());
-                let queries = Tensor::cat(&rows, 0).await?;
+                let queries = shape::cat(&rows, 0).await?;
                 let previous =
                     Tensor::from_slice_on(&sequence.tokens[anchor..anchor + block], &[block], &self.device).await?;
                 let rotary = self.drafter.rotary(anchor, block, &self.device).await?;
@@ -224,7 +225,7 @@ impl Trainer {
             if labels.iter().all(|&label| label == u32::MAX) {
                 return Ok(None);
             }
-            let scores = Tensor::cat(&scores.iter().collect::<Vec<_>>(), 0).await?;
+            let scores = shape::cat(&scores.iter().collect::<Vec<_>>(), 0).await?;
             let top = extreme_index(&scores, 1, Extremum::Max, true)?
                 .to_device(&Device::Cpu)
                 .await?;

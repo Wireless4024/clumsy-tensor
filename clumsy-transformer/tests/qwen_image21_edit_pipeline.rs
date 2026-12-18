@@ -10,6 +10,7 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_transformer::{
     U24,
     image::RgbImage,
@@ -291,7 +292,7 @@ async fn manual(
     .await?;
     let features = encoder.encode_images(&pixels).await?;
     assert_eq!(features.len(), reference.sizes().len());
-    let joined = Tensor::cat(
+    let joined = shape::cat(
         &features.iter().map(|image| image.hidden_states()).collect::<Vec<_>>(),
         0,
     )
@@ -299,7 +300,7 @@ async fn manual(
     compare(&joined, answers, "vision.main", label, strict).await?;
     drop(joined);
     for index in 0..features[0].deepstack().len() {
-        let joined = Tensor::cat(
+        let joined = shape::cat(
             &features
                 .iter()
                 .map(|image| &image.deepstack()[index])

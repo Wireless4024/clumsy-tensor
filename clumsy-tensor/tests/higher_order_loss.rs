@@ -5,6 +5,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -304,7 +305,12 @@ async fn seed_history(device: &Device, dtype: DType) -> Result<()> {
             .remove(0);
         close(&values(&ds).await?, &[dot(&expected.q, &direction)], tol);
         assert!(ds.requires_grad());
-        let cross = vjp(&[(&ds, &ds.ones_like().await?)], &[&x, &v], ConstantOutputs::Allow).await?;
+        let cross = vjp(
+            &[(&ds, &creation::ones_like(&ds).await?)],
+            &[&x, &v],
+            ConstantOutputs::Allow,
+        )
+        .await?;
         close(&values(&cross[0]).await?, &expected.hv, tol);
         close(&values(&cross[1]).await?, &expected.q, tol);
     }
@@ -602,12 +608,20 @@ async fn shapes_and_validation(device: &Device, dtype: DType) -> Result<()> {
         let mean = cross_entropy(&x, &target, -1, Reduction::Mean).await?;
         assert!(values(&mean).await?[0].is_nan());
         let first = grad_graph(&mean, &[&x]).await?.remove(0);
-        let second = vjp_graph(&[(&first, &first.ones_like().await?)], &[&x], ConstantOutputs::Allow)
-            .await?
-            .remove(0);
-        let third = vjp(&[(&second, &second.ones_like().await?)], &[&x], ConstantOutputs::Allow)
-            .await?
-            .remove(0);
+        let second = vjp_graph(
+            &[(&first, &creation::ones_like(&first).await?)],
+            &[&x],
+            ConstantOutputs::Allow,
+        )
+        .await?
+        .remove(0);
+        let third = vjp(
+            &[(&second, &creation::ones_like(&second).await?)],
+            &[&x],
+            ConstantOutputs::Allow,
+        )
+        .await?
+        .remove(0);
         for value in [first, second, third] {
             assert_eq!(value.dtype(), dtype);
             assert_eq!(value.layout().dims().collect::<Vec<_>>(), dims);
@@ -617,7 +631,7 @@ async fn shapes_and_validation(device: &Device, dtype: DType) -> Result<()> {
     let x = make(dtype, &[2., -1.], &[2, 1], device).await?.with_grad()?;
     let target = labels(Label::U16, &[0, 0], &[2], device).await?;
     let g = make(dtype, &[0.75, -1.25], &[2], device).await?.with_grad()?;
-    let v = x.ones_like().await?;
+    let v = creation::ones_like(&x).await?;
     let first = cross_entropy(&x, &target, -1, Reduction::None)
         .await?
         .backward_graph_with(&g)

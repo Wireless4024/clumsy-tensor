@@ -21,6 +21,7 @@ use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
 };
+use clumsy_tensor::operation::shape;
 mod history;
 pub(crate) mod inference;
 pub mod training;
@@ -507,7 +508,7 @@ impl MarkovHead {
 
     /// `base` holds F32 logits.
     async fn add_bias(&self, base: &Tensor, selected: &Tensor) -> Result<Tensor> {
-        let bias = selected.matmul(&self.projection.t()?, None).await?;
+        let bias = selected.matmul(&self.projection.transpose(-2, -1)?, None).await?;
         base.add(&bias.to_dtype(DType::F32).await?).await
     }
 
@@ -567,7 +568,7 @@ impl MarkovHead {
                 previous = unsafe { self.target_ids.index_select_unchecked(&draft, 0).await? };
                 proposals.push(previous.clone());
             }
-            Tensor::cat(&proposals.iter().collect::<Vec<_>>(), 0).await
+            shape::cat(&proposals.iter().collect::<Vec<_>>(), 0).await
         })
         .await
     }

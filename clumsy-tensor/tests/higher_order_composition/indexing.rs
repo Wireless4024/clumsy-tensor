@@ -1,5 +1,9 @@
 //! Public native indexing, validation and cross-family integration.
 use super::*;
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -267,14 +271,14 @@ pub(super) async fn admission(device: &Device, dtype: DType) -> Result<()> {
             assert!(x.index_select(&ids, 0).await.is_err());
             assert!(x.index_add(&ids, &x, 0).await.is_err());
             assert_eq!(
-                x.gather_rows(if n == 0 { &[] } else { &[1, 0, 1] }).await?.numel(),
+                shape::gather_rows(&x, if n == 0 { &[] } else { &[1, 0, 1] }).await?.numel(),
                 if n == 0 { 0 } else { 6 }
             );
-            assert_eq!(Tensor::cat(&[&x, &x], 0).await?.numel(), n * 4);
+            assert_eq!(shape::cat(&[&x, &x], 0).await?.numel(), n * 4);
             let tracked = x.with_grad()?;
             assert!(tracked.narrow(0, 0, n).is_err());
-            assert!(tracked.gather_rows(&[]).await.is_err());
-            assert!(Tensor::cat(&[&tracked, &tracked], 0).await.is_err());
+            assert!(shape::gather_rows(&tracked, &[]).await.is_err());
+            assert!(shape::cat(&[&tracked, &tracked], 0).await.is_err());
         }
     }
     {
@@ -283,8 +287,8 @@ pub(super) async fn admission(device: &Device, dtype: DType) -> Result<()> {
             let ids = Tensor::from_slice_on(&vec![0u32; n], &[n], device).await?;
             assert!(x.index_select(&ids, 0).await.is_err());
             assert!(x.index_add(&ids, &x, 0).await.is_err());
-            assert!(Tensor::cat(&[&x, &x], 0).await.is_err());
-            assert!(x.gather_rows(&[]).await.is_err());
+            assert!(shape::cat(&[&x, &x], 0).await.is_err());
+            assert!(shape::gather_rows(&x, &[]).await.is_err());
             assert!(x.narrow(0, 0, n)?.shares_storage(&x));
         }
     } else {
@@ -311,7 +315,7 @@ pub(super) async fn admission(device: &Device, dtype: DType) -> Result<()> {
                     .unwrap_err(),
             );
         }
-        for y in [x.narrow(0, 3, 0)?, x.gather_rows(&[]).await?] {
+        for y in [x.narrow(0, 3, 0)?, shape::gather_rows(&x, &[]).await?] {
             let seed = make(dtype, &[], &y.layout().dims().collect::<Vec<_>>(), device)
                 .await?
                 .with_grad_dtype(other)?;
@@ -349,7 +353,7 @@ pub(super) async fn training_loss(device: &Device, dtype: DType) -> Result<()> {
         .collect::<Vec<_>>();
     assert!(c.contains(&0.) && c.contains(&2.));
     close(
-        &values(&replay.apply(&normalized.ones_like().await?).await?).await?,
+        &values(&replay.apply(&creation::ones_like(&normalized).await?).await?).await?,
         &c,
         0.,
     );

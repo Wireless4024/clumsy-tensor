@@ -16,6 +16,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     Device,
@@ -153,7 +154,7 @@ fn close(actual: &[f64], expected: &[f64], tolerance: f64) {
 async fn admission(dtype: DType, device: &Device) -> Result<()> {
     let mut missing = Vec::new();
     let x = make(dtype, device, &[-2., 0., 2.], &[3]).await?.with_grad()?;
-    let direction = x.ones_like().await?;
+    let direction = creation::ones_like(&x).await?;
     for rule in RULES {
         let y = rule.apply(&x).await?;
         for (mode, result) in [
@@ -226,7 +227,7 @@ async fn history(dtype: DType, device: &Device) -> Result<()> {
     let seed = make(dtype, device, &[-3., f64::INFINITY, f64::INFINITY, 5., 1.], &[5])
         .await?
         .with_grad()?;
-    let one = x.ones_like().await?;
+    let one = creation::ones_like(&x).await?;
     let other = x.detach().with_grad()?;
     for rule in RULES {
         let y = rule.apply(&x).await?;
@@ -268,7 +269,7 @@ async fn history(dtype: DType, device: &Device) -> Result<()> {
     }
     let x = make(dtype, device, &[-2., 2.], &[2]).await?.with_grad()?;
     let square = x.sqr().await?;
-    let one = x.ones_like().await?;
+    let one = creation::ones_like(&x).await?;
     let zero = square.sub(&make(dtype, device, &[4.], &[]).await?).await?;
     for rule in RULES {
         for seed in [&square, &zero] {
@@ -319,7 +320,7 @@ async fn model(x: &Tensor) -> Result<Tensor> {
 }
 async fn composition(dtype: DType, device: &Device, checkpoint_modes: &[bool]) -> Result<()> {
     let x = make(dtype, device, &[-1.25, 1.25], &[2]).await?.with_grad()?;
-    let one = x.ones_like().await?;
+    let one = creation::ones_like(&x).await?;
     let expected = [[-28.125, 32.8125], [45., 52.5], [-36., 42.], [0., 0.], [0., 0.]];
     for &checkpoint in checkpoint_modes {
         let y = if checkpoint {

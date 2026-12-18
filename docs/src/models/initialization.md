@@ -2,12 +2,12 @@
 
 `clumsy-compute::rng` owns an indexed Philox4x32-10 generator and F32/F64
 distribution transforms. The data kernel family executes the same code on supported backends. `clumsy_tensor::Rng` owns construction sequence state; `clumsy_nn::Init`
-describes a seed-free weight recipe. Nothing uses a global RNG or cuRAND; the
-only implicit state is a per-thread default generator behind `Tensor::rand` and
-`Tensor::randn`, seeded from process entropy on first use. Call
-`Rng::seed_thread_default(seed)` for reproducible draws, or pass
-`Rng::thread_default()` to a builder to keep explicit and implicit draws in one
-sequence on that thread.
+describes a seed-free weight recipe. Use `Rng::new(seed)` for an independent
+sequence or `Rng::thread_default()` to share this thread's stream counter.
+The thread default starts from process entropy unless you call
+`Rng::seed_thread_default(seed)`. `uniform` and `normal` return writable values;
+for a read-only standard normal draw use
+`rng.normal(&dims, DType::F32, &device, 0., 1.).await?.into_tensor()`.
 
 ## Use
 

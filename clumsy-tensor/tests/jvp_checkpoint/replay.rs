@@ -1,6 +1,7 @@
 //! Shared replay, strict preflight, domains and request-local failure recovery.
 use super::*;
 use clumsy_tensor::TensorError;
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::{
     self as op,
     BackwardContext,
@@ -188,7 +189,7 @@ pub(super) async fn shared(device: &Device, dtypes: &[DType]) -> Result<()> {
 pub(super) async fn nested(device: &Device, dtype: DType) -> Result<()> {
     for mode in 0..3 {
         let x = make(dtype, device, &[2.], &[]).await?.with_grad()?;
-        let one = x.ones_like().await?;
+        let one = creation::ones_like(&x).await?;
         let outer = Rc::new(Cell::new(0));
         let inner = Rc::new(Cell::new(0));
         let a = outer.clone();
@@ -248,7 +249,7 @@ pub(super) async fn nested(device: &Device, dtype: DType) -> Result<()> {
 pub(super) async fn unsupported(device: &Device, dtype: DType) -> Result<()> {
     let x = make(dtype, device, &[2.], &[]).await?.with_grad()?;
     let z = x.detach().with_grad()?;
-    let one = x.ones_like().await?;
+    let one = creation::ones_like(&x).await?;
     let calls = Rc::new(Calls::default());
     let [good, _] = op::invoke(Pair::<0> { calls: calls.clone() }, std::array::from_ref(&z)).await?;
     let count = Rc::new(Cell::new(0));
@@ -352,7 +353,7 @@ pub(super) async fn unsupported(device: &Device, dtype: DType) -> Result<()> {
 
 pub(super) async fn failures(device: &Device, dtype: DType) -> Result<()> {
     let x = make(dtype, device, &[2., 3.], &[2]).await?.with_grad()?;
-    let one = x.ones_like().await?;
+    let one = creation::ones_like(&x).await?;
     let mode = Rc::new(Cell::new(0));
     let count = Rc::new(Cell::new(0));
     let m = mode.clone();
@@ -489,7 +490,7 @@ async fn matching_graph_domains_validate_actual_constant_output_seeds() -> Resul
     )
     .await?;
     for d in [
-        x.ones_like().await?.reshape(&[1])?,
+        creation::ones_like(&x).await?.reshape(&[1])?,
         make(DType::F64, &Device::Cpu, &[1.], &[]).await?,
     ] {
         assert!(jvp(&[&y], &[&x], &[&d], REJECT).await.is_err());

@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     BF16,
     DType,
@@ -503,7 +504,7 @@ async fn paged_gradients(device: &Device) -> Result<()> {
                     0.5,
                 )
                 .await?;
-            Tensor::cat(&[&first, &last], 0).await?
+            shape::cat(&[&first, &last], 0).await?
         } else {
             first
         };

@@ -13,6 +13,7 @@ use clumsy_compute::{
         USub,
     },
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     Device,
     DynLayout,
@@ -132,8 +133,7 @@ macro_rules! width {
                             compared += 1;
                         }
                     }
-                    let one = a
-                        .ones_like()
+                    let one = creation::ones_like(&a)
                         .await
                         .unwrap()
                         .contiguous()

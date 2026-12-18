@@ -6,6 +6,7 @@ pub use super::scientific_fields::{
     residual_loss,
 };
 use super::*;
+use clumsy_tensor::operation::shape;
 #[derive(Clone, Copy)]
 pub struct Normalize<T = f64> {
     pub center: [T; 3],
@@ -164,7 +165,7 @@ pub async fn verify(ctx: &Execution) -> Result<Value> {
         let t = column(q, 0)?;
         let x = column(q, 1)?;
         let y = column(q, 2)?;
-        Tensor::cat(
+        shape::cat(
             &[
                 &a.mul(&t).await?.mul(&x.sqr().await?).await?.add(&y).await?,
                 &a.mul(&t).await?.mul(&y.sqr().await?).await?.add(&x).await?,

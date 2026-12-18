@@ -13,13 +13,11 @@ use crate::{
     TensorElement,
 };
 use std::rc::Rc;
-mod construct;
 mod ops;
 pub(crate) mod reinterpret;
 mod shape;
 mod special_prefix;
 mod unary;
-pub use construct::ConstantElement;
 pub use ops::Pending;
 
 /// The typed cause behind most tensor failures, carried inside the crate's

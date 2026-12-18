@@ -49,9 +49,8 @@ fn entropy_seed() -> u64 {
 }
 
 /// A seed and a shared next-stream counter. Clones continue the same sequence;
-/// Rng::new(seed) starts an independent replay. The only implicit state is the
-/// per-thread default used by [`Tensor::rand`](crate::Tensor::rand) and
-/// [`Tensor::randn`](crate::Tensor::randn); see [`Self::thread_default`].
+/// [`Rng::new`] starts an independent replay. To share the stream for this
+/// thread, use [`Self::thread_default`].
 ///
 /// Each nonempty random allocation reserves one stream after validation and
 /// allocation. Empty tensors and zero-std normals consume none. Failed kernel
@@ -74,19 +73,18 @@ impl Rng {
     pub fn seed(&self) -> u64 {
         self.seed
     }
-    /// A handle to this thread's default generator, which [`Tensor::rand`](crate::Tensor::rand)
-    /// and [`Tensor::randn`](crate::Tensor::randn) use. The first use on a thread seeds
-    /// it from process entropy, so runs differ unless [`Self::seed_thread_default`] is
-    /// called first. The handle shares the default's stream counter, so passing it to a
-    /// builder keeps one sequence across explicit and implicit draws on this thread.
+    /// A handle to this thread's default generator. The first use on a thread
+    /// seeds it from process entropy unless [`Self::seed_thread_default`] is
+    /// called first. All handles share the stream counter until reseeding.
+    /// Freeze a draw with [`TensorMut::into_tensor`] for read-only use.
     ///
     /// ```
-    /// use clumsy_tensor::{DType, Device, Rng, Tensor};
+    /// use clumsy_tensor::{DType, Device, Rng};
     /// # clumsy_runtime::block_on(async {
     /// Rng::seed_thread_default(7);
-    /// let first = Tensor::randn(&[3], DType::F32, &Device::Cpu).await?;
+    /// let first = Rng::thread_default().normal(&[3], DType::F32, &Device::Cpu, 0., 1.).await?.into_tensor();
     /// Rng::seed_thread_default(7);
-    /// let again = Tensor::randn(&[3], DType::F32, &Device::Cpu).await?;
+    /// let again = Rng::thread_default().normal(&[3], DType::F32, &Device::Cpu, 0., 1.).await?.into_tensor();
     /// assert_eq!(first.as_slice::<f32>()?.to_vec(), again.as_slice::<f32>()?.to_vec());
     /// assert_eq!(Rng::thread_default().position(), 1);
     /// # Ok::<(), clumsy_tensor::Error>(())

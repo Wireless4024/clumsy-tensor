@@ -9,6 +9,7 @@ use clumsy_nn::{
     SourceArchive,
     TensorMut,
 };
+use clumsy_tensor::operation::creation;
 use serde::Deserialize;
 use std::{
     cell::Cell,
@@ -254,7 +255,7 @@ async fn contract(device: Device) -> Result<()> {
     last_pixel
         .set_region(
             &[0, 1, 3],
-            &Tensor::ones::<BF16>(&[64, 1, 1], &device)
+            &creation::full(BF16::from_f32(1.), &[64, 1, 1], &device)
                 .await?
                 .mul_scalar(BF16::from_f32(4.))
                 .await?,
@@ -271,8 +272,8 @@ async fn contract(device: Device) -> Result<()> {
         latents.transpose(1, 2)?,
         latents.to_dtype(DType::F32).await?,
         latents.with_grad()?,
-        Tensor::zeros::<BF16>(&[32, 2, 4], &device).await?,
-        Tensor::zeros::<BF16>(&[1, 64, 2, 4], &device).await?,
+        creation::full(BF16::from_f32(0.), &[32, 2, 4], &device).await?,
+        creation::full(BF16::from_f32(0.), &[1, 64, 2, 4], &device).await?,
     ] {
         assert!(cache.velocity(&invalid, 0.37).await.is_err());
     }

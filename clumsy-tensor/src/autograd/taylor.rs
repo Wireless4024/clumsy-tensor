@@ -14,6 +14,7 @@ use super::{
     sorted_nodes,
     validate_boundary,
 };
+use crate::operation::creation;
 use crate::{
     Result,
     Tensor,
@@ -340,7 +341,7 @@ pub async fn direction_coefficients(direction: &Tensor, order: usize) -> Result<
 }
 /// Untracked dense zeros with the shape, dtype and owner of `like`.
 async fn dense_zeros(like: &Tensor) -> Result<Tensor> {
-    like.zeros_like().await?.contiguous().await
+    creation::full_like(like, 0.).await?.contiguous().await
 }
 
 async fn with_mode(

@@ -159,7 +159,7 @@ async fn outputs() -> Result<[Tensor; 6]> {
         lhs.add(&rhs).await?,
         lhs.mul(&rhs).await?,
         lhs.map_binary(&rhs, &Quotient).await?,
-        lhs.t()?.add(&rhs.t()?).await?,
+        lhs.transpose(-2, -1)?.add(&rhs.transpose(-2, -1)?).await?,
         lhs.mul(&row).await?,
         even.mul(&odd).await?,
     ])

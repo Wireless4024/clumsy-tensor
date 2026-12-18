@@ -1,5 +1,6 @@
 //! External authoring surface: one shared producer, saved outputs and failures.
 use super::*;
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::{
     self as api,
     BackwardContext,
@@ -155,7 +156,7 @@ pub(super) async fn author_case(dtype: DType, device: &Device) -> Result<()> {
         &[(-0.5f64).exp(), 1., 0.5f64.exp()],
         tolerance(dtype),
     );
-    let next = jvp(&[&result[2]], &[&x], &[&x.ones_like().await?], REJECT).await?;
+    let next = jvp(&[&result[2]], &[&x], &[&creation::ones_like(&x).await?], REJECT).await?;
     close(&values(&next[0]).await?, &expected, tolerance(dtype));
     Ok(())
 }
@@ -180,7 +181,7 @@ async fn pair<const MODE: u8>(x: &Tensor) -> Result<(Tensor, Tensor)> {
 #[clumsy_compute_macros::test]
 async fn custom_tangents_validate_domains_and_graph_capability() -> Result<()> {
     let x = make(DType::F64, &Device::Cpu, &[0., 1.], &[2]).await?.with_grad()?;
-    let v = x.ones_like().await?;
+    let v = creation::ones_like(&x).await?;
     for y in [pair::<1>(&x).await?.0, pair::<2>(&x).await?.0, pair::<4>(&x).await?.0] {
         assert!(jvp(&[&y], &[&x], &[&v], REJECT).await.is_err());
         assert!(jvp_graph(&[&y.sqr().await?], &[&x], &[&v], REJECT).await.is_err());
@@ -232,7 +233,7 @@ impl TensorOperation<1, 1> for Legacy {
 #[clumsy_compute_macros::test]
 async fn existing_vjp_authors_need_no_jvp_implementation() -> Result<()> {
     let x = make(DType::F64, &Device::Cpu, &[2.], &[]).await?.with_grad()?;
-    let v = x.ones_like().await?;
+    let v = creation::ones_like(&x).await?;
     let y = api::invoke(Legacy, std::array::from_ref(&x)).await?;
     close(&values(&vjp(&[(&y, &v)], &[&x], REJECT).await?[0]).await?, &[1.], 0.);
     assert!(jvp(&[&y], &[&x], &[&v], REJECT).await.is_err());

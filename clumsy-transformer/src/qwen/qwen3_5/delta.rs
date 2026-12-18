@@ -26,6 +26,7 @@ use clumsy_nn::{
     Tensor,
     TensorMut,
 };
+use clumsy_tensor::operation::shape;
 
 async fn zeros(dims: &[usize], device: &Device) -> Result<Tensor> {
     Ok(TensorMut::full(0f32, dims, device).await?.into_tensor())
@@ -36,7 +37,7 @@ async fn pad(input: &Tensor, axis: usize, count: usize) -> Result<Tensor> {
     }
     let mut dims: Vec<_> = input.layout().dims().collect();
     dims[axis] = count;
-    Tensor::cat(&[input, &zeros(&dims, &input.device().to_owned()).await?], axis).await
+    shape::cat(&[input, &zeros(&dims, &input.device().to_owned()).await?], axis).await
 }
 async fn transpose_float(input: &Tensor) -> Result<Tensor> {
     let axes: &[usize] = if input.layout().rank() == 4 {
@@ -164,7 +165,7 @@ pub(super) async fn steps(
         states.push(next.clone());
         state = next;
     }
-    let output = Tensor::cat(&outputs.iter().collect::<Vec<_>>(), 1)
+    let output = shape::cat(&outputs.iter().collect::<Vec<_>>(), 1)
         .await?
         .to_dtype(dtype)
         .await?;
@@ -258,7 +259,7 @@ async fn chunk(
             )
             .await?;
     }
-    let output = Tensor::cat(&outputs.iter().collect::<Vec<_>>(), 2)
+    let output = shape::cat(&outputs.iter().collect::<Vec<_>>(), 2)
         .await?
         .narrow(2, 0, n)?;
     Ok((

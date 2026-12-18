@@ -18,6 +18,7 @@ use clumsy_kernels::{
         plan,
     },
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
@@ -70,7 +71,7 @@ async fn old(input: &Tensor, saved: &Tensor, seed: &Tensor) -> Result<Tensor> {
         let mask = input.eq(saved).await?.to_dtype(input.dtype()).await?;
         let count = reduction::sum_to_shape(&mask, &saved.layout().dims().collect::<Vec<_>>()).await?;
         let count = if input.numel() == 0 {
-            count.ones_like().await?
+            creation::ones_like(&count).await?
         } else {
             count
         };
@@ -235,7 +236,7 @@ async fn public(device: &Device) -> Result<()> {
                 } else {
                     x.min(0usize, true).await?
                 };
-                let seed = y.ones_like().await?;
+                let seed = creation::ones_like(&y).await?;
                 let expected = old(&x, &y, &seed).await?;
                 same(y.backward_with(&seed).await?.get(&x)?.unwrap(), &expected).await?;
             }
@@ -329,7 +330,7 @@ async fn history(device: &Device) -> Result<()> {
             assert!(recorded.requires_grad());
             same(&recorded, &old(&x, &y, &seed).await?).await?;
             let dseed = grad(&recorded.sum(.., false).await?, &[&seed]).await?.remove(0);
-            same(&dseed, &seed.ones_like().await?).await?;
+            same(&dseed, &creation::ones_like(&seed).await?).await?;
         }
         let direction_data: Vec<f32> = (0..rows * cols)
             .map(|i| match i % cols {

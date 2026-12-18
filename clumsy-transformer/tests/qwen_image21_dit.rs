@@ -15,6 +15,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use clumsy_transformer::{
     progress::LoadProgress,
     qwen::image2_1::dit::{
@@ -637,7 +641,7 @@ async fn check_structure(device: Device) -> Result<()> {
     exact(&base, &model.velocity(&latents, &text, 0.73).await?, "fresh repeat").await?;
 
     let packed = latents.reshape(&[64, 8])?;
-    let changed = Tensor::cat(
+    let changed = shape::cat(
         &[
             &packed.narrow(1, 0, 7)?,
             &packed.narrow(1, 7, 1)?.add_scalar(BF16::from_f32(4.)).await?,
@@ -669,7 +673,7 @@ async fn check_structure(device: Device) -> Result<()> {
         values(&full.narrow(0, 3, 8)?).await? != values(&changed_time.narrow(0, 3, 8)?).await?,
         "target must use actual timestep"
     );
-    let changed_text = Tensor::cat(
+    let changed_text = shape::cat(
         &[
             &text.narrow(0, 0, 2)?,
             &text.narrow(0, 2, 1)?.add_scalar(BF16::from_f32(3.)).await?,
@@ -694,18 +698,18 @@ async fn check_structure(device: Device) -> Result<()> {
         assert!(model.velocity(&latents, &text, timestep).await.is_err());
     }
     for invalid in [
-        Tensor::zeros::<BF16>(&[0, 64], &device).await?,
-        Tensor::zeros::<BF16>(&[8192, 64], &device).await?,
-        Tensor::zeros::<BF16>(&[3, 32], &device).await?,
+        creation::full(BF16::from_f32(0.), &[0, 64], &device).await?,
+        creation::full(BF16::from_f32(0.), &[8192, 64], &device).await?,
+        creation::full(BF16::from_f32(0.), &[3, 32], &device).await?,
         text.to_dtype(DType::F32).await?,
     ] {
         assert!(model.velocity(&latents, &invalid, 0.5).await.is_err());
     }
     for invalid in [
-        Tensor::zeros::<BF16>(&[64, 1, 4], &device).await?,
-        Tensor::zeros::<BF16>(&[32, 2, 4], &device).await?,
-        Tensor::zeros::<BF16>(&[64, 8], &device).await?,
-        Tensor::zeros::<BF16>(&[64, 2, 2050], &device).await?,
+        creation::full(BF16::from_f32(0.), &[64, 1, 4], &device).await?,
+        creation::full(BF16::from_f32(0.), &[32, 2, 4], &device).await?,
+        creation::full(BF16::from_f32(0.), &[64, 8], &device).await?,
+        creation::full(BF16::from_f32(0.), &[64, 2, 2050], &device).await?,
     ] {
         assert!(model.velocity(&invalid, &text, 0.5).await.is_err());
     }

@@ -14,6 +14,7 @@ use clumsy_tensor::autograd::{
     ConstantOutputs,
     TanhSeries,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     Device,
@@ -354,7 +355,7 @@ async fn primitive_native_tanh_remains_rejected() -> Result<()> {
     let x = Tensor::from_slice_on(&[0.25f64], &[], &Device::Cpu)
         .await?
         .with_grad()?;
-    let one = x.ones_like().await?;
+    let one = creation::ones_like(&x).await?;
     let output = x.apply(Tanh::new(TanhVariant::Native)).await?;
     let coefficients = [&one];
     assert!(

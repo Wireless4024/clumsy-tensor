@@ -1,4 +1,5 @@
 //! Canonical resident state through real module calls, not cloned reference masters.
+use clumsy_tensor::operation::shape;
 #[path = "common/rounded_weight.rs"]
 mod rounded_weight;
 use clumsy_nn::*;
@@ -98,14 +99,14 @@ async fn close(a: &Tensor, b: &Tensor) -> Result<()> {
 async fn forward(a: &Linear, b: &Linear, x: &Tensor) -> Result<Tensor> {
     let y = b
         .forward_single_t(
-            &a.forward_single_t(&x.gather_rows(&[2, 0, 2]).await?, true)
+            &a.forward_single_t(&shape::gather_rows(x, &[2, 0, 2]).await?, true)
                 .await?
                 .sqr()
                 .await?,
             true,
         )
         .await?;
-    Tensor::cat(&[&y.narrow(1, 1, 1)?, &y.narrow(1, 0, 1)?], 1).await
+    shape::cat(&[&y.narrow(1, 1, 1)?, &y.narrow(1, 0, 1)?], 1).await
 }
 async fn exercise(a_owner: &Device, b_owner: &Device, input_owner: &Device, label: &str) -> Result<()> {
     clumsy_tensor::transfer::set_auto_transfer(false);

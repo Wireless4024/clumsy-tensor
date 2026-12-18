@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     DynLayout,
@@ -250,24 +251,31 @@ fn empty_scalar_dtypes_reshape_and_bit_storage() {
 async fn ones_like_is_an_independent_scalar_view_without_an_autograd_requirement() {
     let source = Tensor::from_slice(&[f32::NAN, f32::INFINITY, -0., -3.], &[2, 2]).unwrap();
     let source = source.with_grad().unwrap();
-    let ones = source.ones_like().await.unwrap();
+    let ones = creation::ones_like(&source).await.unwrap();
     assert!(!ones.shares_storage(&source));
     assert!(!ones.requires_grad());
     assert_eq!(ones.storage().len(), 1);
     assert_eq!(ones.layout().strides().collect::<Vec<_>>(), [0, 0]);
     assert_eq!(ones.copy().await.unwrap().as_slice::<f32>().unwrap(), [1.; 4]);
-    let empty = Tensor::from_slice::<f64>(&[], &[2, 0, 3])
-        .unwrap()
-        .ones_like()
+    let zero = creation::full_like(&source, 0.).await.unwrap();
+    assert!(!zero.requires_grad());
+    assert_eq!(zero.storage().len(), 1);
+    assert_eq!(zero.copy().await.unwrap().as_slice::<f32>().unwrap(), [0.; 4]);
+    let empty = creation::ones_like(&Tensor::from_slice::<f64>(&[], &[2, 0, 3]).unwrap())
         .await
         .unwrap();
     assert!(empty.is_empty());
     assert_eq!(empty.dtype(), DType::F64);
     assert_eq!(empty.storage().len(), 1);
+    use clumsy_compute::BigDecimal;
+    let short = Tensor::from_slice(&[BigDecimal::<3>::ZERO; 2], &[2]).unwrap();
+    let wide = Tensor::from_slice(&[BigDecimal::<15>::ZERO; 2], &[2]).unwrap();
+    let one = creation::ones_like(&short).await.unwrap();
+    assert_eq!(one.get::<BigDecimal<3>>(&[1]).unwrap(), BigDecimal::<3>::ONE);
+    let one = creation::ones_like(&wide).await.unwrap();
+    assert_eq!(one.get::<BigDecimal<15>>(&[1]).unwrap(), BigDecimal::<15>::ONE);
     assert!(matches!(
-        Tensor::from_slice(&[1u32], &[])
-            .unwrap()
-            .ones_like()
+        creation::ones_like(&Tensor::from_slice(&[1u32], &[]).unwrap())
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),

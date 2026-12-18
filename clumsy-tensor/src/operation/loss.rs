@@ -1,5 +1,6 @@
 //! Stable, unweighted class-index cross-entropy; explicit axis and label bounds errors.
 use crate::execution::family;
+use crate::operation::creation;
 use crate::{
     DType,
     Device,
@@ -319,7 +320,7 @@ mod vjp {
             let Some(direction) = tangents[0] else {
                 return Ok(None);
             };
-            let unit = super::backward(input, labels, &output.ones_like().await?).await?;
+            let unit = super::backward(input, labels, &creation::ones_like(output).await?).await?;
             Ok(Some(
                 sum_classes(&unit.mul(direction).await?, &output.layout().dims().collect::<Vec<_>>()).await?,
             ))
@@ -405,7 +406,7 @@ mod vjp {
             if needed[2] {
                 // Structural ones avoid reading a zero/nonfinite original seed.
                 // Record this recursive K so later primal/seed cross terms survive.
-                let unit = super::backward(input, labels, &seed.ones_like().await?).await?;
+                let unit = super::backward(input, labels, &creation::ones_like(seed).await?).await?;
                 let product = grad.mul(&unit).await?;
                 sink.contribute(2, Contribution::Value(sum_classes(&product, &seed_dims).await?))
                     .await

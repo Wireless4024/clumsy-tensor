@@ -12,6 +12,7 @@ use clumsy_nn::{
     U24,
     resource::MemoryPolicy,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_transformer::{
     Logits,
     PretrainedOptions,
@@ -189,7 +190,7 @@ async fn reference(device: Device, strict: bool) -> Result<()> {
         for id in [27, 31] {
             appended.push(session.append(&[U24::new(id)], Logits::All).await?);
         }
-        let append = Tensor::cat(&appended.iter().collect::<Vec<_>>(), 0).await?;
+        let append = shape::cat(&appended.iter().collect::<Vec<_>>(), 0).await?;
         let saved = expected
             .load_tensor(&format!("{}.append_logits", case.name), &Device::Cpu)
             .await?;

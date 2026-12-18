@@ -1,5 +1,6 @@
 //! Weight storage adapters for BF16 execution. Packed tables stay placement-owned;
 //! only requested embedding rows are decoded. F32 projections round at use.
+use clumsy_tensor::operation::shape;
 mod norm;
 use anyhow::ensure;
 use clumsy_nn::{
@@ -66,7 +67,7 @@ impl TokenTable {
             for id in tokens {
                 rows.push(clumsy_tensor::quantized::dequantize::<BF16>(&table.narrow(0, id.get() as usize, 1)?).await?);
             }
-            Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0).await
+            shape::cat(&rows.iter().collect::<Vec<_>>(), 0).await
         }
         .await;
         table.finish().await?;

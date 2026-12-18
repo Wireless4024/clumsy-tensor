@@ -29,6 +29,7 @@ use clumsy_kernels::transformer::delta_norm::{
     clumsy_delta_norm128_bf16_f32,
     clumsy_delta_norm128_bf16_f32_backward,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
@@ -154,7 +155,7 @@ pub(crate) async fn gated_norm(input: &Tensor, weight: &Tensor, gate: &Tensor, e
     if let Some(output) = fused_gated_norm(input, weight, gate, epsilon).await? {
         return Ok(output);
     }
-    let unit = Tensor::ones::<f32>(&[width], &input.device().to_owned()).await?;
+    let unit = creation::full(1f32, &[width], &input.device().to_owned()).await?;
     let normalized = clumsy_tensor::operation::normalization::rms_norm(
         &input.to_dtype(DType::F32).await?,
         &unit,

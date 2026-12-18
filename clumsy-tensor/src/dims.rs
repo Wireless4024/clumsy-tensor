@@ -13,6 +13,14 @@ use crate::{
     TensorError,
 };
 
+/// Resolve an axis that may equal the rank (append), as `unsqueeze` and `stack`
+/// accept. Negative axes count back from the output rank, so `-1` appends.
+pub(crate) fn insertion_axis(layout: &DynLayout, axis: impl Dim, op: &'static str) -> Result<usize> {
+    let probe = vec![1usize; layout.rank() + 1];
+    let probe = DynLayout::contiguous(&probe).map_err(TensorError::from)?;
+    axis.to_index(&probe, op)
+}
+
 /// One existing axis. Negative indices count back from the rank; scalars have no axes.
 pub trait Dim {
     fn to_index(&self, layout: &DynLayout, op: &'static str) -> Result<usize>;

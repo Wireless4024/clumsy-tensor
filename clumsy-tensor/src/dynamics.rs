@@ -1,4 +1,5 @@
 //! Differentiable integration of separable Hamiltonian systems.
+use crate::operation::creation;
 use crate::{
     DType,
     Result,
@@ -130,7 +131,7 @@ where
         let loss = energy(&coordinate).await?;
         owner(&loss, &coordinate)?;
         ensure!(loss.layout().rank() == 0, "Hamiltonian energy must be a scalar");
-        let seed = loss.ones_like().await?;
+        let seed = creation::ones_like(&loss).await?;
         Ok(crate::autograd::vjp_graph(&[(&loss, &seed)], &[&coordinate], constants)
             .await?
             .remove(0))

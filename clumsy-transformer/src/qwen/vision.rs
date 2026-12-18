@@ -43,6 +43,7 @@ use clumsy_nn::{
     Weight,
     linear_b,
 };
+use clumsy_tensor::operation::shape;
 use serde::{
     Deserialize,
     Serialize,
@@ -420,8 +421,8 @@ impl Tower {
         let sin = angles.sin().await?;
         Ok((
             position,
-            Tensor::cat(&[&cos, &cos], 1).await?,
-            Tensor::cat(&[&sin, &sin], 1).await?,
+            shape::cat(&[&cos, &cos], 1).await?,
+            shape::cat(&[&sin, &sin], 1).await?,
         ))
     }
 }

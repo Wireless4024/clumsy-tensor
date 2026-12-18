@@ -11,6 +11,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // Changes: Rust tensor composition with optional specialized kernels.
+use crate::operation::shape;
 use crate::{
     DType,
     GradientSpec,
@@ -75,7 +76,7 @@ pub async fn rotary_split_half(input: &Tensor, cos: &Tensor, sin: &Tensor, cache
     let right = input.narrow(2, half, half)?;
     let first = left.mul(cos).await?.add(&right.neg().await?.mul(sin).await?).await?;
     let second = right.mul(cos).await?.add(&left.mul(sin).await?).await?;
-    Tensor::cat(&[&first, &second, &input.narrow(2, half * 2, width - half * 2)?], 2).await
+    shape::cat(&[&first, &second, &input.narrow(2, half * 2, width - half * 2)?], 2).await
 }
 
 async fn fused(input: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Option<Tensor>> {

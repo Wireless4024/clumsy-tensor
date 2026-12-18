@@ -35,6 +35,7 @@ use clumsy_nn::{
     linear_b,
     rms_norm,
 };
+use clumsy_tensor::operation::shape;
 
 #[derive(Debug, Default)]
 struct AttentionState {
@@ -313,12 +314,12 @@ impl Attention {
             .permute(&[0, 2, 1, 3])?;
         let (k, v) = if let Some(state) = state {
             let k = if let Some(previous) = &state.key {
-                Tensor::cat(&[previous, &k], 2).await?
+                shape::cat(&[previous, &k], 2).await?
             } else {
                 k
             };
             let v = if let Some(previous) = &state.value {
-                Tensor::cat(&[previous, &v], 2).await?
+                shape::cat(&[previous, &v], 2).await?
             } else {
                 v
             };
@@ -382,7 +383,7 @@ impl Rotary {
             .flat_map(|position| frequencies.iter().map(move |&frequency| position as f32 * frequency))
             .collect();
         let angles = Tensor::from_slice_on(&angles, &[1, frames, frequencies.len()], device).await?;
-        let angles = Tensor::cat(&[&angles, &angles], 2).await?;
+        let angles = shape::cat(&[&angles, &angles], 2).await?;
         Ok(Self {
             cos: angles.cos().await?,
             sin: angles.sin().await?,
@@ -390,7 +391,7 @@ impl Rotary {
     }
     async fn apply(&self, input: &Tensor) -> Result<Tensor> {
         let half = input.layout().dim(3) / 2;
-        let rotated = Tensor::cat(
+        let rotated = shape::cat(
             &[&input.narrow(3, half, half)?.neg().await?, &input.narrow(3, 0, half)?],
             3,
         )

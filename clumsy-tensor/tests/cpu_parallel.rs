@@ -99,7 +99,7 @@ fn transposed_stepped_and_broadcast_views_match_inline_arithmetic() -> Result<()
             let lhs = Tensor::from_vec(a.clone(), &[rows, columns])?;
             let rhs = Tensor::from_vec(b.clone(), &[rows, columns])?;
 
-            let sum = lhs.t()?.add(&rhs.t()?).await?;
+            let sum = lhs.transpose(-2, -1)?.add(&rhs.transpose(-2, -1)?).await?;
             let sum = sum.as_slice::<f32>()?;
             for (index, value) in sum.iter().enumerate() {
                 let source = index % rows * columns + index / rows;

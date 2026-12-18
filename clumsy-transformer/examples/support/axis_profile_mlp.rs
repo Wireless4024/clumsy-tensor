@@ -14,6 +14,7 @@ use clumsy_nn::{
     },
     *,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     capture::shapes::InputAxis,
     without_tuning,
@@ -75,8 +76,7 @@ impl ModuleImpl for AxisMlp {
     async fn forward_impl_t(&self, [activations]: &[Tensor; 1], train: bool) -> Result<Tensor> {
         let rows = activations.flatten(0, 1)?;
         let projected = self.mlp.forward_single_t(&rows, train).await?;
-        projected
-            .unflatten_like(0, activations, 0, 1)?
+        shape::unflatten_like(&projected, 0, activations, 0, 1)?
             .add_same_shape(activations)
             .await
     }

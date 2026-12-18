@@ -2,6 +2,10 @@
 //! No concrete device, buffer, module or dispatch implementation is visible here.
 #![cfg(feature = "dynamic")]
 
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 extern crate clumsy_backend_example as _;
 
 use clumsy_backend_example::diagnostics::counts;
@@ -724,9 +728,9 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
     falls_back!("unary", |x, _rows, _weight| x.silu());
     falls_back!("binary", |x, _rows, weight| x.mul(weight));
     falls_back!("cast", |x, _rows, _weight| x.to_dtype(DType::F64));
-    falls_back!("copy", |x, _rows, _weight| x.t()?.contiguous());
-    falls_back!("cat", |x, _rows, _weight| Tensor::cat(&[x, x], 0));
-    falls_back!("gather_rows", |x, _rows, _weight| x.gather_rows(&[1, 0]));
+    falls_back!("copy", |x, _rows, _weight| x.transpose(-2, -1)?.contiguous());
+    falls_back!("cat", |x, _rows, _weight| shape::cat(&[x, x], 0));
+    falls_back!("gather_rows", |x, _rows, _weight| shape::gather_rows(x, &[1, 0]));
     falls_back!("conv1d", |x, _rows, weight| spatial::conv1d(
         &x.reshape(&[1, 1, 6])?,
         &weight.reshape(&[1, 1, 3])?,
@@ -808,10 +812,10 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
         assert!(format!("{refusal:#}").contains("tracked input"), "{refusal:#}");
     }
     // A fill has no input to move: the CPU fills and the values move to the device.
-    let refusal = Tensor::full(7f32, &[2, 2], &owner).await.unwrap_err();
+    let refusal = creation::full(7f32, &[2, 2], &owner).await.unwrap_err();
     assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
     let _permit = auto_transfer_scope(true);
-    let filled = Tensor::full(7f32, &[2, 2], &owner).await?;
+    let filled = creation::full(7f32, &[2, 2], &owner).await?;
     assert!(filled.device().same_device(&owner.as_ref()));
     assert_eq!(values(&filled).await?, [7.; 4]);
     Ok(())

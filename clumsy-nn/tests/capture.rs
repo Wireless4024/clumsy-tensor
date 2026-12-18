@@ -7,6 +7,7 @@ use clumsy_nn::{
     capture,
     *,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use std::cell::Cell;
 #[path = "support/panic.rs"]
@@ -173,7 +174,7 @@ async fn captured_broadcast_and_reductions_replay_without_an_autograd_requiremen
     assert!(
         capture::with_capture(async {
             capture::input("x", &x)?;
-            let _ = x.ones_like().await;
+            let _ = creation::ones_like(&x).await;
             Ok(x.clone())
         })
         .await
@@ -435,7 +436,7 @@ impl Module for Ones {
         Signature::named(&["input"], &["ones"])
     }
     async fn forward_into(&self, x: &[Tensor], outputs: &mut Vec<Tensor>, _: bool) -> Result<()> {
-        outputs.push(x[0].ones_like().await?);
+        outputs.push(creation::ones_like(&x[0]).await?);
         Ok(())
     }
 }

@@ -31,7 +31,7 @@ use clumsy_tensor::{Result, Tensor, TensorMut};
 async fn main() -> Result<()> {
     let x = Tensor::from_vec(vec![1.0f32, 2.0, 3.0, 4.0], &[2, 2])?;
     assert_eq!(x.shape(), [2, 2]);
-    let transposed = x.t()?;
+    let transposed = x.transpose(-2, -1)?;
     assert!(x.shares_storage(&transposed));
     assert_eq!(transposed.get::<f32>(&[0, 1])?, 3.0);
 
@@ -52,7 +52,7 @@ its slice and release it before modifying the same storage. GPU tensors require
 an explicit host transfer before ordinary CPU slice access.
 
 `from_vec` adopts an exact-capacity vector through its boxed slice. `from_slice`
-copies borrowed input. `clone`, `reshape`, `t` and `permute` do not imply an
+copies borrowed input. `clone`, `reshape`, `transpose` and `permute` do not imply an
 independent copy of numerical values. See [ownership and views](../tensors/ownership.md).
 Operators such as `&a * 2.0f32` return a future that runs the named method when
 awaited; see [operator syntax](../tensors/operations.md#operator-syntax-and-scalars).

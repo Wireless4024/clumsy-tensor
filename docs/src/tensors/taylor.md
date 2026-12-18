@@ -327,6 +327,7 @@ dependence on caller variables remains live afterward.
 ```rust
 use clumsy_tensor::{Result, Tensor};
 use clumsy_tensor::autograd::{jet_graph, vjp, ConstantOutputs};
+use clumsy_tensor::operation::creation::ones_like;
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
@@ -338,7 +339,7 @@ async fn run() -> Result<()> {
     for (row, expected) in result.iter().zip([8.0, 24.0, 24.0, 8.0]) {
         assert_eq!(row[0].as_slice::<f64>()?, [expected]);
     }
-    let one = result[1][0].ones_like().await?;
+    let one = ones_like(&result[1][0]).await?;
     let dx = vjp(&[(&result[1][0], &one)], &[&x], ConstantOutputs::Allow).await?;
     assert_eq!(dx[0].as_slice::<f64>()?, [36.0]);
     Ok(())

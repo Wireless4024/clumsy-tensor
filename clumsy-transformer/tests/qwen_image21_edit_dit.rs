@@ -12,6 +12,10 @@ use clumsy_nn::{
     Tensor,
     TensorMut,
 };
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use clumsy_transformer::qwen::image2_1::{
     dit::{
         Config,
@@ -424,7 +428,7 @@ async fn changed_rows(input: &Tensor, rows: Range<usize>, delta: f32) -> Result<
     if rows.end < input.layout().dim(0) {
         parts.push(input.narrow(0, rows.end, input.layout().dim(0) - rows.end)?);
     }
-    Tensor::cat(&parts.iter().collect::<Vec<_>>(), 0).await
+    shape::cat(&parts.iter().collect::<Vec<_>>(), 0).await
 }
 async fn contracts(device: Device) -> Result<()> {
     let reference = metadata("cpu")?;
@@ -540,9 +544,9 @@ async fn contracts(device: Device) -> Result<()> {
     }
     for invalid in [
         image.to_dtype(DType::F32).await?,
-        Tensor::zeros::<BF16>(&[64, 1, 8], &device).await?,
-        Tensor::zeros::<BF16>(&[32, 2, 4], &device).await?,
-        Tensor::zeros::<BF16>(&[64, 8], &device).await?,
+        creation::full(BF16::from_f32(0.), &[64, 1, 8], &device).await?,
+        creation::full(BF16::from_f32(0.), &[32, 2, 4], &device).await?,
+        creation::full(BF16::from_f32(0.), &[64, 8], &device).await?,
     ] {
         assert!(
             model

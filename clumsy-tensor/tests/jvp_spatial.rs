@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     DType,
@@ -108,8 +109,8 @@ async fn admission(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<
             let data = vec![0.25; shape.iter().product()];
             let x = make(dtype, &data, &shape, device).await?.with_grad()?;
             let y = op.run(&x).await?;
-            let v = x.ones_like().await?.with_grad()?;
-            let seed = y.ones_like().await?.with_grad()?;
+            let v = creation::ones_like(&x).await?.with_grad()?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             assert_eq!(vjp(&[(&y, &seed)], &[&x], REJECT).await?.len(), 1);
             for graph in [false, true] {
                 let result = if graph {
@@ -126,7 +127,7 @@ async fn admission(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<
                 Ok(adjoint) => {
                     assert!(adjoint[0].requires_grad(), "lost actual seed: {op:?}");
                     for graph in [false, true] {
-                        let direction = seed.ones_like().await?;
+                        let direction = creation::ones_like(&seed).await?;
                         let result = if graph {
                             jvp_graph(&[&adjoint[0]], &[&seed], &[&direction], REJECT).await
                         } else {
@@ -260,13 +261,13 @@ async fn oracles(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()
                 tol(dtype),
             );
             close(
-                &values(&reverse(&tangent, &tangent.ones_like().await?, &v).await?).await?,
+                &values(&reverse(&tangent, &creation::ones_like(&tangent).await?, &v).await?).await?,
                 &map.transpose(&vec![1.; y.numel()]),
                 tol(dtype),
             );
             close(
                 &values(
-                    &vjp(&[(&tangent, &tangent.ones_like().await?)], &[&x], ALLOW)
+                    &vjp(&[(&tangent, &creation::ones_like(&tangent).await?)], &[&x], ALLOW)
                         .await?
                         .remove(0),
                 )
@@ -305,7 +306,7 @@ async fn history(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()
             let zero = x.sub(&x.detach()).await?;
             let tangent = modes(&y, &x, &zero, &vec![0.; y.numel()]).await?;
             close(
-                &values(&reverse(&tangent, &tangent.ones_like().await?, &x).await?).await?,
+                &values(&reverse(&tangent, &creation::ones_like(&tangent).await?, &x).await?).await?,
                 &c,
                 tol(dtype),
             );
@@ -318,14 +319,14 @@ async fn history(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()
             )
             .await?;
             close(
-                &values(&reverse(&tangent, &tangent.ones_like().await?, &x).await?).await?,
+                &values(&reverse(&tangent, &creation::ones_like(&tangent).await?, &x).await?).await?,
                 &data.iter().zip(&c).map(|(x, c)| 2. * x * c).collect::<Vec<_>>(),
                 tol(dtype),
             );
             let seed_data: Vec<_> = (0..y.numel()).map(|i| 0.5 + (i % 3) as f64 * 0.25).collect();
             let leaf = make(dtype, &seed_data, &map.shape, device).await?.with_grad()?;
             let adjoint = reverse(&y, &leaf.sqr().await?, &x).await?;
-            let ones = x.ones_like().await?;
+            let ones = creation::ones_like(&x).await?;
             let expected: Vec<_> = seed_data
                 .iter()
                 .zip(map.apply(&vec![1.; x.numel()]))
@@ -343,7 +344,7 @@ async fn history(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()
                     .await?
                     .with_grad()?;
                 let adjoint = reverse(&y, &seed, &x).await?;
-                let q = seed.ones_like().await?.with_grad()?;
+                let q = creation::ones_like(&seed).await?.with_grad()?;
                 modes(&adjoint, &seed, &q, &c).await?;
             }
             let nonfinite = make(dtype, &vec![f64::NAN; x.numel()], &shape, device)
@@ -361,7 +362,7 @@ async fn history(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()
     Ok(())
 }
 async fn zero_map(x: &Tensor, y: &Tensor) -> Result<()> {
-    let v = x.ones_like().await?.with_grad()?;
+    let v = creation::ones_like(x).await?.with_grad()?;
     let tangent = modes(y, x, &v, &vec![0.; y.numel()]).await?;
     assert!(tangent.requires_grad());
     let seed = make(
@@ -375,7 +376,7 @@ async fn zero_map(x: &Tensor, y: &Tensor) -> Result<()> {
     let adjoint = reverse(y, &seed, x).await?;
     assert!(adjoint.requires_grad());
     close(&values(&adjoint).await?, &vec![0.; x.numel()], 0.);
-    let q = seed.ones_like().await?.with_grad()?;
+    let q = creation::ones_like(&seed).await?.with_grad()?;
     assert!(modes(&adjoint, &seed, &q, &vec![0.; x.numel()]).await?.requires_grad());
     close(
         &values(&reverse(&adjoint, &v, &seed).await?).await?,
@@ -486,11 +487,11 @@ async fn domains(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()
         let x = make(dtype, &[2.], &[1, 1, 1, 1], device).await?.with_grad()?;
         let y = spatial::avg_pool2d(&x.broadcast_as(&[1, 1, 3, 2])?.permute(&[0, 1, 3, 2])?, pool()).await?;
         close(
-            &values(&reverse(&y, &y.ones_like().await?, &x).await?).await?,
+            &values(&reverse(&y, &creation::ones_like(&y).await?, &x).await?).await?,
             &[2.],
             0.,
         );
-        modes(&y, &x, &x.ones_like().await?, &[1., 1.]).await?;
+        modes(&y, &x, &creation::ones_like(&x).await?, &[1., 1.]).await?;
     }
     Ok(())
 }
@@ -576,7 +577,7 @@ async fn edges(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()> 
             let v = make(dtype, &[3.], &[1, 1, 1, 1], device).await?;
             let y = spatial::upsample_bilinear2d(&x, [2, 3], align).await?;
             modes(&y, &x, &v, &[3.; 6]).await?;
-            let seed = y.ones_like().await?.with_grad()?;
+            let seed = creation::ones_like(&y).await?.with_grad()?;
             let adjoint = reverse(&y, &seed, &x).await?;
             close(&values(&adjoint).await?, &[6.], 0.);
             let h = make(dtype, &[2.], &[1, 1, 1, 1], device).await?;
@@ -633,7 +634,7 @@ async fn composition(device: &Device, dtypes: &[DType], bilinear: bool) -> Resul
         let x = make(dtype, &[1., 2., 3., 4., 5., 6.], &[1, 1, 2, 3], device)
             .await?
             .with_grad()?;
-        let v = x.ones_like().await?;
+        let v = creation::ones_like(&x).await?;
         let mut y = spatial::upsample_nearest2d(
             &spatial::avg_pool2d(
                 &spatial::fold2d(&spatial::unfold2d(&x, patch2()).await?, [2, 3], patch2()).await?,
@@ -665,7 +666,7 @@ async fn boundaries(device: &Device, dtypes: &[DType], bilinear: bool) -> Result
             let data = vec![1.; shape.iter().product()];
             let x = make(dtype, &data, &shape, device).await?.with_grad()?;
             let y = op.run(&x).await?;
-            let v = x.ones_like().await?;
+            let v = creation::ones_like(&x).await?;
             let wrong = v.contiguous().await?.reshape(&[v.numel()])?;
             assert!(jvp_graph(&[&y], &[&x], &[&wrong], REJECT).await.is_err());
             if !matches!(device, Device::Cpu) {
@@ -708,7 +709,7 @@ async fn boundaries(device: &Device, dtypes: &[DType], bilinear: bool) -> Result
             .with_grad_dtype(DType::F64)?;
             assert!(y.backward_with(&seed).await.is_ok());
             assert!(y.backward_graph_with(&seed).await.is_err());
-            let ordinary = y.ones_like().await?.with_grad()?;
+            let ordinary = creation::ones_like(&y).await?.with_grad()?;
             let adjoint = reverse(&y, &ordinary, &x).await?;
             let mixed = make(DType::F32, &data, &shape, device)
                 .await?
@@ -726,7 +727,7 @@ async fn boundaries(device: &Device, dtypes: &[DType], bilinear: bool) -> Result
             .with_grad_dtype(DType::F64)?;
             assert!(y.backward_with(&seed).await.is_ok());
             assert!(y.backward_graph_with(&seed).await.is_err());
-            let ordinary = y.ones_like().await?.with_grad()?;
+            let ordinary = creation::ones_like(&y).await?.with_grad()?;
             let adjoint = reverse(&y, &ordinary, &x).await?;
             assert!(adjoint.backward_with(&mixed).await.is_ok());
             assert!(adjoint.backward_graph_with(&mixed).await.is_err());
@@ -742,15 +743,15 @@ async fn boundaries(device: &Device, dtypes: &[DType], bilinear: bool) -> Result
     for (input, value) in [(&x, 1.), (&other, 0.)] {
         for graph in [false, true] {
             let result = if graph {
-                jvp_graph(&[&y], &[input], &[&input.ones_like().await?], ALLOW).await
+                jvp_graph(&[&y], &[input], &[&creation::ones_like(input).await?], ALLOW).await
             } else {
-                jvp(&[&y], &[input], &[&input.ones_like().await?], ALLOW).await
+                jvp(&[&y], &[input], &[&creation::ones_like(input).await?], ALLOW).await
             };
             close(&values(&result?.remove(0)).await?, &vec![value; y.numel()], 0.);
         }
     }
     close(
-        &values(&reverse(&y, &y.ones_like().await?, &x).await?).await?,
+        &values(&reverse(&y, &creation::ones_like(&y).await?, &x).await?).await?,
         &[1., 1., 0., 0., 0., 0.],
         0.,
     );

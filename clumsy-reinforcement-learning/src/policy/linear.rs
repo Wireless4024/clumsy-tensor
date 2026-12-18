@@ -46,6 +46,10 @@ use clumsy_nn::{
     no_grad,
     with_linear_init,
 };
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -85,7 +89,7 @@ impl ModuleImpl for LinearNetwork {
         );
         let logits = self.linear.forward_single_t(observations, train).await?;
         let reference = self.reference.broadcast_as(&[observations.layout().dim(0), 1])?;
-        Ok([Tensor::cat(&[&reference, &logits], 1).await?])
+        Ok([shape::cat(&[&reference, &logits], 1).await?])
     }
 }
 
@@ -106,7 +110,7 @@ impl SerializableModule for LinearNetwork {
             linear_b(config.features, config.actions - 1, false, vb.pp("linear")),
         )
         .await?;
-        let reference = Tensor::zeros::<f32>(&[1, 1], vb.device()).await?;
+        let reference = creation::full(0f32, &[1, 1], vb.device()).await?;
         Ok(Self {
             config,
             linear,
@@ -352,7 +356,7 @@ impl<A: DiscreteAction, const FEATURES: usize> TrainablePolicy for LinearPolicy<
             .try_into()
             .map_err(|_| anyhow::anyhow!("linear policy must return one logits tensor"))?;
         let (log_probability, entropy) = self.head.evaluate_logits(&logits, &batch.actions).await?;
-        let values = Tensor::zeros::<f32>(&[batch.observations.layout().dim(0)], &self.device).await?;
+        let values = creation::full(0f32, &[batch.observations.layout().dim(0)], &self.device).await?;
         Ok(PolicyEvaluation {
             log_probability,
             values,

@@ -38,6 +38,7 @@ use clumsy_nn::{
     linear_b,
     sdpa_noncausal,
 };
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::operation::spatial;
 
 struct Conv {
@@ -171,7 +172,7 @@ impl Encoder {
             let rows = (valid - index * 100).min(100).div_ceil(8);
             chunks.push(x.narrow(0, 0, rows)?);
         }
-        let mut hidden = Tensor::cat(&chunks.iter().collect::<Vec<_>>(), 0).await?;
+        let mut hidden = shape::cat(&chunks.iter().collect::<Vec<_>>(), 0).await?;
         drop(chunks);
         observe("packed", &hidden);
         let block = c.block();
@@ -270,7 +271,7 @@ impl Layer {
                 .await?,
             );
         }
-        let attention = Tensor::cat(&output.iter().collect::<Vec<_>>(), 0)
+        let attention = shape::cat(&output.iter().collect::<Vec<_>>(), 0)
             .await?
             .reshape(&[rows, c.width])?;
         observe("self_attn.attention", &attention);

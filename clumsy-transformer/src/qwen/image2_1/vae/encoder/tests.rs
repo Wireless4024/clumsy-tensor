@@ -5,6 +5,7 @@ use crate::qwen::image2_1::vae::tests::{
     fixture,
     values,
 };
+use clumsy_tensor::operation::creation;
 use std::{
     collections::BTreeSet,
     path::PathBuf,
@@ -195,10 +196,10 @@ async fn structure(device: Device) -> Result<()> {
     let acquisitions = model.placement().stats()?.outer_acquisitions;
     for invalid in [
         input.to_dtype(DType::BF16).await?,
-        Tensor::zeros::<f32>(&[4, 0, 32], &device).await?,
-        Tensor::zeros::<f32>(&[3, 48, 32], &device).await?,
-        Tensor::zeros::<f32>(&[1, 4, 48, 32], &device).await?,
-        Tensor::zeros::<f32>(&[4, 17, 32], &device).await?,
+        creation::full(0f32, &[4, 0, 32], &device).await?,
+        creation::full(0f32, &[3, 48, 32], &device).await?,
+        creation::full(0f32, &[1, 4, 48, 32], &device).await?,
+        creation::full(0f32, &[4, 17, 32], &device).await?,
         input.sub_scalar(1f32).await?,
         input.add_scalar(1f32).await?,
         input.mul_scalar(f32::NAN).await?,

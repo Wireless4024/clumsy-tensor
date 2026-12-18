@@ -31,6 +31,7 @@ pub use sink::{
     WriteMode,
 };
 pub mod checkpoint;
+pub mod creation;
 pub mod fma;
 pub mod kernel;
 /// Matrix products with an explicit numerical policy.
@@ -56,6 +57,7 @@ pub mod reduction {
         sum_to_shape,
     };
 }
+pub mod shape;
 pub mod sorting;
 /// Convolution, sliding windows and image resampling on the input's device.
 /// [`unfold2d`] extracts patches into independent columns; [`fold2d`] sums

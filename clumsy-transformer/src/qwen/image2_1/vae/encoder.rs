@@ -13,6 +13,10 @@
 // Changes: Rust Tensor composition, resident encoder-only ownership, first-frame
 // residual downsampling, F32 RGBA input and normalized BF16 posterior-mode output.
 use super::*;
+use clumsy_tensor::operation::{
+    creation,
+    shape,
+};
 
 #[cfg(test)]
 mod tests;
@@ -79,10 +83,10 @@ async fn average_downsample(x: &Tensor, temporal: usize, spatial: usize) -> Resu
     if temporal == 1 {
         averaged.reshape(&[1, channels, height, width])
     } else {
-        let zeros = Tensor::zeros::<BF16>(&[], &averaged.device().to_owned())
+        let zeros = creation::full(BF16::from_f32(0.), &[], &averaged.device().to_owned())
             .await?
             .broadcast_as(&averaged.shape())?;
-        Tensor::cat(&[&zeros, &averaged], 1)
+        shape::cat(&[&zeros, &averaged], 1)
             .await?
             .reshape(&[1, channels * temporal, height, width])
     }
@@ -403,7 +407,7 @@ impl Encoder {
         let values = rgba.detach();
         let minimum = values.min(.., false).await?.reshape(&[1])?;
         let maximum = values.max(.., false).await?.reshape(&[1])?;
-        let limits = Tensor::cat(&[&minimum, &maximum], 0)
+        let limits = shape::cat(&[&minimum, &maximum], 0)
             .await?
             .to_device(&Device::Cpu)
             .await?;

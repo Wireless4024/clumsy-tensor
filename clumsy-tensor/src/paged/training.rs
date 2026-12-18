@@ -1,6 +1,7 @@
 //! Persistent page values carry K/V producer edges. Copies are limited to
 //! tracked execution: inference retains the mutable slab and its launch path.
 use super::*;
+use crate::operation::shape;
 use crate::operation::{
     self,
     BackwardContext,
@@ -187,7 +188,7 @@ impl TensorOperation<3, 1> for Attention {
     async fn forward(self, inputs: &[Tensor; 3], cx: ForwardContext<'_>) -> Result<Forward<Tensor, Backward>> {
         let [query, keys, values] = inputs;
         let heads = u32::try_from(query.layout().dim(1))?;
-        let cache = Tensor::cat(&[keys, values], 0).await?;
+        let cache = shape::cat(&[keys, values], 0).await?;
         let (output, lse) = flash_attention::<BF16>(
             &query.device().to_owned(),
             keys,

@@ -185,7 +185,7 @@ listed in the generated [convolution entries](https://github.com/Wireless4024/cl
 | --- | --- | --- |
 | Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24, 32 or 64 bits. [External axes and pointwise packing](../backends/wgpu.md#supported-execution) for wide views |
 | Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24 or 32 bits. A 64-bit value only when its upper 32 bits are zero |
-| `rand`, `randn`, `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
+| `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
 | Dropout | F32, F64, F16, BF16 | [Forward and replay](#random-numbers) |
 
 ### Casts
@@ -278,9 +278,10 @@ a gradient.
 | `contiguous`, `copy` | Yes | Yes | Yes | `contiguous` | Records |
 | `to_device` | Yes | Yes | Yes | No | Rejects across devices |
 | `to_dtype` | To R and D. To BF16 from F32 | R and D sources, not to BF16 | The same | Yes | Records. Decimal and expansion casts reject |
-| `narrow`, `cat`, `stack`, `split`, `chunk` | R, D, BF16 | R, D | R, D | `narrow`, `cat` | Rejects |
-| `gather_rows` | R | R | R | No | Rejects |
-| `detach`, `no_grad`, `ones_like`, `zeros_like`, `full_like` | Constant by design | | | `detach`, `ones_like` | |
+| `narrow`, `shape::cat`, `shape::stack`, `shape::split`, `shape::chunk` | R, D, BF16 | R, D | R, D | `narrow`, `cat` | Rejects |
+| `shape::gather_rows` | R | R | R | No | Rejects |
+| `detach`, `no_grad` | Constant by design | | | `detach` | |
+| `creation::ones_like`, `creation::full_like` | Constant by design | | | `ones_like` | Rejects |
 | `view`, `reinterpret`, `with_dequant_dtype`, `set_rows` | No. A tracked input is refused | | | | |
 
 ### Reductions, normalization and loss
@@ -583,8 +584,7 @@ element type.
 
 | Operation | Element types | CPU, CUDA, HIP | WGPU |
 | --- | --- | --- | --- |
-| `Tensor::rand`, `Rng::uniform` | F32, F64, BF16 | Yes | F32, BF16; optional F64 |
-| `Tensor::randn`, `Rng::normal` | F32, F64, BF16 | Yes | F32, BF16; optional F64 |
+| `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | Yes | F32, BF16; optional F64 |
 | `Rng::dropout`, `DropoutReplay::apply` | F32, F64, F16, BF16 | Yes | F32, F16, BF16; optional F64. Forward only |
 
 On WGPU, F64 needs the [Data shaders](clumsy-kernels.md#data-shader-entries)

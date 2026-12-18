@@ -40,6 +40,7 @@ use clumsy_nn::{
     U24,
     VarBuilder,
 };
+use clumsy_tensor::operation::shape;
 
 pub(super) enum Speculator {
     None,
@@ -395,7 +396,7 @@ impl DraftState {
             return Ok(());
         }
         self.rows = Some(match self.rows.take() {
-            Some(earlier) => Tensor::cat(&[&earlier, rows], 0).await?,
+            Some(earlier) => shape::cat(&[&earlier, rows], 0).await?,
             None => rows.clone(),
         });
         self.tokens.extend_from_slice(tokens);
@@ -482,7 +483,7 @@ impl Model {
         let kept = self.speculator.context(&kept).await?;
         let state = cache.draft.lane(staged.lane).context("drafting lane")?;
         let pending = match (&state.rows, staged.drafted) {
-            (Some(earlier), false) => Some(Tensor::cat(&[earlier, &kept], 0).await?),
+            (Some(earlier), false) => Some(shape::cat(&[earlier, &kept], 0).await?),
             _ => None,
         };
         // Nothing waits from here to the caller's commit.

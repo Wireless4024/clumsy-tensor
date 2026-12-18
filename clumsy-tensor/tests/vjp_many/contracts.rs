@@ -1,6 +1,7 @@
 //! Prevalidation, fresh reverse stores, consumed replay state and higher-order orientation.
 use super::*;
 use clumsy_tensor::operation::checkpoint::region;
+use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::{
     self as api,
     BackwardContext,
@@ -180,7 +181,7 @@ pub(super) async fn shared(dtype: DType, device: &Device) -> Result<()> {
         for graph in [false, true] {
             for kind in 0..3 {
                 let f = fixture(dtype, device, nested).await?;
-                let one = f.x.ones_like().await?.with_grad()?;
+                let one = creation::ones_like(&f.x).await?.with_grad()?;
                 let zero = make(dtype, device, &[0.], &[]).await?.with_grad()?;
                 let result = if kind == 2 {
                     let x = f.x.detach().with_grad()?;
@@ -272,7 +273,7 @@ pub(super) async fn structural_replays(dtype: DType, device: &Device) -> Result<
         let f = fixture(dtype, device, true).await?;
         let calls = Rc::new(Cell::new(0));
         let stop = api::invoke(Stop { calls: calls.clone() }, &[f.outputs[0].clone()]).await?;
-        let one = f.x.ones_like().await?;
+        let one = creation::ones_like(&f.x).await?;
         let rows = batch(graph, &[&stop], &[&f.x, &f.z], &[&[&one], &[&one], &[&one]], REJECT).await?;
         f.counts((if graph { 4 } else { 1 }, if graph { 7 } else { 1 }, 0));
         assert_eq!(calls.get(), 3);
@@ -288,7 +289,7 @@ pub(super) async fn structural_replays(dtype: DType, device: &Device) -> Result<
 
 pub(super) async fn prevalidation(dtype: DType, device: &Device) -> Result<()> {
     let f = fixture(dtype, device, true).await?;
-    let one = f.x.ones_like().await?;
+    let one = creation::ones_like(&f.x).await?;
     let shape = one.reshape(&[1])?;
     let wrong = make(
         if dtype == DType::F32 { DType::F64 } else { DType::F32 },
@@ -392,7 +393,7 @@ pub(super) async fn prevalidation(dtype: DType, device: &Device) -> Result<()> {
 
 pub(super) async fn capabilities(dtype: DType, device: &Device) -> Result<()> {
     let f = fixture(dtype, device, false).await?;
-    let one = f.x.ones_like().await?;
+    let one = creation::ones_like(&f.x).await?;
     for graph in [false, true] {
         let result = if graph {
             clumsy_tensor::autograd::jvp_many_graph(&[&f.outputs[0]], &[&f.x, &f.z], &[&[&one, &one]], REJECT).await
@@ -504,7 +505,7 @@ pub(super) async fn orientation(dtype: DType, device: &Device) -> Result<()> {
     let loss = api::invoke(Declared, &[a.clone(), b.clone()]).await?;
     let u = make(dtype, device, &[5.], &[]).await?.with_grad()?;
     let w = make(dtype, device, &[7.], &[]).await?.with_grad()?;
-    let one = a.ones_like().await?;
+    let one = creation::ones_like(&a).await?;
     let zero = make(dtype, device, &[0.], &[]).await?;
     let directions: [&[&Tensor]; 3] = [&[&one, &zero], &[&zero, &one], &[&u, &w]];
     for graph in [false, true] {
@@ -535,7 +536,7 @@ async fn failures(dtype: DType, device: &Device) -> Result<()> {
             for replay in [false, true] {
                 for fault in [1, 2] {
                     let f = fixture(dtype, device, true).await?;
-                    let one = f.x.ones_like().await?;
+                    let one = creation::ones_like(&f.x).await?;
                     let zero = make(dtype, device, &[0.], &[]).await?;
                     f.calls.fault.set(fault);
                     if replay {

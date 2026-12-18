@@ -1,4 +1,5 @@
 //! Logical-index oracles, not a comparison of two copies of the same VJP.
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     DType,
     Device,
@@ -62,13 +63,13 @@ async fn inner_axis_bits(owner: &Device) -> Result<()> {
                 .flat_map(|&i| bytes[i * width..(i + 1) * width].iter().copied())
                 .collect::<Vec<_>>()
         };
-        let joined = Tensor::cat(&[&left, &empty, &right], 1).await?;
+        let joined = shape::cat(&[&left, &empty, &right], 1).await?;
         assert_eq!(joined.to_le_bytes().await?, expected(&[1, 2, 0, 4, 5, 3]));
         assert!(joined.layout().is_contiguous() && !joined.shares_storage(&input));
-        let one = Tensor::cat(&[&empty, &left, &empty], 1).await?;
+        let one = shape::cat(&[&empty, &left, &empty], 1).await?;
         assert_eq!(one.to_le_bytes().await?, expected(&[1, 2, 4, 5]));
         let broadcast = right.broadcast_as(&[2, 2])?;
-        let stacked = Tensor::stack(&[&left, &broadcast], 2).await?;
+        let stacked = shape::stack(&[&left, &broadcast], 2).await?;
         assert_eq!(stacked.to_le_bytes().await?, expected(&[1, 0, 2, 0, 4, 3, 5, 3]));
         assert_eq!(input.to_le_bytes().await?, bytes);
     }
@@ -76,7 +77,7 @@ async fn inner_axis_bits(owner: &Device) -> Result<()> {
     // though each old per-row piece was rank one.
     let input = Tensor::from_slice_on(&(0..32).map(|i| i as f32).collect::<Vec<_>>(), &[32], owner).await?;
     let reversed_axes = input.view(DynLayout::strided(&[2, 2, 2, 2, 2], &[1, 2, 4, 8, 16])?, 0)?;
-    let output = Tensor::stack(&[&reversed_axes, &reversed_axes], 5).await?;
+    let output = shape::stack(&[&reversed_axes, &reversed_axes], 5).await?;
     let expected: Vec<u8> = (0usize..32)
         .flat_map(|i| {
             let value = (i.reverse_bits() >> (usize::BITS - 5)) as f32;
@@ -102,7 +103,7 @@ async fn exercise(owner: &Device) -> Result<()> {
             let head = x.narrow(axis, 0, 1)?;
             let tail = x.narrow(axis, 1, shape[axis] - 1)?;
             assert!(head.shares_storage(&x) && tail.shares_storage(&x));
-            let y = Tensor::cat(&[&tail, &head, &tail], axis).await?;
+            let y = shape::cat(&[&tail, &head, &tail], axis).await?;
             assert!(!y.shares_storage(&x));
             assert!(y.layout().is_contiguous());
             assert_eq!(y.start_offset(), 0);
@@ -158,7 +159,7 @@ async fn exercise(owner: &Device) -> Result<()> {
                 assert!(empty.start_offset() <= x.storage().len());
                 let zeros = empty.backward().await?;
                 assert_eq!(host(zeros.get(&x)?.unwrap()).await?, vec![0.; 24]);
-                let untracked = clumsy_tensor::no_grad(async { Tensor::cat(&[&x, &x], axis).await }).await?;
+                let untracked = clumsy_tensor::no_grad(async { shape::cat(&[&x, &x], axis).await }).await?;
                 assert!(!untracked.requires_grad());
             }
             assert!(x.narrow(axis, shape[axis], 1).is_err());
@@ -177,18 +178,18 @@ async fn exercise(owner: &Device) -> Result<()> {
     let source = Tensor::from_slice_on(&[1f32, 2., 3., 4., 5., 6.], &[3, 2], owner).await?;
     {
         let source = source.with_grad_dtype(DType::F64)?;
-        let rows = source.gather_rows(&[2, 0, 2]).await?;
+        let rows = shape::gather_rows(&source, &[2, 0, 2]).await?;
         let grad = rows.backward().await?;
         assert_eq!(grad.get(&source)?.unwrap().dtype(), DType::F64);
         assert_eq!(host(grad.get(&source)?.unwrap()).await?, [1., 1., 0., 0., 2., 2.]);
         let other = source.detach().with_grad()?;
-        assert!(Tensor::cat(&[&source, &other], 0).await.is_err());
+        assert!(shape::cat(&[&source, &other], 0).await.is_err());
         let x = Tensor::from_slice_on(&[2f64, 3.], &[1, 2], owner).await?.with_grad()?;
         let sliced = x.broadcast_as(&[3, 2])?.narrow(0, 1, 2)?;
-        let joined = Tensor::cat(&[&sliced, &sliced], 0).await?;
+        let joined = shape::cat(&[&sliced, &sliced], 0).await?;
         assert_eq!(host(joined.backward().await?.get(&x)?.unwrap()).await?, [4., 4.]);
         let frozen = x.detach();
-        let joined = Tensor::cat(&[&x, &frozen], 0).await?;
+        let joined = shape::cat(&[&x, &frozen], 0).await?;
         let gradients = joined.backward().await?;
         assert_eq!(host(gradients.get(&x)?.unwrap()).await?, [1., 1.]);
         assert!(gradients.get(&frozen)?.is_none());
@@ -202,17 +203,17 @@ async fn exercise(owner: &Device) -> Result<()> {
         host(&clumsy_tensor::quantized::dequantize::<f32>(&part).await?).await?,
         [1., 6.]
     );
-    assert!(Tensor::cat(&[&part, &part], 0).await.is_err());
-    assert!(Tensor::cat(&[], 0).await.is_err());
-    assert!(Tensor::cat(&[&source], 2).await.is_err());
+    assert!(shape::cat(&[&part, &part], 0).await.is_err());
+    assert!(shape::cat(&[], 0).await.is_err());
+    assert!(shape::cat(&[&source], 2).await.is_err());
     assert!(
-        Tensor::cat(&[&source, &source.to_dtype(DType::F64).await?], 0)
+        shape::cat(&[&source, &source.to_dtype(DType::F64).await?], 0)
             .await
             .is_err()
     );
     let empty = Tensor::from_slice_on::<f32>(&[], &[2, 0, 3], owner).await?;
     assert_eq!(
-        Tensor::cat(&[&empty, &empty], 0)
+        shape::cat(&[&empty, &empty], 0)
             .await?
             .layout()
             .dims()
@@ -226,7 +227,7 @@ async fn exercise(owner: &Device) -> Result<()> {
                 .is_err()
         );
         assert!(
-            clumsy_tensor::capture::with_capture(async { Tensor::cat(&[&source, &source], 0).await })
+            clumsy_tensor::capture::with_capture(async { shape::cat(&[&source, &source], 0).await })
                 .await
                 .is_err()
         );
@@ -241,13 +242,13 @@ async fn cpu_composition() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires CUDA data/index/reduction images"]
 async fn cuda_composition() -> Result<()> {
-    exercise(&Device::cuda(0)?).await
+    exercise(&clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?).await
 }
 #[cfg(feature = "hip")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires HIP data/index/reduction images"]
 async fn hip_composition() -> Result<()> {
-    exercise(&Device::hip(0)?).await
+    exercise(&clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?).await
 }
 
 #[cfg(all(feature = "cuda", feature = "hip"))]
@@ -264,10 +265,10 @@ async fn concatenation_transfers_return_original_owner_gradients() -> Result<()>
                 .with_grad()?;
             transfer::set_auto_transfer(false);
             if !first.same_device(second) {
-                assert!(Tensor::cat(&[&a, &b], 0).await.is_err());
+                assert!(shape::cat(&[&a, &b], 0).await.is_err());
             }
             transfer::set_auto_transfer(true);
-            let y = Tensor::cat(&[&a, &b, &a], 0).await;
+            let y = shape::cat(&[&a, &b, &a], 0).await;
             transfer::set_auto_transfer(false);
             let y = y?;
             assert!(y.device().same_device(&first.as_ref()));
@@ -292,8 +293,8 @@ async fn empty_composition_needs_no_kernel_images() -> Result<()> {
             .await?
             .with_grad_dtype(DType::F64)?;
         let slice = x.narrow(0, 1, 2)?;
-        let rows = x.gather_rows(&[2, 0]).await?;
-        let y = Tensor::cat(&[&slice, &rows], 0).await?;
+        let rows = shape::gather_rows(&x, &[2, 0]).await?;
+        let y = shape::cat(&[&slice, &rows], 0).await?;
         assert_eq!(y.layout().dims().collect::<Vec<_>>(), [4, 0]);
         let gradient = y.backward().await?.get(&x)?.unwrap().clone();
         assert_eq!(gradient.dtype(), DType::F64);

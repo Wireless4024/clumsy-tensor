@@ -1,4 +1,5 @@
 //! Exact row copies with the existing data family, including strided storage.
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     Device,
     DynLayout,
@@ -9,7 +10,7 @@ use clumsy_tensor::{
 async fn exercise(device: Device) -> Result<()> {
     let parent = Tensor::from_slice_on(&[99f32, 1., 2., 3., 4., 5., 6., 88.], &[8], &device).await?;
     let input = parent.view(DynLayout::strided(&[3, 2], &[1, 3])?, 1)?;
-    let packed = input.gather_rows(&[2, 0, 2]).await?;
+    let packed = shape::gather_rows(&input, &[2, 0, 2]).await?;
     assert_eq!(
         packed.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
         [3., 6., 1., 4., 3., 6.]
@@ -28,12 +29,16 @@ async fn exercise(device: Device) -> Result<()> {
     assert!(output.set_rows(&[0, 1, 3], &packed).await.is_err());
     assert_eq!(alias.to_le_bytes().await?, before);
     assert!(output.set_rows(&[0, 1, 2], &alias).await.is_err());
-    assert!(input.gather_rows(&[3]).await.is_err());
-    assert!(parent.gather_rows(&[0]).await.is_err());
-    assert_eq!(input.gather_rows(&[]).await?.numel(), 0);
+    assert!(shape::gather_rows(&input, &[3]).await.is_err());
+    assert!(shape::gather_rows(&parent, &[0]).await.is_err());
+    assert_eq!(shape::gather_rows(&input, &[]).await?.numel(), 0);
     let zero = Tensor::from_slice_on::<f32>(&[], &[3, 0], &device).await?;
     assert_eq!(
-        zero.gather_rows(&[2, 1]).await?.layout().dims().collect::<Vec<_>>(),
+        shape::gather_rows(&zero, &[2, 1])
+            .await?
+            .layout()
+            .dims()
+            .collect::<Vec<_>>(),
         [2, 0]
     );
     assert_eq!(
@@ -42,7 +47,7 @@ async fn exercise(device: Device) -> Result<()> {
     );
     {
         let tracked = input.with_grad()?;
-        let gradients = tracked.gather_rows(&[2, 0, 2]).await?.backward().await?;
+        let gradients = shape::gather_rows(&tracked, &[2, 0, 2]).await?.backward().await?;
         assert_eq!(
             gradients
                 .get(&tracked)?
@@ -56,7 +61,7 @@ async fn exercise(device: Device) -> Result<()> {
     }
     {
         assert!(
-            clumsy_tensor::capture::with_capture(async { input.gather_rows(&[0]).await })
+            clumsy_tensor::capture::with_capture(async { shape::gather_rows(&input, &[0]).await })
                 .await
                 .is_err()
         );

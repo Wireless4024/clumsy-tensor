@@ -14,6 +14,7 @@
 // Changes: existing Tensor/NN operations, explicit crop configuration and leases.
 use super::dense_weight;
 use anyhow::Context;
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::operation::spatial;
 #[cfg(test)]
 mod tests;
@@ -159,7 +160,7 @@ impl Conv {
         };
         let prefix = state.previous.as_ref().map_or(0, |value| value.layout().dim(2));
         let joined = if let Some(previous) = &state.previous {
-            Tensor::cat(&[previous, input], 2).await?
+            shape::cat(&[previous, input], 2).await?
         } else {
             input.clone()
         };

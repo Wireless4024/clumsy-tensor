@@ -8,6 +8,7 @@ use clumsy_tensor::capture::{
     shapes::InputAxis,
 };
 use clumsy_tensor::operation::reduction;
+use clumsy_tensor::operation::shape;
 use clumsy_tensor::operation::{
     self as api,
     Forward,
@@ -181,7 +182,7 @@ async fn shape_reference_is_separate_from_numerical_inputs_and_gradients() -> Re
     let captured = capture::with_capture(async {
         capture::input("values", &input)?;
         capture::input("reference", &reference)?;
-        input.reshape_like(&reference)
+        shape::reshape_like(&input, &reference)
     })
     .await?;
     assert_eq!(captured.trace.nodes.len(), 1);
@@ -196,8 +197,20 @@ async fn shape_reference_is_separate_from_numerical_inputs_and_gradients() -> Re
     assert_eq!(gradients.get(&input)?.unwrap().as_slice::<f32>()?, [1.; 6]);
     assert!(gradients.get(&reference)?.is_none());
 
+    let captured = capture::with_capture(async {
+        capture::input("values", &input)?;
+        capture::input("reference", &reference)?;
+        shape::unflatten_like(&input, -1, &reference, 0, -1)
+    })
+    .await?;
+    assert_eq!(captured.output.shape(), [3, 2]);
+    let node = &captured.trace.nodes[0];
+    assert_eq!(node.inputs, [captured.trace.inputs[0].value]);
+    assert_eq!(node.shape_inputs, [captured.trace.inputs[1].value]);
+    assert!(shape::unflatten_like(&input, 0, &reference, 0, 0).is_err());
+
     let source = Tensor::from_slice(&[2f32, 3.], &[2])?.with_grad()?;
-    let expanded = source.broadcast_like(&reference)?;
+    let expanded = shape::broadcast_like(&source, &reference)?;
     let gradients = expanded.backward().await?;
     assert_eq!(gradients.get(&source)?.unwrap().as_slice::<f32>()?, [3., 3.]);
     assert!(gradients.get(&reference)?.is_none());
@@ -210,7 +223,7 @@ async fn unregistered_shape_reference_requires_an_explicit_boundary() -> Result<
     let reference = Tensor::from_slice(&[0f32; 6], &[3, 2])?;
     let error = capture::with_capture(async {
         capture::input("values", &input)?;
-        input.reshape_like(&reference)
+        shape::reshape_like(&input, &reference)
     })
     .await
     .expect_err("shape-only references must not be captured as external numerical state");

@@ -45,6 +45,7 @@ use clumsy_nn::{
     VarBuilder,
     Weight,
 };
+use clumsy_tensor::operation::shape;
 use serde::{
     Deserialize,
     Serialize,
@@ -464,7 +465,7 @@ impl VisionEncoder {
         let angles = vision::angles(&coordinates, &self.frequencies.inverse, &self.device).await?;
         let x = angles.narrow(1, 0, 1)?.squeeze(1)?;
         let y = angles.narrow(1, 1, 1)?.squeeze(1)?;
-        let angles = Tensor::cat(&[&x, &x, &y, &y], 1).await?;
+        let angles = shape::cat(&[&x, &x, &y, &y], 1).await?;
         Ok((
             position,
             angles.cos().await?.to_dtype(DType::BF16).await?,
@@ -710,5 +711,5 @@ async fn rotate(input: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
                 .await?,
         );
     }
-    Tensor::cat(&parts.iter().collect::<Vec<_>>(), 2).await
+    shape::cat(&parts.iter().collect::<Vec<_>>(), 2).await
 }

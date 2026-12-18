@@ -18,6 +18,8 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use clumsy_tensor::operation::shape;
 use clumsy_transformer::decoder::KvFormat;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use clumsy_transformer::decoder::{
@@ -174,7 +176,7 @@ async fn first_scale(store: &VarStore, config: &Config, format: Format, tokens: 
         .iter()
         .map(|token| embedding.narrow(0, token.get() as usize, 1))
         .collect::<Result<Vec<_>>>()?;
-    let input = Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0).await?;
+    let input = shape::cat(&rows.iter().collect::<Vec<_>>(), 0).await?;
     let normalized = clumsy_nn::normalization::rms_norm(
         &input,
         &store.get("model.layers.0.input_layernorm.weight")?,
