@@ -114,7 +114,7 @@ async fn composed(device: Device) -> Result<()> {
     assert_eq!(forwards.get(), 1);
     assert_eq!(calls.get(), 0);
     let seed = Tensor::from_slice_on(&[2f64, -1.], &[2], &device).await?;
-    let loss = a.mul(&seed).await?.add(&b).await?.sum_all().await?;
+    let loss = a.mul(&seed).await?.add(&b).await?.sum(.., false).await?;
     let mut store = loss.backward().await?;
     grad(&store, &x, &[7., 1.]).await?;
     assert_eq!(forwards.get(), 2);
@@ -295,7 +295,7 @@ async fn replay_errors_unwinds_and_hidden_inputs_do_not_publish_partial_windows(
         async move |[x]| match m.get() {
             1 => anyhow::bail!("intentional replay error"),
             2 => panic!("intentional replay unwind"),
-            3 => Ok([x.sum_all().await?]),
+            3 => Ok([x.sum(.., false).await?]),
             _ => Ok([x.mul(x).await?]),
         },
     )

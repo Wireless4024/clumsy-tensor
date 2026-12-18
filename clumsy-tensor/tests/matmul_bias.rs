@@ -30,7 +30,7 @@ async fn cpu_optional_bias_dense_and_encoded() -> Result<()> {
         assert_eq!(plain.as_slice::<f32>()?, [7., 6., 2., 6.]);
         let y = x.matmul(weight, Some(&b)).await?;
         assert_eq!(y.as_slice::<f32>()?, [8., 5., 3., 5.]);
-        let grads = y.sum_all().await?.backward().await?;
+        let grads = y.sum(.., false).await?.backward().await?;
         assert_eq!(grads.get(&b)?.unwrap().as_slice::<f32>()?, [2., 2.]);
         assert!(x.matmul(weight, Some(&b.reshape(&[1, 2])?)).await.is_err());
     }

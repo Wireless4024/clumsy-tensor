@@ -241,12 +241,12 @@ async fn gradients_flow_through_shape_conveniences_and_operators() -> Result<()>
     let stacked = Tensor::stack(&[&lifted, &lifted], 0).await?;
     assert_eq!(stacked.shape(), [2, 1, 2, 2]);
     let scaled = (&stacked * 3.0f64).await?;
-    let loss = scaled.flatten_all()?.sum_all().await?;
+    let loss = scaled.flatten_all()?.sum(.., false).await?;
     let grads = loss.backward().await?;
     let gradient = grads.get(&w)?.expect("tracked leaf receives a gradient");
     assert_eq!(gradient.contiguous().await?.as_slice::<f64>()?, &[6.0; 4]);
     let halves = (&w.to_tensor() * 0.5f64).await?.chunk(2, 0)?;
-    let partial = halves[1].sum_all().await?.backward().await?;
+    let partial = halves[1].sum(.., false).await?.backward().await?;
     let gradient = partial.get(&w)?.expect("tracked leaf receives a gradient");
     assert_eq!(gradient.contiguous().await?.as_slice::<f64>()?, &[0.0, 0.0, 0.5, 0.5]);
     Ok(())

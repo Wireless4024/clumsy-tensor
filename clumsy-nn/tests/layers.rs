@@ -261,9 +261,9 @@ async fn module_gradients_preserve_shared_parameters_and_duplicate_lookups() -> 
     let selected = tokens.forward_single(&Tensor::from_slice(&[1u32, 1], &[2])?).await?;
     let projected = head.forward_single(&Tensor::from_slice(&[1f32; 2], &[2])?).await?;
     let gradients = selected
-        .sum_all()
+        .sum(.., false)
         .await?
-        .add(&projected.sum_all().await?)
+        .add(&projected.sum(.., false).await?)
         .await?
         .backward()
         .await?;

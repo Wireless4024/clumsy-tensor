@@ -231,7 +231,7 @@ macro_rules! width {
                     assert_eq!(output.layout().dims().collect::<Vec<_>>(), shape);
                     values(&output, &vec![Decimal::ZERO; shape.iter().product()]).await?;
                     {
-                        let gradients = clumsy_tensor::autograd::grad(&output.sum_all().await?, &[&a, &b]).await?;
+                        let gradients = clumsy_tensor::autograd::grad(&output.sum(.., false).await?, &[&a, &b]).await?;
                         values(&gradients[0], &vec![Decimal::ZERO; a.numel()]).await?;
                         values(&gradients[1], &vec![Decimal::ZERO; b.numel()]).await?;
                     }
@@ -249,7 +249,7 @@ macro_rules! width {
                 let matrix = Tensor::cat(&[&upper, &lower], 0).await?;
                 let result = matrix.matmul(&matrix, None).await?.matmul(&matrix, None).await?;
                 let weights = make(&[1, 2, 0, 3].map(integer), &[2, 2], &device).await?;
-                let loss = result.mul(&weights).await?.sum_all().await?;
+                let loss = result.mul(&weights).await?.sum(.., false).await?;
                 Ok((result, loss))
             }
             async fn derivatives(device: &Device) -> Result<()> {

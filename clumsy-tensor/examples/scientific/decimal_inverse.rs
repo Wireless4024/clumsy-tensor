@@ -232,13 +232,13 @@ async fn evaluate(
             &gradient[2]
                 .mul(&weights.mul(&direction).await?)
                 .await?
-                .sum_all()
+                .sum(.., false)
                 .await?,
         )
         .await?;
     let hvp = grad(&contraction, &[&raw[0], &raw[1], &raw[2], &seed]).await?;
     let mixed = grad_graph(&gradient[0], &[&raw[2]]).await?.remove(0);
-    let third = grad(&mixed.sum_all().await?, &[&raw[0]]).await?.remove(0);
+    let third = grad(&mixed.sum(.., false).await?, &[&raw[0]]).await?.remove(0);
     let mut output = json!({"parameters":flat(p).await?,"loss":flat(&[result.loss]).await?,"gradient":flat(&gradient).await?,
         "hvp":flat(&hvp[..3]).await?,"seed_history":flat(&hvp[3..]).await?,"mixed_initial":flat(&[mixed]).await?,
         "third":flat(&[third]).await?,"work":cost.report(),"export":export});
@@ -303,7 +303,9 @@ async fn boundaries(ctx: &Execution, fixture: &Value) -> Result<Value> {
             "signed/zero/tailed time",
         )?;
     }
-    let history = grad(&producer.sqr().await?.sum_all().await?, &[&raw]).await?.remove(0);
+    let history = grad(&producer.sqr().await?.sum(.., false).await?, &[&raw])
+        .await?
+        .remove(0);
     ensure!(
         decimal_values(&history).await? == input.iter().map(|x| *x * integer(2)).collect::<Vec<_>>(),
         "observation readback lost generator history"

@@ -303,7 +303,7 @@ async fn structures(dtype: DType, device: &Device) -> Result<()> {
         let d = empty.ones_like().await?.with_grad()?;
         let e = make(dtype, device, &[], &[0, 3]).await?;
         let y = empty.sqr().await?;
-        let sum = y.sum_all().await?;
+        let sum = y.sum(.., false).await?;
         let unit = sum.ones_like().await?;
         let rows = batch(graph, &[&y, &sum], &[&empty], &[&[&d, &unit], &[&e, &unit]], REJECT).await?;
         for row in rows {

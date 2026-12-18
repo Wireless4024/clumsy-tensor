@@ -44,7 +44,7 @@ async fn bf16_autocast_projections_accumulate_on_original_parameters() -> Result
                 assert_eq!(y.dtype(), DType::BF16);
                 assert_eq!(y.to_le_bytes().await?, raw.to_le_bytes().await?);
                 let wide = y.to_dtype(DType::F32).await?;
-                Ok::<_, Error>((wide.clone(), wide.sum_all().await?))
+                Ok::<_, Error>((wide.clone(), wide.sum(.., false).await?))
             })
             .await?;
             let outputs = if biased {

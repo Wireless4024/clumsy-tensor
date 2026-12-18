@@ -235,7 +235,7 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
         ensure!(params.len() == 2, "only the selected A/B factors should train");
         let wave = model.decode(&codes).await?;
         ensure!(wave.to_le_bytes().await? == base, "zero-B decoder differs from base");
-        let grads = wave.sqr().await?.mean_all().await?.backward().await?;
+        let grads = wave.sqr().await?.mean(.., false).await?.backward().await?;
         let mut optimizer = AdamW::new(
             params.clone(),
             AdamWConfig {
@@ -282,7 +282,7 @@ async fn fixed_codes_waveform_backward() -> Result<()> {
     ensure!(wave.requires_grad() && wave.dtype() == DType::F32 && wave.shape() == [1, 1, 5760]);
     let target = (0..5760).map(|i| ((i % 19) as f32 - 9.) / 32.).collect::<Vec<_>>();
     let target = Tensor::from_slice_on(&target, &[1, 1, 5760], &device).await?;
-    let loss = wave.sub(&target).await?.sqr().await?.mean_all().await?;
+    let loss = wave.sub(&target).await?.sqr().await?.mean(.., false).await?;
     let mse = values(&loss).await?[0];
     ensure!(mse.is_finite() && mse > 0.);
     let grads = loss.backward().await?;

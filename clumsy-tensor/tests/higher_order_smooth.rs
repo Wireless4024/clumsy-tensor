@@ -247,7 +247,7 @@ macro_rules! cases {
                 let dx = values::<$ty>(&next[0]).await?;
                 let dg = values::<$ty>(&next[1]).await?;
                 let h = {
-                    let loss = rule.apply(&x).await?.mul(&seed).await?.sum_all().await?;
+                    let loss = rule.apply(&x).await?.mul(&seed).await?.sum(.., false).await?;
                     hvp_graph(&loss, &[&x], &[&v]).await?
                 };
                 let third = vjp(&[(&h[0], &ones)], &[&x, &v, &seed], ConstantOutputs::Allow).await?;
@@ -285,7 +285,13 @@ macro_rules! cases {
                     0
                 );
                 assert_eq!(
-                    hvp(&rule.apply(&empty).await?.sum_all().await?, &[&empty], &[&empty]).await?[0].numel(),
+                    hvp(
+                        &rule.apply(&empty).await?.sum(.., false).await?,
+                        &[&empty],
+                        &[&empty]
+                    )
+                    .await?[0]
+                        .numel(),
                     0
                 );
                 println!(
@@ -325,10 +331,10 @@ async fn composition<T: TensorElement>(device: &Device, tolerance: f64) -> Resul
             .await?
             .add(&Rule::Powi(5).apply(&x).await?.mul(&third).await?)
             .await?;
-        let loss = y.mul(&weight).await?.sum_all().await?;
+        let loss = y.mul(&weight).await?.sum(.., false).await?;
         (grad_graph(&loss, &[&x]).await?, hvp_graph(&loss, &[&x], &[&x]).await?)
     };
-    let next = grad(&h[0].sum_all().await?, &[&x, &weight]).await?;
+    let next = grad(&h[0].sum(.., false).await?, &[&x, &weight]).await?;
     let wide = async |value: &Tensor| {
         values::<f64>(
             &value
@@ -450,8 +456,8 @@ macro_rules! edges {
                     .get(&x)?
                     .unwrap()
                     .clone();
-                let second = grad_graph(&first.sum_all().await?, &[&x, &seed]).await?;
-                let third = grad(&second[0].sum_all().await?, &[&x, &seed]).await?;
+                let second = grad_graph(&first.sum(.., false).await?, &[&x, &seed]).await?;
+                let third = grad(&second[0].sum(.., false).await?, &[&x, &seed]).await?;
                 for output in second.iter().chain(third.iter()) {
                     assert!(
                         values::<$ty>(output).await?.iter().all(|x| x.is_finite()),
@@ -492,9 +498,9 @@ macro_rules! edges {
                 .clone();
             let mask = Tensor::from_slice_on(&[0u8, 1], &[2], device).await?;
             let zero = Tensor::from_slice_on(&[0 as $ty], &[], device).await?;
-            let selected = mask.where_cond(&first, &zero).await?.sum_all().await?;
+            let selected = mask.where_cond(&first, &zero).await?.sum(.., false).await?;
             let second = grad_graph(&selected, &[&x, &seed]).await?;
-            let third = grad(&second[0].sum_all().await?, &[&x, &seed]).await?;
+            let third = grad(&second[0].sum(.., false).await?, &[&x, &seed]).await?;
             for output in second.iter().chain(third.iter()) {
                 assert!(values::<$ty>(output).await?.iter().all(|x| x.is_finite()));
             }

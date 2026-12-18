@@ -166,7 +166,7 @@ async fn fixed_rgba_decoder_adapter_reload() -> Result<()> {
         .await?
         .sqr()
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?;
     let grads = loss.backward().await?;
     nonzero(SCOPE, grads.get(b.tensor())?.context("missing post-quant B gradient")?).await?;
@@ -233,7 +233,7 @@ async fn fixed_rgba_decoder_pointwise_qat() -> Result<()> {
         .await?
         .sqr()
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?;
     let grads = loss.backward().await?;
     nonzero(
@@ -320,7 +320,7 @@ async fn fixed_rgba_reconstruction_backward() -> Result<()> {
         .await?
         .sqr()
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?;
     let mse = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
     ensure!(mse.is_finite() && mse > 0.);
@@ -455,7 +455,7 @@ async fn decoded_edit_gradients() -> Result<()> {
         .context("VAE decode")?
         .to_dtype(DType::F32)
         .await?;
-    let loss = decoded.sqr().await?.mean_all().await?;
+    let loss = decoded.sqr().await?.mean(.., false).await?;
     let value = loss.to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
     ensure!(
         value.is_finite() && loss.requires_grad(),

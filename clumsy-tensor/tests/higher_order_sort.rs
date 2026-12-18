@@ -305,7 +305,7 @@ async fn joint_hessians(device: &Device, dtypes: &[DType]) -> Result<()> {
                     .await?
                     .mul(&make(dtype, &weights, &[2, 3]).await?)
                     .await?
-                    .sum_all()
+                    .sum(.., false)
                     .await?;
                 let map = permutation(&z, 3, sort);
                 let py = project(&map, &z);
@@ -436,7 +436,7 @@ async fn cpu_layouts_and_broadcast() -> Result<()> {
                     .await?
                     .mul(&make(dtype, &[1., 2., 3., 4., 5., 6.], &[2, 3]).await?)
                     .await?
-                    .sum_all()
+                    .sum(.., false)
                     .await?;
                 close(
                     &values(&grad_graph(&loss, &[&x]).await?[0]).await?,

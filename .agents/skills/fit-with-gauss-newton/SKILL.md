@@ -33,7 +33,7 @@ do not introduce executor-driven `Send`/`Sync` bounds.
 ## Define the actual objective
 
 For residual blocks `r_i`, the shared loss is
-`L = 0.5 * sum_i(sum_all(r_i²))`. Gauss–Newton uses
+`L = 0.5 * Σ_i Σ_j r_ij²`. Gauss–Newton uses
 `g = Jᵀr` and `Bv = Jᵀ(Jv)`.
 The exact Hessian also includes residual-weighted second derivatives.
 Use [higher-order transforms](../use-higher-order-autograd/SKILL.md) when

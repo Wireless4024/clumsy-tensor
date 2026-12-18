@@ -256,7 +256,7 @@ impl Fixture {
             api::invoke(Pair { calls: calls.clone() }, &[q]).await?
         };
         // Sum of elementwise squares: squaring the sum would couple coordinates.
-        let loss = outputs[0].add(&outputs[1]).await?.sqr().await?.sum_all().await?;
+        let loss = outputs[0].add(&outputs[1]).await?.sqr().await?.sum(.., false).await?;
         Ok(Self {
             x,
             z,
@@ -324,7 +324,7 @@ impl Fixture {
         if !case.graph || self.n == 0 {
             return Ok(());
         }
-        let mut terms = result.iter().flatten().map(Tensor::sum_all);
+        let mut terms = result.iter().flatten().map(|term| term.sum(.., false));
         let mut loss = terms.next().expect("nonempty result").await?;
         for term in terms {
             loss = loss.add(&term.await?).await?;

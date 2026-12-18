@@ -68,7 +68,7 @@ impl SerializableModule for Mlp {
 /// Mean squared error averages over the whole batch: one scalar to differentiate.
 async fn objective(model: &Model, input: &Tensor, target: &Tensor) -> Result<Tensor> {
     let prediction = model.forward_single_t(input, true).await?.remove(0);
-    prediction.sub(target).await?.sqr().await?.mean_all().await
+    prediction.sub(target).await?.sqr().await?.mean(.., false).await
 }
 
 #[clumsy_tensor::main]

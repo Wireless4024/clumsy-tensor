@@ -112,7 +112,7 @@ impl Taylor<1, 1> for Count {
 }
 async fn body(a: &Tensor, b: &Tensor, mask: &Tensor) -> Result<[Tensor; 4]> {
     let y = mask.where_cond(&a.sqr().await?, &a.mul(b).await?).await?;
-    Ok([y.clone(), y.sum_all().await?, y, mask.clone()])
+    Ok([y.clone(), y.sum(.., false).await?, y, mask.clone()])
 }
 async fn checkpoint(device: &Device) -> Result<()> {
     let x = make(device, &[2., 3.], &[2]).await?.with_grad()?;
@@ -157,8 +157,8 @@ async fn checkpoint(device: &Device) -> Result<()> {
             for (value, reference) in row.iter().zip(want) {
                 equal(value, &reference).await?;
                 if graph && degree > 0 {
-                    let g = autograd::grad(&value.sum_all().await?, &[&x, &c]).await?;
-                    let h = autograd::grad(&reference.sum_all().await?, &[&x, &c]).await?;
+                    let g = autograd::grad(&value.sum(.., false).await?, &[&x, &c]).await?;
+                    let h = autograd::grad(&reference.sum(.., false).await?, &[&x, &c]).await?;
                     for (g, h) in g.iter().zip(h) {
                         equal(g, &h).await?;
                     }
@@ -189,7 +189,7 @@ async fn checkpoint(device: &Device) -> Result<()> {
         equal(&a[0], &b[0]).await?;
     }
     assert_eq!(nested_calls.get(), 2);
-    let g = autograd::grad_graph(&nested.sum_all().await?, &[&x]).await?;
+    let g = autograd::grad_graph(&nested.sum(.., false).await?, &[&x]).await?;
     assert_eq!(read(&g[0]).await?, [12., 27.]);
     let t = autograd::jvp_graph(&[&nested], &[&x], &[&c], REJECT).await?;
     assert_eq!(read(&t[0]).await?, [36., 108.]);
@@ -286,7 +286,7 @@ async fn transfers(origin: &Device, target: &Device) -> Result<()> {
     assert!(rows[1][0].device().same_device(&target.as_ref()));
     assert_eq!(read(&rows[1][0]).await?, [4., 5.]);
     assert_eq!(rows[1][0].storage().len(), 2);
-    let gradient = autograd::grad(&rows[1][0].sqr().await?.sum_all().await?, &[&c]).await?;
+    let gradient = autograd::grad(&rows[1][0].sqr().await?.sum(.., false).await?, &[&c]).await?;
     assert!(gradient[0].device().same_device(&origin.as_ref()));
     assert_eq!(read(&gradient[0]).await?, [8., 10.]);
     let empty = make(origin, &[], &[0, 3]).await?.with_grad()?;

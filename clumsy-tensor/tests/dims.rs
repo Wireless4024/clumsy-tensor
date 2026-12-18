@@ -2,6 +2,11 @@ use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
 };
+use clumsy_tensor::operation::reduction::{
+    self,
+    Extremum,
+    extreme_index,
+};
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     D,
@@ -78,43 +83,53 @@ async fn selected_reductions_and_strided_shapes() -> Result<()> {
     let device = Device::from_env()?;
     let x = Tensor::from_slice_on(&(1..=24).map(|i| i as f64).collect::<Vec<_>>(), &[2, 3, 4], &device).await?;
     for (output, expected) in [
-        (x.sum((0, -1)).await?, vec![68., 100., 132.]),
-        (x.mean([0, -1]).await?, vec![8.5, 12.5, 16.5]),
-        (x.min((0, D::Minus1)).await?, vec![1., 5., 9.]),
-        (x.max(vec![0, -1]).await?, vec![16., 20., 24.]),
+        (x.sum((0, -1), false).await?, vec![68., 100., 132.]),
+        (x.mean([0, -1], false).await?, vec![8.5, 12.5, 16.5]),
+        (x.min((0, D::Minus1), false).await?, vec![1., 5., 9.]),
+        (x.max(vec![0, -1], false).await?, vec![16., 20., 24.]),
     ] {
         assert!(output.layout().dims().eq([3]));
         close(&values(&output).await?, &expected);
     }
     for output in [
-        x.sum_keepdim((0, -1)).await?,
-        x.mean_keepdim((0, -1)).await?,
-        x.min_keepdim((0, -1)).await?,
-        x.max_keepdim((0, -1)).await?,
+        x.sum((0, -1), true).await?,
+        x.mean((0, -1), true).await?,
+        x.min((0, -1), true).await?,
+        x.max((0, -1), true).await?,
     ] {
         assert!(output.layout().dims().eq([1, 3, 1]));
     }
     assert_eq!(ids(&x.argmax(D::Minus1).await?).await?, [3; 6]);
     assert_eq!(ids(&x.argmin(-1).await?).await?, [0; 6]);
-    assert_eq!(ids(&x.extreme_index(-1, true, true)?).await?, [3; 6]);
-    assert!(x.sum((0, -3)).await.is_err());
-    assert!(x.mean(-4).await.is_err());
+    assert_eq!(ids(&extreme_index(&x, -1, Extremum::Max, true)?).await?, [3; 6]);
+    assert!(x.sum((0, -3), false).await.is_err());
+    assert!(x.mean(-4, false).await.is_err());
     let view = x.reshape(&[2, 1, 12])?.permute((2, 1, 0))?;
     assert!(!view.layout().is_contiguous());
-    assert!(view.sum(()).await?.shares_storage(&view));
-    let squeezed = view.sum(1).await?;
+    assert!(view.sum((), false).await?.shares_storage(&view));
+    assert!(view.sum([0usize; 0], true).await?.shares_storage(&view));
+    let total = view.sum(.., false).await?;
+    assert_eq!(total.rank(), 0);
+    assert_eq!(values(&total).await?, [300.]);
+    let mean = view.mean(.., true).await?;
+    assert_eq!(mean.shape(), [1, 1, 1]);
+    assert_eq!(values(&mean).await?, [12.5]);
+    let squeezed = view.sum(1, false).await?;
     assert!(squeezed.layout().dims().eq([12, 2]));
     close(&values(&squeezed).await?, &values(&view).await?);
     let target = DynLayout::contiguous(&[1, 3, 1])?;
-    close(&values(&x.sum_to_shape(&target).await?).await?, &[68., 100., 132.]);
+    close(
+        &values(&reduction::sum_to_shape(&x, &target).await?).await?,
+        &[68., 100., 132.],
+    );
     let scalar = Tensor::from_slice_on(&[7f64], &[], &device).await?;
-    assert_eq!(values(&scalar.sum(()).await?).await?, [7.]);
-    assert!(scalar.sum(-1).await.is_err());
+    assert_eq!(values(&scalar.sum((), false).await?).await?, [7.]);
+    assert!(scalar.sum(-1, false).await.is_err());
     let empty = Tensor::from_slice_on::<f64>(&[], &[2, 0, 3], &device).await?;
-    assert_eq!(values(&empty.sum(1).await?).await?, [0.; 6]);
-    assert!(values(&empty.mean(1).await?).await?.iter().all(|x| x.is_nan()));
-    assert_eq!(values(&empty.min(1).await?).await?, [f64::INFINITY; 6]);
-    assert_eq!(values(&empty.max(1).await?).await?, [f64::NEG_INFINITY; 6]);
+    assert_eq!(values(&empty.sum(1, false).await?).await?, [0.; 6]);
+    assert!(values(&empty.mean(1, false).await?).await?.iter().all(|x| x.is_nan()));
+    assert_eq!(values(&empty.min(1, false).await?).await?, [f64::INFINITY; 6]);
+    assert_eq!(values(&empty.max(1, false).await?).await?, [f64::NEG_INFINITY; 6]);
     Ok(())
 }
 
@@ -241,7 +256,7 @@ async fn axis_adapters_preserve_gradients() -> Result<()> {
             &expected.map(|g| g / divisor),
         );
     }
-    let total = x.permute((-1, 0, 1))?.sum((0, -1)).await?.sum_all().await?;
+    let total = x.permute((-1, 0, 1))?.sum((0, -1), false).await?.sum(.., false).await?;
     let gradients = total.backward().await?;
     assert_eq!(values(gradients.get(&x)?.unwrap()).await?, [1.; 12]);
     Ok(())
@@ -252,7 +267,7 @@ async fn resolved_axes_capture_existing_operations() -> Result<()> {
     let x = Tensor::from_slice(&LOGITS, &[2, 3, 2])?;
     let captured = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("x", &x)?;
-        x.permute((0, -1, 1))?.sum(-1).await
+        x.permute((0, -1, 1))?.sum(-1, false).await
     })
     .await?;
     close(&values(&captured.output).await?, &[9., 6., 8., 6.]);

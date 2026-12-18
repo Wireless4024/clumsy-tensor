@@ -168,8 +168,8 @@ Omit `fast-cpu-compile` when measuring normal CPU execution performance.
 and `D::Minus(n)`. `Dims` also accepts arrays, slices, vectors and tuples.
 Selections resolve against the existing `DynLayout`; negative axes count from
 the end, and out-of-range or duplicate axes are errors. Scalars have no axes.
-Fixed selections resolve to arrays, unsigned slices stay borrowed, and only
-runtime-sized signed/named selections allocate normalized indices.
+Fixed selections resolve to arrays and unsigned slices stay borrowed. `..`
+selects every axis in order; `()` selects none.
 
 To follow a varying input axis through a forward, use the optional
 [capture axis analysis](../docs/src/models/capture.md#infer-declared-input-axes).
@@ -181,25 +181,26 @@ Ordinary dispatch does not construct or evaluate symbolic shapes.
 use clumsy_tensor::operation::loss::{cross_entropy, Reduction};
 use clumsy_tensor::operation::sorting;
 
-let rows = x.sum(-1).await?;
-let columns = x.mean_keepdim((0, clumsy_tensor::D::Minus1)).await?;
+let total = x.sum(.., false).await?;
+let rows = x.sum(-1, false).await?;
+let columns = x.mean((0, clumsy_tensor::D::Minus1), true).await?;
 let probabilities = x.softmax(-1).await?;
 let cumulative = probabilities.cumsum(-1).await?;
 let indices = sorting::argsort(&x, -1, clumsy_tensor::Sort::default()).await?;
 let losses = cross_entropy(&logits, &targets, -1, Reduction::None).await?;
 ```
 
-`sum`, `mean`, `min`, and `max` remove selected axes; their `_keepdim` forms retain
-them with extent one. An empty selection `()` selects no axes; `_all` reduces
-every axis. `argmin`/`argmax` retain their selected axis as before. Softmax,
+`sum`, `mean`, `min`, and `max` take `(dims, keepdim)`. Pass `false` to remove
+selected axes or `true` to retain them with extent one. `argmin` and `argmax`
+always retain their selected axis. Softmax,
 cumulative sum, sorting, indexing, `narrow`, `cat`, `stack`, `split`, `chunk`,
 `permute`, `transpose`, `unsqueeze`, `squeeze`, `flatten` and `movedim` also
 accept axis selectors. Non-last row operations reuse the row kernels and restore
 axis order; their outputs may be strided.
 
-Shape extents are separate from axis selections. `reshape` and `_to_shape`
-reductions accept the existing `Axes` interface, including `&DynLayout`, without
-turning shape metadata into a vector.
+Shape extents are separate from axis selections. `reshape` and the
+[`operation::reduction` functions](../docs/src/tensors/operations.md#reductions-and-row-access)
+such as `sum_to_shape(&x, &target)` accept `Axes`, including `&DynLayout`.
 
 Use `-1` for the last axis. [Sorting](../docs/src/tensors/sorting.md) returns
 indices with `argsort`, values with `sort_values`, or both with `sort`.

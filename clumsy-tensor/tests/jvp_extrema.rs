@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
     Device,
@@ -44,10 +45,10 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         for (name, y) in [
             ("maximum", x.maximum(&rhs).await?),
             ("minimum", x.minimum(&rhs).await?),
-            ("max_to", x.max_to_shape(&[2, 1]).await?),
-            ("min_to", x.min_to_shape(&[2, 1]).await?),
-            ("max_all", x.max_all().await?),
-            ("min_all", x.min_all().await?),
+            ("max_to", reduction::max_to_shape(&x, &[2, 1]).await?),
+            ("min_to", reduction::min_to_shape(&x, &[2, 1]).await?),
+            ("max_all", x.max(.., false).await?),
+            ("min_all", x.min(.., false).await?),
         ] {
             let seed = y.ones_like().await?.with_grad()?;
             for (mode, result) in [
@@ -177,7 +178,7 @@ async fn casts(device: &Device, dtypes: &[DType]) -> Result<()> {
         let y = x.to_dtype(to).await?;
         let tangent = modes(&y, &[&x], &[&v], &direction).await?;
         close(
-            &values(&grad(&tangent.sum_all().await?, &[&v]).await?.remove(0)).await?,
+            &values(&grad(&tangent.sum(.., false).await?, &[&v]).await?.remove(0)).await?,
             &[1.; 4],
             0.,
         );
@@ -187,18 +188,18 @@ async fn casts(device: &Device, dtypes: &[DType]) -> Result<()> {
             let ds = strided(to, &direction, &[2, 2], device).await?.with_grad()?;
             let tangent = modes(&g, &[&seed], &[&ds], &direction).await?;
             close(
-                &values(&grad(&tangent.sum_all().await?, &[&ds]).await?.remove(0)).await?,
+                &values(&grad(&tangent.sum(.., false).await?, &[&ds]).await?.remove(0)).await?,
                 &[1.; 4],
                 0.,
             );
         }
         let dependent = modes(&y, &[&x], &[&x.mul(&x).await?], &data.map(|x| x * x)).await?;
         close(
-            &values(&grad(&dependent.sum_all().await?, &[&x]).await?.remove(0)).await?,
+            &values(&grad(&dependent.sum(.., false).await?, &[&x]).await?.remove(0)).await?,
             &data.map(|x| 2. * x),
             0.,
         );
-        let loss = y.mul(&y).await?.mul(&y).await?.sum_all().await?;
+        let loss = y.mul(&y).await?.mul(&y).await?.sum(.., false).await?;
         let gradients = grad_graph(&loss, &[&x]).await?;
         let expected: Vec<_> = data.iter().zip(direction).map(|(x, v)| 6. * x * v).collect();
         close(
@@ -213,14 +214,14 @@ async fn casts(device: &Device, dtypes: &[DType]) -> Result<()> {
         );
         let seeded = vjp_graph(&[(&y, &y.mul(&y).await?)], &[&x], REJECT).await?.remove(0);
         close(
-            &values(&grad(&seeded.sum_all().await?, &[&x]).await?.remove(0)).await?,
+            &values(&grad(&seeded.sum(.., false).await?, &[&x]).await?.remove(0)).await?,
             &data.map(|x| 2. * x),
             0.,
         );
         let zero = x.sub(&x.detach()).await?;
         let actual_zero = modes(&y, &[&x], &[&zero], &[0.; 4]).await?;
         close(
-            &values(&grad(&actual_zero.sum_all().await?, &[&x]).await?.remove(0)).await?,
+            &values(&grad(&actual_zero.sum(.., false).await?, &[&x]).await?.remove(0)).await?,
             &[1.; 4],
             0.,
         );
@@ -336,7 +337,7 @@ async fn binary(device: &Device, dtypes: &[DType]) -> Result<()> {
                     .collect::<Vec<_>>(),
             )
             .await?;
-            let history = grad(&tangent.sum_all().await?, &[&v, &w]).await?;
+            let history = grad(&tangent.sum(.., false).await?, &[&v, &w]).await?;
             close(
                 &values(&history[0]).await?,
                 &weights.iter().map(|x| x.0).collect::<Vec<_>>(),
@@ -429,9 +430,9 @@ async fn reduction_case(x: &Tensor, direction: &Tensor, target: &[usize], maximu
     let (expected, tangent, weights) =
         reduction_reference(&values(x).await?, &values(direction).await?, &shape, target, maximum);
     let y = if maximum {
-        x.max_to_shape(target).await?
+        reduction::max_to_shape(x, target).await?
     } else {
-        x.min_to_shape(target).await?
+        reduction::min_to_shape(x, target).await?
     };
     close(&values(&y).await?, &expected, 0.);
     let actual = modes(&y, &[x], &[direction], &tangent).await?;
@@ -546,7 +547,7 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
             let expected: Vec<_> = (0..8).map(|i| db[i] + factors[i] * (da[i] - db[i])).collect();
             let tangent = modes(&y, &[&x, &z], &[&v, &w], &expected).await?;
             close(
-                &values(&grad(&tangent.sum_all().await?, &[&v]).await?.remove(0)).await?,
+                &values(&grad(&tangent.sum(.., false).await?, &[&v]).await?.remove(0)).await?,
                 &factors,
                 0.,
             );
@@ -554,7 +555,7 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
             let g = vjp_graph(&[(&y, &seed)], &[&x], REJECT).await?.remove(0);
             let c: Vec<_> = (0..8).map(|i| binary_weights(a[i], b[i], maximum).0).collect();
             close(
-                &values(&grad(&g.sum_all().await?, &[&seed]).await?.remove(0)).await?,
+                &values(&grad(&g.sum(.., false).await?, &[&seed]).await?.remove(0)).await?,
                 &c,
                 0.,
             );
@@ -590,9 +591,9 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
             let x = make(dtype, &[1.], &[], device).await?.with_grad()?;
             let v = make(dtype, &[-0.], &[], device).await?.with_grad()?;
             let y = if maximum {
-                x.max_all().await?
+                x.max(.., false).await?
             } else {
-                x.min_all().await?
+                x.min(.., false).await?
             };
             let actual = modes(&y, &[&x], &[&v], &[-0.]).await?;
             if matches!(device, Device::Cpu) {
@@ -606,9 +607,9 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
             let x = make(dtype, &[1., 1.], &[2], device).await?.with_grad()?;
             let v = make(dtype, &[huge; 2], &[2], device).await?;
             let y = if maximum {
-                x.max_all().await?
+                x.max(.., false).await?
             } else {
-                x.min_all().await?
+                x.min(.., false).await?
             };
             modes(&y, &[&x], &[&v], &[f64::INFINITY]).await?;
             let y = if maximum {
@@ -619,14 +620,14 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
             modes(&y, &[&x], &[&v], &[huge; 2]).await?;
             let empty = make(dtype, &[], &[2, 0], device).await?.with_grad()?;
             let y = if maximum {
-                empty.max_to_shape(&[2, 1]).await?
+                reduction::max_to_shape(&empty, &[2, 1]).await?
             } else {
-                empty.min_to_shape(&[2, 1]).await?
+                reduction::min_to_shape(&empty, &[2, 1]).await?
             };
             let seed = y.ones_like().await?.with_grad()?;
             let g = vjp_graph(&[(&y, &seed)], &[&empty], REJECT).await?.remove(0);
             close(
-                &values(&grad(&g.sum_all().await?, &[&seed]).await?.remove(0)).await?,
+                &values(&grad(&g.sum(.., false).await?, &[&seed]).await?.remove(0)).await?,
                 &[0.; 2],
                 0.,
             );
@@ -644,9 +645,9 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
         for maximum in [false, true] {
             let x = make(dtype, &[1., 3., 3.], &[3], device).await?.with_grad()?;
             let y = if maximum {
-                x.max_all().await?
+                x.max(.., false).await?
             } else {
-                x.min_all().await?
+                x.min(.., false).await?
             };
             let c = if maximum { [0., 0.5, 0.5] } else { [1., 0., 0.] };
             for old in [0., f64::NAN, f64::INFINITY] {
@@ -655,7 +656,7 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
                 let g = vjp_graph(&[(&y, &seed)], &[&x], REJECT).await?.remove(0);
                 let tangent = modes(&g, &[&seed], &[&ds], &c.map(|c| 2. * c)).await?;
                 close(
-                    &values(&grad(&tangent.sum_all().await?, &[&ds]).await?.remove(0)).await?,
+                    &values(&grad(&tangent.sum(.., false).await?, &[&ds]).await?.remove(0)).await?,
                     &[1.],
                     0.,
                 );
@@ -672,7 +673,7 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
             };
             let tangent = modes(&binary, &[&x], &[&zero], &[0.; 3]).await?;
             close(
-                &values(&grad(&tangent.sum_all().await?, &[&x]).await?.remove(0)).await?,
+                &values(&grad(&tangent.sum(.., false).await?, &[&x]).await?.remove(0)).await?,
                 &[0.5; 3],
                 0.,
             );
@@ -692,9 +693,9 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
                 .with_grad()?;
             let v = make(dtype, &[3., 5., f64::NAN], &[3], device).await?;
             let y = if maximum {
-                x.max_all().await?
+                x.max(.., false).await?
             } else {
-                x.min_all().await?
+                x.min(.., false).await?
             };
             let mut current = grad_graph(&y.mul(&y).await?.mul(&y).await?, &[&x]).await?.remove(0);
             close(&values(&current).await?, &[6., 6., 0.], 0.);
@@ -726,14 +727,8 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             let y = x.to_dtype(to).await?;
             let floor = make(to, &[0.], &[], device).await?;
             let ceiling = make(to, &[10.], &[], device).await?;
-            let rows = y
-                .maximum(&floor)
-                .await?
-                .minimum(&ceiling)
-                .await?
-                .max_to_shape(&[2, 1])
-                .await?;
-            let selected = rows.min_all().await?;
+            let rows = reduction::max_to_shape(&y.maximum(&floor).await?.minimum(&ceiling).await?, &[2, 1]).await?;
+            let selected = rows.min(.., false).await?;
             selected.mul(&selected).await?.mul(&selected).await
         };
         let x = make(dtype, &data, &[2, 3], device).await?.with_grad()?;
@@ -781,7 +776,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
     for &dtype in dtypes {
         let x = make(dtype, &[1., 2.], &[2], device).await?.with_grad()?;
         let v = x.ones_like().await?;
-        let y = x.max_all().await?;
+        let y = x.max(.., false).await?;
         assert!(
             jvp(&[&y], &[&x], &[&v.contiguous().await?.reshape(&[1, 2])?], REJECT)
                 .await

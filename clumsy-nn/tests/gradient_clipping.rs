@@ -225,9 +225,9 @@ async fn global_f32_clipping_and_optimizer_update_run_on_selected_device() -> Re
     let loss = p
         .mul(&coefficients)
         .await?
-        .sum_all()
+        .sum(.., false)
         .await?
-        .add(&q.mul_scalar(12f32).await?.sum_all().await?)
+        .add(&q.mul_scalar(12f32).await?.sum(.., false).await?)
         .await?;
     let mut gradients = GradStore::new();
     loss.backward_into(None, &mut gradients).await?;

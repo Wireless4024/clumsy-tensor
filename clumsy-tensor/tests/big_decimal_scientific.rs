@@ -9,6 +9,7 @@ use clumsy_compute::{
         Sqr,
     },
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     Device,
     DynLayout,
@@ -46,17 +47,17 @@ async fn check(device:Device)->Result<()> {
     let huge=Decimal::from_parts(BigInteger::ONE,-$gap);
     let input=Tensor::from_slice_on(&[integer(91),huge,Decimal::ONE,-huge,huge,Decimal::NEG_ONE,-huge],&[7],&device).await?
         .view(DynLayout::strided(&[2,3],&[3,1])?,1)?;
-    values(&input.sum_to_shape(&[2,1]).await?,&[Decimal::ONE,Decimal::NEG_ONE]).await?;
-    values(&input.permute(&[1,0])?.sum_to_shape(&[2]).await?,&[Decimal::ONE,Decimal::NEG_ONE]).await?;
-    values(&input.sum_all().await?,&[Decimal::ZERO]).await?;
+    values(&reduction::sum_to_shape(&input, &[2,1]).await?,&[Decimal::ONE,Decimal::NEG_ONE]).await?;
+    values(&reduction::sum_to_shape(&input.permute(&[1,0])?, &[2]).await?,&[Decimal::ONE,Decimal::NEG_ONE]).await?;
+    values(&input.sum(.., false).await?,&[Decimal::ZERO]).await?;
     let scale_edge=Tensor::from_slice_on(&[Decimal::from_parts(BigInteger::ONE,i32::MIN);10],&[10],&device).await?;
-    values(&scale_edge.sum_all().await?,&[Decimal::from_parts(BigInteger::from(10),i32::MIN)]).await?;
+    values(&scale_edge.sum(.., false).await?,&[Decimal::from_parts(BigInteger::from(10),i32::MIN)]).await?;
     let empty=TensorMut::full(Decimal::ZERO,&[0,3],&device).await?;
-    values(&empty.sum_all().await?,&[Decimal::ZERO]).await?;
-    values(&empty.sum_to_shape(&[1,3]).await?,&[Decimal::ZERO;3]).await?;
-    assert!(empty.mean_all().await.is_err());
+    values(&empty.sum(.., false).await?,&[Decimal::ZERO]).await?;
+    values(&reduction::sum_to_shape(&empty, &[1,3]).await?,&[Decimal::ZERO;3]).await?;
+    assert!(empty.mean(.., false).await.is_err());
     let thirds=TensorMut::full(Decimal::ONE,&[3],&device).await?;
-    values(&thirds.mean_all().await?,&[Decimal::ONE]).await?;
+    values(&thirds.mean(.., false).await?,&[Decimal::ONE]).await?;
 
     let x=scalar(near(1,1),&device).await?.with_grad()?;
     let unused=scalar(integer(19),&device).await?.with_grad()?;
@@ -71,7 +72,7 @@ async fn check(device:Device)->Result<()> {
     values(&autograd::grad(&x.apply(Neg).await?,&[&x]).await?[0],&[Decimal::NEG_ONE]).await?;
     let repeated=x.mul(&x).await?.add(&x.apply(Sqr).await?).await?.add(&x.apply(Identity).await?).await?;
     values(&autograd::grad(&repeated,&[&x]).await?[0],&[near(5,4)]).await?;
-    let broadcast=x.broadcast_as(&[3,4])?.apply(Sqr).await?.mean_all().await?;
+    let broadcast=x.broadcast_as(&[3,4])?.apply(Sqr).await?.mean(.., false).await?;
     close(&autograd::grad(&broadcast,&[&x]).await?[0],near(2,2)).await?;
     let direction=scalar(near(1,2),&device).await?.with_grad()?;
     let tangent=autograd::jvp(&[&loss],&[&x],&[&direction],ConstantOutputs::Reject).await?;
@@ -92,10 +93,10 @@ async fn check(device:Device)->Result<()> {
     let bound_taylor=autograd::taylor(&[&bound],&[&x],&[&coefficients],ConstantOutputs::Reject).await?;
     values(&bound_taylor[1][0],&[near(1,2)]).await?;values(&bound_taylor[2][0],&[Decimal::ZERO]).await?;
     let signs=Tensor::from_slice_on(&[integer(-2),Decimal::ZERO,integer(3)],&[3],&device).await?.with_grad()?;
-    let absolute=signs.apply(Abs).await?.sum_all().await?;
+    let absolute=signs.apply(Abs).await?.sum(.., false).await?;
     values(&autograd::grad(&absolute,&[&signs]).await?[0],&[Decimal::NEG_ONE,Decimal::ZERO,Decimal::ONE]).await?;
     values(&autograd::grad_graph(&absolute,&[&signs]).await?[0],&[Decimal::NEG_ONE,Decimal::ZERO,Decimal::ONE]).await?;
-    values(&autograd::grad(&signs.maximum(&signs).await?.sum_all().await?,&[&signs]).await?[0],&[Decimal::ONE;3]).await?;
+    values(&autograd::grad(&signs.maximum(&signs).await?.sum(.., false).await?,&[&signs]).await?[0],&[Decimal::ONE;3]).await?;
     let mut coefficient=BigInteger::<$limbs>::ONE;
     for _ in 0..Decimal::max_precision()-2 {coefficient=coefficient*BigInteger::TEN;}
     let factor=Decimal::from(coefficient+BigInteger::ONE);

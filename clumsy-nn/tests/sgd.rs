@@ -195,7 +195,7 @@ async fn ordinary_sgd_consumes_autograd_and_reset_prevents_stale_updates() -> Re
     let mut gradients = clumsy_tensor::GradStore::new();
     p.sqr()
         .await?
-        .sum_all()
+        .sum(.., false)
         .await?
         .backward_into(None, &mut gradients)
         .await?;

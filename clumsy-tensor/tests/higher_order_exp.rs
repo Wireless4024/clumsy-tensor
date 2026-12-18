@@ -111,7 +111,7 @@ macro_rules! cases {
                 .with_grad()?;
             // Drop the loss and its temporary handles before differentiating the HVP.
             let h = {
-                let loss = x.sqr().await?.exp().await?.sum_all().await?;
+                let loss = x.sqr().await?.exp().await?.sum(.., false).await?;
                 hvp_graph(&loss, &[&x], &[&v]).await?
             };
             let ones = Tensor::from_slice_on(&[1 as $ty; 4], &[4], device).await?;
@@ -158,7 +158,7 @@ macro_rules! cases {
                 0
             );
             assert_eq!(
-                hvp(&empty.exp().await?.sum_all().await?, &[&empty], &[&empty]).await?[0].numel(),
+                hvp(&empty.exp().await?.sum(.., false).await?, &[&empty], &[&empty]).await?[0].numel(),
                 0
             );
             device.synchronize().await?;

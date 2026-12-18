@@ -41,7 +41,7 @@ async fn policy_loss(evaluation: &PolicyEvaluation, targets: &ReinforceTargets) 
         .log_probability
         .mul(&targets.normalized_returns)
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?
         .neg()
         .await?;

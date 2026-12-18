@@ -11,6 +11,7 @@ use crate::{
     no_grad,
 };
 use anyhow::ensure;
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     GradStore,
     TensorId,
@@ -71,7 +72,7 @@ impl ClippedGradients<'_> {
 /// let state = VarStore::new();
 /// let mut optimizer = Sgd::new(model.parameters(), SgdConfig::default(),
 ///     VarBuilder::from_store(state, DType::F32, Device::Cpu).pp("optimizer")).await?;
-/// let gradients = weight.mul_scalar(3f32).await?.sum_all().await?.backward().await?;
+/// let gradients = weight.mul_scalar(3f32).await?.sum(.., false).await?.backward().await?;
 /// let clipped = clip_grad_norm(optimizer.parameters(), &gradients, 1.0).await?;
 /// assert_eq!(clipped.norm(), 3.0);
 /// optimizer.step_with(async |parameter| clipped.get(parameter)).await?;
@@ -178,7 +179,7 @@ async fn accumulate_norm(gradient: &Tensor, name: &str, squared_norm: &mut f64, 
         }
     } else if gradient.numel() != 0 {
         if gradient.dtype() == DType::F64 {
-            let scale_tensor = gradient.abs().await?.max_all().await?;
+            let scale_tensor = gradient.abs().await?.max(.., false).await?;
             let scale = scalar(&scale_tensor).await?;
             ensure!(scale.is_finite(), "nonfinite gradient for {name}");
             // Even an implementation of max that ignores NaNs must not let a
@@ -190,13 +191,13 @@ async fn accumulate_norm(gradient: &Tensor, name: &str, squared_norm: &mut f64, 
                 // which can overflow for a finite subnormal scale.
                 gradient.div(&scale_tensor).await?
             };
-            let sum = scalar(&normalized.sqr().await?.sum_all().await?).await?;
+            let sum = scalar(&normalized.sqr().await?.sum(.., false).await?).await?;
             ensure!(sum.is_finite(), "nonfinite gradient for {name}");
             *wide_norm = wide_norm.hypot(scale * sum.sqrt());
         } else {
             // Every finite F32/BF16 square and its possible tensor-wide sum
             // fits F64, so only the final scalar needs host inspection.
-            let sum = scalar(&gradient.sum_squares_f64().await?).await?;
+            let sum = scalar(&reduction::sum_squares_f64(gradient).await?).await?;
             ensure!(sum.is_finite(), "nonfinite gradient for {name}");
             *squared_norm += sum;
         }

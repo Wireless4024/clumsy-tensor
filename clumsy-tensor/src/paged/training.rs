@@ -504,17 +504,19 @@ impl Vjp<3, 1> for Backward {
             } else {
                 value.clone()
             };
-            value
-                .to_dtype(DType::BF16)
-                .await?
-                .to_dtype(DType::F32)
-                .await?
-                .reshape(&[shape[0], shape[1], heads / shape[1], shape[2]])?
-                .sum_to_shape(&[shape[0], shape[1], 1, shape[2]])
-                .await?
-                .reshape(shape)?
-                .to_dtype(DType::BF16)
-                .await
+            crate::reduce::sum_to_shape(
+                &value
+                    .to_dtype(DType::BF16)
+                    .await?
+                    .to_dtype(DType::F32)
+                    .await?
+                    .reshape(&[shape[0], shape[1], heads / shape[1], shape[2]])?,
+                &[shape[0], shape[1], 1, shape[2]],
+            )
+            .await?
+            .reshape(shape)?
+            .to_dtype(DType::BF16)
+            .await
         }
         let dk = if needed[1] {
             Some(grouped(&dk, &kv_shape, shape[1], Some(self.scale)).await?)

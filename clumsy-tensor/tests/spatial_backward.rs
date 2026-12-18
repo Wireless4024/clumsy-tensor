@@ -145,7 +145,7 @@ async fn finite(op: Operation, x: &[f64], dims: &[usize], seed: &Tensor) -> Resu
             .await?
             .mul(seed)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?
             .as_slice::<f64>()?[0])
     };

@@ -480,7 +480,7 @@ async fn prepare<T: OptimizerElement>(slot: &Slot, gradient: &Tensor, c: &MuonCo
         .div(
             &x.mul(&x)
                 .await?
-                .sum_all()
+                .sum(.., false)
                 .await?
                 .sqrt()
                 .await?

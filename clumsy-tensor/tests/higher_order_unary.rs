@@ -148,7 +148,7 @@ macro_rules! cases {($name:ident,$ty:ty,$tolerance:expr) => {
             let first=rule.apply(&x).await?.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
             let next=vjp(&[(&first,&ones)],&[&x,&seed],ConstantOutputs::Reject).await?;
             let first=values::<$ty>(&first).await?;let dx=values::<$ty>(&next[0]).await?;let dg=values::<$ty>(&next[1]).await?;
-            let h={let loss=rule.apply(&x).await?.mul(&seed).await?.sum_all().await?;hvp_graph(&loss,&[&x],&[&v]).await?};
+            let h={let loss=rule.apply(&x).await?.mul(&seed).await?.sum(.., false).await?;hvp_graph(&loss,&[&x],&[&v]).await?};
             let third=vjp(&[(&h[0],&ones)],&[&x,&v,&seed],ConstantOutputs::Reject).await?;
             let h=values::<$ty>(&h[0]).await?;let hx=values::<$ty>(&third[0]).await?;
             let hv=values::<$ty>(&third[1]).await?;let hg=values::<$ty>(&third[2]).await?;
@@ -166,7 +166,7 @@ macro_rules! cases {($name:ident,$ty:ty,$tolerance:expr) => {
             close(values::<$ty>(&grad(&h[0],&[&x]).await?[0]).await?[0] as f64,d2+1.25*d3,$tolerance);
             let empty=Tensor::from_slice_on::<$ty>(&[],&[0],device).await?.with_grad()?;
             assert_eq!(rule.apply(&empty).await?.backward_graph().await?.get(&empty)?.unwrap().numel(),0);
-            assert_eq!(hvp(&rule.apply(&empty).await?.sum_all().await?,&[&empty],&[&empty]).await?[0].numel(),0);
+            assert_eq!(hvp(&rule.apply(&empty).await?.sum(.., false).await?,&[&empty],&[&empty]).await?[0].numel(),0);
         }
 
         let data:[$ty;4]=[-0.75,-0.25,0.5,1.];let direction:[$ty;4]=[0.25,-1.,2.,0.5];
@@ -175,7 +175,7 @@ macro_rules! cases {($name:ident,$ty:ty,$tolerance:expr) => {
         let (first,h)={
             let s=x.apply(UAdd(2 as $ty)).await?;
             let loss=s.apply(Sqrt(Policy::Full)).await?.log().await?.add(&s.rsqrt().await?).await?.add(&s.apply(Recip::default()).await?).await?
-                .add(&x.sin().await?.mul(&x.cos().await?).await?).await?.sum_all().await?;
+                .add(&x.sin().await?.mul(&x.cos().await?).await?).await?.sum(.., false).await?;
             (grad_graph(&loss,&[&x]).await?,hvp_graph(&loss,&[&x],&[&v]).await?)
         };
         let ones=Tensor::from_slice_on(&[1 as $ty;4],&[4],device).await?;
@@ -223,7 +223,7 @@ macro_rules! selection {
                 assert_eq!(values::<$ty>(da).await?, [1., 5., 3.]);
                 assert_eq!(values::<$ty>(db).await?, [12.]);
                 assert!(gradients.get(&mask)?.is_none());
-                let next = grad(&da.sum_all().await?, &[&a, &b, &seed]).await?;
+                let next = grad(&da.sum(.., false).await?, &[&a, &b, &seed]).await?;
                 assert_eq!(values::<$ty>(&next[0]).await?, [0., 0., 0.]);
                 assert_eq!(values::<$ty>(&next[1]).await?, [0.]);
                 assert_eq!(values::<$ty>(&next[2]).await?, [1., 0., 1., 0., 1., 0.]);
@@ -235,7 +235,7 @@ macro_rules! selection {
                 let da = repeated.get(&a)?.unwrap();
                 assert_eq!(values::<$ty>(da).await?, [5., 7., 9.]);
                 assert_eq!(
-                    values::<$ty>(&grad(&da.sum_all().await?, &[&seed]).await?[0]).await?,
+                    values::<$ty>(&grad(&da.sum(.., false).await?, &[&seed]).await?[0]).await?,
                     [1.; 6]
                 );
                 let constant = mask.where_cond(&a, &b).await?.backward_graph().await?;
@@ -267,7 +267,7 @@ macro_rules! selection {
             assert!(values::<$ty>(&first).await?[0].is_nan());
             let mask = Tensor::from_slice_on(&[0u8, 1], &[2], device).await?;
             let zero = Tensor::from_slice_on(&[0 as $ty], &[], device).await?;
-            let selected = mask.where_cond(&first, &zero).await?.sum_all().await?;
+            let selected = mask.where_cond(&first, &zero).await?.sum(.., false).await?;
             assert_eq!(values::<$ty>(&selected).await?, [$seed as $ty]);
             let next = grad(&selected, &[&x, &seed]).await?;
             assert_eq!(values::<$ty>(&next[0]).await?, [0., -($seed as $ty)]);

@@ -60,7 +60,7 @@ async fn absmax_header(peak: &Tensor, maximum: f32) -> Result<Tensor> {
         clumsy_fp8_header,
     };
     let owner = peak.device().to_owned();
-    // SAFETY: the header entry reads one F32 (callers pass a `max_all` scalar or a one-element F32 tensor;
+    // SAFETY: the header entry reads one F32 (callers pass a global maximum or a one-element F32 tensor;
     // `dense::<f32>` checks the dtype) and writes all four u32 words of the fresh 16-byte output; `maximum` is the
     // block's finite FP8 limit.
     let [header] = unsafe {
@@ -113,7 +113,7 @@ impl<B: ScaledFp8> QuantizationStrategy<B> for Fp8Scale {
             Self::Value(scale) => scale,
             Self::AbsMax if source.numel() == 0 => 1.,
             Self::AbsMax => {
-                let peak = source.to_dtype(DType::F32).await?.abs().await?.max_all().await?;
+                let peak = source.to_dtype(DType::F32).await?.abs().await?.max(.., false).await?;
                 let header = absmax_header(&peak, B::MAX).await?;
                 return buffers.write_prepared_header(&header).await;
             }
@@ -198,7 +198,7 @@ impl Tensor {
                         )
                         .await?
                 };
-                partials.max_all().await?
+                partials.max(.., false).await?
             };
             let header = absmax_header(&peak, ScaledF8E4M3FN::MAX).await?;
             let mut output =

@@ -86,9 +86,9 @@ impl<A> Default for Categorical<A> {
 impl<A: DiscreteAction> sealed::Sealed for Categorical<A> {}
 
 async fn log_softmax(logits: &Tensor) -> Result<Tensor> {
-    let maximum = no_grad(logits.max_keepdim(1)).await?;
+    let maximum = no_grad(logits.max(1, true)).await?;
     let shifted = logits.sub(&maximum).await?;
-    let normalizer = shifted.exp().await?.sum_keepdim(1).await?.log().await?;
+    let normalizer = shifted.exp().await?.sum(1, true).await?.log().await?;
     shifted.sub(&normalizer).await
 }
 
@@ -138,7 +138,15 @@ impl<A: DiscreteAction> Categorical<A> {
         let log_all = log_softmax(output).await?;
         let rows = output.layout().dim(0);
         let probability = log_all.gather(actions, 1).await?.reshape(&[rows])?;
-        let entropy = log_all.exp().await?.mul(&log_all).await?.sum(1).await?.neg().await?;
+        let entropy = log_all
+            .exp()
+            .await?
+            .mul(&log_all)
+            .await?
+            .sum(1, false)
+            .await?
+            .neg()
+            .await?;
         Ok((probability, entropy))
     }
 }
@@ -354,7 +362,7 @@ impl<const ACTIONS: usize> PolicyHead for Gaussian<ACTIONS> {
             .await?
             .sub_scalar(0.5f32 * (2.0 * std::f32::consts::PI).ln())
             .await?
-            .sum(1)
+            .sum(1, false)
             .await?
             .sub(&batch.jacobian)
             .await?;
@@ -364,7 +372,7 @@ impl<const ACTIONS: usize> PolicyHead for Gaussian<ACTIONS> {
         let entropy = log_std
             .add_scalar(0.5f32 * (2.0 * std::f32::consts::PI * std::f32::consts::E).ln())
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?
             .broadcast_as(&[means.layout().dim(0)])?;
         Ok((probability, entropy))

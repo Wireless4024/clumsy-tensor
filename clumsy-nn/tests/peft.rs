@@ -28,7 +28,7 @@ async fn trained_linear_round_trips_through_peft() -> Result<()> {
     let train = p.materialize_training().await?;
     let input = Tensor::from_slice(&[1f32, -2., 3.], &[1, 3])?;
     let initial = layer.forward_single(&input).await?;
-    let grad = initial.sum_all().await?.backward().await?;
+    let grad = initial.sum(.., false).await?.backward().await?;
     let mut optimizer = AdamW::new(
         train.parameters(),
         AdamWConfig {

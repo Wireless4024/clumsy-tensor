@@ -52,7 +52,7 @@ async fn sum(value: &Tensor, dims: &[usize]) -> Result<Tensor> {
     if value.layout().dims().eq(dims.iter().copied()) {
         crate::data::scalar_like(value, 0.).await?.add(value).await
     } else {
-        value.sum_to_shape(dims).await
+        crate::reduce::sum_to_shape(value, dims).await
     }
 }
 pub(super) async fn softmax(output: &Tensor, grad: &Tensor) -> Result<Tensor> {

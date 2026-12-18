@@ -47,7 +47,7 @@ macro_rules! width {
                 let loss = mask
                     .where_cond(&x.sqr().await?, &x.cube().await?)
                     .await?
-                    .sum_all()
+                    .sum(.., false)
                     .await?;
                 let one = x.ones_like().await?;
                 let zero = make(&[Decimal::ZERO; 2], &[2], device).await?;
@@ -57,7 +57,7 @@ macro_rules! width {
                     values(&series[degree][0], &[integer(expected)]).await?;
                 }
                 values(
-                    &autograd::grad(&mask.where_cond(&x, &x).await?.sum_all().await?, &[&x]).await?[0],
+                    &autograd::grad(&mask.where_cond(&x, &x).await?.sum(.., false).await?, &[&x]).await?[0],
                     &[Decimal::ONE; 2],
                 )
                 .await?;
@@ -68,7 +68,7 @@ macro_rules! width {
                 let scalar = make(&[integer(5)], &[], device).await?.with_grad()?;
                 let mask = Tensor::from_slice_on(&[1u32, 0], &[2, 1], device).await?;
                 let selected = mask.where_cond(&row, &scalar).await?;
-                let gradient = autograd::grad_graph(&selected.sum_all().await?, &[&row, &scalar]).await?;
+                let gradient = autograd::grad_graph(&selected.sum(.., false).await?, &[&row, &scalar]).await?;
                 values(&gradient[0], &[Decimal::ONE; 3]).await?;
                 values(&gradient[1], &[integer(3)]).await?;
                 let direction = make(&[integer(7)], &[], device).await?;
@@ -95,7 +95,7 @@ macro_rules! width {
                 let vjp = autograd::vjp_graph(&[(&absolute, &seed)], &[&signs], REJECT).await?;
                 values(&vjp[0], &[near(-4, 4), Decimal::ZERO, near(9, 6)]).await?;
                 values(
-                    &autograd::grad(&vjp[0].sum_all().await?, &[&signs]).await?[0],
+                    &autograd::grad(&vjp[0].sum(.., false).await?, &[&signs]).await?[0],
                     &[near(4, -2), Decimal::ZERO, near(6, 2)],
                 )
                 .await?;
@@ -104,7 +104,7 @@ macro_rules! width {
                 let series = autograd::taylor_graph(&[&absolute], &[&signs], &[&coefficients], REJECT).await?;
                 values(&series[1][0], &[near(-4, 4), Decimal::ZERO, near(9, 6)]).await?;
                 values(
-                    &autograd::grad(&series[1][0].sum_all().await?, &[&signs]).await?[0],
+                    &autograd::grad(&series[1][0].sum(.., false).await?, &[&signs]).await?[0],
                     &[near(4, -2), Decimal::ZERO, near(6, 2)],
                 )
                 .await?;
@@ -159,7 +159,7 @@ macro_rules! width {
                         [Decimal::ZERO, Decimal::ONE, tenth(5)]
                     };
                     values(
-                        &autograd::grad(&vjp[0].sum_all().await?, &[&seed]).await?[0],
+                        &autograd::grad(&vjp[0].sum(.., false).await?, &[&seed]).await?[0],
                         &weights,
                     )
                     .await?;
@@ -184,13 +184,13 @@ macro_rules! width {
                     };
                     values(&series[2][0], &second).await?;
                     values(
-                        &autograd::grad(&series[1][0].sum_all().await?, &[&da]).await?[0],
+                        &autograd::grad(&series[1][0].sum(.., false).await?, &[&da]).await?[0],
                         &weights,
                     )
                     .await?;
                 }
                 values(
-                    &autograd::grad(&a.maximum(&a).await?.sum_all().await?, &[&a]).await?[0],
+                    &autograd::grad(&a.maximum(&a).await?.sum(.., false).await?, &[&a]).await?[0],
                     &[Decimal::ONE; 3],
                 )
                 .await?;
@@ -329,7 +329,7 @@ macro_rules! width {
                     .await?
                     .sqr()
                     .await?
-                    .sum_all()
+                    .sum(.., false)
                     .await?;
                 let gradient = autograd::grad_graph(&y, &[&x]).await?;
                 values(
@@ -345,7 +345,7 @@ macro_rules! width {
                 )
                 .await?;
                 values(
-                    &autograd::grad(&gradient[0].sum_all().await?, &[&x]).await?[0],
+                    &autograd::grad(&gradient[0].sum(.., false).await?, &[&x]).await?[0],
                     &[
                         integer(0),
                         integer(4),
@@ -357,7 +357,7 @@ macro_rules! width {
                 )
                 .await?;
                 values(
-                    &autograd::grad(&empty.sum_all().await?, &[&x]).await?[0],
+                    &autograd::grad(&empty.sum(.., false).await?, &[&x]).await?[0],
                     &[Decimal::ZERO; 6],
                 )
                 .await?;
@@ -394,14 +394,14 @@ macro_rules! width {
                         values(j, &expected).await?;
                         if graph {
                             values(
-                                &autograd::grad(&j.sum_all().await?, &[&x]).await?[0],
+                                &autograd::grad(&j.sum(.., false).await?, &[&x]).await?[0],
                                 &[near(8, 6), integer(4)],
                             )
                             .await?;
                         }
                     }
                 }
-                let loss = y.sum_all().await?;
+                let loss = y.sum(.., false).await?;
                 values(&loss, &[near(9, 1)]).await?;
                 let gradient = autograd::grad_graph(&loss, &[&x]).await?;
                 let hessian = autograd::jacrev(&[&gradient[0]], &[&x], ALLOW).await?;

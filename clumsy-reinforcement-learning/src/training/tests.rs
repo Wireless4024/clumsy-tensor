@@ -190,7 +190,7 @@ async fn squared_value_loss(evaluation: &PolicyEvaluation, targets: &PpoTargets)
         .await?
         .sqr()
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?;
     PpoLoss::from_total(total).await
 }
@@ -275,7 +275,7 @@ async fn explicit_async_objectives_control_the_gradient_and_update() -> Result<(
                 .await?
                 .sqr()
                 .await?
-                .mean_all()
+                .mean(.., false)
                 .await?;
             PpoLoss::from_total(total).await
         };
@@ -318,7 +318,7 @@ async fn invalid_custom_losses_fail_before_optimizer_writes() -> Result<()> {
     }
     for fault in [Fault::VectorTotal, Fault::WrongDtype, Fault::NanTotal, Fault::NanMetric] {
         let objective = async move |evaluation: &PolicyEvaluation, _targets: &PpoTargets| {
-            let total = evaluation.values.mean_all().await?;
+            let total = evaluation.values.mean(.., false).await?;
             let mut loss = PpoLoss::from_total(total).await?;
             match fault {
                 Fault::VectorTotal => loss.total = loss.total.reshape(&[1])?,

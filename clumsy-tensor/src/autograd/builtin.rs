@@ -142,7 +142,7 @@ impl SingleRule<1> for Shape {
                     .reshape(&output.layout().dims().collect::<Vec<_>>())?,
                 Self::Permute(axes) => value.permute(axes)?,
                 Self::Broadcast => value.broadcast_as(&output.layout().dims().collect::<Vec<_>>())?,
-                Self::SumTo => value.sum_to_shape(&output.layout().dims().collect::<Vec<_>>()).await?,
+                Self::SumTo => crate::reduce::sum_to_shape(&value, &output.layout().dims().collect::<Vec<_>>()).await?,
                 Self::Copy => value,
             };
             result.push(value)?;
@@ -165,7 +165,7 @@ impl SingleRule<1> for Shape {
                 .reshape(&output.layout().dims().collect::<Vec<_>>()),
             Self::Permute(axes) => value.permute(axes),
             Self::Broadcast => value.broadcast_as(&output.layout().dims().collect::<Vec<_>>()),
-            Self::SumTo => value.sum_to_shape(&output.layout().dims().collect::<Vec<_>>()).await,
+            Self::SumTo => crate::reduce::sum_to_shape(value, &output.layout().dims().collect::<Vec<_>>()).await,
             Self::Copy => Ok((*value).clone()),
         }?))
     }
@@ -191,14 +191,12 @@ impl SingleRule<1> for Shape {
             Self::Broadcast => {
                 let dims = input.layout().dims().collect::<Vec<_>>();
                 if grad.dtype() == crate::DType::BF16 {
-                    grad.to_dtype(crate::DType::F32)
-                        .await?
-                        .sum_to_shape(&dims)
+                    crate::reduce::sum_to_shape(&grad.to_dtype(crate::DType::F32).await?, &dims)
                         .await?
                         .to_dtype(crate::DType::BF16)
                         .await?
                 } else {
-                    grad.sum_to_shape(&dims).await?
+                    crate::reduce::sum_to_shape(grad, &dims).await?
                 }
             }
             Self::SumTo => grad.broadcast_as(&input.layout().dims().collect::<Vec<_>>())?,
@@ -538,10 +536,11 @@ impl SingleRule<2> for Arithmetic {
                 }
                 let value = if needed[i] {
                     Contribution::Value(
-                        mask.where_cond(&share, &zero)
-                            .await?
-                            .sum_to_shape(&input.layout().dims().collect::<Vec<_>>())
-                            .await?,
+                        crate::reduce::sum_to_shape(
+                            &mask.where_cond(&share, &zero).await?,
+                            &input.layout().dims().collect::<Vec<_>>(),
+                        )
+                        .await?,
                     )
                 } else {
                     Contribution::Unrequested
@@ -559,7 +558,9 @@ impl SingleRule<2> for Arithmetic {
             };
             sink.contribute(
                 0,
-                Contribution::Value(value.sum_to_shape(&lhs.layout().dims().collect::<Vec<_>>()).await?),
+                Contribution::Value(
+                    crate::reduce::sum_to_shape(&value, &lhs.layout().dims().collect::<Vec<_>>()).await?,
+                ),
             )
             .await?;
         } else {
@@ -582,7 +583,9 @@ impl SingleRule<2> for Arithmetic {
             };
             sink.contribute(
                 1,
-                Contribution::Value(value.sum_to_shape(&rhs.layout().dims().collect::<Vec<_>>()).await?),
+                Contribution::Value(
+                    crate::reduce::sum_to_shape(&value, &rhs.layout().dims().collect::<Vec<_>>()).await?,
+                ),
             )
             .await?;
         } else {
@@ -716,13 +719,13 @@ impl SingleRule<2> for NarrowArithmetic {
                 // BF16 arithmetic rounds before sum_to_size. Reduce in F32;
                 // an F32 seed is never narrowed to fit the saved BF16 operand.
                 Contribution::Value(
-                    value
-                        .to_dtype(crate::DType::F32)
-                        .await?
-                        .sum_to_shape(&input.layout().dims().collect::<Vec<_>>())
-                        .await?
-                        .to_dtype(input.gradient_spec().expect("requested BF16 input").dtype())
-                        .await?,
+                    crate::reduce::sum_to_shape(
+                        &value.to_dtype(crate::DType::F32).await?,
+                        &input.layout().dims().collect::<Vec<_>>(),
+                    )
+                    .await?
+                    .to_dtype(input.gradient_spec().expect("requested BF16 input").dtype())
+                    .await?,
                 )
             } else {
                 Contribution::Unrequested

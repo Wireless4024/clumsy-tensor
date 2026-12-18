@@ -136,7 +136,7 @@ async fn check_block_replay(weights: Option<&std::path::Path>) -> Result<()> {
             let output = model.encode(&ids).await?;
             // A feature slice: the squared norm of the whole RMS-normalized state is nearly constant.
             let slice = output.narrow(0, 0, 16)?.to_dtype(clumsy_nn::DType::F32).await?;
-            let loss = slice.mul(&slice).await?.mean_all().await?;
+            let loss = slice.mul(&slice).await?.mean(.., false).await?;
             Ok((output, loss))
         })
         .await
@@ -431,12 +431,12 @@ async fn contrastive_roundtrip(train: TrainingWeights, selected: Option<&str>) -
     let original = watched.to_le_bytes().await?;
     let unit = async |ids: &[U24]| {
         let x = model.encode(ids).await?.to_dtype(DType::F32).await?;
-        x.div(&x.mul(&x).await?.sum_all().await?.sqrt().await?).await
+        x.div(&x.mul(&x).await?.sum(.., false).await?.sqrt().await?).await
     };
     let q = unit(&query).await?;
     // Two-document contrastive loss: -log softmax([q·positive, q·negative])[0].
     let gap = unit(&negative).await?.sub(&unit(&positive).await?).await?;
-    let loss = q.mul(&gap).await?.sum_all().await?.exp().await?.log1p().await?;
+    let loss = q.mul(&gap).await?.sum(.., false).await?.exp().await?.log1p().await?;
     let grads = loss.backward().await?;
     for param in params.iter() {
         assert!(

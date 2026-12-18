@@ -446,7 +446,7 @@ async fn fixed_clip_output_adapter_reload() -> Result<()> {
             .await?
             .sqr()
             .await?
-            .mean_all()
+            .mean(.., false)
             .await?;
         let grads = loss.backward().await?;
         let mut optimizer = AdamW::new(
@@ -510,7 +510,7 @@ async fn fixed_clip_output_q8_0_reload() -> Result<()> {
         .await?
         .sqr()
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?
         .backward()
         .await?;
@@ -648,7 +648,7 @@ async fn fixed_clip_backward(dtype: DType) -> Result<()> {
         .await?
         .sqr()
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?;
     let scalar = values(&loss).await?[0];
     ensure!(scalar.is_finite(), "nonfinite embedding loss");

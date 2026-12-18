@@ -353,7 +353,7 @@ async fn exp_f32_backward_uses_the_actual_output() -> Result<()> {
         .with_grad()?;
     let output = variable.apply(Exp).await?;
     let mut gradients = clumsy_tensor::GradStore::new();
-    output.sum_all().await?.backward_into(None, &mut gradients).await?;
+    output.sum(.., false).await?.backward_into(None, &mut gradients).await?;
     assert_eq!(
         gradients.get(&variable).unwrap().unwrap().as_slice::<f32>()?,
         output.as_slice::<f32>()?

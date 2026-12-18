@@ -266,11 +266,11 @@ async fn expanded_value_operations_preserve_gradients() -> Result<()> {
     ] {
         assert!(result?.backward().await?.get(&x).unwrap().is_some());
     }
-    let alias = x.gelu_erf().await?.sum_all().await?.backward().await?;
+    let alias = x.gelu_erf().await?.sum(.., false).await?.backward().await?;
     let full = x
         .apply(clumsy_tensor::Gelu::new(clumsy_tensor::GeluVariant::Full))
         .await?
-        .sum_all()
+        .sum(.., false)
         .await?
         .backward()
         .await?;

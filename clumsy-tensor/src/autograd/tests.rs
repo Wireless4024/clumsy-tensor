@@ -304,8 +304,8 @@ async fn derivative_arithmetic_keeps_full_policy_under_configured_defaults() -> 
             let output = match case {
                 0 => ties.maximum(&ties).await,
                 1 => ties.minimum(&ties).await,
-                2 => ties.max_all().await,
-                _ => ties.min_all().await,
+                2 => ties.max(.., false).await,
+                _ => ties.min(.., false).await,
             }?;
             let (_, operations) = observe(output.backward()).await?;
             let divisions: Vec<_> = operations

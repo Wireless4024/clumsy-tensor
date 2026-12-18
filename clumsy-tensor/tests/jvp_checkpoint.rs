@@ -295,9 +295,15 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
         let s = make(dtype, device, &[4., 5.], &[2]).await?.with_grad()?;
         let direction = s.sqr().await?;
         let t = modes(&y, &[&x], &[&direction], &[16., 25.]).await?;
-        assert_eq!(values(&grad(&t.sum_all().await?, &[&s]).await?[0]).await?, [8., 10.]);
+        assert_eq!(
+            values(&grad(&t.sum(.., false).await?, &[&s]).await?[0]).await?,
+            [8., 10.]
+        );
         let g = vjp_graph(&[(&y, &direction)], &[&x], REJECT).await?.remove(0);
-        assert_eq!(values(&grad(&g.sum_all().await?, &[&s]).await?[0]).await?, [8., 10.]);
+        assert_eq!(
+            values(&grad(&g.sum(.., false).await?, &[&s]).await?[0]).await?,
+            [8., 10.]
+        );
         let empty = make(dtype, device, &[], &[2, 0, 3]).await?.with_grad()?;
         let [y] = region(
             std::array::from_ref(&empty),
@@ -307,7 +313,7 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
         .await?;
         let t = modes(&y, &[&empty], &[&empty.ones_like().await?], &[]).await?;
         assert!(t.requires_grad());
-        assert_eq!(grad_graph(&y.sum_all().await?, &[&empty]).await?[0].numel(), 0);
+        assert_eq!(grad_graph(&y.sum(.., false).await?, &[&empty]).await?[0].numel(), 0);
         let scalar = make(dtype, device, &[2.], &[]).await?.with_grad()?;
         let [y] = region(
             std::array::from_ref(&scalar),
@@ -317,7 +323,7 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
         .await?;
         modes(&y, &[&scalar], &[&d], &[]).await?;
         assert_eq!(
-            values(&grad_graph(&y.sum_all().await?, &[&scalar]).await?[0]).await?,
+            values(&grad_graph(&y.sum(.., false).await?, &[&scalar]).await?[0]).await?,
             [0.]
         );
         let [y] = region(
@@ -326,7 +332,7 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
             async |[x, _]: &[Tensor; 2]| Ok([x.sqr().await?]),
         )
         .await?;
-        let g = grad_graph(&y.sum_all().await?, &[&x, &scalar]).await?;
+        let g = grad_graph(&y.sum(.., false).await?, &[&x, &scalar]).await?;
         assert_eq!(values(&g[1]).await?, [0.]);
         assert!(!g[1].requires_grad());
         let mask = Tensor::from_slice_on(&[1u8, 0], &[2], device).await?;
@@ -358,7 +364,7 @@ async fn spatial_model(x: &Tensor, w: &Tensor) -> Result<Tensor> {
     .await?
     .sqr()
     .await?
-    .sum_all()
+    .sum(.., false)
     .await
 }
 async fn close(a: &Tensor, b: &Tensor) -> Result<()> {

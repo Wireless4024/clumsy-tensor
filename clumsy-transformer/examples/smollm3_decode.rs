@@ -9,6 +9,10 @@ use anyhow::{
     ensure,
 };
 use clumsy_nn::Device;
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 use clumsy_transformer::{
     Logits,
     ModelLoadOptions,
@@ -100,8 +104,7 @@ async fn main() -> Result<()> {
                 clumsy_nn::profiling::Span::start(c"decode.step", (u64::from(repetition) << 32) | u64::from(step));
             let start = Instant::now();
             let logits = model.append(&inputs, Logits::Last).await?;
-            final_tokens = logits
-                .extreme_index(1, true, true)?
+            final_tokens = extreme_index(&logits, 1, Extremum::Max, true)?
                 .to_device(&Device::Cpu)
                 .await?
                 .as_slice::<u32>()?

@@ -313,7 +313,7 @@ async fn polynomial_composition(device: &Device, dtype: DType) -> Result<()> {
         &[0.; 7],
         0.,
     );
-    let loss = y.mul(&y).await?.mul(&y).await?.sum_all().await?;
+    let loss = y.mul(&y).await?.mul(&y).await?.sum(.., false).await?;
     let first = grad_graph(&loss, &[&x]).await?.remove(0);
     let h = hvp_graph(&loss, &[&x], &[&v]).await?.remove(0);
     let third = vjp_graph(&[(&h, &v)], &[&x], ConstantOutputs::Allow).await?.remove(0);
@@ -346,7 +346,7 @@ async fn polynomial_composition(device: &Device, dtype: DType) -> Result<()> {
     // A value-zero HVP must retain an input-dependent direction's next chain term.
     let origin = make(dtype, &[0.; 7], &[7], device).await?.with_grad()?;
     let dropped = replay.apply(&origin).await?;
-    let square = dropped.mul(&dropped).await?.sum_all().await?;
+    let square = dropped.mul(&dropped).await?.sum(.., false).await?;
     let h = hvp_graph(&square, &[&origin], &[&origin]).await?.remove(0);
     close(&values(&h).await?, &[0.; 7], 0.);
     assert!(h.requires_grad());
@@ -579,7 +579,7 @@ async fn views_and_empty(device: &Device, dtype: DType) -> Result<()> {
     for i in 0..12 {
         sums[i % 3] += c[i] * c[i];
     }
-    let loss = dropped.mul(&dropped).await?.sum_all().await?;
+    let loss = dropped.mul(&dropped).await?.sum(.., false).await?;
     let first = grad_graph(&loss, &[&a]).await?.remove(0);
     let h = hvp_graph(&loss, &[&a], &[&v]).await?.remove(0);
     close(
@@ -603,7 +603,7 @@ async fn views_and_empty(device: &Device, dtype: DType) -> Result<()> {
         for p in [0., 0.3, 1.] {
             let x = make(dtype, &[], &dims, device).await?.with_grad()?;
             let (y, replay) = empty_rng.dropout(&x, p).await?;
-            let first = grad_graph(&y.sum_all().await?, &[&x]).await?.remove(0);
+            let first = grad_graph(&y.sum(.., false).await?, &[&x]).await?.remove(0);
             let second = vjp_graph(&[(&first, &first.ones_like().await?)], &[&x], ConstantOutputs::Allow)
                 .await?
                 .remove(0);

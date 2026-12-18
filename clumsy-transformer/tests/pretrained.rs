@@ -5,6 +5,10 @@ use clumsy_nn::{
     Result,
     U24,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 use clumsy_transformer::ModelLoadOptions;
 use clumsy_transformer::decoder::DecoderConfig;
 use clumsy_transformer::progress::AssetState;
@@ -396,11 +400,8 @@ async fn reload_plan_keeps_opened_files_configuration_and_eos() -> Result<()> {
     }
     let prompt = [1, 3, 10].map(U24::new).to_vec();
     let reference = AutoTransformerModel::load(fixture("smollm3"), Device::Cpu, lanes()).await?;
-    let next = reference
-        .forward(&prompt, Logits::Last)
-        .await?
-        .extreme_index(1, true, true)?
-        .as_slice::<u32>()?[0];
+    let next =
+        extreme_index(&reference.forward(&prompt, Logits::Last).await?, 1, Extremum::Max, true)?.as_slice::<u32>()?[0];
     drop(reference);
     let mut config: serde_json::Value = serde_json::from_slice(&fs::read(directory.0.join("config.json"))?)?;
     config["eos_token_id"] = ((next + 1) % config["vocab_size"].as_u64().unwrap() as u32).into();
@@ -785,11 +786,8 @@ async fn generation_metadata_overrides_model_eos_and_rejects_invalid_ids_before_
     let assets = chat_assets(&directory.0)?;
     let prompt = [1, 3, 10].map(U24::new).to_vec();
     let reference = AutoTransformerModel::load(fixture("gemma4"), Device::Cpu, lanes()).await?;
-    let next = reference
-        .forward(&prompt, Logits::Last)
-        .await?
-        .extreme_index(1, true, true)?
-        .as_slice::<u32>()?[0];
+    let next =
+        extreme_index(&reference.forward(&prompt, Logits::Last).await?, 1, Extremum::Max, true)?.as_slice::<u32>()?[0];
     let mut config: serde_json::Value = serde_json::from_slice(&fs::read(fixture("gemma4").join("config.json"))?)?;
     let other = (next + 1) % config["vocab_size"].as_u64().unwrap() as u32;
     config["eos_token_id"] = other.into();

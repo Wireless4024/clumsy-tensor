@@ -77,7 +77,7 @@ async fn ordinary_outputs_reuse_backing_and_live_aliases_keep_their_values() -> 
     let input = Tensor::from_slice_on(&[1f32, 2., 3., 4., 5., 6.], &[3, 2], &device).await?;
     let bias = Tensor::from_slice_on(&[2f32, 4.], &[1, 2], &device).await?;
     let pool = TensorPool::new(1 << 20);
-    let work = async || input.mul(&bias).await?.apply(UMul(0.5f32)).await?.sum_keepdim(0).await;
+    let work = async || input.mul(&bias).await?.apply(UMul(0.5f32)).await?.sum(0, true).await;
     let output = pool.scope(work()).await?;
     let alias = output.clone();
     drop(output);
@@ -109,10 +109,10 @@ async fn ordinary_outputs_reuse_backing_and_live_aliases_keep_their_values() -> 
     // dimensions and strides. Every upload must replace its previous contents.
     let reshaped = input.reshape(&[2, 3])?;
     for _ in 0..3 {
-        let rows = pool.scope(input.sum_keepdim(1)).await?;
+        let rows = pool.scope(input.sum(1, true)).await?;
         assert_eq!(&*values(&rows).await?, &[3., 7., 11.]);
         drop(rows);
-        let rows = pool.scope(reshaped.sum_keepdim(1)).await?;
+        let rows = pool.scope(reshaped.sum(1, true)).await?;
         assert_eq!(&*values(&rows).await?, &[6., 15.]);
     }
     Ok(())
@@ -135,7 +135,7 @@ async fn composite_backward_uses_the_store_pool_and_keeps_leaf_slots() -> Result
     let mut misses = None;
     for _ in 0..3 {
         store.reset();
-        let loss = input.mul(&bias).await?.sqr().await?.sum_all().await?;
+        let loss = input.mul(&bias).await?.sqr().await?.sum(.., false).await?;
         loss.backward_into(Some(&seed), &mut store).await?;
         let dx = store.get(&input)?.unwrap();
         let db = store.get(&bias)?.unwrap();
@@ -190,9 +190,9 @@ async fn warm_scope_preserves_native_recording_capture_and_functional_backward()
             .await?
             .sqr()
             .await?
-            .sum_keepdim(1)
+            .sum(1, true)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?;
         vjp(&[(&loss, &seed)], &[&input], ConstantOutputs::Reject).await
     };

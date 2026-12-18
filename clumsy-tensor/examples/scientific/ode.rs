@@ -515,7 +515,7 @@ pub(super) async fn observation_loss(states: &[Tensor], targets: &[Tensor]) -> R
         ctx.scalar(0.).await?
     };
     for (state, target) in states[1..].iter().zip(targets) {
-        let mean = state.sub(target).await?.sqr().await?.mean_all().await?;
+        let mean = state.sub(target).await?.sqr().await?.mean(.., false).await?;
         let term = if decimal {
             mean.div_scalar(execution::integer(2 * targets.len())).await?
         } else {
@@ -656,7 +656,7 @@ pub async fn verify(ctx: &Execution) -> Result<Value> {
         )
         .await?;
         let last = states.last().unwrap();
-        let objective = last.mul(&ctx.tensor(&w, &[2, 1]).await?).await?.sum_all().await?;
+        let objective = last.mul(&ctx.tensor(&w, &[2, 1]).await?).await?.sum(.., false).await?;
         let g = grad(&objective, &[&a, &initial]).await?;
         let (reference, da) = matrix_reference(a_values, e, z, [0.; 2], 0.1, 3, order);
         let (_, dy) = matrix_reference(a_values, [[0.; 2]; 2], z, dz, 0.1, 3, order);

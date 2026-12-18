@@ -1,4 +1,5 @@
 //! One launch, two logical operations: the readout consumes the returned state.
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     GradientSpec,
     Result,
@@ -99,33 +100,23 @@ impl Vjp<6, 1> for NextState {
             None
         };
         let error = if key_update || want_beta {
-            let memory = decayed
-                .as_ref()
-                .unwrap()
-                .mul(&key)
-                .await?
-                .sum_to_shape(&shape(&value))
-                .await?;
+            let memory = reduction::sum_to_shape(&decayed.as_ref().unwrap().mul(&key).await?, &shape(&value)).await?;
             Some(value.sub(&memory).await?)
         } else {
             None
         };
         if key_update {
             let update = error.as_ref().unwrap().mul(&beta).await?;
-            result[0] = Contribution::Value(grad.mul(&update).await?.sum_to_shape(&shape(&key)).await?);
+            result[0] = Contribution::Value(reduction::sum_to_shape(&grad.mul(&update).await?, &shape(&key)).await?);
         }
         let through_memory = key_memory || want_state || want_decay;
         if !(want_beta || want_value || through_memory) {
             return Ok(result);
         }
-        let update_grad = grad.mul(&key).await?.sum_to_shape(&shape(&value)).await?;
+        let update_grad = reduction::sum_to_shape(&grad.mul(&key).await?, &shape(&value)).await?;
         if want_beta {
             result[1] = Contribution::Value(
-                update_grad
-                    .mul(error.as_ref().unwrap())
-                    .await?
-                    .sum_to_shape(&shape(&beta))
-                    .await?,
+                reduction::sum_to_shape(&update_grad.mul(error.as_ref().unwrap()).await?, &shape(&beta)).await?,
             );
         }
         if !(want_value || through_memory) {
@@ -141,11 +132,7 @@ impl Vjp<6, 1> for NextState {
         let memory_grad = negate(&error_grad).await?;
         if key_memory {
             result[3] = Contribution::Value(
-                memory_grad
-                    .mul(decayed.as_ref().unwrap())
-                    .await?
-                    .sum_to_shape(&shape(&key))
-                    .await?,
+                reduction::sum_to_shape(&memory_grad.mul(decayed.as_ref().unwrap()).await?, &shape(&key)).await?,
             );
         }
         if want_state || want_decay {
@@ -155,7 +142,9 @@ impl Vjp<6, 1> for NextState {
                 result[4] = Contribution::Value(decayed_grad.mul(&decay).await?);
             }
             if want_decay {
-                result[5] = Contribution::Value(decayed_grad.mul(&state).await?.sum_to_shape(&shape(&decay)).await?);
+                result[5] = Contribution::Value(
+                    reduction::sum_to_shape(&decayed_grad.mul(&state).await?, &shape(&decay)).await?,
+                );
             }
         }
         Ok(result)
@@ -179,7 +168,7 @@ impl Jvp<6, 1> for NextState {
         let decay = cx.value(&self.decay)?;
         let decayed = state.mul(&decay).await?;
         let d_decayed = product_tangent(&state, &decay, *ds, *dd).await?;
-        let memory = decayed.mul(&key).await?.sum_to_shape(&shape(&value)).await?;
+        let memory = reduction::sum_to_shape(&decayed.mul(&key).await?, &shape(&value)).await?;
         let d_product = product_tangent(&decayed, &key, d_decayed.as_ref(), *dkm).await?;
         let d_memory = sum_tangent(d_product, &shape(&value)).await?;
         let error = value.sub(&memory).await?;
@@ -261,10 +250,7 @@ impl Vjp<2, 1> for Readout {
             },
             if needed[1] {
                 Contribution::Value(
-                    grad.mul(&cx.value(&self.next)?)
-                        .await?
-                        .sum_to_shape(&shape(&query))
-                        .await?,
+                    reduction::sum_to_shape(&grad.mul(&cx.value(&self.next)?).await?, &shape(&query)).await?,
                 )
             } else {
                 Contribution::Unrequested
@@ -306,12 +292,7 @@ impl Taylor<2, 1> for Readout {
     ) -> Result<[Option<TaylorSeries>; 1]> {
         let mut result = TaylorSeries::constant(output.clone())?;
         for k in 1..=order {
-            result.push(
-                next.mul_coefficient(query, k)
-                    .await?
-                    .sum_to_shape(&shape(output))
-                    .await?,
-            )?;
+            result.push(reduction::sum_to_shape(&next.mul_coefficient(query, k).await?, &shape(output)).await?)?;
         }
         Ok([Some(result)])
     }
@@ -343,7 +324,7 @@ async fn product_tangent(a: &Tensor, b: &Tensor, da: Option<&Tensor>, db: Option
 }
 async fn sum_tangent(value: Option<Tensor>, shape: &[usize]) -> Result<Option<Tensor>> {
     match value {
-        Some(t) => Ok(Some(t.sum_to_shape(shape).await?)),
+        Some(t) => Ok(Some(reduction::sum_to_shape(&t, shape).await?)),
         None => Ok(None),
     }
 }
@@ -359,9 +340,9 @@ async fn product_series(a: &TaylorSeries, b: &TaylorSeries, order: usize) -> Res
     Ok(result)
 }
 async fn sum_series(value: &TaylorSeries, shape: &[usize]) -> Result<TaylorSeries> {
-    let mut result = TaylorSeries::constant(value.coefficients()[0].sum_to_shape(shape).await?)?;
+    let mut result = TaylorSeries::constant(reduction::sum_to_shape(&value.coefficients()[0], shape).await?)?;
     for coefficient in &value.coefficients()[1..] {
-        result.push(coefficient.sum_to_shape(shape).await?)?;
+        result.push(reduction::sum_to_shape(coefficient, shape).await?)?;
     }
     Ok(result)
 }

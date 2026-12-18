@@ -95,7 +95,7 @@ async fn rectangular(dtype: DType, device: &Device) -> Result<()> {
             check(j, &[3, 2], &expected).await?;
             assert_eq!(j.requires_grad(), graph);
             if graph {
-                let g = grad_graph(&j.mul(&weights).await?.sum_all().await?, &[&x]).await?;
+                let g = grad_graph(&j.mul(&weights).await?.sum(.., false).await?, &[&x]).await?;
                 check(&g[0], &[2], &[6., 111.]).await?;
                 let h = jacrev(&[&g[0]], &[&x], ALLOW).await?;
                 check(&h[0][0], &[2, 2], &[0., 0., 0., 36.]).await?;
@@ -145,7 +145,7 @@ async fn layouts(dtype: DType, device: &Device) -> Result<()> {
             .await?;
             if graph {
                 check(
-                    &grad(&blocks[0][0].sum_all().await?, &[&x]).await?[0],
+                    &grad(&blocks[0][0].sum(.., false).await?, &[&x]).await?[0],
                     &[2, 1],
                     &[14., 30.],
                 )
@@ -160,7 +160,7 @@ async fn layouts(dtype: DType, device: &Device) -> Result<()> {
 async fn blocks_and_hessians(dtype: DType, device: &Device) -> Result<()> {
     let a = make(dtype, device, &[2.], &[]).await?.with_grad()?;
     let b = make(dtype, device, &[1., 3., 5., 7.], &[2, 2]).await?.with_grad()?;
-    let loss = a.sqr().await?.add(&b.sqr().await?.sum_all().await?).await?;
+    let loss = a.sqr().await?.add(&b.sqr().await?.sum(.., false).await?).await?;
     let p = a
         .broadcast_as(&[2])?
         .mul(&b.narrow(0, 0, 1)?.reshape(&[2])?)
@@ -251,7 +251,7 @@ async fn structures(dtype: DType, device: &Device) -> Result<()> {
 async fn empty_domains(dtype: DType, device: &Device) -> Result<()> {
     let empty = make(dtype, device, &[], &[0, 3]).await?.with_grad()?;
     let y = empty.sqr().await?;
-    let sum = y.sum_all().await?;
+    let sum = y.sum(.., false).await?;
     let x = make(dtype, device, &[2.], &[1]).await?.with_grad()?;
     let sliced = x.narrow(0, 0, 0)?;
     let square = x.sqr().await?;

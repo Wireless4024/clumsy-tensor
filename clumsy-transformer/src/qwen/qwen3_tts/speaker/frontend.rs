@@ -58,8 +58,8 @@ impl Frontend {
                 && !filters.requires_grad(),
             "speaker mel coefficients must be forward-only dense F32 [128,513]"
         );
-        let low = filters.min_all().await?.to_device(&Device::Cpu).await?;
-        let high = filters.max_all().await?.to_device(&Device::Cpu).await?;
+        let low = filters.min(.., false).await?.to_device(&Device::Cpu).await?;
+        let high = filters.max(.., false).await?.to_device(&Device::Cpu).await?;
         let (low, high) = (low.as_slice::<f32>()?[0], high.as_slice::<f32>()?[0]);
         ensure!(
             low.is_finite() && high.is_finite() && low >= 0.0 && high > 0.0,
@@ -112,8 +112,8 @@ impl Frontend {
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         let frames = self.validate_waveform(waveform, sample_rate)?;
-        let low = waveform.min_all().await?.to_device(&Device::Cpu).await?;
-        let high = waveform.max_all().await?.to_device(&Device::Cpu).await?;
+        let low = waveform.min(.., false).await?.to_device(&Device::Cpu).await?;
+        let high = waveform.max(.., false).await?.to_device(&Device::Cpu).await?;
         ensure!(
             low.as_slice::<f32>()?[0].is_finite() && high.as_slice::<f32>()?[0].is_finite(),
             "speaker waveform contains nonfinite samples"

@@ -139,7 +139,7 @@ async fn finite(
             .await?
             .mul(g)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?
             .as_slice::<f64>()?[0])
     };

@@ -8,6 +8,7 @@ use clumsy_kernels::nn::paged::flash::finalize::{
     clumsy_attention_backward_finalize,
 };
 use clumsy_tensor::operation::kernel::Kernel;
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::paged::{
     Bf16PagedKv,
     KvSequence,
@@ -69,15 +70,13 @@ async fn fused_kv_finalization_matches_the_original_device_composition() -> Resu
             } else {
                 source.clone()
             };
-            let expected = scaled
-                .to_dtype(DType::BF16)
-                .await?
-                .to_dtype(DType::F32)
-                .await?
-                .sum_to_shape(&[slots, kv_heads, 1, dim])
-                .await?
-                .to_dtype(DType::BF16)
-                .await?;
+            let expected = reduction::sum_to_shape(
+                &scaled.to_dtype(DType::BF16).await?.to_dtype(DType::F32).await?,
+                &[slots, kv_heads, 1, dim],
+            )
+            .await?
+            .to_dtype(DType::BF16)
+            .await?;
             // SAFETY: the initialized source includes each dense group with an
             // offset origin; the fresh output is disjoint and the shape uses
             // the original generic row reduction (or group-one identity).

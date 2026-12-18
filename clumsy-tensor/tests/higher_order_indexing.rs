@@ -210,7 +210,7 @@ async fn seed_history(device: &Device, dtypes: &[DType]) -> Result<()> {
                 let again = vjp(&[(&next, &u)], &vr, ConstantOutputs::Allow).await?;
                 close(&flat(&again).await?, &transpose(&map, &incoming, data.len()), 0.);
             }
-            let linear = y.sum_all().await?;
+            let linear = y.sum(.., false).await?;
             let constant = grad_graph(&linear, &refs).await?;
             assert!(constant.iter().all(|g| !g.requires_grad()));
             let roots = constant.iter().zip(&v).collect::<Vec<_>>();
@@ -281,7 +281,7 @@ async fn dependent_seeds(device: &Device, dtypes: &[DType]) -> Result<()> {
             close(&flat(&fourth).await?, &vec![0.; data.len()], 0.);
             // A direction depending on the input is held fixed for HVP, then its
             // history participates in the following reverse request.
-            let sum = y.sum_all().await?;
+            let sum = y.sum(.., false).await?;
             let loss = sum.mul(&sum).await?.mul(&sum).await?;
             let mut directions = Vec::with_capacity(inputs.len());
             for x in &inputs {
@@ -326,7 +326,7 @@ async fn joint_hessians(device: &Device, dtypes: &[DType]) -> Result<()> {
             } else {
                 base.scatter(&ids, &source, 0).await?
             };
-            let sum = y.sum_all().await?;
+            let sum = y.sum(.., false).await?;
             let loss = sum.mul(&sum).await?.mul(&sum).await?;
             let inputs = [&source, &base];
             let vs = make(dtype, &[0.25, -0.5, 1., 7.], &[4], device).await?.with_grad()?;

@@ -723,7 +723,7 @@ impl Model {
             .await?
             .to_dtype(DType::F32)
             .await?
-            .sum_keepdim(0)
+            .sum(0, true)
             .await?
             .to_dtype(DType::BF16)
             .await?

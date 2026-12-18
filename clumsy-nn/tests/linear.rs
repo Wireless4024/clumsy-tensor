@@ -148,7 +148,7 @@ async fn linear_activation_preserves_gradients_capture_and_autocast() -> Result<
     let x = Tensor::from_slice(&[0f32; 3], &[3])?.with_grad()?;
     let y = activated.forward_single(&x).await?;
     assert_eq!(y.as_slice::<f32>()?, [0.5, 0.]);
-    let gradients = y.sum_all().await?.backward().await?;
+    let gradients = y.sum(.., false).await?.backward().await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f32>()?, [7., 9., 11.]);
 
     let inputs = [Tensor::from_slice(&[0.113f32, -0.08, 0.], &[1, 3])?];
@@ -303,7 +303,7 @@ mod gradients {
             .await?
             .sub_same_shape(target)
             .await?;
-        error.mul_same_shape(&error).await?.sum_all().await
+        error.mul_same_shape(&error).await?.sum(.., false).await
     }
     fn close(analytic: f64, numerical: f64) {
         assert!(

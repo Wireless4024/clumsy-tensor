@@ -525,7 +525,7 @@ impl<const N: usize> Vjp<N, 1> for Backward {
         if N == 3 && needed[2] {
             let bias = cx.value(self.bias.as_ref().context("LayerNorm bias save")?)?;
             result[2] = Contribution::Value(
-                grad.sum_to_shape(&weight.shape())
+                crate::reduce::sum_to_shape(grad, &weight.shape())
                     .await?
                     .to_dtype(bias.gradient_spec().context("LayerNorm bias cotangent")?.dtype())
                     .await?,

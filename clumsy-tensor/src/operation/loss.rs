@@ -48,10 +48,10 @@ pub async fn cross_entropy(
     let losses = rows(&source, targets).await?;
     match reduction {
         Reduction::None => Ok(losses),
-        Reduction::Sum => losses.sum_all().await,
+        Reduction::Sum => losses.sum(.., false).await,
         Reduction::Mean => {
-            let count = supervised_rows(&source, targets).await?.sum_all().await?;
-            losses.sum_all().await?.div(&count).await
+            let count = supervised_rows(&source, targets).await?.sum(.., false).await?;
+            losses.sum(.., false).await?.div(&count).await
         }
     }
 }
@@ -284,7 +284,7 @@ mod vjp {
         let sum = if product.layout().dims().eq(rows.iter().copied()) {
             crate::data::scalar_like(product, 0.).await?.add(product).await?
         } else {
-            product.sum_to_shape(&rows).await?
+            crate::reduce::sum_to_shape(product, &rows).await?
         };
         sum.reshape(dims)
     }

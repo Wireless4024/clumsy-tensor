@@ -42,6 +42,20 @@ pub mod linalg {
 }
 pub mod loss;
 pub mod pointwise;
+/// Reductions to a right-aligned target shape, widened sum of squares and
+/// explicit extremum selection. For axis reductions use [`crate::Tensor::sum`],
+/// [`crate::Tensor::mean`], [`crate::Tensor::min`] and [`crate::Tensor::max`].
+pub mod reduction {
+    pub use crate::reduce::{
+        Extremum,
+        extreme_index,
+        max_to_shape,
+        mean_to_shape,
+        min_to_shape,
+        sum_squares_f64,
+        sum_to_shape,
+    };
+}
 pub mod sorting;
 /// Convolution, sliding windows and image resampling on the input's device.
 /// [`unfold2d`] extracts patches into independent columns; [`fold2d`] sums

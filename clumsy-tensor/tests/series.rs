@@ -200,7 +200,12 @@ async fn shapes_unequal_support_and_empty_domains() -> Result<()> {
         let packed = TaylorSeries::constant(expanded.coefficient(1).await?.contiguous().await?)?;
         let flat = packed.reshape_coefficient(0, &[6]).await?;
         check(&flat, &[6], &[3., 3., 3., 4., 4., 4.]).await?;
-        check(&grad(&flat.sum_all().await?, &[&leaf]).await?[0], &[2, 1], &[3., 3.]).await?;
+        check(
+            &grad(&flat.sum(.., false).await?, &[&leaf]).await?[0],
+            &[2, 1],
+            &[3., 3.],
+        )
+        .await?;
         let b = TaylorSeries::constant(make(dtype, &[5., 6.], &[2, 1]).await?)?;
         check(
             &TaylorSeries::cat_coefficient(&[&a, &b], 1, 0).await?,

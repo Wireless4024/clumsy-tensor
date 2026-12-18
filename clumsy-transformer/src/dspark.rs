@@ -17,6 +17,10 @@
 // Changes: Rust tensor composition over the shared dense Qwen layers, context
 // keys and values in a caller-owned paged history and greedy proposals only.
 
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 mod history;
 pub(crate) mod inference;
 pub mod training;
@@ -558,7 +562,7 @@ impl MarkovHead {
                 // come from the private, validated target_ids table.
                 let selected = unsafe { self.embedding.index_select_unchecked(&previous, 0).await? };
                 let scores = self.add_bias(&base.narrow(0, i, 1)?, &selected).await?;
-                let draft = scores.extreme_index(1, true, true)?.reshape(&[1])?;
+                let draft = extreme_index(&scores, 1, Extremum::Max, true)?.reshape(&[1])?;
                 // SAFETY: strict argmax of a nonempty draft_vocab row is in bounds.
                 previous = unsafe { self.target_ids.index_select_unchecked(&draft, 0).await? };
                 proposals.push(previous.clone());

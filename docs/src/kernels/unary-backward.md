@@ -62,7 +62,7 @@ use clumsy_tensor::{Tensor,Gelu,GeluVariant,Silu};
 let x=Tensor::from_slice(&[-1f32,0.,1.],&[3])?.with_grad()?;
 let y=x.apply(Gelu::new(GeluVariant::Quick)).await?
     .apply(Silu::default()).await?
-    .sqr().await?.sum_all().await?;
+    .sqr().await?.sum(.., false).await?;
 let gradients=y.backward().await?;
 assert_eq!(gradients.get(&x)?.unwrap().numel(),3);
 # Ok::<(),clumsy_tensor::Error>(())

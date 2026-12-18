@@ -280,14 +280,16 @@ async fn evaluate(
     let mut contraction = ctx.scalar(Decimal::ZERO).await?;
     for (g, w) in gradient.iter().zip(&weights) {
         contraction = contraction
-            .add(&g.mul(&w.mul(&direction).await?).await?.sum_all().await?)
+            .add(&g.mul(&w.mul(&direction).await?).await?.sum(.., false).await?)
             .await?;
     }
     let mut inputs = raw.iter().collect::<Vec<_>>();
     inputs.push(&seed);
     let hvp = grad(&contraction, &inputs).await?;
-    let mixed = grad_graph(&gradient[1].sum_all().await?, &[&raw[2]]).await?.remove(0);
-    let third = grad(&mixed.sum_all().await?, &[&raw[1]]).await?.remove(0);
+    let mixed = grad_graph(&gradient[1].sum(.., false).await?, &[&raw[2]])
+        .await?
+        .remove(0);
+    let third = grad(&mixed.sum(.., false).await?, &[&raw[1]]).await?.remove(0);
     let mut output = json!({"parameters":flat(p).await?,"loss":flat(&[result.loss]).await?,"gradient":flat(&gradient).await?,
         "hvp":flat(&hvp[..4]).await?,"seed_history":flat(&hvp[4..]).await?,"mixed_output":flat(&[mixed]).await?,
         "third":flat(&[third]).await?,"work":cost.report(),"export":export});
@@ -384,7 +386,7 @@ async fn boundaries(ctx: &Execution, fixture: &Value) -> Result<Value> {
             identity.len() == 1 && codec::tensor_record(&identity[0]).await? == codec::tensor_record(&initial).await?,
             "empty neural rollout identity"
         );
-        let history = grad(&identity[0].sqr().await?.sum_all().await?, &[&initial])
+        let history = grad(&identity[0].sqr().await?.sum(.., false).await?, &[&initial])
             .await?
             .remove(0);
         ensure!(

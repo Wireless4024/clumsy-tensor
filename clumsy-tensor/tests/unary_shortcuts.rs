@@ -162,7 +162,7 @@ async fn configured_rounding_and_reciprocal(device: &Device) -> Result<()> {
             RoundMode::Down,
         ] {
             let y = x.round_with(mode).await?;
-            let gradients = y.sum_all().await?.backward().await?;
+            let gradients = y.sum(.., false).await?.backward().await?;
             assert_eq!(
                 gradients
                     .get(&x)
@@ -177,7 +177,7 @@ async fn configured_rounding_and_reciprocal(device: &Device) -> Result<()> {
         }
         for policy in [Policy::Full, Policy::Approx] {
             let y = x.recip_with(policy).await?;
-            let gradients = y.sum_all().await?.backward().await?;
+            let gradients = y.sum(.., false).await?.backward().await?;
             let y = y.detach().to_device(&Device::Cpu).await?;
             let g = gradients
                 .get(&x)

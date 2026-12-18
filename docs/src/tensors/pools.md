@@ -57,7 +57,7 @@ use clumsy_tensor::TensorPool;
 
 let pool = TensorPool::new(64 * 1024 * 1024);
 let output = pool.scope(async {
-    input.mul(&weights).await?.sum_all().await
+    input.mul(&weights).await?.sum(.., false).await
 }).await?;
 ```
 

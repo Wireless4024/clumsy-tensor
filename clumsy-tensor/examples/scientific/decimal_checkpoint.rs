@@ -96,9 +96,9 @@ async fn run(
     for step in session.start..session.end {
         let weight = 1 + (rng.next() % 2) as usize;
         let active = leaves(&p[..3])?;
-        let mut sum = active[0].sqr().await?.sum_all().await?;
+        let mut sum = active[0].sqr().await?.sum(.., false).await?;
         for tensor in &active[1..] {
-            sum = sum.add(&tensor.sqr().await?.sum_all().await?).await?;
+            sum = sum.add(&tensor.sqr().await?.sum(.., false).await?).await?;
         }
         let loss = sum.mul_scalar(integer(weight)).await?.div_scalar(integer(2)).await?;
         let gradient = grad(&loss, &active.iter().collect::<Vec<_>>()).await?;
@@ -230,10 +230,15 @@ async fn heldout(
     }
     // Exporting the live first gradients must leave their later graph derivatives usable.
     let later = grad(&gradient[2], &[&raw[1], &raw[2]]).await?;
-    let probe = jet.dxx.sum_all().await?.add(&jet.dyy.sum_all().await?).await?;
+    let probe = jet
+        .dxx
+        .sum(.., false)
+        .await?
+        .add(&jet.dyy.sum(.., false).await?)
+        .await?;
     let amplitude_gradient = grad_graph(&probe, &[&raw[1]]).await?.remove(0);
     let mixed = grad_graph(&amplitude_gradient, &[&raw[0]]).await?.remove(0);
-    let third = grad(&mixed.sum_all().await?, &[&raw[1]]).await?.remove(0);
+    let third = grad(&mixed.sum(.., false).await?, &[&raw[1]]).await?.remove(0);
     let label = case["label"].as_str().unwrap();
     let expected = &case["expected"];
     for (name, tensor) in tensors {

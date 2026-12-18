@@ -47,7 +47,7 @@ async fn model(p: &[Tensor; 4]) -> Result<Tensor> {
         .await?
         .sqr()
         .await?
-        .sum_all()
+        .sum(.., false)
         .await?
         .apply(UMul(0.5f64))
         .await

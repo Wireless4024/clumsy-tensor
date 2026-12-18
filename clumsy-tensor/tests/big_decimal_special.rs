@@ -141,8 +141,8 @@ async fn mapped(device:&Device)->Result<()> {
     let calls=std::cell::Cell::new(0);
     let [output]=vmap([&x],[Some(1)],[Some(0)],async |[x]| {calls.set(calls.get()+1);Ok([x.zeta().await?.sum_all().await?])}).await?;
     assert_eq!(calls.get(),1);assert!(output.layout().dims().eq([2]));
-    let first=autograd::grad_graph(&output.sum_all().await?,&[&x]).await?.remove(0);
-    let second=autograd::grad(&first.sum_all().await?,&[&x]).await?.remove(0);
+    let first=autograd::grad_graph(&output.sum(.., false).await?,&[&x]).await?.remove(0);
+    let second=autograd::grad(&first.sum(.., false).await?,&[&x]).await?.remove(0);
     for (tensor,name) in [(&first,"d1"),(&second,"d2")] {
         for i in 0..2 {observe(&tensor.reshape(&[2])?.narrow(0,i,1)?,value::<$n>(&case["expected"][name]),name,"mapped zeta",device).await?;}
     }

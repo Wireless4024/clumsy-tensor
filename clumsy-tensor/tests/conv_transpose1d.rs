@@ -374,8 +374,8 @@ async fn adjoint(device: &Device) -> Result<()> {
         )
         .await?;
         assert!(t.layout().dims().eq(x.layout().dims()));
-        let left = y.mul(&u).await?.sum_all().await?.to_device(&Device::Cpu).await?;
-        let right = x.mul(&t).await?.sum_all().await?.to_device(&Device::Cpu).await?;
+        let left = y.mul(&u).await?.sum(.., false).await?.to_device(&Device::Cpu).await?;
+        let right = x.mul(&t).await?.sum(.., false).await?.to_device(&Device::Cpu).await?;
         assert_eq!(
             left.as_slice::<f64>()?,
             right.as_slice::<f64>()?,

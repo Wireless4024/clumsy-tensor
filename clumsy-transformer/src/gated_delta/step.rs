@@ -23,6 +23,7 @@ use clumsy_kernels::{
         clumsy_gated_delta_step128_f32,
     },
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
     DynLayout,
@@ -76,10 +77,10 @@ pub(crate) async fn step(
         return Ok(pair);
     }
     let decayed = state.mul(decay).await?;
-    let memory = decayed.mul(key).await?.sum_to_shape(&readout).await?;
+    let memory = reduction::sum_to_shape(&decayed.mul(key).await?, &readout).await?;
     let delta = value.sub(&memory).await?.mul(beta).await?;
     let next = decayed.add(&key.mul(&delta).await?).await?;
-    let output = next.mul(query).await?.sum_to_shape(&readout).await?;
+    let output = reduction::sum_to_shape(&next.mul(query).await?, &readout).await?;
     Ok((output, next))
 }
 

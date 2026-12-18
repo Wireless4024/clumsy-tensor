@@ -70,7 +70,7 @@ async fn average_downsample(x: &Tensor, temporal: usize, spatial: usize) -> Resu
             .reshape(&[channels, spatial * spatial, height, width])?
             .to_dtype(DType::F32)
             .await?
-            .mean(1)
+            .mean(1, false)
             .await?
             .to_dtype(DType::BF16)
             .await?
@@ -401,8 +401,8 @@ impl Encoder {
             .attention()
             .query_rows(extent(&[shape[1] / 16, shape[2] / 16])?)?;
         let values = rgba.detach();
-        let minimum = values.min_all().await?.reshape(&[1])?;
-        let maximum = values.max_all().await?.reshape(&[1])?;
+        let minimum = values.min(.., false).await?.reshape(&[1])?;
+        let maximum = values.max(.., false).await?.reshape(&[1])?;
         let limits = Tensor::cat(&[&minimum, &maximum], 0)
             .await?
             .to_device(&Device::Cpu)

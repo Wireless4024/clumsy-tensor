@@ -222,7 +222,12 @@ impl SingleRule<3> for BiasedMatmul {
                     _ => grad,
                 };
                 let dims = input.layout().dims().collect::<Vec<_>>();
-                Contribution::Value(value.sum_to_shape(&dims).await?.to_dtype(dtype).await?)
+                Contribution::Value(
+                    crate::reduce::sum_to_shape(&value, &dims)
+                        .await?
+                        .to_dtype(dtype)
+                        .await?,
+                )
             } else {
                 Contribution::Unrequested
             };

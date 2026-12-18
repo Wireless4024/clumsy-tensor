@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
     Device,
@@ -26,10 +27,10 @@ async fn eager(x: &[Tensor; 6]) -> Result<(Tensor, Tensor)> {
     let [s, k, q, v, d, b] = x;
     let h = s.layout().dim(1);
     let decayed = s.mul(d).await?;
-    let memory = decayed.mul(k).await?.sum_to_shape(&[1, h, 1, W]).await?;
+    let memory = reduction::sum_to_shape(&decayed.mul(k).await?, &[1, h, 1, W]).await?;
     let update = v.sub(&memory).await?.mul(b).await?;
     let next = decayed.add(&k.mul(&update).await?).await?;
-    Ok((next.mul(q).await?.sum_to_shape(&[1, h, 1, W]).await?, next))
+    Ok((reduction::sum_to_shape(&next.mul(q).await?, &[1, h, 1, W]).await?, next))
 }
 async fn step(x: &[Tensor; 6]) -> Result<(Tensor, Tensor)> {
     let result = super::fused_step(x.each_ref()).await?;
@@ -178,7 +179,7 @@ async fn derivative_histories(device: &Device) -> Result<()> {
         for value in [v, j, t] {
             assert!(value.requires_grad());
             is_sparse(&value, first_value).await?;
-            let loss = value.sum_to_shape(&[]).await?;
+            let loss = reduction::sum_to_shape(&value, &[]).await?;
             let next = grad(&loss, &[&x[1]]).await?;
             is_sparse(&next[0], later).await?;
         }

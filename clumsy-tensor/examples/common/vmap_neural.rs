@@ -106,7 +106,7 @@ pub async fn run(device: &Device) -> Result<Outcome> {
         y.layout().dims().eq([2, 2, BATCH]) && losses.layout().dims().eq([BATCH]),
         "vmap output placement"
     );
-    let objective = losses.sum_all().await?;
+    let objective = losses.sum(.., false).await?;
     let gradients = autograd::grad_graph(&objective, &[&x, &w, &b, &v, &c]).await?;
     let directions = directions();
     let a = tracked(&directions[0], &[2, BATCH, 2], device).await?;
@@ -114,12 +114,12 @@ pub async fn run(device: &Device) -> Result<Outcome> {
     let dc = tracked(&directions[2], &[2, BATCH, 2], device).await?;
     let hvp = autograd::hvp_graph(&objective, &[&x], &[&a]).await?;
     let series = autograd::taylor_graph(&[&y, &losses], &[&x], &[&[&a, &bc, &dc]], ConstantOutputs::Reject).await?;
-    let coefficient_gradient = autograd::grad(&series[3][0].sum_all().await?, &[&dc]).await?;
+    let coefficient_gradient = autograd::grad(&series[3][0].sum(.., false).await?, &[&dc]).await?;
     let q = tracked(&seed(), &[2, 2, BATCH], device).await?;
     let cotangent = q.sqr().await?;
     let seeded = autograd::vjp_graph(&[(&y, &cotangent)], &[&v], ConstantOutputs::Reject).await?;
     let probe = Tensor::from_slice_on(&probe(), &[2, 2], device).await?;
-    let seed_gradient = autograd::grad(&seeded[0].mul(&probe).await?.sum_all().await?, &[&q]).await?;
+    let seed_gradient = autograd::grad(&seeded[0].mul(&probe).await?.sum(.., false).await?, &[&q]).await?;
     let mut values = BTreeMap::new();
     for (name, value) in [
         ("predictions", &y),

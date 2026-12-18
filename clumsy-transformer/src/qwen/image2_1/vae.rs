@@ -313,7 +313,7 @@ impl ChannelNorm {
         let norm = f
             .sqr()
             .await?
-            .sum_keepdim(1)
+            .sum(1, true)
             .await?
             .sqrt()
             .await?

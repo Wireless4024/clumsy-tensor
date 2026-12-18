@@ -162,7 +162,7 @@ async fn loss(model: &Model, input: &Tensor, target: &Tensor) -> Result<Tensor> 
         .remove(0)
         .sub_same_shape(target)
         .await?;
-    difference.mul_same_shape(&difference).await?.sum_all().await
+    difference.mul_same_shape(&difference).await?.sum(.., false).await
 }
 async fn base_values(model: &Model) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut values = BTreeMap::new();
@@ -988,8 +988,8 @@ async fn capture_on(device: &Device) -> Result<()> {
     .await?;
     let actual = loaded.forward_single(&input).await?.remove(0);
     close(&actual, &captured.output[0], 0.).await?;
-    let gradients = actual.sum_all().await?.backward().await?;
-    let expected = captured.output[0].sum_all().await?.backward().await?;
+    let gradients = actual.sum(.., false).await?.backward().await?;
+    let expected = captured.output[0].sum(.., false).await?.backward().await?;
     close(
         gradients.get(&input).unwrap().unwrap(),
         expected.get(&input).unwrap().unwrap(),
@@ -1130,7 +1130,7 @@ async fn capture_freezes_custom_base_parameters_and_clears_the_session_afterward
         .forward_single(&input)
         .await?
         .remove(0)
-        .sum_all()
+        .sum(.., false)
         .await?
         .backward()
         .await?;
@@ -1159,7 +1159,7 @@ async fn capture_freezes_custom_base_parameters_and_clears_the_session_afterward
     .await?;
     let output = loaded.forward_single(&input).await?.remove(0);
     close(&output, &captured.output[0], 0.).await?;
-    let gradients = output.sum_all().await?.backward().await?;
+    let gradients = output.sum(.., false).await?.backward().await?;
     assert!(loaded.store().get("model.gain")?.requires_grad());
     assert!(gradients.get(&loaded.store().get("model.gain")?).unwrap().is_none());
     close(
@@ -1206,7 +1206,7 @@ async fn capture_freezes_custom_base_parameters_and_clears_the_session_afterward
         .forward_single(&input)
         .await?
         .remove(0)
-        .sum_all()
+        .sum(.., false)
         .await?
         .backward()
         .await?;
@@ -1264,7 +1264,7 @@ async fn capture_frozen_names_are_bound_to_actual_handles_even_when_unused() -> 
             .remove(0)
             .mul(&other)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?
             .backward()
             .await?

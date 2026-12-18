@@ -37,188 +37,230 @@ mod sum_squares;
 use anyhow::Context;
 pub(crate) use backward::softmax_vjp;
 
-impl Tensor {
-    /// Sum over selected axes, removing them from the output shape.
-    /// An empty selection is an identity. Arithmetic is owned by `sum_to_shape`.
-    pub async fn sum(&self, dims: impl crate::Dims) -> Result<Self> {
-        let (keep, output) = reduction_shapes(self, dims, "sum")?;
-        reduction_output(self.sum_to_shape(&keep).await?, &output).await
-    }
-    /// Sum over selected axes, retaining each with extent one.
-    pub async fn sum_keepdim(&self, dims: impl crate::Dims) -> Result<Self> {
-        self.sum_to_shape(&reduction_shapes(self, dims, "sum")?.0).await
-    }
-    /// Mean over selected axes, removing them. Uses `mean_to_shape`'s empty policy.
-    pub async fn mean(&self, dims: impl crate::Dims) -> Result<Self> {
-        let (keep, output) = reduction_shapes(self, dims, "mean")?;
-        reduction_output(self.mean_to_shape(&keep).await?, &output).await
-    }
-    /// Mean over selected axes, retaining each with extent one.
-    pub async fn mean_keepdim(&self, dims: impl crate::Dims) -> Result<Self> {
-        self.mean_to_shape(&reduction_shapes(self, dims, "mean")?.0).await
-    }
-    /// Minimum over selected axes, removing them. Uses `min_to_shape`'s value rules.
-    pub async fn min(&self, dims: impl crate::Dims) -> Result<Self> {
-        let (keep, output) = reduction_shapes(self, dims, "min")?;
-        reduction_output(self.min_to_shape(&keep).await?, &output).await
-    }
-    /// Minimum over selected axes, retaining each with extent one.
-    pub async fn min_keepdim(&self, dims: impl crate::Dims) -> Result<Self> {
-        self.min_to_shape(&reduction_shapes(self, dims, "min")?.0).await
-    }
-    /// Maximum over selected axes, removing them. Uses `max_to_shape`'s value rules.
-    pub async fn max(&self, dims: impl crate::Dims) -> Result<Self> {
-        let (keep, output) = reduction_shapes(self, dims, "max")?;
-        reduction_output(self.max_to_shape(&keep).await?, &output).await
-    }
-    /// Maximum over selected axes, retaining each with extent one.
-    pub async fn max_keepdim(&self, dims: impl crate::Dims) -> Result<Self> {
-        self.max_to_shape(&reduction_shapes(self, dims, "max")?.0).await
-    }
-    pub async fn sum_all(&self) -> Result<Self> {
-        self.sum_to_shape(&[]).await
-    }
+pub use sum_squares::sum_squares_f64;
 
-    /// Reference reduction to a right-aligned broadcast-compatible shape.
-    /// Returns dense F32/F64/registered decimal values on the source device. Each float output sums its
-    /// source values in the input dtype using a backend reduction tree. Native
-    /// full sums, batched F32/F64 columns and F32 rows use specialized schedules.
-    /// Decimal128/512 use 57/288-digit half-even accumulators and round to 28/144 digits.
-    /// Empty sums produce positive zero; no numerical-zero shortcut is taken.
-    /// On shader devices, nonempty F32 reductions that keep multiple outputs
-    /// use an uploaded stride table. Backward broadcasts the incoming gradient.
-    pub async fn sum_to_shape(&self, dims: impl crate::Axes) -> Result<Self> {
-        let attempt = self.sum_to_shape_on_owner(dims).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.sum_to_shape(dims)).await
+impl Tensor {
+    /// Sum over `dims`. `..` selects every axis, `()` selects none, and negative
+    /// indices count from the end. `keepdim` retains selected axes at size one.
+    /// See [`sum_to_shape`] for arithmetic, empty inputs and device support.
+    pub async fn sum(&self, dims: impl crate::Dims, keepdim: bool) -> Result<Self> {
+        reduce(self, dims, keepdim, "sum", async |target| {
+            sum_to_shape(self, target).await
         })
         .await
     }
-    async fn sum_to_shape_on_owner(&self, dims: impl crate::Axes) -> Result<Self> {
-        if !matches!(
-            self.dtype(),
-            DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512
-        ) {
-            return Err(TensorError::UnsupportedOperation {
-                operation: "sum_to_shape",
-                dtype: self.dtype(),
-            }
-            .into());
-        }
-        if !dims.valid() {
-            return Err(TensorError::Layout(LayoutError::RankMismatch).into());
-        }
-        if self.layout().dims().eq((0..dims.len()).map(|axis| dims.get(axis))) {
-            if crate::capture::is_active() {
-                // The literal target may come from another input's shape. Keep
-                // the reduction boundary even when this observation skips work.
-                let output = self.capture_fresh_alias();
-                crate::capture::view(
-                    "clumsy.view.sum_to",
-                    || serde_json::json!({"dims": output.shape()}),
-                    self,
-                    &output,
-                    || crate::capture::ShapeRule::Opaque,
-                )?;
-                return Ok(output);
-            }
-            return Ok(self.clone());
-        }
-        let prepared = PreparedReduce::new(self.layout(), dims).map_err(|error| match error {
-            ReduceError::Layout(error) => TensorError::Layout(error),
-            ReduceError::Shape => TensorError::ShapeMismatch,
-        })?;
-        let allocation = match self.dtype() {
-            #[cfg(feature = "dynamic")]
-            DType::F32 if matches!(self.device(), crate::DeviceRef::Dynamic(_)) => {
-                let crate::DeviceRef::Dynamic(device) = self.device() else {
-                    unreachable!("the guard matched a dynamic device")
-                };
-                crate::PooledAllocation::unpooled(sum_dynamic(device, self, &prepared).await?)
-            }
-            DType::F32 => execute::<f32>(self, &prepared)?,
-            DType::F64 => execute::<f64>(self, &prepared)?,
-            DType::DECIMAL128 => crate::PooledAllocation::unpooled(family::launch(
-                family::Family::Reduce,
-                &[self],
-                output_bytes(
-                    prepared.output_layout().numel(),
-                    size_of::<clumsy_compute::BigDecimal<3>>(),
-                )?,
-                prepared.metadata(),
-                clumsy_kernels::reduce::exports::clumsy_sum_to_decimal128::TYPED,
-                "decimal sum_to_shape",
-                |p, out, axes| {
-                    prepared
-                        .bind(
-                            p[0] as *const clumsy_compute::BigDecimal<3>,
-                            out as *mut clumsy_compute::BigDecimal<3>,
-                        )
-                        .with_metadata(axes as *const u64)
-                },
-            )?),
-            DType::DECIMAL512 => crate::PooledAllocation::unpooled(family::launch(
-                family::Family::Reduce,
-                &[self],
-                output_bytes(
-                    prepared.output_layout().numel(),
-                    size_of::<clumsy_compute::BigDecimal<15>>(),
-                )?,
-                prepared.metadata(),
-                clumsy_kernels::reduce::exports::clumsy_sum_to_decimal512::TYPED,
-                "decimal sum_to_shape",
-                |p, out, axes| {
-                    prepared
-                        .bind(
-                            p[0] as *const clumsy_compute::BigDecimal<15>,
-                            out as *mut clumsy_compute::BigDecimal<15>,
-                        )
-                        .with_metadata(axes as *const u64)
-                },
-            )?),
-            _ => unreachable!(),
-        };
-        let result = Tensor::from_storage(
-            // SAFETY: the fresh allocation holds output numel values of self.dtype(); each sum entry (generic, full,
-            // column or decimal) writes every output, +0 for empty reductions, inline on CPU or enqueued on
-            // the source owner's stream. A dynamic device's empty reduction has the data family's fill write them.
-            unsafe { allocation.assume_init(self.dtype()) },
-            prepared.into_output_layout(),
-            0,
-        )?;
-        let result = if crate::autograd::recording() && self.requires_grad() {
-            crate::autograd::builtin::shape(result, self, crate::autograd::builtin::Shape::SumTo)?
-        } else {
-            result
-        };
-        crate::capture::view(
-            "clumsy.view.sum_to",
-            || serde_json::json!({"dims": result.layout().dims().collect::<Vec<_>>()}),
-            self,
-            &result,
-            || crate::capture::ShapeRule::Opaque,
-        )?;
-        Ok(result)
+
+    /// Mean over `dims`, with [`Self::sum`]'s axis rules and [`mean_to_shape`]'s empty policy.
+    pub async fn mean(&self, dims: impl crate::Dims, keepdim: bool) -> Result<Self> {
+        reduce(self, dims, keepdim, "mean", async |target| {
+            mean_to_shape(self, target).await
+        })
+        .await
+    }
+
+    /// Minimum over `dims`, with [`Self::sum`]'s axis rules and [`min_to_shape`]'s value rules.
+    pub async fn min(&self, dims: impl crate::Dims, keepdim: bool) -> Result<Self> {
+        reduce(self, dims, keepdim, "min", async |target| {
+            min_to_shape(self, target).await
+        })
+        .await
+    }
+
+    /// Maximum over `dims`, with [`Self::sum`]'s axis rules and [`max_to_shape`]'s value rules.
+    pub async fn max(&self, dims: impl crate::Dims, keepdim: bool) -> Result<Self> {
+        reduce(self, dims, keepdim, "max", async |target| {
+            max_to_shape(self, target).await
+        })
+        .await
+    }
+
+    /// U32 position of a minimum, retaining `axis` with extent one. Uses
+    /// `clumsy_compute::math::STRICT_MATH`; see [`extreme_index`] for ties and NaNs.
+    pub async fn argmin(&self, axis: impl crate::Dim) -> Result<Self> {
+        arg_extreme(self, axis, Extremum::Min).await
+    }
+
+    /// U32 position of a maximum along `axis`; see [`Self::argmin`].
+    pub async fn argmax(&self, axis: impl crate::Dim) -> Result<Self> {
+        arg_extreme(self, axis, Extremum::Max).await
+    }
+
+    /// Softmax along `dim`, preserving the shape and dtype. Each row subtracts
+    /// its maximum, exponentiates and normalizes. Non-last axes use a packed row
+    /// kernel followed by a view restoring axis order; the result may be strided.
+    /// F32/F64 and registered decimals support graph derivatives and automatic
+    /// Taylor propagation. Decimals use finite arithmetic and widened sums.
+    /// BF16 uses F32 forward arithmetic and a first-order VJP using the stored
+    /// BF16 probabilities, with products rounded to the cotangent dtype before summation.
+    ///
+    /// Shader execution supports F32 inputs whose rows can be packed on the
+    /// device and whose selected workgroup fits the adapter. Backward uses
+    /// the stored probabilities and device reductions.
+    pub async fn softmax(&self, dim: impl crate::Dim) -> Result<Self> {
+        softmax(self, dim).await
     }
 }
 
-fn reduction_shapes(
-    tensor: &Tensor,
-    dims: impl crate::Dims,
+async fn reduce<D: crate::Dims>(
+    input: &Tensor,
+    dims: D,
+    keepdim: bool,
     op: &'static str,
-) -> Result<(crate::DynLayout, crate::DynLayout)> {
-    let axes = dims.to_indexes(tensor.layout(), op)?;
-    Ok((
-        tensor.layout().reduced(axes.as_ref(), true)?,
-        tensor.layout().reduced(axes.as_ref(), false)?,
-    ))
-}
-
-async fn reduction_output(result: Tensor, layout: &crate::DynLayout) -> Result<Tensor> {
-    if result.layout().dims().eq(layout.dims()) {
+    apply: impl AsyncFnOnce(&crate::DynLayout) -> Result<Tensor>,
+) -> Result<Tensor> {
+    // A full reduction targets the scalar directly, including in the captured
+    // graph. Explicit axis lists contract in place before dropping the axes.
+    if D::ALL_AXES && !keepdim {
+        return apply(&crate::DynLayout::contiguous(&[])?).await;
+    }
+    let axes = dims.to_indexes(input.layout(), op)?;
+    let target = input.layout().reduced(axes.as_ref(), true)?;
+    if keepdim {
+        return apply(&target).await;
+    }
+    let output = input.layout().reduced(axes.as_ref(), false)?;
+    let result = apply(&target).await?;
+    if result.layout().dims().eq(output.dims()) {
         return Ok(result);
     }
-    result.contiguous().await?.reshape(layout)
+    result.contiguous().await?.reshape(&output)
+}
+
+/// Sum to a right-aligned broadcast-compatible shape. `&[]` gives a scalar.
+/// Returns dense F32/F64/registered decimal values on the source device. Each float output sums its
+/// source values in the input dtype using a backend reduction tree. Native
+/// full sums, batched F32/F64 columns and F32 rows use specialized schedules.
+/// Decimal128/512 use 57/288-digit half-even accumulators and round to 28/144 digits.
+/// Empty sums produce positive zero; no numerical-zero shortcut is taken.
+/// On shader devices, nonempty F32 reductions that keep multiple outputs
+/// use an uploaded stride table. Backward broadcasts the incoming gradient.
+pub async fn sum_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
+    let attempt = sum_to_shape_on_owner(input, dims).await;
+    crate::execution::or_last_resort(input, attempt, [input], async |[input]| {
+        sum_to_shape_on_owner(&input, dims).await
+    })
+    .await
+}
+async fn sum_to_shape_on_owner(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
+    if !matches!(
+        input.dtype(),
+        DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512
+    ) {
+        return Err(TensorError::UnsupportedOperation {
+            operation: "sum_to_shape",
+            dtype: input.dtype(),
+        }
+        .into());
+    }
+    if !dims.valid() {
+        return Err(TensorError::Layout(LayoutError::RankMismatch).into());
+    }
+    if input.layout().dims().eq((0..dims.len()).map(|axis| dims.get(axis))) {
+        if crate::capture::is_active() {
+            // The literal target may come from another input's shape. Keep
+            // the reduction boundary even when this observation skips work.
+            let output = input.capture_fresh_alias();
+            crate::capture::view(
+                "clumsy.view.sum_to",
+                || serde_json::json!({"dims": output.shape()}),
+                input,
+                &output,
+                || crate::capture::ShapeRule::Opaque,
+            )?;
+            return Ok(output);
+        }
+        return Ok(input.clone());
+    }
+    let prepared = PreparedReduce::new(input.layout(), dims).map_err(|error| match error {
+        ReduceError::Layout(error) => TensorError::Layout(error),
+        ReduceError::Shape => TensorError::ShapeMismatch,
+    })?;
+    let allocation = match input.dtype() {
+        #[cfg(feature = "dynamic")]
+        DType::F32 if matches!(input.device(), crate::DeviceRef::Dynamic(_)) => {
+            let crate::DeviceRef::Dynamic(device) = input.device() else {
+                unreachable!("the guard matched a dynamic device")
+            };
+            crate::PooledAllocation::unpooled(sum_dynamic(device, input, &prepared).await?)
+        }
+        DType::F32 => execute::<f32>(input, &prepared)?,
+        DType::F64 => execute::<f64>(input, &prepared)?,
+        DType::DECIMAL128 => crate::PooledAllocation::unpooled(family::launch(
+            family::Family::Reduce,
+            &[input],
+            output_bytes(
+                prepared.output_layout().numel(),
+                size_of::<clumsy_compute::BigDecimal<3>>(),
+            )?,
+            prepared.metadata(),
+            clumsy_kernels::reduce::exports::clumsy_sum_to_decimal128::TYPED,
+            "decimal sum_to_shape",
+            |p, out, axes| {
+                prepared
+                    .bind(
+                        p[0] as *const clumsy_compute::BigDecimal<3>,
+                        out as *mut clumsy_compute::BigDecimal<3>,
+                    )
+                    .with_metadata(axes as *const u64)
+            },
+        )?),
+        DType::DECIMAL512 => crate::PooledAllocation::unpooled(family::launch(
+            family::Family::Reduce,
+            &[input],
+            output_bytes(
+                prepared.output_layout().numel(),
+                size_of::<clumsy_compute::BigDecimal<15>>(),
+            )?,
+            prepared.metadata(),
+            clumsy_kernels::reduce::exports::clumsy_sum_to_decimal512::TYPED,
+            "decimal sum_to_shape",
+            |p, out, axes| {
+                prepared
+                    .bind(
+                        p[0] as *const clumsy_compute::BigDecimal<15>,
+                        out as *mut clumsy_compute::BigDecimal<15>,
+                    )
+                    .with_metadata(axes as *const u64)
+            },
+        )?),
+        _ => unreachable!(),
+    };
+    let result = Tensor::from_storage(
+        // SAFETY: the fresh allocation holds output numel values of input.dtype(); each sum entry (generic, full,
+        // column or decimal) writes every output, +0 for empty reductions, inline on CPU or enqueued on
+        // the source owner's stream. A dynamic device's empty reduction has the data family's fill write them.
+        unsafe { allocation.assume_init(input.dtype()) },
+        prepared.into_output_layout(),
+        0,
+    )?;
+    let result = if crate::autograd::recording() && input.requires_grad() {
+        crate::autograd::builtin::shape(result, input, crate::autograd::builtin::Shape::SumTo)?
+    } else {
+        result
+    };
+    crate::capture::view(
+        "clumsy.view.sum_to",
+        || serde_json::json!({"dims": result.layout().dims().collect::<Vec<_>>()}),
+        input,
+        &result,
+        || crate::capture::ShapeRule::Opaque,
+    )?;
+    Ok(result)
+}
+
+/// [`sum_to_shape`] divided by the reduced element count. Empty reductions
+/// yield NaN where floating-point division preserves NaNs (not guaranteed on
+/// shaders) and an error for finite-only decimals. Backward follows both operations.
+pub async fn mean_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
+    if !matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
+        require_float(input, "mean_to_shape")?;
+    }
+    let count = prepare(input, dims)?.reduced_len();
+    if matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512) && count == 0 {
+        return Err(clumsy_compute::DecimalError::DivisionByZero.into());
+    }
+    let sum = sum_to_shape(input, dims).await?;
+    divide_mean(sum, count).await
 }
 
 // Shared numerical scaling for ordinary reductions and a vmap logical sample.
@@ -592,277 +634,248 @@ fn execute<T: TensorElement + ReduceKernel>(
     }
 }
 
-impl Tensor {
-    pub async fn min_all(&self) -> Result<Self> {
-        self.min_to_shape(&[]).await
-    }
-    pub async fn max_all(&self) -> Result<Self> {
-        self.max_to_shape(&[]).await
-    }
-    /// Minimum over the contracted axes of dense F32 or F64 values, with
-    /// `sum_to_shape`'s shape rules. An empty reduction yields positive infinity; any NaN makes its
-    /// output bucket NaN. Signed-zero bits and NaN payloads may depend on the
-    /// backend's reduction schedule. Backward shares the cotangent among equal winners;
-    /// a NaN output has no equal winners and produces NaN input gradients.
-    pub async fn min_to_shape(&self, dims: impl crate::Axes) -> Result<Self> {
-        let attempt = self.extreme(dims, false).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.min_to_shape(dims)).await
-        })
-        .await
-    }
-    /// Maximum over the contracted axes; the empty identity is negative infinity.
-    pub async fn max_to_shape(&self, dims: impl crate::Axes) -> Result<Self> {
-        let attempt = self.extreme(dims, true).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.max_to_shape(dims)).await
-        })
-        .await
-    }
-    /// Position of a minimum along `axis` as U32, keeping that axis with extent one.
-    /// Strictness defaults to `clumsy_compute::math::STRICT_MATH`; see `extreme_index`.
-    pub async fn argmin(&self, axis: impl crate::Dim) -> Result<Self> {
-        let axis = axis.to_index(self.layout(), "argmin")?;
-        let attempt = self.arg_extreme(axis, false).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.argmin(axis)).await
-        })
-        .await
-    }
-    /// Position of a maximum along `axis`; see `argmin`.
-    pub async fn argmax(&self, axis: impl crate::Dim) -> Result<Self> {
-        let axis = axis.to_index(self.layout(), "argmax")?;
-        let attempt = self.arg_extreme(axis, true).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.argmax(axis)).await
-        })
-        .await
-    }
-    pub async fn mean_all(&self) -> Result<Self> {
-        self.mean_to_shape(&[]).await
-    }
-    /// `sum_to_shape` divided by the reduced element count, so an empty reduction is
-    /// NaN for floats, where the owner's division keeps NaNs as a shader's need not, and an error for
-    /// finite-only decimal. Backward follows from the two recorded operations.
-    pub async fn mean_to_shape(&self, dims: impl crate::Axes) -> Result<Self> {
-        if !matches!(self.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
-            require_float(self, "mean_to_shape")?;
-        }
-        let count = prepare(self, dims)?.reduced_len();
-        if matches!(self.dtype(), DType::DECIMAL128 | DType::DECIMAL512) && count == 0 {
-            return Err(clumsy_compute::DecimalError::DivisionByZero.into());
-        }
-        let sum = self.sum_to_shape(dims).await?;
-        divide_mean(sum, count).await
-    }
-    /// Softmax along `dim`, preserving the shape and dtype. Each row subtracts
-    /// its maximum, exponentiates and normalizes. Non-last axes use a packed row
-    /// kernel followed by a view restoring axis order; the result may be strided.
-    /// F32/F64 and registered decimals support graph derivatives and automatic
-    /// Taylor propagation. Decimals use finite arithmetic and widened sums.
-    /// BF16 uses F32 forward arithmetic and a first-order VJP using the stored
-    /// BF16 probabilities, with products rounded to the cotangent dtype before summation.
-    ///
-    /// Shader execution supports F32 inputs whose rows can be packed on the
-    /// device and whose selected workgroup fits the adapter. Backward uses
-    /// the stored probabilities and device reductions.
-    pub async fn softmax(&self, dim: impl crate::Dim) -> Result<Self> {
-        let dim = dim.to_index(self.layout(), "softmax")?;
-        self.movedim(dim, crate::D::Minus1)?
-            .softmax_rows()
-            .await?
-            .movedim(crate::D::Minus1, dim)
-    }
-    async fn softmax_rows(&self) -> Result<Self> {
-        let attempt = self.softmax_rows_on_owner().await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.softmax_rows()).await
-        })
-        .await
-    }
-    async fn softmax_rows_on_owner(&self) -> Result<Self> {
-        if !matches!(self.dtype(), DType::BF16 | DType::DECIMAL128 | DType::DECIMAL512) {
-            require_float(self, "softmax")?;
-        }
-        if self.layout().rank() == 0 {
-            return Err(TensorError::Layout(LayoutError::RankMismatch).into());
-        }
-        // Check the original operand before packing rows or widening BF16.
+/// Minimum over the contracted axes of dense F32 or F64 values, with
+/// [`sum_to_shape`]'s shape rules. An empty reduction yields positive infinity; any NaN makes its
+/// output bucket NaN. Signed-zero bits and NaN payloads may depend on the
+/// backend's reduction schedule. Backward shares the cotangent among equal winners;
+/// a NaN output has no equal winners and produces NaN input gradients.
+pub async fn min_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
+    extreme(input, dims, false).await
+}
+
+/// Maximum over the contracted axes; the empty identity is negative infinity.
+pub async fn max_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
+    extreme(input, dims, true).await
+}
+
+async fn extreme(input: &Tensor, dims: impl crate::Axes, maximum: bool) -> Result<Tensor> {
+    let attempt = extreme_on_owner(input, dims, maximum).await;
+    crate::execution::or_last_resort(input, attempt, [input], async |[value]| {
+        extreme_on_owner(&value, dims, maximum).await
+    })
+    .await
+}
+
+async fn extreme_on_owner(input: &Tensor, dims: impl crate::Axes, maximum: bool) -> Result<Tensor> {
+    let operation = if maximum { "max_to_shape" } else { "min_to_shape" };
+    require_float(input, operation)?;
+    family::track_values(&[input], operation)?;
+    let prepared = prepare(input, dims)?;
+    let allocation = match input.dtype() {
         #[cfg(feature = "dynamic")]
-        if let crate::DeviceRef::Dynamic(device) = self.device()
-            && (self.dtype() != DType::F32 || self.numel() > i32::MAX as usize)
-        {
-            return Err(crate::execution::dynamic::unsupported(
-                device,
-                "shader softmax requires F32 and fewer than 2^31 values",
-            ));
+        DType::F32 if matches!(input.device(), crate::DeviceRef::Dynamic(_)) => {
+            dynamic_extreme::<f32>(input, &prepared, maximum, false).await?
         }
-        if self.dtype() == DType::BF16 {
-            let source = self.contiguous().await?;
-            return crate::capture::opaque(
-                || {
-                    Ok(crate::capture::Description::new(
-                        "clumsy.view.softmax",
-                        1,
-                        serde_json::json!({}),
-                        &["input"],
-                        &["output"],
-                    )
-                    .with_shape_rule(crate::capture::ShapeRule::PreserveLayout { input: 0 }))
-                },
-                core::slice::from_ref(&source),
-                backward::bf16_softmax_rows(&source),
-            )
-            .await;
+        DType::F32 => launch_extreme::<f32>(input, &prepared, maximum, false, true, operation)?,
+        DType::F64 => launch_extreme::<f64>(input, &prepared, maximum, false, true, operation)?,
+        _ => unreachable!(),
+    };
+    let result = Tensor::from_storage(
+        // SAFETY: the bound min/max passes write every element of the fresh output, including the
+        // identity for an empty reduction. If a second pass is needed, it runs after the partials
+        // are written: inline on CPU or in order on the source owner's stream.
+        unsafe { Storage::initialized(input.dtype(), allocation) },
+        prepared.into_output_layout(),
+        0,
+    )?;
+    let result = if crate::autograd::recording() && input.requires_grad() {
+        backward::record_extreme(result, input)?
+    } else {
+        result
+    };
+    crate::capture::view(
+        if maximum {
+            "clumsy.view.max_to"
+        } else {
+            "clumsy.view.min_to"
+        },
+        || serde_json::json!({"dims": result.layout().dims().collect::<Vec<_>>()}),
+        input,
+        &result,
+        || crate::capture::ShapeRule::Opaque,
+    )?;
+    Ok(result)
+}
+
+/// Which value to locate with [`extreme_index`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Extremum {
+    Min,
+    Max,
+}
+
+impl Extremum {
+    fn operation(self) -> &'static str {
+        match self {
+            Self::Min => "argmin",
+            Self::Max => "argmax",
         }
-        family::track_values(&[self], "softmax")?;
-        let source = self.contiguous().await?;
-        let (rows, cols) = rows_and_cols(&source);
-        let result = if matches!(self.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
-            decimal_softmax(&source, rows, cols).await?
-        } else {
-            match self.dtype() {
-                DType::F32 => real_softmax::<f32>(&source, rows, cols).await?,
-                DType::F64 => real_softmax::<f64>(&source, rows, cols).await?,
-                _ => unreachable!(),
-            }
+    }
+}
+
+async fn arg_extreme(input: &Tensor, axis: impl crate::Dim, which: Extremum) -> Result<Tensor> {
+    let axis = axis.to_index(input.layout(), which.operation())?;
+    let attempt = arg_extreme_on_owner(input, axis, which).await;
+    crate::execution::or_last_resort(input, attempt, [input], async |[value]| {
+        arg_extreme_on_owner(&value, axis, which).await
+    })
+    .await
+}
+
+async fn arg_extreme_on_owner(input: &Tensor, axis: usize, which: Extremum) -> Result<Tensor> {
+    let strict = clumsy_compute::math::STRICT_MATH;
+    #[cfg(feature = "dynamic")]
+    if matches!(input.device(), crate::DeviceRef::Dynamic(_)) && matches!(input.dtype(), DType::F32 | DType::BF16) {
+        let prepared = index_plan(input, axis, which.operation())?;
+        let maximum = which == Extremum::Max;
+        let allocation = match input.dtype() {
+            DType::F32 => dynamic_extreme::<f32>(input, &prepared, maximum, true).await?,
+            DType::BF16 => dynamic_extreme::<crate::BF16>(input, &prepared, maximum, true).await?,
+            _ => unreachable!(),
         };
-        let result = if crate::autograd::recording() && source.requires_grad() {
-            backward::record_softmax(result, &source)?
+        return index_result(input, axis, maximum, strict, prepared, allocation);
+    }
+    extreme_index(input, axis, which, strict)
+}
+
+fn index_plan(input: &Tensor, axis: usize, operation: &'static str) -> Result<PreparedReduce> {
+    input.storage().require_dense(operation)?;
+    if input.dtype() != DType::BF16 {
+        require_float(input, operation)?;
+    }
+    let dims = input.layout().reduced(&[axis], true)?;
+    let prepared = prepare(input, &dims)?;
+    if prepared.reduced_len() > u32::MAX as usize {
+        return Err(TensorError::Layout(LayoutError::ArithmeticOverflow).into());
+    }
+    Ok(prepared)
+}
+
+/// U32 index of an extremum along `axis`, retaining that axis with extent one.
+/// Strict mode selects the lowest logical index on ties and the first NaN
+/// over other values. Relaxed mode
+/// permits any tied extremum on NaN-free inputs; NaN selection is unspecified.
+/// Nonempty reductions return an in-bounds index; empty axes report zero.
+/// Indices are untracked. This explicit flag overrides the strict-math default.
+/// Dynamic devices require the async [`Tensor::argmin`] or [`Tensor::argmax`] instead.
+pub fn extreme_index(input: &Tensor, axis: impl crate::Dim, which: Extremum, strict: bool) -> Result<Tensor> {
+    let operation = which.operation();
+    let maximum = which == Extremum::Max;
+    let axis = axis.to_index(input.layout(), operation)?;
+    let prepared = index_plan(input, axis, operation)?;
+    let allocation = match input.dtype() {
+        DType::F32 => launch_extreme::<f32>(input, &prepared, maximum, true, strict, operation)?,
+        DType::F64 => launch_extreme::<f64>(input, &prepared, maximum, true, strict, operation)?,
+        DType::BF16 => launch_extreme::<clumsy_compute::BF16>(input, &prepared, maximum, true, strict, operation)?,
+        _ => unreachable!(),
+    };
+    index_result(input, axis, maximum, strict, prepared, allocation)
+}
+
+fn index_result(
+    input: &Tensor,
+    axis: usize,
+    maximum: bool,
+    strict: bool,
+    prepared: PreparedReduce,
+    allocation: Allocation,
+) -> Result<Tensor> {
+    let result = Tensor::from_storage(
+        // SAFETY: both index launches initialize the entire fresh U32
+        // output on its owner, including zero for an empty axis.
+        unsafe { Storage::initialized(DType::U32, allocation) },
+        prepared.into_output_layout(),
+        0,
+    )?;
+    crate::capture::view(
+        if maximum {
+            "clumsy.view.argmax"
         } else {
-            result
-        };
-        crate::capture::view(
-            "clumsy.view.softmax",
-            || serde_json::json!({}),
-            &source,
-            &result,
+            "clumsy.view.argmin"
+        },
+        || serde_json::json!({"axis": axis,"strict": strict}),
+        input,
+        &result,
+        || crate::capture::ShapeRule::Opaque,
+    )?;
+    Ok(result)
+}
+
+async fn softmax(input: &Tensor, dim: impl crate::Dim) -> Result<Tensor> {
+    let dim = dim.to_index(input.layout(), "softmax")?;
+    let rows = input.movedim(dim, crate::D::Minus1)?;
+    let attempt = softmax_rows(&rows).await;
+    crate::execution::or_last_resort(&rows, attempt, [&rows], async |[value]| softmax_rows(&value).await)
+        .await?
+        .movedim(crate::D::Minus1, dim)
+}
+
+async fn softmax_rows(input: &Tensor) -> Result<Tensor> {
+    if !matches!(input.dtype(), DType::BF16 | DType::DECIMAL128 | DType::DECIMAL512) {
+        require_float(input, "softmax")?;
+    }
+    if input.layout().rank() == 0 {
+        return Err(TensorError::Layout(LayoutError::RankMismatch).into());
+    }
+    // Check the original operand before packing rows or widening BF16.
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = input.device()
+        && (input.dtype() != DType::F32 || input.numel() > i32::MAX as usize)
+    {
+        return Err(crate::execution::dynamic::unsupported(
+            device,
+            "shader softmax requires F32 and fewer than 2^31 values",
+        ));
+    }
+    if input.dtype() == DType::BF16 {
+        let source = input.contiguous().await?;
+        return crate::capture::opaque(
             || {
-                if matches!(source.dtype(), DType::F32 | DType::F64) {
-                    crate::capture::ShapeRule::PreserveLayout { input: 0 }
-                } else {
-                    crate::capture::ShapeRule::Opaque
-                }
+                Ok(crate::capture::Description::new(
+                    "clumsy.view.softmax",
+                    1,
+                    serde_json::json!({}),
+                    &["input"],
+                    &["output"],
+                )
+                .with_shape_rule(crate::capture::ShapeRule::PreserveLayout { input: 0 }))
             },
-        )?;
-        Ok(result)
+            core::slice::from_ref(&source),
+            backward::bf16_softmax_rows(&source),
+        )
+        .await;
     }
-    async fn extreme(&self, dims: impl crate::Axes, maximum: bool) -> Result<Self> {
-        let operation = if maximum { "max_to_shape" } else { "min_to_shape" };
-        require_float(self, operation)?;
-        family::track_values(&[self], operation)?;
-        let prepared = prepare(self, dims)?;
-        let allocation = match self.dtype() {
-            #[cfg(feature = "dynamic")]
-            DType::F32 if matches!(self.device(), crate::DeviceRef::Dynamic(_)) => {
-                dynamic_extreme::<f32>(self, &prepared, maximum, false).await?
+    family::track_values(&[input], "softmax")?;
+    let source = input.contiguous().await?;
+    let (rows, cols) = rows_and_cols(&source);
+    let result = if matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
+        decimal_softmax(&source, rows, cols).await?
+    } else {
+        match input.dtype() {
+            DType::F32 => real_softmax::<f32>(&source, rows, cols).await?,
+            DType::F64 => real_softmax::<f64>(&source, rows, cols).await?,
+            _ => unreachable!(),
+        }
+    };
+    let result = if crate::autograd::recording() && source.requires_grad() {
+        backward::record_softmax(result, &source)?
+    } else {
+        result
+    };
+    crate::capture::view(
+        "clumsy.view.softmax",
+        || serde_json::json!({}),
+        &source,
+        &result,
+        || {
+            if matches!(source.dtype(), DType::F32 | DType::F64) {
+                crate::capture::ShapeRule::PreserveLayout { input: 0 }
+            } else {
+                crate::capture::ShapeRule::Opaque
             }
-            DType::F32 => launch_extreme::<f32>(self, &prepared, maximum, false, true, operation)?,
-            DType::F64 => launch_extreme::<f64>(self, &prepared, maximum, false, true, operation)?,
-            _ => unreachable!(),
-        };
-        let result = Tensor::from_storage(
-            // SAFETY: the bound min/max passes write every element of the fresh output, including the
-            // identity for an empty reduction. If a second pass is needed, it runs after the partials
-            // are written: inline on CPU or in order on the source owner's stream.
-            unsafe { Storage::initialized(self.dtype(), allocation) },
-            prepared.into_output_layout(),
-            0,
-        )?;
-        let result = if crate::autograd::recording() && self.requires_grad() {
-            backward::record_extreme(result, self)?
-        } else {
-            result
-        };
-        crate::capture::view(
-            if maximum {
-                "clumsy.view.max_to"
-            } else {
-                "clumsy.view.min_to"
-            },
-            || serde_json::json!({"dims": result.layout().dims().collect::<Vec<_>>()}),
-            self,
-            &result,
-            || crate::capture::ShapeRule::Opaque,
-        )?;
-        Ok(result)
-    }
-    async fn arg_extreme(&self, axis: usize, maximum: bool) -> Result<Self> {
-        let strict = clumsy_compute::math::STRICT_MATH;
-        #[cfg(feature = "dynamic")]
-        if matches!(self.device(), crate::DeviceRef::Dynamic(_)) && matches!(self.dtype(), DType::F32 | DType::BF16) {
-            let prepared = self.index_plan(axis, if maximum { "argmax" } else { "argmin" })?;
-            let allocation = match self.dtype() {
-                DType::F32 => dynamic_extreme::<f32>(self, &prepared, maximum, true).await?,
-                DType::BF16 => dynamic_extreme::<crate::BF16>(self, &prepared, maximum, true).await?,
-                _ => unreachable!(),
-            };
-            return self.index_result(axis, maximum, strict, prepared, allocation);
-        }
-        self.extreme_index(axis, maximum, strict)
-    }
-
-    fn index_plan(&self, axis: usize, operation: &'static str) -> Result<PreparedReduce> {
-        self.storage().require_dense(operation)?;
-        if self.dtype() != DType::BF16 {
-            require_float(self, operation)?;
-        }
-        let dims = self.layout().reduced(&[axis], true)?;
-        let prepared = prepare(self, &dims)?;
-        if prepared.reduced_len() > u32::MAX as usize {
-            return Err(TensorError::Layout(LayoutError::ArithmeticOverflow).into());
-        }
-        Ok(prepared)
-    }
-
-    /// U32 index of an extremum along `axis`, retaining that axis with extent one.
-    /// `maximum` selects argmax rather than argmin. Strict mode selects the lowest
-    /// logical index on ties and the first NaN over other values. Relaxed mode
-    /// permits any tied extremum on NaN-free inputs; NaN selection is unspecified.
-    /// Nonempty reductions return an in-bounds index; empty axes report zero.
-    /// Indices are untracked. This explicit flag overrides the strict-math default.
-    /// Dynamic devices require the async [`Self::argmin`] or [`Self::argmax`] instead.
-    pub fn extreme_index(&self, axis: impl crate::Dim, maximum: bool, strict: bool) -> Result<Self> {
-        let operation = if maximum { "argmax" } else { "argmin" };
-        let axis = axis.to_index(self.layout(), operation)?;
-        let prepared = self.index_plan(axis, operation)?;
-        let allocation = match self.dtype() {
-            DType::F32 => launch_extreme::<f32>(self, &prepared, maximum, true, strict, operation)?,
-            DType::F64 => launch_extreme::<f64>(self, &prepared, maximum, true, strict, operation)?,
-            DType::BF16 => launch_extreme::<clumsy_compute::BF16>(self, &prepared, maximum, true, strict, operation)?,
-            _ => unreachable!(),
-        };
-        self.index_result(axis, maximum, strict, prepared, allocation)
-    }
-
-    fn index_result(
-        &self,
-        axis: usize,
-        maximum: bool,
-        strict: bool,
-        prepared: PreparedReduce,
-        allocation: Allocation,
-    ) -> Result<Self> {
-        let result = Tensor::from_storage(
-            // SAFETY: both index launches initialize the entire fresh U32
-            // output on its owner, including zero for an empty axis.
-            unsafe { Storage::initialized(DType::U32, allocation) },
-            prepared.into_output_layout(),
-            0,
-        )?;
-        crate::capture::view(
-            if maximum {
-                "clumsy.view.argmax"
-            } else {
-                "clumsy.view.argmin"
-            },
-            || serde_json::json!({"axis": axis,"strict": strict}),
-            self,
-            &result,
-            || crate::capture::ShapeRule::Opaque,
-        )?;
-        Ok(result)
-    }
+        },
+    )?;
+    Ok(result)
 }
 
 fn require_float(tensor: &Tensor, operation: &'static str) -> Result<()> {
@@ -1119,7 +1132,9 @@ async fn decimal_softmax(source: &Tensor, rows: usize, cols: usize) -> Result<Te
         0,
     )?;
     let exponentials = source.sub(&maximum).await?.exp().await?;
-    exponentials.div(&exponentials.sum_to_shape(&shape).await?).await
+    exponentials
+        .div(&crate::reduce::sum_to_shape(&exponentials, &shape).await?)
+        .await
 }
 /// RMSNorm of dense rows on a dynamic device through the type's workgroup
 /// entry. Its metadata predicate rejects unsupported rows before allocation.

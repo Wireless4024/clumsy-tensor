@@ -111,7 +111,7 @@ async fn measured(ctx: &Execution, name: &str, order: usize, steps: usize) -> Re
         let state = states[index].reshape(&[states[index].numel()])?;
         let mut rows = Vec::new();
         for coordinate in 0..state.numel() {
-            let component = state.narrow(0, coordinate, 1)?.sum_all().await?;
+            let component = state.narrow(0, coordinate, 1)?.sum(.., false).await?;
             let g = grad(&component, &p.iter().collect::<Vec<_>>()).await?;
             finite(&g).await?;
             rows.push(values_many(&g).await?.concat());

@@ -68,6 +68,7 @@ use clumsy_kernels_data::{
         clumsy_copy_u32,
     },
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
     Device,
@@ -1682,7 +1683,7 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
         mask.where_cond(&scalar, &scalar).await.unwrap_err(),
         // Full sums still carry at most six axes inline. Tensor doesn't
         // dispatch F64 softmax even on adapters with optional F64 support.
-        stepped.sum_all().await.unwrap_err(),
+        stepped.sum(.., false).await.unwrap_err(),
         Tensor::from_slice_on(&[BF16::from_f32(1.); 4], &[4], &owner)
             .await?
             .softmax(-1)
@@ -2410,9 +2411,9 @@ async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Re
         let cpu = host.view(layout.clone(), 3)?;
         let gpu = moved.view(layout, 3)?;
         for (actual, expected) in [
-            (gpu.max_all().await?, cpu.max_all().await?),
-            (gpu.min(axis).await?, cpu.min(axis).await?),
-            (gpu.max_keepdim(axis).await?, cpu.max_keepdim(axis).await?),
+            (gpu.max(.., false).await?, cpu.max(.., false).await?),
+            (gpu.min(axis, false).await?, cpu.min(axis, false).await?),
+            (gpu.max(axis, true).await?, cpu.max(axis, true).await?),
             (gpu.argmin(axis).await?, cpu.argmin(axis).await?),
             (gpu.argmax(axis).await?, cpu.argmax(axis).await?),
         ] {
@@ -2427,8 +2428,8 @@ async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Re
         assert_eq!(index.to_device(&Device::Cpu).await?.as_slice::<u32>()?, [expected]);
     }
     let empty = Tensor::from_slice_on::<f32>(&[], &[2, 0], &owner).await?;
-    assert_eq!(f32_values(&empty.min(1).await?).await?, [f32::INFINITY; 2]);
-    assert_eq!(f32_values(&empty.max(1).await?).await?, [f32::NEG_INFINITY; 2]);
+    assert_eq!(f32_values(&empty.min(1, false).await?).await?, [f32::INFINITY; 2]);
+    assert_eq!(f32_values(&empty.max(1, false).await?).await?, [f32::NEG_INFINITY; 2]);
     assert_eq!(
         empty
             .argmin(1)
@@ -2439,12 +2440,12 @@ async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Re
         [0; 2]
     );
     let scalar = Tensor::from_slice_on(&[3f32], &[], &owner).await?;
-    assert_eq!(f32_values(&scalar.max_all().await?).await?, [3.]);
+    assert_eq!(f32_values(&scalar.max(.., false).await?).await?, [3.]);
     let nan = Tensor::from_slice_on(&[1., f32::NAN, 2.], &[3], &owner).await?;
-    assert!(f32_values(&nan.max_all().await?).await?[0].is_nan());
+    assert!(f32_values(&nan.max(.., false).await?).await?[0].is_nan());
     let captured = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("source", &moved)?;
-        moved.max_all().await
+        moved.max(.., false).await
     })
     .await?;
     assert_eq!(captured.trace.nodes.len(), 1);
@@ -2456,8 +2457,8 @@ async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Re
     assert!(!x.argmax(1).await?.requires_grad());
     let seed = Tensor::from_slice_on(&[4f32, -8.], &[2], &owner).await?;
     for (value, expected) in [
-        (x.min(1).await?, [4., 0., 0., -4., 0., -4.]),
-        (x.max(1).await?, [0., 2., 2., 0., -8., 0.]),
+        (x.min(1, false).await?, [4., 0., 0., -4., 0., -4.]),
+        (x.max(1, false).await?, [0., 2., 2., 0., -8., 0.]),
     ] {
         let grads = value.backward_with(&seed).await?;
         let dx = grads.get(&x)?.unwrap();
@@ -2466,10 +2467,10 @@ async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Re
         assert_eq!(f32_values(dx).await?, expected);
     }
     let nan = nan.with_grad()?;
-    let grads = nan.max_all().await?.backward().await?;
+    let grads = nan.max(.., false).await?.backward().await?;
     assert!(f32_values(grads.get(&nan)?.unwrap()).await?.iter().all(|x| x.is_nan()));
     let empty = empty.with_grad()?;
-    let grads = empty.min(1).await?.backward().await?;
+    let grads = empty.min(1, false).await?.backward().await?;
     assert_eq!(grads.get(&empty)?.unwrap().shape(), [2, 0]);
     Ok(())
 }
@@ -2486,7 +2487,7 @@ async fn wgpu_axis_reductions_and_broadcasts_accumulate_gradients() -> Result<()
     let bias = Tensor::from_slice_on(&[1f32, -2., 3.], &[3], &owner)
         .await?
         .with_grad()?;
-    let reduced = x.sum(0).await?.add(&x.mean(0).await?).await?;
+    let reduced = x.sum(0, false).await?.add(&x.mean(0, false).await?).await?;
     let twice = bias.broadcast_as(&[2, 3])?.add(&bias).await?;
     let y = twice.add(&reduced).await?;
     assert!(y.requires_grad() && y.device().same_device(&owner.as_ref()));
@@ -2530,19 +2531,19 @@ async fn wgpu_sums_retained_axes_using_the_sources_strides() -> Result<()> {
         let layout = DynLayout::strided(dims, strides)?;
         let cpu = host.view(layout.clone(), 3)?;
         let gpu = moved.view(layout, 3)?;
-        let expected = cpu.sum(axes).await?;
-        let actual = gpu.sum(axes).await?;
+        let expected = cpu.sum(axes, false).await?;
+        let actual = gpu.sum(axes, false).await?;
         assert!(actual.device().same_device(&owner.as_ref()));
         assert_eq!(actual.shape(), expected.shape());
         assert_eq!(f32_values(&actual).await?, &*expected.as_slice::<f32>()?, "{dims:?}");
     }
     let grid = moved.view(DynLayout::strided(&[3, 5], &[23, 2])?, 1)?;
-    let kept = grid.sum_keepdim(0).await?;
+    let kept = grid.sum(0, true).await?;
     assert_eq!(kept.shape(), [1, 5]);
-    let reduced = grid.sum_to_shape(&[5]).await?;
+    let reduced = reduction::sum_to_shape(&grid, &[5]).await?;
     assert_eq!(reduced.shape(), [5]);
     assert_eq!(f32_values(&kept).await?, f32_values(&reduced).await?);
-    let mean = grid.mean(0).await?;
+    let mean = grid.mean(0, false).await?;
     assert!(mean.device().same_device(&owner.as_ref()));
     for (actual, sum) in f32_values(&mean).await?.into_iter().zip(f32_values(&kept).await?) {
         assert!(ulps(actual, sum / 3.) <= 1);
@@ -2680,21 +2681,21 @@ async fn wgpu_sums_every_element_of_dense_and_strided_layouts() -> Result<()> {
             }
             expected += data[at];
         }
-        let sum = view.sum_all().await?;
+        let sum = view.sum(.., false).await?;
         assert!(sum.device().same_device(&owner.as_ref()));
         assert_eq!(f32_values(&sum).await?, [expected], "{dims:?} {strides:?}");
     }
     // Naming every axis is the same reduction; a kept axis has extent one.
     let grid = input.view(DynLayout::strided(&[100, 300], &[400, 1])?, 5)?;
-    let all = f32_values(&grid.sum_all().await?).await?;
-    let named = grid.sum([0usize, 1]).await?;
+    let all = f32_values(&grid.sum(.., false).await?).await?;
+    let named = grid.sum([0usize, 1], false).await?;
     assert_eq!(named.layout().rank(), 0);
     assert_eq!(f32_values(&named).await?, all);
-    let kept = grid.sum_keepdim([0usize, 1]).await?;
+    let kept = grid.sum([0usize, 1], true).await?;
     assert_eq!(kept.layout().dims().collect::<Vec<_>>(), [1, 1]);
     assert_eq!(f32_values(&kept).await?, all);
     // A mean of every element is that sum divided on the device by the count.
-    let mean = f32_values(&grid.mean_all().await?).await?;
+    let mean = f32_values(&grid.mean(.., false).await?).await?;
     assert_eq!(mean.len(), 1);
     assert!(ulps(mean[0], all[0] / 30_000.) <= 1, "{mean:?} of {all:?}");
     Ok(())
@@ -2707,11 +2708,11 @@ async fn wgpu_sums_of_no_elements_are_positive_zero() -> Result<()> {
     let empty = Tensor::from_slice_on::<f32>(&[], &[0, 3], &owner).await?;
     // Every output a reduction over no elements has is positive zero.
     for (sum, dims, len) in [
-        (empty.sum_all().await?, &[][..], 1),
-        (empty.sum_keepdim([0usize, 1]).await?, &[1, 1][..], 1),
-        (empty.sum(0).await?, &[3][..], 3),
-        (empty.sum_keepdim(0).await?, &[1, 3][..], 3),
-        (empty.sum(1).await?, &[0][..], 0),
+        (empty.sum(.., false).await?, &[][..], 1),
+        (empty.sum([0usize, 1], true).await?, &[1, 1][..], 1),
+        (empty.sum(0, false).await?, &[3][..], 3),
+        (empty.sum(0, true).await?, &[1, 3][..], 3),
+        (empty.sum(1, false).await?, &[0][..], 0),
     ] {
         assert_eq!(sum.shape(), dims);
         assert!(sum.device().same_device(&owner.as_ref()));
@@ -2724,7 +2725,7 @@ async fn wgpu_sums_of_no_elements_are_positive_zero() -> Result<()> {
     }
     // The mean of no elements is that zero over zero on the device. Only a
     // record that keeps NaNs promises one, so the quotient is printed.
-    let mean = f32_values(&empty.mean_all().await?).await?;
+    let mean = f32_values(&empty.mean(.., false).await?).await?;
     assert_eq!(mean.len(), 1);
     eprintln!("WGPU_EMPTY_MEAN bits={:#010x}", mean[0].to_bits());
     Ok(())

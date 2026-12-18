@@ -365,7 +365,7 @@ pub(super) async fn failures(device: &Device, dtype: DType) -> Result<()> {
             match m.get() {
                 1 => anyhow::bail!("replay error"),
                 2 => panic!("replay unwind"),
-                3 => Ok([x.sum_all().await?]),
+                3 => Ok([x.sum(.., false).await?]),
                 _ => Ok([x.sqr().await?]),
             }
         },
@@ -415,7 +415,7 @@ pub(super) async fn failures(device: &Device, dtype: DType) -> Result<()> {
                 Ok([
                     x.sqr().await?,
                     if m.get() == 3 {
-                        x.sum_all().await?
+                        x.sum(.., false).await?
                     } else {
                         x.sqr().await?
                     },

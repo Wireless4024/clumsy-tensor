@@ -586,7 +586,7 @@ async fn edges(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()> 
     Ok(())
 }
 async fn cubic(x: &Tensor, y: &Tensor, v: &Tensor, c: &[f64], s: f64, r: f64) -> Result<()> {
-    let sum = y.sum_all().await?;
+    let sum = y.sum(.., false).await?;
     let loss = sum.sqr().await?.mul(&sum).await?;
     let mut derivative = grad_graph(&loss, &[x]).await?.remove(0);
     for factor in [3. * s * s, 6. * s * r, 6. * r * r, 0.] {
@@ -623,7 +623,7 @@ async fn composition(device: &Device, dtypes: &[DType], bilinear: bool) -> Resul
             )
             .await?;
             let half = make(dtype, &[0.5], &[], device).await?;
-            let loss = y.sqr().await?.sum_all().await?.mul(&half).await?;
+            let loss = y.sqr().await?.sum(.., false).await?.mul(&half).await?;
             close(
                 &values(&hvp(&loss, &[&x], &[&v]).await?.remove(0)).await?,
                 &map.transpose(&map.apply(&direction)),

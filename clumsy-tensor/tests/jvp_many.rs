@@ -95,7 +95,7 @@ async fn polynomial(dtype: DType, device: &Device) -> Result<()> {
     let zero = make(dtype, device, &[0.; 3], &[3]).await?.with_grad()?;
     let last = make(dtype, device, &[-2., 0., 1.], &[3]).await?.with_grad()?;
     let f = x.sqr().await?.mul(&z).await?.add(&z.cube().await?).await?;
-    let g = x.mul(&z).await?.sum_all().await?;
+    let g = x.mul(&z).await?.sum(.., false).await?;
     let directions: [&[&Tensor]; 3] = [&[&u, &w], &[&dependent_x, &dependent_z], &[&zero, &last]];
     let recorded =
         clumsy_tensor::no_grad(async { batch(true, &[&f, &g, &f, &x], &[&x, &z], &directions, REJECT).await }).await?;
@@ -126,7 +126,7 @@ async fn polynomial(dtype: DType, device: &Device) -> Result<()> {
     let fx = (0..3).map(|i| 2. * xs[i] * zs[i]).collect::<Vec<_>>();
     let fz = (0..3).map(|i| xs[i] * xs[i] + 3. * zs[i] * zs[i]).collect::<Vec<_>>();
     for lane in [0, 2] {
-        let next = grad(&recorded[lane][0].sum_all().await?, &[&u, &w, &zero, &last]).await?;
+        let next = grad(&recorded[lane][0].sum(.., false).await?, &[&u, &w, &zero, &last]).await?;
         for (i, value) in next.iter().enumerate() {
             check(
                 value,
@@ -139,7 +139,7 @@ async fn polynomial(dtype: DType, device: &Device) -> Result<()> {
             .await?;
         }
     }
-    let next = grad(&recorded[1][0].sum_all().await?, &[&x, &z]).await?;
+    let next = grad(&recorded[1][0].sum(.., false).await?, &[&x, &z]).await?;
     check(
         &next[0],
         &(0..3)
@@ -285,7 +285,7 @@ async fn structures(dtype: DType, device: &Device) -> Result<()> {
         let d = empty.ones_like().await?.with_grad()?;
         let e = make(dtype, device, &[], &[0, 3]).await?;
         let y = empty.sqr().await?;
-        let sum = y.sum_all().await?;
+        let sum = y.sum(.., false).await?;
         let rows = batch(graph, &[&y, &sum], &[&empty], &[&[&d], &[&e]], REJECT).await?;
         for row in rows {
             assert_eq!(row[0].layout().dims().collect::<Vec<_>>(), [0, 3]);

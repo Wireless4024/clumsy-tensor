@@ -310,7 +310,11 @@ async fn seed_history(device: &Device, dtype: DType) -> Result<()> {
     }
     for data in [[0.; 3], data] {
         let x = make(dtype, &data, &[3], device).await?.with_grad()?;
-        let g = x.sum_all().await?.add(&make(dtype, &[2.], &[], device).await?).await?;
+        let g = x
+            .sum(.., false)
+            .await?
+            .add(&make(dtype, &[2.], &[], device).await?)
+            .await?;
         let first = cross_entropy(&x, &target, -1, Reduction::None)
             .await?
             .backward_graph_with(&g)
@@ -495,7 +499,7 @@ async fn division_contract(device: &Device, dtype: DType) -> Result<()> {
     let x = make(dtype, &data, &[3], device).await?.with_grad()?;
     let v = make(dtype, &direction, &[3], device).await?;
     let divided = divide(&x, 3.).await?;
-    let loss = divided.mul(&divided).await?.mul(&divided).await?.sum_all().await?;
+    let loss = divided.mul(&divided).await?.mul(&divided).await?.sum(.., false).await?;
     let first = grad_graph(&loss, &[&x]).await?;
     let h = hvp_graph(&loss, &[&x], &[&v]).await?;
     close(

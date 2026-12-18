@@ -111,7 +111,7 @@ async fn explicit(origin: &Device, target: &Device) -> Result<()> {
     assert!(!y.shares_storage(&x));
     assert_eq!(y.gradient_spec().unwrap().dtype(), DType::F64);
     let y = y.to_dtype(DType::F64).await?;
-    let loss = y.mul(&y).await?.sum_all().await?;
+    let loss = y.mul(&y).await?.sum(.., false).await?;
     let mut store = loss.backward().await?;
     gradient(&store, &x, &[2., 6., 4., 8.]).await?;
     let held = store.get(&x)?.unwrap().clone();

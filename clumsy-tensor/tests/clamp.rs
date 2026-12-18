@@ -146,7 +146,7 @@ async fn retained_vjp_and_jvp_keep_live_zero_seed_history_and_freeze_branch_deci
             assert_eq!(derivative.dtype(), dtype);
             assert!(derivative.device().same_device(&input.device()));
             assert_eq!(values(&derivative).await?, [0.0; 5]);
-            let second = grad(&derivative.sum_all().await?, &[&input, &seed]).await?;
+            let second = grad(&derivative.sum(.., false).await?, &[&input, &seed]).await?;
             assert_eq!(values(&second[0]).await?, [0.0; 5]);
             assert_eq!(values(&second[1]).await?, expected);
         }

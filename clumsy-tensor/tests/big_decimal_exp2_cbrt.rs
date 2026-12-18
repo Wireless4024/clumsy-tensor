@@ -113,8 +113,8 @@ async fn mapped(device:&Device)->Result<()> {
         calls.set(calls.get()+1);Ok([x.exp2().await?.add(&x.cbrt().await?).await?.mean_all().await?])
     }).await?;
     assert_eq!(calls.get(),1);assert!(output.layout().dims().eq([3]));
-    let gradient=autograd::grad_graph(&output.sum_all().await?,&[&x]).await?;
-    let second=autograd::grad(&gradient[0].sum_all().await?,&[&x]).await?;
+    let gradient=autograd::grad_graph(&output.sum(.., false).await?,&[&x]).await?;
+    let second=autograd::grad(&gradient[0].sum(.., false).await?,&[&x]).await?;
     for value in [&gradient[0],&second[0]] {
         assert!(value.device().same_device(&device.as_ref()));
         assert_eq!(value.dtype(),if $n==3 {DType::DECIMAL128}else{DType::DECIMAL512});
@@ -144,7 +144,7 @@ async fn broadcast_tail(device:&Device)->Result<()> {
     for (actual,expected) in actual.iter().zip(&expected) {
         assert_eq!(actual.coefficient(),expected.coefficient());assert_eq!(actual.scale(),expected.scale());
     }
-    let g=autograd::grad(&y.sum_all().await?,&[&x]).await?.remove(0);
+    let g=autograd::grad(&y.sum(.., false).await?,&[&x]).await?.remove(0);
     let constant=Decimal::ln_2(&Decimal::default_context())?;
     let tolerance=Decimal::from_parts(BigInteger::ONE,Decimal::max_precision() as i32-5);
     for (i,actual) in host(&g).await?.into_iter().enumerate() {

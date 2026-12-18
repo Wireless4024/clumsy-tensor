@@ -153,7 +153,7 @@ impl UnaryBackward<f32> for Cube {
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let x = Tensor::from_slice(&[2.0f32, 3.0], &[2])?.with_grad_dtype(DType::F64)?;
-    let loss = x.apply(Cube).await?.sum_all().await?;
+    let loss = x.apply(Cube).await?.sum(.., false).await?;
     let gradients = loss.backward().await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f64>()?, [12.0, 27.0]);
     Ok(())
@@ -161,7 +161,7 @@ async fn run() -> Result<()> {
 ```
 
 The operation uses the typed CPU unary adapter. Its F32 primal and F64
-cotangent services are independent; `sum_all` and the implicit root seed preserve
+cotangent services are independent; `sum(.., false)` and the implicit root seed preserve
 the F64 contract. This does not export a corresponding native unary kernel.
 The [custom-operation interface](custom-operations.md) also supports Tensor-expression
 and direct-write VJPs rather than requiring a scalar implementation.

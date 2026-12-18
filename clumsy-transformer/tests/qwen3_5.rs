@@ -24,6 +24,10 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 use clumsy_transformer::decoder::{
     DecoderConfig,
     KvFormat,
@@ -894,8 +898,7 @@ async fn external_qwen35_mtp_drafts_from_its_own_history() -> Result<()> {
             clumsy_nn::no_grad(model.forward_batch(cache, &step(&lane(0, &prompt)), Logits::All, Some(observe)))
                 .await?;
         cache.storage_mut().commit();
-        next = logits
-            .extreme_index(1, true, true)?
+        next = extreme_index(&logits, 1, Extremum::Max, true)?
             .to_device(&Device::Cpu)
             .await?
             .as_slice::<u32>()?[prompt.len() - 1];
@@ -1926,7 +1929,9 @@ async fn cpu_qwen35_dspark_training_lowers_the_loss() -> Result<()> {
     let (_, mask, _) = observed(&[config.mask_token_id]).await?;
     let tokens: Vec<u32> = (0..40).map(|index| 3 + (index * 7) % 29).collect();
     let (logits, embeddings, taps) = observed(&tokens).await?;
-    let choices = logits.extreme_index(1, true, true)?.to_device(&Device::Cpu).await?;
+    let choices = extreme_index(&logits, 1, Extremum::Max, true)?
+        .to_device(&Device::Cpu)
+        .await?;
     let sequence = Sequence {
         tokens,
         choices: choices.as_slice::<u32>()?.to_vec(),

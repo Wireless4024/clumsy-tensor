@@ -262,8 +262,8 @@ async fn contract(d: &Device) -> Result<()> {
     .await?;
     assert!(t.layout().dims().eq(x.layout().dims()));
     assert_eq!(
-        y.mul(&u).await?.sum_all().await?.to_le_bytes().await?,
-        x.mul(&t).await?.sum_all().await?.to_le_bytes().await?
+        y.mul(&u).await?.sum(.., false).await?.to_le_bytes().await?,
+        x.mul(&t).await?.sum(.., false).await?.to_le_bytes().await?
     );
     d.synchronize().await
 }

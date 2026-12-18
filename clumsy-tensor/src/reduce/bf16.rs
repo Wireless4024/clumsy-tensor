@@ -147,7 +147,7 @@ impl SingleRule<1> for Bf16Softmax {
         // For a native BF16 seed the product rounds *before* the F32 row sum.
         let probabilities = output.to_dtype(grad.dtype()).await?;
         let terms = probabilities.mul(grad).await?.to_dtype(DType::F32).await?;
-        let dot = terms.sum_keepdim(crate::D::Minus1).await?;
+        let dot = terms.sum(crate::D::Minus1, true).await?;
         if grad.dtype() == DType::F32 && native(output) {
             let dx = softmax_output(&probabilities, &terms, &dot)?;
             return sink.contribute(0, Contribution::Value(dx)).await;
@@ -252,11 +252,7 @@ async fn run<G: TensorElement + BackwardKernel>(
         let fused = None;
         let sum = match fused {
             Some(sum) => sum,
-            None => {
-                launch(values, values[3], G::WEIGHT_TERMS)?
-                    .sum_to_shape(&[cols])
-                    .await?
-            }
+            None => crate::reduce::sum_to_shape(&launch(values, values[3], G::WEIGHT_TERMS)?, &[cols]).await?,
         };
         Some(
             sum.to_dtype(weight.gradient_spec().expect("requested RMSNorm weight").dtype())
@@ -268,9 +264,7 @@ async fn run<G: TensorElement + BackwardKernel>(
     let dx = if input_needed {
         let mut rows = input.layout().dims().collect::<Vec<_>>();
         *rows.last_mut().unwrap() = 1;
-        let projection = launch(values, values[3], G::PROJECTION_TERMS)?
-            .sum_to_shape(&rows)
-            .await?;
+        let projection = crate::reduce::sum_to_shape(&launch(values, values[3], G::PROJECTION_TERMS)?, &rows).await?;
         Some(match input.gradient_spec().expect("requested RMSNorm input").dtype() {
             DType::BF16 => launch(values, &projection, G::INPUT_BF16)?,
             DType::F32 => launch(values, &projection, G::INPUT_F32)?,

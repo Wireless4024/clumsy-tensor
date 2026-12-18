@@ -211,7 +211,7 @@ macro_rules! cases {($name:ident,$ty:ty,$tolerance:expr) => {
             let first=rule.apply(&x).await?.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
             let next=vjp(&[(&first,&ones)],&[&x,&seed],ConstantOutputs::Reject).await?;
             let first=values::<$ty>(&first).await?;let dx=values::<$ty>(&next[0]).await?;let dg=values::<$ty>(&next[1]).await?;
-            let h={let loss=rule.apply(&x).await?.mul(&seed).await?.sum_all().await?;hvp_graph(&loss,&[&x],&[&v]).await?};
+            let h={let loss=rule.apply(&x).await?.mul(&seed).await?.sum(.., false).await?;hvp_graph(&loss,&[&x],&[&v]).await?};
             let third=vjp(&[(&h[0],&ones)],&[&x,&v,&seed],ConstantOutputs::Reject).await?;
             let h=values::<$ty>(&h[0]).await?;let hx=values::<$ty>(&third[0]).await?;
             let hv=values::<$ty>(&third[1]).await?;let hg=values::<$ty>(&third[2]).await?;
@@ -222,16 +222,16 @@ macro_rules! cases {($name:ident,$ty:ty,$tolerance:expr) => {
             }
             let empty=Tensor::from_slice_on::<$ty>(&[],&[0],device).await?.with_grad()?;
             assert_eq!(rule.apply(&empty).await?.backward_graph().await?.get(&empty)?.unwrap().numel(),0);
-            assert_eq!(hvp(&rule.apply(&empty).await?.sum_all().await?,&[&empty],&[&empty]).await?[0].numel(),0);
+            assert_eq!(hvp(&rule.apply(&empty).await?.sum(.., false).await?,&[&empty],&[&empty]).await?[0].numel(),0);
             println!("ACTIVATION_RULE {} {rule:?}: strided parity, analytic VJP/HVP/third, tracked seed/direction and empty",stringify!($ty));
         }
 
         // Saved-output exponential leaves retain their own numerical evaluator.
         for op in [DerivativeExp::NativeNegative,DerivativeExp::Accurate,DerivativeExp::Libm] {
             let x=Tensor::from_slice_on(&[-2 as $ty,-0.,0.],&[3],device).await?.with_grad()?;
-            let first=grad_graph(&x.apply(op).await?.sum_all().await?,&[&x]).await?.remove(0);
-            let second=grad_graph(&first.sum_all().await?,&[&x]).await?.remove(0);
-            let third=grad(&second.sum_all().await?,&[&x]).await?.remove(0);
+            let first=grad_graph(&x.apply(op).await?.sum(.., false).await?,&[&x]).await?.remove(0);
+            let second=grad_graph(&first.sum(.., false).await?,&[&x]).await?.remove(0);
+            let third=grad(&second.sum(.., false).await?,&[&x]).await?.remove(0);
             for value in [&first,&second,&third] {for (a,b) in values::<$ty>(value).await?.into_iter().zip([(-2f64).exp(),1.,1.]) {close(a as f64,b,$tolerance);}}
         }
         composition::<$ty>(device,$tolerance).await?;
@@ -266,11 +266,11 @@ async fn composition<T: TensorElement>(device: &Device, tolerance: f64) -> Resul
             .await?
             .mul(&weight)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?;
         (grad_graph(&loss, &[&x]).await?, hvp_graph(&loss, &[&x], &[&x]).await?)
     };
-    let next = grad(&h[0].sum_all().await?, &[&x, &weight]).await?;
+    let next = grad(&h[0].sum(.., false).await?, &[&x, &weight]).await?;
     let wide = async |value: &Tensor| {
         values::<f64>(
             &value
@@ -369,8 +369,8 @@ macro_rules! tails {
                     .get(&x)?
                     .unwrap()
                     .clone();
-                let second = grad_graph(&first.sum_all().await?, &[&x, &seed]).await?;
-                let third = grad(&second[0].sum_all().await?, &[&x, &seed]).await?;
+                let second = grad_graph(&first.sum(.., false).await?, &[&x, &seed]).await?;
+                let third = grad(&second[0].sum(.., false).await?, &[&x, &seed]).await?;
                 for output in second.iter().chain(third.iter()) {
                     assert!(
                         values::<$ty>(output).await?.iter().all(|x| x.is_finite()),

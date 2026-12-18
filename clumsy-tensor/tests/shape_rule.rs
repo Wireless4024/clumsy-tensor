@@ -7,6 +7,7 @@ use clumsy_tensor::capture::{
     ShapeRule,
     shapes::InputAxis,
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::operation::{
     self as api,
     Forward,
@@ -223,11 +224,37 @@ async fn unregistered_shape_reference_requires_an_explicit_boundary() -> Result<
 }
 
 #[clumsy_compute_macros::test]
+async fn global_and_empty_axis_reductions_capture_distinct_targets() -> Result<()> {
+    let input = Tensor::from_slice(&[1f32; 6], &[2, 3])?;
+    for (keepdim, target) in [(false, &[][..]), (true, &[1, 1][..])] {
+        let captured = capture::with_capture(async {
+            capture::input("activation", &input)?;
+            input.sum(.., keepdim).await
+        })
+        .await?;
+        let nodes = &captured.trace.nodes;
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].operation.kind, "clumsy.view.sum_to");
+        assert_eq!(nodes[0].operation.config, serde_json::json!({"dims":target}));
+    }
+    let captured = capture::with_capture(async {
+        capture::input("activation", &input)?;
+        input.sum((), false).await
+    })
+    .await?;
+    assert_eq!(
+        captured.trace.nodes[0].operation.config,
+        serde_json::json!({"dims":[2,3]})
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn skipped_literal_reduction_is_not_inferred_as_a_shape_identity() -> Result<()> {
     let input = Tensor::from_slice(&[1f32; 3], &[1, 3])?;
     let captured = capture::with_capture(async {
         capture::input("activation", &input)?;
-        input.sum_to_shape([1, 3]).await
+        reduction::sum_to_shape(&input, [1, 3]).await
     })
     .await?;
     let analysis = captured.trace.infer_shapes(&[token_axis()])?;
@@ -237,7 +264,7 @@ async fn skipped_literal_reduction_is_not_inferred_as_a_shape_identity() -> Resu
         specialized.value(output).is_err(),
         "a skipped literal reduction became a symbolic identity"
     );
-    let actual = Tensor::from_slice(&[1f32; 12], &[4, 3])?.sum_to_shape([1, 3]).await?;
+    let actual = reduction::sum_to_shape(&Tensor::from_slice(&[1f32; 12], &[4, 3])?, [1, 3]).await?;
     assert_eq!(actual.shape(), [1, 3]);
     assert_eq!(actual.as_slice::<f32>()?, [4.; 3]);
     Ok(())

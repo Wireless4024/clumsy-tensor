@@ -112,7 +112,7 @@ impl<const MODE: u8> Jvp<1, 2> for State<MODE> {
         };
         let value = tangent.mul(&cx.value(&self.output)?).await?;
         let value = match MODE {
-            1 => value.sum_all().await?,
+            1 => value.sum(.., false).await?,
             4 => value.to_dtype(DType::F32).await?,
             6 => value.detach().to_device(&Device::Cpu).await?,
             _ => value,
@@ -148,7 +148,7 @@ pub(super) async fn author_case(dtype: DType, device: &Device) -> Result<()> {
     );
     drop(outputs);
     drop(combined);
-    let next = grad_graph(&result[2].sum_all().await?, &[&x, &v]).await?;
+    let next = grad_graph(&result[2].sum(.., false).await?, &[&x, &v]).await?;
     close(&values(&next[0]).await?, &expected, tolerance(dtype));
     close(
         &values(&next[1]).await?,

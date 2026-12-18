@@ -14,6 +14,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     Device,
     Result,
@@ -93,7 +94,7 @@ async fn forward(recipe: &str, p: &[Tensor]) -> Result<Tensor> {
         "broadcast_polynomial" => p[0].sqr().await?.mul(&p[1]).await?.add(&p[1].sqr().await?).await,
         "smooth_matmul" => {
             let z = p[0].matmul(&p[1], None).await?.add(&p[2]).await?;
-            z.sin().await?.add(&z.exp().await?).await?.sum_to_shape(&[2]).await
+            reduction::sum_to_shape(&z.sin().await?.add(&z.exp().await?).await?, &[2]).await
         }
         _ => anyhow::bail!("unknown recipe {recipe}"),
     }
@@ -128,9 +129,9 @@ async fn save_many(rows: &mut BTreeMap<String, Value>, key: &str, values: &[Tens
     Ok(())
 }
 async fn sum(values: &[Tensor]) -> Result<Tensor> {
-    let mut total = values[0].sum_all().await?;
+    let mut total = values[0].sum(.., false).await?;
     for value in &values[1..] {
-        total = total.add(&value.sum_all().await?).await?;
+        total = total.add(&value.sum(.., false).await?).await?;
     }
     Ok(total)
 }

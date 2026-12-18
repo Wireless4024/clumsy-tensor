@@ -46,7 +46,7 @@ see [unary derivatives](../kernels/unary-backward.md).
 | `where_cond` | Route the cotangent to the selected value branch, then reduce its broadcast axes. |
 | `clamp(&min, &max)` | First-order only. Route endpoint ties to the input, crossings to the active bound, and reduce to each operand shape. See `Tensor::clamp` for equal and reversed intervals. |
 | `maximum`, `minimum` | Route to the winning value; split equally between equal Tensor arguments. |
-| `min_to_shape`, `max_to_shape` and all-element forms | Divide the cotangent equally among values matching the selected extreme. |
+| `min`, `max` and their `operation::reduction` target-shape forms | Divide the cotangent equally among values matching the selected extreme. |
 | Real `to_dtype` | Convert the cotangent to the input's declared gradient dtype. This differentiates the real cast, not discrete rounding. |
 
 The six piecewise unary operations additionally support matching F32/F64 graph
@@ -91,7 +91,7 @@ fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let x = Tensor::from_slice(&[-2.0f32, 1.0, 3.0], &[3])?.with_grad()?;
     let zero = Tensor::from_slice(&[0.0f32], &[])?;
-    let loss = x.gt(&zero).await?.where_cond(&x, &zero).await?.sum_all().await?;
+    let loss = x.gt(&zero).await?.where_cond(&x, &zero).await?.sum(.., false).await?;
     assert_eq!(loss.backward().await?.get(&x)?.unwrap().as_slice::<f32>()?, [0.0, 1.0, 1.0]);
     Ok(())
 }

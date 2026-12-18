@@ -348,7 +348,7 @@ impl Model {
                     .await?
                     .sqr()
                     .await?
-                    .mean_all()
+                    .mean(.., false)
                     .await?
                     .mul_scalar(0.5f64)
                     .await

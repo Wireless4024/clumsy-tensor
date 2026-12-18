@@ -361,7 +361,7 @@ async fn mixed_gguf_layer_qat_updates_and_reloads() -> Result<()> {
                 initial.push(y.detach().to_le_bytes().await?);
             }
             let y = y.to_dtype(DType::F32).await?;
-            terms.push(y.mul_same_shape(&y).await?.mean_all().await?);
+            terms.push(y.mul_same_shape(&y).await?.mean(.., false).await?);
         }
         let loss = terms[0].add(&terms[1]).await?;
         let value = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];

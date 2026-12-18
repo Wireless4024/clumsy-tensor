@@ -147,7 +147,7 @@ async fn number<T: OptimizerElement>(value: &Tensor) -> Result<T> {
 async fn dot<T: OptimizerElement>(lhs: &[Tensor], rhs: &[Tensor]) -> Result<T> {
     let mut sum = T::ZERO;
     for (lhs, rhs) in lhs.iter().zip(rhs) {
-        let term = number::<T>(&lhs.mul(rhs).await?.sum_all().await?).await?;
+        let term = number::<T>(&lhs.mul(rhs).await?.sum(.., false).await?).await?;
         sum = sum.try_add(term)?;
     }
     Ok(sum)
@@ -371,7 +371,7 @@ impl CurvatureOperator for GaussNewton {
     }
 }
 
-/// Compute `0.5 * sum_i(sum_all(residuals[i]^2))` without flattening blocks.
+/// Compute half the sum of squared residuals without flattening blocks.
 ///
 /// Residuals may have different shapes, but the collection must be nonempty and
 /// use one dense F32/F64/DECIMAL128/DECIMAL512 dtype and execution owner matching
@@ -401,9 +401,9 @@ pub async fn least_squares_loss<T: OptimizerElement>(residuals: &[Tensor]) -> Re
         );
         residual.storage().require_dense("least-squares residual")?;
     }
-    let mut loss = residuals[0].sqr().await?.sum_all().await?;
+    let mut loss = residuals[0].sqr().await?.sum(.., false).await?;
     for residual in &residuals[1..] {
-        loss = loss.add(&residual.sqr().await?.sum_all().await?).await?;
+        loss = loss.add(&residual.sqr().await?.sum(.., false).await?).await?;
     }
     loss.mul_scalar(ratio::<T>(1, 2)).await
 }

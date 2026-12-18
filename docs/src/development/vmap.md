@@ -22,7 +22,7 @@ let [losses]=vmap([&x,&w],[Some(0),None],[Some(0)],async |[x,w]| {
     Ok([x.matmul(&w).await?.sqr().await?.mean_all().await?])
 }).await?;
 assert_eq!(losses.layout().dims().collect::<Vec<_>>(),[2]);
-let gradients=autograd::grad(&losses.sum_all().await?,&[&x,&w]).await?;
+let gradients=autograd::grad(&losses.sum(.., false).await?,&[&x,&w]).await?;
 assert_eq!(gradients[1].layout().dims().collect::<Vec<_>>(),[2,1]);
 # Ok::<(),clumsy_tensor::Error>(())
 # })?;

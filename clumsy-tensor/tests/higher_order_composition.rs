@@ -263,7 +263,7 @@ async fn composed_polynomial(device: &Device, dtypes: &[DType]) -> Result<()> {
             &[0.; 6],
             0.,
         );
-        let loss = y.mul(&y).await?.mul(&y).await?.sum_all().await?;
+        let loss = y.mul(&y).await?.mul(&y).await?.sum(.., false).await?;
         let first = grad_graph(&loss, &[&x]).await?.remove(0);
         let h = hvp_graph(&loss, &[&x], &[&v]).await?.remove(0);
         let third = vjp_graph(&[(&h, &u)], &[&x], ConstantOutputs::Allow).await?.remove(0);
@@ -295,7 +295,7 @@ async fn composed_polynomial(device: &Device, dtypes: &[DType]) -> Result<()> {
         );
         let origin = make(dtype, &[0.; 6], &[3, 2], device).await?.with_grad()?;
         let y = composed(&origin).await?;
-        let loss = y.mul(&y).await?.sum_all().await?;
+        let loss = y.mul(&y).await?.sum(.., false).await?;
         let h = hvp_graph(&loss, &[&origin], &[&origin]).await?.remove(0);
         assert!(h.requires_grad());
         close(&values(&h).await?, &[0.; 6], 0.);
@@ -321,7 +321,7 @@ async fn joint_leaves(device: &Device, dtypes: &[DType]) -> Result<()> {
         let b = make(dtype, &bv, &[3], device).await?.with_grad()?;
         let da = make(dtype, &ad, &[2], device).await?.with_grad()?;
         let db = make(dtype, &bd, &[3], device).await?.with_grad()?;
-        let total = Tensor::cat(&[&a, &b, &a], 0).await?.sum_all().await?;
+        let total = Tensor::cat(&[&a, &b, &a], 0).await?.sum(.., false).await?;
         let loss = total.mul(&total).await?.mul(&total).await?;
         let s = 2. * av.iter().sum::<f64>() + bv.iter().sum::<f64>();
         let t = 2. * ad.iter().sum::<f64>() + bd.iter().sum::<f64>();
@@ -367,7 +367,7 @@ async fn joint_leaves(device: &Device, dtypes: &[DType]) -> Result<()> {
         let db = make(dtype, &bd, &[3], device).await?.with_grad()?;
         let ids = Tensor::from_slice_on(&[2u32, 0, 2, u32::MAX], &[4], device).await?;
         let y = b.index_add(&ids, &a, 0).await?;
-        let loss = y.mul(&y).await?.mul(&y).await?.sum_all().await?;
+        let loss = y.mul(&y).await?.mul(&y).await?.sum(.., false).await?;
         let g = grad_graph(&loss, &[&a, &b]).await?;
         let h = hvp_graph(&loss, &[&a, &b], &[&da, &db]).await?;
         let z = [bv[0] + av[1], bv[1], bv[2] + av[0] + av[2]];
@@ -509,7 +509,7 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
         let v = make(dtype, &[0.25, 0.75], &[1, 2], device).await?.with_grad()?;
         let slice = a.broadcast_as(&[3, 2])?.narrow(0, 1, 2)?;
         let y = Tensor::cat(&[&slice, &slice], 0).await?;
-        let loss = y.mul(&y).await?.sum_all().await?;
+        let loss = y.mul(&y).await?.sum(.., false).await?;
         let g = grad_graph(&loss, &[&a]).await?.remove(0);
         let h = hvp_graph(&loss, &[&a], &[&v]).await?.remove(0);
         close(&values(&g).await?, &[4., -8.], 0.);
@@ -682,7 +682,7 @@ async fn saved_mapping_validation(device: &Device, dtypes: &[DType]) -> Result<(
     Ok(())
 }
 async fn zero_continuation(x: &Tensor, y: &Tensor) -> Result<()> {
-    let first = grad_graph(&y.sum_all().await?, &[x]).await?.remove(0);
+    let first = grad_graph(&y.sum(.., false).await?, &[x]).await?.remove(0);
     let second = vjp_graph(&[(&first, &first.ones_like().await?)], &[x], ConstantOutputs::Allow)
         .await?
         .remove(0);
@@ -729,7 +729,7 @@ async fn empty_continuation(device: &Device, dtypes: &[DType]) -> Result<()> {
         let e = make(dtype, &[], &[0, 2], device).await?.with_grad()?;
         let b = make(dtype, &[3., 4.], &[1, 2], device).await?.with_grad()?;
         let y = Tensor::cat(&[&a, &e, &b], 0).await?;
-        let loss = y.mul(&y).await?.sum_all().await?;
+        let loss = y.mul(&y).await?.sum(.., false).await?;
         let g = grad_graph(&loss, &[&a, &e, &b]).await?;
         close(&values(&g[0]).await?, &[2., 4.], 0.);
         metadata(&g[1], &e);

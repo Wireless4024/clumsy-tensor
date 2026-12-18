@@ -152,7 +152,7 @@ async fn regularized_core(
                 h.div_scalar(batch as f64).await?
             };
             penalty = penalty
-                .add(&derivative.sqr().await?.sum_all().await?.mul(&normalized).await?)
+                .add(&derivative.sqr().await?.sum(.., false).await?.mul(&normalized).await?)
                 .await?;
             derivatives.push(derivative);
             Ok(())
@@ -769,10 +769,10 @@ async fn probe_once(ctx: &Execution, args: &Args) -> Result<Value> {
             series[order]
                 .mul(&ctx.tensor(&[0.7, -0.2], &[2, 1]).await?)
                 .await?
-                .sum_all()
+                .sum(.., false)
                 .await?
         }
-        ProbeCase::Neural => series[order].sqr().await?.sum_all().await?.mul_scalar(0.5).await?,
+        ProbeCase::Neural => series[order].sqr().await?.sum(.., false).await?.mul_scalar(0.5).await?,
     };
     ctx.device.synchronize().await?;
     let construction_seconds = start.elapsed().as_secs_f64();

@@ -101,7 +101,7 @@ impl SingleRule<2> for Where {
                 } else {
                     self.mask.where_cond(&zero, &grad).await?
                 };
-                let value = value.sum_to_shape(&input.layout().dims().collect::<Vec<_>>()).await?;
+                let value = crate::reduce::sum_to_shape(&value, &input.layout().dims().collect::<Vec<_>>()).await?;
                 Contribution::Value(if self.bf16 {
                     value
                         .to_dtype(input.gradient_spec().expect("requested branch").dtype())

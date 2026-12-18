@@ -24,7 +24,7 @@ async fn fit<Op: Copy + std::fmt::Debug + 'static>(op: Op, device: &Device) -> R
             .await?
             .sqr()
             .await?
-            .sum_all()
+            .sum(.., false)
             .await
     };
     let mut grads = GradStore::new();

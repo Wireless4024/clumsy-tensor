@@ -42,7 +42,7 @@ async fn main() -> Result<()> {
         transfer::set_auto_transfer(true);
         let prediction = x.matmul(&weight, None).await?.add(&bias).await?;
         transfer::set_auto_transfer(false); // Existing graph edges need no permission.
-        let loss = prediction.sub(&truth).await?.sqr().await?.mean_all().await?;
+        let loss = prediction.sub(&truth).await?.sqr().await?.mean(.., false).await?;
         last = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
         if step == 0 {
             first = last;

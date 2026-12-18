@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::reduction;
 #[path = "common/unsupported.rs"]
 mod unsupported;
 use clumsy_compute::ops::{
@@ -89,16 +90,18 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 async fn model(x: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor> {
-    x.matmul(w, None)
-        .await?
-        .add(b)
-        .await?
-        .apply(Silu::new(SiluVariant::Accurate))
-        .await?
-        .sqr()
-        .await?
-        .sum_to_shape(&[1, 2])
-        .await
+    reduction::sum_to_shape(
+        &x.matmul(w, None)
+            .await?
+            .add(b)
+            .await?
+            .apply(Silu::new(SiluVariant::Accurate))
+            .await?
+            .sqr()
+            .await?,
+        &[1, 2],
+    )
+    .await
 }
 fn model_reference(x: &[f64], w: &[f64], b: &[f64], dx: &[f64], dw: &[f64], db: &[f64]) -> ([f64; 2], [f64; 2]) {
     let mut y = [0.; 2];
@@ -181,7 +184,7 @@ async fn model_case(dtype: DType, device: &Device) -> Result<()> {
         &[rhs],
         tolerance(dtype),
     );
-    let loss = y.sum_all().await?;
+    let loss = y.sum(.., false).await?;
     let gradient = grad_graph(&loss, &inputs).await?;
     let forward = jvp_graph(&gradient.iter().collect::<Vec<_>>(), &inputs, &directions, ALLOW).await?;
     let reverse = hvp(&loss, &inputs, &directions).await?;
@@ -206,7 +209,7 @@ async fn history_case(dtype: DType, device: &Device) -> Result<()> {
     let dependent = x.sqr().await?;
     let product = jvp_graph(&[&y], &[&x], &[&dependent], REJECT).await?.remove(0);
     close(&values(&product).await?, &[0.94921875, 0., 48.], 0.);
-    let total = grad(&product.sum_all().await?, &[&x]).await?;
+    let total = grad(&product.sum(.., false).await?, &[&x]).await?;
     close(&values(&total[0]).await?, &[-5.0625, 0., 96.], 0.);
     let x = make(dtype, device, &[2.], &[]).await?.with_grad()?;
     let one = x.ones_like().await?;
@@ -277,16 +280,17 @@ async fn shapes_case(dtype: DType, device: &Device) -> Result<()> {
     let weights = (0..257).map(|i| (i % 5) as f64 - 2.).collect::<Vec<_>>();
     let x = strided(dtype, device, &data, &[257]).await?.with_grad()?;
     let v = strided(dtype, device, &weights, &[257]).await?.with_grad()?;
-    let y = x
-        .contiguous()
-        .await?
-        .reshape(&[1, 257])?
-        .broadcast_as(&[3, 257])?
-        .permute(&[1, 0])?
-        .copy()
-        .await?
-        .sum_to_shape(&[1, 3])
-        .await?;
+    let y = reduction::sum_to_shape(
+        &x.contiguous()
+            .await?
+            .reshape(&[1, 257])?
+            .broadcast_as(&[3, 257])?
+            .permute(&[1, 0])?
+            .copy()
+            .await?,
+        &[1, 3],
+    )
+    .await?;
     let outputs = jvp_graph(&[&y, &x, &y], &[&x], &[&v], REJECT).await?;
     close(&values(&outputs[0]).await?, &[weights.iter().sum::<f64>(); 3], 0.);
     close(&values(&outputs[1]).await?, &weights, 0.);
@@ -310,7 +314,7 @@ async fn shapes_case(dtype: DType, device: &Device) -> Result<()> {
     let empty = make(dtype, device, &[], &[0, 3]).await?.with_grad()?;
     let direction = empty.ones_like().await?;
     let y = empty.sqr().await?;
-    let result = jvp_graph(&[&y, &y.sum_all().await?], &[&empty], &[&direction], REJECT).await?;
+    let result = jvp_graph(&[&y, &y.sum(.., false).await?], &[&empty], &[&direction], REJECT).await?;
     assert_eq!(result[0].numel(), 0);
     close(&values(&result[1]).await?, &[0.], 0.);
     let left = make(dtype, device, &[], &[2, 0]).await?.with_grad()?;
@@ -356,7 +360,7 @@ async fn unary_case(dtype: DType, device: &Device) -> Result<()> {
         let reverse = vjp(&[(&output, &v)], &[&x], REJECT).await?.remove(0);
         close(&values(&direct).await?, &values(&reverse).await?, tolerance(dtype));
         let graph = jvp_graph(&[&output], &[&x], &[&v], REJECT).await?.remove(0);
-        let dependence = grad(&graph.sum_all().await?, &[&v]).await?.remove(0);
+        let dependence = grad(&graph.sum(.., false).await?, &[&v]).await?.remove(0);
         let expected = vjp(&[(&output, &output.ones_like().await?)], &[&x], REJECT)
             .await?
             .remove(0);
@@ -487,7 +491,7 @@ async fn nonleaf_inputs_are_independent_variables() -> Result<()> {
     // Graph mode keeps x's history, so a later gradient runs through x = w.
     let tangent = jvp_graph(&[&y], &[&x], &[&d], REJECT).await?;
     close(
-        &values(&grad(&tangent[0].sum_all().await?, &[&w]).await?[0]).await?,
+        &values(&grad(&tangent[0].sum(.., false).await?, &[&w]).await?[0]).await?,
         &expected,
         1e-12,
     );

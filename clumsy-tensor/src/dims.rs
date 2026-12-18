@@ -68,11 +68,15 @@ macro_rules! signed_dim {
 }
 signed_dim!(i32, i64, isize);
 
-/// Ordered, distinct axes. An empty selection means no axes, not all axes.
+/// Ordered, distinct axes. `..` selects every axis in order. An empty selection
+/// such as `()` means no axes, not all axes.
 /// Single axes, tuples and fixed arrays resolve to arrays; unsigned slices remain
 /// borrowed. Runtime-sized signed/named selections allocate only their normalized indices.
 /// Duplicate checks follow normalization, so `(0, -rank)` is a duplicate.
 pub trait Dims: Sized {
+    /// An unconditional whole-layout selector. A full reduction can target
+    /// a scalar directly without materializing a list of axes.
+    const ALL_AXES: bool = false;
     type Indices: AsRef<[usize]>;
     fn to_indexes_internal(self, layout: &DynLayout, op: &'static str) -> Result<Self::Indices>;
 
@@ -86,6 +90,14 @@ pub trait Dims: Sized {
             }
         }
         Ok(axes)
+    }
+}
+
+impl Dims for core::ops::RangeFull {
+    const ALL_AXES: bool = true;
+    type Indices = Box<[usize]>;
+    fn to_indexes_internal(self, layout: &DynLayout, _: &'static str) -> Result<Self::Indices> {
+        Ok((0..layout.rank()).collect())
     }
 }
 

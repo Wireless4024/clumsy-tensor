@@ -90,7 +90,7 @@ impl<const GRAPH: bool> SingleRule<2> for Matmul<GRAPH> {
                                 .matmul(grad, None)
                                 .await?
                         };
-                        value.sum_to_shape(&dims).await?
+                        crate::reduce::sum_to_shape(&value, &dims).await?
                     } else {
                         // Differentiate the logical product at the actual saved storage
                         // values, not the forward kernel's rounding or accumulator steps.
@@ -108,7 +108,10 @@ impl<const GRAPH: bool> SingleRule<2> for Matmul<GRAPH> {
                         } else {
                             other.matmul(&grad, None).await?
                         };
-                        value.sum_to_shape(&dims).await?.to_dtype(dtype).await?
+                        crate::reduce::sum_to_shape(&value, &dims)
+                            .await?
+                            .to_dtype(dtype)
+                            .await?
                     };
                     Contribution::Value(value)
                 } else {
@@ -424,7 +427,7 @@ impl SingleRule<2> for Quantized {
                         .matmul(grad, None)
                         .await?
                 };
-                let value = value.sum_to_shape(&input.layout().dims().collect::<Vec<_>>()).await?;
+                let value = crate::reduce::sum_to_shape(&value, &input.layout().dims().collect::<Vec<_>>()).await?;
                 let dtype = input.backprop().expect("requested tracked input").gradient.dtype;
                 Contribution::Value(value.to_dtype(dtype).await?)
             } else {
@@ -498,8 +501,7 @@ impl SingleRule<2> for Fp8 {
                 };
                 let dtype = input.backprop().expect("requested tracked FP8 input").gradient.dtype;
                 Contribution::Value(
-                    value
-                        .sum_to_shape(&input.layout().dims().collect::<Vec<_>>())
+                    crate::reduce::sum_to_shape(&value, &input.layout().dims().collect::<Vec<_>>())
                         .await?
                         .to_dtype(dtype)
                         .await?,

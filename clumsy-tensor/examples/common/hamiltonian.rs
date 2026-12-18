@@ -121,7 +121,7 @@ pub(super) async fn scaled(value: &Tensor, factor: f64) -> Result<Tensor> {
 async fn quadratic_gradient(input: &Tensor, weight: &Tensor, energies: bool) -> Result<Tensor> {
     if energies {
         energy_gradient_graph(input, ConstantOutputs::Reject, async |x: &Tensor| {
-            scaled(&x.sqr().await?.mul(weight).await?.sum_all().await?, 0.5).await
+            scaled(&x.sqr().await?.mul(weight).await?.sum(.., false).await?, 0.5).await
         })
         .await
     } else {
@@ -142,7 +142,7 @@ async fn quadratic_step(
         async |p: &Tensor| {
             if energies {
                 energy_gradient_graph(p, ConstantOutputs::Reject, async |x: &Tensor| {
-                    scaled(&x.sqr().await?.sum_all().await?, 0.5).await
+                    scaled(&x.sqr().await?.sum(.., false).await?, 0.5).await
                 })
                 .await
             } else {
@@ -261,9 +261,9 @@ async fn oscillator<T: Number>(device: &Device) -> Result<Value> {
     )
 }
 async fn coupled_energy(x: &Tensor, sum_weight: f64) -> Result<Tensor> {
-    scaled(&x.sqr().await?.sum_all().await?, 0.5)
+    scaled(&x.sqr().await?.sum(.., false).await?, 0.5)
         .await?
-        .add(&scaled(&x.sum_all().await?.sqr().await?, sum_weight).await?)
+        .add(&scaled(&x.sum(.., false).await?.sqr().await?, sum_weight).await?)
         .await
 }
 fn canonical_defect(matrix: &[[f64; 4]; 4]) -> Result<f64> {
@@ -358,7 +358,7 @@ async fn pendulum_step(q: &Tensor, p: &Tensor, h: &Tensor, theta: &Tensor, energ
         async |p: &Tensor| {
             if energies {
                 energy_gradient_graph(p, ConstantOutputs::Reject, async |x: &Tensor| {
-                    scaled(&x.sqr().await?.sum_all().await?, 0.5).await
+                    scaled(&x.sqr().await?.sum(.., false).await?, 0.5).await
                 })
                 .await
             } else {
@@ -374,7 +374,7 @@ async fn pendulum_step(q: &Tensor, p: &Tensor, h: &Tensor, theta: &Tensor, energ
                         .await?
                         .mul(theta)
                         .await?
-                        .sum_all()
+                        .sum(.., false)
                         .await
                 })
                 .await
@@ -392,7 +392,7 @@ async fn pendulum_loss(q: &Tensor, p: &Tensor, theta: &Tensor, h: &Tensor, energ
     }
     // A terminal position/momentum observation keeps parameter sensitivity
     // visible; an almost-conserved energy can mask it through cancellation.
-    q.add(&p.add(&p).await?).await?.sum_all().await
+    q.add(&p.add(&p).await?).await?.sum(.., false).await
 }
 async fn pendulum<T: Number>(device: &Device) -> Result<Value> {
     let h = scalar::<T>(device, 5, 2).await?;

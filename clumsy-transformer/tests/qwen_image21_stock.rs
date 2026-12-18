@@ -440,7 +440,7 @@ async fn stock_gguf_qat_velocity() -> Result<()> {
         .await?
         .sub(&noise.to_dtype(DType::F32).await?)
         .await?;
-    let loss = residual.mul(&residual).await?.mean_all().await?;
+    let loss = residual.mul(&residual).await?.mean(.., false).await?;
     ensure!(
         optimizer.step(&loss.backward().await?).await? == 1,
         "no denoiser update"
@@ -536,7 +536,7 @@ async fn stock_gguf_lora_velocity() -> Result<()> {
         replay::trajectory(model.parameters()?, &device, async || {
             let velocity = model.velocity(&latents, &text, 0.73).await?;
             let values = velocity.to_dtype(DType::F32).await?;
-            let loss = values.mul(&values).await?.mean_all().await?;
+            let loss = values.mul(&values).await?.mean(.., false).await?;
             Ok((velocity, loss))
         })
         .await

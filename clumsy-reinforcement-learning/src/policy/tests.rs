@@ -94,7 +94,7 @@ async fn vector_gaussian_sums_density_and_respects_each_control_bound() -> Resul
 
 async fn check_gradients<H: PolicyHead>(head: H, records: &[PolicyRecord<H::Latent>]) -> Result<()> {
     let model = ActorCritic::<H, 2>::build(config(), head.clone(), 3, Device::Cpu).await?;
-    let loss = model.evaluate(&OBSERVATIONS, records).await?.0.sum_all().await?;
+    let loss = model.evaluate(&OBSERVATIONS, records).await?.0.sum(.., false).await?;
     let names = if H::CONTINUOUS {
         vec!["actor.bias", "actor.log_std"]
     } else {
@@ -120,7 +120,7 @@ async fn check_gradients<H: PolicyHead>(head: H, records: &[PolicyRecord<H::Late
                     .evaluate(&OBSERVATIONS, records)
                     .await?
                     .0
-                    .sum_all()
+                    .sum(.., false)
                     .await?
                     .as_slice::<f32>()?[0];
             }
@@ -385,7 +385,7 @@ async fn vector_variance_projects_on_load_and_update_then_recovers_inward() -> R
             .await?
             .minimum(&clipped.mul(&targets.advantages).await?)
             .await?
-            .mean_all()
+            .mean(.., false)
             .await?
             .neg()
             .await?;

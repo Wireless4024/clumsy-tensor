@@ -26,6 +26,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 use clumsy_transformer::{
     Logits,
     decoder::KvFormat,
@@ -105,7 +109,9 @@ async fn capture(model: &Model, taps: &[usize], tokens: &[u32]) -> Result<Sequen
             }
         })
         .await?;
-    let choices = logits.extreme_index(1, true, true)?.to_device(&Device::Cpu).await?;
+    let choices = extreme_index(&logits, 1, Extremum::Max, true)?
+        .to_device(&Device::Cpu)
+        .await?;
     Ok(Sequence {
         tokens: tokens.to_vec(),
         choices: choices.as_slice::<u32>()?.to_vec(),

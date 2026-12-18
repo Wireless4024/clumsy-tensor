@@ -236,7 +236,7 @@ async fn objective(p: &[Tensor], batch: &Batch, norm: physics::Normalize) -> Res
         .await?
         .sqr()
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?;
     let physics = physics::residual_loss(&physics::residual(&j, &ctx.scalar(0.01).await?).await?).await?;
     // One pressure anchor at (x,y)=(1,-2) per sampled time fixes only the spatial gauge.
@@ -248,7 +248,7 @@ async fn objective(p: &[Tensor], batch: &Batch, norm: physics::Normalize) -> Res
         .narrow(1, 2, 1)?
         .sqr()
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?;
     velocity
         .add(&physics.mul_scalar(0.1f64).await?)

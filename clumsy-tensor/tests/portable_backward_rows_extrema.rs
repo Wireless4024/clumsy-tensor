@@ -18,6 +18,7 @@ use clumsy_kernels::{
         plan,
     },
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
     Device,
@@ -67,7 +68,7 @@ async fn same(a: &Tensor, e: &Tensor) -> Result<()> {
 async fn old(input: &Tensor, saved: &Tensor, seed: &Tensor) -> Result<Tensor> {
     clumsy_tensor::no_grad(async {
         let mask = input.eq(saved).await?.to_dtype(input.dtype()).await?;
-        let count = mask.sum_to_shape(&saved.layout().dims().collect::<Vec<_>>()).await?;
+        let count = reduction::sum_to_shape(&mask, &saved.layout().dims().collect::<Vec<_>>()).await?;
         let count = if input.numel() == 0 {
             count.ones_like().await?
         } else {
@@ -207,9 +208,9 @@ async fn public(device: &Device) -> Result<()> {
             let seed = view(&seeds, &[rows, 1], &[2, 0], 3, device).await?;
             for maximum in [false, true] {
                 let y = if maximum {
-                    x.max_keepdim(1usize).await?
+                    x.max(1usize, true).await?
                 } else {
-                    x.min_keepdim(1usize).await?
+                    x.min(1usize, true).await?
                 };
                 let expected = old(&x, &y, &seed).await?;
                 let gs = y.backward_with(&seed).await?;
@@ -230,9 +231,9 @@ async fn public(device: &Device) -> Result<()> {
                 .with_grad()?;
             for maximum in [false, true] {
                 let y = if maximum {
-                    x.max_keepdim(0usize).await?
+                    x.max(0usize, true).await?
                 } else {
-                    x.min_keepdim(0usize).await?
+                    x.min(0usize, true).await?
                 };
                 let seed = y.ones_like().await?;
                 let expected = old(&x, &y, &seed).await?;
@@ -289,9 +290,9 @@ async fn exceptional(device: &Device) -> Result<()> {
     let seed = Tensor::from_slice_on(&seeds, &[rows, 1], device).await?;
     for maximum in [false, true] {
         let y = if maximum {
-            x.max_keepdim(1usize).await?
+            x.max(1usize, true).await?
         } else {
-            x.min_keepdim(1usize).await?
+            x.min(1usize, true).await?
         };
         let expected = old(&x, &y, &seed).await?;
         same(y.backward_with(&seed).await?.get(&x)?.unwrap(), &expected).await?;
@@ -314,9 +315,9 @@ async fn history(device: &Device) -> Result<()> {
             .collect();
         let x = Tensor::from_slice_on(&data, &[rows, cols], device).await?.with_grad()?;
         let y = if maximum {
-            x.max_keepdim(1usize).await?
+            x.max(1usize, true).await?
         } else {
-            x.min_keepdim(1usize).await?
+            x.min(1usize, true).await?
         };
         for value in [0f32, f32::NAN, f32::INFINITY] {
             let seed = Tensor::from_slice_on(&vec![value; rows], &[rows, 1], device)
@@ -327,7 +328,7 @@ async fn history(device: &Device) -> Result<()> {
                 .remove(0);
             assert!(recorded.requires_grad());
             same(&recorded, &old(&x, &y, &seed).await?).await?;
-            let dseed = grad(&recorded.sum_all().await?, &[&seed]).await?.remove(0);
+            let dseed = grad(&recorded.sum(.., false).await?, &[&seed]).await?.remove(0);
             same(&dseed, &seed.ones_like().await?).await?;
         }
         let direction_data: Vec<f32> = (0..rows * cols)
@@ -349,7 +350,7 @@ async fn history(device: &Device) -> Result<()> {
             .remove(0);
         assert!(recorded.requires_grad());
         same(&recorded, &expected).await?;
-        let dd = grad(&recorded.sum_all().await?, &[&direction]).await?.remove(0);
+        let dd = grad(&recorded.sum(.., false).await?, &[&direction]).await?.remove(0);
         let coeffs: Vec<f32> = (0..rows * cols).map(|i| if i % cols < 2 { 0.5 } else { 0. }).collect();
         same(&dd, &Tensor::from_slice_on(&coeffs, &[rows, cols], device).await?).await?;
     }

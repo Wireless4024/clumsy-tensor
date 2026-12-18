@@ -27,6 +27,10 @@ use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 use clumsy_transformer::{
     Logits,
     decoder::{
@@ -163,7 +167,9 @@ async fn capture(model: &Model, prompt: &[u32], generate: usize, keep_prefill_lo
                 },
             )
             .await?;
-        let top = logits.extreme_index(1, true, true)?.to_device(&Device::Cpu).await?;
+        let top = extreme_index(&logits, 1, Extremum::Max, true)?
+            .to_device(&Device::Cpu)
+            .await?;
         if keep_prefill_logits {
             teacher_logits = Some(logits.detach());
         }
@@ -205,10 +211,7 @@ impl Head {
     async fn accepted(&self, held: &[Trace]) -> Result<(usize, usize)> {
         let mut hits = 0;
         for tr in held {
-            let top = self
-                .scores(tr, PROMPT, GENERATED)
-                .await?
-                .extreme_index(1, true, true)?
+            let top = extreme_index(&self.scores(tr, PROMPT, GENERATED).await?, 1, Extremum::Max, true)?
                 .to_device(&Device::Cpu)
                 .await?;
             hits += top
@@ -554,7 +557,7 @@ mod tests {
             },
         };
         // Correctly aligned sums are 8 + 2 and -4 + 1; their signs select opposite tokens.
-        let choices = head.scores(&tr, 1, 2).await?.extreme_index(1, true, true)?;
+        let choices = extreme_index(&head.scores(&tr, 1, 2).await?, 1, Extremum::Max, true)?;
         assert_eq!(&*choices.as_slice::<u32>()?, &tr.seq.choices[1..]);
         Ok(())
     }

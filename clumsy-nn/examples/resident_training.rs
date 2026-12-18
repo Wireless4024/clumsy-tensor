@@ -30,7 +30,7 @@ async fn prediction(a: &Linear, b: &Linear, input: &Tensor) -> Result<Tensor> {
 }
 async fn objective(a: &Linear, b: &Linear, input: &Tensor, target: &Tensor) -> Result<Tensor> {
     let d = prediction(a, b, input).await?.sub(target).await?;
-    d.mul(&d).await?.sum_all().await
+    d.mul(&d).await?.sum(.., false).await
 }
 async fn number(t: &Tensor) -> Result<f32> {
     Ok(t.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0])

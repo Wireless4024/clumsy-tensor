@@ -277,7 +277,7 @@ async fn degree_and_zero(
     }
     let vector = ctx.tensor(&[Decimal::ONE, -integer(2)], &[2]).await?;
     let series = prepared.coefficients(&t, &vector, 3, &mut cost).await?;
-    let loss = series.coefficients()[3].sqr().await?.sum_all().await?;
+    let loss = series.coefficients()[3].sqr().await?.sum(.., false).await?;
     let derivatives = grad_graph(&loss, &[&a, &t]).await?;
     let mixed = grad(&derivatives[0], &[&t]).await?.remove(0);
     for (name, tensor) in [

@@ -274,7 +274,7 @@ async fn model(dtype: DType, device: &Device, graph: bool, layer: bool, nested: 
         }
         // Equal coefficient values on [s,-s] alone cannot distinguish LN from RMS.
         check(
-            &later(&result[0][0].sum_all().await?, &[&offset]).await?[0],
+            &later(&result[0][0].sum(.., false).await?, &[&offset]).await?[0],
             &[],
             &[if layer { 0. } else { 2. }],
         )

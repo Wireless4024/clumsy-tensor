@@ -27,6 +27,10 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 
 /// One representative text workload, executed before the next case begins.
 /// Prompts may have different lengths. Feedback always uses greedy tokens from
@@ -369,8 +373,7 @@ impl<M: TokenModel> Drop for TemporaryLanes<'_, '_, M> {
 }
 
 async fn greedy_tokens(logits: &Tensor) -> Result<Vec<U24>> {
-    logits
-        .extreme_index(1, true, true)?
+    extreme_index(logits, 1, Extremum::Max, true)?
         .to_device(&Device::Cpu)
         .await?
         .as_slice::<u32>()?

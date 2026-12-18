@@ -64,7 +64,7 @@ async fn actual_tensor_backward_uses_operation_cotangents_not_primal_bytes() -> 
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f64>()?, [12., 3., 27.]);
     assert_eq!(pointer, gradients.get(&x)?.unwrap().as_slice::<f64>()?.as_ptr());
     assert_eq!(
-        y.sum_all()
+        y.sum(.., false)
             .await?
             .backward()
             .await?
@@ -126,7 +126,7 @@ async fn leaf_conventions_are_metadata_not_general_narrow_training() -> Result<(
             .await?
             .sqr()
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?
             .backward()
             .await?
@@ -195,7 +195,7 @@ async fn native_contract(device: Device) -> Result<()> {
         .reshape(&[4])?
         .to_dtype(DType::F64)
         .await?
-        .sum_all()
+        .sum(.., false)
         .await?;
     let mut store = y.backward().await?;
     let first = store.get(&x)?.unwrap().clone();

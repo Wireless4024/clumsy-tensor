@@ -196,7 +196,7 @@ async fn tuples(dtype: DType, device: &Device) -> Result<()> {
                 .await?
                 .add(&result[2][2])
                 .await?
-                .sum_all()
+                .sum(.., false)
                 .await?;
             let g = grad(&loss, &[&x, &z, &u, &b]).await?;
             for (v, want) in g.iter().zip([[2., 6.], [4., 0.], [6., 2.], [5., -1.]]) {
@@ -277,7 +277,7 @@ async fn layouts(dtype: DType, device: &Device) -> Result<()> {
             check(&row[0], &[1, 2], &want).await?;
         }
         if graph {
-            let g = grad(&result[1][0].sum_all().await?, &[&x, &u]).await?;
+            let g = grad(&result[1][0].sum(.., false).await?, &[&x, &u]).await?;
             check(&g[0], &[2, 1], &[10., -4.]).await?;
             check(&g[1], &[2, 1], &[4., 6.]).await?;
         }

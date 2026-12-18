@@ -554,7 +554,7 @@ async fn higher_orders(device: &Device, dtypes: &[DType]) -> Result<()> {
         let va = strided(dtype, &[2., 3., 5.], &[3], device, 3).await?;
         let vb = strided(dtype, &[7., 11., 13., 17.], &[4], device, 2).await?;
         let ids = Tensor::from_slice_on(&[2u32, 2, 0], &[3], device).await?;
-        let loss = b.scatter(&ids, &a, 0).await?.sum_all().await?.cube().await?;
+        let loss = b.scatter(&ids, &a, 0).await?.sum(.., false).await?.cube().await?;
         let inputs = [&a, &b];
         let directions = [&va, &vb];
         let mut derivatives = grad_graph(&loss, &inputs).await?;

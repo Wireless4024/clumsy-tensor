@@ -19,6 +19,7 @@ use clumsy_tensor::operation::normalization::{
     layer_norm,
     rms_norm,
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::operation::spatial;
 use serde::Deserialize;
@@ -382,9 +383,9 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
                 .last_mut()
                 .context("last-dimension reduction requires rank >= 1")? = 1;
             match case.op {
-                Operation::Sum => x.sum_to_shape(&shape).await?,
-                Operation::Amin => x.min_to_shape(&shape).await?,
-                _ => x.max_to_shape(&shape).await?,
+                Operation::Sum => reduction::sum_to_shape(x, &shape).await?,
+                Operation::Amin => reduction::min_to_shape(x, &shape).await?,
+                _ => reduction::max_to_shape(x, &shape).await?,
             }
         }
         Operation::Argmin => {

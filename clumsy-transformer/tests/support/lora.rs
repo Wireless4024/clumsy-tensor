@@ -53,7 +53,7 @@ pub async fn qualify(
             );
         }
         let output = output.to_dtype(DType::F32).await?;
-        let grads = output.mul(&output).await?.mean_all().await?.backward().await?;
+        let grads = output.mul(&output).await?.mean(.., false).await?.backward().await?;
         for (factor, active) in [(&a, step != 0), (&b, true)] {
             let g = grads
                 .get(factor.tensor())?

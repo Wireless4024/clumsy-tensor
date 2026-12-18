@@ -116,8 +116,8 @@ async fn mapped(device:&Device)->Result<()> {
         calls.set(calls.get()+1);Ok([x.sqrt().await?.log().await?.mean_all().await?])
     }).await?;
     assert_eq!(calls.get(),1);assert!(output.layout().dims().eq([3]));
-    let gradient=autograd::grad_graph(&output.sum_all().await?,&[&x]).await?;
-    let second=autograd::grad(&gradient[0].sum_all().await?,&[&x]).await?;
+    let gradient=autograd::grad_graph(&output.sum(.., false).await?,&[&x]).await?;
+    let second=autograd::grad(&gradient[0].sum(.., false).await?,&[&x]).await?;
     let tolerance=Decimal::from_parts(BigInteger::ONE,Decimal::max_precision() as i32-5);
     for (i,(g,h)) in host(&gradient[0]).await?.into_iter().zip(host(&second[0]).await?).enumerate() {
         assert!((g-Decimal::ONE/(integer(4)*inputs[i])).abs()<=tolerance);

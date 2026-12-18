@@ -13,6 +13,7 @@ use clumsy_kernels::{
         clumsy_delta_norm128_bf16_f32_backward,
     },
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
     Device,
@@ -31,10 +32,7 @@ async fn eager(input: &Tensor) -> Result<Tensor> {
         .contiguous()
         .await?
         .reshape(&[n * h, 128])?;
-    let r = x
-        .sqr()
-        .await?
-        .sum_to_shape(&[n * h, 1])
+    let r = reduction::sum_to_shape(&x.sqr().await?, &[n * h, 1])
         .await?
         .add_scalar(1e-6f32)
         .await?

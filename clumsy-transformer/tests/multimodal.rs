@@ -14,6 +14,10 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 use clumsy_transformer::{
     AutoTransformerModel,
     ImageFeatures,
@@ -429,8 +433,7 @@ async fn check_model<M: TokenModel<Observation = String> + TransformerModel>(
         )
         .await?;
     for (index, token) in emitted.iter().enumerate() {
-        let greedy = logits
-            .extreme_index(1, true, true)?
+        let greedy = extreme_index(&logits, 1, Extremum::Max, true)?
             .to_device(&Device::Cpu)
             .await?
             .as_slice::<u32>()?[0];
@@ -480,8 +483,7 @@ async fn check_model<M: TokenModel<Observation = String> + TransformerModel>(
             tokens: suffix,
         }])
         .await?;
-    let expected = expected
-        .extreme_index(1, true, true)?
+    let expected = extreme_index(&expected, 1, Extremum::Max, true)?
         .to_device(&Device::Cpu)
         .await?
         .as_slice::<u32>()?[0];
@@ -545,12 +547,15 @@ async fn check_template_checkpoint<M: TokenModel + TransformerModel>(
     canonical: &PreparedPrompt,
     boundary: usize,
 ) -> Result<()> {
-    let expected = TransformerModel::forward_prepared(model, canonical, Logits::Last)
-        .await?
-        .extreme_index(1, true, true)?
-        .to_device(&Device::Cpu)
-        .await?
-        .as_slice::<u32>()?[0];
+    let expected = extreme_index(
+        &TransformerModel::forward_prepared(model, canonical, Logits::Last).await?,
+        1,
+        Extremum::Max,
+        true,
+    )?
+    .to_device(&Device::Cpu)
+    .await?
+    .as_slice::<u32>()?[0];
     let mut batcher = ContinuousBatcher::new(model, decoder_config(), NonZeroUsize::new(24).unwrap()).await?;
     let (_, context) =
         batcher.submit_retained_prepared_with_checkpoint(original.clone(), boundary, 1, Sampling::default())?;
@@ -787,8 +792,7 @@ async fn check(family: &str, directory: &str, device: Device, backend: &str, tol
             emitted.push(token.token.get());
         }
     }
-    let expected = full
-        .extreme_index(1, true, true)?
+    let expected = extreme_index(&full, 1, Extremum::Max, true)?
         .to_device(&Device::Cpu)
         .await?
         .as_slice::<u32>()?[0];

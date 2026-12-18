@@ -156,11 +156,11 @@ impl SingleRule<3> for TensorClamp {
                 _ => x.gt(hi).await?.bitor(&hi.lt(lo).await?).await?,
             };
             let input = &inputs[i];
-            let reduced = mask
-                .where_cond(&grad, &zero)
-                .await?
-                .sum_to_shape(&input.layout().dims().collect::<Vec<_>>())
-                .await?;
+            let reduced = crate::reduce::sum_to_shape(
+                &mask.where_cond(&grad, &zero).await?,
+                &input.layout().dims().collect::<Vec<_>>(),
+            )
+            .await?;
             let value = reduced
                 .to_dtype(input.gradient_spec().expect("requested clamp operand").dtype())
                 .await?;

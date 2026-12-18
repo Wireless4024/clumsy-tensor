@@ -63,9 +63,9 @@ pub async fn model(p: &[Tensor], x: &Tensor, norm: Normalize) -> Result<Tensor> 
 }
 pub async fn residual_metrics(r: &Tensor) -> Result<Value> {
     Ok(
-        json!({"momentum_u_mse":diagnostics::scalar_report(&column(r,0)?.sqr().await?.mean_all().await?).await?,
-        "momentum_v_mse":diagnostics::scalar_report(&column(r,1)?.sqr().await?.mean_all().await?).await?,
-        "divergence_mse":diagnostics::scalar_report(&column(r,2)?.sqr().await?.mean_all().await?).await?}),
+        json!({"momentum_u_mse":diagnostics::scalar_report(&column(r,0)?.sqr().await?.mean(.., false).await?).await?,
+        "momentum_v_mse":diagnostics::scalar_report(&column(r,1)?.sqr().await?.mean(.., false).await?).await?,
+        "divergence_mse":diagnostics::scalar_report(&column(r,2)?.sqr().await?.mean(.., false).await?).await?}),
     )
 }
 pub async fn taylor_green(x: &Tensor, nu: f64) -> Result<Tensor> {
@@ -105,7 +105,7 @@ async fn tg_objective(p: &[Tensor], x: &Tensor, y: &Tensor) -> Result<Tensor> {
         .await?
         .sqr()
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?
         .add(
             &residual_loss(&residual(&j, &ctx.scalar(0.1).await?).await?)
@@ -247,7 +247,7 @@ pub async fn verify(ctx: &Execution) -> Result<Value> {
             .await?
             .add(&column(&j.value, 1)?.sqr().await?)
             .await?
-            .mean_all()
+            .mean(.., false)
             .await?,
     )
     .await?;
@@ -271,10 +271,12 @@ async fn metrics(p: &[Tensor], x: &Tensor, y: &Tensor) -> Result<Value> {
     let ctx = &Execution::from_tensor(x);
     let j = jets(x, async |x| model(p, x, tg_norm()).await).await?;
     let error = j.value.sub(y).await?;
-    Ok(json!({"field_mse":number(&error.sqr().await?.mean_all().await?).await?,
-        "velocity_mse":number(&error.narrow(1,0,2)?.sqr().await?.mean_all().await?).await?,
-        "pressure_mse":number(&column(&error,2)?.sqr().await?.mean_all().await?).await?,
-        "residual":residual_metrics(&residual(&j,&ctx.scalar(0.1).await?).await?).await?,"prediction_witness":values(&j.value).await?}))
+    Ok(
+        json!({"field_mse":number(&error.sqr().await?.mean(.., false).await?).await?,
+        "velocity_mse":number(&error.narrow(1,0,2)?.sqr().await?.mean(.., false).await?).await?,
+        "pressure_mse":number(&column(&error,2)?.sqr().await?.mean(.., false).await?).await?,
+        "residual":residual_metrics(&residual(&j,&ctx.scalar(0.1).await?).await?).await?,"prediction_witness":values(&j.value).await?}),
+    )
 }
 pub async fn train(ctx: &Execution, args: &Args, producer: &Value) -> Result<Value> {
     let x = points(ctx, args.batch, args.seed ^ 0x747261696e, true).await?;

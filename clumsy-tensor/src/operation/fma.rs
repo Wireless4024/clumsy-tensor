@@ -230,7 +230,9 @@ impl Vjp<3, 1> for Backward {
                     };
                     grad.mul(&other).await?
                 };
-                result[i] = Contribution::Value(value.sum_to_shape(&input.layout().dims().collect::<Vec<_>>()).await?);
+                result[i] = Contribution::Value(
+                    crate::reduce::sum_to_shape(&value, &input.layout().dims().collect::<Vec<_>>()).await?,
+                );
             }
         }
         Ok(result)

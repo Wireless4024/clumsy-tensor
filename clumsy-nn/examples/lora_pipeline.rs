@@ -69,7 +69,7 @@ async fn loss(model: &Model, input: &Tensor, target: &Tensor) -> Result<Tensor> 
         .remove(0)
         .sub_same_shape(target)
         .await?;
-    difference.mul_same_shape(&difference).await?.sum_all().await
+    difference.mul_same_shape(&difference).await?.sum(.., false).await
 }
 async fn train(model: &Model, adam: &mut AdamW, input: &Tensor, target: &Tensor, steps: usize) -> Result<()> {
     let mut gradients = GradStore::new();

@@ -34,16 +34,25 @@ impl Tensor {
     /// Floating-point rounding follows the selected partition. Strided inputs are packed;
     /// first-order F32 cotangents use an inclusive sum in the reverse direction.
     pub async fn cumsum(&self, dim: impl crate::Dim) -> Result<Self> {
-        let dim = dim.to_index(self.layout(), "cumsum")?;
-        let attempt = async {
-            invoke(Cumsum, &[self.movedim(dim, crate::D::Minus1)?])
-                .await?
-                .movedim(crate::D::Minus1, dim)
-        }
-        .await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| Box::pin(input.cumsum(dim)).await).await
+        cumsum(self, dim).await
     }
 }
+
+async fn cumsum(input: &Tensor, dim: impl crate::Dim) -> Result<Tensor> {
+    let dim = dim.to_index(input.layout(), "cumsum")?;
+    let attempt = cumsum_on_owner(input, dim).await;
+    crate::execution::or_last_resort(input, attempt, [input], async |[value]| {
+        cumsum_on_owner(&value, dim).await
+    })
+    .await
+}
+
+async fn cumsum_on_owner(input: &Tensor, dim: usize) -> Result<Tensor> {
+    invoke(Cumsum, &[input.movedim(dim, crate::D::Minus1)?])
+        .await?
+        .movedim(crate::D::Minus1, dim)
+}
+
 struct Cumsum;
 impl Operation for Cumsum {
     const KEY: &'static str = "clumsy.function.cumsum_rows";

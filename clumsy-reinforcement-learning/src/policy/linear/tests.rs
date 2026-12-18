@@ -92,7 +92,7 @@ async fn reference_logit_probabilities_and_weight_gradients_match_logistic_formu
             *expected += (label - right) * f64::from(x);
         }
     }
-    let loss = log_probability.sum_all().await?;
+    let loss = log_probability.sum(.., false).await?;
     let weight = policy.model().store().get("linear.weight")?;
     let gradient = clumsy_tensor::autograd::grad(&loss, &[&weight]).await?;
     for (&actual, expected) in gradient[0].as_slice::<f32>()?.iter().zip(expected_gradient) {

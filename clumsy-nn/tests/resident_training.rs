@@ -130,7 +130,7 @@ async fn exercise(a_owner: &Device, b_owner: &Device, input_owner: &Device, labe
             .await?
             .to_dtype(dtype)
             .await?;
-        let loss = view.mul(&weights).await?.sum_all().await?;
+        let loss = view.mul(&weights).await?.sum(.., false).await?;
         view.finish().await?;
         assert_eq!(
             host(loss.backward().await?.get(&state.get("a.weight")?)?.unwrap()).await?,
@@ -200,7 +200,7 @@ async fn exercise(a_owner: &Device, b_owner: &Device, input_owner: &Device, labe
         assert_eq!(placement.stats()?.cache.evictions, 0);
         let input = x.detach().with_grad()?;
         let parameter = state.get("b.weight")?;
-        let loss = forward(&a, &b, &input).await?.sum_all().await?;
+        let loss = forward(&a, &b, &input).await?.sum(.., false).await?;
         drop(a);
         drop(b);
         drop(transformed);

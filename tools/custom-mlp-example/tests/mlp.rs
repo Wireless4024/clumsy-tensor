@@ -272,8 +272,8 @@ mod backward {
         let expected = reference(&prepared).await?;
         assert_eq!(y.to_le_bytes().await?, expected.to_le_bytes().await?);
         let seed = tensor(dtype, &[dims[0], dims[3]], 13, device, true).await?;
-        let loss = y.mul(&seed).await?.sum_all().await?;
-        let reference_loss = expected.mul(&seed).await?.sum_all().await?;
+        let loss = y.mul(&seed).await?.sum(.., false).await?;
+        let reference_loss = expected.mul(&seed).await?.sum(.., false).await?;
         let mut actual = loss.backward().await?;
         let reference = reference_loss.backward().await?;
         assert_eq!(calls.forward.get(), 1);
@@ -335,7 +335,7 @@ mod backward {
             .await?
             .add(&z)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?
             .backward()
             .await?;
@@ -346,7 +346,7 @@ mod backward {
             .await?
             .add(&zr)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?
             .backward()
             .await?;
@@ -477,8 +477,8 @@ mod backward {
             let y = operation::invoke(op, &prepared).await?;
             let expected = reference(&prepared).await?;
             let seed = tensor(DType::F64, &[3, 2], 2, target, false).await?;
-            let actual = y.mul(&seed).await?.sum_all().await?.backward().await?;
-            let expected = expected.mul(&seed).await?.sum_all().await?.backward().await?;
+            let actual = y.mul(&seed).await?.sum(.., false).await?.backward().await?;
+            let expected = expected.mul(&seed).await?.sum(.., false).await?.backward().await?;
             gradients(&actual, &expected, &inputs, [true; 5]).await?;
             assert_eq!(calls.backward.get(), 1);
         }

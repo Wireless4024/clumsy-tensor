@@ -61,7 +61,11 @@ pub async fn run(device: &Device) -> Result<Outcome> {
     // Check later history through each first/second jet, not just their cancelling residual.
     let mut history = Vec::new();
     for derivative in [&j.dt, &j.dx, &j.dy, &j.dxx, &j.dyy] {
-        history.push(autograd::grad(&derivative.sum_all().await?, &[&root]).await?.remove(0));
+        history.push(
+            autograd::grad(&derivative.sum(.., false).await?, &[&root])
+                .await?
+                .remove(0),
+        );
     }
     let plain_x = Tensor::from_slice_on(&coordinates(false), &[3, 3], device).await?;
     let plain_nu = scalar(decimal(9, 2), device).await?;

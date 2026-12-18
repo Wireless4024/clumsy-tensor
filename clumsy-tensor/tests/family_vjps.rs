@@ -6,6 +6,7 @@ use clumsy_tensor::operation::normalization::{
     layer_norm,
     rms_norm,
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::operation::{
@@ -36,8 +37,8 @@ async fn operation_signatures_reject_before_forward_or_rng_reservation() -> Resu
     let rng = Rng::new(19);
     let rejected = [
         input.softmax(-1).await.is_err(),
-        input.min_to_shape(&[1, 1]).await.is_err(),
-        input.max_to_shape(&[1, 1]).await.is_err(),
+        reduction::min_to_shape(&input, &[1, 1]).await.is_err(),
+        reduction::max_to_shape(&input, &[1, 1]).await.is_err(),
         rng.dropout(&input, 0.3).await.is_err(),
     ];
     let (_, after) = rng.dropout(&input.detach(), 0.3).await?;
@@ -145,8 +146,8 @@ async fn execute(family: Family, [x, w, b, ids]: &[Tensor; 4]) -> Result<Tensor>
             .await
         }
         Family::Select => ids.where_cond(&rows, b).await,
-        Family::Min => rows.min_to_shape(&[2, 1]).await,
-        Family::Max => rows.max_to_shape(&[2, 1]).await,
+        Family::Min => reduction::min_to_shape(&rows, &[2, 1]).await,
+        Family::Max => reduction::max_to_shape(&rows, &[2, 1]).await,
         Family::IndexSelect => rows.index_select(ids, 1).await,
         Family::Gather => rows.gather(&ids.broadcast_as(&[2, 3])?, 1).await,
         Family::Scatter => {

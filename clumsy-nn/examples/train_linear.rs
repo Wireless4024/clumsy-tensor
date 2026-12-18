@@ -10,7 +10,7 @@ use clumsy_tensor::GradStore;
 async fn objective(layer: &Linear, input: &Tensor, target: &Tensor) -> Result<Tensor> {
     let prediction = layer.forward_single(input).await?.to_dtype(target.dtype()).await?;
     let difference = (prediction - target).await?;
-    (&difference * &difference).await?.sum_all().await
+    (&difference * &difference).await?.sum(.., false).await
 }
 #[clumsy_tensor::main]
 async fn main() -> Result<()> {

@@ -62,8 +62,8 @@ impl LogMelFrontend {
         // Value min/max propagate an isolated NaN through both shared reduction
         // paths. Two reduced scalars validate the bank without transferring
         // audio or features; the supplied bank stays on its selected owner.
-        let low = mel_filters.min_all().await?.to_device(&Device::Cpu).await?;
-        let high = mel_filters.max_all().await?.to_device(&Device::Cpu).await?;
+        let low = mel_filters.min(.., false).await?.to_device(&Device::Cpu).await?;
+        let high = mel_filters.max(.., false).await?.to_device(&Device::Cpu).await?;
         let (low, high) = (low.as_slice::<f32>()?[0], high.as_slice::<f32>()?[0]);
         ensure!(
             low.is_finite() && high.is_finite() && low >= 0.0 && high > 0.0,
@@ -173,7 +173,7 @@ impl LogMelFrontend {
         observe("clamped_mel", &clamped);
         let log = clamped.log10().await?;
         observe("log_mel", &log);
-        let maximum = log.max_keepdim([log.rank() - 2, log.rank() - 1]).await?;
+        let maximum = log.max([log.rank() - 2, log.rank() - 1], true).await?;
         let clipped = log.maximum(&maximum.sub_scalar(8.0f32).await?).await?;
         observe("clipped_log_mel", &clipped);
         let features = clipped.add_scalar(4.0f32).await?.div_scalar(4.0f32).await?;

@@ -240,7 +240,7 @@ async fn bf16_sft_matches_hf_cuda_loss_and_all_parameter_gradients() -> Result<(
             .unwrap()
             .to_dtype(DType::F32)
             .await?;
-        assert_eq!(scalar(&value.sqr().await?.sum_all().await?).await?, 0.);
+        assert_eq!(scalar(&value.sqr().await?.sum(.., false).await?).await?, 0.);
     }
     assert!(model.sft_loss(&reference.tokens, &[U24::new(32); 6]).await.is_err());
     assert!(model.sft_loss(&reference.tokens, &[U24::new(1)]).await.is_err());

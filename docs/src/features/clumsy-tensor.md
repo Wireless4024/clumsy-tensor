@@ -130,11 +130,15 @@ On WGPU an entry runs where the device grants one of its [records](../backends/s
 
 ### Reductions and normalization
 
+Use `..` for all axes and `keepdim` to retain selected axes at size one.
+Target-shape reductions, `sum_squares_f64` and `extreme_index` live in
+[`operation::reduction`](../tensors/operations.md#reductions-and-row-access).
+
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
 | --- | --- | --- |
-| `sum`, `sum_to_shape`, `mean` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions, including backward and reduction of broadcast gradients |
+| `sum`, `mean`, `sum_to_shape`, `mean_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions, including backward and reduction of broadcast gradients |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
-| `min`, `max`, including `*_to_shape`, `*_keepdim` and `*_all` | F32, F64 | F32, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
+| `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64 | F32, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
 | `argmin`, `argmax` | F32, F64, BF16 | F32 and BF16 to U32. Use the async methods, not `extreme_index` |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, including backward. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `layer_norm`, `rms_norm` | BF16, F32, F64 | F32 including backward for both; BF16 RMSNorm forward only. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
@@ -283,8 +287,8 @@ a gradient.
 
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
-| `sum` and `mean`, every form | Yes | Yes | Yes | The `_all` and `_to_shape` forms | Records |
-| `sum_squares_f64` | As `to_dtype(F64).sqr().sum_all()` | As the composition | As the composition | As the composition | Records cast, square and sum |
+| `sum` and `mean`, every form | Yes | Yes | Yes | `BatchedTensor` full and target-shape forms | Records |
+| `sum_squares_f64` | As `to_dtype(F64).sqr().sum(.., false)` | As the composition | As the composition | As the composition | Records cast, square and sum |
 | `min` and `max`, every form | R | R | No | No | Records |
 | `argmin`, `argmax`, `argsort` | Constant: the index result is never recorded | | | | |
 | `softmax` | R, D, BF16 | R, D | R, D | No | Records |

@@ -5,6 +5,10 @@ use clumsy_nn::{
     DType,
     Embedding,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 
 pub enum Proposals {
     Host(Vec<U24>),
@@ -91,7 +95,7 @@ impl Proposals {
         }
     }
     pub(crate) async fn choices(self, logits: &Tensor) -> Result<(Vec<U24>, Vec<u32>)> {
-        let winners = logits.extreme_index(1, true, true)?;
+        let winners = extreme_index(logits, 1, Extremum::Max, true)?;
         match self {
             Self::Host(ids) => Ok((ids, winners.to_device(&Device::Cpu).await?.as_slice::<u32>()?.to_vec())),
             Self::Device(d) => {

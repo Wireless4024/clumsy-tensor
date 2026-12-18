@@ -329,7 +329,7 @@ async fn references(ctx: &Execution) -> Result<Vec<Value>> {
                     .unwrap()
                     .mul(&ctx.tensor(&[0.7, -0.2], &[2, 1]).await?)
                     .await?
-                    .sum_all()
+                    .sum(.., false)
                     .await?
                     .add(&rollout.penalty.mul_scalar(0.001).await?)
                     .await?;
@@ -397,7 +397,7 @@ async fn quadrature(ctx: &Execution) -> Result<Vec<Value>> {
         let mut detached_factor = ctx.scalar(0.).await?;
         for d in &rollout.derivatives {
             detached_factor = detached_factor
-                .add(&d.sqr().await?.sum_all().await?.mul(&h.detach()).await?)
+                .add(&d.sqr().await?.sum(.., false).await?.mul(&h.detach()).await?)
                 .await?;
         }
         let missing = actual - number(&grad(&detached_factor, &[&h]).await?[0]).await?;

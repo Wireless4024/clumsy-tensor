@@ -4,49 +4,47 @@ use crate::{
     Tensor,
 };
 
-impl Tensor {
-    /// Sum of squares after widening each input to F64, on the input's owner.
-    /// This has the value and differentiation semantics of
-    /// `to_dtype(F64).sqr().sum_all()`, including its backend reduction tree.
-    /// Native contiguous untracked F32/BF16 inputs can produce the squared values
-    /// inside that tree. Tracked values, capture, empty and other layouts use
-    /// the ordinary composition; this operation adds no differentiation rule.
-    pub async fn sum_squares_f64(&self) -> Result<Self> {
-        #[cfg(any(feature = "cuda", feature = "hip"))]
-        if !self.requires_grad()
-            && !crate::capture::is_recording_session()
-            && self.numel() != 0
-            && self.layout().is_contiguous()
-            && matches!(self.dtype(), DType::F32 | DType::BF16)
-        {
-            let plan = match self.device() {
-                #[cfg(feature = "cuda")]
-                crate::DeviceRef::Cuda(device)
-                    if !device.stream().has_capture_frame() && !device.stream().is_capturing()? =>
-                {
-                    clumsy_kernels::reduce::SumSquaresF64Plan::new(self.numel(), device.gpu())
-                }
-                #[cfg(feature = "hip")]
-                crate::DeviceRef::Hip(device)
-                    if !device.stream().has_capture_frame() && !device.stream().is_capturing()? =>
-                {
-                    clumsy_kernels::reduce::SumSquaresF64Plan::new(self.numel(), device.gpu())
-                }
-                _ => None,
-            };
-            if let Some(plan) = plan {
-                self.storage().require_dense("to_dtype")?;
-                // Preserve the eliminated materialization's extent validation.
-                crate::execution::family::output_bytes(self.numel(), size_of::<f64>())?;
-                return match self.dtype() {
-                    DType::F32 => execute::<f32>(self, &plan),
-                    DType::BF16 => execute::<crate::BF16>(self, &plan),
-                    _ => unreachable!(),
-                };
+/// Sum of squares after widening each input to F64, on the input's owner.
+/// This has the value and differentiation semantics of
+/// `to_dtype(F64).sqr().sum(.., false)`, including its backend reduction tree.
+/// Native contiguous untracked F32/BF16 inputs can produce the squared values
+/// inside that tree. Tracked values, capture, empty and other layouts use
+/// the ordinary composition; this operation adds no differentiation rule.
+pub async fn sum_squares_f64(input: &Tensor) -> Result<Tensor> {
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    if !input.requires_grad()
+        && !crate::capture::is_recording_session()
+        && input.numel() != 0
+        && input.layout().is_contiguous()
+        && matches!(input.dtype(), DType::F32 | DType::BF16)
+    {
+        let plan = match input.device() {
+            #[cfg(feature = "cuda")]
+            crate::DeviceRef::Cuda(device)
+                if !device.stream().has_capture_frame() && !device.stream().is_capturing()? =>
+            {
+                clumsy_kernels::reduce::SumSquaresF64Plan::new(input.numel(), device.gpu())
             }
+            #[cfg(feature = "hip")]
+            crate::DeviceRef::Hip(device)
+                if !device.stream().has_capture_frame() && !device.stream().is_capturing()? =>
+            {
+                clumsy_kernels::reduce::SumSquaresF64Plan::new(input.numel(), device.gpu())
+            }
+            _ => None,
+        };
+        if let Some(plan) = plan {
+            input.storage().require_dense("to_dtype")?;
+            // Preserve the eliminated materialization's extent validation.
+            crate::execution::family::output_bytes(input.numel(), size_of::<f64>())?;
+            return match input.dtype() {
+                DType::F32 => execute::<f32>(input, &plan),
+                DType::BF16 => execute::<crate::BF16>(input, &plan),
+                _ => unreachable!(),
+            };
         }
-        self.to_dtype(DType::F64).await?.sqr().await?.sum_all().await
     }
+    input.to_dtype(DType::F64).await?.sqr().await?.sum(.., false).await
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -97,11 +95,13 @@ mod tests {
             return Ok(());
         }
         let input = Tensor::from_slice_on(&[1f32, 2.], &[2], &device).await?.with_grad()?;
-        let (output, tracked) = crate::capture::test_observer::observe(crate::no_grad(input.sum_squares_f64())).await?;
+        let (output, tracked) =
+            crate::capture::test_observer::observe(crate::no_grad(crate::reduce::sum_squares_f64(&input))).await?;
         assert!(!output.requires_grad());
         assert_eq!(output.dtype(), DType::F64);
         assert_eq!(tracked.iter().filter(|op| op.kind == "clumsy.math.sqr").count(), 1);
-        let (_, untracked) = crate::capture::test_observer::observe(input.detach().sum_squares_f64()).await?;
+        let (_, untracked) =
+            crate::capture::test_observer::observe(crate::reduce::sum_squares_f64(&input.detach())).await?;
         assert!(
             untracked.is_empty(),
             "untracked native input must use the producer path"

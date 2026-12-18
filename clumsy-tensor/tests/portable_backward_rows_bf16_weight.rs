@@ -11,6 +11,7 @@ use clumsy_kernels::{
         },
     },
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     BF16,
     DType,
@@ -48,7 +49,10 @@ async fn materialized_f64(device: &Device) -> Result<()> {
         let source = Tensor::from_slice_on(&data, &[data.len()], device)
             .await?
             .view(DynLayout::strided(&[rows, cols], &[pitch, 1])?, origin)?;
-        let actual = source.sum_to_shape(&[cols]).await?.to_device(&Device::Cpu).await?;
+        let actual = reduction::sum_to_shape(&source, &[cols])
+            .await?
+            .to_device(&Device::Cpu)
+            .await?;
         for (column, &actual) in actual.as_slice::<f64>()?.iter().enumerate() {
             let expected: f64 = (0..rows).map(|row| data[origin + row * pitch + column]).sum();
             assert_eq!(actual, expected, "{rows}x{cols}/{column}");
@@ -100,10 +104,8 @@ async fn check<G: TensorElement + BackwardKernel>(device: &Device) -> Result<()>
                     }
                 })
                 .collect();
-            let expected = Tensor::from_slice_on(&terms, &[rows, cols], device)
-                .await?
-                .sum_to_shape(&[cols])
-                .await?;
+            let expected =
+                reduction::sum_to_shape(&Tensor::from_slice_on(&terms, &[rows, cols], device).await?, &[cols]).await?;
             let x = offset(&x, &[rows, cols], DType::BF16, 1, device).await?;
             let g = offset(&g, &[rows, cols], G::DTYPE, 3, device).await?;
             let stats = offset(&stats, &[rows, 2], DType::F32, 1, device).await?;

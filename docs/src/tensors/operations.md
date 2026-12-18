@@ -197,20 +197,24 @@ async fn run() -> Result<()> {
 
 ## Reductions and row access
 
-`sum_all` and `sum_to_shape` add in the input dtype along the backend's
-reduction tree, not in one fixed logical order; `sum_to_shape` contracts only
-broadcast-compatible axes. Empty reductions produce zero. These forward operations
-do not require autograd.
+`sum`, `mean`, `min` and `max` take axes and a `keepdim` flag. For `[2, 3]`
+input, `x.sum(-1, true)` returns `[2, 1]` and `x.sum(-1, false)` returns `[2]`.
+Use `x.sum(.., false)` for a scalar total. `x.sum((), false)` selects **no**
+axes and preserves the input shape.
 
-`min_to_shape`, `max_to_shape`, `min_all` and `max_all` take the extreme with
-the same shape rules; an empty reduction gives the identity infinity and a NaN
-makes its output bucket NaN. Strict ties preserve the first winning value's
-bits, including signed zeros. `argmin(axis)` and `argmax(axis)` return the U32
-position of an extreme and keep the axis with extent one; which tied position
-they return depends on [strict math](../kernels/arithmetic-policy.md#strict-math-is-opt-in),
-as described below.
-`mean_to_shape` and `mean_all` divide the sum by the count, so an empty mean is
-NaN; their derivatives use the existing recorded operations. `x.softmax(-1)`,
+For a right-aligned, broadcast-compatible **target shape**, use
+`clumsy_tensor::operation::reduction::{sum_to_shape, mean_to_shape, min_to_shape, max_to_shape}`.
+For example, `sum_to_shape(&x, &[3])` contracts the leading axis; `&[]` requests
+a scalar. A sum follows the backend's reduction tree. Empty sums produce zero.
+Means divide by the count, so an empty mean gives NaN where floating-point
+division preserves NaNs, and an error for finite-only decimals.
+
+Empty minima and maxima give positive and negative infinity respectively. A
+NaN makes its output bucket NaN. `argmin(axis)` and `argmax(axis)` return the
+U32 position of an extreme and keep the axis with extent one. Tie selection
+depends on [strict math](../kernels/arithmetic-policy.md#strict-math-is-opt-in).
+
+`x.softmax(-1)`,
 `normalization::layer_norm(&x, &weight, &bias, eps)` and
 `normalization::rms_norm(&x, &weight, eps)` run over a dense copy's last
 dimension in the input dtype: F32, F64 or BF16, with per-column parameters of
@@ -225,7 +229,8 @@ winners; argmin and argmax produce untracked indices. Under strict math the
 first NaN wins over other values and, without NaNs, ties select the first
 extreme's logical position, including identity infinities. The default relaxed
 build may return any tied extreme and leaves NaN selection unspecified;
-`extreme_index` takes the strictness explicitly. Empty blocks return zero. See
+`reduction::extreme_index(&x, axis, reduction::Extremum::Max, true)` explicitly
+requests a strict maximum index on CPU, CUDA or HIP. Empty blocks return zero. See
 [normalization and loss](../training/normalization-and-loss.md) for class-index
 cross-entropy, replayable dropout, gradient limits and examples, and
 `clumsy-kernels/reduce/README.md` for the numerical contracts.

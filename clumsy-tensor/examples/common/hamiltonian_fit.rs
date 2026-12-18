@@ -241,7 +241,7 @@ async fn potential(parameters: &[Tensor], q: &Tensor) -> Result<Tensor> {
         .await?
         .add(&scaled(&square.sqr().await?.mul(&parameters[1]).await?, 0.25).await?)
         .await?
-        .sum_all()
+        .sum(.., false)
         .await
 }
 
@@ -292,7 +292,7 @@ async fn neural_potential(parameters: &[Tensor], q: &Tensor) -> Result<Tensor> {
         .await?
         .mul(&parameters[2])
         .await?
-        .sum_all()
+        .sum(.., false)
         .await
 }
 async fn rollout<F, I>(
@@ -441,7 +441,7 @@ where
             })
             .collect::<Vec<_>>();
         let direction = Tensor::from_slice_on(&values, &parameter.layout().dims().collect::<Vec<_>>(), device).await?;
-        directional.push(number::<T>(&gradient[block].mul(&direction).await?.sum_all().await?, device).await?);
+        directional.push(number::<T>(&gradient[block].mul(&direction).await?.sum(.., false).await?, device).await?);
         directions.push(direction);
     }
     ensure!(
@@ -1171,7 +1171,7 @@ async fn fitting_accepts_another_energy_and_vector_parameter_block() -> Result<(
     let energy = async |parameters: &[Tensor], q: &Tensor| {
         scaled(&q.sqr().await?.mul(&parameters[0]).await?, 0.5)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await
     };
     let mut parameters = vec![
@@ -1249,7 +1249,7 @@ async fn neural_energy_force_and_center_curvature() -> Result<()> {
     })
     .await?;
     assert_eq!(numbers::<f64>(&force, &device).await?, [0.]);
-    let curvature = autograd::grad(&force.sum_all().await?, &[&zero]).await?;
+    let curvature = autograd::grad(&force.sum(.., false).await?, &[&zero]).await?;
     let expected = 0.5
         * (0..4)
             .map(|j| values[j + 8] * values[j] * values[j + 4].cos())
@@ -1299,11 +1299,11 @@ async fn normalized_residual_check<T: FitNumber>() -> Result<()> {
             let mut expected = scalar::<T>(&device, 0, 0).await?;
             for ((q, p), (target_q, target_p)) in states.iter().zip(&reference.states) {
                 expected = expected
-                    .add(&q.sub(target_q).await?.sqr().await?.mean_all().await?)
+                    .add(&q.sub(target_q).await?.sqr().await?.mean(.., false).await?)
                     .await?;
                 if observation == Observation::FullState {
                     expected = expected
-                        .add(&p.sub(target_p).await?.sqr().await?.mean_all().await?)
+                        .add(&p.sub(target_p).await?.sqr().await?.mean(.., false).await?)
                         .await?;
                 }
             }
@@ -1483,7 +1483,7 @@ async fn position_loss_retains_initial_momentum_history() -> Result<()> {
     let loss = objective::<f64, _, _, _>(&parameters, &data, &h, &potential, &observe, &initial).await?;
     // One Verlet step gives q=0.99+0.1*root^2; L=q^2 for the single q target.
     let first = autograd::grad_graph(&loss, &[&root]).await?;
-    let second = autograd::grad(&first[0].sum_all().await?, &[&root]).await?;
+    let second = autograd::grad(&first[0].sum(.., false).await?, &[&root]).await?;
     assert!((number::<f64>(&loss, &device).await? - 1.030225).abs() < 1e-12);
     assert!((numbers::<f64>(&first[0], &device).await?[0] - 0.203).abs() < 1e-12);
     assert!((numbers::<f64>(&second[0], &device).await?[0] - 0.426).abs() < 1e-12);
@@ -1505,8 +1505,12 @@ async fn custom_observation_projects_multiple_block_shapes() -> Result<()> {
         }],
     )
     .await?;
-    let observe =
-        async |q: &Tensor, p: &Tensor| Ok(vec![q.add(&p.mul_scalar(0.5f64).await?).await?, q.sum_all().await?]);
+    let observe = async |q: &Tensor, p: &Tensor| {
+        Ok(vec![
+            q.add(&p.mul_scalar(0.5f64).await?).await?,
+            q.sum(.., false).await?,
+        ])
+    };
     let data = observations::<f64, _>(&reference, &observe).await?;
     assert_eq!(data.targets[0][0].layout().dims().collect::<Vec<_>>(), [2]);
     assert_eq!(data.targets[0][1].layout().rank(), 0);
@@ -1558,14 +1562,14 @@ async fn learned_initial_check<T: FitNumber>() -> Result<()> {
     let energy = async |parameters: &[Tensor], q: &Tensor| {
         scaled(&q.sqr().await?.mul(&parameters[0]).await?, 0.5)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await
     };
     let h = scalar::<T>(&device, 1, 1).await?;
     let loss = objective::<T, _, _, _>(&parameters, &data, &h, &energy, &observe, &initial).await?;
     // q=1+0.1*p0-0.005*a; p0=root^2. These are independent one-step derivatives.
     let first = autograd::grad_graph(&loss, &[&parameters[0], &root]).await?;
-    let second = autograd::grad(&first[1].sum_all().await?, &[&root]).await?;
+    let second = autograd::grad(&first[1].sum(.., false).await?, &[&root]).await?;
     let mixed = autograd::grad(&first[0], &[&root]).await?;
     let tolerance = if T::DTYPE == DType::F32 { 2e-6 } else { 1e-12 };
     for (actual, expected) in [
@@ -1601,7 +1605,7 @@ async fn learned_initial_check<T: FitNumber>() -> Result<()> {
     );
     assert_eq!(read::<T>(&root, &device).await?, [T::decimal(5, 1)]);
     assert_eq!(read::<T>(&parameters[1], &device).await?, [T::decimal(25, 2)]);
-    let retained = autograd::grad(&root.cube().await?.sum_all().await?, &[&root]).await?;
+    let retained = autograd::grad(&root.cube().await?.sum(.., false).await?, &[&root]).await?;
     assert!((numbers::<T>(&retained[0], &device).await?[0] - 0.75).abs() < tolerance);
     assert!(
         rollout(&parameters[..1], &data, &h, 1, &energy, &initial)

@@ -16,6 +16,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 use clumsy_transformer::chat::{
     ChatDate,
     ChatTokenizer,
@@ -631,8 +635,7 @@ async fn greedy_tokens(model: &Model, prompt: &[U24], count: usize) -> Result<Ve
     let mut logits = session.forward(prompt).await?;
     let mut tokens = Vec::new();
     for index in 0..count {
-        let token = logits
-            .extreme_index(1, true, true)?
+        let token = extreme_index(&logits, 1, Extremum::Max, true)?
             .to_device(&Device::Cpu)
             .await?
             .as_slice::<u32>()?[0];

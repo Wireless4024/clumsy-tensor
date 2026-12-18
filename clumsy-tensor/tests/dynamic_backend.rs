@@ -738,8 +738,8 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
     ));
     let before = counts();
     for refusal in [
-        moved.sum(1).await.unwrap_err(),
-        moved.max(1).await.unwrap_err(),
+        moved.sum(1, false).await.unwrap_err(),
+        moved.max(1, false).await.unwrap_err(),
         moved.argmin(1).await.unwrap_err(),
     ] {
         assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
@@ -749,8 +749,8 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
         before,
         "a refused reduction must not upload axes or allocate output"
     );
-    falls_back!("sum", |x, _rows, _weight| x.sum(1));
-    falls_back!("max", |x, _rows, _weight| x.max(1));
+    falls_back!("sum", |x, _rows, _weight| x.sum(1, false));
+    falls_back!("max", |x, _rows, _weight| x.max(1, false));
     falls_back!("argmax", |x, _rows, _weight| x.argmax(1));
     falls_back!("softmax", |x, _rows, _weight| x.softmax(-1));
     falls_back!("index_select", |x, rows, _weight| x.index_select(rows, 0));

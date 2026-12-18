@@ -44,7 +44,7 @@ async fn run() -> Result<()> {
         gradients.reset();
         {
             let difference = input.mul(weight.as_tensor()).await?.sub(&target).await?;
-            let loss = difference.mul(&difference).await?.sum_all().await?;
+            let loss = difference.mul(&difference).await?.sum(.., false).await?;
             loss.backward_into(None, &mut gradients).await?;
         } // Release this forward graph before changing the parameter.
         let gradient = gradients.get(weight.as_tensor())?.expect("tracked weight");
@@ -258,7 +258,7 @@ async fn pendulum_step(q: &Tensor, p: &Tensor, h: &Tensor, theta: &Tensor)
         async |q: &Tensor| {
             energy_gradient_graph(q, ConstantOutputs::Reject, async |x: &Tensor| {
                 x.ones_like().await?.sub(&x.cos().await?).await?
-                    .mul(theta).await?.sum_all().await
+                    .mul(theta).await?.sum(.., false).await
             }).await
         },
     ).await

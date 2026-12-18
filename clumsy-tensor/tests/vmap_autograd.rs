@@ -67,11 +67,11 @@ macro_rules! width {
                 )
                 .await?;
                 let gx = [integer(6) + integer(24) * d, integer(54) - integer(72) * d];
-                let gradients = autograd::grad_graph(&y.sum_all().await?, &[&x, &w, &b]).await?;
+                let gradients = autograd::grad_graph(&y.sum(.., false).await?, &[&x, &w, &b]).await?;
                 check(&gradients[0], &gx, &[2], device).await?;
                 check(&gradients[1], &[integer(57) - integer(84) * d], &[], device).await?;
                 check(&gradients[2], &[integer(30) - integer(24) * d], &[], device).await?;
-                let second = autograd::grad_graph(&gradients[0].sum_all().await?, &[&x]).await?;
+                let second = autograd::grad_graph(&gradients[0].sum(.., false).await?, &[&x]).await?;
                 check(
                     &second[0],
                     &[integer(24) + integer(48) * d, integer(72) - integer(48) * d],
@@ -79,7 +79,7 @@ macro_rules! width {
                     device,
                 )
                 .await?;
-                let third = autograd::grad(&second[0].sum_all().await?, &[&x]).await?;
+                let third = autograd::grad(&second[0].sum(.., false).await?, &[&x]).await?;
                 check(&third[0], &[integer(48); 2], &[2], device).await?;
 
                 // The actual incoming seed remains a dependency of a graph-producing VJP.
@@ -101,17 +101,17 @@ macro_rules! width {
                 let jvp = autograd::jvp_graph(&[&y], &[&x], &[&a], REJECT).await?;
                 check(&jvp[0], &[gx[0] * av[0], gx[1] * av[1]], &[2], device).await?;
                 check(
-                    &autograd::grad(&jvp[0].sum_all().await?, &[&a]).await?[0],
+                    &autograd::grad(&jvp[0].sum(.., false).await?, &[&a]).await?[0],
                     &gx,
                     &[2],
                     device,
                 )
                 .await?;
-                let hvp = autograd::hvp_graph(&y.sum_all().await?, &[&x], &[&a]).await?;
+                let hvp = autograd::hvp_graph(&y.sum(.., false).await?, &[&x], &[&a]).await?;
                 let hdiag = u.map(|u| integer(24) * u);
                 check(&hvp[0], &[hdiag[0] * av[0], hdiag[1] * av[1]], &[2], device).await?;
                 check(
-                    &autograd::grad(&hvp[0].sum_all().await?, &[&a]).await?[0],
+                    &autograd::grad(&hvp[0].sum(.., false).await?, &[&a]).await?[0],
                     &hdiag,
                     &[2],
                     device,
@@ -132,7 +132,7 @@ macro_rules! width {
                 check(&coefficients[2][0], &t2, &[2], device).await?;
                 check(&coefficients[3][0], &t3, &[2], device).await?;
                 check(
-                    &autograd::grad(&coefficients[3][0].sum_all().await?, &[&c]).await?[0],
+                    &autograd::grad(&coefficients[3][0].sum(.., false).await?, &[&c]).await?[0],
                     &gx,
                     &[2],
                     device,

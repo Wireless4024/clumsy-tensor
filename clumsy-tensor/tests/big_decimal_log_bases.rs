@@ -112,8 +112,8 @@ async fn mapped(device:&Device)->Result<()> {
         calls.set(calls.get()+1);Ok([x.log2().await?.add(&x.log10().await?).await?.mean_all().await?])
     }).await?;
     assert_eq!(calls.get(),1);assert!(output.layout().dims().eq([3]));
-    let gradient=autograd::grad_graph(&output.sum_all().await?,&[&x]).await?;
-    let second=autograd::grad(&gradient[0].sum_all().await?,&[&x]).await?;
+    let gradient=autograd::grad_graph(&output.sum(.., false).await?,&[&x]).await?;
+    let second=autograd::grad(&gradient[0].sum(.., false).await?,&[&x]).await?;
     for value in [&gradient[0],&second[0]] {
         assert!(value.device().same_device(&device.as_ref()));
         assert_eq!(value.dtype(),if $n==3 {DType::DECIMAL128}else{DType::DECIMAL512});

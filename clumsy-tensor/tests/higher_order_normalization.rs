@@ -309,7 +309,7 @@ async fn normalization_calculus(device: &Device, dtype: DType) -> Result<()> {
                 &bz,
                 rounded(dtype, eps),
             );
-            let loss = rule.apply(&x, &w, &b, eps).await?.mul(&g).await?.sum_all().await?;
+            let loss = rule.apply(&x, &w, &b, eps).await?.mul(&g).await?.sum(.., false).await?;
             let first = grad_graph(&loss, &inputs).await?;
             let h = hvp_graph(&loss, &inputs, &dirs).await?;
             for i in 0..inputs.len() {
@@ -403,7 +403,7 @@ async fn softmax_calculus(device: &Device, dtype: DType) -> Result<()> {
         let u = make(dtype, &udata, &[3], device).await?;
         let y = x.softmax(-1).await?;
         let first = y.backward_graph_with(&g).await?.get(&x)?.unwrap().clone();
-        let h = hvp_graph(&y.mul(&g).await?.sum_all().await?, &[&x], &[&v]).await?;
+        let h = hvp_graph(&y.mul(&g).await?.sum(.., false).await?, &[&x], &[&v]).await?;
         let (q, hv, jv, third) = softmax_reference(&data, &gdata, &vdata);
         close(&values(&first).await?, &q, tol);
         close(&values(&h[0]).await?, &hv, tol);
@@ -418,7 +418,7 @@ async fn softmax_calculus(device: &Device, dtype: DType) -> Result<()> {
             &hu,
             tol,
         );
-        let third_gradient = grad(&h[0].mul(&v).await?.sum_all().await?, &[&x]).await?;
+        let third_gradient = grad(&h[0].mul(&v).await?.sum(.., false).await?, &[&x]).await?;
         close(&[dot(&values(&third_gradient[0]).await?, &vdata)], &[third], tol * 2.);
         close(
             &[values(&first).await?.iter().sum(), values(&h[0]).await?.iter().sum()],
@@ -469,7 +469,7 @@ async fn softmax_taylor(device: &Device, dtype: DType) -> Result<()> {
         close(&values(&plain[k][0]).await?, &expected[k], tolerance(dtype));
         assert!(!plain[k][0].requires_grad());
     }
-    let selected = retained[2][0].mul(&v.detach()).await?.sum_all().await?;
+    let selected = retained[2][0].mul(&v.detach()).await?.sum(.., false).await?;
     let history = grad(&selected, &[&x, &zero]).await?;
     close(&values(&history[0]).await?, &[-1. / 16., 1. / 16.], tolerance(dtype));
     close(&values(&history[1]).await?, &[0.25, -0.25], tolerance(dtype));
@@ -484,11 +484,17 @@ async fn zero_variance_third(device: &Device, dtype: DType) -> Result<()> {
     for rule in [Rule::Layer, Rule::Rms] {
         let data = if matches!(rule, Rule::Layer) { [2.; 3] } else { [0.; 3] };
         let x = make(dtype, &data, &[3], device).await?.with_grad()?;
-        let loss = rule.apply(&x, &w, &b, 0.25).await?.mul(&g).await?.sum_all().await?;
+        let loss = rule
+            .apply(&x, &w, &b, 0.25)
+            .await?
+            .mul(&g)
+            .await?
+            .sum(.., false)
+            .await?;
         let first = grad_graph(&loss, &[&x]).await?;
         let h = hvp_graph(&loss, &[&x], &[&v]).await?;
         assert!(h[0].requires_grad(), "a value-zero Hessian still has history");
-        let third = grad(&h[0].mul(&v).await?.sum_all().await?, &[&x]).await?;
+        let third = grad(&h[0].mul(&v).await?.sum(.., false).await?, &[&x]).await?;
         close(
             &[
                 dot(&values(&first[0]).await?, &[1., -2., 1.]),
@@ -511,7 +517,7 @@ async fn shapes_and_isolation(device: &Device, dtype: DType) -> Result<()> {
             let w = make(dtype, &vec![1.; cols], &[cols], device).await?.with_grad()?;
             let b = make(dtype, &vec![0.; cols], &[cols], device).await?.with_grad()?;
             let inputs = rule.inputs(&x, &w, &b);
-            let first = grad_graph(&rule.apply(&x, &w, &b, 0.25).await?.sum_all().await?, &inputs).await?;
+            let first = grad_graph(&rule.apply(&x, &w, &b, 0.25).await?.sum(.., false).await?, &inputs).await?;
             for (value, input) in first.iter().zip(&inputs) {
                 assert_eq!(
                     value.layout().dims().collect::<Vec<_>>(),
@@ -605,7 +611,13 @@ async fn views_and_broadcast(device: &Device, dtype: DType) -> Result<()> {
     for rule in [Rule::Layer, Rule::Rms] {
         let inputs = rule.inputs(&root, &weight, &bias);
         let dirs = rule.inputs(&root_v, &wv, &bv);
-        let loss = rule.apply(&x, &w, &b, 0.03).await?.mul(&seed).await?.sum_all().await?;
+        let loss = rule
+            .apply(&x, &w, &b, 0.03)
+            .await?
+            .mul(&seed)
+            .await?
+            .sum(.., false)
+            .await?;
         let first = grad_graph(&loss, &inputs).await?;
         let h = hvp_graph(&loss, &inputs, &dirs).await?;
         let oracle = norm_reference(

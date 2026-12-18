@@ -130,10 +130,15 @@ async fn case(
         gradient_records.push(decimal_record(tensor).await?);
     }
     let later = grad(&gradients[2], &[&raw_amplitude, &raw_viscosity]).await?;
-    let probe = jet.dxx.sum_all().await?.add(&jet.dyy.sum_all().await?).await?;
+    let probe = jet
+        .dxx
+        .sum(.., false)
+        .await?
+        .add(&jet.dyy.sum(.., false).await?)
+        .await?;
     let probe_gradients = grad_graph(&probe, &[&raw_coordinates, &raw_amplitude]).await?;
     let mixed = grad_graph(&probe_gradients[1], &[&raw_coordinates]).await?.remove(0);
-    let third = grad(&mixed.sum_all().await?, &[&raw_amplitude]).await?.remove(0);
+    let third = grad(&mixed.sum(.., false).await?, &[&raw_amplitude]).await?.remove(0);
     let expected = &case["expected"];
     for (name, tensor) in [
         ("normalized", &normalized),

@@ -2,6 +2,11 @@ use clumsy_tensor::operation::normalization::{
     layer_norm,
     rms_norm,
 };
+use clumsy_tensor::operation::reduction::{
+    self,
+    Extremum,
+    extreme_index,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -55,18 +60,17 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
                 (vec![], vec![21.]),
                 (vec![1, 1], vec![21.]),
             ] {
-                let output = input.sum_to_shape(&shape).await?;
+                let output = reduction::sum_to_shape(&input, &shape).await?;
                 assert!(output.device().same_device(&input.device()));
                 assert_eq!(
                     output.detach().to_device(&Device::Cpu).await?.as_slice::<$ty>()?,
                     expected
                 );
             }
-            assert!(input.sum_to_shape(&[2, 3]).await?.shares_storage(&input));
+            assert!(reduction::sum_to_shape(&input, &[2, 3]).await?.shares_storage(&input));
             let singleton = input.view(DynLayout::strided(&[1, 2, 1, 3, 1], &[99, 3, 99, 1, 99])?, 0)?;
             assert_eq!(
-                singleton
-                    .sum_to_shape(&[1, 2, 1, 1, 1])
+                reduction::sum_to_shape(&singleton, &[1, 2, 1, 1, 1])
                     .await?
                     .detach()
                     .to_device(&Device::Cpu)
@@ -87,7 +91,7 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
             let scalar = Tensor::from_slice_on(&[7 as $ty], &[1, 1, 1], device).await?;
             assert_eq!(
                 scalar
-                    .sum_all()
+                    .sum(.., false)
                     .await?
                     .detach()
                     .to_device(&Device::Cpu)
@@ -96,9 +100,7 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
                 [7.]
             );
             for (shape, target) in [(&[0, 3][..], &[1usize, 3][..]), (&[0, 3], &[]), (&[2, 0, 3], &[0, 3])] {
-                let output = Tensor::from_slice_on::<$ty>(&[], shape, device)
-                    .await?
-                    .sum_to_shape(target)
+                let output = reduction::sum_to_shape(&Tensor::from_slice_on::<$ty>(&[], shape, device).await?, target)
                     .await?
                     .detach()
                     .to_device(&Device::Cpu)
@@ -109,8 +111,7 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
                 .await?
                 .view(DynLayout::strided(&[2, 3], &[0, 1])?, 0)?;
             assert_eq!(
-                broadcast
-                    .sum_to_shape(&[3])
+                reduction::sum_to_shape(&broadcast, &[3])
                     .await?
                     .detach()
                     .to_device(&Device::Cpu)
@@ -120,7 +121,7 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
             );
             let wide = Tensor::from_slice_on(&[1 as $ty; 128], &[2; 7], device).await?;
             assert_eq!(
-                wide.sum_to_shape(&[1, 2, 1, 2, 1, 2, 1])
+                reduction::sum_to_shape(&wide, &[1, 2, 1, 2, 1, 2, 1])
                     .await?
                     .detach()
                     .to_device(&Device::Cpu)
@@ -130,10 +131,8 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
             );
             let data: Vec<$ty> = (1..=514).map(|i| i as $ty).collect();
             let expected: Vec<$ty> = (0..257).map(|i| (2 * i + 259) as $ty).collect();
-            let output = Tensor::from_slice_on(&data, &[2, 257], device)
-                .await?
-                .sum_to_shape(&[257])
-                .await?;
+            let output =
+                reduction::sum_to_shape(&Tensor::from_slice_on(&data, &[2, 257], device).await?, &[257]).await?;
             assert_eq!(
                 output.detach().to_device(&Device::Cpu).await?.as_slice::<$ty>()?,
                 expected
@@ -143,7 +142,7 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
             let input = Tensor::from_slice_on(&[91 as $ty, 2., -3., 5., 7., 93.], &[6], device).await?;
             let view = input.view(DynLayout::strided(&[2, 2], &[1, 2])?, 1)?;
             assert_eq!(
-                view.sum_all()
+                view.sum(.., false)
                     .await?
                     .detach()
                     .to_device(&Device::Cpu)
@@ -162,7 +161,7 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
                         .view(DynLayout::strided(&[len], &[stride])?, 1)?;
                     assert_eq!(
                         input
-                            .sum_all()
+                            .sum(.., false)
                             .await?
                             .detach()
                             .to_device(&Device::Cpu)
@@ -175,7 +174,7 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
             let broadcast = scalar.view(DynLayout::strided(&[8193], &[0])?, 0)?;
             assert_eq!(
                 broadcast
-                    .sum_all()
+                    .sum(.., false)
                     .await?
                     .detach()
                     .to_device(&Device::Cpu)
@@ -186,7 +185,7 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
             let input = Tensor::from_slice_on(&[<$ty>::INFINITY, 0., -<$ty>::INFINITY, 1.], &[2, 2], device).await?;
             assert!(
                 input
-                    .sum_all()
+                    .sum(.., false)
                     .await?
                     .detach()
                     .to_device(&Device::Cpu)
@@ -194,7 +193,11 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
                     .as_slice::<$ty>()?[0]
                     .is_nan()
             );
-            let output = input.sum_to_shape(&[2]).await?.detach().to_device(&Device::Cpu).await?;
+            let output = reduction::sum_to_shape(&input, &[2])
+                .await?
+                .detach()
+                .to_device(&Device::Cpu)
+                .await?;
             assert!(output.as_slice::<$ty>()?[0].is_nan());
             assert_eq!(output.as_slice::<$ty>()?[1], 1.);
         }};
@@ -228,12 +231,18 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
                 }
             };
             let input = Tensor::from_slice_on(&[3 as $ty, 1., 2., 6., 5., 4.], &[2, 3], device).await?;
-            assert_eq!(values(input.max_to_shape(&[3]).await?).await?, [6., 5., 4.]);
-            assert_eq!(values(input.min_to_shape(&[3]).await?).await?, [3., 1., 2.]);
-            assert_eq!(values(input.max_to_shape(&[2, 1]).await?).await?, [3., 6.]);
-            assert_eq!(values(input.min_to_shape(&[2, 1]).await?).await?, [1., 4.]);
-            assert_eq!(values(input.max_all().await?).await?, [6.]);
-            assert_eq!(values(input.min_all().await?).await?, [1.]);
+            assert_eq!(
+                values(reduction::max_to_shape(&input, &[3]).await?).await?,
+                [6., 5., 4.]
+            );
+            assert_eq!(
+                values(reduction::min_to_shape(&input, &[3]).await?).await?,
+                [3., 1., 2.]
+            );
+            assert_eq!(values(reduction::max_to_shape(&input, &[2, 1]).await?).await?, [3., 6.]);
+            assert_eq!(values(reduction::min_to_shape(&input, &[2, 1]).await?).await?, [1., 4.]);
+            assert_eq!(values(input.max(.., false).await?).await?, [6.]);
+            assert_eq!(values(input.min(.., false).await?).await?, [1.]);
             let argmax = input.argmax(1).await?;
             assert!(argmax.layout().dims().eq([2, 1]));
             assert_eq!(argmax.dtype(), DType::U32);
@@ -243,11 +252,12 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
             assert_eq!(indices(input.argmin(0).await?).await?, [0, 0, 0]);
             // Explicit strict mode takes the first tie/NaN in logical order.
             assert_eq!(
-                indices(
-                    Tensor::from_slice_on(&[2 as $ty, 7., 7., 1.], &[4], device)
-                        .await?
-                        .extreme_index(0, true, true)?
-                )
+                indices(extreme_index(
+                    &Tensor::from_slice_on(&[2 as $ty, 7., 7., 1.], &[4], device).await?,
+                    0,
+                    Extremum::Max,
+                    true
+                )?)
                 .await?,
                 [1]
             );
@@ -265,15 +275,15 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
                         .await?
                         .view(DynLayout::strided(&[3], &[2])?, 1)?;
                 for source in [dense, strided] {
-                    assert_eq!(indices(source.extreme_index(0, false, true)?).await?, [min]);
-                    assert_eq!(indices(source.extreme_index(0, true, true)?).await?, [max]);
+                    assert_eq!(indices(extreme_index(&source, 0, Extremum::Min, true)?).await?, [min]);
+                    assert_eq!(indices(extreme_index(&source, 0, Extremum::Max, true)?).await?, [max]);
                 }
             }
             assert!(
                 values(
                     Tensor::from_slice_on(&[<$ty>::NAN, 1., 2.], &[3], device)
                         .await?
-                        .max_all()
+                        .max(.., false)
                         .await?
                 )
                 .await?[0]
@@ -283,33 +293,39 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
                 values(
                     Tensor::from_slice_on(&[<$ty>::NAN; 2], &[2], device)
                         .await?
-                        .min_all()
+                        .min(.., false)
                         .await?
                 )
                 .await?[0]
                     .is_nan()
             );
             let zeros = Tensor::from_slice_on(&[0 as $ty, -0., 0.], &[3], device).await?;
-            assert_eq!(values(zeros.min_all().await?).await?, [0.]);
-            assert_eq!(values(zeros.max_all().await?).await?, [0.]);
-            assert_eq!(indices(zeros.extreme_index(0, false, true)?).await?, [0]);
-            assert_eq!(indices(zeros.extreme_index(0, true, true)?).await?, [0]);
+            assert_eq!(values(zeros.min(.., false).await?).await?, [0.]);
+            assert_eq!(values(zeros.max(.., false).await?).await?, [0.]);
+            assert_eq!(indices(extreme_index(&zeros, 0, Extremum::Min, true)?).await?, [0]);
+            assert_eq!(indices(extreme_index(&zeros, 0, Extremum::Max, true)?).await?, [0]);
             let empty = Tensor::from_slice_on::<$ty>(&[], &[0, 3], device).await?;
             assert_eq!(
-                values(empty.max_to_shape(&[1, 3]).await?).await?,
+                values(reduction::max_to_shape(&empty, &[1, 3]).await?).await?,
                 [<$ty>::NEG_INFINITY; 3]
             );
-            assert_eq!(values(empty.min_to_shape(&[1, 3]).await?).await?, [<$ty>::INFINITY; 3]);
+            assert_eq!(
+                values(reduction::min_to_shape(&empty, &[1, 3]).await?).await?,
+                [<$ty>::INFINITY; 3]
+            );
             assert_eq!(indices(empty.argmax(0).await?).await?, [0; 3]);
             assert_eq!(
-                values(input.permute(&[1, 0])?.max_to_shape(&[2]).await?).await?,
+                values(reduction::max_to_shape(&input.permute(&[1, 0])?, &[2]).await?).await?,
                 [3., 6.]
             );
             let input = Tensor::from_slice_on(&[1 as $ty, 2., 3., 4., 5., 6.], &[2, 3], device).await?;
-            assert_eq!(values(input.mean_to_shape(&[3]).await?).await?, [2.5, 3.5, 4.5]);
-            assert_eq!(values(input.mean_all().await?).await?, [3.5]);
+            assert_eq!(
+                values(reduction::mean_to_shape(&input, &[3]).await?).await?,
+                [2.5, 3.5, 4.5]
+            );
+            assert_eq!(values(input.mean(.., false).await?).await?, [3.5]);
             assert!(
-                values(empty.mean_to_shape(&[1, 3]).await?)
+                values(reduction::mean_to_shape(&empty, &[1, 3]).await?)
                     .await?
                     .iter()
                     .all(|value| value.is_nan())
@@ -380,8 +396,7 @@ async fn cpu_reductions_preserve_layout_order_empty_sums_and_dtype() -> Result<(
     let input = Tensor::from_slice(&[1f32; 6], &[2, 3])?;
     for shape in [&[2usize][..], &[1, 2, 3]] {
         assert_eq!(
-            input
-                .sum_to_shape(shape)
+            reduction::sum_to_shape(&input, shape)
                 .await
                 .unwrap_err()
                 .downcast_ref::<TensorError>(),
@@ -390,7 +405,7 @@ async fn cpu_reductions_preserve_layout_order_empty_sums_and_dtype() -> Result<(
     }
     assert!(matches!(
         Tensor::from_slice(&[1u32], &[1])?
-            .sum_all()
+            .sum(.., false)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
@@ -401,7 +416,7 @@ async fn cpu_reductions_preserve_layout_order_empty_sums_and_dtype() -> Result<(
     ));
     assert!(matches!(
         Tensor::from_slice(&[1u32], &[1])?
-            .max_all()
+            .max(.., false)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
@@ -474,8 +489,11 @@ async fn cpu_extrema_multi_partition_tensor_and_prepared_replay() -> Result<()> 
     values[712345] = -7.;
     values[1048578] = -7.;
     let source = Tensor::from_slice(&values, &[values.len()])?;
-    assert_eq!(source.min_all().await?.as_slice::<f32>()?, [-7.]);
-    assert_eq!(source.extreme_index(0, false, true)?.as_slice::<u32>()?, [712345]);
+    assert_eq!(source.min(.., false).await?.as_slice::<f32>()?, [-7.]);
+    assert_eq!(
+        extreme_index(&source, 0, Extremum::Min, true)?.as_slice::<u32>()?,
+        [712345]
+    );
     let recipe = PreparedReduce::new(source.layout(), &[])?;
     let plan = recipe.extreme_plan::<f32>(None, false)?;
     assert!(plan.scratch_bytes() > 0);
@@ -513,12 +531,12 @@ async fn cpu_extrema_multi_partition_tensor_and_prepared_replay() -> Result<()> 
 #[clumsy_compute_macros::test]
 async fn cpu_mean_rows_and_extreme_values_have_gradients() -> Result<()> {
     let input = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[2, 3])?.with_grad()?;
-    let gradients = input.mean_all().await?.backward().await?;
+    let gradients = input.mean(.., false).await?.backward().await?;
     assert_eq!(gradients.get(&input).unwrap().unwrap().as_slice::<f32>()?, [1. / 6.; 6]);
     let weight = Tensor::from_slice(&[1f32; 3], &[3])?;
     assert_eq!(
         input
-            .max_all()
+            .max(.., false)
             .await?
             .backward()
             .await?
@@ -555,7 +573,8 @@ async fn extreme_modes(device: &Device) -> Result<()> {
     macro_rules! check {
         ($ty:ty) => {{
             for (len, stride) in [(2048, 1), (131073, 2)] {
-                for maximum in [false, true] {
+                for which in [Extremum::Min, Extremum::Max] {
+                    let maximum = which == Extremum::Max;
                     let winner = if maximum { 9 as $ty } else { -9 as $ty };
                     let mut values = vec![0 as $ty; len * stride + 1];
                     values[1 + stride] = winner;
@@ -564,8 +583,7 @@ async fn extreme_modes(device: &Device) -> Result<()> {
                         .await?
                         .view(DynLayout::strided(&[len], &[stride])?, 1)?;
                     for strict in [false, true] {
-                        let actual = source
-                            .extreme_index(0, maximum, strict)?
+                        let actual = extreme_index(&source, 0, which, strict)?
                             .to_device(&Device::Cpu)
                             .await?;
                         let index = actual.as_slice::<u32>()?[0] as usize;
@@ -582,8 +600,7 @@ async fn extreme_modes(device: &Device) -> Result<()> {
                     };
                     assert_eq!(
                         default.to_device(&Device::Cpu).await?.as_slice::<u32>()?,
-                        source
-                            .extreme_index(0, maximum, clumsy_compute::math::STRICT_MATH)?
+                        extreme_index(&source, 0, which, clumsy_compute::math::STRICT_MATH)?
                             .to_device(&Device::Cpu)
                             .await?
                             .as_slice::<u32>()?
@@ -593,16 +610,14 @@ async fn extreme_modes(device: &Device) -> Result<()> {
                         .await?
                         .view(DynLayout::strided(&[len], &[stride])?, 1)?;
                     assert_eq!(
-                        source
-                            .extreme_index(0, maximum, true)?
+                        extreme_index(&source, 0, which, true)?
                             .to_device(&Device::Cpu)
                             .await?
                             .as_slice::<u32>()?,
                         [17]
                     );
                     assert!(
-                        (source
-                            .extreme_index(0, maximum, false)?
+                        (extreme_index(&source, 0, which, false)?
                             .to_device(&Device::Cpu)
                             .await?
                             .as_slice::<u32>()?[0] as usize)
@@ -617,8 +632,8 @@ async fn extreme_modes(device: &Device) -> Result<()> {
                 [0 as $ty, -0., 0.],
             ] {
                 let source = Tensor::from_slice_on(&values, &[3], device).await?;
-                for maximum in [false, true] {
-                    let actual = source.extreme_index(0, maximum, false)?.to_device(&Device::Cpu).await?;
+                for which in [Extremum::Min, Extremum::Max] {
+                    let actual = extreme_index(&source, 0, which, false)?.to_device(&Device::Cpu).await?;
                     assert!(actual.as_slice::<u32>()?[0] < 3);
                 }
             }
@@ -627,11 +642,12 @@ async fn extreme_modes(device: &Device) -> Result<()> {
     check!(f32);
     check!(f64);
     for strict in [false, true] {
-        for maximum in [false, true] {
+        for which in [Extremum::Min, Extremum::Max] {
+            let maximum = which == Extremum::Max;
             let source = Tensor::from_slice_on(&[1f32, 7., 7., f32::NAN], &[4], device).await?;
             let captured = clumsy_tensor::capture::with_capture(async {
                 clumsy_tensor::capture::input("source", &source)?;
-                source.extreme_index(0, maximum, strict)
+                extreme_index(&source, 0, which, strict)
             })
             .await?;
             assert_eq!(
@@ -681,7 +697,7 @@ async fn gradients(device: &Device) -> Result<()> {
         .await?
         .apply(UMul(2f32))
         .await?
-        .sum_all()
+        .sum(.., false)
         .await?;
     let graph = loss.backward_graph().await?;
     assert_eq!(
@@ -703,7 +719,7 @@ async fn gradients(device: &Device) -> Result<()> {
     loss.backward_into(None, &mut store).await?;
     assert!(held.shares_storage(store.get(&input).unwrap().unwrap()));
     assert_eq!(held.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?, [2.; 6]);
-    let repeated = input.mul(&input).await?.sum_all().await?.backward().await?;
+    let repeated = input.mul(&input).await?.sum(.., false).await?.backward().await?;
     assert_eq!(
         repeated
             .get(&input)
@@ -737,7 +753,7 @@ async fn gradients(device: &Device) -> Result<()> {
     let empty = Tensor::from_slice_on::<f32>(&[], &[0, 3], device).await?.with_grad()?;
     assert_eq!(
         empty
-            .sum_all()
+            .sum(.., false)
             .await?
             .backward()
             .await?
@@ -751,7 +767,7 @@ async fn gradients(device: &Device) -> Result<()> {
         .await?
         .with_grad()?;
     let gradient = large
-        .sum_all()
+        .sum(.., false)
         .await?
         .backward()
         .await?
@@ -830,7 +846,7 @@ async fn full_sum_replay(device: &Device) -> Result<()> {
     {
         let captured = clumsy_tensor::capture::with_capture(async {
             clumsy_tensor::capture::input("source", &source)?;
-            source.sum_all().await
+            source.sum(.., false).await
         })
         .await?;
         assert_eq!(
@@ -901,8 +917,7 @@ async fn column_sum_replay(device: &Device) -> Result<()> {
                     })
                     .collect();
                 assert_eq!(
-                    source
-                        .sum_to_shape(&target)
+                    reduction::sum_to_shape(&source, &target)
                         .await?
                         .to_device(&Device::Cpu)
                         .await?
@@ -977,7 +992,7 @@ async fn column_sum_replay(device: &Device) -> Result<()> {
                 {
                     let captured = clumsy_tensor::capture::with_capture(async {
                         clumsy_tensor::capture::input("source", &source)?;
-                        source.sum_to_shape(&target).await
+                        reduction::sum_to_shape(&source, &target).await
                     })
                     .await?;
                     assert_eq!(
@@ -1002,8 +1017,7 @@ async fn column_sum_replay(device: &Device) -> Result<()> {
                             .sum()
                     })
                     .collect();
-                let actual = source
-                    .sum_to_shape(&[1, batches, 1, columns])
+                let actual = reduction::sum_to_shape(&source, &[1, batches, 1, columns])
                     .await?
                     .to_device(&Device::Cpu)
                     .await?;
@@ -1051,7 +1065,8 @@ async fn cuda_extrema_replay() -> Result<()> {
                     .view(DynLayout::strided(&[rows, columns], &strides)?, 1)?;
                 for (axis, target) in [(None, vec![]), (Some(0), vec![1, columns]), (Some(1), vec![rows, 1])] {
                     let count = target.iter().product();
-                    for maximum in [false, true] {
+                    for which in [Extremum::Min, Extremum::Max] {
+                        let maximum = which == Extremum::Max;
                         let mut expected = vec![0 as $ty; count];
                         let mut expected_indices = vec![u32::MAX; count];
                         // Enumerate logical coordinates independently of the plan's coalescing and traversal.
@@ -1074,16 +1089,16 @@ async fn cuda_extrema_replay() -> Result<()> {
                             }
                         }
                         let actual = if maximum {
-                            source.max_to_shape(&target).await?
+                            reduction::max_to_shape(&source, &target).await?
                         } else {
-                            source.min_to_shape(&target).await?
+                            reduction::min_to_shape(&source, &target).await?
                         };
                         let actual = actual.to_device(&Device::Cpu).await?;
                         for (a, b) in actual.as_slice::<$ty>()?.iter().zip(&expected) {
                             assert!(a == b || (a.is_nan() && b.is_nan()));
                         }
                         if let Some(axis) = axis {
-                            let actual = source.extreme_index(axis, maximum, true)?;
+                            let actual = extreme_index(&source, axis, which, true)?;
                             assert_eq!(
                                 actual.to_device(&Device::Cpu).await?.as_slice::<u32>()?,
                                 expected_indices

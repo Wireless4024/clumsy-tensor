@@ -78,7 +78,7 @@ async fn exercise(base: &Tensor) -> Result<()> {
     );
     let input = Tensor::from_slice(&[1f32; 32], &[1, 32])?;
     let initial = layer.forward_single_t(&input, true).await?;
-    let gradients = initial.sum_all().await?.backward().await?;
+    let gradients = initial.sum(.., false).await?.backward().await?;
     let mut opt = AdamW::new(
         state.parameters(),
         AdamWConfig {

@@ -10,6 +10,7 @@ use clumsy_tensor::autograd::{
     taylor_graph_with,
     taylor_with,
 };
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
     Device,
@@ -93,10 +94,10 @@ async fn composed_arithmetic_shapes_and_retained_gradients() -> Result<()> {
                     compare(&rows[k][i], &oracle[k][i]).await?;
                 }
                 if graph {
-                    for (actual, expected) in grad(&rows[k][0].sum_all().await?, &[&x, &y, &x1, &x2, &y1, &y2])
+                    for (actual, expected) in grad(&rows[k][0].sum(.., false).await?, &[&x, &y, &x1, &x2, &y1, &y2])
                         .await?
                         .iter()
-                        .zip(grad(&oracle[k][0].sum_all().await?, &[&x, &y, &x1, &x2, &y1, &y2]).await?)
+                        .zip(grad(&oracle[k][0].sum(.., false).await?, &[&x, &y, &x1, &x2, &y1, &y2]).await?)
                     {
                         compare(actual, &expected).await?;
                     }
@@ -138,10 +139,10 @@ async fn smooth_unary_exp_tanh_sin_cos_and_aliases() -> Result<()> {
             for j in 0..2 {
                 compare(&actual[k][j], &expected[k][j]).await?;
             }
-            for (v, w) in grad(&actual[k][0].sum_all().await?, &[&x, &a])
+            for (v, w) in grad(&actual[k][0].sum(.., false).await?, &[&x, &a])
                 .await?
                 .iter()
-                .zip(grad(&expected[k][0].sum_all().await?, &[&x, &a]).await?)
+                .zip(grad(&expected[k][0].sum(.., false).await?, &[&x, &a]).await?)
             {
                 compare(v, &w).await?;
             }
@@ -239,7 +240,7 @@ async fn callback_form_rows_and_direction_seeds() -> Result<()> {
         compare(&rows[k][0], rows.coefficient(k, 0)?).await?;
     }
     // The primal kept its history: d/dw sum(c_1) = d/dw sum(exp(w^2) d) = 2 w exp(w^2) d.
-    let gradient = grad(&rows.coefficient(1, 0)?.sum_all().await?, &[&w]).await?;
+    let gradient = grad(&rows.coefficient(1, 0)?.sum(.., false).await?, &[&w]).await?;
     compare(
         &gradient[0],
         &make(
@@ -275,7 +276,7 @@ async fn nonleaf_inputs_are_independent_variables() -> Result<()> {
         compare(&rows[k][0], &reference[k][0]).await?;
     }
     // The expansion point keeps its history: d/dw sum(c_1) = exp(x) * dir with x = w.
-    let gradient = grad(&rows[1][0].sum_all().await?, &[&w]).await?;
+    let gradient = grad(&rows[1][0].sum(.., false).await?, &[&w]).await?;
     compare(&gradient[0], &x.exp().await?.mul(&dir).await?).await?;
     assert!(
         taylor(&[&y], &[&w], &[&[&dir]], REJECT).await.is_err(),
@@ -323,7 +324,7 @@ async fn typed_fma_cat_slice_gather_and_multioutput_dag() -> Result<()> {
             let b = y.narrow(0, 0, 2)?.gather_rows(&[0, 1, 0]).await?;
             let c = Tensor::cat(&[&a, &b], 0).await?;
             let f = operation::invoke(Fma(Policy::Full), &[c.clone(), c.clone(), c.clone()]).await?;
-            let q = f.narrow(0, 1, 3)?.sum_to_shape(&[1, 2]).await?;
+            let q = reduction::sum_to_shape(&f.narrow(0, 1, 3)?, &[1, 2]).await?;
             Ok(vec![q.clone(), q.add(&q).await?])
         };
         let primal = output(&x, &y).await?;
@@ -339,10 +340,10 @@ async fn typed_fma_cat_slice_gather_and_multioutput_dag() -> Result<()> {
         for k in 0..4 {
             for i in 0..2 {
                 compare(&actual[k][i], &expected[k][i]).await?;
-                for (g, h) in grad(&actual[k][i].sum_all().await?, &[&x, &y, &u, &v])
+                for (g, h) in grad(&actual[k][i].sum(.., false).await?, &[&x, &y, &u, &v])
                     .await?
                     .iter()
-                    .zip(grad(&expected[k][i].sum_all().await?, &[&x, &y, &u, &v]).await?)
+                    .zip(grad(&expected[k][i].sum(.., false).await?, &[&x, &y, &u, &v]).await?)
                 {
                     compare(g, &h).await?;
                 }
@@ -394,7 +395,7 @@ async fn measured_composed_neural_graph_against_jet_graph() -> Result<()> {
             .await?
             .matmul(&w, None)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await
     };
     let y = compute(&x).await?;
@@ -451,10 +452,10 @@ async fn analytic_log_recip_sqrt_and_numeric_zero() -> Result<()> {
         let oracle = jet_graph(&[&x], &[&[&u, &v]], REJECT, async |a| Ok(vec![output(&a[0]).await?])).await?;
         for (row, refrow) in fast.iter().zip(oracle) {
             compare(&row[0], &refrow[0]).await?;
-            for (g, h) in grad(&row[0].sum_all().await?, &[&x, &u])
+            for (g, h) in grad(&row[0].sum(.., false).await?, &[&x, &u])
                 .await?
                 .iter()
-                .zip(grad(&refrow[0].sum_all().await?, &[&x, &u]).await?)
+                .zip(grad(&refrow[0].sum(.., false).await?, &[&x, &u]).await?)
             {
                 compare(g, &h).await?;
             }

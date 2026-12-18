@@ -48,11 +48,13 @@ impl SingleRule<1> for Extreme {
             return Ok(None);
         };
         let (selected, _, count) = extreme_parts(input, output).await?;
-        let sum = selected
-            .where_cond(value, &crate::data::scalar_like(value, 0.).await?)
-            .await?
-            .sum_to_shape(&output.layout().dims().collect::<Vec<_>>())
-            .await?;
+        let sum = crate::reduce::sum_to_shape(
+            &selected
+                .where_cond(value, &crate::data::scalar_like(value, 0.).await?)
+                .await?,
+            &output.layout().dims().collect::<Vec<_>>(),
+        )
+        .await?;
         Ok(Some(sum.div_custom(&count, clumsy_compute::ops::Policy::Full).await?))
     }
     async fn backward(
@@ -123,7 +125,7 @@ async fn extreme_rows(input: &Tensor, saved: &Tensor, grad: &Tensor) -> Result<O
         )?;
         // SAFETY: the entry initializes every fresh dense logical mask element.
         let mask = Tensor::from_storage(unsafe { Storage::initialized(DType::F32, allocation) }, layout, 0)?;
-        let count = mask.sum_to_shape(&[rows, 1]).await?;
+        let count = crate::reduce::sum_to_shape(&mask, &[rows, 1]).await?;
         // Keep the temporaries local: releasing them before the sink copies the
         // result lets that copy reuse storage without an extra live mask plane.
         Ok(Some(
@@ -144,7 +146,7 @@ async fn extreme_parts(input: &Tensor, output: &Tensor) -> Result<(Tensor, Tenso
     let selected = input.eq(output).await?;
     let shape: Vec<_> = output.layout().dims().collect();
     let mask = selected.to_dtype(input.dtype()).await?;
-    let count = mask.sum_to_shape(&shape).await?;
+    let count = crate::reduce::sum_to_shape(&mask, &shape).await?;
     // Empty reductions are an extension with zero derivatives; nonempty NaN
     // buckets retain the reference's zero count and nonfinite arithmetic.
     let count = if input.numel() == 0 {

@@ -1,6 +1,7 @@
 //! A custom MLP boundary and first-order VJP, built only from public Tensor APIs.
 //! No fused kernel, alternate graph walker or optimizer. Checkpointing reuses this VJP.
 use anyhow::ensure;
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::operation::{
     BackwardContext,
     Contribution,
@@ -169,7 +170,7 @@ impl Vjp<5, 1> for MlpBackward {
             return Ok(result);
         };
         if needed[4] {
-            result[4] = Contribution::Value(g.sum_to_shape(&[g.layout().dim(1)]).await?);
+            result[4] = Contribution::Value(reduction::sum_to_shape(g, &[g.layout().dim(1)]).await?);
         }
         if needed[3] {
             result[3] = Contribution::Value(g.permute([1, 0])?.matmul(&cx.value(&self.h)?, None).await?);
@@ -193,7 +194,7 @@ impl Vjp<5, 1> for MlpBackward {
                 result[1] = Contribution::Value(dz.permute([1, 0])?.matmul(&cx.value(&self.x)?, None).await?);
             }
             if needed[2] {
-                result[2] = Contribution::Value(dz.sum_to_shape(&[dz.layout().dim(1)]).await?);
+                result[2] = Contribution::Value(reduction::sum_to_shape(&dz, &[dz.layout().dim(1)]).await?);
             }
         }
         // First order only: z/h are opaque auxiliaries, not a derivative graph.

@@ -113,7 +113,7 @@ async fn dense_offset(values: &[f32], shape: &[usize], narrow: bool, origin: usi
 async fn softmax_reference(p: &Tensor, g: &Tensor) -> Result<Tensor> {
     let p = p.detach().to_dtype(g.dtype()).await?;
     let terms = p.mul(g).await?.to_dtype(DType::F32).await?;
-    let dot = terms.sum_keepdim(clumsy_tensor::D::Minus1).await?;
+    let dot = terms.sum(clumsy_tensor::D::Minus1, true).await?;
     terms
         .sub(&p.to_dtype(DType::F32).await?.mul(&dot).await?)
         .await?

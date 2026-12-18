@@ -408,7 +408,7 @@ impl Tower {
             .await?
             .mul(&coefficients)
             .await?
-            .sum(1)
+            .sum(1, false)
             .await?
             .to_dtype(DType::BF16)
             .await?;

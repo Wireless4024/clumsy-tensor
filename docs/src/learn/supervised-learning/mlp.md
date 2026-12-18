@@ -163,7 +163,7 @@ The training objective averages squared prediction errors into one scalar:
 
 ```rust,ignore
 let prediction = model.forward_single_t(input, true).await?.remove(0);
-prediction.sub(target).await?.sqr().await?.mean_all().await
+prediction.sub(target).await?.sqr().await?.mean(.., false).await
 ```
 
 `Model` returns a vector of outputs because registered modules may have several

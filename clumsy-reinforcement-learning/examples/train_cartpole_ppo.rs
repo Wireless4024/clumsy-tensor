@@ -73,7 +73,7 @@ async fn ppo_loss(evaluation: &PolicyEvaluation, targets: &PpoTargets) -> Result
         .await?
         .minimum(&clipped.mul(&targets.advantages).await?)
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?
         .neg()
         .await?;
@@ -86,11 +86,11 @@ async fn ppo_loss(evaluation: &PolicyEvaluation, targets: &PpoTargets) -> Result
         .await?
         .sqr()
         .await?
-        .mean_all()
+        .mean(.., false)
         .await?
         .mul_scalar(0.5f32)
         .await?;
-    let entropy = evaluation.entropy.mean_all().await?;
+    let entropy = evaluation.entropy.mean(.., false).await?;
     let total = policy
         .add(&value.mul_scalar(value_weight).await?)
         .await?
@@ -98,8 +98,16 @@ async fn ppo_loss(evaluation: &PolicyEvaluation, targets: &PpoTargets) -> Result
         .await?;
 
     // This diagnostic is reported, not differentiated.
-    let clip_fraction =
-        no_grad(async { ratio.ne(&clipped).await?.to_dtype(DType::F32).await?.mean_all().await }).await?;
+    let clip_fraction = no_grad(async {
+        ratio
+            .ne(&clipped)
+            .await?
+            .to_dtype(DType::F32)
+            .await?
+            .mean(.., false)
+            .await
+    })
+    .await?;
     Ok(PpoLoss {
         total,
         policy,

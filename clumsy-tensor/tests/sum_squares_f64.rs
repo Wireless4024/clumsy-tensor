@@ -1,4 +1,5 @@
 use anyhow::Context;
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
     Device,
@@ -8,7 +9,7 @@ use clumsy_tensor::{
 };
 
 async fn composition(input: &Tensor) -> Result<Tensor> {
-    input.to_dtype(DType::F64).await?.sqr().await?.sum_all().await
+    input.to_dtype(DType::F64).await?.sqr().await?.sum(.., false).await
 }
 async fn same(actual: &Tensor, expected: &Tensor) -> Result<()> {
     assert_eq!(actual.dtype(), expected.dtype());
@@ -41,7 +42,7 @@ async fn same(actual: &Tensor, expected: &Tensor) -> Result<()> {
 }
 async fn check(input: &Tensor) -> Result<()> {
     let expected = composition(input).await?;
-    let actual = input.sum_squares_f64().await?;
+    let actual = reduction::sum_squares_f64(input).await?;
     assert_eq!(actual.dtype(), DType::F64);
     assert_eq!(actual.layout().rank(), 0);
     assert!(!actual.requires_grad());
@@ -143,7 +144,7 @@ async fn sum_squares_f64_preserves_derivative_composition() -> Result<()> {
     let device = Device::from_env()?;
     let x = Tensor::from_slice_on(&[1f32, 2.], &[2], &device).await?.with_grad()?;
     let v = Tensor::from_slice_on(&[3f32, 4.], &[2], &device).await?.with_grad()?;
-    let y = x.sum_squares_f64().await?;
+    let y = reduction::sum_squares_f64(&x).await?;
     same(&y, &composition(&x).await?).await?;
     same(
         &grad(&y, &[&x]).await?[0],
@@ -169,7 +170,7 @@ async fn sum_squares_f64_preserves_derivative_composition() -> Result<()> {
         ConstantOutputs::Reject,
         async |path| {
             assert!(path[0].requires_grad());
-            Ok(vec![path[0].sum_squares_f64().await?])
+            Ok(vec![reduction::sum_squares_f64(&path[0]).await?])
         },
     ))
     .await?;
@@ -179,7 +180,7 @@ async fn sum_squares_f64_preserves_derivative_composition() -> Result<()> {
     }
     for gradient_dtype in [DType::F32, DType::BF16] {
         let x = point.to_dtype(DType::BF16).await?.with_grad_dtype(gradient_dtype)?;
-        let actual = x.sum_squares_f64().await?.backward().await?;
+        let actual = reduction::sum_squares_f64(&x).await?.backward().await?;
         let expected = composition(&x).await?.backward().await?;
         same(actual.get(&x)?.unwrap(), expected.get(&x)?.unwrap()).await?;
         let direction = Tensor::from_slice_on(&[1f32, 1.], &[2], &device)
@@ -188,7 +189,7 @@ async fn sum_squares_f64_preserves_derivative_composition() -> Result<()> {
             .await?;
         assert!(
             jvp(
-                &[&x.sum_squares_f64().await?],
+                &[&reduction::sum_squares_f64(&x).await?],
                 &[&x],
                 &[&direction],
                 ConstantOutputs::Reject
@@ -231,7 +232,10 @@ async fn sum_squares_f64_preserves_isolated_subnormal_squares() -> Result<()> {
                 .to_dtype(dtype)
                 .await?;
             check(&input).await?;
-            let actual = input.sum_squares_f64().await?.to_device(&Device::Cpu).await?;
+            let actual = reduction::sum_squares_f64(&input)
+                .await?
+                .to_device(&Device::Cpu)
+                .await?;
             let expected = f64::from(tiny) * f64::from(tiny) * count;
             assert_ne!(expected, 0.);
             assert_eq!(
@@ -260,7 +264,7 @@ async fn sum_squares_f64_preserves_forward_capture_and_description_guard() -> Re
     let input = Tensor::from_slice_on(&[1f32, 2.], &[2], &device).await?;
     let captured = capture::with_capture(async {
         capture::input("input", &input)?;
-        input.sum_squares_f64().await
+        reduction::sum_squares_f64(&input).await
     })
     .await?;
     let reference = capture::with_capture(async {
@@ -288,7 +292,7 @@ async fn sum_squares_f64_preserves_forward_capture_and_description_guard() -> Re
     let poisoned = capture::with_capture(async {
         capture::input("input", &input)?;
         capture::if_capture(|| {
-            let mut work = pin!(input.sum_squares_f64());
+            let mut work = pin!(reduction::sum_squares_f64(&input));
             let Poll::Ready(result) = work.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
                 panic!("description guard must fail before executing device work")
             };
@@ -316,13 +320,13 @@ async fn sum_squares_f64_preserves_native_graph_resource_sequence() -> Result<()
     let expected = composition(&input).await?;
     device.synchronize().await?;
     let mut frame = NativeGraphCapture::record(&device)?;
-    drop(input.sum_squares_f64().await?);
+    drop(reduction::sum_squares_f64(&input).await?);
     // SAFETY: the exclusive stream repeats the same recorded operation and
     // unchanged initialized source; output and source outlive graph replay.
     unsafe {
         frame.begin_capture()?;
     }
-    let output = input.sum_squares_f64().await;
+    let output = reduction::sum_squares_f64(&input).await;
     let graph = frame.finish();
     let output = output?;
     let mut graph = graph?;

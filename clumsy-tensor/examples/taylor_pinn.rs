@@ -199,7 +199,7 @@ async fn beam_objective(p: &[Tensor], x: &Tensor, target: &Tensor, points: usize
         .narrow(0, points, 2)?
         .sqr()
         .await?
-        .sum_all()
+        .sum(.., false)
         .await?
         .add(
             &rows
@@ -210,11 +210,11 @@ async fn beam_objective(p: &[Tensor], x: &Tensor, target: &Tensor, points: usize
                 .await?
                 .sqr()
                 .await?
-                .sum_all()
+                .sum(.., false)
                 .await?,
         )
         .await?;
-    residual.sqr().await?.mean_all().await?.add(&ends).await
+    residual.sqr().await?.mean(.., false).await?.add(&ends).await
 }
 
 async fn parameters(width: usize, seed: u64, device: &Device) -> Result<Vec<TensorMut>> {
@@ -381,7 +381,7 @@ async fn main() -> Result<()> {
     let leaves = values.iter().collect::<Vec<_>>();
     let gradient_cost = async |rows: TaylorRows| -> Result<f64> {
         let start = Instant::now();
-        let loss = rows.derivative(4, 0).await?.sqr().await?.mean_all().await?;
+        let loss = rows.derivative(4, 0).await?.sqr().await?.mean(.., false).await?;
         let g = grad(&loss, &leaves).await?;
         host(&g[0]).await?;
         Ok(start.elapsed().as_secs_f64())

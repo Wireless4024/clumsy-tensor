@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DynLayout,
     GradStore,
@@ -99,12 +100,12 @@ async fn semantic_views_and_copies_have_logical_adjoints() {
         .unwrap();
     let weights = Tensor::from_slice(&[1f64, 2., 3., 4., 5., 6.], &[6]).unwrap();
     let flat = x.permute(&[1, 0]).unwrap().copy().await.unwrap().reshape(&[6]).unwrap();
-    let y = flat.mul(&weights).await.unwrap().sum_all().await.unwrap();
+    let y = flat.mul(&weights).await.unwrap().sum(.., false).await.unwrap();
     close(
         &values(y.backward().await.unwrap().get(&x).unwrap().unwrap()).await,
         &[1., 3., 5., 2., 4., 6.],
     );
-    let squared = flat.mul(&flat).await.unwrap().sum_all().await.unwrap();
+    let squared = flat.mul(&flat).await.unwrap().sum(.., false).await.unwrap();
     let first = squared.backward_graph().await.unwrap();
     let second = first.get(&x).unwrap().unwrap().backward().await.unwrap();
     close(
@@ -121,7 +122,7 @@ async fn explicit_broadcast_and_sum_to_shape_compose() {
     close(
         &values(
             expanded
-                .sum_all()
+                .sum(.., false)
                 .await
                 .unwrap()
                 .backward()
@@ -136,8 +137,7 @@ async fn explicit_broadcast_and_sum_to_shape_compose() {
     );
     let a = Tensor::from_slice(&[1f64; 6], &[2, 3]).unwrap().with_grad().unwrap();
     let seed = Tensor::from_slice(&[1f64, 2., 3.], &[1, 3]).unwrap();
-    let grads = a
-        .sum_to_shape(&[1, 3])
+    let grads = reduction::sum_to_shape(&a, &[1, 3])
         .await
         .unwrap()
         .backward_with(&seed)
@@ -153,7 +153,7 @@ async fn explicit_broadcast_and_sum_to_shape_compose() {
 async fn empty_broadcast_domains_produce_zero_and_empty_gradients() {
     let x = Tensor::from_slice::<f64>(&[], &[0, 3]).unwrap().with_grad().unwrap();
     let b = Tensor::from_slice(&[2f64, 3., 4.], &[3]).unwrap().with_grad().unwrap();
-    let y = x.mul(&b).await.unwrap().sum_all().await.unwrap();
+    let y = x.mul(&b).await.unwrap().sum(.., false).await.unwrap();
     close(&values(&y).await, &[0.]);
     let grads = y.backward().await.unwrap();
     assert!(grads.get(&x).unwrap().unwrap().is_empty());

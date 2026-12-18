@@ -254,7 +254,7 @@ impl SqueezeExcitation {
         let mean = input
             .to_dtype(DType::F32)
             .await?
-            .mean_keepdim(2)
+            .mean(2, true)
             .await?
             .to_dtype(input.dtype())
             .await?;
@@ -369,9 +369,9 @@ impl Pool {
 async fn sum_native(input: &Tensor, keep: bool) -> Result<Tensor> {
     let wide = input.to_dtype(DType::F32).await?;
     let output = if keep {
-        wide.sum_keepdim(2).await?
+        wide.sum(2, true).await?
     } else {
-        wide.sum(2).await?
+        wide.sum(2, false).await?
     };
     output.to_dtype(input.dtype()).await
 }

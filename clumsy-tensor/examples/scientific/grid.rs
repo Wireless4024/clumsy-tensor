@@ -275,7 +275,7 @@ async fn matrix(ctx: &Execution) -> Result<Vec<Value>> {
             .unwrap()
             .mul(&ctx.tensor(&[0.7, -0.2], &[2, 1]).await?)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?
             .add(&out.penalty.mul_scalar(0.001).await?)
             .await?;
@@ -334,7 +334,7 @@ async fn quadrature(ctx: &Execution) -> Result<Vec<Value>> {
         let mut detached = ctx.scalar(0.).await?;
         for (d, h) in out.derivatives.iter().zip(&h) {
             detached = detached
-                .add(&d.sqr().await?.sum_all().await?.mul(&h.detach()).await?)
+                .add(&d.sqr().await?.sum(.., false).await?.mul(&h.detach()).await?)
                 .await?;
         }
         let missing = actual.gradient[2] - number(&grad(&detached, &[&h[2]]).await?[0]).await?;

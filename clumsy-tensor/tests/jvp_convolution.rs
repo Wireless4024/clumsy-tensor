@@ -268,7 +268,7 @@ async fn oracles(device: &Device, dtypes: &[DType]) -> Result<()> {
             close(&values(&ar[1]).await?, &tx, tol(dtype));
             close(&values(&br[0]).await?, &c.adjoints(&a, &v, &g).0, tol(dtype));
             close(&values(&br[1]).await?, &tw, tol(dtype));
-            let loss = y.sqr().await?.sum_all().await?;
+            let loss = y.sqr().await?.sum(.., false).await?;
             let gg = grad_graph(&loss, &[&x, &w]).await?;
             let h = hvp(&loss, &[&x, &w], &[&dx, &dw]).await?;
             let forward = jvp_graph(&[&gg[0], &gg[1]], &[&x, &w], &[&dx, &dw], REJECT).await?;
@@ -373,7 +373,7 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
             }
             let repeated = op.run(&x, &x).await?;
             modes(&repeated, &[&x], &[&dx], &[20.]).await?;
-            let g = grad_graph(&repeated.sum_all().await?, &[&x]).await?.remove(0);
+            let g = grad_graph(&repeated.sum(.., false).await?, &[&x]).await?.remove(0);
             modes(&g, &[&x], &[&dx], &[10.]).await?;
             let alias = x.detach().with_grad()?;
             assert!(x.shares_storage(&alias));
@@ -619,7 +619,7 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
             let w = weight.broadcast_as(&full)?;
             let y = op.run(&x, &w).await?;
             let factor = if transposed { 9. } else { 3. };
-            let g = grad_graph(&y.sum_all().await?, &[&leaf, &weight]).await?;
+            let g = grad_graph(&y.sum(.., false).await?, &[&leaf, &weight]).await?;
             close(&values(&g[0]).await?, &[3. * factor], 0.);
             close(&values(&g[1]).await?, &[2. * factor], 0.);
             let dy = modes(
@@ -664,7 +664,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             let x = make(dtype, &[2.], &shape, device).await?.with_grad()?;
             let w = make(dtype, &[3.], &shape, device).await?.with_grad()?;
             let y = op.run(&x.sqr().await?, &w.sqr().await?).await?;
-            let loss = y.sum_all().await?;
+            let loss = y.sum(.., false).await?;
             let g = grad_graph(&loss, &[&x, &w]).await?;
             close(&values(&g[0]).await?, &[36.], 0.);
             close(&values(&g[1]).await?, &[24.], 0.);
@@ -711,7 +711,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             .await?
             .sqr()
             .await?
-            .sum_all()
+            .sum(.., false)
             .await
         };
         let loss = model(&x, &w).await?;

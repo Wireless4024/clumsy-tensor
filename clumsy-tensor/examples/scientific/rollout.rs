@@ -35,7 +35,7 @@ async fn penalty(
                 &derivative
                     .sqr()
                     .await?
-                    .sum_all()
+                    .sum(.., false)
                     .await?
                     .mul_scalar(h / batch as f64)
                     .await?,
@@ -122,7 +122,7 @@ async fn build(
                             &derivative
                                 .sqr()
                                 .await?
-                                .sum_all()
+                                .sum(.., false)
                                 .await?
                                 .mul_scalar(h / case.batch as f64)
                                 .await?,
@@ -148,7 +148,7 @@ async fn build(
                     .await?
                     .sqr()
                     .await?
-                    .mean_all()
+                    .mean(.., false)
                     .await?
                     .mul_scalar(0.5 / targets.len() as f64)
                     .await?,

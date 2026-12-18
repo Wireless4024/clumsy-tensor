@@ -127,7 +127,13 @@ async fn loss<T: ExampleScalar>(prediction: &Tensor) -> Result<Tensor>
 where
     Mul: BinaryOp<T>,
 {
-    prediction.sqr().await?.sum_all().await?.mul_scalar(T::half(1)).await
+    prediction
+        .sqr()
+        .await?
+        .sum(.., false)
+        .await?
+        .mul_scalar(T::half(1))
+        .await
 }
 async fn expect<T: ExampleScalar>(name: &str, value: &Tensor, dims: &[usize], expected: &[T]) -> Result<()> {
     assert_eq!(value.dtype(), T::DTYPE, "{name} dtype");
@@ -176,9 +182,9 @@ where
     let curvature = products[0][0]
         .mul(&dw)
         .await?
-        .sum_all()
+        .sum(.., false)
         .await?
-        .add(&products[0][1].mul(&db).await?.sum_all().await?)
+        .add(&products[0][1].mul(&db).await?.sum(.., false).await?)
         .await?;
     expect::<T>("joint curvature", &curvature, &[], &integers(&[41])).await?;
     for value in tangents.iter().chain(&gradient).chain(&products[0]) {

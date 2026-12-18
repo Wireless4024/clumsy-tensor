@@ -106,7 +106,7 @@ pub async fn residual(j: &FieldJet, nu: &Tensor) -> Result<Tensor> {
     .await
 }
 pub async fn residual_loss(r: &Tensor) -> Result<Tensor> {
-    factor(&r.sqr().await?.mean_all().await?, 15, 1).await
+    factor(&r.sqr().await?.mean(.., false).await?, 15, 1).await
 }
 pub async fn taylor_green_with_decay(x: &Tensor, decay: &Tensor) -> Result<Tensor> {
     let x1 = column(x, 1)?;

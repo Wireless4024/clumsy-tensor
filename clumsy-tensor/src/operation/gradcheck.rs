@@ -98,7 +98,7 @@ pub async fn check<Op: TensorOperation<I, O>, const I: usize, const O: usize>(
             let leaves=make_inputs(&original,true)?;let output=outputs(invoke(factory(),&leaves).await?,seeds).await?;
             let mut objective=None;
             for (value,seed) in output.iter().zip(seeds) {
-                let term=value.mul(&seed.detach()).await?.sum_all().await?;
+                let term=value.mul(&seed.detach()).await?.sum(.., false).await?;
                 objective=Some(match objective {Some(previous)=>term.add(&previous).await?,None=>term});
             }
             let gradients=objective.ok_or_else(||anyhow::anyhow!("gradient checker needs outputs"))?.backward().await?;

@@ -550,7 +550,7 @@ impl BatchedTensor {
             target.extend(std::iter::repeat_n(1, self.layout.rank() - dims.len()));
             target.extend_from_slice(dims);
             let logical = clumsy_kernels::reduce::PreparedReduce::new(&self.layout, dims)?;
-            let sum = source.sum_to_shape(&target).await?;
+            let sum = crate::reduce::sum_to_shape(&source, &target).await?;
             let reduced = if mean {
                 crate::reduce::divide_mean(sum, logical.reduced_len()).await?
             } else {
@@ -560,9 +560,9 @@ impl BatchedTensor {
             shape.extend_from_slice(dims);
             reduced.contiguous().await?.reshape(&shape)?
         } else if mean {
-            self.value.mean_to_shape(dims).await?
+            crate::reduce::mean_to_shape(&self.value, dims).await?
         } else {
-            self.value.sum_to_shape(dims).await?
+            crate::reduce::sum_to_shape(&self.value, dims).await?
         };
         Self::new(value, self.batch.as_ref().map(|_| 0), self.batch.clone())
     }

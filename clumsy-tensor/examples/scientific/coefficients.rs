@@ -206,7 +206,7 @@ async fn objective(series: &[Vec<Tensor>]) -> Result<Tensor> {
                     &value
                         .sqr()
                         .await?
-                        .sum_all()
+                        .sum(.., false)
                         .await?
                         .mul_scalar((k + 1) as f64 / series.len() as f64)
                         .await?,

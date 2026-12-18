@@ -1,4 +1,5 @@
 use crate::gated_delta as delta;
+use clumsy_tensor::operation::reduction;
 mod conv;
 mod norm;
 mod qkv;
@@ -95,7 +96,7 @@ fn samples(count: usize, mut seed: u32) -> Vec<f32> {
         .collect()
 }
 
-// Replay the eager GPU reduction entry on the CPU. Tensor::sum_to_shape on
+// Replay the eager GPU reduction entry on the CPU. reduction::sum_to_shape on
 // the CPU uses a different tree and is not an oracle for this specialization.
 fn columns(products: &[f32], heads: usize) -> Result<Vec<f32>> {
     let data = Tensor::from_slice(products, &[heads, W, W])?;
@@ -237,7 +238,7 @@ async fn recurrence(device: Device, h: usize) -> Result<()> {
     let query = Tensor::from_slice_on(&samples(h * W, 3), &[1, h, W, 1], &device).await?;
     let value = Tensor::from_slice_on(&samples(h * W, 4), &[1, h, 1, W], &device).await?;
     let factor = Tensor::from_slice_on(&samples(h, 5), &[1, h, 1, 1], &device).await?;
-    let read = |s: Tensor, k: Tensor| async move { s.mul(&k).await?.sum_to_shape(&[1, h, 1, W]).await };
+    let read = |s: Tensor, k: Tensor| async move { reduction::sum_to_shape(&s.mul(&k).await?, &[1, h, 1, W]).await };
     let mut actual_state = state.clone();
     let mut eager_state = state.clone();
     for _ in 0..2 {
@@ -544,10 +545,7 @@ async fn native_delta_norm_matches_eager_rows() -> Result<()> {
             .contiguous()
             .await?
             .reshape(&[n * h, W])?;
-        let inverse = eager
-            .sqr()
-            .await?
-            .sum_to_shape(&[n * h, 1])
+        let inverse = reduction::sum_to_shape(&eager.sqr().await?, &[n * h, 1])
             .await?
             .add_scalar(1e-6f32)
             .await?

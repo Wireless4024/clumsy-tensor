@@ -144,11 +144,11 @@ where
         .await?;
     let linear = rhs[0].mul(&p[0]).await?.add(&rhs[1].mul(&p[1]).await?).await?;
     quadratic
-        .sum_all()
+        .sum(.., false)
         .await?
         .mul_scalar(T::ONE / T::integer(2))
         .await?
-        .sub(&linear.sum_all().await?)
+        .sub(&linear.sum(.., false).await?)
         .await
 }
 async fn coupled_quadratic<T: TestScalar>() -> Result<()>

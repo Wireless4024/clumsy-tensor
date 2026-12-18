@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::operation::{
     self as api,
     BackwardContext,
@@ -343,9 +344,7 @@ impl Vjp<2, 1> for MultiplyRule {
             if needed[i] {
                 result[i] = if let Some(g) = g {
                     Contribution::Value(
-                        g.mul(other)
-                            .await?
-                            .sum_to_shape(&input.layout().dims().collect::<Vec<_>>())
+                        reduction::sum_to_shape(&g.mul(other).await?, &input.layout().dims().collect::<Vec<_>>())
                             .await?,
                     )
                 } else {

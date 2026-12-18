@@ -50,7 +50,7 @@ fn prompt() -> [U24; 9] {
 
 async fn conditioning_loss(hidden: &clumsy_nn::Tensor) -> Result<clumsy_nn::Tensor> {
     let row = hidden.narrow(0, 8, 1)?.to_dtype(DType::F32).await?;
-    row.mul(&row).await?.mean_all().await
+    row.mul(&row).await?.mean(.., false).await
 }
 
 /// A text-only native checkpoint with local layer scopes and a tied embedding alias.

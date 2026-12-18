@@ -34,7 +34,7 @@ async fn loss(layer: &Linear, input: &Tensor, target: &Tensor) -> Result<Tensor>
         .await?
         .sub_same_shape(target)
         .await?;
-    difference.mul_same_shape(&difference).await?.sum_all().await
+    difference.mul_same_shape(&difference).await?.sum(.., false).await
 }
 async fn run(layer: &Linear, optimizer: &mut AdamW, gradients: &mut GradStore, steps: usize) -> Result<()> {
     let (input, target) = data()?;

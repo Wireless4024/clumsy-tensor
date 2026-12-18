@@ -19,6 +19,7 @@ use clumsy_compute::ops::{
     OperationConfigVisitor,
     ScalarConfigFamily,
 };
+use clumsy_tensor::operation::reduction;
 pub use ops::{
     EmptyConfig as Empty,
     PowiConfig,
@@ -432,7 +433,7 @@ view_module!(
     ShapeConfig,
     x,
     config,
-    x.sum_to_shape(&config.dims).await?
+    reduction::sum_to_shape(x, &config.dims).await?
 );
 
 pub struct WithoutGrad(DynModule, ModuleSpec);

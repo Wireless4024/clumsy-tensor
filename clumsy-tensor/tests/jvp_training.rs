@@ -257,7 +257,7 @@ async fn dropout(device: &Device, dtypes: &[DType]) -> Result<()> {
             &c,
             tol(dtype),
         );
-        let mut current = y.mul(&y).await?.mul(&y).await?.sum_all().await?;
+        let mut current = y.mul(&y).await?.mul(&y).await?.sum(.., false).await?;
         for order in 1..=4 {
             current = jvp_graph(&[&current], &[&x], &[&v], ConstantOutputs::Allow)
                 .await?
@@ -689,7 +689,11 @@ async fn private_loss(device: &Device, dtypes: &[DType]) -> Result<()> {
                 tol(dtype),
             );
         }
-        let dependent = x.sum_all().await?.add(&make(dtype, &[2.], &[], device).await?).await?;
+        let dependent = x
+            .sum(.., false)
+            .await?
+            .add(&make(dtype, &[2.], &[], device).await?)
+            .await?;
         let k = vjp_graph(&[(&y, &dependent)], &[&x], REJECT).await?.remove(0);
         let axis = make(dtype, &[1., 0., 0.], &[3], device).await?;
         modes(&k, &[&x], &[&axis], &[7. / 9., -8. / 9., 1. / 9.]).await?;
@@ -793,7 +797,7 @@ async fn normalization(device: &Device, dtypes: &[DType]) -> Result<()> {
             for (a, b) in direction_reverse.iter().zip(&reverse) {
                 close(&values(a).await?, &values(b).await?, tol(dtype));
             }
-            let loss = y.mul(&g).await?.sum_all().await?;
+            let loss = y.mul(&g).await?.sum(.., false).await?;
             let gradients = grad_graph(&loss, &inputs).await?;
             let forward = jvp_graph(
                 &gradients.iter().collect::<Vec<_>>(),
@@ -905,7 +909,7 @@ async fn norm_history(device: &Device, dtypes: &[DType]) -> Result<()> {
             let x = make(dtype, &[if layer { 2. } else { 0. }; 3], &[3], device)
                 .await?
                 .with_grad()?;
-            let mut current = norm(layer, &x, &w, &b).await?.mul(&g).await?.sum_all().await?;
+            let mut current = norm(layer, &x, &w, &b).await?.mul(&g).await?.sum(.., false).await?;
             for (order, expected) in [-1., 0., 24.].into_iter().enumerate() {
                 current = jvp_graph(&[&current], &[&x], &[&v], REJECT).await?.remove(0);
                 close(&values(&current).await?, &[expected], tol(dtype) * 3.);

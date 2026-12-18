@@ -272,9 +272,11 @@ impl<S: Scalar<N>, const N: usize> Vjp<N, 1> for PointwiseVjp<S, N> {
         for (i, value) in values.into_iter().enumerate() {
             if let Some(value) = value {
                 result[i] = Contribution::Value(
-                    Tensor::from_vec(value, &dims)?
-                        .sum_to_shape(&inputs[i].layout().dims().collect::<Vec<_>>())
-                        .await?,
+                    crate::reduce::sum_to_shape(
+                        &Tensor::from_vec(value, &dims)?,
+                        &inputs[i].layout().dims().collect::<Vec<_>>(),
+                    )
+                    .await?,
                 );
             }
         }

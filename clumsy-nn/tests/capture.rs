@@ -7,6 +7,7 @@ use clumsy_nn::{
     capture,
     *,
 };
+use clumsy_tensor::operation::reduction;
 use std::cell::Cell;
 #[path = "support/panic.rs"]
 mod panic;
@@ -134,7 +135,11 @@ async fn captured_broadcast_and_reductions_replay_without_an_autograd_requiremen
     let x = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[2, 3])?;
     let captured = capture::with_capture(async {
         capture::input("x", &x)?;
-        x.sum_to_shape(&[2, 1]).await?.broadcast_as(&[2, 3])?.sum_all().await
+        reduction::sum_to_shape(&x, &[2, 1])
+            .await?
+            .broadcast_as(&[2, 3])?
+            .sum(.., false)
+            .await
     })
     .await?;
     let graph: GraphConfig = serde_json::from_value(captured.spec.root.config.clone())?;

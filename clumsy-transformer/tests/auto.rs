@@ -7,6 +7,10 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 use clumsy_transformer::decoder::{
     Admission,
     CacheBudget,
@@ -1084,13 +1088,15 @@ async fn auto_generation_reuses_the_loaded_decoder_and_reports_actual_prefix_hit
     };
     let mut model = AutoTransformerModel::load(fixture("smollm3"), Device::Cpu, config).await?;
     let prompt = (1..=7).map(U24::new).collect::<Vec<_>>();
-    let expected = model
-        .forward(&prompt[..5], Logits::Last)
-        .await?
-        .extreme_index(1, true, true)?
-        .to_device(&Device::Cpu)
-        .await?
-        .as_slice::<u32>()?[0];
+    let expected = extreme_index(
+        &model.forward(&prompt[..5], Logits::Last).await?,
+        1,
+        Extremum::Max,
+        true,
+    )?
+    .to_device(&Device::Cpu)
+    .await?
+    .as_slice::<u32>()?[0];
     model.session(0)?.forward(&prompt[..4]).await?;
     model.reset(0)?;
     let before = model.cache_usage()?;
@@ -1198,10 +1204,7 @@ async fn check_generation_lifecycle(name: &str, architecture: &str) -> Result<()
         let mut tokens = prompt.clone();
         for _ in 0..2 {
             let token = U24::new(
-                reference
-                    .forward(&tokens, Logits::Last)
-                    .await?
-                    .extreme_index(1, true, true)?
+                extreme_index(&reference.forward(&tokens, Logits::Last).await?, 1, Extremum::Max, true)?
                     .as_slice::<u32>()?[0],
             );
             expected.push(token);

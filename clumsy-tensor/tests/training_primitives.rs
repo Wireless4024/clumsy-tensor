@@ -6,6 +6,8 @@ use clumsy_tensor::operation::normalization::{
     layer_norm,
     rms_norm,
 };
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::*;
 
 fn close(got: &[f64], want: &[f64], tolerance: f64) {
@@ -158,7 +160,7 @@ async fn norm_contract(device: Device) -> Result<()> {
     // A broadcast input must reduce its adjoint to the original tracked leaf.
     let broadcast = rms_norm(&shared.broadcast_as(&[2, 3])?, &weight, 0.03)
         .await?
-        .sum_all()
+        .sum(.., false)
         .await?
         .backward()
         .await?;
@@ -291,7 +293,7 @@ async fn loss_contract(device: Device) -> Result<()> {
         let second = first
             .mul(&Tensor::from_slice_on(&[1f64, 0., 0., 1., 0., 0.], &[2, 3], &device).await?)
             .await?
-            .sum_all()
+            .sum(.., false)
             .await?
             .backward()
             .await?;
@@ -520,8 +522,7 @@ async fn empty_training_outputs_need_no_kernel_images() -> Result<()> {
     for device in owners {
         let control = Tensor::from_slice_on::<f32>(&[], &[2, 0], &device).await?;
         assert_eq!(
-            control
-                .sum_to_shape(&[0])
+            reduction::sum_to_shape(&control, &[0])
                 .await
                 .map_err(|e| e.context("empty bias reduction control"))?
                 .numel(),
@@ -530,7 +531,7 @@ async fn empty_training_outputs_need_no_kernel_images() -> Result<()> {
         #[cfg(not(feature = "built-in"))]
         if !matches!(device, Device::Cpu) {
             assert!(
-                control.sum_all().await.is_err(),
+                control.sum(.., false).await.is_err(),
                 "nonempty zero-sum output still requires an image"
             );
         }

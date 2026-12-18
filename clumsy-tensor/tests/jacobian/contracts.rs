@@ -187,7 +187,7 @@ async fn fixture<const MODE: u8>(dtype: DType, device: &Device, nested: bool, do
     // Pair declares dense outputs; canonicalize the empty slice's layout first.
     let q = x.mul(&z).await?;
     let q = if domain == 2 {
-        q.sum_all().await?
+        q.sum(.., false).await?
     } else if domain == 3 {
         q.narrow(0, 0, 0)?.reshape(&[0])?
     } else {

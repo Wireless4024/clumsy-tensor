@@ -123,7 +123,7 @@ async fn loss(states: &[Tensor], device: &Device) -> Result<Tensor> {
     for (state, target) in states.iter().zip(targets) {
         let target = Tensor::from_slice_on(&target, &[1, 2], device).await?;
         loss = loss
-            .add(&state.sub(&target).await?.sqr().await?.sum_all().await?)
+            .add(&state.sub(&target).await?.sqr().await?.sum(.., false).await?)
             .await?;
     }
     // Half the mean squared error over two times and two state coordinates.
@@ -157,7 +157,7 @@ pub async fn run(device: &Device) -> Result<Outcome> {
     let mut contraction = scalar(Decimal::ZERO, device).await?;
     for (gradient, direction) in gradients.iter().zip(&directions) {
         contraction = contraction
-            .add(&gradient.mul(direction).await?.sum_all().await?)
+            .add(&gradient.mul(direction).await?.sum(.., false).await?)
             .await?;
     }
     let mut retained_inputs = inputs;

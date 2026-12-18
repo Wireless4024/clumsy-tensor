@@ -47,7 +47,7 @@ async fn markov_scores_and_target_feedback() -> Result<()> {
     let proposals = head.propose(5, &base).await?;
     assert!(proposals.device().same_device(&base.device()) && !proposals.requires_grad());
     assert_eq!(proposals.to_device(&Device::Cpu).await?.as_slice::<u32>()?, &[3, 4, 1]);
-    let grads = scores.sum_all().await?.backward().await?;
+    let grads = scores.sum(.., false).await?.backward().await?;
     for (leaf, expected) in [
         (&base, vec![1.; 9]),
         (&w1, vec![0., 0., 0., 0., 0., 0., 2., 2., 2., 2., 2., 2.]),

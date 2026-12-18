@@ -130,7 +130,7 @@ A synchronous kernel or counter drift can exceed the advisory elapsed allowance.
 These checkpoints cooperate between operations without preempting a matrix multiplication.
 Reductions, standalone conversion/quantization, indexing, convolution/pooling,
 optimizer/RNG paths and handwritten synchronous loops have independent dispatch
-owners and are not all checkpointed. `Prepared::run` and `Tensor::extreme_index`
+owners and are not all checkpointed. `Prepared::run` and `operation::reduction::extreme_index`
 retain their explicit synchronous APIs. Long custom CPU loops can place their
 own `tensor.device().cooperate().await` checkpoints between chunks, after
 releasing storage guards.

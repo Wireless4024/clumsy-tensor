@@ -42,6 +42,10 @@ use clumsy_nn::{
     VarBuilder,
     linear_b,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 
 pub(super) struct Mtp {
     fc: Linear,
@@ -186,7 +190,7 @@ impl Mtp {
                 observe(format!("mtp.{index}.lm_head.output"), &logits);
             }
             // A strict argmax over the target vocabulary is an in-bounds embedding ID.
-            let draft = logits.extreme_index(1, true, true)?.reshape(&[1])?;
+            let draft = extreme_index(&logits, 1, Extremum::Max, true)?.reshape(&[1])?;
             if index + 1 < count {
                 embedded = DeviceProposals::from_head(draft.clone(), c.embedding.vocab_size)?
                     .feedback(&model.embedding, &model.device)

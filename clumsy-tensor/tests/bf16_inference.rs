@@ -1,3 +1,7 @@
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -28,7 +32,9 @@ async fn rmsnorm_rounds_before_affine_and_keeps_bf16_logits() -> Result<()> {
         for (i, value) in cpu.as_slice::<BF16>()?.iter().enumerate() {
             assert_eq!(value.to_bits(), expected[i % 4], "{device:?} cols={cols} index={i}");
         }
-        let indices = output.extreme_index(1, true, true)?.to_device(&Device::Cpu).await?;
+        let indices = extreme_index(&output, 1, Extremum::Max, true)?
+            .to_device(&Device::Cpu)
+            .await?;
         assert_eq!(indices.as_slice::<u32>()?, [1, 1, 1]);
         {
             let tracked = input.with_grad()?;
@@ -44,8 +50,7 @@ async fn rmsnorm_rounds_before_affine_and_keeps_bf16_logits() -> Result<()> {
     )
     .await?;
     assert_eq!(
-        input
-            .extreme_index(1, true, true)?
+        extreme_index(&input, 1, Extremum::Max, true)?
             .to_device(&Device::Cpu)
             .await?
             .as_slice::<u32>()?,

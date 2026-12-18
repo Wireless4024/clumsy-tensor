@@ -83,7 +83,7 @@ async fn frozen_dit_latent_backward() -> Result<()> {
         .context("uncached velocity")?
         .to_dtype(DType::F32)
         .await?;
-    let loss = velocity.mul(&velocity).await?.mean_all().await?;
+    let loss = velocity.mul(&velocity).await?.mean(.., false).await?;
     let value = loss.to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
     ensure!(
         value.is_finite() && loss.requires_grad(),
@@ -143,7 +143,7 @@ async fn fixed_flow_case(device: &Device, weights: TrainingWeights) -> Result<(T
 
 async fn velocity_mse(velocity: &Tensor, target: &Tensor) -> Result<Tensor> {
     let error = velocity.to_dtype(DType::F32).await?.sub(target).await?;
-    error.mul(&error).await?.mean_all().await
+    error.mul(&error).await?.mean(.., false).await
 }
 
 #[clumsy_compute_macros::test]

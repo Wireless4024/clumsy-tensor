@@ -406,7 +406,7 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
         let v = make(dtype, &[2., 5., 7.], &[1, 1, 1, 3], device).await?.with_grad()?;
         let seed = make(dtype, &[3., 11.], &[1, 1, 1, 2], device).await?.with_grad()?;
         let pv = jvp_graph(&[&y], &[&x], &[&v.sqr().await?], REJECT).await?.remove(0);
-        let loss = seed.sqr().await?.mul(&pv).await?.sum_all().await?;
+        let loss = seed.sqr().await?.mul(&pv).await?.sum(.., false).await?;
         let gradients = grad_graph(&loss, &[&v, &seed]).await?;
         let q = make(dtype, &[2., 3.], &[1, 1, 1, 2], device).await?;
         let h = make(dtype, &[7., 13., 17.], &[1, 1, 1, 3], device).await?;
@@ -507,7 +507,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
         let x = make(dtype, &[1., 3., 2.], &[1, 1, 1, 3], device).await?.with_grad()?;
         let v = make(dtype, &[5., 7., 11.], &[1, 1, 1, 3], device).await?;
         let y = spatial::max_pool2d(&x, config).await?;
-        let sum = y.sum_all().await?;
+        let sum = y.sum(.., false).await?;
         let loss = sum.sqr().await?.mul(&sum).await?;
         let mut derivative = grad_graph(&loss, &[&x]).await?.remove(0);
         for want in [216., 1008., 2352., 0.] {
@@ -515,13 +515,16 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             derivative = jvp_graph(&[&derivative], &[&x], &[&v], ALLOW).await?.remove(0);
         }
         let half = make(dtype, &[0.5], &[], device).await?;
-        let loss = y.sqr().await?.sum_all().await?.mul(&half).await?;
+        let loss = y.sqr().await?.sum(.., false).await?.mul(&half).await?;
         close(
             &values(&hvp(&loss, &[&x], &[&v]).await?.remove(0)).await?,
             &[0., 14., 0.],
             tol(dtype),
         );
-        let loss = spatial::max_pool2d(&x.sqr().await?, config).await?.sum_all().await?;
+        let loss = spatial::max_pool2d(&x.sqr().await?, config)
+            .await?
+            .sum(.., false)
+            .await?;
         close(
             &values(&grad_graph(&loss, &[&x]).await?.remove(0)).await?,
             &[0., 12., 0.],
@@ -533,7 +536,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             tol(dtype),
         );
         let z = spatial::avg_pool2d(&spatial::upsample_nearest2d(&y, [2, 4]).await?, pool()).await?;
-        let loss = z.sqr().await?.sum_all().await?.mul(&half).await?;
+        let loss = z.sqr().await?.sum(.., false).await?.mul(&half).await?;
         close(
             &values(&hvp(&loss, &[&x], &[&v]).await?.remove(0)).await?,
             &[0., 21., 0.],

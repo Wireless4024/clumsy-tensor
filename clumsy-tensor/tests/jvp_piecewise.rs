@@ -348,7 +348,7 @@ async fn composition(dtype: DType, device: &Device, checkpoint_modes: &[bool]) -
             model(&x).await?
         };
         close(&values(&y).await?, &[11.71875, 13.671875], 0.);
-        let loss = y.sum_all().await?;
+        let loss = y.sum(.., false).await?;
         let gradient = grad_graph(&loss, &[&x]).await?.remove(0);
         close(&values(&gradient).await?, &expected[0], 0.);
         close(&values(&hvp(&loss, &[&x], &[&one]).await?[0]).await?, &expected[1], 0.);

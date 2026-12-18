@@ -47,7 +47,7 @@ async fn ode_case(out: &mut Export, name: &str, p: Parameters, initial: Tensor) 
             let last = states.last().context("trajectory")?.reshape(&[initial.numel()])?;
             let mut jacobian = Vec::new();
             for i in 0..last.numel() {
-                let g = grad(&last.narrow(0, i, 1)?.sum_all().await?, &selected).await?;
+                let g = grad(&last.narrow(0, i, 1)?.sum(.., false).await?, &selected).await?;
                 jacobian.extend(values_many(&g).await?.concat());
             }
             let mut files = Vec::new();

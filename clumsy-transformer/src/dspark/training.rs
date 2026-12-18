@@ -30,6 +30,10 @@ use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
 };
+use clumsy_tensor::operation::reduction::{
+    Extremum,
+    extreme_index,
+};
 use std::path::{
     Path,
     PathBuf,
@@ -221,7 +225,9 @@ impl Trainer {
                 return Ok(None);
             }
             let scores = Tensor::cat(&scores.iter().collect::<Vec<_>>(), 0).await?;
-            let top = scores.extreme_index(1, true, true)?.to_device(&Device::Cpu).await?;
+            let top = extreme_index(&scores, 1, Extremum::Max, true)?
+                .to_device(&Device::Cpu)
+                .await?;
             let top = top.as_slice::<u32>()?;
             let agreement = Agreement {
                 rows: labels.iter().filter(|&&label| label != u32::MAX).count(),

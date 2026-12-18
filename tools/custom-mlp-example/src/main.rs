@@ -52,8 +52,8 @@ async fn run() -> Result<()> {
     {
         let seed = Tensor::from_slice_on(&[1f64, -2., 0.5, 3.], &[2, 2], &device).await?;
         // The caller does not evaluate the VJP manually. A scalar loss reaches it.
-        let loss = output.mul(&seed).await?.sum_all().await?;
-        let reference_loss = expected.mul(&seed).await?.sum_all().await?;
+        let loss = output.mul(&seed).await?.sum(.., false).await?;
+        let reference_loss = expected.mul(&seed).await?.sum(.., false).await?;
         let gradients = loss.backward().await?;
         let reference_gradients = reference_loss.backward().await?;
         assert_eq!(calls.backward.get(), 1);

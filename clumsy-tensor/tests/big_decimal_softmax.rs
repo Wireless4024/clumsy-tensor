@@ -88,7 +88,7 @@ macro_rules! width {
                     let y = x.softmax(-1).await?;
                     assert!(y.layout().dims().eq(shape));
                     close(&y, &[]).await?;
-                    close(&autograd::grad(&y.sum_all().await?, &[&x]).await?[0], &[]).await?;
+                    close(&autograd::grad(&y.sum(.., false).await?, &[&x]).await?[0], &[]).await?;
                     let zero = make(&[], &shape, device).await?;
                     let coefficients = [&zero, &zero];
                     let series = autograd::taylor_graph(&[&y], &[&x], &[&coefficients], REJECT).await?;
@@ -102,7 +102,7 @@ macro_rules! width {
                 let y = x.softmax(-1).await?;
                 close(&y, &[Decimal::ONE; 2]).await?;
                 close(
-                    &autograd::grad(&y.sum_all().await?, &[&x]).await?[0],
+                    &autograd::grad(&y.sum(.., false).await?, &[&x]).await?[0],
                     &[Decimal::ZERO; 2],
                 )
                 .await?;
@@ -140,13 +140,17 @@ macro_rules! width {
                     &field(fixture, "jvp"),
                 )
                 .await?;
-                let loss = y.mul(&g).await?.sum_all().await?;
+                let loss = y.mul(&g).await?.sum(.., false).await?;
                 let h = autograd::hvp_graph(&loss, &[&x], &[&v]).await?.remove(0);
                 close(&h, &field(fixture, "hvp")).await?;
-                let third = autograd::grad(&h.mul(&v).await?.sum_all().await?, &[&x])
+                let third = autograd::grad(&h.mul(&v).await?.sum(.., false).await?, &[&x])
                     .await?
                     .remove(0);
-                close(&third.mul(&v).await?.sum_all().await?, &field(fixture, "third")).await?;
+                close(
+                    &third.mul(&v).await?.sum(.., false).await?,
+                    &field(fixture, "third"),
+                )
+                .await?;
                 let quadratic = strided(&field(fixture, "quadratic"), 2, 3, device).await?;
                 let zero = make(&[Decimal::ZERO; 6], &[2, 3], device).await?;
                 let coefficients = [&v, &quadratic, &zero];
@@ -190,7 +194,7 @@ macro_rules! width {
                     close(&plain[k][0], &expected[k]).await?;
                     assert!(!plain[k][0].requires_grad());
                 }
-                let selected = series[2][0].mul(&axis).await?.sum_all().await?;
+                let selected = series[2][0].mul(&axis).await?.sum(.., false).await?;
                 let history = autograd::grad(&selected, &[&x, &b]).await?;
                 close(
                     &history[0],
@@ -199,11 +203,11 @@ macro_rules! width {
                 .await?;
                 close(&history[1], &[quarter, -quarter]).await?;
                 close(
-                    &autograd::grad(&series[3][0].mul(&axis).await?.sum_all().await?, &[&a]).await?[0],
+                    &autograd::grad(&series[3][0].mul(&axis).await?.sum(.., false).await?, &[&a]).await?[0],
                     &[-Decimal::ONE / integer(8)],
                 )
                 .await?;
-                let first = autograd::grad_graph(&y.mul(&axis).await?.sum_all().await?, &[&x])
+                let first = autograd::grad_graph(&y.mul(&axis).await?.sum(.., false).await?, &[&x])
                     .await?
                     .remove(0);
                 let short = [&axis, &zero];

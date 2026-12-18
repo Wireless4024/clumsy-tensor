@@ -1,4 +1,5 @@
 use super::*;
+use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
     DynLayout,
@@ -38,9 +39,9 @@ async fn reference(device: Device) -> Result<()> {
     for maximum in [false, true] {
         finite_difference(&device, &[(&a, &[2, 3])], async |v| {
             if maximum {
-                v[0].max_to_shape(&[3]).await
+                reduction::max_to_shape(&v[0], &[3]).await
             } else {
-                v[0].min_to_shape(&[3]).await
+                reduction::min_to_shape(&v[0], &[3]).await
             }
         })
         .await?;
@@ -80,7 +81,7 @@ async fn reference(device: Device) -> Result<()> {
     let x = Tensor::from_slice_on(&[1f64, 3., 3., f64::NAN, f64::NAN, f64::NAN], &[2, 3], &device)
         .await?
         .with_grad()?;
-    let g = x.max_to_shape(&[2, 1]).await?.backward().await?;
+    let g = reduction::max_to_shape(&x, &[2, 1]).await?.backward().await?;
     close(
         &host(g.get(&x).unwrap().unwrap()).await?,
         &[0., 0.5, 0.5, f64::NAN, f64::NAN, f64::NAN],

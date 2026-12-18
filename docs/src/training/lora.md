@@ -643,9 +643,9 @@ node needs an admitted graph recipe; see
 establishes the reference Linear LoRA pipeline, not arbitrary model/operator
 coverage.
 
-The reduce family (`clumsy-kernels/reduce/README.md`) owns `sum_all` and
-`sum_to_shape` execution. Its serial sum per output preserves logical addition
-order and needs no subgroup, shared-memory or cooperative launch guarantee. GPU
+The reduce family (`clumsy-kernels/reduce/README.md`) owns full sums and
+`operation::reduction::sum_to_shape`. Rounding follows the selected backend
+reduction tree. GPU
 binary/view gradient accumulation uses a disjoint Add result followed by a
 data-family copy into the existing gradient slot. Unary rules fuse overwrite/add
 into their arity traversal. Matmul and AdamW also use their existing families.
