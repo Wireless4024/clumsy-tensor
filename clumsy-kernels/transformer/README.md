@@ -10,6 +10,9 @@ Host checks of the `cdylib` require `std`; the device build remains `no_std`:
 cargo check --release -p clumsy-kernels-transformer --features std --offline --locked
 ```
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 [`delta_conv`](src/delta_conv.rs) computes the four-tap causal convolution
 and the next BF16 history directly from token-major projections, without
 materializing a channel-major prompt. [`delta_qkv`](src/delta_qkv.rs)

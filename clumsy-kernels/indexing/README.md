@@ -8,6 +8,9 @@ BF16/F32 pairings (`src/backward.rs`). The original adjoint entries support sele
 additive-source, last-writer-source and preserved-base modes with one checked argument
 record. Dedicated flat selection entries live in `src/backward/flat.rs`.
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 | Operation | Mapping |
 | --- | --- |
 | `index_select` | A vector selects slices along one source axis. |

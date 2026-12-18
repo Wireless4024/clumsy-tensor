@@ -5,6 +5,9 @@ per-request decoder state over `clumsy-nn`. The crate reuses named weights,
 archive loading, placement and Tensor execution. Applications own the executor;
 the model library does not start a service or install a logger.
 
+Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 ## Start with a local model
 
 For a first CPU run without downloading a checkpoint, follow the

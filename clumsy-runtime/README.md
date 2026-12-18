@@ -6,6 +6,9 @@ Application buffers and local admission permits stay on the runtime thread.
 Finite blocking work uses the file workers; CPU preparation can use Rayon
 independently.
 
+Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 **[Embedding guide](../docs/src/runtime/index.md)** ·
 **[Runtime design](../docs/src/design/runtime-and-io.md)** ·
 **[File I/O](../docs/src/runtime/file-io.md)** ·

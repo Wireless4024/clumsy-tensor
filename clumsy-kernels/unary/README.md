@@ -3,6 +3,9 @@
 One tensor input with typed uniform parameters, grouped/scalar traversal,
 unary backward entries and BigDecimal special-function coefficient prefixes.
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 This crate builds independently as a host library or a native device artifact.
 Numerical implementations live in `clumsy-compute`; no sibling kernel crate
 is a dependency.

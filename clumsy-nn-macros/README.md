@@ -15,4 +15,10 @@ assert_eq!(Width::new(64).channels, 64);
 ```
 
 See the [macro definitions](src/lib.rs) for `ModelConfiguration`, `Constructor`
-and the module attribute. The module's forward method owns the computation.
+and the `module` attribute. They derive constructors and metadata only: a
+module's numerical behaviour is the forward method its author writes.
+
+`Constructor` expands to plain Rust. The code `ModelConfiguration` generates
+names `clumsy_nn`, `serde` and `serde_json`, so a crate deriving it depends on
+all three directly. The `module` attribute names `clumsy_nn`, or the path given
+as `crate_path`.

@@ -7,6 +7,9 @@ lives in `clumsy-compute/src/nn/gemm/`, while
 plans, typed arguments and shared-memory declarations. See the
 [Dense GEMM architecture](../../docs/src/kernels/alu-gemm.md).
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 `PreparedMatmul` handles broadcast batch metadata, input strides, starting
 offsets and a new dense output. Empty outputs touch no pointers and K=0
 writes positive zero. Unsupported fast-path geometry falls back to shared

@@ -4,6 +4,9 @@ Clumsy's tensor API, backed by the workspace's compute, kernel and runtime
 packages. See the [crate documentation](src/lib.rs) for the API and the
 repository's documentation for backend setup and examples.
 
+Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 **[Guide](../docs/src/index.md)** · **[First tensor](../docs/src/getting-started/first-tensor.md)** ·
 **[Paged attention](../docs/src/tensors/paged-attention.md)** ·
 **[TurboQuant/KV formats](../docs/src/tensors/turboquant.md)** ·

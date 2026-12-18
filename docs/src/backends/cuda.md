@@ -83,6 +83,9 @@ loading uses the real `libcuda`, not a toolkit stub. See
 
 Default `built-in` packaging supplies the workspace's kernel families. Disabling
 it permits driver/custom-image consumers without embedding the catalogue.
+A [registry package](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/builtin/README.md#registry-packages)
+builds no PTX, so `built-in` embeds no CUDA image there: its images come from a
+`CLUMSY_KERNEL_BUNDLE` archive store at build time, or are supplied at run time.
 `CLUMSY_KERNEL_IMAGES` supplies a directory of `<module>.sm_<N>.cubin` files for
 the chosen target. Explicit images must match the host operation/argument contract.
 Missing images or unsupported entries are errors, not automatic CPU fallback.

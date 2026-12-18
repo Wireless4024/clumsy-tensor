@@ -6,6 +6,9 @@ comparisons and U8 mask conjunction/disjunction. It also exports initialized
 accumulation and multiplication/division gradient-destination entries; see
 [Clumsy's Kernels](../../docs/src/features/clumsy-kernels.md).
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 This crate builds independently as a host library or a native device artifact.
 Numerical implementations remain in `clumsy-compute`; no sibling kernel crate
 is a dependency. Binary signatures are ordered. `clumsy_add_bf16_f32_bf16`

@@ -32,6 +32,10 @@ access stay synchronous; applications choose their executor.
 | `taylor-green-kernels`, `hamiltonian-kernels` | Narrow kernel selections for the [native scientific examples](../development/scientific-native-gpu.md), for a build with `default-features = false`. |
 | `fastrace` | Async-aware host spans and CUDA/HIP event durations; the application enables collection and owns its reporter. |
 
+A [registry package](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/builtin/README.md#registry-packages)
+builds no CUDA PTX, so `built-in` and `bundle` embed no CUDA image there. See
+[CUDA](../backends/cuda.md) for the stores that supply them.
+
 NN forwards its supported Tensor features, including `fastrace`. Do not assume a feature on one
 package is automatically a feature of another.
 

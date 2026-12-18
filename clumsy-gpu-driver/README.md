@@ -4,6 +4,9 @@ Local CUDA/HIP resources over selected native ABIs. Both backends share
 allocation, stream, buffer/view, event, module, and completion ownership.
 `context.gpu()` exposes the context's immutable [launch facts](../docs/src/kernels/launch.md#hardware-facts-versus-compiled-function-resources) without loading any kernel.
 
+Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 The [driver design](../docs/src/design/native-driver.md) explains the common
 CUDA/HIP surface, minimal execution dependencies and optional vendor GEMM.
 

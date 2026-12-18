@@ -11,6 +11,9 @@ searches with shared scalar fallbacks. `DatasetSource` text errors retain standa
 UTF-8 error types together with the source path, physical line number, and byte
 offset. Mapped-line errors include the physical line number and byte offset.
 
+Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 ## Load and compose
 
 Run the pipeline inside `clumsy_runtime::block_on`, the Clumsy main macro, or

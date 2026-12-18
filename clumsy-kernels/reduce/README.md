@@ -6,6 +6,9 @@ host can prepare a layout once, then bind a plan to the buffers used for each
 execution. See the [Tensor reduction methods](../../clumsy-tensor/src/reduce.rs)
 for public shape, empty-input and tie semantics.
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 ## From layout to passes
 
 For example, summing a strided `[batch, rows, cols]` source to `[1, cols]`

@@ -7,6 +7,9 @@ kernels through the linked LLVM/SPIR-V path. Tensor uses its ordinary dynamic de
 transfer, and operation contracts; this crate introduces no WGPU dispatch branch
 inside Tensor.
 
+Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 ## Selection and current support
 
 Enable Tensor's optional `wgpu` feature, or depend on this crate independently and

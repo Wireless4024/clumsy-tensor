@@ -7,6 +7,9 @@ optimizer algorithms.
 The same family crate exports a host rlib and CUDA and AMDGPU artifacts. The aggregator
 reexports it as `clumsy_kernels::optim` and identifies its image as `OPTIM`.
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 The family also exports blockwise dynamic-8-bit AdamW moments
 (`clumsy_adamw_bnb8_f32`, `clumsy_adamw_bnb8_bf16`, `src/bnb8.rs`). Their contracts
 are documented in that module.

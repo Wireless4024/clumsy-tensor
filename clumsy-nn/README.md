@@ -1,13 +1,18 @@
 # clumsy-nn
 
 Build neural networks from named parameters and typed modules over Clumsy
-tensors. A `ModuleRegistry` resolves configuration names to constructors.
-Saving a model preserves its configuration and weights, not an autograd tape.
+tensors. A `ModuleRegistry` maps each module's key and version to the factory
+that builds it from its configuration. Saving a model preserves its
+configuration and weights, not an autograd tape.
+
+Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
 
 ```rust
 use clumsy_nn::{DType, Device, Model, ModelSpec, ModuleRegistry, Rng, Tensor, VarStore, builtin};
 
-async fn cube() -> clumsy_nn::Result<()> {
+#[clumsy_tensor::main]
+async fn main() -> clumsy_nn::Result<()> {
     let registry = ModuleRegistry::with_builtins()?;
     let spec = ModelSpec::new(builtin::upowi(3)?, DType::F32);
     let model = Model::build(spec, VarStore::new(), Device::Cpu, &registry, Rng::new(0)).await?;
@@ -16,6 +21,10 @@ async fn cube() -> clumsy_nn::Result<()> {
     Ok(())
 }
 ```
+
+Construction and forward passes are async, and the application chooses the
+executor. `#[clumsy_tensor::main]` needs `clumsy-tensor` as a direct dependency;
+`clumsy_tensor::block_on` runs the same future from a synchronous `main`.
 
 See the [model construction and round-trip example](src/lib.rs) for building,
 saving and running a model on the CPU.

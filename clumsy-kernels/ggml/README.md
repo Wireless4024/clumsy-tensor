@@ -6,6 +6,9 @@ no packed entry takes is Tensor's: it decodes the weight through this family's
 decoders and multiplies the dense values. Block formats and numerical workers live in
 [`clumsy-compute`](../../clumsy-compute/src/encoding/ggml.rs).
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 [`block_codec`](src/block_codec.rs) registers the supported conversions.
 [`PackedProduct::prepare`](src/packed.rs) selects a compatible packer and
 multiply entry together: vector and matrix products use different scratch

@@ -20,7 +20,7 @@ removes `cuda-carrier`, this dependency and every feature value that forwards to
 it from the `clumsy-kernels` manifest of an exported tree before it is packaged.
 The selectors stay as empty features, so a consumer naming one still resolves.
 That package's `cuda` feature builds no PTX of its own: it embeds only the
-archives of a [`CLUMSY_KERNEL_BUNDLE`](../README.md) store, and otherwise the
+archives of a [`CLUMSY_KERNEL_BUNDLE`](../README.md#compressed-distribution-and-embedding) store, and otherwise the
 loader takes images from [`CLUMSY_KERNEL_IMAGES`](../../docs/src/backends/cuda.md)
 or `Device::cuda_with_images`.
 

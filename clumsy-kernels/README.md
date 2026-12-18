@@ -4,6 +4,11 @@ For manual optimized diagnostics and target selection, see [CUDA debugging](../d
 
 This host aggregator reexports `unary`, `binary`, `ternary`, `data`, `nn`, `ggml`, `optim`, `reduce`, `indexing`, `conv` and `transformer` and embeds their GPU artifacts
 when `built-in` and the selected CUDA or HIP feature are enabled. It does not contain a second implementation of their algorithms.
+A [registry package](builtin/README.md#registry-packages) builds no CUDA PTX: it
+embeds only the images supplied to its build.
+
+Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
 
 The host [catalogue](src/catalogue.rs) discovers linked factories annotated with
 `#[clumsy_kernels::module(default)]` or `#[clumsy_kernels::module(override)]`.
@@ -79,7 +84,9 @@ device/allocation integration is separate from this host SDK.
 provide the driver/module runtime but do not compile or embed the built-in
 GPU families. Host-side argument and preparation types are available. The
 build-only `builtin/` carrier keeps CPU-only builds free of CUDA artifacts even
-when `built-in` is enabled. Features unify across consumers.
+when `built-in` is enabled. Features unify across consumers. A
+[registry package](builtin/README.md#registry-packages) has no carrier: with or
+without `built-in`, its `cuda` feature compiles no PTX.
 
 A downstream build script uses `clumsy_kernels_artifact::ModuleBuilder` and the
 host declares its direct module with a runtime initializer:
@@ -357,9 +364,12 @@ then compiles at run time); an SM below the PTX's target is a ptxas error.
 For a toolkit-free build, `CLUMSY_CUDA_PORTABLE=1` packages Rust/LLVM PTX,
 rejects native CUDA bundles, and uses the host driver's JIT rather than
 probing `ptxas`. See [building per-SM PTX archives](../docs/src/kernels/build-configuration.md).
+A [registry package](builtin/README.md#registry-packages) carries no PTX to
+assemble, so `bundle` attaches nothing there.
 Under `hip,built-in`, the build collects every processor for each required family
 from `target/kernels/images`, or `target/kernels/vendor-math/images` with vendor
-math. This does not require `bundle`. `cargo xtask amdgpu` and `cargo xtask cuda`
+math. This does not require `bundle`. Both paths are resolved from the parent of the
+`clumsy-kernels` package directory, so only a build inside this workspace finds them. `cargo xtask amdgpu` and `cargo xtask cuda`
 publish loader-shaped images and adjacent receipts there; `--out-dir` selects an
 explicit store and allows publishing feature selections. A selected build without
 `--out-dir` keeps its isolated working output. So does a CUDA build for a

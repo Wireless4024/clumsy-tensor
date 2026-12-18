@@ -4,6 +4,9 @@ This family contains bit-preserving **fill** and **copy**, indexed **uniform**
 and **normal** random fills, dropout, numeric casts, scaled FP8 block codecs, row sorting,
 radix sorting and prefix scans.
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 Entries call `clumsy_compute::RawTensor::{fill,copy_to}`. Scalar traversal
 is shared with pointwise mapping; copies transfer each assigned element through
 `Memory::copy_to`, without materializing a full-sized value. `clumsy_compute::data`

@@ -4,6 +4,9 @@ FMA, integer-mask Where and tensor-bound clamp use three tensor inputs with
 independent strides, origins and broadcasting. Tensor-clamp backward combines
 the seed and three saved operands into one requested gradient contribution.
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 This crate builds independently as a host library or a native device artifact.
 Host and native entries use the same traversal and element rules; no sibling
 kernel crate is a dependency.

@@ -5,6 +5,9 @@ one per operation and F32/F64/F16/BF16/U8/U16/U32/I64 dtype. CPU, CUDA and HIP
 share `reference::conv1d`, `conv2d::map`, `transpose1d::map` and `transpose2d::map`, using the same `ConvValue` arithmetic.
 Sixteen average/max-pooling entries share this family, with their own window arithmetic below.
 
+Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
+
 ## Forward and backward dtypes
 
 Convolution, pooling and nearest/bilinear resizing declare their coverage
