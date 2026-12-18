@@ -250,6 +250,7 @@ a downstream module.
 | Call | Contract |
 | --- | --- |
 | `Kernel::new(&device, &module, &entry)` | Select a descriptor; no image load or allocation. |
+| `kernel.native_available()?` | Resolve an optional CPU/CUDA/HIP entry without launching. Missing images or entries return `false`; other loader errors propagate. Dynamic providers use packet admission instead. |
 | `unsafe { allocate(inputs, output_specs, scratch_bytes, work, bind).await }` | Allocate fresh final dense outputs and publish them after successful initialization. |
 | `unsafe { allocate_mut(inputs, output_specs, scratch_bytes, work, bind).await }` | Initialize fresh dense allocations and retain writable ownership for a following kernel stage. No existing Tensor is upgraded or copied. |
 | `unsafe { write_into(inputs, destinations, scratch_bytes, work, bind).await }` | Write into existing initialized, disjoint `TensorMut` destinations without replacing their handles. |
@@ -286,6 +287,24 @@ Use this bridge within `TensorOperation::forward` and its VJP. Raw calls on trac
 inputs outside that boundary require explicit `no_grad`, rather than silently
 dropping derivatives. During capture, raw allocation/launch is allowed only within
 a described opaque operation. Writes to existing Tensor storage remain rejected.
+
+### Dependent outputs of a fused kernel
+
+Use `operation::invoke` for one producer with independent output slots. When
+one launch computes `state = f(x)` and `y = g(state, q)`, sibling slots would
+lose the edge from `state` to `y`. Run the raw launch once under `no_grad`,
+then use `operation::kernel::stage` **outside** that scope. Stage `state`
+first and pass the returned handle, not the raw value, into the second stage.
+
+Each stage names its inputs with `Operation`, declares the result's
+`GradientSpec` and builds a `Vjp` through managed saves. It can also implement
+`Jvp` and `Taylor`. Stages describe derivatives, not replayable forward code:
+use ordinary operations or a described opaque forward for capture.
+The [DeltaNet recurrence](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/gated_delta/step/derivatives.rs)
+uses this pattern to make the returned state a differentiation target.
+Its [dispatch](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/gated_delta/step.rs)
+uses `DeviceRef::native_gpu()` to compare the native reduction plan with
+the ordinary one before selecting a tracked implementation.
 
 ### Retained execution and device timing
 

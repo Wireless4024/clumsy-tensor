@@ -401,9 +401,10 @@ audio and MoE are not included. The source retains the donor notices and identif
 
 ## Qwen3.5 text model
 
-`src/qwen/qwen3_5.rs` and `src/qwen/qwen3_5/delta.rs` adapt the text configuration,
-zero-centered and gated RMSNorm, partial RoPE, attention, convolution and gated
-DeltaNet forward from the installed Transformers **5.20.1** distribution:
+`src/qwen/qwen3_5.rs`, `src/qwen/qwen3_5/delta.rs` and
+`src/gated_delta/{conv,gates,norm,qkv,step}.rs` adapt the text configuration,
+zero-centered RMSNorm, partial RoPE factors, attention and gated DeltaNet
+sequence processing from the installed Transformers **5.20.1** distribution:
 
 - `transformers/models/qwen3_5/modeling_qwen3_5.py` and `configuration_qwen3_5.py`:
   Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
@@ -441,8 +442,11 @@ license or nested notice was present in the inspected distribution. No exact Git
 commit is inferred from the installed release. Pretrained Qwen weights are not
 redistributed.
 
-Changes: translated text-only arithmetic to existing Rust tensor operations,
-including chunked cumulative decay and two unit-lower solves. Short cached
+Changes: translated text-only arithmetic to Rust, including chunked cumulative
+decay and two unit-lower solves. The convolution, packed QKV, gates, normalization
+and individual recurrence steps take explicit operands and select Clumsy kernels
+where applicable. The `clumsy-tensor` package documents the split-half rotation
+adaptation in its own notices. Short cached
 blocks omit padding to 64 rows; cached single-token decode and the rows of a
 speculative block use the recurrent formula. Replaced
 HF module/cache ownership with request-local state and existing archive/placement

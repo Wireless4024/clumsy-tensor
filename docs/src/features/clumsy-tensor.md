@@ -314,25 +314,7 @@ graph/JVP restrictions remain those of that composition.
 | `matmul` with an encoded right operand | Straight-through, BF16 or F32 cotangents. The packed weight gets no gradient | No | No | No | Records |
 | `matmul_bias`, `matmul_fp8` | Yes | No | No | No | Rejects |
 | `solve_lower_unit` | F32 | No | No | No | Rejects |
-| `try_cached_rotary64` on WGPU | BF16 input with F32 cotangents and frozen factors. Returns `None` if the provider declines the forward or required backward launch | No | No | No | Rejects |
-| `try_cached_rotary64` | BF16 input with F32 cotangents and frozen factors, on CUDA/HIP | No | No | No | Rejects |
 | `try_rms_norm_projection` (`ggml`) | No | No | No | No | Returns `None` |
-| `TensorMut::delta_conv4_slots`, `TensorMut::gated_delta_slots128` | No | No | No | No | Rejects |
-| `try_delta_conv4` | No | No | No | No | Returns `None` |
-| `try_delta_silu_qkv` | No | No | No | No | Returns `None` |
-| `try_delta_gates` | No | No | No | No | Returns `None` |
-| `try_delta_norm128` | BF16 input with F32 cotangents, on CUDA/HIP with the matching eager reduction plan | No | No | No | Rejects |
-| `try_delta_gated_norm128` | No | No | No | No | Returns `None` |
-| `try_cached_gated_delta_step` | F32 inputs and cotangents, on CUDA/HIP with the matching eager reduction plan | Yes | Yes | No | Rejects |
-
-`try_cached_rotary64` accepts a contiguous dense BF16 input `[1,H,256]` and
-contiguous dense BF16 cosine/sine tables `[1,1,32]` on the same native owner.
-Its first-order rule saves the rounded factors, preserves the staged BF16
-forward, and evaluates the adjoint using the full F32 cotangent. A strided
-cotangent is packed during backward. Other input contracts return `None` so
-the caller can use ordinary Tensor operations. A valid NN image missing a
-required forward or backward entry also returns `None`; missing or invalid
-modules and launch failures remain errors.
 
 `try_rms_norm_projection` accepts an untracked dense BF16 `[1,K]` row and
 F32 `[K]` scale, both contiguous on one CPU, CUDA or HIP device. `K` must
@@ -340,56 +322,6 @@ be at least 128 and divisible by four. Use `ProjectionInput::project` in
 the same forward: eligible GGML vector products share the Q8_1 pack of that
 exact BF16 row. Other products use the ordinary matmul route. Unsupported
 inputs or a missing specialization return `None`.
-
-`Device::has_delta_slots` checks for both single-token
-[paired-slot operations](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/nn/delta_slots.rs).
-They require untracked dense inputs and initialized, writable paired rows.
-They update the selected row's partner, not the selector. See
-[decoder publication](../models/decoding.md#native-decode-replay).
-
-`try_delta_conv4` computes a four-tap causal convolution on one CPU, CUDA or
-HIP device. It accepts untracked, contiguous BF16 `[1,N,C]` input, F32
-`[C,1,4]` weights and optional BF16 `[1,C,4]` history. It returns the BF16
-output before activation and fresh history, or `None` for unsupported inputs,
-forward capture or a missing transformer image or entry.
-
-`try_delta_silu_qkv` applies SiLU and splits packed BF16 `[1,N,C]` rows
-into contiguous query, key and value tensors. It repeats each Q/K group
-to match the value head count. The same device, tracking and fallback
-rules as `try_delta_conv4` apply.
-
-`try_delta_gates` takes two BF16 `[N,H]` projections and F32 `[H]` bias
-and signed rate vectors. It returns fresh F32 `g` and BF16 `beta` in the
-projection layout. The same CPU, CUDA and HIP eligibility and fallback
-rules as `try_delta_conv4` apply.
-
-`try_delta_norm128` normalizes contiguous dense BF16 `[1,N,H,128]` input into
-head-major F32 `[1,H,N,128]`. The first-order rule retains the original BF16
-input and recomputes its F32 norm with the eager reduction tree. It preserves
-the rounded scalar derivative stages for the selected arithmetic policy and
-the full F32 seed, packing strided
-seeds during backward. Tracked inputs require at least sixteen rows and the
-actual native column-reduction plan, including its device limits. A missing
-transformer image or required entry returns `None`; invalid images and launch
-errors propagate. CPU inputs and other cotangent domains use ordinary operations.
-
-`try_delta_gated_norm128` accepts untracked, contiguous BF16 input and gate
-rows `[N,128]`, F32 weights `[128]` and a positive finite F32 epsilon on CPU,
-CUDA or HIP. It returns fresh BF16 rows or `None` for unsupported inputs,
-forward capture or a missing transformer image or entry.
-
-`try_cached_gated_delta_step` returns fresh readout and next-state tensors for
-dense contiguous F32 state `[1,H,128,128]`, key/query `[1,H,128,1]`, value
-`[1,H,1,128]`, and exponentiated decay/beta `[1,H,1,1]` on one native owner.
-Tracked calls require F32 cotangents and the actual eager column-reduction
-plan, including its device limits. Separate producers preserve the returned
-next state as the readout's input, so it remains a selectable intermediate and
-can feed a later step. Joint output seeds, aliased input roles, graph-producing
-VJP, JVP and ordinary Taylor coefficients retain their Tensor semantics.
-Derivative rules recompute from the original input handles to preserve later
-derivatives, including histories carried by seeds, directions and coefficients.
-The helper returns `None` for unsupported inputs, capture, a missing transformer
-image or a missing entry. Invalid images and launch errors propagate.
 
 First-order dense and biased adjoints use full F32 or F64 products at the saved
 storage values. During required widening, eligible CUDA/HIP F32 adjoints with a
@@ -437,6 +369,23 @@ F32 contractions whose individual batch matrices already have dense row-major
 layouts can use the native [batched Shared64 route](clumsy-kernels.md#batched-f32-policy),
 including eligible activation adjoints. Their existing batch metadata supplies
 distinct or broadcast operand origins and preserves the logical batch shape.
+
+### Split-half rotary
+
+Use `clumsy_tensor::operation::rotary_split_half` or the same export from
+`clumsy_nn`. Pass `cached_decode = false` for prompt rows, even for one token.
+
+| Operation | First order | Graph and JVP | Taylor | vmap | Capture |
+| --- | --- | --- | --- | --- | --- |
+| `rotary_split_half` | Ordinary operations, including tracked factors. BF16 decode kernel: F32 input cotangents, frozen factors | Ordinary operations only | No | No | Rejects |
+
+[`rotary_split_half`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/nn/rotary.rs)
+rotates a prefix and preserves the suffix. For cached decode, CUDA, HIP and
+WGPU can rotate contiguous BF16 `[1,H,256]` rows with `[1,1,32]` factors.
+A missing NN entry or a declined WGPU offer uses ordinary operations. A
+missing native NN module, corrupt image or launch failure is an error.
+For model-specific recurrence and cache behavior see
+[Qwen3.5 decode](../models/transformers.md#qwen35-native-decode-paths).
 
 ### Spatial
 

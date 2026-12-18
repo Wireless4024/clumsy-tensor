@@ -1,3 +1,16 @@
+// Adapted from Hugging Face Transformers 5.20.1; see THIRD_PARTY_NOTICES.md.
+// Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
+// Copyright 2024 The GLM & ZhipuAI team and HuggingFace Inc. team. All rights reserved.
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//     http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// Changes: Rust tensor composition with optional specialized kernels.
 use crate::{
     DType,
     GradientSpec,
@@ -31,103 +44,122 @@ use clumsy_kernels::nn::rotary::{
     clumsy_rotary64_head256_bf16_backward_f32,
 };
 
-impl Tensor {
-    /// Try a single-position, partial split-half rotary transform on a native GPU:
-    /// `[1,H,256]` input and `[1,1,32]` cosine/sine. All three must be
-    /// contiguous dense BF16 on the same device. Returns fresh packed heads;
-    /// first-order tracking of the input supports F32 cotangents with frozen factors.
-    /// Ineligible inputs, tracked factors, other cotangents, forward capture or an
-    /// image without a required entry yield `None`. An unavailable module, invalid
-    /// image, ABI mismatch or launch failure is an error. Higher-order VJP, JVP and
-    /// Taylor propagation are not supported by this BF16 specialization.
-    pub async fn try_cached_rotary64(&self, cos: &Tensor, sin: &Tensor) -> Result<Option<Self>> {
-        let inputs = [self, cos, sin];
-        if matches!(self.device(), crate::DeviceRef::Cpu)
-            || self.layout().rank() != 3
-            || self.layout().dim(0) != 1
-            || self.layout().dim(2) != 256
-            || !cos.layout().dims().eq([1, 1, 32])
-            || !sin.layout().dims().eq([1, 1, 32])
-            || cos.requires_grad()
-            || sin.requires_grad()
-            || !inputs.iter().all(|t| {
-                t.format() == StorageFormat::Dense(DType::BF16)
-                    && t.layout().is_contiguous()
-                    && self.device().same_device(&t.device())
-            })
-            || crate::capture::if_capture(|| Ok(()))?.is_some()
-        {
+/// Rotate the first `2 * half` channels of `[tokens, heads, width]` using
+/// matching `[tokens, 1, half]` factors. All operands share a dense BF16,
+/// F32 or F64 dtype and device. The remaining channels pass through unchanged.
+///
+/// `cached_decode` distinguishes generated tokens from prompt rows, including
+/// single-row prompts. The BF16 decode specialization supports first-order
+/// F32 input cotangents with frozen factors. An absent entry uses ordinary
+/// operations; an absent NN module, invalid image or launch failure is an error.
+pub async fn rotary_split_half(input: &Tensor, cos: &Tensor, sin: &Tensor, cached_decode: bool) -> Result<Tensor> {
+    let width = input.dim(2)?;
+    let half = cos.dim(2)?;
+    let tokens = input.dim(0)?;
+    anyhow::ensure!(
+        input.rank() == 3
+            && half <= width / 2
+            && matches!(
+                input.format(),
+                StorageFormat::Dense(DType::BF16 | DType::F32 | DType::F64)
+            )
+            && [cos, sin].iter().all(|t| t.layout().dims().eq([tokens, 1, half])
+                && input.format() == t.format()
+                && input.device().same_device(&t.device())),
+        "invalid split-half rotary input or factors"
+    );
+    if cached_decode && let Some(output) = fused(input, cos, sin).await? {
+        return Ok(output);
+    }
+    let left = input.narrow(2, 0, half)?;
+    let right = input.narrow(2, half, half)?;
+    let first = left.mul(cos).await?.add(&right.neg().await?.mul(sin).await?).await?;
+    let second = right.mul(cos).await?.add(&left.mul(sin).await?).await?;
+    Tensor::cat(&[&first, &second, &input.narrow(2, half * 2, width - half * 2)?], 2).await
+}
+
+async fn fused(input: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Option<Tensor>> {
+    let inputs = [input, cos, sin];
+    if matches!(input.device(), crate::DeviceRef::Cpu)
+        || input.layout().dim(0) != 1
+        || input.layout().dim(2) != 256
+        || cos.layout().dim(2) != 32
+        || input.dtype() != DType::BF16
+        || cos.requires_grad()
+        || sin.requires_grad()
+        || !inputs.iter().all(|t| t.layout().is_contiguous())
+        || crate::capture::if_capture(|| Ok(()))?.is_some()
+    {
+        return Ok(None);
+    }
+    let owner = input.device().to_owned();
+    let heads = input.layout().dim(1);
+    let Ok(count @ 1..) = u32::try_from(heads) else {
+        return Ok(None);
+    };
+    let result = if input.requires_grad() {
+        if input.gradient_spec().is_none_or(|spec| spec.dtype() != DType::F32) {
             return Ok(None);
         }
-        let owner = self.device().to_owned();
-        let heads = self.layout().dim(1);
-        let Ok(count @ 1..) = u32::try_from(heads) else {
-            return Ok(None);
+        let entry = &clumsy_rotary64_head256_bf16_backward_f32::TYPED;
+        let backward = Kernel::new(&owner, &NN, entry);
+        // Resolve the adjoint before recording the producer. Shader offers
+        // need resource offsets even for the future contiguous cotangent.
+        let planned = match &owner {
+            #[cfg(feature = "dynamic")]
+            crate::Device::Dynamic(device) => {
+                let grad = ValueSpec::dense::<f32>(&[1, heads, 256], owner.clone())?;
+                backward.offered_fresh(device, &[cos, sin], &[grad.clone(), grad], |i, o, _| {
+                    Ok(Rotary64BackwardArgs {
+                        gradient: Global::new(o[0].dense::<f32>()?),
+                        cos: Global::new(i[0].dense()?),
+                        sin: Global::new(i[1].dense()?),
+                        output: Global::new_mut(o[1].dense()?),
+                        heads: count,
+                    })
+                })
+            }
+            _ => owner
+                .plan(
+                    &NN,
+                    entry,
+                    &Rotary64BackwardArgs {
+                        gradient: Global::new(core::ptr::null()),
+                        cos: Global::new(core::ptr::null()),
+                        sin: Global::new(core::ptr::null()),
+                        output: Global::new_mut(core::ptr::null_mut()),
+                        heads: count,
+                    },
+                    &(),
+                )
+                .map(drop),
         };
-        let result = if self.requires_grad() {
-            if self.gradient_spec().is_none_or(|spec| spec.dtype() != DType::F32) {
+        if let Err(error) = planned {
+            #[cfg(feature = "dynamic")]
+            if error.is::<clumsy_kernels::backend::UnsupportedOperation>() {
                 return Ok(None);
             }
-            let entry = &clumsy_rotary64_head256_bf16_backward_f32::TYPED;
-            let backward = Kernel::new(&owner, &NN, entry);
-            // Resolve the adjoint before recording the producer. Shader offers
-            // need resource offsets even for the future contiguous cotangent.
-            let planned = match &owner {
-                #[cfg(feature = "dynamic")]
-                crate::Device::Dynamic(device) => {
-                    let grad = ValueSpec::dense::<f32>(&[1, heads, 256], owner.clone())?;
-                    backward.offered_fresh(device, &[cos, sin], &[grad.clone(), grad], |i, o, _| {
-                        Ok(Rotary64BackwardArgs {
-                            gradient: Global::new(o[0].dense::<f32>()?),
-                            cos: Global::new(i[0].dense()?),
-                            sin: Global::new(i[1].dense()?),
-                            output: Global::new_mut(o[1].dense()?),
-                            heads: count,
-                        })
-                    })
-                }
-                _ => owner
-                    .plan(
-                        &NN,
-                        entry,
-                        &Rotary64BackwardArgs {
-                            gradient: Global::new(core::ptr::null()),
-                            cos: Global::new(core::ptr::null()),
-                            sin: Global::new(core::ptr::null()),
-                            output: Global::new_mut(core::ptr::null_mut()),
-                            heads: count,
-                        },
-                        &(),
-                    )
-                    .map(drop),
+            return if backward.entry_missing(&error) {
+                Ok(None)
+            } else {
+                Err(error)
             };
-            if let Err(error) = planned {
-                #[cfg(feature = "dynamic")]
-                if error.is::<clumsy_kernels::backend::UnsupportedOperation>() {
-                    return Ok(None);
-                }
-                return if backward.entry_missing(&error) {
-                    Ok(None)
-                } else {
-                    Err(error)
-                };
-            }
-            invoke(
-                CachedRotary64 { heads: count },
-                &[self.clone(), cos.clone(), sin.clone()],
-            )
-            .await
-        } else {
-            forward_kernel(inputs, count).await
-        };
-        let kernel = Kernel::new(&owner, &NN, &clumsy_rotary64_head256_bf16::TYPED);
-        match result {
-            Ok(output) => Ok(Some(output)),
-            Err(error) if kernel.entry_missing(&error) => Ok(None),
-            #[cfg(feature = "dynamic")]
-            Err(error) if error.is::<clumsy_kernels::backend::UnsupportedOperation>() => Ok(None),
-            Err(error) => Err(error),
         }
+        invoke(
+            CachedRotary64 { heads: count },
+            &[input.clone(), cos.clone(), sin.clone()],
+        )
+        .await
+    } else {
+        forward_kernel(inputs, count).await
+    };
+    let kernel = Kernel::new(&owner, &NN, &clumsy_rotary64_head256_bf16::TYPED);
+    match result {
+        Ok(output) => Ok(Some(output)),
+        Err(error) if kernel.entry_missing(&error) => Ok(None),
+        #[cfg(feature = "dynamic")]
+        Err(error) if error.is::<clumsy_kernels::backend::UnsupportedOperation>() => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

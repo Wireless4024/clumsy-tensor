@@ -3,7 +3,8 @@
 The source-package license expression is
 `(MIT OR Apache-2.0) AND BSD-3-Clause AND Apache-2.0`. Original Clumsy code is available under
 either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). The PyTorch portions
-retain their BSD-3-Clause terms; the Candle axis-selector adaptation uses Apache-2.0.
+retain their BSD-3-Clause terms; the Candle axis-selector and Transformers
+adaptations use Apache-2.0.
 The expression does not relicense those portions.
 
 ## PyTorch / ATen — BSD-3-Clause
@@ -78,6 +79,23 @@ Apache-2.0, whose complete text is shipped as [LICENSE-APACHE](LICENSE-APACHE).
 No additional copyright notice appears in the donor file and no nested NOTICE
 file is present in that package. The separate Apache-2.0 portion is reflected in
 this package's SPDX expression.
+
+## Qwen3.5 split-half rotation — Apache-2.0
+
+The ordinary tensor expressions in `src/nn/rotary.rs` adapt
+Hugging Face Transformers **5.20.1**:
+
+- [`models/qwen3_5/modeling_qwen3_5.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/models/qwen3_5/modeling_qwen3_5.py):
+  Copyright 2025 The Qwen Team and The HuggingFace Inc. team. All rights reserved.
+- Rotary application also derives from
+  [`models/glm/modular_glm.py`](https://github.com/huggingface/transformers/blob/v5.20.1/src/transformers/models/glm/modular_glm.py):
+  Copyright 2024 The GLM & ZhipuAI team and HuggingFace Inc. team. All rights reserved.
+
+The distribution carries Copyright 2018- The Hugging Face team. All rights reserved.
+The Rust translation takes explicit tensor operands and selects a Clumsy
+kernel for eligible cached tokens. The source retains the donor notices;
+the complete [Apache-2.0 license](LICENSE-APACHE)
+is included. No pretrained weights are redistributed.
 
 ## Block-scaled FP8 compatibility
 

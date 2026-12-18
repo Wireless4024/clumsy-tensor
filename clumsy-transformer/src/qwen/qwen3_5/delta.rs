@@ -14,6 +14,11 @@
 // limitations under the License.
 // Changes: Rust tensor composition; native shared scan/triangular-solve owners;
 // out-of-place state publication rather than mutable HF cache storage.
+use crate::gated_delta::{
+    normalize,
+    slots,
+    step,
+};
 use clumsy_nn::{
     DType,
     Device,
@@ -32,23 +37,6 @@ async fn pad(input: &Tensor, axis: usize, count: usize) -> Result<Tensor> {
     let mut dims: Vec<_> = input.layout().dims().collect();
     dims[axis] = count;
     Tensor::cat(&[input, &zeros(&dims, &input.device().to_owned()).await?], axis).await
-}
-async fn l2norm(input: &Tensor) -> Result<Tensor> {
-    let dims: Vec<_> = input.layout().dims().collect();
-    let width = *dims.last().unwrap();
-    let rows = input.numel() / width;
-    // HF's TensorIterator coalesces the retained axes before its row reduction.
-    let input = input.reshape(&[rows, width])?;
-    let inverse = input
-        .sqr()
-        .await?
-        .sum_to_shape(&[rows, 1])
-        .await?
-        .add_scalar(1e-6f32)
-        .await?
-        .rsqrt()
-        .await?;
-    input.mul(&inverse).await?.reshape(&dims)
 }
 async fn transpose_float(input: &Tensor) -> Result<Tensor> {
     let axes: &[usize] = if input.layout().rank() == 4 {
@@ -72,12 +60,6 @@ pub(super) async fn forward(
     let h = value.layout().dim(2);
     let k = key.layout().dim(3);
     let v = value.layout().dim(3);
-    let normalize = async |input: &Tensor| -> Result<Tensor> {
-        if let Some(output) = input.try_delta_norm128().await? {
-            return Ok(output);
-        }
-        l2norm(&transpose_float(input).await?).await
-    };
     let query = normalize(query).await?;
     let key = normalize(key).await?;
     let value = transpose_float(value).await?;
@@ -104,10 +86,7 @@ pub(super) async fn forward(
         let beta = beta.reshape(&[1, h, 1, 1])?;
         let (output, state) = match past {
             super::Past::Slots { index, recurrent, .. } => {
-                let output = recurrent
-                    .clone()
-                    .gated_delta_slots128(index, &key, &query, &value, &decay, &beta)
-                    .await?;
+                let output = slots::step(&mut recurrent.clone(), index, &key, &query, &value, &decay, &beta).await?;
                 (output, None)
             }
             super::Past::Values(past) => {
@@ -134,33 +113,6 @@ pub(super) async fn forward(
     Ok((output, Some(next)))
 }
 
-/// One decode step on a `[1,h,k,v]` state. Key and scaled query are `[1,h,k,1]`,
-/// value is `[1,h,1,v]`, exponentiated decay and beta are `[1,h,1,1]`. Returns
-/// the `[1,h,1,v]` readout and the next state.
-async fn step(
-    state: &Tensor,
-    key: &Tensor,
-    query: &Tensor,
-    value: &Tensor,
-    decay: &Tensor,
-    beta: &Tensor,
-) -> Result<(Tensor, Tensor)> {
-    if let Some(stepped) = state
-        .try_cached_gated_delta_step(key, query, value, decay, beta)
-        .await?
-    {
-        return Ok(stepped);
-    }
-    let h = state.layout().dim(1);
-    let v = state.layout().dim(3);
-    let state = state.mul(decay).await?;
-    let memory = state.mul(key).await?.sum_to_shape(&[1, h, 1, v]).await?;
-    let delta = value.sub(&memory).await?.mul(beta).await?;
-    let state = state.add(&key.mul(&delta).await?).await?;
-    let output = state.mul(query).await?.sum_to_shape(&[1, h, 1, v]).await?;
-    Ok((output, state))
-}
-
 /// Evaluate a cached block as consecutive decode steps, returning the
 /// `[1,n,h,v]` readout and the state after every row. Each row applies the
 /// single-token recurrence to the state its predecessors left, so a kept prefix
@@ -181,17 +133,16 @@ pub(super) async fn steps(
     // A token-major row is already one contiguous single-token input.
     let float = async |input: &Tensor| input.to_dtype(DType::F32).await?.contiguous().await;
     // Rows normalize independently, so the block is `n * h` one-head tokens.
-    let normalize = async |input: &Tensor| -> Result<Tensor> {
-        if let Some(output) = input.reshape(&[1, n * h, 1, k])?.try_delta_norm128().await? {
-            return output.reshape(&[1, n, h, k]);
-        }
-        l2norm(&float(input).await?).await
+    let normalize_rows = async |input: &Tensor| -> Result<Tensor> {
+        normalize(&input.reshape(&[1, n * h, 1, k])?)
+            .await?
+            .reshape(&[1, n, h, k])
     };
-    let query = normalize(query)
+    let query = normalize_rows(query)
         .await?
         .mul_scalar((1.0 / (k as f64).sqrt()) as f32)
         .await?;
-    let key = normalize(key).await?;
+    let key = normalize_rows(key).await?;
     let value = float(value).await?;
     let beta = float(beta).await?;
     let decay = float(g).await?.exp().await?;

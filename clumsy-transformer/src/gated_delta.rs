@@ -1,0 +1,55 @@
+//! Gated DeltaNet operations on nonempty, dense BF16 or F32 tensors on one
+//! execution owner. The caller owns the sequence and publishes returned state.
+//! Each operation selects its own specialization, using ordinary tensor operations
+//! for other layouts, capture or missing transformer entries. Those operations
+//! retain their own differentiation and capture limits. Invalid inputs, corrupt
+//! images and execution failures are errors, not a reason to retry.
+use anyhow::ensure;
+use clumsy_tensor::{
+    DType,
+    Result,
+    StorageFormat,
+    Tensor,
+};
+
+mod conv;
+mod gates;
+mod norm;
+mod qkv;
+pub(crate) mod slots;
+mod step;
+
+pub(crate) use conv::{
+    History,
+    conv,
+};
+pub(crate) use gates::gates;
+pub(crate) use norm::{
+    gated_norm,
+    normalize,
+};
+pub(crate) use qkv::split_qkv;
+pub(crate) use step::step;
+
+fn dimensions<const N: usize>(input: &Tensor) -> Result<[usize; N]> {
+    ensure!(
+        input.rank() == N
+            && input.numel() != 0
+            && matches!(input.format(), StorageFormat::Dense(DType::BF16 | DType::F32)),
+        "expected a nonempty dense BF16 or F32 DeltaNet tensor of rank {N}"
+    );
+    Ok(core::array::from_fn(|i| input.layout().dim(i)))
+}
+
+fn operand<const N: usize>(input: &Tensor, other: &Tensor, shape: [usize; N], dtype: DType) -> Result<()> {
+    ensure!(
+        other.layout().dims().eq(shape)
+            && other.format() == StorageFormat::Dense(dtype)
+            && input.device().same_device(&other.device()),
+        "expected a dense {dtype:?} DeltaNet operand of shape {shape:?} on the input device"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

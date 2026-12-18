@@ -1,3 +1,4 @@
+use super::super::split_qkv;
 use clumsy_tensor::{
     BF16,
     Device,
@@ -30,10 +31,7 @@ async fn check_qkv(device: &Device) -> Result<()> {
             .reshape(&[1, n, width])?;
         let mixed = input.silu().await?;
         for ([a, b], [ar, br]) in [([kh, 1], [kh, copies]), ([1, kh], [copies, kh])] {
-            let (q, key, v) = input
-                .try_delta_silu_qkv([a, b, kd], [vh, vd])
-                .await?
-                .expect("eligible QKV");
+            let (q, key, v) = split_qkv(&input, [a, b, kd], [vh, vd], Some(Default::default())).await?;
             for (start, actual) in [(0, q), (k, key), (2 * k, v)] {
                 let dim = if start == 2 * k { vd } else { kd };
                 let shape = [1, n, vh, dim];
@@ -72,21 +70,29 @@ async fn check_qkv(device: &Device) -> Result<()> {
 async fn cpu_delta_silu_qkv() -> Result<()> {
     check_qkv(&Device::Cpu).await?;
     let x = Tensor::from_slice(&[BF16::from_f32(0.); 18], &[1, 3, 6])?;
-    assert!(x.with_grad()?.try_delta_silu_qkv([1, 1, 2], [1, 2]).await?.is_none());
-    assert!(
-        x.transpose(1, 2)?
-            .try_delta_silu_qkv([1, 1, 1], [1, 1])
-            .await?
-            .is_none()
+    let silu = Some(Default::default());
+    let tracked = x.with_grad()?;
+    let (q, _, _) = split_qkv(&tracked, [1, 1, 2], [1, 2], silu).await?;
+    assert!(q.backward().await?.get(&tracked)?.is_some());
+    let strided = x.transpose(1, 2)?;
+    assert_eq!(
+        split_qkv(&strided, [1, 1, 1], [1, 1], silu).await?.0.shape(),
+        [1, 6, 1, 1]
     );
-    assert!(x.try_delta_silu_qkv([2, 1, 1], [1, 2]).await?.is_none());
-    assert!(x.try_delta_silu_qkv([1, 1, 2], [1, 3]).await?.is_none());
-    clumsy_tensor::capture::with_capture(async {
+    assert!(split_qkv(&x, [2, 1, 1], [1, 2], silu).await.is_err());
+    assert!(split_qkv(&x, [1, 1, 2], [1, 3], silu).await.is_err());
+    let packed = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6., 7., 8.], &[1, 1, 8])?;
+    for (heads, expected) in [([1, 2, 1], [1., 2., 1., 2.]), ([2, 1, 1], [1., 1., 2., 2.])] {
+        let (q, _, v) = split_qkv(&packed, heads, [4, 1], None).await?;
+        assert_eq!(q.as_slice::<f32>()?, &expected);
+        assert_eq!(v.as_slice::<f32>()?, &[5., 6., 7., 8.]);
+    }
+    let captured = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("packed", &x)?;
-        assert!(x.try_delta_silu_qkv([1, 1, 2], [1, 2]).await?.is_none());
-        Ok(x.clone())
+        Ok(split_qkv(&x, [1, 1, 2], [1, 2], silu).await?.0)
     })
-    .await?;
+    .await;
+    assert!(captured.is_err(), "narrow rejects capture");
     Ok(())
 }
 

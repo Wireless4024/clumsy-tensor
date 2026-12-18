@@ -63,6 +63,7 @@ pub use clumsy_tensor::memory;
 pub use clumsy_tensor::operation::{
     checkpoint as activation_checkpoint,
     normalization,
+    rotary_split_half,
 };
 #[cfg(feature = "ggml")]
 pub use clumsy_tensor::paged::Q8PagedKv;

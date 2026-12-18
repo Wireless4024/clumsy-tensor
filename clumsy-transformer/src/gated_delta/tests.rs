@@ -1,3 +1,7 @@
+use crate::gated_delta as delta;
+mod conv;
+mod norm;
+mod qkv;
 use clumsy_compute::memory::Global;
 use clumsy_kernels::{
     reduce::arguments::{
@@ -20,7 +24,7 @@ use clumsy_tensor::{
 const W: usize = 128;
 
 async fn paired_slots(device: &Device) -> Result<()> {
-    assert!(device.has_delta_slots()?);
+    assert!(delta::slots::available(device)?);
     let c = 13;
     let input = Tensor::from_slice_on(&vec![BF16::from_f32(2.); c], &[1, 1, c], device).await?;
     let weights = Tensor::from_slice_on(&samples(4 * c, 2), &[c, 1, 4], device).await?;
@@ -41,9 +45,9 @@ async fn paired_slots(device: &Device) -> Result<()> {
     for src in [3usize, 3, 0, 2, 1] {
         selector.set_slice(&[0, src as u32]).await?;
         let past = conv.narrow(0, src, 1)?.reshape(&[1, c, 4])?;
-        let (expected, next) = input.try_delta_conv4(&weights, Some(&past)).await?.unwrap();
+        let (expected, next) = delta::conv(&input, &weights, Some(&past), delta::History::Last).await?;
         let old = conv.to_le_bytes().await?;
-        let mixed = conv.delta_conv4_slots(&slot, &input, &weights).await?;
+        let mixed = delta::slots::conv(&mut conv, &slot, &input, &weights).await?;
         assert_eq!(mixed.to_le_bytes().await?, expected.to_le_bytes().await?);
         let mut updated = old;
         let start = (src ^ 1) * c * 8;
@@ -63,9 +67,7 @@ async fn paired_slots(device: &Device) -> Result<()> {
             };
             target[(src ^ 1) * W * W + i] = next;
         }
-        let out = state
-            .gated_delta_slots128(&slot, &key, &key, &value, &factor, &factor)
-            .await?;
+        let out = delta::slots::step(&mut state, &slot, &key, &key, &value, &factor, &factor).await?;
         same_bits(&out.to_device(&Device::Cpu).await?.as_slice::<f32>()?, &readout);
         same_bits(&state.to_device(&Device::Cpu).await?.as_slice::<f32>()?, &target);
     }
@@ -223,7 +225,7 @@ fn host_delta_norm_transposes_and_normalizes_bf16_rows() {
     }
 }
 
-async fn admission(device: Device, h: usize, eligible: bool) -> Result<()> {
+async fn recurrence(device: Device, h: usize) -> Result<()> {
     let dims = [1, h, W, W];
     // A contiguous state need not start at storage offset zero.
     let len = h * W * W;
@@ -236,18 +238,11 @@ async fn admission(device: Device, h: usize, eligible: bool) -> Result<()> {
     let value = Tensor::from_slice_on(&samples(h * W, 4), &[1, h, 1, W], &device).await?;
     let factor = Tensor::from_slice_on(&samples(h, 5), &[1, h, 1, 1], &device).await?;
     let read = |s: Tensor, k: Tensor| async move { s.mul(&k).await?.sum_to_shape(&[1, h, 1, W]).await };
-    let mut fused_state = state.clone();
+    let mut actual_state = state.clone();
     let mut eager_state = state.clone();
     for _ in 0..2 {
-        let result = fused_state
-            .try_cached_gated_delta_step(&key, &query, &value, &factor, &factor)
-            .await?;
-        if !eligible {
-            assert!(result.is_none());
-            return Ok(());
-        }
-        let (out, next) = result.expect("native dense inference");
-        assert!(!next.shares_storage(&fused_state) && !out.shares_storage(&next));
+        let (out, next) = delta::step(&actual_state, &key, &query, &value, &factor, &factor).await?;
+        assert!(!next.shares_storage(&actual_state) && !out.shares_storage(&next));
         let s = eager_state.mul(&factor).await?;
         let delta = value
             .sub(&read(s.clone(), key.clone()).await?)
@@ -256,66 +251,67 @@ async fn admission(device: Device, h: usize, eligible: bool) -> Result<()> {
             .await?;
         eager_state = s.add(&key.mul(&delta).await?).await?;
         let o = read(eager_state.clone(), query.clone()).await?;
-        for (native, eager) in [(&next, &eager_state), (&out, &o)] {
+        for (actual, eager) in [(&next, &eager_state), (&out, &o)] {
             same_bits(
-                &native.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
+                &actual.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
                 &eager.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
             );
         }
-        fused_state = next;
+        actual_state = next;
     }
-    for other in [
-        state.narrow(1, 0, 1)?,
-        state.permute(&[0, 1, 3, 2])?,
-        state.with_grad_dtype(clumsy_tensor::DType::BF16)?,
-    ] {
-        assert!(
-            other
-                .try_cached_gated_delta_step(&key, &query, &value, &factor, &factor)
-                .await?
-                .is_none()
-        );
+    let short = state.narrow(1, 0, 1)?;
+    assert!(
+        delta::step(&short, &key, &query, &value, &factor, &factor)
+            .await
+            .is_err()
+    );
+    let incompatible = state.with_grad_dtype(clumsy_tensor::DType::BF16)?;
+    let error = delta::step(&incompatible, &key, &query, &value, &factor, &factor)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<clumsy_tensor::TensorError>(),
+        Some(clumsy_tensor::TensorError::UnsupportedGradient { operation: "mul", .. })
+    ));
+    for other in [state.permute(&[0, 1, 3, 2])?, state.with_grad()?] {
+        let (out, next) = delta::step(&other, &key, &query, &value, &factor, &factor).await?;
+        assert_eq!(out.requires_grad(), other.requires_grad());
+        assert_eq!(next.requires_grad(), other.requires_grad());
+        assert_eq!(out.shape(), value.shape());
+        assert_eq!(next.shape(), state.shape());
     }
-    let tracked = state.with_grad()?;
-    let (out, next) = tracked
-        .try_cached_gated_delta_step(&key, &query, &value, &factor, &factor)
-        .await?
-        .expect("native tracked F32 recurrence");
-    assert!(out.requires_grad() && next.requires_grad());
-    clumsy_tensor::capture::with_capture(async {
+    let captured = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("state", &state)?;
-        assert!(
-            state
-                .try_cached_gated_delta_step(&key, &query, &value, &factor, &factor)
-                .await?
-                .is_none()
-        );
-        Ok(state.clone())
+        delta::step(&state, &key, &query, &value, &factor, &factor).await
     })
     .await?;
+    assert_eq!(captured.trace.outputs.len(), 2);
     Ok(())
 }
 
 #[clumsy_compute_macros::test]
 async fn cpu_keeps_eager_recurrence() -> Result<()> {
-    admission(Device::Cpu, 2, false).await
+    recurrence(Device::Cpu, 2).await
 }
 
 #[cfg(all(feature = "cuda", not(feature = "built-in")))]
 #[clumsy_compute_macros::test]
-#[ignore = "requires CUDA with no embedded transformer image"]
+#[ignore = "requires CUDA with eager images in CLUMSY_KERNEL_IMAGES and no embedded transformer image"]
 async fn missing_transformer_image_keeps_eager_recurrence() -> Result<()> {
-    admission(Device::cuda_with_images(0, Vec::new())?, 3, false).await
+    let directory = std::env::var("CLUMSY_KERNEL_IMAGES")?;
+    let mut images = clumsy_kernels::Image::from_directory(std::path::Path::new(&directory))?;
+    images.retain(|image| image.module().as_ref() != clumsy_kernels::TRANSFORMER.name());
+    recurrence(Device::cuda_with_images(0, images)?, 3).await
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
 #[clumsy_compute_macros::test]
 #[ignore = "set CLUMSY_DEVICE to a native GPU and CLUMSY_KERNEL_IMAGES to matching images"]
-async fn native_cached_delta_admission() -> Result<()> {
+async fn native_cached_delta_recurrence() -> Result<()> {
     let device = Device::from_env()?;
     assert!(!matches!(device, Device::Cpu));
     for h in [3, 32] {
-        admission(device.clone(), h, true).await?;
+        recurrence(device.clone(), h).await?;
     }
     Ok(())
 }
@@ -337,7 +333,15 @@ async fn rows(device: &Device, n: usize, h: usize) -> Result<Tensor> {
 
 #[clumsy_compute_macros::test]
 async fn cpu_keeps_eager_normalization() -> Result<()> {
-    assert!(rows(&Device::Cpu, 3, 16).await?.try_delta_norm128().await?.is_none());
+    let input = Tensor::from_slice(&[3f32, 4., 0., 0., -4., 3., 0., 5.], &[1, 2, 2, 2])?;
+    let output = delta::normalize(&input).await?;
+    assert_eq!(output.shape(), [1, 2, 2, 2]);
+    let r = (25. + 1e-6f32).sqrt().recip();
+    assert_eq!(
+        output.as_slice::<f32>()?,
+        &[3. * r, 4. * r, -4. * r, 3. * r, 0., 0., 0., 5. * r]
+    );
+    assert!(delta::normalize(&input.reshape(&[2, 1, 2, 2])?).await.is_err());
     Ok(())
 }
 
@@ -379,7 +383,7 @@ async fn check_delta_gates(device: &Device) -> Result<()> {
             .where_cond(&x, &x.exp().await?.log1p().await?)
             .await?;
         let g = rate.mul(&softplus).await?;
-        let (actual_g, actual_beta) = a.try_delta_gates(&b, &bias, &rate).await?.expect("eligible gates");
+        let (actual_g, actual_beta) = delta::gates(&a, &b, &bias, &rate).await?;
         for t in [&actual_g, &actual_beta] {
             assert!(t.layout().dims().eq([n, h]) && t.layout().is_contiguous());
         }
@@ -405,16 +409,20 @@ async fn cpu_delta_gates_match_eager() -> Result<()> {
     check_delta_gates(&Device::Cpu).await?;
     let x = Tensor::from_slice(&[BF16::from_f32(1.); 4], &[2, 2])?;
     let w = Tensor::from_slice(&[1f32; 2], &[2])?;
-    assert!(x.try_delta_gates(&x.with_grad()?, &w, &w).await?.is_none());
-    assert!(x.try_delta_gates(&x, &w, &w.with_grad()?).await?.is_none());
-    assert!(x.try_delta_gates(&x.transpose(0, 1)?, &w, &w).await?.is_none());
-    assert!(x.try_delta_gates(&x, &w.narrow(0, 0, 1)?, &w).await?.is_none());
-    clumsy_tensor::capture::with_capture(async {
+    let b = x.with_grad()?;
+    let rate = w.with_grad()?;
+    let (g, beta) = delta::gates(&x, &b, &w, &rate).await?;
+    assert!(g.backward().await?.get(&rate)?.is_some());
+    assert!(beta.backward().await?.get(&b)?.is_some());
+    let (_, strided) = delta::gates(&x, &x.transpose(0, 1)?, &w, &w).await?;
+    assert_eq!(strided.to_le_bytes().await?, beta.to_le_bytes().await?);
+    assert!(delta::gates(&x, &x, &w.narrow(0, 0, 1)?, &w).await.is_err());
+    let captured = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("a", &x)?;
-        assert!(x.try_delta_gates(&x, &w, &w).await?.is_none());
-        Ok(x.clone())
+        delta::gates(&x, &x, &w, &w).await
     })
-    .await?;
+    .await;
+    assert!(captured.is_err(), "gate selection rejects capture");
     Ok(())
 }
 
@@ -458,10 +466,7 @@ async fn check_gated_norm(device: &Device) -> Result<()> {
             .await?
             .to_dtype(DType::BF16)
             .await?;
-        let actual = input
-            .try_delta_gated_norm128(&weight, &gate, eps)
-            .await?
-            .expect("eligible gated rows");
+        let actual = delta::gated_norm(&input, &weight, &gate, eps).await?;
         assert!(actual.layout().dims().eq([n, W]) && actual.layout().is_contiguous());
         let actual = actual.to_device(&Device::Cpu).await?;
         let expected = expected.to_device(&Device::Cpu).await?;
@@ -482,19 +487,18 @@ async fn cpu_delta_gated_norm_matches_eager() -> Result<()> {
     check_gated_norm(&Device::Cpu).await?;
     let x = rows(&Device::Cpu, 2, 1).await?.reshape(&[2, W])?;
     let w = Tensor::from_slice(&[1f32; W], &[W])?;
-    assert!(x.try_delta_gated_norm128(&w.with_grad()?, &x, 1e-6).await?.is_none());
-    assert!(x.try_delta_gated_norm128(&w, &x.with_grad()?, 1e-6).await?.is_none());
-    assert!(
-        x.try_delta_gated_norm128(&w, &x.narrow(0, 0, 1)?, 1e-6)
-            .await?
-            .is_none()
-    );
-    clumsy_tensor::capture::with_capture(async {
+    let weight = w.with_grad()?;
+    let gate = x.with_grad()?;
+    let scaled = delta::gated_norm(&x, &weight, &gate, 1e-6).await?;
+    let gradients = scaled.backward().await?;
+    assert!(gradients.get(&weight)?.is_some() && gradients.get(&gate)?.is_some());
+    assert!(delta::gated_norm(&x, &w, &x.narrow(0, 0, 1)?, 1e-6).await.is_err());
+    let captured = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("input", &x)?;
-        assert!(x.try_delta_gated_norm128(&w, &x, 1e-6).await?.is_none());
-        Ok(x.clone())
+        delta::gated_norm(&x, &w, &x, 1e-6).await
     })
-    .await?;
+    .await;
+    assert!(captured.is_err(), "unit weight construction rejects capture");
     Ok(())
 }
 
@@ -516,6 +520,9 @@ async fn native_delta_norm_matches_eager_rows() -> Result<()> {
     assert!(!matches!(device, Device::Cpu));
     // One token, short blocks, both sides of a 64-row chunk and long prefills.
     for (n, h) in [
+        (1, 8),
+        (5, 3),
+        (15, 1),
         (1, 16),
         (2, 16),
         (3, 16),
@@ -528,8 +535,8 @@ async fn native_delta_norm_matches_eager_rows() -> Result<()> {
         (4097, 32),
     ] {
         let input = rows(&device, n, h).await?;
-        let fused = input.try_delta_norm128().await?.expect("native dense BF16 rows");
-        assert!(fused.layout().dims().eq([1, h, n, W]) && !fused.shares_storage(&input));
+        let actual = delta::normalize(&input).await?;
+        assert!(actual.layout().dims().eq([1, h, n, W]) && !actual.shares_storage(&input));
         let eager = input
             .permute(&[0, 2, 1, 3])?
             .to_dtype(DType::F32)
@@ -548,31 +555,20 @@ async fn native_delta_norm_matches_eager_rows() -> Result<()> {
             .await?;
         let eager = eager.mul(&inverse).await?;
         same_bits(
-            &fused.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
+            &actual.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
             &eager.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
         );
     }
-    // Eager reduction sums fewer than sixteen rows in a different order.
-    for (n, h) in [(1, 8), (5, 3), (15, 1)] {
-        assert!(rows(&device, n, h).await?.try_delta_norm128().await?.is_none());
-    }
     let input = rows(&device, 3, 16).await?;
-    for other in [
-        input.permute(&[0, 2, 1, 3])?,
-        input.reshape(&[3, 1, 16, W])?,
-        input.reshape(&[1, 3, 32, W / 2])?,
-        input.reshape(&[3, 16, W])?,
-        input.to_dtype(DType::F32).await?,
-        input.with_grad_dtype(DType::BF16)?,
-    ] {
-        assert!(other.try_delta_norm128().await?.is_none());
-    }
-    assert!(input.with_grad()?.try_delta_norm128().await?.is_some());
-    clumsy_tensor::capture::with_capture(async {
-        clumsy_tensor::capture::input("rows", &input)?;
-        assert!(input.try_delta_norm128().await?.is_none());
-        Ok(input.clone())
-    })
-    .await?;
+    assert!(delta::normalize(&input.reshape(&[3, 16, W])?).await.is_err());
+    assert_eq!(
+        delta::normalize(&input.reshape(&[1, 3, 32, W / 2])?).await?.shape(),
+        [1, 32, 3, W / 2]
+    );
+    let float = input.to_dtype(DType::F32).await?;
+    assert_eq!(
+        delta::normalize(&float).await?.to_le_bytes().await?,
+        delta::normalize(&input).await?.to_le_bytes().await?
+    );
     Ok(())
 }

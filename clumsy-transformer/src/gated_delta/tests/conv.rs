@@ -1,3 +1,7 @@
+use super::super::{
+    History,
+    conv,
+};
 use clumsy_tensor::{
     BF16,
     Conv1dConfig,
@@ -60,10 +64,7 @@ async fn check(device: &Device) -> Result<()> {
                 .contiguous()
                 .await?;
             let state = source.narrow(2, len - 4, 4)?.contiguous().await?;
-            let (output, next) = input
-                .try_delta_conv4(&weights, past.as_ref())
-                .await?
-                .expect("eligible convolution");
+            let (output, next) = conv(&input, &weights, past.as_ref(), History::Last).await?;
             for (actual, reference) in [(&output, &expected), (&next, &state)] {
                 assert!(actual.layout().is_contiguous());
                 assert!(actual.layout().dims().eq(reference.layout().dims()));
@@ -88,22 +89,37 @@ async fn cpu_delta_conv4() -> Result<()> {
     check(&Device::Cpu).await?;
     let input = Tensor::from_slice(&[BF16::from_f32(1.); 6], &[1, 2, 3])?;
     let weights = Tensor::from_slice(&[1f32; 12], &[3, 1, 4])?;
-    assert!(input.try_delta_conv4(&weights.with_grad()?, None).await?.is_none());
-    assert!(input.try_delta_conv4(&weights, Some(&input)).await?.is_none());
-    assert!(
-        input
-            .try_delta_conv4(&weights.to_dtype(DType::BF16).await?, None)
-            .await?
-            .is_none()
-    );
+    let tracked = weights.with_grad()?;
+    let (output, next) = conv(&input, &tracked, None, History::Last).await?;
+    assert!(output.backward().await?.get(&tracked)?.is_some());
+    assert!(conv(&input, &weights, Some(&input), History::Last).await.is_err());
     let strided = input.transpose(1, 2)?.contiguous().await?.transpose(1, 2)?;
-    assert!(strided.try_delta_conv4(&weights, None).await?.is_none());
-    clumsy_tensor::capture::with_capture(async {
+    let rounded = weights.to_dtype(DType::BF16).await?;
+    for (x, w) in [(&strided, &weights), (&input, &rounded)] {
+        let (actual, state) = conv(x, w, None, History::Last).await?;
+        assert_eq!(actual.to_le_bytes().await?, output.to_le_bytes().await?);
+        assert_eq!(state.to_le_bytes().await?, next.to_le_bytes().await?);
+    }
+    let captured = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("input", &input)?;
-        assert!(input.try_delta_conv4(&weights, None).await?.is_none());
-        Ok(input.clone())
+        Ok(conv(&input, &weights, None, History::Last).await?.0)
     })
-    .await?;
+    .await;
+    assert!(captured.is_err(), "ordinary convolution rejects capture");
+    Ok(())
+}
+
+#[clumsy_tensor::test]
+async fn every_prefix_has_the_same_window_as_a_separate_call() -> Result<()> {
+    let input = Tensor::from_slice(&[4f32, 5., 6., 7.], &[1, 4, 1])?;
+    let weight = Tensor::from_slice(&[1f32, 2., 3.], &[1, 1, 3])?;
+    let past = Tensor::from_slice(&[1f32, 2., 3.], &[1, 1, 3])?;
+    let (out, history) = conv(&input, &weight, Some(&past), History::All).await?;
+    assert_eq!(out.as_slice::<f32>()?, &[20., 26., 32., 38.]);
+    for n in 1..=4 {
+        let (_, next) = conv(&input.narrow(1, 0, n)?, &weight, Some(&past), History::Last).await?;
+        assert_eq!(next.to_le_bytes().await?, history.narrow(2, n, 3)?.to_le_bytes().await?);
+    }
     Ok(())
 }
 

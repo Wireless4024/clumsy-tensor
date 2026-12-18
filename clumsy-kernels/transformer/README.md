@@ -17,7 +17,7 @@ applies SiLU while splitting these rows and expanding query and key groups.
 [`delta_gates`](src/delta_gates.rs) prepares the decay and update gates together.
 [`gated_delta`](src/gated_delta.rs) updates a single token's F32 recurrent state
 and returns its readout. The convolution and state update also accept
-[paired rows](../../clumsy-tensor/src/nn/delta_slots.rs) for one-token replay:
+[paired rows](../../clumsy-transformer/src/gated_delta/slots.rs) for one-token replay:
 the decoder selects the input row, and each kernel writes the other row.
 [`delta_norm`](src/delta_norm.rs) normalizes token-major BF16 queries or keys
 into head-major F32 rows and provides gated RMS normalization for BF16 output

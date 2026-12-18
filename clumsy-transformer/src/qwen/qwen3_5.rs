@@ -75,15 +75,13 @@ use crate::text_config::{
 use crate::{
     ImageFeatures,
     PreparedPrompt,
+    gated_delta,
 };
 use anyhow::{
     Context,
     ensure,
 };
 use clumsy_nn::{
-    BF16,
-    Conv1dConfig,
-    Conv1dPadding,
     DType,
     Device,
     ExecutionGroup,
@@ -1102,7 +1100,7 @@ impl TokenModel for Model {
             && self.config.delta.linear_key_head_dim == 128
             && self.config.delta.linear_value_head_dim == 128
             && self.layers.iter().all(|layer| layer.layout == WeightLayout::Ggml)
-            && self.device.has_delta_slots()?;
+            && gated_delta::slots::available(&self.device)?;
         Ok(Cache {
             #[cfg(any(feature = "cuda", feature = "hip"))]
             replay: replay::DecodeReplay::new(paired),
@@ -1777,28 +1775,9 @@ impl Norm {
     }
     async fn gated(&self, input: &Tensor, gate: &Tensor) -> Result<Tensor> {
         let weight = self.weight.acquire().await?;
-        if let Some(output) = input.try_delta_gated_norm128(&weight, gate, self.epsilon).await? {
-            weight.finish().await?;
-            return Ok(output);
-        }
-        let width = input.layout().dim(input.layout().rank() - 1);
-        let unit = TensorMut::full(1f32, &[width], &input.device().to_owned())
-            .await?
-            .into_tensor();
-        let normalized =
-            clumsy_nn::normalization::rms_norm(&input.to_dtype(DType::F32).await?, &unit, f64::from(self.epsilon))
-                .await?
-                .to_dtype(input.dtype())
-                .await?;
-        let scaled = weight.to_dtype(input.dtype()).await?.mul(&normalized).await?;
+        let output = gated_delta::gated_norm(input, &weight, gate, self.epsilon).await;
         weight.finish().await?;
-        scaled
-            .to_dtype(DType::F32)
-            .await?
-            .mul(&gate.to_dtype(DType::F32).await?.silu().await?)
-            .await?
-            .to_dtype(input.dtype())
-            .await
+        output
     }
 }
 struct PlacedLayer {
@@ -2044,7 +2023,6 @@ struct Delta {
     conv: Weight,
     decay: Weight,
     heads: [usize; 2],
-    expanded_heads: [usize; 2],
     log_decay: bool,
     dt_bias: Weight,
     norm: Norm,
@@ -2074,12 +2052,11 @@ impl Delta {
             c.linear_conv_kernel_dim > 0,
             "delta convolution requires a nonempty kernel"
         );
-        let copies = c.linear_num_value_heads / kh;
         // In file order, the K head is the major (HF) or minor (GGML) axis
         // of V, gates, recurrent state and the output projection's columns.
-        let (heads, expanded_heads) = match layout {
-            WeightLayout::Hf => ([kh, 1], [kh, copies]),
-            WeightLayout::Ggml => ([1, kh], [copies, kh]),
+        let heads = match layout {
+            WeightLayout::Hf => [kh, 1],
+            WeightLayout::Ggml => [1, kh],
         };
         Ok(Self {
             qkv: linear_b(h, conv, false, v.pp("in_proj_qkv")).await?,
@@ -2099,7 +2076,6 @@ impl Delta {
                     .reshape(&[conv, 1, c.linear_conv_kernel_dim])?,
             },
             heads,
-            expanded_heads,
             log_decay: layout == WeightLayout::Hf,
             decay: v
                 .with_dtype(a_log)
@@ -2134,56 +2110,24 @@ impl Delta {
             decay.to_dtype(DType::F32).await?
         };
         let dt_bias = self.dt_bias.acquire().await?;
-        let gates = if let Some(gates) = a.try_delta_gates(b, &dt_bias, &rate).await? {
-            gates
-        } else {
-            let beta = b.sigmoid().await?;
-            let softplus_input = a
-                .to_dtype(DType::F32)
-                .await?
-                .add(&dt_bias.to_dtype(DType::BF16).await?.to_dtype(DType::F32).await?)
-                .await?;
-            let threshold = Tensor::from_slice_on(&[20f32], &[], &a.device().to_owned()).await?;
-            let softplus = softplus_input
-                .gt(&threshold)
-                .await?
-                .where_cond(&softplus_input, &softplus_input.exp().await?.log1p().await?)
-                .await?;
-            (rate.mul(&softplus).await?, beta)
-        };
+        let gates = gated_delta::gates(a, b, &dt_bias, &rate).await;
         dt_bias.finish().await?;
         decay.finish().await?;
-        Ok(gates)
+        gates
     }
     async fn split_qkv(&self, mixed: &Tensor, c: &DeltaConfig) -> Result<(Tensor, Tensor, Tensor)> {
-        let n = mixed.layout().dim(1);
-        let kh = c.linear_num_key_heads;
-        let vh = c.linear_num_value_heads;
-        let kd = c.linear_key_head_dim;
-        let vd = c.linear_value_head_dim;
-        let [a, b] = self.heads;
-        if c.hidden_act == clumsy_nn::Activation::Silu
-            && let Some(qkv) = mixed.try_delta_silu_qkv([a, b, kd], [vh, vd]).await?
-        {
-            return Ok(qkv);
-        }
-        let mixed = c.hidden_act.forward_single(mixed).await?;
-        let repeat = async |x: Tensor| -> Result<Tensor> {
-            let [ar, br] = self.expanded_heads;
-            x.reshape(&[n, a, b, kd])?
-                .broadcast_as(&[n, ar, br, kd])?
-                .contiguous()
-                .await?
-                .reshape(&[1, n, vh, kd])
+        let [groups, heads] = self.heads;
+        let (packed, silu) = match c.hidden_act {
+            clumsy_nn::Activation::Silu => (mixed, Some(Default::default())),
+            other => (&other.forward_single(mixed).await?, None),
         };
-        let query = repeat(mixed.narrow(2, 0, kh * kd)?.contiguous().await?).await?;
-        let key = repeat(mixed.narrow(2, kh * kd, kh * kd)?.contiguous().await?).await?;
-        let value = mixed
-            .narrow(2, kh * kd * 2, vh * vd)?
-            .contiguous()
-            .await?
-            .reshape(&[1, n, vh, vd])?;
-        Ok((query, key, value))
+        gated_delta::split_qkv(
+            packed,
+            [groups, heads, c.linear_key_head_dim],
+            [c.linear_num_value_heads, c.linear_value_head_dim],
+            silu,
+        )
+        .await
     }
     async fn forward(
         &self,
@@ -2215,7 +2159,6 @@ impl Delta {
         let a = project(&self.a, "in_proj_a").await?;
         let kernel = c.linear_conv_kernel_dim;
         let weight = self.conv.acquire().await?;
-        let mut fallback_weight = None;
         let mut convolutions = Vec::new();
         let mut conv_states = Vec::new();
         let mut offset = 0;
@@ -2224,68 +2167,36 @@ impl Delta {
             offset += count;
             let past = match past {
                 Some(Past::Slots { index, conv, .. }) => {
-                    convolutions.push(conv.clone().delta_conv4_slots(index, &mixed, &weight).await?);
+                    convolutions.push(gated_delta::slots::conv(&mut conv.clone(), index, &mixed, &weight).await?);
                     conv_states.push(None);
                     continue;
                 }
                 Some(Past::Values(state)) => Some(state),
                 None => None,
             };
-            // Speculation needs the whole window for every possible accepted
-            // prefix, not just the final four rows returned by the fast path.
-            if rows.is_none()
-                && kernel == 4
-                && input.dtype() == DType::BF16
-                && let Some((output, next)) = mixed.try_delta_conv4(&weight, past.map(|s| &s.conv)).await?
-            {
-                convolutions.push(output);
-                conv_states.push(Some(next));
-                continue;
-            }
-            let kernel_weight = match &fallback_weight {
-                Some(w) => w,
-                None => fallback_weight.insert(weight.to_dtype(input.dtype()).await?),
-            };
-            let history = if let Some(old) = past {
-                Tensor::cat(&[&old.conv.transpose(1, 2)?, &mixed], 1).await?
-            } else if count < kernel {
-                let zero = TensorMut::full(
-                    BF16::from_f32(0.),
-                    &[1, kernel - count, conv_width],
-                    &input.device().to_owned(),
-                )
-                .await?
-                .into_tensor();
-                Tensor::cat(&[&zero, &mixed], 1).await?
-            } else {
-                mixed
-            }
-            .transpose(1, 2)?;
-            let length = history.layout().dim(2);
-            conv_states.push(Some(history.narrow(2, length - kernel, kernel)?.copy().await?));
-            if let Some(rows) = rows.as_deref_mut() {
+            let history = if rows.is_some() {
                 ensure!(
                     past.is_some() && counts.len() == 1,
                     "speculative rows continue one lane's committed recurrence"
                 );
-                rows.history = Some(history.clone());
-            }
-            let mixed = history
-                .conv1d(
-                    kernel_weight,
-                    Conv1dConfig {
-                        groups: conv_width,
-                        padding: Conv1dPadding::Causal,
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            convolutions.push(mixed.narrow(2, length - count, count)?.transpose(1, 2)?);
+                gated_delta::History::All
+            } else {
+                gated_delta::History::Last
+            };
+            let (output, window) = gated_delta::conv(&mixed, &weight, past.map(|s| &s.conv), history).await?;
+            let next = if let Some(rows) = rows.as_deref_mut() {
+                let next = window.narrow(2, count, kernel)?.copy().await?;
+                rows.history = Some(window);
+                next
+            } else {
+                window
+            };
+            convolutions.push(output);
+            conv_states.push(Some(next));
         }
         weight.finish().await?;
-        let mixed = match (convolutions.as_slice(), fallback_weight) {
-            // A single direct result is already packed in token order.
-            ([output], None) => output.clone(),
+        let mixed = match convolutions.as_slice() {
+            [output] => output.contiguous().await?,
             _ => Tensor::cat(&convolutions.iter().collect::<Vec<_>>(), 1).await?,
         };
         let (query, key, value) = self.split_qkv(&mixed, c).await?;
@@ -2380,22 +2291,7 @@ impl Rotary {
         })
     }
     async fn apply(&self, input: &Tensor) -> Result<Tensor> {
-        if self.cached_decode
-            && let Some(output) = input.try_cached_rotary64(&self.cos, &self.sin).await?
-        {
-            return Ok(output);
-        }
-        let half = self.cos.layout().dim(2);
-        let d = input.layout().dim(2);
-        let left = input.narrow(2, 0, half)?;
-        let right = input.narrow(2, half, half)?;
-        let first = left
-            .mul(&self.cos)
-            .await?
-            .add(&right.neg().await?.mul(&self.sin).await?)
-            .await?;
-        let second = right.mul(&self.cos).await?.add(&left.mul(&self.sin).await?).await?;
-        Tensor::cat(&[&first, &second, &input.narrow(2, half * 2, d - half * 2)?], 2).await
+        clumsy_nn::rotary_split_half(input, &self.cos, &self.sin, self.cached_decode).await
     }
 }
 

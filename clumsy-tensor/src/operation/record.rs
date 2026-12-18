@@ -1,8 +1,8 @@
 use super::{
     BackwardContext,
     GradientSink,
+    Operation,
     SaveSet,
-    TensorOperation,
     Vjp,
     sink::Targets,
 };
@@ -273,11 +273,12 @@ pub(crate) fn record_single<R: SingleRule<N>, const N: usize>(
     output.record_producer(producer, 0)
 }
 
-struct Typed<Op: TensorOperation<I, O>, const I: usize, const O: usize> {
+struct Typed<Op, B, const I: usize, const O: usize> {
+    identity: core::marker::PhantomData<fn() -> Op>,
     inputs: [Tensor; I],
     slots: [OutputSlot; O],
     saves: SaveSet,
-    rule: Op::Backward,
+    rule: B,
 }
 
 // Method-only specialization admits an optional author trait without imposing it
@@ -354,12 +355,12 @@ impl<T: super::Taylor<I, O>, const I: usize, const O: usize> TaylorRule<I, O> fo
         Box::pin(super::Taylor::coefficients(self, cx, inputs, output, order))
     }
 }
-impl<Op: TensorOperation<I, O>, const I: usize, const O: usize> core::fmt::Debug for Typed<Op, I, O> {
+impl<Op: Operation, B, const I: usize, const O: usize> core::fmt::Debug for Typed<Op, B, I, O> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(Op::KEY)
     }
 }
-impl<Op: TensorOperation<I, O>, const I: usize, const O: usize> Recorded for Typed<Op, I, O> {
+impl<Op: Operation, B: Vjp<I, O>, const I: usize, const O: usize> Recorded for Typed<Op, B, I, O> {
     fn key(&self) -> &'static str {
         Op::KEY
     }
@@ -378,10 +379,10 @@ impl<Op: TensorOperation<I, O>, const I: usize, const O: usize> Recorded for Typ
         self.rule.supports_graph()
     }
     fn supports_jvp(&self, graph: bool) -> bool {
-        <Op::Backward as TangentRule<I, O>>::supports_jvp(&self.rule, graph)
+        <B as TangentRule<I, O>>::supports_jvp(&self.rule, graph)
     }
     fn supports_taylor(&self, graph: bool) -> bool {
-        O == 1 && <Op::Backward as TaylorRule<I, O>>::supports_taylor(&self.rule, graph)
+        O == 1 && <B as TaylorRule<I, O>>::supports_taylor(&self.rule, graph)
     }
     fn taylor<'a>(
         &'a self,
@@ -400,7 +401,7 @@ impl<Op: TensorOperation<I, O>, const I: usize, const O: usize> Recorded for Typ
                 producer,
             };
             Ok(
-                <Op::Backward as TaylorRule<I, O>>::evaluate(&self.rule, &context, inputs, output, order)
+                <B as TaylorRule<I, O>>::evaluate(&self.rule, &context, inputs, output, order)
                     .await?
                     .into_iter()
                     .collect(),
@@ -423,12 +424,10 @@ impl<Op: TensorOperation<I, O>, const I: usize, const O: usize> Recorded for Typ
                 graph,
                 producer,
             };
-            Ok(
-                <Op::Backward as TangentRule<I, O>>::evaluate(&self.rule, &context, tangents)
-                    .await?
-                    .into_iter()
-                    .collect(),
-            )
+            Ok(<B as TangentRule<I, O>>::evaluate(&self.rule, &context, tangents)
+                .await?
+                .into_iter()
+                .collect())
         })
     }
     fn backward<'a>(
@@ -473,15 +472,16 @@ impl<Op: TensorOperation<I, O>, const I: usize, const O: usize> Recorded for Typ
     }
 }
 
-pub(super) fn attach<Op: TensorOperation<I, O>, const I: usize, const O: usize>(
-    output: Op::Output,
+pub(super) fn attach<Op: Operation, T: TensorOutputs, const I: usize, const O: usize>(
+    output: T,
     inputs: [Tensor; I],
     descriptions: [OutputSpec; O],
     saves: SaveSet,
-    rule: Op::Backward,
-) -> Result<Op::Output> {
+    rule: impl Vjp<I, O>,
+) -> Result<T> {
     let slots = descriptions.map(|spec| OutputSlot::new(spec.cotangent.map(|g| g.services)));
-    let producer: Rc<dyn Recorded> = Rc::new(Typed::<Op, I, O> {
+    let producer: Rc<dyn Recorded> = Rc::new(Typed::<Op, _, I, O> {
+        identity: core::marker::PhantomData,
         inputs,
         slots,
         saves,

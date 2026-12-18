@@ -10,6 +10,8 @@ readme = "README.md"
 [dependencies]
 clumsy-runtime.workspace = true
 clumsy-compute.workspace = true
+clumsy-kernels.workspace = true
+clumsy-tensor.workspace = true
 clumsy-nn.workspace = true
 anyhow.workspace = true
 log.workspace = true
@@ -29,9 +31,6 @@ image = { workspace = true, optional = true, features = ["png", "jpeg", "webp"] 
 [dev-dependencies]
 clap.workspace = true
 clumsy-simd = { workspace = true, features = ["std"] }
-# Examples and tests enter async code through `#[clumsy_tensor::main]`/`test`.
-clumsy-tensor.workspace = true
-clumsy-kernels.workspace = true
 fastrace = { workspace = true, features = ["enable"] }
 logforth.workspace = true
 clumsy-compute-macros.workspace = true

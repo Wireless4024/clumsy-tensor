@@ -1,4 +1,4 @@
-use crate::{
+use clumsy_tensor::{
     DType,
     Device,
     DeviceRef,
@@ -6,7 +6,6 @@ use crate::{
     Result,
     Tensor,
     autograd::{
-        self,
         ConstantOutputs,
         GradStore,
         direction_coefficients,
@@ -33,15 +32,13 @@ async fn eager(x: &[Tensor; 6]) -> Result<(Tensor, Tensor)> {
     Ok((next.mul(q).await?.sum_to_shape(&[1, h, 1, W]).await?, next))
 }
 async fn step(x: &[Tensor; 6]) -> Result<(Tensor, Tensor)> {
-    let [s, k, q, v, d, b] = x;
-    let result = s.try_cached_gated_delta_step(k, q, v, d, b).await?;
-    if matches!(s.device(), DeviceRef::Cpu) {
+    let result = super::fused_step(x.each_ref()).await?;
+    if matches!(x[0].device(), DeviceRef::Cpu) {
         assert!(result.is_none());
-        let recording = autograd::recording();
         // Exercise the production attachment and rules with CPU eager forward values. This is not a
         // public CPU fused specialization or a claim about the native forward reduction tree.
-        let (output, next) = crate::no_grad(eager(x)).await?;
-        super::record(output, next, x.each_ref(), recording)
+        let (output, next) = clumsy_tensor::no_grad(eager(x)).await?;
+        super::derivatives::record(output, next, x.each_ref())
     } else {
         Ok(result.expect("eligible tracked native step"))
     }
@@ -443,41 +440,28 @@ async fn admission_and_recording(device: &Device) -> Result<()> {
     let pair = step(&x).await?;
     assert!(pair.0.requires_grad());
     assert!(!pair.1.requires_grad());
-    let pair = crate::no_grad(step(&x)).await?;
+    let pair = clumsy_tensor::no_grad(step(&x)).await?;
     assert!(!pair.0.requires_grad() && !pair.1.requires_grad());
     let x = fixture(device, [1., 1., 1., 2., 1., 0.5], [true; 6]).await?;
-    let pair = crate::no_grad(step(&x)).await?;
+    let pair = clumsy_tensor::no_grad(step(&x)).await?;
     assert!(!pair.0.requires_grad() && !pair.1.requires_grad());
     for dtype in [DType::BF16, DType::F64] {
         let q = x[2].detach().with_grad_dtype(dtype)?;
-        assert!(
-            x[0].try_cached_gated_delta_step(&x[1], &q, &x[3], &x[4], &x[5])
-                .await?
-                .is_none()
-        );
+        let mut inputs = x.each_ref();
+        inputs[2] = &q;
+        assert!(super::fused_step(inputs).await?.is_none());
     }
     let strided = x[0].permute(&[0, 1, 3, 2])?;
-    assert!(
-        strided
-            .try_cached_gated_delta_step(&x[1], &x[2], &x[3], &x[4], &x[5])
-            .await?
-            .is_none()
-    );
+    let mut inputs = x.each_ref();
+    inputs[0] = &strided;
+    assert!(super::fused_step(inputs).await?.is_none());
     if !matches!(device, Device::Cpu) {
         let key = x[1].to_device(&Device::Cpu).await?;
-        assert!(
-            x[0].try_cached_gated_delta_step(&key, &x[2], &x[3], &x[4], &x[5])
-                .await?
-                .is_none()
-        );
+        assert!(super::step(&x[0], &key, &x[2], &x[3], &x[4], &x[5]).await.is_err());
     }
-    crate::capture::with_capture(async {
-        crate::capture::input("state", &x[0])?;
-        assert!(
-            x[0].try_cached_gated_delta_step(&x[1], &x[2], &x[3], &x[4], &x[5])
-                .await?
-                .is_none()
-        );
+    clumsy_tensor::capture::with_capture(async {
+        clumsy_tensor::capture::input("state", &x[0])?;
+        assert!(super::fused_step(x.each_ref()).await?.is_none());
         Ok(x[0].clone())
     })
     .await?;

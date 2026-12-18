@@ -1,12 +1,20 @@
 //! Guarded bindings for a downstream Module/TypedKernel on an existing owner.
 //! Raw kernels remain unsafe: the bridge validates metadata and owns lifetimes,
 //! not the kernel's addressing, synchronization or initialization algorithm.
+use super::{
+    Operation,
+    SaveContext,
+    SaveSet,
+    Vjp,
+};
 use crate::storage::Allocation;
 use crate::{
     Device,
     DynLayout,
     EncodedBlock,
+    GradientSpec,
     Module,
+    OutputSpec,
     Result,
     Storage,
     StorageFormat,
@@ -41,6 +49,47 @@ pub(crate) use resources::{
     launch_reserved,
     offer_family,
 };
+
+/// Give one result of a fused launch its logical inputs and derivative rule.
+///
+/// For a launch producing `state = f(x)` and `y = g(state, q)`, compute both
+/// values once under [`crate::no_grad`]. Stage the state first, then use the
+/// returned handle as an input when staging `y`. Unlike sibling outputs of one
+/// [`super::invoke`], the state remains a differentiation target for `y`.
+///
+/// Supply the original inputs in port order, an untracked primal and its
+/// cotangent domain. The caller owns the numerical correspondence and input
+/// contracts. As for `invoke`, `save` runs only when recording tracked inputs;
+/// use managed saves for all derivative dependencies. The usual VJP, JVP and
+/// single-output Taylor rules apply. This describes no replayable forward, so
+/// raw stages are rejected during capture outside an opaque operation.
+pub fn stage<R: Operation + Vjp<I, 1>, const I: usize>(
+    inputs: [&Tensor; I],
+    output: Tensor,
+    cotangent: GradientSpec,
+    save: impl FnOnce(&mut SaveContext<'_>) -> Result<R>,
+) -> Result<Tensor> {
+    crate::capture::native_kernel()?;
+    super::validate_ports::<R, I, 1>()?;
+    ensure!(!output.requires_grad(), "a kernel stage requires an untracked result");
+    let value = ValueSpec::of(&output);
+    cotangent.validate_domain(&value)?;
+    if !crate::autograd::recording() || !inputs.iter().any(|t| t.requires_grad()) {
+        return Ok(output);
+    }
+    let inputs = inputs.map(Tensor::clone);
+    let mut saves = SaveSet::default();
+    let rule = save(&mut SaveContext {
+        inputs: &inputs,
+        outputs: &output,
+        set: &mut saves,
+    })?;
+    let spec = OutputSpec {
+        value,
+        cotangent: Some(cotangent),
+    };
+    super::record::attach::<R, _, I, 1>(output, inputs, [spec], saves, rule)
+}
 
 /// A read-only input, valid through the enclosing binding/submission call. GPU
 /// pointers are device addresses, never host references. On a dynamic device
@@ -327,24 +376,49 @@ impl<'a, A, W> Kernel<'a, A, W> {
             Some(SymbolError::Missing { module, name })
             if *module == self.module.name() && *name == self.entry.name())
     }
-    fn preflight(&self, inputs: &[&Tensor], outputs: &[ValueSpec], scratch: &[usize]) -> Result<bool> {
-        let nonempty = self.preflight_values(inputs, outputs, scratch)?;
+    /// Resolve an optional CPU/CUDA/HIP entry without allocating or launching.
+    /// CPU entries are linked. A missing native image or exact entry returns
+    /// `false`; invalid images and other loader failures propagate. Dynamic
+    /// providers return `false`: they require resource and packet admission.
+    /// This does not validate a launch plan or make execution errors retryable.
+    pub fn native_available(&self) -> Result<bool> {
+        #[cfg(feature = "dynamic")]
+        if matches!(self.owner, Device::Dynamic(_)) {
+            return Ok(false);
+        }
+        match self.resolve_native() {
+            Ok(()) => Ok(true),
+            Err(e) if self.entry_missing(&e) => Ok(false),
+            #[cfg(any(feature = "cuda", feature = "hip"))]
+            Err(e)
+                if e.downcast_ref::<clumsy_kernels::MissingImage>()
+                    .is_some_and(|m| m.0 == self.module.name()) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn resolve_native(&self) -> Result<()> {
         match self.owner {
             Device::Cpu => {}
             #[cfg(feature = "dynamic")]
             Device::Dynamic(_) => return Err(resources::unsupported(self.owner, self.entry.name())),
             #[cfg(feature = "cuda")]
             Device::Cuda(device) => {
-                if nonempty {
-                    device.modules().borrow_mut().resources(self.module, self.entry)?;
-                }
+                device.modules().borrow_mut().resources(self.module, self.entry)?;
             }
             #[cfg(feature = "hip")]
             Device::Hip(device) => {
-                if nonempty {
-                    device.modules().borrow_mut().resources(self.module, self.entry)?;
-                }
+                device.modules().borrow_mut().resources(self.module, self.entry)?;
             }
+        }
+        Ok(())
+    }
+    fn preflight(&self, inputs: &[&Tensor], outputs: &[ValueSpec], scratch: &[usize]) -> Result<bool> {
+        let nonempty = self.preflight_values(inputs, outputs, scratch)?;
+        if nonempty {
+            self.resolve_native()?;
         }
         Ok(nonempty)
     }

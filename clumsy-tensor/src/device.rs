@@ -329,6 +329,19 @@ impl Device {
     }
 }
 impl DeviceRef<'_> {
+    /// Borrow native launch facts for matching a custom kernel's plan to
+    /// ordinary operations. CPU and dynamic providers have no native GPU plan.
+    pub fn native_gpu(&self) -> Option<&clumsy_compute::launch::Gpu> {
+        match self {
+            Self::Cpu => None,
+            #[cfg(feature = "cuda")]
+            Self::Cuda(device) => Some(device.gpu()),
+            #[cfg(feature = "hip")]
+            Self::Hip(device) => Some(device.gpu()),
+            #[cfg(feature = "dynamic")]
+            Self::Dynamic(_) => None,
+        }
+    }
     /// Immutable native GPU options retained by this owner; CPU and dynamic
     /// providers return None. A provider owns its own completion policy.
     pub fn options(&self) -> Option<DeviceOptions> {

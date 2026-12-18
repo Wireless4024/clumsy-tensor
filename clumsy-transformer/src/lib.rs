@@ -1,8 +1,8 @@
 //! Architecture-specific transformer models over [`clumsy_nn`].
 //!
 //! Model configuration, checkpoint name mapping and per-request inference state
-//! belong here; tensor operations, weight loading and device ownership remain
-//! with the existing tensor and neural-network layers.
+//! belong here. Transformer-specific operations use the public Tensor kernel
+//! and derivative interfaces; Tensor retains storage and device ownership.
 //!
 //! [`AutoTransformerModel`] selects a supported architecture from a local HF-style
 //! directory. [`TransformerModel`] shares full-sequence inference/training forward;
@@ -18,6 +18,7 @@ pub mod decoder;
 pub mod denoising;
 mod draft_layer;
 pub mod dspark;
+mod gated_delta;
 pub mod gated_mlp;
 pub mod gemma;
 pub mod grouped_attention;

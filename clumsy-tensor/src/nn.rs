@@ -24,18 +24,14 @@ mod backward;
 #[cfg(feature = "dynamic")]
 pub(crate) use backward::matmul_gradients_offered;
 mod bias;
-mod delta_conv;
-mod delta_gates;
-mod delta_qkv;
-mod delta_slots;
 mod dense;
 mod fp8;
-mod gated_delta;
 mod projection;
 pub use projection::Projection;
 mod quantized;
 pub use quantized::ProjectionInput;
 mod rotary;
+pub use rotary::rotary_split_half;
 mod triangular;
 
 impl Tensor {

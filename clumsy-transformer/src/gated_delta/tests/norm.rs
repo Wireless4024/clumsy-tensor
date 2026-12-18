@@ -1,3 +1,4 @@
+use super::super::normalize;
 use clumsy_compute::{
     BF16,
     memory::Global,
@@ -218,55 +219,50 @@ async fn check(device: Device, native: bool) -> Result<()> {
             };
             let before = input.to_le_bytes().await?;
             let reference = eager(&input).await?;
-            let mut reference_store = if native {
-                Some(reference.backward_with(&gradient).await?)
-            } else {
-                None
-            };
-            let expected = if let Some(store) = &reference_store {
-                store.get(&input)?.unwrap().clone()
+            let mut expected_store = reference.backward_with(&gradient).await?;
+            let expected = if native {
+                expected_store.get(&input)?.unwrap().clone()
             } else {
                 cpu_oracle(&input, &gradient).await?
             };
-            let fused = input.try_delta_norm128().await?;
-            assert_eq!(fused.is_some(), native);
-            if let Some(fused) = fused {
-                assert!(fused.requires_grad() && fused.layout().is_contiguous());
-                assert!(!fused.shares_storage(&input));
-                same(&fused, &reference).await?;
-                let mut actual = fused.backward_with(&gradient).await?;
-                assert!(!actual.get(&input)?.unwrap().shares_storage(&gradient));
-                same(actual.get(&input)?.unwrap(), &expected).await?;
-                if n == 3 {
-                    let expected_store = reference_store.as_mut().unwrap();
-                    reference.backward_into(Some(&gradient), expected_store).await?;
-                    fused.backward_into(Some(&gradient), &mut actual).await?;
-                    same(actual.get(&input)?.unwrap(), expected_store.get(&input)?.unwrap()).await?;
-                    expected_store.reset();
-                    actual.reset();
-                    reference.backward_into(Some(&gradient), expected_store).await?;
-                    fused.backward_into(Some(&gradient), &mut actual).await?;
-                    same(actual.get(&input)?.unwrap(), expected_store.get(&input)?.unwrap()).await?;
-                    assert!(fused.backward_graph_with(&gradient).await.is_err());
-                    use clumsy_tensor::autograd::{
-                        ConstantOutputs,
-                        jvp,
-                        taylor,
-                    };
-                    assert!(
-                        jvp(&[&fused], &[&input], &[&expected], ConstantOutputs::Reject)
-                            .await
-                            .is_err()
-                    );
-                    assert!(
-                        taylor(&[&fused], &[&input], &[&[&expected]], ConstantOutputs::Reject)
-                            .await
-                            .is_err()
-                    );
-                    let plain = clumsy_tensor::no_grad(input.try_delta_norm128()).await?.unwrap();
-                    assert!(!plain.requires_grad());
-                }
-            } else {
+            let normalized = normalize(&input).await?;
+            assert!(normalized.requires_grad() && normalized.layout().is_contiguous());
+            assert!(!normalized.shares_storage(&input));
+            same(&normalized, &reference).await?;
+            let mut actual = normalized.backward_with(&gradient).await?;
+            assert!(!actual.get(&input)?.unwrap().shares_storage(&gradient));
+            same(actual.get(&input)?.unwrap(), expected_store.get(&input)?.unwrap()).await?;
+            if n == 3 {
+                reference.backward_into(Some(&gradient), &mut expected_store).await?;
+                normalized.backward_into(Some(&gradient), &mut actual).await?;
+                same(actual.get(&input)?.unwrap(), expected_store.get(&input)?.unwrap()).await?;
+                expected_store.reset();
+                actual.reset();
+                reference.backward_into(Some(&gradient), &mut expected_store).await?;
+                normalized.backward_into(Some(&gradient), &mut actual).await?;
+                same(actual.get(&input)?.unwrap(), expected_store.get(&input)?.unwrap()).await?;
+                let plain = clumsy_tensor::no_grad(normalize(&input)).await?;
+                assert!(!plain.requires_grad());
+            }
+            if native && n == 3 {
+                assert!(normalized.backward_graph_with(&gradient).await.is_err());
+                use clumsy_tensor::autograd::{
+                    ConstantOutputs,
+                    jvp,
+                    taylor,
+                };
+                assert!(
+                    jvp(&[&normalized], &[&input], &[&expected], ConstantOutputs::Reject)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    taylor(&[&normalized], &[&input], &[&[&expected]], ConstantOutputs::Reject)
+                        .await
+                        .is_err()
+                );
+            }
+            if !native {
                 let guard = f32::from_bits(0x4f7abcde);
                 let mut output = vec![guard; values.len() + 6].into_boxed_slice();
                 // SAFETY: input and seed slices cover the complete initialized logical regions. Output owns
@@ -323,23 +319,28 @@ async fn check(device: Device, native: bool) -> Result<()> {
             if n == 3 {
                 let plain = input.detach();
                 for dtype in [DType::BF16, DType::F64] {
-                    assert!(plain.with_grad_dtype(dtype)?.try_delta_norm128().await?.is_none());
+                    let tracked = plain.with_grad_dtype(dtype)?;
+                    let output = normalize(&tracked).await?;
+                    assert!(output.requires_grad());
+                    same(&output, &reference).await?;
                 }
                 let strided = plain.permute(&[0, 2, 1, 3])?.with_grad()?;
-                assert!(strided.try_delta_norm128().await?.is_none());
-                clumsy_tensor::capture::with_capture(async {
+                same(&normalize(&strided).await?, &eager(&strided).await?).await?;
+                let captured = clumsy_tensor::capture::with_capture(async {
                     clumsy_tensor::capture::input("rows", &plain)?;
-                    assert!(input.try_delta_norm128().await?.is_none());
-                    Ok(plain.clone())
+                    normalize(&plain).await
                 })
                 .await?;
+                same(&captured.output, &reference).await?;
             }
         }
     }
     let small = Tensor::from_slice_on(&[BF16::ONE; 15 * 128], &[1, 15, 1, 128], &device)
         .await?
         .with_grad()?;
-    assert!(small.try_delta_norm128().await?.is_none());
+    let output = normalize(&small).await?;
+    assert!(output.requires_grad());
+    same(&output, &eager(&small).await?).await?;
     Ok(())
 }
 
@@ -360,49 +361,48 @@ async fn native_delta_norm_managed_adjoint_matches_eager() -> Result<()> {
 #[cfg(any(feature = "cuda", feature = "hip"))]
 #[clumsy_compute_macros::test]
 #[ignore = "requires an old transformer image with normalization forward but no backward"]
-async fn native_delta_norm_declines_forward_only_image() -> Result<()> {
+async fn native_delta_norm_uses_eager_with_forward_only_image() -> Result<()> {
     let device = Device::from_env()?;
     let x = Tensor::from_slice_on(&[BF16::ONE; 16 * 128], &[1, 1, 16, 128], &device).await?;
-    assert!(x.try_delta_norm128().await?.is_some());
+    same(&normalize(&x).await?, &eager(&x).await?).await?;
     let x = x.with_grad()?;
-    assert!(x.try_delta_norm128().await?.is_none());
     let g = Tensor::from_slice_on(&[1f32; 16 * 128], &[1, 16, 1, 128], &device).await?;
-    let gradients = eager(&x).await?.backward_with(&g).await?;
-    assert_eq!(gradients.get(&x)?.unwrap().dtype(), DType::F32);
+    let gradients = normalize(&x).await?.backward_with(&g).await?;
+    let expected = eager(&x).await?.backward_with(&g).await?;
+    same(gradients.get(&x)?.unwrap(), expected.get(&x)?.unwrap()).await?;
     Ok(())
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
 #[clumsy_compute_macros::test]
-#[ignore = "requires native CUDA/HIP and a transformer image; no embedded transformer module"]
+#[ignore = "requires CUDA/HIP eager and transformer images in CLUMSY_KERNEL_IMAGES; no embedded transformer module"]
 async fn native_delta_norm_distinguishes_missing_and_invalid_images() -> Result<()> {
     let selector = std::env::var("CLUMSY_DEVICE")?.parse::<clumsy_tensor::DeviceSelector>()?;
-    let device = selector.open_with_images(Vec::new())?;
-    let x = Tensor::from_slice_on(&[BF16::ONE; 16 * 128], &[1, 1, 16, 128], &device).await?;
-    assert!(x.try_delta_norm128().await?.is_none());
-    assert!(x.with_grad()?.try_delta_norm128().await?.is_none());
-    drop(x);
-    drop(device);
     let directory = std::env::var("CLUMSY_KERNEL_IMAGES")?;
-    let mut images = clumsy_kernels::Image::from_directory(std::path::Path::new(&directory))?;
-    assert!(
-        images
-            .iter()
-            .any(|image| image.module().as_ref() == clumsy_kernels::TRANSFORMER.name())
-    );
-    for image in &mut images {
-        if image.module().as_ref() == clumsy_kernels::TRANSFORMER.name() {
-            let (clumsy_kernels::Image::Raw { bytes, .. } | clumsy_kernels::Image::Archive { bytes, .. }) = image;
-            *bytes = b"not an ELF image".as_slice().into();
+    let images = clumsy_kernels::Image::from_directory(std::path::Path::new(&directory))?;
+    let (mut transformer, eager_images): (Vec<_>, Vec<_>) = images
+        .into_iter()
+        .partition(|image| image.module().as_ref() == clumsy_kernels::TRANSFORMER.name());
+    assert!(!transformer.is_empty());
+    {
+        let device = selector.open_with_images(eager_images)?;
+        assert!(!super::super::slots::available(&device)?);
+        let x = Tensor::from_slice_on(&[BF16::ONE; 16 * 128], &[1, 1, 16, 128], &device).await?;
+        for input in [x.clone(), x.with_grad()?] {
+            let normalized = normalize(&input).await?;
+            assert_eq!(normalized.requires_grad(), input.requires_grad());
+            same(&normalized, &eager(&input).await?).await?;
         }
     }
-    let device = selector.open_with_images(images)?;
+    for image in &mut transformer {
+        let (clumsy_kernels::Image::Raw { bytes, .. } | clumsy_kernels::Image::Archive { bytes, .. }) = image;
+        *bytes = b"not an ELF image".as_slice().into();
+    }
+    let device = selector.open_with_images(transformer)?;
+    assert!(super::super::slots::available(&device).is_err());
     let x = Tensor::from_slice_on(&[BF16::ONE; 16 * 128], &[1, 1, 16, 128], &device).await?;
     for input in [x.clone(), x.with_grad()?] {
-        let error = input
-            .try_delta_norm128()
-            .await
-            .expect_err("invalid image must propagate");
+        let error = normalize(&input).await.expect_err("invalid image must propagate");
         assert!(!error.is::<clumsy_kernels::MissingImage>() && format!("{error:#}").contains("ELF"));
     }
     Ok(())

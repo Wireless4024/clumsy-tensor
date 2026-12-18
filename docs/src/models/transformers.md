@@ -206,56 +206,56 @@ On CUDA or HIP, Qwen3.5 single-token decode can rotate and assemble each BF16 qu
 or key in one launch for 256-channel heads with a 64-channel rotary prefix
 regardless of head count. The generator selects this path when it feeds
 back an emitted token, not when it appends the last token of a chunked prompt.
-A tracked input can use the same rotary helper with F32 cotangents and frozen
-BF16 factors. Its first-order adjoint preserves the full F32 seed and the saved
-factor rounding; graph-producing VJP, JVP and Taylor remain unsupported.
-A valid NN image without a required rotary entry uses the ordinary Tensor operations;
-a missing or invalid NN module is a load error, not a request for eager rotation.
+See [split-half rotary](../features/clumsy-tensor.md#split-half-rotary)
+for gradient, capture and missing-image behavior.
 
 For generated GGML tokens, the mixer, MLP and final output projections can
 use [one RMSNorm and Q8_1 pack](../features/clumsy-tensor.md#matrix-products)
 per input row. Dense projections still see the rounded BF16 row. This does not
 change the attention Q/K norms or DeltaNet's gated output norm. Eligible
 [native replay](decoding.md#native-decode-replay) also writes the next
-DeltaNet state directly into the decoder's inactive slots.
+DeltaNet state directly into the decoder's inactive slots. Both slot entries
+must be present before capture. They require untracked, dense operands and
+initialized writable rows; only the decoder publishes the new state.
 
-For Qwen DeltaNet prefill and cached decode, `Tensor::try_delta_conv4` can
+The model uses the private
+[`gated_delta` module](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/src/gated_delta.rs)
+for one lane at a time. Missing optional transformer entries or images select
+ordinary operations. Corrupt images and execution failures propagate.
+
+For Qwen DeltaNet prefill and cached decode, `gated_delta::conv` can
 produce the token-major convolution output and the next four history rows
 together on CPU, CUDA or HIP. It rounds dense F32 weights to BF16 before
 accumulating in F32. Tracked inputs, speculative blocks that retain each
 prefix, other kernel widths or weight types, and missing native entries
 use the ordinary convolution path.
 
-For untracked BF16 rows with SiLU activation, `Tensor::try_delta_silu_qkv`
+For untracked BF16 rows with SiLU activation, `gated_delta::split_qkv`
 writes the three token-major tensors directly. HF repeats each query and
 key head individually; GGML repeats the whole sequence of heads. Value
 heads stay in file order.
 
-On those same backends, `Tensor::try_delta_gates` can prepare both recurrent
+On those same backends, `gated_delta::gates` can prepare both recurrent
 gates from untracked BF16 projections and F32 per-head parameters. The bias
 rounds through BF16; the signed rate stays in F32. Other inputs use the
 ordinary sigmoid and thresholded softplus operations.
 
-For 128-wide BF16 DeltaNet output heads with F32 weights, the model can
+For 128-wide BF16 DeltaNet output heads with F32 weights, `gated_delta::gated_norm` can
 combine RMS normalization, scaling and the SiLU gate in one operation.
 The normalized values and affine product still round to BF16 before gating.
 Tracked inputs use the original differentiable operations.
 
-On CUDA and HIP the model can also fuse the gated-delta update for a
-cached lane with dense F32 state matrices of size 128×128, writing a new
-state, and normalize a BF16 query or key block of sixteen or more 128-wide rows
-in one launch, in eager summation order. Ineligible inputs and images without
-those entries use ordinary Tensor operations.
-The normalization helper also supports a tracked BF16 input with F32 cotangents
-when its native reduction plan matches eager execution. It saves the original
-input, keeps full F32 seeds and returns a fresh token-major input gradient;
-graph-producing VJP, JVP and Taylor remain unsupported for this specialization.
-The cached gated-delta helper supports tracked F32 inputs and cotangents when
-its native reduction plan matches eager execution. It preserves the returned
-next-state edge, shared parameter aliases, graph-producing VJP, JVP and Taylor
-propagation through repeated steps. Untracked fused state and readout can round
-differently from eager execution when the two paths sum in a different order;
-see `Tensor::try_cached_gated_delta_step`.
+On CUDA and HIP, `gated_delta::normalize` can normalize a BF16 query or key
+block of sixteen or more 128-wide rows in one launch. `gated_delta::step`
+can update a cached lane with dense F32 state matrices of size 128×128.
+Tracked calls use these kernels only when the native reduction plan matches
+eager execution. Untracked state and readout can round differently when the
+two paths sum in a different order.
+The normalization kernel supports a first-order F32 input gradient. The
+recurrent step supports graph-producing gradients, JVP and Taylor propagation:
+the readout consumes the exact next state returned to the caller. See
+[dependent outputs of a fused kernel](../tensors/custom-operations.md#dependent-outputs-of-a-fused-kernel).
+Tensor capture uses the ordinary operations for normalization and recurrence.
 None of these specializations changes the KV format.
 
 ## Native image processing

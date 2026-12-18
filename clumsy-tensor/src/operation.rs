@@ -33,7 +33,10 @@ pub mod checkpoint;
 pub mod fma;
 pub mod kernel;
 pub mod pointwise;
-pub use crate::nn::Projection;
+pub use crate::nn::{
+    Projection,
+    rotary_split_half,
+};
 pub use crate::reduce::normalization;
 pub mod gradcheck;
 pub(crate) mod record;
@@ -194,6 +197,26 @@ impl ForwardContext<'_> {
     }
 }
 
+fn validate_ports<Op: Operation, const I: usize, const O: usize>() -> Result<()> {
+    ensure!(
+        O != 0 && Op::INPUTS.len() == I && Op::OUTPUTS.len() == O,
+        "operation metadata/typed arity disagree"
+    );
+    ensure!(
+        !Op::KEY.is_empty() && Op::VERSION != 0,
+        "operation identity is incomplete"
+    );
+    for names in [Op::INPUTS, Op::OUTPUTS] {
+        for (i, name) in names.iter().enumerate() {
+            ensure!(
+                !name.is_empty() && !names[..i].contains(name),
+                "operation ports must have unique nonempty names"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Execute once and attach the operation's VJP to the returned Tensor slots.
 /// Repeated output handles become distinct logical outputs, without copying
 /// payloads. Existing saved values must not be mutated before backward. This
@@ -208,22 +231,7 @@ pub async fn invoke<Op: TensorOperation<I, O>, const I: usize, const O: usize>(
 ) -> Result<Op::Output> {
     let attempt = crate::capture::Attempt::new();
     let result = async {
-        ensure!(
-            O != 0 && Op::INPUTS.len() == I && Op::OUTPUTS.len() == O,
-            "operation metadata/typed arity disagree"
-        );
-        ensure!(
-            !Op::KEY.is_empty() && Op::VERSION != 0,
-            "operation identity is incomplete"
-        );
-        for names in [Op::INPUTS, Op::OUTPUTS] {
-            for (i, name) in names.iter().enumerate() {
-                ensure!(
-                    !name.is_empty() && !names[..i].contains(name),
-                    "operation ports must have unique nonempty names"
-                );
-            }
-        }
+        validate_ports::<Op, I, O>()?;
         let capture = crate::capture::describe_custom(&op, || op.shape_rule())?;
         let cotangents = core::array::from_fn(|i| {
             if crate::autograd::recording() {
@@ -278,7 +286,7 @@ pub async fn invoke<Op: TensorOperation<I, O>, const I: usize, const O: usize>(
                 "forward did not finalize its requested backward state"
             );
             if let Some(rule) = forward.backward {
-                return record::attach::<Op, I, O>(forward.output, inputs.clone(), descriptions, saves, rule);
+                return record::attach::<Op, _, I, O>(forward.output, inputs.clone(), descriptions, saves, rule);
             }
             // no_grad does not detach an already-tracked alias returned by forward.
             forward.output.visit_mut(&mut |value| *value = value.detach());

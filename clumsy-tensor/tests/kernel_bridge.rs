@@ -77,6 +77,80 @@ fn spec(n: usize) -> Result<ValueSpec> {
 }
 
 #[clumsy_compute_macros::test]
+async fn kernel_stages_preserve_dependencies_and_reject_invalid_results() -> Result<()> {
+    use clumsy_tensor::{
+        GradientSpec,
+        operation::{
+            BackwardContext,
+            Contribution,
+            Operation,
+            Saved,
+            Vjp,
+            kernel::stage,
+        },
+    };
+    struct Square(Saved);
+    impl Operation for Square {
+        const KEY: &'static str = "test.square";
+        const INPUTS: &'static [&'static str] = &["x"];
+    }
+    impl Vjp<1, 1> for Square {
+        async fn gradients(
+            &self,
+            cx: &BackwardContext<'_>,
+            [grad]: &[Option<&Tensor>; 1],
+            [needed]: [bool; 1],
+        ) -> Result<[Contribution; 1]> {
+            Ok([match (needed, grad) {
+                (false, _) => Contribution::Unrequested,
+                (true, None) => Contribution::Zero,
+                (true, Some(g)) => Contribution::Value(g.mul(&cx.value(&self.0)?).await?.mul_scalar(2f64).await?),
+            }])
+        }
+    }
+
+    let x = Tensor::from_slice(&[2f64], &[])?.with_grad()?;
+    let (a, b) = clumsy_tensor::no_grad(async {
+        let a = x.sqr().await?;
+        Ok::<_, anyhow::Error>((a.clone(), a.sqr().await?))
+    })
+    .await?;
+    let domain = GradientSpec::dense::<f64>(&[], Device::Cpu)?;
+    let saves = Cell::new(0);
+    let square = |input: &Tensor, output: Tensor| {
+        stage([input], output, domain.clone(), |save| {
+            saves.set(saves.get() + 1);
+            Ok(Square(save.input(0)?))
+        })
+    };
+    assert!(square(&x, x.clone()).is_err());
+    assert!(square(&x, Tensor::zeros::<f64>(&[2], &Device::Cpu).await?).is_err());
+    assert!(
+        !clumsy_tensor::no_grad(async { square(&x, a.clone()) })
+            .await?
+            .requires_grad()
+    );
+    assert!(!square(&x.detach(), a.clone())?.requires_grad());
+    assert!(
+        clumsy_tensor::capture::with_capture(async {
+            clumsy_tensor::capture::input("x", &x)?;
+            square(&x, a.clone())
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(saves.get(), 0);
+    let state = square(&x, a)?;
+    let result = square(&state, b)?;
+    assert_eq!(saves.get(), 2);
+    for (target, expected) in [(&state, 8.), (&x, 32.)] {
+        let gradient = clumsy_tensor::autograd::grad(&result, &[target]).await?;
+        assert_eq!(gradient[0].as_slice::<f64>()?, [expected]);
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn cpu_kernel_checkpoints_precede_input_and_output_guards() -> Result<()> {
     use std::rc::Rc;
     let kernel = Kernel::new(&Device::Cpu, &MODULE, &scale::TYPED);
@@ -411,6 +485,7 @@ mod native_prepared {
 async fn guarded_dense_origins_scratch_and_direct_destinations() -> Result<()> {
     let x = Tensor::from_slice(&[99f64, 1., 99., 2., 99., 3., 99.], &[7])?.view(DynLayout::strided(&[3], &[2])?, 1)?;
     let kernel = Kernel::new(&Device::Cpu, &MODULE, &scale::TYPED);
+    assert!(kernel.native_available()?);
     let [output] = unsafe {
         kernel
             .allocate(&[&x], [spec(3)?], &[24], &(), |a, b, s| {

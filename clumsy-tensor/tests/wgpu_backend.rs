@@ -1218,7 +1218,7 @@ async fn wgpu_cached_rotary_tracks_the_input_on_owner() -> Result<()> {
         .await?
         .narrow(2, 1, 32)?;
     let s = Tensor::from_slice_on(&[BF16::from_f32(1.); 32], &[1, 1, 32], &owner).await?;
-    let y = x.try_cached_rotary64(&c, &s).await?.expect("native BF16 rotary");
+    let y = clumsy_tensor::operation::rotary_split_half(&x, &c, &s, true).await?;
     assert!(y.device().same_device(&owner.as_ref()));
     let gradients = y.backward().await?;
     let dx = f32_values(gradients.get(&x)?.unwrap()).await?;
