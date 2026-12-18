@@ -1,5 +1,9 @@
 //! Downstream precision contracts over the production graph, not the local spike.
 use clumsy_compute::ops::Policy;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     self,
     BackwardContext,
@@ -148,7 +152,7 @@ async fn main() -> Result<()> {
             (fma().await?, wide().await?)
         };
         let seed = Tensor::from_slice(&[3f32], &[1])?;
-        let store = a.add(&b).await?.backward_with(&seed).await?;
+        let store = backward(&a.add(&b).await?, Some(&seed), BackwardMode::Detached).await?;
         let expected = 3f32 * 0.25 + (3f64 * FACTOR) as f32;
         assert_ne!(
             expected,
@@ -162,7 +166,7 @@ async fn main() -> Result<()> {
     let b = Tensor::from_slice(&[3f64], &[1])?.with_grad_dtype(DType::F32)?;
     let y = operation::invoke(DifferentInputs, &[a.clone(), b.clone()]).await?;
     let seed = Tensor::from_slice(&[1e-50f64], &[1])?;
-    let gradients = y.backward_with(&seed).await?;
+    let gradients = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&a)?.unwrap().as_slice::<f64>()?, [1e-50]);
     assert_eq!(gradients.get(&b)?.unwrap().as_slice::<f32>()?, [0.]);
     println!(

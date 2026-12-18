@@ -79,7 +79,8 @@ momentum. Numerical formulas and rounding choices are documented beside
 
 Parameter storage, declared gradient dtype, optimizer arithmetic, moment storage
 and master weights are separate choices. Query [`DTypeCapabilities`][capabilities]
-for admission rather than inferring it from the parameter's element size.
+on `parameter.format()` for the actual view, or on a `DType` for a dense
+declaration. `parameter.dtype()` alone does not distinguish encoded weights.
 A supported dtype does not guarantee every operation or native image exists;
 decimal Tensor execution is CPU-only.
 

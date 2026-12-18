@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -136,8 +140,8 @@ async fn captured_mlp(device: &Device) -> Result<()> {
     assert_eq!(captured.trace.nodes[0].operation.kind, Mlp::KEY);
     assert_eq!(calls.forward.get(), 1);
     {
-        let gradients = captured.output.backward().await?;
-        let expected = reference(&inputs).await?.backward().await?;
+        let gradients = backward(&captured.output, None, BackwardMode::Detached).await?;
+        let expected = backward(&reference(&inputs).await?, None, BackwardMode::Detached).await?;
         for input in &inputs {
             close(gradients.get(input)?.unwrap(), expected.get(input)?.unwrap()).await?;
         }
@@ -180,14 +184,14 @@ mod backward {
                 assert_eq!(calls.saved.get(), 0);
                 assert_eq!(calls.backward.get(), 0);
                 let seed = tensor(dtype, &[dims[0], dims[3]], 13, device, true).await?;
-                let expected = reference.backward_with(&seed).await?;
-                let mut actual = y.backward_with(&seed).await?;
+                let expected = backward(&reference, Some(&seed), BackwardMode::Detached).await?;
+                let mut actual = backward(&y, Some(&seed), BackwardMode::Detached).await?;
                 gradients(&actual, &expected, &inputs, needed).await?;
                 assert_eq!(calls.forward.get(), 2);
                 assert_eq!(calls.backward.get(), 1);
                 assert_eq!(calls.needed.get(), needed);
                 actual.reset();
-                y.backward_into(Some(&seed), &mut actual).await?;
+                actual.accumulate(&y, Some(&seed)).await?;
                 gradients(&actual, &expected, &inputs, needed).await?;
             }
             let mut inputs = tracked(&fixture(dtype, [2, 2, 2, 2], device, false).await?, [true; 5])?;
@@ -196,15 +200,14 @@ mod backward {
             let calls = std::rc::Rc::new(Calls::default());
             let a = checkpoint::mlp(&inputs, calls.clone()).await?;
             let b = checkpoint::mlp(&inputs, calls.clone()).await?;
-            let actual = a.add(&a).await?.add(&b).await?.backward().await?;
+            let actual = backward(&a.add(&a).await?.add(&b).await?, None, BackwardMode::Detached).await?;
             let y = reference(&inputs).await?;
-            let expected = y
-                .add(&y)
-                .await?
-                .add(&reference(&inputs).await?)
-                .await?
-                .backward()
-                .await?;
+            let expected = backward(
+                &y.add(&y).await?.add(&reference(&inputs).await?).await?,
+                None,
+                BackwardMode::Detached,
+            )
+            .await?;
             gradients(&actual, &expected, &inputs, [true; 5]).await?;
             assert_eq!(calls.backward.get(), 2);
         }
@@ -274,8 +277,8 @@ mod backward {
         let seed = tensor(dtype, &[dims[0], dims[3]], 13, device, true).await?;
         let loss = y.mul(&seed).await?.sum(.., false).await?;
         let reference_loss = expected.mul(&seed).await?.sum(.., false).await?;
-        let mut actual = loss.backward().await?;
-        let reference = reference_loss.backward().await?;
+        let mut actual = backward(&loss, None, BackwardMode::Detached).await?;
+        let reference = backward(&reference_loss, None, BackwardMode::Detached).await?;
         assert_eq!(calls.forward.get(), 1);
         assert_eq!(calls.saved.get(), 1);
         assert_eq!(calls.backward.get(), 1);
@@ -289,12 +292,12 @@ mod backward {
                 .collect::<Result<Vec<_>>>()?;
             actual.reset();
             assert!(actual.is_empty()?);
-            loss.backward_into(None, &mut actual).await?;
+            actual.accumulate(&loss, None).await?;
             gradients(&actual, &reference, &inputs, needed).await?;
             for (input, held) in inputs.iter().zip(&held) {
                 assert!(held.shares_storage(actual.get(input)?.unwrap()));
             }
-            loss.backward_into(None, &mut actual).await?;
+            actual.accumulate(&loss, None).await?;
             for input in &inputs {
                 let v = reference.get(input)?.unwrap();
                 close(actual.get(input)?.unwrap(), &v.add(v).await?).await?;
@@ -328,28 +331,32 @@ mod backward {
         let yr = reference(&inputs).await?;
         let zr = reference(&inputs).await?;
         let seed = tensor(dtype, &[2, 2], 8, device, false).await?;
-        let actual = y
-            .mul(&seed)
-            .await?
-            .add(&y.sqr().await?)
-            .await?
-            .add(&z)
-            .await?
-            .sum(.., false)
-            .await?
-            .backward()
-            .await?;
-        let expected = yr
-            .mul(&seed)
-            .await?
-            .add(&yr.sqr().await?)
-            .await?
-            .add(&zr)
-            .await?
-            .sum(.., false)
-            .await?
-            .backward()
-            .await?;
+        let actual = backward(
+            &y.mul(&seed)
+                .await?
+                .add(&y.sqr().await?)
+                .await?
+                .add(&z)
+                .await?
+                .sum(.., false)
+                .await?,
+            None,
+            BackwardMode::Detached,
+        )
+        .await?;
+        let expected = backward(
+            &yr.mul(&seed)
+                .await?
+                .add(&yr.sqr().await?)
+                .await?
+                .add(&zr)
+                .await?
+                .sum(.., false)
+                .await?,
+            None,
+            BackwardMode::Detached,
+        )
+        .await?;
         assert_eq!(actual.len()?, 3);
         gradients(&actual, &expected, &inputs, [true; 5]).await?;
         assert_eq!(ac.backward.get(), 1);
@@ -372,8 +379,8 @@ mod backward {
             .await?;
         let inputs = [x, one.clone(), zero.clone(), one, zero];
         let y = operation::invoke(Mlp::default(), &inputs).await?;
-        let actual = y.backward().await?;
-        let expected = reference(&inputs).await?.backward().await?;
+        let actual = backward(&y, None, BackwardMode::Detached).await?;
+        let expected = backward(&reference(&inputs).await?, None, BackwardMode::Detached).await?;
         let a = values(actual.get(&inputs[0])?.unwrap()).await?;
         let b = values(expected.get(&inputs[0])?.unwrap()).await?;
         for (a, b) in a.into_iter().zip(b) {
@@ -444,9 +451,14 @@ mod backward {
         let op = Mlp::default();
         let calls = op.calls.clone();
         let y = operation::invoke(op, &inputs).await?;
-        assert!(y.backward_graph().await.is_err());
+        assert!(backward(&y, None, BackwardMode::Recorded).await.is_err());
         assert_eq!(calls.backward.get(), 0);
-        assert!(y.backward().await?.get(&inputs[0])?.is_some());
+        assert!(
+            backward(&y, None, BackwardMode::Detached)
+                .await?
+                .get(&inputs[0])?
+                .is_some()
+        );
         assert_eq!(calls.backward.get(), 1);
         Ok(())
     }
@@ -477,8 +489,13 @@ mod backward {
             let y = operation::invoke(op, &prepared).await?;
             let expected = reference(&prepared).await?;
             let seed = tensor(DType::F64, &[3, 2], 2, target, false).await?;
-            let actual = y.mul(&seed).await?.sum(.., false).await?.backward().await?;
-            let expected = expected.mul(&seed).await?.sum(.., false).await?.backward().await?;
+            let actual = backward(&y.mul(&seed).await?.sum(.., false).await?, None, BackwardMode::Detached).await?;
+            let expected = backward(
+                &expected.mul(&seed).await?.sum(.., false).await?,
+                None,
+                BackwardMode::Detached,
+            )
+            .await?;
             gradients(&actual, &expected, &inputs, [true; 5]).await?;
             assert_eq!(calls.backward.get(), 1);
         }

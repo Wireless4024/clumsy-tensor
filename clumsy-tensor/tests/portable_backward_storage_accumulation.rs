@@ -166,7 +166,7 @@ async fn explicit_mutation_keeps_leaf_role_and_source_transfer_policy() -> Resul
     assert_eq!(values(&alias).await?, [3.; 17]);
     let seed = Tensor::from_slice_on(&[1f32; 17], &[17], &device).await?;
     let mut store = GradStore::new();
-    target.backward_into(Some(&seed), &mut store).await?;
+    store.accumulate(&target, Some(&seed)).await?;
     assert!(store.get(&alias)?.is_some());
     assert!(store.get(&source)?.is_none());
     if !matches!(device, Device::Cpu) {

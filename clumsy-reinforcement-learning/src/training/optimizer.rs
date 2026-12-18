@@ -117,7 +117,7 @@ impl TrainingState {
     }
 
     pub(super) async fn backward_step(&mut self, loss: &Tensor, max_grad_norm: f32) -> Result<f64> {
-        loss.backward_into(None, &mut self.gradients).await?;
+        self.gradients.accumulate(loss, None).await?;
         // Clipping bounds the combined gradients independently of the objective.
         // Missing gradients remain absent, including an unused critic head.
         let gradients = clip_grad_norm(self.optimizer.parameters(), &self.gradients, f64::from(max_grad_norm)).await?;

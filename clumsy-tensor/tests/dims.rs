@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -251,14 +255,14 @@ async fn axis_adapters_preserve_gradients() -> Result<()> {
     }
     for (reduction, divisor) in [(Reduction::Sum, 1.), (Reduction::Mean, 3.)] {
         let loss = cross_entropy(&x, &targets, -2, reduction).await?;
-        let gradients = loss.backward().await?;
+        let gradients = backward(&loss, None, BackwardMode::Detached).await?;
         close(
             &values(gradients.get(&x)?.unwrap()).await?,
             &expected.map(|g| g / divisor),
         );
     }
     let total = x.permute((-1, 0, 1))?.sum((0, -1), false).await?.sum(.., false).await?;
-    let gradients = total.backward().await?;
+    let gradients = backward(&total, None, BackwardMode::Detached).await?;
     assert_eq!(values(gradients.get(&x)?.unwrap()).await?, [1.; 12]);
     Ok(())
 }

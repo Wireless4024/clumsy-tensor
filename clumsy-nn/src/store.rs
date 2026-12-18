@@ -16,6 +16,7 @@ use anyhow::{
     bail,
     ensure,
 };
+use clumsy_tensor::StorageFormat;
 use serde::{
     Deserialize,
     Serialize,
@@ -59,13 +60,11 @@ impl StateInfo {
                 "only parameters have gradient declarations: {}",
                 self.name
             );
-            let supported = if self.encoding.is_some() {
-                matches!(dtype, DType::BF16 | DType::F32)
-            } else {
-                self.dtype.supports_gradient_dtype(dtype)
-            };
+            let format = self
+                .encoding
+                .map_or(StorageFormat::Dense(self.dtype), StorageFormat::Encoded);
             ensure!(
-                supported,
+                format.supports_gradient_dtype(dtype),
                 "unsupported gradient declaration for {}: {:?}",
                 self.name,
                 dtype

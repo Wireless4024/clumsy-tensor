@@ -1,4 +1,8 @@
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use std::{
     collections::BTreeMap,
     rc::Rc,
@@ -229,7 +233,7 @@ async fn selection_exclusion_keeps_autograd_identity_and_gradient_flow() -> Resu
     assert!(weight.requires_grad());
     let x = Tensor::from_slice(&[2f32], &[])?.with_grad()?;
     let output = x.mul(&weight).await?.add(&x).await?;
-    let gradients = output.backward().await?;
+    let gradients = backward(&output, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&x).unwrap().unwrap().as_slice::<f32>()?, [4.]);
     assert!(gradients.get(&weight).unwrap().is_some());
     Ok(())

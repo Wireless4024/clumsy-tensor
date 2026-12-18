@@ -1,4 +1,8 @@
 //! Exact row copies with the existing data family, including strided storage.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     Device,
@@ -47,7 +51,12 @@ async fn exercise(device: Device) -> Result<()> {
     );
     {
         let tracked = input.with_grad()?;
-        let gradients = shape::gather_rows(&tracked, &[2, 0, 2]).await?.backward().await?;
+        let gradients = backward(
+            &shape::gather_rows(&tracked, &[2, 0, 2]).await?,
+            None,
+            BackwardMode::Detached,
+        )
+        .await?;
         assert_eq!(
             gradients
                 .get(&tracked)?

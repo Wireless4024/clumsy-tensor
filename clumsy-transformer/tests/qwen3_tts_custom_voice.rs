@@ -15,6 +15,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -459,7 +463,7 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
         let before = logits.to_le_bytes().await?;
         assert_eq!(before != bare, qat, "only Q8_0 changes the initial forward");
         let loss = cross_entropy(&logits.to_dtype(DType::F32).await?, &target, -1, Reduction::Mean).await?;
-        let grads = loss.backward().await?;
+        let grads = backward(&loss, None, BackwardMode::Detached).await?;
         let mut optimizer = AdamW::new(
             params.clone(),
             AdamWConfig {
@@ -661,7 +665,9 @@ async fn fixed_frame_backward() -> Result<()> {
         .iter()
         .find(|p| p.name() == "talker.model.layers.0.self_attn.q_proj.weight")
         .context("missing talker query projection")?;
-    let residual_grads = residual_loss.backward().await.context("residual-only backward")?;
+    let residual_grads = backward(&residual_loss, None, BackwardMode::Detached)
+        .await
+        .context("residual-only backward")?;
     let linked = residual_grads
         .get(query.variable().tensor())?
         .context("predictor loss did not reach the talker")?;
@@ -673,7 +679,9 @@ async fn fixed_frame_backward() -> Result<()> {
     drop(residual_grads);
 
     let joint = semantic_loss.add(&residual_loss).await?;
-    let grads = joint.backward().await.context("fixed-frame backward")?;
+    let grads = backward(&joint, None, BackwardMode::Detached)
+        .await
+        .context("fixed-frame backward")?;
     let prompt_hidden = answers
         .load_tensor("prompt.norm", &Device::Cpu)
         .await?
@@ -878,7 +886,7 @@ async fn fixed_frame_overfit() -> Result<()> {
                 break;
             }
         }
-        let grads = sem_loss.add(&res_loss).await?.backward().await?;
+        let grads = backward(&sem_loss.add(&res_loss).await?, None, BackwardMode::Detached).await?;
         ensure!(
             optimizer.step(&grads).await? == 98,
             "missing parameter update at step {step}"

@@ -105,7 +105,8 @@ and the frame to `predictor_logits`: its fifteen rows already align with
 [recompute the talker layers during backward](../training/lora.md#recompute-blocks-instead-of-retaining-activations).
 
 For a joint loss, add the F32 cross-entropy for `c0` to the mean F32
-cross-entropy for the fifteen residual targets, then call `backward()`. No
+cross-entropy for the fifteen residual targets, then run
+`autograd::backward(&loss, None, BackwardMode::Detached).await?`. No
 codes are sampled. Generation and mutable KV caches are inference-only; this
 objective does not train the waveform decoder or the speaker encoder.
 
@@ -290,7 +291,8 @@ assert_eq!(decoder.output_sample_rate(), 24_000);
 
 To train all decoder weights, load with `Decoder::load_for_training(path, device, None)`, call `decode`
 on fixed integer codes, and compute a loss against a target waveform with the
-same shape. Pass `loss.backward().await?` to an optimizer over
+same shape. Pass the gradients from
+`autograd::backward(&loss, None, BackwardMode::Detached).await?` to an optimizer over
 `decoder.parameters()?`. Gradients reach the codebook lookup weights as well
 as the transformer and vocoder; they do not differentiate the discrete IDs
 or train the talker that generated them. With `Some(LoraConfig)` instead, the

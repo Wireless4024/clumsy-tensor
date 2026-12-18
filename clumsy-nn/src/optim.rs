@@ -269,7 +269,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             let policy = p.resolved_policy();
             if policy.enabled {
                 ensure!(
-                    value.dtype().supports_optimizer_dtype(T::DTYPE),
+                    value.format().supports_optimizer_dtype(T::DTYPE),
                     "AdamW parameter {} has an incompatible working dtype",
                     p.name()
                 );
@@ -284,7 +284,9 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 resolved.weight_decay = policy.decay.resolve_typed(config.weight_decay)?;
                 resolved.validate()?;
             }
-            let bnb8_supported = value.supports_optimizer_state(T::DTYPE, clumsy_tensor::OptimizerStateFormat::Bnb8);
+            let bnb8_supported = value
+                .format()
+                .supports_optimizer_state(T::DTYPE, clumsy_tensor::OptimizerStateFormat::Bnb8);
             let moment_format = options.moments.resolve(value.numel(), bnb8_supported);
             let encoded = matches!(moment_format, MomentFormat::Bnb8 { .. });
             if policy.enabled && encoded {

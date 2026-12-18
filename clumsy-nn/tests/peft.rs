@@ -1,5 +1,9 @@
 //! Exchange trained factors using only the public NN and local PEFT interfaces.
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 #[clumsy_compute_macros::test]
 async fn trained_linear_round_trips_through_peft() -> Result<()> {
@@ -28,7 +32,7 @@ async fn trained_linear_round_trips_through_peft() -> Result<()> {
     let train = p.materialize_training().await?;
     let input = Tensor::from_slice(&[1f32, -2., 3.], &[1, 3])?;
     let initial = layer.forward_single(&input).await?;
-    let grad = initial.sum(.., false).await?.backward().await?;
+    let grad = backward(&initial.sum(.., false).await?, None, BackwardMode::Detached).await?;
     let mut optimizer = AdamW::new(
         train.parameters(),
         AdamWConfig {

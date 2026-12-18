@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
         let (training, _replay) = rng.dropout(&normalized, 0.25).await?;
         let loss = cross_entropy(&training.matmul(&weight, None).await?, &labels, -1, Reduction::Mean).await?;
         gradients.reset();
-        loss.backward_into(None, &mut gradients).await?;
+        gradients.accumulate(&loss, None).await?;
         no_grad(async {
             for parameter in [&mut gamma, &mut beta, &mut weight] {
                 let update = gradients

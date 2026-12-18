@@ -3,6 +3,10 @@ use clumsy_nn::{
     builtin,
     *,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 #[clumsy_tensor::main]
 async fn main() -> Result<()> {
@@ -46,7 +50,7 @@ async fn main() -> Result<()> {
     let output = model.forward_single(&input).await?.remove(0);
     assert_eq!(output.as_slice::<f32>()?, [44.25]);
     {
-        let gradients = output.backward().await?;
+        let gradients = backward(&output, None, BackwardMode::Detached).await?;
         assert_eq!(gradients.get(&input)?.unwrap().as_slice::<f32>()?, [40.]);
         assert_eq!(
             gradients.get(&model.store().get("gain")?)?.unwrap().as_slice::<f32>()?,

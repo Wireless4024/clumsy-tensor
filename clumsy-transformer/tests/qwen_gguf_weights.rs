@@ -1,5 +1,9 @@
 #![cfg(feature = "ggml")]
 
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 #[path = "support/metrics.rs"]
 mod metrics;
@@ -260,7 +264,10 @@ async fn train_selected<const N: usize>(
         assert_eq!(opt.encoded_moments(name)?.first.dtype(), DType::U8);
     }
     let loss = causal_lm_loss(&model.forward(tokens, Logits::All).await?, tokens).await?;
-    assert_eq!(opt.step(&loss.backward().await?).await?, N);
+    assert_eq!(
+        opt.step(&backward(&loss, None, BackwardMode::Detached).await?).await?,
+        N
+    );
     for (name, master, before) in masters {
         assert_ne!(master.to_le_bytes().await?, before, "unchanged QAT master {name}");
     }
@@ -677,7 +684,7 @@ async fn check_block_checkpoint<const N: usize>(path: &std::path::Path, targets:
         for _ in 0..2 {
             let logits = model.forward(&tokens, Logits::All).await?;
             observed.push(logits.to_le_bytes().await?);
-            let grads = causal_lm_loss(&logits, &labels).await?.backward().await?;
+            let grads = backward(&causal_lm_loss(&logits, &labels).await?, None, BackwardMode::Detached).await?;
             for factor in &factors {
                 observed.push(
                     grads
@@ -796,7 +803,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
         }
         let loss = causal_lm_loss(&logits, &labels).await?;
         ensure!(loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0].is_finite());
-        let grads = loss.backward().await?;
+        let grads = backward(&loss, None, BackwardMode::Detached).await?;
         for (factor, active) in [(&a, step > 0), (&b, true)] {
             let g = grads
                 .get(factor.tensor())?

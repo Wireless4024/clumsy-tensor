@@ -1,4 +1,8 @@
 //! A single labeled still image through Qwen3.5's shared training-sample API.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 #[path = "support/peft.rs"]
 mod peft;
 use anyhow::{
@@ -93,10 +97,12 @@ async fn qwen35_visual_merger_adapter_reaches_image_logits() -> Result<()> {
             .await
     };
     let before = forward().await?;
-    let grads = clumsy_transformer::causal_lm_loss(&before, plan.tokens())
-        .await?
-        .backward()
-        .await?;
+    let grads = backward(
+        &clumsy_transformer::causal_lm_loss(&before, plan.tokens()).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     let params = model.parameters()?;
     assert_eq!(params.len(), 2);
     let b = params.get(&format!("{TARGET}.lora.b.weight"))?.variable().tensor();
@@ -300,7 +306,12 @@ async fn qwen35_frozen_adapter_matches_trained_image_logits() -> Result<()> {
         let prompt = prepare(&trained).await?;
         let output = trained.forward_prepared(&prompt, Logits::All).await?;
         let loss = clumsy_transformer::causal_lm_loss(&output, prompt.tokens()).await?;
-        assert_eq!(optimizer.step(&loss.backward().await?).await?, 6);
+        assert_eq!(
+            optimizer
+                .step(&backward(&loss, None, BackwardMode::Detached).await?)
+                .await?,
+            6
+        );
     }
     let adapted = logits(&trained).await?;
     let store = trained.training_state().context("adapter training state")?;
@@ -463,7 +474,9 @@ async fn qwen35_image_answer() -> Result<()> {
     ensure!(sample.supervised_tokens() == 1);
     let loss = sample.loss(&model, limits).await.context("image answer forward")?;
     let host = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
-    let gradients = loss.backward().await.context("image answer backward")?;
+    let gradients = backward(&loss, None, BackwardMode::Detached)
+        .await
+        .context("image answer backward")?;
     let params = model.parameters()?;
     let expected_names: BTreeSet<_> = reference
         .tensors()

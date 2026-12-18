@@ -1,4 +1,8 @@
 use clumsy_compute::encoding::ScaledF8E4M3FN;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -43,7 +47,8 @@ fn saved_fp8_weight_adjoint_preserves_full_seed_under_autocast() -> Result<()> {
                     .await?;
             drop(weight);
             for _ in 0..2 {
-                let gradients = clumsy_tensor::amp::autocast_bf16(output.backward_with(&seed)).await?;
+                let gradients =
+                    clumsy_tensor::amp::autocast_bf16(backward(&output, Some(&seed), BackwardMode::Detached)).await?;
                 assert!(gradients.get(&input)?.is_none());
                 let actual = gradients.get(&master)?.expect("physical weight producer gradient");
                 assert_eq!(actual.dtype(), dtype);
@@ -96,7 +101,7 @@ fn fp8_weight_adjoint_keeps_negative_zero_at_contraction_boundaries() -> Result<
             let mut seeds = vec![0f32; m * n];
             seeds[(m - 1) * n..].fill(-2f32.powi(-22));
             let seed = Tensor::from_slice_on(&seeds, &[m, n], &device).await?;
-            let gradients = output.backward_with(&seed).await?;
+            let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
             let actual = gradients
                 .get(&master)?
                 .expect("weight gradient")

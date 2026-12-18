@@ -1,6 +1,10 @@
 //! CPU arithmetic above the configured element count runs on Rayon while the
 //! local executor stays free; everything else stays on the caller.
 use clumsy_compute::ops::BinaryOp;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DynLayout,
     Result,
@@ -406,7 +410,7 @@ fn tracked_operands_keep_their_gradients_through_forked_work() -> Result<()> {
         let a = TensorMut::from_slice(&vec![2f64; len], &[len])?.with_grad()?;
         let b = TensorMut::from_slice(&vec![3f64; len], &[len])?.with_grad()?;
         let product = a.mul(&b).await?;
-        let grads = product.backward().await?;
+        let grads = backward(&product, None, BackwardMode::Detached).await?;
         let da = grads.get(&a)?.expect("lhs gradient").contiguous().await?;
         let db = grads.get(&b)?.expect("rhs gradient").contiguous().await?;
         assert!(da.as_slice::<f64>()?.iter().all(|&value| value == 3.));

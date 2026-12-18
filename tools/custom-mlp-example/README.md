@@ -26,8 +26,8 @@ follow the repository's CUDA/HIP build guide for your processor. The checked HIP
 configuration uses gfx1201. No architecture or CPU fallback is selected silently.
 
 [`src/lib.rs`](src/lib.rs) is the reusable operation and VJP. [`src/main.rs`](src/main.rs) composes an input
-square before the MLP and a seeded scalar loss afterward. It checks that normal
-`loss.backward()` invokes the custom rule once and returns all five original
+square before the MLP and a seeded scalar loss afterward. It checks that
+`backward(&loss, None, BackwardMode::Detached)` invokes the custom rule once and returns all five original
 leaf gradients, matching the ordinary compositional reference. `Calls` is just
 example instrumentation; it does not control the engine or hide parameters.
 
@@ -47,7 +47,7 @@ using central differences. Capture records one described MLP, not its inner
 operations; model replay still needs the consumer to register this operation.
 
 The backward saves preactivation and hidden values as managed auxiliaries.
-It is first-order only and rejects `backward_graph()` rather than inventing
+It is first-order only and rejects `BackwardMode::Recorded` rather than inventing
 their derivative provenance. The tanh slope uses a stable exponential expression
 instead of subtracting a rounded saturated activation from one. This is a
 reference Tensor composition, with normal temporary allocations and numerical

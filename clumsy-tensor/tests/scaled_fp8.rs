@@ -4,6 +4,10 @@ use clumsy_compute::encoding::{
     ScaledF8E4M3FN,
     ScaledF8E5M2,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -159,7 +163,7 @@ async fn run(device: &Device) -> Result<()> {
                         clumsy_tensor::quantized::encoded_bytes(&encoded.detach()).await?,
                         clumsy_tensor::quantized::encoded_bytes(&detached).await?
                     );
-                    let gradients = encoded.backward_with(&seed).await?;
+                    let gradients = backward(&encoded, Some(&seed), BackwardMode::Detached).await?;
                     let gradient = gradients.get(&input)?.unwrap().to_device(&Device::Cpu).await?;
                     assert_eq!(gradient.as_slice::<f32>()?, &[1., -2., 3., -4., 5., -6.]);
                     let untracked =

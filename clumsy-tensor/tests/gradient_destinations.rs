@@ -6,6 +6,10 @@ use clumsy_compute::ops::{
     UMul,
     UPowi,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -84,11 +88,11 @@ async fn direct_leaf_backward_allocates_one_payload_once_and_none_on_reuse() {
     let y = x.apply(UPowi(3)).await.unwrap();
     let seed = Tensor::from_vec(vec![1f32; N], &[N]).unwrap();
     let mut store = GradStore::new();
-    let cold = measured(N * 4, async || y.backward_into(Some(&seed), &mut store).await.unwrap()).await;
+    let cold = measured(N * 4, async || store.accumulate(&y, Some(&seed)).await.unwrap()).await;
     let address = store.get(&x).unwrap().unwrap().as_slice::<f32>().unwrap().as_ptr();
     store.reset();
-    let warm = measured(N * 4, async || y.backward_into(Some(&seed), &mut store).await.unwrap()).await;
-    let add = measured(N * 4, async || y.backward_into(Some(&seed), &mut store).await.unwrap()).await;
+    let warm = measured(N * 4, async || store.accumulate(&y, Some(&seed)).await.unwrap()).await;
+    let add = measured(N * 4, async || store.accumulate(&y, Some(&seed)).await.unwrap()).await;
     assert_eq!(store.get(&x).unwrap().unwrap().as_slice::<f32>().unwrap(), [24f32; N]);
     assert_eq!(
         address,
@@ -108,11 +112,11 @@ async fn bf16_direct_leaf_reuses_its_declared_gradient_payload() -> Result<()> {
         let y = x.mul_scalar(BF16::from_f32(0.75)).await?;
         let seed = Tensor::from_vec(vec![1f32; N], &[N])?.to_dtype(dtype).await?;
         let mut store = GradStore::new();
-        let cold = measured(bytes, async || y.backward_into(Some(&seed), &mut store).await.unwrap()).await;
+        let cold = measured(bytes, async || store.accumulate(&y, Some(&seed)).await.unwrap()).await;
         let alias = store.get(&x)?.unwrap().clone();
         store.reset();
-        let overwrite = measured(bytes, async || y.backward_into(Some(&seed), &mut store).await.unwrap()).await;
-        let add = measured(bytes, async || y.backward_into(Some(&seed), &mut store).await.unwrap()).await;
+        let overwrite = measured(bytes, async || store.accumulate(&y, Some(&seed)).await.unwrap()).await;
+        let add = measured(bytes, async || store.accumulate(&y, Some(&seed)).await.unwrap()).await;
         assert_eq!(cold[1], 1, "only the persistent {dtype:?} destination");
         assert_eq!(overwrite[1], 0, "no {dtype:?} overwrite contribution");
         assert_eq!(add[1], 0, "no {dtype:?} Add contribution");
@@ -162,7 +166,7 @@ async fn bf16_direct_destinations_preserve_rounding_views_and_aliases() -> Resul
                 let seed = destination_seed(value, width, dtype, &device).await?;
                 let contribution = declared(declared(value, dtype) * factor.to_f32(), dtype);
                 expected = declared(expected + contribution, dtype);
-                y.backward_into(Some(&seed), &mut store).await?;
+                store.accumulate(&y, Some(&seed)).await?;
                 let retained = alias.get_or_insert_with(|| store.get(&x).unwrap().unwrap().clone());
                 assert_eq!(retained.dtype(), dtype);
                 for actual in destination_values(retained).await? {
@@ -176,7 +180,7 @@ async fn bf16_direct_destinations_preserve_rounding_views_and_aliases() -> Resul
             let alias = alias.unwrap();
             // Reusing the retained destination as the seed must snapshot it before writing.
             store.reset();
-            y.backward_into(Some(&alias), &mut store).await?;
+            store.accumulate(&y, Some(&alias)).await?;
             expected = declared(expected * factor.to_f32(), dtype);
             assert!(
                 destination_values(&alias)
@@ -185,17 +189,14 @@ async fn bf16_direct_destinations_preserve_rounding_views_and_aliases() -> Resul
                     .all(|v| v.to_bits() == expected.to_bits())
             );
             assert!(
-                y.backward_graph_with(&alias).await.is_err(),
+                backward(&y, Some(&alias), BackwardMode::Recorded).await.is_err(),
                 "BF16 unary remains terminal-only"
             );
             if dtype == DType::BF16 {
                 let saved_view = alias.reshape(&[width, 17])?;
                 let aliased_forward = x.mul(&saved_view).await?;
                 let seed = destination_seed(1., width, dtype, &device).await?;
-                let error = aliased_forward
-                    .backward_into(Some(&seed), &mut store)
-                    .await
-                    .unwrap_err();
+                let error = store.accumulate(&aliased_forward, Some(&seed)).await.unwrap_err();
                 assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::AliasedMutation));
                 assert!(
                     destination_values(&alias)
@@ -206,11 +207,11 @@ async fn bf16_direct_destinations_preserve_rounding_views_and_aliases() -> Resul
             }
             store.reset();
             let nan = destination_seed(f32::NAN, width, dtype, &device).await?;
-            y.backward_into(Some(&nan), &mut store).await?;
+            store.accumulate(&y, Some(&nan)).await?;
             assert!(destination_values(&alias).await?.iter().all(|v| v.is_nan()));
             store.reset();
             let negative_zero = destination_seed(-0., width, dtype, &device).await?;
-            y.backward_into(Some(&negative_zero), &mut store).await?;
+            store.accumulate(&y, Some(&negative_zero)).await?;
             assert!(
                 destination_values(&alias)
                     .await?
@@ -227,17 +228,18 @@ async fn bf16_direct_destinations_preserve_rounding_views_and_aliases() -> Resul
 async fn captured_backward_rejects_before_allocating_an_implicit_seed() {
     let x = Tensor::from_slice(&[2f32; 17], &[17]).unwrap().with_grad().unwrap();
     let seed = Tensor::from_slice(&[1f32; 17], &[17]).unwrap();
-    for method in 0..5 {
+    for method in 0..6 {
         let mut store = GradStore::new();
         let captured = clumsy_tensor::capture::with_capture(async {
             clumsy_tensor::capture::input("x", &x)?;
             let count = measured(size_of::<f32>(), async || {
                 let result = match method {
-                    0 => x.backward().await.map(|_| ()),
-                    1 => x.backward_graph().await.map(|_| ()),
-                    2 => x.backward_with(&seed).await.map(|_| ()),
-                    3 => x.backward_graph_with(&seed).await.map(|_| ()),
-                    _ => x.backward_into(None, &mut store).await,
+                    0 => backward(&x, None, BackwardMode::Detached).await.map(|_| ()),
+                    1 => backward(&x, None, BackwardMode::Recorded).await.map(|_| ()),
+                    2 => backward(&x, Some(&seed), BackwardMode::Detached).await.map(|_| ()),
+                    3 => backward(&x, Some(&seed), BackwardMode::Recorded).await.map(|_| ()),
+                    4 => store.accumulate(&x, None).await,
+                    _ => store.accumulate(&x, Some(&seed)).await,
                 };
                 assert!(result.is_err());
             })
@@ -253,7 +255,7 @@ async fn captured_backward_rejects_before_allocating_an_implicit_seed() {
         assert!(store.is_empty().unwrap());
     }
     assert_eq!(
-        x.backward()
+        backward(&x, None, BackwardMode::Detached)
             .await
             .unwrap()
             .get(&x)
@@ -279,9 +281,9 @@ async fn an_intermediate_needs_one_buffer_not_a_buffer_per_contribution() {
         .unwrap();
     let seed = Tensor::from_vec(vec![1f32; N], &[N]).unwrap();
     let mut store = GradStore::new();
-    y.backward_into(Some(&seed), &mut store).await.unwrap();
+    store.accumulate(&y, Some(&seed)).await.unwrap();
     store.reset();
-    let warm = measured(N * 4, async || y.backward_into(Some(&seed), &mut store).await.unwrap()).await;
+    let warm = measured(N * 4, async || store.accumulate(&y, Some(&seed)).await.unwrap()).await;
     assert_eq!(
         warm[1], 3,
         "two Add outputs and one shared intermediate; no local-rule temporaries"
@@ -295,11 +297,11 @@ async fn overwrite_does_not_read_stale_nan_or_erase_signed_zero() {
     let y = x.apply(UAdd(1f64)).await.unwrap();
     let mut store = GradStore::new();
     let nan = Tensor::from_slice(&[f64::NAN; 17], &[17]).unwrap();
-    y.backward_into(Some(&nan), &mut store).await.unwrap();
+    store.accumulate(&y, Some(&nan)).await.unwrap();
     let alias = store.get(&x).unwrap().unwrap().clone();
     let minus_zero = Tensor::from_slice(&[-0f64; 17], &[17]).unwrap();
     store.reset();
-    y.backward_into(Some(&minus_zero), &mut store).await.unwrap();
+    store.accumulate(&y, Some(&minus_zero)).await.unwrap();
     assert!(
         alias
             .as_slice::<f64>()
@@ -308,7 +310,7 @@ async fn overwrite_does_not_read_stale_nan_or_erase_signed_zero() {
             .all(|v| v.to_bits() == (-0f64).to_bits())
     );
     let one = Tensor::from_slice(&[1f64; 17], &[17]).unwrap();
-    y.backward_into(Some(&one), &mut store).await.unwrap();
+    store.accumulate(&y, Some(&one)).await.unwrap();
     assert_eq!(alias.as_slice::<f64>().unwrap(), [1f64; 17]);
 }
 
@@ -316,12 +318,13 @@ async fn overwrite_does_not_read_stale_nan_or_erase_signed_zero() {
 async fn held_gradient_slice_blocks_reuse_and_the_inactive_slot_stays_absent() {
     let x = Tensor::from_slice(&[2f64; 17], &[17]).unwrap().with_grad().unwrap();
     let y = x.apply(UPowi(3)).await.unwrap();
-    let mut store = y.backward().await.unwrap();
+    let mut store = backward(&y, None, BackwardMode::Detached).await.unwrap();
     let alias = store.get(&x).unwrap().unwrap().clone();
     let read = alias.as_slice::<f64>().unwrap();
     store.reset();
     assert_eq!(
-        y.backward_into(None, &mut store)
+        store
+            .accumulate(&y, None)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
@@ -330,7 +333,7 @@ async fn held_gradient_slice_blocks_reuse_and_the_inactive_slot_stays_absent() {
     assert!(store.get(&x).unwrap().is_none());
     assert_eq!(read, [12f64; 17]);
     drop(read);
-    y.backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&y, None).await.unwrap();
     assert_eq!(alias.as_slice::<f64>().unwrap(), [12f64; 17]);
 }
 
@@ -338,10 +341,10 @@ async fn held_gradient_slice_blocks_reuse_and_the_inactive_slot_stays_absent() {
 async fn a_reused_gradient_can_be_an_incoming_seed_without_changing_it_mid_traversal() {
     let x = Tensor::from_slice(&[2f64; 17], &[17]).unwrap().with_grad().unwrap();
     let y = x.apply(UMul(3f64)).await.unwrap();
-    let mut store = y.backward().await.unwrap();
+    let mut store = backward(&y, None, BackwardMode::Detached).await.unwrap();
     let seed = store.get(&x).unwrap().unwrap().clone();
     store.reset();
-    y.backward_into(Some(&seed), &mut store).await.unwrap();
+    store.accumulate(&y, Some(&seed)).await.unwrap();
     assert_eq!(store.get(&x).unwrap().unwrap().as_slice::<f64>().unwrap(), [9f64; 17]);
     // Two branches must both read the original 9-valued cotangent, not updates.
     let root = x
@@ -351,14 +354,16 @@ async fn a_reused_gradient_can_be_an_incoming_seed_without_changing_it_mid_trave
         .add(&x.apply(UMul(3f64)).await.unwrap())
         .await
         .unwrap();
-    root.backward_into(Some(&seed), &mut store).await.unwrap();
+    store.accumulate(&root, Some(&seed)).await.unwrap();
     assert_eq!(store.get(&x).unwrap().unwrap().as_slice::<f64>().unwrap(), [54f64; 17]);
 }
 
 #[clumsy_compute_macros::test]
 async fn retained_gradients_aliasing_saved_forward_values_fail_before_writing() {
     let x = Tensor::from_slice(&[2f64; 17], &[17]).unwrap().with_grad().unwrap();
-    let mut store = x.apply(UMul(3f64)).await.unwrap().backward().await.unwrap();
+    let mut store = backward(&x.apply(UMul(3f64)).await.unwrap(), None, BackwardMode::Detached)
+        .await
+        .unwrap();
     let saved = store.get(&x).unwrap().unwrap().clone();
     let root = x
         .mul(&saved)
@@ -367,7 +372,7 @@ async fn retained_gradients_aliasing_saved_forward_values_fail_before_writing() 
         .add(&x.apply(UMul(2f64)).await.unwrap())
         .await
         .unwrap();
-    let error = root.backward_into(None, &mut store).await.unwrap_err();
+    let error = store.accumulate(&root, None).await.unwrap_err();
     assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::AliasedMutation));
     assert_eq!(saved.as_slice::<f64>().unwrap(), [3f64; 17]);
     // Explicitly copying the saved constant makes destination reuse independent.
@@ -379,18 +384,21 @@ async fn retained_gradients_aliasing_saved_forward_values_fail_before_writing() 
         .await
         .unwrap();
     store.reset();
-    root.backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&root, None).await.unwrap();
     assert_eq!(saved.as_slice::<f64>().unwrap(), [5f64; 17]);
 }
 
 #[clumsy_compute_macros::test]
 async fn a_saved_view_of_a_gradient_is_an_alias_even_with_a_distinct_tensor_header() {
     let x = Tensor::from_slice(&[2f64; 17], &[17]).unwrap().with_grad().unwrap();
-    let mut store = x.apply(UMul(3f64)).await.unwrap().backward().await.unwrap();
+    let mut store = backward(&x.apply(UMul(3f64)).await.unwrap(), None, BackwardMode::Detached)
+        .await
+        .unwrap();
     let saved = store.get(&x).unwrap().unwrap().reshape(&[1, 17]).unwrap();
     let root = x.mul(&saved).await.unwrap();
     assert_eq!(
-        root.backward_into(None, &mut store)
+        store
+            .accumulate(&root, None)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
@@ -403,7 +411,7 @@ async fn a_saved_view_of_a_gradient_is_an_alias_even_with_a_distinct_tensor_head
 async fn root_leaf_and_mixed_unary_binary_edges_are_not_accumulated_twice() {
     let x = Tensor::from_slice(&[2f64; 17], &[17]).unwrap().with_grad().unwrap();
     let mut store = GradStore::new();
-    x.backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&x, None).await.unwrap();
     assert_eq!(store.get(&x).unwrap().unwrap().as_slice::<f64>().unwrap(), [1f64; 17]);
     let root = x
         .apply(UMul(3f64))
@@ -416,9 +424,9 @@ async fn root_leaf_and_mixed_unary_binary_edges_are_not_accumulated_twice() {
         .await
         .unwrap();
     store.reset();
-    root.backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&root, None).await.unwrap();
     assert_eq!(store.get(&x).unwrap().unwrap().as_slice::<f64>().unwrap(), [8f64; 17]);
-    root.backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&root, None).await.unwrap();
     assert_eq!(store.get(&x).unwrap().unwrap().as_slice::<f64>().unwrap(), [16f64; 17]);
 }
 
@@ -468,15 +476,15 @@ async fn partial_custom_rule_failure_does_not_publish_an_inactive_buffer() {
     let mut store = GradStore::new();
     assert!(
         catch_unwind(AssertUnwindSafe(|| clumsy_runtime::block_on(
-            root.backward_into(None, &mut store)
+            store.accumulate(&root, None)
         )))
         .is_err()
     );
     assert!(store.get(&x).is_err());
     fail.set(false);
-    assert!(root.backward_into(None, &mut store).await.is_err());
+    assert!(store.accumulate(&root, None).await.is_err());
     store.reset();
-    root.backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&root, None).await.unwrap();
     let alias = store.get(&x).unwrap().unwrap().clone();
     let pointer = alias.as_slice::<f64>().unwrap().as_ptr();
     store.reset();
@@ -484,15 +492,15 @@ async fn partial_custom_rule_failure_does_not_publish_an_inactive_buffer() {
     calls.set(0);
     assert!(
         catch_unwind(AssertUnwindSafe(|| clumsy_runtime::block_on(
-            root.backward_into(None, &mut store)
+            store.accumulate(&root, None)
         )))
         .is_err()
     );
     assert!(store.get(&x).is_err());
     fail.set(false);
-    assert!(root.backward_into(None, &mut store).await.is_err());
+    assert!(store.accumulate(&root, None).await.is_err());
     store.reset();
-    root.backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&root, None).await.unwrap();
     assert_eq!(alias.as_slice::<f64>().unwrap(), [2f64; 17]);
     assert_eq!(pointer, alias.as_slice::<f64>().unwrap().as_ptr());
     assert!(x.add(&x).await.unwrap().requires_grad());

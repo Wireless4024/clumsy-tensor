@@ -1,4 +1,8 @@
 use clumsy_compute::ops::Policy;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -93,14 +97,15 @@ async fn division_external_metadata_keeps_three_independent_views() -> Result<()
         assert!(clumsy_compute::element::packet::Axes::<6>::try_prepared::<3>(&words, 7, 128).is_none());
         let root = lhs.div(&rhs).await?;
         let mut store = GradStore::new();
-        root.backward_into(
-            Some(&external_view(&[f64::NAN; 128], seed_type, 2, &device).await?),
-            &mut store,
-        )
-        .await?;
+        store
+            .accumulate(
+                &root,
+                Some(&external_view(&[f64::NAN; 128], seed_type, 2, &device).await?),
+            )
+            .await?;
         store.reset();
         for count in [1., 2.] {
-            root.backward_into(Some(&seed), &mut store).await?;
+            store.accumulate(&root, Some(&seed)).await?;
             // Dyadic values make this independent squared-denominator oracle
             // exact; the separate range witnesses prohibit that worker rewrite.
             let expected = (0..128)
@@ -162,14 +167,15 @@ async fn division_requested_destinations_keep_origins_reuse_and_zero_signs() -> 
             };
             let root = a.div(&b).await?;
             let mut store = GradStore::new();
-            root.backward_into(Some(&view(f64::NAN, gtype, 4, 3, &device).await?), &mut store)
+            store
+                .accumulate(&root, Some(&view(f64::NAN, gtype, 4, 3, &device).await?))
                 .await?;
             let aliases = [store.get(&a)?.cloned(), store.get(&b)?.cloned()];
             for seed in [-0., 1.75] {
                 store.reset();
                 let grad = view(seed, gtype, 4, 3, &device).await?;
                 for pass in 0..2 {
-                    root.backward_into(Some(&grad), &mut store).await?;
+                    store.accumulate(&root, Some(&grad)).await?;
                     for (i, leaf, dtype) in [(0, &a, left), (1, &b, right)] {
                         if !leaf.requires_grad() {
                             assert!(store.get(leaf)?.is_none());
@@ -206,13 +212,12 @@ async fn division_repeated_leaf_keeps_ordered_publication() -> Result<()> {
         let x = view(1., primal, 3, 2, &device).await?.with_grad_dtype(grad)?;
         let root = x.div(&x).await?;
         let mut store = GradStore::new();
-        x.backward_into(Some(&tensor(&[1.; 17], grad, &device).await?), &mut store)
+        store
+            .accumulate(&x, Some(&tensor(&[1.; 17], grad, &device).await?))
             .await?;
-        root.backward_into(
-            Some(&view(2f64.powi(precision), grad, 2, 1, &device).await?),
-            &mut store,
-        )
-        .await?;
+        store
+            .accumulate(&root, Some(&view(2f64.powi(precision), grad, 2, 1, &device).await?))
+            .await?;
         // (1 + 2^p) - 2^p rounds to 0; reversed or precombined publication gives 1.
         exact(&values(store.get(&x)?.unwrap()).await?, 0.);
     }
@@ -226,24 +231,24 @@ async fn division_seed_snapshots_saved_aliases_and_fallbacks_remain_valid() -> R
         let x = tensor(&[4.; 17], dtype, &device).await?.with_grad()?;
         let y = tensor(&[2.; 17], dtype, &device).await?;
         let root = x.div(&y).await?;
-        let mut store = root.backward().await?;
+        let mut store = backward(&root, None, BackwardMode::Detached).await?;
         let alias = store.get(&x)?.unwrap().clone();
         store.reset();
-        root.backward_into(Some(&alias), &mut store).await?;
+        store.accumulate(&root, Some(&alias)).await?;
         exact(&values(&alias).await?, 0.25);
-        root.backward_into(Some(&alias), &mut store).await?;
+        store.accumulate(&root, Some(&alias)).await?;
         exact(&values(&alias).await?, 0.375);
         let saved = alias.reshape(&[17])?;
-        let error = x.div(&saved).await?.backward_into(None, &mut store).await.unwrap_err();
+        let error = store.accumulate(&x.div(&saved).await?, None).await.unwrap_err();
         assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::AliasedMutation));
         exact(&values(&alias).await?, 0.375);
 
         let y = y.with_grad()?;
         let seed = tensor(&[3.; 17], dtype, &device).await?.with_grad()?;
-        let first = x.div(&y).await?.backward_graph_with(&seed).await?;
+        let first = backward(&x.div(&y).await?, Some(&seed), BackwardMode::Recorded).await?;
         let dx = first.get(&x)?.unwrap();
         exact(&values(dx).await?, 1.5);
-        let second = dx.backward().await?;
+        let second = backward(dx, None, BackwardMode::Detached).await?;
         exact(&values(second.get(&y)?.unwrap()).await?, -0.75);
         exact(&values(second.get(&seed)?.unwrap()).await?, 0.5);
 
@@ -252,7 +257,7 @@ async fn division_seed_snapshots_saved_aliases_and_fallbacks_remain_valid() -> R
             .await?
             .reshape(&[1, 5])?
             .with_grad()?;
-        let gradients = a.div(&b).await?.backward().await?;
+        let gradients = backward(&a.div(&b).await?, None, BackwardMode::Detached).await?;
         assert_eq!(values(gradients.get(&a)?.unwrap()).await?, [3.875; 3]);
         assert_eq!(
             values(gradients.get(&b)?.unwrap()).await?,
@@ -273,10 +278,12 @@ async fn division_approximate_forward_keeps_full_destination_derivatives() -> Re
         .with_grad()?;
     let root = a.div_custom(&b, Policy::Approx).await?;
     let mut store = GradStore::new();
-    root.backward_into(Some(&tensor(&[f64::NAN; 17], DType::F32, &device).await?), &mut store)
+    store
+        .accumulate(&root, Some(&tensor(&[f64::NAN; 17], DType::F32, &device).await?))
         .await?;
     store.reset();
-    root.backward_into(Some(&tensor(&[1.; 17], DType::F32, &device).await?), &mut store)
+    store
+        .accumulate(&root, Some(&tensor(&[1.; 17], DType::F32, &device).await?))
         .await?;
     exact(&values(store.get(&a)?.unwrap()).await?, f64::from(1f32 / f32::MAX));
     exact(&values(store.get(&b)?.unwrap()).await?, f64::from(-(1f32 / f32::MAX)));
@@ -416,15 +423,16 @@ async fn division_rhs_preserves_quotient_range_product_rounding_and_narrow_bound
         let grad = view(seed, seed_type, 4, 3, &device).await?;
         let root = lhs.div(&rhs).await?;
         let mut store = GradStore::new();
-        root.backward_into(Some(&grad), &mut store).await?;
+        store.accumulate(&root, Some(&grad)).await?;
         exact(&values(store.get(&rhs)?.unwrap()).await?, contribution);
         store.reset();
-        root.backward_into(Some(&grad), &mut store).await?;
+        store.accumulate(&root, Some(&grad)).await?;
         exact(&values(store.get(&rhs)?.unwrap()).await?, contribution);
         store.reset();
-        rhs.backward_into(Some(&tensor(&[old; 17], destination, &device).await?), &mut store)
+        store
+            .accumulate(&rhs, Some(&tensor(&[old; 17], destination, &device).await?))
             .await?;
-        root.backward_into(Some(&grad), &mut store).await?;
+        store.accumulate(&root, Some(&grad)).await?;
         exact(&values(store.get(&rhs)?.unwrap()).await?, accumulated);
     }
     Ok(())

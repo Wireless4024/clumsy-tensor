@@ -7,6 +7,10 @@ use clumsy_compute::{
     TypedKernel,
     memory::Global,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     self as api,
     BackwardContext,
@@ -280,7 +284,7 @@ async fn rows<T: Value>(device: &Device) -> Result<()> {
             if observe {
                 external_tensor_phase(3);
             }
-            let mut store = output.backward_with(&seed).await?;
+            let mut store = backward(&output, Some(&seed), BackwardMode::Detached).await?;
             if observe {
                 external_tensor_phase(0);
             }
@@ -297,7 +301,7 @@ async fn rows<T: Value>(device: &Device) -> Result<()> {
             if observe {
                 external_tensor_phase(2);
             }
-            output.backward_into(Some(&seed), &mut store).await?;
+            store.accumulate(&output, Some(&seed)).await?;
             if observe {
                 external_tensor_phase(0);
             }
@@ -305,7 +309,7 @@ async fn rows<T: Value>(device: &Device) -> Result<()> {
                 dx.shares_storage(store.get(&x)?.unwrap()),
                 "VJP replaced its destination"
             );
-            output.backward_into(Some(&seed), &mut store).await?;
+            store.accumulate(&output, Some(&seed)).await?;
             let twice = (0..rows)
                 .flat_map(|r| {
                     let values = &values;
@@ -505,7 +509,7 @@ async fn capture(device: &Device) -> Result<()> {
     );
     {
         let seed = Tensor::from_slice_on(&[1f32; 2], &[2], device).await?;
-        let gradients = captured.output.backward_with(&seed).await?;
+        let gradients = backward(&captured.output, Some(&seed), BackwardMode::Detached).await?;
         ensure!(
             read::<f32>(gradients.get(&x)?.unwrap()).await? == [1., 2., 3., 4.] && calls.get() == 1,
             "captured custom VJP disconnected"

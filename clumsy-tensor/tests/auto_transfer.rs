@@ -1,4 +1,9 @@
 //! One per-thread policy; the two tests still serialize their allocation-count windows.
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Device,
     Result,
@@ -243,16 +248,13 @@ async fn native_transfer_contract() -> Result<()> {
             {
                 let tracked = right.clone().with_grad()?;
                 let result = left.add(&tracked).await?;
-                let gradients = result.backward().await?;
+                let gradients = backward(&result, None, BackwardMode::Detached).await?;
                 check(gradients.get(&tracked)?.unwrap(), &[2., 2.]).await?;
                 destination.set(&tracked).await?;
                 check(&destination, &[1., 2.]).await?;
                 let tracked_left = left.clone().with_grad()?;
                 check(
-                    tracked_left
-                        .add(&right)
-                        .await?
-                        .backward()
+                    backward(&tracked_left.add(&right).await?, None, BackwardMode::Detached)
                         .await?
                         .get(&tracked_left)?
                         .unwrap(),

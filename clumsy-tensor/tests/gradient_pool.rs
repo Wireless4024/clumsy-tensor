@@ -88,10 +88,7 @@ async fn fresh_graphs_reuse_intermediates_without_recycling_leaf_gradients() -> 
             .await?
             .apply(UMul(2f32))
             .await?;
-        let counts = measured(N * 4, async || {
-            root.backward_into(Some(&seed), &mut gradients).await.unwrap()
-        })
-        .await;
+        let counts = measured(N * 4, async || gradients.accumulate(&root, Some(&seed)).await.unwrap()).await;
         let values = gradients.get(&x).unwrap().unwrap().as_slice::<f32>()?;
         assert!(values.iter().all(|&v| v == 648.));
         if let Some(address) = address {
@@ -130,15 +127,12 @@ async fn shared_intermediate_accumulation_reuses_copies_and_direct_destinations(
             .await?
             .add(&middle.apply(UMul(2f32)).await?)
             .await?;
-        let counts = measured(N * 4, async || {
-            root.backward_into(Some(&seed), &mut gradients).await.unwrap()
-        })
-        .await;
+        let counts = measured(N * 4, async || gradients.accumulate(&root, Some(&seed)).await.unwrap()).await;
         assert_eq!(gradients.get(&x).unwrap().unwrap().as_slice::<f32>()?, [330f32; N]);
         if pass > 0 {
             assert_eq!(counts[1], 0);
         }
-        root.backward_into(Some(&seed), &mut gradients).await?;
+        gradients.accumulate(&root, Some(&seed)).await?;
         assert_eq!(gradients.get(&x).unwrap().unwrap().as_slice::<f32>()?, [660f32; N]);
     }
     assert!(pool.stats().hits > 0);
@@ -155,10 +149,7 @@ async fn alternating_batch_shapes_keep_exact_byte_buckets_warm() -> Result<()> {
             gradients.reset();
             let root = x.broadcast_as(&[n])?.apply(UMul(3f32)).await?.apply(UPowi(2)).await?;
             let seed = Tensor::from_vec(vec![1f32; n], &[n])?;
-            let counts = measured(n * 4, async || {
-                root.backward_into(Some(&seed), &mut gradients).await.unwrap()
-            })
-            .await;
+            let counts = measured(n * 4, async || gradients.accumulate(&root, Some(&seed)).await.unwrap()).await;
             assert_eq!(gradients.get(&x).unwrap().unwrap().as_slice::<f32>()?, [36. * n as f32]);
             if pass > 0 {
                 assert_eq!(counts[1], 0, "alternating shapes need not flush the other size");
@@ -175,18 +166,12 @@ async fn different_gradient_dtypes_reuse_bytes_but_never_share_live_values() -> 
     let mut gradients = GradStore::with_pool(pool.clone());
     let a = Tensor::from_vec(vec![2f32; 8192], &[8192])?.with_grad()?;
     let b = Tensor::from_vec(vec![3f64; 4096], &[4096])?.with_grad()?;
-    a.apply(UMul(3f32))
-        .await?
-        .apply(UPowi(2))
-        .await?
-        .backward_into(None, &mut gradients)
+    gradients
+        .accumulate(&a.apply(UMul(3f32)).await?.apply(UPowi(2)).await?, None)
         .await?;
     let before = pool.stats();
-    b.apply(UMul(2f64))
-        .await?
-        .apply(UPowi(3))
-        .await?
-        .backward_into(None, &mut gradients)
+    gradients
+        .accumulate(&b.apply(UMul(2f64)).await?.apply(UPowi(3)).await?, None)
         .await?;
     assert!(pool.stats().hits > before.hits);
     assert_eq!(gradients.get(&a).unwrap().unwrap().as_slice::<f32>()?, [36f32; 8192]);
@@ -213,8 +198,8 @@ async fn no_pool_and_zero_budget_remain_valid_controls() -> Result<()> {
         let root = x.apply(UMul(3f32)).await?.apply(UPowi(3)).await?;
         pooled.reset();
         plain.reset();
-        root.backward_into(Some(&seed), &mut pooled).await?;
-        root.backward_into(Some(&seed), &mut plain).await?;
+        pooled.accumulate(&root, Some(&seed)).await?;
+        plain.accumulate(&root, Some(&seed)).await?;
         assert_eq!(
             pooled.get(&x).unwrap().unwrap().as_slice::<f32>()?,
             plain.get(&x).unwrap().unwrap().as_slice::<f32>()?.as_ref()

@@ -7,6 +7,10 @@ use clumsy_compute::encoding::{
     Q6_K,
     Q8_0,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -522,7 +526,7 @@ async fn iq1_m_packed_rows(device: &Device) -> Result<()> {
     let y = x.matmul(&w.permute(&[1, 0])?, None).await?;
     let seeds: Vec<_> = (0..19).map(|r| (r as f32 - 7.) / 16.).collect();
     let seed = Tensor::from_slice_on(&seeds, &[19, 1], device).await?;
-    let grads = y.backward_with(&seed).await?;
+    let grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     let dx = grads.get(&x)?.unwrap().to_device(&Device::Cpu).await?;
     for (&s, row) in seeds.iter().zip(dx.as_slice::<f32>()?.as_chunks::<K>().0) {
         for (&v, &weight) in row.iter().zip(&block.values) {
@@ -623,7 +627,7 @@ async fn straight_through(device: &Device) -> Result<()> {
             assert_eq!(row[1].to_f32(), expected_quarter);
             assert!(row[2..].iter().all(|x| x.to_f32() == 0.));
         }
-        let grads = y.backward_with(&g).await?;
+        let grads = backward(&y, Some(&g), BackwardMode::Detached).await?;
         let dx = grads.get(&x)?.unwrap().to_device(&Device::Cpu).await?;
         assert_eq!(&*dx.as_slice::<f32>()?, &seed);
         let dw = grads.get(&w)?.unwrap().to_device(&Device::Cpu).await?;
@@ -637,7 +641,7 @@ async fn straight_through(device: &Device) -> Result<()> {
         // This view is ineligible in forward, but its transpose IS eligible in
         // backward. dX must not round the seed's -3/8 to zero in that case either.
         let y = x.matmul(&weights, None).await?;
-        let grads = y.backward_with(&g).await?;
+        let grads = backward(&y, Some(&g), BackwardMode::Detached).await?;
         let dx = grads.get(&x)?.unwrap().to_device(&Device::Cpu).await?;
         assert_eq!(&*dx.as_slice::<f32>()?, &seed);
     }

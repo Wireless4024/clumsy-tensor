@@ -8,6 +8,10 @@ use clumsy_nn::{
     GgufArchive,
     MetadataValue,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::ArchiveConfig;
 use clumsy_transformer::qwen::qwen3_5::Config;
 use clumsy_transformer::rotary::{
@@ -409,7 +413,9 @@ async fn external_gguf_lora_sft_step() -> Result<()> {
     let logits = model.forward(&tokens, Logits::All).await.context("SFT forward")?;
     let loss = causal_lm_loss(&logits, &labels).await.context("SFT loss")?;
     mark(&device, "backward").await?;
-    let gradients = loss.backward().await.context("SFT backward")?;
+    let gradients = backward(&loss, None, BackwardMode::Detached)
+        .await
+        .context("SFT backward")?;
     mark(&device, "optimizer_step").await?;
     anyhow::ensure!(optimizer.step(&gradients).await.context("SFT update")? == 2);
     mark(&device, "done").await?;

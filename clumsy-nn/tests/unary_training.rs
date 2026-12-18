@@ -1,6 +1,10 @@
 use clumsy_compute::ops::*;
 use clumsy_nn::*;
 use clumsy_tensor::GradStore;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 async fn scalar(value: &Tensor) -> Result<f32> {
     Ok(value.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0])
@@ -29,7 +33,7 @@ async fn fit<Op: Copy + std::fmt::Debug + 'static>(op: Op, device: &Device) -> R
     };
     let mut grads = GradStore::new();
     let first = loss().await?;
-    first.backward_into(None, &mut grads).await?;
+    grads.accumulate(&first, None).await?;
     drop(first);
     for (name, value) in [
         ("linear.weight", layer.weight().as_tensor()?),
@@ -77,7 +81,7 @@ async fn fit<Op: Copy + std::fmt::Debug + 'static>(op: Op, device: &Device) -> R
     for _ in 0..180 {
         grads.reset();
         let value = loss().await?;
-        value.backward_into(None, &mut grads).await?;
+        grads.accumulate(&value, None).await?;
         drop(value);
         optimizer.step(&grads).await?;
     }
@@ -144,8 +148,8 @@ async fn replay(source: Tensor, device: Device) -> Result<()> {
     )
     .await?;
     let x = source.with_grad()?;
-    let original = forward(&x).await?.backward().await?;
-    let restored = model.forward_single(&x).await?[0].backward().await?;
+    let original = backward(&forward(&x).await?, None, BackwardMode::Detached).await?;
+    let restored = backward(&model.forward_single(&x).await?[0], None, BackwardMode::Detached).await?;
     assert_eq!(
         original
             .get(&x)

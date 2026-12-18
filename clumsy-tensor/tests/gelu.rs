@@ -3,6 +3,10 @@ use clumsy_compute::{
     Cast,
     ops::UnaryOp,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     Device,
@@ -175,7 +179,12 @@ async fn gelu_backward_retains_every_variant() -> Result<()> {
         let op = Gelu::new(variant);
         let y = input.apply(op).await?;
         assert_eq!(
-            y.backward().await?.get(&input).unwrap().unwrap().as_slice::<f32>()?[0],
+            backward(&y, None, BackwardMode::Detached)
+                .await?
+                .get(&input)
+                .unwrap()
+                .unwrap()
+                .as_slice::<f32>()?[0],
             op.backward(1f32, op.scalar(1f32), 1.)
         );
     }

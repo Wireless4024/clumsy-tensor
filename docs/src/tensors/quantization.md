@@ -249,6 +249,7 @@ selection, including its [GPU fallback policy](#shared-cpucudahip-quantized-prod
 ```rust
 use clumsy_compute::encoding::Q8_0;
 use clumsy_tensor::{quantized, BF16, Device, F16, Result, Tensor};
+use clumsy_tensor::autograd::{backward, BackwardMode};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
@@ -257,7 +258,7 @@ async fn run() -> Result<()> {
     }], &Device::Cpu).await?.reshape(&[1, 32])?;
     let x = Tensor::from_slice(&[BF16::from_f32(1.); 32], &[1, 32])?.with_grad()?;
     let y = x.matmul(&weight.permute(&[1, 0])?, None).await?;
-    let gradients = y.backward().await?;
+    let gradients = backward(&y, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f32>()?, [1.0; 32]);
     assert!(gradients.get(&weight)?.is_none());
     Ok(())
@@ -289,6 +290,7 @@ recording. Detach it or enter a no-grad scope for diagnostic materialization.
 ```rust
 use clumsy_compute::encoding::ScaledF8E4M3FN;
 use clumsy_tensor::{quantized, BF16, DType, Fp8Scale, Result, Tensor};
+use clumsy_tensor::autograd::{backward, BackwardMode};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
@@ -297,7 +299,7 @@ async fn run() -> Result<()> {
     let weight = packed.with_dequant_dtype(DType::BF16)?.with_grad()?;
     let input = Tensor::from_slice(&[0.5f32; 96], &[3, 32])?;
     let output = input.matmul(&weight.permute(&[1, 0])?, None).await?;
-    let gradients = output.backward().await?;
+    let gradients = backward(&output, None, BackwardMode::Detached).await?;
     let dw = gradients.get(&weight)?.unwrap();
     assert_eq!(dw.dtype(), DType::BF16);
     assert_eq!(dw.as_slice::<BF16>()?[0].to_f32(), 1.5);

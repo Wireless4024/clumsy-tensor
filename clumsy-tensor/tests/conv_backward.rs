@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     Conv1dConfig,
@@ -182,29 +186,29 @@ async fn contract(device: &Device) -> Result<()> {
             let w = strided(&b, &sw, device, narrow).await?.with_grad()?;
             let g = strided(&seed, &dims, device, narrow).await?;
             let y = op.run(&x, &w).await?;
-            let graph = y.backward_graph_with(&g).await?;
+            let graph = backward(&y, Some(&g), BackwardMode::Recorded).await?;
             let mut store = GradStore::new();
-            y.backward_into(Some(&g), &mut store).await?;
+            store.accumulate(&y, Some(&g)).await?;
             let tol = if narrow { 2e-5 } else { 2e-8 };
             close(&values(graph.get(&x).unwrap().unwrap()).await?, &dx, tol);
             close(&values(graph.get(&w).unwrap().unwrap()).await?, &dw, tol);
             close(&values(store.get(&x).unwrap().unwrap()).await?, &dx, tol);
             close(&values(store.get(&w).unwrap().unwrap()).await?, &dw, tol);
             let held = store.get(&x).unwrap().unwrap().clone();
-            y.backward_into(Some(&g), &mut store).await?;
+            store.accumulate(&y, Some(&g)).await?;
             close(
                 &values(&held).await?,
                 &dx.iter().map(|v| v * 2.).collect::<Vec<_>>(),
                 tol * 2.,
             );
             store.reset();
-            y.backward_into(Some(&g), &mut store).await?;
+            store.accumulate(&y, Some(&g)).await?;
             assert!(held.shares_storage(store.get(&x).unwrap().unwrap()));
             close(&values(&held).await?, &dx, tol);
-            let input_only = op.run(&x, &w.detach()).await?.backward_with(&g).await?;
+            let input_only = backward(&op.run(&x, &w.detach()).await?, Some(&g), BackwardMode::Detached).await?;
             assert!(input_only.get(&w).unwrap().is_none());
             close(&values(input_only.get(&x).unwrap().unwrap()).await?, &dx, tol);
-            let weight_only = op.run(&x.detach(), &w).await?.backward_with(&g).await?;
+            let weight_only = backward(&op.run(&x.detach(), &w).await?, Some(&g), BackwardMode::Detached).await?;
             assert!(weight_only.get(&x).unwrap().is_none());
             close(&values(weight_only.get(&w).unwrap().unwrap()).await?, &dw, tol);
         }
@@ -228,7 +232,7 @@ async fn contract(device: &Device) -> Result<()> {
                 .to_dtype(if dx_dtype == F32 || dw_dtype == F32 { F32 } else { BF16 })
                 .await?;
             let y = op.run(&x, &w).await?;
-            let gradients = y.backward_with(&g).await?;
+            let gradients = backward(&y, Some(&g), BackwardMode::Detached).await?;
             for (value, expected, dtype) in [(&x, &dx, dx_dtype), (&w, &dw, dw_dtype)] {
                 let gradient = gradients.get(value)?.unwrap();
                 assert_eq!(gradient.dtype(), dtype);
@@ -245,17 +249,19 @@ async fn contract(device: &Device) -> Result<()> {
                     .collect::<Vec<_>>();
                 close(&values(gradient).await?, &expected, 2e-5);
             }
-            assert!(y.backward_graph_with(&g).await.is_err());
+            assert!(backward(&y, Some(&g), BackwardMode::Recorded).await.is_err());
         }
     }
     // The same tracked value in both roles contributes twice, not once per allocation.
     let x = Tensor::from_slice_on(&[1f64, 2., 3., 4.], &[1, 1, 2, 2], device)
         .await?
         .with_grad()?;
-    let repeated = spatial::conv2d(&x, &x, Conv2dConfig::default())
-        .await?
-        .backward()
-        .await?;
+    let repeated = backward(
+        &spatial::conv2d(&x, &x, Conv2dConfig::default()).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(values(repeated.get(&x).unwrap().unwrap()).await?, [2., 4., 6., 8.]);
     // Semantic broadcast/permutation adjoints remain connected to original leaves.
     let leaf = Tensor::from_slice_on(&[2f64], &[1, 1, 1, 1], device)
@@ -268,16 +274,28 @@ async fn contract(device: &Device) -> Result<()> {
         Conv2dConfig::default(),
     )
     .await?;
-    assert_eq!(values(y.backward().await?.get(&leaf).unwrap().unwrap()).await?, [24.]);
+    assert_eq!(
+        values(
+            backward(&y, None, BackwardMode::Detached)
+                .await?
+                .get(&leaf)
+                .unwrap()
+                .unwrap()
+        )
+        .await?,
+        [24.]
+    );
     // No windows still produce explicit zero gradients for nonempty operands.
     let x = Tensor::from_slice_on(&[1f64], &[1, 1, 1], device).await?.with_grad()?;
     let w = Tensor::from_slice_on(&[2f64; 3], &[1, 1, 3], device)
         .await?
         .with_grad()?;
-    let z = spatial::conv1d(&x, &w, Conv1dConfig::default())
-        .await?
-        .backward()
-        .await?;
+    let z = backward(
+        &spatial::conv1d(&x, &w, Conv1dConfig::default()).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(values(z.get(&x).unwrap().unwrap()).await?, [0.]);
     assert_eq!(values(z.get(&w).unwrap().unwrap()).await?, [0.; 3]);
     let x = Tensor::from_slice_on::<f64>(&[], &[0, 1, 3, 4], device)
@@ -286,10 +304,12 @@ async fn contract(device: &Device) -> Result<()> {
     let w = Tensor::from_slice_on(&[2f64; 4], &[1, 1, 2, 2], device)
         .await?
         .with_grad()?;
-    let z = spatial::conv2d(&x, &w, Conv2dConfig::default())
-        .await?
-        .backward()
-        .await?;
+    let z = backward(
+        &spatial::conv2d(&x, &w, Conv2dConfig::default()).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(z.get(&x).unwrap().unwrap().numel(), 0);
     assert_eq!(values(z.get(&w).unwrap().unwrap()).await?, [0.; 4]);
     device.synchronize().await
@@ -327,7 +347,7 @@ async fn empty_convolution_gradients_need_no_images() -> Result<()> {
             spatial::conv1d(&x, &w, Conv1dConfig::default()).await?,
             spatial::conv_transpose1d(&x, &w, ConvTranspose1dConfig::default()).await?,
         ] {
-            let z = y.backward().await?;
+            let z = backward(&y, None, BackwardMode::Detached).await?;
             assert_eq!(z.get(&x).unwrap().unwrap().numel(), 0);
             assert_eq!(z.get(&w).unwrap().unwrap().numel(), 0);
         }
@@ -337,7 +357,7 @@ async fn empty_convolution_gradients_need_no_images() -> Result<()> {
             spatial::conv2d(&x, &w, Conv2dConfig::default()).await?,
             spatial::conv_transpose2d(&x, &w, ConvTranspose2dConfig::default()).await?,
         ] {
-            assert!(y.backward().await.is_ok());
+            assert!(backward(&y, None, BackwardMode::Detached).await.is_ok());
         }
     }
     Ok(())

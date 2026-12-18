@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Device,
     Result,
@@ -20,7 +24,7 @@ async fn check(device: Device) -> Result<()> {
         {
             let tracked = input.with_grad()?;
             let seed = Tensor::from_slice_on(&[0.75f32; 9], &[3, 3], &device).await?;
-            let gradients = tracked.log1p().await?.backward_with(&seed).await?;
+            let gradients = backward(&tracked.log1p().await?, Some(&seed), BackwardMode::Detached).await?;
             let gradient = gradients.get(&tracked)?.unwrap().to_device(&Device::Cpu).await?;
             for (&x, &g) in source.as_slice::<f32>()?.iter().zip(gradient.as_slice::<f32>()?.iter()) {
                 let expected = 0.75 / (1. + x as f64);
@@ -92,14 +96,14 @@ async fn check_backward(device: &Device) -> Result<()> {
         (input.clone(), seed.clone(), 1),
         (input.permute(&[1, 0])?, seed.permute(&[1, 0])?, 0),
     ] {
-        let gradients = value.cumsum(dim).await?.backward_with(&seed).await?;
+        let gradients = backward(&value.cumsum(dim).await?, Some(&seed), BackwardMode::Detached).await?;
         let actual = gradients.get(&input)?.unwrap().to_device(&Device::Cpu).await?;
         assert_eq!(&*actual.as_slice::<f32>()?, &[6., 5., 3., 60., 50., 30.]);
     }
     let empty = Tensor::from_slice_on(&[] as &[f32], &[2, 0], device)
         .await?
         .with_grad()?;
-    let gradients = empty.cumsum(-1).await?.backward_with(&empty.detach()).await?;
+    let gradients = backward(&empty.cumsum(-1).await?, Some(&empty.detach()), BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&empty)?.unwrap().numel(), 0);
 
     const N: usize = 4;
@@ -141,7 +145,12 @@ async fn check_backward(device: &Device) -> Result<()> {
             .permute(&[0, 2, 1])?;
         let a = if tracked[0] { a.with_grad()? } else { a };
         let b = if tracked[1] { b.with_grad()? } else { b };
-        let gradients = a.solve_lower_unit(&b).await?.backward_with(&seed_tensor).await?;
+        let gradients = backward(
+            &a.solve_lower_unit(&b).await?,
+            Some(&seed_tensor),
+            BackwardMode::Detached,
+        )
+        .await?;
         for (port, input) in [&a, &b].into_iter().enumerate().filter(|(i, _)| tracked[*i]) {
             let actual = gradients.get(input)?.unwrap().to_device(&Device::Cpu).await?;
             for (index, &actual) in actual.as_slice::<f32>()?.iter().enumerate() {

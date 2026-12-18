@@ -101,7 +101,8 @@ pub async fn check<Op: TensorOperation<I, O>, const I: usize, const O: usize>(
                 let term=value.mul(&seed.detach()).await?.sum(.., false).await?;
                 objective=Some(match objective {Some(previous)=>term.add(&previous).await?,None=>term});
             }
-            let gradients=objective.ok_or_else(||anyhow::anyhow!("gradient checker needs outputs"))?.backward().await?;
+            let objective = objective.ok_or_else(|| anyhow::anyhow!("gradient checker needs outputs"))?;
+            let gradients = crate::autograd::backward(&objective, None, crate::autograd::BackwardMode::Detached).await?;
             Ok::<_,crate::Error>((leaves,gradients))
         }).await?;
         let mut analytical=Vec::with_capacity(I);

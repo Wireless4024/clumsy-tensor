@@ -27,6 +27,10 @@ use clumsy_kernels::{
         },
     },
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -262,7 +266,7 @@ async fn check(device: &Device) -> Result<()> {
             let g = make(&seeds, &shape, dtype == DType::BF16, true, device).await?;
             let y = x.softmax(-1).await?;
             let expected = softmax_reference(&y, &g).await?;
-            let grads = y.backward_with(&g).await?;
+            let grads = backward(&y, Some(&g), BackwardMode::Detached).await?;
             same(grads.get(&x)?.unwrap(), &expected).await?;
             if admitted && dtype == DType::BF16 {
                 let raw = raw_softmax(&y, &g, device).await?;
@@ -295,14 +299,14 @@ async fn check(device: &Device) -> Result<()> {
         let x = make(&data, &shape, true, false, device).await?.with_grad_dtype(dtype)?;
         let g = make(&special, &shape, dtype == DType::BF16, false, device).await?;
         let p = x.softmax(-1).await?;
-        let grads = p.backward_with(&g).await?;
+        let grads = backward(&p, Some(&g), BackwardMode::Detached).await?;
         same(grads.get(&x)?.unwrap(), &softmax_reference(&p, &g).await?).await?;
     }
     for shape in [[0, 129], [3, 0]] {
         for dtype in [DType::BF16, DType::F32] {
             let x = make(&[], &shape, true, false, device).await?.with_grad_dtype(dtype)?;
             let g = make(&[], &shape, dtype == DType::BF16, false, device).await?;
-            let softmax = x.softmax(-1).await?.backward_with(&g).await?;
+            let softmax = backward(&x.softmax(-1).await?, Some(&g), BackwardMode::Detached).await?;
             same(softmax.get(&x)?.unwrap(), &g).await?;
         }
     }
@@ -313,7 +317,7 @@ async fn check(device: &Device) -> Result<()> {
         .await?
         .view(DynLayout::strided(&shape, &[0, 0])?, 0)?;
     let y = x.softmax(-1).await?;
-    let grads = y.backward_with(&g).await?;
+    let grads = backward(&y, Some(&g), BackwardMode::Detached).await?;
     same(grads.get(&x)?.unwrap(), &softmax_reference(&y, &g).await?).await?;
 
     // Exact schedule witness: logical32 vector-four accumulation preserves +1.
@@ -329,7 +333,7 @@ async fn check(device: &Device) -> Result<()> {
             .with_grad_dtype(dtype)?;
         let g = make(&seeds, &shape, dtype == DType::BF16, false, device).await?;
         let y = x.softmax(-1).await?;
-        let grads = y.backward_with(&g).await?;
+        let grads = backward(&y, Some(&g), BackwardMode::Detached).await?;
         same(grads.get(&x)?.unwrap(), &softmax_reference(&y, &g).await?).await?;
         let dx = grads
             .get(&x)?
@@ -339,7 +343,7 @@ async fn check(device: &Device) -> Result<()> {
             .to_dtype(DType::F32)
             .await?;
         assert_eq!(dx.as_slice::<f32>()?[1], -1. / 256.);
-        assert!(y.backward_graph_with(&g).await.is_err());
+        assert!(backward(&y, Some(&g), BackwardMode::Recorded).await.is_err());
     }
     Ok(())
 }

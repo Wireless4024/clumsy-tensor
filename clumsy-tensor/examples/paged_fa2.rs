@@ -13,6 +13,10 @@
 //! Backward requires native_bf16, grad.bin and expected_{dq,dk,dv}.bin.
 //! It checks the production SDPA VJP at atol=rtol=3e-5 and times backward only,
 //! including gradient initialization/conversion/GQA reduction, not saved forward.
+use clumsy_tensor::autograd::{
+    self,
+    BackwardMode,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -177,7 +181,7 @@ async fn backward(
     let grad = input(root, "grad", shape, false, true, device).await?;
     let position = u32::try_from(key.layout().dim(0) - shape[0])?;
     let saved = clumsy_tensor::paged::sdpa(&query, &key, &value, position, scale, None).await?;
-    let gradients = saved.backward_with(&grad).await?;
+    let gradients = autograd::backward(&saved, Some(&grad), BackwardMode::Detached).await?;
     fs::create_dir(output)?;
     let mut reports = Vec::new();
     let mut passed = true;
@@ -210,7 +214,7 @@ async fn backward(
         #[cfg(any(feature = "cuda", feature = "hip"))]
         {
             let timing=benchmark(device,repetitions,"SDPA backward including gradient initialization, conversion and GQA reduction; excludes saved forward, allocation and readback",
-                async || {drop(saved.backward_with(&grad).await?);Ok(())}).await?;
+                async || {drop(autograd::backward(&saved, Some(&grad), BackwardMode::Detached).await?);Ok(())}).await?;
             fs::write(output.join("timing.json"), serde_json::to_vec_pretty(&timing)?)?;
             println!("BACKWARD_TIMING {timing}");
         }

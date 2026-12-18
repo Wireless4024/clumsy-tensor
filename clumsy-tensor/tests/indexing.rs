@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     Device,
@@ -182,7 +186,7 @@ async fn operations(device: &Device) -> Result<()> {
             .await?
             .with_grad()?;
         let ids = Tensor::from_slice_on(&[2, 0, 2, U24::MAX].map(U24::new), &[4], device).await?;
-        let gradients = table.index_select(&ids, 0).await?.backward().await?;
+        let gradients = backward(&table.index_select(&ids, 0).await?, None, BackwardMode::Detached).await?;
         assert_eq!(host(gradients.get(&table)?.unwrap()).await?, [1., 0., 2.]);
     }
     device.synchronize().await?;
@@ -510,7 +514,7 @@ async fn wgpu_indexing() -> Result<()> {
         .with_grad()?;
     let cropped = Tensor::from_slice_on(&[2u16, 0, 2], &[1, 3, 1], &owner).await?;
     let seed = Tensor::from_slice_on(&[2f32, 4., 6.], &[1, 3, 1], &owner).await?;
-    let gradients = table.gather(&cropped, 1).await?.backward_with(&seed).await?;
+    let gradients = backward(&table.gather(&cropped, 1).await?, Some(&seed), BackwardMode::Detached).await?;
     assert_eq!(
         host(gradients.get(&table)?.unwrap()).await?,
         [4., 0., 0., 0., 8., 0., 0., 0., 0., 0., 0., 0.]
@@ -532,7 +536,7 @@ async fn wgpu_indexing() -> Result<()> {
         ),
         (base.index_add(&ids, &src, 0).await?, [10., 8., 10., 0.], [8., 9., 10.]),
     ] {
-        let gradients = value.backward_with(&seed).await?;
+        let gradients = backward(&value, Some(&seed), BackwardMode::Detached).await?;
         assert_eq!(host(gradients.get(&src)?.unwrap()).await?, ds);
         assert_eq!(host(gradients.get(&base)?.unwrap()).await?, db);
     }
@@ -572,7 +576,7 @@ async fn chunked_validation_and_grouped_adjoint(device: &Device) -> Result<()> {
         (base.index_select(&vector, 1).await?, [2., 0., 4., 6., 0., 12.]),
         (base.gather(&matrix, 1).await?, [2., 0., 4., 8., 11., 0.]),
     ] {
-        let gradients = selected.backward_with(&seed).await?;
+        let gradients = backward(&selected, Some(&seed), BackwardMode::Detached).await?;
         assert_eq!(host(gradients.get(&base)?.unwrap()).await?, expected);
     }
     Ok(())
@@ -725,53 +729,49 @@ async fn invalid_shapes_dtypes_and_training_guards() -> Result<()> {
         let tracked = x.clone().with_grad()?;
         let indices = Tensor::from_slice(&[0u32, 1], &[1, 2])?;
         assert!(
-            tracked
-                .index_select(&ids, 1)
-                .await?
-                .backward()
+            backward(&tracked.index_select(&ids, 1).await?, None, BackwardMode::Detached)
                 .await?
                 .get(&tracked)
                 .unwrap()
                 .is_some()
         );
         assert!(
-            tracked
-                .gather(&indices, 1)
-                .await?
-                .backward()
+            backward(&tracked.gather(&indices, 1).await?, None, BackwardMode::Detached)
                 .await?
                 .get(&tracked)
                 .unwrap()
                 .is_some()
         );
         assert!(
-            x.scatter(&indices, &tracked, 1)
-                .await?
-                .backward()
+            backward(&x.scatter(&indices, &tracked, 1).await?, None, BackwardMode::Detached)
                 .await?
                 .get(&tracked)
                 .unwrap()
                 .is_some()
         );
         assert!(
-            tracked
-                .scatter_add(&indices, &x, 1)
-                .await?
-                .backward()
-                .await?
-                .get(&tracked)
-                .unwrap()
-                .is_some()
+            backward(
+                &tracked.scatter_add(&indices, &x, 1).await?,
+                None,
+                BackwardMode::Detached
+            )
+            .await?
+            .get(&tracked)
+            .unwrap()
+            .is_some()
         );
         assert!(
-            tracked
-                .index_add(&ids, &x.view(DynLayout::contiguous(&[1, 1])?, 0)?, 1)
-                .await?
-                .backward()
-                .await?
-                .get(&tracked)
-                .unwrap()
-                .is_some()
+            backward(
+                &tracked
+                    .index_add(&ids, &x.view(DynLayout::contiguous(&[1, 1])?, 0)?, 1)
+                    .await?,
+                None,
+                BackwardMode::Detached
+            )
+            .await?
+            .get(&tracked)
+            .unwrap()
+            .is_some()
         );
     }
     assert!(

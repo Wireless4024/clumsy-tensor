@@ -6,6 +6,10 @@ use clumsy_nn::{
     capture,
     *,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use std::cell::Cell;
 #[path = "support/panic.rs"]
 mod panic;
@@ -202,7 +206,7 @@ async fn automatic_capture_reuses_existing_training_leaves_and_derivatives() -> 
     let input = Tensor::from_slice(&[2f32], &[])?.with_grad()?;
     let inputs = [input.clone()];
     let captured = module.capture(&inputs).await?;
-    let eager = captured.output.backward().await?;
+    let eager = backward(&captured.output, None, BackwardMode::Detached).await?;
     let loaded = Model::build(
         captured.spec,
         module.scale.store.clone(),
@@ -212,7 +216,7 @@ async fn automatic_capture_reuses_existing_training_leaves_and_derivatives() -> 
     )
     .await?;
     let output = loaded.forward(&inputs).await?.remove(0);
-    let replay = output.backward().await?;
+    let replay = backward(&output, None, BackwardMode::Detached).await?;
     for (tensor, expected) in [(&input, 40f32), (&module.scale.gain, 26f32)] {
         assert_eq!(eager.get(tensor).unwrap().unwrap().as_slice::<f32>()?, [expected]);
         assert_eq!(replay.get(tensor).unwrap().unwrap().as_slice::<f32>()?, [expected]);

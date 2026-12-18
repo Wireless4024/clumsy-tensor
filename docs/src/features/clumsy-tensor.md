@@ -206,8 +206,8 @@ transforms it can serve. The tables below are those decisions.
 
 | Column | Transforms |
 | --- | --- |
-| First order | `backward`, `grad`, `vjp` |
-| Graph and JVP | The graph-building reverse transforms (`backward_graph`, `grad_graph`, `vjp_graph`, `hvp`), and forward mode (`jvp`, `jvp_graph`, `jet`). Every rule here has both or neither |
+| First order | `backward` with `BackwardMode::Detached`, `GradStore::accumulate`, `grad`, `vjp` |
+| Graph and JVP | The graph-building reverse transforms (`backward` with `BackwardMode::Recorded`, `grad_graph`, `vjp_graph`, `hvp`), and forward mode (`jvp`, `jvp_graph`, `jet`). Every rule here has both or neither |
 | Taylor | Automatic `taylor` and `taylor_graph` |
 | vmap | A `BatchedTensor` method exists |
 | Capture | Whether the forward can be recorded inside `with_capture`. Every derivative transform refuses to run under capture, whatever the operation |
@@ -222,8 +222,8 @@ transforms it can serve. The tables below are those decisions.
 Graph, JVP and Taylor exist only for R and D with a cotangent of the value's
 own type. Every narrow, mixed or encoded path is first order. The functional
 transforms (`grad`, `vjp`, `hvp`, `jvp`, `taylor`, `jet`, the Jacobians) take
-dense R and D inputs only, so a BF16 or narrow leaf reaches plain `backward`
-and nothing else.
+dense R and D inputs only, so a BF16 or narrow leaf supports only detached
+backward and accumulation.
 
 ### Leaves
 

@@ -9,6 +9,10 @@ use clumsy_nn::{
     Device,
     SourceArchive,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_transformer::{
     U24,
@@ -109,7 +113,9 @@ async fn still_image_conditioning_gradients() -> Result<()> {
         .await
         .context("text/DeepStack forward")?;
     let loss = conditioning_loss(&hidden).await?;
-    let gradients = loss.backward().await.context("conditioning backward")?;
+    let gradients = backward(&loss, None, BackwardMode::Detached)
+        .await
+        .context("conditioning backward")?;
     let mut oracle = SourceArchive::open(dir.join("hf-hidden.safetensors")).await?;
     let expected = oracle.load_tensor("hidden", &Device::Cpu).await?;
     let hidden_cmp = numerics::compare(&hidden, &expected).await?;
@@ -247,7 +253,7 @@ async fn still_image_conditioner_adapters() -> Result<()> {
                     "{scope}: initial conditioning differs"
                 );
             }
-            let grads = conditioning_loss(&hidden).await?.backward().await?;
+            let grads = backward(&conditioning_loss(&hidden).await?, None, BackwardMode::Detached).await?;
             for (factor, active) in [(&a, step != 0), (&b, true)] {
                 let g = grads
                     .get(factor.tensor())?
@@ -313,7 +319,7 @@ async fn still_image_conditioner_qat() -> Result<()> {
     let initial = master.to_le_bytes().await?;
     let rows = hidden(&text).await?;
     let before = rows.to_le_bytes().await?;
-    let grads = conditioning_loss(&rows).await?.backward().await?;
+    let grads = backward(&conditioning_loss(&rows).await?, None, BackwardMode::Detached).await?;
     let mut opt = clumsy_nn::AdamW::new(
         params,
         clumsy_nn::AdamWConfig {

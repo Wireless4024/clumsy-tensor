@@ -1,4 +1,8 @@
 #![cfg(any(feature = "cuda", feature = "hip"))]
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -112,12 +116,12 @@ async fn explicit(origin: &Device, target: &Device) -> Result<()> {
     assert_eq!(y.gradient_spec().unwrap().dtype(), DType::F64);
     let y = y.to_dtype(DType::F64).await?;
     let loss = y.mul(&y).await?.sum(.., false).await?;
-    let mut store = loss.backward().await?;
+    let mut store = backward(&loss, None, BackwardMode::Detached).await?;
     gradient(&store, &x, &[2., 6., 4., 8.]).await?;
     let held = store.get(&x)?.unwrap().clone();
     store.reset();
-    loss.backward_into(None, &mut store).await?;
-    loss.backward_into(None, &mut store).await?;
+    store.accumulate(&loss, None).await?;
+    store.accumulate(&loss, None).await?;
     gradient(&store, &x, &[4., 12., 8., 16.]).await?;
     assert!(held.shares_storage(store.get(&x)?.unwrap()));
     assert_eq!(
@@ -129,15 +133,20 @@ async fn explicit(origin: &Device, target: &Device) -> Result<()> {
         .await?
         .view(DynLayout::strided(&[2, 2], &[1, 2])?, 1)?;
     let moved = x.to_device(target).await?;
-    gradient(&moved.backward_with(&seed).await?, &x, &[1., 3., 2., 4.]).await?;
+    gradient(
+        &backward(&moved, Some(&seed), BackwardMode::Detached).await?,
+        &x,
+        &[1., 3., 2., 4.],
+    )
+    .await?;
     // The same reverse edge participates in graph-producing backward. Seed and
     // original-input dependencies must survive without consulting auto-transfer.
     let x = Tensor::from_slice_on(&[2f64, 3.], &[2], origin).await?.with_grad()?;
     let y = x.to_device(target).await?;
     let seed = Tensor::from_slice_on(&[3f64, 4.], &[2], target).await?.with_grad()?;
-    let first = y.mul(&y).await?.backward_graph_with(&seed).await?;
+    let first = backward(&y.mul(&y).await?, Some(&seed), BackwardMode::Recorded).await?;
     gradient(&first, &x, &[12., 24.]).await?;
-    let second = first.get(&x)?.unwrap().backward().await?;
+    let second = backward(first.get(&x)?.unwrap(), None, BackwardMode::Detached).await?;
     gradient(&second, &x, &[6., 8.]).await?;
     gradient(&second, &seed, &[4., 6.]).await?;
     Ok(())
@@ -154,7 +163,7 @@ async fn implicit(origin: &Device, target: &Device) -> Result<()> {
     let y = x.mul(&b).await?.add(&x.mul(&b).await?).await?;
     transfer::set_auto_transfer(false);
     assert!(y.device().same_device(&target.as_ref()));
-    let first = y.backward().await?;
+    let first = backward(&y, None, BackwardMode::Detached).await?;
     gradient(&first, &x, &[4., 6., 8., 4., 6., 8.]).await?;
     gradient(&first, &b, &[10., 14., 18.]).await?;
     let w = Tensor::from_slice_on(&[1f64, 2., 3., 4., 5., 6.], &[3, 2], origin)
@@ -163,17 +172,22 @@ async fn implicit(origin: &Device, target: &Device) -> Result<()> {
     transfer::set_auto_transfer(true);
     let y = x.matmul(&w, None).await?;
     transfer::set_auto_transfer(false);
-    let g = y.backward().await?;
+    let g = backward(&y, None, BackwardMode::Detached).await?;
     gradient(&g, &x, &[3., 7., 11., 3., 7., 11.]).await?;
     gradient(&g, &w, &[5., 5., 7., 7., 9., 9.]).await?;
     // Explicit group/custom-op preparation works with permission OFF and records
     // its own edges. An opaque forward must not be the place to hide preparation.
     let prepared = transfer::prepare_inputs(std::slice::from_ref(&b), target).await?;
     assert_eq!(prepared.transferred_bytes(), 24);
-    let g = x.mul(&prepared.as_ref()[0]).await?.backward().await?;
+    let g = backward(&x.mul(&prepared.as_ref()[0]).await?, None, BackwardMode::Detached).await?;
     gradient(&g, &b, &[5., 7., 9.]).await?;
     let custom = clumsy_tensor::operation::invoke(Triple, &[prepared.as_ref()[0].clone()]).await?;
-    gradient(&x.mul(&custom).await?.backward().await?, &b, &[15., 21., 27.]).await?;
+    gradient(
+        &backward(&x.mul(&custom).await?, None, BackwardMode::Detached).await?,
+        &b,
+        &[15., 21., 27.],
+    )
+    .await?;
     Ok(())
 }
 async fn close(actual: &Tensor, expected: &Tensor) -> Result<()> {
@@ -217,7 +231,7 @@ async fn families(origin: &Device, target: &Device) -> Result<()> {
     transfer::set_auto_transfer(false);
     for value in [a, b, c, d] {
         assert!(value.device().same_device(&target.as_ref()));
-        let g = value.backward().await?;
+        let g = backward(&value, None, BackwardMode::Detached).await?;
         gradient(&g, &x, &[2.; 4]).await?;
         gradient(&g, &w, &[10.]).await?;
     }
@@ -235,11 +249,21 @@ async fn families(origin: &Device, target: &Device) -> Result<()> {
     let gathered = x.gather(&indices.reshape(&[1, 3])?, 1).await?;
     transfer::set_auto_transfer(false);
     assert!(selected.device().same_device(&target.as_ref()));
-    let g = selected.backward().await?;
+    let g = backward(&selected, None, BackwardMode::Detached).await?;
     gradient(&g, &x, &[1., 0., 1., 1., 0., 1.]).await?;
     gradient(&g, &other, &[0., 2., 0.]).await?;
-    gradient(&indexed.backward().await?, &x, &[1., 0., 2., 1., 0., 2.]).await?;
-    gradient(&gathered.backward().await?, &x, &[1., 0., 2., 0., 0., 0.]).await?;
+    gradient(
+        &backward(&indexed, None, BackwardMode::Detached).await?,
+        &x,
+        &[1., 0., 2., 1., 0., 2.],
+    )
+    .await?;
+    gradient(
+        &backward(&gathered, None, BackwardMode::Detached).await?,
+        &x,
+        &[1., 0., 2., 0., 0., 0.],
+    )
+    .await?;
     let base = Tensor::from_slice_on(&[10f64, 20., 30.], &[1, 3], target)
         .await?
         .with_grad()?;
@@ -252,11 +276,11 @@ async fn families(origin: &Device, target: &Device) -> Result<()> {
     let c = base.index_add(&indices, &source, 1).await?;
     transfer::set_auto_transfer(false);
     assert!(a.device().same_device(&target.as_ref()));
-    let g = a.backward().await?;
+    let g = backward(&a, None, BackwardMode::Detached).await?;
     gradient(&g, &base, &[0., 1., 0.]).await?;
     gradient(&g, &source, &[0., 1., 1.]).await?;
     for y in [b, c] {
-        let g = y.backward().await?;
+        let g = backward(&y, None, BackwardMode::Detached).await?;
         gradient(&g, &base, &[1.; 3]).await?;
         gradient(&g, &source, &[1.; 3]).await?;
     }
@@ -286,8 +310,8 @@ async fn families(origin: &Device, target: &Device) -> Result<()> {
             rms_norm(&reference_x, &reference_w, 1e-5).await?
         };
         close(&y, &r).await?;
-        let g = y.backward().await?;
-        let expected = r.backward().await?;
+        let g = backward(&y, None, BackwardMode::Detached).await?;
+        let expected = backward(&r, None, BackwardMode::Detached).await?;
         for (actual, reference) in [(&x, &reference_x), (&weight, &reference_w)] {
             let actual_g = g.get(actual)?.unwrap();
             assert!(actual_g.device().same_device(&actual.device()));
@@ -309,8 +333,11 @@ async fn families(origin: &Device, target: &Device) -> Result<()> {
     .await?;
     close(&y, &r).await?;
     close(
-        y.backward().await?.get(&x)?.unwrap(),
-        r.backward().await?.get(&reference_x)?.unwrap(),
+        backward(&y, None, BackwardMode::Detached).await?.get(&x)?.unwrap(),
+        backward(&r, None, BackwardMode::Detached)
+            .await?
+            .get(&reference_x)?
+            .unwrap(),
     )
     .await?;
     Ok(())
@@ -326,7 +353,7 @@ async fn empty_and_preflight() -> Result<()> {
         let x = Tensor::from_slice::<f32>(&[], &[2, 0, 3])?.with_grad_dtype(DType::F64)?;
         let y = x.to_device(device).await?;
         let seed = Tensor::from_slice_on::<f64>(&[], &[2, 0, 3], device).await?;
-        gradient(&y.backward_with(&seed).await?, &x, &[]).await?;
+        gradient(&backward(&y, Some(&seed), BackwardMode::Detached).await?, &x, &[]).await?;
         #[cfg(not(feature = "built-in"))]
         {
             let input = Tensor::from_slice_on(&[1f64, 2.], &[1, 1, 2], device).await?;
@@ -344,7 +371,7 @@ async fn empty_and_preflight() -> Result<()> {
             .with_grad_dtype(DType::F64)?;
         let y = x.to_device(&Device::Cpu).await?;
         let seed = Tensor::from_slice::<f64>(&[], &[2, 0, 3])?;
-        gradient(&y.backward_with(&seed).await?, &x, &[]).await?;
+        gradient(&backward(&y, Some(&seed), BackwardMode::Detached).await?, &x, &[]).await?;
         {
             let result = clumsy_tensor::capture::with_capture(async {
                 clumsy_tensor::capture::input("x", &x)?;
@@ -401,7 +428,7 @@ async fn transfer_copy_observation() -> Result<()> {
     clumsy_transfer_phase(0, 0);
     transfer::set_auto_transfer(false);
     clumsy_transfer_phase(2, backward_metadata);
-    let gradients = y.backward_with(&seed).await?;
+    let gradients = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     clumsy_transfer_phase(0, 0);
     assert_eq!(
         gradients
@@ -430,7 +457,7 @@ async fn transfer_copy_observation() -> Result<()> {
     let moved = b.to_device(target).await?;
     let seed = seed.view(DynLayout::contiguous(&[5])?, 3)?;
     clumsy_transfer_phase(5, 0);
-    let gradients = moved.backward_with(&seed).await?;
+    let gradients = backward(&moved, Some(&seed), BackwardMode::Detached).await?;
     clumsy_transfer_phase(0, 0);
     assert_eq!(
         gradients

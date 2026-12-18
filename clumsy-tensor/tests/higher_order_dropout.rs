@@ -1,4 +1,8 @@
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad_graph,
     hvp_graph,
@@ -36,7 +40,7 @@ async fn family_graph_admission() -> Result<()> {
             .with_grad()?;
         for p in [0., 0.3, 1.] {
             let y = DropoutReplay::new(73, 0, 3, p)?.apply(&x).await?;
-            if let Err(error) = y.backward_graph().await {
+            if let Err(error) = backward(&y, None, BackwardMode::Recorded).await {
                 failures.push(format!("dropout/{dtype:?}/p={p}: {error:#}"));
             }
         }
@@ -184,8 +188,8 @@ async fn replay_contract(device: &Device, dtype: DType) -> Result<()> {
     for p in [0., 0.3, 0.5, 1. - 2f64.powi(-40), 1.] {
         let replay = DropoutReplay::new(0x12345678_9abcdef0, 0xfedcba98_76543210, 17, p)?;
         let y = replay.apply(&x).await?;
-        let direct = y.backward_with(&seed).await?;
-        let first = clumsy_tensor::no_grad(async { y.backward_graph_with(&seed).await })
+        let direct = backward(&y, Some(&seed), BackwardMode::Detached).await?;
+        let first = clumsy_tensor::no_grad(async { backward(&y, Some(&seed), BackwardMode::Recorded).await })
             .await?
             .get(&x)?
             .unwrap()
@@ -194,7 +198,14 @@ async fn replay_contract(device: &Device, dtype: DType) -> Result<()> {
         parity(&first, direct.get(&x)?.unwrap()).await?;
         let expected = make(dtype, &reference_replay(dtype, replay, &incoming), &[17], device).await?;
         parity(&first, &expected).await?;
-        parity(&first, y.backward_graph_with(&seed).await?.get(&x)?.unwrap()).await?;
+        parity(
+            &first,
+            backward(&y, Some(&seed), BackwardMode::Recorded)
+                .await?
+                .get(&x)?
+                .unwrap(),
+        )
+        .await?;
         let actual = values(&first).await?;
         for (i, value) in actual.into_iter().enumerate() {
             if !kept(replay, i) {
@@ -214,7 +225,7 @@ async fn replay_contract(device: &Device, dtype: DType) -> Result<()> {
     let (all, replay) = rng.dropout(&x, 1. - 2f64.powi(-40)).await?;
     assert_eq!(rng.position(), 1);
     assert_eq!(all.to_le_bytes().await?, vec![0; 17 * dtype.size_in_bytes()]);
-    all.backward_graph_with(&seed).await?;
+    backward(&all, Some(&seed), BackwardMode::Recorded).await?;
     replay.apply(&seed).await?;
     assert_eq!(rng.position(), 1);
     println!("DROPOUT_REPLAY {dtype:?}: exact owner VJP parity, high words, endpoints and discarded nonfinite +0");
@@ -241,7 +252,11 @@ async fn linear_seed_history(device: &Device, dtype: DType) -> Result<()> {
     assert!(c.contains(&0.) && c.iter().any(|c| *c != 0.));
     for seed_value in [0.75, 0., f64::NAN, f64::INFINITY] {
         let seed = make(dtype, &[seed_value; 12], &[3, 4], device).await?.with_grad()?;
-        let first = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+        let first = backward(&y, Some(&seed), BackwardMode::Recorded)
+            .await?
+            .get(&x)?
+            .unwrap()
+            .clone();
         let mut next = vjp_graph(&[(&first, &v)], &[&seed, &x], ConstantOutputs::Allow).await?;
         let dx = next.pop().unwrap();
         let ds = next.pop().unwrap();
@@ -265,7 +280,11 @@ async fn linear_seed_history(device: &Device, dtype: DType) -> Result<()> {
         assert_eq!(replay, saved);
     }
     let seed = x.mul(&x).await?;
-    let first = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+    let first = backward(&y, Some(&seed), BackwardMode::Recorded)
+        .await?
+        .get(&x)?
+        .unwrap()
+        .clone();
     close(
         &values(&first).await?,
         &(0..12).map(|i| c[i] * data[i] * data[i]).collect::<Vec<_>>(),
@@ -302,7 +321,11 @@ async fn polynomial_composition(device: &Device, dtype: DType) -> Result<()> {
     let (y, replay) = rng.dropout(&x, 0.3).await?;
     let c = coefficients(dtype, replay);
     assert!(c.contains(&0.) && c.iter().any(|c| *c != 0.));
-    let constant = y.backward_graph().await?.get(&x)?.unwrap().clone();
+    let constant = backward(&y, None, BackwardMode::Recorded)
+        .await?
+        .get(&x)?
+        .unwrap()
+        .clone();
     assert!(!constant.requires_grad());
     assert!(vjp(&[(&constant, &v)], &[&x], ConstantOutputs::Reject).await.is_err());
     let zero = vjp_graph(&[(&constant, &v)], &[&x], ConstantOutputs::Allow)
@@ -525,9 +548,20 @@ async fn views_and_empty(device: &Device, dtype: DType) -> Result<()> {
     let (y, replay) = rng.dropout(&x, 0.3).await?;
     let c = coefficients(dtype, replay);
     let map = |i: usize| (i % 4) * 3 + i / 4;
-    let first = y.backward_graph_with(&seed).await?.get(&root)?.unwrap().clone();
+    let first = backward(&y, Some(&seed), BackwardMode::Recorded)
+        .await?
+        .get(&root)?
+        .unwrap()
+        .clone();
     metadata(&first, &root);
-    parity(&first, y.backward_with(&seed).await?.get(&root)?.unwrap()).await?;
+    parity(
+        &first,
+        backward(&y, Some(&seed), BackwardMode::Detached)
+            .await?
+            .get(&root)?
+            .unwrap(),
+    )
+    .await?;
     close(
         &values(&first).await?,
         &(0..12).map(|i| c[map(i)] * incoming[i]).collect::<Vec<_>>(),
@@ -561,10 +595,7 @@ async fn views_and_empty(device: &Device, dtype: DType) -> Result<()> {
     let z = make(dtype, &[1., 2., 3., 4.], &[2, 2], device).await?.with_grad()?;
     let replay = DropoutReplay::new(73, 9, 4, 0.3)?;
     let c2 = coefficients(dtype, replay);
-    let first = replay
-        .apply(&z)
-        .await?
-        .backward_graph_with(&g)
+    let first = backward(&replay.apply(&z).await?, Some(&g), BackwardMode::Recorded)
         .await?
         .get(&z)?
         .unwrap()
@@ -661,11 +692,17 @@ async fn cpu_admission_boundaries() -> Result<()> {
         for p in [0.3, 1.] {
             let (y, _) = rng.dropout(&x, p).await?;
             parity(
-                y.backward_with(&seed).await?.get(&x)?.unwrap(),
-                y.backward_with(&seed.detach()).await?.get(&x)?.unwrap(),
+                backward(&y, Some(&seed), BackwardMode::Detached)
+                    .await?
+                    .get(&x)?
+                    .unwrap(),
+                backward(&y, Some(&seed.detach()), BackwardMode::Detached)
+                    .await?
+                    .get(&x)?
+                    .unwrap(),
             )
             .await?;
-            let error = clumsy_tensor::no_grad(async { y.backward_graph_with(&seed).await })
+            let error = clumsy_tensor::no_grad(async { backward(&y, Some(&seed), BackwardMode::Recorded).await })
                 .await
                 .unwrap_err();
             assert!(
@@ -688,16 +725,20 @@ async fn cpu_admission_boundaries() -> Result<()> {
         let rng = Rng::new(73);
         for p in [0.3, 1.] {
             let (y, replay) = rng.dropout(&x, p).await?;
-            let direct = y.backward_with(&seed).await?.get(&x)?.unwrap().clone();
+            let direct = backward(&y, Some(&seed), BackwardMode::Detached)
+                .await?
+                .get(&x)?
+                .unwrap()
+                .clone();
             assert_eq!(direct.dtype(), DType::F32);
             parity(&direct, &replay.apply(&seed.detach()).await?).await?;
-            let error = y.backward_graph_with(&seed).await.unwrap_err();
+            let error = backward(&y, Some(&seed), BackwardMode::Recorded).await.unwrap_err();
             assert!(format!("{error:#}").contains("dropout"));
             assert_eq!(rng.position(), 1);
         }
         let identity = rng.dropout(&x, 0.).await?.0;
         assert_eq!(identity.id(), x.id());
-        identity.backward_graph_with(&seed).await?;
+        backward(&identity, Some(&seed), BackwardMode::Recorded).await?;
     }
     println!(
         "DROPOUT_ADMISSION: matching F32/F64 only; mixed seeds rejected, narrow first-order and p=0 identities retained"

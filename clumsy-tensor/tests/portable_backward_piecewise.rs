@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -100,7 +104,7 @@ async fn check_destinations(
     expected: &[&[f64]],
 ) -> Result<()> {
     let mut store = GradStore::new();
-    root.backward_into(Some(seed), &mut store).await?;
+    store.accumulate(root, Some(seed)).await?;
     let aliases = leaves
         .iter()
         .map(|leaf| store.get(leaf).map(|x| x.cloned()))
@@ -125,10 +129,10 @@ async fn check_destinations(
         &seed.device().to_owned(),
     )
     .await?;
-    root.backward_into(Some(&poison), &mut store).await?;
+    store.accumulate(root, Some(&poison)).await?;
     store.reset();
     for add in [false, true] {
-        root.backward_into(Some(seed), &mut store).await?;
+        store.accumulate(root, Some(seed)).await?;
         for (i, leaf) in leaves.iter().enumerate() {
             if !leaf.requires_grad() {
                 assert!(store.get(leaf)?.is_none());
@@ -446,7 +450,7 @@ async fn clamp_external_axes_preserve_all_four_source_origins_and_mixed_destinat
             if !accumulated {
                 store.reset();
             }
-            root.backward_into(Some(&seed), &mut store).await?;
+            store.accumulate(&root, Some(&seed)).await?;
             for (parent, leaf) in [&x, &lo, &hi].into_iter().enumerate() {
                 let expected = expected[parent]
                     .iter()
@@ -526,14 +530,14 @@ async fn clamp_transposed_tiles_preserve_predicates_casts_and_destination_modes(
         let poison = column(&vec![f64::NAN; n], sd, 3, rows, cols, &device).await?;
         let root = input.clamp(&lower, &upper).await?;
         let mut store = GradStore::new();
-        root.backward_into(Some(&poison), &mut store).await?;
+        store.accumulate(&root, Some(&poison)).await?;
         let leaves = [&input, &lower, &upper];
         let aliases = leaves.map(|leaf| store.get(leaf).unwrap().unwrap().clone());
         store.reset();
-        root.backward_into(Some(&initial), &mut store).await?;
+        store.accumulate(&root, Some(&initial)).await?;
         for add in [false, true] {
             if add {
-                root.backward_into(Some(&seed), &mut store).await?;
+                store.accumulate(&root, Some(&seed)).await?;
             }
             for parent in 0..3 {
                 let expected = (0..n)
@@ -702,10 +706,12 @@ async fn piecewise_bf16_contributions_round_before_destination_add() -> Result<(
             }
         };
         let mut store = GradStore::new();
-        x.backward_into(Some(&tensor(&[-256.; 17], DType::BF16, &device).await?), &mut store)
+        store
+            .accumulate(&x, Some(&tensor(&[-256.; 17], DType::BF16, &device).await?))
             .await?;
         let seed = if operation < 2 { 514. } else { 257. };
-        root.backward_into(Some(&view(&[seed; 17], DType::F32, 5, 4, &device).await?), &mut store)
+        store
+            .accumulate(&root, Some(&view(&[seed; 17], DType::F32, 5, 4, &device).await?))
             .await?;
         // The contribution is 257 in F32, then 256 in BF16. Adding that
         // rounded contribution to -256 gives zero; delaying the cast gives 1.
@@ -727,9 +733,11 @@ async fn piecewise_repeated_leaves_keep_each_rounded_and_zero_contribution() -> 
             };
             let mut store = GradStore::new();
             let old = 2f64.powi(precision);
-            x.backward_into(Some(&tensor(&[old; 17], dtype, &device).await?), &mut store)
+            store
+                .accumulate(&x, Some(&tensor(&[old; 17], dtype, &device).await?))
                 .await?;
-            root.backward_into(Some(&tensor(&[2.; 17], dtype, &device).await?), &mut store)
+            store
+                .accumulate(&root, Some(&tensor(&[2.; 17], dtype, &device).await?))
                 .await?;
             // Both separately published halves (1 and 1) round away. Combining
             // them into one contribution of 2 would change every destination.
@@ -740,7 +748,7 @@ async fn piecewise_repeated_leaves_keep_each_rounded_and_zero_contribution() -> 
             x.clamp(&x, &x).await?,
             mask(DType::I64, &device).await?.where_cond(&x, &x).await?,
         ] {
-            let gradients = root.backward_with(&negative_zero).await?;
+            let gradients = backward(&root, Some(&negative_zero), BackwardMode::Detached).await?;
             // Even a rejected branch contributes +0. It is added after/before
             // the selected -0; replacing repeated arguments by an identity
             // would incorrectly retain the negative sign.
@@ -760,12 +768,12 @@ async fn piecewise_seed_snapshot_and_saved_value_aliases_keep_destination_identi
         let root = condition.where_cond(&x, &y).await?;
         let initial = tensor(&[1., 2., 3., 4.], dtype, &device).await?.reshape(&[2, 2])?;
         let mut store = GradStore::new();
-        root.backward_into(Some(&initial), &mut store).await?;
+        store.accumulate(&root, Some(&initial)).await?;
         let alias = store.get(&x)?.unwrap().clone();
         store.reset();
-        root.backward_into(Some(&alias.permute(&[1, 0])?), &mut store).await?;
+        store.accumulate(&root, Some(&alias.permute(&[1, 0])?)).await?;
         exact(&values(&alias).await?, &[1., 3., 2., 4.]);
-        root.backward_into(Some(&alias.permute(&[1, 0])?), &mut store).await?;
+        store.accumulate(&root, Some(&alias.permute(&[1, 0])?)).await?;
         exact(&values(&alias).await?, &[2., 5., 5., 8.]);
 
         let saved = alias.reshape(&[2, 2])?;
@@ -774,7 +782,7 @@ async fn piecewise_seed_snapshot_and_saved_value_aliases_keep_destination_identi
             x.minimum(&saved).await?,
             x.clamp(&y, &saved).await?,
         ] {
-            let error = root.backward_into(None, &mut store).await.unwrap_err();
+            let error = store.accumulate(&root, None).await.unwrap_err();
             assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::AliasedMutation));
             exact(&values(&alias).await?, &[2., 5., 5., 8.]);
         }
@@ -794,19 +802,26 @@ async fn piecewise_recorded_and_broadcast_boundaries_remain_explicit() -> Result
         (x.minimum(&y).await?, [3., 8., 0.], [0.5, 1., 0.]),
         (condition.where_cond(&x, &y).await?, [6., 0., 10.], [1., 0., 1.]),
     ] {
-        let gradients = root.backward_graph_with(&seed).await?;
+        let gradients = backward(&root, Some(&seed), BackwardMode::Recorded).await?;
         let dx = gradients.get(&x)?.unwrap();
         exact(&values(dx).await?, &first);
-        exact(&values(dx.backward().await?.get(&seed)?.unwrap()).await?, &second);
+        exact(
+            &values(backward(dx, None, BackwardMode::Detached).await?.get(&seed)?.unwrap()).await?,
+            &second,
+        );
     }
-    assert!(x.clamp(&y, &y).await?.backward_graph_with(&seed).await.is_err());
+    assert!(
+        backward(&x.clamp(&y, &y).await?, Some(&seed), BackwardMode::Recorded)
+            .await
+            .is_err()
+    );
     let narrow = tensor(&[1.; 3], DType::BF16, &device).await?.with_grad()?;
     for root in [
         narrow.maximum(&narrow).await?,
         condition.where_cond(&narrow, &narrow).await?,
     ] {
         assert!(
-            root.backward_graph().await.is_err(),
+            backward(&root, None, BackwardMode::Recorded).await.is_err(),
             "BF16 piecewise rules remain terminal-only"
         );
     }
@@ -819,14 +834,14 @@ async fn piecewise_recorded_and_broadcast_boundaries_remain_explicit() -> Result
         .await?
         .reshape(&[1, 3])?
         .with_grad()?;
-    let gradients = a.maximum(&b).await?.backward().await?;
+    let gradients = backward(&a.maximum(&b).await?, None, BackwardMode::Detached).await?;
     exact(&values(gradients.get(&a)?.unwrap()).await?, &[0., 1.5]);
     exact(&values(gradients.get(&b)?.unwrap()).await?, &[1., 1.5, 2.]);
-    let gradients = a.minimum(&b).await?.backward().await?;
+    let gradients = backward(&a.minimum(&b).await?, None, BackwardMode::Detached).await?;
     exact(&values(gradients.get(&a)?.unwrap()).await?, &[3., 1.5]);
     exact(&values(gradients.get(&b)?.unwrap()).await?, &[1., 0.5, 0.]);
     let condition = Tensor::from_slice_on(&[1u16, 0, 256, 0, 1, 0], &[2, 3], &device).await?;
-    let gradients = condition.where_cond(&a, &b).await?.backward().await?;
+    let gradients = backward(&condition.where_cond(&a, &b).await?, None, BackwardMode::Detached).await?;
     exact(&values(gradients.get(&a)?.unwrap()).await?, &[2., 1.]);
     exact(&values(gradients.get(&b)?.unwrap()).await?, &[1.; 3]);
     let x = tensor(&[-2., 0., 2., -3., 1., 4.], DType::F64, &device)
@@ -838,7 +853,7 @@ async fn piecewise_recorded_and_broadcast_boundaries_remain_explicit() -> Result
         .await?
         .reshape(&[1, 3])?
         .with_grad()?;
-    let gradients = x.clamp(&lo, &hi).await?.backward().await?;
+    let gradients = backward(&x.clamp(&lo, &hi).await?, None, BackwardMode::Detached).await?;
     exact(&values(gradients.get(&x)?.unwrap()).await?, &[0., 1., 1., 0., 1., 0.]);
     exact(&values(gradients.get(&lo)?.unwrap()).await?, &[2.]);
     exact(&values(gradients.get(&hi)?.unwrap()).await?, &[0., 0., 1.]);

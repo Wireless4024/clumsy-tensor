@@ -1,4 +1,8 @@
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -177,7 +181,7 @@ async fn resident_backward(device: Device, label: &str) -> Result<()> {
     let x = input()?.with_grad()?;
     let y = (loader.forward_single(&expert, &x)).await?;
     assert_eq!(
-        y.backward()
+        backward(&y, None, BackwardMode::Detached)
             .await?
             .get(&x)?
             .unwrap()

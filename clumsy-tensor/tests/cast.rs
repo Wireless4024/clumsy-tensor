@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     Cast,
@@ -101,10 +105,7 @@ async fn cpu_casts_follow_compute_conversions() -> Result<()> {
 async fn cpu_real_cast_preserves_gradient_but_integer_cast_is_not_an_ste() -> Result<()> {
     let input = Tensor::from_slice(&[1f32, 2.], &[2])?.with_grad()?;
     assert_eq!(
-        input
-            .to_dtype(DType::F64)
-            .await?
-            .backward()
+        backward(&input.to_dtype(DType::F64).await?, None, BackwardMode::Detached)
             .await?
             .get(&input)
             .unwrap()

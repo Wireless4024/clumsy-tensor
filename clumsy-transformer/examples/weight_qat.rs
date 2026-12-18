@@ -177,7 +177,7 @@ async fn main() -> Result<()> {
             let value = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
             ensure!(value.is_finite(), "nonfinite training loss");
             total += f64::from(value);
-            loss.backward_into(Some(&seed), &mut gradients).await?;
+            gradients.accumulate(&loss, Some(&seed)).await?;
         }
         let updated = optimizer.step(&gradients).await?;
         ensure!(updated == count, "only {updated}/{count} parameters updated");

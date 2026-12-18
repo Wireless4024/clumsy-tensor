@@ -1,8 +1,9 @@
 # An MLP with a custom backward
 
 An operation can use ordinary Tensor methods for forward while supplying its
-own vector-Jacobian product (VJP). Callers still use `loss.backward()`; they do
-not call the derivative manually. The custom boundary can later use native
+own vector-Jacobian product (VJP). Callers use
+`autograd::backward(&loss, None, BackwardMode::Detached)` rather than calling
+the derivative manually. The custom boundary can later use native
 kernels without replacing the graph or accumulator.
 
 The independent `tools/custom-mlp-example` workspace implements:
@@ -90,7 +91,7 @@ This is a custom graph boundary, not physically fused execution or an optimized
 backward. Tensor compositions allocate normal temporaries; repeated gradients use
 the existing store. Its saved preactivation/hidden auxiliaries have no derivative
 provenance, so it deliberately supports first-order backward only. Calling
-`backward_graph()` fails before the VJP executes. Do not mutate saved inputs before
+`BackwardMode::Recorded` fails before the VJP executes. Do not mutate saved inputs before
 backward or treat these saves as snapshots.
 
 Activation checkpoint replay is a separate capability. This sample supplies one

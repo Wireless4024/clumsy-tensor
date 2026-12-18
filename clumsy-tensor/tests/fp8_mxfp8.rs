@@ -5,6 +5,10 @@ use clumsy_compute::encoding::{
     Fp8BlockLayout,
     Fp8Grid,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -175,7 +179,7 @@ async fn run(device: &Device) -> Result<()> {
             .with_grad_dtype(DType::F32)?;
         let output = input.matmul(&encoded.permute(&[1, 0])?, None).await?;
         let seed = Tensor::from_slice_on(&[1f32, 2., -1.], &[1, 3], device).await?;
-        let gradients = output.backward_with(&seed).await?;
+        let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         let mut expected = vec![3.25f32; 32];
         expected.extend([26f32; 32]);
         expected.push(208.);

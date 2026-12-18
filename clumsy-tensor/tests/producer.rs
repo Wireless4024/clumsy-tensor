@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::operation::{
     self as api,
@@ -161,13 +165,13 @@ async fn composed(device: Device) -> Result<()> {
     let unused_consumer = square.exp().await?;
     let root = square.add(&cube).await?;
     let seed = Tensor::from_slice_on(&[2f32, 3., 4.], &[3], &device).await?;
-    let mut store = root.backward_with(&seed).await?;
+    let mut store = backward(&root, Some(&seed), BackwardMode::Detached).await?;
     assert_eq!(calls.get(), 1);
     assert_eq!(host(store.get(&x)?.unwrap()).await?, [64., 336., 960.]);
     let held = store.get(&x)?.unwrap().clone();
     store.reset();
-    root.backward_into(Some(&seed), &mut store).await?;
-    root.backward_into(Some(&seed), &mut store).await?;
+    store.accumulate(&root, Some(&seed)).await?;
+    store.accumulate(&root, Some(&seed)).await?;
     assert_eq!(calls.get(), 3);
     assert_eq!(host(store.get(&x)?.unwrap()).await?, [128., 672., 1920.]);
     assert!(held.shares_storage(store.get(&x)?.unwrap()));
@@ -175,7 +179,7 @@ async fn composed(device: Device) -> Result<()> {
     drop(square);
     drop(unused_consumer);
     assert_eq!(drops.get(), 0);
-    let from_sibling = cube.backward().await?;
+    let from_sibling = backward(&cube, None, BackwardMode::Detached).await?;
     assert_eq!(calls.get(), 4);
     assert_eq!(host(from_sibling.get(&x)?.unwrap()).await?, [24., 96., 216.]);
     drop(cube);
@@ -206,19 +210,20 @@ async fn saved_output_provenance_supports_higher_derivatives_and_seed_dependenci
     let op = pair();
     let drops = op.drops.clone();
     let (a, b) = api::invoke(op, std::array::from_ref(&x)).await?;
-    let first = clumsy_tensor::no_grad(async { a.add(&b).await?.backward_graph_with(&seed).await }).await;
+    let first =
+        clumsy_tensor::no_grad(async { backward(&a.add(&b).await?, Some(&seed), BackwardMode::Recorded).await }).await;
     // Build the loss before no_grad: graph mode cannot restore an unrecorded loss.
     assert!(first.is_err());
     let loss = a.add(&b).await?;
-    let first = clumsy_tensor::no_grad(async { loss.backward_graph_with(&seed).await }).await?;
+    let first = clumsy_tensor::no_grad(async { backward(&loss, Some(&seed), BackwardMode::Recorded).await }).await?;
     assert_eq!(host(first.get(&x)?.unwrap()).await?, [10., 48., 132.]);
     drop(loss);
     drop(a);
     drop(b);
-    let second = first.get(&x)?.unwrap().backward_graph().await?;
+    let second = backward(first.get(&x)?.unwrap(), None, BackwardMode::Recorded).await?;
     assert_eq!(host(second.get(&x)?.unwrap()).await?, [16., 42., 80.]);
     assert_eq!(host(second.get(&seed)?.unwrap()).await?, [5., 16., 33.]);
-    let third = second.get(&x)?.unwrap().backward().await?;
+    let third = backward(second.get(&x)?.unwrap(), None, BackwardMode::Detached).await?;
     assert_eq!(host(third.get(&x)?.unwrap()).await?, [12., 18., 24.]);
     assert_eq!(host(third.get(&seed)?.unwrap()).await?, [8., 14., 20.]);
     assert_eq!(drops.get(), 0);
@@ -282,12 +287,21 @@ async fn repeated_output_positions_keep_distinct_ids_and_original_input_history(
     assert_ne!(a.id(), id);
     assert_ne!(b.id(), id);
     assert_eq!(
-        host(a.add(&b).await?.backward().await?.get(&leaf)?.unwrap()).await?,
+        host(
+            backward(&a.add(&b).await?, None, BackwardMode::Detached)
+                .await?
+                .get(&leaf)?
+                .unwrap()
+        )
+        .await?,
         [4., 8., 12.]
     );
     assert_eq!(calls.get(), 1);
     drop(a);
-    assert_eq!(host(b.backward().await?.get(&leaf)?.unwrap()).await?, [2., 4., 6.]);
+    assert_eq!(
+        host(backward(&b, None, BackwardMode::Detached).await?.get(&leaf)?.unwrap()).await?,
+        [2., 4., 6.]
+    );
     assert_eq!(calls.get(), 2);
     Ok(())
 }
@@ -360,16 +374,22 @@ async fn custom_binary_preserves_repeated_inputs_broadcasts_and_frozen_roles() -
     let x = Tensor::from_slice(&[1f64, 2., 3.], &[3])?.with_grad()?;
     let calls = Rc::new(Cell::new(0));
     let y = api::invoke(Multiply { calls: calls.clone() }, &[x.clone(), x.clone()]).await?;
-    assert_eq!(host(y.backward().await?.get(&x)?.unwrap()).await?, [2., 4., 6.]);
+    assert_eq!(
+        host(backward(&y, None, BackwardMode::Detached).await?.get(&x)?.unwrap()).await?,
+        [2., 4., 6.]
+    );
     assert_eq!(calls.get(), 1);
     let weight = Tensor::from_slice(&[4f64], &[])?;
     let y = api::invoke(Multiply { calls: calls.clone() }, &[x.clone(), weight.clone()]).await?;
-    let grads = y.backward().await?;
+    let grads = backward(&y, None, BackwardMode::Detached).await?;
     assert_eq!(host(grads.get(&x)?.unwrap()).await?, [4.; 3]);
     assert!(grads.get(&weight)?.is_none());
     let weight = weight.with_grad()?;
     let y = api::invoke(Multiply { calls }, &[x.clone(), weight.clone()]).await?;
-    assert_eq!(host(y.backward().await?.get(&weight)?.unwrap()).await?, [6.]);
+    assert_eq!(
+        host(backward(&y, None, BackwardMode::Detached).await?.get(&weight)?.unwrap()).await?,
+        [6.]
+    );
     Ok(())
 }
 
@@ -492,7 +512,7 @@ async fn saved_aliases_foreign_handles_and_failed_writes_obey_the_existing_store
     let outputs = api::invoke(op, std::array::from_ref(&x)).await?;
     let saved = handle.borrow().as_ref().unwrap().clone();
     drop(outputs);
-    let mut store = good.backward().await?;
+    let mut store = backward(&good, None, BackwardMode::Detached).await?;
     for fault in [Fault::Missing, Fault::Foreign(saved)] {
         let before = host(store.get(&x)?.unwrap()).await?;
         let bad = api::invoke(
@@ -503,7 +523,7 @@ async fn saved_aliases_foreign_handles_and_failed_writes_obey_the_existing_store
             std::array::from_ref(&x),
         )
         .await?;
-        assert!(bad.backward_into(None, &mut store).await.is_err());
+        assert!(store.accumulate(&bad, None).await.is_err());
         store.check_valid()?;
         assert_eq!(host(store.get(&x)?.unwrap()).await?, before);
     }
@@ -517,7 +537,7 @@ async fn saved_aliases_foreign_handles_and_failed_writes_obey_the_existing_store
         std::array::from_ref(&x),
     )
     .await?;
-    let err = bad.backward_into(None, &mut store).await.unwrap_err();
+    let err = store.accumulate(&bad, None).await.unwrap_err();
     assert_eq!(err.downcast_ref::<TensorError>(), Some(&TensorError::AliasedMutation));
     assert_eq!(calls.get(), 0);
     store.check_valid()?;
@@ -539,13 +559,13 @@ async fn saved_aliases_foreign_handles_and_failed_writes_obey_the_existing_store
         )
         .await?;
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            clumsy_runtime::block_on(bad.backward_into(None, &mut store))
+            clumsy_runtime::block_on(store.accumulate(&bad, None))
         }));
         assert!(failure.is_err() || failure.unwrap().is_err());
         assert!(store.get(&x).is_err());
-        assert!(good.backward_into(None, &mut store).await.is_err());
+        assert!(store.accumulate(&good, None).await.is_err());
         store.reset();
-        good.backward_into(None, &mut store).await?;
+        store.accumulate(&good, None).await?;
         assert_eq!(host(store.get(&x)?.unwrap()).await?, [4., 6.]);
     }
     Ok(())
@@ -650,7 +670,16 @@ async fn nondifferentiable_first_output_and_custom_container_order_are_checked()
     let output = api::invoke(Tagged { reverse: false }, std::array::from_ref(&x)).await?;
     assert!(!output.tag.requires_grad());
     assert!(output.square.requires_grad());
-    assert_eq!(host(output.square.backward().await?.get(&x)?.unwrap()).await?, [4., 6.]);
+    assert_eq!(
+        host(
+            backward(&output.square, None, BackwardMode::Detached)
+                .await?
+                .get(&x)?
+                .unwrap()
+        )
+        .await?,
+        [4., 6.]
+    );
     let error = api::invoke(Tagged { reverse: true }, std::array::from_ref(&x))
         .await
         .err()

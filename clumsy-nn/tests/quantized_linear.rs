@@ -20,6 +20,10 @@ use clumsy_nn::{
     VarStore,
     linear_b,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 #[cfg(feature = "ggml")]
 #[clumsy_compute_macros::test]
@@ -317,7 +321,9 @@ async fn tracked_linear(device: Device) {
         .await
         .unwrap();
         let x = Tensor::from_slice_on(&[0.5f32; 96], &[3, 32], &device).await.unwrap();
-        let gradients = layer.forward_single(&x).await.unwrap().backward().await.unwrap();
+        let gradients = backward(&layer.forward_single(&x).await.unwrap(), None, BackwardMode::Detached)
+            .await
+            .unwrap();
         let dw = gradients.get(&weight).unwrap().unwrap();
         assert_eq!(dw.dtype(), dtype);
         assert_eq!(dw.storage().num_bytes(), 64 * dtype.size_in_bytes());

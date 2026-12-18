@@ -2,6 +2,10 @@ use super::super::{
     History,
     conv,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
@@ -92,7 +96,12 @@ async fn cpu_delta_conv4() -> Result<()> {
     let weights = Tensor::from_slice(&[1f32; 12], &[3, 1, 4])?;
     let tracked = weights.with_grad()?;
     let (output, next) = conv(&input, &tracked, None, History::Last).await?;
-    assert!(output.backward().await?.get(&tracked)?.is_some());
+    assert!(
+        backward(&output, None, BackwardMode::Detached)
+            .await?
+            .get(&tracked)?
+            .is_some()
+    );
     assert!(conv(&input, &weights, Some(&input), History::Last).await.is_err());
     let strided = input.transpose(1, 2)?.contiguous().await?.transpose(1, 2)?;
     let rounded = weights.to_dtype(DType::BF16).await?;

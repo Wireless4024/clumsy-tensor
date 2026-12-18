@@ -11,6 +11,10 @@ use clumsy_compute::encoding::{
     ScaledF8E4M3FN,
     ScaledF8E5M2,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -297,7 +301,7 @@ async fn check_case(tensors: &SafeTensors<'_>, case: &Value, device: &Device) ->
             );
         }
     }
-    let gradients = output.backward_with(&g).await?;
+    let gradients = backward(&output, Some(&g), BackwardMode::Detached).await?;
     let mut maximum_gradient = 0f32;
     for (suffix, original, dims) in [("da", &a, &a_shape), ("dw", &w, &w_shape)] {
         let gradient = gradients
@@ -510,7 +514,7 @@ async fn check_block_case(tensors: &SafeTensors<'_>, case: &Value, device: &Devi
             );
         }
     }
-    let gradients = output.backward_with(&g).await?;
+    let gradients = backward(&output, Some(&g), BackwardMode::Detached).await?;
     let mut gradient_error = 0f32;
     for (suffix, original, dims) in [("da", &a, &a_shape), ("dw", &w, &w_shape)] {
         let got = gradients

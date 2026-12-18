@@ -24,7 +24,7 @@ and `ForwardContext::finish` remain synchronous. The typed path does not require
 ## Complete downstream example
 
 The following consumer defines an owned, non-Copy operation returning a square
-and an identity. Ordinary `backward_graph()` invokes its VJP once with both
+and an identity. `backward` with `BackwardMode::Recorded` invokes its VJP once with both
 cotangents; the returned gradient can be differentiated again.
 It imports only public APIs; no private graph/storage or built-in catalogue edit
 is required by an operation author.

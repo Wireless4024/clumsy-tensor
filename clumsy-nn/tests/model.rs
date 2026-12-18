@@ -2,6 +2,10 @@ use clumsy_compute::ops::UAdd;
 use clumsy_compute::ops::UPowi;
 use clumsy_nn::builtin;
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -163,14 +167,14 @@ async fn loaded_graph_backward_matches_direct_operations_and_reuses_gradient_ide
         .await?
         .add(&x)
         .await?;
-    let direct_grad = direct.backward().await?;
+    let direct_grad = backward(&direct, None, BackwardMode::Detached).await?;
     let mut gradients = GradStore::new();
     let mut address = None;
     for _ in 0..4 {
         gradients.reset();
         let y = model.forward_t(std::slice::from_ref(&x), true).await?.remove(0);
         assert_eq!(y.as_slice::<f32>()?, [44.25]);
-        y.backward_into(None, &mut gradients).await?;
+        gradients.accumulate(&y, None).await?;
         for (input, want) in [(&x, 40.), (&gain, 26.)] {
             assert_eq!(gradients.get(input).unwrap().unwrap().as_slice::<f32>()?, [want]);
             assert_eq!(
@@ -190,7 +194,7 @@ async fn loaded_graph_backward_matches_direct_operations_and_reuses_gradient_ide
     assert_eq!(model.store().get("gain")?.id(), id);
     let loaded = Model::from_safetensors(&bytes, Device::Cpu, LoadMode::Training, &registry).await?;
     let y = loaded.forward_t(std::slice::from_ref(&x), true).await?.remove(0);
-    let gradients = y.backward().await?;
+    let gradients = backward(&y, None, BackwardMode::Detached).await?;
     assert_eq!(
         gradients
             .get(&loaded.store().get("gain")?)
@@ -247,7 +251,7 @@ async fn two_parameter_names_accumulate_into_one_canonical_leaf() -> Result<()> 
     .await?;
     let x = Tensor::from_slice(&[2f32], &[])?;
     let y = loaded.forward(&[x]).await?.remove(0);
-    let gradients = y.backward().await?;
+    let gradients = backward(&y, None, BackwardMode::Detached).await?;
     let gain = loaded.store().get("gain")?;
     assert_eq!(y.as_slice::<f32>()?, [12.]);
     assert_eq!(gradients.len().unwrap(), 1);

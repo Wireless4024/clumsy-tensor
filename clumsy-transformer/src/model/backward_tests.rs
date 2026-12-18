@@ -8,6 +8,10 @@ use clumsy_nn::{
     StepSchedules,
     VarBuilder,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 async fn values(tensor: &Tensor) -> Result<Vec<f32>> {
     Ok(tensor
@@ -65,7 +69,9 @@ async fn training_step(directory: &Path, expected_type: &str, mut reference: Opt
         }
     }
     drop(logits);
-    let gradients = loss.backward().await.context("model backward")?;
+    let gradients = backward(&loss, None, BackwardMode::Detached)
+        .await
+        .context("model backward")?;
     drop(loss);
     let mut changed_parameter = None;
     let mut mismatches = Vec::new();

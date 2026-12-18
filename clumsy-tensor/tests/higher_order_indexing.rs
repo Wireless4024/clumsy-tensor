@@ -1,5 +1,9 @@
 //! Fixed-index graph maps, including partial gather domains and last-writer scatter.
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad_graph,
     hvp_graph,
@@ -43,7 +47,7 @@ async fn graph_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
             ("scatter", x.scatter(&updates, &source, 1).await?),
             ("scatter_add", x.scatter_add(&updates, &source, 1).await?),
         ] {
-            if let Err(error) = y.backward_graph().await {
+            if let Err(error) = backward(&y, None, BackwardMode::Recorded).await {
                 missing.push(format!("{dtype:?} {name}: {error:#}"));
             }
         }
@@ -192,7 +196,7 @@ async fn seed_history(device: &Device, dtypes: &[DType]) -> Result<()> {
                 let first =
                     clumsy_tensor::no_grad(async { vjp_graph(&[(&y, &seed)], &refs, ConstantOutputs::Reject).await })
                         .await?;
-                let terminal = y.backward_with(&seed).await?;
+                let terminal = backward(&y, Some(&seed), BackwardMode::Detached).await?;
                 for (g, input) in first.iter().zip(&inputs) {
                     assert!(g.requires_grad());
                     parity(g, terminal.get(input)?.unwrap()).await?;
@@ -388,7 +392,11 @@ async fn joint_hessians(device: &Device, dtypes: &[DType]) -> Result<()> {
             } else {
                 same.scatter(&ids, &same, 0).await?
             };
-            let g = y.backward_graph().await?.get(&same)?.unwrap().clone();
+            let g = backward(&y, None, BackwardMode::Recorded)
+                .await?
+                .get(&same)?
+                .unwrap()
+                .clone();
             close(&values(&g).await?, &if add { [2., 2., 2.] } else { [0., 2., 1.] }, 0.);
             println!("FIXED_INDEX_JOINT {dtype:?} add={add}: factors {factors:?}, cross {left}");
         }
@@ -436,7 +444,11 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
         let seed = strided(dtype, &[1., 2., 3., 4., 5., f64::NAN, 7., 8.], &[1, 4, 2], device)
             .await?
             .with_grad()?;
-        let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+        let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+            .await?
+            .get(&x)?
+            .unwrap()
+            .clone();
         let mut expected = [0.; 24];
         for (i, slot) in offsets.into_iter().enumerate() {
             if let Some(p) = slot {
@@ -444,7 +456,14 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
             }
         }
         exact(&values(&g).await?, &expected);
-        parity(&g, y.backward_with(&seed).await?.get(&x)?.unwrap()).await?;
+        parity(
+            &g,
+            backward(&y, Some(&seed), BackwardMode::Detached)
+                .await?
+                .get(&x)?
+                .unwrap(),
+        )
+        .await?;
         let v = strided(dtype, &data, &[2, 3, 4], device).await?.with_grad()?;
         let next = vjp_graph(&[(&g, &v)], &[&seed], ConstantOutputs::Allow)
             .await?
@@ -462,7 +481,11 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
             let ip = ids.permute(&order)?;
             let sp = seed.permute(&order)?;
             let yp = xp.gather(&ip, axis).await?;
-            let graph = yp.backward_graph_with(&sp).await?.get(&x)?.unwrap().clone();
+            let graph = backward(&yp, Some(&sp), BackwardMode::Recorded)
+                .await?
+                .get(&x)?
+                .unwrap()
+                .clone();
             exact(&values(&graph).await?, &expected);
         }
         let scalar = make(dtype, &[2.], &[1, 1], device).await?.with_grad()?;
@@ -473,7 +496,11 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
             .broadcast_as(&[1, 4])?;
         let y = x.gather(&ids, 1).await?;
         let seed = seed_scalar.broadcast_as(&[1, 4])?;
-        let g = y.backward_graph_with(&seed).await?.get(&scalar)?.unwrap().clone();
+        let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+            .await?
+            .get(&scalar)?
+            .unwrap()
+            .clone();
         close(&values(&g).await?, &[2.], 0.);
         close(
             &values(
@@ -508,8 +535,8 @@ async fn layouts(device: &Device, dtypes: &[DType]) -> Result<()> {
                     b.scatter(&i, &s, axis).await?
                 };
                 let seed = creation::ones_like(&y).await?.with_grad()?;
-                let graph = y.backward_graph_with(&seed).await?;
-                let terminal = y.backward_with(&seed).await?;
+                let graph = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
+                let terminal = backward(&y, Some(&seed), BackwardMode::Detached).await?;
                 for input in [&source, &base] {
                     parity(graph.get(input)?.unwrap(), terminal.get(input)?.unwrap()).await?;
                 }
@@ -564,8 +591,8 @@ async fn index_contracts(device: &Device, dtypes: &[DType]) -> Result<()> {
                 if !add {
                     exact(&values(&y).await?, &[20., 2., 30., 80., 60., 6.]);
                 }
-                let g = y.backward_graph_with(&seed).await?;
-                let terminal = y.backward_with(&seed).await?;
+                let g = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
+                let terminal = backward(&y, Some(&seed), BackwardMode::Detached).await?;
                 for input in [&source, &base] {
                     parity(g.get(input)?.unwrap(), terminal.get(input)?.unwrap()).await?;
                 }
@@ -639,15 +666,30 @@ async fn index_contracts(device: &Device, dtypes: &[DType]) -> Result<()> {
                 .await?
                 .with_grad()?;
             let y = x.gather(&ids, 1).await?;
-            let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+            let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+                .await?
+                .get(&x)?
+                .unwrap()
+                .clone();
             exact(&values(&g).await?, &[3., 0.]);
-            parity(&g, y.backward_with(&seed).await?.get(&x)?.unwrap()).await?;
+            parity(
+                &g,
+                backward(&y, Some(&seed), BackwardMode::Detached)
+                    .await?
+                    .get(&x)?
+                    .unwrap(),
+            )
+            .await?;
             let mask = index_values(idtype, &[max, max], &[1, 2], device).await?;
             let y = x.gather(&mask, 1).await?;
             let seed = make(dtype, &[f64::NAN, f64::INFINITY], &[1, 2], device)
                 .await?
                 .with_grad()?;
-            let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+            let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+                .await?
+                .get(&x)?
+                .unwrap()
+                .clone();
             exact(&values(&g).await?, &[0., 0.]);
             let v = make(dtype, &[f64::INFINITY, f64::NAN], &[2, 1], device).await?;
             exact(
@@ -678,8 +720,8 @@ async fn saved_indices(device: &Device, dtypes: &[DType]) -> Result<()> {
                     _ => x.scatter_add(&ids, &source, 1).await?,
                 };
                 ids.fill(99u32).await?;
-                invalid(y.backward_graph().await.unwrap_err());
-                invalid(y.backward().await.unwrap_err());
+                invalid(backward(&y, None, BackwardMode::Recorded).await.unwrap_err());
+                invalid(backward(&y, None, BackwardMode::Detached).await.unwrap_err());
                 let mut ids = TensorMut::from_slice_on(&[2u32, 0, 2], &[1, 3], device).await?;
                 let y = match kind {
                     0 => x.gather(&ids, 1).await?,
@@ -687,7 +729,11 @@ async fn saved_indices(device: &Device, dtypes: &[DType]) -> Result<()> {
                     _ => x.scatter_add(&ids, &source, 1).await?,
                 };
                 let seed = creation::ones_like(&x).await?.with_grad()?;
-                let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+                let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+                    .await?
+                    .get(&x)?
+                    .unwrap()
+                    .clone();
                 // Additive base-only derivatives are the seed identity and need no later
                 // index reads; every retained indexing map must revalidate its aliases.
                 if kind != 2 || !base_only {
@@ -722,7 +768,11 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
                 x.scatter_add(&ids, &x, 1).await?,
             ] {
                 let seed = creation::ones_like(&y).await?.with_grad()?;
-                let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+                let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+                    .await?
+                    .get(&x)?
+                    .unwrap()
+                    .clone();
                 metadata(&g, &x);
                 let second = vjp_graph(
                     &[(&g, &creation::ones_like(&x).await?)],
@@ -743,7 +793,7 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
             empty.scatter_add(&ids, &source, 1).await?,
         ] {
             let seed = creation::ones_like(&y).await?.with_grad()?;
-            let g = y.backward_graph_with(&seed).await?;
+            let g = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
             exact(&values(g.get(&source)?.unwrap()).await?, &[0.; 4]);
             assert_eq!(g.get(&empty)?.unwrap().numel(), 0);
             let second = vjp_graph(&[(g.get(&source)?.unwrap(), &source)], &[&seed], ConstantOutputs::Allow).await?;
@@ -752,7 +802,11 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         let y = empty.gather(&ids, 1).await?;
         exact(&values(&y).await?, &[0.; 4]);
         let seed = source.detach().with_grad()?;
-        let g = y.backward_graph_with(&seed).await?.get(&empty)?.unwrap().clone();
+        let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+            .await?
+            .get(&empty)?
+            .unwrap()
+            .clone();
         exact(
             &values(
                 &vjp(
@@ -774,7 +828,7 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
             base.scatter_add(&empty_ids, &empty, 1).await?,
         ] {
             let seed = creation::ones_like(&base).await?.with_grad()?;
-            let g = y.backward_graph_with(&seed).await?;
+            let g = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
             parity(g.get(&base)?.unwrap(), &seed).await?;
             parity(
                 &vjp(&[(g.get(&base)?.unwrap(), &base)], &[&seed], ConstantOutputs::Allow).await?[0],
@@ -786,8 +840,8 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         for kind in 0..3 {
             let (_, y, _) = fixture(kind, dtype, device).await?;
             let seed = y.detach().with_grad_dtype(other)?;
-            y.backward_with(&seed).await?;
-            let error = clumsy_tensor::no_grad(async { y.backward_graph_with(&seed).await })
+            backward(&y, Some(&seed), BackwardMode::Detached).await?;
+            let error = clumsy_tensor::no_grad(async { backward(&y, Some(&seed), BackwardMode::Recorded).await })
                 .await
                 .unwrap_err();
             assert!(
@@ -804,7 +858,7 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
                 _ => empty.scatter_add(&empty_ids, &empty, 1).await?,
             };
             assert!(
-                clumsy_tensor::no_grad(async { y.backward_graph_with(&x).await })
+                clumsy_tensor::no_grad(async { backward(&y, Some(&x), BackwardMode::Recorded).await })
                     .await
                     .is_err()
             );
@@ -820,8 +874,8 @@ async fn empty_and_admission(device: &Device, dtypes: &[DType]) -> Result<()> {
             ] {
                 if supported {
                     let y = result?;
-                    y.backward().await?;
-                    assert!(y.backward_graph().await.is_err());
+                    backward(&y, None, BackwardMode::Detached).await?;
+                    assert!(backward(&y, None, BackwardMode::Recorded).await.is_err());
                 } else {
                     assert!(result.is_err());
                 }

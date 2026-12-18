@@ -76,7 +76,7 @@ async fn train(model: &Model, adam: &mut AdamW, input: &Tensor, target: &Tensor,
     for _ in 0..steps {
         gradients.reset();
         let objective = loss(model, input, target).await?;
-        objective.backward_into(None, &mut gradients).await?;
+        gradients.accumulate(&objective, None).await?;
         drop(objective);
         adam.step(&gradients).await?;
     }

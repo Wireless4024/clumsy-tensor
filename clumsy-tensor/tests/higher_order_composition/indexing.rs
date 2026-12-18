@@ -1,4 +1,5 @@
 //! Public native indexing, validation and cross-family integration.
+use clumsy_tensor::autograd::{backward, BackwardMode};
 use super::*;
 use clumsy_tensor::operation::{
     creation,
@@ -60,13 +61,13 @@ pub(super) async fn forward_terminal(device: &Device, dtype: DType) -> Result<()
             close(&values(&y).await?, &want, 0.);
             assert!(!y.shares_storage(&x));
             close(
-                &values(y.backward_with(&read_seed).await?.get(&x)?.unwrap()).await?,
+                &values(backward(&y, Some(&read_seed), BackwardMode::Detached).await?.get(&x)?.unwrap()).await?,
                 &gradient,
                 0.,
             );
             parity(
-                y.backward_graph_with(&read_seed).await?.get(&x)?.unwrap(),
-                y.backward_with(&read_seed).await?.get(&x)?.unwrap(),
+                backward(&y, Some(&read_seed), BackwardMode::Recorded).await?.get(&x)?.unwrap(),
+                backward(&y, Some(&read_seed), BackwardMode::Detached).await?.get(&x)?.unwrap(),
             )
             .await?;
         }
@@ -94,10 +95,10 @@ pub(super) async fn forward_terminal(device: &Device, dtype: DType) -> Result<()
             close(&values(&y).await?, &want, 0.);
             assert!(!y.shares_storage(&x));
             metadata(&y, &x);
-            let gradients = y.backward_with(&seed).await?;
+            let gradients = backward(&y, Some(&seed), BackwardMode::Detached).await?;
             close(&values(gradients.get(&source)?.unwrap()).await?, &ds, 0.);
             close(&values(gradients.get(&x)?.unwrap()).await?, &db, 0.);
-            let g = y.backward_graph_with(&seed).await?;
+            let g = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
             parity(g.get(&source)?.unwrap(), gradients.get(&source)?.unwrap()).await?;
             parity(g.get(&x)?.unwrap(), gradients.get(&x)?.unwrap()).await?;
         }
@@ -176,7 +177,7 @@ pub(super) async fn layouts_validation(device: &Device, dtype: DType) -> Result<
         let y = x.index_add(&ids, &source, axis).await?;
         close(&values(&y).await?, &wanted, 0.);
         let seed = strided(dtype, &logical, &shape, device).await?;
-        let gradients = y.backward_with(&seed).await?;
+        let gradients = backward(&y, Some(&seed), BackwardMode::Detached).await?;
         close(
             &values(gradients.get(&source)?.unwrap()).await?,
             &map.iter().map(|p| p.map_or(0., |i| logical[i])).collect::<Vec<_>>(),
@@ -190,7 +191,7 @@ pub(super) async fn layouts_validation(device: &Device, dtype: DType) -> Result<
     let ids = Tensor::from_slice_on(&[1u32, 0, 1, u32::MAX], &[2, 2], device).await?;
     let y = x.gather(&ids, 1).await?;
     let seed = make(dtype, &[f64::INFINITY, 1., 2., f64::NAN], &[2, 2], device).await?;
-    let g = values(y.backward_with(&seed).await?.get(&x)?.unwrap()).await?;
+    let g = values(backward(&y, Some(&seed), BackwardMode::Detached).await?.get(&x)?.unwrap()).await?;
     assert_eq!(g[0], 1.);
     assert_eq!(g[1], f64::INFINITY);
     assert_eq!(g[3], 2.);
@@ -222,7 +223,7 @@ pub(super) async fn layouts_validation(device: &Device, dtype: DType) -> Result<
         empty.scatter(&matrix, &source, 1).await?,
     ] {
         assert_eq!(y.numel(), 0);
-        let g = y.backward().await?;
+        let g = backward(&y, None, BackwardMode::Detached).await?;
         assert_eq!(g.get(&empty)?.unwrap().numel(), 0);
         for v in values(g.get(&source)?.unwrap()).await? {
             assert_eq!(v.to_bits(), 0);
@@ -308,9 +309,9 @@ pub(super) async fn admission(device: &Device, dtype: DType) -> Result<()> {
             )
             .await?
             .with_grad_dtype(other)?;
-            y.backward_with(&seed).await?;
+            backward(&y, Some(&seed), BackwardMode::Detached).await?;
             unsupported_seed(
-                clumsy_tensor::no_grad(async { y.backward_graph_with(&seed).await })
+                clumsy_tensor::no_grad(async { backward(&y, Some(&seed), BackwardMode::Recorded).await })
                     .await
                     .unwrap_err(),
             );
@@ -319,7 +320,7 @@ pub(super) async fn admission(device: &Device, dtype: DType) -> Result<()> {
             let seed = make(dtype, &[], &y.layout().dims().collect::<Vec<_>>(), device)
                 .await?
                 .with_grad_dtype(other)?;
-            unsupported_seed(y.backward_graph_with(&seed).await.unwrap_err());
+            unsupported_seed(backward(&y, Some(&seed), BackwardMode::Recorded).await.unwrap_err());
         }
     }
     Ok(())
@@ -371,7 +372,7 @@ pub(super) async fn training_loss(device: &Device, dtype: DType) -> Result<()> {
     close(&values(&loss).await?, &[3. * 2f64.ln()], tol);
     close(&values(&g).await?, &expected_g, tol);
     close(
-        &values(loss.backward().await?.get(&x)?.unwrap()).await?,
+        &values(backward(&loss, None, BackwardMode::Detached).await?.get(&x)?.unwrap()).await?,
         &expected_g,
         tol,
     );

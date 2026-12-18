@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     DType,
@@ -188,23 +192,30 @@ async fn contract(device: &Device) -> Result<()> {
             let g = strided(&seed, &shape, device, dtype).await?;
             let y = op.run(&x).await?;
             close(
-                &values(y.backward_graph_with(&g).await?.get(&x).unwrap().unwrap()).await?,
+                &values(
+                    backward(&y, Some(&g), BackwardMode::Recorded)
+                        .await?
+                        .get(&x)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .await?,
                 &expected,
                 if dtype == DType::F64 { 2e-8 } else { 2e-5 },
             );
             let mut store = GradStore::new();
-            y.backward_into(Some(&g), &mut store).await?;
+            store.accumulate(&y, Some(&g)).await?;
             let tol = if dtype == DType::F64 { 2e-8 } else { 2e-5 };
             close(&values(store.get(&x).unwrap().unwrap()).await?, &expected, tol);
             let held = store.get(&x).unwrap().unwrap().clone();
-            y.backward_into(Some(&g), &mut store).await?;
+            store.accumulate(&y, Some(&g)).await?;
             close(
                 &values(&held).await?,
                 &expected.iter().map(|x| x * 2.).collect::<Vec<_>>(),
                 tol * 2.,
             );
             store.reset();
-            y.backward_into(Some(&g), &mut store).await?;
+            store.accumulate(&y, Some(&g)).await?;
             assert!(held.shares_storage(store.get(&x).unwrap().unwrap()));
             close(&values(&held).await?, &expected, tol);
         }
@@ -227,7 +238,14 @@ async fn contract(device: &Device) -> Result<()> {
         .await?;
         let g = Tensor::from_slice_on(&[7f64], &[1, 1, 1, 1], device).await?;
         assert_eq!(
-            values(y.backward_with(&g).await?.get(&x).unwrap().unwrap()).await?,
+            values(
+                backward(&y, Some(&g), BackwardMode::Detached)
+                    .await?
+                    .get(&x)
+                    .unwrap()
+                    .unwrap()
+            )
+            .await?,
             want
         );
     }
@@ -238,13 +256,15 @@ async fn contract(device: &Device) -> Result<()> {
             .with_grad()?;
         let g = Tensor::from_slice_on(&[f32::NAN, 7.], &[1, 1, 1, 2], device).await?;
         let dx = values(
-            spatial::upsample_bilinear2d(&x, [1, 2], align)
-                .await?
-                .backward_with(&g)
-                .await?
-                .get(&x)
-                .unwrap()
-                .unwrap(),
+            backward(
+                &spatial::upsample_bilinear2d(&x, [1, 2], align).await?,
+                Some(&g),
+                BackwardMode::Detached,
+            )
+            .await?
+            .get(&x)
+            .unwrap()
+            .unwrap(),
         )
         .await?;
         assert!(dx[0].is_nan());
@@ -254,13 +274,15 @@ async fn contract(device: &Device) -> Result<()> {
             .with_grad()?;
         assert_eq!(
             values(
-                spatial::upsample_bilinear2d(&x, [2, 3], align)
-                    .await?
-                    .backward()
-                    .await?
-                    .get(&x)
-                    .unwrap()
-                    .unwrap()
+                backward(
+                    &spatial::upsample_bilinear2d(&x, [2, 3], align).await?,
+                    None,
+                    BackwardMode::Detached
+                )
+                .await?
+                .get(&x)
+                .unwrap()
+                .unwrap()
             )
             .await?,
             [6.]
@@ -278,7 +300,17 @@ async fn contract(device: &Device) -> Result<()> {
         },
     )
     .await?;
-    assert_eq!(values(y.backward().await?.get(&x).unwrap().unwrap()).await?, [6.]);
+    assert_eq!(
+        values(
+            backward(&y, None, BackwardMode::Detached)
+                .await?
+                .get(&x)
+                .unwrap()
+                .unwrap()
+        )
+        .await?,
+        [6.]
+    );
     let x = Tensor::from_slice_on(&[1f64; 4], &[1, 1, 2, 2], device)
         .await?
         .with_grad()?;
@@ -294,7 +326,17 @@ async fn contract(device: &Device) -> Result<()> {
         spatial::upsample_nearest2d(&x, [0, 3]).await?,
         spatial::upsample_bilinear2d(&x, [3, 0], false).await?,
     ] {
-        assert_eq!(values(y.backward().await?.get(&x).unwrap().unwrap()).await?, [0.; 4]);
+        assert_eq!(
+            values(
+                backward(&y, None, BackwardMode::Detached)
+                    .await?
+                    .get(&x)
+                    .unwrap()
+                    .unwrap()
+            )
+            .await?,
+            [0.; 4]
+        );
     }
     audit_graph(device).await?;
     device.synchronize().await
@@ -331,7 +373,7 @@ async fn audit_graph(device: &Device) -> Result<()> {
     let y = spatial::fold2d(&columns, [2, 3], patches).await?;
     let seed = Tensor::from_slice_on(&[1f32; 6], &[1, 1, 2, 3], device).await?;
     clumsy_spatial_backward_phase(1);
-    let gradients = y.backward_with(&seed).await?;
+    let gradients = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     clumsy_spatial_backward_phase(2);
     assert_eq!(
         values(gradients.get(&x).unwrap().unwrap()).await?,
@@ -394,7 +436,15 @@ async fn empty_spatial_gradients_need_no_images() -> Result<()> {
             spatial::upsample_bilinear2d(&x, [4, 5], false).await?,
             spatial::fold2d(&spatial::unfold2d(&x, config).await?, [3, 4], config).await?,
         ] {
-            assert_eq!(y.backward().await?.get(&x).unwrap().unwrap().numel(), 0);
+            assert_eq!(
+                backward(&y, None, BackwardMode::Detached)
+                    .await?
+                    .get(&x)
+                    .unwrap()
+                    .unwrap()
+                    .numel(),
+                0
+            );
         }
     }
     Ok(())

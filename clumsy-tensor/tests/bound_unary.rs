@@ -7,6 +7,10 @@ use clumsy_compute::ops::{
     UPowi,
     USub,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DynLayout,
     Tensor,
@@ -130,7 +134,7 @@ mod gradients {
             [12., 1.5, -27.],
         ];
         for (y, expected) in ys.iter().zip(expects) {
-            let grads = y.backward_with(&seed).await.unwrap();
+            let grads = backward(y, Some(&seed), BackwardMode::Detached).await.unwrap();
             assert_eq!(grads.len().unwrap(), 1);
             let dx = grads.get(&x).unwrap().unwrap();
             close(&dx.as_slice::<f64>().unwrap(), &expected);
@@ -139,7 +143,9 @@ mod gradients {
             assert!(dx.layout().is_contiguous());
         }
         let x = Tensor::from_slice(&[2.0f32], &[]).unwrap().with_grad().unwrap();
-        let grads = x.apply(UPowf(3.0f32)).await.unwrap().backward().await.unwrap();
+        let grads = backward(&x.apply(UPowf(3.0f32)).await.unwrap(), None, BackwardMode::Detached)
+            .await
+            .unwrap();
         assert_eq!(grads.get(&x).unwrap().unwrap().as_slice::<f32>().unwrap(), [12.]);
     }
 
@@ -184,7 +190,7 @@ mod gradients {
             .await
             .unwrap();
         assert_eq!(dropped.get(), 0);
-        let grads = y.backward().await.unwrap();
+        let grads = backward(&y, None, BackwardMode::Detached).await.unwrap();
         close(&grads.get(&x).unwrap().unwrap().as_slice::<f64>().unwrap(), &[28., 42.]);
         assert!(observed.get());
         drop(y);
@@ -208,7 +214,7 @@ mod gradients {
             .await
             .unwrap();
         let mut grads = GradStore::new();
-        y.backward_into(None, &mut grads).await.unwrap();
+        grads.accumulate(&y, None).await.unwrap();
         let expected = [8., 17., 32., 53., 80., 113.];
         close(
             &grads.get(&base).unwrap().unwrap().as_slice::<f64>().unwrap(),
@@ -216,7 +222,7 @@ mod gradients {
         );
         let ptr = grads.get(&base).unwrap().unwrap().as_slice::<f64>().unwrap().as_ptr();
         grads.reset();
-        y.backward_into(None, &mut grads).await.unwrap();
+        grads.accumulate(&y, None).await.unwrap();
         assert_eq!(
             ptr,
             grads.get(&base).unwrap().unwrap().as_slice::<f64>().unwrap().as_ptr()
@@ -225,7 +231,7 @@ mod gradients {
             &grads.get(&base).unwrap().unwrap().as_slice::<f64>().unwrap(),
             &expected,
         );
-        y.backward_into(None, &mut grads).await.unwrap();
+        grads.accumulate(&y, None).await.unwrap();
         close(
             &grads.get(&base).unwrap().unwrap().as_slice::<f64>().unwrap(),
             &expected.map(|v| 2. * v),
@@ -233,7 +239,7 @@ mod gradients {
         let scalar = Tensor::from_slice(&[2.0f64], &[]).unwrap().with_grad().unwrap();
         let y = scalar.broadcast_as(&[2, 3]).unwrap().apply(UPowi(3)).await.unwrap();
         close(
-            &y.backward()
+            &backward(&y, None, BackwardMode::Detached)
                 .await
                 .unwrap()
                 .get(&scalar)
@@ -245,11 +251,7 @@ mod gradients {
         );
         let empty = Tensor::from_slice::<f64>(&[], &[0, 3]).unwrap().with_grad().unwrap();
         assert!(
-            empty
-                .apply(UPowi(3))
-                .await
-                .unwrap()
-                .backward()
+            backward(&empty.apply(UPowi(3)).await.unwrap(), None, BackwardMode::Detached)
                 .await
                 .unwrap()
                 .get(&empty)
@@ -271,7 +273,9 @@ mod gradients {
             .unwrap()
             .permute(&[1, 0])
             .unwrap();
-        let grads = x.apply(UPowi(2)).await.unwrap().backward_with(&seed).await.unwrap();
+        let grads = backward(&x.apply(UPowi(2)).await.unwrap(), Some(&seed), BackwardMode::Detached)
+            .await
+            .unwrap();
         close(
             &grads.get(&x).unwrap().unwrap().as_slice::<f64>().unwrap(),
             &[2., 18., 50., 52., 120., 204.],
@@ -312,13 +316,13 @@ mod gradients {
             }
         }
         let y = x.apply(TerminalCube).await.unwrap();
-        let err = y.backward_graph().await.unwrap_err();
+        let err = backward(&y, None, BackwardMode::Recorded).await.unwrap_err();
         assert!(matches!(
             err.downcast_ref::<TensorError>(),
             Some(TensorError::HigherOrderNotSupported { .. })
         ));
         assert_eq!(
-            y.backward()
+            backward(&y, None, BackwardMode::Detached)
                 .await
                 .unwrap()
                 .get(&x)
@@ -329,12 +333,11 @@ mod gradients {
             [12.]
         );
         // Previously supported graph-building binary backward is untouched.
-        let old = x.mul(&x).await.unwrap().backward_graph().await.unwrap();
+        let old = backward(&x.mul(&x).await.unwrap(), None, BackwardMode::Recorded)
+            .await
+            .unwrap();
         assert_eq!(
-            old.get(&x)
-                .unwrap()
-                .unwrap()
-                .backward()
+            backward(old.get(&x).unwrap().unwrap(), None, BackwardMode::Detached)
                 .await
                 .unwrap()
                 .get(&x)
@@ -369,7 +372,7 @@ mod gradients {
         let x = mutable.borrow().to_tensor().with_grad().unwrap();
         let y = x.apply(Check(mutable)).await.unwrap();
         assert_eq!(
-            y.backward()
+            backward(&y, None, BackwardMode::Detached)
                 .await
                 .unwrap()
                 .get(&x)

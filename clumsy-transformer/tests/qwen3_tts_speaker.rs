@@ -14,6 +14,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_transformer::qwen::qwen3_tts::{
     ModelIdentity,
@@ -449,7 +453,7 @@ async fn fixed_clip_output_adapter_reload() -> Result<()> {
             .await?
             .mean(.., false)
             .await?;
-        let grads = loss.backward().await?;
+        let grads = backward(&loss, None, BackwardMode::Detached).await?;
         let mut optimizer = AdamW::new(
             params.clone(),
             AdamWConfig {
@@ -504,17 +508,20 @@ async fn fixed_clip_output_q8_0_reload() -> Result<()> {
     assert_eq!(master.dtype(), DType::BF16);
     assert!(master.quantization().is_none());
     let before = model.encode(&wave, SAMPLE_RATE).await?;
-    let grads = before
-        .to_dtype(DType::F32)
-        .await?
-        .sub(&target)
-        .await?
-        .sqr()
-        .await?
-        .mean(.., false)
-        .await?
-        .backward()
-        .await?;
+    let grads = backward(
+        &before
+            .to_dtype(DType::F32)
+            .await?
+            .sub(&target)
+            .await?
+            .sqr()
+            .await?
+            .mean(.., false)
+            .await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     let mut optimizer = AdamW::new(
         params,
         AdamWConfig {
@@ -657,7 +664,7 @@ async fn fixed_clip_backward(dtype: DType) -> Result<()> {
         "embedding: {forward}; MSE {scalar}, donor {}",
         values(&answers.load_tensor("loss", &Device::Cpu).await?).await?[0]
     );
-    let grads = loss.backward().await?;
+    let grads = backward(&loss, None, BackwardMode::Detached).await?;
     let params = model.parameters()?;
     ensure!(
         params.len() + 5 == answers.tensors().len(),

@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -68,7 +72,7 @@ fn shared_activation_gradient_keeps_recorded_batch_grouping() -> Result<()> {
 
         // The numerical first-order route also covers a rank-two shared W.
         let expected = seed.matmul(&w.detach(), None).await?.to_device(&Device::Cpu).await?;
-        let first = output.backward_with(&seed).await?;
+        let first = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         let dx = first
             .get(&x)?
             .expect("activation gradient")
@@ -79,7 +83,7 @@ fn shared_activation_gradient_keeps_recorded_batch_grouping() -> Result<()> {
         }
         drop(first);
 
-        let first = output.backward_graph_with(&seed).await?;
+        let first = backward(&output, Some(&seed), BackwardMode::Recorded).await?;
         let dx = first.get(&x)?.expect("recorded activation gradient");
         assert!(dx.requires_grad());
         let mut h = vec![0f32; 3 * m * k];
@@ -87,7 +91,7 @@ fn shared_activation_gradient_keeps_recorded_batch_grouping() -> Result<()> {
         h[m * k] = 1.;
         h[(m + 1) * k] = 1.;
         let h = Tensor::from_slice_on(&h, &[3, 1, m, k], &device).await?;
-        let second = dx.backward_with(&h).await?;
+        let second = backward(dx, Some(&h), BackwardMode::Detached).await?;
         assert!(second.get(&x)?.is_none());
         let dw = second.get(&w)?.expect("mixed weight derivative");
         assert_eq!(dw.shape(), w.shape());
@@ -157,7 +161,7 @@ async fn check(
     let out_batches = [xb[0].max(wb[0]), xb[1].max(wb[1])];
     let seed = operand(device, out_batches, m, n, gap, seed_value).await?;
     let output = x.matmul(&w.transpose(-2, -1)?, None).await?;
-    let gradients = output.backward_with(&seed).await?;
+    let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
     for (leaf, input, input_batches, rows, cols) in [(0, &x, xb, m, k), (1, &w, wb, n, k)] {
         let gradient = gradients.get(input)?;
         if !needed[leaf] {
@@ -262,7 +266,7 @@ async fn weight_gradient_graph(device: &Device, [m, k, n]: [usize; 3]) -> Result
         .with_grad_dtype(DType::F32)?;
     let seed = operand(device, [1, 1], m, n, 0, seed_value).await?.reshape(&[m, n])?;
     let output = x.matmul(&w.transpose(-2, -1)?, None).await?;
-    let first = output.backward_graph_with(&seed).await?;
+    let first = backward(&output, Some(&seed), BackwardMode::Recorded).await?;
     let dw = first.get(&w)?.expect("recorded weight gradient");
     assert!(dw.requires_grad());
     assert_eq!(dw.shape(), w.shape());
@@ -275,7 +279,7 @@ async fn weight_gradient_graph(device: &Device, [m, k, n]: [usize; 3]) -> Result
     h[0] = 1.;
     h[n * k - 1] = 2.;
     let h = Tensor::from_slice_on(&h, &[n, k], device).await?;
-    let second = dw.backward_with(&h).await?;
+    let second = backward(dw, Some(&h), BackwardMode::Detached).await?;
     assert!(second.get(&w)?.is_none());
     let dx = second.get(&x)?.expect("mixed derivative through saved activation");
     assert_eq!(dx.shape(), x.shape());
@@ -391,7 +395,7 @@ async fn check_narrow(
         x.matmul(&w.transpose(-2, -1)?, None).await?
     };
     assert_eq!(output.gradient_spec().expect("tracked output").dtype(), seed_dtype);
-    let gradients = output.backward_with(&seed).await?;
+    let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
     for (leaf, input, input_batches, rows, cols) in [(0, &x, xb, m, k), (1, &w, wb, n, k)] {
         let actual = gradients.get(input)?;
         let Some(dtype) = retained[leaf] else {
@@ -606,7 +610,7 @@ fn narrow_normal_weights_preserve_full_f32_cotangents() -> Result<()> {
                     .matmul(&w.to_dtype(DType::F32).await?.transpose(-2, -1)?, None)
                     .await?;
                 let output = x.matmul(&w, None).await?;
-                let gradients = output.backward_with(&seed).await?;
+                let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
                 let actual = gradients.get(&x)?.expect("requested activation gradient");
                 assert_eq!(actual.dtype(), DType::F32);
                 assert_eq!(actual.shape(), x.shape());

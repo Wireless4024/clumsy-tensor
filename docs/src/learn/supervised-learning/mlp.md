@@ -212,7 +212,7 @@ let mut gradients = GradStore::new();
 for _ in 0..300 {
     gradients.reset();
     let loss = objective(&model, &input, &target).await?;
-    loss.backward_into(None, &mut gradients).await?;
+    gradients.accumulate(&loss, None).await?;
     drop(loss);
     optimizer.step(&gradients).await?;
 }

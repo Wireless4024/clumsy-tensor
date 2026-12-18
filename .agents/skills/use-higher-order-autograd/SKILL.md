@@ -20,6 +20,7 @@ Import public transforms from `clumsy_tensor::autograd`.
 
 | Needed quantity | API and result layout |
 | --- | --- |
+| All reachable leaf gradients | `backward(&output, seed, BackwardMode::Recorded)` retains history; `BackwardMode::Detached` returns numerical gradients. Query the `GradStore` by leaf identity |
 | Scalar-loss gradient | `grad` / `grad_graph`, indexed by input |
 | Directional response `Jv` | `jvp` / `jvp_graph`, indexed by output |
 | Seeded response `Jᵀu` | `vjp` / `vjp_graph`, taking `(output, seed)` pairs; indexed by input |

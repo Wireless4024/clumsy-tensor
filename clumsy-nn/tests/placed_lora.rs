@@ -1,5 +1,9 @@
 //! Factor ownership and residual arithmetic through the resident placement APIs.
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 const SCOPE: &str = "encoder.readout";
 const FACTOR_BYTES: u64 = (32 + 2) * 4;
@@ -78,7 +82,7 @@ async fn exercise(base: &Tensor) -> Result<()> {
     );
     let input = Tensor::from_slice(&[1f32; 32], &[1, 32])?;
     let initial = layer.forward_single_t(&input, true).await?;
-    let gradients = initial.sum(.., false).await?.backward().await?;
+    let gradients = backward(&initial.sum(.., false).await?, None, BackwardMode::Detached).await?;
     let mut opt = AdamW::new(
         state.parameters(),
         AdamWConfig {

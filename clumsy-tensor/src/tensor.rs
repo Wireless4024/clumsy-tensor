@@ -1036,6 +1036,10 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autograd::{
+        BackwardMode,
+        backward,
+    };
 
     #[clumsy_compute_macros::test]
     async fn checkpoint_releases_original_and_replayed_interior_payloads() {
@@ -1068,7 +1072,7 @@ mod tests {
             observed.borrow().iter().all(|weak| weak.upgrade().is_none()),
             "original interior payload retained"
         );
-        let gradients = y.backward().await.unwrap();
+        let gradients = backward(&y, None, BackwardMode::Detached).await.unwrap();
         assert_eq!(
             gradients.get(&x).unwrap().unwrap().as_slice::<f64>().unwrap(),
             [12.; 17]
@@ -1147,7 +1151,7 @@ mod tests {
         let output_weak = Rc::downgrade(&output.0);
         drop(input);
         assert!(input_weak.upgrade().is_some());
-        let gradients = output.backward().await.unwrap();
+        let gradients = backward(&output, None, BackwardMode::Detached).await.unwrap();
         drop(output);
         assert!(output_weak.upgrade().is_none());
         assert!(input_weak.upgrade().is_none());
@@ -1159,7 +1163,7 @@ mod tests {
         let input = Tensor::from_slice(&[2f64], &[]).unwrap().with_grad().unwrap();
         let weak = Rc::downgrade(&input.0);
         let output = input.mul(&input).await.unwrap();
-        let gradients = output.backward_graph().await.unwrap();
+        let gradients = backward(&output, None, BackwardMode::Recorded).await.unwrap();
         drop(output);
         drop(input);
         assert!(weak.upgrade().is_some());
@@ -1258,7 +1262,7 @@ mod tests {
         assert!(header.upgrade().is_none());
         assert!(payload.upgrade().is_some());
         assert!(input.upgrade().is_some());
-        let gradients = b.backward().await?;
+        let gradients = backward(&b, None, BackwardMode::Detached).await?;
         assert_eq!(gradients.len()?, 1);
         drop(b);
         assert!(payload.upgrade().is_none());

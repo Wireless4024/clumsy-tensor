@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 #[cfg(any(feature = "cuda", feature = "hip"))]
 #[path = "common/unsupported.rs"]
 mod unsupported;
@@ -30,7 +34,7 @@ where
             let seed = Tensor::from_slice(&seed_data, &[seed_data.len()])?.view(DynLayout::strided(&[n], &[2])?, 0)?;
             let mut store = GradStore::new();
             for round in 1..=2 {
-                y.backward_into(Some(&seed), &mut store).await?;
+                store.accumulate(&y, Some(&seed)).await?;
                 let actual = store.get(&x).unwrap().unwrap().as_slice::<f64>()?;
                 for (i, &a) in actual.iter().enumerate() {
                     let expected = numerical(&op, data[1 + i * stride]) * seed_data[2 * i] * f64::from(round);
@@ -43,7 +47,7 @@ where
             }
             let pointer = store.get(&x).unwrap().unwrap().as_slice::<f64>()?.as_ptr();
             store.reset();
-            y.backward_into(Some(&seed), &mut store).await?;
+            store.accumulate(&y, Some(&seed)).await?;
             assert_eq!(pointer, store.get(&x).unwrap().unwrap().as_slice::<f64>()?.as_ptr());
         }
     }
@@ -137,9 +141,9 @@ async fn backward_unswitch_is_once_per_traversal_in_overwrite_and_add_modes() ->
             .await?;
         let mut store = GradStore::new();
         let before = visits.get();
-        y.backward_into(None, &mut store).await?;
+        store.accumulate(&y, None).await?;
         assert_eq!(visits.get(), before + 1);
-        y.backward_into(None, &mut store).await?;
+        store.accumulate(&y, None).await?;
         assert_eq!(visits.get(), before + 2);
         assert_eq!(store.get(&x).unwrap().unwrap().as_slice::<f64>()?, [4.; 17]);
     }
@@ -163,14 +167,14 @@ async fn named_activation_chain_broadcasts_and_shared_parents_accumulate() -> Re
             .await
     };
     let output = chain(&input).await?.add(&input).await?;
-    let gradients = output.backward().await?;
+    let gradients = backward(&output, None, BackwardMode::Detached).await?;
     let value =
         async |v: f64| -> Result<f64> { Ok(chain(&Tensor::from_slice(&[v], &[])?).await?.as_slice::<f64>()?[0] + v) };
     let h = 1e-4;
     let expected = (value(0.75 + h).await? - value(0.75 - h).await?) / (2. * h) * 15.;
     let actual = gradients.get(&x).unwrap().unwrap().as_slice::<f64>()?[0];
     assert!((actual - expected).abs() < 1e-7);
-    let recorded = output.backward_graph().await?;
+    let recorded = backward(&output, None, BackwardMode::Recorded).await?;
     assert_eq!(recorded.get(&x)?.unwrap().as_slice::<f64>()?[0], actual);
     Ok(())
 }
@@ -180,14 +184,17 @@ async fn nonsmooth_shortcuts_have_explicit_zero_conventions_and_invalid_domains(
     let x = Tensor::from_slice(&[-1f32, -0., 0., 0.5, 1.], &[5])?.with_grad()?;
     for y in [x.sign().await?, x.ceil().await?, x.floor().await?, x.round().await?] {
         assert_eq!(
-            y.backward().await?.get(&x).unwrap().unwrap().as_slice::<f32>()?,
+            backward(&y, None, BackwardMode::Detached)
+                .await?
+                .get(&x)
+                .unwrap()
+                .unwrap()
+                .as_slice::<f32>()?,
             [0.; 5]
         );
     }
     assert_eq!(
-        x.abs()
-            .await?
-            .backward()
+        backward(&x.abs().await?, None, BackwardMode::Detached)
             .await?
             .get(&x)
             .unwrap()
@@ -196,9 +203,7 @@ async fn nonsmooth_shortcuts_have_explicit_zero_conventions_and_invalid_domains(
         [-1., 0., 0., 1., 1.]
     );
     assert_eq!(
-        x.relu()
-            .await?
-            .backward()
+        backward(&x.relu().await?, None, BackwardMode::Detached)
             .await?
             .get(&x)
             .unwrap()
@@ -207,9 +212,7 @@ async fn nonsmooth_shortcuts_have_explicit_zero_conventions_and_invalid_domains(
         [0., 0., 0., 1., 1.]
     );
     assert!(
-        x.log()
-            .await?
-            .backward()
+        backward(&x.log().await?, None, BackwardMode::Detached)
             .await?
             .get(&x)
             .unwrap()

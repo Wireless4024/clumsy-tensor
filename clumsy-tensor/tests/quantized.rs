@@ -1,6 +1,10 @@
 #[cfg(feature = "ggml")]
 use clumsy_compute::encoding::Q8_0;
 use clumsy_compute::encoding::ScaledF8E4M3FN;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 #[cfg(feature = "ggml")]
 use clumsy_tensor::{
     BF16,
@@ -192,13 +196,13 @@ async fn q8_does_not_silently_drop_gradients() {
         .reshape(&[1, 32])
         .unwrap();
     let x = Tensor::from_slice(&[1f32; 32], &[1, 32]).unwrap().with_grad().unwrap();
-    let gradients = x
-        .matmul(&q.permute(&[1, 0]).unwrap(), None)
-        .await
-        .unwrap()
-        .backward()
-        .await
-        .unwrap();
+    let gradients = backward(
+        &x.matmul(&q.permute(&[1, 0]).unwrap(), None).await.unwrap(),
+        None,
+        BackwardMode::Detached,
+    )
+    .await
+    .unwrap();
     assert_eq!(gradients.get(&x).unwrap().unwrap().as_slice::<f32>().unwrap(), [0.; 32]);
     assert!(gradients.get(&q).unwrap().is_none());
     assert!(clumsy_tensor::quantized::quantize::<Q8_0>(&x).await.is_err());

@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Device,
     Tensor,
@@ -21,9 +25,9 @@ async fn default_division_retains_its_single_identity_and_backward_rule() {
     let output = a.div(&b).await.unwrap();
     for detach in [true, false] {
         let gradients = if detach {
-            output.backward().await
+            backward(&output, None, BackwardMode::Detached).await
         } else {
-            output.backward_graph().await
+            backward(&output, None, BackwardMode::Recorded).await
         }
         .unwrap();
         assert_eq!(
@@ -122,7 +126,7 @@ async fn divisor_gradient(device: &Device) {
         .with_grad()
         .unwrap();
     let output = a.div(&b).await.unwrap();
-    let gradients = output.backward().await.unwrap();
+    let gradients = backward(&output, None, BackwardMode::Detached).await.unwrap();
     let gradient = gradients.get(&b).unwrap().unwrap();
     let (_, expected) = Div::default().backward(lhs, rhs, BF16::from_f32(lhs.to_f32() / rhs.to_f32()), 1f32);
     assert!(expected < -0.009, "{expected}");

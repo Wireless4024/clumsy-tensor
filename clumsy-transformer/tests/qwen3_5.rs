@@ -24,6 +24,10 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
@@ -1958,7 +1962,9 @@ async fn cpu_qwen35_dspark_training_lowers_the_loss() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("no chosen token is in the draft vocabulary"))?;
         ensure!(agreement.blocks == anchors.len() && agreement.rows > 0);
         losses.push(loss.detach().to_dtype(DType::F32).await?.as_slice::<f32>()?[0]);
-        optimizer.step(&loss.backward().await?).await?;
+        optimizer
+            .step(&backward(&loss, None, BackwardMode::Detached).await?)
+            .await?;
     }
     let (first, last) = (losses[0], losses[losses.len() - 1]);
     ensure!(last.is_finite() && last < first, "the loss did not fall: {losses:?}");

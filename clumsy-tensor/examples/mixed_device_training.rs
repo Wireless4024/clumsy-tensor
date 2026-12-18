@@ -47,7 +47,7 @@ async fn main() -> Result<()> {
         if step == 0 {
             first = last;
         }
-        loss.backward_into(None, &mut gradients).await?;
+        gradients.accumulate(&loss, None).await?;
         let dw = gradients.get(&weight)?.expect("weight gradient");
         let db = gradients.get(&bias)?.expect("bias gradient");
         assert!(dw.device().same_device(&parameters.as_ref()));

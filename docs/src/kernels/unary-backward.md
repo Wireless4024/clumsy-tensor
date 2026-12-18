@@ -9,7 +9,7 @@ Custom rules and higher-order limitations are described below.
 | Surface | Support |
 |---|---|
 | Compute value VJPs | F32/F64; F16, BF16, E4M3FN and E5M2 return F32 gradients where their forward operation exists |
-| Tensor CPU tape | Operation-owned typed unary rules with independent result and cotangent types; first-order `backward()` / `backward_into` |
+| Tensor CPU tape | Operation-owned typed unary rules with independent result and cotangent types; detached `backward` / `GradStore::accumulate` |
 | Tensor GPU unary tape | Plain and configured F32/F64 unary operations on CUDA/HIP, subject to selected images and dtype |
 | Narrow signatures | Differentiable BF16 unary exports have native BF16 and F32 cotangent partners, selected with the forward entry. Other narrow types retain their compatible CPU unary rules. |
 | Higher-order unary tape | Same-domain F32/F64 operation-owned scalar/graph recipes, including Clamp; see the [admitted rules](../tensors/autograd.md) |
@@ -59,11 +59,12 @@ These configuration checks precede the eventual Tensor dtype/backend checks.
 ```rust
 # clumsy_runtime::block_on(async {
 use clumsy_tensor::{Tensor,Gelu,GeluVariant,Silu};
+use clumsy_tensor::autograd::{backward, BackwardMode};
 let x=Tensor::from_slice(&[-1f32,0.,1.],&[3])?.with_grad()?;
 let y=x.apply(Gelu::new(GeluVariant::Quick)).await?
     .apply(Silu::default()).await?
     .sqr().await?.sum(.., false).await?;
-let gradients=y.backward().await?;
+let gradients = backward(&y, None, BackwardMode::Detached).await?;
 assert_eq!(gradients.get(&x)?.unwrap().numel(),3);
 # Ok::<(),clumsy_tensor::Error>(())
 # }).unwrap();
@@ -192,10 +193,11 @@ saved-output ABI, direct accumulation, capabilities and reproduction commands.
 # {
 use clumsy_compute::ops::{UPowf, UMul};
 use clumsy_tensor::Tensor;
+use clumsy_tensor::autograd::{backward, BackwardMode};
 
 let x = Tensor::from_slice(&[-2.0f64, 3.0], &[2])?.with_grad()?;
 let y = x.apply(UPowf(3.0f64)).await?.apply(UMul(2.0f64)).await?;
-let gradients = y.backward().await?;
+let gradients = backward(&y, None, BackwardMode::Detached).await?;
 assert_eq!(gradients.len()?, 1); // The captured exponent/multiplier are constants.
 assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f64>()?, &[24.0, 54.0]);
 # }
@@ -316,9 +318,9 @@ and the local rules (`clumsy-compute/src/ops/bound/backward.rs`).
 
 ### First order is not automatically higher order
 
-`backward()` and `backward_into` keep their direct destination path. Admitted
+Detached `backward` and `GradStore::accumulate` use direct destinations. Admitted
 same-domain F32/F64 rules, including polynomial arithmetic and Clamp, also
-support `backward_graph()`. Compute-owned `UnaryVjpRecipe` implementations evaluate
+support `BackwardMode::Recorded`. Compute-owned `UnaryVjpRecipe` implementations evaluate
 through either the scalar algebra or the Tensor algebra. The latter records ordinary
 operations while retaining the actual configured scalar and incoming seed history.
 For example, Sqr preserves `g*(2*x)` and Cube preserves `g*((3*x)*x)` in both paths.

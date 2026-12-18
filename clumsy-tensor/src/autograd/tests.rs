@@ -24,14 +24,14 @@ async fn structural_zeros_preserve_accumulation_windows_and_symbolic_intermediat
     assert!(store.get(&unused)?.is_none());
     let held = store.get(&x)?.unwrap().clone();
     store.reset();
-    x.apply(UMul(3f64)).await?.backward_into(None, &mut store).await?;
+    store.accumulate(&x.apply(UMul(3f64)).await?, None).await?;
     no_grad(store.window(async |store| run(&root, None, store, true).await)).await?;
     assert_eq!(store.get(&x)?.unwrap().as_slice::<f64>()?, [3.; 2]);
-    unused.backward_into(None, &mut store).await?;
+    store.accumulate(&unused, None).await?;
     assert_eq!(store.len()?, 2);
     assert_eq!(held.as_slice::<f64>()?, [3.; 2]);
     let negative = Tensor::from_slice(&[-3f64; 2], &[2])?;
-    x.backward_into(Some(&negative), &mut store).await?;
+    store.accumulate(&x, Some(&negative)).await?;
     assert_eq!(store.get(&x)?.unwrap().as_slice::<f64>()?, [0.; 2]);
     let middle = x.copy().await?;
     let mut pending = GradStore::new();
@@ -126,10 +126,10 @@ async fn failed_writes_reject_reads_until_full_window_redo() -> Result<()> {
     let mut store = GradStore::new();
     for kind in [Failure::Error, Failure::Panic] {
         store.reset();
-        a.backward_into(None, &mut store).await?;
+        store.accumulate(&a, None).await?;
         failure.set(kind);
         let failed = {
-            let mut work = std::pin::pin!(b.backward_into(None, &mut store));
+            let mut work = std::pin::pin!(store.accumulate(&b, None));
             std::future::poll_fn(|cx| {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx))) {
                     Ok(poll) => poll.map(Ok),
@@ -143,10 +143,10 @@ async fn failed_writes_reject_reads_until_full_window_redo() -> Result<()> {
         assert!(store.get(&Tensor::from_slice(&[0f64], &[])?).is_err());
         assert!(store.len().is_err() && store.is_empty().is_err() && store.check_valid().is_err());
         failure.set(Failure::None);
-        assert!(b.backward_into(None, &mut store).await.is_err());
+        assert!(store.accumulate(&b, None).await.is_err());
         store.reset();
-        a.backward_into(None, &mut store).await?;
-        b.backward_into(None, &mut store).await?;
+        store.accumulate(&a, None).await?;
+        store.accumulate(&b, None).await?;
         assert_eq!(store.get(&x)?.unwrap().as_slice::<f64>()?, [5.; 2]);
     }
     // An author catching a failed direct write cannot mark the request successful.
@@ -258,7 +258,7 @@ async fn derivative_arithmetic_keeps_full_policy_under_configured_defaults() -> 
             let input = if case == 4 { &weight } else { &x };
             for order in 1..=3 {
                 let (next, operations) = observe(async {
-                    let gradients = output.backward_graph_with(&seed).await?;
+                    let gradients = backward(&output, Some(&seed), BackwardMode::Recorded).await?;
                     Ok(gradients.get(input)?.expect("nonconstant derivative witness").clone())
                 })
                 .await?;
@@ -307,7 +307,7 @@ async fn derivative_arithmetic_keeps_full_policy_under_configured_defaults() -> 
                 2 => ties.max(.., false).await,
                 _ => ties.min(.., false).await,
             }?;
-            let (_, operations) = observe(output.backward()).await?;
+            let (_, operations) = observe(backward(&output, None, BackwardMode::Detached)).await?;
             let divisions: Vec<_> = operations
                 .iter()
                 .filter(|node| node.kind == "clumsy.math.div")

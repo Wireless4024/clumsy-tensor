@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Result,
     Tensor,
@@ -8,13 +12,13 @@ async fn polynomial_graph_vjp_keeps_primal_and_seed_history() -> Result<()> {
     let x = Tensor::from_slice(&[-2f64, 0.5, 3.], &[3])?.with_grad()?;
     let seed = Tensor::from_slice(&[0.25f64, -2., 1.5], &[3])?.with_grad()?;
     let output = x.sqr().await?.sqr().await?;
-    let first = output.backward_graph_with(&seed).await?;
+    let first = backward(&output, Some(&seed), BackwardMode::Recorded).await?;
     let gradient = first.get(&x)?.unwrap();
     assert_eq!(gradient.as_slice::<f64>()?, [-8., -1., 162.]);
-    let second = gradient.backward_graph().await?;
+    let second = backward(gradient, None, BackwardMode::Recorded).await?;
     assert_eq!(second.get(&x)?.unwrap().as_slice::<f64>()?, [12., -6., 162.]);
     assert_eq!(second.get(&seed)?.unwrap().as_slice::<f64>()?, [-32., 0.5, 108.]);
-    let third = second.get(&x)?.unwrap().backward().await?;
+    let third = backward(second.get(&x)?.unwrap(), None, BackwardMode::Detached).await?;
     assert_eq!(third.get(&x)?.unwrap().as_slice::<f64>()?, [-12., -24., 108.]);
     assert_eq!(third.get(&seed)?.unwrap().as_slice::<f64>()?, [48., 3., 108.]);
     Ok(())
@@ -48,8 +52,9 @@ macro_rules! parity_test {
                     .view(clumsy_tensor::DynLayout::strided(&[8], &[2])?, 1)?
                     .with_grad()?;
                 let y = x.apply(op).await?;
-                let direct = y.backward_with(&seed).await?;
-                let graph = clumsy_tensor::no_grad(async { y.backward_graph_with(&seed).await }).await?;
+                let direct = backward(&y, Some(&seed), BackwardMode::Detached).await?;
+                let graph =
+                    clumsy_tensor::no_grad(async { backward(&y, Some(&seed), BackwardMode::Recorded).await }).await?;
                 let actual = graph.get(&x)?.unwrap().contiguous().await?;
                 assert!(
                     actual.requires_grad(),
@@ -96,19 +101,23 @@ parity_test!(f64_graph_rules_preserve_direct_numerics_and_strided_seeds, f64);
 async fn graph_rules_preserve_empty_extents_and_first_order_destinations() -> Result<()> {
     let empty = Tensor::from_slice::<f32>(&[], &[0])?.with_grad()?;
     assert_eq!(
-        empty.sqr().await?.backward_graph().await?.get(&empty)?.unwrap().numel(),
+        backward(&empty.sqr().await?, None, BackwardMode::Recorded)
+            .await?
+            .get(&empty)?
+            .unwrap()
+            .numel(),
         0
     );
     let x = Tensor::from_slice(&[1f32, -2., 3.], &[3])?.with_grad()?;
     let y = x.sqr().await?;
     let mut store = clumsy_tensor::GradStore::new();
-    y.backward_into(None, &mut store).await?;
+    store.accumulate(&y, None).await?;
     let ptr = store.get(&x)?.unwrap().as_slice::<f32>()?.as_ptr();
-    y.backward_into(None, &mut store).await?;
+    store.accumulate(&y, None).await?;
     assert_eq!(store.get(&x)?.unwrap().as_slice::<f32>()?, [4., -8., 12.]);
     assert_eq!(ptr, store.get(&x)?.unwrap().as_slice::<f32>()?.as_ptr());
     store.reset();
-    y.backward_into(None, &mut store).await?;
+    store.accumulate(&y, None).await?;
     assert_eq!(store.get(&x)?.unwrap().as_slice::<f32>()?, [2., -4., 6.]);
     assert_eq!(ptr, store.get(&x)?.unwrap().as_slice::<f32>()?.as_ptr());
     Ok(())

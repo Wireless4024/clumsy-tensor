@@ -1,4 +1,8 @@
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad,
     grad_graph,
@@ -118,7 +122,7 @@ async fn family_graph_admission() -> Result<()> {
         let w = make(dtype, &[1., 0.75, -0.5], &[3], &Device::Cpu).await?.with_grad()?;
         let b = make(dtype, &[0.1, -0.2, 0.3], &[3], &Device::Cpu).await?.with_grad()?;
         for rule in [Rule::Softmax, Rule::Layer, Rule::Rms] {
-            if let Err(error) = rule.apply(&x, &w, &b, 0.03).await?.backward_graph().await {
+            if let Err(error) = backward(&rule.apply(&x, &w, &b, 0.03).await?, None, BackwardMode::Recorded).await {
                 failures.push(format!("{rule:?}/{dtype:?}: {error:#}"));
             }
         }
@@ -203,8 +207,9 @@ async fn first_order_contract(device: &Device, dtype: DType) -> Result<()> {
         for rule in [Rule::Softmax, Rule::Layer, Rule::Rms] {
             for eps in [0.03, 0.25] {
                 let y = rule.apply(&x, &w, &b, eps).await?;
-                let direct = y.backward_with(&seed).await?;
-                let graph = clumsy_tensor::no_grad(async { y.backward_graph_with(&seed).await }).await?;
+                let direct = backward(&y, Some(&seed), BackwardMode::Detached).await?;
+                let graph =
+                    clumsy_tensor::no_grad(async { backward(&y, Some(&seed), BackwardMode::Recorded).await }).await?;
                 for input in rule.inputs(&x, &w, &b) {
                     parity(graph.get(input)?.unwrap(), direct.get(input)?.unwrap()).await?;
                 }
@@ -403,7 +408,11 @@ async fn softmax_calculus(device: &Device, dtype: DType) -> Result<()> {
         let v = make(dtype, &vdata, &[3], device).await?.with_grad()?;
         let u = make(dtype, &udata, &[3], device).await?;
         let y = x.softmax(-1).await?;
-        let first = y.backward_graph_with(&g).await?.get(&x)?.unwrap().clone();
+        let first = backward(&y, Some(&g), BackwardMode::Recorded)
+            .await?
+            .get(&x)?
+            .unwrap()
+            .clone();
         let h = hvp_graph(&y.mul(&g).await?.sum(.., false).await?, &[&x], &[&v]).await?;
         let (q, hv, jv, third) = softmax_reference(&data, &gdata, &vdata);
         close(&values(&first).await?, &q, tol);
@@ -427,8 +436,7 @@ async fn softmax_calculus(device: &Device, dtype: DType) -> Result<()> {
             tol,
         );
         if data == [0.; 3] {
-            let dependent = y
-                .backward_graph_with(&x.add(&g.detach()).await?)
+            let dependent = backward(&y, Some(&x.add(&g.detach()).await?), BackwardMode::Recorded)
                 .await?
                 .get(&x)?
                 .unwrap()
@@ -540,7 +548,7 @@ async fn shapes_and_isolation(device: &Device, dtype: DType) -> Result<()> {
     let w = make(dtype, &[1.5], &[1], device).await?.with_grad()?;
     let b = make(dtype, &[0.5], &[1], device).await?.with_grad()?;
     let g = make(dtype, &[0.75, -1.25], &[2, 1], device).await?.with_grad()?;
-    let first = layer_norm(&x, &w, &b, 0.25).await?.backward_graph_with(&g).await?;
+    let first = backward(&layer_norm(&x, &w, &b, 0.25).await?, Some(&g), BackwardMode::Recorded).await?;
     close(&values(first.get(&x)?.unwrap()).await?, &[0., 0.], tol);
     close(&values(first.get(&w)?.unwrap()).await?, &[0.], tol);
     close(&values(first.get(&b)?.unwrap()).await?, &[-0.5], tol);
@@ -557,16 +565,23 @@ async fn shapes_and_isolation(device: &Device, dtype: DType) -> Result<()> {
         let b = make(dtype, &[0.; 3], &[3], device).await?;
         let seed = make(dtype, &[0.5, -1., 2.], &[1, 3], device).await?.with_grad()?;
         let y = rule.apply(&x, &w, &b, 0.03).await?;
-        let first = y.backward_graph_with(&seed).await?;
+        let first = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
         let got = first.get(&w)?.unwrap();
         assert!(values(got).await?.iter().all(|v| v.is_finite()));
-        parity(got, y.backward_with(&seed).await?.get(&w)?.unwrap()).await?;
+        parity(
+            got,
+            backward(&y, Some(&seed), BackwardMode::Detached)
+                .await?
+                .get(&w)?
+                .unwrap(),
+        )
+        .await?;
         let x = make(dtype, &[2.; 3], &[1, 3], device).await?.with_grad()?;
         let w = make(dtype, &[1.; 3], &[3], device).await?.with_grad()?;
         for eps in [0., -8., f64::INFINITY, f64::NAN] {
             let y = rule.apply(&x, &w, &b, eps).await?;
-            let a = y.backward_graph_with(&seed).await?;
-            let expected = y.backward_with(&seed).await?;
+            let a = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
+            let expected = backward(&y, Some(&seed), BackwardMode::Detached).await?;
             for input in [&x, &w] {
                 parity(a.get(input)?.unwrap(), expected.get(input)?.unwrap()).await?;
             }
@@ -578,10 +593,12 @@ async fn shapes_and_isolation(device: &Device, dtype: DType) -> Result<()> {
     let seed = make(dtype, &[1., 2., 3., -0.5, 0.25, -1.], &[2, 3], device)
         .await?
         .with_grad()?;
-    let first = layer_norm(&invalid, &w, &b, f64::NAN)
-        .await?
-        .backward_graph_with(&seed)
-        .await?;
+    let first = backward(
+        &layer_norm(&invalid, &w, &b, f64::NAN).await?,
+        Some(&seed),
+        BackwardMode::Recorded,
+    )
+    .await?;
     close(&values(first.get(&b)?.unwrap()).await?, &[0.5, 2.25, 2.], tol);
     let next = vjp(
         &[(first.get(&b)?.unwrap(), &creation::ones_like(&b).await?)],

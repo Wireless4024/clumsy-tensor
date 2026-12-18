@@ -1,4 +1,8 @@
 use crate::gated_delta as delta;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::reduction;
 mod conv;
 mod norm;
@@ -413,8 +417,8 @@ async fn cpu_delta_gates_match_eager() -> Result<()> {
     let b = x.with_grad()?;
     let rate = w.with_grad()?;
     let (g, beta) = delta::gates(&x, &b, &w, &rate).await?;
-    assert!(g.backward().await?.get(&rate)?.is_some());
-    assert!(beta.backward().await?.get(&b)?.is_some());
+    assert!(backward(&g, None, BackwardMode::Detached).await?.get(&rate)?.is_some());
+    assert!(backward(&beta, None, BackwardMode::Detached).await?.get(&b)?.is_some());
     let (_, strided) = delta::gates(&x, &x.transpose(0, 1)?, &w, &w).await?;
     assert_eq!(strided.to_le_bytes().await?, beta.to_le_bytes().await?);
     assert!(delta::gates(&x, &x, &w.narrow(0, 0, 1)?, &w).await.is_err());
@@ -491,7 +495,7 @@ async fn cpu_delta_gated_norm_matches_eager() -> Result<()> {
     let weight = w.with_grad()?;
     let gate = x.with_grad()?;
     let scaled = delta::gated_norm(&x, &weight, &gate, 1e-6).await?;
-    let gradients = scaled.backward().await?;
+    let gradients = backward(&scaled, None, BackwardMode::Detached).await?;
     assert!(gradients.get(&weight)?.is_some() && gradients.get(&gate)?.is_some());
     assert!(delta::gated_norm(&x, &w, &x.narrow(0, 0, 1)?, 1e-6).await.is_err());
     let captured = clumsy_tensor::capture::with_capture(async {

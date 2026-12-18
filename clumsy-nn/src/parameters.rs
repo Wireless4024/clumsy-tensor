@@ -1,6 +1,7 @@
 //! Canonical handles and editable, construction-time optimizer selections.
 use crate::{
     DType,
+    DTypeCapabilities,
     Result,
     Tensor,
     TensorMut,
@@ -160,16 +161,17 @@ impl SelectedParameter {
         self.options.clone()
     }
     pub fn resolved_gradient_dtype(&self) -> Result<Option<DType>> {
-        let tracked = self.variable.tensor().gradient_spec().map(|spec| spec.dtype());
+        let value = self.variable.tensor();
+        let tracked = value.gradient_spec().map(|spec| spec.dtype());
         let dtype = self
             .options
             .gradient_dtype
             .or(tracked)
             .or(self.variable.gradient_dtype)
-            .or_else(|| self.variable.tensor().default_gradient_dtype());
+            .or_else(|| value.format().default_gradient_dtype());
         if let Some(dtype) = dtype {
             ensure!(
-                self.variable.tensor().supports_gradient_dtype(dtype),
+                value.format().supports_gradient_dtype(dtype),
                 "unsupported input gradient dtype for {}",
                 self.name()
             );

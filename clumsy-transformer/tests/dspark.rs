@@ -5,6 +5,10 @@ use clumsy_nn::{
     Tensor,
     VarBuilder,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::dspark::MarkovHead;
 use std::collections::BTreeMap;
 
@@ -47,7 +51,7 @@ async fn markov_scores_and_target_feedback() -> Result<()> {
     let proposals = head.propose(5, &base).await?;
     assert!(proposals.device().same_device(&base.device()) && !proposals.requires_grad());
     assert_eq!(proposals.to_device(&Device::Cpu).await?.as_slice::<u32>()?, &[3, 4, 1]);
-    let grads = scores.sum(.., false).await?.backward().await?;
+    let grads = backward(&scores.sum(.., false).await?, None, BackwardMode::Detached).await?;
     for (leaf, expected) in [
         (&base, vec![1.; 9]),
         (&w1, vec![0., 0., 0., 0., 0., 0., 2., 2., 2., 2., 2., 2.]),
@@ -201,7 +205,7 @@ async fn training_loss_and_gradients_match_pytorch() -> Result<()> {
         (ours - expected).abs() <= LOSS * expected,
         "loss {ours} against {expected}"
     );
-    let gradients = loss.backward().await?;
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
     let parameters = trainer.parameters();
     for parameter in parameters.iter() {
         let name = parameter.name();

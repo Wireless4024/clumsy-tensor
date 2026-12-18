@@ -1,5 +1,6 @@
 //! Persistent leaf storage and per-request validity, independent of primal precision.
 use super::{
+    BackwardMode,
     Op,
     TensorId,
     unary::WriteMode,
@@ -132,6 +133,43 @@ impl GradStore {
         self.failure = None;
     }
 
+    /// Add detached leaf gradients to this window using the seed contract of
+    /// [`super::backward`]. `None` supplies cotangent ones. A preflight error
+    /// preserves the window; failure or cancellation after destination access
+    /// invalidates it. [`Self::reset`] and redo every loss before updating.
+    pub async fn accumulate(&mut self, output: &Tensor, seed: Option<&Tensor>) -> Result<()> {
+        self.backpropagate(output, seed, BackwardMode::Detached).await
+    }
+
+    pub(super) async fn backpropagate(
+        &mut self,
+        output: &Tensor,
+        seed: Option<&Tensor>,
+        mode: BackwardMode,
+    ) -> Result<()> {
+        crate::reject_capture("backward execution inside forward capture")?;
+        let record = mode == BackwardMode::Recorded;
+        super::in_mode(
+            record,
+            self.window(async |store| {
+                let ones;
+                let seed = if let Some(seed) = seed {
+                    seed
+                } else {
+                    ones = output
+                        .backprop()
+                        .ok_or(TensorError::NoGradient)?
+                        .gradient
+                        .ones_on(output.layout(), &output.device().to_owned())
+                        .await?;
+                    &ones
+                };
+                super::run(output, Some(seed), store, !record).await
+            }),
+        )
+        .await
+    }
+
     pub(super) async fn window<R>(&mut self, work: impl AsyncFnOnce(&mut Self) -> Result<R>) -> Result<R> {
         self.check_valid()?;
         let request = Request { store: self };
@@ -211,7 +249,7 @@ impl GradStore {
         }
         Ok(())
     }
-    pub(super) async fn accumulate(&mut self, tensor: &Tensor, contribution: Tensor, detach: bool) -> Result<()> {
+    pub(super) async fn contribute(&mut self, tensor: &Tensor, contribution: Tensor, detach: bool) -> Result<()> {
         let Some(id) = tensor.id() else {
             return Ok(());
         };

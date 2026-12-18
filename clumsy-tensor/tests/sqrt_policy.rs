@@ -38,10 +38,7 @@ macro_rules! cases {
                 assert_eq!(values::<$ty>(&y).await?, [2 as $ty; 257]);
                 for add in [false, true] {
                     let mut store = GradStore::new();
-                    x.apply(UMul(7 as $ty))
-                        .await?
-                        .backward_into(None, &mut store)
-                        .await?;
+                    store.accumulate(&x.apply(UMul(7 as $ty)).await?, None).await?;
                     let destination = store.get(&x)?.unwrap().clone();
                     assert_eq!(values::<$ty>(&destination).await?, [7 as $ty; 257]);
                     // Reset retains the allocation and its nonzero contents, but
@@ -49,7 +46,7 @@ macro_rules! cases {
                     if !add {
                         store.reset();
                     }
-                    y.backward_into(Some(&seed), &mut store).await?;
+                    store.accumulate(&y, Some(&seed)).await?;
                     assert!(destination.shares_storage(store.get(&x)?.unwrap()));
                     let expected = if add { 7.25 as $ty } else { 0.25 as $ty };
                     assert_eq!(

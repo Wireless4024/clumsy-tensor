@@ -1,4 +1,8 @@
 use super::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     DType,
@@ -76,13 +80,18 @@ async fn reference(device: Device) -> Result<()> {
                 .await?
                 .to_dtype(dtype)
                 .await?;
-            let g = base.scatter(&ids, &x, 1).await?.backward_with(&seed).await?;
+            let g = backward(&base.scatter(&ids, &x, 1).await?, Some(&seed), BackwardMode::Detached).await?;
             close(&host(g.get(&x).unwrap().unwrap()).await?, &[0., 10., 30., 0.], 0.);
             close(&host(g.get(&base).unwrap().unwrap()).await?, &[0., 20., 0.], 0.);
-            let g = base.scatter_add(&ids, &x, 1).await?.backward_with(&seed).await?;
+            let g = backward(
+                &base.scatter_add(&ids, &x, 1).await?,
+                Some(&seed),
+                BackwardMode::Detached,
+            )
+            .await?;
             close(&host(g.get(&x).unwrap().unwrap()).await?, &[30., 10., 30., 0.], 0.);
             close(&host(g.get(&base).unwrap().unwrap()).await?, &[10., 20., 30.], 0.);
-            let g = base.gather(&ids, 1).await?.backward().await?;
+            let g = backward(&base.gather(&ids, 1).await?, None, BackwardMode::Detached).await?;
             close(&host(g.get(&base).unwrap().unwrap()).await?, &[1., 0., 2.], 0.);
         }
     }
@@ -91,16 +100,14 @@ async fn reference(device: Device) -> Result<()> {
         .permute(&[1, 0])?
         .with_grad()?;
     let ids = Tensor::from_slice_on(&[1u32, 0, 1], &[3], &device).await?;
-    let g = x.index_select(&ids, 1).await?.backward().await?;
+    let g = backward(&x.index_select(&ids, 1).await?, None, BackwardMode::Detached).await?;
     close(&host(g.get(&x).unwrap().unwrap()).await?, &[1., 2., 1., 2., 1., 2.], 0.);
     let a = Tensor::from_slice_on(&[2f64], &[1], &device).await?.with_grad()?;
     let repeated = a.broadcast_as(&[3])?;
     let ids = Tensor::from_slice_on(&[0u32, 0, 0], &[3], &device).await?;
     close(
         &host(
-            a.index_add(&ids, &repeated, 0)
-                .await?
-                .backward()
+            backward(&a.index_add(&ids, &repeated, 0).await?, None, BackwardMode::Detached)
                 .await?
                 .get(&a)
                 .unwrap()
@@ -124,22 +131,23 @@ async fn reference(device: Device) -> Result<()> {
     )
     .await?;
     assert!(!ids.requires_grad());
-    let g = y
-        .backward_with(&Tensor::from_slice_on(&[1f64, 2., 3.], &[3], &device).await?)
-        .await?;
+    let g = backward(
+        &y,
+        Some(&Tensor::from_slice_on(&[1f64, 2., 3.], &[3], &device).await?),
+        BackwardMode::Detached,
+    )
+    .await?;
     close(&host(g.get(&x).unwrap().unwrap()).await?, &[1., 3., 2.], 0.);
     // Safe mutation of a saved index alias must fail bounds validation rather
     // than dereferencing an invalid cotangent or source address in backward.
     let mut ids = TensorMut::from_slice_on(&[1u32], &[1], &device).await?;
     let y = x.index_select(ids.as_tensor(), 0).await?;
     ids.fill(99u32).await?;
-    assert!(y.backward().await.is_err());
+    assert!(backward(&y, None, BackwardMode::Detached).await.is_err());
     let empty = Tensor::from_slice_on::<u32>(&[], &[0], &device).await?;
     close(
         &host(
-            x.index_select(&empty, 0)
-                .await?
-                .backward()
+            backward(&x.index_select(&empty, 0).await?, None, BackwardMode::Detached)
                 .await?
                 .get(&x)
                 .unwrap()
@@ -183,7 +191,15 @@ async fn empty_index_gradients_need_no_images() -> Result<()> {
             x.scatter_add(&ids, &x, 1).await?,
             sorting::sort_values(&x, -1, Sort::default()).await?,
         ] {
-            assert_eq!(y.backward().await?.get(&x).unwrap().unwrap().numel(), 0);
+            assert_eq!(
+                backward(&y, None, BackwardMode::Detached)
+                    .await?
+                    .get(&x)
+                    .unwrap()
+                    .unwrap()
+                    .numel(),
+                0
+            );
         }
     }
     Ok(())

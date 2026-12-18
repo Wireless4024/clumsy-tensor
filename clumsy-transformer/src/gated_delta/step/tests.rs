@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
@@ -111,9 +115,9 @@ async fn alias_contracts(device: &Device) -> Result<()> {
     x[2] = x[1].clone();
     let pair = step(&x).await?;
     let seed = sparse(&[1, 1, 1, W], 16777216., device).await?;
-    let store = pair.0.backward_with(&seed).await?;
+    let store = backward(&pair.0, Some(&seed), BackwardMode::Detached).await?;
     is_sparse(store.get(&x[1])?.unwrap(), 16777215.).await?;
-    let baseline = eager(&x).await?.0.backward_with(&seed).await?;
+    let baseline = backward(&eager(&x).await?.0, Some(&seed), BackwardMode::Detached).await?;
     same(store.get(&x[1])?.unwrap(), baseline.get(&x[1])?.unwrap()).await?;
 
     let mut x = fixture(
@@ -127,16 +131,16 @@ async fn alias_contracts(device: &Device) -> Result<()> {
     let seed = sparse(&[1, 1, W, W], 1., device).await?;
     let old = sparse(&[1, 1, 1, 1], 16777216., device).await?;
     let mut store = GradStore::new();
-    x[4].backward_into(Some(&old), &mut store).await?;
-    pair.1.backward_into(Some(&seed), &mut store).await?;
+    store.accumulate(&x[4], Some(&old)).await?;
+    store.accumulate(&pair.1, Some(&seed)).await?;
     is_sparse(store.get(&x[4])?.unwrap(), 16777213.).await?;
     store.reset();
-    pair.1.backward_into(Some(&seed), &mut store).await?;
+    store.accumulate(&pair.1, Some(&seed)).await?;
     is_sparse(store.get(&x[4])?.unwrap(), -2.).await?;
     let zeros = creation::full_like(&seed, 0.).await?;
-    let zero_store = pair.1.backward_with(&zeros).await?;
+    let zero_store = backward(&pair.1, Some(&zeros), BackwardMode::Detached).await?;
     is_sparse(zero_store.get(&x[4])?.unwrap(), 0.).await?;
-    let repeat = pair.1.backward_with(&seed).await?;
+    let repeat = backward(&pair.1, Some(&seed), BackwardMode::Detached).await?;
     is_sparse(repeat.get(&x[4])?.unwrap(), -2.).await?;
 
     let ancestor = sparse(&[W * W], 2., device).await?.with_grad()?;
@@ -424,8 +428,8 @@ async fn full_values_and_freshness(device: &Device) -> Result<()> {
         assert_eq!(input.to_le_bytes().await?, bytes);
     }
     let seed = strided_seed([1, h, 1, W], false, device).await?;
-    let first = actual.0.backward_with(&seed).await?;
-    let second = actual.0.backward_with(&seed).await?;
+    let first = backward(&actual.0, Some(&seed), BackwardMode::Detached).await?;
+    let second = backward(&actual.0, Some(&seed), BackwardMode::Detached).await?;
     for input in &x {
         same(first.get(input)?.unwrap(), second.get(input)?.unwrap()).await?;
     }

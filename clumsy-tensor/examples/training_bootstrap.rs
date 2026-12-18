@@ -20,7 +20,7 @@ async fn main() -> Result<()> {
         gradients.reset();
         let residual = readable.mul(&input).await?.sub(&target).await?;
         let loss = residual.mul(&residual).await?;
-        loss.backward_into(None, &mut gradients).await?;
+        gradients.accumulate(&loss, None).await?;
         let update = gradients
             .get(&readable)?
             .expect("tracked weight gradient")

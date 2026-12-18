@@ -1,4 +1,8 @@
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 async fn fixture(device: &Device, bias: bool) -> Result<(VarStore, Linear)> {
     let store = VarStore::new();
@@ -148,7 +152,7 @@ async fn linear_activation_preserves_gradients_capture_and_autocast() -> Result<
     let x = Tensor::from_slice(&[0f32; 3], &[3])?.with_grad()?;
     let y = activated.forward_single(&x).await?;
     assert_eq!(y.as_slice::<f32>()?, [0.5, 0.]);
-    let gradients = y.sum(.., false).await?.backward().await?;
+    let gradients = backward(&y.sum(.., false).await?, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f32>()?, [7., 9., 11.]);
 
     let inputs = [Tensor::from_slice(&[0.113f32, -0.08, 0.], &[1, 3])?];
@@ -323,7 +327,7 @@ mod gradients {
         let xv = [0.1f64, -0.2, 0.3, 1.2, -0.8, 0.4, -0.3, 0.7, 1.1, 0.6, -0.1, 0.2];
         let x = Tensor::from_slice(&xv, &[2, 2, 3])?.with_grad()?;
         let target = Tensor::from_slice(&[0.4f64, -0.1, 0.9, 0.2, -0.3, 0.5, 0.1, 0.6], &[2, 2, 2])?;
-        let gradients = loss(&layer, &x, &target).await?.backward().await?;
+        let gradients = backward(&loss(&layer, &x, &target).await?, None, BackwardMode::Detached).await?;
         let epsilon = 1e-6;
         for (name, parameter) in [
             ("weight", layer.weight().as_tensor()?),
@@ -367,7 +371,7 @@ mod gradients {
         }
         {
             let captured = layer.capture(std::slice::from_ref(&x)).await?;
-            let direct = captured.output.backward().await?;
+            let direct = backward(&captured.output, None, BackwardMode::Detached).await?;
             let replay = Model::build(
                 captured.spec,
                 store,
@@ -376,12 +380,12 @@ mod gradients {
                 clumsy_nn::Rng::new(0),
             )
             .await?;
-            let replayed = replay
-                .forward(std::slice::from_ref(&x))
-                .await?
-                .remove(0)
-                .backward()
-                .await?;
+            let replayed = backward(
+                &replay.forward(std::slice::from_ref(&x)).await?.remove(0),
+                None,
+                BackwardMode::Detached,
+            )
+            .await?;
             for parameter in [&x, layer.weight().as_tensor()?, layer.bias().unwrap().as_tensor()?] {
                 assert_eq!(
                     direct.get(parameter).unwrap().unwrap().as_slice::<f64>()?,
@@ -398,7 +402,12 @@ mod gradients {
         let x = Tensor::from_slice(&[99f32, 1., 99., 2., 99., 3.], &[6])?
             .view(clumsy_tensor::DynLayout::strided(&[3], &[2])?, 1)?
             .with_grad()?;
-        let gradients = layer.forward(std::slice::from_ref(&x)).await?.backward().await?;
+        let gradients = backward(
+            &layer.forward(std::slice::from_ref(&x)).await?,
+            None,
+            BackwardMode::Detached,
+        )
+        .await?;
         assert_eq!(gradients.len().unwrap(), 1);
         assert_eq!(gradients.get(&x).unwrap().unwrap().as_slice::<f32>()?, [15., 19., 23.]);
         Ok(())

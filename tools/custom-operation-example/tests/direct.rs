@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     self as api,
     BackwardContext,
@@ -81,16 +85,16 @@ async fn direct_vjp_uses_ordinary_backward_and_reuses_its_destination() -> Resul
     let seed = Tensor::from_slice(&[1e-12f64, -2., 0.], &[3])?;
     let calls = Rc::new(Cell::new(0));
     let y = api::invoke(Identity { calls: calls.clone() }, std::array::from_ref(&x)).await?;
-    let mut store = y.backward_with(&seed).await?;
+    let mut store = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     let held = store.get(&x)?.unwrap().clone();
     assert_eq!(held.as_slice::<f64>()?, [1e-12, -2., 0.]);
     store.reset();
-    y.backward_into(Some(&seed), &mut store).await?;
+    store.accumulate(&y, Some(&seed)).await?;
     assert!(held.shares_storage(store.get(&x)?.unwrap()));
-    y.backward_into(Some(&seed), &mut store).await?;
+    store.accumulate(&y, Some(&seed)).await?;
     assert_eq!(store.get(&x)?.unwrap().as_slice::<f64>()?, [2e-12, -4., 0.]);
     assert_eq!(calls.get(), 3);
-    assert!(y.backward_graph().await.is_err());
+    assert!(backward(&y, None, BackwardMode::Recorded).await.is_err());
     assert_eq!(
         calls.get(),
         3,

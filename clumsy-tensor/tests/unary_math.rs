@@ -4,6 +4,10 @@ use clumsy_compute::{
     ops::*,
 };
 use clumsy_tensor::TensorMut;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     Device,
@@ -353,16 +357,13 @@ async fn exp_f32_backward_uses_the_actual_output() -> Result<()> {
         .with_grad()?;
     let output = variable.apply(Exp).await?;
     let mut gradients = clumsy_tensor::GradStore::new();
-    output.sum(.., false).await?.backward_into(None, &mut gradients).await?;
+    gradients.accumulate(&output.sum(.., false).await?, None).await?;
     assert_eq!(
         gradients.get(&variable).unwrap().unwrap().as_slice::<f32>()?,
         output.as_slice::<f32>()?
     );
     assert!(
-        variable
-            .silu()
-            .await?
-            .backward()
+        backward(&variable.silu().await?, None, BackwardMode::Detached)
             .await?
             .get(&variable)
             .unwrap()

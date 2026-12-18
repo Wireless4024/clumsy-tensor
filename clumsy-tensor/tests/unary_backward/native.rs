@@ -3,6 +3,10 @@ use super::numerical;
 use clumsy_compute::ops::*;
 use clumsy_kernels::UNARY;
 use clumsy_kernels::unary::backward::BackwardKernel;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Device,
     DynLayout,
@@ -72,7 +76,7 @@ async fn check<T: Scalar, O: BackwardKernel<T> + Copy + 'static, R: UnaryOp<f64,
         if held.is_some() && round == 1 {
             store.reset();
         }
-        y.backward_into(Some(&seed), &mut store).await?;
+        store.accumulate(&y, Some(&seed)).await?;
         let gradient = store.get(&x).unwrap().unwrap();
         assert!(gradient.device().same_device(&device.as_ref()));
         if let Some(old) = &held {
@@ -248,7 +252,7 @@ async fn layouts_and_saved_output(device: &Device) -> Result<()> {
             .await?
             .view(gl, 1)?;
         let y = x.exp().await?;
-        let gradient = y.backward_with(&seed).await?;
+        let gradient = backward(&y, Some(&seed), BackwardMode::Detached).await?;
         let actual = values::<f32>(gradient.get(&x).unwrap().unwrap()).await?;
         let expected: Vec<_> = values::<f32>(&y)
             .await?
@@ -266,7 +270,14 @@ async fn layouts_and_saved_output(device: &Device) -> Result<()> {
     let input = x.broadcast_as(&[3, 5])?.permute(&[1, 0])?;
     let y = input.sqr().await?.add(&input).await?;
     assert_eq!(
-        values::<f32>(y.backward().await?.get(&x).unwrap().unwrap()).await?,
+        values::<f32>(
+            backward(&y, None, BackwardMode::Detached)
+                .await?
+                .get(&x)
+                .unwrap()
+                .unwrap()
+        )
+        .await?,
         [37.5]
     );
     Ok(())
@@ -277,11 +288,11 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
     let y = x.apply(UAdd(1f32)).await?;
     let mut store = GradStore::new();
     let nan = Tensor::from_slice_on(&[f32::NAN; 17], &[17], device).await?;
-    y.backward_into(Some(&nan), &mut store).await?;
+    store.accumulate(&y, Some(&nan)).await?;
     let held = store.get(&x).unwrap().unwrap().clone();
     store.reset();
     let negative_zero = Tensor::from_slice_on(&[-0f32; 17], &[17], device).await?;
-    y.backward_into(Some(&negative_zero), &mut store).await?;
+    store.accumulate(&y, Some(&negative_zero)).await?;
     assert!(
         values::<f32>(&held)
             .await?
@@ -289,20 +300,21 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
             .all(|value| value.to_bits() == (-0f32).to_bits())
     );
     store.reset();
-    y.backward_into(None, &mut store).await?;
+    store.accumulate(&y, None).await?;
     assert!(held.shares_storage(store.get(&x).unwrap().unwrap()));
     assert_eq!(values::<f32>(&held).await?, [1.; 17]);
     let scaled = x.apply(UMul(3f32)).await?;
     store.reset();
-    scaled.backward_into(Some(&held), &mut store).await?;
+    store.accumulate(&scaled, Some(&held)).await?;
     assert_eq!(values::<f32>(&held).await?, [3.; 17]);
     let root = x.apply(UMul(2f32)).await?.add(&scaled).await?;
-    root.backward_into(Some(&held), &mut store).await?;
+    store.accumulate(&root, Some(&held)).await?;
     assert_eq!(values::<f32>(&held).await?, [18.; 17]);
     let saved = held.reshape(&[1, 17])?;
     let root = x.mul(&saved).await?;
     assert_eq!(
-        root.backward_into(None, &mut store)
+        store
+            .accumulate(&root, None)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
@@ -310,12 +322,14 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
     );
     assert_eq!(values::<f32>(&held).await?, [18.; 17]);
     assert!(matches!(
-        super::unsupported::terminal_only(&x)
-            .await?
-            .backward_graph()
-            .await
-            .unwrap_err()
-            .downcast_ref::<TensorError>(),
+        backward(
+            &super::unsupported::terminal_only(&x).await?,
+            None,
+            BackwardMode::Recorded
+        )
+        .await
+        .unwrap_err()
+        .downcast_ref::<TensorError>(),
         Some(TensorError::HigherOrderNotSupported { .. })
     ));
     for (seed, error) in [
@@ -333,7 +347,8 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
         (Tensor::from_slice(&[1f32; 17], &[17])?, TensorError::BackendMismatch),
     ] {
         assert_eq!(
-            y.backward_into(Some(&seed), &mut store)
+            store
+                .accumulate(&y, Some(&seed))
                 .await
                 .unwrap_err()
                 .downcast_ref::<TensorError>(),
@@ -371,7 +386,7 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
         .await?
         .with_grad()?;
     assert_eq!(narrow.gradient_spec().unwrap().dtype(), clumsy_tensor::DType::F32);
-    let gradients = narrow.exp().await?.backward().await?;
+    let gradients = backward(&narrow.exp().await?, None, BackwardMode::Detached).await?;
     assert_eq!(values::<f32>(gradients.get(&narrow)?.unwrap()).await?, [1.]);
     for (input, op) in [(20f32, 0), (10., 1)] {
         let x = Tensor::from_slice_on(&[input], &[1], device).await?.with_grad()?;
@@ -381,7 +396,14 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
             x.apply(Tanh::new(TanhVariant::Accurate)).await?
         };
         assert_eq!(values::<f32>(&y).await?, [1.]);
-        let actual = values::<f32>(y.backward().await?.get(&x).unwrap().unwrap()).await?[0];
+        let actual = values::<f32>(
+            backward(&y, None, BackwardMode::Detached)
+                .await?
+                .get(&x)
+                .unwrap()
+                .unwrap(),
+        )
+        .await?[0];
         let e = if op == 0 {
             (-f64::from(input)).exp()
         } else {
@@ -397,7 +419,14 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
     async fn large_seeds<O: UnaryOp<f64, Output = f64> + Copy + 'static>(device: &Device, op: O) -> Result<()> {
         let x = Tensor::from_slice_on(&[2f32; 2], &[2], device).await?.with_grad()?;
         let seed = Tensor::from_slice_on(&[1e20f32, -1e20], &[2], device).await?;
-        let actual = values::<f32>(x.apply(op).await?.backward_with(&seed).await?.get(&x).unwrap().unwrap()).await?;
+        let actual = values::<f32>(
+            backward(&x.apply(op).await?, Some(&seed), BackwardMode::Detached)
+                .await?
+                .get(&x)
+                .unwrap()
+                .unwrap(),
+        )
+        .await?;
         let expected = numerical(&op, 2.) * f64::from(1e20f32);
         for (actual, expected) in actual.into_iter().zip([expected, -expected]) {
             assert!(
@@ -413,10 +442,7 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
     let negative = Tensor::from_slice_on(&[-2f32], &[1], device).await?.with_grad()?;
     assert_eq!(
         values::<f32>(
-            negative
-                .apply(UPowf(3f32))
-                .await?
-                .backward()
+            backward(&negative.apply(UPowf(3f32)).await?, None, BackwardMode::Detached)
                 .await?
                 .get(&negative)
                 .unwrap()
@@ -427,10 +453,7 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
     );
     assert!(
         values::<f32>(
-            negative
-                .apply(UPowf(2.5f32))
-                .await?
-                .backward()
+            backward(&negative.apply(UPowf(2.5f32)).await?, None, BackwardMode::Detached)
                 .await?
                 .get(&negative)
                 .unwrap()
@@ -443,21 +466,35 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
         let x = Tensor::from_slice_on(&[1f64], &[1], device).await?.with_grad()?;
         let p = 1. + 2f64.powi(-30);
         for y in [x.apply(UMul(p)).await?, x.apply(UPowf(p)).await?] {
-            assert_eq!(values::<f64>(y.backward().await?.get(&x).unwrap().unwrap()).await?, [p]);
+            assert_eq!(
+                values::<f64>(
+                    backward(&y, None, BackwardMode::Detached)
+                        .await?
+                        .get(&x)
+                        .unwrap()
+                        .unwrap()
+                )
+                .await?,
+                [p]
+            );
         }
         for p in [0, 1, u32::MAX] {
             assert_eq!(
-                values::<f64>(x.apply(UPowi(p)).await?.backward().await?.get(&x).unwrap().unwrap()).await?,
+                values::<f64>(
+                    backward(&x.apply(UPowi(p)).await?, None, BackwardMode::Detached)
+                        .await?
+                        .get(&x)
+                        .unwrap()
+                        .unwrap()
+                )
+                .await?,
                 [f64::from(p)]
             );
         }
         let negative = Tensor::from_slice_on(&[-2f64], &[1], device).await?.with_grad()?;
         assert_eq!(
             values::<f64>(
-                negative
-                    .apply(UPowf(3f64))
-                    .await?
-                    .backward()
+                backward(&negative.apply(UPowf(3f64)).await?, None, BackwardMode::Detached)
                     .await?
                     .get(&negative)
                     .unwrap()
@@ -468,10 +505,7 @@ async fn boundaries(device: &Device, f64: bool) -> Result<()> {
         );
         assert!(
             values::<f64>(
-                negative
-                    .apply(UPowf(p))
-                    .await?
-                    .backward()
+                backward(&negative.apply(UPowf(p)).await?, None, BackwardMode::Detached)
                     .await?
                     .get(&negative)
                     .unwrap()

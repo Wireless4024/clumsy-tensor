@@ -6,6 +6,10 @@ use clumsy_compute::ops::{
     backward::recipe::DerivativeSign,
 };
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad,
     grad_graph,
@@ -123,7 +127,7 @@ async fn family_graph_admission() -> Result<()> {
             .await?
             .with_grad()?;
         for rule in rules() {
-            if let Err(error) = rule.apply(&x).await?.backward_graph().await {
+            if let Err(error) = backward(&rule.apply(&x).await?, None, BackwardMode::Recorded).await {
                 failures.push(format!("{rule:?}/{dtype:?}: {error:#}"));
             }
         }
@@ -199,14 +203,16 @@ macro_rules! cases {
                     .view(DynLayout::strided(&[count], &[2])?, 1)?
                     .with_grad()?;
                 let output = rule.apply(&x).await?;
-                let graph = clumsy_tensor::no_grad(async { output.backward_graph_with(&seed).await }).await?;
+                let graph =
+                    clumsy_tensor::no_grad(async { backward(&output, Some(&seed), BackwardMode::Recorded).await })
+                        .await?;
                 let actual = graph.get(&x)?.unwrap();
                 assert_eq!(actual.requires_grad(), !rule.structural_zero());
                 assert_eq!(actual.numel(), count);
                 assert!(actual.device().same_device(&device.as_ref()));
                 // Powers zero and one return zero or the seed without arithmetic to reassociate.
                 if clumsy_compute::math::STRICT_MATH || matches!(rule, Rule::Powf(0. | 1.) | Rule::Powi(0 | 1)) {
-                    let direct = output.backward_with(&seed).await?;
+                    let direct = backward(&output, Some(&seed), BackwardMode::Detached).await?;
                     for (i, (a, b)) in values::<$ty>(actual)
                         .await?
                         .into_iter()
@@ -234,10 +240,7 @@ macro_rules! cases {
                     .await?
                     .with_grad()?;
                 let ones = Tensor::from_slice_on(&[1 as $ty; 6], &[6], device).await?;
-                let first = rule
-                    .apply(&x)
-                    .await?
-                    .backward_graph_with(&seed)
+                let first = backward(&rule.apply(&x).await?, Some(&seed), BackwardMode::Recorded)
                     .await?
                     .get(&x)?
                     .unwrap()
@@ -275,9 +278,7 @@ macro_rules! cases {
                     .await?
                     .with_grad()?;
                 assert_eq!(
-                    rule.apply(&empty)
-                        .await?
-                        .backward_graph()
+                    backward(&rule.apply(&empty).await?, None, BackwardMode::Recorded)
                         .await?
                         .get(&empty)?
                         .unwrap()
@@ -382,14 +383,15 @@ macro_rules! edges {
             let seed = Tensor::from_slice_on(&weights, &[6], device).await?.with_grad()?;
             let ones = one.broadcast_as(&[6])?;
             for alpha in [-2., 0., 0.5, 1., 2., f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
-                let first = Rule::Elu(alpha)
-                    .apply(&x)
-                    .await?
-                    .backward_graph_with(&seed)
-                    .await?
-                    .get(&x)?
-                    .unwrap()
-                    .clone();
+                let first = backward(
+                    &Rule::Elu(alpha).apply(&x).await?,
+                    Some(&seed),
+                    BackwardMode::Recorded,
+                )
+                .await?
+                .get(&x)?
+                .unwrap()
+                .clone();
                 for (actual, expected) in values::<$ty>(&first).await?.into_iter().zip(weights) {
                     assert_eq!(actual.to_bits(), expected.to_bits());
                 }
@@ -448,14 +450,15 @@ macro_rules! edges {
                 let seed = Tensor::from_slice_on(&[0.75 as $ty], &[], device)
                     .await?
                     .with_grad()?;
-                let first = rule
-                    .apply(&x)
-                    .await?
-                    .backward_graph_with(&seed.broadcast_as(&[8])?)
-                    .await?
-                    .get(&x)?
-                    .unwrap()
-                    .clone();
+                let first = backward(
+                    &rule.apply(&x).await?,
+                    Some(&seed.broadcast_as(&[8])?),
+                    BackwardMode::Recorded,
+                )
+                .await?
+                .get(&x)?
+                .unwrap()
+                .clone();
                 let second = grad_graph(&first.sum(.., false).await?, &[&x, &seed]).await?;
                 let third = grad(&second[0].sum(.., false).await?, &[&x, &seed]).await?;
                 for output in second.iter().chain(third.iter()) {
@@ -488,14 +491,15 @@ macro_rules! edges {
             let seed = Tensor::from_slice_on(&[0.75 as $ty], &[], device)
                 .await?
                 .with_grad()?;
-            let first = Rule::Powf(0.5)
-                .apply(&x)
-                .await?
-                .backward_graph_with(&seed.broadcast_as(&[2])?)
-                .await?
-                .get(&x)?
-                .unwrap()
-                .clone();
+            let first = backward(
+                &Rule::Powf(0.5).apply(&x).await?,
+                Some(&seed.broadcast_as(&[2])?),
+                BackwardMode::Recorded,
+            )
+            .await?
+            .get(&x)?
+            .unwrap()
+            .clone();
             let mask = Tensor::from_slice_on(&[0u8, 1], &[2], device).await?;
             let zero = Tensor::from_slice_on(&[0 as $ty], &[], device).await?;
             let selected = mask.where_cond(&first, &zero).await?.sum(.., false).await?;
@@ -567,7 +571,10 @@ macro_rules! edges {
                 } else {
                     [-inf, -p, 0., 0., p]
                 };
-                for gradients in [y.backward().await?, y.backward_graph().await?] {
+                for gradients in [
+                    backward(&y, None, BackwardMode::Detached).await?,
+                    backward(&y, None, BackwardMode::Recorded).await?,
+                ] {
                     for (lane, (dx, want)) in values::<$ty>(gradients.get(&x)?.unwrap())
                         .await?
                         .into_iter()
@@ -618,7 +625,11 @@ async fn domains(device: &Device) -> Result<()> {
             };
             let x = x.with_grad_dtype(cotangent)?;
             for rule in rules() {
-                assert!(async { rule.apply(&x).await?.backward_graph().await }.await.is_err());
+                assert!(
+                    async { backward(&rule.apply(&x).await?, None, BackwardMode::Recorded).await }
+                        .await
+                        .is_err()
+                );
             }
         }
     }
@@ -637,8 +648,15 @@ async fn domains(device: &Device) -> Result<()> {
             }
             if matches!(device, Device::Cpu) {
                 let y = rule.apply(&x).await?;
-                assert_eq!(y.backward().await?.get(&x)?.unwrap().dtype(), DType::F32);
-                assert!(y.backward_graph().await.is_err());
+                assert_eq!(
+                    backward(&y, None, BackwardMode::Detached)
+                        .await?
+                        .get(&x)?
+                        .unwrap()
+                        .dtype(),
+                    DType::F32
+                );
+                assert!(backward(&y, None, BackwardMode::Recorded).await.is_err());
             } else {
                 assert!(matches!(
                     rule.apply(&x)

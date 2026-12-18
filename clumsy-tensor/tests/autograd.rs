@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DynLayout,
@@ -30,7 +34,7 @@ async fn mutable_leaves_share_identity_and_candle_style_backward_accumulates() {
         .unwrap();
     assert_eq!(a.to_tensor().id(), a.to_tensor().id());
     let y = a.mul(&b).await.unwrap().add(&a).await.unwrap();
-    let grads = y.backward().await.unwrap();
+    let grads = backward(&y, None, BackwardMode::Detached).await.unwrap();
     assert_eq!(grads.len().unwrap(), 2);
     close(
         &values(grads.get(&a).unwrap().unwrap()).await,
@@ -51,20 +55,40 @@ async fn repeated_operands_and_graph_building_support_second_and_third_derivativ
     let x = TensorMut::from_slice(&[2f64], &[]).unwrap().with_grad().unwrap();
     let y = x.mul(&x).await.unwrap().add(&x).await.unwrap();
     close(
-        &values(y.backward().await.unwrap().get(&x).unwrap().unwrap()).await,
+        &values(
+            backward(&y, None, BackwardMode::Detached)
+                .await
+                .unwrap()
+                .get(&x)
+                .unwrap()
+                .unwrap(),
+        )
+        .await,
         &[5.],
     );
-    let first = y.backward_graph().await.unwrap();
+    let first = backward(&y, None, BackwardMode::Recorded).await.unwrap();
     let dx = first.get(&x).unwrap().unwrap();
     assert!(dx.requires_grad());
     close(
-        &values(dx.backward().await.unwrap().get(&x).unwrap().unwrap()).await,
+        &values(
+            backward(dx, None, BackwardMode::Detached)
+                .await
+                .unwrap()
+                .get(&x)
+                .unwrap()
+                .unwrap(),
+        )
+        .await,
         &[2.],
     );
     let cubic = x.mul(&x).await.unwrap().mul(&x).await.unwrap();
-    let first = cubic.backward_graph().await.unwrap();
-    let second = first.get(&x).unwrap().unwrap().backward_graph().await.unwrap();
-    let third = second.get(&x).unwrap().unwrap().backward().await.unwrap();
+    let first = backward(&cubic, None, BackwardMode::Recorded).await.unwrap();
+    let second = backward(first.get(&x).unwrap().unwrap(), None, BackwardMode::Recorded)
+        .await
+        .unwrap();
+    let third = backward(second.get(&x).unwrap().unwrap(), None, BackwardMode::Detached)
+        .await
+        .unwrap();
     close(&values(first.get(&x).unwrap().unwrap()).await, &[12.]);
     close(&values(second.get(&x).unwrap().unwrap()).await, &[12.]);
     close(&values(third.get(&x).unwrap().unwrap()).await, &[6.]);
@@ -78,7 +102,9 @@ async fn broadcasting_both_operands_reduces_to_their_original_shapes() {
         .with_grad()
         .unwrap();
     let seed = Tensor::from_slice(&[1f64, 2., 3., 4., 5., 6.], &[2, 3]).unwrap();
-    let grads = a.mul(&b).await.unwrap().backward_with(&seed).await.unwrap();
+    let grads = backward(&a.mul(&b).await.unwrap(), Some(&seed), BackwardMode::Detached)
+        .await
+        .unwrap();
     close(&values(grads.get(&a).unwrap().unwrap()).await, &[38., 92.]);
     close(&values(grads.get(&b).unwrap().unwrap()).await, &[18., 24., 30.]);
     assert_eq!(
@@ -102,12 +128,22 @@ async fn semantic_views_and_copies_have_logical_adjoints() {
     let flat = x.permute(&[1, 0]).unwrap().copy().await.unwrap().reshape(&[6]).unwrap();
     let y = flat.mul(&weights).await.unwrap().sum(.., false).await.unwrap();
     close(
-        &values(y.backward().await.unwrap().get(&x).unwrap().unwrap()).await,
+        &values(
+            backward(&y, None, BackwardMode::Detached)
+                .await
+                .unwrap()
+                .get(&x)
+                .unwrap()
+                .unwrap(),
+        )
+        .await,
         &[1., 3., 5., 2., 4., 6.],
     );
     let squared = flat.mul(&flat).await.unwrap().sum(.., false).await.unwrap();
-    let first = squared.backward_graph().await.unwrap();
-    let second = first.get(&x).unwrap().unwrap().backward().await.unwrap();
+    let first = backward(&squared, None, BackwardMode::Recorded).await.unwrap();
+    let second = backward(first.get(&x).unwrap().unwrap(), None, BackwardMode::Detached)
+        .await
+        .unwrap();
     close(
         &values(first.get(&x).unwrap().unwrap()).await,
         &[2., 4., 6., 8., 10., 12.],
@@ -121,11 +157,7 @@ async fn explicit_broadcast_and_sum_to_shape_compose() {
     let expanded = x.broadcast_as(&[2, 3]).unwrap();
     close(
         &values(
-            expanded
-                .sum(.., false)
-                .await
-                .unwrap()
-                .backward()
+            backward(&expanded.sum(.., false).await.unwrap(), None, BackwardMode::Detached)
                 .await
                 .unwrap()
                 .get(&x)
@@ -137,12 +169,13 @@ async fn explicit_broadcast_and_sum_to_shape_compose() {
     );
     let a = Tensor::from_slice(&[1f64; 6], &[2, 3]).unwrap().with_grad().unwrap();
     let seed = Tensor::from_slice(&[1f64, 2., 3.], &[1, 3]).unwrap();
-    let grads = reduction::sum_to_shape(&a, &[1, 3])
-        .await
-        .unwrap()
-        .backward_with(&seed)
-        .await
-        .unwrap();
+    let grads = backward(
+        &reduction::sum_to_shape(&a, &[1, 3]).await.unwrap(),
+        Some(&seed),
+        BackwardMode::Detached,
+    )
+    .await
+    .unwrap();
     close(
         &values(grads.get(&a).unwrap().unwrap()).await,
         &[1., 2., 3., 1., 2., 3.],
@@ -155,7 +188,7 @@ async fn empty_broadcast_domains_produce_zero_and_empty_gradients() {
     let b = Tensor::from_slice(&[2f64, 3., 4.], &[3]).unwrap().with_grad().unwrap();
     let y = x.mul(&b).await.unwrap().sum(.., false).await.unwrap();
     close(&values(&y).await, &[0.]);
-    let grads = y.backward().await.unwrap();
+    let grads = backward(&y, None, BackwardMode::Detached).await.unwrap();
     assert!(grads.get(&x).unwrap().unwrap().is_empty());
     assert_eq!(
         grads.get(&x).unwrap().unwrap().layout().dims().collect::<Vec<_>>(),
@@ -172,7 +205,9 @@ async fn strided_leaf_gradients_are_dense_and_raw_tracked_views_fail_explicitly(
         .unwrap()
         .with_grad()
         .unwrap();
-    let grads = x.mul(&x).await.unwrap().backward().await.unwrap();
+    let grads = backward(&x.mul(&x).await.unwrap(), None, BackwardMode::Detached)
+        .await
+        .unwrap();
     close(
         &values(grads.get(&x).unwrap().unwrap()).await,
         &[2., 6., 10., 14., 18., 22.],
@@ -192,18 +227,22 @@ async fn constants_are_saved_and_detach_only_removes_connectivity() {
     let y = x.mul(&constant).await.unwrap();
     drop(constant);
     close(
-        &values(y.backward().await.unwrap().get(&x).unwrap().unwrap()).await,
+        &values(
+            backward(&y, None, BackwardMode::Detached)
+                .await
+                .unwrap()
+                .get(&x)
+                .unwrap()
+                .unwrap(),
+        )
+        .await,
         &[3.],
     );
     let square = x.mul(&x).await.unwrap().detach();
     assert!(!square.requires_grad());
     close(
         &values(
-            square
-                .mul(&x)
-                .await
-                .unwrap()
-                .backward()
+            backward(&square.mul(&x).await.unwrap(), None, BackwardMode::Detached)
                 .await
                 .unwrap()
                 .get(&x)
@@ -216,7 +255,9 @@ async fn constants_are_saved_and_detach_only_removes_connectivity() {
     let separate_leaf = x.detach().with_grad().unwrap();
     assert_ne!(x.id(), separate_leaf.id());
     assert!(x.shares_storage(&separate_leaf));
-    let grads = x.mul(&separate_leaf).await.unwrap().backward().await.unwrap();
+    let grads = backward(&x.mul(&separate_leaf).await.unwrap(), None, BackwardMode::Detached)
+        .await
+        .unwrap();
     assert_eq!(grads.len().unwrap(), 2);
     close(&values(grads.get(&x).unwrap().unwrap()).await, &[2.]);
     close(&values(grads.get(&separate_leaf).unwrap().unwrap()).await, &[2.]);
@@ -227,16 +268,16 @@ async fn reusable_leaf_slots_distinguish_absence_and_preserve_allocation() {
     let mut x = TensorMut::from_slice(&[2f64, 3.], &[2]).unwrap().with_grad().unwrap();
     let mut store = GradStore::new();
     let y = x.mul(&x).await.unwrap();
-    y.backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&y, None).await.unwrap();
     let alias = store.get(&x).unwrap().unwrap().clone();
     let address = alias.as_slice::<f64>().unwrap().as_ptr();
-    y.backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&y, None).await.unwrap();
     close(&values(store.get(&x).unwrap().unwrap()).await, &[8., 12.]);
     store.reset();
     assert!(store.get(&x).unwrap().is_none());
     // Mutate only after the previous backward; the old forward is not reused.
     x.fill(4f64).await.unwrap();
-    x.mul(&x).await.unwrap().backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&x.mul(&x).await.unwrap(), None).await.unwrap();
     close(&values(store.get(&x).unwrap().unwrap()).await, &[8., 8.]);
     assert_eq!(
         store.get(&x).unwrap().unwrap().as_slice::<f64>().unwrap().as_ptr(),
@@ -271,17 +312,28 @@ async fn invalid_seeds_and_unsupported_operations_fail_without_recording_a_fake_
     assert!(!output.requires_grad());
     assert_eq!(calls.get(), 2);
     assert!(
-        x.backward_with(&Tensor::from_slice(&[1f64], &[]).unwrap())
-            .await
-            .is_err()
+        backward(
+            &x,
+            Some(&Tensor::from_slice(&[1f64], &[]).unwrap()),
+            BackwardMode::Detached
+        )
+        .await
+        .is_err()
     );
     assert!(
-        x.backward_with(&Tensor::from_slice(&[1f32, 2.], &[2]).unwrap())
-            .await
-            .is_err()
+        backward(
+            &x,
+            Some(&Tensor::from_slice(&[1f32, 2.], &[2]).unwrap()),
+            BackwardMode::Detached
+        )
+        .await
+        .is_err()
     );
     assert_eq!(
-        output.backward().await.unwrap_err().downcast_ref::<TensorError>(),
+        backward(&output, None, BackwardMode::Detached)
+            .await
+            .unwrap_err()
+            .downcast_ref::<TensorError>(),
         Some(&TensorError::NoGradient)
     );
     assert!(Tensor::from_slice(&[1u32], &[]).unwrap().with_grad().is_err());
@@ -305,7 +357,15 @@ async fn compute_metadata_selects_a_builtin_rule_without_a_typeid_table() {
     let y = x.map_binary(&x, &EquivalentAdd).await.unwrap();
     close(&values(&y).await, &[4., 6.]);
     close(
-        &values(y.backward().await.unwrap().get(&x).unwrap().unwrap()).await,
+        &values(
+            backward(&y, None, BackwardMode::Detached)
+                .await
+                .unwrap()
+                .get(&x)
+                .unwrap()
+                .unwrap(),
+        )
+        .await,
         &[2., 2.],
     );
 }
@@ -367,11 +427,15 @@ async fn active_zero_cotangents_are_not_structurally_disconnected() {
     let x = Tensor::from_slice(&[0f64], &[]).unwrap().with_grad().unwrap();
     let c = Tensor::from_slice(&[f64::INFINITY], &[]).unwrap();
     let seed = Tensor::from_slice(&[0f64], &[]).unwrap();
-    let grads = x.mul(&c).await.unwrap().backward_with(&seed).await.unwrap();
+    let grads = backward(&x.mul(&c).await.unwrap(), Some(&seed), BackwardMode::Detached)
+        .await
+        .unwrap();
     assert!(values(grads.get(&x).unwrap().unwrap()).await[0].is_nan());
     let minus_zero = Tensor::from_slice(&[-0f64], &[]).unwrap();
     let one = Tensor::from_slice(&[1f64], &[]).unwrap();
-    let grads = x.add(&one).await.unwrap().backward_with(&minus_zero).await.unwrap();
+    let grads = backward(&x.add(&one).await.unwrap(), Some(&minus_zero), BackwardMode::Detached)
+        .await
+        .unwrap();
     assert_eq!(
         values(grads.get(&x).unwrap().unwrap()).await[0].to_bits(),
         (-0f64).to_bits()
@@ -401,7 +465,9 @@ async fn tensor_formulas_conform_to_compute_reference_rules() {
                 Div::default().backward(a, b, Div::default().scalar(a, b), g),
             ),
         ] {
-            let grads = result.unwrap().backward_with(&seed).await.unwrap();
+            let grads = backward(&result.unwrap(), Some(&seed), BackwardMode::Detached)
+                .await
+                .unwrap();
             close(&values(grads.get(&lhs).unwrap().unwrap()).await, &[expected.0]);
             close(&values(grads.get(&rhs).unwrap().unwrap()).await, &[expected.1]);
         }
@@ -432,7 +498,7 @@ async fn composed_graph_matches_independent_finite_difference_objective() {
         .div(&rhs)
         .await
         .unwrap();
-    let grads = result.backward_with(&seed).await.unwrap();
+    let grads = backward(&result, Some(&seed), BackwardMode::Detached).await.unwrap();
     let h = 1e-5;
     let mut da = Vec::new();
     let mut db = Vec::new();
@@ -457,12 +523,18 @@ async fn composed_graph_matches_independent_finite_difference_objective() {
 #[clumsy_compute_macros::test]
 async fn f32_tails_and_recorded_seed_dependencies_work() {
     let x = TensorMut::from_slice(&[2f32; 17], &[17]).unwrap().with_grad().unwrap();
-    let grads = x.mul(&x).await.unwrap().backward().await.unwrap();
+    let grads = backward(&x.mul(&x).await.unwrap(), None, BackwardMode::Detached)
+        .await
+        .unwrap();
     assert_eq!(grads.get(&x).unwrap().unwrap().as_slice::<f32>().unwrap(), &[4.; 17]);
     let a = Tensor::from_slice(&[2f64], &[]).unwrap().with_grad().unwrap();
     let seed = Tensor::from_slice(&[3f64], &[]).unwrap().with_grad().unwrap();
-    let first = a.mul(&a).await.unwrap().backward_graph_with(&seed).await.unwrap();
-    let second = first.get(&a).unwrap().unwrap().backward().await.unwrap();
+    let first = backward(&a.mul(&a).await.unwrap(), Some(&seed), BackwardMode::Recorded)
+        .await
+        .unwrap();
+    let second = backward(first.get(&a).unwrap().unwrap(), None, BackwardMode::Detached)
+        .await
+        .unwrap();
     close(&values(second.get(&a).unwrap().unwrap()).await, &[6.]);
     close(&values(second.get(&seed).unwrap().unwrap()).await, &[4.]);
 }
@@ -472,10 +544,10 @@ async fn mode_is_restored_after_backward_errors_and_explicit_mode_overrides_oute
     let x = Tensor::from_slice(&[2f64], &[]).unwrap().with_grad().unwrap();
     let y = x.mul(&x).await.unwrap();
     let bad_seed = Tensor::from_slice(&[1f64, 2.], &[2]).unwrap();
-    assert!(y.backward_with(&bad_seed).await.is_err());
+    assert!(backward(&y, Some(&bad_seed), BackwardMode::Detached).await.is_err());
     assert!(x.add(&x).await.unwrap().requires_grad());
     no_grad(async {
-        let grads = y.backward_graph().await.unwrap();
+        let grads = backward(&y, None, BackwardMode::Recorded).await.unwrap();
         assert!(grads.get(&x).unwrap().unwrap().requires_grad());
         assert!(!x.add(&x).await.unwrap().requires_grad());
     })
@@ -486,12 +558,13 @@ async fn mode_is_restored_after_backward_errors_and_explicit_mode_overrides_oute
 async fn externally_borrowed_gradient_slice_is_not_overwritten_on_reset() {
     let x = Tensor::from_slice(&[2f64], &[]).unwrap().with_grad().unwrap();
     let y = x.mul(&x).await.unwrap();
-    let mut store = y.backward().await.unwrap();
+    let mut store = backward(&y, None, BackwardMode::Detached).await.unwrap();
     let alias = store.get(&x).unwrap().unwrap().clone();
     let read = alias.as_slice::<f64>().unwrap();
     store.reset();
     assert_eq!(
-        y.backward_into(None, &mut store)
+        store
+            .accumulate(&y, None)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
@@ -499,7 +572,7 @@ async fn externally_borrowed_gradient_slice_is_not_overwritten_on_reset() {
     );
     assert_eq!(read, &[4.]);
     drop(read);
-    y.backward_into(None, &mut store).await.unwrap();
+    store.accumulate(&y, None).await.unwrap();
     close(&values(store.get(&x).unwrap().unwrap()).await, &[4.]);
 }
 
@@ -521,7 +594,9 @@ async fn fixed_fp8_codes_can_train_f32_scales_after_explicit_decoding() {
             .with_grad()
             .unwrap();
         let seed = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[2, 3]).unwrap();
-        let grads = q.mul(&scale).await.unwrap().backward_with(&seed).await.unwrap();
+        let grads = backward(&q.mul(&scale).await.unwrap(), Some(&seed), BackwardMode::Detached)
+            .await
+            .unwrap();
         assert_eq!(grads.len().unwrap(), 1);
         assert!(grads.get(&q).unwrap().is_none());
         assert_eq!(
@@ -535,7 +610,9 @@ async fn fixed_fp8_codes_can_train_f32_scales_after_explicit_decoding() {
         .with_grad()
         .unwrap();
     assert_eq!(narrow.gradient_spec().unwrap().dtype(), clumsy_tensor::DType::F32);
-    let grads = narrow.mul(&narrow).await.unwrap().backward().await.unwrap();
+    let grads = backward(&narrow.mul(&narrow).await.unwrap(), None, BackwardMode::Detached)
+        .await
+        .unwrap();
     assert_eq!(grads.get(&narrow).unwrap().unwrap().as_slice::<f32>().unwrap(), &[2.]);
     let tiny = Tensor::from_slice(&[F8E4M3FN::from_f32(1.)], &[])
         .unwrap()

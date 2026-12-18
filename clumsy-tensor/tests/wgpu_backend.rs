@@ -68,6 +68,10 @@ use clumsy_kernels_data::{
         clumsy_copy_u32,
     },
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
@@ -1222,7 +1226,7 @@ async fn wgpu_cached_rotary_tracks_the_input_on_owner() -> Result<()> {
     let s = Tensor::from_slice_on(&[BF16::from_f32(1.); 32], &[1, 1, 32], &owner).await?;
     let y = clumsy_tensor::operation::rotary_split_half(&x, &c, &s, true).await?;
     assert!(y.device().same_device(&owner.as_ref()));
-    let gradients = y.backward().await?;
+    let gradients = backward(&y, None, BackwardMode::Detached).await?;
     let dx = f32_values(gradients.get(&x)?.unwrap()).await?;
     let output = y.to_device(&Device::Cpu).await?;
     for (i, &v) in output.as_slice::<BF16>()?.iter().enumerate() {
@@ -2362,7 +2366,7 @@ async fn wgpu_fp8_encodes_and_decodes_on_owner() -> Result<()> {
         .with_grad()?;
     let encoded = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&tracked, Fp8Scale::AbsMax).await?;
     let seed = Tensor::from_slice_on(&[1f32, 2., 3.], &[1, 3], &owner).await?;
-    let gradients = encoded.backward_with(&seed).await?;
+    let gradients = backward(&encoded, Some(&seed), BackwardMode::Detached).await?;
     assert_eq!(f32_values(gradients.get(&tracked)?.unwrap()).await?, [1., 2., 3.]);
     assert!(
         clumsy_tensor::capture::with_capture(async {
@@ -2467,17 +2471,17 @@ async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Re
         (x.min(1, false).await?, [4., 0., 0., -4., 0., -4.]),
         (x.max(1, false).await?, [0., 2., 2., 0., -8., 0.]),
     ] {
-        let grads = value.backward_with(&seed).await?;
+        let grads = backward(&value, Some(&seed), BackwardMode::Detached).await?;
         let dx = grads.get(&x)?.unwrap();
         assert!(dx.device().same_device(&owner.as_ref()));
         assert_eq!(dx.shape(), x.shape());
         assert_eq!(f32_values(dx).await?, expected);
     }
     let nan = nan.with_grad()?;
-    let grads = nan.max(.., false).await?.backward().await?;
+    let grads = backward(&nan.max(.., false).await?, None, BackwardMode::Detached).await?;
     assert!(f32_values(grads.get(&nan)?.unwrap()).await?.iter().all(|x| x.is_nan()));
     let empty = empty.with_grad()?;
-    let grads = empty.min(1, false).await?.backward().await?;
+    let grads = backward(&empty.min(1, false).await?, None, BackwardMode::Detached).await?;
     assert_eq!(grads.get(&empty)?.unwrap().shape(), [2, 0]);
     Ok(())
 }
@@ -2505,17 +2509,17 @@ async fn wgpu_axis_reductions_and_broadcasts_accumulate_gradients() -> Result<()
         .with_grad()?;
     // Each x row receives 1.5 times the column sums. Both broadcasts
     // contribute those sums to bias, one explicit and one implicit.
-    let grads = y.backward_with(&seed).await?;
+    let grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     for (leaf, expected) in [(&x, &[-3., 6., 24., -3., 6., 24.][..]), (&bias, &[-4., 8., 32.][..])] {
         let grad = grads.get(leaf)?.unwrap();
         assert!(grad.device().same_device(&owner.as_ref()));
         assert_eq!(grad.shape(), leaf.shape());
         assert_eq!(f32_values(grad).await?, expected);
     }
-    let graph = y.backward_graph_with(&seed).await?;
-    let second = graph.get(&x)?.unwrap().backward().await?;
+    let graph = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
+    let second = backward(graph.get(&x)?.unwrap(), None, BackwardMode::Detached).await?;
     assert_eq!(f32_values(second.get(&seed)?.unwrap()).await?, [3.; 6]);
-    let empty = bias.broadcast_as(&[0, 3])?.backward().await?;
+    let empty = backward(&bias.broadcast_as(&[0, 3])?, None, BackwardMode::Detached).await?;
     assert_eq!(f32_values(empty.get(&bias)?.unwrap()).await?, [0.; 3]);
     Ok(())
 }
@@ -2613,7 +2617,7 @@ async fn wgpu_softmax_uses_packed_rows_and_restores_axis_order() -> Result<()> {
         assert!((value - expected).abs() <= 1e-7 + 1e-5 * expected);
     }
     let seed = Tensor::from_slice_on(&[1f32, 0., -2., -1., 1., 1.], &[2, 3], &owner).await?;
-    let grads = result.backward_with(&seed).await?;
+    let grads = backward(&result, Some(&seed), BackwardMode::Detached).await?;
     let dx = grads.get(&x)?.unwrap();
     assert!(dx.device().same_device(&owner.as_ref()));
     assert_eq!(dx.shape(), [2, 3]);
@@ -2631,7 +2635,14 @@ async fn wgpu_softmax_uses_packed_rows_and_restores_axis_order() -> Result<()> {
         let empty = x.softmax(-1).await?;
         assert!(empty.device().same_device(&owner.as_ref()));
         assert_eq!(empty.shape(), shape);
-        assert_eq!(empty.backward().await?.get(&x)?.unwrap().shape(), shape);
+        assert_eq!(
+            backward(&empty, None, BackwardMode::Detached)
+                .await?
+                .get(&x)?
+                .unwrap()
+                .shape(),
+            shape
+        );
     }
     Ok(())
 }
@@ -2832,7 +2843,7 @@ async fn wgpu_layer_norm_backward_uses_both_planes_and_reduces_affine_gradients(
     assert_eq!(captured.trace.nodes.len(), 1);
     assert_eq!(captured.trace.nodes[0].operation.kind, "clumsy.function.layer_norm");
     let seed = Tensor::from_slice_on(&[1f32, 2., 3., -4., 2., -1., 0., 2.], &[2, 4], &owner).await?;
-    let grads = captured.output.backward_with(&seed).await?;
+    let grads = backward(&captured.output, Some(&seed), BackwardMode::Detached).await?;
     // Both rows normalize to [-1, -1, 1, 1], with inverse scales 1 and 1/2.
     // Projection subtracts each pair's mean from the weighted seed.
     for (leaf, expected) in [
@@ -2860,7 +2871,7 @@ async fn wgpu_layer_norm_backward_uses_both_planes_and_reduces_affine_gradients(
             .await?
             .with_grad()?;
         let b = w.detach().with_grad()?;
-        let grads = layer_norm(&x, &w, &b, 1e-5).await?.backward().await?;
+        let grads = backward(&layer_norm(&x, &w, &b, 1e-5).await?, None, BackwardMode::Detached).await?;
         assert_eq!(grads.get(&x)?.unwrap().shape(), shape);
         for leaf in [&w, &b] {
             assert_eq!(f32_values(grads.get(leaf)?.unwrap()).await?, vec![0.; shape[1]]);
@@ -3293,7 +3304,7 @@ async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() ->
         .is_err()
     );
     for value in [&y, &configured] {
-        let grads = value.backward_with(&seed).await?;
+        let grads = backward(value, Some(&seed), BackwardMode::Detached).await?;
         for (leaf, expected) in [(&x, [19., 22., 43., 50.]), (&w, [10., 14., 14., 20.])] {
             let grad = grads.get(leaf)?.unwrap();
             assert!(grad.device().same_device(&owner.as_ref()));
@@ -3301,9 +3312,13 @@ async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() ->
             assert_eq!(f32_values(grad).await?, expected);
         }
     }
-    assert!(configured.backward_graph_with(&seed).await.is_err());
+    assert!(
+        backward(&configured, Some(&seed), BackwardMode::Recorded)
+            .await
+            .is_err()
+    );
     // Differentiating <dW, W> recovers dX and the product through the seed.
-    let graph = y.backward_graph_with(&seed).await?;
+    let graph = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
     let second = vjp(&[(graph.get(&w)?.unwrap(), &w)], &[&x, &seed], Reject).await?;
     assert_eq!(f32_values(&second[0]).await?, [19., 22., 43., 50.]);
     assert_eq!(f32_values(&second[1]).await?, [17., 23., 39., 53.]);
@@ -3317,7 +3332,7 @@ async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() ->
     let scale = Tensor::from_slice_on(&[2f32], &[1, 1], &owner).await?.with_grad()?;
     for batches in [0, 3] {
         let input = Tensor::from_slice_on(&vec![3f32; batches], &[batches, 1, 1], &owner).await?;
-        let grads = input.matmul(&scale, None).await?.backward().await?;
+        let grads = backward(&input.matmul(&scale, None).await?, None, BackwardMode::Detached).await?;
         assert_eq!(f32_values(grads.get(&scale)?.unwrap()).await?, [3. * batches as f32]);
     }
     // Only dW needs five batch axes: forward can fold the innermost
@@ -3331,7 +3346,7 @@ async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() ->
         .with_grad()?;
     let fixed = scale.detach();
     let y = view.matmul(&fixed, None).await?;
-    let grads = y.backward().await?;
+    let grads = backward(&y, None, BackwardMode::Detached).await?;
     assert_eq!(f32_values(grads.get(&view)?.unwrap()).await?, [2.; 32]);
     // Reversing the five equal batch axes prevents folding until the
     // cotangent or direction is packed. Keep implicit transfers disabled.
@@ -3340,7 +3355,7 @@ async fn wgpu_f32_matmul_backward_checks_each_broadcast_and_retains_history() ->
     let right_input = y.detach().with_grad()?;
     let right = fixed.matmul(&right_input, None).await?;
     for (product, input) in [(&y, &view), (&configured, &view), (&right, &right_input)] {
-        let grads = product.backward_with(&reversed).await?;
+        let grads = backward(product, Some(&reversed), BackwardMode::Detached).await?;
         assert_eq!(f32_values(grads.get(input)?.unwrap()).await?, [4.; 32]);
     }
     let tangent = jvp(&[&y], &[&view], &[&reversed], Reject).await?;
@@ -3496,7 +3511,7 @@ async fn wgpu_narrow_matmul_backward_reduces_before_rounding() -> Result<()> {
             .to_dtype(dy)
             .await?
             .transpose(0, 1)?;
-        let grads = y.backward_with(&seed).await?;
+        let grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
         for (leaf, dtype, expected) in [
             (&x, dx, [first * 5. + 14., first * 6. + 16., 33., 38.]),
             (&w, dw, [first - 1., first * 2. + 4., -2., 20.]),
@@ -3508,7 +3523,7 @@ async fn wgpu_narrow_matmul_backward_reduces_before_rounding() -> Result<()> {
             let expected = expected.map(|v| if dtype == Narrow { BF16::from_f32(v).to_f32() } else { v });
             assert_eq!(f32_values(&grad.to_dtype(F32).await?).await?, expected);
         }
-        assert!(y.backward_graph_with(&seed).await.is_err());
+        assert!(backward(&y, Some(&seed), BackwardMode::Recorded).await.is_err());
     }
 
     // No forward output and no dX elements, but backward would still

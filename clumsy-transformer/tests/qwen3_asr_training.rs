@@ -16,6 +16,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::loss::{
     Reduction,
@@ -72,7 +76,7 @@ async fn one_clip_projector_qat() -> Result<()> {
     let predict = async |m: &Model| transcript_logits(m, &m.encode(&mel, 50).await?).await;
     let logits = predict(&model).await?;
     let before = logits.to_le_bytes().await?;
-    let grads = transcript_loss(&logits).await?.backward().await?;
+    let grads = backward(&transcript_loss(&logits).await?, None, BackwardMode::Detached).await?;
     let mut optimizer = AdamW::new(
         params,
         AdamWConfig {
@@ -202,7 +206,9 @@ async fn one_clip_transcript_gradients() -> Result<()> {
         matches!(device, Device::Cpu) || cmp.passed(),
         "native transcript logits: {cmp}"
     );
-    let gradients = loss.backward().await.context("transcript backward")?;
+    let gradients = backward(&loss, None, BackwardMode::Detached)
+        .await
+        .context("transcript backward")?;
     let params = model.parameters()?;
     ensure!(
         params.len() + 3 == reference.tensors().len(),
@@ -339,7 +345,7 @@ async fn one_clip_projector_lora() -> Result<()> {
         if step == 0 {
             assert_eq!(logits.to_le_bytes().await?, baseline);
         }
-        let grads = transcript_loss(&logits).await?.backward().await?;
+        let grads = backward(&transcript_loss(&logits).await?, None, BackwardMode::Detached).await?;
         for (factor, active) in factors.iter().zip([step != 0, true]) {
             let g = grads
                 .get(factor.tensor())?

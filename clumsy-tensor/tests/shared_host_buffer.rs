@@ -1,5 +1,9 @@
 #![cfg(all(feature = "cuda", feature = "hip"))]
 use clumsy_compute::encoding::Q8_0;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -150,7 +154,7 @@ async fn transit(origin: Device, target: Device) -> Result<()> {
         assert!(moved.requires_grad());
         assert_eq!(moved.gradient_spec().unwrap().dtype(), DType::F64);
         let seed = Tensor::from_slice_on(&[1f64, 2., 3., 4.], &[2, 2], &target).await?;
-        let gradients = moved.backward_with(&seed).await?;
+        let gradients = backward(&moved, Some(&seed), BackwardMode::Detached).await?;
         let gradient = gradients.get(&input)?.unwrap();
         assert!(gradient.device().same_device(&origin.as_ref()));
         assert_eq!(gradient.start_offset(), 0);

@@ -13,6 +13,10 @@ use clumsy_kernels::{
         clumsy_delta_norm128_bf16_f32_backward,
     },
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
@@ -89,9 +93,9 @@ async fn cpu_oracle(input: &Tensor, seed: &Tensor) -> Result<Tensor> {
     let r = u.rsqrt().await?;
     let dot = canonical_sum(&g.mul(&x.detach()).await?, rows)?;
     // Separate owning unary calls retain their rounded intermediate, including subnormal division results.
-    let norm_store = r.backward_with(&dot).await?;
+    let norm_store = backward(&r, Some(&dot), BackwardMode::Detached).await?;
     let du = norm_store.get(&u)?.unwrap().broadcast_as(&[rows, 128])?;
-    let square_store = square.backward_with(&du).await?;
+    let square_store = backward(&square, Some(&du), BackwardMode::Detached).await?;
     g.mul(&r.detach())
         .await?
         .add(square_store.get(&x)?.unwrap())
@@ -217,7 +221,7 @@ async fn check(device: Device, native: bool) -> Result<()> {
             };
             let before = input.to_le_bytes().await?;
             let reference = eager(&input).await?;
-            let mut expected_store = reference.backward_with(&gradient).await?;
+            let mut expected_store = backward(&reference, Some(&gradient), BackwardMode::Detached).await?;
             let expected = if native {
                 expected_store.get(&input)?.unwrap().clone()
             } else {
@@ -227,23 +231,27 @@ async fn check(device: Device, native: bool) -> Result<()> {
             assert!(normalized.requires_grad() && normalized.layout().is_contiguous());
             assert!(!normalized.shares_storage(&input));
             same(&normalized, &reference).await?;
-            let mut actual = normalized.backward_with(&gradient).await?;
+            let mut actual = backward(&normalized, Some(&gradient), BackwardMode::Detached).await?;
             assert!(!actual.get(&input)?.unwrap().shares_storage(&gradient));
             same(actual.get(&input)?.unwrap(), expected_store.get(&input)?.unwrap()).await?;
             if n == 3 {
-                reference.backward_into(Some(&gradient), &mut expected_store).await?;
-                normalized.backward_into(Some(&gradient), &mut actual).await?;
+                expected_store.accumulate(&reference, Some(&gradient)).await?;
+                actual.accumulate(&normalized, Some(&gradient)).await?;
                 same(actual.get(&input)?.unwrap(), expected_store.get(&input)?.unwrap()).await?;
                 expected_store.reset();
                 actual.reset();
-                reference.backward_into(Some(&gradient), &mut expected_store).await?;
-                normalized.backward_into(Some(&gradient), &mut actual).await?;
+                expected_store.accumulate(&reference, Some(&gradient)).await?;
+                actual.accumulate(&normalized, Some(&gradient)).await?;
                 same(actual.get(&input)?.unwrap(), expected_store.get(&input)?.unwrap()).await?;
                 let plain = clumsy_tensor::no_grad(normalize(&input)).await?;
                 assert!(!plain.requires_grad());
             }
             if native && n == 3 {
-                assert!(normalized.backward_graph_with(&gradient).await.is_err());
+                assert!(
+                    backward(&normalized, Some(&gradient), BackwardMode::Recorded)
+                        .await
+                        .is_err()
+                );
                 use clumsy_tensor::autograd::{
                     ConstantOutputs,
                     jvp,
@@ -365,8 +373,8 @@ async fn native_delta_norm_uses_eager_with_forward_only_image() -> Result<()> {
     same(&normalize(&x).await?, &eager(&x).await?).await?;
     let x = x.with_grad()?;
     let g = Tensor::from_slice_on(&[1f32; 16 * 128], &[1, 16, 1, 128], &device).await?;
-    let gradients = normalize(&x).await?.backward_with(&g).await?;
-    let expected = eager(&x).await?.backward_with(&g).await?;
+    let gradients = backward(&normalize(&x).await?, Some(&g), BackwardMode::Detached).await?;
+    let expected = backward(&eager(&x).await?, Some(&g), BackwardMode::Detached).await?;
     same(gradients.get(&x)?.unwrap(), expected.get(&x)?.unwrap()).await?;
     Ok(())
 }

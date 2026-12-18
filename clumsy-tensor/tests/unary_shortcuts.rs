@@ -1,5 +1,9 @@
 //! Named methods must be thin wrappers over the exact existing operation.
 use clumsy_compute::ops::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     Cast,
@@ -162,7 +166,7 @@ async fn configured_rounding_and_reciprocal(device: &Device) -> Result<()> {
             RoundMode::Down,
         ] {
             let y = x.round_with(mode).await?;
-            let gradients = y.sum(.., false).await?.backward().await?;
+            let gradients = backward(&y.sum(.., false).await?, None, BackwardMode::Detached).await?;
             assert_eq!(
                 gradients
                     .get(&x)
@@ -177,7 +181,7 @@ async fn configured_rounding_and_reciprocal(device: &Device) -> Result<()> {
         }
         for policy in [Policy::Full, Policy::Approx] {
             let y = x.recip_with(policy).await?;
-            let gradients = y.sum(.., false).await?.backward().await?;
+            let gradients = backward(&y.sum(.., false).await?, None, BackwardMode::Detached).await?;
             let y = y.detach().to_device(&Device::Cpu).await?;
             let g = gradients
                 .get(&x)

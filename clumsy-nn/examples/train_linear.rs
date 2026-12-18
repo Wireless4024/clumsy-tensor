@@ -57,7 +57,7 @@ async fn main() -> Result<()> {
         } else {
             forward.await?
         };
-        loss.backward_into(None, &mut gradients).await?;
+        gradients.accumulate(&loss, None).await?;
         drop(loss);
         optimizer.step(&gradients).await?;
     }

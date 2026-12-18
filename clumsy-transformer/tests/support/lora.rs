@@ -14,6 +14,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 
 pub fn config(scope: &str) -> LoraConfig {
@@ -54,7 +58,12 @@ pub async fn qualify(
             );
         }
         let output = output.to_dtype(DType::F32).await?;
-        let grads = output.mul(&output).await?.mean(.., false).await?.backward().await?;
+        let grads = backward(
+            &output.mul(&output).await?.mean(.., false).await?,
+            None,
+            BackwardMode::Detached,
+        )
+        .await?;
         for (factor, active) in [(&a, step != 0), (&b, true)] {
             let g = grads
                 .get(factor.tensor())?

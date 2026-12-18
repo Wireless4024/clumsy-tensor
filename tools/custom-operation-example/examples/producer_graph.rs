@@ -1,5 +1,9 @@
 //! Independent two-output operation using only the public production interface.
 //! Ordinary Tensor backward reaches the callback and preserves further derivatives.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     self as api,
     BackwardContext,
@@ -112,14 +116,14 @@ async fn main() -> Result<()> {
     assert_eq!(output.1.as_slice::<f64>()?, [1., 2., 3.]);
     {
         let loss = output.0.add(&output.1).await?;
-        let first = loss.backward_graph().await?;
+        let first = backward(&loss, None, BackwardMode::Recorded).await?;
         assert_eq!(calls.get(), 1);
         assert_eq!(first.get(&x)?.unwrap().as_slice::<f64>()?, [3., 5., 7.]);
-        let second = first.get(&x)?.unwrap().backward().await?;
+        let second = backward(first.get(&x)?.unwrap(), None, BackwardMode::Detached).await?;
         assert_eq!(second.get(&x)?.unwrap().as_slice::<f64>()?, [2.; 3]);
-        let mut store = loss.backward().await?;
+        let mut store = backward(&loss, None, BackwardMode::Detached).await?;
         store.reset();
-        loss.backward_into(None, &mut store).await?;
+        store.accumulate(&loss, None).await?;
         assert_eq!(store.get(&x)?.unwrap().as_slice::<f64>()?, [3., 5., 7.]);
         println!(
             "PASS production downstream graph: one shared producer, ordinary backward, second derivative and reset"

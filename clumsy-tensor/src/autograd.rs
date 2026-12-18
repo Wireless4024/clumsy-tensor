@@ -306,16 +306,37 @@ pub(crate) fn validate_gradient(value: &Tensor, gradient: &Tensor) -> Result<()>
     Ok(())
 }
 
-// None is an internal structural-zero seed, not the public implicit-ones spelling.
-async fn run(root: &Tensor, seed: Option<&Tensor>, leaves: &mut GradStore, detach: bool) -> Result<()> {
-    run_roots(&[(root, seed)], leaves, detach).await
+/// Whether reverse mode records the derivative computation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackwardMode {
+    /// Compute numerical gradients in reusable, detached buffers.
+    Detached,
+    /// Record derivative expressions, including dependencies on a tracked seed.
+    /// Unsupported rules fail rather than silently detaching part of the graph.
+    Recorded,
 }
 
-// One request for all seeded outputs: a shared producer must not run once per
-// output. The ordinary single-root entry keeps its stack-sized seed collection.
-async fn run_roots(roots: &[(&Tensor, Option<&Tensor>)], leaves: &mut GradStore, detach: bool) -> Result<()> {
-    run_roots_at(roots, leaves, detach, &HashSet::new(), None).await
+/// Differentiate a tracked output into a fresh store of leaf gradients.
+///
+/// `None` seeds every component with one in the output's declared cotangent
+/// dtype (equivalent to differentiating its sum). An explicit seed must match
+/// the cotangent shape, dtype and device owner. Even a numerical zero is a
+/// real seed. The mode overrides ambient [`no_grad`] during this pass; it
+/// cannot restore an unrecorded forward graph. Not available during capture.
+///
+/// Use [`GradStore::accumulate`] to add losses into an existing window.
+pub async fn backward(output: &Tensor, seed: Option<&Tensor>, mode: BackwardMode) -> Result<GradStore> {
+    let mut gradients = GradStore::new();
+    gradients.backpropagate(output, seed, mode).await?;
+    Ok(gradients)
 }
+
+// None here is an internal structural zero, not the public implicit ones.
+async fn run(root: &Tensor, seed: Option<&Tensor>, leaves: &mut GradStore, detach: bool) -> Result<()> {
+    run_roots_at(&[(root, seed)], leaves, detach, &HashSet::new(), None).await
+}
+
+// Walk all seeded outputs together so a shared producer runs just once.
 async fn run_roots_at(
     roots: &[(&Tensor, Option<&Tensor>)],
     leaves: &mut GradStore,
@@ -430,7 +451,7 @@ async fn run_roots_scoped(
         let root_leaf = detach && terminal(root.backprop().expect("tracked root"), boundary);
         let target = if root_leaf { &mut *leaves } else { &mut pending };
         if let Some(seed) = seed {
-            target.accumulate(root, seed.clone(), root_leaf).await?;
+            target.contribute(root, seed.clone(), root_leaf).await?;
         } else {
             target.zero(root, root_leaf).await?;
         }
@@ -487,7 +508,7 @@ async fn run_roots_scoped(
             .expect("reachable leaf receives a contribution")
             .into_tensor()
         {
-            Some(grad) => leaves.accumulate(tensor, grad, detach).await?,
+            Some(grad) => leaves.contribute(tensor, grad, detach).await?,
             None => leaves.zero(tensor, true).await?,
         }
     }
@@ -550,7 +571,7 @@ impl Targets for ProducerTargets<'_> {
                         }
                     }
                     destination(tensor, self.pending, self.leaves, self.detach, self.boundary)
-                        .accumulate(tensor, value, self.detach)
+                        .contribute(tensor, value, self.detach)
                         .await
                 }
             }
@@ -617,70 +638,5 @@ impl Tensor {
             )
             .expect("validated recorded cotangent extent"),
         )
-    }
-    /// First-order reverse mode, seeding every output component with one in its
-    /// declared cotangent dtype. Numerical gradients use reusable mutable buffers.
-    pub async fn backward(&self) -> Result<GradStore> {
-        self.backward_mode(None, false).await
-    }
-    /// First-order VJP with an exact cotangent shape/dtype/owner-matched seed.
-    pub async fn backward_with(&self, seed: &Tensor) -> Result<GradStore> {
-        self.backward_mode(Some(seed), false).await
-    }
-    /// Record the derivative graph for supported rules, regardless of ambient
-    /// no_grad. This cannot restore a forward graph that was never recorded.
-    pub async fn backward_graph(&self) -> Result<GradStore> {
-        self.backward_mode(None, true).await
-    }
-    pub async fn backward_graph_with(&self, seed: &Tensor) -> Result<GradStore> {
-        self.backward_mode(Some(seed), true).await
-    }
-    async fn backward_mode(&self, seed: Option<&Tensor>, graph: bool) -> Result<GradStore> {
-        crate::reject_capture("backward execution inside forward capture")?;
-        let mut grads = GradStore::new();
-        in_mode(graph, async {
-            let owned;
-            let seed = if let Some(seed) = seed {
-                seed
-            } else {
-                owned = self
-                    .backprop()
-                    .ok_or(TensorError::NoGradient)?
-                    .gradient
-                    .ones_on(self.layout(), &self.device().to_owned())
-                    .await?;
-                &owned
-            };
-            grads
-                .window(async |grads| run(self, Some(seed), grads, !graph).await)
-                .await
-        })
-        .await?;
-        Ok(grads)
-    }
-    /// Accumulate first-order gradients until reset. None supplies cotangent ones.
-    /// Preflight errors preserve the prior window; failure after destination access
-    /// invalidates all of it. Reset and redo every loss before consuming gradients.
-    pub async fn backward_into(&self, seed: Option<&Tensor>, grads: &mut GradStore) -> Result<()> {
-        crate::reject_capture("backward execution inside forward capture")?;
-        grads.check_valid()?;
-        in_mode(false, async {
-            let owned;
-            let seed = if let Some(seed) = seed {
-                seed
-            } else {
-                owned = self
-                    .backprop()
-                    .ok_or(TensorError::NoGradient)?
-                    .gradient
-                    .ones_on(self.layout(), &self.device().to_owned())
-                    .await?;
-                &owned
-            };
-            grads
-                .window(async |grads| run(self, Some(seed), grads, true).await)
-                .await
-        })
-        .await
     }
 }

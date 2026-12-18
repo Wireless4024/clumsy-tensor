@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     BF16,
@@ -382,23 +386,26 @@ async fn invalid_requests_and_empty_sorting() -> Result<()> {
         let tracked = value.with_grad()?;
         assert!(!sorting::argsort(&tracked, -1, Sort::default()).await?.requires_grad());
         assert!(
-            sorting::sort_values(&tracked, -1, Sort::default())
-                .await?
-                .backward()
-                .await?
-                .get(&tracked)
-                .unwrap()
-                .is_some()
+            backward(
+                &sorting::sort_values(&tracked, -1, Sort::default()).await?,
+                None,
+                BackwardMode::Detached
+            )
+            .await?
+            .get(&tracked)
+            .unwrap()
+            .is_some()
         );
         assert!(
-            sorting::sort(&tracked, -1, Sort::default())
-                .await?
-                .0
-                .backward()
-                .await?
-                .get(&tracked)
-                .unwrap()
-                .is_some()
+            backward(
+                &sorting::sort(&tracked, -1, Sort::default()).await?.0,
+                None,
+                BackwardMode::Detached
+            )
+            .await?
+            .get(&tracked)
+            .unwrap()
+            .is_some()
         );
         assert!(
             !clumsy_tensor::no_grad(async { sorting::sort_values(&tracked, -1, Sort::default()).await })

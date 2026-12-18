@@ -3,6 +3,10 @@ use clumsy_compute::{
     Cast,
     ops::UnaryOp,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     Device,
@@ -226,8 +230,8 @@ async fn activation_conveniences_preserve_default_backward_rules() -> Result<()>
     let input = Tensor::from_slice(&[1f32], &[1])?.with_grad()?;
     macro_rules! check {
         ($default:ident,$op:ident) => {{
-            let expected = input.apply($op::default()).await?.backward().await?;
-            let actual = input.$default().await?.backward().await?;
+            let expected = backward(&input.apply($op::default()).await?, None, BackwardMode::Detached).await?;
+            let actual = backward(&input.$default().await?, None, BackwardMode::Detached).await?;
             assert_eq!(
                 actual.get(&input).unwrap().unwrap().to_le_bytes().await?,
                 expected.get(&input).unwrap().unwrap().to_le_bytes().await?

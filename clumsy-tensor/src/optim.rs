@@ -46,7 +46,7 @@ impl<T: OptimizerElement> AdamWOptimizer<T> {
         let mut moments = Vec::with_capacity(parameters.len());
         for parameter in parameters {
             anyhow::ensure!(
-                parameter.dtype().supports_optimizer_dtype(T::DTYPE),
+                parameter.format().supports_optimizer_dtype(T::DTYPE),
                 "unsupported AdamW parameter/working dtype pair {:?}/{:?}",
                 parameter.dtype(),
                 T::DTYPE

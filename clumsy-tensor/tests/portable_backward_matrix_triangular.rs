@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -181,15 +185,27 @@ async fn check(device: Device) -> Result<()> {
             for (&actual, &expected) in host.as_slice::<f32>()?.iter().zip(expected_output.iter()) {
                 assert!((f64::from(actual) - expected).abs() <= 1e-5 * expected.abs().max(1.));
             }
-            let gradients = output.backward_with(&g).await?;
+            let gradients = backward(&output, Some(&g), BackwardMode::Detached).await?;
             if batches == 2 && rows == 4 && cols == 3 && needed == [true, true] {
                 let wrong_shape = Tensor::from_slice_on(&[0f32; 24], &[24], &device).await?;
                 let wrong_dtype = Tensor::from_slice_on(&[0f64; 24], &[2, 4, 3], &device).await?;
-                assert!(output.backward_with(&wrong_shape).await.is_err());
-                assert!(output.backward_with(&wrong_dtype).await.is_err());
+                assert!(
+                    backward(&output, Some(&wrong_shape), BackwardMode::Detached)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    backward(&output, Some(&wrong_dtype), BackwardMode::Detached)
+                        .await
+                        .is_err()
+                );
                 if !matches!(device, Device::Cpu) {
                     let wrong_owner = g.to_device(&Device::Cpu).await?;
-                    assert!(output.backward_with(&wrong_owner).await.is_err());
+                    assert!(
+                        backward(&output, Some(&wrong_owner), BackwardMode::Detached)
+                            .await
+                            .is_err()
+                    );
                 }
             }
             for (port, tensor) in [&a, &b].into_iter().enumerate() {

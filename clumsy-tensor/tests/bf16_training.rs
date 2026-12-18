@@ -1,5 +1,9 @@
 // Reference values are exact BF16 dyadic fractions written in full; truncating digits would hide that.
 #![allow(clippy::excessive_precision)]
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -52,7 +56,7 @@ async fn bf16_sigmoid_and_neg_use_stored_output_and_declared_cotangents() -> Res
                 .to_dtype(dtype)
                 .await?
                 .permute(&[1, 0])?;
-            let gradients = y.backward_with(&seed).await?;
+            let gradients = backward(&y, Some(&seed), BackwardMode::Detached).await?;
             let gradient = gradients.get(&x)?.unwrap();
             assert_eq!(gradient.dtype(), dtype);
             assert!(gradient.device().same_device(&x.device()));
@@ -76,7 +80,7 @@ async fn bf16_sigmoid_and_neg_use_stored_output_and_declared_cotangents() -> Res
                 })
                 .collect::<Vec<_>>();
             close(gradient, &expected).await?;
-            assert!(y.backward_graph_with(&seed).await.is_err());
+            assert!(backward(&y, Some(&seed), BackwardMode::Recorded).await.is_err());
         }
     }
     Ok(())
@@ -107,7 +111,7 @@ async fn bf16_scalar_chain_keeps_forward_bits_and_declared_gradient() -> Result<
             .await?
             .to_dtype(dtype)
             .await?;
-        let grads = y.backward_with(&seed).await?;
+        let grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
         let dx = grads.get(&x)?.unwrap();
         assert_eq!(dx.dtype(), dtype);
         let g = if dtype == DType::BF16 { 1.0 } else { 1.003 };
@@ -129,9 +133,12 @@ async fn bf16_mixed_binary_and_cat_return_each_parents_dtype() -> Result<()> {
             (x.maximum(&r).await?, [0., 0.5, 1.], 1.5),
             (x.minimum(&r).await?, [1., 0.5, 0.], 1.5),
         ] {
-            let grads = y
-                .backward_with(&Tensor::from_slice_on(&[1f32; 3], &[3], &device).await?)
-                .await?;
+            let grads = backward(
+                &y,
+                Some(&Tensor::from_slice_on(&[1f32; 3], &[3], &device).await?),
+                BackwardMode::Detached,
+            )
+            .await?;
             let gx = grads.get(&x)?.unwrap();
             let gr = grads.get(&r)?.unwrap();
             assert_eq!((gx.dtype(), gr.dtype()), (a, b));
@@ -140,7 +147,7 @@ async fn bf16_mixed_binary_and_cat_return_each_parents_dtype() -> Result<()> {
         }
         let y = shape::cat(&[&x, &r, &r], 0).await?;
         let grad = Tensor::from_slice_on(&[1., 2., 3., 4., 5.003f32], &[5], &device).await?;
-        let grads = y.backward_with(&grad).await?;
+        let grads = backward(&y, Some(&grad), BackwardMode::Detached).await?;
         let gx = grads.get(&x)?.unwrap();
         let gr = grads.get(&r)?.unwrap();
         assert_eq!((gx.dtype(), gr.dtype()), (a, b));
@@ -169,8 +176,8 @@ async fn mixed_add_matches_cast_chain_cotangents_after_broadcast() -> Result<()>
             .await?
             .to_dtype(DType::BF16)
             .await?;
-        let actual = sum.backward_with(&seed).await?;
-        let expected = reference.backward_with(&seed).await?;
+        let actual = backward(&sum, Some(&seed), BackwardMode::Detached).await?;
+        let expected = backward(&reference, Some(&seed), BackwardMode::Detached).await?;
         for parent in [&base, &update] {
             let got = actual.get(parent)?.unwrap();
             let want = expected.get(parent)?.unwrap();
@@ -202,7 +209,7 @@ async fn bf16_where_routes_broadcast_gradients_to_each_branch() -> Result<()> {
         } else {
             seed.clone()
         };
-        let grads = y.backward_with(&g).await?;
+        let grads = backward(&y, Some(&g), BackwardMode::Detached).await?;
         let ga = grads.get(&a)?.unwrap();
         let gb = grads.get(&b)?.unwrap();
         assert_eq!((ga.dtype(), gb.dtype()), (da, db));
@@ -237,7 +244,7 @@ async fn bf16_index_gradients_accumulate_before_rounding() -> Result<()> {
         .await?
         .permute(&[1, 0])?
         .narrow(0, 0, 1)?;
-        let gradients = x.gather(&ids, 1).await?.backward_with(&seed).await?;
+        let gradients = backward(&x.gather(&ids, 1).await?, Some(&seed), BackwardMode::Detached).await?;
         let dx = gradients.get(&x)?.unwrap();
         assert_eq!(dx.dtype(), dtype);
         close(dx, &[round(0.113, dtype), 0., 1., 0., 0., 0.]).await?;
@@ -268,7 +275,7 @@ async fn bf16_index_gradients_accumulate_before_rounding() -> Result<()> {
                 .await?
                 .to_dtype(dtype)
                 .await?;
-            let gradients = y.backward_with(&g).await?;
+            let gradients = backward(&y, Some(&g), BackwardMode::Detached).await?;
             let dx = gradients.get(&x)?.unwrap();
             let db = gradients.get(&base)?.unwrap();
             assert_eq!(dx.dtype(), source_dtype);
@@ -329,7 +336,7 @@ async fn bf16_rms_gradients_keep_f32_stages_and_mixed_contracts() -> Result<()> 
             .to_dtype(dtype)
             .await?
             .permute(&[1, 0])?;
-        let gradients = y.backward_with(&g).await?;
+        let gradients = backward(&y, Some(&g), BackwardMode::Detached).await?;
         let mut dx = [0f32; 12];
         let mut dw = [0f32; 4];
         for row in 0..3 {
@@ -392,7 +399,7 @@ async fn bf16_arithmetic_rounds_before_broadcast_reduction() -> Result<()> {
                 .to_dtype(dtype)
                 .await?
                 .permute(&[1, 0])?;
-            let gradients = y.backward_with(&g).await?;
+            let gradients = backward(&y, Some(&g), BackwardMode::Detached).await?;
             let mut dx = [0f32; 6];
             let mut dw = [0f32; 3];
             for row in 0..2 {
@@ -491,7 +498,7 @@ async fn bf16_embedding_norm_gating_projection_and_masked_loss() -> Result<()> {
     )
     .await?;
     close(&loss, &[1.5158114433288574]).await?;
-    let grads = loss.backward().await?;
+    let grads = backward(&loss, None, BackwardMode::Detached).await?;
     for parameter in [&p, &w, &m] {
         assert_eq!(grads.get(parameter)?.unwrap().dtype(), DType::BF16);
     }
@@ -540,17 +547,14 @@ async fn bf16_embedding_norm_gating_projection_and_masked_loss() -> Result<()> {
         ],
     )
     .await?;
-    assert!(loss.backward_graph().await.is_err());
+    assert!(backward(&loss, None, BackwardMode::Recorded).await.is_err());
     let wide = Tensor::from_slice_on(&[0.37f32, -0.41], &[2], &device)
         .await?
         .with_grad()?;
     let narrow = wide.to_dtype(DType::BF16).await?;
     assert_eq!(narrow.gradient_spec().unwrap().dtype(), DType::BF16);
     close(
-        narrow
-            .to_dtype(DType::F32)
-            .await?
-            .backward()
+        backward(&narrow.to_dtype(DType::F32).await?, None, BackwardMode::Detached)
             .await?
             .get(&wide)?
             .unwrap(),

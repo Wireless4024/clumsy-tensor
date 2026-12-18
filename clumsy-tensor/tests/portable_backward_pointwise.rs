@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -102,11 +106,11 @@ async fn multiplication_external_metadata_keeps_independent_views_and_destinatio
         let root = x.mul(&y).await?;
         let mut store = GradStore::new();
         let nan = external_view(&[f64::NAN; 128], gtype, 2, &device).await?;
-        root.backward_into(Some(&nan), &mut store).await?;
+        store.accumulate(&root, Some(&nan)).await?;
         store.reset();
         let mut expected = [vec![0.; 128], vec![0.; 128]];
         for pass in 0..2 {
-            root.backward_into(Some(&seed), &mut store).await?;
+            store.accumulate(&root, Some(&seed)).await?;
             for (which, leaf, other, dtype) in [(0, &x, &ys, left), (1, &y, &xs, right)] {
                 for i in 0..128 {
                     let product = rounded(rounded(seeds[i], gtype) * rounded(other[i], primal), gtype);
@@ -172,13 +176,13 @@ async fn multiplication_transposed_tiles_keep_independent_origins_and_pitches() 
             let root = x.mul(&y).await?;
             let mut store = GradStore::new();
             let nan = transposed_view(&vec![f64::NAN; n], rows, cols, rows + 11, rows + 12, gtype, &device).await?;
-            root.backward_into(Some(&nan), &mut store).await?;
+            store.accumulate(&root, Some(&nan)).await?;
             let retained = [store.get(&x)?.unwrap().clone(), store.get(&y)?.unwrap().clone()];
             assert!(values(&retained[0]).await?.iter().all(|v| v.is_nan()));
             store.reset();
             let mut expected = [vec![0.; n], vec![0.; n]];
             for pass in 0..2 {
-                root.backward_into(Some(&seed), &mut store).await?;
+                store.accumulate(&root, Some(&seed)).await?;
                 for (which, other, dtype) in [(0, &ys, left), (1, &xs, right)] {
                     for i in 0..n {
                         let product = rounded(rounded(seeds[i], gtype) * rounded(other[i], primal), gtype);
@@ -257,10 +261,12 @@ async fn multiplication_rounds_product_and_destination_before_add() -> Result<()
             .with_grad_dtype(seed_type)?;
         let root = x.mul(&y).await?;
         let mut store = GradStore::new();
-        x.backward_into(Some(&tensor(&[old; 17], destination, &device).await?), &mut store)
+        store
+            .accumulate(&x, Some(&tensor(&[old; 17], destination, &device).await?))
             .await?;
         let retained = store.get(&x)?.unwrap().clone();
-        root.backward_into(Some(&tensor(&[seed; 17], seed_type, &device).await?), &mut store)
+        store
+            .accumulate(&root, Some(&tensor(&[seed; 17], seed_type, &device).await?))
             .await?;
         assert_eq!(
             values(&retained).await?,
@@ -322,7 +328,7 @@ async fn multiplication_views_requested_edges_and_repeated_leaf_keep_order() -> 
                 let mut store = GradStore::new();
                 let mut expected = [0.; 2];
                 for g in [-1., 1.000_013_6, -0.007_812_5] {
-                    root.backward_into(Some(&make(g, gtype).await?), &mut store).await?;
+                    store.accumulate(&root, Some(&make(g, gtype).await?)).await?;
                     for (i, leaf, other, dtype) in [(0, &x, b, left), (1, &y, a, right)] {
                         if !leaf.requires_grad() {
                             assert!(store.get(leaf)?.is_none());
@@ -337,9 +343,9 @@ async fn multiplication_views_requested_edges_and_repeated_leaf_keep_order() -> 
             let x = x0.with_grad_dtype(seed_type)?;
             let root = x.mul(&x).await?;
             let mut store = GradStore::new();
-            x.backward_into(Some(&make(-1., seed_type).await?), &mut store).await?;
+            store.accumulate(&x, Some(&make(-1., seed_type).await?)).await?;
             let g = rounded(0.503_906_25, seed_type);
-            root.backward_into(Some(&make(g, seed_type).await?), &mut store).await?;
+            store.accumulate(&root, Some(&make(g, seed_type).await?)).await?;
             let contribution = rounded(g * a, seed_type);
             let expected = rounded(rounded(-1. + contribution, seed_type) + contribution, seed_type);
             assert_eq!(values(store.get(&x)?.unwrap()).await?, vec![expected; 3 * n]);
@@ -355,24 +361,26 @@ async fn multiplication_reuse_keeps_alias_and_overwrite_contracts() -> Result<()
         let x = tensor(&[1.; 17], dtype, &device).await?.with_grad_dtype(dtype)?;
         let y = tensor(&[2.; 17], dtype, &device).await?;
         let root = x.mul(&y).await?;
-        let mut store = root.backward().await?;
+        let mut store = backward(&root, None, BackwardMode::Detached).await?;
         let alias = store.get(&x)?.unwrap().clone();
         store.reset();
-        root.backward_into(Some(&alias), &mut store).await?;
+        store.accumulate(&root, Some(&alias)).await?;
         assert_eq!(values(&alias).await?, [4.; 17]);
-        root.backward_into(Some(&alias), &mut store).await?;
+        store.accumulate(&root, Some(&alias)).await?;
         assert_eq!(values(&alias).await?, [12.; 17]);
         let saved_view = alias.reshape(&[17])?;
         let aliased = x.mul(&saved_view).await?;
-        let error = aliased.backward_into(None, &mut store).await.unwrap_err();
+        let error = store.accumulate(&aliased, None).await.unwrap_err();
         assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::AliasedMutation));
         assert_eq!(values(&alias).await?, [12.; 17]);
         store.reset();
-        root.backward_into(Some(&tensor(&[f64::NAN; 17], dtype, &device).await?), &mut store)
+        store
+            .accumulate(&root, Some(&tensor(&[f64::NAN; 17], dtype, &device).await?))
             .await?;
         assert!(values(&alias).await?.iter().all(|v| v.is_nan()));
         store.reset();
-        root.backward_into(Some(&tensor(&[-0.; 17], dtype, &device).await?), &mut store)
+        store
+            .accumulate(&root, Some(&tensor(&[-0.; 17], dtype, &device).await?))
             .await?;
         assert!(values(&alias).await?.iter().all(|v| v.to_bits() == (-0f64).to_bits()));
     }
@@ -385,17 +393,17 @@ async fn multiplication_recorded_and_broadcast_paths_keep_dependencies() -> Resu
     for dtype in [DType::F32, DType::F64] {
         let x = tensor(&[3.; 17], dtype, &device).await?.with_grad()?;
         let seed = tensor(&[1.; 17], dtype, &device).await?;
-        let first = x.mul(&x).await?.backward_graph_with(&seed).await?;
+        let first = backward(&x.mul(&x).await?, Some(&seed), BackwardMode::Recorded).await?;
         let dx = first.get(&x)?.unwrap();
         assert_eq!(values(dx).await?, [6.; 17]);
-        let second = dx.backward_with(&seed).await?;
+        let second = backward(dx, Some(&seed), BackwardMode::Detached).await?;
         assert_eq!(values(second.get(&x)?.unwrap()).await?, [2.; 17]);
         let a = tensor(&[2.; 3], dtype, &device).await?.reshape(&[3, 1])?.with_grad()?;
         let b = tensor(&[0.5, 1., 1.5, 2., 2.5], dtype, &device)
             .await?
             .reshape(&[1, 5])?
             .with_grad()?;
-        let gradients = a.mul(&b).await?.backward().await?;
+        let gradients = backward(&a.mul(&b).await?, None, BackwardMode::Detached).await?;
         assert_eq!(values(gradients.get(&a)?.unwrap()).await?, [7.5; 3]);
         assert_eq!(values(gradients.get(&b)?.unwrap()).await?, [6.; 5]);
     }

@@ -2,6 +2,10 @@ use clumsy_compute::{
     BigDecimal,
     BigInteger,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     creation,
     shape,
@@ -540,13 +544,13 @@ width!(decimal512, 15, 100);
 #[clumsy_compute_macros::test]
 async fn saved_selection_mask_cannot_alias_a_reused_gradient() -> Result<()> {
     let x = Tensor::from_slice(&[2f64], &[])?.with_grad()?;
-    let mut store = x.sqr().await?.backward().await?;
+    let mut store = backward(&x.sqr().await?, None, BackwardMode::Detached).await?;
     let held = store.get(&x)?.unwrap().clone();
     let mask = held.detach().reinterpret(DType::U8)?.narrow(0, 0, 1)?.reshape(&[])?;
     let y = mask.where_cond(&x.sqr().await?, &x.cube().await?).await?;
     store.reset();
-    let error = y
-        .backward_into(None, &mut store)
+    let error = store
+        .accumulate(&y, None)
         .await
         .expect_err("saved mask aliases the reused destination");
     assert_eq!(

@@ -140,7 +140,7 @@ async fn main() -> Result<()> {
     for update in 1..=UPDATES {
         gradients.reset(); // One accumulation window per optimizer update.
         let loss = objective(&model, &input, &target).await?; // Forward + objective.
-        loss.backward_into(None, &mut gradients).await?; // Differentiate all named leaves.
+        gradients.accumulate(&loss, None).await?; // Differentiate all named leaves.
         drop(loss); // Finish using the old values before updating shared storage.
         optimizer.step(&gradients).await?;
         if update % 50 == 0 {

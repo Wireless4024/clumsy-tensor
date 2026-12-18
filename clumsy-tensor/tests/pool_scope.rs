@@ -136,7 +136,7 @@ async fn composite_backward_uses_the_store_pool_and_keeps_leaf_slots() -> Result
     for _ in 0..3 {
         store.reset();
         let loss = input.mul(&bias).await?.sqr().await?.sum(.., false).await?;
-        loss.backward_into(Some(&seed), &mut store).await?;
+        store.accumulate(&loss, Some(&seed)).await?;
         let dx = store.get(&input)?.unwrap();
         let db = store.get(&bias)?.unwrap();
         assert_eq!(&*values(dx).await?, &[36.; 51]);

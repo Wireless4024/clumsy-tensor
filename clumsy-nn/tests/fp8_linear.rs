@@ -11,6 +11,10 @@ use clumsy_nn::{
     VarStore,
     linear_b,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     F16,
@@ -521,7 +525,7 @@ async fn block_training_optimizer(device: &Device) -> Result<()> {
         assert_eq!(old_values, expected_output);
         assert_eq!(values(&tied.forward_single(&input).await?).await?, expected_output);
         assert_eq!(canonical.to_le_bytes().await?, canonical_before);
-        let gradients = old.backward_with(&seed).await?;
+        let gradients = backward(&old, Some(&seed), BackwardMode::Detached).await?;
         let da = gradients.get(&input)?.expect("original activation gradient");
         let dw = gradients.get(&canonical)?.expect("canonical weight gradient");
         assert_eq!(da.dtype(), gradient_dtype);
@@ -577,7 +581,7 @@ async fn block_training_optimizer(device: &Device) -> Result<()> {
         assert_eq!(values(&tied.forward_single(&input).await?).await?, fresh_values);
         drop(layer);
         drop(tied);
-        let replay = old.backward_with(&seed).await?;
+        let replay = backward(&old, Some(&seed), BackwardMode::Detached).await?;
         assert_eq!(
             values(replay.get(&input)?.expect("retained activation gradient")).await?,
             expected_da
@@ -587,7 +591,7 @@ async fn block_training_optimizer(device: &Device) -> Result<()> {
             expected_dw
         );
         assert_eq!(values(&old).await?, old_values);
-        let fresh_gradients = fresh.backward_with(&seed).await?;
+        let fresh_gradients = backward(&fresh, Some(&seed), BackwardMode::Detached).await?;
         assert_ne!(
             values(fresh_gradients.get(&input)?.expect("fresh activation gradient")).await?,
             expected_da

@@ -1,4 +1,8 @@
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad_graph,
     hvp_graph,
@@ -43,7 +47,7 @@ async fn family_graph_admission() -> Result<()> {
             ("class loss", cross_entropy(&x, &labels, -1, Reduction::None).await?),
             ("mean loss", cross_entropy(&x, &labels, -1, Reduction::Mean).await?),
         ] {
-            if let Err(error) = y.backward_graph().await {
+            if let Err(error) = backward(&y, None, BackwardMode::Recorded).await {
                 failures.push(format!("{name}/{dtype:?}: {error:#}"));
             }
         }
@@ -187,8 +191,8 @@ async fn first_order_contract(device: &Device, dtype: DType) -> Result<()> {
     for kind in LABELS {
         let target = labels(kind, &[0, 1, 2, 0, 1, 2, 0, 1, 2], &[9], device).await?;
         let y = cross_entropy(&x, &target, -1, Reduction::None).await?;
-        let direct = y.backward_with(&g).await?;
-        let graph = clumsy_tensor::no_grad(async { y.backward_graph_with(&g).await }).await?;
+        let direct = backward(&y, Some(&g), BackwardMode::Detached).await?;
+        let graph = clumsy_tensor::no_grad(async { backward(&y, Some(&g), BackwardMode::Recorded).await }).await?;
         parity(graph.get(&x)?.unwrap(), direct.get(&x)?.unwrap()).await?;
         assert!(graph.get(&x)?.unwrap().requires_grad());
         println!("LOSS_PARITY {dtype:?} {kind:?}: strides, actual seed, finite bits and exceptional classes");
@@ -237,7 +241,11 @@ async fn row_calculus(device: &Device, dtype: DType) -> Result<()> {
                 Reduction::None,
             )
             .await?;
-            let first = y.backward_graph_with(&g).await?.get(&x)?.unwrap().clone();
+            let first = backward(&y, Some(&g), BackwardMode::Recorded)
+                .await?
+                .get(&x)?
+                .unwrap()
+                .clone();
             let h = vjp_graph(&[(&first, &v)], &[&x], ConstantOutputs::Allow)
                 .await?
                 .remove(0);
@@ -299,7 +307,11 @@ async fn seed_history(device: &Device, dtype: DType) -> Result<()> {
     let expected = reference(&data, 1, &direction);
     for seed in [0.75, 0., f64::NAN, f64::INFINITY] {
         let g = make(dtype, &[seed], &[], device).await?.with_grad()?;
-        let first = y.backward_graph_with(&g).await?.get(&x)?.unwrap().clone();
+        let first = backward(&y, Some(&g), BackwardMode::Recorded)
+            .await?
+            .get(&x)?
+            .unwrap()
+            .clone();
         let ds = vjp_graph(&[(&first, &v)], &[&g], ConstantOutputs::Allow)
             .await?
             .remove(0);
@@ -321,13 +333,15 @@ async fn seed_history(device: &Device, dtype: DType) -> Result<()> {
             .await?
             .add(&make(dtype, &[2.], &[], device).await?)
             .await?;
-        let first = cross_entropy(&x, &target, -1, Reduction::None)
-            .await?
-            .backward_graph_with(&g)
-            .await?
-            .get(&x)?
-            .unwrap()
-            .clone();
+        let first = backward(
+            &cross_entropy(&x, &target, -1, Reduction::None).await?,
+            Some(&g),
+            BackwardMode::Recorded,
+        )
+        .await?
+        .get(&x)?
+        .unwrap()
+        .clone();
         let derivative = vjp(&[(&first, &v)], &[&x], ConstantOutputs::Allow).await?;
         let row = reference(&data, 1, &direction);
         let seed = data.iter().sum::<f64>() + 2.;
@@ -462,8 +476,8 @@ async fn division_contract(device: &Device, dtype: DType) -> Result<()> {
         max,
     ] {
         let y = divide(&x, denominator).await?;
-        let direct = y.backward_with(&seed).await?;
-        let graph = y.backward_graph_with(&seed).await?;
+        let direct = backward(&y, Some(&seed), BackwardMode::Detached).await?;
+        let graph = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
         parity(graph.get(&x)?.unwrap(), direct.get(&x)?.unwrap()).await?;
         if denominator == 3. && matches!(device, Device::Cpu) {
             let got = values(graph.get(&x)?.unwrap()).await?[0];
@@ -477,9 +491,7 @@ async fn division_contract(device: &Device, dtype: DType) -> Result<()> {
         }
     }
     let v = make(dtype, &[1., -2., 3., -4., 5., -6., 7., -8.], &[8], device).await?;
-    let first = divide(&x, 3.)
-        .await?
-        .backward_graph_with(&seed)
+    let first = backward(&divide(&x, 3.).await?, Some(&seed), BackwardMode::Recorded)
         .await?
         .get(&x)?
         .unwrap()
@@ -489,7 +501,11 @@ async fn division_contract(device: &Device, dtype: DType) -> Result<()> {
         &values(&divide(&v, 3.).await?).await?,
         tolerance(dtype),
     );
-    let constant = divide(&x, 3.).await?.backward_graph().await?.get(&x)?.unwrap().clone();
+    let constant = backward(&divide(&x, 3.).await?, None, BackwardMode::Recorded)
+        .await?
+        .get(&x)?
+        .unwrap()
+        .clone();
     assert!(!constant.requires_grad());
     let zero = vjp_graph(&[(&constant, &v)], &[&x], ConstantOutputs::Allow)
         .await?
@@ -550,8 +566,19 @@ async fn views_and_broadcast(device: &Device, dtype: DType) -> Result<()> {
         .await?
         .view(DynLayout::strided(&[2, 2], &[4, 2])?, 1)?;
     let y = cross_entropy(&x, &target, -1, Reduction::None).await?;
-    let first = y.backward_graph_with(&seed).await?.get(&root)?.unwrap().clone();
-    parity(&first, y.backward_with(&seed).await?.get(&root)?.unwrap()).await?;
+    let first = backward(&y, Some(&seed), BackwardMode::Recorded)
+        .await?
+        .get(&root)?
+        .unwrap()
+        .clone();
+    parity(
+        &first,
+        backward(&y, Some(&seed), BackwardMode::Detached)
+            .await?
+            .get(&root)?
+            .unwrap(),
+    )
+    .await?;
     let v = make(dtype, &transpose(&direction), &[3, 2, 2], device).await?;
     let h = vjp(&[(&first, &v)], &[&root, &seed], ConstantOutputs::Allow).await?;
     let mut q = Vec::new();
@@ -570,14 +597,17 @@ async fn views_and_broadcast(device: &Device, dtype: DType) -> Result<()> {
     let expanded = x.broadcast_as(&[2, 3])?;
     let seed = make(dtype, &[0.5, 1.25], &[2], device).await?;
     let v = make(dtype, &direction[..3], &[1, 3], device).await?;
-    let first = cross_entropy(
-        &expanded,
-        &labels(Label::U8, &[0, 2], &[2], device).await?,
-        -1,
-        Reduction::None,
+    let first = backward(
+        &cross_entropy(
+            &expanded,
+            &labels(Label::U8, &[0, 2], &[2], device).await?,
+            -1,
+            Reduction::None,
+        )
+        .await?,
+        Some(&seed),
+        BackwardMode::Recorded,
     )
-    .await?
-    .backward_graph_with(&seed)
     .await?
     .get(&x)?
     .unwrap()
@@ -632,13 +662,15 @@ async fn shapes_and_validation(device: &Device, dtype: DType) -> Result<()> {
     let target = labels(Label::U16, &[0, 0], &[2], device).await?;
     let g = make(dtype, &[0.75, -1.25], &[2], device).await?.with_grad()?;
     let v = creation::ones_like(&x).await?;
-    let first = cross_entropy(&x, &target, -1, Reduction::None)
-        .await?
-        .backward_graph_with(&g)
-        .await?
-        .get(&x)?
-        .unwrap()
-        .clone();
+    let first = backward(
+        &cross_entropy(&x, &target, -1, Reduction::None).await?,
+        Some(&g),
+        BackwardMode::Recorded,
+    )
+    .await?
+    .get(&x)?
+    .unwrap()
+    .clone();
     let second = vjp_graph(&[(&first, &v)], &[&x], ConstantOutputs::Allow)
         .await?
         .remove(0);
@@ -731,11 +763,17 @@ async fn cpu_seed_admission() -> Result<()> {
         .await?;
         // Terminal backward consumes cotangent values without following their tape.
         parity(
-            y.backward_with(&seed).await?.get(&x)?.unwrap(),
-            y.backward_with(&seed.detach()).await?.get(&x)?.unwrap(),
+            backward(&y, Some(&seed), BackwardMode::Detached)
+                .await?
+                .get(&x)?
+                .unwrap(),
+            backward(&y, Some(&seed.detach()), BackwardMode::Detached)
+                .await?
+                .get(&x)?
+                .unwrap(),
         )
         .await?;
-        match clumsy_tensor::no_grad(async { y.backward_graph_with(&seed).await }).await {
+        match clumsy_tensor::no_grad(async { backward(&y, Some(&seed), BackwardMode::Recorded).await }).await {
             Ok(_) => failures.push(format!("{dtype:?} seed with {other:?} cotangent was admitted")),
             Err(error) => assert!(
                 error.chain().any(|cause| matches!(

@@ -73,7 +73,8 @@ when using serial residency.
 For a loss on still-image conditioning, load both encoders from the same dense
 BF16 checkpoint with `VisionEncoder::load_for_training` and
 `TextEncoder::load_for_training`. Keep both owners alive, pass `vision.encode(...)`
-directly into `text.encode_visual(...)`, and call `backward()` on the loss.
+directly into `text.encode_visual(...)`, and call
+`autograd::backward(&loss, None, BackwardMode::Detached).await?`.
 The final argument of each loader selects what to train. `None` trains that encoder's
 dense weights; `Some(clumsy_nn::LoraConfig { targets, rank, alpha })` freezes
 them and exposes only the selected A/B factors through `parameters()`.

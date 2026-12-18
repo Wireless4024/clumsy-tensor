@@ -107,7 +107,7 @@ async fn main() -> Result<()> {
     for _ in 0..120 {
         gradients.reset();
         let loss = objective(&a, &b, &input, &target).await?;
-        loss.backward_into(None, &mut gradients).await?;
+        gradients.accumulate(&loss, None).await?;
         drop(loss);
         for parameter in state.parameters().iter() {
             let value = parameter.variable().tensor();

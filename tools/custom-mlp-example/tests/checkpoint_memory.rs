@@ -1,5 +1,9 @@
 //! Allocator/driver observation fixture. The debugger observes real allocation
 //! and release APIs; these markers only bound phases, not count memory themselves.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Device,
     Result,
@@ -62,11 +66,11 @@ async fn retained_and_peak_checkpoint_payloads() -> Result<()> {
     ];
     let seed = Tensor::from_slice_on(&vec![1f32; 17 * 13], &[17, 13], &device).await?;
     // Warm numerical images and allocator/header caches before observation.
-    let expected = model(&inputs, false).await?.backward_with(&seed).await?;
+    let expected = backward(&model(&inputs, false).await?, Some(&seed), BackwardMode::Detached).await?;
     phase(1, 17 * 13 * 4);
     let output = model(&inputs, checked).await?;
     phase(2, 17 * 13 * 4);
-    let actual = output.backward_with(&seed).await?;
+    let actual = backward(&output, Some(&seed), BackwardMode::Detached).await?;
     phase(3, 17 * 13 * 4);
     for input in &inputs {
         assert_eq!(

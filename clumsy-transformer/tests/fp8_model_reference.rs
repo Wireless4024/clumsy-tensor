@@ -12,6 +12,10 @@ use clumsy_nn::{
     U24,
     VarBuilder,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::Logits;
 use clumsy_transformer::decoder::{
     DecoderConfig,
@@ -233,7 +237,7 @@ async fn external_fp8_model_hf_reference() -> Result<()> {
         let loss = model.sft_loss(&reference.tokens, &reference.labels).await?;
         let loss_comparison = compare(&loss, &expected.load_tensor("loss", &Device::Cpu).await?).await?;
         let loss_value = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
-        let gradients = loss.backward().await?;
+        let gradients = backward(&loss, None, BackwardMode::Detached).await?;
         assert_eq!(store.parameters().len(), reference.parameters.len());
         let mut gradient_comparisons = BTreeMap::new();
         for parameter_name in &reference.parameters {

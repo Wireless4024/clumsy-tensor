@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
@@ -234,7 +238,14 @@ async fn pytorch_reference(device: &Device, backend: &str) -> Result<()> {
             )
             .await?;
             check(
-                host(y.backward_with(&g).await?.get(&x).unwrap().unwrap()).await?,
+                host(
+                    backward(&y, Some(&g), BackwardMode::Detached)
+                        .await?
+                        .get(&x)
+                        .unwrap()
+                        .unwrap(),
+                )
+                .await?,
                 "gradient",
             );
         }

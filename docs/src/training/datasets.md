@@ -31,6 +31,7 @@ for selecting the targets.
 ```rust,no_run
 use clumsy_data_loader::Dataset;
 use clumsy_nn::AdamW;
+use clumsy_tensor::autograd::{backward, BackwardMode};
 use clumsy_transformer::{smollm::smollm3::Model, training::CausalLmPreparer};
 
 async fn train(
@@ -43,7 +44,7 @@ async fn train(
     while let Some(sequence) = sequences.next().await {
         let sequence = sequence?;
         let loss = model.sft_loss(&sequence.input_ids, &sequence.labels).await?;
-        let gradients = loss.backward().await?;
+        let gradients = backward(&loss, None, BackwardMode::Detached).await?;
         optimizer.step(&gradients).await?;
     }
     Ok(())
@@ -55,7 +56,7 @@ Run this under `clumsy_runtime::block_on` or await
 `!Send`: in Tokio, await it from the outer root/local future or a
 `LocalSet`/`spawn_local` task, not `tokio::spawn`. See the
 [embedding guide](../runtime/index.md#keep-the-session-local). The model and optimizer
-stay on their owning thread. Here `backward()` returns fresh gradients for
+stay on their owning thread. Here `backward` returns fresh gradients for
 each sequence. If you reuse a `GradStore` instead, [reset it once per
 accumulation window](../tensors/autograd.md#accumulation-windows-and-failure).
 

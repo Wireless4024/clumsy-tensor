@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
@@ -39,8 +43,15 @@ async fn rmsnorm_rounds_before_affine_and_keeps_bf16_logits() -> Result<()> {
         {
             let tracked = input.with_grad()?;
             let result = rms_norm(&tracked, &weight, 1e-6).await?;
-            assert_eq!(result.backward().await?.get(&tracked)?.unwrap().dtype(), DType::F32);
-            assert!(result.backward_graph().await.is_err());
+            assert_eq!(
+                backward(&result, None, BackwardMode::Detached)
+                    .await?
+                    .get(&tracked)?
+                    .unwrap()
+                    .dtype(),
+                DType::F32
+            );
+            assert!(backward(&result, None, BackwardMode::Recorded).await.is_err());
         }
     }
     let input = Tensor::from_slice_on(

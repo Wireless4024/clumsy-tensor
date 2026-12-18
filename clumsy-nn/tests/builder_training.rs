@@ -1,6 +1,10 @@
 //! Construction is identical for fresh and loaded state; mode travels through child calls.
 use clumsy_compute::ops::UMul;
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -338,7 +342,7 @@ async fn builder_capture_keeps_canonical_training_identity() -> Result<()> {
     let id = gain.id();
     let x = Tensor::from_slice(&[2f32], &[])?.with_grad()?;
     let captured = model.capture(std::slice::from_ref(&x)).await?;
-    let gradients = captured.output.backward().await?;
+    let gradients = backward(&captured.output, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&gain).unwrap().unwrap().as_slice::<f32>()?, [2.]);
     assert_eq!(gradients.get(&x).unwrap().unwrap().as_slice::<f32>()?, [3.]);
     assert_eq!(model.scale.gain.id(), id);

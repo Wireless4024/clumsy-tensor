@@ -2,6 +2,10 @@ use clumsy_compute::ops::{
     OperationConfig,
     UMul,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     self as api,
     BackwardContext,
@@ -166,7 +170,7 @@ async fn one_forward_boundary_coordinates_capture_and_autograd() -> Result<()> {
         assert_eq!(scaled.as_slice::<f64>()?, [6., 12.]);
         assert_eq!(alias.as_slice::<f64>()?, [2., 4.]);
         if track {
-            let gradients = scaled.add(&alias).await?.backward().await?;
+            let gradients = backward(&scaled.add(&alias).await?, None, BackwardMode::Detached).await?;
             assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f64>()?, [4.; 2]);
             assert_eq!(counters.2.get(), 1);
             assert_eq!(counters.3.get(), 1);

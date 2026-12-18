@@ -2,6 +2,10 @@ use clumsy_compute::{
     FloatExpansion32,
     FloatExpansion64,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -243,7 +247,11 @@ async fn bitcasts_require_explicit_detach_but_new_float_leaves_can_differentiate
     assert!(tracked.reinterpret(DType::F32)?.requires_grad());
     let reshaped = tracked.reinterpret_with_shape(DType::F32, &[1, 2])?;
     assert_eq!(
-        reshaped.backward().await?.get(&tracked)?.unwrap().as_slice::<f32>()?,
+        backward(&reshaped, None, BackwardMode::Detached)
+            .await?
+            .get(&tracked)?
+            .unwrap()
+            .as_slice::<f32>()?,
         [1., 1.]
     );
     assert!(!tracked.detach().reinterpret(DType::U32)?.requires_grad());
@@ -253,7 +261,12 @@ async fn bitcasts_require_explicit_detach_but_new_float_leaves_can_differentiate
         .reinterpret(DType::F32)?
         .with_grad()?;
     let input = value.permute(&[1, 0])?;
-    let grad = input.apply(clumsy_compute::ops::UPowi(2)).await?.backward().await?;
+    let grad = backward(
+        &input.apply(clumsy_compute::ops::UPowi(2)).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(grad.get(&value)?.unwrap().as_slice::<f32>()?, [2., 4., 6., 8.]);
     let output = clumsy_tensor::operation::invoke(
         clumsy_tensor::operation::pointwise::Binary::<f32, _>::new(clumsy_compute::ops::Mul),
@@ -261,7 +274,11 @@ async fn bitcasts_require_explicit_detach_but_new_float_leaves_can_differentiate
     )
     .await?;
     assert_eq!(
-        output.backward().await?.get(&value)?.unwrap().as_slice::<f32>()?,
+        backward(&output, None, BackwardMode::Detached)
+            .await?
+            .get(&value)?
+            .unwrap()
+            .as_slice::<f32>()?,
         [2., 4., 6., 8.]
     );
     Ok(())

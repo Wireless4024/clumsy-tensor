@@ -2,6 +2,10 @@ use clumsy_compute::ops::{
     EmptyConfig,
     OperationConfig,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::capture::{
     self,
     ShapeRule,
@@ -193,7 +197,7 @@ async fn shape_reference_is_separate_from_numerical_inputs_and_gradients() -> Re
     assert!(captured.unnamed_state.is_empty());
     assert_eq!(captured.output.shape(), [3, 2]);
     assert_eq!(captured.output.as_slice::<f32>()?, [1., 2., 3., 4., 5., 6.]);
-    let gradients = captured.output.backward().await?;
+    let gradients = backward(&captured.output, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&input)?.unwrap().as_slice::<f32>()?, [1.; 6]);
     assert!(gradients.get(&reference)?.is_none());
 
@@ -211,7 +215,7 @@ async fn shape_reference_is_separate_from_numerical_inputs_and_gradients() -> Re
 
     let source = Tensor::from_slice(&[2f32, 3.], &[2])?.with_grad()?;
     let expanded = shape::broadcast_like(&source, &reference)?;
-    let gradients = expanded.backward().await?;
+    let gradients = backward(&expanded, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&source)?.unwrap().as_slice::<f32>()?, [3., 3.]);
     assert!(gradients.get(&reference)?.is_none());
     Ok(())

@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -19,7 +23,7 @@ async fn cpu_narrow_backward_smoke() -> Result<()> {
         .await?
         .with_grad_dtype(DType::BF16)?;
     let output = clumsy_tensor::operation::linalg::gemm(&a, &b, Gemm::default()).await?;
-    let gradients = output.backward().await?;
+    let gradients = backward(&output, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&a)?.unwrap().as_slice::<f32>()?, [11., 15., 11., 15.]);
     assert_eq!(
         gradients.get(&b)?.unwrap().as_slice::<BF16>()?,
@@ -186,7 +190,7 @@ async fn matrix_case(
             }
         }
     }
-    let grads = output.backward_with(&seed).await?;
+    let grads = backward(&output, Some(&seed), BackwardMode::Detached).await?;
     for (input, want, contract) in [(&a, &da, contracts.0), (&b, &db, contracts.1)] {
         if let Some(dtype) = contract {
             gradient_matches(grads.get(input)?.unwrap(), input, want, dtype).await?;
@@ -313,17 +317,17 @@ async fn contracts(device: Device) -> Result<()> {
             .with_grad_dtype(gradient)?;
         let y = a.matmul(&a.clone(), None).await?;
         let want = [7., 11., 9., 13.];
-        let mut grads = y.backward().await?;
+        let mut grads = backward(&y, None, BackwardMode::Detached).await?;
         assert_eq!(grads.len()?, 1);
         gradient_matches(grads.get(&a)?.unwrap(), &a, &want, gradient).await?;
         let held = grads.get(&a)?.unwrap().clone();
-        y.backward_into(None, &mut grads).await?;
+        grads.accumulate(&y, None).await?;
         gradient_matches(grads.get(&a)?.unwrap(), &a, &want.map(|v| v * 2.), gradient).await?;
         grads.reset();
-        y.backward_into(None, &mut grads).await?;
+        grads.accumulate(&y, None).await?;
         assert!(grads.get(&a)?.unwrap().shares_storage(&held));
         gradient_matches(grads.get(&a)?.unwrap(), &a, &want, gradient).await?;
-        assert!(y.backward_graph().await.is_err());
+        assert!(backward(&y, None, BackwardMode::Recorded).await.is_err());
         let tangent = Tensor::from_slice_on(&[1f32; 4], &[2, 2], &device)
             .await?
             .to_dtype(gradient)
@@ -339,7 +343,7 @@ async fn contracts(device: Device) -> Result<()> {
             .is_err()
         );
         let wrong = Tensor::from_slice_on(&[1f64; 4], &[2, 2], &device).await?;
-        assert!(y.backward_with(&wrong).await.is_err());
+        assert!(backward(&y, Some(&wrong), BackwardMode::Detached).await.is_err());
         let untracked = clumsy_tensor::no_grad(async {
             clumsy_tensor::operation::linalg::gemm(
                 &a,
@@ -363,7 +367,7 @@ async fn contracts(device: Device) -> Result<()> {
         } else {
             DType::BF16
         })?;
-        let separate = a.matmul(&b, None).await?.backward().await?;
+        let separate = backward(&a.matmul(&b, None).await?, None, BackwardMode::Detached).await?;
         assert_eq!(separate.len()?, 2);
         gradient_matches(separate.get(&a)?.unwrap(), &a, &[3., 7., 3., 7.], gradient).await?;
         gradient_matches(
@@ -387,7 +391,7 @@ async fn contracts(device: Device) -> Result<()> {
             .await?
             .to_dtype(DType::BF16)
             .await?;
-        let grads = view.matmul(&weight, None).await?.backward().await?;
+        let grads = backward(&view.matmul(&weight, None).await?, None, BackwardMode::Detached).await?;
         gradient_matches(grads.get(&base)?.unwrap(), &base, &[0., 6., 6., 6., 6., 0.], gradient).await?;
     }
     // F64 work must preserve information before accumulation/conversion.
@@ -396,7 +400,13 @@ async fn contracts(device: Device) -> Result<()> {
         .await?
         .with_grad_dtype(DType::F64)?;
     assert_eq!(
-        host(a.matmul(&b, None).await?.backward().await?.get(&b)?.unwrap()).await?,
+        host(
+            backward(&a.matmul(&b, None).await?, None, BackwardMode::Detached)
+                .await?
+                .get(&b)?
+                .unwrap()
+        )
+        .await?,
         [1.]
     );
     let a = Tensor::from_slice_on(&[1f64 + 2f64.powi(-30), -1.], &[2, 1], &device).await?;
@@ -404,7 +414,13 @@ async fn contracts(device: Device) -> Result<()> {
         .await?
         .with_grad_dtype(DType::BF16)?;
     assert_eq!(
-        host(a.matmul(&b, None).await?.backward().await?.get(&b)?.unwrap()).await?,
+        host(
+            backward(&a.matmul(&b, None).await?, None, BackwardMode::Detached)
+                .await?
+                .get(&b)?
+                .unwrap()
+        )
+        .await?,
         [2f64.powi(-30)]
     );
     let a = Tensor::from_slice_on(&[1f32], &[1, 1], &device)
@@ -417,7 +433,16 @@ async fn contracts(device: Device) -> Result<()> {
         .to_dtype(DType::F16)
         .await?;
     let zero = Tensor::from_slice_on(&[0f32], &[1, 1], &device).await?;
-    assert!(host(a.matmul(&b, None).await?.backward_with(&zero).await?.get(&a)?.unwrap()).await?[0].is_nan());
+    assert!(
+        host(
+            backward(&a.matmul(&b, None).await?, Some(&zero), BackwardMode::Detached)
+                .await?
+                .get(&a)?
+                .unwrap()
+        )
+        .await?[0]
+            .is_nan()
+    );
     // Configured GEMM keeps no_grad and graph rejection on tracked, strided inputs.
     let a = operand(&device, DType::F32, 64, 32, None, true, 2)
         .await?
@@ -437,16 +462,19 @@ async fn contracts(device: Device) -> Result<()> {
     .await?;
     assert!(!output.requires_grad());
     assert!(
-        clumsy_tensor::operation::linalg::gemm(
-            &a,
-            &b,
-            Gemm {
-                reduced_precision: true,
-                reduced_accumulator_precision: false
-            }
+        backward(
+            &clumsy_tensor::operation::linalg::gemm(
+                &a,
+                &b,
+                Gemm {
+                    reduced_precision: true,
+                    reduced_accumulator_precision: false
+                }
+            )
+            .await?,
+            None,
+            BackwardMode::Recorded
         )
-        .await?
-        .backward_graph()
         .await
         .is_err()
     );
@@ -598,7 +626,7 @@ async fn cuda_dense_mixed_owner_gradients() -> Result<()> {
         clumsy_tensor::transfer::set_auto_transfer(true);
         let output = a.matmul(&b, None).await;
         clumsy_tensor::transfer::set_auto_transfer(false);
-        let gradients = output?.backward().await?;
+        let gradients = backward(&output?, None, BackwardMode::Detached).await?;
         gradient_matches(gradients.get(&a)?.unwrap(), &a, &[11., 15., 11., 15.], DType::BF16).await?;
         gradient_matches(gradients.get(&b)?.unwrap(), &b, &[4., 4., 6., 6.], DType::F64).await?;
     }

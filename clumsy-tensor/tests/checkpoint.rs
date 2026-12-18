@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     self as op,
     BackwardContext,
@@ -115,16 +119,16 @@ async fn composed(device: Device) -> Result<()> {
     assert_eq!(calls.get(), 0);
     let seed = Tensor::from_slice_on(&[2f64, -1.], &[2], &device).await?;
     let loss = a.mul(&seed).await?.add(&b).await?.sum(.., false).await?;
-    let mut store = loss.backward().await?;
+    let mut store = backward(&loss, None, BackwardMode::Detached).await?;
     grad(&store, &x, &[7., 1.]).await?;
     assert_eq!(forwards.get(), 2);
     assert_eq!(calls.get(), 1, "one shared inner VJP for both roots");
     store.reset();
-    loss.backward_into(None, &mut store).await?;
-    loss.backward_into(None, &mut store).await?;
+    store.accumulate(&loss, None).await?;
+    store.accumulate(&loss, None).await?;
     grad(&store, &x, &[14., 2.]).await?;
     assert_eq!(calls.get(), 3);
-    assert!(loss.backward_graph().await.is_err());
+    assert!(backward(&loss, None, BackwardMode::Recorded).await.is_err());
     assert_eq!(
         forwards.get(),
         5,
@@ -132,7 +136,7 @@ async fn composed(device: Device) -> Result<()> {
     );
     drop(loss);
     drop(b);
-    grad(&a.backward().await?, &x, &[2., 2.]).await?;
+    grad(&backward(&a, None, BackwardMode::Detached).await?, &x, &[2., 2.]).await?;
     assert_eq!(calls.get(), 4);
     // Repeated output handles and dependent roots accumulate before their common
     // producer runs, including a root that is itself an ancestor of another.
@@ -141,40 +145,50 @@ async fn composed(device: Device) -> Result<()> {
         Ok([y.clone(), y])
     })
     .await?;
-    grad(&a.add(&b).await?.backward().await?, &x, &[8., 12.]).await?;
+    grad(
+        &backward(&a.add(&b).await?, None, BackwardMode::Detached).await?,
+        &x,
+        &[8., 12.],
+    )
+    .await?;
     let [a, b] = region(std::array::from_ref(&x), specifications, async |[x]| {
         let a = x.mul(x).await?;
         let b = a.mul(x).await?;
         Ok([a, b])
     })
     .await?;
-    grad(&a.add(&b).await?.backward().await?, &x, &[16., 33.]).await?;
+    grad(
+        &backward(&a.add(&b).await?, None, BackwardMode::Detached).await?,
+        &x,
+        &[16., 33.],
+    )
+    .await?;
     // Independent per-port leaves prevent f(x,x) counting the accumulated local
     // gradient once for each original input position.
     let [y] = region(&[x.clone(), x.clone()], [spec(&[2], &device)?], async |[a, b]| {
         Ok([a.mul(b).await?])
     })
     .await?;
-    grad(&y.backward().await?, &x, &[4., 6.]).await?;
+    grad(&backward(&y, None, BackwardMode::Detached).await?, &x, &[4., 6.]).await?;
     let frozen = x.detach();
     let [y] = region(&[x.clone(), frozen], [spec(&[2], &device)?], async |[a, b]| {
         Ok([a.mul(b).await?])
     })
     .await?;
-    grad(&y.backward().await?, &x, &[2., 3.]).await?;
+    grad(&backward(&y, None, BackwardMode::Detached).await?, &x, &[2., 3.]).await?;
     let unused = Tensor::from_slice_on(&[9f64], &[], &device).await?.with_grad()?;
     let [y] = region(&[x.clone(), unused.clone()], [spec(&[2], &device)?], async |[a, _]| {
         Ok([a.mul(a).await?])
     })
     .await?;
-    let g = y.backward().await?;
+    let g = backward(&y, None, BackwardMode::Detached).await?;
     grad(&g, &x, &[4., 6.]).await?;
     grad(&g, &unused, &[0.]).await?;
     let [y] = region(std::array::from_ref(&x), [spec(&[2], &device)?], async |[x]| {
         Ok([x.detach()])
     })
     .await?;
-    grad(&y.backward().await?, &x, &[0., 0.]).await?;
+    grad(&backward(&y, None, BackwardMode::Detached).await?, &x, &[0., 0.]).await?;
     // Nested boundaries use the same replay/traversal, not a separate scheduler.
     let inner = spec(&[2], &device)?;
     let [y] = region(std::array::from_ref(&x), [inner.clone()], async move |x| {
@@ -182,7 +196,7 @@ async fn composed(device: Device) -> Result<()> {
         Ok([y.mul(&x[0]).await?])
     })
     .await?;
-    grad(&y.backward().await?, &x, &[12., 27.]).await?;
+    grad(&backward(&y, None, BackwardMode::Detached).await?, &x, &[12., 27.]).await?;
     Ok(())
 }
 #[clumsy_compute_macros::test]
@@ -212,7 +226,12 @@ async fn output_contracts_preserve_views_and_independent_cotangent_precision() -
         Ok([y.mul(&y).await?])
     })
     .await?;
-    grad(&y.backward().await?, &x, &[4., 8., 6., 10.]).await?;
+    grad(
+        &backward(&y, None, BackwardMode::Detached).await?,
+        &x,
+        &[4., 8., 6., 10.],
+    )
+    .await?;
     let x = Tensor::from_slice::<f64>(&[], &[2, 0, 3])?.with_grad()?;
     let [y] = region(
         std::array::from_ref(&x),
@@ -220,7 +239,7 @@ async fn output_contracts_preserve_views_and_independent_cotangent_precision() -
         async |[x]| Ok([x.mul(x).await?]),
     )
     .await?;
-    grad(&y.backward().await?, &x, &[]).await?;
+    grad(&backward(&y, None, BackwardMode::Detached).await?, &x, &[]).await?;
     let x = Tensor::from_slice(&[2f64, 3.], &[2])?.with_grad()?;
     let mask = Tensor::from_slice(&[1u8, 0], &[2])?;
     let descriptions = [
@@ -235,7 +254,7 @@ async fn output_contracts_preserve_views_and_independent_cotangent_precision() -
     })
     .await?;
     assert!(!discrete.requires_grad());
-    grad(&y.backward().await?, &x, &[4., 6.]).await?;
+    grad(&backward(&y, None, BackwardMode::Detached).await?, &x, &[4., 6.]).await?;
     Ok(())
 }
 
@@ -254,7 +273,12 @@ async fn inferred_region_takes_output_contracts_from_its_forward() -> Result<()>
     assert_eq!(forwards.get(), 1);
     assert_eq!(read(&square).await?, [4., 9.]);
     assert_eq!(scaled.gradient_spec().map(|g| g.dtype()), Some(DType::F64));
-    grad(&square.add(&scaled).await?.backward().await?, &x, &[9., 13.]).await?;
+    grad(
+        &backward(&square.add(&scaled).await?, None, BackwardMode::Detached).await?,
+        &x,
+        &[9., 13.],
+    )
+    .await?;
     assert_eq!(forwards.get(), 2);
     Ok(())
 }
@@ -279,7 +303,7 @@ async fn empty_checkpoint_domains_need_no_images() -> Result<()> {
         };
         let [y] = region(std::array::from_ref(&x), [description], async |[x]| Ok([x.clone()])).await?;
         let seed = Tensor::from_slice_on::<f64>(&[], &[2, 0, 3], &owner).await?;
-        grad(&y.backward_with(&seed).await?, &x, &[]).await?;
+        grad(&backward(&y, Some(&seed), BackwardMode::Detached).await?, &x, &[]).await?;
     }
     Ok(())
 }
@@ -300,31 +324,31 @@ async fn replay_errors_unwinds_and_hidden_inputs_do_not_publish_partial_windows(
         },
     )
     .await?;
-    let mut store = x.mul(&x).await?.backward().await?;
+    let mut store = backward(&x.mul(&x).await?, None, BackwardMode::Detached).await?;
     mode.set(1);
-    assert!(y.backward_into(None, &mut store).await.is_err());
+    assert!(store.accumulate(&y, None).await.is_err());
     grad(&store, &x, &[4., 6.]).await?;
     // Add contributes to x before replay, so a subsequent replay failure makes
     // the entire accumulation window invalid, not just the local recomputation.
     let loss = y.add(&x).await?;
-    assert!(loss.backward_into(None, &mut store).await.is_err());
+    assert!(store.accumulate(&loss, None).await.is_err());
     assert!(store.check_valid().is_err());
     store.reset();
     mode.set(2);
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clumsy_runtime::block_on(
-            loss.backward_into(None, &mut store)
+            store.accumulate(&loss, None)
         )))
         .is_err()
     );
     assert!(store.check_valid().is_err());
     store.reset();
     mode.set(3);
-    assert!(loss.backward_into(None, &mut store).await.is_err());
+    assert!(store.accumulate(&loss, None).await.is_err());
     assert!(store.check_valid().is_err());
     store.reset();
     mode.set(0);
-    loss.backward_into(None, &mut store).await?;
+    store.accumulate(&loss, None).await?;
     grad(&store, &x, &[5., 7.]).await?;
     let hidden = x.mul(&x).await?;
     let [bad] = region(
@@ -333,7 +357,10 @@ async fn replay_errors_unwinds_and_hidden_inputs_do_not_publish_partial_windows(
         async move |[x]| Ok([x.mul(&hidden).await?]),
     )
     .await?;
-    assert!(format!("{:#}", bad.backward().await.unwrap_err()).contains("hidden tracked value"));
+    assert!(
+        format!("{:#}", backward(&bad, None, BackwardMode::Detached).await.unwrap_err())
+            .contains("hidden tracked value")
+    );
     // The original save inventory sees all boundary values before writes.
     let alias = store.get(&x)?.unwrap().clone();
     let [bad] = region(&[x.clone(), alias], [spec(&[2], &Device::Cpu)?], async |[a, b]| {
@@ -341,7 +368,7 @@ async fn replay_errors_unwinds_and_hidden_inputs_do_not_publish_partial_windows(
     })
     .await?;
     store.reset();
-    assert!(bad.backward_into(None, &mut store).await.is_err());
+    assert!(store.accumulate(&bad, None).await.is_err());
     assert!(store.check_valid().is_ok());
     Ok(())
 }

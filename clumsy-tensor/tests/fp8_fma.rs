@@ -5,6 +5,10 @@ use clumsy_compute::{
     ScalarBits,
     ops::Policy,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     self,
     fma::Fma,
@@ -226,7 +230,7 @@ where
                     seed.to_device(&Device::Cpu).await?,
                     moved.to_device(&Device::Cpu).await?,
                 );
-                let mut store = moved.backward_with(&seed).await?;
+                let mut store = backward(&moved, Some(&seed), BackwardMode::Detached).await?;
                 let mut dx = vec![0.; rows * cols];
                 let mut db = vec![0.; cols];
                 let mut dc = 0.;
@@ -256,14 +260,14 @@ where
                     .unwrap()
                     .clone();
                 store.reset();
-                moved.backward_into(Some(&seed), &mut store).await?;
+                store.accumulate(&moved, Some(&seed)).await?;
                 assert!(
                     store
                         .get(&inputs[(0..3).find(|i| mask & (1 << i) != 0).unwrap()])?
                         .unwrap()
                         .shares_storage(&held)
                 );
-                moved.backward_into(Some(&seed), &mut store).await?;
+                store.accumulate(&moved, Some(&seed)).await?;
                 for i in 0..3 {
                     if mask & (1 << i) != 0 {
                         compare(
@@ -272,14 +276,17 @@ where
                         );
                     }
                 }
-                assert!(output.backward_graph().await.is_err());
+                assert!(backward(&output, None, BackwardMode::Recorded).await.is_err());
             }
         }
         let x = Tensor::from_slice_on(&[1.5f32.conv::<T>(), (-2f32).conv::<T>()], &[2], device)
             .await?
             .with_grad()?;
         let y = operation::invoke(Fma(Policy::Full), &[x.clone(), x.clone(), x.clone()]).await?;
-        assert_eq!(host(y.backward().await?.get(&x)?.unwrap()).await?, [4., -3.]);
+        assert_eq!(
+            host(backward(&y, None, BackwardMode::Detached).await?.get(&x)?.unwrap()).await?,
+            [4., -3.]
+        );
         {
             let invalid = x.detach().with_grad_dtype(DType::F64)?;
             assert!(
@@ -295,7 +302,13 @@ where
         let zero = Tensor::from_slice_on(&[0f32.conv::<T>()], &[], device).await?;
         let y = operation::invoke(Fma(Policy::Full), &[saturated.clone(), two, zero.clone()]).await?;
         assert_eq!(
-            host(y.backward().await?.get(&saturated)?.unwrap()).await?,
+            host(
+                backward(&y, None, BackwardMode::Detached)
+                    .await?
+                    .get(&saturated)?
+                    .unwrap()
+            )
+            .await?,
             [2.],
             "arithmetic rule is not a clipping-mask surrogate"
         );
@@ -303,7 +316,14 @@ where
         let y = operation::invoke(Fma(Policy::Full), &[saturated.clone(), nan, zero]).await?;
         let seed = Tensor::from_slice_on(&[0f32], &[], device).await?;
         assert!(
-            host(y.backward_with(&seed).await?.get(&saturated)?.unwrap()).await?[0].is_nan(),
+            host(
+                backward(&y, Some(&seed), BackwardMode::Detached)
+                    .await?
+                    .get(&saturated)?
+                    .unwrap()
+            )
+            .await?[0]
+                .is_nan(),
             "numerical zero must not bypass NaN multiplication"
         );
         // Empty broadcast outputs still contribute zero to a nonempty scalar.
@@ -313,7 +333,7 @@ where
             .with_grad()?;
         let y = operation::invoke(Fma(Policy::Full), &[empty.clone(), scalar.clone(), scalar.clone()]).await?;
         let seed = Tensor::from_slice_on::<f32>(&[], &[2, 0, 3], device).await?;
-        let gradients = y.backward_with(&seed).await?;
+        let gradients = backward(&y, Some(&seed), BackwardMode::Detached).await?;
         assert_eq!(gradients.get(&empty)?.unwrap().numel(), 0);
         assert_eq!(host(gradients.get(&scalar)?.unwrap()).await?, [0.]);
     }
@@ -360,7 +380,7 @@ async fn captured(device: &Device) -> Result<()> {
         F8E4M3FN::from_f32(5.)
     );
     {
-        let gradients = captured.output.backward().await?;
+        let gradients = backward(&captured.output, None, BackwardMode::Detached).await?;
         for (i, input) in inputs.iter().enumerate() {
             assert_eq!(
                 host(gradients.get(input)?.unwrap()).await?,
@@ -386,16 +406,21 @@ async fn empty_precision_domains_need_no_images() -> Result<()> {
             .with_grad()?;
         let y = operation::invoke(Fma(Policy::Full), &[x.clone(), x.clone(), x.clone()]).await?;
         let seed = Tensor::from_slice_on::<f32>(&[], &[0, 32], &owner).await?;
-        assert_eq!(y.backward_with(&seed).await?.get(&x)?.unwrap().numel(), 0);
+        assert_eq!(
+            backward(&y, Some(&seed), BackwardMode::Detached)
+                .await?
+                .get(&x)?
+                .unwrap()
+                .numel(),
+            0
+        );
         let q = clumsy_tensor::quantized::with_fp8_scale(&Tensor::from_slice::<F8E4M3FN>(&[], &[0, 32])?, 1.)
             .await?
             .to_device(&owner)
             .await?;
         let x = Tensor::from_slice_on::<f32>(&[], &[0, 0], &owner).await?.with_grad()?;
         assert_eq!(
-            x.matmul(&q, None)
-                .await?
-                .backward_with(&seed)
+            backward(&x.matmul(&q, None).await?, Some(&seed), BackwardMode::Detached)
                 .await?
                 .get(&x)?
                 .unwrap()
@@ -425,7 +450,12 @@ async fn fp8_prepared_inputs_return_original_owner_gradients() -> Result<()> {
             .as_ref()
             .try_into()
             .map_err(|_| anyhow::anyhow!("three inputs"))?;
-        let g = operation::invoke(Fma(Policy::Full), prepared).await?.backward().await?;
+        let g = backward(
+            &operation::invoke(Fma(Policy::Full), prepared).await?,
+            None,
+            BackwardMode::Detached,
+        )
+        .await?;
         for (i, input) in inputs.iter().enumerate() {
             let got = g.get(input)?.unwrap();
             assert!(got.device().same_device(&owners[i].as_ref()));

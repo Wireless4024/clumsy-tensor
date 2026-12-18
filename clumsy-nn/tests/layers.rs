@@ -1,4 +1,8 @@
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 #[cfg(feature = "wgpu")]
 #[clumsy_compute_macros::test]
@@ -23,7 +27,7 @@ async fn wgpu_embedding_uses_the_selected_owner() -> Result<()> {
         output.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
         [5., 6., 3., 4., 0., 0., 5., 6.]
     );
-    let gradients = output.backward().await?;
+    let gradients = backward(&output, None, BackwardMode::Detached).await?;
     let weight = gradients.get(tokens.weight().as_tensor()?)?.unwrap();
     assert!(weight.device().same_device(&device.as_ref()));
     assert_eq!(
@@ -260,13 +264,16 @@ async fn module_gradients_preserve_shared_parameters_and_duplicate_lookups() -> 
         .await?;
     let selected = tokens.forward_single(&Tensor::from_slice(&[1u32, 1], &[2])?).await?;
     let projected = head.forward_single(&Tensor::from_slice(&[1f32; 2], &[2])?).await?;
-    let gradients = selected
-        .sum(.., false)
-        .await?
-        .add(&projected.sum(.., false).await?)
-        .await?
-        .backward()
-        .await?;
+    let gradients = backward(
+        &selected
+            .sum(.., false)
+            .await?
+            .add(&projected.sum(.., false).await?)
+            .await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(
         gradients
             .get(tokens.weight().as_tensor()?)?
@@ -276,7 +283,7 @@ async fn module_gradients_preserve_shared_parameters_and_duplicate_lookups() -> 
     );
     assert_eq!(gradients.len()?, 1);
     let norm = rms_norm(2, 0.03, variables.pp("norm")).await?;
-    let gradients = norm.forward_single(&selected).await?.backward_graph().await?;
+    let gradients = backward(&norm.forward_single(&selected).await?, None, BackwardMode::Recorded).await?;
     assert!(gradients.get(tokens.weight().as_tensor()?)?.is_some());
     assert!(gradients.get(norm.weight().as_tensor()?)?.is_some());
     Ok(())

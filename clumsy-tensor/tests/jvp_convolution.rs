@@ -1,5 +1,9 @@
 //! Bilinear convolution and both adjoints close under graph VJP and direct JVP.
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad_graph,
     hvp,
@@ -792,12 +796,20 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                 let t = jvp_graph(&[&y], &[&x, &w], &[&dx, &dw], REJECT).await?.remove(0);
                 let wrong_shape = make(dtype, &[1., 2.], &[2], device).await?;
                 assert!(jvp(&[&y], &[&x], &[&wrong_shape], REJECT).await.is_err());
-                assert!(g[0].backward_graph_with(&wrong_shape).await.is_err());
-                assert!(g[1].backward_graph_with(&wrong_shape).await.is_err());
+                assert!(
+                    backward(&g[0], Some(&wrong_shape), BackwardMode::Recorded)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    backward(&g[1], Some(&wrong_shape), BackwardMode::Recorded)
+                        .await
+                        .is_err()
+                );
                 if !matches!(device, Device::Cpu) {
                     let foreign = make(dtype, &vec![1.; x.numel()], &shape, &Device::Cpu).await?;
                     assert!(jvp(&[&y], &[&x], &[&foreign], REJECT).await.is_err());
-                    assert!(g[0].backward_graph_with(&foreign).await.is_err());
+                    assert!(backward(&g[0], Some(&foreign), BackwardMode::Recorded).await.is_err());
                     assert!(op.run(&x, &w.detach().to_device(&Device::Cpu).await?).await.is_err());
                     assert!(
                         x.to_device(&Device::Cpu).await.is_err(),
@@ -815,11 +827,11 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                     for output in [&y, &t, &g[0], &g[1]] {
                         let seed = creation::ones_like(output).await?.with_grad_dtype(other)?;
                         assert!(
-                            output.backward_with(&seed).await.is_ok(),
+                            backward(output, Some(&seed), BackwardMode::Detached).await.is_ok(),
                             "unused terminal seed history remains accepted"
                         );
                         assert!(
-                            output.backward_graph_with(&seed).await.is_err(),
+                            backward(output, Some(&seed), BackwardMode::Recorded).await.is_err(),
                             "actual graph seed history must be validated"
                         );
                     }

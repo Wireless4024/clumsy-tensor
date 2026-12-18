@@ -41,7 +41,7 @@ async fn finite_difference(
         .collect::<Vec<_>>();
     let gradient = Tensor::from_slice_on(&seed, &shape, device).await?;
     let mut store = GradStore::new();
-    output.backward_into(Some(&gradient), &mut store).await?;
+    store.accumulate(&output, Some(&gradient)).await?;
     let mut expected = Vec::new();
     for x in &inputs {
         expected.push(host(store.get(x).unwrap().expect("all input gradients")).await?);
@@ -76,7 +76,7 @@ async fn finite_difference(
         .iter()
         .map(|x| store.get(x).unwrap().unwrap().clone())
         .collect::<Vec<_>>();
-    output.backward_into(Some(&gradient), &mut store).await?;
+    store.accumulate(&output, Some(&gradient)).await?;
     for (x, want) in inputs.iter().zip(&expected) {
         close(
             &host(store.get(x).unwrap().unwrap()).await?,
@@ -85,7 +85,7 @@ async fn finite_difference(
         );
     }
     store.reset();
-    output.backward_into(Some(&gradient), &mut store).await?;
+    store.accumulate(&output, Some(&gradient)).await?;
     for ((x, held), want) in inputs.iter().zip(&held).zip(&expected) {
         assert!(held.shares_storage(store.get(x).unwrap().unwrap()));
         close(&host(held).await?, want, 2e-12);

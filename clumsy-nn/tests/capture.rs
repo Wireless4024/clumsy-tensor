@@ -7,6 +7,10 @@ use clumsy_nn::{
     capture,
     *,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use std::cell::Cell;
@@ -195,7 +199,7 @@ async fn captured_gradients_match_direct_and_preserve_detach_and_no_grad() -> Re
         forward(&x, &gain).await
     })
     .await?;
-    let eager_grad = captured.output.backward().await?;
+    let eager_grad = backward(&captured.output, None, BackwardMode::Detached).await?;
     let loaded = Model::build(
         captured.spec,
         store,
@@ -205,7 +209,7 @@ async fn captured_gradients_match_direct_and_preserve_detach_and_no_grad() -> Re
     )
     .await?;
     let y = loaded.forward(std::slice::from_ref(&x)).await?.remove(0);
-    let gradient = y.backward().await?;
+    let gradient = backward(&y, None, BackwardMode::Detached).await?;
     for (value, expected) in [(&x, 40.), (&gain, 26.)] {
         assert_eq!(eager_grad.get(value).unwrap().unwrap().as_slice::<f32>()?, [expected]);
         assert_eq!(gradient.get(value).unwrap().unwrap().as_slice::<f32>()?, [expected]);
@@ -219,9 +223,7 @@ async fn captured_gradients_match_direct_and_preserve_detach_and_no_grad() -> Re
     })
     .await?;
     assert_eq!(
-        captured
-            .output
-            .backward()
+        backward(&captured.output, None, BackwardMode::Detached)
             .await?
             .get(&x)
             .unwrap()
@@ -239,11 +241,19 @@ async fn captured_gradients_match_direct_and_preserve_detach_and_no_grad() -> Re
     .await?;
     let y = loaded.forward(std::slice::from_ref(&x)).await?.remove(0);
     assert_eq!(y.as_slice::<f32>()?, [24.]);
-    assert_eq!(y.backward().await?.get(&x).unwrap().unwrap().as_slice::<f32>()?, [3.]);
+    assert_eq!(
+        backward(&y, None, BackwardMode::Detached)
+            .await?
+            .get(&x)
+            .unwrap()
+            .unwrap()
+            .as_slice::<f32>()?,
+        [3.]
+    );
     assert!(
         capture::with_capture(async {
             capture::input("x", &x)?;
-            let _ = x.backward().await;
+            let _ = backward(&x, None, BackwardMode::Detached).await;
             Ok(x.clone())
         })
         .await
@@ -553,10 +563,7 @@ async fn opaque_named_outputs_suppress_internals_without_overwriting_input_prove
     assert_eq!(&loaded.signature().outputs[0], "doubled");
     {
         assert_eq!(
-            captured
-                .output
-                .0
-                .backward()
+            backward(&captured.output.0, None, BackwardMode::Detached)
                 .await?
                 .get(&x)
                 .unwrap()
@@ -565,8 +572,7 @@ async fn opaque_named_outputs_suppress_internals_without_overwriting_input_prove
             [2.]
         );
         assert_eq!(
-            values[0]
-                .backward()
+            backward(&values[0], None, BackwardMode::Detached)
                 .await?
                 .get(&x)
                 .unwrap()

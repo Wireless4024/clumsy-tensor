@@ -15,6 +15,10 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::qwen::{
     image2_1::{
         dit::{
@@ -442,7 +446,10 @@ async fn stock_gguf_qat_velocity() -> Result<()> {
         .await?;
     let loss = residual.mul(&residual).await?.mean(.., false).await?;
     ensure!(
-        optimizer.step(&loss.backward().await?).await? == 1,
+        optimizer
+            .step(&backward(&loss, None, BackwardMode::Detached).await?)
+            .await?
+            == 1,
         "no denoiser update"
     );
     ensure!(master.to_le_bytes().await? != before, "unchanged master");

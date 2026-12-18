@@ -1,5 +1,9 @@
 //! Explicit native allocation/copy observation fixture; not a timing benchmark.
 use clumsy_compute::ops::Policy;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     self,
     fma::Fma,
@@ -66,17 +70,17 @@ async fn precision_payload_routes() -> Result<()> {
     clumsy_precision_phase(1);
     let y = x.matmul(&q, None).await?;
     clumsy_precision_phase(2);
-    let mut qg = y.backward_with(&seed).await?;
+    let mut qg = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     clumsy_precision_phase(3);
     qg.reset();
-    y.backward_into(Some(&seed), &mut qg).await?;
+    qg.accumulate(&y, Some(&seed)).await?;
     clumsy_precision_phase(4);
     let out = operation::invoke(Fma(Policy::Full), &fma).await?;
     clumsy_precision_phase(5);
-    let mut fg = out.backward_with(&fma_seed).await?;
+    let mut fg = backward(&out, Some(&fma_seed), BackwardMode::Detached).await?;
     clumsy_precision_phase(6);
     fg.reset();
-    out.backward_into(Some(&fma_seed), &mut fg).await?;
+    fg.accumulate(&out, Some(&fma_seed)).await?;
     clumsy_precision_phase(7);
     assert!(invalid_x.matmul(&q, None).await.is_err());
     clumsy_precision_phase(8);

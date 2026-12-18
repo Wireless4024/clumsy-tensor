@@ -10,6 +10,10 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::{
     PretrainedOptions,
     qwen::qwen3_embedding::{
@@ -437,7 +441,7 @@ async fn contrastive_roundtrip(train: TrainingWeights, selected: Option<&str>) -
     // Two-document contrastive loss: -log softmax([q·positive, q·negative])[0].
     let gap = unit(&negative).await?.sub(&unit(&positive).await?).await?;
     let loss = q.mul(&gap).await?.sum(.., false).await?.exp().await?.log1p().await?;
-    let grads = loss.backward().await?;
+    let grads = backward(&loss, None, BackwardMode::Detached).await?;
     for param in params.iter() {
         assert!(
             grads.get(param.variable().tensor())?.is_some(),

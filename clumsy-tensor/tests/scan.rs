@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Device,
     Result,
@@ -58,7 +62,7 @@ async fn check_wide_scan(device: Device) -> Result<()> {
         .map(|i| ((i * 7 + 5) % 19) as f32 / 16. - 9. / 16.)
         .collect::<Vec<_>>();
     let seed = Tensor::from_slice_on(&seed_values, &[1, cols], &device).await?;
-    let gradients = tracked.cumsum(-1).await?.backward_with(&seed).await?;
+    let gradients = backward(&tracked.cumsum(-1).await?, Some(&seed), BackwardMode::Detached).await?;
     let actual = gradients.get(&tracked)?.unwrap();
     let mut expected = vec![0.; cols];
     let mut suffix = 0f64;
@@ -106,7 +110,7 @@ async fn backward_matches_composition(input: Tensor, seed: Tensor, dim: usize) -
         .index_select(&reverse, dim)
         .await?;
     let output = input.cumsum(dim).await?;
-    let gradients = output.backward_with(&seed).await?;
+    let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
     let actual = gradients
         .get(&input)?
         .unwrap()
@@ -168,14 +172,16 @@ async fn check_reverse_backward(device: Device) -> Result<()> {
     let output = input.cumsum(-1).await?;
     // Ordinary backward uses a one-scalar broadcast seed. It must be packed
     // before a dense reverse scan, including Fast's first partitioned width.
-    let gradients = output.backward().await?;
+    let gradients = backward(&output, None, BackwardMode::Detached).await?;
     let expected = (1..=cols).rev().map(|i| i as f32).collect::<Vec<_>>();
     check_values(gradients.get(&input)?.unwrap().clone(), &[1, cols], &expected).await?;
 
     let seed = Tensor::from_slice_on(&vec![1f32; cols], &[1, cols], &device)
         .await?
         .with_grad()?;
-    let error = output.backward_graph_with(&seed).await.unwrap_err();
+    let error = backward(&output, Some(&seed), BackwardMode::Recorded)
+        .await
+        .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<TensorError>(),
         Some(TensorError::HigherOrderNotSupported {
@@ -188,7 +194,7 @@ async fn check_reverse_backward(device: Device) -> Result<()> {
         .with_grad()?;
     let values = (0..33 * 3).map(|i| (i % 17) as f32 / 16. - 0.5).collect::<Vec<_>>();
     let seed = Tensor::from_slice_on(&values, &[33, 3], &device).await?;
-    let gradients = input.cumsum(0).await?.backward_with(&seed).await?;
+    let gradients = backward(&input.cumsum(0).await?, Some(&seed), BackwardMode::Detached).await?;
     let mut expected = vec![0.; values.len()];
     for col in 0..3 {
         let mut suffix = 0f64;

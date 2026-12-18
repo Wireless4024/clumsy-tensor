@@ -15,6 +15,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::decoder::KvFormat;
 use clumsy_transformer::smollm::smollm3::{
     Config,
@@ -153,7 +157,7 @@ async fn placed_bf16_sft_matches_hf_and_updates_local_bnb8_state() -> Result<()>
     let loss = causal_lm_loss(&logits, &reference.labels).await?;
     drop(logits);
     close(&loss, &expected.load_tensor("loss", &Device::Cpu).await?, "placed loss").await?;
-    let gradients = loss.backward().await?;
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
     drop(loss);
     assert_eq!(parameters.len(), reference.parameters.len());
     for name in &reference.parameters {
@@ -205,7 +209,7 @@ async fn bf16_sft_matches_hf_cuda_loss_and_all_parameter_gradients() -> Result<(
     drop(logits);
     let loss = model.sft_loss(&reference.tokens, &reference.labels).await?;
     close(&loss, &expected.load_tensor("loss", &Device::Cpu).await?, "loss").await?;
-    let gradients = loss.backward().await?;
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
     assert_eq!(store.parameters().len(), reference.parameters.len());
     let mut failures = Vec::new();
     for name in reference.parameters.iter().rev() {
@@ -233,7 +237,7 @@ async fn bf16_sft_matches_hf_cuda_loss_and_all_parameter_gradients() -> Result<(
         .sft_loss(&reference.tokens, &vec![U24::new(U24::MAX); reference.tokens.len()])
         .await?;
     assert!(scalar(&masked).await?.is_nan());
-    let gradients = masked.backward().await?;
+    let gradients = backward(&masked, None, BackwardMode::Detached).await?;
     for parameter in store.parameters().iter() {
         let value = gradients
             .get(&store.get(parameter.name())?)?
@@ -253,7 +257,7 @@ async fn sft_loss_value(model: &Model, reference: &Reference) -> Result<f32> {
 
 async fn sft_step(model: &Model, optimizer: &mut AdamW, reference: &Reference) -> Result<()> {
     let loss = model.sft_loss(&reference.tokens, &reference.labels).await?;
-    let gradients = loss.backward().await?;
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
     drop(loss);
     optimizer.step(&gradients).await?;
     Ok(())

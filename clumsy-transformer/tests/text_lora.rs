@@ -1,4 +1,8 @@
 //! Adapter-only SFT through the public resident model loader.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 mod fixtures;
 #[path = "support/peft.rs"]
 mod peft;
@@ -207,7 +211,7 @@ async fn check_adapter(
         if step == 0 {
             assert_eq!(logits.to_le_bytes().await?, baseline);
         }
-        let gradients = causal_lm_loss(&logits, &tokens).await?.backward().await?;
+        let gradients = backward(&causal_lm_loss(&logits, &tokens).await?, None, BackwardMode::Detached).await?;
         for (factor, active) in [(&a, step != 0), (&b, true)] {
             let g = gradients
                 .get(factor)?
@@ -286,7 +290,7 @@ async fn dense_qat_reloads_selected_projection() -> Result<()> {
         dense.to_le_bytes().await?,
         "dense forward bypassed QAT"
     );
-    let grads = causal_lm_loss(&logits, &tokens).await?.backward().await?;
+    let grads = backward(&causal_lm_loss(&logits, &tokens).await?, None, BackwardMode::Detached).await?;
     assert_eq!(
         grads.get(&master)?.expect("missing master gradient").dtype(),
         DType::F32
@@ -448,7 +452,7 @@ async fn merged_export(
     for _ in 0..2 {
         let logits = model.forward(&tokens, Logits::All).await?;
         optimizer
-            .step(&causal_lm_loss(&logits, &tokens).await?.backward().await?)
+            .step(&backward(&causal_lm_loss(&logits, &tokens).await?, None, BackwardMode::Detached).await?)
             .await?;
     }
     let adapted = values(&model.forward(&tokens, Logits::All).await?).await?;
@@ -664,7 +668,7 @@ async fn gemma4_checkpoint_measure() -> Result<()> {
         let start = std::time::Instant::now();
         let logits = model.forward(&tokens, Logits::All).await?;
         let loss = causal_lm_loss(&logits, &labels).await?;
-        let grads = loss.backward().await?;
+        let grads = backward(&loss, None, BackwardMode::Detached).await?;
         assert_eq!(opt.step(&grads).await?, 2);
         device.synchronize().await?;
         let seconds = start.elapsed().as_secs_f64();
@@ -728,7 +732,7 @@ async fn train(model: &AutoTransformerModel, device: &Device, tokens: &[U24]) ->
     for _ in 0..2 {
         let logits = model.forward(tokens, Logits::All).await?;
         optimizer
-            .step(&causal_lm_loss(&logits, tokens).await?.backward().await?)
+            .step(&backward(&causal_lm_loss(&logits, tokens).await?, None, BackwardMode::Detached).await?)
             .await?;
     }
     model.forward(tokens, Logits::All).await?.to_le_bytes().await

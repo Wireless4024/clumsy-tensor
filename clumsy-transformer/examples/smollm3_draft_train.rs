@@ -23,6 +23,10 @@ use clumsy_nn::{
     VarStore,
     linear_b,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -458,13 +462,15 @@ async fn main() -> Result<()> {
                 let target = teacher.narrow(0, 1, n)?.to_dtype(DType::F32).await?.softmax(1).await?;
                 let prediction = scores.detach().softmax(1).await?;
                 let seed = prediction.sub(&target).await?.mul_scalar(1.0f32 / n as f32).await?;
-                scores.backward_with(&seed).await?
+                backward(&scores, Some(&seed), BackwardMode::Detached).await?
             } else {
                 let labels = Tensor::from_slice_on(&tr.seq.choices[1..], &[n], &device).await?;
-                cross_entropy(&scores, &labels, -1, Reduction::Mean)
-                    .await?
-                    .backward()
-                    .await?
+                backward(
+                    &cross_entropy(&scores, &labels, -1, Reduction::Mean).await?,
+                    None,
+                    BackwardMode::Detached,
+                )
+                .await?
             };
             optimizer.step(&gradients).await?;
             completed += 1;
@@ -508,7 +514,7 @@ async fn main() -> Result<()> {
             let tr = capture(&model, &p, 0, false).await?;
             let anchors: Vec<_> = (8 + (i % 6)..p.len() - 1).step_by(8).collect();
             if let Some((loss, _)) = trainer.loss(&tr.seq, &mask, &anchors).await? {
-                let gradients = loss.backward().await?;
+                let gradients = backward(&loss, None, BackwardMode::Detached).await?;
                 optimizer
                     .step(&gradients)
                     .await

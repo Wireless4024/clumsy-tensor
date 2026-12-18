@@ -7,6 +7,7 @@ use super::{
 use crate::storage::Allocation;
 use crate::{
     DType,
+    DTypeCapabilities,
     Device,
     Result,
     Tensor,
@@ -128,7 +129,9 @@ impl Bnb8AdamWUpdate {
     ) -> Result<()> {
         crate::reject_capture("BNB8 optimizer mutation")?;
         ensure!(
-            parameter.supports_optimizer_state(DType::F32, crate::OptimizerStateFormat::Bnb8),
+            parameter
+                .format()
+                .supports_optimizer_state(DType::F32, crate::OptimizerStateFormat::Bnb8),
             "BNB8 native weights require a registered parameter kernel"
         );
         ensure!(

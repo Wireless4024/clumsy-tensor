@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -264,16 +268,24 @@ async fn expanded_value_operations_preserve_gradients() -> Result<()> {
         x.affine(2f32, 1f32).await,
         mask.where_cond(&x, &x).await,
     ] {
-        assert!(result?.backward().await?.get(&x).unwrap().is_some());
+        assert!(
+            backward(&result?, None, BackwardMode::Detached)
+                .await?
+                .get(&x)
+                .unwrap()
+                .is_some()
+        );
     }
-    let alias = x.gelu_erf().await?.sum(.., false).await?.backward().await?;
-    let full = x
-        .apply(clumsy_tensor::Gelu::new(clumsy_tensor::GeluVariant::Full))
-        .await?
-        .sum(.., false)
-        .await?
-        .backward()
-        .await?;
+    let alias = backward(&x.gelu_erf().await?.sum(.., false).await?, None, BackwardMode::Detached).await?;
+    let full = backward(
+        &x.apply(clumsy_tensor::Gelu::new(clumsy_tensor::GeluVariant::Full))
+            .await?
+            .sum(.., false)
+            .await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(
         alias.get(&x).unwrap().unwrap().to_le_bytes().await?,
         full.get(&x).unwrap().unwrap().to_le_bytes().await?

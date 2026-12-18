@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
     let mut gradients = GradStore::new();
     for _ in 0..30 {
         gradients.reset();
-        loss(&weight).await?.backward_into(None, &mut gradients).await?;
+        gradients.accumulate(&loss(&weight).await?, None).await?;
         let update = gradients
             .get(&weight)?
             .expect("tracked convolution weight")

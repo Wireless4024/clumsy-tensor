@@ -1,5 +1,9 @@
 //! Sorted-value graphs inherit checked gather's fixed-permutation adjoint.
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad_graph,
     hvp_graph,
@@ -146,7 +150,11 @@ async fn family_graph_admission() -> Result<()> {
                 assert!(y.requires_grad());
                 assert!(!y.shares_storage(&x));
                 assert!(y.layout().is_contiguous());
-                let g = y.backward_graph().await?.get(&x)?.unwrap().clone();
+                let g = backward(&y, None, BackwardMode::Recorded)
+                    .await?
+                    .get(&x)?
+                    .unwrap()
+                    .clone();
                 metadata(&g, &x);
                 close(&values(&g).await?, &[1.; 6], 0.);
                 assert!(!g.requires_grad());
@@ -186,14 +194,22 @@ async fn seed_and_direction_history(device: &Device, dtypes: &[DType]) -> Result
                 let v = make(dtype, &direction, &[2, 3]).await?.with_grad()?;
                 for payload in [0.75, 0., f64::NAN, f64::INFINITY] {
                     let seed = make(dtype, &[payload; 6], &[2, 3]).await?.with_grad()?;
-                    let first = clumsy_tensor::no_grad(async { y.backward_graph_with(&seed).await })
-                        .await?
-                        .get(&x)?
-                        .unwrap()
-                        .clone();
+                    let first =
+                        clumsy_tensor::no_grad(async { backward(&y, Some(&seed), BackwardMode::Recorded).await })
+                            .await?
+                            .get(&x)?
+                            .unwrap()
+                            .clone();
                     metadata(&first, &x);
                     assert!(first.requires_grad());
-                    parity(&first, y.backward_with(&seed).await?.get(&x)?.unwrap()).await?;
+                    parity(
+                        &first,
+                        backward(&y, Some(&seed), BackwardMode::Detached)
+                            .await?
+                            .get(&x)?
+                            .unwrap(),
+                    )
+                    .await?;
                     let next = vjp_graph(&[(&first, &v)], &[&seed, &x], ConstantOutputs::Allow).await?;
                     metadata(&next[0], &seed);
                     assert!(next[0].requires_grad());
@@ -213,8 +229,14 @@ async fn seed_and_direction_history(device: &Device, dtypes: &[DType]) -> Result
                 .await?
                 .with_grad()?;
                 parity(
-                    y.backward_graph_with(&seed).await?.get(&x)?.unwrap(),
-                    y.backward_with(&seed).await?.get(&x)?.unwrap(),
+                    backward(&y, Some(&seed), BackwardMode::Recorded)
+                        .await?
+                        .get(&x)?
+                        .unwrap(),
+                    backward(&y, Some(&seed), BackwardMode::Detached)
+                        .await?
+                        .get(&x)?
+                        .unwrap(),
                 )
                 .await?;
             }
@@ -241,8 +263,19 @@ async fn dependent_seeds(device: &Device, dtypes: &[DType]) -> Result<()> {
                 let map = permutation(&data, 3, sort);
                 let c = make(dtype, &weights, &[2, 3]).await?;
                 let seed = y.mul(&y).await?.mul(&c).await?;
-                let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
-                parity(&g, y.backward_with(&seed).await?.get(&x)?.unwrap()).await?;
+                let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+                    .await?
+                    .get(&x)?
+                    .unwrap()
+                    .clone();
+                parity(
+                    &g,
+                    backward(&y, Some(&seed), BackwardMode::Detached)
+                        .await?
+                        .get(&x)?
+                        .unwrap(),
+                )
+                .await?;
                 let v = make(dtype, &direction, &[2, 3]).await?.with_grad()?;
                 let u = make(dtype, &other, &[2, 3]).await?;
                 let h = vjp_graph(&[(&g, &v)], &[&x], ConstantOutputs::Allow).await?.remove(0);
@@ -396,7 +429,11 @@ async fn cpu_layouts_and_broadcast() -> Result<()> {
                     let map = permutation(&data, 3, sort);
                     let seed_data = (0..12).map(|i| i as f64 - 5.).collect::<Vec<_>>();
                     let seed = strided(dtype, &seed_data, shape).await?.with_grad()?;
-                    let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+                    let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+                        .await?
+                        .get(&x)?
+                        .unwrap()
+                        .clone();
                     metadata(&g, &x);
                     assert!(g.layout().is_contiguous());
                     close(&values(&g).await?, &transpose(&map, &seed_data, 12), 0.);
@@ -420,7 +457,11 @@ async fn cpu_layouts_and_broadcast() -> Result<()> {
                     .map(|&i| before[i])
                     .collect::<Vec<_>>();
                 let seed = make(dtype, &[1., 2., 3., 4., 5., 6.], &[3, 2]).await?.with_grad()?;
-                let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+                let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+                    .await?
+                    .get(&x)?
+                    .unwrap()
+                    .clone();
                 close(&values(&g).await?, &transpose(&map, &values(&seed).await?, 6), 0.);
                 close(
                     &values(&vjp(&[(&g, &x)], &[&seed], ConstantOutputs::Allow).await?[0]).await?,
@@ -544,7 +585,11 @@ async fn cpu_ties_and_exceptional_bits() -> Result<()> {
             let direction = (0..12).map(|i| i as f64 - 4.).collect::<Vec<_>>();
             let seed = make(dtype, &seed_data, &[12]).await?.with_grad()?;
             let v = make(dtype, &direction, &[12]).await?.with_grad()?;
-            let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+            let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+                .await?
+                .get(&x)?
+                .unwrap()
+                .clone();
             close(&values(&g).await?, &transpose(&map, &seed_data, 12), 0.);
             let reverse = vjp_graph(&[(&g, &v)], &[&seed, &x], ConstantOutputs::Allow).await?;
             close(&values(&reverse[0]).await?, &project(&map, &direction), 0.);
@@ -553,8 +598,14 @@ async fn cpu_ties_and_exceptional_bits() -> Result<()> {
             // not a second argsort's incidental tie permutation.
             let keys = sorting::sort_values(&x, -1, sort).await?;
             parity(
-                keys.backward_graph_with(&seed).await?.get(&x)?.unwrap(),
-                keys.backward_with(&seed).await?.get(&x)?.unwrap(),
+                backward(&keys, Some(&seed), BackwardMode::Recorded)
+                    .await?
+                    .get(&x)?
+                    .unwrap(),
+                backward(&keys, Some(&seed), BackwardMode::Detached)
+                    .await?
+                    .get(&x)?
+                    .unwrap(),
             )
             .await?;
             assert_eq!(x.to_le_bytes().await?, original);
@@ -587,7 +638,11 @@ async fn cpu_saved_permutation() -> Result<()> {
                 assert_eq!(y.to_le_bytes().await?, before);
                 let seed = make(dtype, &seed_data, &[3]).await?.with_grad()?;
                 let v = make(dtype, &direction, &[3]).await?.with_grad()?;
-                let g = y.backward_graph_with(&seed).await?.get(x.as_tensor())?.unwrap().clone();
+                let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+                    .await?
+                    .get(x.as_tensor())?
+                    .unwrap()
+                    .clone();
                 close(&values(&g).await?, &transpose(&map, &seed_data, 3), 0.);
                 let reverse = vjp_graph(&[(&g, &v)], &[&seed], ConstantOutputs::Allow)
                     .await?
@@ -640,11 +695,11 @@ async fn bf16_sorted_values_first_order() -> Result<()> {
             metadata(&y, &x);
             assert_eq!(y.gradient_spec().unwrap().dtype(), dtype);
             assert_eq!(values(&y).await?, [1., 1., 3., 2., 3., 2.]);
-            let gradients = y.backward_with(&seed).await?;
+            let gradients = backward(&y, Some(&seed), BackwardMode::Detached).await?;
             let dx = gradients.get(&x)?.unwrap();
             metadata(dx, &seed);
             assert_eq!(values(dx).await?, expected);
-            assert!(y.backward_graph_with(&seed).await.is_err());
+            assert!(backward(&y, Some(&seed), BackwardMode::Recorded).await.is_err());
             assert!(
                 clumsy_tensor::autograd::jvp(&[&y], &[&x], &[&input], ConstantOutputs::Reject)
                     .await
@@ -665,7 +720,11 @@ async fn cpu_empty_and_admission_boundaries() -> Result<()> {
                     let y = sorted(&x, sort, keys).await?;
                     metadata(&y, &x);
                     let seed = creation::ones_like(&y).await?.with_grad()?;
-                    let first = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+                    let first = backward(&y, Some(&seed), BackwardMode::Recorded)
+                        .await?
+                        .get(&x)?
+                        .unwrap()
+                        .clone();
                     metadata(&first, &x);
                     let second = vjp_graph(
                         &[(&first, &creation::ones_like(&x).await?)],
@@ -679,7 +738,7 @@ async fn cpu_empty_and_admission_boundaries() -> Result<()> {
                     let other = if dtype == DType::F32 { DType::F64 } else { DType::F32 };
                     let bad = seed.detach().with_grad_dtype(other)?;
                     assert!(
-                        clumsy_tensor::no_grad(async { y.backward_graph_with(&bad).await })
+                        clumsy_tensor::no_grad(async { backward(&y, Some(&bad), BackwardMode::Recorded).await })
                             .await
                             .is_err()
                     );
@@ -687,7 +746,11 @@ async fn cpu_empty_and_admission_boundaries() -> Result<()> {
                 let x = make(dtype, &[1., 2.], &[2, 1]).await?.with_grad()?;
                 let y = sorted(&x, sort, keys).await?;
                 let seed = x.detach().with_grad()?;
-                let g = y.backward_graph_with(&seed).await?.get(&x)?.unwrap().clone();
+                let g = backward(&y, Some(&seed), BackwardMode::Recorded)
+                    .await?
+                    .get(&x)?
+                    .unwrap()
+                    .clone();
                 parity(&g, &seed).await?;
                 parity(&vjp(&[(&g, &x)], &[&seed], ConstantOutputs::Allow).await?[0], &x).await?;
                 assert!(!sorted(&x.detach(), sort, keys).await?.requires_grad());
@@ -701,9 +764,9 @@ async fn cpu_empty_and_admission_boundaries() -> Result<()> {
                 assert!(sorted(&mixed, sort, keys).await.is_err());
                 assert!(!sorting::argsort(&mixed, -1, sort).await?.requires_grad());
                 let bad = seed.detach().with_grad_dtype(other)?;
-                y.backward_with(&bad).await?;
+                backward(&y, Some(&bad), BackwardMode::Detached).await?;
                 assert!(
-                    clumsy_tensor::no_grad(async { y.backward_graph_with(&bad).await })
+                    clumsy_tensor::no_grad(async { backward(&y, Some(&bad), BackwardMode::Recorded).await })
                         .await
                         .is_err()
                 );

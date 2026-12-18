@@ -19,6 +19,10 @@ use clumsy_nn::{
     VarStore,
     linear_b,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::spatial;
 
 #[clumsy_compute_macros::test]
@@ -54,7 +58,7 @@ async fn pointwise_conv1d_q8_0_uses_whole_channel_rows() -> Result<()> {
     let x = Tensor::from_slice_on(&inputs, &[1, 96, 2], &device).await?;
     let y = spatial::conv1d(&x, &trained, Default::default()).await?;
     let seed = Tensor::from_slice_on(&[1f32, 0., 0., 2.], &[1, 2, 2], &device).await?;
-    let grads = y.backward_with(&seed).await?;
+    let grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     let dw = grads.get(&master)?.expect("pointwise master gradient");
     assert_eq!(dw.shape().as_slice(), &shape);
     let expected = (0..96)
@@ -366,7 +370,7 @@ async fn mixed_gguf_layer_qat_updates_and_reloads() -> Result<()> {
         let loss = terms[0].add(&terms[1]).await?;
         let value = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
         assert!(value.is_finite());
-        let gradients = loss.backward().await?;
+        let gradients = backward(&loss, None, BackwardMode::Detached).await?;
         for (_, _, _, master, _) in &layers {
             let grad = gradients
                 .get(master)?
@@ -456,7 +460,7 @@ async fn weight_qat_updates_the_dense_master() -> Result<()> {
         let output = layer.forward_single(&input).await?;
         let expected = input.matmul(&before.permute(&[1, 0])?, None).await?;
         assert_eq!(output.to_le_bytes().await?, expected.to_le_bytes().await?);
-        let gradients = output.backward_with(&seed).await?;
+        let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         let dw = gradients.get(&master)?.expect("dense weight gradient");
         assert!(
             dw.to_device(&Device::Cpu)

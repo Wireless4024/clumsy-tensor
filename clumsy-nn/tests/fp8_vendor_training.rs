@@ -29,6 +29,10 @@ use clumsy_nn::{
     no_grad,
 };
 use clumsy_tensor::QuantizedFormat;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 const SIDE: usize = 32;
 const RATE: f32 = 0.03125;
@@ -379,7 +383,7 @@ async fn run(device: &Device, format: Format) -> Result<()> {
         maximum = maximum.max(check_forward(device, &actual, &a, &w));
         if revision < 2 {
             let (dx, dw) = gradients(&a, &w, &seed);
-            let gradients = output.backward_with(&seed_tensor).await?;
+            let gradients = backward(&output, Some(&seed_tensor), BackwardMode::Detached).await?;
             let actual_dx = values(gradients.get(&input)?.expect("activation gradient")).await?;
             let actual_dw = values(gradients.get(&canonical)?.expect("canonical weight gradient")).await?;
             close(&actual_dx, &dx, 3e-5, "activation gradient");

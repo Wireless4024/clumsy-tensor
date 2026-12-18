@@ -14,6 +14,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 /// Two AdamW steps over `forward`, which returns an observed output and its scalar
 /// loss. Records the bytes of each output, each factor gradient and each updated
@@ -39,7 +43,7 @@ pub async fn trajectory(
     for step in 0..2 {
         let (output, loss) = forward().await?;
         record.push(output.to_le_bytes().await?);
-        let gradients = loss.backward().await?;
+        let gradients = backward(&loss, None, BackwardMode::Detached).await?;
         for (name, factor) in &factors {
             let gradient = gradients
                 .get(factor)?

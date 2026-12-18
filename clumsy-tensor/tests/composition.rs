@@ -1,4 +1,8 @@
 //! Logical-index oracles, not a comparison of two copies of the same VJP.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     DType,
@@ -134,30 +138,36 @@ async fn exercise(owner: &Device) -> Result<()> {
             {
                 let seed = Tensor::from_slice_on(&seeds, &output_shape, owner).await?;
                 assert_eq!(y.gradient_spec().unwrap().dtype(), DType::F64);
-                let mut gradients = y.backward_with(&seed).await?;
+                let mut gradients = backward(&y, Some(&seed), BackwardMode::Detached).await?;
                 close(&host(gradients.get(&x)?.unwrap()).await?, &expected_gradient);
                 let held = gradients.get(&x)?.unwrap().clone();
                 gradients.reset();
-                y.backward_into(Some(&seed), &mut gradients).await?;
+                gradients.accumulate(&y, Some(&seed)).await?;
                 assert!(held.shares_storage(gradients.get(&x)?.unwrap()));
-                y.backward_into(Some(&seed), &mut gradients).await?;
+                gradients.accumulate(&y, Some(&seed)).await?;
                 close(
                     &host(gradients.get(&x)?.unwrap()).await?,
                     &expected_gradient.iter().map(|v| 2. * v).collect::<Vec<_>>(),
                 );
                 if dtype == DType::F64 {
                     close(
-                        &host(y.backward_graph_with(&seed).await?.get(&x)?.unwrap()).await?,
+                        &host(
+                            backward(&y, Some(&seed), BackwardMode::Recorded)
+                                .await?
+                                .get(&x)?
+                                .unwrap(),
+                        )
+                        .await?,
                         &expected_gradient,
                     );
                 } else {
-                    assert!(y.backward_graph().await.is_err());
+                    assert!(backward(&y, None, BackwardMode::Recorded).await.is_err());
                 }
                 assert!(x.view(x.layout().clone(), x.start_offset()).is_err());
                 let empty = x.narrow(axis, shape[axis], 0)?;
                 assert_eq!(empty.numel(), 0);
                 assert!(empty.start_offset() <= x.storage().len());
-                let zeros = empty.backward().await?;
+                let zeros = backward(&empty, None, BackwardMode::Detached).await?;
                 assert_eq!(host(zeros.get(&x)?.unwrap()).await?, vec![0.; 24]);
                 let untracked = clumsy_tensor::no_grad(async { shape::cat(&[&x, &x], axis).await }).await?;
                 assert!(!untracked.requires_grad());
@@ -179,7 +189,7 @@ async fn exercise(owner: &Device) -> Result<()> {
     {
         let source = source.with_grad_dtype(DType::F64)?;
         let rows = shape::gather_rows(&source, &[2, 0, 2]).await?;
-        let grad = rows.backward().await?;
+        let grad = backward(&rows, None, BackwardMode::Detached).await?;
         assert_eq!(grad.get(&source)?.unwrap().dtype(), DType::F64);
         assert_eq!(host(grad.get(&source)?.unwrap()).await?, [1., 1., 0., 0., 2., 2.]);
         let other = source.detach().with_grad()?;
@@ -187,10 +197,13 @@ async fn exercise(owner: &Device) -> Result<()> {
         let x = Tensor::from_slice_on(&[2f64, 3.], &[1, 2], owner).await?.with_grad()?;
         let sliced = x.broadcast_as(&[3, 2])?.narrow(0, 1, 2)?;
         let joined = shape::cat(&[&sliced, &sliced], 0).await?;
-        assert_eq!(host(joined.backward().await?.get(&x)?.unwrap()).await?, [4., 4.]);
+        assert_eq!(
+            host(backward(&joined, None, BackwardMode::Detached).await?.get(&x)?.unwrap()).await?,
+            [4., 4.]
+        );
         let frozen = x.detach();
         let joined = shape::cat(&[&x, &frozen], 0).await?;
-        let gradients = joined.backward().await?;
+        let gradients = backward(&joined, None, BackwardMode::Detached).await?;
         assert_eq!(host(gradients.get(&x)?.unwrap()).await?, [1., 1.]);
         assert!(gradients.get(&frozen)?.is_none());
     }
@@ -273,7 +286,7 @@ async fn concatenation_transfers_return_original_owner_gradients() -> Result<()>
             let y = y?;
             assert!(y.device().same_device(&first.as_ref()));
             assert_eq!(host(&y).await?, [1., 2., 3., 4., 5., 6., 1., 2.]);
-            let gradients = y.backward().await?;
+            let gradients = backward(&y, None, BackwardMode::Detached).await?;
             for (value, want) in [(&a, vec![2.; 2]), (&b, vec![1.; 4])] {
                 let gradient = gradients.get(value)?.unwrap();
                 assert!(gradient.device().same_device(&value.device()));
@@ -296,7 +309,11 @@ async fn empty_composition_needs_no_kernel_images() -> Result<()> {
         let rows = shape::gather_rows(&x, &[2, 0]).await?;
         let y = shape::cat(&[&slice, &rows], 0).await?;
         assert_eq!(y.layout().dims().collect::<Vec<_>>(), [4, 0]);
-        let gradient = y.backward().await?.get(&x)?.unwrap().clone();
+        let gradient = backward(&y, None, BackwardMode::Detached)
+            .await?
+            .get(&x)?
+            .unwrap()
+            .clone();
         assert_eq!(gradient.dtype(), DType::F64);
         assert_eq!(gradient.layout().dims().collect::<Vec<_>>(), [3, 0]);
     }

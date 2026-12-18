@@ -2,7 +2,7 @@
 
 Create F32/F64 leaves with `with_grad()`. The expanded
 reference operations below preserve their value gradients on CPU, CUDA and HIP.
-They use `backward()` or `backward_into`; unsupported graph-building backward
+They use detached `backward` or `GradStore::accumulate`; unsupported graph-building backward
 fails before gradient accumulation. Full integer/narrow/encoded family training
 and captured backward are not implied. Floating leaf contracts and the typed CPU
 unary extension are described separately in
@@ -86,13 +86,15 @@ integer, narrow float or encoded value still requires a separate explicit policy
 
 ```rust
 use clumsy_tensor::{Result, Tensor};
+use clumsy_tensor::autograd::{backward, BackwardMode};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let x = Tensor::from_slice(&[-2.0f32, 1.0, 3.0], &[3])?.with_grad()?;
     let zero = Tensor::from_slice(&[0.0f32], &[])?;
     let loss = x.gt(&zero).await?.where_cond(&x, &zero).await?.sum(.., false).await?;
-    assert_eq!(loss.backward().await?.get(&x)?.unwrap().as_slice::<f32>()?, [0.0, 1.0, 1.0]);
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
+    assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f32>()?, [0.0, 1.0, 1.0]);
     Ok(())
 }
 ```
@@ -121,13 +123,15 @@ precision, tie behavior and supported derivative modes.
 
 ```rust
 use clumsy_tensor::{Result, Tensor};
+use clumsy_tensor::autograd::{backward, BackwardMode};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let base = Tensor::from_slice(&[10.0f32, 20.0, 30.0], &[3])?.with_grad()?;
     let source = Tensor::from_slice(&[1.0f32, 2.0, 3.0], &[3])?.with_grad()?;
     let indices = Tensor::from_slice(&[2u32, 0, 2], &[3])?;
-    let gradients = base.scatter(&indices, &source, 0).await?.backward().await?;
+    let output = base.scatter(&indices, &source, 0).await?;
+    let gradients = backward(&output, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&source)?.unwrap().as_slice::<f32>()?, [0.0, 1.0, 1.0]);
     assert_eq!(gradients.get(&base)?.unwrap().as_slice::<f32>()?, [0.0, 1.0, 0.0]);
     Ok(())

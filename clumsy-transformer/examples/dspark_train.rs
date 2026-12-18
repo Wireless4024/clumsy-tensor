@@ -26,6 +26,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
@@ -269,7 +273,7 @@ async fn main() -> Result<()> {
         seen.rows += agreement.rows;
         seen.agreed += agreement.agreed;
         seen.blocks += 1;
-        let gradients = loss.backward().await?;
+        let gradients = backward(&loss, None, BackwardMode::Detached).await?;
         drop(loss);
         optimizer.step(&gradients).await?;
         if (step + 1) % 20 == 0 || step + 1 == steps {

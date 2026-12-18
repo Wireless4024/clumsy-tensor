@@ -7,6 +7,10 @@ use clumsy_kernels::nn::paged::flash::finalize::{
     FinalizeArgs,
     clumsy_attention_backward_finalize,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::kernel::Kernel;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::paged::{
@@ -188,7 +192,7 @@ async fn check(
         assert!(!output.requires_grad());
         return Ok(());
     }
-    let gradients = output.backward_with(seed).await?;
+    let gradients = backward(output, Some(seed), BackwardMode::Detached).await?;
     for (i, input) in inputs.iter().enumerate() {
         let gradient = gradients.get(input)?;
         if mask & (1 << i) == 0 {
@@ -283,7 +287,7 @@ async fn requested_mixed_precision_tails_preserve_retained_values() -> Result<()
             };
             let seed = seed.to_dtype(output.gradient_spec().unwrap().dtype()).await?;
             if mask == 7 {
-                let gradients = output.backward_with(&seed).await?;
+                let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
                 for (i, input) in inputs.iter().enumerate() {
                     expected[i] = read(gradients.get(input)?.unwrap()).await?;
                 }
@@ -349,7 +353,7 @@ async fn requested_paged_gradients_keep_saved_maps_and_inputs() -> Result<()> {
         clumsy_tensor::no_grad(cache.append_attention(0, &reuse, q, &zero, &zero, 0.5)).await?;
         drop((cache, reuse, batch));
         check(&output, &seed, &inputs, mask, [DType::BF16; 3], &expected).await?;
-        assert!(output.backward_graph_with(&seed).await.is_err());
+        assert!(backward(&output, Some(&seed), BackwardMode::Recorded).await.is_err());
     }
     Ok(())
 }

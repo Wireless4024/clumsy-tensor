@@ -1,5 +1,9 @@
 use clumsy_nn::*;
 use clumsy_tensor::GradStore;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -182,7 +186,7 @@ async fn run(model: &Model, optimizer: &mut AdamW, steps: usize) -> Result<()> {
     for _ in 0..steps {
         gradients.reset();
         let objective = loss(model, &input, &target).await?;
-        objective.backward_into(None, &mut gradients).await?;
+        gradients.accumulate(&objective, None).await?;
         drop(objective);
         for info in model.spec().lora.as_ref().unwrap().retained_state() {
             let value = model.store().get(&info.name)?;
@@ -278,7 +282,7 @@ async fn startup_on(device: &Device) -> Result<()> {
         objective.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?,
         [315.]
     );
-    let gradients = objective.backward().await?;
+    let gradients = backward(&objective, None, BackwardMode::Detached).await?;
     assert!(
         gradients.get(&input).unwrap().is_some(),
         "input derivatives must pass through the frozen layers"
@@ -341,7 +345,7 @@ async fn first_updates_on(device: &Device) -> Result<()> {
     run(&model, &mut adam, 1).await?;
     assert_eq!(a.to_le_bytes().await?, initial_a);
     assert_ne!(b.to_le_bytes().await?, initial_b);
-    let gradients = loss(&model, &input, &target).await?.backward().await?;
+    let gradients = backward(&loss(&model, &input, &target).await?, None, BackwardMode::Detached).await?;
     assert!(
         gradients
             .get(&a)
@@ -988,8 +992,8 @@ async fn capture_on(device: &Device) -> Result<()> {
     .await?;
     let actual = loaded.forward_single(&input).await?.remove(0);
     close(&actual, &captured.output[0], 0.).await?;
-    let gradients = actual.sum(.., false).await?.backward().await?;
-    let expected = captured.output[0].sum(.., false).await?.backward().await?;
+    let gradients = backward(&actual.sum(.., false).await?, None, BackwardMode::Detached).await?;
+    let expected = backward(&captured.output[0].sum(.., false).await?, None, BackwardMode::Detached).await?;
     close(
         gradients.get(&input).unwrap().unwrap(),
         expected.get(&input).unwrap().unwrap(),
@@ -1126,14 +1130,12 @@ async fn capture_freezes_custom_base_parameters_and_clears_the_session_afterward
         .fill(0.5f32)
         .await?;
     let input = Tensor::from_slice(&[0.5f32, -1.25, 0.75, 2.], &[4])?.with_grad()?;
-    let native_gradients = model
-        .forward_single(&input)
-        .await?
-        .remove(0)
-        .sum(.., false)
-        .await?
-        .backward()
-        .await?;
+    let native_gradients = backward(
+        &model.forward_single(&input).await?.remove(0).sum(.., false).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert!(
         native_gradients
             .get(&model.store().get("model.gain")?)
@@ -1159,7 +1161,7 @@ async fn capture_freezes_custom_base_parameters_and_clears_the_session_afterward
     .await?;
     let output = loaded.forward_single(&input).await?.remove(0);
     close(&output, &captured.output[0], 0.).await?;
-    let gradients = output.sum(.., false).await?.backward().await?;
+    let gradients = backward(&output.sum(.., false).await?, None, BackwardMode::Detached).await?;
     assert!(loaded.store().get("model.gain")?.requires_grad());
     assert!(gradients.get(&loaded.store().get("model.gain")?).unwrap().is_none());
     close(
@@ -1202,14 +1204,12 @@ async fn capture_freezes_custom_base_parameters_and_clears_the_session_afterward
         clumsy_nn::Rng::new(0),
     )
     .await?;
-    let gradients = graph
-        .forward_single(&input)
-        .await?
-        .remove(0)
-        .sum(.., false)
-        .await?
-        .backward()
-        .await?;
+    let gradients = backward(
+        &graph.forward_single(&input).await?.remove(0).sum(.., false).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert!(gradients.get(&ordinary.store().get("model.gain")?).unwrap().is_some());
     Ok(())
 }
@@ -1258,19 +1258,22 @@ async fn capture_frozen_names_are_bound_to_actual_handles_even_when_unused() -> 
     let other = VarStore::for_training()?.insert_parameter("model.unused", TensorMut::from_slice(&[3f32], &[1])?)?;
     let input = Tensor::from_slice(&[1f32, 2., 3., 4.], &[4])?;
     assert!(
-        model
-            .forward_single(&input)
-            .await?
-            .remove(0)
-            .mul(&other)
-            .await?
-            .sum(.., false)
-            .await?
-            .backward()
-            .await?
-            .get(&other)
-            .unwrap()
-            .is_some()
+        backward(
+            &model
+                .forward_single(&input)
+                .await?
+                .remove(0)
+                .mul(&other)
+                .await?
+                .sum(.., false)
+                .await?,
+            None,
+            BackwardMode::Detached
+        )
+        .await?
+        .get(&other)
+        .unwrap()
+        .is_some()
     );
     for before in [false, true] {
         for into in [false, true] {

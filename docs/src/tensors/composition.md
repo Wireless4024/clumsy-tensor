@@ -101,13 +101,14 @@ With tracked inputs:
 
 ```rust
 use clumsy_tensor::{DType, Result, Tensor, operation::shape};
+use clumsy_tensor::autograd::{backward, BackwardMode};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let x = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[3, 2])?
         .with_grad_dtype(DType::F64)?;
     let y = shape::gather_rows(&x, &[2, 0, 2]).await?;
-    let gradients = y.backward().await?;
+    let gradients = backward(&y, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f64>()?, [1., 1., 0., 0., 2., 2.]);
     Ok(())
 }
@@ -121,7 +122,8 @@ forward. Concatenation is not an automatic placement optimizer.
 
 ## Continued derivatives
 
-For matching F32, F64, DECIMAL128 or DECIMAL512 values and declared cotangents, `backward_graph`,
+For matching F32, F64, DECIMAL128 or DECIMAL512 values and declared cotangents,
+`backward` with `BackwardMode::Recorded`,
 `grad_graph`, `vjp_graph`, and `hvp_graph` retain composition history. The
 incoming seed is a real graph operand, including when it depends on the original
 input. Concatenation splits that seed with logical slices; slices and row

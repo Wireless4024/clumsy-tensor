@@ -1,6 +1,10 @@
 //! Shared replay, strict preflight, domains and request-local failure recovery.
 use super::*;
 use clumsy_tensor::TensorError;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::{
     self as op,
@@ -236,12 +240,30 @@ pub(super) async fn nested(device: &Device, dtype: DType) -> Result<()> {
     .await?;
     let stop_calls = Rc::new(Cell::new(0));
     let stopped = op::invoke(Stop { calls: stop_calls }, std::array::from_ref(&y)).await?;
-    assert_eq!(values(stopped.backward().await?.get(&x)?.unwrap()).await?, [0.]);
+    assert_eq!(
+        values(
+            backward(&stopped, None, BackwardMode::Detached)
+                .await?
+                .get(&x)?
+                .unwrap()
+        )
+        .await?,
+        [0.]
+    );
     assert_eq!(count.get(), 1);
-    assert_eq!(values(stopped.backward_graph().await?.get(&x)?.unwrap()).await?, [0.]);
+    assert_eq!(
+        values(
+            backward(&stopped, None, BackwardMode::Recorded)
+                .await?
+                .get(&x)?
+                .unwrap()
+        )
+        .await?,
+        [0.]
+    );
     assert_eq!(count.get(), 2);
     let zero = make(dtype, device, &[0.], &[]).await?;
-    y.backward_with(&zero).await?;
+    backward(&y, Some(&zero), BackwardMode::Detached).await?;
     assert_eq!(count.get(), 3, "numeric zero still replays");
     Ok(())
 }
@@ -315,7 +337,7 @@ pub(super) async fn unsupported(device: &Device, dtype: DType) -> Result<()> {
         &[nested],
     )
     .await?;
-    assert!(stopped.backward_graph().await.is_err());
+    assert!(backward(&stopped, None, BackwardMode::Recorded).await.is_err());
     assert_eq!(stop_calls.get(), 0);
     let [kept, _] = region(
         std::array::from_ref(&x),
@@ -427,7 +449,7 @@ pub(super) async fn failures(device: &Device, dtype: DType) -> Result<()> {
     .await?;
     mode.set(3);
     assert!(jvp(&[&a], &[&x], &[&one], REJECT).await.is_err());
-    assert!(a.backward_graph().await.is_err());
+    assert!(backward(&a, None, BackwardMode::Recorded).await.is_err());
     mode.set(0);
     for hidden in [x.clone(), x.sqr().await?] {
         let [bad] = region(
@@ -461,11 +483,21 @@ async fn matching_graph_domains_validate_actual_constant_output_seeds() -> Resul
         )
         .await?;
         assert_eq!(
-            values(y.backward_with(&seed).await?.get(&x)?.unwrap()).await?,
+            values(
+                backward(&y, Some(&seed), BackwardMode::Detached)
+                    .await?
+                    .get(&x)?
+                    .unwrap()
+            )
+            .await?,
             [if constant { 0. } else { 4. }]
         );
         assert!(
-            format!("{:#}", y.backward_graph_with(&seed).await.unwrap_err()).contains("matching primal and cotangent")
+            format!(
+                "{:#}",
+                backward(&y, Some(&seed), BackwardMode::Recorded).await.unwrap_err()
+            )
+            .contains("matching primal and cotangent")
         );
     }
     let mixed = x.detach().with_grad_dtype(DType::F64)?;
@@ -475,8 +507,11 @@ async fn matching_graph_domains_validate_actual_constant_output_seeds() -> Resul
         async |[x]: &[Tensor; 1]| Ok([x.to_dtype(DType::F64).await?.sqr().await?]),
     )
     .await?;
-    assert_eq!(values(y.backward().await?.get(&mixed)?.unwrap()).await?, [4.]);
-    assert!(y.backward_graph().await.is_err());
+    assert_eq!(
+        values(backward(&y, None, BackwardMode::Detached).await?.get(&mixed)?.unwrap()).await?,
+        [4.]
+    );
+    assert!(backward(&y, None, BackwardMode::Recorded).await.is_err());
     assert!(jvp(&[&y], &[&mixed], &[&seed], REJECT).await.is_err());
     let count = Rc::new(Cell::new(0));
     let f = count.clone();
@@ -494,7 +529,7 @@ async fn matching_graph_domains_validate_actual_constant_output_seeds() -> Resul
         make(DType::F64, &Device::Cpu, &[1.], &[]).await?,
     ] {
         assert!(jvp(&[&y], &[&x], &[&d], REJECT).await.is_err());
-        assert!(y.backward_graph_with(&d).await.is_err());
+        assert!(backward(&y, Some(&d), BackwardMode::Recorded).await.is_err());
     }
     assert_eq!(count.get(), 1, "invalid external seeds reject before replay");
     Ok(())

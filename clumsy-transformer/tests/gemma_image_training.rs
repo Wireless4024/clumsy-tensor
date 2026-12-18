@@ -14,6 +14,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::{
     AutoTransformerModel,
     Logits,
@@ -104,7 +108,7 @@ async fn full_parameter_checkpoint_keeps_the_visual_component() -> Result<()> {
         VarBuilder::from_store(VarStore::new(), DType::F32, device.clone()),
     )
     .await?;
-    opt.step(&loss.backward().await?).await?;
+    opt.step(&backward(&loss, None, BackwardMode::Detached).await?).await?;
     let expected = answer_logits(&trained).await?;
     assert_ne!(expected, untrained);
     let directory = peft::Directory(
@@ -178,7 +182,10 @@ async fn saved_projector_reproduces_image_logits() -> Result<()> {
         VarBuilder::from_store(VarStore::new(), DType::F32, device.clone()),
     )
     .await?;
-    assert_eq!(opt.step(&loss.backward().await?).await?, 2);
+    assert_eq!(
+        opt.step(&backward(&loss, None, BackwardMode::Detached).await?).await?,
+        2
+    );
     let expected = answer_logits(&trained).await?;
     let directory = peft::Directory(
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("gemma-projector-{}", std::process::id())),
@@ -385,7 +392,9 @@ async fn image_step(
             cmp.passed()
         };
     }
-    let gradients = loss.backward().await.context("image-answer backward")?;
+    let gradients = backward(&loss, None, BackwardMode::Detached)
+        .await
+        .context("image-answer backward")?;
     let mut mismatches = Vec::new();
     for p in &parameters {
         let gradient = gradients

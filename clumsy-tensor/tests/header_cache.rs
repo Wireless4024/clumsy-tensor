@@ -1,4 +1,8 @@
 //! Count actual Tensor owner allocation and release, independently of numerical work.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DeviceRef,
     DynLayout,
@@ -168,6 +172,8 @@ async fn fresh_leaf_nodes_reuse_backprop_memory_without_reusing_tensor_ids() {
     assert_eq!(counts, [0, 0]);
     assert!(!input.requires_grad());
     let x = input.with_grad().unwrap();
-    let gradients = x.mul(&x).await.unwrap().backward().await.unwrap();
+    let gradients = backward(&x.mul(&x).await.unwrap(), None, BackwardMode::Detached)
+        .await
+        .unwrap();
     assert_eq!(gradients.get(&x).unwrap().unwrap().as_slice::<f64>().unwrap(), [4.; 9]);
 }

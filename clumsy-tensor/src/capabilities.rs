@@ -1,11 +1,11 @@
-//! Runtime scalar registration and default dense training precision.
+//! Runtime scalar registration and training precision for dense and encoded values.
 use crate::spec::{
     GradientServices,
     services,
 };
 use crate::{
     DType,
-    Tensor,
+    StorageFormat,
     TensorElement,
 };
 use clumsy_kernels::optim::OptimizerScalar;
@@ -113,14 +113,16 @@ pub(crate) fn cotangent_services(dtype: DType) -> Option<&'static GradientServic
         working_services(dtype)
     }
 }
-/// Tensor-layer capabilities for a dense dtype. These describe default
-/// precision, not support for every derivative, operation, or device image.
-/// Encoded/quantized storage and explicit cotangent overrides are separate.
+/// Training capabilities for a dense [`DType`] or a view's [`StorageFormat`].
+/// Use [`Tensor::format`](crate::Tensor::format) for an existing tensor: a
+/// dense view can reinterpret the backing, and encoded weights differentiate
+/// decoded values but cannot be updated in place by an optimizer.
+///
+/// Admission does not promise support for every derivative or device image.
 pub trait DTypeCapabilities {
-    /// Default dense-leaf cotangent dtype, or None for an unsupported domain.
+    /// Default leaf cotangent dtype, or `None` for an unsupported domain.
     fn default_gradient_dtype(self) -> Option<DType>;
-    /// Whether a dense leaf may declare this cotangent dtype. Individual
-    /// operations and devices still validate their execution capabilities.
+    /// Whether a leaf may declare this cotangent dtype.
     fn supports_gradient_dtype(self, gradient: DType) -> bool;
     /// Working dtype for built-in SGD/AdamW state and coefficients. Writable
     /// parameters retain their original storage dtype and Tensor identity.
@@ -173,25 +175,29 @@ impl DTypeCapabilities for DType {
             }
     }
 }
-impl Tensor {
-    pub fn supports_optimizer_state(&self, working: DType, state: OptimizerStateFormat) -> bool {
-        self.quantization().is_none() && self.dtype().supports_optimizer_state(working, state)
-    }
-    /// Default logical gradient precision, accounting for encoded storage.
-    pub fn default_gradient_dtype(&self) -> Option<DType> {
-        if self.quantization().is_some() {
-            Some(DType::BF16)
-        } else {
-            self.dtype().default_gradient_dtype()
+impl DTypeCapabilities for StorageFormat {
+    fn default_gradient_dtype(self) -> Option<DType> {
+        match self {
+            Self::Dense(dtype) => dtype.default_gradient_dtype(),
+            Self::Encoded(_) => Some(DType::BF16),
         }
     }
-    /// Supported logical leaf precision. This does not imply a writable encoded
-    /// parameter or support for every operation on every execution backend.
-    pub fn supports_gradient_dtype(&self, gradient: DType) -> bool {
-        if self.quantization().is_some() {
-            matches!(gradient, DType::BF16 | DType::F32)
-        } else {
-            self.dtype().supports_gradient_dtype(gradient)
+    fn supports_gradient_dtype(self, gradient: DType) -> bool {
+        match self {
+            Self::Dense(dtype) => dtype.supports_gradient_dtype(gradient),
+            Self::Encoded(_) => matches!(gradient, DType::BF16 | DType::F32),
         }
+    }
+    fn default_optimizer_dtype(self) -> Option<DType> {
+        match self {
+            Self::Dense(dtype) => dtype.default_optimizer_dtype(),
+            Self::Encoded(_) => None,
+        }
+    }
+    fn supports_optimizer_dtype(self, working: DType) -> bool {
+        matches!(self, Self::Dense(dtype) if dtype.supports_optimizer_dtype(working))
+    }
+    fn supports_optimizer_state(self, working: DType, state: OptimizerStateFormat) -> bool {
+        matches!(self, Self::Dense(dtype) if dtype.supports_optimizer_state(working, state))
     }
 }

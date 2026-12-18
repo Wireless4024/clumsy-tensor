@@ -1,4 +1,8 @@
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 async fn fixture(device: &Device, bias: bool, activation: Activation) -> Result<Model> {
     let registry = ModuleRegistry::with_builtins()?;
@@ -184,7 +188,7 @@ async fn frozen_base_keeps_input_derivatives_and_capture_replays_them() -> Resul
         .with_grad()?;
     let check = async |output: Tensor, store: &VarStore| -> Result<()> {
         assert_eq!(output.as_slice::<f32>()?, [18., 34.]);
-        let gradients = output.backward().await?;
+        let gradients = backward(&output, None, BackwardMode::Detached).await?;
         assert_eq!(gradients.len().unwrap(), 3);
         assert_eq!(gradients.get(&input).unwrap().unwrap().as_slice::<f32>()?, [22., -3.]);
         assert_eq!(

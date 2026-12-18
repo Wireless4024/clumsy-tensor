@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     BF16,
@@ -540,13 +544,13 @@ async fn paged_gradients(device: &Device) -> Result<()> {
         drop((newer, cache, reuse, batch));
         let expected = if chunked { &reference["chunked"] } else { &reference };
         close(&output, &values(expected, "output"), "output").await?;
-        let gradients = output.backward_with(&seed).await?;
+        let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         for (name, input) in [("dq", &q), ("dk", &k), ("dv", &v)] {
             let gradient = gradients.get(input)?.unwrap();
             assert_eq!(gradient.dtype(), DType::BF16);
             close(gradient, &values(expected, name), name).await?;
         }
-        assert!(output.backward_graph_with(&seed).await.is_err());
+        assert!(backward(&output, Some(&seed), BackwardMode::Recorded).await.is_err());
     }
     // ATen CUDA FlashAttention (the fixture's revision): equal large scores
     // expose reassociation of the separate score/LSE log-base conversions.
@@ -571,7 +575,7 @@ async fn paged_gradients(device: &Device) -> Result<()> {
         .with_grad_dtype(DType::BF16)?;
     let seed = projection(seed_values, [1, 1, 8], device, false, DType::BF16).await?;
     let output = sdpa(&q, &k, &v, 1, 1. / 128f32.sqrt(), None).await?;
-    let gradients = output.backward_with(&seed).await?;
+    let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
     let mut dk = vec![0f32; 16];
     dk[0] = -45.25;
     dk[8] = 45.25;
@@ -619,7 +623,7 @@ async fn paged_gradients(device: &Device) -> Result<()> {
             sdpa_noncausal(&q, &k, &v, 0.125).await?
         };
         close(&output, &[0f32; 3 * 2 * 128], "D128 output").await?;
-        let gradients = output.backward_with(&seed).await?;
+        let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         let dq = (0..3 * 2 * 128)
             .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
             .collect::<Vec<_>>();
@@ -666,7 +670,7 @@ async fn paged_gradients(device: &Device) -> Result<()> {
         // whatever dtype the output has.
         let spec = output.gradient_spec().expect("a tracked attention output");
         let seed = seed.to_dtype(spec.dtype()).await?;
-        let gradients = output.backward_with(&seed).await?;
+        let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         for (gradient, input) in [("dq", &q), ("dk", &k), ("dv", &v)] {
             close(
                 gradients.get(input)?.unwrap(),

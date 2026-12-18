@@ -1,5 +1,9 @@
 use clumsy_compute::ops::Policy;
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     hvp,
     hvp_graph,
@@ -85,8 +89,9 @@ macro_rules! cases {
                 .view(DynLayout::strided(&[257], &[2])?, 1)?
                 .with_grad()?;
             let output = x.exp().await?;
-            let direct = output.backward_with(&seed).await?;
-            let graph = clumsy_tensor::no_grad(async { output.backward_graph_with(&seed).await }).await?;
+            let direct = backward(&output, Some(&seed), BackwardMode::Detached).await?;
+            let graph =
+                clumsy_tensor::no_grad(async { backward(&output, Some(&seed), BackwardMode::Recorded).await }).await?;
             let actual = graph.get(&x)?.unwrap();
             assert!(actual.requires_grad());
             assert!(actual.device().same_device(&device.as_ref()));
@@ -137,7 +142,7 @@ macro_rules! cases {
                 0.5 * 0.5f64.exp(),
                 $tolerance,
             );
-            let derivative = h[0].backward().await?;
+            let derivative = backward(&h[0], None, BackwardMode::Detached).await?;
             close(
                 values::<$ty>(derivative.get(&x)?.unwrap()).await?[0] as f64,
                 1.5 * 0.5f64.exp(),
@@ -147,10 +152,7 @@ macro_rules! cases {
                 .await?
                 .with_grad()?;
             assert_eq!(
-                empty
-                    .exp()
-                    .await?
-                    .backward_graph()
+                backward(&empty.exp().await?, None, BackwardMode::Recorded)
                     .await?
                     .get(&empty)?
                     .unwrap()
@@ -212,7 +214,8 @@ macro_rules! fma_cases {
                 .with_grad()?;
                 let y = invoke(Fma(policy), &[a.clone(), b.clone(), c.clone()]).await?;
                 assert_eq!(values::<$ty>(&y).await?, [0.75, 4.25, -2.75, 2.25, 10.25, -5.75]);
-                let gradients = clumsy_tensor::no_grad(async { y.backward_graph_with(&seed).await }).await?;
+                let gradients =
+                    clumsy_tensor::no_grad(async { backward(&y, Some(&seed), BackwardMode::Recorded).await }).await?;
                 let da = gradients.get(&a)?.unwrap();
                 assert_eq!(values::<$ty>(da).await?, [0.5, -4., -3., 2., -10., -6.]);
                 assert_eq!(
@@ -220,7 +223,7 @@ macro_rules! fma_cases {
                     [17., -29., 45.]
                 );
                 assert_eq!(values::<$ty>(gradients.get(&c)?.unwrap()).await?, [7.]);
-                let second = da.backward().await?;
+                let second = backward(&da, None, BackwardMode::Detached).await?;
                 assert_eq!(values::<$ty>(second.get(&b)?.unwrap()).await?, [5., -7., 9.]);
                 assert_eq!(
                     values::<$ty>(second.get(&seed)?.unwrap()).await?,
@@ -231,7 +234,16 @@ macro_rules! fma_cases {
                     .await?
                     .with_grad()?;
                 let y = invoke(Fma(policy), &[x.clone(), x.clone(), x.clone()]).await?;
-                assert_eq!(values::<$ty>(y.backward().await?.get(&x)?.unwrap()).await?, [5.]);
+                assert_eq!(
+                    values::<$ty>(
+                        backward(&y, None, BackwardMode::Detached)
+                            .await?
+                            .get(&x)?
+                            .unwrap()
+                    )
+                    .await?,
+                    [5.]
+                );
                 let v = Tensor::from_slice_on(&[3 as $ty], &[], device).await?;
                 assert_eq!(values::<$ty>(&hvp(&y, &[&x], &[&v]).await?[0]).await?, [6.]);
             }
@@ -266,16 +278,13 @@ async fn cpu_real_fma_graph_and_broadcasts() -> Result<()> {
 async fn exp_graph_keeps_saved_output_and_seed_history() -> Result<()> {
     let x = Tensor::from_slice(&[0f32], &[])?.with_grad()?;
     let seed = Tensor::from_slice(&[2f32], &[])?.with_grad()?;
-    let gradient = x
-        .exp()
-        .await?
-        .backward_graph_with(&seed)
+    let gradient = backward(&x.exp().await?, Some(&seed), BackwardMode::Recorded)
         .await?
         .get(&x)?
         .unwrap()
         .clone();
     assert_eq!(gradient.as_slice::<f32>()?, [2.]);
-    let second = gradient.backward_graph().await?;
+    let second = backward(&gradient, None, BackwardMode::Recorded).await?;
     assert_eq!(second.get(&x)?.unwrap().as_slice::<f32>()?, [2.]);
     assert_eq!(second.get(&seed)?.unwrap().as_slice::<f32>()?, [1.]);
     Ok(())
@@ -287,16 +296,16 @@ async fn exp_first_order_keeps_destination_reuse() -> Result<()> {
     let y = x.exp().await?;
     let expected = values::<f32>(&y).await?;
     let mut store = clumsy_tensor::GradStore::new();
-    y.backward_into(None, &mut store).await?;
+    store.accumulate(&y, None).await?;
     let pointer = store.get(&x)?.unwrap().as_slice::<f32>()?.as_ptr();
-    y.backward_into(None, &mut store).await?;
+    store.accumulate(&y, None).await?;
     assert_eq!(
         values::<f32>(store.get(&x)?.unwrap()).await?,
         expected.iter().map(|x| x + x).collect::<Vec<_>>()
     );
     assert_eq!(pointer, store.get(&x)?.unwrap().as_slice::<f32>()?.as_ptr());
     store.reset();
-    y.backward_into(None, &mut store).await?;
+    store.accumulate(&y, None).await?;
     assert_eq!(values::<f32>(store.get(&x)?.unwrap()).await?, expected);
     assert_eq!(pointer, store.get(&x)?.unwrap().as_slice::<f32>()?.as_ptr());
     Ok(())
@@ -318,9 +327,16 @@ async fn domains(device: &Device) -> Result<()> {
         .await?
         .with_grad()?;
     let y = invoke(Fma::default(), &[narrow.clone(), narrow.clone(), narrow.clone()]).await?;
-    assert_eq!(values::<f32>(y.backward().await?.get(&narrow)?.unwrap()).await?, [4.]);
-    assert!(y.backward_graph().await.is_err());
-    assert!((async { narrow.exp().await?.backward_graph().await }).await.is_err());
+    assert_eq!(
+        values::<f32>(backward(&y, None, BackwardMode::Detached).await?.get(&narrow)?.unwrap()).await?,
+        [4.]
+    );
+    assert!(backward(&y, None, BackwardMode::Recorded).await.is_err());
+    assert!(
+        (async { backward(&narrow.exp().await?, None, BackwardMode::Recorded).await })
+            .await
+            .is_err()
+    );
     let half = Tensor::from_slice_on(&[clumsy_tensor::F16::from_f32(1.)], &[], device).await?;
     assert!(
         invoke(Fma::default(), &[half.clone(), half.clone(), half])

@@ -27,13 +27,13 @@ pub fn validate_dense_state<T: OptimizerElement>(
 ) -> Result<()> {
     crate::capture::reject("optimizer mutation")?;
     anyhow::ensure!(
-        parameter.dtype().supports_optimizer_dtype(T::DTYPE),
+        parameter.format().supports_optimizer_dtype(T::DTYPE),
         "unsupported optimizer parameter/working dtype pair {:?}/{:?}",
         parameter.dtype(),
         T::DTYPE
     );
     anyhow::ensure!(
-        parameter.supports_gradient_dtype(gradient.dtype()),
+        parameter.format().supports_gradient_dtype(gradient.dtype()),
         "unsupported optimizer gradient dtype {:?}",
         gradient.dtype()
     );
@@ -75,15 +75,16 @@ pub fn validate_dense_state<T: OptimizerElement>(
     Ok(())
 }
 /// Prepare logical gradients in working precision without changing their leaf
-/// contract. Callers must reject aliases with every writable state component
-/// before conversion; a cast must not conceal an alias by allocating a copy.
+/// contract. Conversion depends on the logical dtype; it does not admit the
+/// parameter for mutation. Callers must reject aliases with every writable
+/// state component before conversion; a cast must not conceal an alias.
 pub async fn prepare_gradient<T: OptimizerElement>(parameter: &Tensor, gradient: &Tensor) -> Result<Tensor> {
     anyhow::ensure!(
         parameter.dtype().supports_optimizer_dtype(T::DTYPE),
         "unsupported optimizer working dtype"
     );
     anyhow::ensure!(
-        parameter.supports_gradient_dtype(gradient.dtype()),
+        parameter.format().supports_gradient_dtype(gradient.dtype()),
         "unsupported optimizer gradient dtype {:?}",
         gradient.dtype()
     );

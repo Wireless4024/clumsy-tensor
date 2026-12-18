@@ -1,4 +1,8 @@
 use super::*;
+use crate::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_compute::ops::UAdd;
 use std::{
     future::{
@@ -241,7 +245,7 @@ async fn interleaved_captures_share_inputs_and_named_state() -> Result<()> {
         );
         assert_eq!(captured.trace.outputs[0].name, "prediction");
         {
-            let gradients = captured.output.backward().await?;
+            let gradients = backward(&captured.output, None, BackwardMode::Detached).await?;
             assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f32>()?, [4.]);
             assert_eq!(gradients.get(&weight)?.unwrap().as_slice::<f32>()?, [3.]);
         }

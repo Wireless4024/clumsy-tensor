@@ -3,6 +3,10 @@ use clumsy_compute::encoding::{
     Fp8BlockLayout,
     Fp8Grid,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -334,7 +338,7 @@ async fn block_broadcast_vjp(device: &Device) -> Result<()> {
         }
     }
     let seed = Tensor::from_slice_on(&vec![1f32; 2 * 3 * N], &[2, 3, 1, N], device).await?;
-    let gradients = output.backward_with(&seed).await?;
+    let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
     let da = gradients.get(&input)?.expect("original activation gradient");
     let dw = gradients.get(&master)?.expect("original physical weight gradient");
     assert_eq!(da.dtype(), DType::F32);
@@ -346,7 +350,7 @@ async fn block_broadcast_vjp(device: &Device) -> Result<()> {
     assert_eq!(clumsy_tensor::quantized::encoded_bytes(&packed).await?, before);
     drop(rhs);
     drop(packed);
-    let replay = output.backward_with(&seed).await?;
+    let replay = backward(&output, Some(&seed), BackwardMode::Detached).await?;
     assert_eq!(
         values(replay.get(&master)?.expect("retained physical producer")).await?,
         vec![1344f32; 3 * N * K]
@@ -427,7 +431,7 @@ async fn rowwise_codec(device: &Device) -> Result<()> {
             clumsy_tensor::operation::linalg::scaled_mm(&source, &weight.permute(&[1, 0])?, Fp8Scale::DynamicRows)
                 .await?;
         let cotangent = Tensor::from_slice_on(&[1f32; 8], &[4, 2], device).await?;
-        let gradients = output.backward_with(&cotangent).await?;
+        let gradients = backward(&output, Some(&cotangent), BackwardMode::Detached).await?;
         assert_eq!(values(gradients.get(&source)?.unwrap()).await?, vec![1.; 4 * k]);
         let decoded = values(&clumsy_tensor::quantized::dequantize::<f32>(&encoded).await?).await?;
         let expected = (0..2 * k)

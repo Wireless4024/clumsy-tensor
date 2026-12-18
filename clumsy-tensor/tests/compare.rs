@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -95,7 +99,7 @@ async fn cpu_comparisons_and_extremes() -> Result<()> {
 async fn cpu_extremes_preserve_selected_value_gradients() -> Result<()> {
     let a = Tensor::from_slice(&[1f32, 2., f32::NAN, 4., 2.], &[5])?.with_grad()?;
     let b = Tensor::from_slice(&[3f32, 0., 1., f32::NAN, 2.], &[5])?.with_grad()?;
-    let gradients = a.maximum(&b).await?.backward().await?;
+    let gradients = backward(&a.maximum(&b).await?, None, BackwardMode::Detached).await?;
     assert_eq!(
         gradients.get(&a).unwrap().unwrap().as_slice::<f32>()?,
         [0., 1., 1., 1., 0.5]

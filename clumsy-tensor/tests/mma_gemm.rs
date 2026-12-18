@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 #[cfg(all(feature = "hip", not(feature = "hipblaslt")))]
 use clumsy_tensor::operation::{
     creation,
@@ -430,10 +434,12 @@ async fn cuda_dense_gemm_falls_back_from_a_resource_limited_tile() -> Result<()>
 async fn narrow_forward_records_tracked_inputs() -> Result<()> {
     let a = Tensor::from_slice(&[F16::from_f32(1.); 4], &[2, 2])?.with_grad()?;
     let b = Tensor::from_slice(&[F16::from_f32(1.); 4], &[2, 2])?;
-    let grads = clumsy_tensor::operation::linalg::gemm(&a, &b, Gemm::default())
-        .await?
-        .backward()
-        .await?;
+    let grads = backward(
+        &clumsy_tensor::operation::linalg::gemm(&a, &b, Gemm::default()).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(grads.get(&a)?.unwrap().as_slice::<f32>()?, [2.; 4]);
     Ok(())
 }

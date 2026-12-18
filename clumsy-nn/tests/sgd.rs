@@ -193,11 +193,8 @@ async fn ordinary_sgd_consumes_autograd_and_reset_prevents_stale_updates() -> Re
     )
     .await?;
     let mut gradients = clumsy_tensor::GradStore::new();
-    p.sqr()
-        .await?
-        .sum(.., false)
-        .await?
-        .backward_into(None, &mut gradients)
+    gradients
+        .accumulate(&p.sqr().await?.sum(.., false).await?, None)
         .await?;
     assert_eq!(sgd.step(&gradients).await?, 1);
     close(p.as_slice::<f32>()?[0], 1.6);

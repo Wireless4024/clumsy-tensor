@@ -15,6 +15,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     creation,
     shape,
@@ -93,7 +97,9 @@ async fn frozen_dit_latent_backward() -> Result<()> {
         value.is_finite() && loss.requires_grad(),
         "invalid or untracked loss {value}"
     );
-    let grads = loss.backward().await.context("velocity backward")?;
+    let grads = backward(&loss, None, BackwardMode::Detached)
+        .await
+        .context("velocity backward")?;
     let grad = grads.get(&latent)?.context("missing latent gradient")?;
     ensure!(grad.shape() == latent.shape(), "latent gradient shape mismatch");
     let host = grad
@@ -368,7 +374,7 @@ async fn fixed_velocity_overfit() -> Result<()> {
             ensure!(mse < baseline, "fixed velocity prediction did not improve");
             break;
         }
-        let grads = loss.backward().await?;
+        let grads = backward(&loss, None, BackwardMode::Detached).await?;
         if updates == 0 {
             for p in &params {
                 let grad = grads
@@ -417,7 +423,7 @@ async fn fixed_velocity_backward_reference() -> Result<()> {
         values(&loss).await?[0],
         values(&expected_loss).await?[0]
     );
-    let grads = loss.backward().await?;
+    let grads = backward(&loss, None, BackwardMode::Detached).await?;
     let params = model.parameters()?;
     let mut misses = Vec::new();
     ensure!(

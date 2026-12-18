@@ -690,6 +690,7 @@ use clumsy_nn::{
     AdamW, AdamWConfig, DType, Fp8Scale, SourceArchive, VarBuilder, VarStore,
 };
 use clumsy_tensor::QuantizedFormat;
+use clumsy_tensor::autograd::{backward, BackwardMode};
 use clumsy_transformer::{decoder::KvFormat, smollm::smollm3::Model};
 
 let source = SourceArchive::open(original_dense_checkpoint).await?;
@@ -712,7 +713,7 @@ let mut optimizer = AdamW::new(
 ).await?;
 for (tokens, labels) in batches {
     let loss = model.sft_loss(&tokens, &labels).await?;
-    let gradients = loss.backward().await?;
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
     drop(loss);
     optimizer.step(&gradients).await?;
 }

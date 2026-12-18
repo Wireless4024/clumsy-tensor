@@ -1,4 +1,8 @@
 use super::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
@@ -55,7 +59,7 @@ async fn reference(device: Device) -> Result<()> {
         .await?
         .with_grad()?;
     for out in [a.maximum(&b).await?, a.minimum(&b).await?] {
-        let g = out.backward().await?;
+        let g = backward(&out, None, BackwardMode::Detached).await?;
         close(
             &host(g.get(&a).unwrap().unwrap()).await?,
             &[0.5, 0.5, 1., 1., 1., 0.5],
@@ -66,7 +70,7 @@ async fn reference(device: Device) -> Result<()> {
             &[0.5, 0.5, 1., 1., 1., 0.5],
             0.,
         );
-        let graph = out.backward_graph().await?;
+        let graph = backward(&out, None, BackwardMode::Recorded).await?;
         close(
             &host(graph.get(&a).unwrap().unwrap()).await?,
             &[0.5, 0.5, 1., 1., 1., 0.5],
@@ -81,7 +85,12 @@ async fn reference(device: Device) -> Result<()> {
     let x = Tensor::from_slice_on(&[1f64, 3., 3., f64::NAN, f64::NAN, f64::NAN], &[2, 3], &device)
         .await?
         .with_grad()?;
-    let g = reduction::max_to_shape(&x, &[2, 1]).await?.backward().await?;
+    let g = backward(
+        &reduction::max_to_shape(&x, &[2, 1]).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     close(
         &host(g.get(&x).unwrap().unwrap()).await?,
         &[0., 0.5, 0.5, f64::NAN, f64::NAN, f64::NAN],
@@ -91,7 +100,14 @@ async fn reference(device: Device) -> Result<()> {
         .await?
         .with_grad()?;
     close(
-        &host(x.maximum(&x).await?.backward().await?.get(&x).unwrap().unwrap()).await?,
+        &host(
+            backward(&x.maximum(&x).await?, None, BackwardMode::Detached)
+                .await?
+                .get(&x)
+                .unwrap()
+                .unwrap(),
+        )
+        .await?,
         &[1.; 3],
         0.,
     );
@@ -102,7 +118,7 @@ async fn reference(device: Device) -> Result<()> {
         .await?
         .with_grad()?;
     let seed = Tensor::from_slice_on(&[f64::NAN, 2., 3.], &[3], &device).await?;
-    let g = mask.where_cond(&a, &b).await?.backward_with(&seed).await?;
+    let g = backward(&mask.where_cond(&a, &b).await?, Some(&seed), BackwardMode::Detached).await?;
     close(&host(g.get(&a).unwrap().unwrap()).await?, &[f64::NAN, 0., 3.], 0.);
     close(&host(g.get(&b).unwrap().unwrap()).await?, &[0., 2., 0.], 0.);
     // Both real cast directions preserve incoming cotangents in the leaf dtype.
@@ -110,17 +126,38 @@ async fn reference(device: Device) -> Result<()> {
         .await?
         .with_grad()?;
     close(
-        &host(edge.elu(2f64).await?.backward().await?.get(&edge).unwrap().unwrap()).await?,
+        &host(
+            backward(&edge.elu(2f64).await?, None, BackwardMode::Detached)
+                .await?
+                .get(&edge)
+                .unwrap()
+                .unwrap(),
+        )
+        .await?,
         &[1., 0., 1., f64::NAN],
         0.,
     );
     close(
-        &host(edge.erf().await?.backward().await?.get(&edge).unwrap().unwrap()).await?,
+        &host(
+            backward(&edge.erf().await?, None, BackwardMode::Detached)
+                .await?
+                .get(&edge)
+                .unwrap()
+                .unwrap(),
+        )
+        .await?,
         &[2. / core::f64::consts::PI.sqrt(), 0., 0., f64::NAN],
         1e-14,
     );
     close(
-        &host(edge.normcdf().await?.backward().await?.get(&edge).unwrap().unwrap()).await?,
+        &host(
+            backward(&edge.normcdf().await?, None, BackwardMode::Detached)
+                .await?
+                .get(&edge)
+                .unwrap()
+                .unwrap(),
+        )
+        .await?,
         &[1. / (2. * core::f64::consts::PI).sqrt(), 0., 0., f64::NAN],
         1e-14,
     );
@@ -136,7 +173,7 @@ async fn reference(device: Device) -> Result<()> {
             .await?
             .to_dtype(to)
             .await?;
-        let g = y.backward_with(&seed).await?;
+        let g = backward(&y, Some(&seed), BackwardMode::Detached).await?;
         assert_eq!(g.get(&x).unwrap().unwrap().dtype(), from);
         close(&host(g.get(&x).unwrap().unwrap()).await?, &[0.5, 1., 1.5, 2.], 0.);
         assert_eq!(x.to_dtype(DType::BF16).await.is_err(), from == DType::F64);
@@ -161,10 +198,17 @@ async fn reference(device: Device) -> Result<()> {
             outputs.extend([x.elu(2f64).await?, x.affine(-3f64, 1f64).await?]);
         }
         for y in outputs {
-            let expected = host(y.backward_with(&seed).await?.get(&x).unwrap().unwrap()).await?;
+            let expected = host(
+                backward(&y, Some(&seed), BackwardMode::Detached)
+                    .await?
+                    .get(&x)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .await?;
             let mut store = GradStore::new();
-            y.backward_into(Some(&seed), &mut store).await?;
-            y.backward_into(Some(&seed), &mut store).await?;
+            store.accumulate(&y, Some(&seed)).await?;
+            store.accumulate(&y, Some(&seed)).await?;
             close(
                 &host(store.get(&x).unwrap().unwrap()).await?,
                 &expected.iter().map(|x| 2. * x).collect::<Vec<_>>(),
@@ -212,7 +256,15 @@ async fn empty_expanded_elementwise_gradients_need_no_images() -> Result<()> {
             mask.where_cond(&x, &x).await?,
             x.to_dtype(DType::F64).await?,
         ] {
-            assert_eq!(y.backward().await?.get(&x).unwrap().unwrap().numel(), 0);
+            assert_eq!(
+                backward(&y, None, BackwardMode::Detached)
+                    .await?
+                    .get(&x)
+                    .unwrap()
+                    .unwrap()
+                    .numel(),
+                0
+            );
         }
     }
     Ok(())

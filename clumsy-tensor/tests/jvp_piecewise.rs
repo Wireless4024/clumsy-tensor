@@ -8,6 +8,10 @@ use clumsy_compute::ops::{
     Sign,
 };
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad_graph,
     hvp,
@@ -195,7 +199,7 @@ async fn edge_table(dtype: DType, device: &Device) -> Result<()> {
             .zip(&weights)
             .map(|(&x, &g)| rule.derivative(x, g))
             .collect::<Vec<_>>();
-        let terminal = y.backward_with(&seed).await?;
+        let terminal = backward(&y, Some(&seed), BackwardMode::Detached).await?;
         same_arithmetic(
             &values(terminal.get(&x)?.unwrap()).await?,
             &expected,
@@ -457,7 +461,7 @@ async fn cpu_piecewise_promoted_narrow_stays_first_order() -> Result<()> {
             let seed = Tensor::from_slice(&weights, &[5])?;
             for rule in RULES {
                 let y = rule.apply(&x).await?;
-                let store = y.backward_with(&seed).await?;
+                let store = backward(&y, Some(&seed), BackwardMode::Detached).await?;
                 let g = store.get(&x)?.unwrap();
                 assert_eq!(g.dtype(), DType::F32);
                 let expected = data
@@ -466,7 +470,7 @@ async fn cpu_piecewise_promoted_narrow_stays_first_order() -> Result<()> {
                     .map(|(x, g)| rule.derivative(f64::from(x.to_f32()), f64::from(g)))
                     .collect::<Vec<_>>();
                 same(&values(g).await?, &expected, "promoted narrow terminal");
-                assert!(y.backward_graph_with(&seed).await.is_err());
+                assert!(backward(&y, Some(&seed), BackwardMode::Recorded).await.is_err());
                 assert!(jvp(&[&y], &[&x], &[&seed], REJECT).await.is_err());
             }
         }};

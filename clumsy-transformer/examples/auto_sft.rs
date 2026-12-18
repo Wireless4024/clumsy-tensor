@@ -21,6 +21,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::decoder::KvFormat;
 use clumsy_transformer::{
     AutoTransformerModel,
@@ -251,7 +255,7 @@ async fn main() -> Result<()> {
         ensure!(value.is_finite(), "step {step}: nonfinite loss {value}");
         online_sum += f64::from(value);
         eprintln!("SFT_RUN backward_start step={step} loss={value:.6}");
-        let gradients = loss.backward().await?;
+        let gradients = backward(&loss, None, BackwardMode::Detached).await?;
         drop(loss);
         for parameter in &parameters {
             let tensor = parameter.variable().tensor();

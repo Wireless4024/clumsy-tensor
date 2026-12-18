@@ -1,4 +1,8 @@
 //! Independent ATen answers exercise the shared operations used by vision towers.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::normalization::layer_norm;
 use clumsy_tensor::paged::{
     sdpa,
@@ -84,7 +88,7 @@ async fn noncausal_rectangular_attention_and_vjp_match_aten() -> Result<()> {
             let seed = tensor(&values(case, "seed"), &[queries, heads, dim], &device, strided).await?;
             let output = sdpa_noncausal(&q, &k, &v, 0.5).await?;
             close(&output, &values(case, "output"), false, "attention").await?;
-            let gradients = output.backward_with(&seed).await?;
+            let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
             for (leaf, name) in [(&q, "dq"), (&k, "dk"), (&v, "dv")] {
                 close(gradients.get(leaf)?.unwrap(), &values(case, name), false, name).await?;
             }
@@ -209,7 +213,7 @@ async fn bf16_affine_layer_norm_preserves_mixed_cotangents() -> Result<()> {
                 .await?
                 .to_dtype(if wide { DType::F32 } else { DType::BF16 })
                 .await?;
-            let result = output.backward_with(&seed).await?;
+            let result = backward(&output, Some(&seed), BackwardMode::Detached).await?;
             for (((leaf, name), dtype), needed) in
                 [x, w, b].into_iter().zip(["dx", "dw", "db"]).zip(gradients).zip(needed)
             {
@@ -219,7 +223,7 @@ async fn bf16_affine_layer_norm_preserves_mixed_cotangents() -> Result<()> {
                     close(gradient, &values(case, name), dtype == DType::BF16, name).await?;
                 }
             }
-            assert!(output.backward_graph_with(&seed).await.is_err());
+            assert!(backward(&output, Some(&seed), BackwardMode::Recorded).await.is_err());
         }
     }
     Ok(())

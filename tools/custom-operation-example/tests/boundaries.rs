@@ -1,4 +1,8 @@
 //! Forwarded aliases through production invoke.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     self as api,
     BackwardContext,
@@ -162,7 +166,7 @@ async fn actual_forward_shape_must_match_its_declaration() -> Result<()> {
 async fn returned_cotangent_shape_is_checked_before_destination_update() -> Result<()> {
     let x = input()?.with_grad()?;
     let good = x.mul(&x).await?;
-    let mut store = good.backward().await?;
+    let mut store = backward(&good, None, BackwardMode::Detached).await?;
     let held = store.get(&x)?.unwrap().clone();
     let calls = Rc::new(Cell::new(0));
     let y = api::invoke(
@@ -173,7 +177,7 @@ async fn returned_cotangent_shape_is_checked_before_destination_update() -> Resu
         std::array::from_ref(&x),
     )
     .await?;
-    let error = y.backward_into(None, &mut store).await.unwrap_err();
+    let error = store.accumulate(&y, None).await.unwrap_err();
     let message = format!("{error:#}");
     assert!(
         message.contains("example.wrong-shape") && message.contains("input input"),
@@ -186,7 +190,7 @@ async fn returned_cotangent_shape_is_checked_before_destination_update() -> Resu
         "malformed contribution must not change the existing payload"
     );
     store.reset();
-    good.backward_into(None, &mut store).await?;
+    store.accumulate(&good, None).await?;
     assert_eq!(store.get(&x)?.unwrap().as_slice::<f64>()?, [4., 6.]);
     Ok(())
 }
@@ -236,7 +240,7 @@ async fn recorded_aliases_keep_slots_and_original_history_but_no_grad_detaches()
             assert_ne!(result.0.id(), result.1.id());
             let loss = result.0.add(&result.1).await?;
             drop(result);
-            let gradients = loss.backward().await?;
+            let gradients = backward(&loss, None, BackwardMode::Detached).await?;
             assert_eq!(gradients.get(&leaf)?.unwrap().as_slice::<f64>()?, [8., 12.]);
             assert_eq!(calls.get(), 1);
         } else {

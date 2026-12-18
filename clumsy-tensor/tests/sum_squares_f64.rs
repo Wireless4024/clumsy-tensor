@@ -1,4 +1,8 @@
 use anyhow::Context;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
@@ -180,8 +184,8 @@ async fn sum_squares_f64_preserves_derivative_composition() -> Result<()> {
     }
     for gradient_dtype in [DType::F32, DType::BF16] {
         let x = point.to_dtype(DType::BF16).await?.with_grad_dtype(gradient_dtype)?;
-        let actual = reduction::sum_squares_f64(&x).await?.backward().await?;
-        let expected = composition(&x).await?.backward().await?;
+        let actual = backward(&reduction::sum_squares_f64(&x).await?, None, BackwardMode::Detached).await?;
+        let expected = backward(&composition(&x).await?, None, BackwardMode::Detached).await?;
         same(actual.get(&x)?.unwrap(), expected.get(&x)?.unwrap()).await?;
         let direction = Tensor::from_slice_on(&[1f32, 1.], &[2], &device)
             .await?

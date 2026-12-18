@@ -1,5 +1,9 @@
 //! Fixed forward-winner max-pool maps retain actual seed and direction history.
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad_graph,
     hvp,
@@ -567,13 +571,13 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             if !matches!(device, Device::Cpu) {
                 let foreign = make(dtype, &data, &shape, &Device::Cpu).await?;
                 assert!(jvp(&[&y], &[&x], &[&foreign], REJECT).await.is_err());
-                assert!(g.backward_graph_with(&foreign).await.is_err());
+                assert!(backward(&g, Some(&foreign), BackwardMode::Recorded).await.is_err());
             }
             if wide {
                 let other = if dtype == DType::F32 { DType::F64 } else { DType::F32 };
                 let wrong = make(other, &data, &shape, device).await?;
                 assert!(jvp(&[&y], &[&x], &[&wrong], REJECT).await.is_err());
-                assert!(g.backward_graph_with(&wrong).await.is_err());
+                assert!(backward(&g, Some(&wrong), BackwardMode::Recorded).await.is_err());
                 let mixed = make(dtype, &data, &shape, device).await?.with_grad_dtype(other)?;
                 assert!(spatial::max_pool2d(&mixed, pool()).await.is_err());
                 let mixed_seed = make(
@@ -585,11 +589,15 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                 .await?
                 .with_grad_dtype(other)?;
                 for value in [&y, &t] {
-                    assert!(value.backward_with(&mixed_seed).await.is_ok());
-                    assert!(value.backward_graph_with(&mixed_seed).await.is_err());
+                    assert!(backward(value, Some(&mixed_seed), BackwardMode::Detached).await.is_ok());
+                    assert!(
+                        backward(value, Some(&mixed_seed), BackwardMode::Recorded)
+                            .await
+                            .is_err()
+                    );
                 }
-                assert!(g.backward_with(&mixed).await.is_ok());
-                assert!(g.backward_graph_with(&mixed).await.is_err());
+                assert!(backward(&g, Some(&mixed), BackwardMode::Detached).await.is_ok());
+                assert!(backward(&g, Some(&mixed), BackwardMode::Recorded).await.is_err());
             } else {
                 assert!(x.detach().with_grad_dtype(DType::F64).is_err());
             }
@@ -646,7 +654,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         &[2.; 4],
         0.,
     );
-    let g = y.backward_graph_with(&creation::ones_like(&y).await?).await?;
+    let g = backward(&y, Some(&creation::ones_like(&y).await?), BackwardMode::Recorded).await?;
     close(&values(g.get(&x)?.unwrap()).await?, &[1., 2., 1., 1., 2., 1.], 0.);
     Ok(())
 }

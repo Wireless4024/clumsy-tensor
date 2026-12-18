@@ -46,7 +46,8 @@ differentiation; a descriptor alone does not supply the other capabilities.
 5. Register the intended runtime scalar and inspect each affected family:
    unary/binary/ternary, data/cast, reduce, NN or another owner. Keep unsupported
    combinations explicit. Read gradient/optimizer defaults from
-   `DTypeCapabilities`; do not infer them from storage precision.
+   `DTypeCapabilities` on `tensor.format()` for views or `DType` for dense
+   declarations; a decoding dtype does not imply a writable parameter.
 6. Select native operation/dtype exports explicitly and preserve the shared
    CPU/CUDA/HIP algorithms. Kernel names and argument layouts are an ABI:
    rebuild consumers when a stored representation changes.

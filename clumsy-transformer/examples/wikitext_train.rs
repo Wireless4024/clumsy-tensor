@@ -30,6 +30,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::{
     decoder::KvFormat,
     smollm::smollm3::{
@@ -322,7 +326,7 @@ async fn main() -> Result<()> {
         let loss = model.sft_loss(&sequence.input_ids, &sequence.labels).await?;
         let value = scalar(&loss).await?;
         ensure!(value.is_finite(), "step {} has nonfinite loss", completed + 1);
-        let gradients = loss.backward().await?;
+        let gradients = backward(&loss, None, BackwardMode::Detached).await?;
         drop(loss);
         let mut nonzero_gradient = false;
         for parameter in &parameters {

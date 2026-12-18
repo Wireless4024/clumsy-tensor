@@ -24,6 +24,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::decoder::{
     DecoderConfig,
     DecoderStep,
@@ -214,7 +218,7 @@ async fn run(device: &Device) -> Result<()> {
                 loss_value.is_finite() && loss_value > 0.,
                 "{format:?} pass {pass}: invalid loss {loss_value}"
             );
-            let gradients = loss.backward().await?;
+            let gradients = backward(&loss, None, BackwardMode::Detached).await?;
             drop(loss);
             let mut changed_projection = false;
             let mut minimum_peak = f32::INFINITY;
@@ -429,7 +433,7 @@ async fn train(device: &Device) -> Result<()> {
                 loss_value.is_finite() && loss_value > 0.,
                 "{format:?} step {step}: invalid loss {loss_value}"
             );
-            let gradients = loss.backward().await?;
+            let gradients = backward(&loss, None, BackwardMode::Detached).await?;
             drop(loss);
             for (name, parameter) in &originals {
                 let gradient = gradients

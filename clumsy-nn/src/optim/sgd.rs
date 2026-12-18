@@ -121,7 +121,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Sgd<T> {
             let policy = p.resolved_policy();
             if policy.enabled {
                 ensure!(
-                    value.dtype().supports_optimizer_dtype(T::DTYPE),
+                    value.format().supports_optimizer_dtype(T::DTYPE),
                     "SGD parameter {} has an incompatible working dtype",
                     p.name()
                 );

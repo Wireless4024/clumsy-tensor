@@ -1,4 +1,8 @@
 //! Fused bias boundary, descriptor rebinding, layout handling and first-order AD.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -30,7 +34,7 @@ async fn cpu_optional_bias_dense_and_encoded() -> Result<()> {
         assert_eq!(plain.as_slice::<f32>()?, [7., 6., 2., 6.]);
         let y = x.matmul(weight, Some(&b)).await?;
         assert_eq!(y.as_slice::<f32>()?, [8., 5., 3., 5.]);
-        let grads = y.sum(.., false).await?.backward().await?;
+        let grads = backward(&y.sum(.., false).await?, None, BackwardMode::Detached).await?;
         assert_eq!(grads.get(&b)?.unwrap().as_slice::<f32>()?, [2., 2.]);
         assert!(x.matmul(weight, Some(&b.reshape(&[1, 2])?)).await.is_err());
     }
@@ -241,7 +245,7 @@ async fn biased_matmul_first_order_gradients_reduce_broadcasts() -> Result<()> {
         .with_grad_dtype(DType::BF16)?;
     let bias = tensor(&[0.25], &[1], &device).await?.with_grad()?;
     let output = a.matmul(&b, Some(&bias)).await?;
-    let gradients = output.backward().await?;
+    let gradients = backward(&output, None, BackwardMode::Detached).await?;
     let da = gradients.get(&a)?.unwrap().to_device(&Device::Cpu).await?;
     let db = gradients.get(&b)?.unwrap().to_device(&Device::Cpu).await?;
     let dc = gradients.get(&bias)?.unwrap().to_device(&Device::Cpu).await?;
@@ -250,7 +254,7 @@ async fn biased_matmul_first_order_gradients_reduce_broadcasts() -> Result<()> {
     assert_eq!(db.dtype(), DType::BF16);
     assert_eq!(db.as_slice::<BF16>()?, [3., 5., 3., 5., 3., 5.].map(BF16::from_f32));
     assert_eq!(dc.as_slice::<f32>()?, [6.]);
-    assert!(output.backward_graph().await.is_err());
+    assert!(backward(&output, None, BackwardMode::Recorded).await.is_err());
     let direction = Tensor::from_slice_on(&[1f32; 4], &[2, 1, 1, 2], &device).await?;
     assert!(
         jvp(&[&output], &[&a], &[&direction], ConstantOutputs::Reject)

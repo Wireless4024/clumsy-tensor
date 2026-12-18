@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -272,7 +276,7 @@ async fn family_cases(device: &Device, families: &[Family], dtypes: &[DType]) ->
                 .map(|i| (i as f64 % 7. - 3.) * 0.25)
                 .collect::<Vec<_>>();
             let seed = tensor(&values, &shape, ordinary.dtype(), device).await?;
-            let mut expected = ordinary.backward_with(&seed).await?;
+            let mut expected = backward(&ordinary, Some(&seed), BackwardMode::Detached).await?;
             let gradient = expected.get(&inputs[0])?.expect("original input gradient");
             let want = gradient.to_le_bytes().await?;
             let want_after_zero = tensor(&[0.], &[], gradient.dtype(), device)
@@ -287,7 +291,7 @@ async fn family_cases(device: &Device, families: &[Family], dtypes: &[DType]) ->
                     replayed.to_le_bytes().await?,
                     "{family:?} forward"
                 );
-                let actual = replayed.backward_with(&seed).await?;
+                let actual = backward(&replayed, Some(&seed), BackwardMode::Detached).await?;
                 assert_eq!(
                     actual
                         .get(&inputs[0])?
@@ -305,14 +309,14 @@ async fn family_cases(device: &Device, families: &[Family], dtypes: &[DType]) ->
                 assert!(expected.get(input)?.is_none());
             }
             let zero = operation::invoke(StructuralZero, std::array::from_ref(&ordinary)).await?;
-            zero.backward_into(None, &mut expected).await?;
+            expected.accumulate(&zero, None).await?;
             assert_eq!(
                 expected.get(&inputs[0])?.unwrap().to_le_bytes().await?,
                 want,
                 "{family:?} zero erased earlier contributions"
             );
             expected.reset();
-            zero.backward_into(None, &mut expected).await?;
+            expected.accumulate(&zero, None).await?;
             assert!(
                 expected
                     .get(&inputs[0])?
@@ -323,7 +327,7 @@ async fn family_cases(device: &Device, families: &[Family], dtypes: &[DType]) ->
                     .all(|b| *b == 0),
                 "{family:?} zero was not finalized"
             );
-            ordinary.backward_into(Some(&seed), &mut expected).await?;
+            expected.accumulate(&ordinary, Some(&seed)).await?;
             assert_eq!(
                 expected.get(&inputs[0])?.unwrap().to_le_bytes().await?,
                 want_after_zero,
@@ -350,7 +354,7 @@ async fn families(device: Device) -> Result<()> {
     for dtype in [DType::F16, DType::BF16] {
         let narrow = source.to_dtype(dtype).await?.with_grad()?;
         let (output, replay) = Rng::new(19).dropout(&narrow, 0.3).await?;
-        let gradients = output.backward_with(&seed).await?;
+        let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         let dx = gradients.get(&narrow)?.unwrap();
         assert_eq!(output.dtype(), dtype);
         assert_eq!(dx.dtype(), DType::F32);

@@ -16,6 +16,10 @@ use clumsy_kernels::reduce::cross_entropy::{
     CrossEntropyKernel,
     backward_plan,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -189,8 +193,8 @@ async fn recorded_seed(device: &Device) -> Result<()> {
         .view(DynLayout::strided(&[rows], &[2])?, 0)?
         .with_grad()?;
     let loss = cross_entropy(&input, &labels, -1, Reduction::None).await?;
-    let ordinary = loss.backward_with(&seed).await?;
-    let recorded = loss.backward_graph_with(&seed).await?;
+    let ordinary = backward(&loss, Some(&seed), BackwardMode::Detached).await?;
+    let recorded = backward(&loss, Some(&seed), BackwardMode::Recorded).await?;
     let first = recorded.get(&input)?.unwrap();
     let ordinary_host = ordinary.get(&input)?.unwrap().to_device(&Device::Cpu).await?;
     let recorded_host = first.to_device(&Device::Cpu).await?;
@@ -212,7 +216,7 @@ async fn recorded_seed(device: &Device) -> Result<()> {
     let tangent = jvp(&[first], &[&seed], &[&direction], ConstantOutputs::Reject)
         .await?
         .remove(0);
-    let expected = loss.backward_with(&direction).await?;
+    let expected = backward(&loss, Some(&direction), BackwardMode::Detached).await?;
     let tangent_host = tangent.to_device(&Device::Cpu).await?;
     let expected_host = expected.get(&input)?.unwrap().to_device(&Device::Cpu).await?;
     assert!(

@@ -2,6 +2,10 @@ use clumsy_compute::encoding::{
     ScaledF8E4M3FN,
     ScaledF8E5M2,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -179,7 +183,7 @@ async fn broadcast_gradients(device: &Device) -> Result<()> {
                     "{label}: output shape"
                 );
                 assert_eq!(output.gradient_spec().unwrap().dtype(), DType::F32);
-                let gradients = output.backward_with(&seed).await?;
+                let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
                 for (name, original, shape, expected) in
                     [("dX", &input, lhs_shape, &dx), ("dW", &weight, rhs_shape, &dw)]
                 {
@@ -235,7 +239,7 @@ async fn cpu_fp8_saved_operand_gradients() -> Result<()> {
     .with_grad_dtype(DType::F32)?;
     let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, Fp8Scale::Value(0.5)).await?;
     let seed = Tensor::from_slice(&[1f32, -0.5, 0.75, 0.25], &[2, 2])?;
-    let gradients = output.backward_with(&seed).await?;
+    let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
     assert_eq!(
         gradients.get(&input)?.unwrap().as_slice::<f32>()?,
         [1., 1.375, -1.75, 0.125, 1.1875, -0.0625]
@@ -246,7 +250,7 @@ async fn cpu_fp8_saved_operand_gradients() -> Result<()> {
         gradients.get(&weight)?.unwrap().as_slice::<f32>()?,
         [1.234375, 0.2421875, -0.453125, 0.421875, 0.65625, -0.71875]
     );
-    assert!(output.backward_graph_with(&seed).await.is_err());
+    assert!(backward(&output, Some(&seed), BackwardMode::Recorded).await.is_err());
     Ok(())
 }
 
@@ -305,7 +309,7 @@ async fn matrix_cases(device: &Device) -> Result<()> {
                         }
                     }
                 }
-                let gradients = output.backward_with(&seed).await?;
+                let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
                 let actual = gradients.get(&input)?.expect("original strided activation gradient");
                 assert_eq!(actual.dtype(), DType::F32);
                 assert!(actual.device().same_device(&input.device()));
@@ -315,11 +319,11 @@ async fn matrix_cases(device: &Device) -> Result<()> {
                     .expect("original dense weight producer gradient");
                 close(&host(actual).await?, &dw, "quantizer/view dW");
                 assert_eq!(clumsy_tensor::quantized::encoded_bytes(&allocation).await?, before);
-                assert!(output.backward_graph_with(&seed).await.is_err());
+                assert!(backward(&output, Some(&seed), BackwardMode::Recorded).await.is_err());
                 drop(weight);
                 drop(allocation);
                 drop(rounded);
-                let again = output.backward_with(&seed).await?;
+                let again = backward(&output, Some(&seed), BackwardMode::Detached).await?;
                 close(
                     &host(again.get(&master)?.unwrap()).await?,
                     &dw,
@@ -342,7 +346,7 @@ async fn matrix_cases(device: &Device) -> Result<()> {
     .await?
     .with_grad_dtype(DType::BF16)?;
     let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, Fp8Scale::Value(0.5)).await?;
-    let gradients = output.backward().await?;
+    let gradients = backward(&output, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&input)?.unwrap().dtype(), DType::BF16);
     assert_eq!(gradients.get(&weight)?.unwrap().dtype(), DType::BF16);
     assert_eq!(host(gradients.get(&input)?.unwrap()).await?, [-0.5, 1.75, -0.5, 1.75]);
@@ -372,7 +376,7 @@ async fn matrix_cases(device: &Device) -> Result<()> {
         .with_grad_dtype(DType::F32)?;
         let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, Fp8Scale::AbsMax).await?;
         assert!(host(&output).await?.iter().all(|v| *v == 0.));
-        let gradients = output.backward().await?;
+        let gradients = backward(&output, None, BackwardMode::Detached).await?;
         assert_eq!(host(gradients.get(&input)?.unwrap()).await?, vec![0.; batch * m * k]);
         assert_eq!(host(gradients.get(&weight)?.unwrap()).await?, vec![0.; k * n]);
     }

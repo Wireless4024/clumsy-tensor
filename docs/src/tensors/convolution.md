@@ -297,8 +297,8 @@ The explicit empty and arithmetic rules above define Clumsy's API.
 ## Input and weight gradients
 
 With tracked inputs, `conv1d`, `conv2d`, `conv_transpose1d` and `conv_transpose2d`
-record their original F32/F64 operands and configuration. `backward()` or
-`backward_into` computes only requested input/weight contributions on the same
+record their original F32/F64 operands and configuration. Detached `backward` or
+`GradStore::accumulate` computes only requested input/weight contributions on the same
 owner. Frozen weights still permit input gradients. Bias addition remains an
 ordinary broadcast operation with its existing derivative.
 

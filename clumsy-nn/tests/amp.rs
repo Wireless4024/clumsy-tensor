@@ -53,7 +53,7 @@ async fn bf16_autocast_projections_accumulate_on_original_parameters() -> Result
                 [[2.0625, 1.171875], [-1.3203125, 2.203125]]
             };
             assert_eq!(f32s(&y).await?, outputs[i]);
-            loss.backward_into(None, &mut grads).await?;
+            grads.accumulate(&loss, None).await?;
             assert_eq!(f32s(grads.get(&x)?.unwrap()).await?, [0.10546875, -0.25, 1.828125]);
             let dw = [[0.80859375, -1.1171875, 1.5703125], [-0.40234375, -0.6875, 2.1796875]][i];
             assert_eq!(f32s(grads.get(&w)?.unwrap()).await?, dw.repeat(2));

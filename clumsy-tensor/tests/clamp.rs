@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Clamp,
     DType,
@@ -83,7 +87,7 @@ async fn values_and_backward_cover_strides_endpoints_nonfinite_and_empty_inputs(
         assert_eq!(actual[3].to_bits(), (-0.0f64).to_bits());
         assert_eq!(output.dtype(), dtype);
         assert!(output.device().same_device(&input.device()));
-        let gradients = output.backward_with(&seed).await?;
+        let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         assert_eq!(
             values(gradients.get(&input)?.unwrap()).await?,
             [0.0, 0.0, -2.0, -0.0, 0.0, 3.0, 5.0, 0.0, 0.0, 0.0]
@@ -91,7 +95,14 @@ async fn values_and_backward_cover_strides_endpoints_nonfinite_and_empty_inputs(
         let empty = make(dtype, &[], &[2, 0], &device).await?.with_grad()?;
         let output = clamp(&empty).await?;
         assert_eq!(output.layout().dims().collect::<Vec<_>>(), [2, 0]);
-        assert_eq!(output.backward().await?.get(&empty)?.unwrap().numel(), 0);
+        assert_eq!(
+            backward(&output, None, BackwardMode::Detached)
+                .await?
+                .get(&empty)?
+                .unwrap()
+                .numel(),
+            0
+        );
     }
     Ok(())
 }
@@ -177,7 +188,7 @@ async fn narrow_forward_and_cpu_first_order_gradients_use_typed_bounds() -> Resu
                 .apply(Clamp::new(<$ty>::from_f32(-1.0), <$ty>::from_f32(1.0))?)
                 .await?;
             assert_eq!(values(&output).await?, [-1.0, -1.0, 0.0, 1.0, 1.0]);
-            let gradient = output.backward().await?;
+            let gradient = backward(&output, None, BackwardMode::Detached).await?;
             let gradient = gradient.get(&input)?.unwrap();
             assert_eq!(gradient.dtype(), DType::F32);
             assert_eq!(values(gradient).await?, [0.0, 1.0, 1.0, 1.0, 0.0]);
@@ -225,7 +236,7 @@ async fn tensor_bounds_match_endpoint_reversed_and_nan_routing() -> Result<()> {
             .await?
             .to_dtype(y.gradient_spec().unwrap().dtype())
             .await?;
-        let grads = y.backward_with(&seed).await?;
+        let grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
         assert_eq!(values(grads.get(&x)?.unwrap()).await?, [0., 5., 0., 0.]);
         assert_eq!(values(grads.get(&lo)?.unwrap()).await?, [0.; 4]);
         let g = grads.get(&hi)?.unwrap();
@@ -273,7 +284,7 @@ async fn rank_zero_tensor_bound_reduces_in_f32_before_rounding() -> Result<()> {
         .await?
         .to_dtype(DType::BF16)
         .await?;
-    let grads = y.backward_with(&seed).await?;
+    let grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     assert_eq!(values(grads.get(&lo)?.unwrap()).await?, [1.]);
     Ok(())
 }

@@ -12,6 +12,10 @@ use clumsy_kernels::indexing::{
         },
     },
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -297,7 +301,7 @@ async fn checked(device: &Device) -> Result<()> {
                 .await?
                 .view(DynLayout::strided(&[case.count, columns], &[columns * 2 + 1, 2])?, 1)?;
             let selected = source.index_select(&vector, 0).await?;
-            let gradients = selected.backward_with(&seed).await?;
+            let gradients = backward(&selected, Some(&seed), BackwardMode::Detached).await?;
             let expected = Tensor::from_slice_on(&case.expected, &case.target, &Device::Cpu)
                 .await?
                 .to_dtype(dtype)
@@ -318,10 +322,12 @@ async fn checked(device: &Device) -> Result<()> {
         .with_grad()?;
     let selected = source.index_select(&vector, 0).await?;
     let seed = Tensor::from_slice_on(&vec![1f32; case.count * columns], &[case.count, columns], device).await?;
-    let before = selected.backward_with(&seed).await?;
+    let before = backward(&selected, Some(&seed), BackwardMode::Detached).await?;
     let prior = before.get(&source)?.unwrap().to_le_bytes().await?;
     ids.fill(destinations as i64).await?;
-    let error = selected.backward_with(&seed).await.unwrap_err();
+    let error = backward(&selected, Some(&seed), BackwardMode::Detached)
+        .await
+        .unwrap_err();
     assert!(format!("{error:#}").contains("logical position 0"), "{error:#}");
     assert_eq!(before.get(&source)?.unwrap().to_le_bytes().await?, prior);
     device.synchronize().await

@@ -41,7 +41,7 @@ async fn run(layer: &Linear, optimizer: &mut AdamW, gradients: &mut GradStore, s
     for _ in 0..steps {
         gradients.reset();
         let objective = loss(layer, &input, &target).await?;
-        objective.backward_into(None, gradients).await?;
+        gradients.accumulate(&objective, None).await?;
         drop(objective);
         assert_eq!(optimizer.step(gradients).await?, 2);
     }
@@ -179,7 +179,7 @@ async fn invalid_backward_window_never_reaches_optimizer_state() -> Result<()> {
     let snapshot = model.to_safetensors().await?;
     let result = {
         use std::future::Future;
-        let mut work = std::pin::pin!(async { root.backward_into(None, &mut gradients).await });
+        let mut work = std::pin::pin!(async { gradients.accumulate(&root, None).await });
         std::future::poll_fn(|cx| {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx))) {
                 Ok(poll) => poll.map(Ok),
@@ -195,7 +195,7 @@ async fn invalid_backward_window_never_reaches_optimizer_state() -> Result<()> {
     assert_eq!(adam.step_count()?, 0);
     gradients.reset();
     assert_eq!(adam.step(&gradients).await?, 0);
-    weight.backward_into(None, &mut gradients).await?;
+    gradients.accumulate(weight, None).await?;
     assert_eq!(adam.step(&gradients).await?, 1);
     assert_eq!(adam.parameter_update_count("linear.bias")?, 0);
     Ok(())

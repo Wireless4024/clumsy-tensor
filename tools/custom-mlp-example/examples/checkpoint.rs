@@ -1,4 +1,8 @@
 //! The same custom MLP, replayed to reconstruct its backward saves.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Device,
     Result,
@@ -43,8 +47,8 @@ async fn main() -> Result<()> {
     assert_eq!(replay_calls.saved.get(), 0);
     {
         let seed = Tensor::from_slice_on(&[1f64, -2., 3., 0.5], &[2, 2], &device).await?;
-        let expected = reference.backward_with(&seed).await?;
-        let actual = output.backward_with(&seed).await?;
+        let expected = backward(&reference, Some(&seed), BackwardMode::Detached).await?;
+        let actual = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         for input in &inputs {
             assert_eq!(
                 expected.get(input)?.unwrap().to_le_bytes().await?,

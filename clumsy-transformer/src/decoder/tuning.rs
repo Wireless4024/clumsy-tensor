@@ -103,6 +103,10 @@ mod tests {
         CacheLayout,
         LaneStorage,
     };
+    use clumsy_tensor::autograd::{
+        BackwardMode,
+        backward,
+    };
     use std::cell::Cell;
 
     #[derive(Default)]
@@ -156,7 +160,7 @@ mod tests {
         let output = full_forward(&model, &tokens, None, Logits::All, || value.mul(&value)).await?;
         assert_eq!(model.0.get(), 1);
         assert!(output.requires_grad());
-        let gradients = output.backward().await?;
+        let gradients = backward(&output, None, BackwardMode::Detached).await?;
         assert_eq!(gradients.get(&value)?.unwrap().as_slice::<f64>()?, [4.]);
         Ok(())
     }

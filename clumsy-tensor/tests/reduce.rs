@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::normalization::{
     layer_norm,
@@ -27,7 +31,7 @@ async fn bf16_softmax_uses_stored_probabilities() -> Result<()> {
         let x = logits.with_grad_dtype(dtype)?;
         let p = x.softmax(-1).await?;
         assert_eq!(p.to_dtype(DType::F32).await?.as_slice::<f32>()?, &[171. / 512.; 6]);
-        let grads = p.backward_with(&seed.to_dtype(dtype).await?).await?;
+        let grads = backward(&p, Some(&seed.to_dtype(dtype).await?), BackwardMode::Detached).await?;
         let dx = grads.get(&x)?.unwrap();
         assert_eq!(dx.dtype(), dtype);
         // PyTorch CUDA's BF16 result includes a nonzero residual for the all-ones seed.
@@ -532,14 +536,11 @@ async fn cpu_extrema_multi_partition_tensor_and_prepared_replay() -> Result<()> 
 #[clumsy_compute_macros::test]
 async fn cpu_mean_rows_and_extreme_values_have_gradients() -> Result<()> {
     let input = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[2, 3])?.with_grad()?;
-    let gradients = input.mean(.., false).await?.backward().await?;
+    let gradients = backward(&input.mean(.., false).await?, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&input).unwrap().unwrap().as_slice::<f32>()?, [1. / 6.; 6]);
     let weight = Tensor::from_slice(&[1f32; 3], &[3])?;
     assert_eq!(
-        input
-            .max(.., false)
-            .await?
-            .backward()
+        backward(&input.max(.., false).await?, None, BackwardMode::Detached)
             .await?
             .get(&input)
             .unwrap()
@@ -549,19 +550,14 @@ async fn cpu_mean_rows_and_extreme_values_have_gradients() -> Result<()> {
     );
     assert!(!input.argmin(1).await?.requires_grad());
     assert!(
-        input
-            .softmax(-1)
-            .await?
-            .backward()
+        backward(&input.softmax(-1).await?, None, BackwardMode::Detached)
             .await?
             .get(&input)
             .unwrap()
             .is_some()
     );
     assert!(
-        rms_norm(&input, &weight, 1e-5)
-            .await?
-            .backward()
+        backward(&rms_norm(&input, &weight, 1e-5).await?, None, BackwardMode::Detached)
             .await?
             .get(&input)
             .unwrap()
@@ -700,7 +696,7 @@ async fn gradients(device: &Device) -> Result<()> {
         .await?
         .sum(.., false)
         .await?;
-    let graph = loss.backward_graph().await?;
+    let graph = backward(&loss, None, BackwardMode::Recorded).await?;
     assert_eq!(
         graph
             .get(&input)?
@@ -712,15 +708,20 @@ async fn gradients(device: &Device) -> Result<()> {
         [2.; 6]
     );
     let mut store = GradStore::new();
-    loss.backward_into(None, &mut store).await?;
+    store.accumulate(&loss, None).await?;
     let held = store.get(&input).unwrap().unwrap().clone();
-    loss.backward_into(None, &mut store).await?;
+    store.accumulate(&loss, None).await?;
     assert_eq!(held.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?, [4.; 6]);
     store.reset();
-    loss.backward_into(None, &mut store).await?;
+    store.accumulate(&loss, None).await?;
     assert!(held.shares_storage(store.get(&input).unwrap().unwrap()));
     assert_eq!(held.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?, [2.; 6]);
-    let repeated = input.mul(&input).await?.sum(.., false).await?.backward().await?;
+    let repeated = backward(
+        &input.mul(&input).await?.sum(.., false).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(
         repeated
             .get(&input)
@@ -753,10 +754,7 @@ async fn gradients(device: &Device) -> Result<()> {
     assert_eq!(value.id(), alias.id());
     let empty = Tensor::from_slice_on::<f32>(&[], &[0, 3], device).await?.with_grad()?;
     assert_eq!(
-        empty
-            .sum(.., false)
-            .await?
-            .backward()
+        backward(&empty.sum(.., false).await?, None, BackwardMode::Detached)
             .await?
             .get(&empty)
             .unwrap()
@@ -767,10 +765,7 @@ async fn gradients(device: &Device) -> Result<()> {
     let large = Tensor::from_slice_on(&[1f32; 8193], &[8193], device)
         .await?
         .with_grad()?;
-    let gradient = large
-        .sum(.., false)
-        .await?
-        .backward()
+    let gradient = backward(&large.sum(.., false).await?, None, BackwardMode::Detached)
         .await?
         .get(&large)
         .unwrap()

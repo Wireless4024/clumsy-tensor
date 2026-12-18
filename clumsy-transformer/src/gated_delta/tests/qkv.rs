@@ -1,4 +1,8 @@
 use super::super::split_qkv;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     Device,
@@ -73,7 +77,12 @@ async fn cpu_delta_silu_qkv() -> Result<()> {
     let silu = Some(Default::default());
     let tracked = x.with_grad()?;
     let (q, _, _) = split_qkv(&tracked, [1, 1, 2], [1, 2], silu).await?;
-    assert!(q.backward().await?.get(&tracked)?.is_some());
+    assert!(
+        backward(&q, None, BackwardMode::Detached)
+            .await?
+            .get(&tracked)?
+            .is_some()
+    );
     let strided = x.transpose(1, 2)?;
     assert_eq!(
         split_qkv(&strided, [1, 1, 1], [1, 1], silu).await?.0.shape(),

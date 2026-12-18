@@ -1,6 +1,10 @@
 use clumsy_nn::optim::clip_grad_norm;
 use clumsy_nn::*;
 use clumsy_tensor::GradStore;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 
 async fn sgd(parameters: Parameters, weight_decay: f32) -> Result<Sgd> {
     Sgd::new(
@@ -33,7 +37,7 @@ async fn global_norm_counts_selected_canonical_gradients_once() -> Result<()> {
         .await?
         .add(&store.get("excluded")?.mul_scalar(100f32).await?)
         .await?;
-    let gradients = loss.backward().await?;
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
     let clipped = clip_grad_norm(&parameters, &gradients, 2.5).await?;
     assert_eq!(clipped.norm(), 5.0);
     assert_eq!(
@@ -64,16 +68,12 @@ async fn strict_norm_threshold_preserves_source_and_storage_sharing() -> Result<
     let p = store.insert_parameter("p", TensorMut::full(0f32, &[2], &device).await?)?;
     let q = store.insert_parameter("q", TensorMut::full(0f32, &[1], &device).await?)?;
     let mut gradients = GradStore::new();
-    p.backward_into(
-        Some(&Tensor::from_slice_on(&[3f32, 4.], &[2], &device).await?),
-        &mut gradients,
-    )
-    .await?;
-    q.backward_into(
-        Some(&Tensor::from_slice_on(&[12f32], &[1], &device).await?),
-        &mut gradients,
-    )
-    .await?;
+    gradients
+        .accumulate(&p, Some(&Tensor::from_slice_on(&[3f32, 4.], &[2], &device).await?))
+        .await?;
+    gradients
+        .accumulate(&q, Some(&Tensor::from_slice_on(&[12f32], &[1], &device).await?))
+        .await?;
     let parameters = store.parameters();
     for bound in [
         f64::from_bits(13f64.to_bits() - 1),
@@ -125,7 +125,7 @@ async fn missing_and_zero_gradients_keep_distinct_optimizer_effects() -> Result<
     assert_eq!(optimizer.step_with(async |parameter| clipped.get(parameter)).await?, 0);
     assert_eq!(optimizer.step_count()?, 0);
     assert_eq!(p.as_slice::<f32>()?, [2.0]);
-    let gradients = p.mul_scalar(0f32).await?.backward().await?;
+    let gradients = backward(&p.mul_scalar(0f32).await?, None, BackwardMode::Detached).await?;
     let clipped = clip_grad_norm(&parameters, &gradients, 1.0).await?;
     assert_eq!(clipped.norm(), 0.0);
     let prepared = clipped.get(&store.named_parameter("p")?)?.unwrap();
@@ -143,12 +143,12 @@ async fn invalid_bounds_and_nonfinite_gradients_leave_parameters_and_state_intac
     let p = store.insert_parameter("p", TensorMut::from_slice(&[2f32], &[1])?)?;
     let parameters = store.parameters();
     let optimizer = sgd(parameters.clone(), 0.5).await?;
-    let gradients = p.backward().await?;
+    let gradients = backward(&p, None, BackwardMode::Detached).await?;
     for bound in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert!(clip_grad_norm(&parameters, &gradients, bound).await.is_err());
     }
     for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let gradients = p.backward_with(&Tensor::from_slice(&[value], &[1])?).await?;
+        let gradients = backward(&p, Some(&Tensor::from_slice(&[value], &[1])?), BackwardMode::Detached).await?;
         assert!(clip_grad_norm(&parameters, &gradients, 1.0).await.is_err());
     }
     assert_eq!(p.as_slice::<f32>()?, [2.0]);
@@ -171,7 +171,7 @@ async fn f64_norm_avoids_squaring_overflow_and_underflow() -> Result<()> {
         (1e-300, 1e-301),
     ] {
         let seed = Tensor::from_slice_on(&[value], &[1], &device).await?;
-        let gradients = p.backward_with(&seed).await?;
+        let gradients = backward(&p, Some(&seed), BackwardMode::Detached).await?;
         let clipped = clip_grad_norm(&store.parameters(), &gradients, bound).await?;
         assert_eq!(clipped.norm(), value);
         let result = clipped.get(&store.named_parameter("p")?)?.unwrap();
@@ -198,7 +198,7 @@ async fn f64_norm_avoids_squaring_overflow_and_underflow() -> Result<()> {
         [1.0, f64::NEG_INFINITY],
     ] {
         let seed = Tensor::from_slice_on(&values, &[2], &device).await?;
-        let gradients = p.backward_with(&seed).await?;
+        let gradients = backward(&p, Some(&seed), BackwardMode::Detached).await?;
         assert!(clip_grad_norm(&store.parameters(), &gradients, 1.0).await.is_err());
     }
     Ok(())
@@ -230,7 +230,7 @@ async fn global_f32_clipping_and_optimizer_update_run_on_selected_device() -> Re
         .add(&q.mul_scalar(12f32).await?.sum(.., false).await?)
         .await?;
     let mut gradients = GradStore::new();
-    loss.backward_into(None, &mut gradients).await?;
+    gradients.accumulate(&loss, None).await?;
     let clipped = clip_grad_norm(&parameters, &gradients, 6.5).await?;
     assert_eq!(clipped.norm(), 13.0);
     let prepared = clipped.get(&store.named_parameter("p")?)?.unwrap();
@@ -272,7 +272,7 @@ async fn global_f32_clipping_and_optimizer_update_run_on_selected_device() -> Re
     ] {
         gradients.reset();
         let seed = Tensor::from_slice_on(&values, &[2], &device).await?;
-        p.backward_into(Some(&seed), &mut gradients).await?;
+        gradients.accumulate(&p, Some(&seed)).await?;
         assert!(gradients.get(&q)?.is_none());
         assert!(clip_grad_norm(&parameters, &gradients, 6.5).await.is_err());
     }
@@ -296,7 +296,7 @@ async fn bf16_declared_gradients_keep_their_dtype_and_source_values() -> Result<
         .await?
         .to_dtype(DType::BF16)
         .await?;
-    let gradients = p.backward_with(&seed).await?;
+    let gradients = backward(&p, Some(&seed), BackwardMode::Detached).await?;
     let clipped = clip_grad_norm(&store.parameters(), &gradients, 2.5).await?;
     assert_eq!(clipped.norm(), 5.0);
     let result = clipped.get(&store.named_parameter("p")?)?.unwrap();
@@ -329,7 +329,7 @@ async fn bf16_declared_gradients_keep_their_dtype_and_source_values() -> Result<
 async fn empty_parameter_and_gradient_extents_have_zero_norm() -> Result<()> {
     let store = VarStore::for_training()?;
     let p = store.insert_parameter("empty", TensorMut::from_slice(&[] as &[f32], &[0])?)?;
-    let gradients = p.backward().await?;
+    let gradients = backward(&p, None, BackwardMode::Detached).await?;
     let clipped = clip_grad_norm(&store.parameters(), &gradients, 1.0).await?;
     assert_eq!(clipped.norm(), 0.0);
     assert_eq!(clipped.get(&store.named_parameter("empty")?)?.unwrap().numel(), 0);

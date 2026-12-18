@@ -14,6 +14,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::shape;
 use clumsy_transformer::qwen::qwen3_tts::codec::{
     Codes,
@@ -236,7 +240,7 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
         ensure!(params.len() == 2, "only the selected A/B factors should train");
         let wave = model.decode(&codes).await?;
         ensure!(wave.to_le_bytes().await? == base, "zero-B decoder differs from base");
-        let grads = wave.sqr().await?.mean(.., false).await?.backward().await?;
+        let grads = backward(&wave.sqr().await?.mean(.., false).await?, None, BackwardMode::Detached).await?;
         let mut optimizer = AdamW::new(
             params.clone(),
             AdamWConfig {
@@ -286,7 +290,7 @@ async fn fixed_codes_waveform_backward() -> Result<()> {
     let loss = wave.sub(&target).await?.sqr().await?.mean(.., false).await?;
     let mse = values(&loss).await?[0];
     ensure!(mse.is_finite() && mse > 0.);
-    let grads = loss.backward().await?;
+    let grads = backward(&loss, None, BackwardMode::Detached).await?;
     let params = model.parameters()?;
     // The seeded donor decoder executes 211 parameters; the two RVQ input
     // projections encode audio and are never used by fixed-code decode.

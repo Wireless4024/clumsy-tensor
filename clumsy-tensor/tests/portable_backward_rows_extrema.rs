@@ -18,6 +18,10 @@ use clumsy_kernels::{
         plan,
     },
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
@@ -214,7 +218,7 @@ async fn public(device: &Device) -> Result<()> {
                     x.min(1usize, true).await?
                 };
                 let expected = old(&x, &y, &seed).await?;
-                let gs = y.backward_with(&seed).await?;
+                let gs = backward(&y, Some(&seed), BackwardMode::Detached).await?;
                 let actual = gs.get(&x)?.unwrap();
                 assert!(!actual.requires_grad());
                 assert!(actual.layout().is_contiguous());
@@ -238,7 +242,14 @@ async fn public(device: &Device) -> Result<()> {
                 };
                 let seed = creation::ones_like(&y).await?;
                 let expected = old(&x, &y, &seed).await?;
-                same(y.backward_with(&seed).await?.get(&x)?.unwrap(), &expected).await?;
+                same(
+                    backward(&y, Some(&seed), BackwardMode::Detached)
+                        .await?
+                        .get(&x)?
+                        .unwrap(),
+                    &expected,
+                )
+                .await?;
             }
         }
     }
@@ -296,7 +307,14 @@ async fn exceptional(device: &Device) -> Result<()> {
             x.min(1usize, true).await?
         };
         let expected = old(&x, &y, &seed).await?;
-        same(y.backward_with(&seed).await?.get(&x)?.unwrap(), &expected).await?;
+        same(
+            backward(&y, Some(&seed), BackwardMode::Detached)
+                .await?
+                .get(&x)?
+                .unwrap(),
+            &expected,
+        )
+        .await?;
     }
     Ok(())
 }

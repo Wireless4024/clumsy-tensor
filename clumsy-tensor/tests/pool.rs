@@ -1,5 +1,9 @@
 //! Owned byte reuse, not tensor-value caching. Public initialization uses the
 //! unsafe output-buffer boundary only after every typed element has been written.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Device,
     Result,
@@ -245,7 +249,7 @@ async fn saved_graph_values_prevent_recycling_until_the_graph_releases_them() ->
     let y = x.apply(clumsy_compute::ops::UPowi(3)).await?;
     drop(x);
     assert_eq!(pool.stats().cached_blocks, 0);
-    let gradients = y.backward().await?;
+    let gradients = backward(&y, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.len().unwrap(), 1);
     drop(y);
     assert_eq!(pool.stats().cached_blocks, 1);

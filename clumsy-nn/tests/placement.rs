@@ -1,4 +1,8 @@
 //! Exact small fixtures for construction, resolution and group lifetime, not cache benchmarks.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 #[path = "common/rounded_weight.rs"]
 mod rounded_weight;
 use clumsy_nn::*;
@@ -418,7 +422,14 @@ async fn parent_preparation_is_shared_and_experts_stay_independent() -> Result<(
     {
         let x = input()?.with_grad()?;
         let y = first.forward_single_t(&x, true).await?;
-        assert_eq!(y.backward().await?.get(&x)?.unwrap().as_slice::<f32>()?, [22., 32.]);
+        assert_eq!(
+            backward(&y, None, BackwardMode::Detached)
+                .await?
+                .get(&x)?
+                .unwrap()
+                .as_slice::<f32>()?,
+            [22., 32.]
+        );
         assert_eq!(placement.stats()?.active_leases, 0);
         assert_eq!(placement.stats()?.source.payload_bytes, 96);
     }

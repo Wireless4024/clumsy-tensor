@@ -160,7 +160,11 @@ rather than inventing a hardware identity. Budgets that include providers key on
 `device.memory_domain()`; `Arena::on(&device)?` records a Dynamic owner as
 `Arena::Provider` with its owner ID and memory domain.
 
-Use `with_grad()` before the forward expression.
+Use `with_grad()` before the forward expression. Import `backward` and
+`BackwardMode` from `clumsy_tensor::autograd`. Use
+`backward(&loss, None, BackwardMode::Detached).await?` for a fresh store or
+`gradients.accumulate(&loss, None).await?` to add to a `GradStore`.
+Reset once per [accumulation window](../../../docs/src/tensors/autograd.md#accumulation-windows-and-failure).
 `TensorMut` supplies writable operations, not differentiable optimizer steps.
 Its clones and `to_tensor()` still share values. Finish derivative reuse before
 mutating saved storage; there is no implicit copy-on-write or saved-value

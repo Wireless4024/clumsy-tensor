@@ -1,4 +1,8 @@
 //! Shape conveniences, allocating constructors and operator syntax on CPU.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     creation,
     shape,
@@ -278,11 +282,11 @@ async fn gradients_flow_through_shape_conveniences_and_operators() -> Result<()>
     assert_eq!(stacked.shape(), [2, 1, 2, 2]);
     let scaled = (&stacked * 3.0f64).await?;
     let loss = scaled.flatten(0, -1)?.sum(.., false).await?;
-    let grads = loss.backward().await?;
+    let grads = backward(&loss, None, BackwardMode::Detached).await?;
     let gradient = grads.get(&w)?.expect("tracked leaf receives a gradient");
     assert_eq!(gradient.contiguous().await?.as_slice::<f64>()?, &[6.0; 4]);
     let halves = shape::chunk(&(&w.to_tensor() * 0.5f64).await?, 2, 0)?;
-    let partial = halves[1].sum(.., false).await?.backward().await?;
+    let partial = backward(&halves[1].sum(.., false).await?, None, BackwardMode::Detached).await?;
     let gradient = partial.get(&w)?.expect("tracked leaf receives a gradient");
     assert_eq!(gradient.contiguous().await?.as_slice::<f64>()?, &[0.0, 0.0, 0.5, 0.5]);
     Ok(())

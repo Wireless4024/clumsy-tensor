@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -86,7 +90,7 @@ async fn norm_contract(device: Device) -> Result<()> {
             _ => rms_norm(&leaf, &weight, 0.03).await?,
         };
         close(&host(&output).await?, &reference(&x, &w, &b, kind), 1e-12);
-        let grads = output.backward_with(&seed).await?;
+        let grads = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         close(
             &host(grads.get(&leaf).unwrap().unwrap()).await?,
             &finite_difference(&x, |x| dot(reference(x, &w, &b, kind))),
@@ -106,7 +110,7 @@ async fn norm_contract(device: Device) -> Result<()> {
                 2e-7,
             );
         }
-        let graph = output.backward_graph_with(&seed).await?;
+        let graph = backward(&output, Some(&seed), BackwardMode::Recorded).await?;
         close(
             &host(graph.get(&leaf)?.unwrap()).await?,
             &host(grads.get(&leaf)?.unwrap()).await?,
@@ -128,17 +132,17 @@ async fn norm_contract(device: Device) -> Result<()> {
         }
         // Persistent destinations overwrite after reset, and otherwise accumulate.
         let mut reused = GradStore::new();
-        output.backward_into(Some(&seed), &mut reused).await?;
+        reused.accumulate(&output, Some(&seed)).await?;
         let allocation = reused.get(&leaf).unwrap().unwrap().clone();
         let once = host(&allocation).await?;
-        output.backward_into(Some(&seed), &mut reused).await?;
+        reused.accumulate(&output, Some(&seed)).await?;
         close(
             &host(reused.get(&leaf).unwrap().unwrap()).await?,
             &once.iter().map(|v| v * 2.).collect::<Vec<_>>(),
             1e-12,
         );
         reused.reset();
-        output.backward_into(Some(&seed), &mut reused).await?;
+        reused.accumulate(&output, Some(&seed)).await?;
         assert!(allocation.shares_storage(reused.get(&leaf).unwrap().unwrap()));
         close(&host(reused.get(&leaf).unwrap().unwrap()).await?, &once, 1e-12);
     }
@@ -150,7 +154,7 @@ async fn norm_contract(device: Device) -> Result<()> {
         .await?
         .with_grad()?;
     let y = layer_norm(&shared, &shared, &shared, 0.03).await?;
-    let gs = y.backward().await?;
+    let gs = backward(&y, None, BackwardMode::Detached).await?;
     let v = host(&shared).await?;
     close(
         &host(gs.get(&shared).unwrap().unwrap()).await?,
@@ -158,12 +162,15 @@ async fn norm_contract(device: Device) -> Result<()> {
         2e-7,
     );
     // A broadcast input must reduce its adjoint to the original tracked leaf.
-    let broadcast = rms_norm(&shared.broadcast_as(&[2, 3])?, &weight, 0.03)
-        .await?
-        .sum(.., false)
-        .await?
-        .backward()
-        .await?;
+    let broadcast = backward(
+        &rms_norm(&shared.broadcast_as(&[2, 3])?, &weight, 0.03)
+            .await?
+            .sum(.., false)
+            .await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     close(
         &host(broadcast.get(&shared).unwrap().unwrap()).await?,
         &finite_difference(&v, |v| reference(v, &w, &b, 2).iter().sum::<f64>() * 2.),
@@ -183,7 +190,7 @@ async fn norm_contract(device: Device) -> Result<()> {
             layer_norm(&x, &w, &b, 0.03).await?,
             rms_norm(&x, &w, 0.03).await?,
         ] {
-            let grads = y.backward().await?;
+            let grads = backward(&y, None, BackwardMode::Detached).await?;
             assert_eq!(grads.get(&x).unwrap().unwrap().numel(), 0);
             if let Some(g) = grads.get(&w).unwrap() {
                 assert_eq!(host(g).await?, vec![0.; cols]);
@@ -245,17 +252,17 @@ async fn loss_contract(device: Device) -> Result<()> {
     for target in &ids {
         let output = cross_entropy(&x, target, -1, Reduction::None).await?;
         close(&host(&output).await?, &wanted, 1e-12);
-        let grads = output.backward_with(&seed).await?;
+        let grads = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         close(&host(grads.get(&x).unwrap().unwrap()).await?, &gradient, 2e-7);
         let mean = cross_entropy(&x, target, -1, Reduction::Mean).await?;
         close(&host(&mean).await?, &[wanted.iter().sum::<f64>() / 2.], 1e-12);
-        let grad = mean.backward().await?;
+        let grad = backward(&mean, None, BackwardMode::Detached).await?;
         close(
             &host(grad.get(&x).unwrap().unwrap()).await?,
             &finite_difference(&data, |v| losses(v, &[2, 0], 3).iter().sum::<f64>() / 2.),
             2e-7,
         );
-        let graph = output.backward_graph_with(&seed).await?;
+        let graph = backward(&output, Some(&seed), BackwardMode::Recorded).await?;
         close(
             &host(graph.get(&x)?.unwrap()).await?,
             &host(grads.get(&x)?.unwrap()).await?,
@@ -288,15 +295,22 @@ async fn loss_contract(device: Device) -> Result<()> {
         let mean = cross_entropy(&x, &labels, -1, Reduction::Mean).await?;
         close(&host(&mean).await?, &[wanted[0]], 1e-12);
         let expected = finite_difference(&data, |v| losses(v, &[2, 0], 3)[0]);
-        let first = mean.backward_graph().await?.get(&x)?.unwrap().clone();
+        let first = backward(&mean, None, BackwardMode::Recorded)
+            .await?
+            .get(&x)?
+            .unwrap()
+            .clone();
         close(&host(&first).await?, &expected, 2e-7);
-        let second = first
-            .mul(&Tensor::from_slice_on(&[1f64, 0., 0., 1., 0., 0.], &[2, 3], &device).await?)
-            .await?
-            .sum(.., false)
-            .await?
-            .backward()
-            .await?;
+        let second = backward(
+            &first
+                .mul(&Tensor::from_slice_on(&[1f64, 0., 0., 1., 0., 0.], &[2, 3], &device).await?)
+                .await?
+                .sum(.., false)
+                .await?,
+            None,
+            BackwardMode::Detached,
+        )
+        .await?;
         assert_eq!(&host(second.get(&x)?.unwrap()).await?[3..], &[0., 0., 0.]);
     }
     // The maximum is ignored even if it would fit in the class axis. Neither
@@ -312,14 +326,22 @@ async fn loss_contract(device: Device) -> Result<()> {
     );
     let sum = cross_entropy(&many, &ignored, -1, Reduction::Sum).await?;
     assert_eq!(host(&sum).await?, [0.]);
-    assert_eq!(host(sum.backward().await?.get(&many)?.unwrap()).await?, [0.; 256]);
+    assert_eq!(
+        host(backward(&sum, None, BackwardMode::Detached).await?.get(&many)?.unwrap()).await?,
+        [0.; 256]
+    );
     let mean = cross_entropy(&many, &ignored, -1, Reduction::Mean).await?;
     assert!(host(&mean).await?[0].is_nan());
     assert!(
-        host(mean.backward().await?.get(&many)?.unwrap())
-            .await?
-            .iter()
-            .all(|&value| value == 0.)
+        host(
+            backward(&mean, None, BackwardMode::Detached)
+                .await?
+                .get(&many)?
+                .unwrap()
+        )
+        .await?
+        .iter()
+        .all(|&value| value == 0.)
     );
     let huge = Tensor::from_slice_on(&[1e30f64; 3], &[1, 3], &device).await?;
     close(
@@ -340,10 +362,25 @@ async fn loss_contract(device: Device) -> Result<()> {
     let labels = Tensor::from_slice_on::<u32>(&[], &[0], &device).await?;
     let sum = cross_entropy(&empty, &labels, -1, Reduction::Sum).await?;
     assert_eq!(host(&sum).await?, [0.]);
-    assert_eq!(sum.backward().await?.get(&empty)?.unwrap().numel(), 0);
+    assert_eq!(
+        backward(&sum, None, BackwardMode::Detached)
+            .await?
+            .get(&empty)?
+            .unwrap()
+            .numel(),
+        0
+    );
     let mean = cross_entropy(&empty, &labels, -1, Reduction::Mean).await?;
     assert!(host(&mean).await?[0].is_nan());
-    assert_eq!(mean.backward().await?.get(&empty).unwrap().unwrap().numel(), 0);
+    assert_eq!(
+        backward(&mean, None, BackwardMode::Detached)
+            .await?
+            .get(&empty)
+            .unwrap()
+            .unwrap()
+            .numel(),
+        0
+    );
     let no_classes = Tensor::from_slice_on::<f64>(&[], &[1, 0], &device).await?;
     assert!(
         cross_entropy(
@@ -419,7 +456,7 @@ async fn dropout_contract(device: Device) -> Result<()> {
     );
     assert_eq!(rng.position(), 1);
     let seed = Tensor::from_slice_on(&vec![0.25f64; 259], &[7, 37], &device).await?;
-    let grads = y.backward_with(&seed).await?;
+    let grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     close(
         &host(grads.get(&x).unwrap().unwrap()).await?,
         &keep
@@ -428,7 +465,7 @@ async fn dropout_contract(device: Device) -> Result<()> {
             .collect::<Vec<_>>(),
         1e-14,
     );
-    let graph = y.backward_graph_with(&seed).await?;
+    let graph = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
     assert_eq!(
         graph.get(&x)?.unwrap().to_le_bytes().await?,
         grads.get(&x)?.unwrap().to_le_bytes().await?
@@ -462,7 +499,14 @@ async fn dropout_contract(device: Device) -> Result<()> {
     assert_eq!(zero.detach().to_le_bytes().await?, vec![0; 24]);
     assert_eq!(all.apply(&special).await?.detach().to_le_bytes().await?, vec![0; 24]);
     assert_eq!(
-        host(zero.backward().await?.get(&special).unwrap().unwrap()).await?,
+        host(
+            backward(&zero, None, BackwardMode::Detached)
+                .await?
+                .get(&special)
+                .unwrap()
+                .unwrap()
+        )
+        .await?,
         vec![0.; 3]
     );
     assert_eq!(rng.position(), 2);
@@ -556,19 +600,29 @@ async fn empty_training_outputs_need_no_kernel_images() -> Result<()> {
             rms_norm(&x, &p, 0.03).await?,
             rng.dropout(&x, 0.3).await?.0,
         ] {
-            assert_eq!(y.backward().await?.get(&x).unwrap().unwrap().numel(), 0);
+            assert_eq!(
+                backward(&y, None, BackwardMode::Detached)
+                    .await?
+                    .get(&x)
+                    .unwrap()
+                    .unwrap()
+                    .numel(),
+                0
+            );
         }
         let x = Tensor::from_slice_on::<f32>(&[], &[0, 3], &device).await?.with_grad()?;
         let labels = Tensor::from_slice_on::<u32>(&[], &[0], &device).await?;
         assert_eq!(
-            cross_entropy(&x, &labels, -1, Reduction::None)
-                .await?
-                .backward()
-                .await?
-                .get(&x)
-                .unwrap()
-                .unwrap()
-                .numel(),
+            backward(
+                &cross_entropy(&x, &labels, -1, Reduction::None).await?,
+                None,
+                BackwardMode::Detached
+            )
+            .await?
+            .get(&x)
+            .unwrap()
+            .unwrap()
+            .numel(),
             0
         );
         assert_eq!(rng.position(), 0);
@@ -613,7 +667,7 @@ async fn f32_composition(device: Device, trace: bool) -> Result<Vec<Vec<f32>>> {
         .await?
         .softmax(-1)
         .await?;
-    let norm_grads = normalized.backward_with(&seed).await?;
+    let norm_grads = backward(&normalized, Some(&seed), BackwardMode::Detached).await?;
     if trace {
         clumsy_training_phase(2);
     }
@@ -623,7 +677,7 @@ async fn f32_composition(device: Device, trace: bool) -> Result<Vec<Vec<f32>>> {
         clumsy_training_phase(3);
     }
     let loss = cross_entropy(&logits, &labels, -1, Reduction::Mean).await?;
-    let grads = loss.backward().await?;
+    let grads = backward(&loss, None, BackwardMode::Detached).await?;
     if trace {
         clumsy_training_phase(4);
     }
@@ -662,11 +716,16 @@ async fn cpu_composed_f32_training_and_optional_gradients() -> Result<()> {
     let x = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[2, 3])?;
     let weight = Tensor::from_slice(&[1f32; 3], &[3])?;
     let bias = Tensor::from_slice(&[0f32; 3], &[3])?.with_grad()?;
-    let grad = layer_norm(&x, &weight, &bias, 0.03).await?.backward().await?;
+    let grad = backward(
+        &layer_norm(&x, &weight, &bias, 0.03).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(grad.len().unwrap(), 1);
     assert_eq!(grad.get(&bias).unwrap().unwrap().as_slice::<f32>()?, [2.; 3]);
     let gamma = weight.with_grad()?;
-    let grad = rms_norm(&x, &gamma, 0.03).await?.backward().await?;
+    let grad = backward(&rms_norm(&x, &gamma, 0.03).await?, None, BackwardMode::Detached).await?;
     assert_eq!(grad.len().unwrap(), 1);
     assert!(grad.get(&gamma).unwrap().is_some());
     let nan = Tensor::from_slice(&[f32::NEG_INFINITY; 3], &[1, 3])?;

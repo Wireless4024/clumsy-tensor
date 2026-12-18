@@ -12,6 +12,10 @@ use clumsy_data_loader::{
         TrainingRecord,
     },
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::{
     U24,
     chat::{
@@ -401,7 +405,7 @@ async fn prepared_labels_drive_real_smollm_gradients_and_parameter_updates() -> 
     let before = store.get("model.embed_tokens.weight")?.to_le_bytes().await?;
     let loss = model.sft_loss(&sample.input_ids, &sample.labels).await?;
     assert!(loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0].is_finite());
-    let gradients = loss.backward().await?;
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
     drop(loss);
     let mut nonzero = false;
     for parameter in &parameters {

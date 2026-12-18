@@ -1,4 +1,8 @@
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad,
     grad_graph,
@@ -827,13 +831,18 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         .with_grad()?;
     let widened = narrow.to_dtype(DType::F32).await?;
     close(
-        &values(widened.backward().await?.get(&narrow)?.unwrap()).await?,
+        &values(
+            backward(&widened, None, BackwardMode::Detached)
+                .await?
+                .get(&narrow)?
+                .unwrap(),
+        )
+        .await?,
         &[1.],
         0.,
     );
     assert!(matches!(
-        widened
-            .backward_graph()
+        backward(&widened, None, BackwardMode::Recorded)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
@@ -846,11 +855,17 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         let y = mixed.to_dtype(DType::F64).await?;
         let seed = make(DType::F64, &[1e-50], &[1], device).await?;
         close(
-            &values(y.backward_with(&seed).await?.get(&mixed)?.unwrap()).await?,
+            &values(
+                backward(&y, Some(&seed), BackwardMode::Detached)
+                    .await?
+                    .get(&mixed)?
+                    .unwrap(),
+            )
+            .await?,
             &[1e-50],
             0.,
         );
-        assert!(y.backward_graph_with(&seed).await.is_err());
+        assert!(backward(&y, Some(&seed), BackwardMode::Recorded).await.is_err());
         assert!(
             jvp(&[&y], &[&mixed], &[&creation::ones_like(&mixed).await?], REJECT)
                 .await
@@ -863,9 +878,9 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                 let x = make(from, data, &shape, device).await?.with_grad()?;
                 let y = x.to_dtype(to).await?;
                 let seed = make(to, data, &shape, device).await?.with_grad_dtype(from)?;
-                y.backward_with(&seed).await?;
+                backward(&y, Some(&seed), BackwardMode::Detached).await?;
                 assert!(matches!(
-                    y.backward_graph_with(&seed)
+                    backward(&y, Some(&seed), BackwardMode::Recorded)
                         .await
                         .unwrap_err()
                         .downcast_ref::<TensorError>(),

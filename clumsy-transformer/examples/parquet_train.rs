@@ -19,6 +19,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_transformer::{
     AutoTransformerModel,
     ModelLoadOptions,
@@ -139,7 +143,7 @@ async fn main() -> Result<()> {
         let loss = sample.loss(&model, limits).await?;
         let value = loss.as_slice::<f32>()?[0];
         ensure!(value.is_finite(), "nonfinite loss");
-        let updated = opt.step(&loss.backward().await?).await?;
+        let updated = opt.step(&backward(&loss, None, BackwardMode::Detached).await?).await?;
         ensure!(updated > 0, "no parameter updates");
         println!(
             "{kind} step {step}: targets={}, loss={value:.6}, parameters stepped={updated}",

@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Device,
     DynLayout,
@@ -289,7 +293,7 @@ mod gradients {
         let b = Tensor::from_slice(&[7f64, 8., 9., 10., 11., 12.], &[3, 2])?.with_grad()?;
         let seed = Tensor::from_slice(&[1f64, 3., 2., 4.], &[2, 2])?.permute(&[1, 0])?;
         let y = a.matmul(&b, None).await?;
-        let grads = y.backward_with(&seed).await?;
+        let grads = backward(&y, Some(&seed), BackwardMode::Detached).await?;
         assert_eq!(
             grads.get(&a).unwrap().unwrap().as_slice::<f64>()?,
             [23., 29., 35., 53., 67., 81.]
@@ -298,22 +302,22 @@ mod gradients {
             grads.get(&b).unwrap().unwrap().as_slice::<f64>()?,
             [13., 18., 17., 24., 21., 30.]
         );
-        let only_input = a.matmul(&b.detach(), None).await?.backward_with(&seed).await?;
+        let only_input = backward(&a.matmul(&b.detach(), None).await?, Some(&seed), BackwardMode::Detached).await?;
         assert_eq!(only_input.len().unwrap(), 1);
         assert_eq!(
             only_input.get(&a).unwrap().unwrap().as_slice::<f64>()?,
             [23., 29., 35., 53., 67., 81.]
         );
         let mut persistent = GradStore::new();
-        y.backward_into(Some(&seed), &mut persistent).await?;
+        persistent.accumulate(&y, Some(&seed)).await?;
         let backing = persistent.get(&a).unwrap().unwrap().clone();
-        y.backward_into(Some(&seed), &mut persistent).await?;
+        persistent.accumulate(&y, Some(&seed)).await?;
         assert_eq!(
             persistent.get(&a).unwrap().unwrap().as_slice::<f64>()?,
             [46., 58., 70., 106., 134., 162.]
         );
         persistent.reset();
-        y.backward_into(Some(&seed), &mut persistent).await?;
+        persistent.accumulate(&y, Some(&seed)).await?;
         assert!(persistent.get(&a).unwrap().unwrap().shares_storage(&backing));
         assert_eq!(
             persistent.get(&a).unwrap().unwrap().as_slice::<f64>()?,
@@ -326,7 +330,7 @@ mod gradients {
     async fn batch_adjoint_reduces_each_operands_expanded_axes() -> Result<()> {
         let a = Tensor::from_slice(&[1f32; 12], &[2, 1, 2, 3])?.with_grad()?;
         let b = Tensor::from_slice(&[1f32; 24], &[1, 4, 3, 2])?.with_grad()?;
-        let grads = a.matmul(&b, None).await?.backward().await?;
+        let grads = backward(&a.matmul(&b, None).await?, None, BackwardMode::Detached).await?;
         assert!(grads.get(&a).unwrap().unwrap().layout().dims().eq([2, 1, 2, 3]));
         assert!(grads.get(&b).unwrap().unwrap().layout().dims().eq([1, 4, 3, 2]));
         assert_eq!(grads.get(&a).unwrap().unwrap().as_slice::<f32>()?, [8.; 12]);
@@ -337,11 +341,16 @@ mod gradients {
     #[clumsy_compute_macros::test]
     async fn repeated_operand_keeps_both_adjoints_and_higher_order_history() -> Result<()> {
         let x = Tensor::from_slice(&[1f32, 2., 3., 4.], &[2, 2])?.with_grad()?;
-        let first = x.matmul(&x, None).await?.backward_graph().await?;
+        let first = backward(&x.matmul(&x, None).await?, None, BackwardMode::Recorded).await?;
         let dx = first.get(&x).unwrap().unwrap();
         assert_eq!(dx.as_slice::<f32>()?, [7., 11., 9., 13.]);
         assert_eq!(
-            dx.backward().await?.get(&x).unwrap().unwrap().as_slice::<f32>()?,
+            backward(dx, None, BackwardMode::Detached)
+                .await?
+                .get(&x)
+                .unwrap()
+                .unwrap()
+                .as_slice::<f32>()?,
             [4.; 4]
         );
         Ok(())
@@ -357,7 +366,7 @@ mod gradients {
         ] {
             let lhs = Tensor::from_vec(vec![1f32; a.iter().product()], a)?.with_grad()?;
             let rhs = Tensor::from_vec(vec![1f32; b.iter().product()], b)?.with_grad()?;
-            let grads = lhs.matmul(&rhs, None).await?.backward().await?;
+            let grads = backward(&lhs.matmul(&rhs, None).await?, None, BackwardMode::Detached).await?;
             for input in [&lhs, &rhs] {
                 let grad = grads.get(input).unwrap().unwrap();
                 assert!(grad.layout().dims().eq(input.layout().dims()));

@@ -1,4 +1,8 @@
 use clumsy_compute::encoding::ScaledF8E4M3FN;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -572,7 +576,7 @@ async fn training_dim(device: &Device, dim: usize) -> Result<()> {
     assert_eq!(host(&direct).await?, host(&saved).await?);
     let seed = (0..3 * 2 * dim).map(|i| ((i % 9) as f32 - 4.) / 8.).collect::<Vec<_>>();
     let seed = Tensor::from_slice_on(&seed, &[3, 2, dim], device).await?;
-    let expected = direct.backward_with(&seed).await?;
+    let expected = backward(&direct, Some(&seed), BackwardMode::Detached).await?;
     cache.copy_page(0, 1).await?;
     let tail = cache
         .prepare(&[KvSequence {
@@ -593,7 +597,7 @@ async fn training_dim(device: &Device, dim: usize) -> Result<()> {
         .with_grad_dtype(DType::F32)?;
     let grown = cache.attention(0, &tail, &zero_query, 0.25, None).await?;
     let ones = Tensor::from_slice_on(&vec![1f32; dim], &[1, 1, dim], device).await?;
-    let grown_expected = grown.backward_with(&ones).await?;
+    let grown_expected = backward(&grown, Some(&ones), BackwardMode::Detached).await?;
     for input in [&value, &next_value] {
         let values = host(grown_expected.get(input)?.unwrap()).await?;
         let expected = 1. / (length + 1) as f32;
@@ -627,7 +631,7 @@ async fn training_dim(device: &Device, dim: usize) -> Result<()> {
             blocks: &[1],
         }])
         .await?;
-    let actual = saved.backward_with(&seed).await?;
+    let actual = backward(&saved, Some(&seed), BackwardMode::Detached).await?;
     for input in [&query, &key, &value] {
         let a = host(actual.get(input)?.unwrap()).await?;
         let e = host(expected.get(input)?.unwrap()).await?;
@@ -636,7 +640,7 @@ async fn training_dim(device: &Device, dim: usize) -> Result<()> {
             "saved paged/direct gradient mismatch"
         );
     }
-    let grown_actual = grown.backward_with(&ones).await?;
+    let grown_actual = backward(&grown, Some(&ones), BackwardMode::Detached).await?;
     for input in [&zero_query, &key, &value, &next_key, &next_value] {
         let a = host(grown_actual.get(input)?.unwrap()).await?;
         let e = host(grown_expected.get(input)?.unwrap()).await?;

@@ -3,6 +3,10 @@ use clumsy_compute::ops::{
     BinaryOp,
     Operation,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::{
     self as api,
     pointwise::Binary,
@@ -53,21 +57,34 @@ async fn same_noncopy_scalar_authoring_works_without_a_tape() -> Result<()> {
 async fn binary_and_ternary_compute_rules_use_shared_graph_and_broadcast_adjoints() -> Result<()> {
     let x = Tensor::from_slice(&[1f64, 2., 3.], &[3])?.with_grad()?;
     let y = Tensor::from_slice(&[2f64], &[])?.with_grad()?;
-    let gradients = api::invoke(op(), &[x.clone(), y.clone()]).await?.backward().await?;
+    let gradients = backward(
+        &api::invoke(op(), &[x.clone(), y.clone()]).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f64>()?, [3.; 3]);
     assert_eq!(gradients.get(&y)?.unwrap().as_slice::<f64>()?, [6.]);
-    let gradients = api::invoke(op(), &[x.clone(), x.clone()]).await?.backward().await?;
+    let gradients = backward(
+        &api::invoke(op(), &[x.clone(), x.clone()]).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f64>()?, [3., 5., 7.]);
     let x = Tensor::from_slice(&[1f64, 2., 3., 4., 5., 6.], &[2, 3])?.with_grad()?;
     let b = Tensor::from_slice(&[2f64, 3., 4.], &[3])?.with_grad()?;
     let c = Tensor::from_slice(&[0.5f64], &[])?.with_grad()?;
     let seed = Tensor::from_slice(&[1f64, 2., 3., 4., 5., 6.], &[2, 3])?;
-    let gradients = api::invoke(
-        Ternary::<f64, _>::new(Fma::default()),
-        &[x.clone(), b.clone(), c.clone()],
+    let gradients = backward(
+        &api::invoke(
+            Ternary::<f64, _>::new(Fma::default()),
+            &[x.clone(), b.clone(), c.clone()],
+        )
+        .await?,
+        Some(&seed),
+        BackwardMode::Detached,
     )
-    .await?
-    .backward_with(&seed)
     .await?;
     assert_eq!(
         gradients.get(&x)?.unwrap().as_slice::<f64>()?,

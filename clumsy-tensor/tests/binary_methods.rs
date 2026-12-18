@@ -13,6 +13,10 @@ use clumsy_compute::{
         Sub,
     },
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     Device,
@@ -172,7 +176,7 @@ async fn same_shape_wrappers_keep_the_existing_gradient_graph() {
     let x = Tensor::from_slice(&[2f32, 3.], &[2]).unwrap().with_grad().unwrap();
     let y = x.mul_same_shape(&x).await.unwrap().add_same_shape(&x).await.unwrap();
     assert_eq!(
-        y.backward()
+        backward(&y, None, BackwardMode::Detached)
             .await
             .unwrap()
             .get(&x)

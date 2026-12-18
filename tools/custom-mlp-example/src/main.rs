@@ -1,3 +1,7 @@
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     Device,
     Result,
@@ -54,8 +58,8 @@ async fn run() -> Result<()> {
         // The caller does not evaluate the VJP manually. A scalar loss reaches it.
         let loss = output.mul(&seed).await?.sum(.., false).await?;
         let reference_loss = expected.mul(&seed).await?.sum(.., false).await?;
-        let gradients = loss.backward().await?;
-        let reference_gradients = reference_loss.backward().await?;
+        let gradients = backward(&loss, None, BackwardMode::Detached).await?;
+        let reference_gradients = backward(&reference_loss, None, BackwardMode::Detached).await?;
         assert_eq!(calls.backward.get(), 1);
         assert_eq!(calls.saved.get(), 1);
         for input in &inputs {

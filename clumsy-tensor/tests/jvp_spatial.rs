@@ -1,5 +1,9 @@
 //! Linear spatial maps retain their actual tangent/seed and close under adjoints.
 use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
+use clumsy_tensor::autograd::{
     ConstantOutputs,
     grad_graph,
     hvp,
@@ -707,15 +711,15 @@ async fn boundaries(device: &Device, dtypes: &[DType], bilinear: bool) -> Result
             )
             .await?
             .with_grad_dtype(DType::F64)?;
-            assert!(y.backward_with(&seed).await.is_ok());
-            assert!(y.backward_graph_with(&seed).await.is_err());
+            assert!(backward(&y, Some(&seed), BackwardMode::Detached).await.is_ok());
+            assert!(backward(&y, Some(&seed), BackwardMode::Recorded).await.is_err());
             let ordinary = creation::ones_like(&y).await?.with_grad()?;
             let adjoint = reverse(&y, &ordinary, &x).await?;
             let mixed = make(DType::F32, &data, &shape, device)
                 .await?
                 .with_grad_dtype(DType::F64)?;
-            assert!(adjoint.backward_with(&mixed).await.is_ok());
-            assert!(adjoint.backward_graph_with(&mixed).await.is_err());
+            assert!(backward(&adjoint, Some(&mixed), BackwardMode::Detached).await.is_ok());
+            assert!(backward(&adjoint, Some(&mixed), BackwardMode::Recorded).await.is_err());
             let y = spatial::upsample_nearest2d(&x, [3, 5]).await?;
             let seed = make(
                 DType::F32,
@@ -725,12 +729,12 @@ async fn boundaries(device: &Device, dtypes: &[DType], bilinear: bool) -> Result
             )
             .await?
             .with_grad_dtype(DType::F64)?;
-            assert!(y.backward_with(&seed).await.is_ok());
-            assert!(y.backward_graph_with(&seed).await.is_err());
+            assert!(backward(&y, Some(&seed), BackwardMode::Detached).await.is_ok());
+            assert!(backward(&y, Some(&seed), BackwardMode::Recorded).await.is_err());
             let ordinary = creation::ones_like(&y).await?.with_grad()?;
             let adjoint = reverse(&y, &ordinary, &x).await?;
-            assert!(adjoint.backward_with(&mixed).await.is_ok());
-            assert!(adjoint.backward_graph_with(&mixed).await.is_err());
+            assert!(backward(&adjoint, Some(&mixed), BackwardMode::Detached).await.is_ok());
+            assert!(backward(&adjoint, Some(&mixed), BackwardMode::Recorded).await.is_err());
         } else {
             assert!(x.detach().with_grad_dtype(DType::F64).is_err());
             assert!(spatial::upsample_bilinear2d(&x, [3, 5], false).await.is_err());

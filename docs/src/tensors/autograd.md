@@ -17,7 +17,7 @@ The readable alias sees the new weight at the same address; the independent
 copy still holds `0`.
 
 - Call `GradStore::reset()` once per [accumulation window](#accumulation-windows-and-failure).
-  Each `backward_into` adds to the current window.
+  Each `GradStore::accumulate` adds to the current window.
 - Finish all backward passes that need the old values **before** updating.
   [Live aliases](#caller-managed-update-ordering) are not snapshots. Never reuse
   an old graph after changing its saved values.
@@ -45,7 +45,7 @@ async fn run() -> Result<()> {
         {
             let difference = input.mul(weight.as_tensor()).await?.sub(&target).await?;
             let loss = difference.mul(&difference).await?.sum(.., false).await?;
-            loss.backward_into(None, &mut gradients).await?;
+            gradients.accumulate(&loss, None).await?;
         } // Release this forward graph before changing the parameter.
         let gradient = gradients.get(weight.as_tensor())?.expect("tracked weight");
         let updated = clumsy_tensor::no_grad(async { weight.sub(&gradient.mul(&rate).await?).await }).await?;
@@ -70,13 +70,16 @@ on CPU/CUDA/HIP as specified by their operation guides.
 Backward and functional derivative APIs are async; await their results. Metadata
 and local CPU accessors, including `GradStore::get`, remain synchronous.
 
+Import `backward` and `BackwardMode` from `clumsy_tensor::autograd`. Choose
+the seed independently of whether you need to differentiate the result:
+`None` supplies cotangent ones (differentiate the sum, not a full Jacobian);
+`Some(&seed)` supplies a VJP seed matching the declared shape, dtype and owner.
+
 | API | Meaning |
 |---|---|
-| `backward()` | First-order backward with cotangent ones. A nonscalar result differentiates its sum, not a full Jacobian. |
-| `backward_with(seed)` | First-order VJP with the declared cotangent shape/dtype/owner. |
-| `backward_graph()` | Graph-producing backward with cotangent ones, where the operation rules support it. |
-| `backward_graph_with(seed)` | Graph-producing VJP with an explicit cotangent seed. |
-| `backward_into(seed: Option<&Tensor>, &mut grads)` | Detached backward into persistent leaf slots; `None` means ones. Repeated calls accumulate until reset. |
+| `backward(&output, seed, BackwardMode::Detached)` | Fresh store of numerical leaf gradients. |
+| `backward(&output, seed, BackwardMode::Recorded)` | Fresh store of derivative expressions, retaining primal and seed dependencies where supported. |
+| `gradients.accumulate(&output, seed)` | Add detached gradients to an existing `GradStore`. |
 | `no_grad(future).await` | Suppress operation recording while polling the scoped future, with nested and unwind-safe restoration. |
 
 Recording policy is shared with forward capture and defaults to enabled outside
@@ -86,10 +89,10 @@ the surrounding context. It does not stop forward capture: captured operations
 retain their stop-gradient policy.
 
 The explicit backward mode is scoped and restores the previous recording mode.
-First-order methods evaluate formulas without recording and use independent dense
-TensorMut buffers. Graph-producing methods record derivative expressions even
-inside an ambient `no_grad`; they cannot reconstruct an unrecorded forward graph.
-They support further differentiation only for the implemented operation set.
+Detached passes evaluate formulas without recording and use independent dense
+`TensorMut` buffers. Recorded passes build derivative expressions even inside
+an ambient `no_grad`; they cannot reconstruct an unrecorded forward graph.
+Further differentiation requires support from every involved rule.
 In-place mutations are never an implicit differentiable optimizer step.
 
 `GradStore::get(&value)` returns `Result<Option<&Tensor>>`: a present gradient,
@@ -104,7 +107,7 @@ unary contribution tensor. Other operations and graph metadata can still allocat
 
 ## Accumulation windows and failure
 
-`backward_into` accumulates until `reset()` or `clear()`. A requested structural
+`GradStore::accumulate` adds contributions until `reset()` or `clear()`. A requested structural
 zero initializes an inactive leaf to a present zero; it leaves an already active
 gradient unchanged. Intermediate structural zeros can remain symbolic. A concrete
 Tensor containing numerical zeros is still processed numerically, including its

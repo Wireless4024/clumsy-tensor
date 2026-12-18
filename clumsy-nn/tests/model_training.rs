@@ -1,4 +1,8 @@
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use serde::{
     Deserialize,
     Serialize,
@@ -80,7 +84,7 @@ async fn registered_model_owns_trainable_parameters_and_reloads_recipe_and_value
     let input = Tensor::from_slice(&[2f32], &[])?;
     let prediction = model.forward_single_t(&input, true).await?.remove(0);
     assert_eq!(prediction.as_slice::<f32>()?, [6.]);
-    let gradients = prediction.backward().await?;
+    let gradients = backward(&prediction, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(gain.tensor())?.unwrap().as_slice::<f32>()?, [2.]);
 
     gain.mutable().fill(4f32).await?;

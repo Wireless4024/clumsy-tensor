@@ -66,13 +66,15 @@ impl ClippedGradients<'_> {
 ///
 /// ```
 /// use clumsy_nn::{optim::clip_grad_norm, *};
+/// use clumsy_tensor::autograd::{backward, BackwardMode};
 /// # clumsy_runtime::block_on(async {
 /// let model = VarStore::for_training()?;
 /// let weight = model.insert_parameter("weight", TensorMut::from_slice(&[2f32], &[1])?)?;
 /// let state = VarStore::new();
 /// let mut optimizer = Sgd::new(model.parameters(), SgdConfig::default(),
 ///     VarBuilder::from_store(state, DType::F32, Device::Cpu).pp("optimizer")).await?;
-/// let gradients = weight.mul_scalar(3f32).await?.sum(.., false).await?.backward().await?;
+/// let loss = weight.mul_scalar(3f32).await?.sum(.., false).await?;
+/// let gradients = backward(&loss, None, BackwardMode::Detached).await?;
 /// let clipped = clip_grad_norm(optimizer.parameters(), &gradients, 1.0).await?;
 /// assert_eq!(clipped.norm(), 3.0);
 /// optimizer.step_with(async |parameter| clipped.get(parameter)).await?;

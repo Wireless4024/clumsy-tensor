@@ -6,6 +6,10 @@ use clumsy_kernels::nn::rotary::{
     Rotary64BackwardArgs,
     clumsy_rotary64_head256_bf16_backward_f32,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     DType,
@@ -148,7 +152,7 @@ async fn check(device: Device, native: bool) -> Result<()> {
                 Tensor::from_slice_on(&seed, &[1, heads, 256], &device).await?
             };
             let reference = eager(&x, &c, &s).await?;
-            let mut expected = reference.backward_with(&g).await?;
+            let mut expected = backward(&reference, Some(&g), BackwardMode::Detached).await?;
             let rotated = rotary_split_half(&x, &c, &s, true).await?;
             assert!(rotated.requires_grad());
             assert!(!rotated.shares_storage(&x));
@@ -170,24 +174,24 @@ async fn check(device: Device, native: bool) -> Result<()> {
                 }
                 assert_eq!(a, b, "BF16 forward index {index}");
             }
-            let mut actual = rotated.backward_with(&g).await?;
+            let mut actual = backward(&rotated, Some(&g), BackwardMode::Detached).await?;
             let dx = actual.get(&x)?.unwrap();
             assert!(!dx.shares_storage(&g));
             same_gradient(dx, expected.get(&x)?.unwrap()).await?;
             if heads == 3 && pattern == 0 {
-                reference.backward_into(Some(&g), &mut expected).await?;
-                rotated.backward_into(Some(&g), &mut actual).await?;
+                expected.accumulate(&reference, Some(&g)).await?;
+                actual.accumulate(&rotated, Some(&g)).await?;
                 same_gradient(actual.get(&x)?.unwrap(), expected.get(&x)?.unwrap()).await?;
                 expected.reset();
                 actual.reset();
-                reference.backward_into(Some(&g), &mut expected).await?;
-                rotated.backward_into(Some(&g), &mut actual).await?;
+                expected.accumulate(&reference, Some(&g)).await?;
+                actual.accumulate(&rotated, Some(&g)).await?;
                 same_gradient(actual.get(&x)?.unwrap(), expected.get(&x)?.unwrap()).await?;
                 let untracked = clumsy_tensor::no_grad(rotary_split_half(&x, &c, &s, true)).await?;
                 assert!(!untracked.requires_grad());
             }
             if native && heads == 3 && pattern == 0 {
-                assert!(rotated.backward_graph_with(&g).await.is_err());
+                assert!(backward(&rotated, Some(&g), BackwardMode::Recorded).await.is_err());
                 use clumsy_tensor::autograd::{
                     ConstantOutputs,
                     jvp,
@@ -246,16 +250,18 @@ async fn check(device: Device, native: bool) -> Result<()> {
                 let cos = c.with_grad()?;
                 let sin = s.with_grad()?;
                 let output = rotary_split_half(&plain, &cos, &sin, true).await?;
-                let grad = output.backward_with(&g).await?;
-                let expected = eager(&plain, &cos, &sin).await?.backward_with(&g).await?;
+                let grad = backward(&output, Some(&g), BackwardMode::Detached).await?;
+                let expected = backward(&eager(&plain, &cos, &sin).await?, Some(&g), BackwardMode::Detached).await?;
                 for factor in [&cos, &sin] {
                     same_gradient(grad.get(factor)?.unwrap(), expected.get(factor)?.unwrap()).await?;
                 }
                 let strided = plain.reshape(&[1, 256, heads])?.permute(&[0, 2, 1])?.with_grad()?;
-                let grad = rotary_split_half(&strided, &c, &s, true)
-                    .await?
-                    .backward_with(&g)
-                    .await?;
+                let grad = backward(
+                    &rotary_split_half(&strided, &c, &s, true).await?,
+                    Some(&g),
+                    BackwardMode::Detached,
+                )
+                .await?;
                 same_gradient(grad.get(&strided)?.unwrap(), actual.get(&x)?.unwrap()).await?;
                 if native {
                     let cpu_factor = c.to_device(&Device::Cpu).await?;
@@ -295,7 +301,12 @@ async fn native_rotary_tracked_uses_eager_with_forward_only_image() -> Result<()
     );
     let x = x.with_grad()?;
     let seed = Tensor::from_slice_on(&[1f32; 256], &[1, 1, 256], &device).await?;
-    let gradients = rotary_split_half(&x, &c, &s, true).await?.backward_with(&seed).await?;
+    let gradients = backward(
+        &rotary_split_half(&x, &c, &s, true).await?,
+        Some(&seed),
+        BackwardMode::Detached,
+    )
+    .await?;
     let dx = gradients.get(&x)?.unwrap().to_device(&Device::Cpu).await?;
     assert!(dx.as_slice::<f32>()?.iter().all(|&v| v == 1.));
     Ok(())

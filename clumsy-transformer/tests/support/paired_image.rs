@@ -2,6 +2,10 @@ use anyhow::{
     Context,
     Result,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -112,10 +116,12 @@ pub async fn qat_round_trip(
     ensure!(initial != baseline, "visual QAT bypassed the encoded forward");
     let answer = U24::new(*suffix.last().context("missing labeled answer")?);
     let target = Tensor::from_slice_on(&[answer], &[1], &device).await?;
-    let grads = cross_entropy(&before.to_dtype(DType::F32).await?, &target, -1, Reduction::Mean)
-        .await?
-        .backward()
-        .await?;
+    let grads = backward(
+        &cross_entropy(&before.to_dtype(DType::F32).await?, &target, -1, Reduction::Mean).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     ensure!(grads.get(&master)?.context("visual master gradient")?.dtype() == DType::F32);
     let mut opt = AdamW::new(
         params,

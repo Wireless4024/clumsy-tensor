@@ -43,7 +43,7 @@ let loss = amp::autocast_bf16(async {
     let prediction = layer.forward_single(&input).await?.to_dtype(DType::F32).await?;
     loss_fn(&prediction, &target).await
 }).await?;
-loss.backward_into(None, &mut gradients).await?;
+gradients.accumulate(&loss, None).await?;
 ```
 
 Reuse the same `GradStore` across microbatches to accumulate on the original
@@ -56,6 +56,7 @@ Compute's `Fma` implements the ordinary Tensor operation protocol:
 
 ```rust
 use clumsy_tensor::{F8E4M3FN, Result, Tensor};
+use clumsy_tensor::autograd::{backward, BackwardMode};
 use clumsy_tensor::operation::{self, fma::Fma};
 use clumsy_compute::ops::Policy;
 
@@ -68,13 +69,13 @@ async fn run() -> Result<()> {
     let addend = Tensor::from_slice(&[F8E4M3FN::from_f32(0.25)], &[])?;
     let y = operation::invoke(Fma(Policy::Full), &[x.clone(), multiplier, addend]).await?;
     let seed = Tensor::from_slice(&[1e-12f32, 2e-12], &[2])?;
-    let gradients = y.backward_with(&seed).await?;
+    let gradients = backward(&y, Some(&seed), BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f32>()?, [2e-12, 4e-12]);
     Ok(())
 }
 ```
 
-The seed never passes through FP8. `backward()` likewise constructs implicit ones
+The seed never passes through FP8. Passing `None` likewise constructs implicit ones
 in F32. Trainable multipliers/addends receive their own F32 gradients, reduced to
 their original broadcast shapes. Repeated operand identities accumulate normally.
 Use `transfer::prepare_inputs` before `invoke` for inputs on different owners, so transfer
@@ -137,6 +138,7 @@ actual Tensor VJP uses F64 seeds and destinations:
 ```rust
 use clumsy_compute::ops::{UnaryOp, UnaryBackward};
 use clumsy_tensor::{DType, Result, Tensor};
+use clumsy_tensor::autograd::{backward, BackwardMode};
 
 struct Cube;
 impl UnaryOp<f32> for Cube {
@@ -154,7 +156,7 @@ fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let x = Tensor::from_slice(&[2.0f32, 3.0], &[2])?.with_grad_dtype(DType::F64)?;
     let loss = x.apply(Cube).await?.sum(.., false).await?;
-    let gradients = loss.backward().await?;
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f64>()?, [12.0, 27.0]);
     Ok(())
 }

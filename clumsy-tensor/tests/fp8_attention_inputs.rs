@@ -3,6 +3,10 @@ use clumsy_compute::encoding::{
     ScaledF8E4M3FN,
     ScaledF8E5M2,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -254,8 +258,8 @@ async fn gradients(device: &Device) -> Result<()> {
             .map(|i| ((i * 7 % 13) as f32 - 6.) / 8.)
             .collect::<Vec<_>>();
         let seed = Tensor::from_slice_on(&seed, &[tokens, heads, dim], device).await?;
-        let actual = actual.backward_with(&seed).await?;
-        let expected = expected.backward_with(&seed).await?;
+        let actual = backward(&actual, Some(&seed), BackwardMode::Detached).await?;
+        let expected = backward(&expected, Some(&seed), BackwardMode::Detached).await?;
         for (name, original, prepared) in [("Q", &query, &q), ("K", &key, &k), ("V", &value, &v)] {
             let actual = host(actual.get(original)?.expect("original input gradient")).await?;
             let expected = host(expected.get(prepared)?.expect("prepared E4 gradient")).await?;

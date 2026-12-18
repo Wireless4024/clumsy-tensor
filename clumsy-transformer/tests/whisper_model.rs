@@ -11,6 +11,10 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -290,10 +294,12 @@ async fn whisper_frozen_peft_cross_attention_values() -> Result<()> {
     let prefix = &transcript[..transcript.len() - 1];
     let logits = training.forward(&audio, prefix, Logits::All).await?;
     let targets = Tensor::from_slice_on(&transcript[1..], &[prefix.len()], &device).await?;
-    let gradients = cross_entropy(&logits, &targets, -1, Reduction::Mean)
-        .await?
-        .backward()
-        .await?;
+    let gradients = backward(
+        &cross_entropy(&logits, &targets, -1, Reduction::Mean).await?,
+        None,
+        BackwardMode::Detached,
+    )
+    .await?;
     let parameters = training.parameters()?;
     let mut optimizer = clumsy_nn::AdamW::new(
         parameters.clone(),
@@ -391,7 +397,7 @@ async fn whisper_teacher_forced_backward() -> Result<()> {
         "training.loss",
     )
     .await?;
-    let gradients = loss.backward().await?;
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
     let parameters = model.parameters()?;
     ensure!(
         reference.tensors().len() == parameters.len() + 2,
@@ -474,7 +480,7 @@ async fn whisper_q8_0_cross_attention_value() -> Result<()> {
     let targets = Tensor::from_slice_on(&transcript[1..], &[prefix.len()], &device).await?;
     let loss = cross_entropy(&logits, &targets, -1, Reduction::Mean).await?;
     assert_eq!(loss.dtype(), DType::F32);
-    let gradients = loss.backward().await?;
+    let gradients = backward(&loss, None, BackwardMode::Detached).await?;
     let mut optimizer = clumsy_nn::AdamW::new(
         parameters,
         clumsy_nn::AdamWConfig {

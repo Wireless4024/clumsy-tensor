@@ -3,6 +3,10 @@ use clumsy_compute::ops::{
     UMul,
 };
 use clumsy_nn::*;
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use std::{
     cell::Cell,
     rc::Rc,
@@ -75,7 +79,7 @@ async fn named_layers_keep_gradients_live_restore_and_capture() -> Result<()> {
     let input = Tensor::from_slice(&[2f32], &[1, 1])?.with_grad()?;
     let prediction = model.forward_single_t(&input, true).await?;
     assert_eq!(prediction.as_slice::<f32>()?, [10.5]);
-    let gradients = prediction.sum(.., false).await?.backward().await?;
+    let gradients = backward(&prediction.sum(.., false).await?, None, BackwardMode::Detached).await?;
     assert_eq!(gradients.get(&input)?.unwrap().as_slice::<f32>()?, [2.]);
     let parameters = store.parameters();
     assert_eq!(

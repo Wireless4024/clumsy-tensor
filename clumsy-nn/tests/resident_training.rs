@@ -1,4 +1,8 @@
 //! Canonical resident state through real module calls, not cloned reference masters.
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::shape;
 #[path = "common/rounded_weight.rs"]
 mod rounded_weight;
@@ -134,7 +138,13 @@ async fn exercise(a_owner: &Device, b_owner: &Device, input_owner: &Device, labe
         let loss = view.mul(&weights).await?.sum(.., false).await?;
         view.finish().await?;
         assert_eq!(
-            host(loss.backward().await?.get(&state.get("a.weight")?)?.unwrap()).await?,
+            host(
+                backward(&loss, None, BackwardMode::Detached)
+                    .await?
+                    .get(&state.get("a.weight")?)?
+                    .unwrap()
+            )
+            .await?,
             [1., 3., 5., 2., 4., 6.]
         );
         drop(loss);
@@ -161,8 +171,8 @@ async fn exercise(a_owner: &Device, b_owner: &Device, input_owner: &Device, labe
         let seed = Tensor::from_slice(&[1f64, -2., 3., 0.5, -0.25, 2.], &[3, 2])?
             .to_dtype(dtype)
             .await?;
-        let gradients = y.backward_with(&seed.to_device(b_owner).await?).await?;
-        let expected = yr.backward_with(&seed).await?;
+        let gradients = backward(&y, Some(&seed.to_device(b_owner).await?), BackwardMode::Detached).await?;
+        let expected = backward(&yr, Some(&seed), BackwardMode::Detached).await?;
         close(gradients.get(&x)?.unwrap(), expected.get(&xr)?.unwrap()).await?;
         assert!(gradients.get(&x)?.unwrap().device().same_device(&input_owner.as_ref()));
         for info in state.info() {
@@ -208,7 +218,12 @@ async fn exercise(a_owner: &Device, b_owner: &Device, input_owner: &Device, labe
         drop(state);
         drop(again);
         drop(placement);
-        assert!(loss.backward().await?.get(&parameter)?.is_some());
+        assert!(
+            backward(&loss, None, BackwardMode::Detached)
+                .await?
+                .get(&parameter)?
+                .is_some()
+        );
         drop(loss);
         assert!(parameter.is_storage_unique());
     }
@@ -290,12 +305,14 @@ async fn invalid_residency_and_truncated_source_do_not_publish_training_state() 
     let (deferred, a, b) = f.placement(&Device::Cpu, &Device::Cpu, Residency::Deferred).await?;
     let store = deferred.materialize_training().await?;
     assert!(
-        forward(&a, &b, &Tensor::from_slice(&[1f32; 6], &[3, 2])?)
-            .await?
-            .backward()
-            .await?
-            .get(&store.get("a.weight")?)?
-            .is_some()
+        backward(
+            &forward(&a, &b, &Tensor::from_slice(&[1f32; 6], &[3, 2])?).await?,
+            None,
+            BackwardMode::Detached
+        )
+        .await?
+        .get(&store.get("a.weight")?)?
+        .is_some()
     );
     let (broken, _, _) = f.placement(&Device::Cpu, &Device::Cpu, Residency::Resident).await?;
     fs::OpenOptions::new()
@@ -376,7 +393,10 @@ async fn frozen_fp8(owner: Device, label: &str) -> Result<()> {
         let x = Tensor::from_slice(&[1f32; 32], &[1, 32])?.with_grad()?;
         let y = layer.forward_single(&x).await?;
         assert_eq!(host(&y).await?, [4576., 4576.]);
-        assert_eq!(host(y.backward().await?.get(&x)?.unwrap()).await?, vec![286.; 32]);
+        assert_eq!(
+            host(backward(&y, None, BackwardMode::Detached).await?.get(&x)?.unwrap()).await?,
+            vec![286.; 32]
+        );
         assert_eq!(
             clumsy_tensor::quantized::encoded_bytes(&*layer.weight().acquire().await?).await?,
             clumsy_tensor::quantized::encoded_bytes(&store.get("q.weight")?).await?

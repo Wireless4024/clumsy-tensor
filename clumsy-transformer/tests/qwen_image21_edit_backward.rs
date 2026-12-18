@@ -15,6 +15,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::autograd::{
+    BackwardMode,
+    backward,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_transformer::{
     U24,
@@ -169,7 +173,7 @@ async fn fixed_rgba_decoder_adapter_reload() -> Result<()> {
         .await?
         .mean(.., false)
         .await?;
-    let grads = loss.backward().await?;
+    let grads = backward(&loss, None, BackwardMode::Detached).await?;
     nonzero(SCOPE, grads.get(b.tensor())?.context("missing post-quant B gradient")?).await?;
     let mut optimizer = AdamW::new(
         params.clone(),
@@ -236,7 +240,7 @@ async fn fixed_rgba_decoder_pointwise_qat() -> Result<()> {
         .await?
         .mean(.., false)
         .await?;
-    let grads = loss.backward().await?;
+    let grads = backward(&loss, None, BackwardMode::Detached).await?;
     nonzero(
         WEIGHT,
         grads.get(&master)?.context("missing pointwise master gradient")?,
@@ -325,7 +329,7 @@ async fn fixed_rgba_reconstruction_backward() -> Result<()> {
         .await?;
     let mse = loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0];
     ensure!(mse.is_finite() && mse > 0.);
-    let grads = loss.backward().await?;
+    let grads = backward(&loss, None, BackwardMode::Detached).await?;
     let mut params = encoder.parameters()?;
     let decoder_params = decoder.parameters()?;
     // The still-image topology skips the temporal convolution pairs in both halves.
@@ -466,7 +470,9 @@ async fn decoded_edit_gradients() -> Result<()> {
         "decoded RGBA loss={value}, DiT layers={}, context width={width}",
         dit.config().num_layers
     );
-    let grads = loss.backward().await.context("decoded edit backward")?;
+    let grads = backward(&loss, None, BackwardMode::Detached)
+        .await
+        .context("decoded edit backward")?;
     for (name, input) in [("target latent", &target), ("reference RGBA", &rgba)] {
         nonzero(
             name,
