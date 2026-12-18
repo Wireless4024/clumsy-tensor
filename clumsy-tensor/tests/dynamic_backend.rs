@@ -503,6 +503,20 @@ async fn semantic_add_and_matmul_use_strides_offsets_and_selected_owner() -> Res
 }
 
 #[clumsy_compute_macros::test]
+async fn mixed_matmul_rejects_oversized_host_output_before_transfer() -> Result<()> {
+    let owner = device()?;
+    let rows = isize::MAX as usize / size_of::<f32>() + 1;
+    let lhs = Tensor::from_slice(&[1f32], &[1, 1])?.broadcast_as(&[rows, 1])?;
+    let rhs = Tensor::from_slice_on(&[1f32], &[1, 1], &owner).await?;
+    let _permit = auto_transfer_scope(true);
+    let before = counts();
+    let error = lhs.matmul(&rhs, None).await.unwrap_err();
+    assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::StorageBounds));
+    assert_eq!(counts(), before);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn empty_matmul_checks_tracking_before_moving_the_weight() -> Result<()> {
     use clumsy_kernels::nn::matmul::alu::InlineMatmulKernel;
 

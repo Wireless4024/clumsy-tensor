@@ -331,7 +331,7 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             };
         }
         let rhs = if mixed {
-            crate::execution::family::output_bytes(prepared.output_layout().numel(), lhs.dtype().size_in_bytes())?;
+            check_mixed_output(lhs, &prepared)?;
             quantized::preflight(lhs, rhs, &prepared)?;
             crate::transfer::prepare_input(rhs, lhs.device()).await?.into_owned()
         } else {
@@ -342,6 +342,12 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
     .await
     .context("matmul");
     capture.finish(result)
+}
+
+fn check_mixed_output(lhs: &Tensor, prepared: &PreparedMatmul) -> Result<(), TensorError> {
+    crate::execution::family::output_bytes(prepared.output_layout().numel(), lhs.dtype().size_in_bytes())
+        .map(|_| ())
+        .map_err(|_| TensorError::StorageBounds)
 }
 
 // Ordinary wide products and decoded weights share the dense execution
@@ -376,7 +382,7 @@ async fn wide_matmul(lhs: &Tensor, rhs: &Tensor, prepared: PreparedMatmul, polic
     #[cfg(not(feature = "dynamic"))]
     let _ = policy;
     if mixed {
-        crate::execution::family::output_bytes(prepared.output_layout().numel(), lhs.dtype().size_in_bytes())?;
+        check_mixed_output(lhs, &prepared)?;
         match lhs.dtype() {
             DType::F32 => preflight::<f32>(lhs, &prepared)?,
             DType::F64 => preflight::<f64>(lhs, &prepared)?,
