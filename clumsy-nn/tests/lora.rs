@@ -119,10 +119,9 @@ async fn lora_matches_dense_update_for_vectors_batches_and_strides() -> Result<(
 #[clumsy_compute_macros::test]
 async fn linear_activation_follows_the_adapter_residual() -> Result<()> {
     let model = fixture(&Device::Cpu, true, Activation::Relu).await?;
-    // The base is negative in both columns. Applying ReLU before the update
-    // would discard [-1.5, -3] instead of including it in the sum.
-    let x = Tensor::from_slice(&[1f32, -1., 0.], &[3])?;
-    assert_eq!(model.forward_single(&x).await?[0].as_slice::<f32>()?, [2.625, 4.59375]);
+    // The base is [-6, -8]. Only the second column turns positive after LoRA.
+    let x = Tensor::from_slice(&[1f32, -1.5, 0.], &[3])?;
+    assert_eq!(model.forward_single(&x).await?[0].as_slice::<f32>()?, [0., 2.453125]);
     Ok(())
 }
 

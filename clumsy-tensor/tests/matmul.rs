@@ -164,6 +164,27 @@ async fn reference_cpu_matmul_handles_layouts_batches_and_empty_contractions() -
 }
 
 #[clumsy_compute_macros::test]
+async fn projection_rejects_the_same_invalid_activation_as_apply() -> Result<()> {
+    use clumsy_compute::ops::Polygamma;
+    use clumsy_tensor::operation::Projection;
+
+    for x in [
+        Tensor::from_slice(&[1f32], &[1, 1])?,
+        Tensor::from_slice(&[1f64], &[1, 1])?,
+    ] {
+        let projection = Projection {
+            weight: &x,
+            bias: None,
+            fp8_scale: None,
+        };
+        let ordinary = x.matmul(&x).await?.apply(Polygamma(16)).await.unwrap_err();
+        let fused = projection.apply(&x, Some(Polygamma(16))).await.unwrap_err();
+        assert_eq!(format!("{fused:#}"), format!("{ordinary:#}"));
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn matrix_validation_precedes_execution() -> Result<()> {
     let a = Tensor::from_slice(&[1f32; 6], &[2, 3])?;
     assert!(matches!(

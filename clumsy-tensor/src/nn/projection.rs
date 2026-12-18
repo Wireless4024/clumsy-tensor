@@ -12,6 +12,7 @@ use crate::{
         CpuAllocation,
     },
 };
+use anyhow::Context;
 use clumsy_compute::{
     FloatConstants,
     FusedMulAdd,
@@ -103,6 +104,11 @@ impl Projection<'_> {
         Op: UnaryOp<T, Output = T>,
     {
         let prepared = super::prepare(input, self.weight)?;
+        if let Some(op) = &activation {
+            op.validate_config()
+                .map_err(anyhow::Error::msg)
+                .context(core::any::type_name::<Op>())?;
+        }
         let layout = prepared.output_layout();
         let bias = self
             .bias

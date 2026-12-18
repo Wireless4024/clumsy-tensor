@@ -110,9 +110,10 @@ async fn run(device: Device) {
     .await
     .unwrap();
     assert!(layer.weight().is_quantized());
-    let x = Tensor::from_slice_on(&[activation; 2 * 64], &[2, 64], &device)
-        .await
-        .unwrap();
+    // The second row leaves just the bias, where SiLU differs from identity.
+    let mut inputs = [0f32; 2 * 64];
+    inputs[..64].fill(activation);
+    let x = Tensor::from_slice_on(&inputs, &[2, 64], &device).await.unwrap();
     let expected = x
         .matmul(&reference.permute(&[1, 0]).unwrap())
         .await
