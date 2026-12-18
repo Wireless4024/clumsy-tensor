@@ -218,9 +218,11 @@ async fn codec_head_qat_checks_aliased_predictor_storage() -> Result<()> {
                 if packed {
                     store.insert_quantized_parameter(
                         backing,
-                        value
-                            .quantize_weight_training(clumsy_tensor::QuantizedFormat::Q8_0)
-                            .await?,
+                        clumsy_tensor::quantized::quantize_weight_training(
+                            &value,
+                            clumsy_tensor::QuantizedFormat::Q8_0,
+                        )
+                        .await?,
                     )?;
                 } else {
                     store.insert_parameter(backing, clumsy_nn::TensorMut::copy(&value).await?)?;

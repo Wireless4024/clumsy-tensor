@@ -434,9 +434,11 @@ async fn invalid_conv2d_requests_preserve_guards() -> Result<()> {
             .await
             .is_err()
     );
-    let encoded = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[1, 1, 4, 8])?
-        .with_fp8_scale(1.)
-        .await?;
+    let encoded = clumsy_tensor::quantized::with_fp8_scale(
+        &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[1, 1, 4, 8])?,
+        1.,
+    )
+    .await?;
     assert!(encoded.conv2d(&encoded, c).await.is_err());
     assert_eq!(x.as_slice::<f32>()?, [1.; 24]);
     assert_eq!(w.as_slice::<f32>()?, [1.; 16]);

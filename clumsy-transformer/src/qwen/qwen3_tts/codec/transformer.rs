@@ -345,7 +345,7 @@ impl Attention {
         let v = self.repeat_kv(&v, batch, keys).await?;
         // Eager donor scales the score product, not Q, and keeps F32 K/V.
         let scores = q
-            .matmul(&k.transpose(2, 3)?)
+            .matmul(&k.transpose(2, 3)?, None)
             .await?
             .mul_scalar((self.dim as f64).powf(-0.5) as f32)
             .await?
@@ -354,7 +354,7 @@ impl Attention {
         let output = scores
             .softmax(-1)
             .await?
-            .matmul(&v)
+            .matmul(&v, None)
             .await?
             .permute(&[0, 2, 1, 3])?
             .contiguous()

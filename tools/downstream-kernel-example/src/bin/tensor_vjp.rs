@@ -368,7 +368,7 @@ async fn extra_bindings(device: &Device, selector: clumsy_tensor::DeviceSelector
             codes: [3; 32],
         },
     ];
-    let x = Tensor::from_blocks(&blocks, device)
+    let x = clumsy_tensor::quantized::from_blocks(&blocks, device)
         .await?
         .view(DynLayout::contiguous([4])?, 30)?;
     let [y] = unsafe {

@@ -28,24 +28,27 @@ async fn run(device: &Device) -> Result<()> {
     let v = (0..length * dim)
         .map(|i| 0.5 + (i * 13 % 7) as f32 / 8.)
         .collect::<Vec<_>>();
-    let q = Tensor::from_slice_on(&q, &[4, dim, heads], device)
-        .await?
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(0.25))
-        .await?
-        .permute(&[0, 2, 1])?
-        .narrow(0, 1, tokens)?;
-    let k = Tensor::from_slice_on(&k, &[dim, length, 1], device)
-        .await?
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(0.5))
-        .await?
-        .permute(&[1, 2, 0])?;
-    let v = Tensor::from_slice_on(&v, &[length, 1, dim], device)
-        .await?
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(2.))
-        .await?;
-    let q_values = host(&q.dequantize::<f32>().await?).await?;
-    let k_values = host(&k.dequantize::<f32>().await?).await?;
-    let v_values = host(&v.dequantize::<f32>().await?).await?;
+    let q = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+        &Tensor::from_slice_on(&q, &[4, dim, heads], device).await?,
+        Fp8Scale::Value(0.25),
+    )
+    .await?
+    .permute(&[0, 2, 1])?
+    .narrow(0, 1, tokens)?;
+    let k = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+        &Tensor::from_slice_on(&k, &[dim, length, 1], device).await?,
+        Fp8Scale::Value(0.5),
+    )
+    .await?
+    .permute(&[1, 2, 0])?;
+    let v = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+        &Tensor::from_slice_on(&v, &[length, 1, dim], device).await?,
+        Fp8Scale::Value(2.),
+    )
+    .await?;
+    let q_values = host(&clumsy_tensor::quantized::dequantize::<f32>(&q).await?).await?;
+    let k_values = host(&clumsy_tensor::quantized::dequantize::<f32>(&k).await?).await?;
+    let v_values = host(&clumsy_tensor::quantized::dequantize::<f32>(&v).await?).await?;
     let scale = 1. / (dim as f32).sqrt();
     let position = length - tokens;
     for window in [None, Some(11)] {
@@ -182,14 +185,16 @@ async fn pages(device: &Device) -> Result<()> {
         .map(|i| if i < dim { 64f32 } else { 0.125 })
         .collect::<Vec<_>>();
     let v = vec![0.25f32; 3 * dim];
-    let k = Tensor::from_slice_on(&k, &[3, 1, dim], device)
-        .await?
-        .quantize_with::<ScaledF8E5M2>(Fp8Scale::Value(0.125))
-        .await?;
-    let v = Tensor::from_slice_on(&v, &[3, 1, dim], device)
-        .await?
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(page_scale(&before, region)))
-        .await?;
+    let k = clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(
+        &Tensor::from_slice_on(&k, &[3, 1, dim], device).await?,
+        Fp8Scale::Value(0.125),
+    )
+    .await?;
+    let v = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+        &Tensor::from_slice_on(&v, &[3, 1, dim], device).await?,
+        Fp8Scale::Value(page_scale(&before, region)),
+    )
+    .await?;
     cache.append_kv(0, &batch, &k, &v).await?;
     let after = raw(&cache.storage()).await?;
     assert_eq!(
@@ -227,10 +232,11 @@ async fn pages(device: &Device) -> Result<()> {
             F8E4M3FN::from_f32(0.25 / page_scale(&before, region)).to_bits()
         );
     }
-    let q = Tensor::from_slice_on(&vec![0.125f32; 3 * 2 * dim], &[3, 2, dim], device)
-        .await?
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(0.25))
-        .await?;
+    let q = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+        &Tensor::from_slice_on(&vec![0.125f32; 3 * 2 * dim], &[3, 2, dim], device).await?,
+        Fp8Scale::Value(0.25),
+    )
+    .await?;
     let output = host(&cache.attention(0, &batch, &q, 0.1, None).await?).await?;
     for token in 0..3 {
         for head in 0..2 {
@@ -541,13 +547,9 @@ async fn training_dim(device: &Device, dim: usize) -> Result<()> {
     let value = Tensor::from_slice_on(&v, &[length, 1, dim], device)
         .await?
         .with_grad_dtype(DType::F32)?;
-    let qe = query
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1. / 1024.))
-        .await?;
-    let ke = key.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1. / 1024.)).await?;
-    let ve = value
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1. / 512.))
-        .await?;
+    let qe = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&query, Fp8Scale::Value(1. / 1024.)).await?;
+    let ke = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&key, Fp8Scale::Value(1. / 1024.)).await?;
+    let ve = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&value, Fp8Scale::Value(1. / 512.)).await?;
     let position = (length - 3) as u32;
     let window = Some(67);
     let direct = sdpa(&qe, &ke, &ve, position, 0.25, window).await?;

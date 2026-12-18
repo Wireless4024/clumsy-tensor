@@ -46,7 +46,7 @@ impl Fixture {
         )?;
         store.insert_quantized_parameter(
             "all.q8",
-            Tensor::from_blocks(
+            clumsy_tensor::quantized::from_blocks(
                 &[Q8_0 {
                     scale: clumsy_tensor::F16::from_f32(1.125),
                     codes: [127; 32],
@@ -58,9 +58,11 @@ impl Fixture {
             .with_dequant_dtype(DType::BF16)?,
         )?;
         store.alias("alias.q8", "all.q8")?;
-        let fp8 = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 15], &[3, 5])?
-            .with_fp8_scale(0.7)
-            .await?;
+        let fp8 = clumsy_tensor::quantized::with_fp8_scale(
+            &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 15], &[3, 5])?,
+            0.7,
+        )
+        .await?;
         store.insert_quantized_parameter("all.fp8", fp8)?;
         store.save(&path).await?;
         Ok(Self { path, store })
@@ -111,19 +113,24 @@ async fn check_values(f: &Fixture, weights: &[Weight], values: &[WeightLease], a
         assert_eq!(value.storage().alignment() % 16, 0);
         let expected = f.store.get(&info.name)?;
         assert_eq!(value.storage().num_bytes(), expected.storage().num_bytes());
-        if value.is_quantized() {
+        if value.quantization().is_some() {
             assert_eq!(value.quantized_type(), expected.quantized_type());
-            assert_eq!(value.encoded_bytes().await?, expected.encoded_bytes().await?);
+            assert_eq!(
+                clumsy_tensor::quantized::encoded_bytes(value).await?,
+                clumsy_tensor::quantized::encoded_bytes(&expected).await?
+            );
             if cfg!(feature = "ggml") || value.quantization() != Some(clumsy_tensor::QuantizedFormat::Q8_0) {
                 assert_eq!(
-                    value
-                        .dequantize::<f32>()
+                    clumsy_tensor::quantized::dequantize::<f32>(value)
                         .await?
                         .to_device(&Device::Cpu)
                         .await?
                         .to_le_bytes()
                         .await?,
-                    expected.dequantize::<f32>().await?.to_le_bytes().await?
+                    clumsy_tensor::quantized::dequantize::<f32>(&expected)
+                        .await?
+                        .to_le_bytes()
+                        .await?
                 );
             }
         } else {
@@ -135,7 +142,10 @@ async fn check_values(f: &Fixture, weights: &[Weight], values: &[WeightLease], a
         .find(|value| value.quantization() == Some(clumsy_tensor::QuantizedFormat::Q8_0))
         .unwrap();
     assert!(q8.shares_storage(alias));
-    assert_eq!(q8.encoded_bytes().await?, alias.encoded_bytes().await?);
+    assert_eq!(
+        clumsy_tensor::quantized::encoded_bytes(q8).await?,
+        clumsy_tensor::quantized::encoded_bytes(alias).await?
+    );
     Ok(())
 }
 fn policy() -> PlacementProfile {

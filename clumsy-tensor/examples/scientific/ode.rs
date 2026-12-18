@@ -651,7 +651,7 @@ pub async fn verify(ctx: &Execution) -> Result<Value> {
             0.1,
             3,
             order,
-            &async |_, y| a.matmul(y).await,
+            &async |_, y| a.matmul(y, None).await,
             &mut Cost::default(),
         )
         .await?;

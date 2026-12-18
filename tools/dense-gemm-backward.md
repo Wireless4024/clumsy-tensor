@@ -6,10 +6,9 @@ layout-routing limits are recorded on the [Tensor feature page](../docs/src/feat
 
 ## Public behavior
 
-- Ordinary matmul now accepts same-device dense F16, BF16, E4M3FN and E5M2, with the default Gemm policy.
-- matmul_with supports tracked operands for F32, F64, TF32, F16/F32, F16/F16, BF16/F32, FP8/F32 and FP8/F16 modes.
-- TF32 uses the regular matmul_with GEMM policy and its first-order adjoint; the separate RNA API and workers have been removed.
-- Tracking no longer changes eligible configurable TF32 forward into full-F32 fallback.
+- Ordinary `matmul` accepts same-device dense F16, BF16, E4M3FN and E5M2 with the default `Gemm` policy.
+- `operation::linalg::gemm` supports tracked operands for F32, F64, TF32, F16/F32, F16/F16, BF16/F32, FP8/F32 and FP8/F16 modes.
+- TF32 uses the regular GEMM policy and its first-order adjoint. Tracking preserves an eligible TF32 forward.
 - no_grad accepts tracked inputs without recording output history.
 
 For Y=A@B, dA=G@transpose(B) and dB=transpose(A)@G, reduced over expanded batch axes.

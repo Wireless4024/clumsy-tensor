@@ -36,7 +36,7 @@ where
             let b = Tensor::from_slice_on(&bv, &[bv.len()], device)
                 .await?
                 .view(DynLayout::strided(&[k, n], &if bt { [1, k] } else { [n, 1] })?, 0)?;
-            let out = a.matmul_with(&b, operation).await?;
+            let out = clumsy_tensor::operation::linalg::gemm(&a, &b, operation).await?;
             assert_eq!(out.dtype(), T::DTYPE);
             assert!(out.layout().dims().eq([m, n]));
             let cpu = out.to_device(&Device::Cpu).await?;
@@ -63,7 +63,10 @@ where
             .collect();
         let a = Tensor::from_slice_on(&av, &[2, 1, 3, 4], device).await?;
         let b = Tensor::from_slice_on(&[0.5f32.conv::<T>(); 24], &[1, 3, 4, 2], device).await?;
-        let out = a.matmul_with(&b, operation).await?.to_device(&Device::Cpu).await?;
+        let out = clumsy_tensor::operation::linalg::gemm(&a, &b, operation)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?;
         assert!(out.layout().dims().eq([2, 3, 3, 2]));
         for (i, &x) in out.as_slice::<T>()?.iter().enumerate() {
             assert_eq!(x.conv::<f32>(), if i < 18 { 0.5 } else { 1. });
@@ -71,7 +74,10 @@ where
         for (ashape, bshape, yshape) in [([3, 0], [0, 7], [3, 7]), ([0, 3], [3, 2], [0, 2])] {
             let a = Tensor::from_slice_on(&vec![0f32.conv::<T>(); ashape.iter().product()], &ashape, device).await?;
             let b = Tensor::from_slice_on(&vec![0f32.conv::<T>(); bshape.iter().product()], &bshape, device).await?;
-            let out = a.matmul_with(&b, operation).await?.to_device(&Device::Cpu).await?;
+            let out = clumsy_tensor::operation::linalg::gemm(&a, &b, operation)
+                .await?
+                .to_device(&Device::Cpu)
+                .await?;
             assert!(out.layout().dims().eq(yshape));
             assert!(out.as_slice::<T>()?.iter().all(|&x| x.conv::<f32>() == 0.));
         }
@@ -103,17 +109,17 @@ where
     let bvalues = vec![256f32.conv::<T>(); 128 * 128];
     let b = Tensor::from_slice_on(&bvalues, &[128, 128], device).await?;
     for half in [false, true] {
-        let output = a
-            .matmul_with(
-                &b,
-                Gemm {
-                    reduced_precision: false,
-                    reduced_accumulator_precision: half,
-                },
-            )
-            .await?
-            .to_device(&Device::Cpu)
-            .await?;
+        let output = clumsy_tensor::operation::linalg::gemm(
+            &a,
+            &b,
+            Gemm {
+                reduced_precision: false,
+                reduced_accumulator_precision: half,
+            },
+        )
+        .await?
+        .to_device(&Device::Cpu)
+        .await?;
         let expected = if half {
             f32::INFINITY.conv::<T>().conv::<f32>()
         } else {
@@ -183,9 +189,9 @@ async fn default_f64(device: &Device) -> Result<()> {
             .view(DynLayout::strided(&[k, n], &if bt { [1, k] } else { [n, 1] })?, offset)?;
         for explicit in [false, true] {
             let out = if explicit {
-                a.matmul_with(&b, Gemm::default()).await?
+                clumsy_tensor::operation::linalg::gemm(&a, &b, Gemm::default()).await?
             } else {
-                a.matmul(&b).await?
+                a.matmul(&b, None).await?
             }
             .to_device(&Device::Cpu)
             .await?;
@@ -207,12 +213,12 @@ async fn default_f64(device: &Device) -> Result<()> {
     }
     let a = Tensor::from_slice_on(&[0.25f64; 24], &[2, 1, 3, 4], device).await?;
     let b = Tensor::from_slice_on(&[0.5f64; 24], &[1, 3, 4, 2], device).await?;
-    let out = a.matmul(&b).await?.to_device(&Device::Cpu).await?;
+    let out = a.matmul(&b, None).await?.to_device(&Device::Cpu).await?;
     assert!(out.layout().dims().eq([2, 3, 3, 2]));
     assert_eq!(out.as_slice::<f64>()?, &[0.5; 36]);
     let a = Tensor::from_slice_on::<f64>(&[], &[3, 0], device).await?;
     let b = Tensor::from_slice_on::<f64>(&[], &[0, 7], device).await?;
-    let out = a.matmul(&b).await?.to_device(&Device::Cpu).await?;
+    let out = a.matmul(&b, None).await?.to_device(&Device::Cpu).await?;
     assert_eq!(out.as_slice::<f64>()?, &[0.; 21]);
     device.synchronize().await
 }
@@ -256,7 +262,7 @@ async fn hip_bf16_large_activation_projection() -> Result<()> {
     let a = Tensor::full(BF16::from_f32(0.5), &[m, k], &device).await?;
     let w = Tensor::full(BF16::from_f32(-0.5), &[n, k], &device).await?;
     let b = w.view(DynLayout::strided(&[k, n], &[1, k])?, 0)?;
-    let out = a.matmul_with(&b, Gemm::default()).await?;
+    let out = clumsy_tensor::operation::linalg::gemm(&a, &b, Gemm::default()).await?;
     assert!(out.layout().dims().eq([m, n]));
     // Sample both ends of the multi-GiB backing without transferring it to CPU.
     let rows = out
@@ -291,17 +297,17 @@ async fn tf32_input_rounding(device: &Device, native: bool) -> Result<()> {
     bv[..64].fill(1.);
     let a = Tensor::from_slice_on(&av, &[64, 32], device).await?;
     let b = Tensor::from_slice_on(&bv, &[32, 64], device).await?;
-    let output = a
-        .matmul_with(
-            &b,
-            Gemm {
-                reduced_precision: true,
-                reduced_accumulator_precision: false,
-            },
-        )
-        .await?
-        .to_device(&Device::Cpu)
-        .await?;
+    let output = clumsy_tensor::operation::linalg::gemm(
+        &a,
+        &b,
+        Gemm {
+            reduced_precision: true,
+            reduced_accumulator_precision: false,
+        },
+    )
+    .await?
+    .to_device(&Device::Cpu)
+    .await?;
     for row in 0..64 {
         for col in 0..64 {
             let expected = if !native
@@ -409,7 +415,10 @@ async fn cuda_dense_gemm_falls_back_from_a_resource_limited_tile() -> Result<()>
     let ones = |len| vec![F16::from_f32(1.); len];
     let a = Tensor::from_slice_on(&ones(m * k), &[m, k], &device).await?;
     let b = Tensor::from_slice_on(&ones(k * n), &[k, n], &device).await?;
-    let out = a.matmul_with(&b, op).await?.to_device(&Device::Cpu).await?;
+    let out = clumsy_tensor::operation::linalg::gemm(&a, &b, op)
+        .await?
+        .to_device(&Device::Cpu)
+        .await?;
     assert!(out.as_slice::<F16>()?.iter().all(|&v| v == F16::from_f32(k as f32)));
     Ok(())
 }
@@ -417,7 +426,10 @@ async fn cuda_dense_gemm_falls_back_from_a_resource_limited_tile() -> Result<()>
 async fn narrow_forward_records_tracked_inputs() -> Result<()> {
     let a = Tensor::from_slice(&[F16::from_f32(1.); 4], &[2, 2])?.with_grad()?;
     let b = Tensor::from_slice(&[F16::from_f32(1.); 4], &[2, 2])?;
-    let grads = a.matmul_with(&b, Gemm::default()).await?.backward().await?;
+    let grads = clumsy_tensor::operation::linalg::gemm(&a, &b, Gemm::default())
+        .await?
+        .backward()
+        .await?;
     assert_eq!(grads.get(&a)?.unwrap().as_slice::<f32>()?, [2.; 4]);
     Ok(())
 }
@@ -426,7 +438,7 @@ async fn narrow_forward_rejects_capture() -> Result<()> {
     let a = Tensor::from_slice(&[F16::from_f32(1.); 4], &[2, 2])?;
     let result = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("a", &a)?;
-        a.matmul_with(&a, Gemm::default()).await
+        clumsy_tensor::operation::linalg::gemm(&a, &a, Gemm::default()).await
     })
     .await;
     assert!(result.is_err());

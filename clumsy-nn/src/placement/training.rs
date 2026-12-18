@@ -245,7 +245,7 @@ impl Placement {
                             .await?
                             .with_dequant_dtype(info.dtype)?;
                         if master {
-                            let dense = value.dequantize::<crate::BF16>().await?;
+                            let dense = clumsy_tensor::quantized::dequantize::<crate::BF16>(&value).await?;
                             let variable = TensorMut::copy(&dense).await?;
                             let mut info = info.clone();
                             info.encoding = None;

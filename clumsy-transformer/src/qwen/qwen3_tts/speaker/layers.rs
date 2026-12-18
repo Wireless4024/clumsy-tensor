@@ -82,8 +82,8 @@ impl Conv {
             let bias = v.get_weight(&[output], "bias").await?;
             ensure!(
                 matches!(v.dtype(), DType::F32 | DType::BF16)
-                    && (!weight.is_quantized() || pointwise_format.is_some())
-                    && !bias.is_quantized()
+                    && (weight.quantization().is_none() || pointwise_format.is_some())
+                    && bias.quantization().is_none()
                     && weight.dtype() == v.dtype()
                     && bias.dtype() == v.dtype(),
                 "speaker convolutions require uniform native F32 or BF16 weights"
@@ -139,7 +139,7 @@ impl Conv {
             let input = input.to_dtype(convolution_dtype).await?;
             let kernel: &Tensor = &weight;
             let kernel = if let Some(format) = self.pointwise_format {
-                &kernel.pointwise_weight(format).await?
+                &clumsy_tensor::quantized::pointwise_weight(kernel, format).await?
             } else {
                 kernel
             };

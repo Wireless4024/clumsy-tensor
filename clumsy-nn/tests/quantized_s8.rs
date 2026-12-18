@@ -9,7 +9,7 @@ use clumsy_nn::{
 
 async fn roundtrip(q: Tensor) {
     let format = q.quantization().unwrap();
-    let bytes = q.encoded_bytes().await.unwrap();
+    let bytes = clumsy_tensor::quantized::encoded_bytes(&q).await.unwrap();
     let store = VarStore::new();
     store.insert_quantized_parameter("decoder.weight", q).unwrap();
     assert!(store.parameters().is_empty());
@@ -25,13 +25,14 @@ async fn roundtrip(q: Tensor) {
     let imported = restored.get("decoder.weight").unwrap();
     assert_eq!(imported.quantization(), Some(format));
     assert_eq!(imported.quantized_type().unwrap().dequant_dtype, DType::F32);
-    assert_eq!(imported.encoded_bytes().await.unwrap(), bytes);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&imported).await.unwrap(), bytes);
     assert_eq!(
-        imported.dequantize::<f32>().await.unwrap().as_slice::<f32>().unwrap(),
-        store
-            .get("decoder.weight")
+        clumsy_tensor::quantized::dequantize::<f32>(&imported)
+            .await
             .unwrap()
-            .dequantize::<f32>()
+            .as_slice::<f32>()
+            .unwrap(),
+        clumsy_tensor::quantized::dequantize::<f32>(&store.get("decoder.weight").unwrap())
             .await
             .unwrap()
             .as_slice::<f32>()
@@ -48,8 +49,7 @@ async fn unknown_cq_encoding_rejects_the_checkpoint_manifest() -> clumsy_nn::Res
     let store = VarStore::new();
     store.insert_quantized_parameter(
         "weight",
-        Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE], &[1])?
-            .with_fp8_scale(1.)
+        clumsy_tensor::quantized::with_fp8_scale(&Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE], &[1])?, 1.)
             .await?,
     )?;
     let snapshot = store.to_safetensors().await?;
@@ -71,6 +71,6 @@ async fn unknown_cq_encoding_rejects_the_checkpoint_manifest() -> clumsy_nn::Res
 async fn scaled_fp8_state_roundtrip() {
     let e4 = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 15], &[3, 5]).unwrap();
     let e5 = Tensor::from_slice(&[clumsy_tensor::F8E5M2::ONE; 15], &[3, 5]).unwrap();
-    roundtrip(e4.with_fp8_scale(0.7).await.unwrap()).await;
-    roundtrip(e5.with_fp8_scale(1.).await.unwrap()).await;
+    roundtrip(clumsy_tensor::quantized::with_fp8_scale(&e4, 0.7).await.unwrap()).await;
+    roundtrip(clumsy_tensor::quantized::with_fp8_scale(&e5, 1.).await.unwrap()).await;
 }

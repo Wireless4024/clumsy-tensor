@@ -164,7 +164,7 @@ impl Inputs {
                 .get_weight(&[c.context_in_dim], "weight")
                 .await?;
             ensure!(
-                !text_norm.is_quantized(),
+                text_norm.quantization().is_none(),
                 "Image 2.1 text normalization must remain dense"
             );
             crate::weights::rms_epsilon(c.eps)?;
@@ -586,7 +586,7 @@ impl Transformer {
     }
     fn validate_tensor(&self, input: &Tensor, allow_tracked: bool) -> Result<()> {
         ensure!(
-            !input.is_quantized() && input.dtype() == DType::BF16,
+            input.quantization().is_none() && input.dtype() == DType::BF16,
             "Image 2.1 inputs must be dense BF16"
         );
         ensure!(

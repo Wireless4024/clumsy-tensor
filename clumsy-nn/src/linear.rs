@@ -171,7 +171,7 @@ impl Linear {
     /// E4M3FN, or DynamicGroups for block-scaled E4M3FN. The original dense output
     /// dtype is retained. This execution policy is separate from serialized
     /// geometry; reapply it after loading native state.
-    /// See Tensor::matmul_fp8 for numerical, derivative and capture boundaries.
+    /// See clumsy_tensor::operation::linalg::scaled_mm for numerical, derivative and capture boundaries.
     pub fn with_fp8_compute(mut self, activation_scale: crate::Fp8Scale) -> Result<Self> {
         match self.weight.quantization() {
             Some(QuantizedFormat::ScaledF8E4M3FN) => ensure!(
@@ -208,7 +208,7 @@ impl Linear {
         weight_scale: crate::Fp8Scale,
     ) -> Result<Self> {
         ensure!(
-            !self.weight.is_quantized() && matches!(self.weight.dtype(), DType::BF16 | DType::F32),
+            self.weight.quantization().is_none() && matches!(self.weight.dtype(), DType::BF16 | DType::F32),
             "FP8 training requires a dense BF16/F32 canonical weight"
         );
         self.projection_policy = Some(ProjectionPolicy::training(format, activation_scale, weight_scale)?);
@@ -219,7 +219,7 @@ impl Linear {
     /// first-order backward uses saved rounded operands and identity STE.
     pub fn with_fp8_block_training(mut self) -> Result<Self> {
         ensure!(
-            !self.weight.is_quantized() && matches!(self.weight.dtype(), DType::BF16 | DType::F32),
+            self.weight.quantization().is_none() && matches!(self.weight.dtype(), DType::BF16 | DType::F32),
             "block FP8 training requires a dense BF16/F32 canonical weight"
         );
         self.projection_policy = Some(ProjectionPolicy::Fp8BlockTraining);
@@ -233,7 +233,7 @@ impl Linear {
     /// Whether forward uses an encoded weight, including a dense QAT master
     /// encoded at each call. Dense-only projection kernels must not bypass it.
     pub fn uses_encoded_weight(&self) -> bool {
-        self.weight.is_quantized() || self.projection_policy.is_some()
+        self.weight.quantization().is_some() || self.projection_policy.is_some()
     }
     pub fn bias(&self) -> Option<&Weight> {
         self.bias.as_ref()
@@ -318,7 +318,7 @@ async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Line
         (weight, qat)
     };
     ensure!(
-        weight.is_quantized() || matches!(variables.dtype(), DType::BF16 | DType::F32 | DType::F64),
+        weight.quantization().is_some() || matches!(variables.dtype(), DType::BF16 | DType::F32 | DType::F64),
         "dense Linear requires BF16, F32 or F64 weights"
     );
     let bias_init = if in_features == 0 {
@@ -353,7 +353,7 @@ async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Line
     );
     let mut layer = Linear {
         #[cfg(feature = "ggml")]
-        packed_decode: variables.packed_decode && weight.is_quantized() && source_qat.is_none(),
+        packed_decode: variables.packed_decode && weight.quantization().is_some() && source_qat.is_none(),
         weight,
         bias,
         adapter: None,
@@ -392,7 +392,7 @@ async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Line
         #[cfg(feature = "ggml")]
         Some(ProjectionPolicy::WeightTraining(format)) => {
             ensure!(
-                !layer.weight.is_quantized() && matches!(layer.weight.dtype(), DType::BF16 | DType::F32),
+                layer.weight.quantization().is_none() && matches!(layer.weight.dtype(), DType::BF16 | DType::F32),
                 "weight-only training requires a dense BF16/F32 canonical weight"
             );
             format.bytes_for_shape(&[out_features, in_features])?;
@@ -439,8 +439,8 @@ impl ModuleImpl for Linear {
             rank >= 1 && input.dim(-1)? == self.weight.layout().dim(1),
             "Linear input feature dimension mismatch"
         );
-        ensure!(!input.is_quantized(), "Linear activations must remain dense");
-        if !self.weight.is_quantized()
+        ensure!(input.quantization().is_none(), "Linear activations must remain dense");
+        if self.weight.quantization().is_none()
             && self.projection_policy.is_none()
             && crate::amp::casts_dense_projection(
                 input.dtype(),
@@ -450,7 +450,7 @@ impl ModuleImpl for Linear {
         {
             return Ok(());
         }
-        if self.weight.is_quantized() {
+        if self.weight.quantization().is_some() {
             ensure!(
                 matches!(input.dtype(), DType::F32 | DType::F16 | DType::BF16),
                 "unsupported quantized Linear activation dtype"
@@ -469,13 +469,14 @@ impl ModuleImpl for Linear {
         let weight = weight.as_ref();
         let bias = self.bias.as_ref().map(Weight::prepared).transpose()?;
         #[cfg(feature = "ggml")]
-        let decode_view = if self.packed_decode {
-            weight.packed_decode_view(input)?
-        } else {
-            None
-        };
+        let prepared;
         #[cfg(feature = "ggml")]
-        let weight = decode_view.as_ref().unwrap_or(weight);
+        let weight = if self.packed_decode {
+            prepared = clumsy_tensor::operation::Projection::prepare_weight(input, weight)?;
+            &prepared
+        } else {
+            weight
+        };
         // A residual belongs inside the activation, not on top of it.
         let activation = if self.adapter.is_some() {
             Activation::Linear
@@ -515,19 +516,24 @@ async fn forward_with(
     let out_features = weight.layout().dim(0);
     let prepared_weight = match policy {
         #[cfg(feature = "ggml")]
-        Some(ProjectionPolicy::WeightTraining(format)) => Some(weight.quantize_weight_training(format).await?),
-        Some(ProjectionPolicy::Fp8BlockTraining) => Some(weight.quantize_fp8_blockwise().await?),
+        Some(ProjectionPolicy::WeightTraining(format)) => {
+            Some(clumsy_tensor::quantized::quantize_weight_training(weight, format).await?)
+        }
+        Some(ProjectionPolicy::Fp8BlockTraining) => {
+            Some(clumsy_tensor::quantized::quantize_fp8_blockwise(weight).await?)
+        }
         Some(ProjectionPolicy::Fp8Training {
             format, weight_scale, ..
         }) => Some(match format {
             QuantizedFormat::ScaledF8E4M3FN => {
-                weight
-                    .quantize_with::<clumsy_compute::encoding::ScaledF8E4M3FN>(weight_scale)
-                    .await?
+                clumsy_tensor::quantized::quantize_with::<clumsy_compute::encoding::ScaledF8E4M3FN>(
+                    weight,
+                    weight_scale,
+                )
+                .await?
             }
             QuantizedFormat::ScaledF8E5M2 => {
-                weight
-                    .quantize_with::<clumsy_compute::encoding::ScaledF8E5M2>(weight_scale)
+                clumsy_tensor::quantized::quantize_with::<clumsy_compute::encoding::ScaledF8E5M2>(weight, weight_scale)
                     .await?
             }
             _ => unreachable!("validated FP8 training format"),

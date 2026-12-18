@@ -55,7 +55,7 @@ pub async fn embedding(num_embeddings: usize, embedding_dim: usize, variables: V
                     Init::Normal { mean: 0., std: 1. },
                 )
                 .await?;
-            ensure!(!weight.is_quantized(), "Embedding weights must remain dense");
+            ensure!(weight.quantization().is_none(), "Embedding weights must remain dense");
             Ok(Embedding {
                 weight,
                 config: EmbeddingConfig {
@@ -78,7 +78,7 @@ impl ModuleImpl for Embedding {
     }
     fn validate_placement_inputs(&self, [indices]: &Self::Parameters) -> Result<()> {
         ensure!(
-            !indices.is_quantized()
+            indices.quantization().is_none()
                 && matches!(
                     indices.dtype(),
                     DType::U8 | DType::U16 | DType::U24 | DType::U32 | DType::I64

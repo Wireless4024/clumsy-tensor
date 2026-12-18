@@ -295,12 +295,12 @@ async fn exercise_dense_profile(device: Device) -> Result<()> {
     let context = profile.context().child("dense");
 
     let before = tuning_counters();
-    let cold = without_tuning(|| lhs[0].matmul(&rhs)).await?;
+    let cold = without_tuning(|| lhs[0].matmul(&rhs, None)).await?;
     assert_eq!(tuning_counters(), before, "unprofiled bypass must not enter tuning");
     assert!(profile.report().groups.is_empty());
 
     let before = tuning_counters();
-    let measured = do_tuning(TuningLevel::Plans, || context.scope(|| lhs[1].matmul(&rhs))).await?;
+    let measured = do_tuning(TuningLevel::Plans, || context.scope(|| lhs[1].matmul(&rhs, None))).await?;
     assert!(
         tuning_counters()[9] > before[9],
         "dense Plans must time native alternatives"
@@ -332,7 +332,7 @@ async fn exercise_dense_profile(device: Device) -> Result<()> {
     // The prior operands remain live: exact reuse must bind these different
     // input buffers, not any addresses retained while measuring the recipe.
     let before = tuning_counters();
-    let exact = context.scope(|| lhs[2].matmul(&rhs)).await?;
+    let exact = context.scope(|| lhs[2].matmul(&rhs, None)).await?;
     no_measurements(before);
     let report = profile.report();
     assert_eq!(report.groups.len(), 1);
@@ -358,7 +358,7 @@ async fn exercise_dense_profile(device: Device) -> Result<()> {
 
     let before_report = format!("{report:?}");
     let before = tuning_counters();
-    let bypassed = context.scope(|| without_tuning(|| lhs[3].matmul(&rhs))).await?;
+    let bypassed = context.scope(|| without_tuning(|| lhs[3].matmul(&rhs, None))).await?;
     assert_eq!(
         tuning_counters(),
         before,

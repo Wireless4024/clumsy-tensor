@@ -627,7 +627,7 @@ impl Model {
     }
     fn validate_tensor(&self, tensor: &Tensor) -> Result<()> {
         ensure!(
-            !tensor.is_quantized() && tensor.dtype() == DType::F32,
+            tensor.quantization().is_none() && tensor.dtype() == DType::F32,
             "Whisper inputs must be dense F32"
         );
         ensure!(
@@ -744,7 +744,7 @@ fn extent(shape: &[usize]) -> Result<usize> {
 async fn dense_weight(v: &VarBuilder, shape: &[usize], name: &str) -> Result<Weight> {
     let weight = v.get_weight(shape, name).await?;
     ensure!(
-        !weight.is_quantized() && weight.dtype() == DType::F32,
+        weight.quantization().is_none() && weight.dtype() == DType::F32,
         "Whisper weights must be dense F32"
     );
     Ok(weight)

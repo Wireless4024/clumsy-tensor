@@ -14,12 +14,15 @@ use clumsy_nn::{
 #[clumsy_tensor::main]
 async fn main() -> clumsy_nn::Result<()> {
     let device = Device::from_env()?;
-    let encoded = Tensor::from_slice(&[1f32; 3 * 64], &[3, 64])?
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1.))
-        .await?
-        .encoded_bytes()
-        .await?;
-    let weight = Tensor::from_encoded::<ScaledF8E4M3FN>(&encoded, &device)
+    let encoded = clumsy_tensor::quantized::encoded_bytes(
+        &clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+            &Tensor::from_slice(&[1f32; 3 * 64], &[3, 64])?,
+            Fp8Scale::Value(1.),
+        )
+        .await?,
+    )
+    .await?;
+    let weight = clumsy_tensor::quantized::from_encoded::<ScaledF8E4M3FN>(&encoded, &device)
         .await?
         .reshape(&[3, 64])?;
     let store = VarStore::new();
@@ -37,8 +40,8 @@ async fn main() -> clumsy_nn::Result<()> {
     let bytes = store.to_safetensors().await?;
     let loaded = VarStore::from_safetensors(&bytes, device, LoadMode::Inference).await?;
     assert_eq!(
-        loaded.get("projection.weight")?.encoded_bytes().await?,
-        layer.weight().as_tensor()?.encoded_bytes().await?
+        clumsy_tensor::quantized::encoded_bytes(&loaded.get("projection.weight")?).await?,
+        clumsy_tensor::quantized::encoded_bytes(layer.weight().as_tensor()?).await?
     );
     println!(
         "Encoded weight: {} bytes, format={:?}",

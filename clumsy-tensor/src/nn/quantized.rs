@@ -79,20 +79,10 @@ fn with_projection<T, R>(
         .flatten()
 }
 
-impl Tensor {
-    /// Run projections of this input in one forward, sharing the Q8 vector
-    /// across GGML weights. Only the exact untracked single-row BF16 handle
-    /// participates. Other inputs, layouts and matrix recipes pack independently.
-    /// Keep the group inside one native recording, capture or eager execution.
-    /// Writable aliases cannot mutate the input until the group finishes.
-    pub async fn with_shared_activation<R>(&self, projections: impl Future<Output = Result<R>>) -> Result<R> {
-        ProjectionInput::from(self.clone()).scope(projections).await
-    }
-}
-
 impl ProjectionInput {
-    /// Run projections against the same read-locked handle. A dense product
-    /// sees the BF16 row, never the activation pack.
+    /// Run each projection on the supplied handle. A single contiguous,
+    /// untracked BF16 row can share its Q8 pack across GGML products while
+    /// the row is read-locked. Dense products always see the original input.
     pub async fn project<R>(self, projections: impl AsyncFnOnce(&Tensor) -> Result<R>) -> Result<R> {
         let input = self.input.clone();
         self.scope(projections(&input)).await
@@ -105,7 +95,7 @@ impl ProjectionInput {
     async fn scope<R>(self, projections: impl Future<Output = Result<R>>) -> Result<R> {
         #[cfg(feature = "ggml")]
         if self.input.dtype() == DType::BF16
-            && !self.input.is_quantized()
+            && self.input.quantization().is_none()
             && !self.input.requires_grad()
             && self.input.layout().rank() == 2
             && self.input.layout().dim(0) == 1
@@ -121,46 +111,51 @@ impl ProjectionInput {
 }
 
 #[cfg(feature = "ggml")]
-impl Tensor {
-    /// For a frozen Linear weight `[out, in]`, select a physical-scale view
-    /// for small-row MMVQ or native MMQ without changing storage. Autograd sees the original input
-    /// and applies the straight-through input adjoint with this weight view.
-    pub fn packed_decode_view(&self, input: &Tensor) -> Result<Option<Self>> {
-        if !self.quantization().is_some_and(crate::QuantizedFormat::is_ggml)
-            || self.dtype() != DType::BF16
-            || input.dtype() != DType::BF16
-            || input.is_quantized()
-            || self.requires_grad()
-            || crate::capture::is_active()
-            || !input.device().same_device(&self.device())
-            || self.layout().rank() != 2
-            || input.layout().rank() != 2
-            || input.layout().dim(1) != self.layout().dim(1)
-        {
-            return Ok(None);
-        }
-        let transposed = self.layout().permute(&[1, 0])?;
-        let prepared = PreparedMatmul::new(input.layout(), &transposed)?;
-        let args = QuantizedMatmulArgs::new(
-            prepared.bind::<crate::BF16>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut()),
-            core::ptr::null(),
-            self.start_offset(),
-        );
-        let physical = self.with_dequant_dtype(DType::F32)?;
-        let Some(product) = packed_product(input, &physical, &prepared, &args)? else {
-            return Ok(None);
-        };
-        let usable = if args.m < MMQ_MIN_ROWS {
-            // Do not discard logical BF16 reconstruction on a pre-MMVQ image.
-            packed_stages_available(input, &product, &args)?
-        } else {
-            matches!(
-                product.layout,
-                clumsy_compute::nn::quantized::ggml::OperandLayout::Matrix(_)
-            )
-        };
-        Ok(usable.then_some(physical))
+impl super::Projection<'_> {
+    /// Prepare a frozen `[out, in]` weight for this projection. Keep its
+    /// logical reconstruction precision unless the packed product can run.
+    /// The result shares storage; neither branch materializes dense weights.
+    pub fn prepare_weight(input: &Tensor, weight: &Tensor) -> Result<Tensor> {
+        Ok(packed_weight(input, weight)?.unwrap_or_else(|| weight.clone()))
     }
+}
+
+#[cfg(feature = "ggml")]
+fn packed_weight(input: &Tensor, weight: &Tensor) -> Result<Option<Tensor>> {
+    if !weight.quantization().is_some_and(crate::QuantizedFormat::is_ggml)
+        || weight.dtype() != DType::BF16
+        || input.dtype() != DType::BF16
+        || input.quantization().is_some()
+        || weight.requires_grad()
+        || crate::capture::is_active()
+        || !input.device().same_device(&weight.device())
+        || weight.layout().rank() != 2
+        || input.layout().rank() != 2
+        || input.layout().dim(1) != weight.layout().dim(1)
+    {
+        return Ok(None);
+    }
+    let transposed = weight.layout().permute(&[1, 0])?;
+    let prepared = PreparedMatmul::new(input.layout(), &transposed)?;
+    let args = QuantizedMatmulArgs::new(
+        prepared.bind::<crate::BF16>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut()),
+        core::ptr::null(),
+        weight.start_offset(),
+    );
+    let physical = weight.with_dequant_dtype(DType::F32)?;
+    let Some(product) = packed_product(input, &physical, &prepared, &args)? else {
+        return Ok(None);
+    };
+    let usable = if args.m < MMQ_MIN_ROWS {
+        // Do not discard logical BF16 reconstruction on a pre-MMVQ image.
+        packed_stages_available(input, &product, &args)?
+    } else {
+        matches!(
+            product.layout,
+            clumsy_compute::nn::quantized::ggml::OperandLayout::Matrix(_)
+        )
+    };
+    Ok(usable.then_some(physical))
 }
 
 #[cfg(feature = "ggml")]
@@ -390,7 +385,7 @@ enum Operand {
 /// product an activation would, without the packed forms.
 pub(super) async fn activation_adjoint(grad: &Tensor, transposed_weight: &Tensor) -> Result<Tensor> {
     ensure!(
-        grad.dtype() == DType::F32 && !grad.is_quantized(),
+        grad.dtype() == DType::F32 && grad.quantization().is_none(),
         "quantized matmul expects a dense F32 cotangent"
     );
     ensure!(
@@ -432,9 +427,19 @@ async fn decoded_adjoint(grad: &Tensor, weight: &Tensor, rows_per_slab: usize) -
         let count = rows_per_slab.min(rows - start);
         let slab = weight.narrow(0, start, count)?;
         let dense = match weight.dtype() {
-            DType::F32 => slab.dequantize::<f32>().await?,
-            DType::BF16 => slab.dequantize::<crate::BF16>().await?.to_dtype(DType::F32).await?,
-            DType::F16 => slab.dequantize::<crate::F16>().await?.to_dtype(DType::F32).await?,
+            DType::F32 => crate::quantized::dequantize::<f32>(&slab).await?,
+            DType::BF16 => {
+                crate::quantized::dequantize::<crate::BF16>(&slab)
+                    .await?
+                    .to_dtype(DType::F32)
+                    .await?
+            }
+            DType::F16 => {
+                crate::quantized::dequantize::<crate::F16>(&slab)
+                    .await?
+                    .to_dtype(DType::F32)
+                    .await?
+            }
             _ => unreachable!("validated decoded matmul dtype"),
         };
         // Bypass activation autocast: both GEMM operands and all partial sums are F32.
@@ -457,7 +462,7 @@ async fn decoded_adjoint_accumulates_slabs_at_the_recorded_precision() -> Result
         scale: crate::F16::from_f32(scale),
         codes: [code; 32],
     });
-    let weight = Tensor::from_blocks(&blocks, &device)
+    let weight = crate::quantized::from_blocks(&blocks, &device)
         .await?
         .reshape(&[6, 32])?
         .narrow(0, 1, 5)?;
@@ -475,9 +480,9 @@ async fn decoded_adjoint_accumulates_slabs_at_the_recorded_precision() -> Result
 /// The weight's dense values at its reconstruction dtype.
 async fn decoded(weight: &Tensor) -> Result<Tensor> {
     match weight.dtype() {
-        DType::F32 => weight.dequantize::<f32>().await,
-        DType::F16 => weight.dequantize::<crate::F16>().await,
-        DType::BF16 => weight.dequantize::<crate::BF16>().await,
+        DType::F32 => crate::quantized::dequantize::<f32>(weight).await,
+        DType::F16 => crate::quantized::dequantize::<crate::F16>(weight).await,
+        DType::BF16 => crate::quantized::dequantize::<crate::BF16>(weight).await,
         dtype => Err(TensorError::UnsupportedOperation {
             operation: "quantized decode",
             dtype,

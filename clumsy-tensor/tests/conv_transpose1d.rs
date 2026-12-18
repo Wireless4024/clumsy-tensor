@@ -463,9 +463,11 @@ async fn invalid_transpose_requests_and_empty_configuration() -> Result<()> {
             .await
             .is_err()
     );
-    let encoded = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[1, 1, 32])?
-        .with_fp8_scale(1.)
-        .await?;
+    let encoded = clumsy_tensor::quantized::with_fp8_scale(
+        &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[1, 1, 32])?,
+        1.,
+    )
+    .await?;
     assert!(encoded.conv_transpose1d(&encoded, c).await.is_err());
     let empty = Tensor::from_slice::<f32>(&[], &[1, 2, 0])?;
     assert!(

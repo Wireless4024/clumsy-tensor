@@ -501,7 +501,7 @@ async fn fixed_clip_output_q8_0_reload() -> Result<()> {
     assert_eq!(params.len(), 1);
     let master = params.get(WEIGHT)?.variable().tensor().clone();
     assert_eq!(master.dtype(), DType::BF16);
-    assert!(!master.is_quantized());
+    assert!(master.quantization().is_none());
     let before = model.encode(&wave, SAMPLE_RATE).await?;
     let grads = before
         .to_dtype(DType::F32)
@@ -548,12 +548,10 @@ async fn fixed_clip_output_q8_0_reload() -> Result<()> {
             .iter()
             .all(|s| s.name.starts_with("speaker_encoder.") && (s.name.as_ref() == WEIGHT || s.encoding.is_none()))
     );
-    let packed = master
-        .detach()
-        .quantize_weight_training(format)
-        .await?
-        .encoded_bytes()
-        .await?;
+    let packed = clumsy_tensor::quantized::encoded_bytes(
+        &clumsy_tensor::quantized::quantize_weight_training(&master.detach(), format).await?,
+    )
+    .await?;
     let range = archive.range(WEIGHT)?;
     let mut saved = vec![0; range.len()];
     archive.read_range(&range, &mut saved).await?;
@@ -591,8 +589,8 @@ async fn fixed_clip_packed_output_uses_stored_scale() -> Result<()> {
     for name in source.tensors().keys().cloned().collect::<Vec<_>>() {
         let value = source.load_tensor(&name, &Device::Cpu).await?;
         let dense = if name.as_ref() == WEIGHT {
-            let encoded = value.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await?;
-            let decoded = encoded.dequantize::<BF16>().await?;
+            let encoded = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&value, Fp8Scale::AbsMax).await?;
+            let decoded = clumsy_tensor::quantized::dequantize::<BF16>(&encoded).await?;
             assert_ne!(decoded.to_le_bytes().await?, value.to_le_bytes().await?);
             packed.insert_quantized_parameter(&name, encoded)?;
             decoded

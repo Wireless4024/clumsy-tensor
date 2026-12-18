@@ -295,10 +295,11 @@ pub(crate) async fn materialize_selected(
     };
     for info in state {
         if let Some(format) = info.encoding {
-            let value = Tensor::from_encoded_format(format, tensors.bytes(&info.name).await?, &device)
-                .await?
-                .reshape(&info.shape)?
-                .with_dequant_dtype(info.dtype)?;
+            let value =
+                clumsy_tensor::quantized::from_encoded_format(format, tensors.bytes(&info.name).await?, &device)
+                    .await?
+                    .reshape(&info.shape)?
+                    .with_dequant_dtype(info.dtype)?;
             let entry = match info.role {
                 Role::Parameter => crate::store::Entry::EncodedParameter(value),
                 Role::Constant => crate::store::Entry::Constant(value),
@@ -345,7 +346,10 @@ pub(crate) async fn restore(
     store.check_writable()?;
     let entries = store.entries();
     for (name, entry) in &entries {
-        if entry.role() == Role::Constant || entry.tensor().is_quantized() || entry.tensor().storage().is_read_only() {
+        if entry.role() == Role::Constant
+            || entry.tensor().quantization().is_some()
+            || entry.tensor().storage().is_read_only()
+        {
             ensure!(
                 state_bytes(entry.tensor()).await? == tensors.bytes(name).await?,
                 "restore would replace immutable state {name}"
@@ -353,7 +357,10 @@ pub(crate) async fn restore(
         }
     }
     for (name, entry) in entries {
-        if entry.role() == Role::Constant || entry.tensor().is_quantized() || entry.tensor().storage().is_read_only() {
+        if entry.role() == Role::Constant
+            || entry.tensor().quantization().is_some()
+            || entry.tensor().storage().is_read_only()
+        {
             continue;
         }
         let shape: Vec<_> = entry.tensor().layout().dims().collect();
@@ -394,8 +401,8 @@ pub(crate) async fn snapshot_values(store: &VarStore) -> Result<Vec<NamedBytes>>
     Ok(data)
 }
 async fn state_bytes(tensor: &Tensor) -> Result<Vec<u8>> {
-    if tensor.is_quantized() {
-        tensor.encoded_bytes().await
+    if tensor.quantization().is_some() {
+        clumsy_tensor::quantized::encoded_bytes(tensor).await
     } else {
         tensor.to_le_bytes().await
     }

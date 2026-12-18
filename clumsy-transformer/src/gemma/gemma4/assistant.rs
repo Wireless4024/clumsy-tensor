@@ -264,7 +264,7 @@ impl Head {
         let table = self.table.acquire().await?;
         let rows = table.index_select(&ix, 0).await?;
         table.finish().await?;
-        let scores = hidden.matmul(&rows.t()?).await?;
+        let scores = hidden.matmul(&rows.t()?, None).await?;
         let best = scores.argmax(1).await?.to_device(&Device::Cpu).await?;
         Ok(U24::new(ids[best.as_slice::<u32>()?[0] as usize]))
     }

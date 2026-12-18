@@ -239,7 +239,7 @@ async fn external_fp8_model_hf_reference() -> Result<()> {
         for parameter_name in &reference.parameters {
             let parameter = store.get(parameter_name)?;
             assert_eq!(parameter.dtype(), DType::BF16);
-            assert!(!parameter.is_quantized());
+            assert!(parameter.quantization().is_none());
             let actual = gradients.get(&parameter)?.expect("original parameter gradient");
             let comparison = compare(
                 actual,

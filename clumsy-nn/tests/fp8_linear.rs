@@ -75,7 +75,7 @@ async fn run(device: &Device) -> Result<()> {
             let store = VarStore::new();
             store.insert_quantized_parameter(
                 "proj.weight",
-                Tensor::from_encoded_format(format, &raw, device)
+                clumsy_tensor::quantized::from_encoded_format(format, &raw, device)
                     .await?
                     .reshape(&[3, 5])?
                     .with_dequant_dtype(dtype)?,
@@ -128,7 +128,7 @@ async fn run(device: &Device) -> Result<()> {
                     .pp("proj"),
             )
             .await?;
-            assert!(layer.weight().is_quantized());
+            assert!(layer.weight().quantization().is_some());
             assert_eq!(layer.weight().quantization(), Some(format));
             for shape in [&[5][..], &[2, 2, 5][..]] {
                 let rows = shape.iter().product::<usize>() / 5;
@@ -175,9 +175,12 @@ async fn run(device: &Device) -> Result<()> {
                 } else {
                     input.clone()
                 };
-                let expected = matrix
-                    .matmul_fp8(&store.get("proj.weight")?.permute(&[1, 0])?, Fp8Scale::AbsMax)
-                    .await?;
+                let expected = clumsy_tensor::operation::linalg::scaled_mm(
+                    &matrix,
+                    &store.get("proj.weight")?.permute(&[1, 0])?,
+                    Fp8Scale::AbsMax,
+                )
+                .await?;
                 let expected = expected.reshape(&expected_shape)?.add(&store.get("proj.bias")?).await?;
                 assert_eq!(
                     values(&automatic).await?,
@@ -185,7 +188,10 @@ async fn run(device: &Device) -> Result<()> {
                     "scaled FP8 weights must select FP8 compute without a policy"
                 );
             }
-            assert_eq!(store.get("proj.weight")?.encoded_bytes().await?, raw);
+            assert_eq!(
+                clumsy_tensor::quantized::encoded_bytes(&store.get("proj.weight")?).await?,
+                raw
+            );
             assert_eq!(store.get("proj.bias")?.dtype(), dtype);
             // Default AbsMax handles zero input without changing the bias.
             let automatic = ordinary;
@@ -231,7 +237,7 @@ async fn run(device: &Device) -> Result<()> {
         let store = VarStore::new();
         store.insert_quantized_parameter(
             "q8.weight",
-            Tensor::from_blocks(
+            clumsy_tensor::quantized::from_blocks(
                 &[clumsy_compute::encoding::Q8_0 {
                     scale: clumsy_tensor::F16::ONE,
                     codes: [1; 32],
@@ -329,18 +335,24 @@ async fn training_policy(device: &Device) -> Result<()> {
                 let current = store.get("proj.weight")?;
                 let packed = match format {
                     QuantizedFormat::ScaledF8E4M3FN => {
-                        current
-                            .quantize_with::<clumsy_compute::encoding::ScaledF8E4M3FN>(Fp8Scale::AbsMax)
-                            .await?
+                        clumsy_tensor::quantized::quantize_with::<clumsy_compute::encoding::ScaledF8E4M3FN>(
+                            &current,
+                            Fp8Scale::AbsMax,
+                        )
+                        .await?
                     }
                     QuantizedFormat::ScaledF8E5M2 => {
-                        current
-                            .quantize_with::<clumsy_compute::encoding::ScaledF8E5M2>(Fp8Scale::AbsMax)
-                            .await?
+                        clumsy_tensor::quantized::quantize_with::<clumsy_compute::encoding::ScaledF8E5M2>(
+                            &current,
+                            Fp8Scale::AbsMax,
+                        )
+                        .await?
                     }
                     _ => unreachable!(),
                 };
-                let expected = input.matmul_fp8(&packed.permute(&[1, 0])?, Fp8Scale::AbsMax).await?;
+                let expected =
+                    clumsy_tensor::operation::linalg::scaled_mm(&input, &packed.permute(&[1, 0])?, Fp8Scale::AbsMax)
+                        .await?;
                 let actual = selected.forward_single(&input).await?;
                 assert_eq!(actual.dtype(), dtype);
                 let actual = values(&actual).await?;
@@ -358,7 +370,7 @@ async fn training_policy(device: &Device) -> Result<()> {
                     );
                 }
                 previous = Some(actual);
-                assert!(!current.is_quantized() && current.shares_storage(&canonical));
+                assert!(current.quantization().is_none() && current.shares_storage(&canonical));
                 assert_eq!(values(&current).await?, values(&updated).await?);
             }
             for scale in [0., -1., f32::NAN, f32::INFINITY] {
@@ -471,7 +483,7 @@ async fn block_training_optimizer(device: &Device) -> Result<()> {
         assert_eq!(tied.weight().as_tensor()?.id(), canonical_id);
         assert!(layer.weight().as_tensor()?.shares_storage(&canonical));
         assert!(tied.weight().as_tensor()?.shares_storage(&canonical));
-        assert!(!canonical.is_quantized());
+        assert!(canonical.quantization().is_none());
         assert_eq!(canonical.dtype(), dtype);
         assert_eq!(canonical.gradient_spec().unwrap().dtype(), gradient_dtype);
         assert_eq!(
@@ -557,7 +569,7 @@ async fn block_training_optimizer(device: &Device) -> Result<()> {
         assert_eq!(current.id(), canonical_id);
         assert_eq!(store.get("tied.weight")?.id(), canonical_id);
         assert!(current.shares_storage(&canonical));
-        assert!(!current.is_quantized());
+        assert!(current.quantization().is_none());
         assert_eq!(current.dtype(), dtype);
         let fresh = layer.forward_single(&input).await?;
         let fresh_values = values(&fresh).await?;

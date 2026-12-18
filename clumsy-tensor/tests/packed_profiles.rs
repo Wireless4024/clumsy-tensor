@@ -689,7 +689,7 @@ async fn tensor_inputs(device: &Device, m: usize, n: usize, k: usize, scale: f32
     let input = Tensor::from_slice_on(&vec![127. * scale; m * k], &[m, k], device).await?;
     let words = constant_weights(n, k);
     let raw: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let weights = Tensor::from_encoded_format(QuantizedFormat::Q8_0, &raw, device)
+    let weights = clumsy_tensor::quantized::from_encoded_format(QuantizedFormat::Q8_0, &raw, device)
         .await?
         .reshape(&[n, k])?
         .with_dequant_dtype(DType::F32)?;
@@ -712,7 +712,7 @@ async fn scopes(device: Device) -> Result<()> {
     let profile = PackedRowProfile::new(1..=64)?;
     let (a, b) = tensor_inputs(&device, 1, 65, 768, 1.).await?;
     let before = counters();
-    let output = with_packed_profile(&profile, || without_tuning(|| a.matmul(&b))).await?;
+    let output = with_packed_profile(&profile, || without_tuning(|| a.matmul(&b, None))).await?;
     assert_eq!(
         counters(),
         before,
@@ -726,7 +726,10 @@ async fn scopes(device: Device) -> Result<()> {
     for m in [1, 16] {
         let (a, b) = tensor_inputs(&device, m, 65, 768, 1.).await?;
         tensor_output(
-            do_tuning(TuningLevel::Plans, || with_packed_profile(&profile, || a.matmul(&b))).await?,
+            do_tuning(TuningLevel::Plans, || {
+                with_packed_profile(&profile, || a.matmul(&b, None))
+            })
+            .await?,
             768,
             1.,
         )
@@ -740,7 +743,7 @@ async fn scopes(device: Device) -> Result<()> {
     let (old_input, old_weights) = tensor_inputs(&device, 7, 65, 768, 3.).await?;
     let before = counters();
     tensor_output(
-        with_packed_profile(&profile, || old_input.matmul(&old_weights)).await?,
+        with_packed_profile(&profile, || old_input.matmul(&old_weights, None)).await?,
         768,
         3.,
     )
@@ -756,7 +759,7 @@ async fn scopes(device: Device) -> Result<()> {
     let (fresh_input, fresh_weights) = tensor_inputs(&device, 7, 65, 768, 8.).await?;
     let before = counters();
     tensor_output(
-        with_packed_profile(&profile, || fresh_input.matmul(&fresh_weights)).await?,
+        with_packed_profile(&profile, || fresh_input.matmul(&fresh_weights, None)).await?,
         768,
         8.,
     )
@@ -766,7 +769,7 @@ async fn scopes(device: Device) -> Result<()> {
     assert!(old_host.as_slice::<f32>()?.iter().all(|&value| value == 381.));
     tensor_output(
         do_tuning(TuningLevel::Plans, || {
-            with_packed_profile(&profile, || fresh_input.matmul(&fresh_weights))
+            with_packed_profile(&profile, || fresh_input.matmul(&fresh_weights, None))
         })
         .await?,
         768,
@@ -780,7 +783,7 @@ async fn scopes(device: Device) -> Result<()> {
     assert_eq!(profile.observations().len(), 3);
     let before = counters();
     tensor_output(
-        with_packed_profile(&profile, || old_input.matmul(&old_weights)).await?,
+        with_packed_profile(&profile, || old_input.matmul(&old_weights, None)).await?,
         768,
         3.,
     )
@@ -794,7 +797,7 @@ async fn scopes(device: Device) -> Result<()> {
     let held = cache.borrow_mut();
     let previous = profile.last_outcome().unwrap();
     let before = counters();
-    let output = without_tuning(|| with_packed_profile(&profile, || fresh_input.matmul(&fresh_weights))).await?;
+    let output = without_tuning(|| with_packed_profile(&profile, || fresh_input.matmul(&fresh_weights, None))).await?;
     assert_eq!(counters(), before, "warm bypass must not touch a held cache");
     assert_eq!(profile.last_outcome().unwrap().provenance, previous.provenance);
     assert_eq!(profile.observations().len(), 3);
@@ -806,7 +809,7 @@ async fn scopes(device: Device) -> Result<()> {
     let before = counters();
     drop(
         do_tuning(TuningLevel::Parameters, || {
-            with_packed_profile(&profile, || capture_input.matmul(&capture_weights))
+            with_packed_profile(&profile, || capture_input.matmul(&capture_weights, None))
         })
         .await?,
     );
@@ -814,7 +817,7 @@ async fn scopes(device: Device) -> Result<()> {
     // all initialized inputs remain owned through capture, replay and readback.
     unsafe { frame.begin_capture()? };
     let output = do_tuning(TuningLevel::Parameters, || {
-        with_packed_profile(&profile, || capture_input.matmul(&capture_weights))
+        with_packed_profile(&profile, || capture_input.matmul(&capture_weights, None))
     })
     .await;
     let graph = frame.finish();
@@ -832,17 +835,17 @@ async fn scopes(device: Device) -> Result<()> {
     drop(graph);
 
     let (wrong_input, wrong_weights) = tensor_inputs(&device, 7, 66, 768, 1.).await?;
-    let wrong = with_packed_profile(&profile, || wrong_input.matmul(&wrong_weights))
+    let wrong = with_packed_profile(&profile, || wrong_input.matmul(&wrong_weights, None))
         .await
         .expect_err("fixed shape must reject");
     assert!(format!("{wrong:#}").contains("profile fixed signature differs"));
     let (outside_input, outside_weights) = tensor_inputs(&device, 65, 65, 768, 1.).await?;
-    let outside = with_packed_profile(&profile, || outside_input.matmul(&outside_weights))
+    let outside = with_packed_profile(&profile, || outside_input.matmul(&outside_weights, None))
         .await
         .expect_err("outside domain must reject");
     assert!(format!("{outside:#}").contains("profile extent is outside its domain"));
     let batched = old_input.reshape(&[7, 1, 768])?;
-    let batched = with_packed_profile(&profile, || batched.matmul(&old_weights))
+    let batched = with_packed_profile(&profile, || batched.matmul(&old_weights, None))
         .await
         .expect_err("a batch axis must not be flattened into activation rows");
     assert!(format!("{batched:#}").contains("packed row profile requires a nonempty, nonbatched matrix invocation"));
@@ -860,7 +863,7 @@ async fn scopes(device: Device) -> Result<()> {
     let before = counters();
     tensor_output(
         do_tuning(TuningLevel::Plans, || {
-            with_packed_profile(&profile, || fresh_input.matmul(&fresh_weights))
+            with_packed_profile(&profile, || fresh_input.matmul(&fresh_weights, None))
         })
         .await?,
         768,

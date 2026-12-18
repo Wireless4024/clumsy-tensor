@@ -114,7 +114,7 @@ async fn transit(origin: Device, target: Device) -> Result<()> {
     assert!(small.to_host_buffer::<u32>(&source).await?.rebind(&unrelated).is_err());
     assert_eq!(source.checked_out(), 0);
 
-    let encoded = Tensor::from_blocks(
+    let encoded = clumsy_tensor::quantized::from_blocks(
         &[Q8_0 {
             scale: F16::from_f32(0.5),
             codes: [7; 32],
@@ -122,7 +122,7 @@ async fn transit(origin: Device, target: Device) -> Result<()> {
         &origin,
     )
     .await?;
-    let bytes = encoded.encoded_bytes().await?;
+    let bytes = clumsy_tensor::quantized::encoded_bytes(&encoded).await?;
     let encoded = encoded
         .view(DynLayout::strided(&[2, 3], &[1, 32])?, 1)?
         .with_dequant_dtype(DType::BF16)?;
@@ -137,7 +137,7 @@ async fn transit(origin: Device, target: Device) -> Result<()> {
         assert_eq!(result.dtype(), DType::BF16);
         assert_eq!(result.storage().num_bytes(), 102);
         assert_eq!(
-            result.view(DynLayout::contiguous(&[96])?, 0)?.encoded_bytes().await?,
+            clumsy_tensor::quantized::encoded_bytes(&result.view(DynLayout::contiguous(&[96])?, 0)?).await?,
             bytes
         );
     }

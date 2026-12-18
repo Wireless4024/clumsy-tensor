@@ -60,14 +60,14 @@ impl clumsy_compute::ops::OperationConfig for Mlp {
     }
 }
 async fn hidden([x, w1, b1, _, _]: &[Tensor; 5]) -> Result<(Tensor, Tensor)> {
-    let z = x.matmul(&w1.permute(&[1, 0])?).await?.add(b1).await?;
+    let z = x.matmul(&w1.permute([1, 0])?, None).await?.add(b1).await?;
     let h = z.tanh().await?;
     Ok((z, h))
 }
 /// The ordinary compositional reference has no custom backward boundary.
 pub async fn reference(inputs: &[Tensor; 5]) -> Result<Tensor> {
     let (_, h) = hidden(inputs).await?;
-    h.matmul(&inputs[3].permute(&[1, 0])?).await?.add(&inputs[4]).await
+    h.matmul(&inputs[3].permute([1, 0])?, None).await?.add(&inputs[4]).await
 }
 impl TensorOperation<5, 1> for Mlp {
     type Output = Tensor;
@@ -130,7 +130,11 @@ impl TensorOperation<5, 1> for Mlp {
     async fn forward(self, inputs: &[Tensor; 5], cx: ForwardContext<'_>) -> Result<Forward<Tensor, MlpBackward>> {
         self.calls.forward.set(self.calls.forward.get() + 1);
         let (z, h) = hidden(inputs).await?;
-        let y = h.matmul(&inputs[3].permute(&[1, 0])?).await?.add(&inputs[4]).await?;
+        let y = h
+            .matmul(&inputs[3].permute([1, 0])?, None)
+            .await?
+            .add(&inputs[4])
+            .await?;
         cx.finish(y, |save| {
             // Bias values are not needed by the VJP. Frozen weights still are.
             self.calls.saved.set(self.calls.saved.get() + 1);
@@ -168,10 +172,10 @@ impl Vjp<5, 1> for MlpBackward {
             result[4] = Contribution::Value(g.sum_to_shape(&[g.layout().dim(1)]).await?);
         }
         if needed[3] {
-            result[3] = Contribution::Value(g.permute(&[1, 0])?.matmul(&cx.value(&self.h)?).await?);
+            result[3] = Contribution::Value(g.permute([1, 0])?.matmul(&cx.value(&self.h)?, None).await?);
         }
         if needed[..3].iter().any(|v| *v) {
-            let dh = g.matmul(&cx.value(&self.w2)?).await?;
+            let dh = g.matmul(&cx.value(&self.w2)?, None).await?;
             // sech(z)^2 = (2 exp(-abs(z)) / (1 + exp(-2 abs(z))))^2.
             // Like compute's tanh VJP, do not subtract a saturated rounded h*h
             // from one. Tensor exp uses its existing backend numerical contract.
@@ -183,10 +187,10 @@ impl Vjp<5, 1> for MlpBackward {
                 .await?;
             let dz = dh.mul(&ratio.sqr().await?).await?;
             if needed[0] {
-                result[0] = Contribution::Value(dz.matmul(&cx.value(&self.w1)?).await?);
+                result[0] = Contribution::Value(dz.matmul(&cx.value(&self.w1)?, None).await?);
             }
             if needed[1] {
-                result[1] = Contribution::Value(dz.permute(&[1, 0])?.matmul(&cx.value(&self.x)?).await?);
+                result[1] = Contribution::Value(dz.permute([1, 0])?.matmul(&cx.value(&self.x)?, None).await?);
             }
             if needed[2] {
                 result[2] = Contribution::Value(dz.sum_to_shape(&[dz.layout().dim(1)]).await?);

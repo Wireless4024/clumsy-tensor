@@ -62,7 +62,7 @@ async fn placed_owner_wins_with_permission_off_and_on() -> Result<()> {
     }
     // Standalone matmul follows lhs, not the stored weight's group owner.
     let weight = layer.weight().acquire().await?;
-    let standalone = input.matmul(&weight.permute(&[1, 0])?).await?;
+    let standalone = input.matmul(&weight.permute(&[1, 0])?, None).await?;
     assert!(standalone.device().same_device(&Device::Cpu.as_ref()));
     assert_eq!(standalone.as_slice::<f32>()?, [50., 110.]);
     weight.finish().await?;

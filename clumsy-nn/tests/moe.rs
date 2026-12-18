@@ -312,7 +312,7 @@ async fn encoded_experts(
             .collect::<Vec<_>>();
         store.insert_quantized_parameter(
             "packed",
-            Tensor::from_blocks(&blocks, &Device::Cpu)
+            clumsy_tensor::quantized::from_blocks(&blocks, &Device::Cpu)
                 .await?
                 .reshape(&[5, 2, 32])?
                 .with_dequant_dtype(DType::BF16)?,
@@ -325,8 +325,7 @@ async fn encoded_experts(
         for expert in 0..5 {
             store.insert_quantized_parameter(
                 &format!("experts.{expert}.weight"),
-                codes
-                    .with_fp8_scale((expert + 1) as f32 * 0.5)
+                clumsy_tensor::quantized::with_fp8_scale(&codes, (expert + 1) as f32 * 0.5)
                     .await?
                     .with_dequant_dtype(DType::BF16)?,
             )?;

@@ -496,7 +496,7 @@ impl VisionEncoder {
         // A small F32 contraction per cell keeps the multiply-before-sum rule
         // without materializing a soft_tokens × padded_patches one-hot matrix.
         weights
-            .matmul(&grouped)
+            .matmul(&grouped, None)
             .await?
             .squeeze(1)?
             .to_dtype(DType::BF16)
@@ -565,7 +565,10 @@ async fn norm(width: usize, eps: f32, v: VarBuilder) -> Result<Norm> {
         v,
     )
     .await?;
-    ensure!(!norm.weight.is_quantized(), "Gemma vision norms must remain dense");
+    ensure!(
+        norm.weight.quantization().is_none(),
+        "Gemma vision norms must remain dense"
+    );
     Ok(norm)
 }
 struct Block {

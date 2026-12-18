@@ -143,11 +143,11 @@ async fn load(directory: &Path) -> Result<Value> {
         let lease = weight.acquire().await?;
         ensure!(lease.quantization() == Some(format), "resident encoding changed");
         let (codes, scales) = if tensorwide {
-            let bytes = lease.encoded_bytes().await?;
+            let bytes = clumsy_tensor::quantized::encoded_bytes(&lease).await?;
             ensure!(bytes[4..16].iter().all(|&byte| byte == 0), "scalar reserved header");
             (bytes[16..].to_vec(), vec![f32::from_le_bytes(bytes[..4].try_into()?)])
         } else {
-            lease.fp8_block_parts().await?
+            clumsy_tensor::quantized::fp8_block_parts(&lease).await?
         };
         ensure!(codes == expected_codes, "resident FP8 codes changed");
         ensure!(

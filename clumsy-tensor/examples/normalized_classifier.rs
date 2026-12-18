@@ -31,7 +31,10 @@ async fn main() -> Result<()> {
         .with_grad()?;
     let evaluate = async |gamma: &Tensor, beta: &Tensor, weight: &Tensor| -> Result<f32> {
         no_grad(async {
-            let logits = layer_norm(&input, gamma, beta, 0.03).await?.matmul(weight).await?;
+            let logits = layer_norm(&input, gamma, beta, 0.03)
+                .await?
+                .matmul(weight, None)
+                .await?;
             Ok(cross_entropy(&logits, &labels, -1, Reduction::Mean)
                 .await?
                 .to_device(&Device::Cpu)
@@ -46,7 +49,7 @@ async fn main() -> Result<()> {
     for _ in 0..24 {
         let normalized = layer_norm(&input, &gamma, &beta, 0.03).await?;
         let (training, _replay) = rng.dropout(&normalized, 0.25).await?;
-        let loss = cross_entropy(&training.matmul(&weight).await?, &labels, -1, Reduction::Mean).await?;
+        let loss = cross_entropy(&training.matmul(&weight, None).await?, &labels, -1, Reduction::Mean).await?;
         gradients.reset();
         loss.backward_into(None, &mut gradients).await?;
         no_grad(async {

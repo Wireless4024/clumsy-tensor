@@ -99,7 +99,7 @@ impl LoraFactors {
         let scope = scope.into();
         for (name, factor) in [("A", a), ("B", b)] {
             ensure!(
-                factor.dtype() == DType::F32 && factor.layout().rank() == 2 && !factor.is_quantized(),
+                factor.dtype() == DType::F32 && factor.layout().rank() == 2 && factor.quantization().is_none(),
                 "LoRA factor {name} of {scope} must be an F32 matrix"
             );
         }

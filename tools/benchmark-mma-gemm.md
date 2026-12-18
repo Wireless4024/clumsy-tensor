@@ -9,7 +9,7 @@ eligible native WMMA for BF16/FP16/FP8 storage with FP32 accumulation.
 ## API and arithmetic contract
 
 ```rust
-let output = lhs.matmul_with(&rhs, Gemm {
+let output = clumsy_tensor::operation::linalg::gemm(&lhs, &rhs, Gemm {
     reduced_precision: false,
     reduced_accumulator_precision: false,
 }).await?;
@@ -37,7 +37,7 @@ The Tensor binding preserves views, start offsets, strides, batch broadcasting
 and empty contractions through `PreparedMatmul`. Complete aligned dense tiles use
 MMA, and an M edge uses the `_m_tail` entry when the loaded image has it; N/K tails, other strides, batches and K=0 use ALU. Narrow modes require the same
 device and reject capture. Ordinary `Tensor::matmul` also accepts dense
-F16/BF16/FP8 with the default numerical policy; `matmul_with` selects explicit
+F16/BF16/FP8 with the default numerical policy; `operation::linalg::gemm` selects explicit
 forward precision flags.
 
 All existing dense storage modes have first-order backward. For Y=A@B, the

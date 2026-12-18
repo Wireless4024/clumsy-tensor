@@ -170,7 +170,7 @@ impl Vjp<2, 1> for Backward {
         };
         if needed[0] {
             let x = cx.value(&self.solution)?;
-            let da = db.matmul(&x.permute(&transpose)?).await?.neg().await?;
+            let da = db.matmul(&x.permute(&transpose)?, None).await?.neg().await?;
             let lower = (0..rows)
                 .flat_map(|i| (0..rows).map(move |j| u8::from(i > j)))
                 .collect::<Vec<_>>();

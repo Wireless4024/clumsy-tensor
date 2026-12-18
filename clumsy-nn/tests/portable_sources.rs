@@ -296,7 +296,7 @@ async fn plain_tensor_loading_preserves_dtype_until_explicit_conversion() -> Res
     let input = Tensor::from_slice(&[10f32, 20.], &[1, 2])?;
     assert_eq!(
         input
-            .matmul(&weight.permute(&[1, 0])?)
+            .matmul(&weight.permute(&[1, 0])?, None)
             .await?
             .add(&bias)
             .await?

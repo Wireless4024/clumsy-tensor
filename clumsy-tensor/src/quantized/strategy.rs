@@ -348,68 +348,66 @@ impl<B: EncodedBlock> QuantizationStrategy<B> for Direct {
     }
 }
 
-impl Tensor {
-    /// Tensor-wide strategy path. Plan geometry and workspace first, allocate
-    /// unpublished output/scratch, invoke preparation, then final encoding.
-    /// Direct is the legacy zero-header one-stage fast path; a prepared codec
-    /// can fill the header and output using device-local Tensor intermediates.
-    /// Scaled FP8 uses an identity straight-through derivative in logical value
-    /// space. Its fitted or fixed scale is metadata, not a trainable parameter.
-    /// Other formats require detached inputs.
-    #[allow(
-        clippy::await_holding_refcell_ref,
-        reason = "exclude aliased writes across asynchronous parameter fitting and encoding"
-    )]
-    pub async fn quantize_with<B: EncodedBlock>(&self, strategy: impl QuantizationStrategy<B>) -> Result<Self> {
-        ensure!(
-            B::FORMAT.supports_encode(),
-            "{} is read-only; no source encoder is registered",
-            B::FORMAT.name()
-        );
-        self.storage().require_dense("quantize_with")?;
-        ensure!(
-            !self.requires_grad()
-                || matches!(
-                    B::FORMAT,
-                    QuantizedFormat::ScaledF8E4M3FN | QuantizedFormat::ScaledF8E5M2
-                ),
-            "detach before quantizing tracked values to a format without a derivative policy"
-        );
-        ensure!(
-            B::FORMAT.supports_decode(self.dtype()),
-            "quantization result cannot retain source decode dtype {:?}",
-            self.dtype()
-        );
-        crate::capture::reject("device quantization inside capture")?;
-        let dims: Vec<_> = self.layout().dims().collect();
-        #[cfg(feature = "dynamic")]
-        if matches!(self.device(), crate::DeviceRef::Dynamic(_)) {
-            if !matches!(
+/// Tensor-wide strategy path. Plan geometry and workspace first, allocate
+/// unpublished output/scratch, invoke preparation, then final encoding.
+/// Direct is the legacy zero-header one-stage fast path; a prepared codec
+/// can fill the header and output using device-local Tensor intermediates.
+/// Scaled FP8 uses an identity straight-through derivative in logical value
+/// space. Its fitted or fixed scale is metadata, not a trainable parameter.
+/// Other formats require detached inputs.
+#[allow(
+    clippy::await_holding_refcell_ref,
+    reason = "exclude aliased writes across asynchronous parameter fitting and encoding"
+)]
+pub async fn quantize_with<B: EncodedBlock>(input: &Tensor, strategy: impl QuantizationStrategy<B>) -> Result<Tensor> {
+    ensure!(
+        B::FORMAT.supports_encode(),
+        "{} is read-only; no source encoder is registered",
+        B::FORMAT.name()
+    );
+    input.storage().require_dense("quantize_with")?;
+    ensure!(
+        !input.requires_grad()
+            || matches!(
                 B::FORMAT,
                 QuantizedFormat::ScaledF8E4M3FN | QuantizedFormat::ScaledF8E5M2
-            ) {
-                return Err(crate::TensorError::UnsupportedBackend {
-                    operation: "non-FP8 shader encoding",
-                }
-                .into());
+            ),
+        "detach before quantizing tracked values to a format without a derivative policy"
+    );
+    ensure!(
+        B::FORMAT.supports_decode(input.dtype()),
+        "quantization result cannot retain source decode dtype {:?}",
+        input.dtype()
+    );
+    crate::capture::reject("device quantization inside capture")?;
+    let dims: Vec<_> = input.layout().dims().collect();
+    #[cfg(feature = "dynamic")]
+    if matches!(input.device(), crate::DeviceRef::Dynamic(_)) {
+        if !matches!(
+            B::FORMAT,
+            QuantizedFormat::ScaledF8E4M3FN | QuantizedFormat::ScaledF8E5M2
+        ) {
+            return Err(crate::TensorError::UnsupportedBackend {
+                operation: "non-FP8 shader encoding",
             }
-            dispatch::shader::offered(self, B::FORMAT)?;
+            .into());
         }
-        let result = crate::no_grad(async {
-            let source = super::packed_source(self).await?;
-            let _read = source.storage().read()?;
-            let plan = strategy.plan(&source)?;
-            let mut output = QuantizeBuffers::<B>::allocate(plan, &source).await?;
-            let prepared = strategy.prepare(&source, &mut output).await?;
-            strategy.encode(&source, &prepared, &mut output).await?;
-            output.publish(&dims, self.dtype())
-        })
-        .await?;
-        let result = if crate::autograd::recording() && self.requires_grad() {
-            super::straight_through(self, result, "quantize_scaled_fp8")?
-        } else {
-            result
-        };
-        Ok(result)
+        dispatch::shader::offered(input, B::FORMAT)?;
     }
+    let result = crate::no_grad(async {
+        let source = super::packed_source(input).await?;
+        let _read = source.storage().read()?;
+        let plan = strategy.plan(&source)?;
+        let mut output = QuantizeBuffers::<B>::allocate(plan, &source).await?;
+        let prepared = strategy.prepare(&source, &mut output).await?;
+        strategy.encode(&source, &prepared, &mut output).await?;
+        output.publish(&dims, input.dtype())
+    })
+    .await?;
+    let result = if crate::autograd::recording() && input.requires_grad() {
+        super::straight_through(input, result, "quantize_scaled_fp8")?
+    } else {
+        result
+    };
+    Ok(result)
 }

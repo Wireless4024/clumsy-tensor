@@ -160,7 +160,7 @@ async fn implicit(origin: &Device, target: &Device) -> Result<()> {
         .await?
         .with_grad()?;
     transfer::set_auto_transfer(true);
-    let y = x.matmul(&w).await?;
+    let y = x.matmul(&w, None).await?;
     transfer::set_auto_transfer(false);
     let g = y.backward().await?;
     gradient(&g, &x, &[3., 7., 11., 3., 7., 11.]).await?;

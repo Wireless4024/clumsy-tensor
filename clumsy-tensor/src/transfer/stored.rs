@@ -138,7 +138,7 @@ impl StoredBytes {
         match self {
             Self::Host(value) => ensure!(
                 value.dtype() == DType::U8
-                    && !value.is_quantized()
+                    && value.quantization().is_none()
                     && value.layout().dims().eq([value.numel()])
                     && value.layout().is_contiguous()
                     && matches!(value.device(), crate::DeviceRef::Cpu),
@@ -213,7 +213,7 @@ pub struct StoredTensor {
 impl StoredTensor {
     pub fn host(value: Tensor) -> Result<Self> {
         ensure!(
-            !value.is_quantized() && value.layout().is_contiguous(),
+            value.quantization().is_none() && value.layout().is_contiguous(),
             "stored tensor must be dense"
         );
         let dtype = value.dtype();

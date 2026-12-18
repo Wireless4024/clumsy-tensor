@@ -36,8 +36,10 @@ fn saved_fp8_weight_adjoint_preserves_full_seed_under_autocast() -> Result<()> {
             let master = Tensor::from_slice_on(&vec![0.125f32; n * k], &[n, k], &device)
                 .await?
                 .with_grad_dtype(dtype)?;
-            let weight = master.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(0.125)).await?;
-            let output = input.matmul_fp8(&weight.t()?, Fp8Scale::Value(0.125)).await?;
+            let weight =
+                clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&master, Fp8Scale::Value(0.125)).await?;
+            let output =
+                clumsy_tensor::operation::linalg::scaled_mm(&input, &weight.t()?, Fp8Scale::Value(0.125)).await?;
             drop(weight);
             for _ in 0..2 {
                 let gradients = clumsy_tensor::amp::autocast_bf16(output.backward_with(&seed)).await?;
@@ -82,8 +84,11 @@ fn fp8_weight_adjoint_keeps_negative_zero_at_contraction_boundaries() -> Result<
             let master = Tensor::from_slice_on(&vec![1f32; n * k], &[n, k], &device)
                 .await?
                 .with_grad()?;
-            let weight = master.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1.)).await?;
-            let output = input.matmul_fp8(&weight.t()?, Fp8Scale::Value(2f32.powi(-120))).await?;
+            let weight =
+                clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&master, Fp8Scale::Value(1.)).await?;
+            let output =
+                clumsy_tensor::operation::linalg::scaled_mm(&input, &weight.t()?, Fp8Scale::Value(2f32.powi(-120)))
+                    .await?;
             let mut seeds = vec![0f32; m * n];
             seeds[(m - 1) * n..].fill(-2f32.powi(-22));
             let seed = Tensor::from_slice_on(&seeds, &[m, n], &device).await?;

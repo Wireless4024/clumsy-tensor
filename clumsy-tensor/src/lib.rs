@@ -86,7 +86,7 @@ pub use dims::{
     Dim,
     Dims,
 };
-mod quantized;
+pub mod quantized;
 mod storage;
 pub use quantized::{
     Direct,

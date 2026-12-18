@@ -66,7 +66,10 @@ async fn fixture(packed: bool) -> Result<(TransformerConfig, Vec<u8>)> {
         for info in dense.info() {
             let t = dense.get(&info.name)?;
             if info.name.ends_with("_proj.weight") {
-                store.insert_quantized_parameter(&info.name, t.quantize::<clumsy_compute::encoding::Q8_0>().await?)?;
+                store.insert_quantized_parameter(
+                    &info.name,
+                    clumsy_tensor::quantized::quantize::<clumsy_compute::encoding::Q8_0>(&t).await?,
+                )?;
             } else {
                 store.insert_parameter(&info.name, clumsy_nn::TensorMut::copy(&t).await?)?;
             }
@@ -319,12 +322,10 @@ async fn dense_qat_reloads_selected_projection() -> Result<()> {
         if entry.name.as_ref() == name {
             assert_eq!(
                 payload,
-                master
-                    .detach()
-                    .quantize_weight_training(Q8_0)
-                    .await?
-                    .encoded_bytes()
-                    .await?
+                clumsy_tensor::quantized::encoded_bytes(
+                    &clumsy_tensor::quantized::quantize_weight_training(&master.detach(), Q8_0).await?
+                )
+                .await?
             );
         } else {
             let source = original.range(&entry.name)?;

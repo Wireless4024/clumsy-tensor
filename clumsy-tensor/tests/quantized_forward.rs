@@ -27,7 +27,7 @@ async fn run(device: &Device) -> Result<()> {
     let formats = fixtures.len();
     let mut products = 0;
     for (format, raw, weights) in fixtures {
-        let encoded = Tensor::from_encoded_format(format, &raw, device)
+        let encoded = clumsy_tensor::quantized::from_encoded_format(format, &raw, device)
             .await?
             .reshape(&[BATCH, N, WIDTH])?;
         let mut shapes = vec![
@@ -81,7 +81,7 @@ async fn run(device: &Device) -> Result<()> {
                         .with_dequant_dtype(dtype)?
                         .permute(&[0, 2, 1])?;
                     let output = x
-                        .matmul(&rhs)
+                        .matmul(&rhs, None)
                         .await?
                         .to_device(&Device::Cpu)
                         .await?
@@ -110,7 +110,12 @@ async fn run(device: &Device) -> Result<()> {
                 }
             }
         }
-        assert_eq!(encoded.encoded_bytes().await?, raw, "forward mutated {}", format.name());
+        assert_eq!(
+            clumsy_tensor::quantized::encoded_bytes(&encoded).await?,
+            raw,
+            "forward mutated {}",
+            format.name()
+        );
     }
     #[cfg(feature = "ggml")]
     {
@@ -133,7 +138,7 @@ async fn run_ggml_matrix(device: &Device) -> Result<usize> {
         if format == QuantizedFormat::Q8_0 {
             continue;
         }
-        let encoded = Tensor::from_encoded_format(format, &raw, device)
+        let encoded = clumsy_tensor::quantized::from_encoded_format(format, &raw, device)
             .await?
             .reshape(&[BATCH, PHYSICAL_N, WIDTH])?;
         // A crop inside a physical block must retain the golden values for
@@ -157,7 +162,7 @@ async fn run_ggml_matrix(device: &Device) -> Result<usize> {
                 .with_dequant_dtype(DType::BF16)?
                 .permute(&[0, 2, 1])?;
             let output = x
-                .matmul(&rhs)
+                .matmul(&rhs, None)
                 .await?
                 .to_device(&Device::Cpu)
                 .await?
@@ -188,7 +193,7 @@ async fn run_ggml_matrix(device: &Device) -> Result<usize> {
             products += 1;
         }
         assert_eq!(
-            encoded.encoded_bytes().await?,
+            clumsy_tensor::quantized::encoded_bytes(&encoded).await?,
             raw,
             "matrix forward mutated {}",
             format.name()
@@ -237,13 +242,17 @@ async fn native_ggml_prefill(device: &Device) -> Result<()> {
             }
             _ => unreachable!(),
         };
-        let w = Tensor::from_encoded_format(format, &raw, device)
+        let w = clumsy_tensor::quantized::from_encoded_format(format, &raw, device)
             .await?
             .reshape(&[1, k])?
-            .with_dequant_dtype(DType::BF16)?
-            .packed_decode_view(&x)?
-            .expect("native MMQ");
-        let y = x.matmul(&w.permute(&[1, 0])?).await?.to_device(&Device::Cpu).await?;
+            .with_dequant_dtype(DType::BF16)?;
+        let w = clumsy_tensor::operation::Projection::prepare_weight(&x, &w)?;
+        assert_eq!(w.dtype(), DType::F32, "native MMQ");
+        let y = x
+            .matmul(&w.permute(&[1, 0])?, None)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?;
         assert_eq!(y.as_slice::<BF16>()?, &[BF16::from_f32(127. * weight); 8], "{format:?}");
     }
     Ok(())
@@ -259,18 +268,24 @@ async fn native_ggml_prefill_width(device: &Device, k: usize) -> Result<()> {
     }
     let input = Tensor::from_slice_on(&values, &[M, k], device).await?;
     for (format, raw, weights) in common::ggml_fixtures(1, N, k) {
-        let rhs = Tensor::from_encoded_format(format, &raw, device)
+        let rhs = clumsy_tensor::quantized::from_encoded_format(format, &raw, device)
             .await?
             .reshape(&[N, k])?
             .with_dequant_dtype(DType::BF16)?;
         let cropped = rhs.narrow(1, 1, k - 1)?;
-        assert!(cropped.packed_decode_view(&input.narrow(1, 1, k - 1)?)?.is_none());
+        assert_eq!(
+            clumsy_tensor::operation::Projection::prepare_weight(&input.narrow(1, 1, k - 1)?, &cropped)?.dtype(),
+            DType::BF16
+        );
         for m in [1, 7, 8, M] {
             let x = input.narrow(0, 0, m)?;
-            let w = rhs
-                .packed_decode_view(&x)?
-                .unwrap_or_else(|| panic!("missing packed {format:?} product for {m} rows"));
-            let output = x.matmul(&w.permute(&[1, 0])?).await?.to_device(&Device::Cpu).await?;
+            let w = clumsy_tensor::operation::Projection::prepare_weight(&x, &rhs)?;
+            assert_eq!(w.dtype(), DType::F32, "missing packed {format:?} product for {m} rows");
+            let output = x
+                .matmul(&w.permute(&[1, 0])?, None)
+                .await?
+                .to_device(&Device::Cpu)
+                .await?;
             for (i, actual) in output.as_slice::<BF16>()?.iter().enumerate() {
                 let (t, r) = (i / N, i % N);
                 let dot = 127. * weights[r * k + index(t)];

@@ -111,7 +111,7 @@ not promise to preserve NaN payloads. See the [Rust float contract](https://doc.
 
 ## Matrix multiplication
 
-`matmul` accepts `[..., M, K] @ [..., K, N]` and broadcasts batch axes, not the
+`x.matmul(&weight, None)` accepts `[..., M, K] @ [..., K, N]` and broadcasts batch axes, not the
 contracted axes. Dense F32/F64 paths support checked strided inputs. A Linear layer
 stores `[out_features, in_features]` and transposes its weight for forward use.
 For a projection followed by an activation, configure
@@ -119,12 +119,14 @@ For a projection followed by an activation, configure
 Q8 uses a separate encoded-right operand contract described in
 [quantization](quantization.md).
 
-Zero output elements require no numerical dispatch. A zero contraction dimension
-with a nonempty output is different: each output must still be initialized to zero.
+Pass `Some(&bias)` for a dense vector of shape `[N]`. Dense BF16 uses the
+bias rounding described below. Other products, including encoded weights,
+add the vector to the stored result with the usual broadcast rules. A zero
+contraction dimension gives zeros without bias and broadcasts the bias otherwise.
 
 ### BF16 matrix product with bias
 
-`Tensor::matmul_bias(rhs, bias)` computes dense BF16
+`x.matmul(rhs, Some(bias))` computes dense BF16
 `[..., M, K] @ [..., K, N] + bias[N]`. Matrix products accumulate in F32,
 and the final epilogue adds bias before converting the output to BF16.
 Inputs share one execution owner; matrix batch axes broadcast, and readable
@@ -148,13 +150,13 @@ implementation is `clumsy-tensor/src/nn/bias.rs`; focused checks are in
 
 ### Explicit GEMM numerical policy
 
-`Tensor::matmul_with(rhs, Gemm { reduced_precision, reduced_accumulator_precision })`
-selects one numerical specialization before launch. Ordinary `matmul()` remains
-unchanged and defaults to full-precision F32/F64 reference execution. The two
+`operation::linalg::gemm(lhs, rhs, Gemm { reduced_precision, reduced_accumulator_precision })`
+selects one numerical specialization before launch. Ordinary `matmul`
+defaults to full-precision F32/F64 reference execution. The two
 flags describe plain dense inputs and are independent.
 
 Scaled encoded FP8 weights use the separate explicit
-`Tensor::matmul_fp8(rhs, Fp8Scale)` API. It quantizes dense F32/F16/BF16
+`operation::linalg::scaled_mm(lhs, rhs, Fp8Scale)` API. It quantizes dense F32/F16/BF16
 activations to the weight's FP8 format, uses F32 matrix accumulators and keeps
 the activation dtype for the output. Its activation-scale policy is separate
 from these `Gemm` flags. See [FP8 weight computation](scaled-fp8.md#fp8-weight-computation)
@@ -168,7 +170,7 @@ for backend selection, numerical behavior and inference boundaries.
 | Plain E4M3FN/E5M2 FP8 | No effect | Selects F16 rather than F32 accumulation |
 | BF16 | No effect | No effect |
 
-The dense FP16/plain-FP8 `matmul_with` modes are dispatched on CPU, CUDA and HIP;
+The dense FP16/plain-FP8 `linalg::gemm` modes are dispatched on CPU, CUDA and HIP;
 [ALU GEMM](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning) owns the
 accumulator policy.
 Custom F32 TF32 uses `cvt.rn.tf32.f32` with `mma.sync.m16n8k8...f32` and FP32 output,
@@ -187,7 +189,7 @@ async fn run() -> Result<()> {
     let a = Tensor::from_slice(&[1f32, 2., 3., 4.], &[2, 2])?;
     let b = Tensor::from_slice(&[5f32, 6., 7., 8.], &[2, 2])?;
     let policy = Gemm { reduced_precision: true, reduced_accumulator_precision: false };
-    let y = a.matmul_with(&b, policy).await?;
+    let y = clumsy_tensor::operation::linalg::gemm(&a, &b, policy).await?;
     assert_eq!(y.as_slice::<f32>()?, [19., 22., 43., 50.]);
     Ok(())
 }

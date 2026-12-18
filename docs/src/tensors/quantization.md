@@ -11,28 +11,28 @@ and a shared 16-byte header. Changing the decode dtype does not copy the weights
 
 ```rust
 use clumsy_compute::encoding::ScaledF8E4M3FN;
-use clumsy_tensor::{DType, Device, Fp8Scale, Result, Tensor};
+use clumsy_tensor::{quantized, DType, Device, Fp8Scale, Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let input = Tensor::from_slice(&[0.5f32; 32], &[1, 32])?;
-    let encoded = input.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1.)).await?;
+    let encoded = quantized::quantize_with::<ScaledF8E4M3FN>(&input, Fp8Scale::Value(1.)).await?;
     assert_eq!(encoded.storage().num_bytes(), 48);
     let narrow = encoded.with_dequant_dtype(DType::BF16)?;
     assert!(encoded.shares_storage(&narrow));
-    let decoded = narrow.dequantize::<f32>().await?;
+    let decoded = quantized::dequantize::<f32>(&narrow).await?;
     assert_eq!(decoded.numel(), 32);
-    let bytes = encoded.encoded_bytes().await?;
-    let restored = Tensor::from_encoded::<ScaledF8E4M3FN>(&bytes, &Device::Cpu).await?.reshape(&[1, 32])?;
-    assert_eq!(restored.encoded_bytes().await?, bytes);
+    let bytes = quantized::encoded_bytes(&encoded).await?;
+    let restored = quantized::from_encoded::<ScaledF8E4M3FN>(&bytes, &Device::Cpu).await?.reshape(&[1, 32])?;
+    assert_eq!(quantized::encoded_bytes(&restored).await?, bytes);
     Ok(())
 }
 ```
 
 ## Optional tensor-wide quantization preparation
 
-`Tensor::quantize::<B>()` selects the `Direct` strategy for a supported headerless
-encoder, such as `Q8_0` with the `ggml` feature. Use `quantize_with::<B>(strategy)`
+`quantized::quantize::<B>(&input)` selects the `Direct` strategy for a supported headerless
+encoder, such as `Q8_0` with the `ggml` feature. Use `quantized::quantize_with::<B>(&input, strategy)`
 when a format needs preparation, such as initializing the shared FP8 scale above.
 Both APIs publish an encoded tensor on the source device.
 
@@ -54,7 +54,7 @@ Basic formats use `Parameter=()` and an empty header, so the kernel's parameter
 pointer stays null. Tensor-wide preparation is independent of per-block scale selection.
 
 For header-bearing formats, the full stored byte stream contains the shared
-header exactly once. `encoded_bytes()` requires the **complete logical tensor**
+header exactly once. `quantized::encoded_bytes(&input)` requires the **complete logical tensor**
 when `header_bytes()!=0` and rejects partial-view exports to avoid detached
 payloads without their shared metadata. Device decode uses a payload pointer after the
 header and an independent read-only parameter pointer to its beginning;
@@ -66,7 +66,7 @@ representation, including geometry, padding and appended scale grids where prese
 Scaled-FP8 `Linear` weights automatically select FP8 activation/weight computation
 with dense F32/F16/BF16 output and AbsMax activation scaling on supported execution
 owners; older CUDA devices retain weight-only matmul. Use
-`Tensor::matmul_fp8` directly or `Linear::with_fp8_compute` to override the scale. See the
+`operation::linalg::scaled_mm` directly or `Linear::with_fp8_compute` to override the scale. See the
 [FP8 computation contract](scaled-fp8.md#fp8-weight-computation); ordinary
 FP8-weight matmul retains the dense activation precision.
 
@@ -88,7 +88,7 @@ implementations keep their block-local contract. See
 
 ## Representation and execution
 
-`quantize_with` encodes on the source owner. `dequantize::<T>()` materializes
+`quantize_with` encodes on the source owner. `quantized::dequantize::<T>(&input)` materializes
 on that owner. Quantizing a noncontiguous view may first create a compact temporary.
 Import validates the physical extent and finite scales before publishing storage.
 
@@ -99,7 +99,7 @@ activation dtype. Bias addition remains a separate operation.
 
 ### Shared CPU/CUDA/HIP quantized products
 
-For weights stored as `[N, K]`, use `x.matmul(&weight.permute(&[1, 0])?)`;
+For weights stored as `[N, K]`, use `x.matmul(&weight.permute(&[1, 0])?, None)`;
 `Linear` performs the transpose for you. Offsets and strides count logical
 values, not encoded bytes. The output follows the activation dtype. Tensor
 supports three scaled-FP8 weight formats and, with `ggml`, thirteen GGML formats.
@@ -117,7 +117,7 @@ decoders. This applies to forward products and input gradients.
   strides and `K ≥ 64`, small products use a subgroup reduction (MMVQ) and products
   with at least 16 activation rows use tiled multiplication (MMQ). Eligible BF16
   products with 1×32 E4M3FN scales use a BF16 matrix tile. Other layouts use the
-  dequantized dense product. [`matmul_fp8`](scaled-fp8.md#fp8-weight-computation) explicitly
+  dequantized dense product. [`linalg::scaled_mm`](scaled-fp8.md#fp8-weight-computation) explicitly
   selects FP8 activation computation instead.
 - **GGML:** on CPU or with a 32-lane CUDA or HIP GGML image, eligible F32 or BF16 activations are
   packed into temporary Q8_1 blocks. Both K strides must be one and the weight
@@ -149,10 +149,10 @@ decoders. This applies to forward products and input gradients.
   ineligible layouts use the dequantized dense product instead. The packed
   paths never allocate a dense weight matrix.
 
-`input.with_shared_activation(async { ... }).await` lets several unbatched
+`ProjectionInput::from(input).project(async |row| { ... }).await` lets unbatched
 MMVQ projections of the same untracked, contiguous BF16 `[1, K]` tensor
 share one Q8_1 pack, even across weight formats. Qwen3.5 uses this for
-DeltaNet QKV/Z, full attention Q/K/V and MLP gate/up. The input stays
+DeltaNet QKV/Z, full attention Q/K/V and MLP gate/up. Use the supplied `row` for each product. The input stays
 read-only for the group; a later token gets a fresh pack. This shares
 neither weights nor projection outputs. See [packing and reuse](../kernels/packed-ggml.md#packing-timing-and-reuse).
 
@@ -209,7 +209,7 @@ physical U8 payloads. Quantization is not selected implicitly by a placement pro
 
 Gradients of packed fields and quantized optimizer updates are not implemented.
 Ordinary scaled-FP8 quantization has a logical straight-through rule.
-`Tensor::pointwise_weight(format)` passes the gradient to the dense BF16 master
+`quantized::pointwise_weight(&weight, format)` passes the gradient to the dense BF16 master
 while the convolution uses the encoded and decoded weight. An already-packed
 weight needs only its decoder. The `[out, in, 1]` or `[out, in, 1, 1]` kernel
 keeps its shape; each output channel's row must fit whole blocks of its format.
@@ -248,15 +248,15 @@ selection, including its [GPU fallback policy](#shared-cpucudahip-quantized-prod
 
 ```rust
 use clumsy_compute::encoding::Q8_0;
-use clumsy_tensor::{BF16, Device, F16, Result, Tensor};
+use clumsy_tensor::{quantized, BF16, Device, F16, Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
-    let weight = Tensor::from_blocks(&[Q8_0 {
+    let weight = quantized::from_blocks(&[Q8_0 {
         scale: F16::from_f32(0.5), codes: [2; 32],
     }], &Device::Cpu).await?.reshape(&[1, 32])?;
     let x = Tensor::from_slice(&[BF16::from_f32(1.); 32], &[1, 32])?.with_grad()?;
-    let y = x.matmul(&weight.permute(&[1, 0])?).await?;
+    let y = x.matmul(&weight.permute(&[1, 0])?, None).await?;
     let gradients = y.backward().await?;
     assert_eq!(gradients.get(&x)?.unwrap().as_slice::<f32>()?, [1.0; 32]);
     assert!(gradients.get(&weight)?.is_none());
@@ -288,15 +288,15 @@ recording. Detach it or enter a no-grad scope for diagnostic materialization.
 
 ```rust
 use clumsy_compute::encoding::ScaledF8E4M3FN;
-use clumsy_tensor::{BF16, DType, Fp8Scale, Result, Tensor};
+use clumsy_tensor::{quantized, BF16, DType, Fp8Scale, Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
-    let packed = Tensor::from_slice(&[0.25f32; 64], &[2, 32])?
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1.)).await?;
+    let dense = Tensor::from_slice(&[0.25f32; 64], &[2, 32])?;
+    let packed = quantized::quantize_with::<ScaledF8E4M3FN>(&dense, Fp8Scale::Value(1.)).await?;
     let weight = packed.with_dequant_dtype(DType::BF16)?.with_grad()?;
     let input = Tensor::from_slice(&[0.5f32; 96], &[3, 32])?;
-    let output = input.matmul(&weight.permute(&[1, 0])?).await?;
+    let output = input.matmul(&weight.permute(&[1, 0])?, None).await?;
     let gradients = output.backward().await?;
     let dw = gradients.get(&weight)?.unwrap();
     assert_eq!(dw.dtype(), DType::BF16);
@@ -350,7 +350,7 @@ Enable `ggml` on `clumsy-nn`, `clumsy-transformer` or `clumsy-tensor`.
 It is opt-in for Tensor/NN and enabled by default in the transformer and inference
 crates. For device image selection, see [building the optional entries](#building-and-checking-the-optional-entries).
 Q8_0, Q4_K, Q5_K, Q6_K and
-IQ4_XS support `Tensor::quantize::<B>()` for F32/F16/BF16 sources; the other
+IQ4_XS support `quantized::quantize::<B>(&input)` for F32/F16/BF16 sources; the other
 registered GGML formats remain decode-only. BF16 → IQ4_XS on CUDA/HIP fits
 candidate scales cooperatively within each block, without calibration or a
 change to the packed format. When a Q8_0 block's F16 scale

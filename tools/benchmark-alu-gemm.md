@@ -55,7 +55,7 @@ when supported. See the [MMA benchmark guide](benchmark-mma-gemm.md).
 
 F32 and F64 use one fused multiply-add recurrence. Tiles and parallel
 reductions are performance choices and need not agree bitwise.
-`Tensor::matmul_with` selects the explicit precision policy; ordinary
+`operation::linalg::gemm` selects the explicit precision policy; ordinary
 `Tensor::matmul` also accepts the supported dense narrow storage types.
 First-order gradients follow the [dense backward contract](dense-gemm-backward.md).
 CPU exports execute the shared staged worker for admitted layouts and the

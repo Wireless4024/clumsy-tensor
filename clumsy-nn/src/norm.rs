@@ -122,7 +122,7 @@ pub async fn layer_norm(hidden_size: usize, eps: f64, variables: VarBuilder) -> 
                     },
                 )
                 .await?;
-            ensure!(!bias.is_quantized(), "LayerNorm bias must remain dense");
+            ensure!(bias.quantization().is_none(), "LayerNorm bias must remain dense");
             Ok(LayerNorm {
                 weight,
                 bias,
@@ -170,7 +170,10 @@ async fn norm_weight(hidden_size: usize, variables: &VarBuilder) -> Result<Weigh
     let weight = variables
         .get_weight_with_hints(&[hidden_size], "weight", Init::Const(one))
         .await?;
-    ensure!(!weight.is_quantized(), "normalization weights must remain dense");
+    ensure!(
+        weight.quantization().is_none(),
+        "normalization weights must remain dense"
+    );
     Ok(weight)
 }
 fn validate(input: &Tensor, weight: &Weight, hidden_size: usize) -> Result<()> {
@@ -180,7 +183,7 @@ fn validate(input: &Tensor, weight: &Weight, hidden_size: usize) -> Result<()> {
         "normalization input feature dimension mismatch"
     );
     ensure!(
-        !input.is_quantized() && input.dtype() == weight.dtype(),
+        input.quantization().is_none() && input.dtype() == weight.dtype(),
         "normalization input dtype/representation mismatch"
     );
     Ok(())

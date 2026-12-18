@@ -54,11 +54,11 @@ impl<const GRAPH: bool> SingleRule<2> for Matmul<GRAPH> {
     ) -> Result<Option<Tensor>> {
         without_cpu_fallback(output, async {
             let left = match left {
-                Some(value) => Some(value.matmul(rhs).await?),
+                Some(value) => Some(value.matmul(rhs, None).await?),
                 None => None,
             };
             let right = match right {
-                Some(value) => Some(lhs.matmul(value).await?),
+                Some(value) => Some(lhs.matmul(value, None).await?),
                 None => None,
             };
             Ok(match (left, right) {
@@ -85,7 +85,10 @@ impl<const GRAPH: bool> SingleRule<2> for Matmul<GRAPH> {
                         let value = if i == 0 {
                             activation_gradient(grad, &transpose(rhs)?).await?
                         } else {
-                            transpose_for_weight_gradient(lhs, grad).await?.matmul(grad).await?
+                            transpose_for_weight_gradient(lhs, grad)
+                                .await?
+                                .matmul(grad, None)
+                                .await?
                         };
                         value.sum_to_shape(&dims).await?
                     } else {
@@ -103,7 +106,7 @@ impl<const GRAPH: bool> SingleRule<2> for Matmul<GRAPH> {
                         let value = if i == 0 {
                             activation_gradient(&grad, &other).await?
                         } else {
-                            other.matmul(&grad).await?
+                            other.matmul(&grad, None).await?
                         };
                         value.sum_to_shape(&dims).await?.to_dtype(dtype).await?
                     };
@@ -124,7 +127,7 @@ impl<const GRAPH: bool> SingleRule<2> for Matmul<GRAPH> {
 /// flattening them would regroup the next weight derivative's reductions.
 pub(super) async fn activation_gradient(grad: &Tensor, weight: &Tensor) -> Result<Tensor> {
     if crate::autograd::recording() {
-        return grad.matmul(weight).await;
+        return grad.matmul(weight, None).await;
     }
     let compute_units = match grad.device() {
         #[cfg(all(feature = "cuda", not(feature = "cublaslt")))]
@@ -159,12 +162,12 @@ pub(super) async fn activation_gradient(grad: &Tensor, weight: &Tensor) -> Resul
         // including their handling of a final signed zero.
         && k.is_multiple_of(32);
     if !fold {
-        return grad.matmul(weight).await;
+        return grad.matmul(weight, None).await;
     }
     let mut dims = seed.dims().collect::<Vec<_>>();
     *dims.last_mut().expect("matrix cotangent") = n;
     grad.reshape(&[rows, k])?
-        .matmul(&weight.reshape(&[k, n])?)
+        .matmul(&weight.reshape(&[k, n])?, None)
         .await?
         .reshape(&dims)
 }
@@ -418,7 +421,7 @@ impl SingleRule<2> for Quantized {
                     super::quantized::activation_adjoint(grad, &transpose(rhs)?).await?
                 } else {
                     transpose(&lhs.detach().to_dtype(crate::DType::F32).await?)?
-                        .matmul(grad)
+                        .matmul(grad, None)
                         .await?
                 };
                 let value = value.sum_to_shape(&input.layout().dims().collect::<Vec<_>>()).await?;
@@ -488,7 +491,7 @@ impl SingleRule<2> for Fp8 {
             let value = if needed[i] {
                 let value = if i == 0 {
                     let weight = rhs.detach().with_dequant_dtype(DType::F32)?;
-                    grad.matmul(&transpose(&weight)?).await?
+                    grad.matmul(&transpose(&weight)?, None).await?
                 } else {
                     let activation = activation.with_dequant_dtype(DType::F32)?;
                     fp8_weight_gradient(&activation, &grad, rhs).await?
@@ -533,7 +536,7 @@ async fn fp8_weight_gradient(activation: &Tensor, grad: &Tensor, weight: &Tensor
             && n >= 32
             && (k as u128) * (n as u128) >= u128::from(compute_units) * (4 * 64 * 64)
         {
-            let decoded = transpose(activation)?.dequantize::<f32>().await?;
+            let decoded = crate::quantized::dequantize::<f32>(&transpose(activation)?).await?;
             // Complete K32 panels and the uncached unsplit heuristic preserve
             // the old scalar FMA sequence. The internal entry also keeps the
             // full F32 cotangent outside ordinary dense projection autocast.
@@ -542,7 +545,7 @@ async fn fp8_weight_gradient(activation: &Tensor, grad: &Tensor, weight: &Tensor
     }
     // The encoded entry may accept a degenerate layout; other layouts decode
     // through its established fallback and retain their batch reduction tree.
-    transpose(&transpose(grad)?.matmul(activation).await?)
+    transpose(&transpose(grad)?.matmul(activation, None).await?)
 }
 
 pub(super) fn fp8_tracked(lhs: &Tensor, rhs: &Tensor) -> Result<bool> {

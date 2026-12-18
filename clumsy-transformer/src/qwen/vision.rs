@@ -314,6 +314,7 @@ impl Tower {
                     &patch
                         .reshape(&[c.block.hidden_size, pixels.layout().dim(1)])?
                         .permute(&[1, 0])?,
+                    None,
                 )
                 .await?
                 .add(&bias)

@@ -9,11 +9,10 @@ use clumsy_nn::{
 use clumsy_tensor::capture::shapes::InputAxis;
 
 async fn weight() -> Result<Tensor> {
-    Tensor::from_slice(
+    clumsy_tensor::quantized::quantize::<Q8_0>(&Tensor::from_slice(
         &(0..96).map(|i| (i % 13) as f32 / 8. - 0.75).collect::<Vec<_>>(),
         &[3, 32],
-    )?
-    .quantize::<Q8_0>()
+    )?)
     .await
 }
 
@@ -85,7 +84,7 @@ struct Projection {
 #[module]
 impl ModuleImpl for Projection {
     async fn forward_impl_t(&self, [input]: &[Tensor; 1], _: bool) -> Result<Tensor> {
-        input.matmul(&self.weight.permute(&[1, 0])?).await
+        input.matmul(&self.weight.permute(&[1, 0])?, None).await
     }
 }
 
@@ -95,12 +94,15 @@ async fn anonymous_encoded_capture_snapshots_codec_and_replays_values() -> Resul
         weight: weight().await?,
     };
     let format = layer.weight.quantization();
-    let bytes = layer.weight.encoded_bytes().await?;
+    let bytes = clumsy_tensor::quantized::encoded_bytes(&layer.weight).await?;
     let sample = input(2)?;
     let captured = capture::with_capture(layer.forward_single(&sample)).await?;
     assert_eq!(captured.unnamed_state().len(), 1);
     assert_eq!(captured.unnamed_state()[0].tensor.quantization(), format);
-    assert_eq!(captured.unnamed_state()[0].tensor.encoded_bytes().await?, bytes);
+    assert_eq!(
+        clumsy_tensor::quantized::encoded_bytes(&captured.unnamed_state()[0].tensor).await?,
+        bytes
+    );
     let expected = captured.output.as_slice::<f32>()?.to_vec();
     let replay = captured
         .into_model(

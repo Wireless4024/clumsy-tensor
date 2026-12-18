@@ -1089,7 +1089,7 @@ async fn anonymous_encoded_constants_preserve_format_bytes_and_decode_dtype() ->
     bytes.resize(16, 0);
     bytes.extend_from_slice(&[0x38, 0x40, 0xb8, 0]);
     let format = clumsy_compute::encoding::QuantizedFormat::ScaledF8E4M3FN;
-    let external = Tensor::from_encoded_format(format, &bytes, &Device::Cpu)
+    let external = clumsy_tensor::quantized::from_encoded_format(format, &bytes, &Device::Cpu)
         .await?
         .reshape(&[2, 2])?
         .with_dequant_dtype(DType::BF16)?;
@@ -1111,7 +1111,7 @@ async fn anonymous_encoded_constants_preserve_format_bytes_and_decode_dtype() ->
     assert_eq!(output.quantization(), Some(format));
     assert_eq!(output.dtype(), DType::BF16);
     assert_eq!(output.layout().dims().collect::<Vec<_>>(), [2, 2]);
-    assert_eq!(output.encoded_bytes().await?, bytes);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&output).await?, bytes);
     assert_eq!(loaded.store().info()[0].role, Role::Constant);
     assert!(clumsy_tensor::capture::state_name(&external).is_none());
     Ok(())

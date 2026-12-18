@@ -486,11 +486,11 @@ mod tests {
         let weights = Tensor::from_slice(&values(5 * 4), &[5, 4])?.permute(&[1, 0])?;
         for m in [1, 3] {
             let input = Tensor::from_slice(&values(m * 4), &[m, 4])?;
-            let expected = input.matmul(&weights).await?;
+            let expected = input.matmul(&weights, None).await?;
             let actual = input
                 .to_device(&device)
                 .await?
-                .matmul(&weights.to_device(&device).await?)
+                .matmul(&weights.to_device(&device).await?, None)
                 .await?
                 .to_device(&Device::Cpu)
                 .await?;
@@ -503,15 +503,19 @@ mod tests {
         let kv = Tensor::from_slice(&values(2 * 3 * 2 * 4), &[2, 3, 2, 4])?;
         let k = kv.view(crate::DynLayout::strided(&[2, 2, 1, 4, 3], &[24, 4, 0, 1, 8])?, 0)?;
         let v = kv.view(crate::DynLayout::strided(&[2, 2, 1, 3, 4], &[24, 4, 0, 8, 1])?, 0)?;
-        let expected_scores = q.matmul(&k).await?;
-        let expected = expected_scores.matmul(&v).await?;
-        let scores = q.to_device(&device).await?.matmul(&k.to_device(&device).await?).await?;
+        let expected_scores = q.matmul(&k, None).await?;
+        let expected = expected_scores.matmul(&v, None).await?;
+        let scores = q
+            .to_device(&device)
+            .await?
+            .matmul(&k.to_device(&device).await?, None)
+            .await?;
         assert_eq!(
             scores.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
             expected_scores.as_slice::<f32>()?
         );
         let actual = scores
-            .matmul(&v.to_device(&device).await?)
+            .matmul(&v.to_device(&device).await?, None)
             .await?
             .to_device(&Device::Cpu)
             .await?;

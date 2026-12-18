@@ -462,7 +462,7 @@ async fn bf16_embedding_norm_gating_projection_and_masked_loss() -> Result<()> {
     )
     .await?;
     let h = x.add(&n.silu().await?.mul(&n).await?).await?;
-    let logits = h.matmul(&m.permute(&[1, 0])?).await?;
+    let logits = h.matmul(&m.permute(&[1, 0])?, None).await?;
     assert_eq!(logits.gradient_spec().unwrap().dtype(), DType::BF16);
     close(
         &logits,

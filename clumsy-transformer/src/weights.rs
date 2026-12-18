@@ -64,7 +64,7 @@ impl TokenTable {
         let result = async {
             let mut rows = Vec::with_capacity(tokens.len());
             for id in tokens {
-                rows.push(table.narrow(0, id.get() as usize, 1)?.dequantize::<BF16>().await?);
+                rows.push(clumsy_tensor::quantized::dequantize::<BF16>(&table.narrow(0, id.get() as usize, 1)?).await?);
             }
             Tensor::cat(&rows.iter().collect::<Vec<_>>(), 0).await
         }
@@ -85,18 +85,18 @@ impl Bf16Linear {
         Ok(Self(linear_b(input, output, false, variables).await?))
     }
     pub(crate) async fn forward_single(&self, input: &Tensor) -> Result<Tensor> {
-        if self.0.weight().dtype() == DType::BF16 || self.0.weight().is_quantized() {
+        if self.0.weight().dtype() == DType::BF16 || self.0.weight().quantization().is_some() {
             return self.0.forward_single(input).await;
         }
         ensure!(
-            !input.is_quantized() && input.dtype() == DType::BF16 && input.layout().rank() == 2,
+            input.quantization().is_none() && input.dtype() == DType::BF16 && input.layout().rank() == 2,
             "projection requires a dense BF16 matrix"
         );
         let forward = async {
             let weight = self.0.weight().acquire().await?;
             let result = async {
                 let weight = weight.to_dtype(DType::BF16).await?;
-                input.matmul(&weight.permute(&[1, 0])?).await
+                input.matmul(&weight.permute(&[1, 0])?, None).await
             }
             .await;
             weight.finish().await?;

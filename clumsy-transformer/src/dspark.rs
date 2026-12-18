@@ -457,7 +457,7 @@ impl MarkovHead {
         let projection = head.get_existing("markov_w2.weight").await?;
         for weight in [&embedding, &projection] {
             ensure!(
-                !weight.is_quantized() && weight.dtype() == DType::BF16 && weight.layout().rank() == 2,
+                weight.quantization().is_none() && weight.dtype() == DType::BF16 && weight.layout().rank() == 2,
                 "Markov weights must be dense BF16 matrices"
             );
         }
@@ -492,7 +492,7 @@ impl MarkovHead {
     fn check_rows(&self, base: &Tensor) -> Result<usize> {
         ensure!(
             base.device().same_device(&self.embedding.device())
-                && !base.is_quantized()
+                && base.quantization().is_none()
                 && base.dtype() == DType::BF16
                 && base.layout().rank() == 2
                 && base.layout().dim(1) == self.target_ids.numel(),
@@ -503,7 +503,7 @@ impl MarkovHead {
 
     /// `base` holds F32 logits.
     async fn add_bias(&self, base: &Tensor, selected: &Tensor) -> Result<Tensor> {
-        let bias = selected.matmul(&self.projection.t()?).await?;
+        let bias = selected.matmul(&self.projection.t()?, None).await?;
         base.add(&bias.to_dtype(DType::F32).await?).await
     }
 

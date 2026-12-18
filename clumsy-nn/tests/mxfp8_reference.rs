@@ -241,7 +241,7 @@ async fn check_case(root: &Path, reference: &SafeTensors<'_>, case: &Value, devi
     placement.resolve(None)?;
     placement.materialize_resident().await?;
     let lease = layer.weight().acquire().await?;
-    let (actual_codes, actual_scales) = lease.fp8_block_parts().await?;
+    let (actual_codes, actual_scales) = clumsy_tensor::quantized::fp8_block_parts(&lease).await?;
     ensure!(actual_codes == codes.data(), "{id}: imported FP8 codes changed");
     let (scale_bytes, scale_dtype) = dense_saved(reference, key("scale_f32")?, &[w_shape[0], w_shape[1] / 32])?;
     ensure!(
@@ -259,15 +259,19 @@ async fn check_case(root: &Path, reference: &SafeTensors<'_>, case: &Value, devi
     let (expected_decoded, decoded_dtype) = dense_saved(reference, key("decoded_weight_f32")?, &w_shape)?;
     ensure!(decoded_dtype == DType::F32, "{id}: decoded weight dtype");
     ensure!(
-        lease.dequantize::<f32>().await?.to_le_bytes().await? == expected_decoded,
+        clumsy_tensor::quantized::dequantize::<f32>(&lease)
+            .await?
+            .to_le_bytes()
+            .await?
+            == expected_decoded,
         "{id}: full F32 weight reconstruction differs from upstream"
     );
     let (working_bytes, working_dtype) = dense_saved(reference, key("working_weight")?, &w_shape)?;
     ensure!(working_dtype == dtype, "{id}: working weight dtype");
     let decoded = match dtype {
-        DType::F32 => lease.dequantize::<f32>().await?,
-        DType::F16 => lease.dequantize::<F16>().await?,
-        DType::BF16 => lease.dequantize::<BF16>().await?,
+        DType::F32 => clumsy_tensor::quantized::dequantize::<f32>(&lease).await?,
+        DType::F16 => clumsy_tensor::quantized::dequantize::<F16>(&lease).await?,
+        DType::BF16 => clumsy_tensor::quantized::dequantize::<BF16>(&lease).await?,
         _ => unreachable!("validated dtype"),
     };
     ensure!(

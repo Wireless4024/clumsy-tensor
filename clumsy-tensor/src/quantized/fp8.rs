@@ -25,6 +25,13 @@ use clumsy_compute::encoding::{
 use clumsy_kernels::DATA;
 
 mod block;
+pub use block::{
+    fp8_block_parts,
+    quantize_fp8_blockwise,
+    quantize_fp8_groupwise,
+    quantize_fp8_rowwise,
+    with_fp8_block_scales,
+};
 #[cfg(test)]
 mod tests;
 
@@ -126,7 +133,7 @@ impl Tensor {
     /// values directly into E4 storage, without a dense reconstruction allocation.
     pub(crate) async fn fp8_to_e4(&self) -> Result<Self> {
         match self.quantization() {
-            None => return self.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await,
+            None => return crate::quantized::quantize_with::<ScaledF8E4M3FN>(self, Fp8Scale::AbsMax).await,
             Some(QuantizedFormat::ScaledF8E4M3FN) => return Ok(self.clone()),
             Some(QuantizedFormat::ScaledF8E5M2) => {}
             _ => anyhow::bail!("FP8 conversion requires dense or tensor-scaled FP8 storage"),
@@ -222,51 +229,51 @@ impl Tensor {
         };
         Ok(result)
     }
+}
 
-    /// Copy plain dense FP8 bits into one encoded allocation with a fixed,
-    /// 16-byte-aligned F32 scale header. No conversion or payload readback; offsets
-    /// and strides use the existing copy path. Scale 1 preserves plain FP8 values.
-    /// The result defaults to F32 reconstruction; with_dequant_dtype selects F16
-    /// or BF16. Checkpoint adapters must supply a decode multiplier, not its inverse.
-    pub async fn with_fp8_scale(&self, scale: f32) -> Result<Self> {
-        self.storage().require_dense("with_fp8_scale")?;
-        ensure!(!self.requires_grad(), "detach before importing scaled FP8");
-        let format = match self.dtype() {
-            DType::F8E4M3FN => QuantizedFormat::ScaledF8E4M3FN,
-            DType::F8E5M2 => QuantizedFormat::ScaledF8E5M2,
-            _ => anyhow::bail!("with_fp8_scale requires plain E4M3FN or E5M2 storage"),
-        };
-        crate::capture::reject("scaled FP8 import inside capture")?;
-        let mut header = [0u8; size_of::<Fp8Header>()];
-        header[..4].copy_from_slice(&scale.to_le_bytes());
-        format.validate_header_bytes(&header)?;
-        let dims: Vec<_> = self.layout().dims().collect();
-        let mut output = Allocation::new_format(
-            format.bytes_for_shape(&dims)?,
-            crate::StorageFormat::Encoded(format),
-            self.device(),
-        )
-        .await?;
-        match self.device() {
-            #[cfg(feature = "dynamic")]
-            crate::DeviceRef::Dynamic(_) => {
-                let bytes = Tensor::from_slice_on(&header, &[header.len()], &self.device().to_owned()).await?;
-                crate::data::copy_into(&bytes, &mut output, 0).await?;
-            }
-            _ => {
-                crate::data::fill_allocation(&mut output, 0, 1, scale)?;
-                crate::data::fill_allocation(&mut output, 1, 3, 0f32)?;
-            }
+/// Copy plain dense FP8 bits into one encoded allocation with a fixed,
+/// 16-byte-aligned F32 scale header. No conversion or payload readback; offsets
+/// and strides use the existing copy path. Scale 1 preserves plain FP8 values.
+/// The result defaults to F32 reconstruction; with_dequant_dtype selects F16
+/// or BF16. Checkpoint adapters must supply a decode multiplier, not its inverse.
+pub async fn with_fp8_scale(input: &Tensor, scale: f32) -> Result<Tensor> {
+    input.storage().require_dense("with_fp8_scale")?;
+    ensure!(!input.requires_grad(), "detach before importing scaled FP8");
+    let format = match input.dtype() {
+        DType::F8E4M3FN => QuantizedFormat::ScaledF8E4M3FN,
+        DType::F8E5M2 => QuantizedFormat::ScaledF8E5M2,
+        _ => anyhow::bail!("with_fp8_scale requires plain E4M3FN or E5M2 storage"),
+    };
+    crate::capture::reject("scaled FP8 import inside capture")?;
+    let mut header = [0u8; size_of::<Fp8Header>()];
+    header[..4].copy_from_slice(&scale.to_le_bytes());
+    format.validate_header_bytes(&header)?;
+    let dims: Vec<_> = input.layout().dims().collect();
+    let mut output = Allocation::new_format(
+        format.bytes_for_shape(&dims)?,
+        crate::StorageFormat::Encoded(format),
+        input.device(),
+    )
+    .await?;
+    match input.device() {
+        #[cfg(feature = "dynamic")]
+        crate::DeviceRef::Dynamic(_) => {
+            let bytes = Tensor::from_slice_on(&header, &[header.len()], &input.device().to_owned()).await?;
+            crate::data::copy_into(&bytes, &mut output, 0).await?;
         }
-        // Both FP8 dtypes occupy one byte, so the copy's element offset is bytes.
-        crate::data::copy_into(self, &mut output, format.header_bytes()).await?;
-        // SAFETY: the fills or copy write the 16-byte header (the validated scale, then zeros) and `copy_into` writes
-        // all numel one-byte codes after it, exactly `bytes_for_shape`; every FP8 bit pattern is a valid scaled-FP8
-        // payload.
-        Self::from_storage(
-            unsafe { Storage::encoded(format, output) },
-            DynLayout::contiguous(&dims)?,
-            0,
-        )
+        _ => {
+            crate::data::fill_allocation(&mut output, 0, 1, scale)?;
+            crate::data::fill_allocation(&mut output, 1, 3, 0f32)?;
+        }
     }
+    // Both FP8 dtypes occupy one byte, so the copy's element offset is bytes.
+    crate::data::copy_into(input, &mut output, format.header_bytes()).await?;
+    // SAFETY: the fills or copy write the 16-byte header (the validated scale, then zeros) and `copy_into` writes
+    // all numel one-byte codes after it, exactly `bytes_for_shape`; every FP8 bit pattern is a valid scaled-FP8
+    // payload.
+    Tensor::from_storage(
+        unsafe { Storage::encoded(format, output) },
+        DynLayout::contiguous(&dims)?,
+        0,
+    )
 }

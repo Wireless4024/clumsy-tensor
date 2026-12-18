@@ -62,8 +62,8 @@ impl Format {
     }
     async fn encode(self, value: &Tensor) -> Result<Tensor> {
         match self {
-            Self::E4 => value.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await,
-            Self::E5 => value.quantize_with::<ScaledF8E5M2>(Fp8Scale::AbsMax).await,
+            Self::E4 => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(value, Fp8Scale::AbsMax).await,
+            Self::E5 => clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(value, Fp8Scale::AbsMax).await,
         }
     }
 }
@@ -81,8 +81,8 @@ type Parameters = BTreeMap<Rc<str>, Tensor>;
 type Bytes = BTreeMap<Rc<str>, Vec<u8>>;
 
 async fn bytes(value: &Tensor) -> Result<Vec<u8>> {
-    if value.is_quantized() {
-        value.detach().encoded_bytes().await
+    if value.quantization().is_some() {
+        clumsy_tensor::quantized::encoded_bytes(&value.detach()).await
     } else {
         value.to_le_bytes().await
     }
@@ -172,8 +172,8 @@ async fn model(device: &Device, format: Format, reference: &Reference) -> Result
             .count(),
         14
     );
-    assert!(!parameters["model.embed_tokens.weight"].is_quantized());
-    assert!(!parameters["model.norm.weight"].is_quantized());
+    assert!(!parameters["model.embed_tokens.weight"].quantization().is_some());
+    assert!(!parameters["model.norm.weight"].quantization().is_some());
     // BTreeMap is a read-only Backend. Builder lookup must keep the original
     // tracked identities, including the embedding shared by the output head.
     let variables =
@@ -222,7 +222,10 @@ async fn run(device: &Device) -> Result<()> {
                 let gradient = gradients
                     .get(parameter)?
                     .with_context(|| format!("{format:?} pass {pass}: missing original parameter gradient {name}"))?;
-                assert!(!gradient.is_quantized(), "{name}: logical gradient must be dense");
+                assert!(
+                    gradient.quantization().is_none(),
+                    "{name}: logical gradient must be dense"
+                );
                 assert_eq!(
                     gradient.dtype(),
                     parameter.gradient_spec().unwrap().dtype(),
@@ -249,7 +252,7 @@ async fn run(device: &Device) -> Result<()> {
                 minimum_peak = minimum_peak.min(peak);
                 if pass == 1 {
                     later_gradients.insert(name.clone(), actual);
-                } else if parameter.is_quantized() {
+                } else if parameter.quantization().is_some() {
                     changed_projection |= actual
                         .iter()
                         .zip(&later_gradients[name])
@@ -319,7 +322,8 @@ async fn checked_training_forward(
         drop(cache);
         let normalized = normalized.context("missing final-norm observation")?;
         let head = format.encode(&store.get("model.embed_tokens.weight")?.detach()).await?;
-        let expected = normalized.matmul_fp8(&head.permute(&[1, 0])?, Fp8Scale::AbsMax).await?;
+        let expected =
+            clumsy_tensor::operation::linalg::scaled_mm(&normalized, &head.permute(&[1, 0])?, Fp8Scale::AbsMax).await?;
         let actual = values(&logits).await?;
         assert_eq!(
             actual,
@@ -382,7 +386,7 @@ async fn train(device: &Device) -> Result<()> {
         for name in &reference.parameters {
             let parameter = store.get(name)?;
             assert!(
-                !parameter.is_quantized(),
+                parameter.quantization().is_none(),
                 "canonical parameter must remain dense: {name}"
             );
             assert_eq!(parameter.dtype(), DType::BF16);
@@ -460,7 +464,7 @@ async fn train(device: &Device) -> Result<()> {
             for (name, original) in &originals {
                 let parameter = store.get(name)?;
                 assert!(
-                    !parameter.is_quantized(),
+                    parameter.quantization().is_none(),
                     "{name}: encoded storage replaced the canonical parameter"
                 );
                 assert_eq!(parameter.dtype(), DType::BF16);

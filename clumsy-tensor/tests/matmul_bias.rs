@@ -13,6 +13,30 @@ use clumsy_tensor::{
     },
 };
 
+#[clumsy_compute_macros::test]
+async fn cpu_optional_bias_dense_and_encoded() -> Result<()> {
+    use clumsy_compute::encoding::ScaledF8E4M3FN;
+    use clumsy_tensor::{
+        Fp8Scale,
+        quantized::quantize_with,
+    };
+
+    let x = Tensor::from_slice(&[1f32, 2., -1., 1.], &[2, 2])?;
+    let w = Tensor::from_slice(&[1f32, -2., 3., 4.], &[2, 2])?;
+    let b = Tensor::from_slice(&[1f32, -1.], &[2])?.with_grad()?;
+    let encoded = quantize_with::<ScaledF8E4M3FN>(&w, Fp8Scale::Value(1.)).await?;
+    for weight in [&w, &encoded] {
+        let plain = x.matmul(weight, None).await?;
+        assert_eq!(plain.as_slice::<f32>()?, [7., 6., 2., 6.]);
+        let y = x.matmul(weight, Some(&b)).await?;
+        assert_eq!(y.as_slice::<f32>()?, [8., 5., 3., 5.]);
+        let grads = y.sum_all().await?.backward().await?;
+        assert_eq!(grads.get(&b)?.unwrap().as_slice::<f32>()?, [2., 2.]);
+        assert!(x.matmul(weight, Some(&b.reshape(&[1, 2])?)).await.is_err());
+    }
+    Ok(())
+}
+
 async fn tensor(values: &[f32], shape: &[usize], device: &Device) -> Result<Tensor> {
     Tensor::from_slice_on(
         &values.iter().copied().map(BF16::from_f32).collect::<Vec<_>>(),
@@ -52,7 +76,7 @@ async fn biased_matmul_applies_bias_before_output_and_rebinds_bias() -> Result<(
     // The dot product is exactly a BF16 midpoint. A separate matrix output
     // rounds to 1; another half-ULP bias still rounds to 1. One final rounding
     // after the positive bias instead produces 1 + 1/128.
-    let separate = a.matmul(&b).await?.add(&positive).await?;
+    let separate = a.matmul(&b, None).await?.add(&positive).await?;
     assert_eq!(bits(separate).await?, vec![0x3f80; m * n]);
     #[cfg(feature = "cublaslt")]
     let before = match &device {
@@ -60,7 +84,7 @@ async fn biased_matmul_applies_bias_before_output_and_rebinds_bias() -> Result<(
         _ => None,
     };
     for (bias, expected) in [(&positive, 0x3f81), (&negative, 0x3f80), (&positive, 0x3f81)] {
-        let output = a.matmul_bias(&b, bias).await?;
+        let output = a.matmul(&b, Some(bias)).await?;
         assert!(output.layout().dims().eq([m, n]));
         assert_eq!(output.dtype(), DType::BF16);
         assert_eq!(bits(output).await?, vec![expected; m * n]);
@@ -108,7 +132,7 @@ async fn biased_matmul_packed_bias_has_a_distinct_column_and_batch_contract() ->
             Device::Cuda(device) => Some(device.vendor_gemm_stats().executions),
             _ => None,
         };
-        let output = a.matmul_bias(&b, &bias).await?;
+        let output = a.matmul(&b, Some(&bias)).await?;
         let mut expected = Vec::new();
         for batch in 0..batches {
             for row in 0..m {
@@ -159,7 +183,7 @@ async fn biased_matmul_broadcasts_batches_and_reads_strided_bias() -> Result<()>
     let bias = tensor(&[-99., 0.25, -99., -0.5, -99.], &[5], &device)
         .await?
         .view(DynLayout::strided(&[2], &[2])?, 1)?;
-    let output = a.matmul_bias(&b, &bias).await?;
+    let output = a.matmul(&b, Some(&bias)).await?;
     assert!(output.layout().dims().eq([2, 3, 2, 2]));
     let mut expected = Vec::new();
     for left_batch in 0..2 {
@@ -175,7 +199,7 @@ async fn biased_matmul_broadcasts_batches_and_reads_strided_bias() -> Result<()>
     }
     assert_eq!(bits(output).await?, expected);
     let shared_bias = tensor(&[0.5], &[1], &device).await?.broadcast_as(&[2])?;
-    let output = a.matmul_bias(&b, &shared_bias).await?;
+    let output = a.matmul(&b, Some(&shared_bias)).await?;
     assert_eq!(
         bits(output).await?[..2],
         [BF16::from_f32(2.).to_bits(), BF16::from_f32(3.5).to_bits()]
@@ -189,21 +213,21 @@ async fn biased_matmul_empty_contractions_and_validation() -> Result<()> {
     let bias = tensor(&[0.25, -0.5], &[2], &device).await?;
     let a = tensor(&[], &[2, 3, 0], &device).await?;
     let b = tensor(&[], &[1, 0, 2], &device).await?;
-    let output = a.matmul_bias(&b, &bias).await?;
+    let output = a.matmul(&b, Some(&bias)).await?;
     assert!(output.layout().dims().eq([2, 3, 2]));
     assert_eq!(bits(output).await?, [0x3e80, 0xbf00].repeat(6));
     let empty = tensor(&[], &[0, 3], &device).await?;
     let rhs = tensor(&[1.; 6], &[3, 2], &device).await?;
-    assert!(bits(empty.matmul_bias(&rhs, &bias).await?).await?.is_empty());
+    assert!(bits(empty.matmul(&rhs, Some(&bias)).await?).await?.is_empty());
     let lhs = tensor(&[1.; 3], &[1, 3], &device).await?;
-    assert!(lhs.matmul_bias(&rhs, &bias.reshape(&[1, 2])?).await.is_err());
-    assert!(lhs.matmul_bias(&rhs, &bias.narrow(0, 0, 1)?).await.is_err());
-    assert!(lhs.to_dtype(DType::F32).await?.matmul_bias(&rhs, &bias).await.is_err());
-    assert!(lhs.reshape(&[3])?.matmul_bias(&rhs, &bias).await.is_err());
-    assert!(lhs.matmul_bias(&rhs.permute(&[1, 0])?, &bias).await.is_err());
+    assert!(lhs.matmul(&rhs, Some(&bias.reshape(&[1, 2])?)).await.is_err());
+    assert!(lhs.matmul(&rhs, Some(&bias.narrow(0, 0, 1)?)).await.is_err());
+    assert!(lhs.to_dtype(DType::F32).await?.matmul(&rhs, Some(&bias)).await.is_err());
+    assert!(lhs.reshape(&[3])?.matmul(&rhs, Some(&bias)).await.is_err());
+    assert!(lhs.matmul(&rhs.permute(&[1, 0])?, Some(&bias)).await.is_err());
     if !matches!(device, Device::Cpu) {
         let foreign_bias = tensor(&[0.25, -0.5], &[2], &Device::Cpu).await?;
-        assert!(lhs.matmul_bias(&rhs, &foreign_bias).await.is_err());
+        assert!(lhs.matmul(&rhs, Some(&foreign_bias)).await.is_err());
     }
     Ok(())
 }
@@ -216,7 +240,7 @@ async fn biased_matmul_first_order_gradients_reduce_broadcasts() -> Result<()> {
         .await?
         .with_grad_dtype(DType::BF16)?;
     let bias = tensor(&[0.25], &[1], &device).await?.with_grad()?;
-    let output = a.matmul_bias(&b, &bias).await?;
+    let output = a.matmul(&b, Some(&bias)).await?;
     let gradients = output.backward().await?;
     let da = gradients.get(&a)?.unwrap().to_device(&Device::Cpu).await?;
     let db = gradients.get(&b)?.unwrap().to_device(&Device::Cpu).await?;

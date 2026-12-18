@@ -405,7 +405,7 @@ impl PointwiseLora {
     pub fn declare(scope: &str, weight: &Weight) -> Result<Option<Self>> {
         let dims = weight.layout().dims().collect::<Vec<_>>();
         let (out, input) = match dims.as_slice() {
-            [out, input, 1] | [out, input, 1, 1] if !weight.is_quantized() => (*out, *input),
+            [out, input, 1] | [out, input, 1, 1] if weight.quantization().is_none() => (*out, *input),
             _ => anyhow::bail!("pointwise LoRA requires a dense 1×1 convolution weight"),
         };
         let super::weight::WeightValue::Logical { group, transforms, .. } = &weight.inner else {

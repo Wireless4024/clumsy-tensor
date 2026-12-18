@@ -299,13 +299,13 @@ impl Model {
         ensure!(p.len() == 4, "model needs four parameter blocks");
         match self {
             Self::Sinusoid { .. } => {
-                x.matmul(&p[0])
+                x.matmul(&p[0], None)
                     .await?
                     .add(&p[1])
                     .await?
                     .apply(Tanh::new(TanhVariant::Accurate))
                     .await?
-                    .matmul(&p[2])
+                    .matmul(&p[2], None)
                     .await?
                     .add(&p[3])
                     .await
@@ -328,7 +328,7 @@ impl Model {
                 .avg_pool2d(Pool2dConfig::new([2, 2]))
                 .await?
                 .reshape(&[n, 49 * channels])?
-                .matmul(&p[2])
+                .matmul(&p[2], None)
                 .await?
                 .add(&p[3])
                 .await

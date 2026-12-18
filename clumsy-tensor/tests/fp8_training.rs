@@ -27,8 +27,10 @@ async fn host(value: &Tensor) -> Result<Vec<f32>> {
 }
 async fn encode(value: &Tensor, format: QuantizedFormat, scale: Fp8Scale) -> Result<Tensor> {
     match format {
-        QuantizedFormat::ScaledF8E4M3FN => value.quantize_with::<ScaledF8E4M3FN>(scale).await,
-        QuantizedFormat::ScaledF8E5M2 => value.quantize_with::<ScaledF8E5M2>(scale).await,
+        QuantizedFormat::ScaledF8E4M3FN => {
+            clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(value, scale).await
+        }
+        QuantizedFormat::ScaledF8E5M2 => clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(value, scale).await,
         _ => unreachable!(),
     }
 }
@@ -165,13 +167,13 @@ async fn broadcast_gradients(device: &Device) -> Result<()> {
                     .with_grad_dtype(gradient_dtype)?;
                 let source = Tensor::from_slice_on(&rhs_storage, &[rhs_storage.len()], device).await?;
                 let allocation = encode(&source, format, Fp8Scale::Value(0.25)).await?;
-                let before = allocation.encoded_bytes().await?;
+                let before = clumsy_tensor::quantized::encoded_bytes(&allocation).await?;
                 let weight = allocation
                     .view(DynLayout::strided(rhs_shape, &rhs_strides)?, 3)?
                     .with_dequant_dtype(DType::BF16)?
                     .with_grad_dtype(gradient_dtype)?;
                 let seed = Tensor::from_slice_on(&g, output_shape, device).await?;
-                let output = input.matmul_fp8(&weight, Fp8Scale::Value(0.5)).await?;
+                let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, Fp8Scale::Value(0.5)).await?;
                 assert!(
                     output.layout().dims().eq(output_shape.iter().copied()),
                     "{label}: output shape"
@@ -183,7 +185,7 @@ async fn broadcast_gradients(device: &Device) -> Result<()> {
                 {
                     let actual = gradients.get(original)?.expect("original broadcast operand gradient");
                     assert_eq!(actual.dtype(), gradient_dtype, "{label} {name}: requested cotangent");
-                    assert!(!actual.is_quantized());
+                    assert!(actual.quantization().is_none());
                     assert!(
                         actual.layout().dims().eq(shape.iter().copied()),
                         "{label} {name}: reduced shape"
@@ -212,7 +214,7 @@ async fn broadcast_gradients(device: &Device) -> Result<()> {
                     }
                 }
                 assert_eq!(
-                    allocation.encoded_bytes().await?,
+                    clumsy_tensor::quantized::encoded_bytes(&allocation).await?,
                     before,
                     "{label}: broadcast backward changed encoded weights"
                 );
@@ -225,11 +227,13 @@ async fn broadcast_gradients(device: &Device) -> Result<()> {
 #[clumsy_compute_macros::test]
 async fn cpu_fp8_saved_operand_gradients() -> Result<()> {
     let input = Tensor::from_slice(&[0.2f32, -0.7, 1.1, 1.4, 0.3, -0.6], &[2, 3])?.with_grad()?;
-    let weight = Tensor::from_slice(&[0.5f32, -1., 1.5, 0.25, -0.75, 2.], &[3, 2])?
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(0.25))
-        .await?
-        .with_grad_dtype(DType::F32)?;
-    let output = input.matmul_fp8(&weight, Fp8Scale::Value(0.5)).await?;
+    let weight = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+        &Tensor::from_slice(&[0.5f32, -1., 1.5, 0.25, -0.75, 2.], &[3, 2])?,
+        Fp8Scale::Value(0.25),
+    )
+    .await?
+    .with_grad_dtype(DType::F32)?;
+    let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, Fp8Scale::Value(0.5)).await?;
     let seed = Tensor::from_slice(&[1f32, -0.5, 0.75, 0.25], &[2, 2])?;
     let gradients = output.backward_with(&seed).await?;
     assert_eq!(
@@ -272,20 +276,20 @@ async fn matrix_cases(device: &Device) -> Result<()> {
                     .await?
                     .with_grad_dtype(DType::F32)?;
                 let allocation = encode(&master, format, Fp8Scale::Value(0.37)).await?;
-                let before = allocation.encoded_bytes().await?;
+                let before = clumsy_tensor::quantized::encoded_bytes(&allocation).await?;
                 let weight = allocation
                     .with_dequant_dtype(DType::BF16)?
                     .narrow(0, 1, batches * n * k)?
                     .reshape(&[batches, n, k])?
                     .permute(&[0, 2, 1])?;
                 let rounded = clumsy_tensor::no_grad(encode(&input, format, policy)).await?;
-                let a = host(&rounded.dequantize::<f32>().await?).await?;
-                let w = host(&weight.detach().dequantize::<f32>().await?).await?;
+                let a = host(&clumsy_tensor::quantized::dequantize::<f32>(&rounded).await?).await?;
+                let w = host(&clumsy_tensor::quantized::dequantize::<f32>(&weight.detach()).await?).await?;
                 let seed_values = (0..batches * m * n)
                     .map(|i| ((i * 3 % 11) as f32 - 5.) / 16.)
                     .collect::<Vec<_>>();
                 let seed = Tensor::from_slice_on(&seed_values, &[batches, m, n], device).await?;
-                let output = input.matmul_fp8(&weight, policy).await?;
+                let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, policy).await?;
                 assert_eq!(output.dtype(), dtype);
                 assert_eq!(output.gradient_spec().unwrap().dtype(), DType::F32);
                 let mut dx = vec![0f32; m * k];
@@ -310,7 +314,7 @@ async fn matrix_cases(device: &Device) -> Result<()> {
                     .get(&master)?
                     .expect("original dense weight producer gradient");
                 close(&host(actual).await?, &dw, "quantizer/view dW");
-                assert_eq!(allocation.encoded_bytes().await?, before);
+                assert_eq!(clumsy_tensor::quantized::encoded_bytes(&allocation).await?, before);
                 assert!(output.backward_graph_with(&seed).await.is_err());
                 drop(weight);
                 drop(allocation);
@@ -331,31 +335,42 @@ async fn matrix_cases(device: &Device) -> Result<()> {
         .to_dtype(DType::BF16)
         .await?
         .with_grad_dtype(DType::BF16)?;
-    let weight = Tensor::from_slice_on(&[0.5f32, -1., 1.5, 0.25], &[2, 2], device)
-        .await?
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(0.25))
-        .await?
-        .with_grad_dtype(DType::BF16)?;
-    let output = input.matmul_fp8(&weight, Fp8Scale::Value(0.5)).await?;
+    let weight = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+        &Tensor::from_slice_on(&[0.5f32, -1., 1.5, 0.25], &[2, 2], device).await?,
+        Fp8Scale::Value(0.25),
+    )
+    .await?
+    .with_grad_dtype(DType::BF16)?;
+    let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, Fp8Scale::Value(0.5)).await?;
     let gradients = output.backward().await?;
     assert_eq!(gradients.get(&input)?.unwrap().dtype(), DType::BF16);
     assert_eq!(gradients.get(&weight)?.unwrap().dtype(), DType::BF16);
     assert_eq!(host(gradients.get(&input)?.unwrap()).await?, [-0.5, 1.75, -0.5, 1.75]);
     assert_eq!(host(gradients.get(&weight)?.unwrap()).await?, [4., 4., 6., 6.]);
     let unsupported = input.detach().to_dtype(DType::F32).await?.with_grad_dtype(DType::F64)?;
-    assert!(unsupported.matmul_fp8(&weight, Fp8Scale::AbsMax).await.is_err());
-    let untracked = clumsy_tensor::no_grad(input.matmul_fp8(&weight, Fp8Scale::AbsMax)).await?;
+    assert!(
+        clumsy_tensor::operation::linalg::scaled_mm(&unsupported, &weight, Fp8Scale::AbsMax)
+            .await
+            .is_err()
+    );
+    let untracked = clumsy_tensor::no_grad(clumsy_tensor::operation::linalg::scaled_mm(
+        &input,
+        &weight,
+        Fp8Scale::AbsMax,
+    ))
+    .await?;
     assert!(!untracked.requires_grad());
     for (batch, m, k, n) in [(1, 0, 3, 2), (1, 2, 0, 3), (1, 2, 3, 0), (0, 2, 3, 2)] {
         let input = Tensor::from_slice_on(&vec![f32::NAN; batch * m * k], &[batch, m, k], device)
             .await?
             .with_grad()?;
-        let weight = Tensor::from_slice_on(&vec![1f32; k * n], &[1, k, n], device)
-            .await?
-            .quantize_with::<ScaledF8E5M2>(Fp8Scale::AbsMax)
-            .await?
-            .with_grad_dtype(DType::F32)?;
-        let output = input.matmul_fp8(&weight, Fp8Scale::AbsMax).await?;
+        let weight = clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(
+            &Tensor::from_slice_on(&vec![1f32; k * n], &[1, k, n], device).await?,
+            Fp8Scale::AbsMax,
+        )
+        .await?
+        .with_grad_dtype(DType::F32)?;
+        let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, Fp8Scale::AbsMax).await?;
         assert!(host(&output).await?.iter().all(|v| *v == 0.));
         let gradients = output.backward().await?;
         assert_eq!(host(gradients.get(&input)?.unwrap()).await?, vec![0.; batch * m * k]);

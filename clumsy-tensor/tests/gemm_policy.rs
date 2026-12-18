@@ -59,27 +59,27 @@ async fn cpu_fp32_uses_canonical_fma() {
     let a = Tensor::from_slice(&[-1f32, 1. + f32::EPSILON], &[1, 2]).unwrap();
     let b = Tensor::from_slice(&[1f32, 1. - f32::EPSILON], &[2, 1]).unwrap();
     let expected = -f32::EPSILON * f32::EPSILON;
-    let ordinary = a.matmul(&b).await.unwrap();
-    let precise = a
-        .matmul_with(
-            &b,
-            Gemm {
-                reduced_precision: false,
-                reduced_accumulator_precision: false,
-            },
-        )
-        .await
-        .unwrap();
-    let relaxed = a
-        .matmul_with(
-            &b,
-            Gemm {
-                reduced_precision: true,
-                reduced_accumulator_precision: false,
-            },
-        )
-        .await
-        .unwrap();
+    let ordinary = a.matmul(&b, None).await.unwrap();
+    let precise = clumsy_tensor::operation::linalg::gemm(
+        &a,
+        &b,
+        Gemm {
+            reduced_precision: false,
+            reduced_accumulator_precision: false,
+        },
+    )
+    .await
+    .unwrap();
+    let relaxed = clumsy_tensor::operation::linalg::gemm(
+        &a,
+        &b,
+        Gemm {
+            reduced_precision: true,
+            reduced_accumulator_precision: false,
+        },
+    )
+    .await
+    .unwrap();
     for (name, result) in [("matmul", ordinary), ("F32", precise), ("TF32 fallback", relaxed)] {
         let got = result.as_slice::<f32>().unwrap()[0];
         assert_eq!(
@@ -94,39 +94,39 @@ async fn cpu_fp32_uses_canonical_fma() {
 async fn cpu_dispatch_keeps_consistent_small_matrix_results() {
     let a = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[2, 3]).unwrap();
     let b = Tensor::from_slice(&[7f32, 8., 9., 10., 11., 12.], &[3, 2]).unwrap();
-    let baseline = a.matmul(&b).await.unwrap().as_slice::<f32>().unwrap().to_vec();
+    let baseline = a.matmul(&b, None).await.unwrap().as_slice::<f32>().unwrap().to_vec();
     for rp in [false, true] {
         for ra in [false, true] {
-            let output = a
-                .matmul_with(
-                    &b,
-                    Gemm {
-                        reduced_precision: rp,
-                        reduced_accumulator_precision: ra,
-                    },
-                )
-                .await
-                .unwrap();
+            let output = clumsy_tensor::operation::linalg::gemm(
+                &a,
+                &b,
+                Gemm {
+                    reduced_precision: rp,
+                    reduced_accumulator_precision: ra,
+                },
+            )
+            .await
+            .unwrap();
             assert_eq!(output.as_slice::<f32>().unwrap(), baseline);
         }
     }
     let a = Tensor::from_slice(&[F16::from_f32(1.); 4], &[2, 2]).unwrap();
     let b = Tensor::from_slice(&[F16::from_f32(2.); 4], &[2, 2]).unwrap();
     assert_eq!(
-        a.matmul(&b).await.unwrap().as_slice::<F16>().unwrap(),
+        a.matmul(&b, None).await.unwrap().as_slice::<F16>().unwrap(),
         [F16::from_f32(4.); 4]
     );
     for reduced_accumulator_precision in [false, true] {
-        let result = a
-            .matmul_with(
-                &b,
-                Gemm {
-                    reduced_precision: true,
-                    reduced_accumulator_precision,
-                },
-            )
-            .await
-            .unwrap();
+        let result = clumsy_tensor::operation::linalg::gemm(
+            &a,
+            &b,
+            Gemm {
+                reduced_precision: true,
+                reduced_accumulator_precision,
+            },
+        )
+        .await
+        .unwrap();
         assert_eq!(result.as_slice::<F16>().unwrap(), [F16::from_f32(4.); 4]);
     }
 }
@@ -166,36 +166,36 @@ async fn native_cuda_dispatch_selects_tf32_once_or_falls_back() {
             .to_device(&cuda)
             .await
             .unwrap();
-        let tf32 = a
-            .matmul_with(
-                &b,
-                Gemm {
-                    reduced_precision: true,
-                    reduced_accumulator_precision: false,
-                },
-            )
-            .await
-            .unwrap();
-        let both = a
-            .matmul_with(
-                &b,
-                Gemm {
-                    reduced_precision: true,
-                    reduced_accumulator_precision: true,
-                },
-            )
-            .await
-            .unwrap();
-        let fp32 = a
-            .matmul_with(
-                &b,
-                Gemm {
-                    reduced_precision: false,
-                    reduced_accumulator_precision: true,
-                },
-            )
-            .await
-            .unwrap();
+        let tf32 = clumsy_tensor::operation::linalg::gemm(
+            &a,
+            &b,
+            Gemm {
+                reduced_precision: true,
+                reduced_accumulator_precision: false,
+            },
+        )
+        .await
+        .unwrap();
+        let both = clumsy_tensor::operation::linalg::gemm(
+            &a,
+            &b,
+            Gemm {
+                reduced_precision: true,
+                reduced_accumulator_precision: true,
+            },
+        )
+        .await
+        .unwrap();
+        let fp32 = clumsy_tensor::operation::linalg::gemm(
+            &a,
+            &b,
+            Gemm {
+                reduced_precision: false,
+                reduced_accumulator_precision: true,
+            },
+        )
+        .await
+        .unwrap();
         let tf32 = tf32.to_device(&Device::Cpu).await.unwrap();
         let both = both.to_device(&Device::Cpu).await.unwrap();
         let fp32 = fp32.to_device(&Device::Cpu).await.unwrap();
@@ -225,20 +225,20 @@ async fn native_cuda_dispatch_selects_tf32_once_or_falls_back() {
         .to_device(&cuda)
         .await
         .unwrap();
-    let expected = a.matmul(&b).await.unwrap().to_device(&Device::Cpu).await.unwrap();
-    let actual = a
-        .matmul_with(
-            &b,
-            Gemm {
-                reduced_precision: true,
-                reduced_accumulator_precision: true,
-            },
-        )
-        .await
-        .unwrap()
-        .to_device(&Device::Cpu)
-        .await
-        .unwrap();
+    let expected = a.matmul(&b, None).await.unwrap().to_device(&Device::Cpu).await.unwrap();
+    let actual = clumsy_tensor::operation::linalg::gemm(
+        &a,
+        &b,
+        Gemm {
+            reduced_precision: true,
+            reduced_accumulator_precision: true,
+        },
+    )
+    .await
+    .unwrap()
+    .to_device(&Device::Cpu)
+    .await
+    .unwrap();
     assert_eq!(actual.as_slice::<f32>().unwrap(), expected.as_slice::<f32>().unwrap());
 }
 
@@ -276,7 +276,7 @@ async fn cuda_large_fp32_chooses_configured_arithmetic() {
             .await
             .unwrap();
         let got = a
-            .matmul(&b)
+            .matmul(&b, None)
             .await
             .unwrap()
             .to_device(&Device::Cpu)
@@ -305,6 +305,6 @@ async fn cuda_large_fp32_chooses_configured_arithmetic() {
 async fn cpu_fp64_uses_canonical_fma() {
     let a = Tensor::from_slice(&[-1f64, 1. + f64::EPSILON], &[1, 2]).unwrap();
     let b = Tensor::from_slice(&[1f64, 1. - f64::EPSILON], &[2, 1]).unwrap();
-    let actual = a.matmul(&b).await.unwrap();
+    let actual = a.matmul(&b, None).await.unwrap();
     assert_eq!(actual.as_slice::<f64>().unwrap()[0], -f64::EPSILON * f64::EPSILON);
 }

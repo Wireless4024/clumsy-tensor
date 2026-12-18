@@ -72,7 +72,10 @@ where
         let b = Tensor::from_slice_on(&bv, &[bv.len()], device)
             .await?
             .view(DynLayout::strided(&[k, n], &if bt { [1, k] } else { [n, 1] })?, 0)?;
-        let out = a.matmul_with(&b, operation).await?.to_device(&Device::Cpu).await?;
+        let out = clumsy_tensor::operation::linalg::gemm(&a, &b, operation)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?;
         assert!(out.layout().dims().eq([m, n]));
         assert_eq!(out.dtype(), T::DTYPE);
         for row in 0..m {
@@ -119,7 +122,7 @@ async fn layouts(device: &Device) -> Result<()> {
     let a = Tensor::from_slice_on(&vec![0.5f32; 2 * 16 * 32], &[2, 1, 16, 32], device).await?;
     let b = Tensor::from_slice_on(&vec![0.25f32; 3 * 32 * 16], &[1, 3, 32, 16], device).await?;
     let before = stats(device);
-    let output = a.matmul(&b).await?.to_device(&Device::Cpu).await?;
+    let output = a.matmul(&b, None).await?.to_device(&Device::Cpu).await?;
     assert!(output.layout().dims().eq([2, 3, 16, 16]));
     assert!(output.as_slice::<f32>()?.iter().all(|&x| x == 4.));
 
@@ -134,7 +137,7 @@ async fn layouts(device: &Device) -> Result<()> {
         .view(DynLayout::strided(&[3, 7], &[14, 2])?, 1)?;
     let b = Tensor::from_slice_on(&[0.25f32; 35], &[7, 5], device).await?;
     let before = stats(device).executions;
-    let output = a.matmul(&b).await?.to_device(&Device::Cpu).await?;
+    let output = a.matmul(&b, None).await?.to_device(&Device::Cpu).await?;
     assert_eq!(output.as_slice::<f32>()?, [0.875; 15]);
     assert_eq!(
         stats(device).executions,
@@ -151,7 +154,7 @@ async fn layouts(device: &Device) -> Result<()> {
         .view(DynLayout::strided(&[2, 16, 32], &[513, 32, 1])?, 0)?;
     let b = Tensor::from_slice_on(&vec![0.25f32; 32 * 16], &[32, 16], device).await?;
     let before = stats(device).executions;
-    let output = a.matmul(&b).await?.to_device(&Device::Cpu).await?;
+    let output = a.matmul(&b, None).await?.to_device(&Device::Cpu).await?;
     assert!(output.as_slice::<f32>()?[..256].iter().all(|&x| x == 4.));
     assert!(output.as_slice::<f32>()?[256..].iter().all(|&x| x == 6.));
     #[cfg(feature = "hipblaslt")]
@@ -166,7 +169,7 @@ async fn layouts(device: &Device) -> Result<()> {
     for (a, b) in [([3, 0], [0, 7]), ([0, 3], [3, 2])] {
         let lhs = Tensor::from_slice_on(&vec![0f32; a.iter().product()], &a, device).await?;
         let rhs = Tensor::from_slice_on(&vec![0f32; b.iter().product()], &b, device).await?;
-        let output = lhs.matmul(&rhs).await?.to_device(&Device::Cpu).await?;
+        let output = lhs.matmul(&rhs, None).await?.to_device(&Device::Cpu).await?;
         assert_eq!(output.numel(), a[0] * b[1]);
         assert!(output.as_slice::<f32>()?.iter().all(|&x| x == 0.));
     }
@@ -225,13 +228,16 @@ where
         let rhs = right
             .narrow(0, 0, if broadcast { 1 } else { count })?
             .permute(&[0, 2, 1])?;
-        let expected = lhs.matmul_with(&rhs, operation).await?;
+        let expected = clumsy_tensor::operation::linalg::gemm(&lhs, &rhs, operation).await?;
         let lhs = left_gpu.view(layout.clone(), 0)?.narrow(0, 0, count)?;
         let rhs = right_gpu
             .narrow(0, 0, if broadcast { 1 } else { count })?
             .permute(&[0, 2, 1])?;
         let before = stats(device).executions;
-        let actual = lhs.matmul_with(&rhs, operation).await?.to_device(&Device::Cpu).await?;
+        let actual = clumsy_tensor::operation::linalg::gemm(&lhs, &rhs, operation)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?;
         assert_eq!(&*actual.as_slice::<T>()?, &*expected.as_slice::<T>()?);
 
         assert_eq!(
@@ -279,7 +285,7 @@ async fn cuda_vendor_f64_preflight_allows_implicit_transfer_without_images() -> 
     let b = Tensor::from_slice(&vec![0.25f64; 128 * 96], &[128, 96])?;
     let previous = clumsy_tensor::transfer::auto_transfer_enabled();
     clumsy_tensor::transfer::set_auto_transfer(true);
-    let result = a.matmul(&b).await;
+    let result = a.matmul(&b, None).await;
     clumsy_tensor::transfer::set_auto_transfer(previous);
     let output = result?.to_device(&Device::Cpu).await?;
     assert!(output.as_slice::<f64>()?.iter().all(|&x| x == 16.));

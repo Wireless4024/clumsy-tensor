@@ -37,9 +37,9 @@ async fn bf16_autocast_projections_accumulate_on_original_parameters() -> Result
             let (y, loss) = amp::autocast_bf16(async {
                 let y = layer.forward_t(std::slice::from_ref(&x), true).await?;
                 let raw = if biased {
-                    x.matmul_bias(&wt, &store.get("bias")?).await?
+                    x.matmul(&wt, Some(&store.get("bias")?)).await?
                 } else {
-                    x.matmul(&wt).await?
+                    x.matmul(&wt, None).await?
                 };
                 assert_eq!(y.dtype(), DType::BF16);
                 assert_eq!(y.to_le_bytes().await?, raw.to_le_bytes().await?);
@@ -75,7 +75,9 @@ async fn bf16_autocast_projections_accumulate_on_original_parameters() -> Result
             assert_eq!(row.dtype(), DType::BF16);
             assert!(row.layout().dims().eq([2]));
             assert_eq!(
-                x.reshape(&[1, 3])?.matmul_with(&wt, Gemm::default()).await?.dtype(),
+                clumsy_tensor::operation::linalg::gemm(&x.reshape(&[1, 3])?, &wt, Gemm::default())
+                    .await?
+                    .dtype(),
                 DType::F32
             );
             Ok::<_, Error>(())

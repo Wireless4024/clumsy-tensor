@@ -549,8 +549,7 @@ async fn guarded_dense_origins_scratch_and_direct_destinations() -> Result<()> {
 async fn encoded_bindings_keep_physical_blocks_and_logical_origins() -> Result<()> {
     let mut codes = [clumsy_tensor::F8E4M3FN::from_f32(2.); 64];
     codes[32..].fill(clumsy_tensor::F8E4M3FN::from_f32(12.));
-    let x = Tensor::from_slice(&codes, &[64])?
-        .with_fp8_scale(0.5)
+    let x = clumsy_tensor::quantized::with_fp8_scale(&Tensor::from_slice(&codes, &[64])?, 0.5)
         .await?
         .view(DynLayout::contiguous(&[4])?, 30)?;
     let [y] = unsafe {

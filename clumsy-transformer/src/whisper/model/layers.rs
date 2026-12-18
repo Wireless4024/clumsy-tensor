@@ -140,14 +140,14 @@ impl Attention {
             }
             AttentionInput::Projected(kv) => kv,
         };
-        let scores = query.matmul(&kv.key.transpose(1, 2)?).await?;
+        let scores = query.matmul(&kv.key.transpose(1, 2)?, None).await?;
         let scores = match mask {
             Some(mask) => scores.add(mask).await?,
             None => scores,
         };
         let probabilities = scores.softmax(-1).await?;
         let context = probabilities
-            .matmul(&kv.value)
+            .matmul(&kv.value, None)
             .await?
             .permute(&[1, 0, 2])?
             .contiguous()

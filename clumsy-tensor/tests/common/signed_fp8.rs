@@ -24,9 +24,8 @@ pub async fn signed_weights(count: usize, device: &Device) -> Result<(Tensor, Ve
             (F8E4M3FN::from_bits(code), v * scale)
         })
         .unzip();
-    let weight = Tensor::from_slice_on(&codes, &[count], device)
-        .await?
-        .with_fp8_scale(scale)
-        .await?;
+    let weight =
+        clumsy_tensor::quantized::with_fp8_scale(&Tensor::from_slice_on(&codes, &[count], device).await?, scale)
+            .await?;
     Ok((weight, values))
 }

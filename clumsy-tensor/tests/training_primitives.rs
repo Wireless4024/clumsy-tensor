@@ -617,7 +617,7 @@ async fn f32_composition(device: Device, trace: bool) -> Result<Vec<Vec<f32>>> {
         clumsy_training_phase(2);
     }
     let (dropped, replay) = Rng::new(42).dropout(&normalized, 0.25).await?;
-    let logits = dropped.matmul(&weight).await?;
+    let logits = dropped.matmul(&weight, None).await?;
     if trace {
         clumsy_training_phase(3);
     }

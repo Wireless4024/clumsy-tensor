@@ -194,19 +194,21 @@ async fn native_transfer_contract() -> Result<()> {
             .await?;
             assert!(left.map_binary(&right, &()).await.is_err());
             let matrix = Tensor::from_slice_on(&[1f32, 2., 3., 4.], &[2, 2], origin).await?;
-            let result = left.matmul(&matrix).await?;
+            let result = left.matmul(&matrix, None).await?;
             assert!(result.device().same_device(&target.as_ref()));
             check(&result, &[70., 100., 150., 220.]).await?;
             // K=0 still has six outputs to initialize; it is not empty work.
             let zero_left = Tensor::from_slice_on::<f32>(&[], &[2, 0], target).await?;
             let zero_right = Tensor::from_slice_on::<f32>(&[], &[0, 3], origin).await?;
-            let zero_encoded = Tensor::from_slice::<clumsy_tensor::F8E4M3FN>(&[], &[0, 3])?
-                .with_fp8_scale(1.)
-                .await?
-                .to_device(origin)
-                .await?;
+            let zero_encoded = clumsy_tensor::quantized::with_fp8_scale(
+                &Tensor::from_slice::<clumsy_tensor::F8E4M3FN>(&[], &[0, 3])?,
+                1.,
+            )
+            .await?
+            .to_device(origin)
+            .await?;
             for right in [&zero_right, &zero_encoded] {
-                let output = zero_left.matmul(right).await?;
+                let output = zero_left.matmul(right, None).await?;
                 check(&output, &[0.; 6]).await?;
                 assert!(output.device().same_device(&target.as_ref()));
             }
@@ -269,19 +271,20 @@ async fn native_transfer_contract() -> Result<()> {
                     .is_err()
             );
             // Preserve encoded bytes, transpose and per-view decode policy during movement.
-            let stored = Tensor::from_slice_on(&[clumsy_tensor::F8E4M3FN::ONE; 64], &[2, 32], origin)
-                .await?
-                .with_fp8_scale(1.)
-                .await?
-                .with_dequant_dtype(DType::BF16)?;
-            let before = stored.encoded_bytes().await?;
+            let stored = clumsy_tensor::quantized::with_fp8_scale(
+                &Tensor::from_slice_on(&[clumsy_tensor::F8E4M3FN::ONE; 64], &[2, 32], origin).await?,
+                1.,
+            )
+            .await?
+            .with_dequant_dtype(DType::BF16)?;
+            let before = clumsy_tensor::quantized::encoded_bytes(&stored).await?;
             let weight = stored.permute(&[1, 0])?;
             let activation = Tensor::from_slice_on(&[0.25f32; 32], &[1, 32], target).await?;
-            let output = activation.matmul(&weight).await?;
+            let output = activation.matmul(&weight, None).await?;
             check(&output, &[8., 8.]).await?;
             assert!(output.device().same_device(&target.as_ref()));
             assert_eq!(weight.dtype(), DType::BF16);
-            assert_eq!(stored.encoded_bytes().await?, before);
+            assert_eq!(clumsy_tensor::quantized::encoded_bytes(&stored).await?, before);
             set_auto_transfer(false);
             assert!(left.sub(&right).await.is_err());
         }

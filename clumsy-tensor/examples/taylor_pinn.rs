@@ -149,9 +149,9 @@ async fn parameter_values(parameters: &[Tensor]) -> Result<Vec<Vec<f64>>> {
 async fn mlp(p: &[Tensor], x: &Tensor) -> Result<Tensor> {
     let accurate = Tanh::new(TanhVariant::Accurate);
     let z = x.mul_scalar(TAU).await?.add_scalar(-std::f64::consts::PI).await?;
-    let h = z.matmul(&p[0]).await?.add(&p[1]).await?.apply(accurate).await?;
-    let h = h.matmul(&p[2]).await?.add(&p[3]).await?.apply(accurate).await?;
-    h.matmul(&p[4]).await?.add(&p[5]).await
+    let h = z.matmul(&p[0], None).await?.add(&p[1]).await?.apply(accurate).await?;
+    let h = h.matmul(&p[2], None).await?.add(&p[3]).await?.apply(accurate).await?;
+    h.matmul(&p[4], None).await?.add(&p[5]).await
 }
 
 /// Coefficients c_0..c_order of t -> field(x + t) for every row of x, in one graph walk.

@@ -33,13 +33,13 @@ fn parameters(values: &[f64; 11], tracked: bool) -> Result<[Tensor; 4]> {
 async fn model(p: &[Tensor; 4]) -> Result<Tensor> {
     let x = Tensor::from_slice(&X.concat(), &[2, 3])?;
     let y = Tensor::from_slice(&Y, &[2, 1])?;
-    x.matmul(&p[0])
+    x.matmul(&p[0], None)
         .await?
         .add(&p[1])
         .await?
         .sqr()
         .await?
-        .matmul(&p[2])
+        .matmul(&p[2], None)
         .await?
         .add(&p[3])
         .await?

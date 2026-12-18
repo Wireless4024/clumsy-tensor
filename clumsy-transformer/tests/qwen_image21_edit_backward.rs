@@ -267,13 +267,10 @@ async fn fixed_rgba_decoder_pointwise_qat() -> Result<()> {
     let kernel = state.state_info(WEIGHT)?;
     assert_eq!(kernel.shape, [64, 64, 1, 1]);
     assert_eq!(kernel.encoding, Some(Q8_0));
-    let rows = master
-        .detach()
-        .reshape(&[64, 64])?
-        .quantize_weight_training(Q8_0)
-        .await?
-        .encoded_bytes()
-        .await?;
+    let rows = clumsy_tensor::quantized::encoded_bytes(
+        &clumsy_tensor::quantized::quantize_weight_training(&master.detach().reshape(&[64, 64])?, Q8_0).await?,
+    )
+    .await?;
     for info in state.state {
         let read = async |a: &mut SourceArchive<'_>| -> Result<Vec<u8>> {
             let range = a.range(&info.name)?;

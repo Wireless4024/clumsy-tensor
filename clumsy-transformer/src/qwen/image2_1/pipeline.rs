@@ -399,7 +399,7 @@ impl Pipeline {
         }
         let references = references.unwrap_or_default();
         ensure!(
-            latents.dtype() == DType::BF16 && !latents.is_quantized() && !latents.requires_grad(),
+            latents.dtype() == DType::BF16 && latents.quantization().is_none() && !latents.requires_grad(),
             "Image 2.1 initial latents must be dense BF16 inference tensors"
         );
         ensure!(

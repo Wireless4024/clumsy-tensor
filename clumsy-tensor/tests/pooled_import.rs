@@ -34,7 +34,7 @@ async fn imports(device: Device) -> Result<()> {
             72,
         )
         .await?;
-    assert_eq!(value.encoded_bytes().await?, encoded);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&value).await?, encoded);
     assert_eq!(pool.stats().hits, 1);
     drop(value);
     let before = pool.stats();

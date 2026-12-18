@@ -64,7 +64,7 @@ async fn operands(device: &Device) -> Result<[Tensor; 3]> {
 async fn dense_sdpa_rejects_invalid_scales_before_conversion_or_training() -> Result<()> {
     let device = Device::from_env()?;
     let [query, key, value] = operands(&device).await?;
-    let encoded_key = key.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1.0)).await?;
+    let encoded_key = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&key, Fp8Scale::Value(1.0)).await?;
     for query in [
         query.clone(),
         query.to_dtype(DType::F32).await?,

@@ -37,17 +37,16 @@ fn decoded(bytes: &[u8]) -> Vec<f32> {
 async fn typed<X: TensorElement + CastImpl<f32> + std::fmt::Debug>(values: &[X], shape: &[usize], device: &Device) {
     let source = Tensor::from_slice_on(values, shape, device).await.unwrap();
     let expected = reference(&values.iter().map(|x| (*x).conv::<f32>()).collect::<Vec<_>>());
-    let q = source
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(SCALE))
+    let q = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&source, Fp8Scale::Value(SCALE))
         .await
         .unwrap();
     drop(source);
     assert_eq!(q.dtype(), X::DTYPE);
-    assert_eq!(q.encoded_bytes().await.unwrap(), expected);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&q).await.unwrap(), expected);
     assert!(q.device().same_device(&device.as_ref()));
     let real = decoded(&expected);
     assert_eq!(
-        q.dequantize::<f32>()
+        clumsy_tensor::quantized::dequantize::<f32>(&q)
             .await
             .unwrap()
             .to_device(&Device::Cpu)
@@ -59,7 +58,7 @@ async fn typed<X: TensorElement + CastImpl<f32> + std::fmt::Debug>(values: &[X],
         real
     );
     assert_eq!(
-        q.dequantize::<F16>()
+        clumsy_tensor::quantized::dequantize::<F16>(&q)
             .await
             .unwrap()
             .to_device(&Device::Cpu)
@@ -71,7 +70,7 @@ async fn typed<X: TensorElement + CastImpl<f32> + std::fmt::Debug>(values: &[X],
         real.iter().map(|x| F16::from_f32(*x)).collect::<Vec<_>>()
     );
     assert_eq!(
-        q.dequantize::<BF16>()
+        clumsy_tensor::quantized::dequantize::<BF16>(&q)
             .await
             .unwrap()
             .to_device(&Device::Cpu)
@@ -83,10 +82,7 @@ async fn typed<X: TensorElement + CastImpl<f32> + std::fmt::Debug>(values: &[X],
         real.iter().map(|x| BF16::from_f32(*x)).collect::<Vec<_>>()
     );
     // Indexed decode is distinct from the contiguous whole-block fast path.
-    let transposed = q
-        .permute(&[1, 0])
-        .unwrap()
-        .dequantize::<f32>()
+    let transposed = clumsy_tensor::quantized::dequantize::<f32>(&q.permute(&[1, 0]).unwrap())
         .await
         .unwrap()
         .to_device(&Device::Cpu)
@@ -101,10 +97,7 @@ async fn typed<X: TensorElement + CastImpl<f32> + std::fmt::Debug>(values: &[X],
     assert_eq!(transposed.as_slice::<f32>().unwrap().as_ref(), expected_transpose);
     if real.len() >= 64 {
         let layout = clumsy_tensor::DynLayout::strided(&[3, 7], &[17, 2]).unwrap();
-        let view = q
-            .view(layout, 1)
-            .unwrap()
-            .dequantize::<f32>()
+        let view = clumsy_tensor::quantized::dequantize::<f32>(&q.view(layout, 1).unwrap())
             .await
             .unwrap()
             .to_device(&Device::Cpu)
@@ -133,7 +126,7 @@ async fn typed<X: TensorElement + CastImpl<f32> + std::fmt::Debug>(values: &[X],
     assert_eq!(half.to_device(&Device::Cpu).await.unwrap().dtype(), DType::F16);
     assert_eq!(half.permute(&[1, 0]).unwrap().dtype(), DType::F16);
     assert!(half.with_dequant_dtype(DType::U8).is_err());
-    assert!(half.dequantize::<u8>().await.is_err());
+    assert!(clumsy_tensor::quantized::dequantize::<u8>(&half).await.is_err());
 }
 async fn run(device: &Device) {
     for len in [0, 32, 96, 32768] {
@@ -163,33 +156,38 @@ async fn run(device: &Device) {
         .flat_map(|c| (0..32).map(move |r| (r * 3 + c) as f32 / 32.))
         .collect();
     assert_eq!(
-        source
-            .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(SCALE))
-            .await
-            .unwrap()
-            .encoded_bytes()
-            .await
-            .unwrap(),
+        clumsy_tensor::quantized::encoded_bytes(
+            &clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&source, Fp8Scale::Value(SCALE))
+                .await
+                .unwrap()
+        )
+        .await
+        .unwrap(),
         reference(&logical)
     );
     // Status propagation must not publish output or poison the execution owner.
     for value in [f32::INFINITY, f32::NAN] {
         assert!(
-            Tensor::from_slice_on(&vec![value; 32 * 257], &[257, 32], device)
-                .await
-                .unwrap()
-                .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(SCALE))
-                .await
-                .is_err()
+            clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+                &Tensor::from_slice_on(&vec![value; 32 * 257], &[257, 32], device)
+                    .await
+                    .unwrap(),
+                Fp8Scale::Value(SCALE)
+            )
+            .await
+            .is_err()
         );
     }
-    let valid = Tensor::from_slice_on(&[f32::MAX; 32], &[1, 32], device)
-        .await
-        .unwrap()
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(SCALE))
-        .await
-        .unwrap();
-    assert_eq!(valid.encoded_bytes().await.unwrap(), reference(&[f32::MAX; 32]));
+    let valid = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+        &Tensor::from_slice_on(&[f32::MAX; 32], &[1, 32], device).await.unwrap(),
+        Fp8Scale::Value(SCALE),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        clumsy_tensor::quantized::encoded_bytes(&valid).await.unwrap(),
+        reference(&[f32::MAX; 32])
+    );
     #[cfg(feature = "ggml")]
     {
         // Narrow decode range and rounding are explicit, not silent clamping.
@@ -203,25 +201,22 @@ async fn run(device: &Device) {
                 codes: [3; 32],
             },
         ];
-        let q = Tensor::from_blocks(&blocks, device).await.unwrap();
-        let half = q
-            .dequantize::<F16>()
+        let q = clumsy_tensor::quantized::from_blocks(&blocks, device).await.unwrap();
+        let half = clumsy_tensor::quantized::dequantize::<F16>(&q)
             .await
             .unwrap()
             .to_device(&Device::Cpu)
             .await
             .unwrap();
         assert!(half.as_slice::<F16>().unwrap()[0].to_f32().is_infinite());
-        let single = q
-            .dequantize::<f32>()
+        let single = clumsy_tensor::quantized::dequantize::<f32>(&q)
             .await
             .unwrap()
             .to_device(&Device::Cpu)
             .await
             .unwrap();
         assert_eq!(single.as_slice::<f32>().unwrap()[0], 130048.);
-        let bf = q
-            .dequantize::<BF16>()
+        let bf = clumsy_tensor::quantized::dequantize::<BF16>(&q)
             .await
             .unwrap()
             .to_device(&Device::Cpu)

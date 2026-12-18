@@ -316,7 +316,7 @@ async fn native_views(device: &Device) -> Result<()> {
     let values = bytes.reinterpret(DType::F32)?.reshape(&[2, 2])?;
     assert_eq!(
         values
-            .matmul(&values)
+            .matmul(&values, None)
             .await?
             .to_device(&Device::Cpu)
             .await?

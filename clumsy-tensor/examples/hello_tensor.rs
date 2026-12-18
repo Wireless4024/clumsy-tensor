@@ -22,7 +22,7 @@ async fn main() -> Result<()> {
 
     // Numerical operations are async: operators and named methods are awaited the same way.
     let y = (&x * 2.0f32 + 1.0f32).await?;
-    let product = x.matmul(&ones).await?;
+    let product = x.matmul(&ones, None).await?;
     let total = y.sum_all().await?;
     let stacked = Tensor::stack(&[&x, &y], 0).await?;
     let noise = Tensor::randn(&[2, 3], DType::F32, &device).await?;

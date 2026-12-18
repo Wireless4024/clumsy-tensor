@@ -30,12 +30,13 @@ async fn precision_payload_routes() -> Result<()> {
     let x = Tensor::from_slice_on(&[1f32; 17 * 64], &[17, 64], &device)
         .await?
         .with_grad()?;
-    let q = Tensor::from_slice_on(&[clumsy_tensor::F8E4M3FN::ONE; 5 * 64], &[5, 64], &device)
-        .await?
-        .with_fp8_scale(142.875)
-        .await?
-        .with_dequant_dtype(DType::BF16)?
-        .permute(&[1, 0])?;
+    let q = clumsy_tensor::quantized::with_fp8_scale(
+        &Tensor::from_slice_on(&[clumsy_tensor::F8E4M3FN::ONE; 5 * 64], &[5, 64], &device).await?,
+        142.875,
+    )
+    .await?
+    .with_dequant_dtype(DType::BF16)?
+    .permute(&[1, 0])?;
     let seed = Tensor::from_slice_on(&[1f32; 17 * 5], &[17, 5], &device).await?;
     // FP8 FMA is host-only; native F32 FMA exercises the same broadcast and gradient routes.
     let fma_dtype = if matches!(device, Device::Cpu) {
@@ -63,7 +64,7 @@ async fn precision_payload_routes() -> Result<()> {
         fma[2].clone(),
     ];
     clumsy_precision_phase(1);
-    let y = x.matmul(&q).await?;
+    let y = x.matmul(&q, None).await?;
     clumsy_precision_phase(2);
     let mut qg = y.backward_with(&seed).await?;
     clumsy_precision_phase(3);
@@ -77,7 +78,7 @@ async fn precision_payload_routes() -> Result<()> {
     fg.reset();
     out.backward_into(Some(&fma_seed), &mut fg).await?;
     clumsy_precision_phase(7);
-    assert!(invalid_x.matmul(&q).await.is_err());
+    assert!(invalid_x.matmul(&q, None).await.is_err());
     clumsy_precision_phase(8);
     assert!(operation::invoke(Fma(Policy::Full), &invalid_fma).await.is_err());
     clumsy_precision_phase(0);

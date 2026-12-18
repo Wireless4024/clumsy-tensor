@@ -26,6 +26,7 @@ pub(crate) use backward::matmul_gradients_offered;
 mod bias;
 mod dense;
 mod fp8;
+pub use fp8::scaled_mm;
 mod projection;
 pub use projection::Projection;
 mod quantized;
@@ -72,114 +73,139 @@ impl Tensor {
     /// permits BF16-rounded split-K partials, as ATen does by default; the matrix
     /// accumulators remain F32. Full-F32 computation retains F32 accumulators.
     /// Tracked execution uses the same Tensor backward compositions.
-    /// Arbitrary readable strides/offsets are supported. Empty contractions yield
-    /// zeros, including a nonempty result when K is zero.
+    /// Arbitrary readable strides/offsets are supported. When K is zero,
+    /// the product is zero before adding any bias.
+    ///
+    /// `bias`, if supplied, must be a dense vector `[N]` in the output
+    /// dtype (or autocast-compatible). For dense BF16 products on CPU, CUDA
+    /// and HIP, add it in F32 before the final BF16 conversion. This path
+    /// requires one owner, supports first-order backward only and rejects
+    /// capture. Other products, including encoded weights, add the vector to
+    /// the stored result using the ordinary broadcast and gradient rules.
     ///
     /// ```
     /// use clumsy_tensor::Tensor;
     /// # clumsy_runtime::block_on(async {
     /// let a = Tensor::from_slice(&[1f32, 2., 3., 4., 5., 6.], &[2, 3])?;
     /// let b = Tensor::from_slice(&[7f32, 8., 9., 10., 11., 12.], &[3, 2])?;
-    /// assert_eq!(a.matmul(&b).await?.as_slice::<f32>()?, [58., 64., 139., 154.]);
+    /// assert_eq!(a.matmul(&b, None).await?.as_slice::<f32>()?, [58., 64., 139., 154.]);
     /// # Ok::<(), clumsy_tensor::Error>(())
     /// # })?;
     /// # Ok::<(), clumsy_tensor::Error>(())
     /// ```
-    #[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::nn::matmul"))]
-    pub async fn matmul(&self, rhs: &Self) -> Result<Self> {
-        if !self.is_quantized()
-            && !rhs.is_quantized()
-            && crate::amp::casts_dense_projection(self.dtype(), rhs.dtype(), None)
-        {
-            let lhs = self.to_dtype(DType::BF16).await?;
-            let rhs = rhs.to_dtype(DType::BF16).await?;
-            return lhs.default_matmul(&rhs).await;
-        }
-        self.default_matmul(rhs).await
+    pub fn matmul(&self, rhs: &Self, bias: Option<&Self>) -> impl Future<Output = Result<Self>> {
+        product(self, rhs, bias)
     }
+}
 
-    async fn default_matmul(&self, rhs: &Self) -> Result<Self> {
-        let _span = clumsy_gpu_driver::profiling::Span::start(c"clumsy.tensor.matmul", self.numel() as u64);
-        crate::tuning::observe(crate::tuning::ProfileFamily::Matmul, || async {
-            if !self.is_quantized()
-                && !rhs.is_quantized()
-                && matches!(self.dtype(), DType::F16 | DType::BF16 | DType::F8E4M3FN | DType::F8E5M2)
-            {
-                return dense::matmul(self, rhs, Gemm::default()).await;
-            }
-            matmul(self, rhs, Gemm::default()).await
-        })
-        .await
+#[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::nn::matmul"))]
+async fn product(lhs: &Tensor, rhs: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+    let dense = lhs.quantization().is_none() && rhs.quantization().is_none();
+    if let Some(bias) = bias {
+        bias.storage().require_dense("matmul bias")?;
+        anyhow::ensure!(
+            bias.layout().dims().eq([rhs.dim(-1)?]),
+            "matmul requires bias shape [N]"
+        );
     }
-    /// GEMM with an explicit numerical policy. F32/TF32 selects the native MMA
-    /// kernel when the NVIDIA target and shape qualify. Unsupported MMA
-    /// geometry/backend uses full-F32 FMA when available.
-    /// `reduced_accumulator_precision` does not affect F32/F64/BF16.
-    /// WGPU has no F16 accumulator for F16 or FP8 inputs.
-    /// Dense F16/BF16/FP8 prefer the enabled vendor library, otherwise custom
-    /// kernels selected by `clumsy.gemm.mode=Alu|Mma` (default Mma). Mma uses
-    /// qualified NVIDIA tiles, otherwise ALU. Inputs/output share storage dtype.
-    /// These modes require the same device and do not support graph capture.
-    /// First-order backward uses saved storage values and F32 matrix products
-    /// and batch reductions (F64 for F64 primals or selected F64 gradients), then
-    /// converts to each input's BF16/F32/F64 gradient dtype. Narrow output
-    /// cotangents are F32, unless every tracked input of a BF16 GEMM declares a
-    /// BF16 cotangent, which keeps the output cotangent BF16. Forward rounding
-    /// is not separately differentiated.
-    /// Custom TF32 rounds to nearest (ties away on non-strict SM80 through SM89 images,
-    /// ties to even otherwise); vendor kernels retain their
-    /// native conversion. Ordinary matching F32/F64 cotangents
-    /// retain graph backward; new narrow/configurable signatures are first-order.
-    /// Registered decimals always retain their wider working context; these
-    /// primitive binary-precision permissions do not reduce decimal precision.
-    pub async fn matmul_with(&self, rhs: &Self, operation: Gemm) -> Result<Self> {
-        if self.is_quantized() || rhs.is_quantized() {
-            anyhow::ensure!(
-                operation == Gemm::default(),
-                "quantized matmul does not support configurable GEMM precision"
-            );
-            return self.default_matmul(rhs).await;
+    if dense && crate::amp::casts_dense_projection(lhs.dtype(), rhs.dtype(), bias.map(Tensor::dtype)) {
+        let lhs = lhs.to_dtype(DType::BF16).await?;
+        let rhs = rhs.to_dtype(DType::BF16).await?;
+        return match bias {
+            Some(b) => bias::bf16_matmul_bias(&lhs, &rhs, &b.to_dtype(DType::BF16).await?).await,
+            None => default_matmul(&lhs, &rhs).await,
+        };
+    }
+    if let Some(b) = bias {
+        anyhow::ensure!(b.dtype() == lhs.dtype(), "matmul bias must match the output dtype");
+        if dense && lhs.dtype() == DType::BF16 {
+            return bias::bf16_matmul_bias(lhs, rhs, b).await;
         }
-        anyhow::ensure!(self.dtype() == rhs.dtype(), "GEMM inputs must share a dtype");
-        if matches!(self.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
-            return self.default_matmul(rhs).await;
+        return default_matmul(lhs, rhs).await?.add(b).await;
+    }
+    default_matmul(lhs, rhs).await
+}
+
+async fn default_matmul(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    let _span = clumsy_gpu_driver::profiling::Span::start(c"clumsy.tensor.matmul", lhs.numel() as u64);
+    crate::tuning::observe(crate::tuning::ProfileFamily::Matmul, || async {
+        if lhs.quantization().is_none()
+            && rhs.quantization().is_none()
+            && matches!(lhs.dtype(), DType::F16 | DType::BF16 | DType::F8E4M3FN | DType::F8E5M2)
+        {
+            return dense::matmul(lhs, rhs, Gemm::default()).await;
         }
-        let mode = operation.mode(self.dtype()).ok_or(TensorError::UnsupportedOperation {
-            operation: "gemm dtype",
-            dtype: self.dtype(),
-        })?;
-        #[cfg(feature = "dynamic")]
-        if matches!(self.device(), crate::DeviceRef::Dynamic(_)) {
-            return match mode {
-                GemmMode::F32 | GemmMode::F64 => matmul(self, rhs, operation).await,
-                _ => dense::matmul(self, rhs, operation).await,
-            };
-        }
-        match mode {
-            GemmMode::F32 | GemmMode::F64 => self.default_matmul(rhs).await,
-            GemmMode::Tf32 => {
-                let optimized = match self.device() {
-                    #[cfg(feature = "cuda")]
-                    crate::DeviceRef::Cuda(device) => {
-                        device.gpu().compute_capability.0 >= 8
-                            && self.device().same_device(&rhs.device())
-                            && !crate::capture::is_active()
-                    }
-                    #[cfg(feature = "hip")]
-                    crate::DeviceRef::Hip(_) => {
-                        self.device().same_device(&rhs.device()) && !crate::capture::is_active()
-                    }
-                    _ => false,
-                };
-                if optimized {
-                    dense::matmul(self, rhs, operation).await
-                } else {
-                    matmul(self, rhs, operation).await
+        matmul(lhs, rhs, Gemm::default()).await
+    })
+    .await
+}
+
+/// GEMM with an explicit numerical policy. F32/TF32 selects the native MMA
+/// kernel when the NVIDIA target and shape qualify. Unsupported MMA
+/// geometry/backend uses full-F32 FMA when available.
+/// `reduced_accumulator_precision` does not affect F32/F64/BF16.
+/// WGPU has no F16 accumulator for F16 or FP8 inputs.
+/// Dense F16/BF16/FP8 prefer the enabled vendor library, otherwise custom
+/// kernels selected by `clumsy.gemm.mode=Alu|Mma` (default Mma). Mma uses
+/// qualified NVIDIA tiles, otherwise ALU. Inputs/output share storage dtype.
+/// These modes require the same device and do not support graph capture.
+/// First-order backward uses saved storage values and F32 matrix products
+/// and batch reductions (F64 for F64 primals or selected F64 gradients), then
+/// converts to each input's BF16/F32/F64 gradient dtype. Narrow output
+/// cotangents are F32, unless every tracked input of a BF16 GEMM declares a
+/// BF16 cotangent, which keeps the output cotangent BF16. Forward rounding
+/// is not separately differentiated.
+/// Custom TF32 rounds to nearest (ties away on non-strict SM80 through SM89 images,
+/// ties to even otherwise); vendor kernels retain their
+/// native conversion. Ordinary matching F32/F64 cotangents
+/// retain graph backward; new narrow/configurable signatures are first-order.
+/// Registered decimals always retain their wider working context; these
+/// primitive binary-precision permissions do not reduce decimal precision.
+pub async fn gemm(lhs: &Tensor, rhs: &Tensor, operation: Gemm) -> Result<Tensor> {
+    if lhs.quantization().is_some() || rhs.quantization().is_some() {
+        anyhow::ensure!(
+            operation == Gemm::default(),
+            "quantized matmul does not support configurable GEMM precision"
+        );
+        return default_matmul(lhs, rhs).await;
+    }
+    anyhow::ensure!(lhs.dtype() == rhs.dtype(), "GEMM inputs must share a dtype");
+    if matches!(lhs.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
+        return default_matmul(lhs, rhs).await;
+    }
+    let mode = operation.mode(lhs.dtype()).ok_or(TensorError::UnsupportedOperation {
+        operation: "gemm dtype",
+        dtype: lhs.dtype(),
+    })?;
+    #[cfg(feature = "dynamic")]
+    if matches!(lhs.device(), crate::DeviceRef::Dynamic(_)) {
+        return match mode {
+            GemmMode::F32 | GemmMode::F64 => matmul(lhs, rhs, operation).await,
+            _ => dense::matmul(lhs, rhs, operation).await,
+        };
+    }
+    match mode {
+        GemmMode::F32 | GemmMode::F64 => default_matmul(lhs, rhs).await,
+        GemmMode::Tf32 => {
+            let optimized = match lhs.device() {
+                #[cfg(feature = "cuda")]
+                crate::DeviceRef::Cuda(device) => {
+                    device.gpu().compute_capability.0 >= 8
+                        && lhs.device().same_device(&rhs.device())
+                        && !crate::capture::is_active()
                 }
+                #[cfg(feature = "hip")]
+                crate::DeviceRef::Hip(_) => lhs.device().same_device(&rhs.device()) && !crate::capture::is_active(),
+                _ => false,
+            };
+            if optimized {
+                dense::matmul(lhs, rhs, operation).await
+            } else {
+                matmul(lhs, rhs, operation).await
             }
-            GemmMode::F16F32 | GemmMode::BF16F32 | GemmMode::F16F16 | GemmMode::FP8F32 | GemmMode::FP8F16 => {
-                dense::matmul(self, rhs, operation).await
-            }
+        }
+        GemmMode::F16F32 | GemmMode::BF16F32 | GemmMode::F16F16 | GemmMode::FP8F32 | GemmMode::FP8F16 => {
+            dense::matmul(lhs, rhs, operation).await
         }
     }
 }
@@ -202,7 +228,7 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
         if mixed {
             crate::transfer::check_implicit("matmul", lhs, rhs)?;
         }
-        if !lhs.is_quantized() && !rhs.is_quantized() && lhs.dtype() != rhs.dtype() {
+        if lhs.quantization().is_none() && rhs.quantization().is_none() && lhs.dtype() != rhs.dtype() {
             return Err(TensorError::DType {
                 expected: lhs.dtype(),
                 actual: rhs.dtype(),
@@ -212,7 +238,7 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
         let prepared = prepare(lhs, rhs)?;
         #[cfg(feature = "dynamic")]
         if let crate::DeviceRef::Dynamic(device) = lhs.device() {
-            let encoded = lhs.is_quantized() || rhs.is_quantized();
+            let encoded = lhs.quantization().is_some() || rhs.quantization().is_some();
             let tracked = if encoded {
                 quantized::validate_semantic(lhs, rhs)?;
                 crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad())
@@ -223,8 +249,8 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             // An encoded weight its provider does not multiply decodes on the
             // device and the dense product takes its values, as on every
             // other device.
-            let decoded = rhs.is_quantized()
-                && !lhs.is_quantized()
+            let decoded = rhs.quantization().is_some()
+                && lhs.quantization().is_none()
                 && !crate::execution::dynamic::provider_multiplies(device, lhs, rhs, &prepared, policy)?;
             // Check the product, any decode and required adjoints before
             // transfer and allocation. A provider accepting the semantic
@@ -291,7 +317,7 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             };
         }
         let moved;
-        if mixed && !lhs.is_quantized() && !rhs.is_quantized() {
+        if mixed && lhs.quantization().is_none() && rhs.quantization().is_none() {
             backward::tracked(lhs, rhs)?;
         }
         let rhs = if mixed {
@@ -301,7 +327,7 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
                 .checked_mul(lhs.dtype().size_in_bytes())
                 .filter(|&n| n <= isize::MAX as usize)
                 .ok_or(TensorError::StorageBounds)?;
-            if lhs.is_quantized() || rhs.is_quantized() {
+            if lhs.quantization().is_some() || rhs.quantization().is_some() {
                 quantized::preflight(lhs, rhs, &prepared)?;
             } else {
                 match lhs.dtype() {
@@ -324,7 +350,7 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             rhs
         };
         lhs.device().cooperate().await;
-        if lhs.is_quantized() || rhs.is_quantized() {
+        if lhs.quantization().is_some() || rhs.quantization().is_some() {
             return quantized::matmul(lhs, rhs, prepared).await;
         }
         let tracked = backward::tracked(lhs, rhs)?;

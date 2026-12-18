@@ -24,7 +24,7 @@ impl Files {
             "dense",
             TensorMut::from_slice(&(0..24).map(|i| i as f32).collect::<Vec<_>>(), &[3, 2, 4])?,
         )?;
-        let q = Tensor::from_blocks(
+        let q = clumsy_tensor::quantized::from_blocks(
             &[clumsy_compute::encoding::Q8_0 {
                 scale: clumsy_tensor::F16::from_f32(0.5),
                 codes: [3; 32],
@@ -217,12 +217,20 @@ async fn leading_expert_ranges_fetch_only_the_requested_representation() -> Resu
     drop(source.inspect()?.write_json(&report));
     assert!(!report.exists());
     source.read_range(&range, &mut bytes).await?;
-    let tensor = Tensor::from_encoded::<clumsy_compute::encoding::Q8_0>(&bytes, &Device::Cpu).await?;
+    let tensor = clumsy_tensor::quantized::from_encoded::<clumsy_compute::encoding::Q8_0>(&bytes, &Device::Cpu).await?;
     let mut expected = [3u8; 34];
     expected[..2].copy_from_slice(&clumsy_tensor::F16::from_f32(0.5).to_bits().to_le_bytes());
-    assert_eq!(tensor.encoded_bytes().await?, expected.repeat(2));
+    assert_eq!(
+        clumsy_tensor::quantized::encoded_bytes(&tensor).await?,
+        expected.repeat(2)
+    );
     #[cfg(feature = "ggml")]
-    assert_eq!(tensor.dequantize::<f32>().await?.as_slice::<f32>()?, [1.5; 64]);
+    assert_eq!(
+        clumsy_tensor::quantized::dequantize::<f32>(&tensor)
+            .await?
+            .as_slice::<f32>()?,
+        [1.5; 64]
+    );
     assert_eq!(source.stats().requested_bytes, 68);
     assert_eq!(source.stats().payload_bytes, 68);
     let range = source.leading_range(dense, 2..3)?;
@@ -259,7 +267,7 @@ async fn leading_expert_ranges_fetch_only_the_requested_representation() -> Resu
         &ModuleRegistry::with_builtins()?,
     )
     .await?;
-    let packed = model.store().get("encoded")?.encoded_bytes().await?;
+    let packed = clumsy_tensor::quantized::encoded_bytes(&model.store().get("encoded")?).await?;
     let payload = safetensors::serialize(
         [(
             "q",
@@ -398,9 +406,11 @@ async fn native_sharded_linear(device: Device) -> Result<()> {
     let store = VarStore::new();
     store.insert_quantized_parameter(
         "proj.weight",
-        Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 64], &[2, 32])?
-            .with_fp8_scale(1.)
-            .await?,
+        clumsy_tensor::quantized::with_fp8_scale(
+            &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 64], &[2, 32])?,
+            1.,
+        )
+        .await?,
     )?;
     store.insert_parameter("proj.bias", TensorMut::from_slice(&[1f32, 2.], &[2])?)?;
     store.alias("tied", "proj.weight")?;

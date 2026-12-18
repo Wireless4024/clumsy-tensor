@@ -427,10 +427,10 @@ async fn fp8_compound_tiny_slots(device: Device, label: &str) -> Result<()> {
                     &[layout.rows as usize, layout.columns as usize],
                 )?
             };
-            assert_eq!(encoded.encoded_bytes().await?, case.native);
+            assert_eq!(clumsy_tensor::quantized::encoded_bytes(&encoded).await?, case.native);
             drop(encoded);
         } else {
-            assert_eq!(value.encoded_bytes().await?, case.native);
+            assert_eq!(clumsy_tensor::quantized::encoded_bytes(&value).await?, case.native);
         }
         drop(value);
         assert_eq!(pool.stats().cached_bytes, bytes);
@@ -538,7 +538,7 @@ async fn tensor_fp8_compound_slots(fixture: &Fixture, device: &Device) -> Result
         let raw = if packed {
             value.to_le_bytes().await?
         } else {
-            value.encoded_bytes().await?
+            clumsy_tensor::quantized::encoded_bytes(&value).await?
         };
         assert_eq!(raw, expected_raw, "scalar file scale survives the final header phase");
         drop(value);
@@ -577,7 +577,7 @@ fn tensor_fp8_compound_rejects_invalid_scale_and_incomplete_ranges() -> Result<(
                 .prepare_file_import(format, &[3, 130], &Device::Cpu, good.native.len())?
                 .read_encoded_parts(&buffers, &good.ranges, &good.encoded, |_, failed| assert!(!failed))
                 .await?;
-            assert_eq!(value.encoded_bytes().await?, good.native);
+            assert_eq!(clumsy_tensor::quantized::encoded_bytes(&value).await?, good.native);
         }
         let mut case = tensor_fp8_import_case(&fixture, "missing-scale", 0, 0.5).await?;
         case.ranges.remove(0);
@@ -665,7 +665,7 @@ fn fp8_compound_late_invalid_scale_and_retry() -> Result<()> {
                 .prepare_file_import(format, &shape, &Device::Cpu, bytes)?
                 .read_encoded_parts(&buffers, &valid.ranges, &valid.encoded, |_, failed| assert!(!failed))
                 .await?;
-            assert_eq!(value.encoded_bytes().await?, valid.native);
+            assert_eq!(clumsy_tensor::quantized::encoded_bytes(&value).await?, valid.native);
             assert_eq!(buffers.checked_out(), 0);
             drop(value);
             assert_eq!(pool.stats().cached_bytes, bytes);
@@ -719,7 +719,7 @@ fn cancelling_queued_fp8_compound_import_releases_slot_and_allows_retry() -> Res
                 .prepare_file_import(format, &shape, &Device::Cpu, bytes)?
                 .read_encoded_parts(&buffers, &case.ranges, &case.encoded, |_, failed| assert!(!failed))
                 .await?;
-            assert_eq!(value.encoded_bytes().await?, case.native);
+            assert_eq!(clumsy_tensor::quantized::encoded_bytes(&value).await?, case.native);
             assert_eq!(buffers.checked_out(), 0);
             assert_eq!(buffers.peak_checked_out(), 1);
             drop(value);
@@ -1691,11 +1691,11 @@ async fn encoded_contract(device: Device, label: &str, copy_stream: bool) -> Res
         scale: clumsy_tensor::F16::from_f32(1.125),
         codes: [code; 32],
     });
-    let parent = Tensor::from_blocks(&blocks, &Device::Cpu)
+    let parent = clumsy_tensor::quantized::from_blocks(&blocks, &Device::Cpu)
         .await?
         .reshape(&[3, 2, 32])?
         .with_dequant_dtype(DType::BF16)?;
-    let bytes = parent.encoded_bytes().await?;
+    let bytes = clumsy_tensor::quantized::encoded_bytes(&parent).await?;
     store.insert_quantized_parameter("experts", parent)?;
     store.save(&path).await?;
     let p = Placement::with_state(
@@ -1728,8 +1728,8 @@ async fn encoded_contract(device: Device, label: &str, copy_stream: bool) -> Res
     let weight = (loader.acquire(layer.weight())).await?;
     assert_eq!(weight.dtype(), DType::BF16);
     assert_eq!(weight.storage().num_bytes(), 68);
-    assert_eq!(weight.encoded_bytes().await?, bytes[68..136]);
-    assert!(weight.is_quantized());
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&weight).await?, bytes[68..136]);
+    assert!(weight.quantization().is_some());
     (weight.finish()).await?;
     assert_eq!(p.stats()?.source.payload_bytes, 68);
     assert_eq!(p.stats()?.io.requests, 2);
@@ -1783,7 +1783,7 @@ async fn invalid_q8(device: Device, label: &str, copy_stream: bool) -> Result<()
     };
     store.insert_quantized_parameter(
         "expert.weight",
-        Tensor::from_blocks(&[block; 2], &Device::Cpu)
+        clumsy_tensor::quantized::from_blocks(&[block; 2], &Device::Cpu)
             .await?
             .reshape(&[2, 32])?,
     )?;

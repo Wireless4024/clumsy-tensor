@@ -195,13 +195,13 @@ async fn exercise(owner: &Device) -> Result<()> {
     }
     let mut codes = [clumsy_tensor::F8E4M3FN::ONE; 64];
     codes[32..].fill(clumsy_tensor::F8E4M3FN::from_f32(6.));
-    let q = Tensor::from_slice_on(&codes, &[64], owner)
-        .await?
-        .with_fp8_scale(1.)
-        .await?;
+    let q = clumsy_tensor::quantized::with_fp8_scale(&Tensor::from_slice_on(&codes, &[64], owner).await?, 1.).await?;
     let part = q.narrow(0, 31, 2)?;
     assert!(part.shares_storage(&q));
-    assert_eq!(host(&part.dequantize::<f32>().await?).await?, [1., 6.]);
+    assert_eq!(
+        host(&clumsy_tensor::quantized::dequantize::<f32>(&part).await?).await?,
+        [1., 6.]
+    );
     assert!(Tensor::cat(&[&part, &part], 0).await.is_err());
     assert!(Tensor::cat(&[], 0).await.is_err());
     assert!(Tensor::cat(&[&source], 2).await.is_err());

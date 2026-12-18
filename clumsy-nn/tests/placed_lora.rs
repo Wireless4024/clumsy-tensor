@@ -8,7 +8,7 @@ const FACTOR_BYTES: u64 = (32 + 2) * 4;
 async fn configured(base: &Tensor, target: &str, budget: u64) -> Result<Placement> {
     let name = format!("{SCOPE}.weight");
     let checkpoint = VarStore::new();
-    if base.is_quantized() {
+    if base.quantization().is_some() {
         checkpoint.insert_quantized_parameter(&name, base.clone())?;
     } else {
         checkpoint.insert_parameter(&name, TensorMut::copy(base).await?)?;
@@ -31,7 +31,11 @@ async fn readout_layer(placement: &Placement, base: &Tensor) -> Result<Linear> {
         anyhow::bail!("the base weight is a matrix");
     };
     // A packed weight decodes to F32; a dense one is declared in its stored type.
-    let dtype = if base.is_quantized() { DType::F32 } else { base.dtype() };
+    let dtype = if base.quantization().is_some() {
+        DType::F32
+    } else {
+        base.dtype()
+    };
     linear_b(
         in_features,
         out_features,
@@ -48,8 +52,8 @@ async fn declare(base: &Tensor, target: &str, budget: u64) -> Result<(Placement,
 }
 
 async fn storage(t: &Tensor) -> Result<Vec<u8>> {
-    if t.is_quantized() {
-        t.encoded_bytes().await
+    if t.quantization().is_some() {
+        clumsy_tensor::quantized::encoded_bytes(t).await
     } else {
         t.to_le_bytes().await
     }
@@ -102,7 +106,7 @@ async fn ordinary_linear_shares_factors_and_preserves_base_storage() -> Result<(
     let dense = Tensor::from_slice(&[0.5f32; 64], &[2, 32])?;
     exercise(&dense).await?;
     #[cfg(feature = "ggml")]
-    exercise(&dense.quantize::<clumsy_compute::encoding::Q8_0>().await?).await?;
+    exercise(&clumsy_tensor::quantized::quantize::<clumsy_compute::encoding::Q8_0>(&dense).await?).await?;
     Ok(())
 }
 
@@ -374,7 +378,7 @@ async fn adapted(base: &Tensor, gain: f32) -> Result<(Placement, Tensor)> {
     let b = Tensor::from_slice(&[0.5f32, -0.25], &[2, 1])?;
     store.get_mutable(&format!("{SCOPE}.lora.a.weight"))?.set(&a).await?;
     store.get_mutable(&format!("{SCOPE}.lora.b.weight"))?.set(&b).await?;
-    Ok((placement, b.matmul(&a).await?))
+    Ok((placement, b.matmul(&a, None).await?))
 }
 
 #[clumsy_compute_macros::test]
@@ -459,7 +463,7 @@ async fn merged_export_reports_each_weight_with_its_own_update() -> Result<()> {
         let b = Tensor::from_slice(&b, &[out_features, 1])?;
         store.get_mutable(&format!("{scope}.lora.a.weight"))?.set(&a).await?;
         store.get_mutable(&format!("{scope}.lora.b.weight"))?.set(&b).await?;
-        updates.push(b.matmul(&a).await?);
+        updates.push(b.matmul(&a, None).await?);
     }
     let directory =
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("two-merged-{}", std::process::id()));
@@ -490,7 +494,7 @@ async fn merged_export_reports_each_weight_with_its_own_update() -> Result<()> {
 
 #[cfg(feature = "ggml")]
 async fn repacked<B: clumsy_compute::encoding::QuantizedBlock>() -> Result<()> {
-    let base = weights()?.quantize::<B>().await?;
+    let base = clumsy_tensor::quantized::quantize::<B>(&weights()?).await?;
     let (placement, update) = adapted(&base, 1.).await?;
     let name = B::FORMAT.name();
     let directory =
@@ -504,16 +508,19 @@ async fn repacked<B: clumsy_compute::encoding::QuantizedBlock>() -> Result<()> {
     assert_eq!(weight.quantization(), Some(B::FORMAT));
     assert_eq!(weight.layout().dims().collect::<Vec<_>>(), [2, 256]);
     // The stored blocks are the codec's own encoding of decode(base) + B @ A.
-    let exact = base.dequantize::<f32>().await?.add_same_shape(&update).await?;
+    let exact = clumsy_tensor::quantized::dequantize::<f32>(&base)
+        .await?
+        .add_same_shape(&update)
+        .await?;
     assert_eq!(
-        weight.encoded_bytes().await?,
-        exact.quantize::<B>().await?.encoded_bytes().await?,
+        clumsy_tensor::quantized::encoded_bytes(&weight).await?,
+        clumsy_tensor::quantized::encoded_bytes(&clumsy_tensor::quantized::quantize::<B>(&exact).await?).await?,
         "{name}"
     );
     std::fs::remove_dir_all(directory)?;
     // Packing rounds the sum again. The report measures that against the update,
     // and an update of the weight's own order has to survive it.
-    let decoded = weight.dequantize::<f32>().await?;
+    let decoded = clumsy_tensor::quantized::dequantize::<f32>(&weight).await?;
     let error = distance(&decoded.as_slice::<f32>()?, &exact.as_slice::<f32>()?);
     let update = norm(&update.as_slice::<f32>()?);
     let measured = &report.merged[0];
@@ -552,7 +559,7 @@ async fn merged_export_repacks_an_encoded_base() -> Result<()> {
 #[cfg(feature = "ggml")]
 #[clumsy_compute_macros::test]
 async fn merged_export_reports_an_update_that_packing_rounds_away() -> Result<()> {
-    let base = weights()?.quantize::<clumsy_compute::encoding::Q4_K>().await?;
+    let base = clumsy_tensor::quantized::quantize::<clumsy_compute::encoding::Q4_K>(&weights()?).await?;
     let (placement, update) = adapted(&base, 1e-3).await?;
     let directory =
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("rounded-away-{}", std::process::id()));
@@ -594,7 +601,7 @@ async fn refused(base: &Tensor, reason: &str) -> Result<()> {
 async fn merged_export_refuses_a_format_without_an_encoder() -> Result<()> {
     // Q2_K decodes but has no source encoder. Zeroed blocks are valid and decode to zero.
     let format = clumsy_compute::encoding::QuantizedFormat::Q2_K;
-    let base = Tensor::from_encoded_format(format, &vec![0; 2 * format.block_bytes()], &Device::Cpu)
+    let base = clumsy_tensor::quantized::from_encoded_format(format, &vec![0; 2 * format.block_bytes()], &Device::Cpu)
         .await?
         .reshape(&[2, 256])?;
     refused(&base, "can be decoded but has no encoder").await
@@ -603,8 +610,10 @@ async fn merged_export_refuses_a_format_without_an_encoder() -> Result<()> {
 #[clumsy_compute_macros::test]
 async fn merged_export_refuses_a_format_with_a_fitted_header() -> Result<()> {
     // Tensor-scaled FP8 has an encoder, but its header scale comes from a strategy the checkpoint does not name.
-    let base = weights()?
-        .quantize_with::<clumsy_compute::encoding::ScaledF8E4M3FN>(Fp8Scale::AbsMax)
-        .await?;
+    let base = clumsy_tensor::quantized::quantize_with::<clumsy_compute::encoding::ScaledF8E4M3FN>(
+        &weights()?,
+        Fp8Scale::AbsMax,
+    )
+    .await?;
     refused(&base, "is encoded against a shared header").await
 }

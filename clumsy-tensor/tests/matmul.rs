@@ -9,7 +9,7 @@ use clumsy_tensor::{
 async fn rectangular(device: &Device) -> Result<()> {
     let a = Tensor::from_slice_on(&[1f32, 2., 3., 4., 5., 6.], &[2, 3], device).await?;
     let b = Tensor::from_slice_on(&[7f32, 8., 9., 10., 11., 12.], &[3, 2], device).await?;
-    let y = a.matmul(&b).await?;
+    let y = a.matmul(&b, None).await?;
     assert!(y.layout().dims().eq([2, 2]));
     assert!(!y.shares_storage(&a));
     assert_eq!(
@@ -33,7 +33,11 @@ async fn rectangular(device: &Device) -> Result<()> {
         })
         .collect();
     assert_eq!(
-        a.matmul(&b).await?.to_device(&Device::Cpu).await?.as_slice::<f64>()?,
+        a.matmul(&b, None)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?
+            .as_slice::<f64>()?,
         expected
     );
     Ok(())
@@ -55,7 +59,11 @@ async fn strided_and_batched(device: &Device) -> Result<()> {
         .await?
         .view(DynLayout::strided(&[3, 2], &[5, 2])?, 2)?;
     assert_eq!(
-        a.matmul(&b).await?.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
+        a.matmul(&b, None)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?
+            .as_slice::<f32>()?,
         [58., 64., 139., 154.]
     );
     let at = Tensor::from_slice_on(&[1f32, 4., 2., 5., 3., 6.], &[3, 2], device)
@@ -65,7 +73,11 @@ async fn strided_and_batched(device: &Device) -> Result<()> {
         .await?
         .permute(&[1, 0])?;
     assert_eq!(
-        at.matmul(&bt).await?.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
+        at.matmul(&bt, None)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?
+            .as_slice::<f32>()?,
         [58., 64., 139., 154.]
     );
     let repeated = Tensor::from_slice_on(&[2f32], &[1], device)
@@ -73,7 +85,7 @@ async fn strided_and_batched(device: &Device) -> Result<()> {
         .view(DynLayout::strided(&[2, 3], &[0, 0])?, 0)?;
     assert_eq!(
         repeated
-            .matmul(&bt)
+            .matmul(&bt, None)
             .await?
             .to_device(&Device::Cpu)
             .await?
@@ -102,7 +114,7 @@ async fn strided_and_batched(device: &Device) -> Result<()> {
     ] {
         let a = Tensor::from_slice_on(&av, ashape, device).await?;
         let b = Tensor::from_slice_on(&bv, bshape, device).await?;
-        let y = a.matmul(&b).await?;
+        let y = a.matmul(&b, None).await?;
         drop(a);
         drop(b);
         assert!(y.layout().dims().eq(yshape.iter().copied()));
@@ -114,7 +126,11 @@ async fn strided_and_batched(device: &Device) -> Result<()> {
     let b = Tensor::from_slice_on(&values, &[3, 513], device).await?;
     let expected: Vec<f32> = (0..513).map(|j| 6. * j as f32 + 8.).collect();
     assert_eq!(
-        a.matmul(&b).await?.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
+        a.matmul(&b, None)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?
+            .as_slice::<f32>()?,
         expected
     );
     Ok(())
@@ -131,7 +147,7 @@ async fn empty_and_nonfinite(device: &Device) -> Result<()> {
         let bv = vec![1f32; b.iter().product()];
         let output = Tensor::from_slice_on(&av, a, device)
             .await?
-            .matmul(&Tensor::from_slice_on(&bv, b, device).await?)
+            .matmul(&Tensor::from_slice_on(&bv, b, device).await?, None)
             .await?;
         assert!(output.layout().dims().eq(y.iter().copied()));
         assert!(
@@ -146,7 +162,7 @@ async fn empty_and_nonfinite(device: &Device) -> Result<()> {
     let zero = Tensor::from_slice_on(&[0f32], &[1, 1], device).await?;
     let infinity = Tensor::from_slice_on(&[f32::INFINITY], &[1, 1], device).await?;
     assert!(
-        zero.matmul(&infinity)
+        zero.matmul(&infinity, None)
             .await?
             .to_device(&Device::Cpu)
             .await?
@@ -177,7 +193,7 @@ async fn projection_rejects_the_same_invalid_activation_as_apply() -> Result<()>
             bias: None,
             fp8_scale: None,
         };
-        let ordinary = x.matmul(&x).await?.apply(Polygamma(16)).await.unwrap_err();
+        let ordinary = x.matmul(&x, None).await?.apply(Polygamma(16)).await.unwrap_err();
         let fused = projection.apply(&x, Some(Polygamma(16))).await.unwrap_err();
         assert_eq!(format!("{fused:#}"), format!("{ordinary:#}"));
     }
@@ -188,21 +204,21 @@ async fn projection_rejects_the_same_invalid_activation_as_apply() -> Result<()>
 async fn matrix_validation_precedes_execution() -> Result<()> {
     let a = Tensor::from_slice(&[1f32; 6], &[2, 3])?;
     assert!(matches!(
-        a.matmul(&Tensor::from_slice(&[1f32; 8], &[4, 2])?)
+        a.matmul(&Tensor::from_slice(&[1f32; 8], &[4, 2])?, None)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
         Some(TensorError::MatmulInner { .. })
     ));
     assert!(matches!(
-        a.matmul(&Tensor::from_slice(&[1f32; 3], &[3])?)
+        a.matmul(&Tensor::from_slice(&[1f32; 3], &[3])?, None)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
         Some(TensorError::MatmulRank { .. })
     ));
     assert!(matches!(
-        a.matmul(&Tensor::from_slice(&[1f64; 6], &[3, 2])?)
+        a.matmul(&Tensor::from_slice(&[1f64; 6], &[3, 2])?, None)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
@@ -211,7 +227,7 @@ async fn matrix_validation_precedes_execution() -> Result<()> {
     let integer = Tensor::from_slice(&[1u32; 4], &[2, 2])?;
     assert!(matches!(
         integer
-            .matmul(&integer)
+            .matmul(&integer, None)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
@@ -222,7 +238,7 @@ async fn matrix_validation_precedes_execution() -> Result<()> {
     ));
     let a = Tensor::from_slice::<f32>(&[], &[0, 2, 3])?;
     assert!(matches!(
-        a.matmul(&Tensor::from_slice(&[1f32; 24], &[2, 3, 4])?)
+        a.matmul(&Tensor::from_slice(&[1f32; 24], &[2, 3, 4])?, None)
             .await
             .unwrap_err()
             .downcast_ref::<TensorError>(),
@@ -242,7 +258,7 @@ async fn reference_cuda_matmul_uses_the_shared_family_and_ordered_lifetimes() ->
     let cpu = Tensor::from_slice(&[1f32; 4], &[2, 2])?;
     let gpu = cpu.to_device(&device).await?;
     assert_eq!(
-        cpu.matmul(&gpu).await.unwrap_err().downcast_ref::<TensorError>(),
+        cpu.matmul(&gpu, None).await.unwrap_err().downcast_ref::<TensorError>(),
         Some(&TensorError::BackendMismatch)
     );
     assert_eq!(
@@ -272,7 +288,7 @@ mod gradients {
         let a = Tensor::from_slice(&[1f64, 2., 3., 4., 5., 6.], &[2, 3])?.with_grad()?;
         let b = Tensor::from_slice(&[7f64, 8., 9., 10., 11., 12.], &[3, 2])?.with_grad()?;
         let seed = Tensor::from_slice(&[1f64, 3., 2., 4.], &[2, 2])?.permute(&[1, 0])?;
-        let y = a.matmul(&b).await?;
+        let y = a.matmul(&b, None).await?;
         let grads = y.backward_with(&seed).await?;
         assert_eq!(
             grads.get(&a).unwrap().unwrap().as_slice::<f64>()?,
@@ -282,7 +298,7 @@ mod gradients {
             grads.get(&b).unwrap().unwrap().as_slice::<f64>()?,
             [13., 18., 17., 24., 21., 30.]
         );
-        let only_input = a.matmul(&b.detach()).await?.backward_with(&seed).await?;
+        let only_input = a.matmul(&b.detach(), None).await?.backward_with(&seed).await?;
         assert_eq!(only_input.len().unwrap(), 1);
         assert_eq!(
             only_input.get(&a).unwrap().unwrap().as_slice::<f64>()?,
@@ -310,7 +326,7 @@ mod gradients {
     async fn batch_adjoint_reduces_each_operands_expanded_axes() -> Result<()> {
         let a = Tensor::from_slice(&[1f32; 12], &[2, 1, 2, 3])?.with_grad()?;
         let b = Tensor::from_slice(&[1f32; 24], &[1, 4, 3, 2])?.with_grad()?;
-        let grads = a.matmul(&b).await?.backward().await?;
+        let grads = a.matmul(&b, None).await?.backward().await?;
         assert!(grads.get(&a).unwrap().unwrap().layout().dims().eq([2, 1, 2, 3]));
         assert!(grads.get(&b).unwrap().unwrap().layout().dims().eq([1, 4, 3, 2]));
         assert_eq!(grads.get(&a).unwrap().unwrap().as_slice::<f32>()?, [8.; 12]);
@@ -321,7 +337,7 @@ mod gradients {
     #[clumsy_compute_macros::test]
     async fn repeated_operand_keeps_both_adjoints_and_higher_order_history() -> Result<()> {
         let x = Tensor::from_slice(&[1f32, 2., 3., 4.], &[2, 2])?.with_grad()?;
-        let first = x.matmul(&x).await?.backward_graph().await?;
+        let first = x.matmul(&x, None).await?.backward_graph().await?;
         let dx = first.get(&x).unwrap().unwrap();
         assert_eq!(dx.as_slice::<f32>()?, [7., 11., 9., 13.]);
         assert_eq!(
@@ -341,7 +357,7 @@ mod gradients {
         ] {
             let lhs = Tensor::from_vec(vec![1f32; a.iter().product()], a)?.with_grad()?;
             let rhs = Tensor::from_vec(vec![1f32; b.iter().product()], b)?.with_grad()?;
-            let grads = lhs.matmul(&rhs).await?.backward().await?;
+            let grads = lhs.matmul(&rhs, None).await?.backward().await?;
             for input in [&lhs, &rhs] {
                 let grad = grads.get(input).unwrap().unwrap();
                 assert!(grad.layout().dims().eq(input.layout().dims()));

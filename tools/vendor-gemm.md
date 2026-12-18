@@ -56,7 +56,7 @@ expansions into hardware SIMD values.
 
 ## Supported routing
 
-Ordinary `matmul_with` retains the same input/output storage dtype. The table
+Dense `operation::linalg::gemm` retains the same input/output storage dtype. The table
 describes that route; explicit scaled-FP8 weight computation is described below.
 
 | Storage / requested accumulator | NVIDIA cuBLASLt, SM89 | AMD hipBLASLt, gfx1201 |
@@ -89,7 +89,7 @@ that every hipBLASLt version or AMD architecture lacks those combinations.
 
 ### Scaled-FP8 weight computation
 
-`Tensor::matmul_fp8` quantizes dense F32/F16/BF16 activations at the matrix
+`operation::linalg::scaled_mm` quantizes dense F32/F16/BF16 activations at the matrix
 boundary and keeps that dense output dtype. Its optional vendor route uses FP8
 A/B descriptors and dense C/D descriptors with F32 accumulation. Eligible CUDA
 E4M3FN and HIP standard E4M3FN/E5M2 products use Lt; CUDA E5M2-by-E5M2 and

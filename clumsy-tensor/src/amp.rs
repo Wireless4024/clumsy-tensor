@@ -4,7 +4,7 @@ use core::future::Future;
 
 clumsy_runtime::task_local! { static BF16_PROJECTIONS: (); }
 
-/// Poll the forward and loss with BF16 autocast for dense `matmul`, `matmul_bias`
+/// Poll the forward and loss with BF16 autocast for dense `matmul` with or without bias
 /// and ordinary `clumsy_nn::Linear`. Call backward outside this scope.
 /// Only F32/BF16 operands are eligible. Casts are tracked Tensor operations;
 /// they do not replace stored parameters or change a leaf's gradient dtype.

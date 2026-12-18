@@ -357,7 +357,7 @@ async fn hip_native_families_and_unsupported_boundaries() {
         Some(TensorError::DType { .. })
     ));
     assert_eq!(
-        x.matmul(&x)
+        x.matmul(&x, None)
             .await
             .unwrap()
             .to_device(&Device::Cpu)

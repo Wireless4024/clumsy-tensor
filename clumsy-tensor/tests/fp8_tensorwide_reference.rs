@@ -280,12 +280,13 @@ async fn check_layout(
     *scale_shape.last_mut().context("activation has no K dimension")? = 1;
     ensure!(tensors.tensor(&scale_key)?.shape() == scale_shape, "{scale_key}: shape");
     let expected_scales = f32_scales(tensors, &scale_key)?;
-    let prepared = activation.quantize_fp8_rowwise().await?;
-    let (actual_codes, actual_scales) = prepared.reshape(&[rows, k])?.fp8_block_parts().await?;
+    let prepared = clumsy_tensor::quantized::quantize_fp8_rowwise(activation).await?;
+    let (actual_codes, actual_scales) =
+        clumsy_tensor::quantized::fp8_block_parts(&prepared.reshape(&[rows, k])?).await?;
     // Check conversion codes and working-precision scales, then the independent
     // output tolerance. Reference scale-bit agreement is diagnostic.
     let quantization_pass = compare_quantization(&actual_codes, &actual_scales, codes.data(), &expected_scales, label)?;
-    let output = activation.matmul_fp8(rhs, Fp8Scale::DynamicRows).await?;
+    let output = clumsy_tensor::operation::linalg::scaled_mm(activation, rhs, Fp8Scale::DynamicRows).await?;
     ensure!(output.dtype() == activation.dtype(), "{label}: output dtype");
     ensure!(
         output.layout().dims().eq(output_shape.iter().copied()),
@@ -339,7 +340,7 @@ async fn check_case(tensors: &SafeTensors<'_>, case: &Value, device: &Device) ->
     let mut packed_weight = weight_scales[0].to_le_bytes().to_vec();
     packed_weight.resize(16, 0);
     packed_weight.extend_from_slice(weight_codes.data());
-    let weight = Tensor::from_encoded_format(QuantizedFormat::ScaledF8E4M3FN, &packed_weight, device)
+    let weight = clumsy_tensor::quantized::from_encoded_format(QuantizedFormat::ScaledF8E4M3FN, &packed_weight, device)
         .await?
         .reshape(&w_shape)?
         .with_dequant_dtype(dtype)?;
@@ -389,7 +390,7 @@ async fn check_case(tensors: &SafeTensors<'_>, case: &Value, device: &Device) ->
     );
     ensure!(batch.to_le_bytes().await? == batch_bytes, "{id}: batch input changed");
     ensure!(
-        weight.encoded_bytes().await? == packed_weight,
+        clumsy_tensor::quantized::encoded_bytes(&weight).await? == packed_weight,
         "{id}: imported weight changed"
     );
     Ok(passed)

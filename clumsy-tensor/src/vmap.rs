@@ -521,8 +521,8 @@ impl BatchedTensor {
             (self.value.clone(), rhs.value.clone())
         };
         let value = match operation {
-            Some(operation) => lhs.matmul_with(&rhs, operation).await?,
-            None => lhs.matmul(&rhs).await?,
+            Some(operation) => crate::operation::linalg::gemm(&lhs, &rhs, operation).await?,
+            None => lhs.matmul(&rhs, None).await?,
         };
         Self::new(value, batch.as_ref().map(|_| 0), batch)
     }

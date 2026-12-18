@@ -401,13 +401,13 @@ async fn parameters(ctx: &Execution, input: usize, width: usize, output: usize, 
 }
 async fn mlp(p: &[Tensor], x: &Tensor) -> Result<Tensor> {
     ensure!(p.len() == 4, "MLP parameter blocks");
-    x.matmul(&p[0])
+    x.matmul(&p[0], None)
         .await?
         .add(&p[1])
         .await?
         .apply(Tanh::new(TanhVariant::Accurate))
         .await?
-        .matmul(&p[2])
+        .matmul(&p[2], None)
         .await?
         .add(&p[3])
         .await

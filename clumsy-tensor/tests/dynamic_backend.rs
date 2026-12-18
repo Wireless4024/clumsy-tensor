@@ -150,7 +150,7 @@ async fn fp8_import_keeps_validated_scales_until_copy_or_cancellation() -> Resul
     let mut scales = TensorMut::from_slice_on(&[1f32], &[1, 1], &owner).await?;
     let alias = scales.to_tensor();
     let before = counts();
-    let mut pending = Box::pin(codes.with_fp8_block_scales(&alias));
+    let mut pending = Box::pin(clumsy_tensor::quantized::with_fp8_block_scales(&codes, &alias));
     // This provider suspends on allocation after scale readback, before the
     // validated values have been copied to the private output.
     for _ in 0..4 {
@@ -170,7 +170,11 @@ async fn fp8_import_keeps_validated_scales_until_copy_or_cancellation() -> Resul
     assert_eq!(error.downcast_ref::<TensorError>(), Some(&TensorError::StorageBorrow));
     drop(pending);
     scales.set_slice(&[0f32]).await?;
-    assert!(codes.with_fp8_block_scales(&alias).await.is_err());
+    assert!(
+        clumsy_tensor::quantized::with_fp8_block_scales(&codes, &alias)
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -186,11 +190,12 @@ async fn refused_fp8_encoders_do_not_pack_fit_or_allocate() -> Result<()> {
         let _scope = auto_transfer_scope(permission);
         let before = counts();
         for error in [
-            source
-                .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax)
+            clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&source, Fp8Scale::AbsMax)
                 .await
                 .unwrap_err(),
-            source.quantize_fp8_blockwise().await.unwrap_err(),
+            clumsy_tensor::quantized::quantize_fp8_blockwise(&source)
+                .await
+                .unwrap_err(),
         ] {
             assert!(error.is::<UnsupportedOperation>(), "{error:#}");
         }
@@ -221,18 +226,20 @@ async fn transfers_preserve_views_byte_regions_encoded_storage_and_empty_values(
     assert_eq!(region.storage().num_bytes(), 4);
     assert_eq!(region.to_device(&Device::Cpu).await?.as_slice::<u8>()?, [1, 2, 3, 4]);
 
-    let encoded = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 64], &[2, 32])?
-        .with_fp8_scale(0.5)
-        .await?
-        .with_dequant_dtype(DType::BF16)?;
+    let encoded = clumsy_tensor::quantized::with_fp8_scale(
+        &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 64], &[2, 32])?,
+        0.5,
+    )
+    .await?
+    .with_dequant_dtype(DType::BF16)?;
     let encoded_view = encoded.permute(&[1, 0])?;
     let encoded_copy = encoded_view.to_device(&owner).await?.to_device(&Device::Cpu).await?;
     assert_eq!(encoded_copy.format(), encoded_view.format());
     assert_eq!(encoded_copy.dtype(), DType::BF16);
     assert_eq!(encoded_copy.layout(), encoded_view.layout());
     assert_eq!(
-        encoded_copy.permute(&[1, 0])?.encoded_bytes().await?,
-        encoded.encoded_bytes().await?
+        clumsy_tensor::quantized::encoded_bytes(&encoded_copy.permute(&[1, 0])?).await?,
+        clumsy_tensor::quantized::encoded_bytes(&encoded).await?
     );
     let empty = Tensor::from_slice_on::<f32>(&[], &[0, 3], &owner).await?;
     assert!(empty.to_device(&Device::Cpu).await?.is_empty());
@@ -267,14 +274,14 @@ async fn transfers_request_alignment_for_reinterpreted_byte_storage() -> Result<
 async fn encoded_matmul_admission_does_not_require_native_kernel_exports() -> Result<()> {
     let owner = device()?;
     let lhs = Tensor::from_slice_on(&[1f32; 32], &[1, 32], &owner).await?;
-    let rhs = Tensor::from_encoded::<clumsy_compute::encoding::Q8_0>(&[0; 34], &Device::Cpu)
+    let rhs = clumsy_tensor::quantized::from_encoded::<clumsy_compute::encoding::Q8_0>(&[0; 34], &Device::Cpu)
         .await?
         .reshape(&[32, 1])?;
     // Without leave to move values the device's refusal stands, before any
     // transfer or allocation, and names the switch that lets the CPU take it.
     let resident = rhs.to_device(&owner).await?;
     let mut expected = counts();
-    let error = lhs.matmul(&resident).await.unwrap_err();
+    let error = lhs.matmul(&resident, None).await.unwrap_err();
     assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     // The switch is named where the CPU of this build could take the product.
     assert_eq!(
@@ -298,8 +305,8 @@ async fn encoded_matmul_admission_does_not_require_native_kernel_exports() -> Re
         let half = Tensor::from_slice_on(&[clumsy_compute::BF16::from_f32(1.); 32], &[1, 32], &owner).await?;
         for activation in [&lhs, &half] {
             let host = activation.to_device(&Device::Cpu).await?;
-            let wanted = host.matmul(&rhs).await?;
-            let product = activation.matmul(&rhs).await?;
+            let wanted = host.matmul(&rhs, None).await?;
+            let product = activation.matmul(&rhs, None).await?;
             assert!(product.device().same_device(&owner.as_ref()));
             assert_eq!(product.dtype(), activation.dtype());
             assert_eq!(
@@ -314,7 +321,7 @@ async fn encoded_matmul_admission_does_not_require_native_kernel_exports() -> Re
     {
         let _permit = auto_transfer_scope(true);
         let mut expected = counts();
-        let error = lhs.matmul(&rhs).await.unwrap_err();
+        let error = lhs.matmul(&rhs, None).await.unwrap_err();
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
         expected.encoded_matmul_admissions += 1;
         assert_eq!(counts(), expected, "a refusal the CPU shares moves nothing");
@@ -327,7 +334,7 @@ async fn encoded_matmul_admission_does_not_require_native_kernel_exports() -> Re
     let capture = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("activation", &lhs)?;
         clumsy_tensor::capture::state("weight", &rhs)?;
-        let error = lhs.matmul(&rhs).await.unwrap_err();
+        let error = lhs.matmul(&rhs, None).await.unwrap_err();
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
         // Catching the operation error must not publish a partial capture.
         Ok(lhs.clone())
@@ -434,13 +441,16 @@ async fn semantic_add_and_matmul_use_strides_offsets_and_selected_owner() -> Res
         &[3, 5],
     )?;
     assert_eq!(
-        left.matmul(&matrix).await.unwrap_err().downcast_ref::<TensorError>(),
+        left.matmul(&matrix, None)
+            .await
+            .unwrap_err()
+            .downcast_ref::<TensorError>(),
         Some(&TensorError::BackendMismatch)
     );
     let _permit = auto_transfer_scope(true);
     #[cfg(feature = "fastrace")]
     let before_tuning = clumsy_kernels::profiling::discovery_counters();
-    let output = clumsy_tensor::without_tuning(|| left.matmul(&matrix)).await?;
+    let output = clumsy_tensor::without_tuning(|| left.matmul(&matrix, None)).await?;
     #[cfg(feature = "fastrace")]
     {
         let after = clumsy_kernels::profiling::discovery_counters();
@@ -471,7 +481,7 @@ async fn semantic_add_and_matmul_use_strides_offsets_and_selected_owner() -> Res
     assert!(output.device().same_device(&owner.as_ref()));
     let matrix = matrix.to_device(&owner).await?;
     let configured = clumsy_tensor::do_tuning(clumsy_tensor::TuningLevel::Plans, || {
-        left.matmul_with(&matrix, clumsy_compute::nn::Gemm::default())
+        clumsy_tensor::operation::linalg::gemm(&left, &matrix, clumsy_compute::nn::Gemm::default())
     })
     .await?;
     assert_eq!(values(&configured).await?, values(&output).await?);
@@ -482,7 +492,7 @@ async fn semantic_add_and_matmul_use_strides_offsets_and_selected_owner() -> Res
     assert_eq!(values(&reinterpreted.add(&right).await?).await?, [11., 22., 33.]);
     let zero_left = Tensor::from_slice_on::<f32>(&[], &[2, 0], &owner).await?;
     let zero_right = Tensor::from_slice_on::<f32>(&[], &[0, 3], &owner).await?;
-    assert_eq!(values(&zero_left.matmul(&zero_right).await?).await?, [0.; 6]);
+    assert_eq!(values(&zero_left.matmul(&zero_right, None).await?).await?, [0.; 6]);
     Ok(())
 }
 
@@ -499,8 +509,8 @@ async fn empty_matmul_checks_tracking_before_moving_the_weight() -> Result<()> {
     let _permit = auto_transfer_scope(true);
     let before = counts();
     for error in [
-        x.matmul(&w).await.unwrap_err(),
-        x.with_grad()?.matmul(&w.detach()).await.unwrap_err(),
+        x.matmul(&w, None).await.unwrap_err(),
+        x.with_grad()?.matmul(&w.detach(), None).await.unwrap_err(),
     ] {
         assert_eq!(
             error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
@@ -913,7 +923,7 @@ async fn semantic_matmul_capture_retains_profile_and_input_axis_flow() -> Result
             capture::with_capture(async {
                 capture::input("activation", &lhs)?;
                 capture::state("weight", &rhs)?;
-                lhs.matmul(&rhs).await
+                lhs.matmul(&rhs, None).await
             })
         })
         .await?;

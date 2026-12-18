@@ -17,19 +17,19 @@ async fn check(device: &Device, m: usize, n: usize, k: usize) {
         .to_device(device)
         .await
         .unwrap();
-    let got = a
-        .matmul_with(
-            &b,
-            Gemm {
-                reduced_precision: true,
-                reduced_accumulator_precision: false,
-            },
-        )
-        .await
-        .unwrap()
-        .to_device(&Device::Cpu)
-        .await
-        .unwrap();
+    let got = clumsy_tensor::operation::linalg::gemm(
+        &a,
+        &b,
+        Gemm {
+            reduced_precision: true,
+            reduced_accumulator_precision: false,
+        },
+    )
+    .await
+    .unwrap()
+    .to_device(&Device::Cpu)
+    .await
+    .unwrap();
     let got = got.as_slice::<f32>().unwrap();
     let mut squared = 0f64;
     let mut power = 0f64;

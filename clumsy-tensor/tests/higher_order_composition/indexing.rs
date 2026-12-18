@@ -327,7 +327,7 @@ pub(super) async fn training_loss(device: &Device, dtype: DType) -> Result<()> {
     let ids = Tensor::from_slice_on(&[1u32, 0, 1], &[3], device).await?;
     let selected = x.index_select(&ids, 0).await?;
     let weights = make(dtype, &[1., -1.], &[1, 2], device).await?;
-    let logits = selected.matmul(&weights).await?;
+    let logits = selected.matmul(&weights, None).await?;
     let normalized = clumsy_tensor::operation::normalization::layer_norm(
         &logits,
         &make(dtype, &[1., 1.], &[2], device).await?,

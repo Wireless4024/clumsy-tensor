@@ -311,7 +311,7 @@ impl<'a> GgufArchive<'a> {
         let bytes = self.bytes(name).await?;
         match info.source_format {
             StorageFormat::Dense(dtype) => Tensor::from_le_bytes(&bytes, dtype, &info.shape, device).await,
-            StorageFormat::Encoded(format) => Tensor::from_encoded_format(format, &bytes, device)
+            StorageFormat::Encoded(format) => clumsy_tensor::quantized::from_encoded_format(format, &bytes, device)
                 .await?
                 .reshape(&info.shape),
         }

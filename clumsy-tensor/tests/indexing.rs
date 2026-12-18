@@ -779,9 +779,9 @@ async fn invalid_shapes_dtypes_and_training_guards() -> Result<()> {
             .await
             .is_err()
     );
-    let encoded = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[32])?
-        .with_fp8_scale(1.)
-        .await?;
+    let encoded =
+        clumsy_tensor::quantized::with_fp8_scale(&Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[32])?, 1.)
+            .await?;
     assert!(encoded.index_select(&ids, 0).await.is_err());
     Ok(())
 }

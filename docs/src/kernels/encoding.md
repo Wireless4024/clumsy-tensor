@@ -170,7 +170,7 @@ format planning, optional statistics/preparation, payload encoding and
 publication. Use that route for a codec that needs a header or preparation
 pass; `Direct` is the zero-header, one-stage path.
 
-[`Tensor::from_encoded_format`][tensor] validates owned encoded storage using
+[`quantized::from_encoded_format`][tensor] validates owned encoded storage using
 the shared registry. Tensor views, serialization and compute traversal must
 agree on that registry's geometry. See [scaled FP8](../tensors/scaled-fp8.md)
 for the prepared-grid workflow.

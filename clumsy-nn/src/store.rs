@@ -194,7 +194,7 @@ impl VarStore {
     /// A training store can retain an explicitly tracked logical-weight leaf;
     /// untracked encoded weights stay frozen even in a training store.
     pub fn insert_quantized_parameter(&self, name: &str, value: Tensor) -> Result<Tensor> {
-        ensure!(value.is_quantized(), "expected an encoded weight");
+        ensure!(value.quantization().is_some(), "expected an encoded weight");
         ensure!(
             self.track_gradients || !value.requires_grad(),
             "tracked encoded weights require a training store"

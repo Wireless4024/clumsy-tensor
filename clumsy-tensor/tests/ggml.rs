@@ -35,16 +35,16 @@ async fn run(device: &Device) -> Result<()> {
         let k = case.values.len();
         let mut raw = case.bytes.to_vec();
         raw.extend_from_slice(case.bytes);
-        let weights = Tensor::from_encoded_format(case.format, &raw, device)
+        let weights = clumsy_tensor::quantized::from_encoded_format(case.format, &raw, device)
             .await?
             .reshape(&[2, k])?;
         for dtype in [DType::F32, DType::F16, DType::BF16] {
             let q = weights.with_dequant_dtype(dtype)?;
             assert!(q.shares_storage(&weights));
             let decoded = match dtype {
-                DType::F32 => q.dequantize::<f32>().await?,
-                DType::F16 => q.dequantize::<F16>().await?,
-                DType::BF16 => q.dequantize::<BF16>().await?,
+                DType::F32 => clumsy_tensor::quantized::dequantize::<f32>(&q).await?,
+                DType::F16 => clumsy_tensor::quantized::dequantize::<F16>(&q).await?,
+                DType::BF16 => clumsy_tensor::quantized::dequantize::<BF16>(&q).await?,
                 _ => unreachable!(),
             };
             let host = decoded.to_device(&Device::Cpu).await?.to_dtype(DType::F32).await?;
@@ -93,7 +93,7 @@ async fn run(device: &Device) -> Result<()> {
                     .await?
                     .permute(&[1, 0])?;
                 let output = x
-                    .matmul(&q.permute(&[1, 0])?)
+                    .matmul(&q.permute(&[1, 0])?, None)
                     .await?
                     .to_device(&Device::Cpu)
                     .await?
@@ -122,12 +122,11 @@ async fn run(device: &Device) -> Result<()> {
                 }
             }
         }
-        assert_eq!(weights.encoded_bytes().await?, raw);
+        assert_eq!(clumsy_tensor::quantized::encoded_bytes(&weights).await?, raw);
     }
     let source = Tensor::from_slice_on(&[1f32; 256], &[1, 256], device).await?;
     assert!(
-        source
-            .quantize::<Q2_K>()
+        clumsy_tensor::quantized::quantize::<Q2_K>(&source)
             .await
             .unwrap_err()
             .to_string()
@@ -146,11 +145,11 @@ async fn run(device: &Device) -> Result<()> {
 }
 async fn quantize(source: &Tensor, format: QuantizedFormat) -> Result<Tensor> {
     match format {
-        QuantizedFormat::Q8_0 => source.quantize::<Q8_0>().await,
-        QuantizedFormat::Q4_K => source.quantize::<Q4_K>().await,
-        QuantizedFormat::Q5_K => source.quantize::<Q5_K>().await,
-        QuantizedFormat::Q6_K => source.quantize::<Q6_K>().await,
-        QuantizedFormat::IQ4_XS => source.quantize::<IQ4_XS>().await,
+        QuantizedFormat::Q8_0 => clumsy_tensor::quantized::quantize::<Q8_0>(source).await,
+        QuantizedFormat::Q4_K => clumsy_tensor::quantized::quantize::<Q4_K>(source).await,
+        QuantizedFormat::Q5_K => clumsy_tensor::quantized::quantize::<Q5_K>(source).await,
+        QuantizedFormat::Q6_K => clumsy_tensor::quantized::quantize::<Q6_K>(source).await,
+        QuantizedFormat::IQ4_XS => clumsy_tensor::quantized::quantize::<IQ4_XS>(source).await,
         _ => unreachable!(),
     }
 }
@@ -163,7 +162,7 @@ async fn encode(device: &Device) -> Result<()> {
         let packed = quantize(&source, case.format).await?;
         assert_eq!(packed.quantization(), Some(case.format));
         assert_eq!(
-            packed.encoded_bytes().await?,
+            clumsy_tensor::quantized::encoded_bytes(&packed).await?,
             case.bytes,
             "{} {device:?}",
             case.format.name()
@@ -174,8 +173,8 @@ async fn encode(device: &Device) -> Result<()> {
             let actual = quantize(&narrow, case.format).await?;
             assert_eq!(actual.dtype(), dtype);
             assert_eq!(
-                actual.encoded_bytes().await?,
-                expected.encoded_bytes().await?,
+                clumsy_tensor::quantized::encoded_bytes(&actual).await?,
+                clumsy_tensor::quantized::encoded_bytes(&expected).await?,
                 "{} {dtype:?} {device:?}",
                 case.format.name()
             );
@@ -196,8 +195,8 @@ async fn encode(device: &Device) -> Result<()> {
         QuantizedFormat::IQ4_XS,
     ] {
         assert_eq!(
-            quantize(&matrix, format).await?.encoded_bytes().await?,
-            quantize(&contiguous, format).await?.encoded_bytes().await?
+            clumsy_tensor::quantized::encoded_bytes(&quantize(&matrix, format).await?).await?,
+            clumsy_tensor::quantized::encoded_bytes(&quantize(&contiguous, format).await?).await?
         );
         let invalid = Tensor::from_slice_on(&[f32::NAN; 256], &[1, 256], device).await?;
         assert!(quantize(&invalid, format).await.is_err());
@@ -210,8 +209,8 @@ async fn encode(device: &Device) -> Result<()> {
     let host = weights.to_device(&Device::Cpu).await?;
     for format in [QuantizedFormat::Q4_K, QuantizedFormat::Q5_K, QuantizedFormat::Q6_K] {
         assert_eq!(
-            quantize(&weights, format).await?.encoded_bytes().await?,
-            quantize(&host, format).await?.encoded_bytes().await?,
+            clumsy_tensor::quantized::encoded_bytes(&quantize(&weights, format).await?).await?,
+            clumsy_tensor::quantized::encoded_bytes(&quantize(&host, format).await?).await?,
             "{format:?} {device:?}"
         );
     }
@@ -220,10 +219,10 @@ async fn encode(device: &Device) -> Result<()> {
         let mut values = [BF16::from_f32(1.); 512];
         values[511] = BF16::from_f32(bad);
         let matrix = Tensor::from_slice_on(&values, &[2, 256], device).await?;
-        assert!(matrix.quantize::<Q4_K>().await.is_err());
-        assert!(matrix.quantize::<Q5_K>().await.is_err());
-        assert!(matrix.quantize::<Q6_K>().await.is_err());
-        assert!(matrix.quantize::<IQ4_XS>().await.is_err());
+        assert!(clumsy_tensor::quantized::quantize::<Q4_K>(&matrix).await.is_err());
+        assert!(clumsy_tensor::quantized::quantize::<Q5_K>(&matrix).await.is_err());
+        assert!(clumsy_tensor::quantized::quantize::<Q6_K>(&matrix).await.is_err());
+        assert!(clumsy_tensor::quantized::quantize::<IQ4_XS>(&matrix).await.is_err());
     }
     println!(
         "GGML_TENSOR_ENCODE_PASS {device:?}: {} C-reference cases, F16/BF16 inputs, noncontiguous rows, failure status",
@@ -268,11 +267,11 @@ async fn cpu_iq1_s_packed_matmul() -> Result<()> {
     // second weight is nonzero, so using the original 1/4 would change the dot.
     x[..2].copy_from_slice(&[127., 0.25]);
     assert_ne!(case.values[1], 0.);
-    let weight = Tensor::from_encoded_format(case.format, case.bytes, &Device::Cpu)
+    let weight = clumsy_tensor::quantized::from_encoded_format(case.format, case.bytes, &Device::Cpu)
         .await?
         .reshape(&[1, k])?;
     let y = Tensor::from_slice(&x, &[1, k])?
-        .matmul(&weight.permute(&[1, 0])?)
+        .matmul(&weight.permute(&[1, 0])?, None)
         .await?;
     assert_eq!(&*y.as_slice::<f32>()?, &[127. * case.values[0]]);
     Ok(())
@@ -299,11 +298,11 @@ async fn q8_0_vector_rounding(device: &Device) -> Result<()> {
     x[33] = x[32] / 2.0;
     let packed_value = 63.0 * F16::from_f32(x[32] / 127.0).to_f32();
     let x = Tensor::from_slice_on(&x, &[1, K], device).await?;
-    let w = Tensor::from_blocks(&blocks, device)
+    let w = clumsy_tensor::quantized::from_blocks(&blocks, device)
         .await?
         .reshape(&[2, K])?
         .permute(&[1, 0])?;
-    let y = x.matmul(&w).await?.to_device(&Device::Cpu).await?;
+    let y = x.matmul(&w, None).await?.to_device(&Device::Cpu).await?;
     assert_eq!(&*y.as_slice::<f32>()?, &[127.0 * (D - 1.0) * (D + 1.0), packed_value]);
     Ok(())
 }
@@ -317,12 +316,17 @@ async fn shared_activation(device: &Device) -> Result<()> {
     const K: usize = 256;
     let cases = reference::cases(include_bytes!("../../clumsy-compute/tests/fixtures/ggml-reference.bin"));
     let block = |format| cases.iter().find(|c| c.format == format).unwrap().bytes;
-    let first = Tensor::from_encoded_format(QuantizedFormat::IQ3_S, block(QuantizedFormat::IQ3_S), device)
-        .await?
-        .reshape(&[1, K])?
-        .permute(&[1, 0])?;
-    let rows =
-        Tensor::from_encoded_format(QuantizedFormat::Q4_K, &block(QuantizedFormat::Q4_K).repeat(2), device).await?;
+    let first =
+        clumsy_tensor::quantized::from_encoded_format(QuantizedFormat::IQ3_S, block(QuantizedFormat::IQ3_S), device)
+            .await?
+            .reshape(&[1, K])?
+            .permute(&[1, 0])?;
+    let rows = clumsy_tensor::quantized::from_encoded_format(
+        QuantizedFormat::Q4_K,
+        &block(QuantizedFormat::Q4_K).repeat(2),
+        device,
+    )
+    .await?;
     let second = rows.reshape(&[2, K])?.permute(&[1, 0])?;
     let batched = rows.reshape(&[2, 1, K])?.permute(&[0, 2, 1])?;
     let data: [_; K] = std::array::from_fn(|i| BF16::from_f32((i % 17) as f32 - 8.));
@@ -330,18 +334,18 @@ async fn shared_activation(device: &Device) -> Result<()> {
     let x = storage.to_tensor();
     let zeros = [BF16::from_f32(0.); K];
     let other = Tensor::from_slice_on(&zeros, &[1, K], device).await?;
-    let expected = x.matmul(&second).await?.to_device(&Device::Cpu).await?;
+    let expected = x.matmul(&second, None).await?.to_device(&Device::Cpu).await?;
     let expected = expected.as_slice::<BF16>()?;
     assert_ne!(expected[0], zeros[0]);
 
-    let (broadcast, unrelated, shared) = x
-        .with_shared_activation(async {
-            x.matmul(&first).await?;
+    let (broadcast, unrelated, shared) = clumsy_tensor::ProjectionInput::from(x.clone())
+        .project(async |x| {
+            x.matmul(&first, None).await?;
             assert!(storage.set_slice(&zeros).await.is_err());
             // A batched RHS needs its own larger pack, even for this same x.
-            let broadcast = x.matmul(&batched).await?;
-            let unrelated = other.matmul(&second).await?;
-            Ok((broadcast, unrelated, x.matmul(&second).await?))
+            let broadcast = x.matmul(&batched, None).await?;
+            let unrelated = other.matmul(&second, None).await?;
+            Ok((broadcast, unrelated, x.matmul(&second, None).await?))
         })
         .await?;
     for result in [broadcast, shared] {
@@ -355,9 +359,9 @@ async fn shared_activation(device: &Device) -> Result<()> {
     // The same handle can hold a different token on the next forward.
     storage.set_slice(&zeros).await?;
     let next = clumsy_tensor::without_tuning(|| {
-        x.with_shared_activation(async {
-            x.matmul(&first).await?;
-            x.matmul(&second).await
+        clumsy_tensor::ProjectionInput::from(x.clone()).project(async |x| {
+            x.matmul(&first, None).await?;
+            x.matmul(&second, None).await
         })
     })
     .await?;
@@ -389,7 +393,7 @@ async fn rms_projection(device: &Device) -> Result<()> {
             .await?
             .to_dtype(DType::BF16)
             .await?;
-        let prepared = x.try_rms_norm_projection(&w, eps).await?.expect("packed RMS row");
+        let prepared = clumsy_tensor::ProjectionInput::rms_norm(&x, &w, eps).await?;
         prepared
             .project(async |row| {
                 assert_eq!(
@@ -399,13 +403,13 @@ async fn rms_projection(device: &Device) -> Result<()> {
                 );
                 for format in [QuantizedFormat::IQ3_S, QuantizedFormat::Q4_K] {
                     let block = cases.iter().find(|case| case.format == format).unwrap().bytes;
-                    let weight = Tensor::from_encoded_format(format, &block.repeat(k / 256), device)
+                    let weight = clumsy_tensor::quantized::from_encoded_format(format, &block.repeat(k / 256), device)
                         .await?
                         .reshape(&[1, k])?
                         .permute(&[1, 0])?;
-                    let reference = expected.matmul(&weight).await?;
+                    let reference = expected.matmul(&weight, None).await?;
                     assert_eq!(
-                        row.matmul(&weight).await?.to_le_bytes().await?,
+                        row.matmul(&weight, None).await?.to_le_bytes().await?,
                         reference.to_le_bytes().await?,
                         "{format:?} width {k}"
                     );
@@ -413,7 +417,14 @@ async fn rms_projection(device: &Device) -> Result<()> {
                 Ok(())
             })
             .await?;
-        assert!(x.with_grad()?.try_rms_norm_projection(&w, eps).await?.is_none());
+        clumsy_tensor::ProjectionInput::rms_norm(&x.with_grad()?, &w, eps)
+            .await?
+            .project(async |row| {
+                assert!(row.requires_grad());
+                assert_eq!(row.to_le_bytes().await?, expected.to_le_bytes().await?);
+                Ok(())
+            })
+            .await?;
     }
     Ok(())
 }
@@ -452,7 +463,7 @@ async fn iq1_m_packed_rows(device: &Device) -> Result<()> {
         w[0] ^= i as u8;
         w[19] ^= (17 * i) as u8;
     }
-    let storage = Tensor::from_encoded_format(block.format, &bytes, &Device::Cpu).await?;
+    let storage = clumsy_tensor::quantized::from_encoded_format(block.format, &bytes, &Device::Cpu).await?;
     let weights = storage
         .reshape(&[1, 2, N + 1, K])?
         .narrow(2, 1, N)?
@@ -467,17 +478,20 @@ async fn iq1_m_packed_rows(device: &Device) -> Result<()> {
             .await?
             .narrow(2, 1, m)?
             .narrow(3, 1, K)?;
-        let y = x.matmul(&weights).await?.to_device(&Device::Cpu).await?;
+        let y = x.matmul(&weights, None).await?.to_device(&Device::Cpu).await?;
         assert_eq!(y.layout().dims().collect::<Vec<_>>(), [2, 2, m, N]);
         let got = y.as_slice::<BF16>()?;
         for b in 0..2 {
             for w in 0..2 {
                 let start = (w * (N + 1) + 1) * block.bytes.len();
-                let rhs =
-                    Tensor::from_encoded_format(block.format, &bytes[start..start + N * block.bytes.len()], device)
-                        .await?
-                        .reshape(&[N, K])?
-                        .permute(&[1, 0])?;
+                let rhs = clumsy_tensor::quantized::from_encoded_format(
+                    block.format,
+                    &bytes[start..start + N * block.bytes.len()],
+                    device,
+                )
+                .await?
+                .reshape(&[N, K])?
+                .permute(&[1, 0])?;
                 for row in (0..m).step_by(8) {
                     let count = (m - row).min(8);
                     let mut values = Vec::with_capacity(count * K);
@@ -487,7 +501,7 @@ async fn iq1_m_packed_rows(device: &Device) -> Result<()> {
                     }
                     let part = Tensor::from_slice_on(&values, &[count, K], device)
                         .await?
-                        .matmul(&rhs)
+                        .matmul(&rhs, None)
                         .await?;
                     let part = part.to_device(&Device::Cpu).await?;
                     let offset = ((2 * b + w) * m + row) * N;
@@ -496,16 +510,16 @@ async fn iq1_m_packed_rows(device: &Device) -> Result<()> {
             }
         }
     }
-    assert_eq!(storage.encoded_bytes().await?, bytes);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&storage).await?, bytes);
 
     // Forward is packed even when tracked; dX still uses the original seed and decoded weight.
-    let w = Tensor::from_encoded_format(block.format, block.bytes, device)
+    let w = clumsy_tensor::quantized::from_encoded_format(block.format, block.bytes, device)
         .await?
         .reshape(&[1, K])?;
     let x = Tensor::from_slice_on(&vec![0.25f32; 19 * K], &[19, K], device)
         .await?
         .with_grad()?;
-    let y = x.matmul(&w.permute(&[1, 0])?).await?;
+    let y = x.matmul(&w.permute(&[1, 0])?, None).await?;
     let seeds: Vec<_> = (0..19).map(|r| (r as f32 - 7.) / 16.).collect();
     let seed = Tensor::from_slice_on(&seeds, &[19, 1], device).await?;
     let grads = y.backward_with(&seed).await?;
@@ -558,8 +572,10 @@ async fn straight_through(device: &Device) -> Result<()> {
         scale: F16::from_f32(1.),
         codes: core::array::from_fn(|col| i8::from(row == col)),
     });
-    let weights = Tensor::from_blocks(&blocks, device).await?.reshape(&[K, K])?;
-    let original_bytes = weights.encoded_bytes().await?;
+    let weights = clumsy_tensor::quantized::from_blocks(&blocks, device)
+        .await?
+        .reshape(&[K, K])?;
+    let original_bytes = clumsy_tensor::quantized::encoded_bytes(&weights).await?;
     let packed = match device {
         Device::Cpu => true,
         #[cfg(feature = "cuda")]
@@ -592,9 +608,14 @@ async fn straight_through(device: &Device) -> Result<()> {
         let x = Tensor::from_slice_on(&values, &[m, K], device).await?.with_grad()?;
         let g = Tensor::from_slice_on(&seed, &[m, K], device).await?;
         let w = weights.permute(&[1, 0])?.with_grad_dtype(DType::F32)?;
-        let y = x.matmul(&w).await?;
+        let y = x.matmul(&w, None).await?;
         assert_eq!(y.dtype(), DType::BF16);
-        let inference = x.detach().matmul(&w.detach()).await?.to_device(&Device::Cpu).await?;
+        let inference = x
+            .detach()
+            .matmul(&w.detach(), None)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?;
         let got = y.detach().to_device(&Device::Cpu).await?;
         assert_eq!(&*got.as_slice::<BF16>()?, &*inference.as_slice::<BF16>()?);
         for row in got.as_slice::<BF16>()?.as_chunks::<K>().0 {
@@ -615,12 +636,12 @@ async fn straight_through(device: &Device) -> Result<()> {
         assert_eq!(&*x.detach().to_device(&Device::Cpu).await?.as_slice::<BF16>()?, &values);
         // This view is ineligible in forward, but its transpose IS eligible in
         // backward. dX must not round the seed's -3/8 to zero in that case either.
-        let y = x.matmul(&weights).await?;
+        let y = x.matmul(&weights, None).await?;
         let grads = y.backward_with(&g).await?;
         let dx = grads.get(&x)?.unwrap().to_device(&Device::Cpu).await?;
         assert_eq!(&*dx.as_slice::<f32>()?, &seed);
     }
-    assert_eq!(weights.encoded_bytes().await?, original_bytes);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&weights).await?, original_bytes);
     Ok(())
 }
 

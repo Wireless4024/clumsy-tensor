@@ -123,7 +123,7 @@ impl FlowMatchEuler {
 
 fn validate_sample(sample: &Tensor) -> Result<()> {
     ensure!(
-        !sample.is_quantized() && matches!(sample.dtype(), DType::BF16 | DType::F32),
+        sample.quantization().is_none() && matches!(sample.dtype(), DType::BF16 | DType::F32),
         "Euler samples must be dense BF16 or F32"
     );
     ensure!(

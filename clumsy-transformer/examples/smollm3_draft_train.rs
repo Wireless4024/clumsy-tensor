@@ -200,7 +200,7 @@ impl Head {
         let embedded = tr.seq.embeddings.narrow(0, first, n)?;
         let input = Tensor::cat(&[&hidden, &embedded], 1).await?;
         let prediction = self.norm.forward_single(&self.fc.forward_single(&input).await?).await?;
-        prediction.matmul(&self.vocab).await
+        prediction.matmul(&self.vocab, None).await
     }
     async fn accepted(&self, held: &[Trace]) -> Result<(usize, usize)> {
         let mut hits = 0;

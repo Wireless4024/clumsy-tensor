@@ -38,7 +38,7 @@ async fn bf16_strided_linear_uses_encoded_weights() -> clumsy_nn::Result<()> {
             codes: [-4; 32],
         },
     ];
-    let weight = Tensor::from_blocks(&blocks, &Device::Cpu)
+    let weight = clumsy_tensor::quantized::from_blocks(&blocks, &Device::Cpu)
         .await?
         .reshape(&[2, 32])?
         .with_dequant_dtype(DType::BF16)?;
@@ -59,11 +59,14 @@ async fn run(device: Device) {
     let source = Tensor::from_slice(&values, &[3, 64]).unwrap();
     // Exactly representable activation scales keep byte equality with the dense oracle.
     #[cfg(feature = "ggml")]
-    let (encoded, byte_len, activation) = (source.quantize::<Q8_0>().await.unwrap(), 204, 127f32);
+    let (encoded, byte_len, activation) = (
+        clumsy_tensor::quantized::quantize::<Q8_0>(&source).await.unwrap(),
+        204,
+        127f32,
+    );
     #[cfg(not(feature = "ggml"))]
     let (encoded, byte_len, activation) = (
-        source
-            .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1.))
+        clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&source, Fp8Scale::Value(1.))
             .await
             .unwrap(),
         16 + 3 * 64,
@@ -71,15 +74,15 @@ async fn run(device: Device) {
     );
     drop(source);
     let format = encoded.quantization().unwrap();
-    let codes = encoded.encoded_bytes().await.unwrap();
+    let codes = clumsy_tensor::quantized::encoded_bytes(&encoded).await.unwrap();
     assert_eq!(codes.len(), byte_len);
     drop(encoded);
-    let quant = Tensor::from_encoded_format(format, &codes, &device)
+    let quant = clumsy_tensor::quantized::from_encoded_format(format, &codes, &device)
         .await
         .unwrap()
         .reshape(&[3, 64])
         .unwrap();
-    let reference = quant.dequantize::<f32>().await.unwrap();
+    let reference = clumsy_tensor::quantized::dequantize::<f32>(&quant).await.unwrap();
     let store = VarStore::new();
     store.insert_quantized_parameter("proj.weight", quant).unwrap();
     store
@@ -109,13 +112,13 @@ async fn run(device: Device) {
     )
     .await
     .unwrap();
-    assert!(layer.weight().is_quantized());
+    assert!(layer.weight().quantization().is_some());
     // The second row leaves just the bias, where SiLU differs from identity.
     let mut inputs = [0f32; 2 * 64];
     inputs[..64].fill(activation);
     let x = Tensor::from_slice_on(&inputs, &[2, 64], &device).await.unwrap();
     let expected = x
-        .matmul(&reference.permute(&[1, 0]).unwrap())
+        .matmul(&reference.permute(&[1, 0]).unwrap(), None)
         .await
         .unwrap()
         .add(&store.get("proj.bias").unwrap())
@@ -130,7 +133,12 @@ async fn run(device: Device) {
     let scoped = clumsy_nn::amp::autocast_bf16(layer.forward_single(&x)).await.unwrap();
     assert_eq!(scoped.dtype(), x.dtype());
     assert_eq!(scoped.to_le_bytes().await.unwrap(), output.to_le_bytes().await.unwrap());
-    assert_eq!(store.get("proj.weight").unwrap().encoded_bytes().await.unwrap(), codes);
+    assert_eq!(
+        clumsy_tensor::quantized::encoded_bytes(&store.get("proj.weight").unwrap())
+            .await
+            .unwrap(),
+        codes
+    );
     assert_eq!(
         output.to_le_bytes().await.unwrap(),
         expected.to_le_bytes().await.unwrap()
@@ -156,7 +164,9 @@ async fn run(device: Device) {
         .await
         .unwrap();
     assert_eq!(
-        restored.get("proj.weight").unwrap().encoded_bytes().await.unwrap(),
+        clumsy_tensor::quantized::encoded_bytes(&restored.get("proj.weight").unwrap())
+            .await
+            .unwrap(),
         codes
     );
     assert!(
@@ -194,11 +204,7 @@ async fn run(device: Device) {
         .await
         .unwrap();
     assert_eq!(
-        reloaded
-            .store()
-            .get("proj.weight")
-            .unwrap()
-            .encoded_bytes()
+        clumsy_tensor::quantized::encoded_bytes(&reloaded.store().get("proj.weight").unwrap())
             .await
             .unwrap(),
         codes
@@ -234,11 +240,12 @@ async fn encoded_metadata_cannot_relabel_dense_bytes() {
     store
         .insert_quantized_parameter(
             "weight",
-            Tensor::from_slice(&[1f32; 32], &[1, 32])
-                .unwrap()
-                .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1.))
-                .await
-                .unwrap(),
+            clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+                &Tensor::from_slice(&[1f32; 32], &[1, 32]).unwrap(),
+                Fp8Scale::Value(1.),
+            )
+            .await
+            .unwrap(),
         )
         .unwrap();
     let original = store.to_safetensors().await.unwrap();
@@ -268,15 +275,15 @@ async fn encoded_metadata_cannot_relabel_dense_bytes() {
 
 async fn tracked_linear(device: Device) {
     for dtype in [DType::BF16, DType::F32] {
-        let weight = Tensor::from_slice_on(&[0.25f32; 64], &[2, 32], &device)
-            .await
-            .unwrap()
-            .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1.))
-            .await
-            .unwrap()
-            .with_grad_dtype(dtype)
-            .unwrap();
-        let before = weight.encoded_bytes().await.unwrap();
+        let weight = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+            &Tensor::from_slice_on(&[0.25f32; 64], &[2, 32], &device).await.unwrap(),
+            Fp8Scale::Value(1.),
+        )
+        .await
+        .unwrap()
+        .with_grad_dtype(dtype)
+        .unwrap();
+        let before = clumsy_tensor::quantized::encoded_bytes(&weight).await.unwrap();
         assert!(
             VarStore::new()
                 .insert_quantized_parameter("weight", weight.clone())
@@ -294,7 +301,7 @@ async fn tracked_linear(device: Device) {
         assert_eq!(store.get("tied.weight").unwrap().id(), weight.id());
         assert_eq!(store.parameters().len(), 1);
         assert!(store.get_mutable("proj.weight").is_err());
-        let frozen = Tensor::from_encoded::<ScaledF8E4M3FN>(&before, &device)
+        let frozen = clumsy_tensor::quantized::from_encoded::<ScaledF8E4M3FN>(&before, &device)
             .await
             .unwrap()
             .reshape(&[2, 32])
@@ -337,7 +344,7 @@ async fn tracked_linear(device: Device) {
                 .unwrap(),
             [3.; 2]
         );
-        assert_eq!(weight.encoded_bytes().await.unwrap(), before);
+        assert_eq!(clumsy_tensor::quantized::encoded_bytes(&weight).await.unwrap(), before);
     }
 }
 #[clumsy_compute_macros::test]

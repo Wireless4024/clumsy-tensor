@@ -56,9 +56,10 @@ async fn batched_bf16_view(device: &Device) -> Result<()> {
             bytes.extend((base * group).to_le_bytes());
         }
     }
-    let encoded = Tensor::from_encoded_format(QuantizedFormat::BlockScaledF8E4M3FN(layout), &bytes, device)
-        .await?
-        .reshape(&[BATCHES, PHYSICAL_ROWS, PHYSICAL_K])?;
+    let encoded =
+        clumsy_tensor::quantized::from_encoded_format(QuantizedFormat::BlockScaledF8E4M3FN(layout), &bytes, device)
+            .await?
+            .reshape(&[BATCHES, PHYSICAL_ROWS, PHYSICAL_K])?;
     let weight = encoded
         .narrow(1, 1, N)?
         .narrow(2, 31, K)?
@@ -86,9 +87,9 @@ async fn batched_bf16_view(device: &Device) -> Result<()> {
         .await?
         .to_dtype(DType::BF16)
         .await?;
-    assert_eq!(values(&input.matmul(&weight).await?).await?, expected);
+    assert_eq!(values(&input.matmul(&weight, None).await?).await?, expected);
     assert!(weight.shares_storage(&encoded));
-    assert_eq!(encoded.encoded_bytes().await?, bytes);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&encoded).await?, bytes);
     Ok(())
 }
 
@@ -107,19 +108,28 @@ async fn run(device: &Device) -> Result<()> {
     for scale in scales {
         bytes.extend(scale.to_le_bytes());
     }
-    let encoded = Tensor::from_encoded_format(format, &bytes, device)
+    let encoded = clumsy_tensor::quantized::from_encoded_format(format, &bytes, device)
         .await?
         .reshape(&[3, K])?;
-    assert_eq!(encoded.fp8_block_parts().await?, (codes, scales.to_vec()));
-    assert_eq!(encoded.to_device(&Device::Cpu).await?.encoded_bytes().await?, bytes);
+    assert_eq!(
+        clumsy_tensor::quantized::fp8_block_parts(&encoded).await?,
+        (codes, scales.to_vec())
+    );
+    assert_eq!(
+        clumsy_tensor::quantized::encoded_bytes(&encoded.to_device(&Device::Cpu).await?).await?,
+        bytes
+    );
     let view = encoded.narrow(0, 1, 2)?.narrow(1, 31, 3)?.permute(&[1, 0])?;
     assert!(view.shares_storage(&encoded));
     assert_eq!(
-        values(&view.dequantize::<f32>().await?).await?,
+        values(&clumsy_tensor::quantized::dequantize::<f32>(&view).await?).await?,
         [1., -1., 8., -8., 8., -8.]
     );
     let row_boundary = encoded.reshape(&[3 * K])?.narrow(0, K - 1, 2)?;
-    assert_eq!(values(&row_boundary.dequantize::<f32>().await?).await?, [16., 1.]);
+    assert_eq!(
+        values(&clumsy_tensor::quantized::dequantize::<f32>(&row_boundary).await?).await?,
+        [16., 1.]
+    );
 
     // The three nonzero inputs are exactly representable in BF16/F16 but cannot
     // all be retained by E4M3FN activation quantization. Their products have
@@ -141,14 +151,18 @@ async fn run(device: &Device) -> Result<()> {
                 .await?
                 .to_dtype(dtype)
                 .await?;
-            assert_eq!(values(&input.matmul(&weight).await?).await?, expected);
-            assert!(input.matmul_fp8(&weight, Fp8Scale::DynamicGroups).await.is_err());
+            assert_eq!(values(&input.matmul(&weight, None).await?).await?, expected);
+            assert!(
+                clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, Fp8Scale::DynamicGroups)
+                    .await
+                    .is_err()
+            );
         }
         let input = Tensor::from_slice_on(&[0.53125f32, 1.0625, -0.3125], &[1, 3], device)
             .await?
             .to_dtype(dtype)
             .await?;
-        let output = input.matmul(&view.with_dequant_dtype(dtype)?).await?;
+        let output = input.matmul(&view.with_dequant_dtype(dtype)?, None).await?;
         assert_eq!(
             values(&output).await?,
             [rounded(6.53125, dtype), rounded(-6.53125, dtype)]
@@ -159,7 +173,7 @@ async fn run(device: &Device) -> Result<()> {
         let input = Tensor::from_slice_on(&[0.53125f32; K], &[1, K], device)
             .await?
             .with_grad_dtype(DType::F32)?;
-        let output = input.matmul(&encoded.permute(&[1, 0])?).await?;
+        let output = input.matmul(&encoded.permute(&[1, 0])?, None).await?;
         let seed = Tensor::from_slice_on(&[1f32, 2., -1.], &[1, 3], device).await?;
         let gradients = output.backward_with(&seed).await?;
         let mut expected = vec![3.25f32; 32];
@@ -170,7 +184,7 @@ async fn run(device: &Device) -> Result<()> {
             expected
         );
     }
-    assert_eq!(encoded.encoded_bytes().await?, bytes);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&encoded).await?, bytes);
     batched_bf16_view(device).await?;
     println!(
         "MXFP8_WEIGHT_ONLY_PASS {device:?}: exact codes/scales, row/group/tail and batched BF16 views, dense-activation F32/F16/BF16 matmul"

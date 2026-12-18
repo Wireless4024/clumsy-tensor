@@ -101,7 +101,7 @@ async fn linear_activation_matches_explicit_projection_in_sequence_and_recipe() 
     let x = Tensor::from_slice(&[0.125f32, -0.125, 0., 0., 0., 0.], &[1, 3, 2])?.permute(&[0, 2, 1])?;
     for bias in [false, true] {
         let (store, layer) = fixture(&Device::Cpu, bias).await?;
-        let product = x.matmul(&store.get("proj.weight")?.transpose(0, 1)?).await?;
+        let product = x.matmul(&store.get("proj.weight")?.transpose(0, 1)?, None).await?;
         let affine = if bias {
             product.add(&store.get("proj.bias")?).await?
         } else {

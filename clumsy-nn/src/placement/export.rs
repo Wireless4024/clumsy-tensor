@@ -966,12 +966,14 @@ impl Placement {
                         .as_ref()
                         .context("missing QAT masters")?
                         .get(&value.info.name)?;
-                    let encoded = master
-                        .detach()
-                        .quantize_weight_training(value.info.encoding.context("missing source encoding")?)
-                        .await?
-                        .encoded_bytes()
-                        .await?;
+                    let encoded = clumsy_tensor::quantized::encoded_bytes(
+                        &clumsy_tensor::quantized::quantize_weight_training(
+                            &master.detach(),
+                            value.info.encoding.context("missing source encoding")?,
+                        )
+                        .await?,
+                    )
+                    .await?;
                     ensure!(
                         encoded.len() == value.bytes,
                         "encoded QAT extent mismatch for {}",
@@ -1127,12 +1129,11 @@ async fn quantize_value(
     source.read_owned_range(range, &mut bytes).await?;
     let dense = crate::Tensor::from_le_bytes(&bytes, value.info.dtype, &value.info.shape, &crate::Device::Cpu).await?;
     drop(bytes);
-    let encoded = dense
-        .quantize_direct(quantization)
+    let encoded = clumsy_tensor::quantized::quantize_direct(&dense, quantization)
         .await
         .with_context(|| format!("quantize weight {} as {quantization:?}", value.info.name))?;
     drop(dense);
-    let bytes = encoded.encoded_bytes().await?;
+    let bytes = clumsy_tensor::quantized::encoded_bytes(&encoded).await?;
     ensure!(
         bytes.len() == value.bytes,
         "quantized export extent changed: {}",
@@ -1173,18 +1174,18 @@ async fn merge_value(
                 .to_dtype(DType::F32)
                 .await?
         }
-        Some(format) => crate::Tensor::from_encoded_format(format, &bytes, &cpu)
-            .await?
-            .dequantize::<f32>()
-            .await?
-            .reshape(value.info.shape.as_slice())?,
+        Some(format) => clumsy_tensor::quantized::dequantize::<f32>(
+            &clumsy_tensor::quantized::from_encoded_format(format, &bytes, &cpu).await?,
+        )
+        .await?
+        .reshape(value.info.shape.as_slice())?,
     };
     drop(bytes);
     let a = state.a().detach().to_device(&cpu).await?;
     let b = state.b().detach().to_device(&cpu).await?;
     // A pointwise convolution stores trailing unit axes; the product has the same elements.
     let delta = b
-        .matmul(&a)
+        .matmul(&a, None)
         .await?
         .apply(UMul(state.scaling() as f32))
         .await?
@@ -1199,11 +1200,13 @@ async fn merge_value(
             "non-finite merged weight {}",
             value.info.name
         );
-        let packed = merged
-            .quantize_direct(repack)
+        let packed = clumsy_tensor::quantized::quantize_direct(&merged, repack)
             .await
             .with_context(|| format!("pack merged weight {}", value.info.name))?;
-        (packed.encoded_bytes().await?, packed.dequantize::<f32>().await?)
+        (
+            clumsy_tensor::quantized::encoded_bytes(&packed).await?,
+            clumsy_tensor::quantized::dequantize::<f32>(&packed).await?,
+        )
     } else {
         // Rounding to BF16 can overflow a finite F32 sum, so check what is stored.
         let stored = merged.to_dtype(value.info.dtype).await?;

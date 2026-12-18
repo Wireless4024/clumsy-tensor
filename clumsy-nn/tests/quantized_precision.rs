@@ -28,14 +28,16 @@ async fn typed<X: TensorElement + CastImpl<f32> + std::fmt::Debug>(device: &Devi
 where
     f32: CastImpl<X>,
 {
-    let weight = Tensor::from_slice_on(&[F8E4M3FN::from_f32(8.); 64], &[2, 32], device)
-        .await
-        .unwrap()
-        .with_fp8_scale(0.125)
-        .await
-        .unwrap()
-        .with_dequant_dtype(X::DTYPE)
-        .unwrap();
+    let weight = clumsy_tensor::quantized::with_fp8_scale(
+        &Tensor::from_slice_on(&[F8E4M3FN::from_f32(8.); 64], &[2, 32], device)
+            .await
+            .unwrap(),
+        0.125,
+    )
+    .await
+    .unwrap()
+    .with_dequant_dtype(X::DTYPE)
+    .unwrap();
     let store = VarStore::new();
     store.insert_quantized_parameter("proj.weight", weight).unwrap();
     let bias = [1f32.conv::<X>(), 2f32.conv::<X>()];

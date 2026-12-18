@@ -534,7 +534,7 @@ pub(super) fn transcode_e5m2(source: &Tensor, axes: &Tensor, output: &mut Alloca
     anyhow::ensure!(
         source.quantization() == Some(QuantizedFormat::ScaledF8E5M2)
             && axes.dtype() == DType::U64
-            && !axes.is_quantized()
+            && axes.quantization().is_none()
             && axes.layout().is_contiguous()
             && axes.numel() == 2 * rank
             && axes.start_offset() == 0

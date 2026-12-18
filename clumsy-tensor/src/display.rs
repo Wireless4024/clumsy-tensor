@@ -293,7 +293,7 @@ fn typed<T: Copy>(
 }
 
 fn format(tensor: &Tensor, f: &mut fmt::Formatter<'_>, debug: bool) -> fmt::Result {
-    if tensor.is_quantized() {
+    if tensor.quantization().is_some() {
         return f
             .debug_struct("Tensor")
             .field("format", &tensor.format())

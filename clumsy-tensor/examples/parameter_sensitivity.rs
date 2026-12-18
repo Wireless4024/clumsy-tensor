@@ -117,7 +117,11 @@ fn display<T: ExampleScalar>(values: &[T]) -> String {
     )
 }
 async fn predict(input: &Tensor, weight: &Tensor, bias: &Tensor) -> Result<Tensor> {
-    input.matmul(weight).await?.add(&bias.broadcast_as(&[2, 2])?).await
+    input
+        .matmul(weight, None)
+        .await?
+        .add(&bias.broadcast_as(&[2, 2])?)
+        .await
 }
 async fn loss<T: ExampleScalar>(prediction: &Tensor) -> Result<Tensor>
 where

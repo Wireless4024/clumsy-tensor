@@ -45,7 +45,7 @@ async fn run(device: &Device) {
         let (payload, decoded) = fp8_fixture(n * k);
         let mut unaligned = vec![0u8; payload.len() + 1];
         unaligned[1..].copy_from_slice(&payload);
-        let flat = Tensor::from_encoded::<ScaledF8E4M3FN>(&unaligned[1..], device)
+        let flat = clumsy_tensor::quantized::from_encoded::<ScaledF8E4M3FN>(&unaligned[1..], device)
             .await
             .unwrap();
         assert_eq!(flat.storage().num_bytes(), 16 + n * k);
@@ -53,7 +53,7 @@ async fn run(device: &Device) {
         assert_eq!(flat.format(), StorageFormat::Encoded(QuantizedFormat::ScaledF8E4M3FN));
         assert!(flat.layout().dims().eq([n * k]));
         assert!(flat.device().same_device(&device.as_ref()));
-        assert_eq!(flat.encoded_bytes().await.unwrap(), payload);
+        assert_eq!(clumsy_tensor::quantized::encoded_bytes(&flat).await.unwrap(), payload);
         drop(unaligned);
         let q = flat.reshape(&[n, k]).unwrap();
         assert!(q.shares_storage(&flat));
@@ -64,21 +64,31 @@ async fn run(device: &Device) {
         let dense_t = dense.permute(&[1, 0]).unwrap();
         let values: Vec<_> = (0..2 * m * k).map(|i| ((i % 31) as f32 - 15.) / 4.).collect();
         let x = Tensor::from_slice(&values, &[2, m, k]).unwrap();
-        let output = x.to_device(device).await.unwrap().matmul(&transposed).await.unwrap();
-        compare(&x.matmul(&dense_t).await.unwrap(), &output).await;
-        assert_eq!(q.encoded_bytes().await.unwrap(), payload, "matmul changed codes");
-        compare(&dense, &q.dequantize::<f32>().await.unwrap()).await;
+        let output = x
+            .to_device(device)
+            .await
+            .unwrap()
+            .matmul(&transposed, None)
+            .await
+            .unwrap();
+        compare(&x.matmul(&dense_t, None).await.unwrap(), &output).await;
+        assert_eq!(
+            clumsy_tensor::quantized::encoded_bytes(&q).await.unwrap(),
+            payload,
+            "matmul changed codes"
+        );
+        compare(&dense, &clumsy_tensor::quantized::dequantize::<f32>(&q).await.unwrap()).await;
         if n > 0 && k > 0 {
             let view = DynLayout::strided(&[k - 1, n], &[1, k]).unwrap();
             let qview = q.view(view.clone(), 1).unwrap();
             let dview = dense.view(view, 1).unwrap();
             let x = Tensor::from_slice(&vec![0.25f32; 2 * (k - 1)], &[2, k - 1]).unwrap();
             compare(
-                &x.matmul(&dview).await.unwrap(),
-                &x.to_device(device).await.unwrap().matmul(&qview).await.unwrap(),
+                &x.matmul(&dview, None).await.unwrap(),
+                &x.to_device(device).await.unwrap().matmul(&qview, None).await.unwrap(),
             )
             .await;
-            assert!(qview.encoded_bytes().await.is_err());
+            assert!(clumsy_tensor::quantized::encoded_bytes(&qview).await.is_err());
         }
         assert!(q.add(&q).await.is_err());
         assert!(q.identity().await.is_err());
@@ -91,7 +101,7 @@ async fn run(device: &Device) {
     }
     // Preserve arbitrary batch broadcasting and RHS logical offsets, not byte offsets.
     let (bytes, decoded) = fp8_fixture(2 * 3 * 64);
-    let q = Tensor::from_encoded::<ScaledF8E4M3FN>(&bytes, device)
+    let q = clumsy_tensor::quantized::from_encoded::<ScaledF8E4M3FN>(&bytes, device)
         .await
         .unwrap()
         .reshape(&[2, 3, 64])
@@ -104,8 +114,8 @@ async fn run(device: &Device) {
         .unwrap();
     let x = Tensor::from_slice(&vec![0.125f32; 4 * 64], &[1, 4, 64]).unwrap();
     compare(
-        &x.matmul(&dense).await.unwrap(),
-        &x.to_device(device).await.unwrap().matmul(&q).await.unwrap(),
+        &x.matmul(&dense, None).await.unwrap(),
+        &x.to_device(device).await.unwrap().matmul(&q, None).await.unwrap(),
     )
     .await;
 }
@@ -131,38 +141,44 @@ async fn encoded_hip_matmul_and_storage() {
 #[clumsy_compute_macros::test]
 async fn q8_import_and_quantization_are_checked() {
     assert!(
-        Tensor::from_encoded::<Q8_0>(&[0; 34], &Device::Cpu)
+        clumsy_tensor::quantized::from_encoded::<Q8_0>(&[0; 34], &Device::Cpu)
             .await
             .unwrap()
             .reshape(&[1, 31])
             .is_err()
     );
-    assert!(Tensor::from_encoded::<Q8_0>(&[0; 33], &Device::Cpu).await.is_err());
+    assert!(
+        clumsy_tensor::quantized::from_encoded::<Q8_0>(&[0; 33], &Device::Cpu)
+            .await
+            .is_err()
+    );
     assert!(QuantizedFormat::Q8_0.bytes_for_shape(&[usize::MAX, 32]).is_err());
     let mut bad = [0; 34];
     bad[..2].copy_from_slice(&F16::from_f32(f32::INFINITY).to_bits().to_le_bytes());
-    assert!(Tensor::from_encoded::<Q8_0>(&bad, &Device::Cpu).await.is_err());
+    assert!(
+        clumsy_tensor::quantized::from_encoded::<Q8_0>(&bad, &Device::Cpu)
+            .await
+            .is_err()
+    );
     let values: Vec<_> = (0..128).map(|i| ((i % 29) as f32 - 14.) / 8.).collect();
     for source in [
         Tensor::from_slice(&values, &[2, 64]).unwrap(),
         Tensor::from_vec(values.iter().map(|x| F16::from_f32(*x)).collect(), &[2, 64]).unwrap(),
         Tensor::from_vec(values.iter().map(|x| BF16::from_f32(*x)).collect(), &[2, 64]).unwrap(),
     ] {
-        let q = source.quantize::<Q8_0>().await.unwrap();
+        let q = clumsy_tensor::quantized::quantize::<Q8_0>(&source).await.unwrap();
         drop(source);
         assert_eq!(q.storage().num_bytes(), 136);
-        let copy = q.quantize::<Q8_0>().await.unwrap();
+        let copy = clumsy_tensor::quantized::quantize::<Q8_0>(&q).await.unwrap();
         assert!(q.shares_storage(&copy));
-        let output = q.dequantize::<f32>().await.unwrap();
+        let output = clumsy_tensor::quantized::dequantize::<f32>(&q).await.unwrap();
         for (got, want) in output.as_slice::<f32>().unwrap().iter().zip(&values) {
             assert!((got - want).abs() < 0.02);
         }
         assert!(q.view(DynLayout::contiguous(&[1]).unwrap(), 128).is_err());
     }
     assert!(
-        Tensor::from_slice(&[f32::INFINITY; 32], &[1, 32])
-            .unwrap()
-            .quantize::<Q8_0>()
+        clumsy_tensor::quantized::quantize::<Q8_0>(&Tensor::from_slice(&[f32::INFINITY; 32], &[1, 32]).unwrap())
             .await
             .is_err()
     );
@@ -170,14 +186,14 @@ async fn q8_import_and_quantization_are_checked() {
 #[cfg(feature = "ggml")]
 #[clumsy_compute_macros::test]
 async fn q8_does_not_silently_drop_gradients() {
-    let q = Tensor::from_blocks(&[Q8_0::default()], &Device::Cpu)
+    let q = clumsy_tensor::quantized::from_blocks(&[Q8_0::default()], &Device::Cpu)
         .await
         .unwrap()
         .reshape(&[1, 32])
         .unwrap();
     let x = Tensor::from_slice(&[1f32; 32], &[1, 32]).unwrap().with_grad().unwrap();
     let gradients = x
-        .matmul(&q.permute(&[1, 0]).unwrap())
+        .matmul(&q.permute(&[1, 0]).unwrap(), None)
         .await
         .unwrap()
         .backward()
@@ -185,5 +201,5 @@ async fn q8_does_not_silently_drop_gradients() {
         .unwrap();
     assert_eq!(gradients.get(&x).unwrap().unwrap().as_slice::<f32>().unwrap(), [0.; 32]);
     assert!(gradients.get(&q).unwrap().is_none());
-    assert!(x.quantize::<Q8_0>().await.is_err());
+    assert!(clumsy_tensor::quantized::quantize::<Q8_0>(&x).await.is_err());
 }

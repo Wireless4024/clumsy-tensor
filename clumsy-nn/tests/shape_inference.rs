@@ -172,7 +172,7 @@ async fn inference_retains_source_layout_before_anonymous_snapshot_canonicalizat
     let input = activations(&[1, 2])?;
     let captured = capture::with_capture(async {
         capture::input("activations", &input)?;
-        input.matmul(&weight).await
+        input.matmul(&weight, None).await
     })
     .await?;
     let state = &captured.trace.state[0];

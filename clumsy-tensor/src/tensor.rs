@@ -683,7 +683,7 @@ impl Tensor {
     }
     pub(crate) fn view_unrecorded(&self, layout: DynLayout, start_offset: usize) -> Result<Self> {
         Self::validate(&self.0.storage, &layout, start_offset, self.dtype())?;
-        if self.0.view_dtype.is_some() && !self.is_quantized() {
+        if self.0.view_dtype.is_some() && self.quantization().is_none() {
             reinterpret::validate_alignment(self.storage(), self.dtype(), start_offset, layout.is_empty())?;
         }
         Ok(Self::new(
@@ -841,7 +841,7 @@ impl Tensor {
         // Preserve the selected view's minimum, not incidental source allocation
         // over-alignment. Encoded reconstruction does not reinterpret its bytes.
         #[cfg(feature = "dynamic")]
-        let view_alignment = if self.is_quantized() || self.is_empty() {
+        let view_alignment = if self.quantization().is_some() || self.is_empty() {
             1
         } else {
             reinterpret::alignment(self.dtype()).unwrap_or(1)
@@ -886,7 +886,7 @@ impl Tensor {
         let tracked = crate::autograd::recording() && self.requires_grad();
         let storage = storage.await?;
         Self::validate(&storage, &self.0.layout, self.0.offset, self.dtype())?;
-        if self.0.view_dtype.is_some() && !self.is_quantized() {
+        if self.0.view_dtype.is_some() && self.quantization().is_none() {
             reinterpret::validate_alignment(&storage, self.dtype(), self.0.offset, self.is_empty())?;
         }
         let output = Self::new(

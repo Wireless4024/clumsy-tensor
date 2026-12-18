@@ -134,7 +134,7 @@ async fn execute(family: Family, [x, w, b, ids]: &[Tensor; 4]) -> Result<Tensor>
     };
     let rows = x.reshape(&[2, 3])?;
     match family {
-        Family::Matmul => rows.matmul(&w.reshape(&[3, 1])?).await,
+        Family::Matmul => rows.matmul(&w.reshape(&[3, 1])?, None).await,
         Family::Cast => {
             rows.to_dtype(if x.dtype() == DType::F32 {
                 DType::F64

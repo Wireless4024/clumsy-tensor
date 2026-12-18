@@ -120,7 +120,7 @@ async fn still_image_conditioning_gradients() -> Result<()> {
     let normalized =
         clumsy_nn::normalization::rms_norm(&hidden.detach(), &norm, f64::from(text.config().layer.rms_norm_eps))
             .await?;
-    let logits = normalized.matmul(&head.permute(&[1, 0])?).await?;
+    let logits = normalized.matmul(&head.permute(&[1, 0])?, None).await?;
     let labels = ids
         .iter()
         .skip(1)

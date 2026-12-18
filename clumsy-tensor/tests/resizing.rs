@@ -282,9 +282,11 @@ async fn invalid_resizing() -> Result<()> {
             .await
             .is_err()
     );
-    let q = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[1, 1, 4, 8])?
-        .with_fp8_scale(1.)
-        .await?;
+    let q = clumsy_tensor::quantized::with_fp8_scale(
+        &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[1, 1, 4, 8])?,
+        1.,
+    )
+    .await?;
     assert!(q.upsample_nearest2d([4, 8]).await.is_err());
     Ok(())
 }

@@ -33,6 +33,13 @@ pub use sink::{
 pub mod checkpoint;
 pub mod fma;
 pub mod kernel;
+/// Matrix products with an explicit numerical policy.
+pub mod linalg {
+    pub use crate::nn::{
+        gemm,
+        scaled_mm,
+    };
+}
 pub mod loss;
 pub mod pointwise;
 pub mod sorting;

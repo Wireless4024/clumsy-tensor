@@ -51,12 +51,10 @@ async fn operand(device: &Device, shape: [usize; 3], part: usize, encoding: Enco
     let scale = [0.25, 0.5, 257. / 256.][part];
     let owner = match encoding {
         Encoding::Dense => source.to_dtype(dtype).await?,
-        Encoding::E4 => source
-            .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(scale))
+        Encoding::E4 => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&source, Fp8Scale::Value(scale))
             .await?
             .with_dequant_dtype(dtype)?,
-        Encoding::E5 => source
-            .quantize_with::<ScaledF8E5M2>(Fp8Scale::Value(scale))
+        Encoding::E5 => clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(&source, Fp8Scale::Value(scale))
             .await?
             .with_dequant_dtype(dtype)?,
     };
@@ -80,8 +78,8 @@ async fn host(value: &Tensor) -> Result<Vec<f32>> {
         .to_vec())
 }
 async fn bytes(value: &Tensor) -> Result<Vec<u8>> {
-    if value.is_quantized() {
-        value.encoded_bytes().await
+    if value.quantization().is_some() {
+        clumsy_tensor::quantized::encoded_bytes(value).await
     } else {
         value.to_le_bytes().await
     }
@@ -91,13 +89,13 @@ async fn reference_input(input: &Tensor) -> Result<Tensor> {
         let input = input.detach();
         match input.quantization() {
             Some(QuantizedFormat::ScaledF8E4M3FN) => Ok(input),
-            Some(QuantizedFormat::ScaledF8E5M2) => input
-                .dequantize::<f32>()
-                .await?
-                .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax)
-                .await?
-                .with_dequant_dtype(input.dtype()),
-            None => input.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await,
+            Some(QuantizedFormat::ScaledF8E5M2) => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+                &clumsy_tensor::quantized::dequantize::<f32>(&input).await?,
+                Fp8Scale::AbsMax,
+            )
+            .await?
+            .with_dequant_dtype(input.dtype()),
+            None => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&input, Fp8Scale::AbsMax).await,
             _ => anyhow::bail!("unexpected attention fixture encoding"),
         }
     }
@@ -194,7 +192,7 @@ async fn decode_interpretation(device: &Device) -> Result<()> {
         raw[16 + token * dim + 1] = 0x38 + token as u8 % 4;
     }
     raw[16 + dim - 1] = 0x7b;
-    let value = Tensor::from_encoded::<ScaledF8E5M2>(&raw, device)
+    let value = clumsy_tensor::quantized::from_encoded::<ScaledF8E5M2>(&raw, device)
         .await?
         .reshape(&[length, 1, dim])?
         .with_dequant_dtype(DType::BF16)?;
@@ -206,13 +204,14 @@ async fn decode_interpretation(device: &Device) -> Result<()> {
     assert_eq!(host(&actual).await?, host(&expected).await?);
     // The full E5 range sets E4 scale 128.5. E5 0x39 then lies on an E4
     // midpoint; rounding through BF16 would select the other E4 neighbour.
-    let rounded = value
-        .dequantize::<BF16>()
-        .await?
-        .to_dtype(DType::F32)
-        .await?
-        .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax)
-        .await?;
+    let rounded = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+        &clumsy_tensor::quantized::dequantize::<BF16>(&value)
+            .await?
+            .to_dtype(DType::F32)
+            .await?,
+        Fp8Scale::AbsMax,
+    )
+    .await?;
     let wrong = sdpa(&q, &k, &rounded, 3, 0.25, None).await?;
     assert!(
         host(&expected)
@@ -222,7 +221,7 @@ async fn decode_interpretation(device: &Device) -> Result<()> {
             .any(|(a, b)| (a - b).abs() > 0.125),
         "fixture must distinguish raw scaled values from BF16 reconstruction"
     );
-    assert_eq!(value.encoded_bytes().await?, raw);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&value).await?, raw);
     Ok(())
 }
 
@@ -241,8 +240,10 @@ async fn gradients(device: &Device) -> Result<()> {
             .await?
             .value
             .with_grad_dtype(DType::F32)?;
-        let encoded_query = query.quantize_with::<ScaledF8E5M2>(Fp8Scale::Value(0.37)).await?;
-        let encoded_value = value.quantize_with::<ScaledF8E5M2>(Fp8Scale::Value(0.7)).await?;
+        let encoded_query =
+            clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(&query, Fp8Scale::Value(0.37)).await?;
+        let encoded_value =
+            clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(&value, Fp8Scale::Value(0.7)).await?;
         let q = reference_input(&encoded_query).await?.with_grad_dtype(DType::F32)?;
         let k = reference_input(&key).await?.with_grad_dtype(DType::F32)?;
         let v = reference_input(&encoded_value).await?.with_grad_dtype(DType::F32)?;
@@ -278,7 +279,7 @@ async fn replay_forward(
     batch: &clumsy_tensor::paged::PagedBatch,
     query: &Tensor,
 ) -> Result<(Tensor, Tensor)> {
-    let encoded = query.quantize_with::<ScaledF8E5M2>(Fp8Scale::AbsMax).await?;
+    let encoded = clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(query, Fp8Scale::AbsMax).await?;
     let output = cache.attention(0, batch, &encoded, 0.25, Some(5)).await?;
     Ok((encoded, output))
 }
@@ -350,13 +351,13 @@ async fn replay(device: &Device) -> Result<()> {
         unsafe {
             graph.launch()?;
         }
-        let eager_query = query.quantize_with::<ScaledF8E5M2>(Fp8Scale::AbsMax).await?;
+        let eager_query = clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(&query, Fp8Scale::AbsMax).await?;
         let reference = reference_input(&eager_query).await?;
         let expected = cache.attention(0, &batch, &reference, 0.25, Some(5)).await?;
-        let actual_bytes = encoded.encoded_bytes().await?;
+        let actual_bytes = clumsy_tensor::quantized::encoded_bytes(&encoded).await?;
         assert_eq!(
             actual_bytes,
-            eager_query.encoded_bytes().await?,
+            clumsy_tensor::quantized::encoded_bytes(&eager_query).await?,
             "captured E5 header and payload must be current"
         );
         let scale = f32::from_le_bytes(actual_bytes[..4].try_into().unwrap());

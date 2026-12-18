@@ -492,13 +492,13 @@ async fn prepare<T: OptimizerElement>(slot: &Slot, gradient: &Tensor, c: &MuonCo
     // @YouJiacheng. This rank-two path does not import the batched implementation.
     let [a, b, c2] = c.coefficients;
     for _ in 0..c.ns_steps {
-        let gram = x.matmul(&x.permute(&[1, 0])?).await?;
+        let gram = x.matmul(&x.permute(&[1, 0])?, None).await?;
         let polynomial = gram
             .mul_scalar(b)
             .await?
-            .add(&gram.mul_scalar(c2).await?.matmul(&gram).await?)
+            .add(&gram.mul_scalar(c2).await?.matmul(&gram, None).await?)
             .await?;
-        x = x.mul_scalar(a).await?.add(&polynomial.matmul(&x).await?).await?;
+        x = x.mul_scalar(a).await?.add(&polynomial.matmul(&x, None).await?).await?;
     }
     if transpose {
         x = x.permute(&[1, 0])?;

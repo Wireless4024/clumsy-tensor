@@ -119,9 +119,11 @@ async fn bf16_preparation_rejects_non_dense_or_non_float_state_before_publicatio
             let s = VarStore::new();
             s.insert_quantized_parameter(
                 "weight",
-                Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 16], &[16])?
-                    .with_fp8_scale(1.)
-                    .await?,
+                clumsy_tensor::quantized::with_fp8_scale(
+                    &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 16], &[16])?,
+                    1.,
+                )
+                .await?,
             )?;
             s
         }),
@@ -159,12 +161,12 @@ async fn regions_and_export(device: Device, label: &str) -> Result<()> {
     let store = VarStore::new();
     store.insert_quantized_parameter(
         "packed",
-        Tensor::from_blocks(&blocks, &Device::Cpu)
+        clumsy_tensor::quantized::from_blocks(&blocks, &Device::Cpu)
             .await?
             .reshape(&[3, 2, 32])?
             .with_dequant_dtype(DType::BF16)?,
     )?;
-    let parent_bytes = store.get("packed")?.encoded_bytes().await?;
+    let parent_bytes = clumsy_tensor::quantized::encoded_bytes(&store.get("packed")?).await?;
     let source = f.0.join("packed.safetensors");
     store.save(&source).await?;
     let full = store.info()[0].clone();
@@ -199,7 +201,10 @@ async fn regions_and_export(device: Device, label: &str) -> Result<()> {
         #[cfg(not(feature = "ggml"))]
         {
             let weight = layers[i].weight().acquire().await?;
-            assert_eq!(weight.encoded_bytes().await?, parent_bytes[i * 68..(i + 1) * 68]);
+            assert_eq!(
+                clumsy_tensor::quantized::encoded_bytes(&weight).await?,
+                parent_bytes[i * 68..(i + 1) * 68]
+            );
             weight.finish().await?;
         }
         assert!(p.stats()?.cache.allocated_bytes[0] <= 68);
@@ -241,7 +246,10 @@ async fn regions_and_export(device: Device, label: &str) -> Result<()> {
     for i in 0..3 {
         let value = loaded.get(&format!("experts.{i}.weight"))?;
         assert_eq!(value.dtype(), DType::BF16);
-        assert_eq!(value.encoded_bytes().await?, parent_bytes[i * 68..(i + 1) * 68]);
+        assert_eq!(
+            clumsy_tensor::quantized::encoded_bytes(&value).await?,
+            parent_bytes[i * 68..(i + 1) * 68]
+        );
     }
     let model = Model::load(
         &output,
@@ -251,7 +259,7 @@ async fn regions_and_export(device: Device, label: &str) -> Result<()> {
     )
     .await?;
     assert_eq!(
-        model.store().get("experts.0.weight")?.encoded_bytes().await?,
+        clumsy_tensor::quantized::encoded_bytes(&model.store().get("experts.0.weight")?).await?,
         parent_bytes[..68]
     );
     #[cfg(feature = "ggml")]
@@ -293,7 +301,7 @@ async fn regions_and_export(device: Device, label: &str) -> Result<()> {
     )
     .await?;
     assert_eq!(
-        preserved.store().get("experts.0.weight")?.encoded_bytes().await?,
+        clumsy_tensor::quantized::encoded_bytes(&preserved.store().get("experts.0.weight")?).await?,
         parent_bytes[..68]
     );
     #[cfg(feature = "ggml")]
@@ -319,7 +327,7 @@ async fn mixed_native_block_alignments_survive_streamed_export() -> Result<()> {
     let store = VarStore::new();
     store.insert_quantized_parameter(
         "a",
-        Tensor::from_blocks(
+        clumsy_tensor::quantized::from_blocks(
             &[Q8_0 {
                 codes: [3; 32],
                 scale: clumsy_tensor::F16::ONE,
@@ -330,7 +338,7 @@ async fn mixed_native_block_alignments_survive_streamed_export() -> Result<()> {
     )?;
     store.insert_quantized_parameter(
         "b",
-        Tensor::from_blocks(
+        clumsy_tensor::quantized::from_blocks(
             &[Q8_0 {
                 codes: [5; 32],
                 scale: clumsy_tensor::F16::ONE,
@@ -341,9 +349,11 @@ async fn mixed_native_block_alignments_survive_streamed_export() -> Result<()> {
     )?;
     store.insert_constant("c", Tensor::from_slice(&[7u8], &[1])?)?;
     for name in ["fp8a", "fp8b"] {
-        let fp8 = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 15], &[3, 5])?
-            .with_fp8_scale(0.5)
-            .await?;
+        let fp8 = clumsy_tensor::quantized::with_fp8_scale(
+            &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 15], &[3, 5])?,
+            0.5,
+        )
+        .await?;
         store.insert_quantized_parameter(name, fp8)?;
     }
     let input = f.0.join("source.safetensors");
@@ -383,10 +393,15 @@ async fn mixed_native_block_alignments_survive_streamed_export() -> Result<()> {
         let value = loaded.get(name)?;
         let mut expected = [code; 34];
         expected[..2].copy_from_slice(&clumsy_tensor::F16::ONE.to_bits().to_le_bytes());
-        assert_eq!(value.encoded_bytes().await?, expected.repeat(blocks));
+        assert_eq!(
+            clumsy_tensor::quantized::encoded_bytes(&value).await?,
+            expected.repeat(blocks)
+        );
         #[cfg(feature = "ggml")]
         assert_eq!(
-            value.dequantize::<f32>().await?.as_slice::<f32>()?,
+            clumsy_tensor::quantized::dequantize::<f32>(&value)
+                .await?
+                .as_slice::<f32>()?,
             vec![f32::from(code); blocks * 32]
         );
     }
@@ -395,7 +410,12 @@ async fn mixed_native_block_alignments_survive_streamed_export() -> Result<()> {
         // Owned loading satisfies the scaled-FP8 base alignment; the exact value is the allocator's.
         assert!(tensor.storage().alignment() >= 16);
         assert_eq!(tensor.storage().num_bytes(), 31);
-        assert_eq!(tensor.dequantize::<f32>().await?.as_slice::<f32>()?, [0.5; 15]);
+        assert_eq!(
+            clumsy_tensor::quantized::dequantize::<f32>(&tensor)
+                .await?
+                .as_slice::<f32>()?,
+            [0.5; 15]
+        );
     }
     Ok(())
 }
@@ -502,9 +522,11 @@ async fn single_file_export_keeps_metadata_aliases_and_odd_encoded_values_withou
     for name in ["fp8a", "fp8b"] {
         store.insert_quantized_parameter(
             name,
-            Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 15], &[3, 5])?
-                .with_fp8_scale(0.5)
-                .await?,
+            clumsy_tensor::quantized::with_fp8_scale(
+                &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 15], &[3, 5])?,
+                0.5,
+            )
+            .await?,
         )?;
     }
     let source = f.0.join("source.safetensors");
@@ -545,7 +567,9 @@ async fn single_file_export_keeps_metadata_aliases_and_odd_encoded_values_withou
     assert_eq!(loaded.get("dense")?.as_slice::<f32>()?, [2.]);
     for name in ["fp8a", "fp8b"] {
         assert_eq!(
-            loaded.get(name)?.dequantize::<f32>().await?.as_slice::<f32>()?,
+            clumsy_tensor::quantized::dequantize::<f32>(&loaded.get(name)?)
+                .await?
+                .as_slice::<f32>()?,
             [0.5; 15]
         );
     }
@@ -636,25 +660,32 @@ async fn check_quantized_export<B: clumsy_tensor::EncodedBlock>(quantization: Qu
     let value = loaded.get("projection")?;
     assert_eq!(value.quantization(), Some(B::FORMAT));
     assert_eq!(value.dtype(), DType::BF16);
-    let reference = store.get("projection")?.detach().quantize::<B>().await?;
-    assert_eq!(value.encoded_bytes().await?, reference.encoded_bytes().await?);
+    let reference = clumsy_tensor::quantized::quantize::<B>(&store.get("projection")?.detach()).await?;
     assert_eq!(
-        value.dequantize::<f32>().await?.as_slice::<f32>()?,
-        reference.dequantize::<f32>().await?.as_slice::<f32>()?
+        clumsy_tensor::quantized::encoded_bytes(&value).await?,
+        clumsy_tensor::quantized::encoded_bytes(&reference).await?
+    );
+    assert_eq!(
+        clumsy_tensor::quantized::dequantize::<f32>(&value)
+            .await?
+            .as_slice::<f32>()?,
+        clumsy_tensor::quantized::dequantize::<f32>(&reference)
+            .await?
+            .as_slice::<f32>()?
     );
     // Consume the exported [N, K] weight in its usual transposed orientation.
     let mut activation = vec![BF16::from_f32(0.); width];
     activation[7] = BF16::from_f32(1.);
     activation[40] = BF16::from_f32(-0.5);
     let input = Tensor::from_slice(&activation, &[1, width])?;
-    let expected = reference.dequantize::<BF16>().await?;
+    let expected = clumsy_tensor::quantized::dequantize::<BF16>(&reference).await?;
     let expected = expected
         .as_slice::<BF16>()?
         .chunks_exact(width)
         .map(|row| BF16::from_f32(row[7].to_f32() - 0.5 * row[40].to_f32()))
         .collect::<Vec<_>>();
     assert_eq!(
-        input.matmul(&value.transpose(0, 1)?).await?.as_slice::<BF16>()?,
+        input.matmul(&value.transpose(0, 1)?, None).await?.as_slice::<BF16>()?,
         expected
     );
     assert!(value.shares_storage(&loaded.get("projection_tied")?));
@@ -664,7 +695,7 @@ async fn check_quantized_export<B: clumsy_tensor::EncodedBlock>(quantization: Qu
             .shares_storage(&loaded.get("projection_shared")?)
     );
     for name in ["embedding", "norm"] {
-        assert!(!loaded.get(name)?.is_quantized());
+        assert!(!loaded.get(name)?.quantization().is_some());
         assert_eq!(
             loaded.get(name)?.to_le_bytes().await?,
             store.get(name)?.to_le_bytes().await?
@@ -698,7 +729,7 @@ async fn check_quantized_export<B: clumsy_tensor::EncodedBlock>(quantization: Qu
     .enumerate()
     {
         let invalid = VarStore::new();
-        if tensor.is_quantized() {
+        if tensor.quantization().is_some() {
             invalid.insert_quantized_parameter("projection", tensor)?;
         } else {
             invalid.insert_parameter("projection", TensorMut::copy(&tensor).await?)?;

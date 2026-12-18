@@ -133,7 +133,7 @@ impl ExpertRouting {
             "routing/input token shape mismatch"
         );
         ensure!(
-            input.dtype() == DType::F32 && !input.is_quantized() && !input.requires_grad(),
+            input.dtype() == DType::F32 && input.quantization().is_none() && !input.requires_grad(),
             "routed execution requires untracked dense F32 input"
         );
         ensure!(
@@ -229,7 +229,7 @@ impl Batch {
         let rows = job.input.layout().dim(0);
         ensure!(
             value.dtype() == DType::F32
-                && !value.is_quantized()
+                && value.quantization().is_none()
                 && !value.requires_grad()
                 && value.layout().dims().eq([rows, output_features]),
             "expert {} returned an incompatible output",

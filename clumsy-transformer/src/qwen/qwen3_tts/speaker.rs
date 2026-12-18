@@ -369,7 +369,7 @@ impl Encoder {
                 && features.layout().dim(0) == 1
                 && features.layout().dim(2) == self.config.mel_dim
                 && features.dtype() == self.dtype
-                && !features.is_quantized()
+                && features.quantization().is_none()
                 && !features.requires_grad()
                 && features.device().same_device(&self.device.as_ref()),
             "speaker features require local native-dtype [1,frames,128]"

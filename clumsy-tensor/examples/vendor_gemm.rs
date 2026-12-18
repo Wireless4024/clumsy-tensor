@@ -28,7 +28,7 @@ mod native {
         for _ in 0..7 {
             start.record(stream)?;
             for _ in 0..10 {
-                let _output = a.matmul_with(b, operation).await?;
+                let _output = clumsy_tensor::operation::linalg::gemm(a, b, operation).await?;
             }
             end.record(stream)?;
             samples.push(f64::from(start.elapsed_ms(&end)?) * 100.);
@@ -46,9 +46,12 @@ mod native {
             b = b.view(DynLayout::strided(&[n, n], &[1, n])?, 0)?;
         }
         for _ in 0..3 {
-            let _output = a.matmul_with(&b, operation).await?;
+            let _output = clumsy_tensor::operation::linalg::gemm(&a, &b, operation).await?;
         }
-        let checked = a.matmul_with(&b, operation).await?.to_device(&Device::Cpu).await?;
+        let checked = clumsy_tensor::operation::linalg::gemm(&a, &b, operation)
+            .await?
+            .to_device(&Device::Cpu)
+            .await?;
         let expected = (n as f32 / 128.).conv::<T>().conv::<f32>();
         anyhow::ensure!(
             checked.as_slice::<T>()?.iter().all(|&x| x.conv::<f32>() == expected),

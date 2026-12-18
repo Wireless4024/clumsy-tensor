@@ -684,7 +684,7 @@ mod controls {
         for _ in 0..N * K / format.block_values() {
             raw.extend_from_slice(&block);
         }
-        let w = Tensor::from_encoded_format(format, &raw, device)
+        let w = clumsy_tensor::quantized::from_encoded_format(format, &raw, device)
             .await?
             .reshape(&[N, K])?
             .with_dequant_dtype(DType::F32)?;
@@ -714,13 +714,13 @@ mod controls {
         );
         let (a, b) = inputs(&device, M, 1.).await?;
         let cold = counts();
-        let first = without_tuning(|| a.matmul(&b)).await?;
+        let first = without_tuning(|| a.matmul(&b, None)).await?;
         let mut frame = NativeGraphCapture::record(&device)?;
-        drop(without_tuning(|| a.matmul(&b)).await?);
+        drop(without_tuning(|| a.matmul(&b, None)).await?);
         // SAFETY: the exclusive stream repeats the recorded operation; both
         // initialized inputs outlive graph replay and provisional outputs.
         unsafe { frame.begin_capture()? };
-        let captured = without_tuning(|| a.matmul(&b)).await;
+        let captured = without_tuning(|| a.matmul(&b, None)).await;
         let graph = frame.finish();
         let captured = captured?;
         let mut graph = graph?;
@@ -735,7 +735,7 @@ mod controls {
         let heuristic = counts();
         check_output(
             "Q8_0 cold effort0",
-            do_tuning(TuningLevel::Heuristic, || a.matmul(&b)).await?,
+            do_tuning(TuningLevel::Heuristic, || a.matmul(&b, None)).await?,
             1.,
         )
         .await?;
@@ -749,7 +749,7 @@ mod controls {
             let before = counts();
             check_output(
                 &format!("Q8_0 effort upgrade {effort:?}"),
-                do_tuning(effort, || a.matmul(&b)).await?,
+                do_tuning(effort, || a.matmul(&b, None)).await?,
                 1.,
             )
             .await?;
@@ -766,7 +766,7 @@ mod controls {
         let before = counts();
         check_output(
             "Q8_0 rebound effort0",
-            do_tuning(TuningLevel::Heuristic, || changed.matmul(&weights)).await?,
+            do_tuning(TuningLevel::Heuristic, || changed.matmul(&weights, None)).await?,
             3.,
         )
         .await?;
@@ -775,7 +775,10 @@ mod controls {
 
         let held = choices.borrow_mut();
         let before = counts();
-        let output = do_tuning(TuningLevel::Parameters, || without_tuning(|| changed.matmul(&weights))).await?;
+        let output = do_tuning(TuningLevel::Parameters, || {
+            without_tuning(|| changed.matmul(&weights, None))
+        })
+        .await?;
         assert_eq!(counts(), before, "warm bypass must not touch the held tuning bucket");
         assert_eq!(held.get(&key(M)), Some(&tuned));
         drop(held);
@@ -787,7 +790,7 @@ mod controls {
         let before = counts();
         check_output(
             "Q8_0 new owner effort0",
-            do_tuning(TuningLevel::Heuristic, || a.matmul(&b)).await?,
+            do_tuning(TuningLevel::Heuristic, || a.matmul(&b, None)).await?,
             5.,
         )
         .await?;
@@ -798,7 +801,7 @@ mod controls {
             let cached = reloaded.borrow().get(&key(rows)).copied();
             println!("PACKED_PRE_CAPTURE rows={rows} cached={cached:?}");
             let before = counts();
-            let eager = do_tuning(TuningLevel::Heuristic, || a.matmul(&b)).await?;
+            let eager = do_tuning(TuningLevel::Heuristic, || a.matmul(&b, None)).await?;
             no_measurements(before);
             if let Some(record) = cached {
                 assert_eq!(reloaded.borrow().get(&key(rows)), Some(&record));
@@ -806,12 +809,12 @@ mod controls {
             check_output("Q8_0 pre-capture same recipe", eager, 8.).await?;
             let mut frame = NativeGraphCapture::record(&reload)?;
             let before = counts();
-            drop(do_tuning(TuningLevel::Parameters, || a.matmul(&b)).await?);
+            drop(do_tuning(TuningLevel::Parameters, || a.matmul(&b, None)).await?);
             if rows != M {
                 reloaded.borrow_mut().clear();
             }
             unsafe { frame.begin_capture()? };
-            let output = do_tuning(TuningLevel::Parameters, || a.matmul(&b)).await;
+            let output = do_tuning(TuningLevel::Parameters, || a.matmul(&b, None)).await;
             let graph = frame.finish();
             let output = output?;
             let mut graph = graph?;
@@ -844,7 +847,7 @@ mod controls {
         let before = counts();
         check_output(
             "Q2_K cold effort0 fallback",
-            do_tuning(TuningLevel::Heuristic, || a.matmul(&b)).await?,
+            do_tuning(TuningLevel::Heuristic, || a.matmul(&b, None)).await?,
             1.,
         )
         .await?;
@@ -856,7 +859,7 @@ mod controls {
         let before = counts();
         check_output(
             "Q2_K effort2 upgrade",
-            do_tuning(TuningLevel::Parameters, || a.matmul(&b)).await?,
+            do_tuning(TuningLevel::Parameters, || a.matmul(&b, None)).await?,
             1.,
         )
         .await?;
@@ -867,14 +870,14 @@ mod controls {
         let before = counts();
         check_output(
             "Q2_K new owner effort0",
-            do_tuning(TuningLevel::Heuristic, || a.matmul(&b)).await?,
+            do_tuning(TuningLevel::Heuristic, || a.matmul(&b, None)).await?,
             5.,
         )
         .await?;
         no_measurements(before);
         assert_eq!(reloaded.borrow().get(&shape), Some(&q2_tuned));
         let before = counts();
-        check_output("Q2_K bypass fallback", without_tuning(|| a.matmul(&b)).await?, 5.).await?;
+        check_output("Q2_K bypass fallback", without_tuning(|| a.matmul(&b, None)).await?, 5.).await?;
         assert_eq!(
             counts(),
             before,
@@ -908,7 +911,7 @@ mod controls {
         for format in [QuantizedFormat::Q8_0, QuantizedFormat::Q2_K] {
             let (a, b) = format_inputs(&device, format, M, scale).await?;
             let before = counts();
-            let output = do_tuning(level, || a.matmul(&b)).await?;
+            let output = do_tuning(level, || a.matmul(&b, None)).await?;
             let after = counts();
             if mode == "search" {
                 assert!(

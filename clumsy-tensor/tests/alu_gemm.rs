@@ -15,17 +15,17 @@ async fn validate(device: &Device, m: usize, n: usize, k: usize, reduced_precisi
         .collect::<Vec<_>>();
     let aa = Tensor::from_slice_on(&a, &[m, k], device).await?;
     let bb = Tensor::from_slice_on(&b, &[k, n], device).await?;
-    let actual = aa
-        .matmul_with(
-            &bb,
-            Gemm {
-                reduced_precision,
-                reduced_accumulator_precision: false,
-            },
-        )
-        .await?
-        .to_device(&Device::Cpu)
-        .await?;
+    let actual = clumsy_tensor::operation::linalg::gemm(
+        &aa,
+        &bb,
+        Gemm {
+            reduced_precision,
+            reduced_accumulator_precision: false,
+        },
+    )
+    .await?
+    .to_device(&Device::Cpu)
+    .await?;
     let found = actual.as_slice::<f32>()?;
     let mut max_abs = 0f64;
     let mut max_scaled = 0f64;
@@ -130,7 +130,7 @@ async fn validate_sampled(device: &Device, m: usize, n: usize, k: usize) -> Resu
         .collect::<Vec<_>>();
     let aa = Tensor::from_slice_on(&a, &[m, k], device).await?;
     let bb = Tensor::from_slice_on(&b, &[k, n], device).await?;
-    let output = aa.matmul(&bb).await?.to_device(&Device::Cpu).await?;
+    let output = aa.matmul(&bb, None).await?.to_device(&Device::Cpu).await?;
     let values = output.as_slice::<f32>()?;
     assert!(
         values.iter().all(|v| v.is_finite()),
@@ -219,7 +219,7 @@ async fn cuda_large_direct_a_unaligned_view_uses_safe_fallback() -> Result<()> {
         "unaligned source must remain a nonzero-offset storage view"
     );
     let bb = Tensor::from_slice_on(&b, &[k, n], &device).await?;
-    let output = aa.matmul(&bb).await?.to_device(&Device::Cpu).await?;
+    let output = aa.matmul(&bb, None).await?.to_device(&Device::Cpu).await?;
     let found = output.as_slice::<f32>()?;
     assert!(
         found.iter().all(|x| x.is_finite()),

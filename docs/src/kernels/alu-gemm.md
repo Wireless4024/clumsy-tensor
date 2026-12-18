@@ -34,7 +34,7 @@ The concrete forward ALU exports also cover FP64/FP32, BF16 with FP32
 accumulation, and FP16/E4M3FN/E5M2 with FP32 or FP16 accumulation. Storage and
 register arithmetic are separate policies. Inputs and output currently share
 one storage dtype; FP8 scaling and mixed input/output storage are not added.
-These exports can be loaded and benchmarked directly. `Tensor::matmul_with`
+These exports can be loaded and benchmarked directly. `operation::linalg::gemm`
 dispatches the narrow forward modes on CPU/CUDA/HIP, and ordinary `matmul`
 takes dense F16, BF16, F8E4M3FN and F8E5M2 with the default policy. See [ALU precision variants](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/benchmark-alu-gemm.md)
 and [native MMA benchmarks](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/benchmark-mma-gemm.md).
@@ -178,7 +178,7 @@ any required scratch is available. Batched requests use the general traversal, t
 families provide their own keys, candidate set and repeated-execution contract;
 they do not duplicate timing or add another backend submission path.
 
-`matmul_with` permits TF32 through the regular MMA or vendor implementation
+`linalg::gemm` permits TF32 through the regular MMA or vendor implementation
 and retains full-F32 fallback on unsupported shapes or backends. Vendor kernels
 use their native conversion without parity-only input packing. F32 and F64 have one FMA recurrence. Performance
 tiles, split-K and vendor schedules may produce different rounded sums.
@@ -293,7 +293,7 @@ the rounding schedule only under its existing numerical contract.
 The forward Tensor binding uses that metadata with the original views and
 offsets, so the ALU route still handles broadcasting and empty K. Narrow modes
 require both inputs on the same device and reject graph capture; their backward is first-order. Inputs and output share one storage dtype;
-mixed operand types and a distinct output dtype are not supported. Scaled FP8 operands use `Tensor::matmul_fp8`.
+mixed operand types and a distinct output dtype are not supported. Scaled FP8 operands use `operation::linalg::scaled_mm`.
 
 Shared allocation is dynamic and derived from the same compiled geometry used
 by the worker. The three-stage Deep configuration requests 72 KiB and has been

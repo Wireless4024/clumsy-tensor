@@ -19,7 +19,7 @@ impl Field<'_> {
     async fn value(self, time: &Tensor, state: &Tensor) -> Result<Tensor> {
         match self {
             Self::Riccati(a) => a.mul(&state.sqr().await?).await,
-            Self::Matrix(a) => a.matmul(state).await,
+            Self::Matrix(a) => a.matmul(state, None).await,
             Self::Neural(p) => ode::neural_rhs(p, time, state).await,
             Self::Timed(a) => a.mul(time).await?.mul(state).await,
             Self::Constant(a) => Ok(a.clone()),
@@ -250,7 +250,7 @@ pub async fn verify(ctx: &Execution) -> Result<Value> {
         let expected = jet_graph(&inputs, &rows, ConstantOutputs::Allow, async |p| {
             Ok(vec![
                 p[0].mul(&p[1]).await?,
-                p[0].matmul(&p[1]).await?.add(&p[2]).await?,
+                p[0].matmul(&p[1], None).await?.add(&p[2]).await?,
                 p[0].apply(Tanh::new(TanhVariant::Accurate)).await?,
             ])
         })

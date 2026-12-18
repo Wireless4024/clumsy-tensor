@@ -24,7 +24,7 @@ async fn sweep_includes_contracted_inputs_even_when_output_is_fixed() -> Result<
     let captured = capture::with_capture(async {
         capture::input("lhs", &lhs)?;
         capture::input("rhs", &rhs)?;
-        lhs.matmul(&rhs).await
+        lhs.matmul(&rhs, None).await
     })
     .await?;
     let sweep = AxisSweep::new(

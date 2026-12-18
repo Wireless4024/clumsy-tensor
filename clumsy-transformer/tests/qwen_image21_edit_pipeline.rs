@@ -243,7 +243,7 @@ async fn conditioning_perplexity(
     let norm = answers.load_tensor("final_norm_weight", device).await?;
     let projection = answers.load_tensor("lm_head_weight", device).await?;
     let normalized = clumsy_nn::normalization::rms_norm(conditioning, &norm, f64::from(epsilon)).await?;
-    let actual = normalized.matmul(&projection.permute(&[1, 0])?).await?;
+    let actual = normalized.matmul(&projection.permute(&[1, 0])?, None).await?;
     let expected = answers.load_tensor("conditioning_logits", device).await?;
     let labels = tokens
         .iter()

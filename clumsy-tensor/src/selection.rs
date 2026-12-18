@@ -81,7 +81,7 @@ impl Tensor {
     async fn select_values(&self, on_true: &Self, on_false: &Self) -> Result<Self> {
         let inputs = [self, on_true, on_false];
         for input in inputs {
-            if input.is_quantized() {
+            if input.quantization().is_some() {
                 return Err(TensorError::EncodedOperation {
                     operation: "where_cond",
                 }

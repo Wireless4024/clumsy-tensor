@@ -770,7 +770,7 @@ fn family_matmul(
     prepared: &PreparedMatmul,
     policy: Gemm,
 ) -> Result<(FamilyMatmul, Option<PreparedMatmul>)> {
-    if lhs.is_quantized() || rhs.is_quantized() || lhs.dtype() != rhs.dtype() {
+    if lhs.quantization().is_some() || rhs.quantization().is_some() || lhs.dtype() != rhs.dtype() {
         return Err(unsupported(device, NO_FAMILY_MATMUL));
     }
     let tracked = crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad());

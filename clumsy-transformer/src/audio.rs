@@ -49,7 +49,7 @@ pub struct LogMelFrontend {
 impl LogMelFrontend {
     pub async fn new(mel_filters: Tensor) -> Result<Self> {
         ensure!(
-            mel_filters.dtype() == DType::F32 && !mel_filters.is_quantized(),
+            mel_filters.dtype() == DType::F32 && mel_filters.quantization().is_none(),
             "Audio mel coefficients must be dense F32"
         );
         ensure!(
@@ -124,7 +124,7 @@ impl LogMelFrontend {
 
     fn validate_waveform(&self, waveform: &Tensor) -> Result<()> {
         ensure!(
-            waveform.dtype() == DType::F32 && !waveform.is_quantized(),
+            waveform.dtype() == DType::F32 && waveform.quantization().is_none(),
             "Audio audio must be dense F32"
         );
         ensure!(
@@ -167,7 +167,7 @@ impl LogMelFrontend {
         let power = magnitude.sqr().await?;
         observe("power", &power);
         observe("mel_filters", &self.mel_filters);
-        let mel = self.mel_filters.matmul(&power).await?;
+        let mel = self.mel_filters.matmul(&power, None).await?;
         observe("mel", &mel);
         let clamped = mel.apply(Clamp::new(1e-10f32, f32::INFINITY)?).await?;
         observe("clamped_mel", &clamped);

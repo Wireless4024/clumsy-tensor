@@ -374,9 +374,9 @@ async fn invalid_requests_and_empty_sorting() -> Result<()> {
     let huge = value.view(DynLayout::strided(&[u32::MAX as usize + 1], &[0])?, 0)?;
     assert!(sorting::argsort(&huge, -1, Sort::default()).await.is_err());
     assert!(sorting::sort_values(&huge, -1, Sort::default()).await.is_err());
-    let encoded = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[32])?
-        .with_fp8_scale(1.)
-        .await?;
+    let encoded =
+        clumsy_tensor::quantized::with_fp8_scale(&Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[32])?, 1.)
+            .await?;
     assert!(sorting::sort_values(&encoded, -1, Sort::default()).await.is_err());
     {
         let tracked = value.with_grad()?;

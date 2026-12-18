@@ -180,7 +180,7 @@ fn observe_image(name: &str, x: &Tensor, observe: &mut impl FnMut(&str, &Tensor)
 async fn dense_weight(v: &VarBuilder, shape: &[usize], name: &str) -> Result<Weight> {
     let weight = v.get_weight(shape, name).await?;
     ensure!(
-        !weight.is_quantized() && matches!(weight.dtype(), DType::BF16 | DType::F32),
+        weight.quantization().is_none() && matches!(weight.dtype(), DType::BF16 | DType::F32),
         "VAE convolution, bias and normalization weights must be dense F32/BF16"
     );
     Ok(weight)
@@ -211,7 +211,7 @@ impl Conv {
             },
         )
         .await?;
-        if kernel == 1 && !conv.weight.is_quantized() {
+        if kernel == 1 && conv.weight.quantization().is_none() {
             conv.adapter = clumsy_nn::PointwiseLora::declare(&conv.name, &conv.weight)?;
         }
         Ok(conv)
@@ -256,7 +256,7 @@ impl Conv {
         };
         let kernel: &Tensor = &weight;
         let kernel = if let Some(format) = self.pointwise_format {
-            &kernel.pointwise_weight(format).await?
+            &clumsy_tensor::quantized::pointwise_weight(kernel, format).await?
         } else {
             kernel
         };
@@ -425,9 +425,9 @@ impl Attention {
         let mut chunks = Vec::new();
         for start in (0..tokens).step_by(rows) {
             let query = query.narrow(0, start, rows.min(tokens - start))?;
-            let scores = query.matmul(&key).await?;
+            let scores = query.matmul(&key, None).await?;
             let probabilities = scores.softmax(-1).await?;
-            let output = probabilities.matmul(&value).await?.to_dtype(DType::BF16).await?;
+            let output = probabilities.matmul(&value, None).await?.to_dtype(DType::BF16).await?;
             // Complete this chunk before submitting another so pending native
             // work cannot retain an unbounded queue of score allocations.
             output.device().synchronize().await?;
@@ -739,7 +739,8 @@ impl Decoder {
             .await
             .context("declaring BF16 VAE weights; use Decoder::prepare for an original F32 checkpoint")?;
         ensure!(
-            !model.post_quant.weight.is_quantized() || (policy.mode == LoadMode::Inference && policy.lora.is_none()),
+            model.post_quant.weight.quantization().is_none()
+                || (policy.mode == LoadMode::Inference && policy.lora.is_none()),
             "a packed VAE decoder is for unadapted inference; train from the dense BF16 source"
         );
         model.training = loading
@@ -854,7 +855,7 @@ impl Decoder {
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         ensure!(
-            !latents.is_quantized() && latents.dtype() == DType::BF16,
+            latents.quantization().is_none() && latents.dtype() == DType::BF16,
             "VAE input must be dense BF16"
         );
         ensure!(

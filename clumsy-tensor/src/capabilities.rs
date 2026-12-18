@@ -175,11 +175,11 @@ impl DTypeCapabilities for DType {
 }
 impl Tensor {
     pub fn supports_optimizer_state(&self, working: DType, state: OptimizerStateFormat) -> bool {
-        !self.is_quantized() && self.dtype().supports_optimizer_state(working, state)
+        self.quantization().is_none() && self.dtype().supports_optimizer_state(working, state)
     }
     /// Default logical gradient precision, accounting for encoded storage.
     pub fn default_gradient_dtype(&self) -> Option<DType> {
-        if self.is_quantized() {
+        if self.quantization().is_some() {
             Some(DType::BF16)
         } else {
             self.dtype().default_gradient_dtype()
@@ -188,7 +188,7 @@ impl Tensor {
     /// Supported logical leaf precision. This does not imply a writable encoded
     /// parameter or support for every operation on every execution backend.
     pub fn supports_gradient_dtype(&self, gradient: DType) -> bool {
-        if self.is_quantized() {
+        if self.quantization().is_some() {
             matches!(gradient, DType::BF16 | DType::F32)
         } else {
             self.dtype().supports_gradient_dtype(gradient)

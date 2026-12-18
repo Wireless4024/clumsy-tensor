@@ -209,8 +209,8 @@ async fn chunk(
     let negative = Tensor::from_slice_on(&[f32::NEG_INFINITY], &[], &device).await?;
     let pairwise = upper.where_cond(&negative, &pairwise).await?.exp().await?;
     let key_t = key.permute(&[0, 1, 2, 4, 3])?;
-    let system = k_beta.matmul(&key_t).await?.mul(&pairwise).await?;
-    let attention = query.matmul(&key_t).await?.mul(&pairwise).await?;
+    let system = k_beta.matmul(&key_t, None).await?.mul(&pairwise).await?;
+    let attention = query.matmul(&key_t, None).await?.mul(&pairwise).await?;
     let cumulative_exp = cumulative.exp().await?.reshape(&[1, h, chunks, tile, 1])?;
     let decayed_k_beta = k_beta.mul(&cumulative_exp).await?;
     let new_values = system.solve_lower_unit(&v_beta).await?;
@@ -233,12 +233,12 @@ async fn chunk(
         let matrix = async |x: &Tensor, width| x.narrow(2, i, 1)?.contiguous().await?.reshape(&[1, h, tile, width]);
         let v_new = matrix(&new_values, v)
             .await?
-            .sub(&matrix(&k_cumdecay, k).await?.matmul(state).await?)
+            .sub(&matrix(&k_cumdecay, k).await?.matmul(state, None).await?)
             .await?;
-        let inter = matrix(&query, k).await?.matmul(state).await?;
+        let inter = matrix(&query, k).await?.matmul(state, None).await?;
         outputs.push(
             inter
-                .add(&matrix(&attention, tile).await?.matmul(&v_new).await?)
+                .add(&matrix(&attention, tile).await?.matmul(&v_new, None).await?)
                 .await?,
         );
         let decay = chunk_decay
@@ -249,7 +249,13 @@ async fn chunk(
         *state = state
             .mul(&decay)
             .await?
-            .add(&matrix(&key, k).await?.permute(&[0, 1, 3, 2])?.matmul(&v_new).await?)
+            .add(
+                &matrix(&key, k)
+                    .await?
+                    .permute(&[0, 1, 3, 2])?
+                    .matmul(&v_new, None)
+                    .await?,
+            )
             .await?;
     }
     let output = Tensor::cat(&outputs.iter().collect::<Vec<_>>(), 2)

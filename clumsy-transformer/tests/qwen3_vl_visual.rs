@@ -431,7 +431,7 @@ async fn reference(device: Device, backend: &str, strict: bool) -> Result<()> {
             f64::from(conditioner.encoder().config().layer.rms_norm_eps),
         )
         .await?;
-        let logits = normalized.matmul(&lm_head.permute(&[1, 0])?).await?;
+        let logits = normalized.matmul(&lm_head.permute(&[1, 0])?, None).await?;
         let reference_logits = expected.load_tensor(&format!("{}.logits", case.name), &device).await?;
         compare(&logits, &reference_logits, "logits", strict).await?;
         let labels = case
@@ -655,7 +655,7 @@ async fn reference(device: Device, backend: &str, strict: bool) -> Result<()> {
             f64::from(conditioner.encoder().config().layer.rms_norm_eps),
         )
         .await?;
-        let logits = normalized.matmul(&lm_head.permute(&[1, 0])?).await?;
+        let logits = normalized.matmul(&lm_head.permute(&[1, 0])?, None).await?;
         let reference_logits = expected.load_tensor(&format!("{}.logits", case.name), &device).await?;
         compare(&logits, &reference_logits, "multiple logits", strict).await?;
         let labels = case

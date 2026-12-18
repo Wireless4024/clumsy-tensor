@@ -36,7 +36,7 @@ dense projections with F32/BF16 operands. A biased `Linear` uses BF16 matrix
 multiplication with bias added before the final output rounding. Loss operations
 are not automatically widened: explicitly cast the prediction to F32 if the loss
 needs F32. There is no parameter conversion in place, loss scaling, or packed
-weight conversion. Explicit `matmul_with` policies are not overridden.
+weight conversion. Explicit `linalg::gemm` policies are not overridden.
 
 ```rust
 let loss = amp::autocast_bf16(async {

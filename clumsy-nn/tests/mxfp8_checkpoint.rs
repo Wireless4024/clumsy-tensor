@@ -185,7 +185,7 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     let lease = layer.weight().acquire().await?;
     let layout = Fp8BlockLayout::new(3, 96, Fp8Grid::Row32)?;
     assert_eq!(lease.quantization(), Some(QuantizedFormat::BlockScaledF8E4M3FN(layout)));
-    let parts = lease.fp8_block_parts().await?;
+    let parts = clumsy_tensor::quantized::fp8_block_parts(&lease).await?;
     assert_eq!(parts.0, values["proj.weight"].2);
     assert_eq!(parts.1, [0.25, 2., 16., 0.5, 4., 32., 1., 8., 64.]);
     lease.finish().await?;
@@ -253,8 +253,8 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     let bundled = VarStore::load(&single, Device::Cpu, LoadMode::Inference).await?;
     let sharded = VarStore::load(&native, Device::Cpu, LoadMode::Inference).await?;
     assert_eq!(
-        bundled.get("proj.weight")?.fp8_block_parts().await?,
-        sharded.get("proj.weight")?.fp8_block_parts().await?
+        clumsy_tensor::quantized::fp8_block_parts(&bundled.get("proj.weight")?).await?,
+        clumsy_tensor::quantized::fp8_block_parts(&sharded.get("proj.weight")?).await?
     );
     let native = Placement::from_archive(source, vec![PlacementOwner::new("cpu", Device::Cpu, 4096)])?;
     let replay = linear_b(96, 3, false, native.builder(DType::F32)?.pp("proj")).await?;
@@ -371,7 +371,10 @@ async fn compressed_mxfp8_scale_exponents_are_exact_and_finite() -> Result<()> {
                 254 => f32::from_bits(0x7f000000),
                 _ => unreachable!(),
             };
-            assert_eq!(lease.fp8_block_parts().await?.1, vec![expected; 9]);
+            assert_eq!(
+                clumsy_tensor::quantized::fp8_block_parts(&lease).await?.1,
+                vec![expected; 9]
+            );
             lease.finish().await?;
         }
     }

@@ -92,7 +92,7 @@ async fn forward(recipe: &str, p: &[Tensor]) -> Result<Tensor> {
         "cube" => p[0].sqr().await?.mul(&p[0]).await,
         "broadcast_polynomial" => p[0].sqr().await?.mul(&p[1]).await?.add(&p[1].sqr().await?).await,
         "smooth_matmul" => {
-            let z = p[0].matmul(&p[1]).await?.add(&p[2]).await?;
+            let z = p[0].matmul(&p[1], None).await?.add(&p[2]).await?;
             z.sin().await?.add(&z.exp().await?).await?.sum_to_shape(&[2]).await
         }
         _ => anyhow::bail!("unknown recipe {recipe}"),

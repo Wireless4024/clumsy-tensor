@@ -89,7 +89,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 async fn model(x: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor> {
-    x.matmul(w)
+    x.matmul(w, None)
         .await?
         .add(b)
         .await?
@@ -315,7 +315,7 @@ async fn shapes_case(dtype: DType, device: &Device) -> Result<()> {
     close(&values(&result[1]).await?, &[0.], 0.);
     let left = make(dtype, device, &[], &[2, 0]).await?.with_grad()?;
     let right = make(dtype, device, &[], &[0, 3]).await?.with_grad()?;
-    let output = left.matmul(&right).await?;
+    let output = left.matmul(&right, None).await?;
     let a = left.ones_like().await?;
     let b = right.ones_like().await?;
     close(

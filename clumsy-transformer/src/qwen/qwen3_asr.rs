@@ -360,7 +360,7 @@ impl Model {
     }
     fn validate_tensor(&self, tensor: &Tensor) -> Result<()> {
         ensure!(
-            !tensor.is_quantized() && tensor.dtype() == DType::BF16,
+            tensor.quantization().is_none() && tensor.dtype() == DType::BF16,
             "ASR model inputs must be dense BF16"
         );
         ensure!(

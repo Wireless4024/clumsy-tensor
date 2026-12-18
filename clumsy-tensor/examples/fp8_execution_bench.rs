@@ -302,17 +302,17 @@ mod native {
     }
     async fn prepare(input: &Tensor, mode: &str) -> Result<Tensor> {
         match mode {
-            "absmax" => input.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await,
-            "rows" => input.quantize_fp8_rowwise().await,
-            "block" => input.quantize_fp8_groupwise().await,
+            "absmax" => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(input, Fp8Scale::AbsMax).await,
+            "rows" => clumsy_tensor::quantized::quantize_fp8_rowwise(input).await,
+            "block" => clumsy_tensor::quantized::quantize_fp8_groupwise(input).await,
             _ => anyhow::bail!("this mode retains dense activations"),
         }
     }
     async fn public(input: &Tensor, weight: &Tensor, o: &Options) -> Result<Tensor> {
         if o.fp8_activations() {
-            input.matmul_fp8(weight, o.scale()).await
+            clumsy_tensor::operation::linalg::scaled_mm(input, weight, o.scale()).await
         } else {
-            input.matmul(weight).await
+            input.matmul(weight, None).await
         }
     }
 
@@ -471,7 +471,7 @@ mod native {
                     if let Some(s) = scaled {
                         h.matmul_scaled_fp8(s)?
                     } else {
-                        h.matmul(dense)?
+                        h.matmul(dense, None)?
                     }
                 },
                 #[cfg(feature = "hipblaslt")]
@@ -479,7 +479,7 @@ mod native {
                     if let Some(s) = scaled {
                         h.matmul_scaled_fp8(s)?
                     } else {
-                        h.matmul(dense)?
+                        h.matmul(dense, None)?
                     }
                 },
             })
@@ -504,19 +504,19 @@ mod native {
         let dense_weight = Tensor::from_slice_on(&weights, &[o.n, o.k], &device).await?;
         let weight = match o.mode.as_str() {
             "bf16" => dense_weight.clone(),
-            "block" => dense_weight.quantize_fp8_blockwise().await?,
+            "block" => clumsy_tensor::quantized::quantize_fp8_blockwise(&dense_weight).await?,
             "mx" => {
                 let (format, bytes) = mx_bytes(&weights, o.n, o.k)?;
-                Tensor::from_encoded_format(format, &bytes, &device)
+                clumsy_tensor::quantized::from_encoded_format(format, &bytes, &device)
                     .await?
                     .reshape(&[o.n, o.k])?
                     .with_dequant_dtype(DType::BF16)?
             }
-            _ => dense_weight.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await?,
+            _ => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&dense_weight, Fp8Scale::AbsMax).await?,
         };
         let rhs_format = weight.quantization();
         let rhs_bytes = if rhs_format.is_some() {
-            Some(weight.encoded_bytes().await?)
+            Some(clumsy_tensor::quantized::encoded_bytes(&weight).await?)
         } else {
             None
         };
@@ -529,7 +529,7 @@ mod native {
         };
         let lhs_format = activation.as_ref().and_then(Tensor::quantization);
         let lhs_bytes = if let Some(a) = &activation {
-            Some(a.encoded_bytes().await?)
+            Some(clumsy_tensor::quantized::encoded_bytes(a).await?)
         } else {
             None
         };

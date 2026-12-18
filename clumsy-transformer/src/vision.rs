@@ -26,14 +26,17 @@ use clumsy_nn::{
 pub(crate) async fn linear(input: usize, output: usize, bias: bool, variables: VarBuilder) -> Result<Linear> {
     let layer = clumsy_nn::linear_b(input, output, bias, variables).await?;
     ensure!(
-        !layer.uses_encoded_weight() && layer.bias().is_none_or(|b| !b.is_quantized()),
+        !layer.uses_encoded_weight() && layer.bias().is_none_or(|b| b.quantization().is_none()),
         "vision projections require dense weights"
     );
     Ok(layer)
 }
 pub(crate) async fn weight(shape: &[usize], name: &str, variables: &VarBuilder) -> Result<Weight> {
     let weight = variables.get_weight(shape, name).await?;
-    ensure!(!weight.is_quantized(), "vision weight {name} must remain dense");
+    ensure!(
+        weight.quantization().is_none(),
+        "vision weight {name} must remain dense"
+    );
     Ok(weight)
 }
 pub(crate) fn stored_state(source: &SourceArchive<'_>) -> Result<Option<clumsy_nn::PlacementInventory>> {
@@ -81,7 +84,10 @@ pub(crate) fn constant_dtype(source: &SourceArchive<'_>, name: &str) -> Result<D
 }
 pub(crate) async fn constant(shape: &[usize], name: &str, dtype: DType, variables: &VarBuilder) -> Result<Weight> {
     let weight = variables.with_dtype(dtype).get_constant_weight(shape, name).await?;
-    ensure!(!weight.is_quantized(), "vision constant {name} must remain dense");
+    ensure!(
+        weight.quantization().is_none(),
+        "vision constant {name} must remain dense"
+    );
     Ok(weight)
 }
 pub(crate) fn tensor(value: &Tensor, dtype: DType, shape: &[usize], device: &Device) -> Result<()> {
@@ -95,7 +101,7 @@ pub(crate) fn tensor(value: &Tensor, dtype: DType, shape: &[usize], device: &Dev
 /// Validate a dense tensor without changing its differentiation history.
 pub(crate) fn dense_tensor(value: &Tensor, dtype: DType, shape: &[usize], device: &Device) -> Result<()> {
     ensure!(
-        !value.is_quantized() && value.dtype() == dtype && value.layout().dims().eq(shape.iter().copied()),
+        value.quantization().is_none() && value.dtype() == dtype && value.layout().dims().eq(shape.iter().copied()),
         "vision input shape or representation mismatch"
     );
     ensure!(
@@ -123,7 +129,7 @@ pub(crate) async fn affine(layer: &Linear, input: &Tensor) -> Result<Tensor> {
         .context("affine projection requires bias")?
         .acquire()
         .await?;
-    let output = input.matmul_bias(&weight.permute(&[1, 0])?, &bias).await;
+    let output = input.matmul(&weight.permute(&[1, 0])?, Some(&bias)).await;
     bias.finish().await?;
     weight.finish().await?;
     layer.apply_adapter(input, output?).await

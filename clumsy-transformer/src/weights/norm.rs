@@ -42,7 +42,7 @@ impl Bf16RmsNorm {
             return self.norm.forward_single(input).await;
         }
         ensure!(
-            !input.is_quantized() && input.dtype() == DType::BF16,
+            input.quantization().is_none() && input.dtype() == DType::BF16,
             "norm requires dense BF16 input"
         );
         let weight = self.norm.weight().acquire().await?;

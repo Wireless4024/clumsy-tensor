@@ -145,21 +145,20 @@ fn cpu_fp8_report_preserves_values_errors_and_nested_parentage() {
             let input = Tensor::from_slice(&[448f32, 0., 0., 224.], &[2, 2]).unwrap();
             let one = F8E4M3FN::from_bits(0x38);
             let zero = F8E4M3FN::from_bits(0);
-            let identity = Tensor::from_slice(&[one, zero, zero, one], &[2, 2])
-                .unwrap()
-                .with_fp8_scale(1.)
-                .await
-                .unwrap();
-            let result = input
-                .matmul_fp8(&identity, Fp8Scale::DynamicRows)
+            let identity = clumsy_tensor::quantized::with_fp8_scale(
+                &Tensor::from_slice(&[one, zero, zero, one], &[2, 2]).unwrap(),
+                1.,
+            )
+            .await
+            .unwrap();
+            let result = clumsy_tensor::operation::linalg::scaled_mm(&input, &identity, Fp8Scale::DynamicRows)
                 .in_span(Span::enter_with_local_parent("clumsy.test.fp8.success"))
                 .await
                 .unwrap();
             assert_eq!(result.as_slice::<f32>().unwrap(), &[448., 0., 0., 224.]);
             clumsy_runtime::yield_now().await;
             assert!(
-                input
-                    .matmul_fp8(&identity, Fp8Scale::DynamicGroups)
+                clumsy_tensor::operation::linalg::scaled_mm(&input, &identity, Fp8Scale::DynamicGroups)
                     .in_span(Span::enter_with_local_parent("clumsy.test.fp8.invalid"))
                     .await
                     .is_err()

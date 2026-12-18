@@ -70,13 +70,13 @@ async fn check_bypass(device: Device) -> Result<()> {
     let b = Tensor::from_slice_on(&vec![0.5f32; k * n], &[k, n], &device).await?;
     #[cfg(feature = "fastrace")]
     let cold = tuning_counts();
-    let first = without_tuning(|| a.matmul(&b)).await?;
+    let first = without_tuning(|| a.matmul(&b, None)).await?;
     let mut frame = NativeGraphCapture::record(&device)?;
-    drop(without_tuning(|| a.matmul(&b)).await?);
+    drop(without_tuning(|| a.matmul(&b, None)).await?);
     // SAFETY: capture repeats the just-recorded operation on this exclusive
     // stream; provisional outputs are neither published nor accessed elsewhere.
     unsafe { frame.begin_capture()? };
-    let captured = without_tuning(|| a.matmul(&b)).await;
+    let captured = without_tuning(|| a.matmul(&b, None)).await;
     let graph = frame.finish();
     let captured = captured?;
     let mut graph = graph?;
@@ -98,7 +98,7 @@ async fn check_bypass(device: Device) -> Result<()> {
 
     let choices = cache(&device)?;
     choices.borrow_mut().clear();
-    drop(do_tuning(TuningLevel::Plans, || a.matmul(&b)).await?);
+    drop(do_tuning(TuningLevel::Plans, || a.matmul(&b, None)).await?);
     let shape = key(m as u64, n as u64, k as u64);
     let record = *choices.borrow().get(&shape).unwrap();
     assert_eq!(record.searched_level, TuningLevel::Plans);
@@ -107,7 +107,7 @@ async fn check_bypass(device: Device) -> Result<()> {
     let held = choices.borrow_mut();
     #[cfg(feature = "fastrace")]
     let warm = tuning_counts();
-    let output = do_tuning(TuningLevel::Parameters, || without_tuning(|| a.matmul(&b))).await?;
+    let output = do_tuning(TuningLevel::Parameters, || without_tuning(|| a.matmul(&b, None))).await?;
     #[cfg(feature = "fastrace")]
     assert_eq!(tuning_counts(), warm, "warm bypass must not inspect tuning state");
     assert_eq!(held.get(&shape), Some(&record));
@@ -152,7 +152,7 @@ async fn check(device: Device, reload: Device) -> Result<()> {
             .await?
             .permute([1, 0])?;
         let a = Tensor::from_slice_on(&vec![1f32; m * k], &[m, k], &device).await?;
-        let output = a.matmul(&b).await?.to_device(&Device::Cpu).await?;
+        let output = a.matmul(&b, None).await?.to_device(&Device::Cpu).await?;
         assert!(
             output
                 .as_slice::<f32>()?
@@ -171,7 +171,7 @@ async fn check(device: Device, reload: Device) -> Result<()> {
         async move {
             let a = Tensor::from_slice_on(&vec![x; m * k], &[m, k], device).await?;
             let b = Tensor::from_slice_on(&vec![0.5f32; k * n], &[k, n], device).await?;
-            a.matmul(&b).await
+            a.matmul(&b, None).await
         }
     };
     let first = run(1.).await?;
@@ -211,14 +211,14 @@ async fn check(device: Device, reload: Device) -> Result<()> {
         let b = Tensor::from_slice_on(&vec![0.5f32; k * n], &[k, n], &reload).await?;
         let mut frame = NativeGraphCapture::record(&reload)?;
         // An enclosing higher effort must not add trials even on a cold shape.
-        drop(do_tuning(TuningLevel::Parameters, || a.matmul(&b)).await?);
+        drop(do_tuning(TuningLevel::Parameters, || a.matmul(&b, None)).await?);
         if rows != m {
             reloaded.borrow_mut().clear();
         } // Force a miss during capture itself.
         unsafe {
             frame.begin_capture()?;
         }
-        let result = do_tuning(TuningLevel::Parameters, || a.matmul(&b)).await;
+        let result = do_tuning(TuningLevel::Parameters, || a.matmul(&b, None)).await;
         let graph = frame.finish();
         let output = result?;
         let mut graph = graph?;
@@ -273,7 +273,7 @@ async fn cuda_persistent_winner() -> Result<()> {
     let device = Device::cuda_with_images(0, images()?)?;
     let a = Tensor::from_slice_on(&[2f32; 64 * 128], &[64, 128], &device).await?;
     let b = Tensor::from_slice_on(&[0.5f32; 128 * 128], &[128, 128], &device).await?;
-    let c = do_tuning(level, || a.matmul(&b)).await?;
+    let c = do_tuning(level, || a.matmul(&b, None)).await?;
     assert!(
         c.to_device(&Device::Cpu)
             .await?

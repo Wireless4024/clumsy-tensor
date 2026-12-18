@@ -364,9 +364,11 @@ async fn invalid_conv1d_requests_are_rejected_before_execution() -> Result<()> {
             .await
             .is_err()
     );
-    let encoded = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[1, 1, 32])?
-        .with_fp8_scale(1.)
-        .await?;
+    let encoded = clumsy_tensor::quantized::with_fp8_scale(
+        &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[1, 1, 32])?,
+        1.,
+    )
+    .await?;
     assert!(encoded.conv1d(&encoded, c).await.is_err());
     Ok(())
 }

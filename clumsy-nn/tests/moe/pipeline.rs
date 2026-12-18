@@ -381,7 +381,7 @@ async fn encoded_pipeline(device: Device, label: &str) -> Result<()> {
     assert!(
         modules
             .iter()
-            .all(|m| m.weight().dtype() == DType::BF16 && m.weight().is_quantized())
+            .all(|m| m.weight().dtype() == DType::BF16 && m.weight().quantization().is_some())
     );
     assert_eq!(p.stats()?.active_leases, 0);
     assert!(

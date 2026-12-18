@@ -7,7 +7,7 @@ E4M3FN/E5M2 and shape-aware E4M3FN share the encoded Tensor, Linear and
 
 ## Per-tensor storage
 
-Plain `F8E4M3FN` and `F8E5M2` tensors remain unscaled. `with_fp8_scale(scale)`
+Plain `F8E4M3FN` and `F8E5M2` tensors remain unscaled. `quantized::with_fp8_scale(&plain, scale)`
 copies their bits into one allocation containing a fixed 16-byte header: a
 little-endian F32 decode scale followed by 12 reserved bytes, zeroed by writers.
 The allocation and FP8 payload base are both at least 16-byte aligned. It handles
@@ -18,13 +18,13 @@ convert reciprocal-scale conventions to this decode multiplier.
 
 ```rust
 use clumsy_compute::encoding::ScaledF8E4M3FN;
-use clumsy_tensor::{Tensor,F8E4M3FN,Fp8Scale,Result};
+use clumsy_tensor::{quantized, Tensor,F8E4M3FN,Fp8Scale,Result};
 # clumsy_runtime::block_on(async {
 let plain=Tensor::from_slice(&[F8E4M3FN::ONE;15],&[3,5])?;
-let imported=plain.with_fp8_scale(0.5).await?;
+let imported=quantized::with_fp8_scale(&plain, 0.5).await?;
 assert_eq!(imported.storage().num_bytes(),16+15);
 let source=Tensor::from_slice(&[0.5f32;15],&[3,5])?;
-let encoded=source.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await?;
+let encoded=quantized::quantize_with::<ScaledF8E4M3FN>(&source, Fp8Scale::AbsMax).await?;
 # Ok::<(),clumsy_tensor::Error>(())
 # })?;
 # Ok::<(),clumsy_tensor::Error>(())
@@ -63,8 +63,8 @@ one row by 32 columns for imported MXFP8 weights. K128 activation cells cover
 one row by 128 columns. Decoding selects the scale from the original physical
 coordinates, including after transpose or slicing.
 
-`weight.quantize_fp8_blockwise().await?` encodes a dense rank-two matrix.
-`activation.quantize_fp8_groupwise().await?` groups the last dimension of a
+`quantized::quantize_fp8_blockwise(&weight).await?` encodes a dense rank-two matrix.
+`quantized::quantize_fp8_groupwise(&activation).await?` groups the last dimension of a
 dense tensor with matrix rank. Weight fitting evaluates `(1.0 / amax) * 448.0`,
 multiplies values by that multiplier, and stores its reciprocal. Activation
 fitting evaluates `amax / 448.0` and divides values by that scale. These F32
@@ -75,9 +75,9 @@ finite-saturating E4M3FN conversion. Zero cells use scale one and preserve the
 input zero's sign; nonfinite inputs or unrepresentable positive scales are
 rejected. Native encoding supports tail cells.
 
-`plain.with_fp8_block_scales(&scales).await?` imports detached rank-two E4M3FN
+`quantized::with_fp8_block_scales(&plain, &scales).await?` imports detached rank-two E4M3FN
 codes and a same-owner F32 grid of shape `[ceil(N/128), ceil(K/128)]` without
-requantization. Supplied scales are decode multipliers. `fp8_block_parts().await?`
+requantization. Supplied scales are decode multipliers. `quantized::fp8_block_parts(&weight).await?`
 returns the original code bytes and F32 grid for a complete original matrix.
 The supported external checkpoint schema is described in
 [HF block-scaled FP8 loading](../models/quantized-models.md#load-hf-block-scaled-fp8-weights).
@@ -108,7 +108,7 @@ M use the MMVQ and MMQ entries, which also consume the codes and scale grid
 without a dense weight copy. A contraction shorter than 64 values, or with a
 nonunit K stride in either operand, has no entry: the weight decodes once and
 the dense product multiplies its values, and that copy lives only for the
-product. Neither the native grid encoder nor `matmul_fp8` accepts 1x32 weights,
+product. Neither the native grid encoder nor `linalg::scaled_mm` accepts 1x32 weights,
 and `QuantizedFormat::supports_encode()` is `false` for that layout:
 Clumsy does not provide an MXFP8 quantizer or native MXFP8 W8A8 acceleration.
 
@@ -120,7 +120,7 @@ Native save/load retains the 1x32 geometry and its weight-only Linear policy.
 
 ### Full-row activation scales
 
-`activation.quantize_fp8_rowwise().await?` encodes each complete last-dimension
+`quantized::quantize_fp8_rowwise(&activation).await?` encodes each complete last-dimension
 row of a dense F32/F16/BF16 tensor with matrix rank. It uses the same shape-aware
 storage with `Fp8Grid::FullRow`: the archive and native header store row group
 one and column group zero for one F32 scale per complete physical row. The explicit zero
@@ -137,7 +137,7 @@ weights from [HF tensorwide exports](../models/quantized-models.md#tensorwide-hf
 
 ## FP8 weight computation
 
-`activation.matmul_fp8(&weight, Fp8Scale::AbsMax)` explicitly quantizes dense
+`operation::linalg::scaled_mm(&activation, &weight, Fp8Scale::AbsMax)` explicitly quantizes dense
 F32/F16/BF16 activations at the matrix boundary into the weight's E4M3FN or E5M2
 format. `Fp8Scale::Value(scale)` supplies a positive finite decode multiplier.
 The output keeps the activation dtype. Residual values and weights are not
@@ -151,12 +151,12 @@ use ordinary `matmul`; explicit FP8 activation policies for them are rejected.
 
 ```rust
 use clumsy_compute::encoding::ScaledF8E4M3FN;
-use clumsy_tensor::{Fp8Scale, Tensor};
+use clumsy_tensor::{quantized, Fp8Scale, Tensor};
 # clumsy_runtime::block_on(async {
 let input = Tensor::from_slice(&[1f32, 2., 3., 4.], &[2, 2])?;
-let weight = Tensor::from_slice(&[0.5f32, 1., -1., 2.], &[2, 2])?
-    .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await?;
-let output = input.matmul_fp8(&weight.permute(&[1, 0])?, Fp8Scale::AbsMax).await?;
+let dense = Tensor::from_slice(&[0.5f32, 1., -1., 2.], &[2, 2])?;
+let weight = quantized::quantize_with::<ScaledF8E4M3FN>(&dense, Fp8Scale::AbsMax).await?;
+let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &weight.permute(&[1, 0])?, Fp8Scale::AbsMax).await?;
 assert_eq!(output.dtype(), input.dtype());
 # Ok::<(), clumsy_tensor::Error>(())
 # })?;
@@ -227,7 +227,7 @@ For training with dense canonical parameters, select
 VarBuilder. `format` must be `QuantizedFormat::ScaledF8E4M3FN` or
 `QuantizedFormat::ScaledF8E5M2`. Every selected Linear weight must be dense BF16 or
 F32; encoded weights and other dtypes fail construction. Each forward encodes the
-current dense weight into a temporary FP8 operand, then calls `matmul_fp8` with
+current dense weight into a temporary FP8 operand, then calls `linalg::scaled_mm` with
 the selected activation scale. The existing quantizer's identity straight-through
 rule connects that temporary operand to the canonical dense weight. An optimizer
 step updates the same dense parameter; the next forward prepares fresh FP8 bytes
@@ -287,7 +287,7 @@ Plain-FP8 `with_fp8_scale` import requires detached inputs.
 Ordinary encoded `matmul`, including imported 1x32 weights, has its separate
 first-order logical-weight rule,
 described in [quantized gradients](quantization.md#gradients-through-quantized-weights).
-Explicit `matmul_fp8` also supports first-order backward. Its graph parents are
+Explicit `linalg::scaled_mm` also supports first-order backward. Its graph parents are
 the original dense activation and the original encoded RHS. It saves the actual
 FP8 activation produced at the forward boundary as a primal value; it does not
 replace the original activation's gradient parent with that detached copy.
@@ -308,7 +308,7 @@ and native accumulation/rounding have no separate derivative. Higher-order
 derivatives are unsupported. `no_grad` avoids retaining the encoded activation
 for backward.
 
-The 128x128 block operands accepted by `matmul_fp8` use the same saved-value rule
+The 128x128 block operands accepted by `linalg::scaled_mm` use the same saved-value rule
 and F32 reconstruction. Transposing
 a directionally scaled activation is supported by ordinary decoding; this does
 not select an all-FP8 gradient GEMM. Both dense-parameter training policies retain
@@ -342,7 +342,7 @@ not capture backward or optimizer updates. See the
 Block-scaled and DynamicRows native replay have not been qualified.
 
 Forward-recipe capture records a separate logical recipe and still
-rejects quantization, quantized matmul and explicit `matmul_fp8`. Native inference
+rejects quantization, quantized matmul and explicit `linalg::scaled_mm`. Native inference
 replay support does not change that boundary or provide a captured training step.
 See [graph ownership](../design/graphs.md).
 

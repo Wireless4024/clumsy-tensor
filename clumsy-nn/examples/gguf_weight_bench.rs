@@ -238,9 +238,9 @@ mod bench {
     async fn decoded(weight: &Tensor, dtype: DType) -> Result<Tensor> {
         let value = if weight.quantization().is_some() {
             match dtype {
-                DType::BF16 => weight.dequantize::<BF16>().await?,
-                DType::F16 => weight.dequantize::<F16>().await?,
-                DType::F32 => weight.dequantize::<f32>().await?,
+                DType::BF16 => clumsy_tensor::quantized::dequantize::<BF16>(weight).await?,
+                DType::F16 => clumsy_tensor::quantized::dequantize::<F16>(weight).await?,
+                DType::F32 => clumsy_tensor::quantized::dequantize::<f32>(weight).await?,
                 _ => unreachable!("validated benchmark dtype"),
             }
         } else {
@@ -313,8 +313,8 @@ mod bench {
         // Reimport the selected range so the GPU allocation and dump contain only
         // the requested rows, rather than the original tensor's backing allocation.
         let host_weight = if let Some(format) = selected.quantization() {
-            let bytes = selected.encoded_bytes().await?;
-            Tensor::from_encoded_format(format, &bytes, &Device::Cpu)
+            let bytes = clumsy_tensor::quantized::encoded_bytes(&selected).await?;
+            clumsy_tensor::quantized::from_encoded_format(format, &bytes, &Device::Cpu)
                 .await?
                 .reshape(&[n, k])?
                 .with_dequant_dtype(o.dtype)?
@@ -350,7 +350,7 @@ mod bench {
             .view(DynLayout::strided(&[o.m, k], &[k * factor, factor])?, 0)?;
         let input = host_input.to_device(&device).await?;
         for _ in 0..o.warmup {
-            std::hint::black_box(input.matmul(&rhs).await?);
+            std::hint::black_box(input.matmul(&rhs, None).await?);
         }
         let mut times = Vec::with_capacity(o.samples);
         let mut last = None;
@@ -358,7 +358,7 @@ mod bench {
             device.synchronize().await?;
             let start = Instant::now();
             for _ in 0..o.repeats {
-                last = Some(std::hint::black_box(input.matmul(&rhs).await?));
+                last = Some(std::hint::black_box(input.matmul(&rhs, None).await?));
             }
             device.synchronize().await?;
             times.push(start.elapsed().as_secs_f64() * 1e6 / o.repeats as f64);
@@ -404,7 +404,7 @@ mod bench {
         if let Some(directory) = &o.dump {
             std::fs::create_dir(directory)?;
             let weight_bytes = if host_weight.quantization().is_some() {
-                host_weight.encoded_bytes().await?
+                clumsy_tensor::quantized::encoded_bytes(&host_weight).await?
             } else {
                 host_weight.to_le_bytes().await?
             };

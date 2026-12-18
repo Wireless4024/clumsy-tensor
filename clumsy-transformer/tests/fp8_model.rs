@@ -44,8 +44,8 @@ impl Format {
     }
     async fn encode(self, value: &Tensor) -> Result<Tensor> {
         match self {
-            Self::E4 => value.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await,
-            Self::E5 => value.quantize_with::<ScaledF8E5M2>(Fp8Scale::AbsMax).await,
+            Self::E4 => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(value, Fp8Scale::AbsMax).await,
+            Self::E5 => clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(value, Fp8Scale::AbsMax).await,
         }
     }
 }
@@ -78,14 +78,14 @@ async fn fixture(device: &Device, format: Format) -> Result<(Config, VarStore, V
         assert_eq!(value.dtype(), DType::BF16);
         if projection(&name) {
             let value = format.encode(&value).await?;
-            encoded.push((name.clone(), value.encoded_bytes().await?));
+            encoded.push((name.clone(), clumsy_tensor::quantized::encoded_bytes(&value).await?));
             store.insert_quantized_parameter(&name, value)?;
         } else {
             store.insert_parameter(&name, TensorMut::copy(&value).await?)?;
         }
     }
     assert_eq!(encoded.len(), 7 * config.decoder.num_hidden_layers);
-    assert!(!store.get("model.embed_tokens.weight")?.is_quantized());
+    assert!(!store.get("model.embed_tokens.weight")?.quantization().is_some());
     Ok((config, store, encoded))
 }
 async fn construct(config: &Config, store: &VarStore, device: &Device, kv: KvFormat) -> Result<Model> {
@@ -111,7 +111,7 @@ async fn unchanged(store: &VarStore, encoded: &[(std::rc::Rc<str>, Vec<u8>)], fo
         assert_eq!(weight.dtype(), DType::BF16);
         assert_eq!(weight.quantization(), Some(format.kind()));
         assert_eq!(
-            weight.encoded_bytes().await?,
+            clumsy_tensor::quantized::encoded_bytes(&weight).await?,
             *original,
             "encoded projection changed: {name}"
         );
@@ -181,7 +181,7 @@ async fn first_scale(store: &VarStore, config: &Config, format: Format, tokens: 
         config.norm.rms_norm_eps,
     )
     .await?;
-    let bytes = format.encode(&normalized).await?.encoded_bytes().await?;
+    let bytes = clumsy_tensor::quantized::encoded_bytes(&format.encode(&normalized).await?).await?;
     Ok(f32::from_le_bytes(bytes[..4].try_into().unwrap()))
 }
 #[cfg(any(feature = "cuda", feature = "hip"))]

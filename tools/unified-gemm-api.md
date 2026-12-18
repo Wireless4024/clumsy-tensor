@@ -64,9 +64,9 @@ overrides apply to direct custom launches. Split-K/multi-launch recipes need a
 separately defined grid meaning before accepting that override. A strict
 Vendor-only selector can be added with an explicit unsupported-work error contract.
 
-Keep existing `Tensor::matmul_with(rhs, Gemm)` as the ordinary surface. Advanced
-host dispatch takes execution options separately. The first refactor should
-not expand the numerical policy struct or change Tensor's public call sites.
+Use `lhs.matmul(&rhs, bias)` for ordinary products and
+`operation::linalg::gemm(&lhs, &rhs, policy)` for explicit numerical policy.
+Advanced host dispatch takes execution options separately.
 
 ## Typed compute surface
 

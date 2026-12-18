@@ -38,7 +38,7 @@ async fn main() -> clumsy_tensor::Result<()> {
     let mut block = vec![1u8; format.block_bytes()];
     block[..2].copy_from_slice(&F16::from_f32(0.5).to_bits().to_le_bytes());
     let bytes = block.repeat(N * K / format.block_values());
-    let weights = Tensor::from_encoded_format(format, &bytes, &device)
+    let weights = clumsy_tensor::quantized::from_encoded_format(format, &bytes, &device)
         .await?
         .reshape(&[N, K])?
         .with_dequant_dtype(DType::F32)?
@@ -49,7 +49,7 @@ async fn main() -> clumsy_tensor::Result<()> {
     for rows in [1, 16, 64, 2048] {
         let input = Tensor::from_slice_on(&vec![127f32; rows * K], &[rows, K], &device).await?;
         let output = do_tuning(TuningLevel::Plans, || {
-            with_packed_profile(&profile, || input.matmul(&weights))
+            with_packed_profile(&profile, || input.matmul(&weights, None))
         })
         .await?;
         let output = output.to_device(&Device::Cpu).await?;
@@ -66,7 +66,10 @@ async fn main() -> clumsy_tensor::Result<()> {
     for point in suggest_refinements(&profile.observations(), 2)? {
         let rows = usize::try_from(point.extent)?;
         let input = Tensor::from_slice_on(&vec![127f32; rows * K], &[rows, K], &device).await?;
-        let output = do_tuning(point.level, || with_packed_profile(&profile, || input.matmul(&weights))).await?;
+        let output = do_tuning(point.level, || {
+            with_packed_profile(&profile, || input.matmul(&weights, None))
+        })
+        .await?;
         let output = output.to_device(&Device::Cpu).await?;
         assert!(
             output
@@ -78,7 +81,7 @@ async fn main() -> clumsy_tensor::Result<()> {
 
     // Default effort can use the profile at an unseen extent without timing it.
     let input = Tensor::from_slice_on(&vec![254f32; 37 * K], &[37, K], &device).await?;
-    let output = with_packed_profile(&profile, || input.matmul(&weights)).await?;
+    let output = with_packed_profile(&profile, || input.matmul(&weights, None)).await?;
     println!("Unseen extent selection: {:?}", profile.last_outcome());
     println!("Retained sample statistics: {:?}", profile.stats());
     for observation in profile.observations() {

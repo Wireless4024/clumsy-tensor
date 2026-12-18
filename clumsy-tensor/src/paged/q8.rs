@@ -183,7 +183,7 @@ impl Q8PagedKv {
             ensure!(
                 value.layout().dims().eq([count, self.heads as usize, width])
                     && value.dtype() == DType::U8
-                    && !value.is_quantized()
+                    && value.quantization().is_none()
                     && value.device().same_device(&self.device.as_ref()),
                 "Q8 history representation or owner mismatch"
             );
@@ -284,7 +284,7 @@ impl Q8PagedKv {
         ensure!(
             value.layout().dims().eq([tokens, heads, self.dim as usize])
                 && value.dtype() == DType::BF16
-                && !value.is_quantized()
+                && value.quantization().is_none()
                 && value.device().same_device(&self.device.as_ref()),
             "Q8_0 projections require matching local BF16 [tokens,heads,dim] storage"
         );

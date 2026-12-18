@@ -29,85 +29,50 @@ use clumsy_kernels::nn::{
     },
 };
 
-impl Tensor {
-    /// Dense BF16 `[..., M, K] * [..., K, N] + bias[N]` on one execution owner.
-    /// In [`crate::amp::autocast_bf16`], dense F32 operands are cast to BF16.
-    /// Leading matrix dimensions broadcast; arbitrary readable strides and offsets
-    /// are supported, including the bias vector. The fresh output is contiguous.
-    /// Products accumulate in F32 and bias is added before the BF16 output
-    /// conversion. CUDA follows ordinary BF16 matmul's vendor policy, which may
-    /// reduce partial products through BF16 before the final bias epilogue.
-    /// K=0 broadcasts bias; empty output reads no elements. Unsupported layouts
-    /// and CPU/HIP use the shared ordered F32 fallback with one final conversion.
-    /// Different reduction algorithms need not produce bit-identical results.
-    ///
-    /// First-order backward differentiates the logical affine product at saved
-    /// BF16 values using F32 contractions (F64 for an F64 input cotangent), then
-    /// converts to each declared BF16/F32/F64 cotangent dtype. Output cotangents
-    /// follow configurable BF16 matmul: F32 unless all tracked inputs request
-    /// BF16. Graph backward, JVP, Taylor propagation and capture are unsupported.
-    pub async fn matmul_bias(&self, rhs: &Self, bias: &Self) -> Result<Self> {
-        if [self, rhs, bias].iter().all(|x| !x.is_quantized())
-            && crate::amp::casts_dense_projection(self.dtype(), rhs.dtype(), Some(bias.dtype()))
-        {
-            let lhs = self.to_dtype(DType::BF16).await?;
-            let rhs = rhs.to_dtype(DType::BF16).await?;
-            let bias = bias.to_dtype(DType::BF16).await?;
-            return lhs.bf16_matmul_bias(&rhs, &bias).await;
-        }
-        self.bf16_matmul_bias(rhs, bias).await
+pub(super) async fn bf16_matmul_bias(lhs: &Tensor, rhs: &Tensor, bias: &Tensor) -> Result<Tensor> {
+    let inputs = [lhs, rhs, bias];
+    ensure!(
+        inputs
+            .iter()
+            .all(|value| value.dtype() == DType::BF16 && value.quantization().is_none()),
+        "matmul_bias requires dense BF16 inputs"
+    );
+    ensure!(
+        inputs.iter().all(|value| lhs.device().same_device(&value.device())),
+        "matmul_bias requires the same execution owner"
+    );
+    let prepared = super::prepare(lhs, rhs)?;
+    let output_layout = prepared.output_layout();
+    let columns = output_layout.dim(output_layout.rank() - 1);
+    ensure!(
+        bias.layout().dims().eq([columns]),
+        "matmul_bias requires bias shape [N]"
+    );
+    let tracked = super::backward::tracked(lhs, rhs)? | super::backward::tracked(lhs, bias)?;
+    crate::capture::reject("matmul_bias capture")?;
+    lhs.device().cooperate().await;
+    let allocation = execute(lhs, rhs, bias, &prepared)?;
+    // SAFETY: execute fully initializes each BF16 output, synchronously on
+    // CPU or in stream order on the owner, including empty and K=0 products.
+    let output = Tensor::from_storage(
+        unsafe { Storage::initialized(DType::BF16, allocation) },
+        prepared.into_output_layout(),
+        0,
+    )?;
+    if !tracked {
+        return Ok(output);
     }
-
-    async fn bf16_matmul_bias(&self, rhs: &Self, bias: &Self) -> Result<Self> {
-        let inputs = [self, rhs, bias];
-        ensure!(
-            inputs
-                .iter()
-                .all(|value| value.dtype() == DType::BF16 && !value.is_quantized()),
-            "matmul_bias requires dense BF16 inputs"
-        );
-        ensure!(
-            inputs.iter().all(|value| self.device().same_device(&value.device())),
-            "matmul_bias requires the same execution owner"
-        );
-        let prepared = super::prepare(self, rhs)?;
-        let output_layout = prepared.output_layout();
-        let columns = output_layout.dim(output_layout.rank() - 1);
-        ensure!(
-            bias.layout().dims().eq([columns]),
-            "matmul_bias requires bias shape [N]"
-        );
-        let tracked = super::backward::tracked(self, rhs)? | super::backward::tracked(self, bias)?;
-        crate::capture::reject("matmul_bias capture")?;
-        self.device().cooperate().await;
-        let allocation = execute(self, rhs, bias, &prepared)?;
-        // SAFETY: execute fully initializes each BF16 output, synchronously on
-        // CPU or in stream order on the owner, including empty and K=0 products.
-        let output = Tensor::from_storage(
-            unsafe { Storage::initialized(DType::BF16, allocation) },
-            prepared.into_output_layout(),
-            0,
-        )?;
-        if !tracked {
-            return Ok(output);
-        }
-        let narrow = inputs.iter().all(|value| {
-            value
-                .gradient_spec()
-                .is_none_or(|gradient| gradient.dtype() == DType::BF16)
-        });
-        let gradient = if narrow {
-            crate::spec::services::<BF16>()
-        } else {
-            crate::spec::services::<f32>()
-        };
-        record_single(
-            output,
-            [self.clone(), rhs.clone(), bias.clone()],
-            BiasedMatmul,
-            gradient,
-        )
-    }
+    let narrow = inputs.iter().all(|value| {
+        value
+            .gradient_spec()
+            .is_none_or(|gradient| gradient.dtype() == DType::BF16)
+    });
+    let gradient = if narrow {
+        crate::spec::services::<BF16>()
+    } else {
+        crate::spec::services::<f32>()
+    };
+    record_single(output, [lhs.clone(), rhs.clone(), bias.clone()], BiasedMatmul, gradient)
 }
 
 fn execute(lhs: &Tensor, rhs: &Tensor, bias: &Tensor, prepared: &PreparedMatmul) -> Result<Allocation> {
@@ -251,7 +216,7 @@ impl SingleRule<3> for BiasedMatmul {
                     1 => {
                         super::backward::transpose_as(lhs, &grad, true)
                             .await?
-                            .matmul(&grad)
+                            .matmul(&grad, None)
                             .await?
                     }
                     _ => grad,

@@ -24,13 +24,13 @@ async fn run(device: &Device) -> Result<()> {
             assert_eq!(format.storage_alignment(), 16);
             let codes = (0..=255).map(<$fp8>::from_bits).collect::<Vec<_>>();
             let plain = Tensor::from_slice_on(&codes, &[16, 16], device).await?;
-            assert!(!plain.is_quantized());
-            let scaled = plain.with_fp8_scale(0.5).await?;
+            assert!(plain.quantization().is_none());
+            let scaled = clumsy_tensor::quantized::with_fp8_scale(&plain, 0.5).await?;
             assert_eq!(scaled.storage().num_bytes(), 272);
             assert!(scaled.storage().alignment() >= 16);
             assert_eq!(scaled.dtype(), DType::F32);
             assert!(!plain.shares_storage(&scaled));
-            let bytes = scaled.encoded_bytes().await?;
+            let bytes = clumsy_tensor::quantized::encoded_bytes(&scaled).await?;
             assert_eq!(&bytes[..4], &0.5f32.to_le_bytes());
             assert_eq!(&bytes[4..16], &[0; 12]);
             assert_eq!(&bytes[16..], &(0..=255).collect::<Vec<u8>>());
@@ -45,11 +45,17 @@ async fn run(device: &Device) -> Result<()> {
                 )
                 .await?;
             assert!(pooled.storage().alignment() >= 16);
-            assert_eq!(pooled.encoded_bytes().await?, bytes);
+            assert_eq!(clumsy_tensor::quantized::encoded_bytes(&pooled).await?, bytes);
             let transferred = scaled.to_device(&Device::Cpu).await?;
             assert!(transferred.storage().alignment() >= 16);
-            assert_eq!(transferred.encoded_bytes().await?, bytes);
-            let decoded = scaled.dequantize::<f32>().await?.to_device(&Device::Cpu).await?;
+            assert_eq!(
+                clumsy_tensor::quantized::encoded_bytes(&transferred).await?,
+                bytes
+            );
+            let decoded = clumsy_tensor::quantized::dequantize::<f32>(&scaled)
+                .await?
+                .to_device(&Device::Cpu)
+                .await?;
             for (i, got) in decoded.as_slice::<f32>()?.iter().enumerate() {
                 let want = codes[i].to_f32() * 0.5;
                 if want.is_nan() {
@@ -60,34 +66,40 @@ async fn run(device: &Device) -> Result<()> {
             }
             // Copy only this strided, nonzero-origin view; retain exact source bits.
             let view = plain.narrow(0, 1, 3)?.narrow(1, 2, 5)?;
-            let imported = view.with_fp8_scale(1.).await?;
+            let imported = clumsy_tensor::quantized::with_fp8_scale(&view, 1.).await?;
             let want = (1..4)
                 .flat_map(|row| (2..7).map(move |col| (row * 16 + col) as u8))
                 .collect::<Vec<_>>();
-            assert_eq!(&imported.encoded_bytes().await?[16..], want);
+            assert_eq!(
+                &clumsy_tensor::quantized::encoded_bytes(&imported).await?[16..],
+                want
+            );
             assert_eq!(imported.storage().num_bytes(), 16 + 15);
             for scale in [0., -1., f32::NAN, f32::INFINITY] {
-                assert!(plain.with_fp8_scale(scale).await.is_err());
+                assert!(
+                    clumsy_tensor::quantized::with_fp8_scale(&plain, scale)
+                        .await
+                        .is_err()
+                );
             }
             let values = [-100000., -4., -1.125, -0., 0., 0.125, 0.375, 1.125, 4., 100000.];
             let source = Tensor::from_slice_on(&values, &[2, 5], device).await?;
             for scale in [0., -1., f32::NAN, f32::INFINITY] {
                 assert!(
-                    source
-                        .quantize_with::<$block>(Fp8Scale::Value(scale))
+                    clumsy_tensor::quantized::quantize_with::<$block>(&source, Fp8Scale::Value(scale))
                         .await
                         .is_err()
                 );
             }
-            let encoded = source.quantize_with::<$block>(Fp8Scale::Value(0.25)).await?;
+            let encoded = clumsy_tensor::quantized::quantize_with::<$block>(&source, Fp8Scale::Value(0.25)).await?;
             assert!(encoded.storage().alignment() >= 16);
-            let bytes = encoded.encoded_bytes().await?;
+            let bytes = clumsy_tensor::quantized::encoded_bytes(&encoded).await?;
             assert_eq!(&bytes[..4], &0.25f32.to_le_bytes());
             assert_eq!(&bytes[4..16], &[0; 12]);
             let want = values.map(|x| <$fp8>::from_f32_saturating(x / 0.25).to_bits());
             assert_eq!(&bytes[16..], want);
-            let automatic = source.quantize_with::<$block>(Fp8Scale::AbsMax).await?;
-            let bytes = automatic.encoded_bytes().await?;
+            let automatic = clumsy_tensor::quantized::quantize_with::<$block>(&source, Fp8Scale::AbsMax).await?;
+            let bytes = clumsy_tensor::quantized::encoded_bytes(&automatic).await?;
             let scale = f32::from_le_bytes(bytes[..4].try_into()?);
             assert_eq!(scale, 100000. / <$fp8>::MAX.to_f32());
             assert_eq!(&bytes[4..16], &[0; 12]);
@@ -96,36 +108,41 @@ async fn run(device: &Device) -> Result<()> {
                 values.map(|x| <$fp8>::from_f32_saturating(x / scale).to_bits())
             );
             let zeros = Tensor::from_slice_on(&[0f32; 3], &[3], device).await?;
-            let bytes = zeros
-                .quantize_with::<$block>(Fp8Scale::AbsMax)
-                .await?
-                .encoded_bytes()
-                .await?;
+            let bytes = clumsy_tensor::quantized::encoded_bytes(
+                &clumsy_tensor::quantized::quantize_with::<$block>(&zeros, Fp8Scale::AbsMax).await?,
+            )
+            .await?;
             assert_eq!(&bytes[..4], &1f32.to_le_bytes());
             assert_eq!(&bytes[16..], &[0; 3]);
             let empty = Tensor::from_slice_on::<f32>(&[], &[0], device).await?;
-            let bytes = empty
-                .quantize_with::<$block>(Fp8Scale::AbsMax)
-                .await?
-                .encoded_bytes()
-                .await?;
+            let bytes = clumsy_tensor::quantized::encoded_bytes(
+                &clumsy_tensor::quantized::quantize_with::<$block>(&empty, Fp8Scale::AbsMax).await?,
+            )
+            .await?;
             assert_eq!(bytes.len(), 16);
             assert_eq!(&bytes[..4], &1f32.to_le_bytes());
             assert_eq!(&bytes[4..], &[0; 12]);
             for peak in [f32::MIN_POSITIVE / 16., f32::from_bits(1)] {
                 let tiny = Tensor::from_slice_on(&[peak], &[1], device).await?;
-                let bytes = tiny
-                    .quantize_with::<$block>(Fp8Scale::AbsMax)
-                    .await?
-                    .encoded_bytes()
-                    .await?;
+                let bytes = clumsy_tensor::quantized::encoded_bytes(
+                    &clumsy_tensor::quantized::quantize_with::<$block>(&tiny, Fp8Scale::AbsMax).await?,
+                )
+                .await?;
                 let scale = (peak / <$fp8>::MAX.to_f32()).max(f32::from_bits(1));
                 assert_eq!(&bytes[..4], &scale.to_le_bytes());
                 assert_eq!(bytes[16], <$fp8>::from_f32_saturating(peak / scale).to_bits());
             }
             let bad = Tensor::from_slice_on(&[f32::NAN], &[1], device).await?;
-            assert!(bad.quantize_with::<$block>(Fp8Scale::AbsMax).await.is_err());
-            assert!(bad.quantize_with::<$block>(Fp8Scale::Value(1.)).await.is_err());
+            assert!(
+                clumsy_tensor::quantized::quantize_with::<$block>(&bad, Fp8Scale::AbsMax)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                clumsy_tensor::quantized::quantize_with::<$block>(&bad, Fp8Scale::Value(1.))
+                    .await
+                    .is_err()
+            );
             for dtype in [DType::F32, DType::BF16] {
                 let input = source
                     .to_dtype(dtype)
@@ -134,18 +151,20 @@ async fn run(device: &Device) -> Result<()> {
                     .with_grad_dtype(DType::F32)?;
                 let seed = Tensor::from_slice_on(&[1f32, -2., 3., -4., 5., -6.], &[2, 3], device).await?;
                 for policy in [Fp8Scale::AbsMax, Fp8Scale::Value(0.25)] {
-                    let encoded = input.quantize_with::<$block>(policy).await?;
+                    let encoded = clumsy_tensor::quantized::quantize_with::<$block>(&input, policy).await?;
                     assert!(encoded.requires_grad());
                     assert_eq!(encoded.gradient_spec().unwrap().dtype(), DType::F32);
-                    let detached = input.detach().quantize_with::<$block>(policy).await?;
+                    let detached = clumsy_tensor::quantized::quantize_with::<$block>(&input.detach(), policy).await?;
                     assert_eq!(
-                        encoded.detach().encoded_bytes().await?,
-                        detached.encoded_bytes().await?
+                        clumsy_tensor::quantized::encoded_bytes(&encoded.detach()).await?,
+                        clumsy_tensor::quantized::encoded_bytes(&detached).await?
                     );
                     let gradients = encoded.backward_with(&seed).await?;
                     let gradient = gradients.get(&input)?.unwrap().to_device(&Device::Cpu).await?;
                     assert_eq!(gradient.as_slice::<f32>()?, &[1., -2., 3., -4., 5., -6.]);
-                    let untracked = clumsy_tensor::no_grad(input.quantize_with::<$block>(policy)).await?;
+                    let untracked =
+                        clumsy_tensor::no_grad(clumsy_tensor::quantized::quantize_with::<$block>(&input, policy))
+                            .await?;
                     assert!(!untracked.requires_grad());
                 }
             }
@@ -172,13 +191,13 @@ async fn replay(device: &Device) -> Result<()> {
         ($block:ty) => {
             for policy in [Fp8Scale::AbsMax, Fp8Scale::Value(0.25)] {
                 let mut source = TensorMut::full(1f32, &[4], device).await?;
-                drop(source.quantize_with::<$block>(policy).await?);
+                drop(clumsy_tensor::quantized::quantize_with::<$block>(&source, policy).await?);
                 let mut frame = NativeGraphCapture::record(device)?;
-                drop(source.quantize_with::<$block>(policy).await?);
+                drop(clumsy_tensor::quantized::quantize_with::<$block>(&source, policy).await?);
                 unsafe {
                     frame.begin_capture()?;
                 }
-                let output = source.quantize_with::<$block>(policy).await;
+                let output = clumsy_tensor::quantized::quantize_with::<$block>(&source, policy).await;
                 let graph = frame.finish();
                 let output = output?;
                 let mut graph = graph?;
@@ -198,10 +217,10 @@ async fn replay(device: &Device) -> Result<()> {
                         continue;
                     }
                     result?;
-                    let eager = source.quantize_with::<$block>(policy).await?;
+                    let eager = clumsy_tensor::quantized::quantize_with::<$block>(&source, policy).await?;
                     assert_eq!(
-                        output.encoded_bytes().await?,
-                        eager.encoded_bytes().await?,
+                        clumsy_tensor::quantized::encoded_bytes(&output).await?,
+                        clumsy_tensor::quantized::encoded_bytes(&eager).await?,
                         "replay {policy:?} {values:?}"
                     );
                 }

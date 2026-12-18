@@ -127,7 +127,7 @@ async fn load_f32(tensors: &SafeTensors<'_>, key: &str, dims: &[usize], device: 
 
 async fn host(value: &Tensor) -> Result<Vec<f32>> {
     ensure!(
-        value.dtype() == DType::F32 && !value.is_quantized(),
+        value.dtype() == DType::F32 && value.quantization().is_none(),
         "expected dense F32 tensor"
     );
     Ok(value
@@ -142,8 +142,10 @@ async fn host(value: &Tensor) -> Result<Vec<f32>> {
 
 async fn encode(value: &Tensor, format: QuantizedFormat, scale: Fp8Scale) -> Result<Tensor> {
     match format {
-        QuantizedFormat::ScaledF8E4M3FN => value.quantize_with::<ScaledF8E4M3FN>(scale).await,
-        QuantizedFormat::ScaledF8E5M2 => value.quantize_with::<ScaledF8E5M2>(scale).await,
+        QuantizedFormat::ScaledF8E4M3FN => {
+            clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(value, scale).await
+        }
+        QuantizedFormat::ScaledF8E5M2 => clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(value, scale).await,
         _ => unreachable!(),
     }
 }
@@ -201,16 +203,16 @@ async fn check_case(tensors: &SafeTensors<'_>, case: &Value, device: &Device) ->
     let prepared_a = clumsy_tensor::no_grad(encode(&a, format, activation_policy)).await?;
     let encoded_w = encode(&w, format, weight_policy).await?;
     assert_eq!(
-        prepared_a.encoded_bytes().await?,
+        clumsy_tensor::quantized::encoded_bytes(&prepared_a).await?,
         a_encoding,
         "{id}: activation header/codepoints"
     );
     assert_eq!(
-        encoded_w.encoded_bytes().await?,
+        clumsy_tensor::quantized::encoded_bytes(&encoded_w).await?,
         w_encoding,
         "{id}: weight header/codepoints"
     );
-    let output = a.matmul_fp8(&encoded_w, activation_policy).await?;
+    let output = clumsy_tensor::operation::linalg::scaled_mm(&a, &encoded_w, activation_policy).await?;
     ensure!(
         output.layout().dims().eq(output_shape.iter().copied()),
         "{id}: output shape"
@@ -329,7 +331,7 @@ async fn check_case(tensors: &SafeTensors<'_>, case: &Value, device: &Device) ->
         maximum_gradient = maximum_gradient.max(gradients_close(&got, &expected, &key(suffix)));
     }
     assert_eq!(
-        encoded_w.encoded_bytes().await?,
+        clumsy_tensor::quantized::encoded_bytes(&encoded_w).await?,
         w_encoding,
         "{id}: changed encoded weight"
     );
@@ -416,14 +418,14 @@ async fn check_block_case(tensors: &SafeTensors<'_>, case: &Value, device: &Devi
         .with_grad_dtype(DType::F32)?;
     let g = load_f32(tensors, &key("g"), &output_shape, device).await?;
     let a_f32 = a.to_dtype(DType::F32).await?;
-    let encoded_a = clumsy_tensor::no_grad(a_f32.quantize_fp8_groupwise()).await?;
-    let encoded_w = w.quantize_fp8_blockwise().await?;
+    let encoded_a = clumsy_tensor::no_grad(clumsy_tensor::quantized::quantize_fp8_groupwise(&a_f32)).await?;
+    let encoded_w = clumsy_tensor::quantized::quantize_fp8_blockwise(&w).await?;
     let k = *a_shape.last().context("missing K")?;
     let n = w_shape[0];
     let rows = a_shape.iter().product::<usize>() / k;
     let groups = k / 128;
-    let (ac, sa) = encoded_a.reshape(&[rows, k])?.fp8_block_parts().await?;
-    let (wc, sw) = encoded_w.fp8_block_parts().await?;
+    let (ac, sa) = clumsy_tensor::quantized::fp8_block_parts(&encoded_a.reshape(&[rows, k])?).await?;
+    let (wc, sw) = clumsy_tensor::quantized::fp8_block_parts(&encoded_w).await?;
     assert_eq!(ac, tensors.tensor(&key("a_codes"))?.data(), "{id}: activation codes");
     assert_eq!(wc, tensors.tensor(&key("w_codes"))?.data(), "{id}: weight codes");
     for (label, actual) in [("a_scale", &sa), ("w_scale", &sw)] {
@@ -434,9 +436,9 @@ async fn check_block_case(tensors: &SafeTensors<'_>, case: &Value, device: &Devi
             "{id}: exact {label}"
         );
     }
-    let output = a_f32
-        .matmul_fp8(&encoded_w.permute(&[1, 0])?, Fp8Scale::DynamicGroups)
-        .await?;
+    let output =
+        clumsy_tensor::operation::linalg::scaled_mm(&a_f32, &encoded_w.permute(&[1, 0])?, Fp8Scale::DynamicGroups)
+            .await?;
     ensure!(
         output.layout().dims().eq(output_shape.iter().copied()),
         "{id}: output shape"
@@ -530,7 +532,7 @@ async fn check_block_case(tensors: &SafeTensors<'_>, case: &Value, device: &Devi
     }
     assert_eq!(a.to_le_bytes().await?, a_bytes, "{id}: activation primal changed");
     assert_eq!(w.to_le_bytes().await?, w_bytes, "{id}: weight primal changed");
-    let (after_codes, after_scales) = encoded_w.fp8_block_parts().await?;
+    let (after_codes, after_scales) = clumsy_tensor::quantized::fp8_block_parts(&encoded_w).await?;
     assert_eq!(after_codes, wc);
     assert_eq!(after_scales, sw);
     println!(

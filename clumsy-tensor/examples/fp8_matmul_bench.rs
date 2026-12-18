@@ -182,7 +182,7 @@ fn vendor_event_samples<B: clumsy_gpu_driver::GpuBackend>(
     repeats: usize,
 ) -> Result<Option<Vec<f64>>> {
     for _ in 0..3 {
-        if !unsafe { handle.matmul(args)? } {
+        if !unsafe { handle.matmul(args, None)? } {
             return Ok(None);
         }
     }
@@ -193,7 +193,7 @@ fn vendor_event_samples<B: clumsy_gpu_driver::GpuBackend>(
         start.record(stream)?;
         for _ in 0..repeats {
             anyhow::ensure!(
-                unsafe { handle.matmul(args)? },
+                unsafe { handle.matmul(args, None)? },
                 "warmed FP8 vendor plan became unavailable"
             );
         }
@@ -544,12 +544,12 @@ async fn run_device<B: clumsy_gpu_driver::GpuBackend>(
     }
 
     let input = Tensor::from_slice_on(&values, &[m, k], &device).await?;
-    let weight = Tensor::from_encoded_format(format, &right_bytes, &device)
+    let weight = clumsy_tensor::quantized::from_encoded_format(format, &right_bytes, &device)
         .await?
         .reshape(&[n, k])?
         .permute(&[1, 0])?;
     for _ in 0..3 {
-        std::hint::black_box(input.matmul_fp8(&weight, Fp8Scale::AbsMax).await?);
+        std::hint::black_box(clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, Fp8Scale::AbsMax).await?);
     }
     let mut samples = Vec::with_capacity(SAMPLES);
     let mut last = None;
@@ -557,7 +557,9 @@ async fn run_device<B: clumsy_gpu_driver::GpuBackend>(
         device.synchronize().await?;
         let start = std::time::Instant::now();
         for _ in 0..repeats {
-            last = Some(std::hint::black_box(input.matmul_fp8(&weight, Fp8Scale::AbsMax).await?));
+            last = Some(std::hint::black_box(
+                clumsy_tensor::operation::linalg::scaled_mm(&input, &weight, Fp8Scale::AbsMax).await?,
+            ));
         }
         device.synchronize().await?;
         samples.push(start.elapsed().as_secs_f64() * 1e6 / repeats as f64);

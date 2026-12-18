@@ -367,10 +367,14 @@ pub async fn with_capture<T: TensorOutputs>(
             for value in &mut unnamed_state {
                 let tensor = &value.tensor;
                 let snapshot = if let Some(format) = tensor.quantization() {
-                    Tensor::from_encoded_format(format, &tensor.encoded_bytes().await?, &tensor.device().to_owned())
-                        .await?
-                        .reshape(&tensor.layout().dims().collect::<Vec<_>>())?
-                        .with_dequant_dtype(tensor.dtype())?
+                    clumsy_tensor::quantized::from_encoded_format(
+                        format,
+                        &clumsy_tensor::quantized::encoded_bytes(tensor).await?,
+                        &tensor.device().to_owned(),
+                    )
+                    .await?
+                    .reshape(&tensor.layout().dims().collect::<Vec<_>>())?
+                    .with_dequant_dtype(tensor.dtype())?
                 } else {
                     tensor.copy().await?
                 };

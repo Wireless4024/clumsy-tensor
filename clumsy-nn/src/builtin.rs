@@ -176,13 +176,13 @@ math_bindings!(Binary:[Add,Sub,Mul,Div], Unary:[Neg,Abs,Sqr,Cube,Relu,Sign,Ceil,
 // Tensor-level contracts have their own replay identity. They must not fall
 // through the generic pointwise Binary adapter and lose shape validation.
 macro_rules! tensor_binary_bindings {
-    ($($name:ident => $method:ident, $key:literal);+ $(;)?) => { $(
+    ($($name:ident => $method:ident $(($option:expr))?, $key:literal);+ $(;)?) => { $(
         pub struct $name;
         impl ModuleImpl for $name {
             type Parameters = [Tensor; 2];
             type Output = Tensor;
             fn parameter_names() -> &'static [&'static str] { &["lhs", "rhs"] }
-            async fn forward_impl_t(&self, [lhs, rhs]: &Self::Parameters, _train: bool) -> Result<Tensor> { lhs.$method(rhs).await }
+            async fn forward_impl_t(&self, [lhs, rhs]: &Self::Parameters, _train: bool) -> Result<Tensor> { lhs.$method(rhs $(, $option)?).await }
         }
         impl SerializableModule for $name {
             type Config = Empty;
@@ -201,7 +201,7 @@ tensor_binary_bindings!(
     SubSameShape => sub_same_shape, "clumsy.math.sub_same_shape";
     MulSameShape => mul_same_shape, "clumsy.math.mul_same_shape";
     DivSameShape => div_same_shape, "clumsy.math.div_same_shape";
-    Matmul => matmul, "clumsy.nn.matmul";
+    Matmul => matmul(None), "clumsy.nn.matmul";
 );
 
 pub struct Identity;

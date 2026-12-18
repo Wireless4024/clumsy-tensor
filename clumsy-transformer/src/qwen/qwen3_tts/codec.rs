@@ -382,7 +382,7 @@ impl Decoder {
 async fn dense_weight(v: &VarBuilder, shape: &[usize], name: &str) -> Result<Weight> {
     let weight = v.get_weight(shape, name).await?;
     ensure!(
-        !weight.is_quantized() && weight.dtype() == DType::F32,
+        weight.quantization().is_none() && weight.dtype() == DType::F32,
         "codec weights must be dense F32"
     );
     Ok(weight)
@@ -534,7 +534,7 @@ mod tests {
             let store = VarStore::new();
             store.insert_quantized_parameter(
                 "shared",
-                input.quantize_weight_training(clumsy_nn::QuantizedFormat::Q8_0).await?,
+                clumsy_tensor::quantized::quantize_weight_training(&input, clumsy_nn::QuantizedFormat::Q8_0).await?,
             )?;
             store.alias(name, "shared")?;
             let bytes = store.to_safetensors().await?;

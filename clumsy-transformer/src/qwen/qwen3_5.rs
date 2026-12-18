@@ -1747,11 +1747,9 @@ impl Norm {
         #[cfg(feature = "ggml")]
         if cached_decode && !self.add_unit {
             let weight = self.weight.acquire().await?;
-            let packed = input.try_rms_norm_projection(&weight, self.epsilon).await?;
+            let normalized = ProjectionInput::rms_norm(input, &weight, self.epsilon).await;
             weight.finish().await?;
-            if let Some(packed) = packed {
-                return Ok(packed);
-            }
+            return normalized;
         }
         #[cfg(not(feature = "ggml"))]
         let _ = cached_decode;

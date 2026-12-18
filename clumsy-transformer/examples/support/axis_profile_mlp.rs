@@ -46,7 +46,7 @@ impl AxisMlp {
             let mut block = vec![1u8; format.block_bytes()];
             block[..2].copy_from_slice(&F16::from_f32(scale).to_bits().to_le_bytes());
             let bytes = block.repeat(n * k / format.block_values());
-            let weight = Tensor::from_encoded_format(format, &bytes, device)
+            let weight = clumsy_tensor::quantized::from_encoded_format(format, &bytes, device)
                 .await?
                 .reshape(&[n, k])?
                 .with_dequant_dtype(DType::F32)?;

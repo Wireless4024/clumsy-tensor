@@ -595,11 +595,11 @@ for contiguous and strided inputs, reporting output errors and ULP distributions
 
 ## FP8 model execution
 
-Native checkpoint construction selects `Tensor::matmul_fp8` automatically for
+Native checkpoint construction selects `operation::linalg::scaled_mm` automatically for
 Linear weights stored as tensorwide-scaled E4M3FN or E5M2 on supported execution
 owners, using AbsMax activation scaling. CUDA devices below SM89 retain
 weight-only matmul by default; an explicit
-[`Tensor::matmul_fp8`](../tensors/scaled-fp8.md#fp8-weight-computation) runs
+[`operation::linalg::scaled_mm`](../tensors/scaled-fp8.md#fp8-weight-computation) runs
 there on software atoms. Each FP8 activation receives the weight's FP8
 format at that matrix boundary; the result keeps the activation dtype. Other
 Linear weights retain their existing arithmetic, including the converter's dense
@@ -661,7 +661,7 @@ published; a failed preparation must not be treated as a successful token step.
 
 This native inference graph is separate from forward-recipe capture. The
 recipe still rejects quantization, quantized matmul and
-`matmul_fp8`; it does not record this model as a reusable logical training recipe.
+`linalg::scaled_mm`; it does not record this model as a reusable logical training recipe.
 Native replay does not capture backward or optimizer updates. See
 [graph ownership](../design/graphs.md) and the
 [FP8 backward contract](../tensors/scaled-fp8.md#logical-gradients).
@@ -674,7 +674,7 @@ state. For tensorwide scaling,
 `with_fp8_training(format, activation_scale, weight_scale)` selects a different
 construction policy. Canonical Linear weights remain dense BF16/F32 optimizer
 parameters. Every forward uses the existing encoder to prepare a temporary FP8
-weight from the current parameter, then `matmul_fp8` prepares the activation.
+weight from the current parameter, then `linalg::scaled_mm` prepares the activation.
 Both formats, `QuantizedFormat::ScaledF8E4M3FN` and `ScaledF8E5M2`, are supported;
 the two scale policies independently select AbsMax fitting or an explicit positive
 finite decode multiplier. This policy applies to every constructed Linear and
@@ -736,7 +736,7 @@ the runtime FP8 policy after loading. Selecting `with_fp8_training` replaces a
 previous `with_fp8_compute` policy, or vice versa. The selected policy also applies
 during evaluation.
 
-First-order `matmul_fp8` backward retains the original inputs as gradient parents
+First-order `linalg::scaled_mm` backward retains the original inputs as gradient parents
 and saves the rounded FP8 activation used by forward. It computes dense logical
 gradients at those saved operands in F32, then converts contributions to each
 input's BF16/F32 cotangent dtype. The weight encoder's existing identity

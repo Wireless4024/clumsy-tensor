@@ -177,7 +177,7 @@ async fn paired_fp8_target_preserves_weight_and_scale_when_adopting_a_dense_head
         weight.quantization(),
         Some(clumsy_tensor::QuantizedFormat::ScaledF8E4M3FN)
     );
-    let bytes = weight.encoded_bytes().await?;
+    let bytes = clumsy_tensor::quantized::encoded_bytes(&weight).await?;
     assert_eq!(&bytes[..4], &scale);
     assert_eq!(&bytes[16..], &[0x38; 6]);
     weight.finish().await?;
@@ -242,7 +242,7 @@ async fn hf_tensorwide_pairing_policy_and_external_roundtrip() -> Result<()> {
             lease.quantization(),
             Some(clumsy_tensor::QuantizedFormat::ScaledF8E4M3FN)
         );
-        let bytes = lease.encoded_bytes().await?;
+        let bytes = clumsy_tensor::quantized::encoded_bytes(&lease).await?;
         assert_eq!(&bytes[..4], &0.5f32.to_le_bytes());
         assert_eq!(&bytes[4..16], &[0; 12]);
         assert_eq!(&bytes[16..], &[0x38; 390]);
@@ -436,7 +436,7 @@ async fn hf_block_pairing_native_and_external_roundtrip() -> Result<()> {
         value.quantization(),
         Some(clumsy_tensor::QuantizedFormat::BlockScaledF8E4M3FN(layout))
     );
-    let (codes, scales) = value.fp8_block_parts().await?;
+    let (codes, scales) = clumsy_tensor::quantized::fp8_block_parts(&value).await?;
     assert_eq!(codes, vec![0x38; 128 * 128]);
     assert_eq!(scales, [0.5]);
     let single = fixture.0.join("native.safetensors");
@@ -444,7 +444,10 @@ async fn hf_block_pairing_native_and_external_roundtrip() -> Result<()> {
         .export_file_with_metadata(&single, 17, &Default::default())
         .await?;
     let bundled = VarStore::load(&single, Device::Cpu, LoadMode::Inference).await?;
-    assert_eq!(bundled.get("proj.weight")?.fp8_block_parts().await?, (codes, scales));
+    assert_eq!(
+        clumsy_tensor::quantized::fp8_block_parts(&bundled.get("proj.weight")?).await?,
+        (codes, scales)
+    );
     let reloaded = Placement::from_archive(
         SourceArchive::open(&native).await?,
         vec![PlacementOwner::new("cpu", Device::Cpu, 1 << 16)],
@@ -713,7 +716,12 @@ async fn cold_native_export_rejects_invalid_scales_without_publication() -> Resu
         );
     }
     let loaded = VarStore::load(&output, Device::Cpu, LoadMode::Inference).await?;
-    assert_eq!(loaded.get("proj.weight")?.fp8_block_parts().await?.1, [0.5, 2.]);
+    assert_eq!(
+        clumsy_tensor::quantized::fp8_block_parts(&loaded.get("proj.weight")?)
+            .await?
+            .1,
+        [0.5, 2.]
+    );
     Ok(())
 }
 
@@ -721,9 +729,9 @@ async fn cold_native_export_rejects_invalid_scales_without_publication() -> Resu
 async fn native_hf_export_rejects_unrepresentable_aliases() -> Result<()> {
     let fixture = Fixture::new("native-alias")?;
     let store = VarStore::new();
-    let weight = Tensor::from_slice(&vec![1f32; 128 * 128], &[128, 128])?
-        .quantize_fp8_blockwise()
-        .await?;
+    let weight =
+        clumsy_tensor::quantized::quantize_fp8_blockwise(&Tensor::from_slice(&vec![1f32; 128 * 128], &[128, 128])?)
+            .await?;
     store.insert_quantized_parameter("shared.weight", weight)?;
     let path = fixture.0.join("native.safetensors");
     store.save(&path).await?;
@@ -797,8 +805,8 @@ async fn native_encoder_exports_hf_without_requantization() -> Result<()> {
             .collect::<Vec<_>>(),
         &[128, 256],
     )?;
-    let encoded = source.quantize_fp8_blockwise().await?;
-    let (codes, scales) = encoded.fp8_block_parts().await?;
+    let encoded = clumsy_tensor::quantized::quantize_fp8_blockwise(&source).await?;
+    let (codes, scales) = clumsy_tensor::quantized::fp8_block_parts(&encoded).await?;
     let store = VarStore::new();
     store.insert_quantized_parameter("proj.weight", encoded)?;
     store.insert_constant(
@@ -1102,12 +1110,12 @@ async fn hf_ue8m0_preserves_codes_and_external_bytes_with_native_f32_scales() ->
     let native = fixture.0.join("native");
     placement.export(&native, options, None).await?;
     let loaded = VarStore::load(&native, Device::Cpu, LoadMode::Inference).await?;
-    let (native_codes, native_scales) = loaded.get("proj.weight")?.fp8_block_parts().await?;
+    let (native_codes, native_scales) = clumsy_tensor::quantized::fp8_block_parts(&loaded.get("proj.weight")?).await?;
     assert_eq!(native_codes, codes);
     assert_eq!(native_scales, expected);
     placement.materialize_resident().await?;
     let value = weight.acquire().await?;
-    let (resident_codes, resident_scales) = value.fp8_block_parts().await?;
+    let (resident_codes, resident_scales) = clumsy_tensor::quantized::fp8_block_parts(&value).await?;
     assert_eq!(resident_codes, codes, "including NaN and signed-zero weight codes");
     assert_eq!(resident_scales, expected, "UE8M0 zero code is 2^-127, not zero");
     value.finish().await?;
@@ -1132,7 +1140,10 @@ async fn hf_ue8m0_preserves_codes_and_external_bytes_with_native_f32_scales() ->
     let (reloaded, weight) = ue8m0_placement(&external, &shape).await?;
     reloaded.materialize_resident().await?;
     let value = weight.acquire().await?;
-    assert_eq!(value.fp8_block_parts().await?, (codes, expected.to_vec()));
+    assert_eq!(
+        clumsy_tensor::quantized::fp8_block_parts(&value).await?,
+        (codes, expected.to_vec())
+    );
     value.finish().await?;
     println!(
         "HF_UE8M0_ROUNDTRIP_PASS: exact codes and HF bytes, F32 native grids, endpoint scales, sharded reload, five-byte export buffer"

@@ -314,7 +314,7 @@ async fn invalid_later_payload_does_not_publish_earlier_training_parameters() ->
     original.insert_parameter("first", TensorMut::from_slice(&[2f32], &[1])?)?;
     original.insert_quantized_parameter(
         "last",
-        Tensor::from_blocks(&[clumsy_compute::encoding::Q8_0::default()], &Device::Cpu).await?,
+        clumsy_tensor::quantized::from_blocks(&[clumsy_compute::encoding::Q8_0::default()], &Device::Cpu).await?,
     )?;
     let path = f.root.join("bad-encoded.safetensors");
     let mut bytes = original.to_safetensors().await?;
@@ -377,8 +377,8 @@ async fn frozen_fp8(owner: Device, label: &str) -> Result<()> {
         assert_eq!(host(&y).await?, [4576., 4576.]);
         assert_eq!(host(y.backward().await?.get(&x)?.unwrap()).await?, vec![286.; 32]);
         assert_eq!(
-            layer.weight().acquire().await?.encoded_bytes().await?,
-            store.get("q.weight")?.encoded_bytes().await?
+            clumsy_tensor::quantized::encoded_bytes(&*layer.weight().acquire().await?).await?,
+            clumsy_tensor::quantized::encoded_bytes(&store.get("q.weight")?).await?
         );
         assert_eq!(p.stats()?.active_leases, 0);
         assert_eq!(p.stats()?.source.payload_bytes, 104);

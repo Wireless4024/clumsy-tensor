@@ -137,9 +137,7 @@ async fn packed_projector_cannot_supply_an_acoustic_weight() -> Result<()> {
     let weight = source.load_tensor(PROJECTOR, &Device::Cpu).await?;
     tied.insert_quantized_parameter(
         PROJECTOR,
-        weight
-            .quantize_weight_training(clumsy_tensor::QuantizedFormat::Q8_0)
-            .await?,
+        clumsy_tensor::quantized::quantize_weight_training(&weight, clumsy_tensor::QuantizedFormat::Q8_0).await?,
     )?;
     tied.alias(QUERY, PROJECTOR)?;
     let bytes = tied.to_safetensors().await?;

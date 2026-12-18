@@ -768,24 +768,33 @@ async fn pretrained_mixed_weights_select_compute_and_reset() -> Result<()> {
             if name.as_ref() == "model.layers.0.mlp.gate_proj.weight" {
                 store.insert_quantized_parameter(
                     &name,
-                    value
-                        .quantize_with::<clumsy_compute::encoding::ScaledF8E4M3FN>(clumsy_nn::Fp8Scale::AbsMax)
-                        .await?,
+                    clumsy_tensor::quantized::quantize_with::<clumsy_compute::encoding::ScaledF8E4M3FN>(
+                        &value,
+                        clumsy_nn::Fp8Scale::AbsMax,
+                    )
+                    .await?,
                 )?;
             } else if name.as_ref() == "model.layers.0.mlp.up_proj.weight" {
                 store.insert_quantized_parameter(
                     &name,
-                    value
-                        .quantize_with::<clumsy_compute::encoding::ScaledF8E5M2>(clumsy_nn::Fp8Scale::AbsMax)
-                        .await?,
+                    clumsy_tensor::quantized::quantize_with::<clumsy_compute::encoding::ScaledF8E5M2>(
+                        &value,
+                        clumsy_nn::Fp8Scale::AbsMax,
+                    )
+                    .await?,
                 )?;
             } else {
                 store.insert_parameter(&name, clumsy_nn::TensorMut::copy(&value).await?)?;
             }
         }
-        assert!(store.get("model.layers.0.mlp.gate_proj.weight")?.is_quantized());
-        assert!(store.get("model.layers.0.mlp.up_proj.weight")?.is_quantized());
-        assert!(!store.get("model.embed_tokens.weight")?.is_quantized());
+        assert!(
+            store
+                .get("model.layers.0.mlp.gate_proj.weight")?
+                .quantization()
+                .is_some()
+        );
+        assert!(store.get("model.layers.0.mlp.up_proj.weight")?.quantization().is_some());
+        assert!(!store.get("model.embed_tokens.weight")?.quantization().is_some());
         let bytes = store.to_safetensors().await?;
         let options = ModelLoadOptions {
             lanes: Some(lanes()),

@@ -699,10 +699,11 @@ async fn pipeline_rejects_packed_vae_at_construction() -> Result<()> {
     std::fs::create_dir_all(&dir.0)?;
     let path = dir.0.join("vae.safetensors");
     let store = clumsy_nn::VarStore::new();
-    let kernel = Tensor::zeros::<BF16>(&[64, 64, 1, 1], &Device::Cpu)
-        .await?
-        .quantize_direct(clumsy_nn::QuantizedFormat::Q8_0)
-        .await?;
+    let kernel = clumsy_tensor::quantized::quantize_direct(
+        &Tensor::zeros::<BF16>(&[64, 64, 1, 1], &Device::Cpu).await?,
+        clumsy_nn::QuantizedFormat::Q8_0,
+    )
+    .await?;
     store.insert_quantized_parameter("backing", kernel)?;
     store.alias("post_quant_conv.weight", "backing")?;
     store.save(&path).await?;

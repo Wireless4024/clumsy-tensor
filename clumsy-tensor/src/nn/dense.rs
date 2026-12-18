@@ -23,7 +23,7 @@ use clumsy_kernels::nn::{
 
 pub(super) async fn matmul(lhs: &Tensor, rhs: &Tensor, operation: Gemm) -> Result<Tensor> {
     ensure!(
-        !lhs.is_quantized() && !rhs.is_quantized(),
+        lhs.quantization().is_none() && rhs.quantization().is_none(),
         "configurable GEMM requires dense inputs"
     );
     ensure!(lhs.dtype() == rhs.dtype(), "GEMM inputs must share a dtype");

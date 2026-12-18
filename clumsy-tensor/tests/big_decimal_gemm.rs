@@ -38,11 +38,12 @@ macro_rules! width {
             async fn forward(device: &Device) -> Result<()> {
                 let lhs = make(&[1, 2, 3, 4, 5, 6].map(integer), &[2, 3], device).await?;
                 let rhs = make(&[7, 8, 9, 10, 11, 12].map(integer), &[3, 2], device).await?;
-                values(&lhs.matmul(&rhs).await?, &[58, 64, 139, 154].map(integer)).await?;
+                values(&lhs.matmul(&rhs, None).await?, &[58, 64, 139, 154].map(integer)).await?;
                 for reduced_precision in [false, true] {
                     for reduced_accumulator_precision in [false, true] {
                         values(
-                            &lhs.matmul_with(
+                            &clumsy_tensor::operation::linalg::gemm(
+                                &lhs,
                                 &rhs,
                                 Gemm {
                                     reduced_precision,
@@ -59,7 +60,7 @@ macro_rules! width {
                 let count = f.expected.len();
                 let lhs = make(&f.lhs, &[count, 1, f.k], device).await?;
                 let rhs = make(&f.rhs, &[count, f.k, 1], device).await?;
-                let output = lhs.matmul(&rhs).await?.to_device(&Device::Cpu).await?;
+                let output = lhs.matmul(&rhs, None).await?.to_device(&Device::Cpu).await?;
                 for ((actual, expected), label) in output.as_slice::<Decimal>()?.iter().zip(f.expected).zip(f.labels) {
                     assert_eq!(actual.coefficient(), expected.coefficient(), "{label}");
                     assert_eq!(actual.scale(), expected.scale(), "{label}");
@@ -70,11 +71,11 @@ macro_rules! width {
                     let negative = Decimal::from_parts(BigInteger::NEG_ONE, scale);
                     let lhs = make(&[extreme, extreme, Decimal::ONE], &[1, 3], device).await?;
                     let rhs = make(&[extreme, negative, Decimal::ONE], &[3, 1], device).await?;
-                    values(&lhs.matmul(&rhs).await?, &[Decimal::ONE]).await?;
+                    values(&lhs.matmul(&rhs, None).await?, &[Decimal::ONE]).await?;
                 }
                 let lhs = make(&[Decimal::from_parts(BigInteger::ONE, i32::MIN)], &[1, 1], device).await?;
                 let rhs = make(&[Decimal::TEN], &[1, 1], device).await?;
-                let output = lhs.matmul(&rhs).await?.to_device(&Device::Cpu).await?;
+                let output = lhs.matmul(&rhs, None).await?.to_device(&Device::Cpu).await?;
                 assert_eq!(output.as_slice::<Decimal>()?[0].coefficient(), BigInteger::TEN);
                 assert_eq!(output.as_slice::<Decimal>()?[0].scale(), i32::MIN);
                 Ok(())
@@ -127,7 +128,7 @@ macro_rules! width {
                     )
                 };
                 let (a, b) = (a.with_grad()?, b.with_grad()?);
-                let output = a.matmul(&b).await?;
+                let output = a.matmul(&b, None).await?;
                 assert_eq!(output.layout().dims().collect::<Vec<_>>(), [2, 3, 2, 2]);
                 let mut expected = Vec::new();
                 let mut seed = Vec::new();
@@ -226,7 +227,7 @@ macro_rules! width {
                     let a = make(&vec![Decimal::ONE; lhs.iter().product()], lhs, device).await?;
                     let b = make(&vec![Decimal::ONE; rhs.iter().product()], rhs, device).await?;
                     let (a, b) = (a.with_grad()?, b.with_grad()?);
-                    let output = a.matmul(&b).await?;
+                    let output = a.matmul(&b, None).await?;
                     assert_eq!(output.layout().dims().collect::<Vec<_>>(), shape);
                     values(&output, &vec![Decimal::ZERO; shape.iter().product()]).await?;
                     {
@@ -246,7 +247,7 @@ macro_rules! width {
                 let upper = Tensor::cat(&[&x, &one], 1).await?;
                 let lower = Tensor::cat(&[&zero, &y], 1).await?;
                 let matrix = Tensor::cat(&[&upper, &lower], 0).await?;
-                let result = matrix.matmul(&matrix).await?.matmul(&matrix).await?;
+                let result = matrix.matmul(&matrix, None).await?.matmul(&matrix, None).await?;
                 let weights = make(&[1, 2, 0, 3].map(integer), &[2, 2], &device).await?;
                 let loss = result.mul(&weights).await?.sum_all().await?;
                 Ok((result, loss))

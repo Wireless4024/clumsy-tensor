@@ -135,8 +135,8 @@ async fn values(value: &Tensor) -> Result<Vec<f32>> {
 async fn checked_encoding(source: &Tensor, format: Format, expected: &Encoded) -> Result<Tensor> {
     let value = no_grad(async {
         match format {
-            Format::E4 => source.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await,
-            Format::E5 => source.quantize_with::<ScaledF8E5M2>(Fp8Scale::AbsMax).await,
+            Format::E4 => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&source, Fp8Scale::AbsMax).await,
+            Format::E5 => clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(&source, Fp8Scale::AbsMax).await,
         }
     })
     .await?;
@@ -144,7 +144,7 @@ async fn checked_encoding(source: &Tensor, format: Format, expected: &Encoded) -
     assert_eq!(value.start_offset(), 0);
     assert_eq!(value.storage().num_bytes(), 16 + SIDE * SIDE);
     // A fixed 16-byte header leaves the zero-origin payload equally aligned.
-    assert_eq!(value.encoded_bytes().await?, expected.bytes);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&value).await?, expected.bytes);
     Ok(value)
 }
 async fn forward(device: &Device, layer: &Linear, input: &Tensor, reused: bool) -> Result<Tensor> {
@@ -327,7 +327,7 @@ async fn run(device: &Device, format: Format) -> Result<()> {
         Fp8Scale::AbsMax,
     )?;
     let layer = linear_b(SIDE, SIDE, false, variables.pp("proj")).await?;
-    assert!(!layer.weight().is_quantized() && layer.bias().is_none());
+    assert!(layer.weight().quantization().is_none() && layer.bias().is_none());
     assert!(layer.weight().as_tensor()?.shares_storage(&canonical));
     let state = VarStore::new();
     let mut adam = AdamW::new_with_options(
@@ -413,7 +413,7 @@ async fn run(device: &Device, format: Format) -> Result<()> {
         assert_eq!(store.parameters().len(), 1);
         assert_eq!(store.get("proj.weight")?.id(), canonical.id());
         assert!(store.get("proj.weight")?.shares_storage(&canonical));
-        assert!(!canonical.is_quantized());
+        assert!(canonical.quantization().is_none());
     }
     for (output, original, _, _) in &retained {
         assert_eq!(

@@ -59,7 +59,7 @@ fn shared_activation_gradient_keeps_recorded_batch_grouping() -> Result<()> {
             .await?
             .reshape(&[n, k])?
             .with_grad_dtype(DType::F32)?;
-        let output = x.matmul(&w.t()?).await?;
+        let output = x.matmul(&w.t()?, None).await?;
         let mut seed = vec![0f32; 3 * m * n];
         seed[0] = 16_777_216.;
         seed[m * n] = 1.;
@@ -67,7 +67,7 @@ fn shared_activation_gradient_keeps_recorded_batch_grouping() -> Result<()> {
         let seed = Tensor::from_slice_on(&seed, &[3, 1, m, n], &device).await?;
 
         // The numerical first-order route also covers a rank-two shared W.
-        let expected = seed.matmul(&w.detach()).await?.to_device(&Device::Cpu).await?;
+        let expected = seed.matmul(&w.detach(), None).await?.to_device(&Device::Cpu).await?;
         let first = output.backward_with(&seed).await?;
         let dx = first
             .get(&x)?
@@ -156,7 +156,7 @@ async fn check(
     }
     let out_batches = [xb[0].max(wb[0]), xb[1].max(wb[1])];
     let seed = operand(device, out_batches, m, n, gap, seed_value).await?;
-    let output = x.matmul(&w.t()?).await?;
+    let output = x.matmul(&w.t()?, None).await?;
     let gradients = output.backward_with(&seed).await?;
     for (leaf, input, input_batches, rows, cols) in [(0, &x, xb, m, k), (1, &w, wb, n, k)] {
         let gradient = gradients.get(input)?;
@@ -261,7 +261,7 @@ async fn weight_gradient_graph(device: &Device, [m, k, n]: [usize; 3]) -> Result
         .reshape(&[n, k])?
         .with_grad_dtype(DType::F32)?;
     let seed = operand(device, [1, 1], m, n, 0, seed_value).await?.reshape(&[m, n])?;
-    let output = x.matmul(&w.t()?).await?;
+    let output = x.matmul(&w.t()?, None).await?;
     let first = output.backward_graph_with(&seed).await?;
     let dw = first.get(&w)?.expect("recorded weight gradient");
     assert!(dw.requires_grad());
@@ -386,9 +386,9 @@ async fn check_narrow(
             .await?
             .to_dtype(storage)
             .await?;
-        x.matmul_bias(&w.t()?, &bias).await?
+        x.matmul(&w.t()?, Some(&bias)).await?
     } else {
-        x.matmul(&w.t()?).await?
+        x.matmul(&w.t()?, None).await?
     };
     assert_eq!(output.gradient_spec().expect("tracked output").dtype(), seed_dtype);
     let gradients = output.backward_with(&seed).await?;
@@ -602,8 +602,8 @@ fn narrow_normal_weights_preserve_full_f32_cotangents() -> Result<()> {
                     .with_grad_dtype(DType::F32)?;
                 let w = narrow_operand(&device, [2, 1], [k, n], [0, 1], storage, normal_weight).await?;
                 let seed = narrow_operand(&device, [2, 1], [m, n], [0, 1], DType::F32, seed_value).await?;
-                let expected = seed.matmul(&w.to_dtype(DType::F32).await?.t()?).await?;
-                let output = x.matmul(&w).await?;
+                let expected = seed.matmul(&w.to_dtype(DType::F32).await?.t()?, None).await?;
+                let output = x.matmul(&w, None).await?;
                 let gradients = output.backward_with(&seed).await?;
                 let actual = gradients.get(&x)?.expect("requested activation gradient");
                 assert_eq!(actual.dtype(), DType::F32);

@@ -31,7 +31,13 @@ where
         assert!(stored.shares_storage(&rhs));
         assert_eq!(stored.dtype(), DType::F32);
         assert_eq!(rhs.dtype(), dtype);
-        let result = x.matmul(&rhs).await.unwrap().to_device(&Device::Cpu).await.unwrap();
+        let result = x
+            .matmul(&rhs, None)
+            .await
+            .unwrap()
+            .to_device(&Device::Cpu)
+            .await
+            .unwrap();
         assert_eq!(result.dtype(), X::DTYPE);
         assert!(result.layout().dims().eq([2, m, n]));
         let got = result.as_slice::<X>().unwrap();
@@ -66,22 +72,27 @@ async fn run(device: &Device) {
     run_type::<F16>(device).await;
     run_type::<BF16>(device).await;
     // The high/reduced distinction changes reconstruction, not encoded payload.
-    let q = Tensor::from_slice_on(&[F8E4M3FN::ONE; 32], &[1, 32], device)
-        .await
-        .unwrap()
-        .with_fp8_scale(142.875)
-        .await
-        .unwrap();
+    let q = clumsy_tensor::quantized::with_fp8_scale(
+        &Tensor::from_slice_on(&[F8E4M3FN::ONE; 32], &[1, 32], device)
+            .await
+            .unwrap(),
+        142.875,
+    )
+    .await
+    .unwrap();
     let x = Tensor::from_slice_on(&[1f32; 32], &[1, 32], device).await.unwrap();
     let high = x
-        .matmul(&q.permute(&[1, 0]).unwrap())
+        .matmul(&q.permute(&[1, 0]).unwrap(), None)
         .await
         .unwrap()
         .to_device(&Device::Cpu)
         .await
         .unwrap();
     let reduced = x
-        .matmul(&q.with_dequant_dtype(DType::BF16).unwrap().permute(&[1, 0]).unwrap())
+        .matmul(
+            &q.with_dequant_dtype(DType::BF16).unwrap().permute(&[1, 0]).unwrap(),
+            None,
+        )
         .await
         .unwrap()
         .to_device(&Device::Cpu)

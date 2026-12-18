@@ -14,7 +14,7 @@ async fn queued_update(operation: &str) -> Result<()> {
     let output = match operation {
         "add" => view.add(&rhs).await?,
         "unary" => view.apply(clumsy_compute::ops::UAdd(2f32)).await?,
-        "matmul" => view.matmul(&rhs).await?,
+        "matmul" => view.matmul(&rhs, None).await?,
         _ => unreachable!(),
     };
     update.await??;
@@ -45,7 +45,7 @@ fn narrow_matmul_yields_before_taking_storage_guards() -> Result<()> {
         let view = source.to_tensor();
         let rhs = Tensor::from_slice(&[BF16::from_f32(2.); 4], &[2, 2])?;
         let update = clumsy_runtime::spawn(async move { source.fill(BF16::from_f32(3.)).await });
-        let output = view.matmul(&rhs).await?;
+        let output = view.matmul(&rhs, None).await?;
         update.await??;
         assert_eq!(output.as_slice::<BF16>()?, &[BF16::from_f32(12.); 4]);
         Ok(())
@@ -63,14 +63,16 @@ fn zero_contraction_fp8_yields_before_filling_output() -> Result<()> {
 
     clumsy_runtime::run(async {
         let lhs = Tensor::from_slice::<f32>(&[], &[2, 0])?;
-        let rhs = Tensor::from_slice(&[1f32; 3], &[1, 3])?
-            .quantize_with::<ScaledF8E4M3FN>(Fp8Scale::Value(1.))
-            .await?
-            .narrow(0, 0, 0)?;
+        let rhs = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(
+            &Tensor::from_slice(&[1f32; 3], &[1, 3])?,
+            Fp8Scale::Value(1.),
+        )
+        .await?
+        .narrow(0, 0, 0)?;
         let ready = Rc::new(Cell::new(false));
         let changed = ready.clone();
         let peer = clumsy_runtime::spawn(async move { changed.set(true) });
-        let output = lhs.matmul_fp8(&rhs, Fp8Scale::AbsMax).await?;
+        let output = clumsy_tensor::operation::linalg::scaled_mm(&lhs, &rhs, Fp8Scale::AbsMax).await?;
         assert!(
             ready.get(),
             "zero-contraction GEMM must cooperate before its output fill"

@@ -372,7 +372,7 @@ impl DeviceRef<'_> {
     }
     /// Whether a caller that can also run weight-only matmul should take
     /// scaled-FP8 operand GEMM on this execution owner; `clumsy_nn::Linear`
-    /// asks for its tensorwide default. `Tensor::matmul_fp8` does not ask, so
+    /// asks for its tensorwide default. `crate::operation::linalg::scaled_mm` does not ask, so
     /// explicit calls and the DynamicRows and DynamicGroups policies run on a
     /// CUDA processor below SM89 too, on software atoms. Tensor dtypes, shapes
     /// and loaded kernel resources are checked separately.

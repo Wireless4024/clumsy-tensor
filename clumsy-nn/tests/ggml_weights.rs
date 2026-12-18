@@ -29,12 +29,12 @@ async fn pointwise_conv1d_q8_0_uses_whole_channel_rows() -> Result<()> {
         .collect::<Vec<_>>();
     let master = Tensor::from_slice_on(&data, &shape, &device).await?.with_grad()?;
     let format = QuantizedFormat::Q8_0;
-    let packed = master.quantize_weight_training(format).await?;
-    let matrix = master.detach().reshape(&[2, 96])?.quantize::<Q8_0>().await?;
+    let packed = clumsy_tensor::quantized::quantize_weight_training(&master, format).await?;
+    let matrix = clumsy_tensor::quantized::quantize::<Q8_0>(&master.detach().reshape(&[2, 96])?).await?;
     assert_eq!(packed.shape().as_slice(), &shape);
-    let bytes = packed.encoded_bytes().await?;
-    assert_eq!(bytes, matrix.encoded_bytes().await?);
-    let imported = Tensor::from_encoded::<Q8_0>(&bytes, &device)
+    let bytes = clumsy_tensor::quantized::encoded_bytes(&packed).await?;
+    assert_eq!(bytes, clumsy_tensor::quantized::encoded_bytes(&matrix).await?);
+    let imported = clumsy_tensor::quantized::from_encoded::<Q8_0>(&bytes, &device)
         .await?
         .with_dequant_dtype(DType::BF16)?
         .reshape(&shape)?;
@@ -42,8 +42,8 @@ async fn pointwise_conv1d_q8_0_uses_whole_channel_rows() -> Result<()> {
         clumsy_nn::Weight::from(imported.clone()).bind_pointwise_weight("fc")?,
         Some(format)
     );
-    let trained = master.pointwise_weight(format).await?;
-    let frozen = imported.pointwise_weight(format).await?;
+    let trained = clumsy_tensor::quantized::pointwise_weight(&master, format).await?;
+    let frozen = clumsy_tensor::quantized::pointwise_weight(&imported, format).await?;
     assert_eq!(trained.to_le_bytes().await?, frozen.to_le_bytes().await?);
     assert_ne!(trained.to_le_bytes().await?, master.to_le_bytes().await?);
 
@@ -69,12 +69,20 @@ async fn pointwise_conv1d_q8_0_uses_whole_channel_rows() -> Result<()> {
         expected
     );
 
-    assert!(master.reshape(&[2, 3, 32])?.pointwise_weight(format).await.is_err());
+    assert!(
+        clumsy_tensor::quantized::pointwise_weight(&master.reshape(&[2, 3, 32])?, format)
+            .await
+            .is_err()
+    );
     assert!(
         format.bytes_for_shape(&[4, 48, 1]).is_err(),
         "blocks cannot straddle output channels"
     );
-    assert!(imported.reshape(&[4, 48, 1])?.pointwise_weight(format).await.is_err());
+    assert!(
+        clumsy_tensor::quantized::pointwise_weight(&imported.reshape(&[4, 48, 1])?, format)
+            .await
+            .is_err()
+    );
 
     let flat = imported.reshape(&[192])?;
     let shape = [2, 32, 1];
@@ -84,7 +92,10 @@ async fn pointwise_conv1d_q8_0_uses_whole_channel_rows() -> Result<()> {
         Some(format)
     );
     assert_eq!(
-        aligned.pointwise_weight(format).await?.to_le_bytes().await?,
+        clumsy_tensor::quantized::pointwise_weight(&aligned, format)
+            .await?
+            .to_le_bytes()
+            .await?,
         frozen.reshape(&[192])?.narrow(0, 32, 64)?.to_le_bytes().await?
     );
     let unaligned = flat.narrow(0, 1, 64)?.reshape(&shape)?;
@@ -95,7 +106,7 @@ async fn pointwise_conv1d_q8_0_uses_whole_channel_rows() -> Result<()> {
                 .bind_pointwise_weight("fc")
                 .is_err()
         );
-        assert!(view.pointwise_weight(format).await.is_err());
+        assert!(clumsy_tensor::quantized::pointwise_weight(&view, format).await.is_err());
     }
     Ok(())
 }
@@ -109,22 +120,29 @@ async fn pointwise_weight_uses_the_stored_codec_not_its_encoder() -> Result<()> 
         .collect::<Vec<_>>();
     let dense = Tensor::from_slice_on(&data, &shape, &device).await?;
     let format = QuantizedFormat::Q4_K;
-    let trained = dense.pointwise_weight(format).await?;
-    let packed = dense.reshape(&[2, 256])?.quantize::<Q4_K>().await?.reshape(&shape)?;
+    let trained = clumsy_tensor::quantized::pointwise_weight(&dense, format).await?;
+    let packed = clumsy_tensor::quantized::quantize::<Q4_K>(&dense.reshape(&[2, 256])?)
+        .await?
+        .reshape(&shape)?;
     assert_eq!(
         clumsy_nn::Weight::from(packed.clone()).bind_pointwise_weight("fc")?,
         Some(format)
     );
     assert_eq!(
         trained.to_le_bytes().await?,
-        packed.pointwise_weight(format).await?.to_le_bytes().await?
+        clumsy_tensor::quantized::pointwise_weight(&packed, format)
+            .await?
+            .to_le_bytes()
+            .await?
     );
-    let err = dense.reshape(&[4, 128, 1])?.pointwise_weight(format).await.unwrap_err();
+    let err = clumsy_tensor::quantized::pointwise_weight(&dense.reshape(&[4, 128, 1])?, format)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("256 weights per row; got 128"), "{err:#}");
 
     let read_only = QuantizedFormat::Q2_K;
     let bytes = vec![0; read_only.bytes_for_shape(&shape)?];
-    let frozen = Tensor::from_encoded_format(read_only, &bytes, &device)
+    let frozen = clumsy_tensor::quantized::from_encoded_format(read_only, &bytes, &device)
         .await?
         .with_dequant_dtype(DType::BF16)?
         .reshape(&shape)?;
@@ -133,10 +151,17 @@ async fn pointwise_weight_uses_the_stored_codec_not_its_encoder() -> Result<()> 
         Some(read_only)
     );
     assert_eq!(
-        frozen.pointwise_weight(read_only).await?.to_le_bytes().await?,
+        clumsy_tensor::quantized::pointwise_weight(&frozen, read_only)
+            .await?
+            .to_le_bytes()
+            .await?,
         vec![0; data.len() * 2]
     );
-    assert!(dense.pointwise_weight(read_only).await.is_err());
+    assert!(
+        clumsy_tensor::quantized::pointwise_weight(&dense, read_only)
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -156,7 +181,7 @@ async fn fp8_grid_weight_admission_and_pointwise_row_views() -> Result<()> {
         for i in 0..layout.scale_count()? {
             bytes.extend((1. + i as f32).to_le_bytes());
         }
-        let matrix = Tensor::from_encoded_format(format, &bytes, &device)
+        let matrix = clumsy_tensor::quantized::from_encoded_format(format, &bytes, &device)
             .await?
             .with_dequant_dtype(DType::BF16)?
             .reshape(&[4, 64])?;
@@ -186,22 +211,23 @@ async fn fp8_grid_weight_admission_and_pointwise_row_views() -> Result<()> {
             Some(format)
         );
         assert_eq!(
-            rows.pointwise_weight(format).await?.to_le_bytes().await?,
-            matrix
-                .dequantize::<BF16>()
+            clumsy_tensor::quantized::pointwise_weight(&rows, format)
+                .await?
+                .to_le_bytes()
+                .await?,
+            clumsy_tensor::quantized::dequantize::<BF16>(&matrix)
                 .await?
                 .narrow(0, 2, 2)?
                 .to_le_bytes()
                 .await?
         );
         assert!(
-            matrix
-                .reshape(&[256])?
-                .narrow(0, 1, 128)?
-                .reshape(&[2, 64, 1])?
-                .pointwise_weight(format)
-                .await
-                .is_err()
+            clumsy_tensor::quantized::pointwise_weight(
+                &matrix.reshape(&[256])?.narrow(0, 1, 128)?.reshape(&[2, 64, 1])?,
+                format
+            )
+            .await
+            .is_err()
         );
         assert!(
             format.bytes_for_shape(&[2, 64, 1]).is_err(),
@@ -231,14 +257,15 @@ async fn mixed_gguf_projection_blocks_reencode_in_their_source_format() -> Resul
             bytes.resize(offset + n, 0);
             archive.read_range(&range, &mut bytes[offset..]).await?;
         }
-        let decoded = Tensor::from_encoded_format(format, &bytes, &Device::Cpu)
-            .await?
-            .reshape(&[3, format.block_values()])?
-            .dequantize::<f32>()
-            .await?;
-        let packed = decoded.quantize_weight_training(format).await?;
+        let decoded = clumsy_tensor::quantized::dequantize::<f32>(
+            &clumsy_tensor::quantized::from_encoded_format(format, &bytes, &Device::Cpu)
+                .await?
+                .reshape(&[3, format.block_values()])?,
+        )
+        .await?;
+        let packed = clumsy_tensor::quantized::quantize_weight_training(&decoded, format).await?;
         assert_eq!(packed.quantization(), Some(format));
-        let actual = packed.dequantize::<f32>().await?;
+        let actual = clumsy_tensor::quantized::dequantize::<f32>(&packed).await?;
         let (mut error, mut norm) = (0., 0.);
         for (&a, &b) in actual.as_slice::<f32>()?.iter().zip(decoded.as_slice::<f32>()?.iter()) {
             error += (f64::from(a) - f64::from(b)).powi(2);
@@ -290,15 +317,13 @@ async fn mixed_gguf_layer_qat_updates_and_reloads() -> Result<()> {
         let fmt = packed.quantization().expect("packed source");
         assert_eq!(fmt, expected);
         let (n, k) = (packed.layout().dim(0), packed.layout().dim(1));
-        let dense = packed.dequantize::<BF16>().await?;
+        let dense = clumsy_tensor::quantized::dequantize::<BF16>(&packed).await?;
         let master = store.insert_parameter(&name, TensorMut::copy(&dense).await?.with_grad_dtype(DType::F32)?)?;
         let training = linear_b(k, n, false, vb.pp(scope).with_weight_qat(fmt)?).await?;
-        let before = master
-            .detach()
-            .quantize_weight_training(fmt)
-            .await?
-            .encoded_bytes()
-            .await?;
+        let before = clumsy_tensor::quantized::encoded_bytes(
+            &clumsy_tensor::quantized::quantize_weight_training(&master.detach(), fmt).await?,
+        )
+        .await?;
         layers.push((scope, fmt, training, master, before));
     }
     drop(archive);
@@ -356,9 +381,8 @@ async fn mixed_gguf_layer_qat_updates_and_reloads() -> Result<()> {
     let saved = VarStore::new();
     let mut expected = Vec::new();
     for (i, (scope, fmt, layer, master, before)) in layers.iter().enumerate() {
-        let packed = master.detach().quantize_weight_training(*fmt).await?;
-        let changed = packed
-            .encoded_bytes()
+        let packed = clumsy_tensor::quantized::quantize_weight_training(&master.detach(), *fmt).await?;
+        let changed = clumsy_tensor::quantized::encoded_bytes(&packed)
             .await?
             .iter()
             .zip(before)
@@ -378,8 +402,8 @@ async fn mixed_gguf_layer_qat_updates_and_reloads() -> Result<()> {
         let name = format!("{scope}.weight");
         assert_eq!(loaded.get(&name)?.quantization(), Some(*fmt));
         assert_eq!(
-            loaded.get(&name)?.encoded_bytes().await?,
-            saved.get(&name)?.encoded_bytes().await?
+            clumsy_tensor::quantized::encoded_bytes(&loaded.get(&name)?).await?,
+            clumsy_tensor::quantized::encoded_bytes(&saved.get(&name)?).await?
         );
         let layer = linear_b(width, master.layout().dim(0), false, vb.pp(scope)).await?;
         assert_eq!(layer.forward_single(&input).await?.to_le_bytes().await?, output);
@@ -405,7 +429,7 @@ async fn weight_qat_updates_the_dense_master() -> Result<()> {
         let source = GgufArchive::open(path).await?;
         let weight = source.load_tensor("blk.0.ffn_up.weight", &device).await?;
         assert_eq!(weight.quantization(), Some(QuantizedFormat::Q8_0));
-        weight.dequantize::<BF16>().await?
+        clumsy_tensor::quantized::dequantize::<BF16>(&weight).await?
     } else {
         let values = (0..4 * 256)
             .map(|i| BF16::from_f32((i % 73) as f32 / 128.0 - 0.25))
@@ -422,14 +446,14 @@ async fn weight_qat_updates_the_dense_master() -> Result<()> {
         let layer = linear_b(k, n, false, vars.with_weight_qat(format)?).await?;
         let pack = |value: Tensor| async move {
             match format {
-                QuantizedFormat::IQ4_XS => value.quantize::<IQ4_XS>().await,
-                QuantizedFormat::Q8_0 => value.quantize::<Q8_0>().await,
+                QuantizedFormat::IQ4_XS => clumsy_tensor::quantized::quantize::<IQ4_XS>(&value).await,
+                QuantizedFormat::Q8_0 => clumsy_tensor::quantized::quantize::<Q8_0>(&value).await,
                 _ => unreachable!(),
             }
         };
         let before = pack(master.detach()).await?;
         let output = layer.forward_single(&input).await?;
-        let expected = input.matmul(&before.permute(&[1, 0])?).await?;
+        let expected = input.matmul(&before.permute(&[1, 0])?, None).await?;
         assert_eq!(output.to_le_bytes().await?, expected.to_le_bytes().await?);
         let gradients = output.backward_with(&seed).await?;
         let dw = gradients.get(&master)?.expect("dense weight gradient");
@@ -452,9 +476,12 @@ async fn weight_qat_updates_the_dense_master() -> Result<()> {
         .await?;
         assert_eq!(opt.step(&gradients).await?, 1);
         let after = pack(master.detach()).await?;
-        assert!(before.encoded_bytes().await? != after.encoded_bytes().await?);
+        assert!(
+            clumsy_tensor::quantized::encoded_bytes(&before).await?
+                != clumsy_tensor::quantized::encoded_bytes(&after).await?
+        );
         let updated = layer.forward_single(&input).await?;
-        let expected = input.matmul(&after.permute(&[1, 0])?).await?;
+        let expected = input.matmul(&after.permute(&[1, 0])?, None).await?;
         assert_eq!(updated.to_le_bytes().await?, expected.to_le_bytes().await?);
         assert_ne!(output.to_le_bytes().await?, updated.to_le_bytes().await?);
     }
@@ -474,12 +501,12 @@ async fn native_state_linear_and_bf16_paged_attention() -> Result<()> {
                 .collect::<Vec<_>>();
             let source = Tensor::from_slice_on(&values, &[heads * 64, 256], &Device::Cpu).await?;
             let packed = match format {
-                QuantizedFormat::Q8_0 => source.quantize::<Q8_0>().await?,
-                QuantizedFormat::Q4_K => source.quantize::<Q4_K>().await?,
-                QuantizedFormat::IQ4_XS => source.quantize::<IQ4_XS>().await?,
+                QuantizedFormat::Q8_0 => clumsy_tensor::quantized::quantize::<Q8_0>(&source).await?,
+                QuantizedFormat::Q4_K => clumsy_tensor::quantized::quantize::<Q4_K>(&source).await?,
+                QuantizedFormat::IQ4_XS => clumsy_tensor::quantized::quantize::<IQ4_XS>(&source).await?,
                 _ => unreachable!(),
             };
-            let decoded = packed.dequantize::<BF16>().await?;
+            let decoded = clumsy_tensor::quantized::dequantize::<BF16>(&packed).await?;
             let values = decoded.as_slice::<BF16>()?;
             // One-hot rows isolate exact reconstructed weight bits, separating
             // packed projection correctness from BF16 accumulation tolerances.
@@ -490,7 +517,7 @@ async fn native_state_linear_and_bf16_paged_attention() -> Result<()> {
                 }
             }
             expected.push(Tensor::from_slice_on(&projection, &[4, heads, 64], &device).await?);
-            packed_bytes.push(packed.encoded_bytes().await?);
+            packed_bytes.push(clumsy_tensor::quantized::encoded_bytes(&packed).await?);
             store.insert_quantized_parameter(&format!("{name}.weight"), packed)?;
         }
         let state = store.to_safetensors().await?;
@@ -506,11 +533,11 @@ async fn native_state_linear_and_bf16_paged_attention() -> Result<()> {
             let weight = store.get(&format!("{name}.weight"))?;
             assert_eq!(weight.quantization(), Some(format));
             assert_eq!(weight.dtype(), DType::BF16);
-            assert_eq!(weight.encoded_bytes().await?, packed_bytes[i]);
+            assert_eq!(clumsy_tensor::quantized::encoded_bytes(&weight).await?, packed_bytes[i]);
             let layer = linear_b(256, heads * 64, false, vb.pp(name)).await?;
             let projection = layer.forward_single(&input).await?.reshape(&[4, heads, 64])?;
             assert_eq!(projection.dtype(), DType::BF16);
-            assert!(!projection.is_quantized());
+            assert!(projection.quantization().is_none());
             assert_eq!(projection.to_le_bytes().await?, expected[i].to_le_bytes().await?);
             assert!(weight.shares_storage(layer.weight().as_tensor()?));
             actual.push(projection);

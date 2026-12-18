@@ -381,7 +381,7 @@ impl Encoder {
         mut observe: impl FnMut(&str, &Tensor),
     ) -> Result<Tensor> {
         ensure!(
-            !rgba.is_quantized() && rgba.dtype() == DType::F32,
+            rgba.quantization().is_none() && rgba.dtype() == DType::F32,
             "VAE encoder input must be dense F32 RGBA"
         );
         ensure!(

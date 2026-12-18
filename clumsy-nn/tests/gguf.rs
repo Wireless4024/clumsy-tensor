@@ -330,7 +330,7 @@ async fn archive_bindings_require_unambiguous_architecture_specific_weights() ->
         Device::Cpu,
     );
     let t = vb.get(&[1, 32], logical).await?;
-    assert_eq!(t.encoded_bytes().await?, q8());
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&t).await?, q8());
     assert!(t.shares_storage(&store.get(physical)?));
     let explicit = vb.with_bindings(&BTreeMap::from([(logical.into(), other.into())]))?;
     assert_eq!(explicit.get(&[1], logical).await?.as_slice::<f32>()?, [7.]);
@@ -343,7 +343,7 @@ async fn archive_bindings_require_unambiguous_architecture_specific_weights() ->
     placement.resolve(None)?;
     placement.materialize_resident().await?;
     let t = w.acquire().await?;
-    assert_eq!(t.encoded_bytes().await?, q8());
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&t).await?, q8());
     t.finish().await?;
     Ok(())
 }
@@ -694,11 +694,7 @@ async fn split_reader_preserves_per_file_ranges_and_global_state() -> Result<()>
             [3., -7.]
         );
         assert_eq!(
-            archive
-                .load_tensor("packed", &Device::Cpu)
-                .await?
-                .encoded_bytes()
-                .await?,
+            clumsy_tensor::quantized::encoded_bytes(&archive.load_tensor("packed", &Device::Cpu).await?).await?,
             q8()
         );
         let archive = archive.into_inference_weight_source()?;
@@ -781,14 +777,22 @@ async fn dense_and_q8_0_import_preserve_shape_and_source_bytes() -> Result<()> {
     assert_eq!(info.imported_format(), info.source_format);
     let weight = archive.load_tensor("q8", &Device::Cpu).await?;
     assert_eq!(weight.quantization(), Some(QuantizedFormat::Q8_0));
-    assert_eq!(weight.encoded_bytes().await?, pair);
-    assert_eq!(weight.dequantize::<f32>().await?.as_slice::<f32>()?, decoded);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&weight).await?, pair);
+    assert_eq!(
+        clumsy_tensor::quantized::dequantize::<f32>(&weight)
+            .await?
+            .as_slice::<f32>()?,
+        decoded
+    );
     for (name, blocks) in [("q8_short", 1), ("q8_odd", 3)] {
         let info = archive.tensor(name)?;
         assert_eq!(info.imported_format(), info.source_format);
         let odd = archive.load_tensor(name, &Device::Cpu).await?;
         assert_eq!(odd.quantization(), Some(QuantizedFormat::Q8_0));
-        assert_eq!(odd.encoded_bytes().await?, q8().repeat(blocks));
+        assert_eq!(
+            clumsy_tensor::quantized::encoded_bytes(&odd).await?,
+            q8().repeat(blocks)
+        );
     }
     let store = VarStore::new();
     store.insert_quantized_parameter("q8", weight)?;
@@ -799,10 +803,7 @@ async fn dense_and_q8_0_import_preserve_shape_and_source_bytes() -> Result<()> {
     let opened = GgufArchive::open(&path).await?;
     assert_eq!(opened.tensors(), archive.tensors());
     assert_eq!(
-        opened
-            .load_tensor("q8", &Device::Cpu)
-            .await?
-            .dequantize::<f32>()
+        clumsy_tensor::quantized::dequantize::<f32>(&opened.load_tensor("q8", &Device::Cpu).await?)
             .await?
             .as_slice::<f32>()?,
         decoded
@@ -1029,7 +1030,9 @@ async fn inference_projection_uses_packed_vector_without_retyping_the_weight() -
     let table = layer.weight().acquire().await?;
     assert_eq!(table.dtype(), DType::BF16);
     assert_eq!(
-        table.narrow(0, 0, 1)?.dequantize::<BF16>().await?.as_slice::<BF16>()?[1],
+        clumsy_tensor::quantized::dequantize::<BF16>(&table.narrow(0, 0, 1)?)
+            .await?
+            .as_slice::<BF16>()?[1],
         BF16::from_f32(1.)
     );
     table.finish().await?;
@@ -1342,7 +1345,7 @@ async fn backend_shares_existing_store_and_builds_quantized_linear() -> Result<(
     let weight = store.get("archive.weight")?;
     // Two 32-value rows have 68 bytes total, but a native tile cannot span rows.
     assert_eq!(weight.quantization(), Some(QuantizedFormat::Q8_0));
-    assert_eq!(weight.encoded_bytes().await?, q8().repeat(2));
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&weight).await?, q8().repeat(2));
     assert_eq!(weight.storage().num_bytes(), 68);
     assert!(weight.shares_storage(layer.weight().as_tensor()?));
     assert!(bias.shares_storage(layer.bias().unwrap().as_tensor()?));
@@ -1411,7 +1414,7 @@ async fn backend_preflight_preserves_dense_types_roles_and_compressed_decode_dty
     assert_eq!(iq.dtype(), DType::F16);
     assert_eq!(iq.quantization(), Some(QuantizedFormat::IQ2_S));
     assert_eq!(iq.storage().num_bytes(), 82);
-    assert_eq!(iq.encoded_bytes().await?, vec![0; 82]);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&iq).await?, vec![0; 82]);
     assert!(iq.shares_storage(&vb.with_dtype(DType::F16).get(&[1, 256], "iq").await?));
     assert!(vb.get(&[1, 256], "iq").await.is_err());
     assert!(store.get_mutable("iq").is_err());
@@ -1526,7 +1529,7 @@ async fn deferred_gguf_rejects_training_and_remains_usable_for_inference() -> Re
 
 #[clumsy_compute_macros::test]
 async fn imported_ggml_native_state_and_placement_roundtrip() -> Result<()> {
-    let q = Tensor::from_encoded_format(QuantizedFormat::IQ2_S, &[0; 82], &Device::Cpu)
+    let q = clumsy_tensor::quantized::from_encoded_format(QuantizedFormat::IQ2_S, &[0; 82], &Device::Cpu)
         .await?
         .reshape(&[1, 256])?;
     let store = VarStore::new();
@@ -1534,7 +1537,10 @@ async fn imported_ggml_native_state_and_placement_roundtrip() -> Result<()> {
     let raw = store.to_safetensors().await?;
     let restored = VarStore::from_safetensors(&raw, Device::Cpu, clumsy_nn::LoadMode::Inference).await?;
     assert_eq!(restored.get("weight")?.quantization(), Some(QuantizedFormat::IQ2_S));
-    assert_eq!(restored.get("weight")?.encoded_bytes().await?, [0; 82]);
+    assert_eq!(
+        clumsy_tensor::quantized::encoded_bytes(&restored.get("weight")?).await?,
+        [0; 82]
+    );
     let temp = Temp::new();
     let output = temp.0.join("native.safetensors");
     store.save(&output).await?;
@@ -1550,7 +1556,10 @@ async fn imported_ggml_native_state_and_placement_roundtrip() -> Result<()> {
     placement.export(&directory, ExportOptions::default(), None).await?;
     let restored = VarStore::load(&directory, Device::Cpu, clumsy_nn::LoadMode::Inference).await?;
     assert_eq!(restored.get("weight")?.quantization(), Some(QuantizedFormat::IQ2_S));
-    assert_eq!(restored.get("weight")?.encoded_bytes().await?, [0; 82]);
+    assert_eq!(
+        clumsy_tensor::quantized::encoded_bytes(&restored.get("weight")?).await?,
+        [0; 82]
+    );
     Ok(())
 }
 #[clumsy_compute_macros::test]
@@ -1579,10 +1588,10 @@ async fn external_gsq_archives_inventory_and_load_each_required_format() -> Resu
             bytes += info.length;
             if let StorageFormat::Encoded(format) = info.source_format {
                 assert_eq!(value.quantization(), Some(format));
-                let first = value
-                    .view(clumsy_tensor::DynLayout::contiguous(&[format.block_values()])?, 0)?
-                    .dequantize::<f32>()
-                    .await?;
+                let first = clumsy_tensor::quantized::dequantize::<f32>(
+                    &value.view(clumsy_tensor::DynLayout::contiguous(&[format.block_values()])?, 0)?,
+                )
+                .await?;
                 assert!(first.as_slice::<f32>()?.iter().all(|x| x.is_finite()));
             } else {
                 assert!(matches!(value.dtype(), DType::F32 | DType::BF16));

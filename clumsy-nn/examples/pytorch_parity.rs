@@ -386,7 +386,7 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
             x.argmax(x.layout().rank().checked_sub(1).context("argmax requires rank >= 1")?)
                 .await?
         }
-        Operation::Matmul => x.matmul(get("rhs")?).await?,
+        Operation::Matmul => x.matmul(get("rhs")?, None).await?,
     })
 }
 

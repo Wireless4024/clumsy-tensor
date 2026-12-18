@@ -77,7 +77,8 @@ async fn conversion(device: &Device) -> Result<()> {
                 let at = offset + (i / (17 * 124)) * strides[0] + (i / 124 % 17) * strides[1] + (i % 124) * strides[2];
                 bytes[16 + at] = *code;
             }
-            let allocation = Tensor::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
+            let allocation =
+                crate::quantized::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
             for dtype in [DType::F32, DType::BF16, DType::F16] {
                 let input = allocation
                     .view(DynLayout::strided(&dims, &strides)?, offset)?
@@ -87,23 +88,23 @@ async fn conversion(device: &Device) -> Result<()> {
                 assert_eq!(output.dtype(), dtype);
                 assert_eq!(output.layout().dims().collect::<Vec<_>>(), dims);
                 assert_eq!(
-                    output.encoded_bytes().await?,
+                    crate::quantized::encoded_bytes(&output).await?,
                     expected,
                     "{device:?} source_scale={source_scale:e} {dtype:?} strided={strided}"
                 );
-                assert_eq!(allocation.encoded_bytes().await?, bytes);
+                assert_eq!(crate::quantized::encoded_bytes(&allocation).await?, bytes);
             }
         }
     }
     for len in [0, 1, 257] {
         let mut bytes = 0.7f32.to_le_bytes().to_vec();
         bytes.resize(16 + len, 0);
-        let input = Tensor::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
+        let input = crate::quantized::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
         let output = input.fp8_to_e4().await?;
         let mut expected = 1f32.to_le_bytes().to_vec();
         expected.resize(16 + len, 0);
         assert_eq!(
-            output.encoded_bytes().await?,
+            crate::quantized::encoded_bytes(&output).await?,
             expected,
             "zero/empty E5 source len={len}"
         );
@@ -111,7 +112,7 @@ async fn conversion(device: &Device) -> Result<()> {
     // Existing E4 payloads and views remain the same allocation and header.
     let mut bytes = 0.7f32.to_le_bytes().to_vec();
     bytes.resize(16 + 50, 0);
-    let allocation = Tensor::from_encoded_format(QuantizedFormat::ScaledF8E4M3FN, &bytes, device).await?;
+    let allocation = crate::quantized::from_encoded_format(QuantizedFormat::ScaledF8E4M3FN, &bytes, device).await?;
     let view = allocation
         .view(DynLayout::strided(&[2, 2, 3], &[20, 8, 2])?, 1)?
         .with_dequant_dtype(DType::BF16)?;
@@ -122,18 +123,18 @@ async fn conversion(device: &Device) -> Result<()> {
         converted.layout().strides().collect::<Vec<_>>(),
         view.layout().strides().collect::<Vec<_>>()
     );
-    assert_eq!(allocation.encoded_bytes().await?, bytes);
+    assert_eq!(crate::quantized::encoded_bytes(&allocation).await?, bytes);
     for code in [0x7c, 0x7d, 0x7e, 0x7f, 0xfc, 0xfd, 0xfe, 0xff] {
         let mut bytes = 1f32.to_le_bytes().to_vec();
         bytes.resize(16, 0);
         bytes.push(code);
-        let input = Tensor::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
+        let input = crate::quantized::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
         assert!(input.fp8_to_e4().await.is_err(), "nonfinite E5 code {code:#04x}");
     }
     let mut bytes = f32::MAX.to_le_bytes().to_vec();
     bytes.resize(16, 0);
     bytes.push(0x40); // 2 * finite source scale overflows during logical decoding.
-    let input = Tensor::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
+    let input = crate::quantized::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
     assert!(input.fp8_to_e4().await.is_err(), "nonfinite decoded logical input");
     println!(
         "FP8_TRANSCODE_PASS {device:?}: every finite E5 code, F32 scale oracle, three decode dtypes, strided origins, chunk tails, nonfinite rejection"

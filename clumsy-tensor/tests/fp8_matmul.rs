@@ -196,7 +196,7 @@ async fn product(device: &Device, format: Format, dtype: DType, case: Case, poli
             }
         }
     }
-    let allocation = Tensor::from_encoded_format(format.kind(), &raw, device)
+    let allocation = clumsy_tensor::quantized::from_encoded_format(format.kind(), &raw, device)
         .await?
         .reshape(&physical_shape)?;
     let rhs = if row_major_rhs {
@@ -216,10 +216,10 @@ async fn product(device: &Device, format: Format, dtype: DType, case: Case, poli
     };
     let expected_codes = logical.iter().map(|&x| format.encode(x / scale)).collect::<Vec<_>>();
     let prepared = match format {
-        Format::E4 => input.quantize_with::<ScaledF8E4M3FN>(policy).await?,
-        Format::E5 => input.quantize_with::<ScaledF8E5M2>(policy).await?,
+        Format::E4 => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&input, policy).await?,
+        Format::E5 => clumsy_tensor::quantized::quantize_with::<ScaledF8E5M2>(&input, policy).await?,
     };
-    let prepared_bytes = prepared.encoded_bytes().await?;
+    let prepared_bytes = clumsy_tensor::quantized::encoded_bytes(&prepared).await?;
     assert_eq!(prepared_bytes.len(), 16 + logical.len(), "activation encoded extent");
     assert_eq!(
         &prepared_bytes[..16],
@@ -239,7 +239,7 @@ async fn product(device: &Device, format: Format, dtype: DType, case: Case, poli
         .iter()
         .map(|&code| format.decode(code))
         .collect::<Vec<_>>();
-    let output = input.matmul_fp8(&rhs, policy).await?;
+    let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &rhs, policy).await?;
     assert_eq!(output.dtype(), dtype);
     assert_eq!(output.layout().dims().collect::<Vec<_>>(), [batches, m, n]);
     let actual = values(&output).await?;
@@ -249,6 +249,11 @@ async fn product(device: &Device, format: Format, dtype: DType, case: Case, poli
             Device::Cuda(_) => true,
             _ => false,
         };
+    #[cfg(feature = "hip")]
+    let hip_f16 = matches!(device, Device::Hip(_)) && dtype == DType::F16;
+    #[cfg(not(feature = "hip"))]
+    let hip_f16 = false;
+    let (mut separate, mut combined) = (true, true);
     let mut maximum = 0f32;
     let mut maximum_condition_ratio = 0f64;
     for b in 0..batches {
@@ -263,7 +268,8 @@ async fn product(device: &Device, format: Format, dtype: DType, case: Case, poli
                     sum += term;
                     sum_abs += term.abs();
                 }
-                let expected = round(((sum as f32) * scale) * weight_scale, dtype);
+                let scaled = (sum as f32) * scale;
+                let expected = round(scaled * weight_scale, dtype);
                 let got = actual[(b * m + r) * n + c];
                 assert!(
                     got.is_finite() && expected.is_finite(),
@@ -295,6 +301,18 @@ async fn product(device: &Device, format: Format, dtype: DType, case: Case, poli
                         lower <= got && got <= upper,
                         "native {format:?} {dtype:?} {case:?} {policy:?} [{b},{r},{c}]: {got} vs {expected}, interval [{lower},{upper}], normalized error {error}, abs/condition {condition_ratio:e}, raw budget {budget:e}"
                     );
+                } else if hip_f16 {
+                    // AMDGPU may combine the last multiply and F16 conversion
+                    // (see F16::from_f32). F64 holds the exact product of two
+                    // F32 values. Require one exact rounding path for the
+                    // entire product, not a per-element one-ULP allowance.
+                    let direct = F16::from_f64(f64::from(scaled) * f64::from(weight_scale)).to_f32();
+                    separate &= got == expected;
+                    combined &= got == direct;
+                    assert!(
+                        separate || combined,
+                        "{format:?} {dtype:?} {case:?} {policy:?} [{b},{r},{c}]: {got} vs separate {expected}, combined {direct}"
+                    );
                 } else {
                     assert!(
                         error <= 2e-5,
@@ -305,7 +323,7 @@ async fn product(device: &Device, format: Format, dtype: DType, case: Case, poli
         }
     }
     assert_eq!(
-        allocation.encoded_bytes().await?,
+        clumsy_tensor::quantized::encoded_bytes(&allocation).await?,
         raw,
         "FP8 matmul mutated weight bytes"
     );
@@ -318,12 +336,13 @@ async fn product(device: &Device, format: Format, dtype: DType, case: Case, poli
 async fn guards(device: &Device, format: Format) -> Result<()> {
     let mut raw = header(0.7);
     raw.push(format.encode(1.));
-    let rhs = Tensor::from_encoded_format(format.kind(), &raw, device)
+    let rhs = clumsy_tensor::quantized::from_encoded_format(format.kind(), &raw, device)
         .await?
         .reshape(&[1, 1])?;
     let input = Tensor::from_slice_on(&[1.0625f32], &[1, 1], device).await?;
-    let explicit = values(&input.matmul_fp8(&rhs, Fp8Scale::Value(1.)).await?).await?;
-    let ordinary = values(&input.matmul(&rhs).await?).await?;
+    let explicit =
+        values(&clumsy_tensor::operation::linalg::scaled_mm(&input, &rhs, Fp8Scale::Value(1.)).await?).await?;
+    let ordinary = values(&input.matmul(&rhs, None).await?).await?;
     assert_eq!(explicit, [0.7]);
     assert_eq!(ordinary, [1.0625 * 0.7]);
     assert_ne!(
@@ -333,9 +352,12 @@ async fn guards(device: &Device, format: Format) -> Result<()> {
     for dtype in [DType::F16, DType::BF16] {
         assert_eq!(
             values(
-                &input
-                    .matmul_fp8(&rhs.with_dequant_dtype(dtype)?, Fp8Scale::Value(1.))
-                    .await?
+                &clumsy_tensor::operation::linalg::scaled_mm(
+                    &input,
+                    &rhs.with_dequant_dtype(dtype)?,
+                    Fp8Scale::Value(1.)
+                )
+                .await?
             )
             .await?,
             explicit,
@@ -343,53 +365,97 @@ async fn guards(device: &Device, format: Format) -> Result<()> {
         );
     }
     for scale in [0., -1., f32::NAN, f32::INFINITY] {
-        assert!(input.matmul_fp8(&rhs, Fp8Scale::Value(scale)).await.is_err());
+        assert!(
+            clumsy_tensor::operation::linalg::scaled_mm(&input, &rhs, Fp8Scale::Value(scale))
+                .await
+                .is_err()
+        );
     }
-    assert!(input.matmul_fp8(&input, Fp8Scale::AbsMax).await.is_err());
-    assert!(rhs.matmul_fp8(&rhs, Fp8Scale::AbsMax).await.is_err());
     assert!(
-        input
-            .to_dtype(DType::F64)
-            .await?
-            .matmul_fp8(&rhs, Fp8Scale::AbsMax)
+        clumsy_tensor::operation::linalg::scaled_mm(&input, &input, Fp8Scale::AbsMax)
             .await
             .is_err()
     );
-    assert!(input.reshape(&[1])?.matmul_fp8(&rhs, Fp8Scale::AbsMax).await.is_err());
+    assert!(
+        clumsy_tensor::operation::linalg::scaled_mm(&rhs, &rhs, Fp8Scale::AbsMax)
+            .await
+            .is_err()
+    );
+    assert!(
+        clumsy_tensor::operation::linalg::scaled_mm(&input.to_dtype(DType::F64).await?, &rhs, Fp8Scale::AbsMax)
+            .await
+            .is_err()
+    );
+    assert!(
+        clumsy_tensor::operation::linalg::scaled_mm(&input.reshape(&[1])?, &rhs, Fp8Scale::AbsMax)
+            .await
+            .is_err()
+    );
     let bad_shape = Tensor::from_slice_on(&[1f32; 2], &[1, 2], device).await?;
-    assert!(bad_shape.matmul_fp8(&rhs, Fp8Scale::AbsMax).await.is_err());
+    assert!(
+        clumsy_tensor::operation::linalg::scaled_mm(&bad_shape, &rhs, Fp8Scale::AbsMax)
+            .await
+            .is_err()
+    );
     let lhs_batch = Tensor::from_slice_on(&[1f32; 2], &[2, 1, 1], device).await?;
     let mut batch_raw = header(1.);
     batch_raw.extend([format.encode(1.); 3]);
-    let rhs_batch = Tensor::from_encoded_format(format.kind(), &batch_raw, device)
+    let rhs_batch = clumsy_tensor::quantized::from_encoded_format(format.kind(), &batch_raw, device)
         .await?
         .reshape(&[3, 1, 1])?;
-    assert!(lhs_batch.matmul_fp8(&rhs_batch, Fp8Scale::AbsMax).await.is_err());
+    assert!(
+        clumsy_tensor::operation::linalg::scaled_mm(&lhs_batch, &rhs_batch, Fp8Scale::AbsMax)
+            .await
+            .is_err()
+    );
     for value in [f32::NAN, f32::INFINITY] {
         let invalid = Tensor::from_slice_on(&[value], &[1, 1], device).await?;
-        assert!(invalid.matmul_fp8(&rhs, Fp8Scale::Value(1.)).await.is_err());
+        assert!(
+            clumsy_tensor::operation::linalg::scaled_mm(&invalid, &rhs, Fp8Scale::Value(1.))
+                .await
+                .is_err()
+        );
     }
     if !matches!(device, Device::Cpu) {
-        let other = Tensor::from_encoded_format(format.kind(), &raw, &Device::Cpu)
+        let other = clumsy_tensor::quantized::from_encoded_format(format.kind(), &raw, &Device::Cpu)
             .await?
             .reshape(&[1, 1])?;
-        assert!(input.matmul_fp8(&other, Fp8Scale::AbsMax).await.is_err());
+        assert!(
+            clumsy_tensor::operation::linalg::scaled_mm(&input, &other, Fp8Scale::AbsMax)
+                .await
+                .is_err()
+        );
     }
     {
         let tracked = input.with_grad()?;
-        assert!(tracked.matmul_fp8(&rhs, Fp8Scale::AbsMax).await?.requires_grad());
+        assert!(
+            clumsy_tensor::operation::linalg::scaled_mm(&tracked, &rhs, Fp8Scale::AbsMax)
+                .await?
+                .requires_grad()
+        );
         let tracked_rhs = rhs.with_grad()?;
-        assert!(input.matmul_fp8(&tracked_rhs, Fp8Scale::AbsMax).await?.requires_grad());
-        let output = clumsy_tensor::no_grad(tracked.matmul_fp8(&tracked_rhs, Fp8Scale::Value(1.))).await?;
+        assert!(
+            clumsy_tensor::operation::linalg::scaled_mm(&input, &tracked_rhs, Fp8Scale::AbsMax)
+                .await?
+                .requires_grad()
+        );
+        let output = clumsy_tensor::no_grad(clumsy_tensor::operation::linalg::scaled_mm(
+            &tracked,
+            &tracked_rhs,
+            Fp8Scale::Value(1.),
+        ))
+        .await?;
         assert!(!output.requires_grad());
         assert_eq!(values(&output).await?, explicit);
     }
     assert!(
-        clumsy_tensor::capture::with_capture(async { input.matmul_fp8(&rhs, Fp8Scale::Value(1.)).await })
-            .await
-            .is_err()
+        clumsy_tensor::capture::with_capture(async {
+            clumsy_tensor::operation::linalg::scaled_mm(&input, &rhs, Fp8Scale::Value(1.)).await
+        })
+        .await
+        .is_err()
     );
-    assert_eq!(rhs.encoded_bytes().await?, raw);
+    assert_eq!(clumsy_tensor::quantized::encoded_bytes(&rhs).await?, raw);
     // Exercise custom F32 multiplication order without FP8 subnormal inputs.
     // Both RHS strides exceed one, excluding either vendor descriptor layout.
     for (code_value, left_scale, right_scale) in [
@@ -400,11 +466,13 @@ async fn guards(device: &Device, format: Format) -> Result<()> {
         let mut bytes = header(right_scale);
         bytes.resize(16 + 8, 0);
         bytes[16] = format.encode(code_value);
-        let right = Tensor::from_encoded_format(format.kind(), &bytes, device)
+        let right = clumsy_tensor::quantized::from_encoded_format(format.kind(), &bytes, device)
             .await?
             .view(clumsy_tensor::DynLayout::strided(&[2, 2], &[4, 2])?, 0)?;
         let left = Tensor::from_slice_on(&[code_value * left_scale, 0.], &[1, 2], device).await?;
-        let actual = values(&left.matmul_fp8(&right, Fp8Scale::Value(left_scale)).await?).await?;
+        let actual =
+            values(&clumsy_tensor::operation::linalg::scaled_mm(&left, &right, Fp8Scale::Value(left_scale)).await?)
+                .await?;
         let expected = ((code_value * code_value) * left_scale) * right_scale;
         assert_eq!(
             actual[0].to_bits(),
@@ -428,17 +496,18 @@ async fn guards(device: &Device, format: Format) -> Result<()> {
         let mut bytes = header(0.75);
         bytes.resize(16 + 32, 0);
         bytes[16 + 24] = format.encode(0.875);
-        let right = Tensor::from_encoded_format(format.kind(), &bytes, device)
+        let right = clumsy_tensor::quantized::from_encoded_format(format.kind(), &bytes, device)
             .await?
             .reshape(&[32, 1])?;
-        let actual = values(&left.matmul_fp8(&right, Fp8Scale::Value(0.5)).await?).await?;
+        let actual =
+            values(&clumsy_tensor::operation::linalg::scaled_mm(&left, &right, Fp8Scale::Value(0.5)).await?).await?;
         let expected = round(((subnormal * 0.875) * 0.5) * 0.75, dtype);
         assert_eq!(
             actual,
             [expected],
             "isolated FP8 subnormal product {format:?} {dtype:?}"
         );
-        assert_eq!(right.encoded_bytes().await?, bytes);
+        assert_eq!(clumsy_tensor::quantized::encoded_bytes(&right).await?, bytes);
     }
     // Exact K32 partials must reach the F32 outer accumulator before the next
     // panel: 32768 + sixty-four unit partials - 32768 = 64. Nonunit RHS
@@ -458,10 +527,10 @@ async fn guards(device: &Device, format: Format) -> Result<()> {
         bytes[16 + 4 * panel * 32] = format.encode(1.);
     }
     let left = Tensor::from_slice_on(&source, &[1, k], device).await?;
-    let right = Tensor::from_encoded_format(format.kind(), &bytes, device)
+    let right = clumsy_tensor::quantized::from_encoded_format(format.kind(), &bytes, device)
         .await?
         .view(clumsy_tensor::DynLayout::strided(&[k, 2], &[4, 2])?, 0)?;
-    let output = left.matmul_fp8(&right, Fp8Scale::Value(1.)).await?;
+    let output = clumsy_tensor::operation::linalg::scaled_mm(&left, &right, Fp8Scale::Value(1.)).await?;
     assert_eq!(output.dtype(), DType::F32);
     assert_eq!(
         values(&output).await?,
@@ -492,15 +561,15 @@ async fn subnormal_routing(device: &Device, format: Format) -> Result<()> {
             }
         }
         let left = Tensor::from_slice_on(&source, &[m, k], device).await?;
-        let allocation = Tensor::from_encoded_format(format.kind(), &bytes, device).await?;
+        let allocation = clumsy_tensor::quantized::from_encoded_format(format.kind(), &bytes, device).await?;
         let right = allocation.view(clumsy_tensor::DynLayout::strided(&[k, n], &[2 * n, 2])?, 1)?;
-        let output = left.matmul_fp8(&right, Fp8Scale::Value(1.)).await?;
+        let output = clumsy_tensor::operation::linalg::scaled_mm(&left, &right, Fp8Scale::Value(1.)).await?;
         assert_eq!(
             values(&output).await?,
             expected,
             "minimum FP8 subnormal routing {format:?} K={inner}"
         );
-        assert_eq!(allocation.encoded_bytes().await?, bytes);
+        assert_eq!(clumsy_tensor::quantized::encoded_bytes(&allocation).await?, bytes);
     }
     Ok(())
 }
@@ -513,10 +582,10 @@ async fn empty(device: &Device, format: Format, dtype: DType) -> Result<()> {
             .await?;
         let mut raw = header(0.7);
         raw.extend(vec![format.encode(1.); k * n]);
-        let rhs = Tensor::from_encoded_format(format.kind(), &raw, device)
+        let rhs = clumsy_tensor::quantized::from_encoded_format(format.kind(), &raw, device)
             .await?
             .reshape(&[k, n])?;
-        let output = input.matmul_fp8(&rhs, Fp8Scale::AbsMax).await?;
+        let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &rhs, Fp8Scale::AbsMax).await?;
         assert_eq!(output.dtype(), dtype);
         assert_eq!(output.layout().dims().collect::<Vec<_>>(), [m, n]);
         assert_eq!(values(&output).await?, vec![0f32; m * n]);
@@ -527,10 +596,13 @@ async fn empty(device: &Device, format: Format, dtype: DType) -> Result<()> {
         .await?;
     let mut raw = header(0.7);
     raw.extend(vec![format.encode(1.); 35 * 3]);
-    let rhs = Tensor::from_encoded_format(format.kind(), &raw, device)
+    let rhs = clumsy_tensor::quantized::from_encoded_format(format.kind(), &raw, device)
         .await?
         .reshape(&[35, 3])?;
-    assert_eq!(values(&zero.matmul_fp8(&rhs, Fp8Scale::AbsMax).await?).await?, [0.; 3]);
+    assert_eq!(
+        values(&clumsy_tensor::operation::linalg::scaled_mm(&zero, &rhs, Fp8Scale::AbsMax).await?).await?,
+        [0.; 3]
+    );
     Ok(())
 }
 
@@ -685,13 +757,13 @@ async fn vendor_contiguous(
         // deliberately different values from the selected matrix payload.
         raw.resize(16 + payload_offset, format.encode(-64. - revision as f32 * 32.));
         raw.extend(codes_b.iter().map(|&x| format.encode(x)));
-        let allocation = Tensor::from_encoded_format(format.kind(), &raw, device).await?;
+        let allocation = clumsy_tensor::quantized::from_encoded_format(format.kind(), &raw, device).await?;
         assert!(retained.iter().all(|previous| !allocation.shares_storage(&previous.1)));
         let rhs = allocation
             .view(clumsy_tensor::DynLayout::contiguous(&[n, k])?, payload_offset)?
             .permute(&[1, 0])?;
         let entry = vendor_stats(device);
-        let output = input.matmul_fp8(&rhs, Fp8Scale::Value(left_scale)).await?;
+        let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &rhs, Fp8Scale::Value(left_scale)).await?;
         let actual = values(&output).await?;
         assert_eq!(output.dtype(), dtype);
         assert_eq!(output.layout().dims().collect::<Vec<_>>(), [m, n]);
@@ -737,7 +809,7 @@ async fn vendor_contiguous(
                 cached_plans = Some(after.cached_plans);
             }
         }
-        let warm = input.matmul_fp8(&rhs, Fp8Scale::Value(left_scale)).await?;
+        let warm = clumsy_tensor::operation::linalg::scaled_mm(&input, &rhs, Fp8Scale::Value(left_scale)).await?;
         assert_eq!(values(&warm).await?, actual, "warm cache changed FP8 values");
         let warm_stats = vendor_stats(device);
         assert_eq!(warm_stats.executions - after.executions, u64::from(required));
@@ -752,7 +824,7 @@ async fn vendor_contiguous(
         retained.push((input, allocation, output, warm, raw));
     }
     for (_, allocation, _, _, raw) in &retained {
-        assert_eq!(allocation.encoded_bytes().await?, *raw);
+        assert_eq!(clumsy_tensor::quantized::encoded_bytes(&allocation).await?, *raw);
     }
     let after = vendor_stats(device);
     assert_eq!(after.executions - before.executions, if required { 6 } else { 0 });
@@ -809,17 +881,17 @@ async fn vendor_fallbacks(device: &Device) -> Result<()> {
         for index in 0..64 * 64 {
             raw[16 + 1 + index * stride] = Format::E4.encode(1.);
         }
-        let allocation = Tensor::from_encoded_format(Format::E4.kind(), &raw, device).await?;
+        let allocation = clumsy_tensor::quantized::from_encoded_format(Format::E4.kind(), &raw, device).await?;
         let rhs = allocation.view(clumsy_tensor::DynLayout::strided(&[64, 64], &[stride, stride * 64])?, 1)?;
         let input = Tensor::from_slice_on(&[0.25f32; 32 * 64], &[32, 64], device).await?;
-        let output = input.matmul_fp8(&rhs, Fp8Scale::Value(0.5)).await?;
+        let output = clumsy_tensor::operation::linalg::scaled_mm(&input, &rhs, Fp8Scale::Value(0.5)).await?;
         assert_eq!(values(&output).await?, vec![(32f32 * 0.5) * 0.7; 32 * 64]);
         assert_eq!(
             vendor_stats(device).executions,
             before.executions,
             "unsupported FP8 layout entered the vendor path"
         );
-        assert_eq!(allocation.encoded_bytes().await?, raw);
+        assert_eq!(clumsy_tensor::quantized::encoded_bytes(&allocation).await?, raw);
     }
     Ok(())
 }

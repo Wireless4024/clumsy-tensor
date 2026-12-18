@@ -54,7 +54,7 @@ impl Frontend {
         ensure!(
             filters.shape() == [MEL_BINS, N_FFT / 2 + 1]
                 && filters.dtype() == DType::F32
-                && !filters.is_quantized()
+                && filters.quantization().is_none()
                 && !filters.requires_grad(),
             "speaker mel coefficients must be forward-only dense F32 [128,513]"
         );
@@ -93,7 +93,7 @@ impl Frontend {
         ensure!(
             waveform.rank() == 1
                 && waveform.dtype() == DType::F32
-                && !waveform.is_quantized()
+                && waveform.quantization().is_none()
                 && !waveform.requires_grad()
                 && waveform.device().same_device(&self.device()),
             "speaker waveform must be a local, forward-only dense F32 sample vector"
@@ -150,7 +150,7 @@ impl Frontend {
             .sqrt()
             .await?;
         observe("frontend.magnitude", &magnitude);
-        let mel = self.filters.unsqueeze(0)?.matmul(&magnitude).await?;
+        let mel = self.filters.unsqueeze(0)?.matmul(&magnitude, None).await?;
         observe("frontend.mel", &mel);
         let log = mel.apply(Clamp::new(1e-5f32, f32::INFINITY)?).await?.log().await?;
         observe("frontend.log_mel", &log);

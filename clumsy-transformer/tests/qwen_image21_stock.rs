@@ -229,10 +229,13 @@ async fn prepare_encoder(root: &Path, extra: Option<Entry>) -> Result<Config> {
         actual.name = encoder_name(&actual.name)?;
         if actual.name == "token_embd.weight" {
             let dense = Tensor::from_le_bytes(&actual.bytes, DType::BF16, &actual.shape, &Device::Cpu).await?;
-            let packed = dense.quantize::<clumsy_compute::encoding::Q8_0>().await?;
+            let packed = clumsy_tensor::quantized::quantize::<clumsy_compute::encoding::Q8_0>(&dense).await?;
             actual.kind = 8;
-            actual.bytes = packed.encoded_bytes().await?;
-            reference.bytes = packed.dequantize::<BF16>().await?.to_le_bytes().await?;
+            actual.bytes = clumsy_tensor::quantized::encoded_bytes(&packed).await?;
+            reference.bytes = clumsy_tensor::quantized::dequantize::<BF16>(&packed)
+                .await?
+                .to_le_bytes()
+                .await?;
         } else if actual.kind == 30 {
             actual.kind = 0;
             actual.bytes = f32_storage(&actual.bytes);
@@ -762,11 +765,14 @@ async fn inference_loaders(device: Device, require_mmq: bool) -> Result<()> {
             .load_tensor("model.diffusion_model.transformer_blocks.0.attn.to_q.weight", &device)
             .await?
             .with_dequant_dtype(DType::BF16)?;
-        let physical = weight
-            .packed_decode_view(projection_input)?
-            .context("CUDA loader regression requires a native multirow Q8 MMQ image")?;
-        let packed = projection_input.matmul(&physical.permute(&[1, 0])?).await?;
-        let legacy = projection_input.matmul(&weight.permute(&[1, 0])?).await?;
+        let physical = clumsy_tensor::operation::Projection::prepare_weight(projection_input, &weight)?;
+        assert_eq!(
+            physical.dtype(),
+            DType::F32,
+            "CUDA loader regression requires a native multirow Q8 MMQ image"
+        );
+        let packed = projection_input.matmul(&physical.permute(&[1, 0])?, None).await?;
+        let legacy = projection_input.matmul(&weight.permute(&[1, 0])?, None).await?;
         let observed = expected["transformer_blocks.0.attn.to_q"].to_le_bytes().await?;
         assert_eq!(
             observed,

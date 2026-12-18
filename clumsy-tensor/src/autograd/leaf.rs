@@ -8,7 +8,7 @@ use crate::{
 
 pub(crate) fn convention(value: &Tensor) -> Result<&'static GradientServices> {
     // Encoded leaves differentiate effective decoded values, never packed fields.
-    if !value.is_quantized() {
+    if value.quantization().is_none() {
         value.storage().require_dense("gradient leaf logical domain")?;
     }
     value

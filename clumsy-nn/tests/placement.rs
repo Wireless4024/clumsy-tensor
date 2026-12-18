@@ -632,7 +632,7 @@ async fn encoded_schema(device: Device, label: &str) -> Result<()> {
     assert!(output.device().same_device(&device.as_ref()));
     assert_eq!(output.to_device(&Device::Cpu).await?.as_slice::<f32>()?, [4576., 4576.]);
     let weight = layer.weight().acquire().await?;
-    assert!(weight.is_quantized());
+    assert!(weight.quantization().is_some());
     assert_eq!(weight.dtype(), DType::BF16);
     assert_eq!(weight.storage().num_bytes(), 104);
     assert_eq!(placement.stats()?.resident_weight_bytes[owner], 104);

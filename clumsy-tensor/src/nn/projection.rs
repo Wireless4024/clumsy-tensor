@@ -26,7 +26,7 @@ use core::ops::{
 
 /// The right-hand side of `activation(input @ weight + bias)`. The weight is
 /// already in matmul order `[..., K, N]`; the optional bias has shape `[N]`.
-/// An explicit FP8 scale selects [`Tensor::matmul_fp8`] instead of ordinary
+/// An explicit FP8 scale selects [`crate::operation::linalg::scaled_mm`] instead of ordinary
 /// [`Tensor::matmul`]. BF16 autocast adds dense bias before output conversion.
 pub struct Projection<'a> {
     pub weight: &'a Tensor,
@@ -49,8 +49,8 @@ impl Projection<'_> {
             );
         }
         let autocast = self.fp8_scale.is_none()
-            && !self.weight.is_quantized()
-            && !input.is_quantized()
+            && self.weight.quantization().is_none()
+            && input.quantization().is_none()
             && crate::amp::casts_dense_projection(input.dtype(), self.weight.dtype(), self.bias.map(Tensor::dtype));
         if !autocast && (activation.is_some() || self.bias.is_some()) && self.can_finish_on_cpu(input) {
             input.device().cooperate().await;
@@ -63,11 +63,11 @@ impl Projection<'_> {
             return Ok(output);
         }
         let output = if autocast && let Some(bias) = self.bias {
-            input.matmul_bias(self.weight, bias).await?
+            input.matmul(self.weight, Some(bias)).await?
         } else {
             let product = match self.fp8_scale {
-                Some(scale) => input.matmul_fp8(self.weight, scale).await?,
-                None => input.matmul(self.weight).await?,
+                Some(scale) => crate::operation::linalg::scaled_mm(input, self.weight, scale).await?,
+                None => input.matmul(self.weight, None).await?,
             };
             match self.bias {
                 Some(bias) => product.add(bias).await?,
@@ -83,7 +83,7 @@ impl Projection<'_> {
     fn can_finish_on_cpu(&self, input: &Tensor) -> bool {
         let eligible = |x: &Tensor| {
             matches!(x.device(), DeviceRef::Cpu)
-                && !x.is_quantized()
+                && x.quantization().is_none()
                 && x.dtype() == input.dtype()
                 && !(crate::autograd::recording() && x.requires_grad())
         };

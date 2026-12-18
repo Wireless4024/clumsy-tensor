@@ -102,8 +102,8 @@ pub async fn run() -> clumsy_nn::Result<()> {
             );
             let dense = archive.load_tensor(&name, &device).await?;
             let value = match direct {
-                Some(format) => dense.quantize_direct(format).await?,
-                None => dense.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await?,
+                Some(format) => clumsy_tensor::quantized::quantize_direct(&dense, format).await?,
+                None => clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&dense, Fp8Scale::AbsMax).await?,
             }
             .to_device(&Device::Cpu)
             .await?;

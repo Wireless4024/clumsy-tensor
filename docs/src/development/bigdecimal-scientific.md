@@ -651,7 +651,7 @@ The decimal row-max entries are host-only. No decimal-softmax performance claim
 is made.
 ## Portable GEMM contract
 
-`Tensor::matmul` and `matmul_with` use host decimal entries backed by the shared
+`Tensor::matmul` and `linalg::gemm` use host decimal entries backed by the shared
 scalar worker. `clumsy-compute/src/nn/gemm/decimal.rs` reuses the dense traversal's
 batch broadcasting, matrix strides and empty-output behavior. Each logical
 worker computes one output dot product. It does not convert operands through a

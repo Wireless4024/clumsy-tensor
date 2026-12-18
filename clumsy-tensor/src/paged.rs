@@ -695,7 +695,7 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
             );
             ensure!(
                 operand.dtype() == key.dtype()
-                    && !operand.is_quantized()
+                    && operand.quantization().is_none()
                     && operand.device().same_device(&self.device.as_ref()),
                 "KV projections require matching local dense storage"
             );
@@ -791,7 +791,7 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
             "invalid KV head grouping"
         );
         ensure!(
-            !query.is_quantized() && query.device().same_device(&self.device.as_ref()),
+            query.quantization().is_none() && query.device().same_device(&self.device.as_ref()),
             "KV query requires local dense storage"
         );
         ensure!(
@@ -1005,7 +1005,7 @@ pub async fn sdpa(
     scale: f32,
     window: Option<u32>,
 ) -> Result<Tensor> {
-    if [query, key, value].iter().any(|v| v.is_quantized()) {
+    if [query, key, value].iter().any(|v| v.quantization().is_some()) {
         return fp8::sdpa(query, key, value, position, scale, window).await;
     }
     sdpa_dense(query, key, value, Some(position), scale, window, false).await
@@ -1090,7 +1090,7 @@ async fn sdpa_dense_on_owner(
     ensure!(
         [query, key, value]
             .iter()
-            .all(|v| v.layout().rank() == 3 && !v.is_quantized()),
+            .all(|v| v.layout().rank() == 3 && v.quantization().is_none()),
         "SDPA requires dense rank-three inputs"
     );
     let count = query.layout().dim(0);

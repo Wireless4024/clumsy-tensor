@@ -234,7 +234,7 @@ These return one fresh tensor and take the last resort:
   `index_add`;
 - `layer_norm`, `rms_norm`, `loss::cross_entropy` and `solve_lower_unit`;
 - dense `sdpa` attention in its causal, windowed and noncausal forms;
-- matrix products and `Tensor::dequantize`;
+- matrix products and `quantized::dequantize`;
 - convolutions, pooling, upsampling and `im2col`/`col2im`.
 
 These keep the refusal under either setting:
@@ -254,7 +254,7 @@ These keep the refusal under either setting:
 - random numbers, dropout, the spectral transforms and `Tensor::extreme_index`
   called directly;
 - an operation that reports something other than a capability refusal, such as
-  `matmul_bias`, `matmul_fp8`, `quantize` or an F64 sum.
+  dense BF16 `matmul` with bias, `linalg::scaled_mm`, `quantize` or an F64 sum.
 
 The [helper](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/execution/dynamic.rs)
 `last_resort` states the rule.

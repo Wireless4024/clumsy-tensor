@@ -174,7 +174,11 @@ impl TaylorSeries {
         for i in first..=last {
             let a = &self.coefficients[i];
             let b = &rhs.coefficients[degree - i];
-            let term = if matrix { a.matmul(b).await? } else { a.mul(b).await? };
+            let term = if matrix {
+                a.matmul(b, None).await?
+            } else {
+                a.mul(b).await?
+            };
             sum = Some(if let Some(sum) = sum {
                 sum.add(&term).await?
             } else {
@@ -187,7 +191,7 @@ impl TaylorSeries {
                 // Validate shapes even for an empty convolution. This primal operation
                 // is bounded by tensor sizes, never by the requested absent degree.
                 let primal = if matrix {
-                    self.coefficients[0].matmul(&rhs.coefficients[0]).await?
+                    self.coefficients[0].matmul(&rhs.coefficients[0], None).await?
                 } else {
                     self.coefficients[0].mul(&rhs.coefficients[0]).await?
                 };

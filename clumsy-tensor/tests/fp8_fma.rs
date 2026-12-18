@@ -387,14 +387,13 @@ async fn empty_precision_domains_need_no_images() -> Result<()> {
         let y = operation::invoke(Fma(Policy::Full), &[x.clone(), x.clone(), x.clone()]).await?;
         let seed = Tensor::from_slice_on::<f32>(&[], &[0, 32], &owner).await?;
         assert_eq!(y.backward_with(&seed).await?.get(&x)?.unwrap().numel(), 0);
-        let q = Tensor::from_slice::<F8E4M3FN>(&[], &[0, 32])?
-            .with_fp8_scale(1.)
+        let q = clumsy_tensor::quantized::with_fp8_scale(&Tensor::from_slice::<F8E4M3FN>(&[], &[0, 32])?, 1.)
             .await?
             .to_device(&owner)
             .await?;
         let x = Tensor::from_slice_on::<f32>(&[], &[0, 0], &owner).await?.with_grad()?;
         assert_eq!(
-            x.matmul(&q)
+            x.matmul(&q, None)
                 .await?
                 .backward_with(&seed)
                 .await?

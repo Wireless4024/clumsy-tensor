@@ -421,7 +421,7 @@ impl Model {
                 && tensor.layout().dim(0) > 0
                 && tensor.layout().dim(1) == width
                 && tensor.dtype() == DType::BF16
-                && !tensor.is_quantized()
+                && tensor.quantization().is_none()
                 && tensor.device().same_device(&self.device.as_ref()),
             "TTS requires a nonempty local dense BF16 matrix of the configured width"
         );

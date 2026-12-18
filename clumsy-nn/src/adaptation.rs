@@ -362,7 +362,7 @@ impl LoraPlan {
             let value = if let Some(layer) = self.layers.iter().find(|layer| layer.weight == info.name) {
                 let a = source.get(&layer.a)?.detach();
                 let b = source.get(&layer.b)?.detach();
-                let delta = b.matmul(&a).await?.apply(UMul(layer.scale as f32)).await?;
+                let delta = b.matmul(&a, None).await?.apply(UMul(layer.scale as f32)).await?;
                 let merged = value.detach().add_same_shape(&delta).await?;
                 ensure!(
                     merged

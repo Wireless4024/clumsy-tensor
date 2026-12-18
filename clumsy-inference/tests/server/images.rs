@@ -538,8 +538,8 @@ async fn compare_image_bundles(before: &Path, after: &Path, newly_quantized: boo
             } else {
                 assert_eq!(info.encoding, prior.encoding);
                 assert_eq!(
-                    value.encoded_bytes().await?,
-                    original.encoded_bytes().await?,
+                    clumsy_tensor::quantized::encoded_bytes(&value).await?,
+                    clumsy_tensor::quantized::encoded_bytes(&original).await?,
                     "{}",
                     info.name
                 );

@@ -67,7 +67,7 @@ async fn composed_arithmetic_shapes_and_retained_gradients() -> Result<()> {
         let y1 = make(dtype, &[0.1, -0.2, 0.05, 0.08], &[2, 2]).await?.with_grad()?;
         let y2 = make(dtype, &[0., 0.01, -0.02, 0.03], &[2, 2]).await?.with_grad()?;
         let output = async |a: &Tensor, b: &Tensor| -> Result<Tensor> {
-            let dot = a.matmul(b).await?.permute(&[1, 0])?;
+            let dot = a.matmul(b, None).await?.permute(&[1, 0])?;
             let mixed = dot
                 .mul(&a.sqr().await?.add(b).await?)
                 .await?
@@ -386,13 +386,13 @@ async fn measured_composed_neural_graph_against_jet_graph() -> Result<()> {
     .await?;
     let zero = make(dtype, &[0.; 16], &[4, 4]).await?;
     let compute = async |t: &Tensor| -> Result<Tensor> {
-        t.matmul(&w)
+        t.matmul(&w, None)
             .await?
             .add(&bias)
             .await?
             .apply(Tanh::new(TanhVariant::Accurate))
             .await?
-            .matmul(&w)
+            .matmul(&w, None)
             .await?
             .sum_all()
             .await

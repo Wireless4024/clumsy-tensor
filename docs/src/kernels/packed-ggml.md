@@ -85,8 +85,8 @@ Use the same Tensor scopes as other enrolled operations:
 use clumsy_tensor::{do_tuning, without_tuning, TuningLevel};
 
 let rhs = weight.permute(&[1, 0])?;
-let tuned = do_tuning(TuningLevel::Parameters, || input.matmul(&rhs)).await?;
-let ordinary = without_tuning(|| input.matmul(&rhs)).await?;
+let tuned = do_tuning(TuningLevel::Parameters, || input.matmul(&rhs, None)).await?;
+let ordinary = without_tuning(|| input.matmul(&rhs, None)).await?;
 ```
 
 The weight in this example must already expose the intended physical F32

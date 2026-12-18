@@ -310,18 +310,18 @@ graph/JVP restrictions remain those of that composition.
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
 | `matmul` on F32, F64 and decimals | Yes | Yes | Yes | Yes | Records |
-| `matmul` on narrow types, and the narrow and device TF32 modes of `matmul_with` | BF16, F32 or F64 cotangents | No | No | Yes | Narrow modes reject. TF32 rejects on dynamic devices, including WGPU. On CPU, CUDA and HIP it records plain F32 |
+| `matmul` on narrow types, and the narrow and device TF32 modes of `operation::linalg::gemm` | BF16, F32 or F64 cotangents | No | No | Yes | Narrow modes reject. TF32 rejects on dynamic devices, including WGPU. On CPU, CUDA and HIP it records plain F32 |
 | `matmul` with an encoded right operand | Straight-through, BF16 or F32 cotangents. The packed weight gets no gradient | No | No | No | Records |
-| `matmul_bias`, `matmul_fp8` | Yes | No | No | No | Rejects |
+| dense BF16 `matmul` with bias, `operation::linalg::scaled_mm` | Yes | No | No | No | Rejects |
 | `solve_lower_unit` | F32 | No | No | No | Rejects |
-| `try_rms_norm_projection` (`ggml`) | No | No | No | No | Returns `None` |
+| `ProjectionInput::rms_norm` (`ggml`) | Ordinary RMS and cast rules when tracked | As for RMS and casts | As for RMS and casts | No | Uses the ordinary operations |
 
-`try_rms_norm_projection` accepts an untracked dense BF16 `[1,K]` row and
+`ProjectionInput::rms_norm` can pack an untracked dense BF16 `[1,K]` row and
 F32 `[K]` scale, both contiguous on one CPU, CUDA or HIP device. `K` must
 be at least 128 and divisible by four. Use `ProjectionInput::project` in
 the same forward: eligible GGML vector products share the Q8_1 pack of that
-exact BF16 row. Other products use the ordinary matmul route. Unsupported
-inputs or a missing specialization return `None`.
+exact BF16 row. Other products use the ordinary matmul route. If packing is unavailable,
+the group uses ordinary F32 normalization and a cast back to the input dtype.
 
 First-order dense and biased adjoints use full F32 or F64 products at the saved
 storage values. During required widening, eligible CUDA/HIP F32 adjoints with a
@@ -474,9 +474,9 @@ wherever the operations do.
 
 | Item | State |
 | --- | --- |
-| `amp::autocast_bf16` | A task-local scope. Inside it `matmul`, `matmul_bias` and `clumsy-nn`'s `Linear` cast F32 and BF16 operands to BF16 |
+| `amp::autocast_bf16` | A task-local scope. Inside it `matmul` with or without bias and `clumsy-nn`'s `Linear` cast F32 and BF16 operands to BF16 |
 | Other element types | Keep their own path: F16, F64, FP8, decimals and quantized operands are not cast |
-| `matmul_with` | Not affected. An explicit GEMM policy keeps its precision |
+| `operation::linalg::gemm` | Not affected. An explicit GEMM policy keeps its precision |
 | Backends | Any. The scope adds a cast in front of the normal route |
 | Gradients | The casts are recorded operations and the leaf's cotangent type does not change. Run `backward` outside the scope |
 | Loss scaling | None. There is no gradient scaler |
@@ -515,11 +515,17 @@ For residual fitting, `optim::newton_cg::least_squares_loss` computes
 | --- | --- | --- | --- | --- | --- |
 | `matmul` | F32, F64. F16, BF16, F8E4M3FN and F8E5M2 through the default GEMM policy | Yes | Yes | Yes | F32, BF16, F16, F8E4M3FN, F8E5M2 |
 | `matmul` | DECIMAL128, DECIMAL512 | Yes | No | No | No |
-| `matmul_with` | F32 as F32 or TF32. F64. F16 accumulating in F32 or F16. BF16 accumulating in F32. FP8 accumulating in F32 or F16 | Yes | Yes. TF32 matrix instructions need `sm_80` or newer | Yes | Same inputs as `matmul` with F32 accumulation only; TF32 permission keeps full F32 |
-| `matmul_bias` | BF16 | Yes | Yes | Yes | No |
-| `matmul_fp8` | F32, F16 or BF16 activations on scaled FP8 weights | Yes | Yes | Yes | No |
+| `operation::linalg::gemm` | F32 as F32 or TF32. F64. F16 accumulating in F32 or F16. BF16 accumulating in F32. FP8 accumulating in F32 or F16 | Yes | Yes. TF32 matrix instructions need `sm_80` or newer | Yes | Same inputs as `matmul` with F32 accumulation only; TF32 permission keeps full F32 |
+| dense BF16 `matmul` with bias | BF16 | Yes | Yes | Yes | No |
+| `operation::linalg::scaled_mm` | F32, F16 or BF16 activations on scaled FP8 weights | Yes | Yes | Yes | No |
 | `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML, scaled or block-scaled FP8 decoded to F32, BF16 or F16 |
 | `solve_lower_unit` | F32 | Yes | Yes | Yes | No |
+
+`x.matmul(&weight, Some(&bias))` takes a dense `[N]` bias. For the dense
+BF16 path the epilogue adds bias before output conversion. Otherwise the
+[ordinary product and addition](../tensors/operations.md#matrix-multiplication)
+contracts both apply. Encoding, decoding and packed byte I/O live in
+`clumsy_tensor::quantized`.
 
 [`Linear::with_activation`](../models/modules.md#sequential-models) uses
 `operation::Projection`. Untracked dense F32/F64 CPU products can apply column
@@ -543,7 +549,7 @@ apply to the dense product after decoding.
 
 | Cargo feature | Tried for | Otherwise |
 | --- | --- | --- |
-| `cublaslt` | `matmul` on F32 and F64, the narrow `matmul_with` modes, `matmul_bias` with a packed bias, scaled FP8 | Clumsy's own kernels, also for a layout the library cannot express |
+| `cublaslt` | `matmul` on F32 and F64, the narrow `operation::linalg::gemm` modes, dense BF16 `matmul` with a packed bias, scaled FP8 | Clumsy's own kernels, also for a layout the library cannot express |
 | `hipblaslt` | The same without the bias epilogue | The same |
 
 `solve_lower_unit` has first-order F32 gradients for both inputs. Its adjoint

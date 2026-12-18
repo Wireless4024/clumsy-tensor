@@ -316,7 +316,7 @@ impl Attention {
         let shape = self.query.layout().dims().collect::<Vec<_>>();
         let dim = shape[2].next_power_of_two().max(32);
         let grad = grad.to_dtype(DType::F32).await?.contiguous().await?;
-        let encoded = grad.quantize_with::<ScaledF8E4M3FN>(Fp8Scale::AbsMax).await?;
+        let encoded = crate::quantized::quantize_with::<ScaledF8E4M3FN>(&grad, Fp8Scale::AbsMax).await?;
         // SAFETY: `output` is the saved dense BF16 [tokens, heads, dim] FA2 result and `grad` a contiguous F32 of the
         // same shape; preparation initializes every fresh delta row and dQ element.
         let [delta, mut dq] = unsafe {

@@ -60,7 +60,7 @@ async fn caught_shape_and_matmul_failures_poison_capture_but_unpolled_work_does_
             if same_shape {
                 lhs.add_same_shape(rhs).await
             } else {
-                lhs.matmul(rhs).await
+                lhs.matmul(rhs, None).await
             }
         };
         assert!(

@@ -35,7 +35,7 @@ async fn main() -> Result<()> {
     assert!(x.shares_storage(&transposed));
     assert_eq!(transposed.get::<f32>(&[0, 1])?, 3.0);
 
-    let product = x.matmul(&transposed).await?;
+    let product = x.matmul(&transposed, None).await?;
     assert_eq!(product.as_slice::<f32>()?, [5.0, 11.0, 11.0, 25.0]);
     let doubled = (&product * 2.0f32).await?;
     assert_eq!(doubled.get::<f32>(&[1, 1])?, 50.0);
