@@ -1,4 +1,5 @@
 //! Grouped transposed convolution with independently selected output boundaries.
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     ConvTranspose2dConfig,
     Device,
@@ -17,7 +18,7 @@ async fn main() -> Result<()> {
         output_padding: [1; 2],
         ..Default::default()
     };
-    let y = x.conv_transpose2d(&w, c).await?;
+    let y = spatial::conv_transpose2d(&x, &w, c).await?;
     assert!(y.layout().dims().eq([1, 2, 2, 2]));
     assert_eq!(
         y.to_device(&Device::Cpu).await?.as_slice::<f32>()?,

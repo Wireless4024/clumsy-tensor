@@ -677,6 +677,8 @@ async fn declined_random_kernels_neither_allocate_nor_advance_the_generator() ->
 /// transfers are not permitted, and computed by the CPU once they are.
 #[clumsy_compute_macros::test]
 async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitted() -> Result<()> {
+    use clumsy_tensor::operation::spatial;
+
     let owner = device()?;
     let host = Tensor::from_slice(&[4f32, -1., 2.5, 0.5, -3., 6.], &[2, 3])?;
     let host_rows = Tensor::from_slice(&[1u32, 0], &[2])?;
@@ -725,6 +727,15 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
     falls_back!("copy", |x, _rows, _weight| x.t()?.contiguous());
     falls_back!("cat", |x, _rows, _weight| Tensor::cat(&[x, x], 0));
     falls_back!("gather_rows", |x, _rows, _weight| x.gather_rows(&[1, 0]));
+    falls_back!("conv1d", |x, _rows, weight| spatial::conv1d(
+        &x.reshape(&[1, 1, 6])?,
+        &weight.reshape(&[1, 1, 3])?,
+        Default::default()
+    ));
+    falls_back!("unfold2d", |x, _rows, _weight| spatial::unfold2d(
+        &x.reshape(&[1, 1, 2, 3])?,
+        clumsy_tensor::Patch2dConfig::new([2, 2])
+    ));
     let before = counts();
     for refusal in [
         moved.sum(1).await.unwrap_err(),

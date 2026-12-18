@@ -2,6 +2,7 @@ use super::super::{
     History,
     conv,
 };
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
     Conv1dConfig,
@@ -49,20 +50,20 @@ async fn check(device: &Device) -> Result<()> {
             rows.extend_from_slice(&data[c..]);
             let len = rows.len() / c;
             let source = Tensor::from_slice(&rows, &[1, len, c])?.transpose(1, 2)?;
-            let expected = source
-                .conv1d(
-                    &rounded,
-                    Conv1dConfig {
-                        groups: c,
-                        padding: Conv1dPadding::Causal,
-                        ..Default::default()
-                    },
-                )
-                .await?
-                .narrow(2, len - n, n)?
-                .transpose(1, 2)?
-                .contiguous()
-                .await?;
+            let expected = spatial::conv1d(
+                &source,
+                &rounded,
+                Conv1dConfig {
+                    groups: c,
+                    padding: Conv1dPadding::Causal,
+                    ..Default::default()
+                },
+            )
+            .await?
+            .narrow(2, len - n, n)?
+            .transpose(1, 2)?
+            .contiguous()
+            .await?;
             let state = source.narrow(2, len - 4, 4)?.contiguous().await?;
             let (output, next) = conv(&input, &weights, past.as_ref(), History::Last).await?;
             for (actual, reference) in [(&output, &expected), (&next, &state)] {

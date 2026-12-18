@@ -1,7 +1,7 @@
 //! Shared RGB8 ownership and allocation-free image output planning.
 //!
 //! Family processors keep their own geometry and patch order. Pixels use the
-//! CPU-style fixed-point contract of [`Tensor::resize_bicubic2d_aa`] on every
+//! CPU-style fixed-point contract of [`clumsy_tensor::operation::spatial::resize_bicubic2d_aa`] on every
 //! execution device. This is not torchvision's CUDA U8 conversion path.
 // Normalization adapted from Hugging Face Transformers 5.20.1; see THIRD_PARTY_NOTICES.md.
 // Copyright 2025 The HuggingFace Inc. team. All rights reserved.
@@ -25,6 +25,7 @@ use clumsy_nn::{
     Result,
     Tensor,
 };
+use clumsy_tensor::operation::spatial;
 use std::sync::Arc;
 
 mod model;
@@ -245,7 +246,7 @@ impl Normalize {
         let pixels = if image.size == size {
             pixels
         } else {
-            pixels.resize_bicubic2d_aa(size).await?
+            spatial::resize_bicubic2d_aa(&pixels, size).await?
         };
         let pixels = pixels.to_dtype(DType::F32).await?;
         if self.normalize {

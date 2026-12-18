@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
     Device,
@@ -124,8 +125,8 @@ async fn contract(device: &Device) -> Result<()> {
         if case == 0 {
             clumsy_reference_phase(1);
         }
-        let columns = input.im2col2d(c).await?;
-        let output = columns.col2im2d([shape[2], shape[3]], c).await?;
+        let columns = spatial::unfold2d(&input, c).await?;
+        let output = spatial::fold2d(&columns, [shape[2], shape[3]], c).await?;
         if case == 0 {
             clumsy_reference_phase(2);
         }
@@ -140,18 +141,17 @@ async fn contract(device: &Device) -> Result<()> {
         // A padded/transposed column view must fold by its own strides.
         let transposed = columns.permute(&[0, 2, 1])?.contiguous().await?.permute(&[0, 2, 1])?;
         assert_eq!(
-            host(&transposed.col2im2d([shape[2], shape[3]], c).await?).await?,
+            host(&spatial::fold2d(&transposed, [shape[2], shape[3]], c).await?).await?,
             folded
         );
     }
     let x = Tensor::from_slice_on(&[1f32, 2., 3., 4.], &[1, 1, 4], device).await?;
     let c = Patch1dConfig::new(3);
-    let cols = x.im2col1d(c).await?;
+    let cols = spatial::unfold1d(&x, c).await?;
     assert_eq!(host(&cols).await?, [1., 2., 2., 3., 3., 4.]);
-    assert_eq!(host(&cols.col2im1d(4, c).await?).await?, [1., 4., 6., 4.]);
+    assert_eq!(host(&spatial::fold1d(&cols, 4, c).await?).await?, [1., 4., 6., 4.]);
     assert_eq!(
-        x.reshape(&[1, 1, 1, 4])?
-            .im2col2d(Patch2dConfig::new([1, 3]))
+        spatial::unfold2d(&x.reshape(&[1, 1, 1, 4])?, Patch2dConfig::new([1, 3]))
             .await?
             .to_le_bytes()
             .await?,
@@ -163,7 +163,7 @@ async fn contract(device: &Device) -> Result<()> {
         dilation: 3,
         padding: [2, 1],
     };
-    let cols = x.im2col1d(c).await?;
+    let cols = spatial::unfold1d(&x, c).await?;
     let c2 = Patch2dConfig {
         kernel: [1, 2],
         stride: [1, 2],
@@ -172,11 +172,14 @@ async fn contract(device: &Device) -> Result<()> {
     };
     assert_eq!(
         cols.to_le_bytes().await?,
-        x.reshape(&[1, 1, 1, 4])?.im2col2d(c2).await?.to_le_bytes().await?
+        spatial::unfold2d(&x.reshape(&[1, 1, 1, 4])?, c2)
+            .await?
+            .to_le_bytes()
+            .await?
     );
     assert_eq!(
-        cols.col2im1d(4, c).await?.to_le_bytes().await?,
-        cols.col2im2d([1, 4], c2).await?.to_le_bytes().await?
+        spatial::fold1d(&cols, 4, c).await?.to_le_bytes().await?,
+        spatial::fold2d(&cols, [1, 4], c2).await?.to_le_bytes().await?
     );
     // The extraction/fold dot identity checks the transpose, not invertibility.
     let image = Tensor::from_slice_on(&(1..=12).map(|x| x as f32).collect::<Vec<_>>(), &[1, 1, 3, 4], device).await?;
@@ -184,7 +187,7 @@ async fn contract(device: &Device) -> Result<()> {
         padding: [[1, 0], [0, 1]],
         ..Patch2dConfig::new([2, 2])
     };
-    let u = image.im2col2d(c).await?;
+    let u = spatial::unfold2d(&image, c).await?;
     let z = Tensor::from_slice_on(
         &(0..u.numel()).map(|i| (i % 5) as f32 - 2.).collect::<Vec<_>>(),
         &u.layout().dims().collect::<Vec<_>>(),
@@ -200,7 +203,7 @@ async fn contract(device: &Device) -> Result<()> {
     let right = host(&image)
         .await?
         .iter()
-        .zip(host(&z.col2im2d([3, 4], c).await?).await?)
+        .zip(host(&spatial::fold2d(&z, [3, 4], c).await?).await?)
         .map(|(a, b)| a * b)
         .sum::<f32>();
     assert_eq!(left, right);
@@ -208,7 +211,7 @@ async fn contract(device: &Device) -> Result<()> {
         .await?
         .broadcast_as(&[2, 3, 3, 4])?;
     assert!(
-        host(&repeated.im2col2d(Patch2dConfig::new([2, 2])).await?)
+        host(&spatial::unfold2d(&repeated, Patch2dConfig::new([2, 2])).await?)
             .await?
             .iter()
             .all(|v| *v == 2.)
@@ -219,30 +222,36 @@ async fn arithmetic(device: &Device) -> Result<()> {
     let bits = [f32::from_bits(0x7fc12345), -0., f32::from_bits(1)];
     let x = Tensor::from_slice_on(&bits, &[1, 1, 3], device).await?;
     assert_eq!(
-        x.im2col1d(Patch1dConfig::new(1)).await?.to_le_bytes().await?,
+        spatial::unfold1d(&x, Patch1dConfig::new(1))
+            .await?
+            .to_le_bytes()
+            .await?,
         x.to_le_bytes().await?
     );
     let cfg = Patch1dConfig::new(3);
     macro_rules! narrow {($($ty:ty=>$large:expr),+) => {$(
         let mut values=[<$ty>::from_f32(0.);9];for (i,v) in [2,4,6].into_iter().zip([$large,1.,-$large]) {values[i]=<$ty>::from_f32(v);}
         let x=Tensor::from_slice_on(&values,&[1,3,3],device).await?;
-        assert_eq!(x.col2im1d(5,cfg).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?[2],<$ty>::from_f32(1.));
+        assert_eq!(spatial::fold1d(&x, 5,cfg).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?[2],<$ty>::from_f32(1.));
     )+};}
     narrow!(F16=>2048.,BF16=>256.);
     macro_rules! floats {($($ty:ty=>$large:expr),+) => {$(
         let mut values=[0 as $ty;9];for (i,v) in [2,4,6].into_iter().zip([$large,1.,-$large]) {values[i]=v;}
         let x=Tensor::from_slice_on(&values,&[1,3,3],device).await?;
-        assert_eq!(x.col2im1d(5,cfg).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?[2],0.);
+        assert_eq!(spatial::fold1d(&x, 5,cfg).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?[2],0.);
     )+};}
     floats!(f32=>16_777_216.,f64=>9_007_199_254_740_992.);
     macro_rules! integers {($($ty:ty),+) => {$(
         let x=Tensor::from_slice_on(&[0 as $ty,<$ty>::MAX,1,0],&[1,2,2],device).await?;
-        assert_eq!(x.col2im1d(3,Patch1dConfig::new(2)).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?[1],<$ty>::MAX.wrapping_add(1));
+        assert_eq!(spatial::fold1d(&x, 3,Patch1dConfig::new(2)).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?[1],<$ty>::MAX.wrapping_add(1));
     )+};}
     integers!(u8, u16, u32, i64);
     let x = Tensor::from_slice_on(&[i64::MAX], &[1, 1, 1], device).await?;
     assert_eq!(
-        x.im2col1d(Patch1dConfig::new(1)).await?.to_le_bytes().await?,
+        spatial::unfold1d(&x, Patch1dConfig::new(1))
+            .await?
+            .to_le_bytes()
+            .await?,
         x.to_le_bytes().await?
     );
     Ok(())
@@ -285,32 +294,34 @@ async fn column_validation_and_training_guards() -> Result<()> {
             ..c
         },
     ] {
-        assert!(x.im2col2d(bad).await.is_err());
+        assert!(spatial::unfold2d(&x, bad).await.is_err());
     }
-    assert!(x.im2col1d(Patch1dConfig::new(2)).await.is_err());
-    assert!(x.col2im2d([3, 4], c).await.is_err());
-    let cols = x.im2col2d(c).await?;
-    assert!(cols.col2im2d([3, 5], c).await.is_err());
+    assert!(spatial::unfold1d(&x, Patch1dConfig::new(2)).await.is_err());
+    assert!(spatial::fold2d(&x, [3, 4], c).await.is_err());
+    let cols = spatial::unfold2d(&x, c).await?;
+    assert!(spatial::fold2d(&cols, [3, 5], c).await.is_err());
     let wrong = Tensor::from_slice(&[1f32; 18], &[1, 3, 6])?;
-    assert!(wrong.col2im2d([3, 4], c).await.is_err());
+    assert!(spatial::fold2d(&wrong, [3, 4], c).await.is_err());
     let u64 = Tensor::from_slice(&[1u64], &[1; 4])?;
-    assert!(u64.im2col2d(Patch2dConfig::new([1, 1])).await.is_err());
+    assert!(spatial::unfold2d(&u64, Patch2dConfig::new([1, 1])).await.is_err());
     {
-        assert!(x.with_grad()?.im2col2d(c).await?.requires_grad());
-        assert!(cols.with_grad()?.col2im2d([3, 4], c).await?.requires_grad());
+        assert!(spatial::unfold2d(&x.with_grad()?, c).await?.requires_grad());
+        assert!(spatial::fold2d(&cols.with_grad()?, [3, 4], c).await?.requires_grad());
     }
     assert!(
-        clumsy_tensor::capture::with_capture(async { x.im2col2d(c).await })
+        clumsy_tensor::capture::with_capture(async { spatial::unfold2d(&x, c).await })
             .await
             .is_err()
     );
     assert!(
-        clumsy_tensor::quantized::with_fp8_scale(
-            &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[1, 1, 4, 8])?,
-            1.
+        spatial::unfold2d(
+            &clumsy_tensor::quantized::with_fp8_scale(
+                &Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[1, 1, 4, 8])?,
+                1.
+            )
+            .await?,
+            c
         )
-        .await?
-        .im2col2d(c)
         .await
         .is_err()
     );
@@ -325,24 +336,34 @@ async fn empty_columns_need_no_images_but_nonempty_zeros_do() -> Result<()> {
         Device::hip_with_images(0, Vec::new())?,
     ] {
         let x = Tensor::from_slice_on::<f32>(&[], &[0, 2, 3, 4], &d).await?;
-        assert_eq!(x.im2col2d(Patch2dConfig::new([2, 2])).await?.numel(), 0);
+        assert_eq!(spatial::unfold2d(&x, Patch2dConfig::new([2, 2])).await?.numel(), 0);
         let x = Tensor::from_slice_on::<f32>(&[], &[2, 1, 0], &d)
             .await?
             .view(DynLayout::strided(&[2, 1, 0], &[usize::MAX; 3])?, 0)?;
-        assert_eq!(x.im2col1d(Patch1dConfig::new(2)).await?.numel(), 0);
+        assert_eq!(spatial::unfold1d(&x, Patch1dConfig::new(2)).await?.numel(), 0);
         let x = Tensor::from_slice_on::<f32>(&[], &[0, 4, 6], &d).await?;
-        assert_eq!(x.col2im2d([3, 4], Patch2dConfig::new([2, 2])).await?.numel(), 0);
-        assert!(x.col2im2d([3, 4], Patch2dConfig::new([0, 2])).await.is_err());
+        assert_eq!(
+            spatial::fold2d(&x, [3, 4], Patch2dConfig::new([2, 2])).await?.numel(),
+            0
+        );
+        assert!(spatial::fold2d(&x, [3, 4], Patch2dConfig::new([0, 2])).await.is_err());
         #[cfg(not(feature = "built-in"))]
         {
             let cols = Tensor::from_slice_on::<f32>(&[], &[1, 4, 0], &d).await?;
-            assert!(cols.col2im2d([1, 1], Patch2dConfig::new([2, 2])).await.is_err());
+            assert!(
+                spatial::fold2d(&cols, [1, 1], Patch2dConfig::new([2, 2]))
+                    .await
+                    .is_err()
+            );
             let x = Tensor::from_slice_on::<f32>(&[], &[1, 1, 0], &d).await?;
             assert!(
-                x.im2col1d(Patch1dConfig {
-                    padding: [1, 1],
-                    ..Patch1dConfig::new(2)
-                })
+                spatial::unfold1d(
+                    &x,
+                    Patch1dConfig {
+                        padding: [1, 1],
+                        ..Patch1dConfig::new(2)
+                    }
+                )
                 .await
                 .is_err()
             );

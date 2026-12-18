@@ -20,39 +20,39 @@ use clumsy_kernels::conv::{
     },
 };
 
-impl Tensor {
-    /// NCHW antialiased bicubic resize with half-pixel centers (`align_corners=false`).
-    /// F32/F64 use Keys a=-0.5, normalized in-bounds taps, width then height, and
-    /// preserve overshoot. U8 uses ATen's CPU fixed-point coefficients and rounds
-    /// and saturates after each axis on every owner, including CUDA/HIP. This U8
-    /// policy differs from torchvision's CUDA float-then-round-once conversion.
-    /// Input strides/origins are respected; output storage is independent.
-    /// F32/F64 support graph VJP/JVP via the exact transpose of prepared weights.
-    /// No encoded input or graph capture; F16/BF16 are not supported.
-    pub async fn resize_bicubic2d_aa(&self, size: [usize; 2]) -> Result<Self> {
-        let attempt = self.resize_bicubic2d_aa_on_owner(size).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.resize_bicubic2d_aa(size)).await
-        })
-        .await
-    }
-    async fn resize_bicubic2d_aa_on_owner(&self, size: [usize; 2]) -> Result<Self> {
-        ensure!(self.rank() == 4, "bicubic resize requires rank-four NCHW input");
-        let input = [self.layout().dim(2), self.layout().dim(3)];
-        let layout = DynLayout::contiguous(&[self.layout().dim(0), self.layout().dim(1), size[0], size[1]])?;
-        ensure!(
-            layout.is_empty() || !input.contains(&0),
-            "nonempty bicubic output requires nonempty input axes"
-        );
-        Resize {
-            input,
-            output: size,
-            transpose: false,
-        }
-        .apply(self)
-        .await
-    }
+/// NCHW antialiased bicubic resize with half-pixel centers (`align_corners=false`).
+/// F32/F64 use Keys a=-0.5, normalized in-bounds taps, width then height, and
+/// preserve overshoot. U8 uses ATen's CPU fixed-point coefficients and rounds
+/// and saturates after each axis on every owner, including CUDA/HIP. This U8
+/// policy differs from torchvision's CUDA float-then-round-once conversion.
+/// Input strides/origins are respected; output storage is independent.
+/// F32/F64 support graph VJP/JVP via the exact transpose of prepared weights.
+/// No encoded input or graph capture; F16/BF16 are not supported.
+pub async fn resize_bicubic2d_aa(source: &Tensor, size: [usize; 2]) -> Result<Tensor> {
+    let attempt = resize_bicubic2d_aa_on_owner(source, size).await;
+    crate::execution::or_last_resort(source, attempt, [source], async |[input]| {
+        resize_bicubic2d_aa_on_owner(&input, size).await
+    })
+    .await
 }
+
+async fn resize_bicubic2d_aa_on_owner(source: &Tensor, size: [usize; 2]) -> Result<Tensor> {
+    ensure!(source.rank() == 4, "bicubic resize requires rank-four NCHW input");
+    let input = [source.layout().dim(2), source.layout().dim(3)];
+    let layout = DynLayout::contiguous(&[source.layout().dim(0), source.layout().dim(1), size[0], size[1]])?;
+    ensure!(
+        layout.is_empty() || !input.contains(&0),
+        "nonempty bicubic output requires nonempty input axes"
+    );
+    Resize {
+        input,
+        output: size,
+        transpose: false,
+    }
+    .apply(source)
+    .await
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Resize {
     input: [usize; 2],

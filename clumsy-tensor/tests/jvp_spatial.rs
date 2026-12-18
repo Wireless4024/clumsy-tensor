@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     DType,
     Device,
@@ -75,13 +76,13 @@ impl Op {
     }
     async fn run(self, x: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Unfold1 => x.im2col1d(patch1()).await,
-            Self::Fold1 => x.col2im1d(4, patch1()).await,
-            Self::Unfold2 => x.im2col2d(patch2()).await,
-            Self::Fold2 => x.col2im2d([2, 3], patch2()).await,
-            Self::Average => x.avg_pool2d(pool()).await,
-            Self::Nearest => x.upsample_nearest2d([3, 5]).await,
-            Self::Bilinear(align) => x.upsample_bilinear2d([3, 5], align).await,
+            Self::Unfold1 => spatial::unfold1d(x, patch1()).await,
+            Self::Fold1 => spatial::fold1d(x, 4, patch1()).await,
+            Self::Unfold2 => spatial::unfold2d(x, patch2()).await,
+            Self::Fold2 => spatial::fold2d(x, [2, 3], patch2()).await,
+            Self::Average => spatial::avg_pool2d(x, pool()).await,
+            Self::Nearest => spatial::upsample_nearest2d(x, [3, 5]).await,
+            Self::Bilinear(align) => spatial::upsample_bilinear2d(x, [3, 5], align).await,
         }
     }
 }
@@ -403,33 +404,40 @@ async fn domains(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()
         let x = make(dtype, &[1.; 4], &[1, 1, 2, 2], device).await?.with_grad()?;
         zero_map(
             &x,
-            &x.avg_pool2d(Pool2dConfig {
-                kernel: [3, 3],
-                stride: [1, 1],
-            })
+            &spatial::avg_pool2d(
+                &x,
+                Pool2dConfig {
+                    kernel: [3, 3],
+                    stride: [1, 1],
+                },
+            )
             .await?,
         )
         .await?;
-        zero_map(&x, &x.upsample_nearest2d([0, 3]).await?).await?;
+        zero_map(&x, &spatial::upsample_nearest2d(&x, [0, 3]).await?).await?;
         if bilinear {
             for align in [false, true] {
-                zero_map(&x, &x.upsample_bilinear2d([0, 3], align).await?).await?;
+                zero_map(&x, &spatial::upsample_bilinear2d(&x, [0, 3], align).await?).await?;
             }
         }
         let x = make(dtype, &[], &[1, 1, 0], device).await?.with_grad()?;
         zero_map(
             &x,
-            &x.im2col1d(Patch1dConfig {
-                padding: [2, 2],
-                ..patch1()
-            })
+            &spatial::unfold1d(
+                &x,
+                Patch1dConfig {
+                    padding: [2, 2],
+                    ..patch1()
+                },
+            )
             .await?,
         )
         .await?;
         let x = make(dtype, &[], &[1, 3, 0], device).await?.with_grad()?;
         zero_map(
             &x,
-            &x.col2im1d(
+            &spatial::fold1d(
+                &x,
                 2,
                 Patch1dConfig {
                     padding: [0, 0],
@@ -449,15 +457,17 @@ async fn domains(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()
         let v = make(dtype, &[11., 13., 17., 19.], &[1, 2, 2], device)
             .await?
             .with_grad()?;
-        let y = x.col2im1d(5, config).await?;
+        let y = spatial::fold1d(&x, 5, config).await?;
         modes(&y, &x, &v, &[11., 17., 13., 19., 0.]).await?;
         let x = make(dtype, &[1.; 15], &[1, 1, 3, 5], device).await?.with_grad()?;
-        let y = x
-            .avg_pool2d(Pool2dConfig {
+        let y = spatial::avg_pool2d(
+            &x,
+            Pool2dConfig {
                 kernel: [2, 2],
                 stride: [2, 2],
-            })
-            .await?;
+            },
+        )
+        .await?;
         let seed = make(dtype, &[4., 8.], &[1, 1, 1, 2], device).await?.with_grad()?;
         let adjoint = reverse(&y, &seed, &x).await?;
         close(
@@ -474,11 +484,7 @@ async fn domains(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()
         .await?;
         close(&values(&reverse(&adjoint, &h, &seed).await?).await?, &[4., 6.], 0.);
         let x = make(dtype, &[2.], &[1, 1, 1, 1], device).await?.with_grad()?;
-        let y = x
-            .broadcast_as(&[1, 1, 3, 2])?
-            .permute(&[0, 1, 3, 2])?
-            .avg_pool2d(pool())
-            .await?;
+        let y = spatial::avg_pool2d(&x.broadcast_as(&[1, 1, 3, 2])?.permute(&[0, 1, 3, 2])?, pool()).await?;
         close(
             &values(&reverse(&y, &y.ones_like().await?, &x).await?).await?,
             &[2.],
@@ -495,7 +501,7 @@ async fn cpu_spatial_endpoint_and_arithmetic() -> Result<()> {
 async fn edges(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()> {
     for &dtype in dtypes {
         let x = make(dtype, &[1.; 4], &[1, 1, 4], device).await?.with_grad()?;
-        let y = x.im2col1d(patch1()).await?;
+        let y = spatial::unfold1d(&x, patch1()).await?;
         let seed = make(
             dtype,
             &[f64::NAN, 1., 2., 3., 4., 5., 6., 7., 8., 9., 10., f64::INFINITY],
@@ -507,7 +513,7 @@ async fn edges(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()> 
         close(&values(&reverse(&y, &seed, &x).await?).await?, &[5., 15., 18., 17.], 0.);
         let x = make(dtype, &[1.], &[1, 1, 1, 1], device).await?.with_grad()?;
         let v = make(dtype, &[-0.], &[1, 1, 1, 1], device).await?.with_grad()?;
-        let y = x.upsample_nearest2d([1, 3]).await?;
+        let y = spatial::upsample_nearest2d(&x, [1, 3]).await?;
         let t = modes(&y, &x, &v, &[-0.; 3]).await?;
         for value in values(&t).await? {
             assert_eq!(value.to_bits(), (-0f64).to_bits());
@@ -520,10 +526,13 @@ async fn edges(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()> 
         let x = make(dtype, &[1., 2.], &[1, 1, 1, 2], device).await?.with_grad()?;
         let v = make(dtype, &[large, large], &[1, 1, 1, 2], device).await?;
         modes(
-            &x.avg_pool2d(Pool2dConfig {
-                kernel: [1, 2],
-                stride: [1, 1],
-            })
+            &spatial::avg_pool2d(
+                &x,
+                Pool2dConfig {
+                    kernel: [1, 2],
+                    stride: [1, 1],
+                },
+            )
             .await?,
             &x,
             &v,
@@ -531,12 +540,14 @@ async fn edges(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()> 
         )
         .await?;
         let x = make(dtype, &[1.; 3], &[1, 1, 1, 3], device).await?.with_grad()?;
-        let y = x
-            .avg_pool2d(Pool2dConfig {
+        let y = spatial::avg_pool2d(
+            &x,
+            Pool2dConfig {
                 kernel: [1, 2],
                 stride: [1, 1],
-            })
-            .await?;
+            },
+        )
+        .await?;
         let seed = make(dtype, &[large, large], &[1, 1, 1, 2], device).await?.with_grad()?;
         close(
             &values(&reverse(&y, &seed, &x).await?).await?,
@@ -550,7 +561,7 @@ async fn edges(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()> 
         let v = make(dtype, &[2., f64::NAN, f64::INFINITY, f64::NAN], &[1, 1, 2, 2], device)
             .await?
             .with_grad()?;
-        let y = x.upsample_bilinear2d([1, 1], true).await?;
+        let y = spatial::upsample_bilinear2d(&x, [1, 1], true).await?;
         modes(&y, &x, &v, &[f64::NAN]).await?;
         let seed = make(dtype, &[f64::NAN], &[1, 1, 1, 1], device).await?.with_grad()?;
         let adjoint = reverse(&y, &seed, &x).await?;
@@ -558,12 +569,12 @@ async fn edges(device: &Device, dtypes: &[DType], bilinear: bool) -> Result<()> 
         assert!(actual.iter().all(|v| v.is_nan()));
         close(&values(&reverse(&adjoint, &v, &seed).await?).await?, &[f64::NAN], 0.);
         let v = make(dtype, &[2., 6., 10., 14.], &[1, 1, 2, 2], device).await?;
-        modes(&x.upsample_bilinear2d([1, 1], false).await?, &x, &v, &[8.]).await?;
+        modes(&spatial::upsample_bilinear2d(&x, [1, 1], false).await?, &x, &v, &[8.]).await?;
         modes(&y, &x, &v, &[2.]).await?;
         for align in [false, true] {
             let x = make(dtype, &[7.], &[1, 1, 1, 1], device).await?.with_grad()?;
             let v = make(dtype, &[3.], &[1, 1, 1, 1], device).await?;
-            let y = x.upsample_bilinear2d([2, 3], align).await?;
+            let y = spatial::upsample_bilinear2d(&x, [2, 3], align).await?;
             modes(&y, &x, &v, &[3.; 6]).await?;
             let seed = y.ones_like().await?.with_grad()?;
             let adjoint = reverse(&y, &seed, &x).await?;
@@ -623,17 +634,17 @@ async fn composition(device: &Device, dtypes: &[DType], bilinear: bool) -> Resul
             .await?
             .with_grad()?;
         let v = x.ones_like().await?;
-        let mut y = x
-            .im2col2d(patch2())
-            .await?
-            .col2im2d([2, 3], patch2())
-            .await?
-            .avg_pool2d(pool())
-            .await?
-            .upsample_nearest2d([2, 4])
-            .await?;
+        let mut y = spatial::upsample_nearest2d(
+            &spatial::avg_pool2d(
+                &spatial::fold2d(&spatial::unfold2d(&x, patch2()).await?, [2, 3], patch2()).await?,
+                pool(),
+            )
+            .await?,
+            [2, 4],
+        )
+        .await?;
         let (c, s, r) = if bilinear {
-            y = y.upsample_bilinear2d([1, 3], false).await?;
+            y = spatial::upsample_bilinear2d(&y, [1, 3], false).await?;
             (vec![0.75, 3., 1.5, 0.375, 1.5, 0.75], 24.75, 7.875)
         } else {
             (vec![2., 8., 4., 1., 4., 2.], 66., 21.)
@@ -679,14 +690,14 @@ async fn boundaries(device: &Device, dtypes: &[DType], bilinear: bool) -> Result
         let shape = if empty { [0, 1, 2, 3] } else { [1, 1, 2, 3] };
         let data = vec![1.; shape.iter().product()];
         let x = make(DType::F32, &data, &shape, device).await?.with_grad()?;
-        let y = x.avg_pool2d(pool()).await?;
+        let y = spatial::avg_pool2d(&x, pool()).await?;
         if wide {
             let mixed = make(DType::F32, &data, &shape, device)
                 .await?
                 .with_grad_dtype(DType::F64)?;
-            assert!(mixed.avg_pool2d(pool()).await.is_err());
-            assert!(mixed.upsample_nearest2d([3, 5]).await.is_err());
-            assert!(mixed.im2col2d(patch2()).await.is_err());
+            assert!(spatial::avg_pool2d(&mixed, pool()).await.is_err());
+            assert!(spatial::upsample_nearest2d(&mixed, [3, 5]).await.is_err());
+            assert!(spatial::unfold2d(&mixed, patch2()).await.is_err());
             let seed = make(
                 DType::F32,
                 &vec![1.; y.numel()],
@@ -704,7 +715,7 @@ async fn boundaries(device: &Device, dtypes: &[DType], bilinear: bool) -> Result
                 .with_grad_dtype(DType::F64)?;
             assert!(adjoint.backward_with(&mixed).await.is_ok());
             assert!(adjoint.backward_graph_with(&mixed).await.is_err());
-            let y = x.upsample_nearest2d([3, 5]).await?;
+            let y = spatial::upsample_nearest2d(&x, [3, 5]).await?;
             let seed = make(
                 DType::F32,
                 &vec![1.; y.numel()],
@@ -721,13 +732,13 @@ async fn boundaries(device: &Device, dtypes: &[DType], bilinear: bool) -> Result
             assert!(adjoint.backward_graph_with(&mixed).await.is_err());
         } else {
             assert!(x.detach().with_grad_dtype(DType::F64).is_err());
-            assert!(x.upsample_bilinear2d([3, 5], false).await.is_err());
-            assert!(x.upsample_bilinear2d([3, 5], true).await.is_err());
+            assert!(spatial::upsample_bilinear2d(&x, [3, 5], false).await.is_err());
+            assert!(spatial::upsample_bilinear2d(&x, [3, 5], true).await.is_err());
         }
     }
     let x = make(DType::F32, &[1.; 6], &[1, 1, 2, 3], device).await?.with_grad()?;
     let other = x.detach().with_grad()?;
-    let y = x.max_pool2d(pool()).await?;
+    let y = spatial::max_pool2d(&x, pool()).await?;
     for (input, value) in [(&x, 1.), (&other, 0.)] {
         for graph in [false, true] {
             let result = if graph {
@@ -744,11 +755,11 @@ async fn boundaries(device: &Device, dtypes: &[DType], bilinear: bool) -> Result
         0.,
     );
     let half = x.detach().to_dtype(DType::F16).await?.with_grad()?;
-    assert!(half.avg_pool2d(pool()).await.is_err());
-    assert!(half.upsample_nearest2d([3, 5]).await.is_err());
-    assert!(half.im2col2d(patch2()).await.is_err());
+    assert!(spatial::avg_pool2d(&half, pool()).await.is_err());
+    assert!(spatial::upsample_nearest2d(&half, [3, 5]).await.is_err());
+    assert!(spatial::unfold2d(&half, patch2()).await.is_err());
     assert!(
-        clumsy_tensor::no_grad(async { half.avg_pool2d(pool()).await })
+        clumsy_tensor::no_grad(async { spatial::avg_pool2d(&half, pool()).await })
             .await
             .is_ok()
     );

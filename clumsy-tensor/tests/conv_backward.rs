@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     Conv1dConfig,
     Conv1dPadding,
@@ -30,7 +31,8 @@ impl Operation {
     async fn run(self, x: &Tensor, w: &Tensor) -> Result<Tensor> {
         match self {
             Self::Conv1 => {
-                x.conv1d(
+                spatial::conv1d(
+                    x,
                     w,
                     Conv1dConfig {
                         groups: 2,
@@ -42,7 +44,8 @@ impl Operation {
                 .await
             }
             Self::Conv2 => {
-                x.conv2d(
+                spatial::conv2d(
+                    x,
                     w,
                     Conv2dConfig {
                         groups: 2,
@@ -54,7 +57,8 @@ impl Operation {
                 .await
             }
             Self::Transpose1 => {
-                x.conv_transpose1d(
+                spatial::conv_transpose1d(
+                    x,
                     w,
                     ConvTranspose1dConfig {
                         groups: 2,
@@ -67,7 +71,8 @@ impl Operation {
                 .await
             }
             Self::Transpose2 => {
-                x.conv_transpose2d(
+                spatial::conv_transpose2d(
+                    x,
                     w,
                     ConvTranspose2dConfig {
                         groups: 2,
@@ -247,25 +252,32 @@ async fn contract(device: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&[1f64, 2., 3., 4.], &[1, 1, 2, 2], device)
         .await?
         .with_grad()?;
-    let repeated = x.conv2d(&x, Conv2dConfig::default()).await?.backward().await?;
+    let repeated = spatial::conv2d(&x, &x, Conv2dConfig::default())
+        .await?
+        .backward()
+        .await?;
     assert_eq!(values(repeated.get(&x).unwrap().unwrap()).await?, [2., 4., 6., 8.]);
     // Semantic broadcast/permutation adjoints remain connected to original leaves.
     let leaf = Tensor::from_slice_on(&[2f64], &[1, 1, 1, 1], device)
         .await?
         .with_grad()?;
     let weight = Tensor::from_slice_on(&[3f64; 4], &[1, 1, 2, 2], device).await?;
-    let y = leaf
-        .broadcast_as(&[1, 1, 2, 3])?
-        .permute(&[0, 1, 3, 2])?
-        .conv2d(&weight, Conv2dConfig::default())
-        .await?;
+    let y = spatial::conv2d(
+        &leaf.broadcast_as(&[1, 1, 2, 3])?.permute(&[0, 1, 3, 2])?,
+        &weight,
+        Conv2dConfig::default(),
+    )
+    .await?;
     assert_eq!(values(y.backward().await?.get(&leaf).unwrap().unwrap()).await?, [24.]);
     // No windows still produce explicit zero gradients for nonempty operands.
     let x = Tensor::from_slice_on(&[1f64], &[1, 1, 1], device).await?.with_grad()?;
     let w = Tensor::from_slice_on(&[2f64; 3], &[1, 1, 3], device)
         .await?
         .with_grad()?;
-    let z = x.conv1d(&w, Conv1dConfig::default()).await?.backward().await?;
+    let z = spatial::conv1d(&x, &w, Conv1dConfig::default())
+        .await?
+        .backward()
+        .await?;
     assert_eq!(values(z.get(&x).unwrap().unwrap()).await?, [0.]);
     assert_eq!(values(z.get(&w).unwrap().unwrap()).await?, [0.; 3]);
     let x = Tensor::from_slice_on::<f64>(&[], &[0, 1, 3, 4], device)
@@ -274,7 +286,10 @@ async fn contract(device: &Device) -> Result<()> {
     let w = Tensor::from_slice_on(&[2f64; 4], &[1, 1, 2, 2], device)
         .await?
         .with_grad()?;
-    let z = x.conv2d(&w, Conv2dConfig::default()).await?.backward().await?;
+    let z = spatial::conv2d(&x, &w, Conv2dConfig::default())
+        .await?
+        .backward()
+        .await?;
     assert_eq!(z.get(&x).unwrap().unwrap().numel(), 0);
     assert_eq!(values(z.get(&w).unwrap().unwrap()).await?, [0.; 4]);
     device.synchronize().await
@@ -309,8 +324,8 @@ async fn empty_convolution_gradients_need_no_images() -> Result<()> {
         let x = Tensor::from_slice_on::<f32>(&[], &[1, 0, 3], &d).await?.with_grad()?;
         let w = Tensor::from_slice_on::<f32>(&[], &[0, 0, 2], &d).await?.with_grad()?;
         for y in [
-            x.conv1d(&w, Conv1dConfig::default()).await?,
-            x.conv_transpose1d(&w, ConvTranspose1dConfig::default()).await?,
+            spatial::conv1d(&x, &w, Conv1dConfig::default()).await?,
+            spatial::conv_transpose1d(&x, &w, ConvTranspose1dConfig::default()).await?,
         ] {
             let z = y.backward().await?;
             assert_eq!(z.get(&x).unwrap().unwrap().numel(), 0);
@@ -319,8 +334,8 @@ async fn empty_convolution_gradients_need_no_images() -> Result<()> {
         let x = x.reshape(&[1, 0, 1, 3])?;
         let w = w.reshape(&[0, 0, 1, 2])?;
         for y in [
-            x.conv2d(&w, Conv2dConfig::default()).await?,
-            x.conv_transpose2d(&w, ConvTranspose2dConfig::default()).await?,
+            spatial::conv2d(&x, &w, Conv2dConfig::default()).await?,
+            spatial::conv_transpose2d(&x, &w, ConvTranspose2dConfig::default()).await?,
         ] {
             assert!(y.backward().await.is_ok());
         }

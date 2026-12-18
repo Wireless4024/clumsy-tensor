@@ -9,6 +9,7 @@ use crate::{
     TensorElement,
     TensorError,
 };
+pub use bicubic::resize_bicubic2d_aa;
 use clumsy_compute::TypedKernel;
 use clumsy_kernels::conv::{
     PreparedResize2d,
@@ -20,50 +21,52 @@ use clumsy_kernels::conv::{
     },
 };
 
-impl Tensor {
-    /// NCHW nearest samples at floor(output_index * input_size / output_size).
-    /// Copies exact value bits, supports shrinking and enlarging, and reads
-    /// strides/origins directly. This is not a center-aligned nearest mode.
-    pub async fn upsample_nearest2d(&self, size: [usize; 2]) -> Result<Self> {
-        let attempt = self.upsample_nearest2d_on_owner(size).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.upsample_nearest2d(size)).await
-        })
-        .await
-    }
-    async fn upsample_nearest2d_on_owner(&self, size: [usize; 2]) -> Result<Self> {
-        let operation = "upsample_nearest2d";
-        validate(self, operation)?;
-        let p = PreparedResize2d::new(self.layout(), size, Resize2dMode::Nearest)?;
-        macro_rules! types {($($variant:ident=>$ty:ty),+) => {match self.dtype() {
-            $(DType::$variant=>typed::<$ty>(self,p,<Resize2dArgs<$ty> as clumsy_compute::Entry<Nearest>>::KERNEL,operation,Resize2dMode::Nearest),)+
-            dtype=>Err(TensorError::UnsupportedOperation {operation,dtype}.into()),
-        }};}
-        types!(F32=>f32,F64=>f64,F16=>crate::F16,BF16=>crate::BF16,U8=>u8,U16=>u16,U32=>u32,I64=>i64)
-    }
-    /// NCHW bilinear resizing using explicit corner alignment or half-pixel
-    /// centers with edge clamping. Coordinates/interpolation use F32 for F32 and
-    /// F16/BF16 (narrowing once), F64 for F64. U8/U32 use F64 then a saturating,
-    /// truncating integer conversion. No antialiasing or scale-factor override.
-    /// Zero-weight floating products are evaluated, including nonfinite values.
-    pub async fn upsample_bilinear2d(&self, size: [usize; 2], align_corners: bool) -> Result<Self> {
-        let attempt = self.upsample_bilinear2d_on_owner(size, align_corners).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.upsample_bilinear2d(size, align_corners)).await
-        })
-        .await
-    }
-    async fn upsample_bilinear2d_on_owner(&self, size: [usize; 2], align_corners: bool) -> Result<Self> {
-        let operation = "upsample_bilinear2d";
-        validate(self, operation)?;
-        let p = PreparedResize2d::new(self.layout(), size, Resize2dMode::Bilinear { align_corners })?;
-        macro_rules! types {($($variant:ident=>$ty:ty),+) => {match self.dtype() {
-            $(DType::$variant=>typed::<$ty>(self,p,<Resize2dArgs<$ty> as clumsy_compute::Entry<Bilinear>>::KERNEL,operation,Resize2dMode::Bilinear {align_corners}),)+
-            dtype=>Err(TensorError::UnsupportedOperation {operation,dtype}.into()),
-        }};}
-        types!(F32=>f32,F64=>f64,F16=>crate::F16,BF16=>crate::BF16,U8=>u8,U32=>u32)
-    }
+/// NCHW nearest samples at floor(output_index * input_size / output_size).
+/// Copies exact value bits, supports shrinking and enlarging, and reads
+/// strides/origins directly. This is not a center-aligned nearest mode.
+pub async fn upsample_nearest2d(source: &Tensor, size: [usize; 2]) -> Result<Tensor> {
+    let attempt = upsample_nearest2d_on_owner(source, size);
+    crate::execution::or_last_resort(source, attempt, [source], async |[input]| {
+        upsample_nearest2d_on_owner(&input, size)
+    })
+    .await
 }
+
+fn upsample_nearest2d_on_owner(source: &Tensor, size: [usize; 2]) -> Result<Tensor> {
+    let operation = "upsample_nearest2d";
+    validate(source, operation)?;
+    let p = PreparedResize2d::new(source.layout(), size, Resize2dMode::Nearest)?;
+    macro_rules! types {($($variant:ident=>$ty:ty),+) => {match source.dtype() {
+        $(DType::$variant=>typed::<$ty>(source,p,<Resize2dArgs<$ty> as clumsy_compute::Entry<Nearest>>::KERNEL,operation,Resize2dMode::Nearest),)+
+        dtype=>Err(TensorError::UnsupportedOperation {operation,dtype}.into()),
+    }};}
+    types!(F32=>f32,F64=>f64,F16=>crate::F16,BF16=>crate::BF16,U8=>u8,U16=>u16,U32=>u32,I64=>i64)
+}
+
+/// NCHW bilinear resizing using explicit corner alignment or half-pixel
+/// centers with edge clamping. Coordinates/interpolation use F32 for F32 and
+/// F16/BF16 (narrowing once), F64 for F64. U8/U32 use F64 then a saturating,
+/// truncating integer conversion. No antialiasing or scale-factor override.
+/// Zero-weight floating products are evaluated, including nonfinite values.
+pub async fn upsample_bilinear2d(source: &Tensor, size: [usize; 2], align_corners: bool) -> Result<Tensor> {
+    let attempt = upsample_bilinear2d_on_owner(source, size, align_corners);
+    crate::execution::or_last_resort(source, attempt, [source], async |[input]| {
+        upsample_bilinear2d_on_owner(&input, size, align_corners)
+    })
+    .await
+}
+
+fn upsample_bilinear2d_on_owner(source: &Tensor, size: [usize; 2], align_corners: bool) -> Result<Tensor> {
+    let operation = "upsample_bilinear2d";
+    validate(source, operation)?;
+    let p = PreparedResize2d::new(source.layout(), size, Resize2dMode::Bilinear { align_corners })?;
+    macro_rules! types {($($variant:ident=>$ty:ty),+) => {match source.dtype() {
+        $(DType::$variant=>typed::<$ty>(source,p,<Resize2dArgs<$ty> as clumsy_compute::Entry<Bilinear>>::KERNEL,operation,Resize2dMode::Bilinear {align_corners}),)+
+        dtype=>Err(TensorError::UnsupportedOperation {operation,dtype}.into()),
+    }};}
+    types!(F32=>f32,F64=>f64,F16=>crate::F16,BF16=>crate::BF16,U8=>u8,U32=>u32)
+}
+
 fn validate(source: &Tensor, operation: &'static str) -> Result<()> {
     source.storage().require_dense(operation)?;
     if crate::autograd::recording() && source.requires_grad() {
@@ -209,8 +212,8 @@ impl crate::operation::record::SingleRule<1> for Resize2dMode {
 }
 async fn apply(source: &Tensor, size: [usize; 2], mode: Resize2dMode) -> Result<Tensor> {
     match mode {
-        Resize2dMode::Nearest => source.upsample_nearest2d(size).await,
-        Resize2dMode::Bilinear { align_corners } => source.upsample_bilinear2d(size, align_corners).await,
+        Resize2dMode::Nearest => upsample_nearest2d(source, size).await,
+        Resize2dMode::Bilinear { align_corners } => upsample_bilinear2d(source, size, align_corners).await,
     }
 }
 #[derive(Debug)]

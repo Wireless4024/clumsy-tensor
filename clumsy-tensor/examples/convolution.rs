@@ -1,4 +1,5 @@
 //! Grouped forward and transposed convolutions; choose CLUMSY_DEVICE.
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     Conv1dConfig,
     Conv1dPadding,
@@ -19,7 +20,7 @@ async fn main() -> Result<()> {
         padding: Conv1dPadding::Causal,
         ..Default::default()
     };
-    let output = input.conv1d(&weight, config).await?;
+    let output = spatial::conv1d(&input, &weight, config).await?;
     assert_eq!(
         output.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
         [2., 5., 8., 11., 40., 110., 180., 250.]
@@ -50,15 +51,15 @@ async fn main() -> Result<()> {
         &device,
     )
     .await?;
-    let output = image
-        .conv2d(
-            &filter,
-            Conv2dConfig {
-                groups: 2,
-                ..Default::default()
-            },
-        )
-        .await?;
+    let output = spatial::conv2d(
+        &image,
+        &filter,
+        Conv2dConfig {
+            groups: 2,
+            ..Default::default()
+        },
+    )
+    .await?;
     assert!(output.layout().dims().eq([1, 2, 2, 2]));
     assert_eq!(
         output.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
@@ -75,18 +76,18 @@ async fn main() -> Result<()> {
     );
     let input = Tensor::from_slice_on(&[1f32, 2., 3., 10., 20., 30.], &[1, 2, 3], &device).await?;
     let weight = Tensor::from_slice_on(&[1f32, 10., 100., 1., 2., 3.], &[2, 1, 3], &device).await?;
-    let output = input
-        .conv_transpose1d(
-            &weight,
-            ConvTranspose1dConfig {
-                groups: 2,
-                stride: 2,
-                padding: [1, 1],
-                output_padding: 1,
-                ..Default::default()
-            },
-        )
-        .await?;
+    let output = spatial::conv_transpose1d(
+        &input,
+        &weight,
+        ConvTranspose1dConfig {
+            groups: 2,
+            stride: 2,
+            padding: [1, 1],
+            output_padding: 1,
+            ..Default::default()
+        },
+    )
+    .await?;
     assert!(output.layout().dims().eq([1, 2, 6]));
     assert_eq!(
         output.to_device(&Device::Cpu).await?.as_slice::<f32>()?,

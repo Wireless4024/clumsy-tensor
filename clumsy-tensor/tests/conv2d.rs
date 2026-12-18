@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
     Conv1dConfig,
@@ -166,7 +167,7 @@ async fn contract(device: &Device) -> Result<()> {
         if case == 0 {
             clumsy_conv2d_phase(1);
         }
-        let output = a.conv2d(&b, config).await?;
+        let output = spatial::conv2d(&a, &b, config).await?;
         if case == 0 {
             clumsy_conv2d_phase(2);
         }
@@ -198,37 +199,37 @@ async fn contract(device: &Device) -> Result<()> {
         dilation: 3,
         padding: Conv1dPadding::Explicit([2, 3]),
     };
-    let expected = x.conv1d(&w, c).await?.to_le_bytes().await?;
+    let expected = spatial::conv1d(&x, &w, c).await?.to_le_bytes().await?;
     assert_eq!(
-        x.reshape(&[2, 2, 1, 9])?
-            .conv2d(
-                &w.reshape(&[4, 1, 1, 3])?,
-                Conv2dConfig {
-                    groups: 2,
-                    stride: [1, 2],
-                    dilation: [1, 3],
-                    padding: [[0, 0], [2, 3]]
-                }
-            )
-            .await?
-            .to_le_bytes()
-            .await?,
+        spatial::conv2d(
+            &x.reshape(&[2, 2, 1, 9])?,
+            &w.reshape(&[4, 1, 1, 3])?,
+            Conv2dConfig {
+                groups: 2,
+                stride: [1, 2],
+                dilation: [1, 3],
+                padding: [[0, 0], [2, 3]]
+            }
+        )
+        .await?
+        .to_le_bytes()
+        .await?,
         expected
     );
     assert_eq!(
-        x.reshape(&[2, 2, 9, 1])?
-            .conv2d(
-                &w.reshape(&[4, 1, 3, 1])?,
-                Conv2dConfig {
-                    groups: 2,
-                    stride: [2, 1],
-                    dilation: [3, 1],
-                    padding: [[2, 3], [0, 0]]
-                }
-            )
-            .await?
-            .to_le_bytes()
-            .await?,
+        spatial::conv2d(
+            &x.reshape(&[2, 2, 9, 1])?,
+            &w.reshape(&[4, 1, 3, 1])?,
+            Conv2dConfig {
+                groups: 2,
+                stride: [2, 1],
+                dilation: [3, 1],
+                padding: [[2, 3], [0, 0]]
+            }
+        )
+        .await?
+        .to_le_bytes()
+        .await?,
         expected
     );
     let x = Tensor::from_slice_on(&[2f32], &[1; 4], device)
@@ -239,7 +240,8 @@ async fn contract(device: &Device) -> Result<()> {
         .broadcast_as(&[4, 1, 2, 2])?;
     assert_eq!(
         host(
-            &x.conv2d(
+            &spatial::conv2d(
+                &x,
                 &w,
                 Conv2dConfig {
                     groups: 2,
@@ -252,14 +254,18 @@ async fn contract(device: &Device) -> Result<()> {
         [24.; 48]
     );
     let x = Tensor::from_slice_on(&[1f32, 2., 3., 4.], &[1, 1, 2, 2], device).await?;
-    assert_eq!(host(&x.conv2d(&x, Conv2dConfig::default()).await?).await?, [30.]);
+    assert_eq!(
+        host(&spatial::conv2d(&x, &x, Conv2dConfig::default()).await?).await?,
+        [30.]
+    );
     for (shape, padding) in [([2, 1, 0, 3], [[1, 1], [0, 0]]), ([2, 1, 3, 0], [[0, 0], [1, 1]])] {
         let x = Tensor::from_slice_on::<f32>(&[], &shape, device)
             .await?
             .view(DynLayout::strided(&shape, &[usize::MAX; 4])?, 0)?;
         let w = Tensor::from_slice_on(&[f32::NAN; 4], &[1, 1, 2, 2], device).await?;
         assert_eq!(
-            x.conv2d(
+            spatial::conv2d(
+                &x,
                 &w,
                 Conv2dConfig {
                     padding,
@@ -278,7 +284,10 @@ async fn arithmetic(device: &Device) -> Result<()> {
     for (shape, want) in [([1, 2, 1, 2], 1.), ([1, 1, 2, 2], 2.)] {
         let x = Tensor::from_slice_on(&[16_777_216f32, -16_777_216., 1., 1.], &shape, device).await?;
         let w = Tensor::from_slice_on(&[1f32; 4], &shape, device).await?;
-        assert_eq!(host(&x.conv2d(&w, Conv2dConfig::default()).await?).await?, [want]);
+        assert_eq!(
+            host(&spatial::conv2d(&x, &w, Conv2dConfig::default()).await?).await?,
+            [want]
+        );
         let x = Tensor::from_slice_on(
             &[9_007_199_254_740_992f64, -9_007_199_254_740_992., 1., 1.],
             &shape,
@@ -287,7 +296,7 @@ async fn arithmetic(device: &Device) -> Result<()> {
         .await?;
         let w = Tensor::from_slice_on(&[1f64; 4], &shape, device).await?;
         assert_eq!(
-            x.conv2d(&w, Conv2dConfig::default())
+            spatial::conv2d(&x, &w, Conv2dConfig::default())
                 .await?
                 .to_device(&Device::Cpu)
                 .await?
@@ -298,18 +307,19 @@ async fn arithmetic(device: &Device) -> Result<()> {
     macro_rules! narrow {($($ty:ty=>$big:expr),+) => {$(
         let x=Tensor::from_slice_on(&[$big,1.,-$big].map(<$ty>::from_f32),&[1,1,1,3],device).await?;
         let w=Tensor::from_slice_on(&[<$ty>::from_f32(1.);3],&[1,1,1,3],device).await?;
-        assert_eq!(x.conv2d(&w,Conv2dConfig::default()).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[<$ty>::from_f32(1.)]);
+        assert_eq!(spatial::conv2d(&x, &w,Conv2dConfig::default()).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[<$ty>::from_f32(1.)]);
     )+};}
     narrow!(F16=>2048.,BF16=>256.);
     macro_rules! integers {($($ty:ty),+) => {$(
         let x=Tensor::from_slice_on(&[<$ty>::MAX,2],&[1,1,1,2],device).await?;
         let w=Tensor::from_slice_on(&[2 as $ty;2],&[1,1,1,2],device).await?;
-        assert_eq!(x.conv2d(&w,Conv2dConfig::default()).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[2]);
+        assert_eq!(spatial::conv2d(&x, &w,Conv2dConfig::default()).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[2]);
     )+};}
     integers!(u8, u16, u32, i64);
     let x = Tensor::from_slice_on(&[9_007_199_254_740_993i64], &[1; 4], device).await?;
     assert_eq!(
-        x.conv2d(
+        spatial::conv2d(
+            &x,
             &Tensor::from_slice_on(&[1i64], &[1; 4], device).await?,
             Conv2dConfig::default()
         )
@@ -337,7 +347,8 @@ async fn arithmetic(device: &Device) -> Result<()> {
     .await?;
     assert_eq!(
         host(
-            &x.conv2d(
+            &spatial::conv2d(
+                &x,
                 &w,
                 Conv2dConfig {
                     padding: [[1, 1], [1, 1]],
@@ -351,7 +362,7 @@ async fn arithmetic(device: &Device) -> Result<()> {
     );
     let x = Tensor::from_slice_on(&[0f32], &[1; 4], device).await?;
     let w = Tensor::from_slice_on(&[f32::INFINITY], &[1; 4], device).await?;
-    assert!(host(&x.conv2d(&w, Conv2dConfig::default()).await?).await?[0].is_nan());
+    assert!(host(&spatial::conv2d(&x, &w, Conv2dConfig::default()).await?).await?[0].is_nan());
     Ok(())
 }
 #[clumsy_compute_macros::test]
@@ -404,33 +415,41 @@ async fn invalid_conv2d_requests_preserve_guards() -> Result<()> {
             ..c
         },
     ] {
-        assert!(x.conv2d(&w, bad).await.is_err());
+        assert!(spatial::conv2d(&x, &w, bad).await.is_err());
     }
-    assert!(x.reshape(&[2, 3, 4])?.conv2d(&w, c).await.is_err());
-    assert!(x.conv2d(&w.reshape(&[2, 2, 4])?, c).await.is_err());
+    assert!(spatial::conv2d(&x.reshape(&[2, 3, 4])?, &w, c).await.is_err());
+    assert!(spatial::conv2d(&x, &w.reshape(&[2, 2, 4])?, c).await.is_err());
     for shape in [[2, 2, 0, 2], [2, 2, 2, 0]] {
-        assert!(x.conv2d(&Tensor::from_slice::<f32>(&[], &shape)?, c).await.is_err());
+        assert!(
+            spatial::conv2d(&x, &Tensor::from_slice::<f32>(&[], &shape)?, c)
+                .await
+                .is_err()
+        );
     }
     assert!(
-        x.conv2d(&Tensor::from_slice(&[1f64; 16], &[2, 2, 2, 2])?, c)
+        spatial::conv2d(&x, &Tensor::from_slice(&[1f64; 16], &[2, 2, 2, 2])?, c)
             .await
             .is_err()
     );
     let unsupported = Tensor::from_slice(&[1u64], &[1; 4])?;
-    assert!(unsupported.conv2d(&unsupported, c).await.is_err());
+    assert!(spatial::conv2d(&unsupported, &unsupported, c).await.is_err());
     let one = Tensor::from_slice(&[1u8], &[1; 4])?;
-    assert!(one.broadcast_as(&[usize::MAX, 1, 1, 1])?.conv2d(&one, c).await.is_err());
+    assert!(
+        spatial::conv2d(&one.broadcast_as(&[usize::MAX, 1, 1, 1])?, &one, c)
+            .await
+            .is_err()
+    );
     {
-        assert!(x.with_grad()?.conv2d(&w, c).await?.requires_grad());
-        assert!(x.conv2d(&w.with_grad()?, c).await?.requires_grad());
+        assert!(spatial::conv2d(&x.with_grad()?, &w, c).await?.requires_grad());
+        assert!(spatial::conv2d(&x, &w.with_grad()?, c).await?.requires_grad());
         assert!(
-            clumsy_tensor::no_grad(async { x.with_grad()?.conv2d(&w, c).await })
+            clumsy_tensor::no_grad(async { spatial::conv2d(&x.with_grad()?, &w, c).await })
                 .await
                 .is_ok()
         );
     }
     assert!(
-        clumsy_tensor::capture::with_capture(async { x.conv2d(&w, c).await })
+        clumsy_tensor::capture::with_capture(async { spatial::conv2d(&x, &w, c).await })
             .await
             .is_err()
     );
@@ -439,7 +458,7 @@ async fn invalid_conv2d_requests_preserve_guards() -> Result<()> {
         1.,
     )
     .await?;
-    assert!(encoded.conv2d(&encoded, c).await.is_err());
+    assert!(spatial::conv2d(&encoded, &encoded, c).await.is_err());
     assert_eq!(x.as_slice::<f32>()?, [1.; 24]);
     assert_eq!(w.as_slice::<f32>()?, [1.; 16]);
     Ok(())
@@ -455,19 +474,24 @@ async fn empty_conv2d_needs_no_images_but_nonempty_zeros_do() -> Result<()> {
         let w = Tensor::from_slice_on(&[1f32; 12], &[2, 1, 2, 3], &device).await?;
         for shape in [[0, 1, 3, 4], [1, 1, 0, 4], [1, 1, 3, 0], [1, 1, 1, 4], [1, 1, 3, 2]] {
             let x = Tensor::from_slice_on(&vec![0f32; shape.iter().product()], &shape, &device).await?;
-            assert_eq!(x.conv2d(&w, Conv2dConfig::default()).await?.numel(), 0);
+            assert_eq!(spatial::conv2d(&x, &w, Conv2dConfig::default()).await?.numel(), 0);
         }
         let x = Tensor::from_slice_on(&[1f32; 12], &[1, 1, 3, 4], &device).await?;
         let w = Tensor::from_slice_on::<f32>(&[], &[0, 1, 2, 3], &device).await?;
-        assert_eq!(x.conv2d(&w, Conv2dConfig::default()).await?.numel(), 0);
+        assert_eq!(spatial::conv2d(&x, &w, Conv2dConfig::default()).await?.numel(), 0);
         let x = Tensor::from_slice_on::<f32>(&[], &[0, 1, 3, 4], &device).await?;
         assert!(
-            x.conv2d(&Tensor::from_slice(&[1f32; 6], &[1, 1, 2, 3])?, Conv2dConfig::default())
-                .await
-                .is_err()
+            spatial::conv2d(
+                &x,
+                &Tensor::from_slice(&[1f32; 6], &[1, 1, 2, 3])?,
+                Conv2dConfig::default()
+            )
+            .await
+            .is_err()
         );
         assert!(
-            x.conv2d(
+            spatial::conv2d(
+                &x,
                 &w,
                 Conv2dConfig {
                     stride: [1, 0],
@@ -482,7 +506,7 @@ async fn empty_conv2d_needs_no_images_but_nonempty_zeros_do() -> Result<()> {
             let x = Tensor::from_slice_on::<f32>(&[], &[2, 0, 3, 4], &device).await?;
             let w = Tensor::from_slice_on::<f32>(&[], &[3, 0, 2, 2], &device).await?;
             assert!(
-                x.conv2d(&w, Conv2dConfig::default()).await.is_err(),
+                spatial::conv2d(&x, &w, Conv2dConfig::default()).await.is_err(),
                 "nonempty zero output requires initialization"
             );
         }

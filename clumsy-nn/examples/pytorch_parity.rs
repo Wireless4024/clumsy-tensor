@@ -20,6 +20,7 @@ use clumsy_tensor::operation::normalization::{
     rms_norm,
 };
 use clumsy_tensor::operation::sorting;
+use clumsy_tensor::operation::spatial;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -234,7 +235,8 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
             let weight = get("weight")?;
             match case.op {
                 Operation::Conv1d => {
-                    x.conv1d(
+                    spatial::conv1d(
+                        x,
                         weight,
                         clumsy_tensor::Conv1dConfig {
                             stride: c.stride[0],
@@ -246,7 +248,8 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
                     .await?
                 }
                 Operation::ConvTranspose1d => {
-                    x.conv_transpose1d(
+                    spatial::conv_transpose1d(
+                        x,
                         weight,
                         clumsy_tensor::ConvTranspose1dConfig {
                             stride: c.stride[0],
@@ -259,7 +262,8 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
                     .await?
                 }
                 Operation::Conv2d => {
-                    x.conv2d(
+                    spatial::conv2d(
+                        x,
                         weight,
                         clumsy_tensor::Conv2dConfig {
                             stride: [c.stride[0], c.stride[1]],
@@ -271,7 +275,8 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
                     .await?
                 }
                 _ => {
-                    x.conv_transpose2d(
+                    spatial::conv_transpose2d(
+                        x,
                         weight,
                         clumsy_tensor::ConvTranspose2dConfig {
                             stride: [c.stride[0], c.stride[1]],
@@ -343,25 +348,29 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
             .await?
         }
         Operation::AvgPool2d => {
-            x.avg_pool2d(clumsy_tensor::Pool2dConfig {
-                kernel: case.kernel.context("avg_pool2d requires kernel")?,
-                stride: case.stride.context("avg_pool2d requires stride")?,
-            })
+            spatial::avg_pool2d(
+                x,
+                clumsy_tensor::Pool2dConfig {
+                    kernel: case.kernel.context("avg_pool2d requires kernel")?,
+                    stride: case.stride.context("avg_pool2d requires stride")?,
+                },
+            )
             .await?
         }
-        Operation::Nearest2d => {
-            x.upsample_nearest2d(case.size.context("nearest2d requires size")?)
-                .await?
-        }
+        Operation::Nearest2d => spatial::upsample_nearest2d(x, case.size.context("nearest2d requires size")?).await?,
         Operation::MaxPool2d => {
-            x.max_pool2d(clumsy_tensor::Pool2dConfig {
-                kernel: case.kernel.context("max_pool2d requires kernel")?,
-                stride: case.stride.context("max_pool2d requires stride")?,
-            })
+            spatial::max_pool2d(
+                x,
+                clumsy_tensor::Pool2dConfig {
+                    kernel: case.kernel.context("max_pool2d requires kernel")?,
+                    stride: case.stride.context("max_pool2d requires stride")?,
+                },
+            )
             .await?
         }
         Operation::Bilinear2d => {
-            x.upsample_bilinear2d(
+            spatial::upsample_bilinear2d(
+                x,
                 case.size.context("bilinear2d requires size")?,
                 case.align_corners.context("bilinear2d requires align_corners")?,
             )

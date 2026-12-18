@@ -1,9 +1,9 @@
 # Convolution
 
-`input.conv1d(&weight, config)` and `input.conv2d(&weight, config)` perform
+`spatial::conv1d(&input, &weight, config)` and `spatial::conv2d(&input, &weight, config)` perform
 forward cross-correlation on CPU, CUDA or HIP. Each returns a fresh dense tensor
 on the input owner and does not modify either operand. Kernel taps are not reversed.
-`input.conv_transpose1d(&weight, config)` and `input.conv_transpose2d(&weight, config)`
+`spatial::conv_transpose1d(&input, &weight, config)` and `spatial::conv_transpose2d(&input, &weight, config)`
 supply transposed operations with the same ownership and arithmetic policies.
 
 ## One-dimensional shapes and configuration
@@ -36,7 +36,7 @@ There is no automatic `same` padding mode, negative padding, or unbatched shortc
 ## Example
 
 ```rust
-use clumsy_tensor::{Conv1dConfig, Conv1dPadding, Result, Tensor};
+use clumsy_tensor::{operation::spatial, Conv1dConfig, Conv1dPadding, Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
@@ -49,7 +49,7 @@ async fn run() -> Result<()> {
         padding: Conv1dPadding::Causal,
         ..Default::default()
     };
-    let output = input.conv1d(&weight, config).await?;
+    let output = spatial::conv1d(&input, &weight, config).await?;
     assert_eq!(output.as_slice::<f32>()?, [2.0, 5.0, 8.0, 11.0, 40.0, 110.0, 180.0, 250.0]);
     Ok(())
 }
@@ -73,7 +73,7 @@ built-in artifact configuration; see [CUDA](../backends/cuda.md).
 
 ## Two-dimensional shapes and configuration
 
-`input.conv2d(&weight, Conv2dConfig { .. })` accepts NCHW input
+`spatial::conv2d(&input, &weight, Conv2dConfig { .. })` accepts NCHW input
 `[batch, input_channels, height, width]` and OIHW weights
 `[output_channels, input_channels / groups, kernel_height, kernel_width]`.
 Both have rank four and the same dtype, with the same input-owner transfer rule. Groups divide both
@@ -96,7 +96,7 @@ Only virtual zero padding is implemented; there is no automatic `same`, causal,
 reflection, circular, or negative-padding mode for Conv2D.
 
 ```rust
-use clumsy_tensor::{Conv2dConfig, Result, Tensor};
+use clumsy_tensor::{operation::spatial, Conv2dConfig, Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
@@ -105,7 +105,7 @@ async fn run() -> Result<()> {
         &[1, 1, 3, 4],
     )?;
     let filter = Tensor::from_slice(&[1.0f32, 0.0, -1.0, 1.0, 0.0, -1.0], &[1, 1, 2, 3])?;
-    let output = image.conv2d(&filter, Conv2dConfig::default()).await?;
+    let output = spatial::conv2d(&image, &filter, Conv2dConfig::default()).await?;
     assert!(output.layout().dims().eq([1, 1, 2, 2]));
     assert_eq!(output.as_slice::<f32>()?, [-4.0; 4]);
     Ok(())
@@ -121,7 +121,7 @@ weights directly, with inline four-axis strides; it allocates no im2col matrix.
 
 ## Transposed one-dimensional convolution
 
-`input.conv_transpose1d(&weight, ConvTranspose1dConfig { .. })` accepts NCL input
+`spatial::conv_transpose1d(&input, &weight, ConvTranspose1dConfig { .. })` accepts NCL input
 `[batch, input_channels, input_length]` and **IOK weights**
 `[input_channels, output_channels / groups, kernel_length]`. The weight channel
 axes differ from ordinary Conv1D. The first weight dimension must equal the input
@@ -149,7 +149,7 @@ when that position lies in the selected output domain. The implementation gather
 these terms for each output without allocating the expanded array.
 
 ```rust
-use clumsy_tensor::{ConvTranspose1dConfig, Result, Tensor};
+use clumsy_tensor::{operation::spatial, ConvTranspose1dConfig, Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
@@ -158,7 +158,7 @@ async fn run() -> Result<()> {
     let config = ConvTranspose1dConfig {
         stride: 2, padding: [1, 1], output_padding: 1, ..Default::default()
     };
-    let output = input.conv_transpose1d(&weight, config).await?;
+    let output = spatial::conv_transpose1d(&input, &weight, config).await?;
     assert!(output.layout().dims().eq([1, 1, 6]));
     assert_eq!(output.as_slice::<f32>()?, [10.0, 102.0, 20.0, 203.0, 30.0, 300.0]);
     Ok(())
@@ -205,7 +205,7 @@ used. Output padding selects bottom/right boundaries and can restore nonzero
 contributions; it does not force those output elements to zero.
 
 ```rust
-use clumsy_tensor::{ConvTranspose2dConfig, Result, Tensor};
+use clumsy_tensor::{operation::spatial, ConvTranspose2dConfig, Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
@@ -215,7 +215,7 @@ async fn run() -> Result<()> {
         stride: [2, 2], padding: [[0, 1], [0, 1]], output_padding: [1, 1],
         ..Default::default()
     };
-    let output = input.conv_transpose2d(&weight, config).await?;
+    let output = spatial::conv_transpose2d(&input, &weight, config).await?;
     assert_eq!(output.as_slice::<f32>()?, [2.0, 4.0, 6.0, 8.0]);
     Ok(())
 }

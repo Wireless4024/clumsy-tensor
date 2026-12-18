@@ -1,7 +1,7 @@
 # Resizing images
 
-`upsample_nearest2d([height, width])` and
-`upsample_bilinear2d([height, width], align_corners)` resize rank-four NCHW tensors
+`spatial::upsample_nearest2d(&image, [height, width])` and
+`spatial::upsample_bilinear2d(&image, [height, width], align_corners)` resize rank-four NCHW tensors
 on their current CPU, CUDA or HIP owner. Both shrinking and enlarging are allowed.
 The result is independent dense storage; strided/broadcast inputs and nonzero
 offsets are sampled directly, with no intermediate image or host transfer.
@@ -35,17 +35,17 @@ Explicit scale factors, non-antialiased bicubic, area and nearest-exact modes
 are not exposed. No supplied option is silently ignored.
 
 ```rust
-use clumsy_tensor::{Result, Tensor};
+use clumsy_tensor::{operation::spatial, Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let image = Tensor::from_slice(&[1.0f32, 3.0, 5.0, 7.0], &[1, 1, 2, 2])?;
-    let nearest = image.upsample_nearest2d([3, 3]).await?;
-    let linear = image.upsample_bilinear2d([3, 3], true).await?;
+    let nearest = spatial::upsample_nearest2d(&image, [3, 3]).await?;
+    let linear = spatial::upsample_bilinear2d(&image, [3, 3], true).await?;
     assert_eq!(nearest.as_slice::<f32>()?, [1.0, 1.0, 3.0, 1.0, 1.0, 3.0, 5.0, 5.0, 7.0]);
     assert_eq!(linear.as_slice::<f32>()?, [1.0, 2.0, 3.0, 3.0, 4.0, 5.0, 5.0, 6.0, 7.0]);
-    assert_eq!(image.upsample_bilinear2d([1, 1], false).await?.as_slice::<f32>()?, [4.0]);
-    assert_eq!(image.upsample_bilinear2d([1, 1], true).await?.as_slice::<f32>()?, [1.0]);
+    assert_eq!(spatial::upsample_bilinear2d(&image, [1, 1], false).await?.as_slice::<f32>()?, [4.0]);
+    assert_eq!(spatial::upsample_bilinear2d(&image, [1, 1], true).await?.as_slice::<f32>()?, [1.0]);
     Ok(())
 }
 ```
@@ -113,7 +113,7 @@ derivatives remain unsupported. See [backward coverage](backward-coverage.md).
 
 ## Antialiased bicubic
 
-`resize_bicubic2d_aa([height, width]).await` accepts NCHW F32, F64 and U8 tensors
+`spatial::resize_bicubic2d_aa(&image, [height, width]).await` accepts NCHW F32, F64 and U8 tensors
 and returns independent dense storage on their current owner. Its convention
 is fixed: half-pixel coordinates (`align_corners=false`), Keys cubic `a=-0.5`,
 antialiasing enabled, and truncated/renormalized support at image boundaries.

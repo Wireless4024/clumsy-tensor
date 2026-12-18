@@ -389,12 +389,15 @@ For model-specific recurrence and cache behavior see
 
 ### Spatial
 
+Use `clumsy_tensor::operation::spatial` for convolutions, windows, resizing and
+patches. Fourier transforms live in `clumsy_tensor::spectral`.
+
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
 | `conv1d`, `conv2d`, `conv_transpose1d`, `conv_transpose2d` | R, BF16 | R | No | No | Rejects |
 | `avg_pool2d`, `max_pool2d` | R | R | No | No | Rejects |
 | `upsample_nearest2d`, `upsample_bilinear2d`, `resize_bicubic2d_aa` | R | R | No | No | Rejects |
-| `im2col` and `col2im` | R | R | No | No | Rejects |
+| `unfold1d`, `unfold2d` (im2col), `fold1d`, `fold2d` (col2im) | R | R | No | No | Rejects |
 | `rfft`, `stft`, `magnitude`, `power` | No. Forward only, F32 | | | No | Rejects |
 
 ### Quantization and attention

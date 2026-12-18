@@ -38,6 +38,7 @@ use clumsy_nn::{
     linear_b,
     sdpa_noncausal,
 };
+use clumsy_tensor::operation::spatial;
 
 struct Conv {
     weight: Weight,
@@ -54,7 +55,8 @@ impl Conv {
         let weight = self.weight.acquire().await?;
         let bias = self.bias.acquire().await?;
         let result = async {
-            x.conv2d(
+            spatial::conv2d(
+                x,
                 &weight,
                 Conv2dConfig {
                     stride: [2, 2],

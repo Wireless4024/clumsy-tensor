@@ -10,6 +10,7 @@ use clumsy_tensor::autograd::{
     vjp_graph,
 };
 use clumsy_tensor::operation::checkpoint::region;
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     Conv2dConfig,
     DType,
@@ -347,19 +348,18 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
 }
 
 async fn spatial_model(x: &Tensor, w: &Tensor) -> Result<Tensor> {
-    x.conv2d(w, Conv2dConfig::default())
-        .await?
-        .sqr()
-        .await?
-        .avg_pool2d(Pool2dConfig {
+    spatial::avg_pool2d(
+        &spatial::conv2d(x, w, Conv2dConfig::default()).await?.sqr().await?,
+        Pool2dConfig {
             kernel: [2, 2],
             stride: [1, 1],
-        })
-        .await?
-        .sqr()
-        .await?
-        .sum_all()
-        .await
+        },
+    )
+    .await?
+    .sqr()
+    .await?
+    .sum_all()
+    .await
 }
 async fn close(a: &Tensor, b: &Tensor) -> Result<()> {
     let tolerance = if a.dtype() == DType::F32 { 1e-4 } else { 1e-10 };

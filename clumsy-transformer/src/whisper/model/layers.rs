@@ -29,6 +29,7 @@ use clumsy_nn::{
     Conv1dConfig,
     Conv1dPadding,
 };
+use clumsy_tensor::operation::spatial;
 
 #[derive(Debug)]
 pub(super) struct Conv {
@@ -54,8 +55,7 @@ impl Conv {
         let weight = self.weight.acquire().await?;
         let bias = self.bias.acquire().await?;
         let result = async {
-            input
-                .conv1d(&weight, self.config)
+            spatial::conv1d(input, &weight, self.config)
                 .await?
                 .add(&bias.reshape(&[1, self.channels, 1])?)
                 .await

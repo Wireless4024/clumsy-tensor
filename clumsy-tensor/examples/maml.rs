@@ -21,6 +21,7 @@ use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
 };
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     Conv2dConfig,
     Pool2dConfig,
@@ -312,20 +313,23 @@ impl Model {
             }
             Self::Conv { channels } => {
                 let n = x.layout().dims().next().context("missing batch dimension")?;
-                x.conv2d(
-                    &p[0],
-                    Conv2dConfig {
-                        padding: [[1, 1], [1, 1]],
-                        stride: [2, 2],
-                        ..Default::default()
-                    },
+                spatial::avg_pool2d(
+                    &spatial::conv2d(
+                        x,
+                        &p[0],
+                        Conv2dConfig {
+                            padding: [[1, 1], [1, 1]],
+                            stride: [2, 2],
+                            ..Default::default()
+                        },
+                    )
+                    .await?
+                    .add(&p[1])
+                    .await?
+                    .apply(Tanh::new(TanhVariant::Accurate))
+                    .await?,
+                    Pool2dConfig::new([2, 2]),
                 )
-                .await?
-                .add(&p[1])
-                .await?
-                .apply(Tanh::new(TanhVariant::Accurate))
-                .await?
-                .avg_pool2d(Pool2dConfig::new([2, 2]))
                 .await?
                 .reshape(&[n, 49 * channels])?
                 .matmul(&p[2], None)

@@ -19,36 +19,24 @@ use clumsy_kernels::conv::{
     },
 };
 
-impl Tensor {
-    /// Average full rectangular NCHW windows. No padding, dilation or ceil mode.
-    /// F16/BF16 sum/divide in F32 and narrow once; F32/F64 retain their dtype.
-    /// Integers sum in a 32-bit register (64-bit for I64), wrapping there, then divide toward
-    /// zero; matching F32/F64 support graph VJP/JVP.
-    pub async fn avg_pool2d(&self, config: Pool2dConfig) -> Result<Self> {
-        let attempt = self.avg_pool2d_on_owner(config).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.avg_pool2d(config)).await
-        })
-        .await
-    }
-    async fn avg_pool2d_on_owner(&self, config: Pool2dConfig) -> Result<Self> {
-        pool(self, config, false)
-    }
-    /// Maximum of full NCHW windows. First equal value wins; any NaN wins over
-    /// non-NaNs and the last NaN in a window is selected. No index output.
-    /// Input strides/origin are read directly; output is independent and dense.
-    /// Matching F32/F64 support graph VJP/JVP with fixed forward-winner decisions.
-    pub async fn max_pool2d(&self, config: Pool2dConfig) -> Result<Self> {
-        let attempt = self.max_pool2d_on_owner(config).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.max_pool2d(config)).await
-        })
-        .await
-    }
-    async fn max_pool2d_on_owner(&self, config: Pool2dConfig) -> Result<Self> {
-        pool(self, config, true)
-    }
+/// Average full rectangular NCHW windows. No padding, dilation or ceil mode.
+/// F16/BF16 sum/divide in F32 and narrow once; F32/F64 retain their dtype.
+/// Integers sum in a 32-bit register (64-bit for I64), wrapping there, then divide toward
+/// zero; matching F32/F64 support graph VJP/JVP.
+pub async fn avg_pool2d(source: &Tensor, config: Pool2dConfig) -> Result<Tensor> {
+    let attempt = pool(source, config, false);
+    crate::execution::or_last_resort(source, attempt, [source], async |[input]| pool(&input, config, false)).await
 }
+
+/// Maximum of full NCHW windows. First equal value wins; any NaN wins over
+/// non-NaNs and the last NaN in a window is selected. No index output.
+/// Input strides/origin are read directly; output is independent and dense.
+/// Matching F32/F64 support graph VJP/JVP with fixed forward-winner decisions.
+pub async fn max_pool2d(source: &Tensor, config: Pool2dConfig) -> Result<Tensor> {
+    let attempt = pool(source, config, true);
+    crate::execution::or_last_resort(source, attempt, [source], async |[input]| pool(&input, config, true)).await
+}
+
 fn pool(source: &Tensor, config: Pool2dConfig, maximum: bool) -> Result<Tensor> {
     let operation = if maximum { "max_pool2d" } else { "avg_pool2d" };
     source.storage().require_dense(operation)?;
@@ -306,7 +294,7 @@ mod backward {
             Ok(Some(if self.maximum {
                 maximum_tangent(input, value, self.config)?
             } else {
-                value.avg_pool2d(self.config).await?
+                avg_pool2d(value, self.config).await?
             }))
         }
         async fn backward(
@@ -421,7 +409,7 @@ mod backward {
             if crate::autograd::recording() {
                 family::check_same_dtype(grad, self.key())?;
             }
-            sink.contribute(0, Contribution::Value(grad.avg_pool2d(self.config).await?))
+            sink.contribute(0, Contribution::Value(avg_pool2d(grad, self.config).await?))
                 .await
         }
     }

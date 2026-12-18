@@ -19,6 +19,7 @@ use clumsy_nn::{
     VarStore,
     linear_b,
 };
+use clumsy_tensor::operation::spatial;
 
 #[clumsy_compute_macros::test]
 async fn pointwise_conv1d_q8_0_uses_whole_channel_rows() -> Result<()> {
@@ -51,7 +52,7 @@ async fn pointwise_conv1d_q8_0_uses_whole_channel_rows() -> Result<()> {
     // make the expected gradient sensitive to the OIW orientation.
     let inputs = (0..192).map(|i| BF16::from_f32((i % 7) as f32)).collect::<Vec<_>>();
     let x = Tensor::from_slice_on(&inputs, &[1, 96, 2], &device).await?;
-    let y = x.conv1d(&trained, Default::default()).await?;
+    let y = spatial::conv1d(&x, &trained, Default::default()).await?;
     let seed = Tensor::from_slice_on(&[1f32, 0., 0., 2.], &[1, 2, 2], &device).await?;
     let grads = y.backward_with(&seed).await?;
     let dw = grads.get(&master)?.expect("pointwise master gradient");

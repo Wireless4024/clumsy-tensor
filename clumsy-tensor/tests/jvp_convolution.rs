@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     Conv1dConfig,
     Conv1dPadding,
@@ -47,10 +48,10 @@ impl Operation {
     }
     async fn run(self, x: &Tensor, w: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Conv1 => x.conv1d(w, Conv1dConfig::default()).await,
-            Self::Conv2 => x.conv2d(w, Conv2dConfig::default()).await,
-            Self::Transpose1 => x.conv_transpose1d(w, ConvTranspose1dConfig::default()).await,
-            Self::Transpose2 => x.conv_transpose2d(w, ConvTranspose2dConfig::default()).await,
+            Self::Conv1 => spatial::conv1d(x, w, Conv1dConfig::default()).await,
+            Self::Conv2 => spatial::conv2d(x, w, Conv2dConfig::default()).await,
+            Self::Transpose1 => spatial::conv_transpose1d(x, w, ConvTranspose1dConfig::default()).await,
+            Self::Transpose2 => spatial::conv_transpose2d(x, w, ConvTranspose2dConfig::default()).await,
         }
     }
 }
@@ -441,7 +442,8 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
                 .with_grad()?;
             let y = match op {
                 Operation::Conv1 => {
-                    x.conv1d(
+                    spatial::conv1d(
+                        &x,
                         &w,
                         Conv1dConfig {
                             padding: Conv1dPadding::Explicit([1, 1]),
@@ -451,7 +453,8 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
                     .await
                 }
                 Operation::Conv2 => {
-                    x.conv2d(
+                    spatial::conv2d(
+                        &x,
                         &w,
                         Conv2dConfig {
                             padding: [[0, 0], [1, 1]],
@@ -461,7 +464,8 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
                     .await
                 }
                 Operation::Transpose1 => {
-                    x.conv_transpose1d(
+                    spatial::conv_transpose1d(
+                        &x,
                         &w,
                         ConvTranspose1dConfig {
                             padding: [1, 1],
@@ -471,7 +475,8 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
                     .await
                 }
                 Operation::Transpose2 => {
-                    x.conv_transpose2d(
+                    spatial::conv_transpose2d(
+                        &x,
                         &w,
                         ConvTranspose2dConfig {
                             padding: [[0, 0], [1, 1]],
@@ -491,21 +496,21 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
         let x = make(dtype, &[1.; 3], &[1, 1, 3], device).await?.with_grad()?;
         let w = make(dtype, &[high, -high, 1.], &[1, 1, 3], device).await?.with_grad()?;
         modes(
-            &x.conv1d(&w, Default::default()).await?,
+            &spatial::conv1d(&x, &w, Default::default()).await?,
             &[&x],
             &[&x.ones_like().await?],
             &[1.],
         )
         .await?;
         let x = make(dtype, &[1.], &[1, 1, 1], device).await?.with_grad()?;
-        let y = x.conv_transpose1d(&w, Default::default()).await?;
+        let y = spatial::conv_transpose1d(&x, &w, Default::default()).await?;
         let g = y.ones_like().await?.with_grad()?;
         let a = vjp_graph(&[(&y, &g)], &[&x], REJECT).await?.remove(0);
         close(&values(&a).await?, &[1.], 0.);
         modes(&a, &[&g], &[&g.ones_like().await?], &[1.]).await?;
         let x = make(dtype, &[1.; 3], &[1, 1, 3], device).await?.with_grad()?;
         let w = make(dtype, &[1.], &[1, 1, 1], device).await?.with_grad()?;
-        let y = x.conv1d(&w, Default::default()).await?;
+        let y = spatial::conv1d(&x, &w, Default::default()).await?;
         let g = make(dtype, &[high, -high, 1.], &[1, 1, 3], device).await?.with_grad()?;
         let b = vjp_graph(&[(&y, &g)], &[&w], REJECT).await?.remove(0);
         close(&values(&b).await?, &[1.], 0.);
@@ -698,18 +703,16 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             stride: [1, 1],
         };
         let model = async |x: &Tensor, w: &Tensor| -> Result<Tensor> {
-            x.sqr()
-                .await?
-                .conv2d(w, Default::default())
-                .await?
-                .upsample_nearest2d([3, 3])
-                .await?
-                .avg_pool2d(config)
-                .await?
-                .sqr()
-                .await?
-                .sum_all()
-                .await
+            spatial::avg_pool2d(
+                &spatial::upsample_nearest2d(&spatial::conv2d(&x.sqr().await?, w, Default::default()).await?, [3, 3])
+                    .await?,
+                config,
+            )
+            .await?
+            .sqr()
+            .await?
+            .sum_all()
+            .await
         };
         let loss = model(&x, &w).await?;
         let dx = x.ones_like().await?;
@@ -831,14 +834,15 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
     let w = make(DType::F32, &[3.], &[1, 1, 1], device).await?;
     let half = x.to_dtype(DType::F16).await?.with_grad()?;
     let wh = w.to_dtype(DType::F16).await?;
-    assert!(half.conv1d(&wh, Default::default()).await.is_err());
+    assert!(spatial::conv1d(&half, &wh, Default::default()).await.is_err());
     assert!(
-        clumsy_tensor::no_grad(async { half.conv1d(&wh, Default::default()).await })
+        clumsy_tensor::no_grad(async { spatial::conv1d(&half, &wh, Default::default()).await })
             .await
             .is_ok()
     );
     assert!(
-        x.conv1d(
+        spatial::conv1d(
+            &x,
             &w,
             Conv1dConfig {
                 groups: 0,
@@ -849,7 +853,8 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         .is_err()
     );
     assert!(
-        x.conv_transpose1d(
+        spatial::conv_transpose1d(
+            &x,
             &w,
             ConvTranspose1dConfig {
                 output_padding: 1,

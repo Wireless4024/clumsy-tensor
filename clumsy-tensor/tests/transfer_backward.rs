@@ -3,6 +3,7 @@ use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
 };
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     DType,
     Device,
@@ -197,18 +198,22 @@ async fn families(origin: &Device, target: &Device) -> Result<()> {
     let w = Tensor::from_slice_on(&[2f64], &[1, 1, 1, 1], origin)
         .await?
         .with_grad()?;
-    assert!(x.conv2d(&w, Conv2dConfig::default()).await.is_err());
+    assert!(spatial::conv2d(&x, &w, Conv2dConfig::default()).await.is_err());
     transfer::set_auto_transfer(true);
-    let a = x.conv2d(&w, Conv2dConfig::default()).await?;
-    let b = x.conv_transpose2d(&w, ConvTranspose2dConfig::default()).await?;
-    let c = x
-        .reshape(&[1, 1, 4])?
-        .conv1d(&w.reshape(&[1, 1, 1])?, Conv1dConfig::default())
-        .await?;
-    let d = x
-        .reshape(&[1, 1, 4])?
-        .conv_transpose1d(&w.reshape(&[1, 1, 1])?, ConvTranspose1dConfig::default())
-        .await?;
+    let a = spatial::conv2d(&x, &w, Conv2dConfig::default()).await?;
+    let b = spatial::conv_transpose2d(&x, &w, ConvTranspose2dConfig::default()).await?;
+    let c = spatial::conv1d(
+        &x.reshape(&[1, 1, 4])?,
+        &w.reshape(&[1, 1, 1])?,
+        Conv1dConfig::default(),
+    )
+    .await?;
+    let d = spatial::conv_transpose1d(
+        &x.reshape(&[1, 1, 4])?,
+        &w.reshape(&[1, 1, 1])?,
+        ConvTranspose1dConfig::default(),
+    )
+    .await?;
     transfer::set_auto_transfer(false);
     for value in [a, b, c, d] {
         assert!(value.device().same_device(&target.as_ref()));
@@ -327,7 +332,7 @@ async fn empty_and_preflight() -> Result<()> {
             let input = Tensor::from_slice_on(&[1f64, 2.], &[1, 1, 2], device).await?;
             let weight = Tensor::from_slice(&[1f64], &[1, 1, 1])?.with_grad()?;
             transfer::set_auto_transfer(true);
-            let result = input.conv1d(&weight, clumsy_tensor::Conv1dConfig::default()).await;
+            let result = spatial::conv1d(&input, &weight, clumsy_tensor::Conv1dConfig::default()).await;
             transfer::set_auto_transfer(false);
             assert!(
                 result.is_err(),
@@ -413,8 +418,7 @@ async fn transfer_copy_observation() -> Result<()> {
     transfer::set_auto_transfer(true);
     clumsy_transfer_phase(3, 0);
     assert!(
-        input
-            .conv1d(&bad_weight, clumsy_tensor::Conv1dConfig::default())
+        spatial::conv1d(&input, &bad_weight, clumsy_tensor::Conv1dConfig::default())
             .await
             .is_err()
     );

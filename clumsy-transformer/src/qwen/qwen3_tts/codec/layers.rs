@@ -14,6 +14,7 @@
 // Changes: existing Tensor/NN operations, explicit crop configuration and leases.
 use super::dense_weight;
 use anyhow::Context;
+use clumsy_tensor::operation::spatial;
 #[cfg(test)]
 mod tests;
 use clumsy_nn::{
@@ -127,8 +128,8 @@ impl Conv {
     pub(super) async fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let weight = self.weight.acquire().await?;
         let result = match self.geometry {
-            Geometry::Causal(config) => input.conv1d(&weight, config).await,
-            Geometry::Transpose(config) => input.conv_transpose1d(&weight, config).await,
+            Geometry::Causal(config) => spatial::conv1d(input, &weight, config).await,
+            Geometry::Transpose(config) => spatial::conv_transpose1d(input, &weight, config).await,
         };
         weight.finish().await?;
         let output = result?;

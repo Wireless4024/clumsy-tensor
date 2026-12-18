@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     DType,
     Device,
@@ -33,32 +34,42 @@ impl Operation {
     async fn run(self, x: &Tensor) -> Result<Tensor> {
         match self {
             Self::Avg => {
-                x.avg_pool2d(Pool2dConfig {
-                    kernel: [2, 2],
-                    stride: [1, 2],
-                })
+                spatial::avg_pool2d(
+                    x,
+                    Pool2dConfig {
+                        kernel: [2, 2],
+                        stride: [1, 2],
+                    },
+                )
                 .await
             }
             Self::Max => {
-                x.max_pool2d(Pool2dConfig {
-                    kernel: [2, 3],
-                    stride: [1, 1],
-                })
+                spatial::max_pool2d(
+                    x,
+                    Pool2dConfig {
+                        kernel: [2, 3],
+                        stride: [1, 1],
+                    },
+                )
                 .await
             }
-            Self::Nearest => x.upsample_nearest2d([4, 5]).await,
-            Self::Bilinear(align) => x.upsample_bilinear2d([4, 5], align).await,
+            Self::Nearest => spatial::upsample_nearest2d(x, [4, 5]).await,
+            Self::Bilinear(align) => spatial::upsample_bilinear2d(x, [4, 5], align).await,
             Self::Unfold1 => {
-                x.im2col1d(Patch1dConfig {
-                    kernel: 3,
-                    stride: 1,
-                    dilation: 1,
-                    padding: [1, 0],
-                })
+                spatial::unfold1d(
+                    x,
+                    Patch1dConfig {
+                        kernel: 3,
+                        stride: 1,
+                        dilation: 1,
+                        padding: [1, 0],
+                    },
+                )
                 .await
             }
             Self::Fold1 => {
-                x.col2im1d(
+                spatial::fold1d(
+                    x,
                     5,
                     Patch1dConfig {
                         kernel: 3,
@@ -70,16 +81,20 @@ impl Operation {
                 .await
             }
             Self::Unfold2 => {
-                x.im2col2d(Patch2dConfig {
-                    kernel: [2, 2],
-                    stride: [1, 1],
-                    dilation: [1, 2],
-                    padding: [[1, 0], [0, 1]],
-                })
+                spatial::unfold2d(
+                    x,
+                    Patch2dConfig {
+                        kernel: [2, 2],
+                        stride: [1, 1],
+                        dilation: [1, 2],
+                        padding: [[1, 0], [0, 1]],
+                    },
+                )
                 .await
             }
             Self::Fold2 => {
-                x.col2im2d(
+                spatial::fold2d(
+                    x,
                     [3, 4],
                     Patch2dConfig {
                         kernel: [2, 2],
@@ -202,12 +217,14 @@ async fn contract(device: &Device) -> Result<()> {
         ([f64::NAN, -1., -2., -1.], [7., 0., 0., 0.]),
     ] {
         let x = Tensor::from_slice_on(&data, &[1, 1, 2, 2], device).await?.with_grad()?;
-        let y = x
-            .max_pool2d(Pool2dConfig {
+        let y = spatial::max_pool2d(
+            &x,
+            Pool2dConfig {
                 kernel: [2, 2],
                 stride: [1, 1],
-            })
-            .await?;
+            },
+        )
+        .await?;
         let g = Tensor::from_slice_on(&[7f64], &[1, 1, 1, 1], device).await?;
         assert_eq!(
             values(y.backward_with(&g).await?.get(&x).unwrap().unwrap()).await?,
@@ -221,7 +238,7 @@ async fn contract(device: &Device) -> Result<()> {
             .with_grad()?;
         let g = Tensor::from_slice_on(&[f32::NAN, 7.], &[1, 1, 1, 2], device).await?;
         let dx = values(
-            x.upsample_bilinear2d([1, 2], align)
+            spatial::upsample_bilinear2d(&x, [1, 2], align)
                 .await?
                 .backward_with(&g)
                 .await?
@@ -237,7 +254,7 @@ async fn contract(device: &Device) -> Result<()> {
             .with_grad()?;
         assert_eq!(
             values(
-                x.upsample_bilinear2d([2, 3], align)
+                spatial::upsample_bilinear2d(&x, [2, 3], align)
                     .await?
                     .backward()
                     .await?
@@ -253,26 +270,29 @@ async fn contract(device: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&[2f64], &[1, 1, 1, 1], device)
         .await?
         .with_grad()?;
-    let y = x
-        .broadcast_as(&[1, 1, 3, 4])?
-        .permute(&[0, 1, 3, 2])?
-        .avg_pool2d(Pool2dConfig {
+    let y = spatial::avg_pool2d(
+        &x.broadcast_as(&[1, 1, 3, 4])?.permute(&[0, 1, 3, 2])?,
+        Pool2dConfig {
             kernel: [2, 2],
             stride: [1, 1],
-        })
-        .await?;
+        },
+    )
+    .await?;
     assert_eq!(values(y.backward().await?.get(&x).unwrap().unwrap()).await?, [6.]);
     let x = Tensor::from_slice_on(&[1f64; 4], &[1, 1, 2, 2], device)
         .await?
         .with_grad()?;
     for y in [
-        x.avg_pool2d(Pool2dConfig {
-            kernel: [3, 3],
-            stride: [1, 1],
-        })
+        spatial::avg_pool2d(
+            &x,
+            Pool2dConfig {
+                kernel: [3, 3],
+                stride: [1, 1],
+            },
+        )
         .await?,
-        x.upsample_nearest2d([0, 3]).await?,
-        x.upsample_bilinear2d([3, 0], false).await?,
+        spatial::upsample_nearest2d(&x, [0, 3]).await?,
+        spatial::upsample_bilinear2d(&x, [3, 0], false).await?,
     ] {
         assert_eq!(values(y.backward().await?.get(&x).unwrap().unwrap()).await?, [0.; 4]);
     }
@@ -297,20 +317,18 @@ async fn audit_graph(device: &Device) -> Result<()> {
         dilation: [1, 1],
         padding: [[0, 0], [0, 0]],
     };
-    let y = x
-        .conv2d(&w, clumsy_tensor::Conv2dConfig::default())
-        .await?
-        .max_pool2d(Pool2dConfig {
+    let features = spatial::conv2d(&x, &w, clumsy_tensor::Conv2dConfig::default()).await?;
+    let pooled = spatial::max_pool2d(
+        &features,
+        Pool2dConfig {
             kernel: [2, 2],
             stride: [1, 1],
-        })
-        .await?
-        .upsample_bilinear2d([2, 3], false)
-        .await?
-        .im2col2d(patches)
-        .await?
-        .col2im2d([2, 3], patches)
-        .await?;
+        },
+    )
+    .await?;
+    let image = spatial::upsample_bilinear2d(&pooled, [2, 3], false).await?;
+    let columns = spatial::unfold2d(&image, patches).await?;
+    let y = spatial::fold2d(&columns, [2, 3], patches).await?;
     let seed = Tensor::from_slice_on(&[1f32; 6], &[1, 1, 2, 3], device).await?;
     clumsy_spatial_backward_phase(1);
     let gradients = y.backward_with(&seed).await?;
@@ -356,19 +374,25 @@ async fn empty_spatial_gradients_need_no_images() -> Result<()> {
             padding: [[0, 0], [0, 0]],
         };
         for y in [
-            x.avg_pool2d(Pool2dConfig {
-                kernel: [2, 2],
-                stride: [1, 1],
-            })
+            spatial::avg_pool2d(
+                &x,
+                Pool2dConfig {
+                    kernel: [2, 2],
+                    stride: [1, 1],
+                },
+            )
             .await?,
-            x.max_pool2d(Pool2dConfig {
-                kernel: [2, 2],
-                stride: [1, 1],
-            })
+            spatial::max_pool2d(
+                &x,
+                Pool2dConfig {
+                    kernel: [2, 2],
+                    stride: [1, 1],
+                },
+            )
             .await?,
-            x.upsample_nearest2d([4, 5]).await?,
-            x.upsample_bilinear2d([4, 5], false).await?,
-            x.im2col2d(config).await?.col2im2d([3, 4], config).await?,
+            spatial::upsample_nearest2d(&x, [4, 5]).await?,
+            spatial::upsample_bilinear2d(&x, [4, 5], false).await?,
+            spatial::fold2d(&spatial::unfold2d(&x, config).await?, [3, 4], config).await?,
         ] {
             assert_eq!(y.backward().await?.get(&x).unwrap().unwrap().numel(), 0);
         }

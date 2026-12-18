@@ -7,6 +7,7 @@ use clumsy_tensor::operation::normalization::{
     rms_norm,
 };
 use clumsy_tensor::operation::sorting;
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::operation::{
     self,
     BackwardContext,
@@ -163,43 +164,39 @@ async fn execute(family: Family, [x, w, b, ids]: &[Tensor; 4]) -> Result<Tensor>
         Family::RmsNorm => rms_norm(&rows, w, 1e-5).await,
         Family::Loss => cross_entropy(&rows, &ids.view(DynLayout::contiguous(&[2])?, 0)?, -1, Reduction::None).await,
         Family::Dropout => DropoutReplay::new(31, 7, rows.numel(), 0.3)?.apply(&rows).await,
-        Family::Conv1d => {
-            x.reshape(&[1, 1, 6])?
-                .conv1d(&w.reshape(&[1, 1, 3])?, Default::default())
-                .await
-        }
-        Family::Conv2d => x.conv2d(&w.reshape(&[1, 1, 1, 3])?, Default::default()).await,
+        Family::Conv1d => spatial::conv1d(&x.reshape(&[1, 1, 6])?, &w.reshape(&[1, 1, 3])?, Default::default()).await,
+        Family::Conv2d => spatial::conv2d(x, &w.reshape(&[1, 1, 1, 3])?, Default::default()).await,
         Family::Transpose1d => {
-            x.reshape(&[1, 1, 6])?
-                .conv_transpose1d(&w.reshape(&[1, 1, 3])?, Default::default())
-                .await
+            spatial::conv_transpose1d(&x.reshape(&[1, 1, 6])?, &w.reshape(&[1, 1, 3])?, Default::default()).await
         }
-        Family::Transpose2d => x.conv_transpose2d(&w.reshape(&[1, 1, 1, 3])?, Default::default()).await,
+        Family::Transpose2d => spatial::conv_transpose2d(x, &w.reshape(&[1, 1, 1, 3])?, Default::default()).await,
         Family::AvgPool => {
-            x.avg_pool2d(Pool2dConfig {
-                kernel: [1, 2],
-                stride: [1, 1],
-            })
+            spatial::avg_pool2d(
+                x,
+                Pool2dConfig {
+                    kernel: [1, 2],
+                    stride: [1, 1],
+                },
+            )
             .await
         }
         Family::MaxPool => {
-            x.max_pool2d(Pool2dConfig {
-                kernel: [1, 2],
-                stride: [1, 1],
-            })
+            spatial::max_pool2d(
+                x,
+                Pool2dConfig {
+                    kernel: [1, 2],
+                    stride: [1, 1],
+                },
+            )
             .await
         }
-        Family::Nearest => x.upsample_nearest2d([3, 2]).await,
-        Family::Bilinear => x.upsample_bilinear2d([3, 2], false).await,
-        Family::BilinearCorners => x.upsample_bilinear2d([3, 2], true).await,
-        Family::Unfold1d => x.reshape(&[1, 1, 6])?.im2col1d(Patch1dConfig::new(2)).await,
-        Family::Unfold2d => x.im2col2d(Patch2dConfig::new([1, 2])).await,
-        Family::Fold1d => x.reshape(&[1, 2, 3])?.col2im1d(4, Patch1dConfig::new(2)).await,
-        Family::Fold2d => {
-            x.reshape(&[1, 2, 3])?
-                .col2im2d([1, 4], Patch2dConfig::new([1, 2]))
-                .await
-        }
+        Family::Nearest => spatial::upsample_nearest2d(x, [3, 2]).await,
+        Family::Bilinear => spatial::upsample_bilinear2d(x, [3, 2], false).await,
+        Family::BilinearCorners => spatial::upsample_bilinear2d(x, [3, 2], true).await,
+        Family::Unfold1d => spatial::unfold1d(&x.reshape(&[1, 1, 6])?, Patch1dConfig::new(2)).await,
+        Family::Unfold2d => spatial::unfold2d(x, Patch2dConfig::new([1, 2])).await,
+        Family::Fold1d => spatial::fold1d(&x.reshape(&[1, 2, 3])?, 4, Patch1dConfig::new(2)).await,
+        Family::Fold2d => spatial::fold2d(&x.reshape(&[1, 2, 3])?, [1, 4], Patch2dConfig::new([1, 2])).await,
     }
 }
 struct StructuralZero;

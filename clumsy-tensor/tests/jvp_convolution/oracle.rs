@@ -1,5 +1,6 @@
 //! Independent dense edge enumeration; no PreparedConv or production kernel.
 use super::*;
+use clumsy_tensor::operation::spatial;
 #[derive(Clone, Debug)]
 pub(super) struct Case {
     pub op: Operation,
@@ -60,7 +61,8 @@ impl Case {
     pub async fn run(&self, x: &Tensor, w: &Tensor) -> Result<Tensor> {
         match self.op {
             Operation::Conv1 => {
-                x.conv1d(
+                spatial::conv1d(
+                    x,
                     w,
                     Conv1dConfig {
                         stride: self.stride[1],
@@ -76,7 +78,8 @@ impl Case {
                 .await
             }
             Operation::Conv2 => {
-                x.conv2d(
+                spatial::conv2d(
+                    x,
                     w,
                     Conv2dConfig {
                         stride: self.stride,
@@ -88,7 +91,8 @@ impl Case {
                 .await
             }
             Operation::Transpose1 => {
-                x.conv_transpose1d(
+                spatial::conv_transpose1d(
+                    x,
                     w,
                     ConvTranspose1dConfig {
                         stride: self.stride[1],
@@ -101,7 +105,8 @@ impl Case {
                 .await
             }
             Operation::Transpose2 => {
-                x.conv_transpose2d(
+                spatial::conv_transpose2d(
+                    x,
                     w,
                     ConvTranspose2dConfig {
                         stride: self.stride,

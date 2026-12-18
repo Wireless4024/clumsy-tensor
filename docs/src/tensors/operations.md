@@ -251,7 +251,9 @@ index temporary, see [sorting tensor rows](sorting.md).
 
 ## Convolution
 
-For grouped/dilated `conv1d`, `conv2d` and their transposed forms, including asymmetric
+Import `clumsy_tensor::operation::spatial` for convolution, pooling, resizing
+and [patch extraction and folding](image-columns.md).
+For grouped/dilated `spatial::conv1d`, `spatial::conv2d` and their transposed forms, including asymmetric
 padding/cropping, see [convolution](convolution.md). These read strided input/weights directly
 through the CPU/CUDA/HIP reference family. F32/F64 first-order input/weight
 gradients are available, and BF16 with BF16 or F32 cotangents.

@@ -6,6 +6,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
     DType,
@@ -86,7 +87,7 @@ async fn reference(device: Device, backend: &str) -> Result<()> {
             source = source.with_grad()?;
         }
         let before = source.to_le_bytes().await?;
-        let output = source.resize_bicubic2d_aa(case.size).await?;
+        let output = spatial::resize_bicubic2d_aa(&source, case.size).await?;
         assert!(!output.shares_storage(&source));
         let expected = load(&tensors, &format!("{}.output", case.name), &Device::Cpu).await?;
         compare(&output, &expected, &case.name).await?;
@@ -107,7 +108,7 @@ async fn reference(device: Device, backend: &str) -> Result<()> {
                 source.detach().mul_scalar(0.375f64).await?
             }
             .with_grad()?;
-            let forward = tangent.resize_bicubic2d_aa(case.size).await?;
+            let forward = spatial::resize_bicubic2d_aa(&tangent, case.size).await?;
             let direct = jvp(&[&output], &[&source], &[&tangent], ConstantOutputs::Reject).await?;
             compare(&direct[0], &forward, "direct JVP").await?;
             let recorded = jvp_graph(&[&output], &[&source], &[&tangent], ConstantOutputs::Reject).await?;
@@ -141,37 +142,34 @@ async fn cuda_reference() -> Result<()> {
 #[clumsy_compute_macros::test]
 async fn bounds_empty_and_constant_contract() -> Result<()> {
     let source = Tensor::from_vec(vec![7u8; 3 * 7 * 11], &[1, 3, 7, 11])?;
-    let output = source.resize_bicubic2d_aa([13, 5]).await?;
+    let output = spatial::resize_bicubic2d_aa(&source, [13, 5]).await?;
     assert_eq!(&*output.as_slice::<u8>()?, &[7u8; 3 * 13 * 5]);
     let source = Tensor::zeros::<f32>(&[0, 3, 4, 5], &Device::Cpu).await?;
-    let output = source.resize_bicubic2d_aa([9, 7]).await?;
+    let output = spatial::resize_bicubic2d_aa(&source, [9, 7]).await?;
     assert!(output.layout().dims().eq([0, 3, 9, 7]));
     let source = Tensor::ones::<f32>(&[1, 1, 2, 3], &Device::Cpu).await?.with_grad()?;
-    let output = source.resize_bicubic2d_aa([0, 5]).await?;
+    let output = spatial::resize_bicubic2d_aa(&source, [0, 5]).await?;
     let seed = Tensor::zeros::<f32>(&[1, 1, 0, 5], &Device::Cpu).await?;
     let gradient = vjp(&[(&output, &seed)], &[&source], ConstantOutputs::Reject).await?;
     assert_eq!(&*gradient[0].as_slice::<f32>()?, &[0.; 6]);
     assert!(
-        Tensor::from_vec(vec![BF16::from_f32(1.0)], &[1; 4])?
-            .resize_bicubic2d_aa([2, 2])
+        spatial::resize_bicubic2d_aa(&Tensor::from_vec(vec![BF16::from_f32(1.0)], &[1; 4])?, [2, 2])
             .await
             .is_err()
     );
-    assert!(source.resize_bicubic2d_aa([usize::MAX, 2]).await.is_err());
+    assert!(spatial::resize_bicubic2d_aa(&source, [usize::MAX, 2]).await.is_err());
     #[cfg(target_pointer_width = "64")]
     {
         let scalar = Tensor::ones::<f64>(&[1; 4], &Device::Cpu).await?;
         // Individually valid axes whose F64 output bytes overflow isize.
-        assert!(scalar.resize_bicubic2d_aa([1 << 30, 1 << 30]).await.is_err());
+        assert!(spatial::resize_bicubic2d_aa(&scalar, [1 << 30, 1 << 30]).await.is_err());
         // A broadcast input and valid final byte count can still require an
         // unrepresentable width-pass intermediate; reject before preparing taps.
         let tall = scalar.broadcast_as(&[1, 1, 1 << 31, 1])?;
-        assert!(tall.resize_bicubic2d_aa([1, 1 << 29]).await.is_err());
+        assert!(spatial::resize_bicubic2d_aa(&tall, [1, 1 << 29]).await.is_err());
     }
     assert!(
-        Tensor::zeros::<f32>(&[1, 1, 0, 2], &Device::Cpu)
-            .await?
-            .resize_bicubic2d_aa([2, 2])
+        spatial::resize_bicubic2d_aa(&Tensor::zeros::<f32>(&[1, 1, 0, 2], &Device::Cpu).await?, [2, 2])
             .await
             .is_err()
     );

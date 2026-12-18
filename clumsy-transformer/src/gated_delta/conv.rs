@@ -26,6 +26,7 @@ use clumsy_kernels::{
         clumsy_delta_conv4_bf16,
     },
 };
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     Conv1dConfig,
     Conv1dPadding,
@@ -92,18 +93,18 @@ pub(crate) async fn conv(
     }
     .transpose(1, 2)?;
     let length = rows.dim(2)?;
-    let output = rows
-        .conv1d(
-            &weight.to_dtype(input.dtype()).await?,
-            Conv1dConfig {
-                groups: c,
-                padding: Conv1dPadding::Causal,
-                ..Default::default()
-            },
-        )
-        .await?
-        .narrow(2, length - n, n)?
-        .transpose(1, 2)?;
+    let output = spatial::conv1d(
+        &rows,
+        &weight.to_dtype(input.dtype()).await?,
+        Conv1dConfig {
+            groups: c,
+            padding: Conv1dPadding::Causal,
+            ..Default::default()
+        },
+    )
+    .await?
+    .narrow(2, length - n, n)?
+    .transpose(1, 2)?;
     let next = match history {
         History::Last => rows.narrow(2, length - k, k)?.copy().await?,
         History::All => rows,

@@ -43,6 +43,32 @@ pub mod linalg {
 pub mod loss;
 pub mod pointwise;
 pub mod sorting;
+/// Convolution, sliding windows and image resampling on the input's device.
+/// [`unfold2d`] extracts patches into independent columns; [`fold2d`] sums
+/// overlapping contributions rather than averaging them.
+pub mod spatial {
+    pub use crate::columns::{
+        fold1d,
+        fold2d,
+        unfold1d,
+        unfold2d,
+    };
+    pub use crate::conv::{
+        conv_transpose1d,
+        conv_transpose2d,
+        conv1d,
+        conv2d,
+    };
+    pub use crate::pooling::{
+        avg_pool2d,
+        max_pool2d,
+    };
+    pub use crate::resize::{
+        resize_bicubic2d_aa,
+        upsample_bilinear2d,
+        upsample_nearest2d,
+    };
+}
 pub use crate::nn::{
     Projection,
     rotary_split_half,

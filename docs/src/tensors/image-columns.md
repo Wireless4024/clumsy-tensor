@@ -1,16 +1,16 @@
 # Extracting and folding image patches
 
-`im2col1d` and `im2col2d` copy sliding patches into an independent dense column
-tensor. `col2im1d` and `col2im2d` sum those patches into an image of an explicit
+`spatial::unfold1d` and `spatial::unfold2d` (im2col) copy sliding patches into an independent dense column
+tensor. `spatial::fold1d` and `spatial::fold2d` (col2im) sum those patches into an image of an explicit
 size. Overlapping patches are **summed, not averaged**. These operations use the
 CPU/CUDA/HIP convolution family and retain their input's dtype and execution owner.
 
-| Method | Input | Output |
+| Function | Input | Output |
 | --- | --- | --- |
-| `image.im2col1d(config)` | `[N,C,L]` | `[N,C*K,windows]` |
-| `image.im2col2d(config)` | `[N,C,H,W]` | `[N,C*KH*KW,GH*GW]` |
-| `columns.col2im1d(length, config)` | `[N,C*K,windows]` | `[N,C,length]` |
-| `columns.col2im2d([height,width], config)` | `[N,C*KH*KW,GH*GW]` | `[N,C,height,width]` |
+| `spatial::unfold1d(&image, config)` | `[N,C,L]` | `[N,C*K,windows]` |
+| `spatial::unfold2d(&image, config)` | `[N,C,H,W]` | `[N,C*KH*KW,GH*GW]` |
+| `spatial::fold1d(&columns, length, config)` | `[N,C*K,windows]` | `[N,C,length]` |
+| `spatial::fold2d(&columns, [height,width], config)` | `[N,C*KH*KW,GH*GW]` | `[N,C,height,width]` |
 
 The middle column axis enumerates channels, kernel rows, then kernel columns.
 The last axis enumerates window rows then window columns. `GH` and `GW` are the
@@ -26,15 +26,15 @@ the complete window count against the requested image size; it does not infer
 that image size from the columns.
 
 ```rust
-use clumsy_tensor::{Patch1dConfig, Result, Tensor};
+use clumsy_tensor::{operation::spatial, Patch1dConfig, Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let input = Tensor::from_slice(&[1.0f32, 2.0, 3.0, 4.0], &[1, 1, 4])?;
     let config = Patch1dConfig::new(3);
-    let columns = input.im2col1d(config).await?;
+    let columns = spatial::unfold1d(&input, config).await?;
     assert_eq!(columns.as_slice::<f32>()?, [1.0, 2.0, 2.0, 3.0, 3.0, 4.0]);
-    let sums = columns.col2im1d(4, config).await?;
+    let sums = spatial::fold1d(&columns, 4, config).await?;
     assert_eq!(sums.as_slice::<f32>()?, [1.0, 4.0, 6.0, 4.0]);
     Ok(())
 }

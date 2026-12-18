@@ -26,105 +26,111 @@ enum Kind {
     Fold1(Patch1dConfig),
     Fold2(Patch2dConfig),
 }
-impl Tensor {
-    /// NCL input to `[N,C*kernel,windows]` columns. Padding is virtual zero; strides
-    /// and origins are read directly. F32/F64 gradients; no capture or encoded input.
-    pub async fn im2col1d(&self, config: Patch1dConfig) -> Result<Self> {
-        let attempt = self.im2col1d_on_owner(config).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.im2col1d(config)).await
-        })
-        .await
-    }
-    async fn im2col1d_on_owner(&self, config: Patch1dConfig) -> Result<Self> {
-        validate(self, "im2col1d")?;
-        let result = execute(
-            self,
-            PreparedColumns::unfold1d(self.layout(), config)?,
-            false,
-            "im2col1d",
-        )?;
-        let result = if crate::autograd::recording() && self.requires_grad() {
-            record(result, self, Kind::Unfold1(config))?
-        } else {
-            result
-        };
-        Ok(result)
-    }
-    /// NCHW input to `[N,C*KH*KW,GH*GW]` columns, with channel, kernel-row and
-    /// kernel-column in that order on the middle axis. Fresh, dense output.
-    pub async fn im2col2d(&self, config: Patch2dConfig) -> Result<Self> {
-        let attempt = self.im2col2d_on_owner(config).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.im2col2d(config)).await
-        })
-        .await
-    }
-    async fn im2col2d_on_owner(&self, config: Patch2dConfig) -> Result<Self> {
-        validate(self, "im2col2d")?;
-        let result = execute(
-            self,
-            PreparedColumns::unfold2d(self.layout(), config)?,
-            false,
-            "im2col2d",
-        )?;
-        let result = if crate::autograd::recording() && self.requires_grad() {
-            record(result, self, Kind::Unfold2(config))?
-        } else {
-            result
-        };
-        Ok(result)
-    }
-    /// Fold canonical columns into NCL, summing overlaps without normalization.
-    /// The explicit output length must match the columns' checked window count.
-    pub async fn col2im1d(&self, length: usize, config: Patch1dConfig) -> Result<Self> {
-        let attempt = self.col2im1d_on_owner(length, config).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.col2im1d(length, config)).await
-        })
-        .await
-    }
-    async fn col2im1d_on_owner(&self, length: usize, config: Patch1dConfig) -> Result<Self> {
-        validate(self, "col2im1d")?;
-        let result = execute(
-            self,
-            PreparedColumns::fold1d(self.layout(), length, config)?,
-            true,
-            "col2im1d",
-        )?;
-        let result = if crate::autograd::recording() && self.requires_grad() {
-            record(result, self, Kind::Fold1(config))?
-        } else {
-            result
-        };
-        Ok(result)
-    }
-    /// Fold canonical columns into NCHW using explicit output `[height,width]`.
-    /// F16/BF16 accumulate in F32; integers wrap. Each output gathers its own
-    /// contributions in kernel-row/column order without scatter atomics.
-    pub async fn col2im2d(&self, size: [usize; 2], config: Patch2dConfig) -> Result<Self> {
-        let attempt = self.col2im2d_on_owner(size, config).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.col2im2d(size, config)).await
-        })
-        .await
-    }
-    async fn col2im2d_on_owner(&self, size: [usize; 2], config: Patch2dConfig) -> Result<Self> {
-        validate(self, "col2im2d")?;
-        let result = execute(
-            self,
-            PreparedColumns::fold2d(self.layout(), size, config)?,
-            true,
-            "col2im2d",
-        )?;
-        let result = if crate::autograd::recording() && self.requires_grad() {
-            record(result, self, Kind::Fold2(config))?
-        } else {
-            result
-        };
-        Ok(result)
-    }
+/// NCL input to `[N,C*kernel,windows]` columns. Padding is virtual zero; strides
+/// and origins are read directly. F32/F64 gradients; no capture or encoded input.
+pub async fn unfold1d(source: &Tensor, config: Patch1dConfig) -> Result<Tensor> {
+    let attempt = unfold1d_on_owner(source, config);
+    crate::execution::or_last_resort(source, attempt, [source], async |[input]| {
+        unfold1d_on_owner(&input, config)
+    })
+    .await
 }
+
+fn unfold1d_on_owner(source: &Tensor, config: Patch1dConfig) -> Result<Tensor> {
+    validate(source, "im2col1d")?;
+    let result = execute(
+        source,
+        PreparedColumns::unfold1d(source.layout(), config)?,
+        false,
+        "im2col1d",
+    )?;
+    let result = if crate::autograd::recording() && source.requires_grad() {
+        record(result, source, Kind::Unfold1(config))?
+    } else {
+        result
+    };
+    Ok(result)
+}
+
+/// NCHW input to `[N,C*KH*KW,GH*GW]` columns, with channel, kernel-row and
+/// kernel-column in that order on the middle axis. Fresh, dense output.
+pub async fn unfold2d(source: &Tensor, config: Patch2dConfig) -> Result<Tensor> {
+    let attempt = unfold2d_on_owner(source, config);
+    crate::execution::or_last_resort(source, attempt, [source], async |[input]| {
+        unfold2d_on_owner(&input, config)
+    })
+    .await
+}
+
+fn unfold2d_on_owner(source: &Tensor, config: Patch2dConfig) -> Result<Tensor> {
+    validate(source, "im2col2d")?;
+    let result = execute(
+        source,
+        PreparedColumns::unfold2d(source.layout(), config)?,
+        false,
+        "im2col2d",
+    )?;
+    let result = if crate::autograd::recording() && source.requires_grad() {
+        record(result, source, Kind::Unfold2(config))?
+    } else {
+        result
+    };
+    Ok(result)
+}
+
+/// Fold canonical columns into NCL, summing overlaps without normalization.
+/// The explicit output length must match the columns' checked window count.
+pub async fn fold1d(source: &Tensor, length: usize, config: Patch1dConfig) -> Result<Tensor> {
+    let attempt = fold1d_on_owner(source, length, config);
+    crate::execution::or_last_resort(source, attempt, [source], async |[input]| {
+        fold1d_on_owner(&input, length, config)
+    })
+    .await
+}
+
+fn fold1d_on_owner(source: &Tensor, length: usize, config: Patch1dConfig) -> Result<Tensor> {
+    validate(source, "col2im1d")?;
+    let result = execute(
+        source,
+        PreparedColumns::fold1d(source.layout(), length, config)?,
+        true,
+        "col2im1d",
+    )?;
+    let result = if crate::autograd::recording() && source.requires_grad() {
+        record(result, source, Kind::Fold1(config))?
+    } else {
+        result
+    };
+    Ok(result)
+}
+
+/// Fold canonical columns into NCHW using explicit output `[height,width]`.
+/// F16/BF16 accumulate in F32; integers wrap. Each output gathers its own
+/// contributions in kernel-row/column order without scatter atomics.
+pub async fn fold2d(source: &Tensor, size: [usize; 2], config: Patch2dConfig) -> Result<Tensor> {
+    let attempt = fold2d_on_owner(source, size, config);
+    crate::execution::or_last_resort(source, attempt, [source], async |[input]| {
+        fold2d_on_owner(&input, size, config)
+    })
+    .await
+}
+
+fn fold2d_on_owner(source: &Tensor, size: [usize; 2], config: Patch2dConfig) -> Result<Tensor> {
+    validate(source, "col2im2d")?;
+    let result = execute(
+        source,
+        PreparedColumns::fold2d(source.layout(), size, config)?,
+        true,
+        "col2im2d",
+    )?;
+    let result = if crate::autograd::recording() && source.requires_grad() {
+        record(result, source, Kind::Fold2(config))?
+    } else {
+        result
+    };
+    Ok(result)
+}
+
 fn validate(source: &Tensor, operation: &'static str) -> Result<()> {
     source.storage().require_dense(operation)?;
     if crate::autograd::recording() && source.requires_grad() {
@@ -138,10 +144,10 @@ async fn gradients(source: &Tensor, grad: &Tensor, kind: Kind) -> Result<Tensor>
     // Extraction and unnormalized overlap folding are transposes, not inverses.
     // Reuse their exact checked kernels, including virtual padding and empty work.
     match kind {
-        Kind::Unfold1(c) => grad.col2im1d(source.layout().dim(2), c).await,
-        Kind::Unfold2(c) => grad.col2im2d([source.layout().dim(2), source.layout().dim(3)], c).await,
-        Kind::Fold1(c) => grad.im2col1d(c).await,
-        Kind::Fold2(c) => grad.im2col2d(c).await,
+        Kind::Unfold1(c) => fold1d(grad, source.layout().dim(2), c).await,
+        Kind::Unfold2(c) => fold2d(grad, [source.layout().dim(2), source.layout().dim(3)], c).await,
+        Kind::Fold1(c) => unfold1d(grad, c).await,
+        Kind::Fold2(c) => unfold2d(grad, c).await,
     }
 }
 impl crate::operation::record::SingleRule<1> for Kind {
@@ -172,14 +178,10 @@ impl crate::operation::record::SingleRule<1> for Kind {
             return Ok(None);
         };
         Ok(Some(match *self {
-            Self::Unfold1(c) => value.im2col1d(c).await,
-            Self::Unfold2(c) => value.im2col2d(c).await,
-            Self::Fold1(c) => value.col2im1d(output.layout().dim(2), c).await,
-            Self::Fold2(c) => {
-                value
-                    .col2im2d([output.layout().dim(2), output.layout().dim(3)], c)
-                    .await
-            }
+            Self::Unfold1(c) => unfold1d(value, c).await,
+            Self::Unfold2(c) => unfold2d(value, c).await,
+            Self::Fold1(c) => fold1d(value, output.layout().dim(2), c).await,
+            Self::Fold2(c) => fold2d(value, [output.layout().dim(2), output.layout().dim(3)], c).await,
         }?))
     }
     async fn backward(

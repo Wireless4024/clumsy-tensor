@@ -37,6 +37,7 @@ use clumsy_nn::{
     VarBuilder,
     Weight,
 };
+use clumsy_tensor::operation::spatial;
 use serde::{
     Deserialize,
     Serialize,
@@ -260,11 +261,12 @@ impl Conv {
         } else {
             kernel
         };
-        let x = input
-            .to_dtype(convolution_dtype)
-            .await?
-            .conv2d(&kernel.to_dtype(convolution_dtype).await?, self.config)
-            .await?;
+        let x = spatial::conv2d(
+            &input.to_dtype(convolution_dtype).await?,
+            &kernel.to_dtype(convolution_dtype).await?,
+            self.config,
+        )
+        .await?;
         weight.finish().await?;
         let bias = self.bias.acquire().await?;
         let x = x
@@ -508,10 +510,7 @@ impl UpBlock {
         if let Some(conv) = &self.upsample {
             let shape = x.shape();
             // At exactly 2x, nearest and nearest-exact both select floor(i/2).
-            x = x
-                .to_dtype(DType::F32)
-                .await?
-                .upsample_nearest2d([shape[2] * 2, shape[3] * 2])
+            x = spatial::upsample_nearest2d(&x.to_dtype(DType::F32).await?, [shape[2] * 2, shape[3] * 2])
                 .await?
                 .to_dtype(DType::BF16)
                 .await?;

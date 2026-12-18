@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
     Device,
@@ -74,8 +75,8 @@ async fn contract(d: &Device) -> Result<()> {
         if case == 0 {
             clumsy_reference_phase(1);
         }
-        let avg = input.avg_pool2d(config).await?;
-        let max = input.max_pool2d(config).await?;
+        let avg = spatial::avg_pool2d(&input, config).await?;
+        let max = spatial::max_pool2d(&input, config).await?;
         if case == 0 {
             clumsy_reference_phase(2);
         }
@@ -91,12 +92,18 @@ async fn contract(d: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&[3f32], &[1; 4], d)
         .await?
         .broadcast_as(&[2, 3, 4, 5])?;
-    assert_eq!(host(&x.avg_pool2d(Config::new([2, 2])).await?).await?, [3.; 24]);
-    assert_eq!(host(&x.max_pool2d(Config::new([2, 2])).await?).await?, [3.; 24]);
+    assert_eq!(
+        host(&spatial::avg_pool2d(&x, Config::new([2, 2])).await?).await?,
+        [3.; 24]
+    );
+    assert_eq!(
+        host(&spatial::max_pool2d(&x, Config::new([2, 2])).await?).await?,
+        [3.; 24]
+    );
     let nan = f32::from_bits(0x7fc12345);
     let other = f32::from_bits(0x7fc54321);
     let x = Tensor::from_slice_on(&[-0f32, 0., 0., -0., nan, -4., nan, other], &[4, 1, 1, 2], d).await?;
-    let max = x.max_pool2d(Config::new([1, 2])).await?;
+    let max = spatial::max_pool2d(&x, Config::new([1, 2])).await?;
     assert_eq!(
         max.to_le_bytes().await?,
         [-0f32, 0., nan, other]
@@ -104,11 +111,11 @@ async fn contract(d: &Device) -> Result<()> {
             .flat_map(|x| x.to_le_bytes())
             .collect::<Vec<_>>()
     );
-    let avg = x.avg_pool2d(Config::new([1, 2])).await?;
+    let avg = spatial::avg_pool2d(&x, Config::new([1, 2])).await?;
     let v = host(&avg).await?;
     assert!(v[2].is_nan() && v[3].is_nan());
     let x = Tensor::from_slice_on(&[f32::NEG_INFINITY, -9.], &[1, 1, 1, 2], d).await?;
-    assert_eq!(host(&x.max_pool2d(Config::new([1, 2])).await?).await?, [-9.]);
+    assert_eq!(host(&spatial::max_pool2d(&x, Config::new([1, 2])).await?).await?, [-9.]);
     let cases: [(u16, u16, u16); 11] = [
         (0x7e01, 0x3c00, 0x7e01),
         (0x3c00, 0x7e01, 0x7e01),
@@ -127,7 +134,7 @@ async fn contract(d: &Device) -> Result<()> {
         .flat_map(|&(a, b, _)| [F16::from_bits(a), F16::from_bits(b)])
         .collect::<Vec<_>>();
     let x = Tensor::from_slice_on(&values, &[cases.len(), 1, 1, 2], d).await?;
-    let max = x.max_pool2d(Config::new([1, 2])).await?;
+    let max = spatial::max_pool2d(&x, Config::new([1, 2])).await?;
     assert_eq!(
         max.to_le_bytes().await?,
         cases
@@ -146,7 +153,7 @@ async fn contract(d: &Device) -> Result<()> {
         .flat_map(|&(a, b, _)| [BF16::from_bits(a), BF16::from_bits(b)])
         .collect::<Vec<_>>();
     let x = Tensor::from_slice_on(&values, &[cases.len(), 1, 1, 2], d).await?;
-    let max = x.max_pool2d(Config::new([1, 2])).await?;
+    let max = spatial::max_pool2d(&x, Config::new([1, 2])).await?;
     assert_eq!(
         max.to_le_bytes().await?,
         cases
@@ -156,7 +163,7 @@ async fn contract(d: &Device) -> Result<()> {
     );
     let x = Tensor::from_slice_on(&[250u8, 10], &[1, 1, 1, 2], d).await?;
     assert_eq!(
-        x.avg_pool2d(Config::new([1, 2]))
+        spatial::avg_pool2d(&x, Config::new([1, 2]))
             .await?
             .to_device(&Device::Cpu)
             .await?
@@ -165,7 +172,7 @@ async fn contract(d: &Device) -> Result<()> {
     );
     let x = Tensor::from_slice_on(&[u16::MAX, u16::MAX - 2], &[1, 1, 1, 2], d).await?;
     assert_eq!(
-        x.avg_pool2d(Config::new([1, 2]))
+        spatial::avg_pool2d(&x, Config::new([1, 2]))
             .await?
             .to_device(&Device::Cpu)
             .await?
@@ -174,12 +181,15 @@ async fn contract(d: &Device) -> Result<()> {
     );
     let x = Tensor::from_slice_on(&[i64::MIN], &[1; 4], d).await?;
     assert_eq!(
-        x.avg_pool2d(Config::new([1; 2])).await?.to_le_bytes().await?,
+        spatial::avg_pool2d(&x, Config::new([1; 2]))
+            .await?
+            .to_le_bytes()
+            .await?,
         x.to_le_bytes().await?
     );
     let x = Tensor::from_slice_on(&[-9i64, 2], &[1, 1, 1, 2], d).await?;
     assert_eq!(
-        x.avg_pool2d(Config::new([1, 2]))
+        spatial::avg_pool2d(&x, Config::new([1, 2]))
             .await?
             .to_device(&Device::Cpu)
             .await?
@@ -188,7 +198,7 @@ async fn contract(d: &Device) -> Result<()> {
     );
     macro_rules! narrow {($($ty:ty=>$large:expr),+) => {$(
         let x=Tensor::from_slice_on(&[$large,1.,-$large].map(<$ty>::from_f32),&[1,1,1,3],d).await?;
-        assert_eq!(x.avg_pool2d(Config::new([1,3])).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[<$ty>::from_f32(1./3.)]);
+        assert_eq!(spatial::avg_pool2d(&x, Config::new([1,3])).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[<$ty>::from_f32(1./3.)]);
     )+};}
     narrow!(F16=>2048.,BF16=>256.);
     let x = Tensor::from_slice_on(
@@ -198,7 +208,7 @@ async fn contract(d: &Device) -> Result<()> {
     )
     .await?;
     assert_eq!(
-        x.avg_pool2d(Config::new([1, 3]))
+        spatial::avg_pool2d(&x, Config::new([1, 3]))
             .await?
             .to_device(&Device::Cpu)
             .await?
@@ -239,30 +249,28 @@ async fn invalid_pooling() -> Result<()> {
         },
         Config::new([usize::MAX, 2]),
     ] {
-        assert!(x.avg_pool2d(c).await.is_err());
-        assert!(x.max_pool2d(c).await.is_err());
+        assert!(spatial::avg_pool2d(&x, c).await.is_err());
+        assert!(spatial::max_pool2d(&x, c).await.is_err());
     }
     let c = Config::new([2, 2]);
-    assert!(x.reshape(&[1, 3, 4])?.max_pool2d(c).await.is_err());
+    assert!(spatial::max_pool2d(&x.reshape(&[1, 3, 4])?, c).await.is_err());
     let one = Tensor::from_slice(&[1u8], &[1; 4])?;
     assert!(
-        one.broadcast_as(&[usize::MAX, 1, 1, 1])?
-            .avg_pool2d(Config::new([1; 2]))
+        spatial::avg_pool2d(&one.broadcast_as(&[usize::MAX, 1, 1, 1])?, Config::new([1; 2]))
             .await
             .is_err()
     );
     assert!(
-        Tensor::from_slice(&[1u64], &[1; 4])?
-            .max_pool2d(Config::new([1; 2]))
+        spatial::max_pool2d(&Tensor::from_slice(&[1u64], &[1; 4])?, Config::new([1; 2]))
             .await
             .is_err()
     );
     {
-        assert!(x.with_grad()?.avg_pool2d(c).await?.requires_grad());
-        assert!(x.with_grad()?.max_pool2d(c).await?.requires_grad());
+        assert!(spatial::avg_pool2d(&x.with_grad()?, c).await?.requires_grad());
+        assert!(spatial::max_pool2d(&x.with_grad()?, c).await?.requires_grad());
     }
     assert!(
-        clumsy_tensor::capture::with_capture(async { x.avg_pool2d(c).await })
+        clumsy_tensor::capture::with_capture(async { spatial::avg_pool2d(&x, c).await })
             .await
             .is_err()
     );
@@ -271,7 +279,7 @@ async fn invalid_pooling() -> Result<()> {
         1.,
     )
     .await?;
-    assert!(q.avg_pool2d(c).await.is_err());
+    assert!(spatial::avg_pool2d(&q, c).await.is_err());
     Ok(())
 }
 #[cfg(all(feature = "cuda", feature = "hip"))]
@@ -284,14 +292,14 @@ async fn empty_pooling_no_images() -> Result<()> {
     ] {
         for shape in [[0, 1, 3, 4], [1, 0, 3, 4], [1, 1, 0, 4], [1, 1, 3, 0], [1, 1, 1, 1]] {
             let x = Tensor::from_slice_on(&vec![0f32; shape.iter().product()], &shape, &d).await?;
-            assert_eq!(x.avg_pool2d(Config::new([2; 2])).await?.numel(), 0);
-            assert_eq!(x.max_pool2d(Config::new([2; 2])).await?.numel(), 0);
+            assert_eq!(spatial::avg_pool2d(&x, Config::new([2; 2])).await?.numel(), 0);
+            assert_eq!(spatial::max_pool2d(&x, Config::new([2; 2])).await?.numel(), 0);
         }
         let x = Tensor::from_slice_on::<f32>(&[], &[0, 1, 2, 3], &d)
             .await?
             .view(DynLayout::strided(&[0, 1, 2, 3], &[usize::MAX; 4])?, 0)?;
-        assert_eq!(x.max_pool2d(Config::new([1; 2])).await?.numel(), 0);
-        assert!(x.avg_pool2d(Config::new([0, 1])).await.is_err());
+        assert_eq!(spatial::max_pool2d(&x, Config::new([1; 2])).await?.numel(), 0);
+        assert!(spatial::avg_pool2d(&x, Config::new([0, 1])).await.is_err());
     }
     Ok(())
 }

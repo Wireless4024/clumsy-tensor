@@ -5,6 +5,7 @@ use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
 };
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     Conv2dConfig,
     Device,
@@ -35,23 +36,22 @@ async fn main() -> Result<()> {
         padding: [[0, 0], [0, 0]],
     };
     let loss = async |weight: &Tensor| -> Result<Tensor> {
-        let logits = input
-            .conv2d(weight, Conv2dConfig::default())
+        let features = spatial::conv2d(&input, weight, Conv2dConfig::default())
             .await?
             .elu(1f32)
-            .await?
-            .upsample_bilinear2d([3, 3], false)
-            .await?
-            .im2col2d(patches)
-            .await?
-            .col2im2d([3, 3], patches)
-            .await?
-            .avg_pool2d(Pool2dConfig {
+            .await?;
+        let image = spatial::upsample_bilinear2d(&features, [3, 3], false).await?;
+        let columns = spatial::unfold2d(&image, patches).await?;
+        let sums = spatial::fold2d(&columns, [3, 3], patches).await?;
+        let logits = spatial::avg_pool2d(
+            &sums,
+            Pool2dConfig {
                 kernel: [3, 3],
                 stride: [1, 1],
-            })
-            .await?
-            .reshape(&[4, 2])?;
+            },
+        )
+        .await?
+        .reshape(&[4, 2])?;
         cross_entropy(&logits, &labels, -1, Reduction::Mean).await
     };
     let number =

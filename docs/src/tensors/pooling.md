@@ -1,6 +1,6 @@
 # Pooling images
 
-`avg_pool2d` and `max_pool2d` read full rectangular windows from NCHW tensors and
+`spatial::avg_pool2d` and `spatial::max_pool2d` read full rectangular windows from NCHW tensors and
 return independent dense outputs on the same CPU, CUDA or HIP owner. Input
 strides, broadcast views and nonzero offsets are read directly. No numerical
 payload is downloaded or materialized into a contiguous input first.
@@ -13,7 +13,7 @@ For each input extent `I`, kernel `K` and stride `S`, the output extent is zero
 when `I < K`, otherwise `(I - K) / S + 1`. Only complete windows are included.
 
 ```rust
-use clumsy_tensor::{Pool2dConfig, Result, Tensor};
+use clumsy_tensor::{operation::spatial, Pool2dConfig, Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
@@ -22,8 +22,8 @@ async fn run() -> Result<()> {
           13.0, 14.0, 15.0, 16.0], &[1, 1, 4, 4],
     )?;
     let config = Pool2dConfig::new([2, 2]);
-    assert_eq!(input.avg_pool2d(config).await?.as_slice::<f32>()?, [3.5, 5.5, 11.5, 13.5]);
-    assert_eq!(input.max_pool2d(config).await?.as_slice::<f32>()?, [6.0, 8.0, 14.0, 16.0]);
+    assert_eq!(spatial::avg_pool2d(&input, config).await?.as_slice::<f32>()?, [3.5, 5.5, 11.5, 13.5]);
+    assert_eq!(spatial::max_pool2d(&input, config).await?.as_slice::<f32>()?, [6.0, 8.0, 14.0, 16.0]);
     Ok(())
 }
 ```

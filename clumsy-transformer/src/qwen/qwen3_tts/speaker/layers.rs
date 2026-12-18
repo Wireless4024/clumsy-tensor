@@ -24,6 +24,7 @@ use clumsy_nn::{
     VarBuilder,
     Weight,
 };
+use clumsy_tensor::operation::spatial;
 
 use super::Config;
 
@@ -145,19 +146,19 @@ impl Conv {
             };
             let widened_weight = kernel.to_dtype(convolution_dtype).await?;
             let widened_bias = bias.to_dtype(convolution_dtype).await?;
-            input
-                .conv1d(
-                    &widened_weight,
-                    Conv1dConfig {
-                        dilation: self.dilation,
-                        ..Default::default()
-                    },
-                )
-                .await?
-                .add(&widened_bias.reshape(&[1, self.output, 1])?)
-                .await?
-                .to_dtype(self.dtype)
-                .await
+            spatial::conv1d(
+                &input,
+                &widened_weight,
+                Conv1dConfig {
+                    dilation: self.dilation,
+                    ..Default::default()
+                },
+            )
+            .await?
+            .add(&widened_bias.reshape(&[1, self.output, 1])?)
+            .await?
+            .to_dtype(self.dtype)
+            .await
         }
         .await;
         let weight_done = weight.finish().await;

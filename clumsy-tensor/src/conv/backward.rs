@@ -21,10 +21,10 @@ pub(super) enum Kind {
 impl Kind {
     async fn apply(self, input: &Tensor, weight: &Tensor) -> Result<Tensor> {
         match self {
-            Self::Ordinary1(c) => input.conv1d(weight, c).await,
-            Self::Ordinary2(c) => input.conv2d(weight, c).await,
-            Self::Transposed1(c) => input.conv_transpose1d(weight, c).await,
-            Self::Transposed2(c) => input.conv_transpose2d(weight, c).await,
+            Self::Ordinary1(c) => conv1d(input, weight, c).await,
+            Self::Ordinary2(c) => conv2d(input, weight, c).await,
+            Self::Transposed1(c) => conv_transpose1d(input, weight, c).await,
+            Self::Transposed2(c) => conv_transpose2d(input, weight, c).await,
         }
     }
 }

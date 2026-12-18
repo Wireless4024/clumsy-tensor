@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     DType,
     Device,
@@ -52,7 +53,7 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         let x = make(dtype, &[2., 2., -1., 0., 3., 3.], &[1, 1, 2, 3], device)
             .await?
             .with_grad()?;
-        let y = x.max_pool2d(pool()).await?;
+        let y = spatial::max_pool2d(&x, pool()).await?;
         let v = make(dtype, &[1., 2., 3., 4., 5., 6.], &[1, 1, 2, 3], device)
             .await?
             .with_grad()?;
@@ -223,7 +224,7 @@ async fn oracles(device: &Device, dtypes: &[DType]) -> Result<()> {
             let (indices, outshape) = winners(&data, shape, config);
             let x = strided(dtype, &data, &shape, device, 2).await?.with_grad()?;
             let v = strided(dtype, &direction, &shape, device, 3).await?.with_grad()?;
-            let y = x.max_pool2d(config).await?;
+            let y = spatial::max_pool2d(&x, config).await?;
             assert!(y.layout().dims().eq(outshape));
             close(&values(&y).await?, &select(&indices, &data), 0.);
             let t = modes(&y, &x, &v, &select(&indices, &direction)).await?;
@@ -267,8 +268,8 @@ async fn oracles(device: &Device, dtypes: &[DType]) -> Result<()> {
             let eps = 1. / 64.;
             let hi: Vec<_> = data.iter().zip(&direction).map(|(x, v)| x + eps * v).collect();
             let lo: Vec<_> = data.iter().zip(&direction).map(|(x, v)| x - eps * v).collect();
-            let a = values(&make(dtype, &hi, &shape, device).await?.max_pool2d(config).await?).await?;
-            let b = values(&make(dtype, &lo, &shape, device).await?.max_pool2d(config).await?).await?;
+            let a = values(&spatial::max_pool2d(&make(dtype, &hi, &shape, device).await?, config).await?).await?;
+            let b = values(&spatial::max_pool2d(&make(dtype, &lo, &shape, device).await?, config).await?).await?;
             close(
                 &a.iter().zip(b).map(|(a, b)| (a - b) / (2. * eps)).collect::<Vec<_>>(),
                 &select(&indices, &direction),
@@ -302,7 +303,7 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
             ([1., f64::INFINITY, 2., f64::INFINITY], 1),
         ] {
             let x = make(dtype, &data, &[1, 1, 2, 2], device).await?.with_grad()?;
-            let y = x.max_pool2d(pool()).await?;
+            let y = spatial::max_pool2d(&x, pool()).await?;
             close(&values(&y).await?, &[data[winner]], 0.);
             let seed = make(dtype, &[7.], &[1, 1, 1, 1], device).await?.with_grad()?;
             let mut expected = vec![0.; 4];
@@ -336,7 +337,7 @@ async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
         let x = make(dtype, &[0., 0., 9., 0., 0.], &[1, 1, 1, 5], device)
             .await?
             .with_grad()?;
-        let y = x.max_pool2d(config).await?;
+        let y = spatial::max_pool2d(&x, config).await?;
         let v = make(dtype, &[100., 200., 3., 400., 500.], &[1, 1, 1, 5], device)
             .await?
             .with_grad()?;
@@ -371,7 +372,7 @@ async fn history(device: &Device, dtypes: &[DType]) -> Result<()> {
     };
     for &dtype in dtypes {
         let x = make(dtype, &[1., 3., 2.], &[1, 1, 1, 3], device).await?.with_grad()?;
-        let y = x.max_pool2d(config).await?;
+        let y = spatial::max_pool2d(&x, config).await?;
         let zero = x.sub(&x.detach()).await?;
         let t = modes(&y, &x, &zero, &[0.; 2]).await?;
         close(
@@ -439,15 +440,18 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
     for &dtype in dtypes {
         for shape in [[0, 2, 3, 5], [2, 0, 3, 5], [1, 2, 0, 5], [1, 2, 3, 0]] {
             let x = make(dtype, &[], &shape, device).await?.with_grad()?;
-            zero_map(&x, &x.max_pool2d(pool()).await?).await?;
+            zero_map(&x, &spatial::max_pool2d(&x, pool()).await?).await?;
         }
         let x = make(dtype, &[1.; 4], &[1, 1, 2, 2], device).await?.with_grad()?;
         zero_map(
             &x,
-            &x.max_pool2d(Pool2dConfig {
-                kernel: [3, 3],
-                stride: [1, 1],
-            })
+            &spatial::max_pool2d(
+                &x,
+                Pool2dConfig {
+                    kernel: [3, 3],
+                    stride: [1, 1],
+                },
+            )
             .await?,
         )
         .await?;
@@ -458,7 +462,7 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
         let v = strided(dtype, &[11., 13., 17., 19.], &[1, 1, 2, 2], device, 3)
             .await?
             .with_grad()?;
-        modes(&x.max_pool2d(pool()).await?, &x, &v, &[13.]).await?;
+        modes(&spatial::max_pool2d(&x, pool()).await?, &x, &v, &[13.]).await?;
         let x = make(dtype, &[2.], &[1; 4], device)
             .await?
             .broadcast_as(&[1, 1, 4, 3])?
@@ -472,7 +476,7 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
         )
         .await?
         .with_grad()?;
-        let y = x.max_pool2d(pool()).await?;
+        let y = spatial::max_pool2d(&x, pool()).await?;
         let t = modes(&y, &x, &v, &[1., 2., 4., 5., 7., 8.]).await?;
         close(
             &values(&reverse(&t, &t.ones_like().await?, &v).await?).await?,
@@ -480,11 +484,7 @@ async fn domains(device: &Device, dtypes: &[DType]) -> Result<()> {
             0.,
         );
         let leaf = make(dtype, &[2.], &[1; 4], device).await?.with_grad()?;
-        let y = leaf
-            .broadcast_as(&[1, 1, 3, 4])?
-            .permute(&[0, 1, 3, 2])?
-            .max_pool2d(pool())
-            .await?;
+        let y = spatial::max_pool2d(&leaf.broadcast_as(&[1, 1, 3, 4])?.permute(&[0, 1, 3, 2])?, pool()).await?;
         close(
             &values(&reverse(&y, &y.ones_like().await?, &leaf).await?).await?,
             &[6.],
@@ -506,7 +506,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
     for &dtype in dtypes {
         let x = make(dtype, &[1., 3., 2.], &[1, 1, 1, 3], device).await?.with_grad()?;
         let v = make(dtype, &[5., 7., 11.], &[1, 1, 1, 3], device).await?;
-        let y = x.max_pool2d(config).await?;
+        let y = spatial::max_pool2d(&x, config).await?;
         let sum = y.sum_all().await?;
         let loss = sum.sqr().await?.mul(&sum).await?;
         let mut derivative = grad_graph(&loss, &[&x]).await?.remove(0);
@@ -521,7 +521,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             &[0., 14., 0.],
             tol(dtype),
         );
-        let loss = x.sqr().await?.max_pool2d(config).await?.sum_all().await?;
+        let loss = spatial::max_pool2d(&x.sqr().await?, config).await?.sum_all().await?;
         close(
             &values(&grad_graph(&loss, &[&x]).await?.remove(0)).await?,
             &[0., 12., 0.],
@@ -532,7 +532,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
             &[0., 28., 0.],
             tol(dtype),
         );
-        let z = y.upsample_nearest2d([2, 4]).await?.avg_pool2d(pool()).await?;
+        let z = spatial::avg_pool2d(&spatial::upsample_nearest2d(&y, [2, 4]).await?, pool()).await?;
         let loss = z.sqr().await?.sum_all().await?.mul(&half).await?;
         close(
             &values(&hvp(&loss, &[&x], &[&v]).await?.remove(0)).await?,
@@ -553,7 +553,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             let shape = if empty { [0, 1, 2, 3] } else { [1, 1, 2, 3] };
             let data = vec![1.; shape.iter().product()];
             let x = make(dtype, &data, &shape, device).await?.with_grad()?;
-            let y = x.max_pool2d(pool()).await?;
+            let y = spatial::max_pool2d(&x, pool()).await?;
             let v = x.ones_like().await?.with_grad()?;
             let wrong = v.contiguous().await?.reshape(&[v.numel()])?;
             assert!(jvp_graph(&[&y], &[&x], &[&wrong], REJECT).await.is_err());
@@ -571,7 +571,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                 assert!(jvp(&[&y], &[&x], &[&wrong], REJECT).await.is_err());
                 assert!(g.backward_graph_with(&wrong).await.is_err());
                 let mixed = make(dtype, &data, &shape, device).await?.with_grad_dtype(other)?;
-                assert!(mixed.max_pool2d(pool()).await.is_err());
+                assert!(spatial::max_pool2d(&mixed, pool()).await.is_err());
                 let mixed_seed = make(
                     dtype,
                     &vec![1.; y.numel()],
@@ -611,9 +611,9 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
     }
     let x = make(DType::F32, &[1.; 6], &[1, 1, 2, 3], device).await?;
     let half = x.to_dtype(DType::F16).await?.with_grad()?;
-    assert!(half.max_pool2d(pool()).await.is_err());
+    assert!(spatial::max_pool2d(&half, pool()).await.is_err());
     assert!(
-        clumsy_tensor::no_grad(async { half.max_pool2d(pool()).await })
+        clumsy_tensor::no_grad(async { spatial::max_pool2d(&half, pool()).await })
             .await
             .is_ok()
     );
@@ -627,11 +627,11 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             stride: [0, 1],
         },
     ] {
-        assert!(x.max_pool2d(config).await.is_err());
+        assert!(spatial::max_pool2d(&x, config).await.is_err());
     }
     let x = x.with_grad()?;
     let w = make(DType::F32, &[1.; 2], &[1, 1, 1, 2], device).await?;
-    let y = x.conv2d(&w, Default::default()).await?;
+    let y = spatial::conv2d(&x, &w, Default::default()).await?;
     close(
         &values(
             &jvp_graph(&[&y], &[&x], &[&x.ones_like().await?], REJECT)

@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
     Conv2dConfig,
@@ -144,7 +145,7 @@ async fn contract(d: &Device) -> Result<()> {
         if i == 0 {
             clumsy_reference_phase(1);
         }
-        let out = a.conv_transpose2d(&b, c).await?;
+        let out = spatial::conv_transpose2d(&a, &b, c).await?;
         if i == 0 {
             clumsy_reference_phase(2);
         }
@@ -163,10 +164,11 @@ async fn contract(d: &Device) -> Result<()> {
         padding: [[0, 1]; 2],
         ..Default::default()
     };
-    assert_eq!(host(&x.conv_transpose2d(&w, c).await?).await?, [2.]);
+    assert_eq!(host(&spatial::conv_transpose2d(&x, &w, c).await?).await?, [2.]);
     assert_eq!(
         host(
-            &x.conv_transpose2d(
+            &spatial::conv_transpose2d(
+                &x,
                 &w,
                 Config {
                     output_padding: [1; 2],
@@ -184,7 +186,8 @@ async fn contract(d: &Device) -> Result<()> {
         .broadcast_as(&[2, 1, 2, 2])?;
     assert_eq!(
         host(
-            &x.conv_transpose2d(
+            &spatial::conv_transpose2d(
+                &x,
                 &w,
                 Config {
                     groups: 2,
@@ -198,7 +201,7 @@ async fn contract(d: &Device) -> Result<()> {
     );
     let x = Tensor::from_slice_on(&[1f32, 2., 3., 4.], &[1, 1, 2, 2], d).await?;
     assert_eq!(
-        host(&x.conv_transpose2d(&x, Config::default()).await?).await?,
+        host(&spatial::conv_transpose2d(&x, &x, Config::default()).await?).await?,
         [1., 4., 4., 6., 20., 16., 9., 24., 16.]
     );
     let x = Tensor::from_slice_on::<f32>(&[], &[2, 0, 2, 3], d)
@@ -206,7 +209,8 @@ async fn contract(d: &Device) -> Result<()> {
         .view(DynLayout::strided(&[2, 0, 2, 3], &[usize::MAX; 4])?, 0)?;
     let w = Tensor::from_slice_on::<f32>(&[], &[0, 1, 2, 2], d).await?;
     assert_eq!(
-        x.conv_transpose2d(
+        spatial::conv_transpose2d(
+            &x,
             &w,
             Config {
                 groups: 2,
@@ -237,25 +241,25 @@ async fn contract(d: &Device) -> Result<()> {
         dilation: [2, 1],
         padding: [[1, 2], [2, 1]],
     };
-    let y = x.conv2d(&w, c).await?;
+    let y = spatial::conv2d(&x, &w, c).await?;
     let u = Tensor::from_slice_on(
         &(0..y.numel()).map(|n| (n % 5) as f64 - 2.).collect::<Vec<_>>(),
         &y.layout().dims().collect::<Vec<_>>(),
         d,
     )
     .await?;
-    let t = u
-        .conv_transpose2d(
-            &w,
-            Config {
-                groups: c.groups,
-                stride: c.stride,
-                dilation: c.dilation,
-                padding: c.padding,
-                output_padding: [1, 1],
-            },
-        )
-        .await?;
+    let t = spatial::conv_transpose2d(
+        &u,
+        &w,
+        Config {
+            groups: c.groups,
+            stride: c.stride,
+            dilation: c.dilation,
+            padding: c.padding,
+            output_padding: [1, 1],
+        },
+    )
+    .await?;
     assert!(t.layout().dims().eq(x.layout().dims()));
     assert_eq!(
         y.mul(&u).await?.sum_all().await?.to_le_bytes().await?,
@@ -271,25 +275,26 @@ async fn arithmetic(d: &Device) -> Result<()> {
     macro_rules! floats {($($ty:ty=>$big:expr),+) => {$(
         let x=Tensor::from_slice_on(&[-$big,$big,1.,1.],&[1,2,1,2],d).await?;
         let w=Tensor::from_slice_on(&[1. as $ty;4],&[2,1,1,2],d).await?;
-        assert_eq!(x.conv_transpose2d(&w,c).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[1.]);
+        assert_eq!(spatial::conv_transpose2d(&x, &w,c).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[1.]);
     )+};}
     floats!(f32=>16_777_216f32,f64=>9_007_199_254_740_992f64);
     macro_rules! narrow {($($ty:ty=>$big:expr),+) => {$(
         let x=Tensor::from_slice_on(&[-$big,1.,$big].map(<$ty>::from_f32),&[1,1,1,3],d).await?;
         let w=Tensor::from_slice_on(&[<$ty>::from_f32(1.);3],&[1,1,1,3],d).await?;
         let c=Config {padding:[[0,0],[2,2]],..Default::default()};
-        assert_eq!(x.conv_transpose2d(&w,c).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[<$ty>::from_f32(1.)]);
+        assert_eq!(spatial::conv_transpose2d(&x, &w,c).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[<$ty>::from_f32(1.)]);
     )+};}
     narrow!(F16=>2048.,BF16=>256.);
     macro_rules! ints {($($ty:ty),+) => {$(
         let x=Tensor::from_slice_on(&[<$ty>::MAX,2],&[1,1,1,2],d).await?;let w=Tensor::from_slice_on(&[2 as $ty;2],&[1,1,1,2],d).await?;
-        assert_eq!(x.conv_transpose2d(&w,c).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[2]);
+        assert_eq!(spatial::conv_transpose2d(&x, &w,c).await?.to_device(&Device::Cpu).await?.as_slice::<$ty>()?,[2]);
     )+};}
     ints!(u8, u16, u32, i64);
     let x = Tensor::from_slice_on(&[0f32], &[1; 4], d).await?;
     let w = Tensor::from_slice_on(&[f32::INFINITY], &[1; 4], d).await?;
     let out = host(
-        &x.conv_transpose2d(
+        &spatial::conv_transpose2d(
+            &x,
             &w,
             Config {
                 stride: [3, 2],
@@ -356,33 +361,36 @@ async fn invalid_transpose2d() -> Result<()> {
             ..c
         },
     ] {
-        assert!(x.conv_transpose2d(&w, bad).await.is_err());
+        assert!(spatial::conv_transpose2d(&x, &w, bad).await.is_err());
     }
-    assert!(x.reshape(&[2, 2, 3])?.conv_transpose2d(&w, c).await.is_err());
-    assert!(x.conv_transpose2d(&w.reshape(&[3, 2, 2, 2])?, c).await.is_err());
+    assert!(spatial::conv_transpose2d(&x.reshape(&[2, 2, 3])?, &w, c).await.is_err());
     assert!(
-        x.conv_transpose2d(&Tensor::from_slice::<f32>(&[], &[2, 3, 0, 2])?, c)
+        spatial::conv_transpose2d(&x, &w.reshape(&[3, 2, 2, 2])?, c)
             .await
             .is_err()
     );
     assert!(
-        x.conv_transpose2d(&Tensor::from_slice(&[1f64; 24], &[2, 3, 2, 2])?, c)
+        spatial::conv_transpose2d(&x, &Tensor::from_slice::<f32>(&[], &[2, 3, 0, 2])?, c)
+            .await
+            .is_err()
+    );
+    assert!(
+        spatial::conv_transpose2d(&x, &Tensor::from_slice(&[1f64; 24], &[2, 3, 2, 2])?, c)
             .await
             .is_err()
     );
     {
-        assert!(x.with_grad()?.conv_transpose2d(&w, c).await?.requires_grad());
-        assert!(x.conv_transpose2d(&w.with_grad()?, c).await?.requires_grad());
+        assert!(spatial::conv_transpose2d(&x.with_grad()?, &w, c).await?.requires_grad());
+        assert!(spatial::conv_transpose2d(&x, &w.with_grad()?, c).await?.requires_grad());
     }
     assert!(
-        clumsy_tensor::capture::with_capture(async { x.conv_transpose2d(&w, c).await })
+        clumsy_tensor::capture::with_capture(async { spatial::conv_transpose2d(&x, &w, c).await })
             .await
             .is_err()
     );
     let one = Tensor::from_slice(&[1u8], &[1; 4])?;
     assert!(
-        one.broadcast_as(&[usize::MAX, 1, 1, 1])?
-            .conv_transpose2d(&one, c)
+        spatial::conv_transpose2d(&one.broadcast_as(&[usize::MAX, 1, 1, 1])?, &one, c)
             .await
             .is_err()
     );
@@ -391,7 +399,7 @@ async fn invalid_transpose2d() -> Result<()> {
         1.,
     )
     .await?;
-    assert!(q.conv_transpose2d(&q, c).await.is_err());
+    assert!(spatial::conv_transpose2d(&q, &q, c).await.is_err());
     Ok(())
 }
 #[cfg(all(feature = "cuda", feature = "hip"))]
@@ -416,16 +424,17 @@ async fn empty_transpose2d_no_images() -> Result<()> {
             ),
         ] {
             let x = Tensor::from_slice_on(&vec![0f32; shape.iter().product()], &shape, &d).await?;
-            assert_eq!(x.conv_transpose2d(&w, c).await?.numel(), 0);
+            assert_eq!(spatial::conv_transpose2d(&x, &w, c).await?.numel(), 0);
         }
         let x = Tensor::from_slice_on::<f32>(&[], &[0, 1, 2, 3], &d).await?;
         assert!(
-            x.conv_transpose2d(&Tensor::from_slice(&[1f32; 4], &[1, 1, 2, 2])?, Config::default())
+            spatial::conv_transpose2d(&x, &Tensor::from_slice(&[1f32; 4], &[1, 1, 2, 2])?, Config::default())
                 .await
                 .is_err()
         );
         assert!(
-            x.conv_transpose2d(
+            spatial::conv_transpose2d(
+                &x,
                 &w,
                 Config {
                     stride: [1, 0],
@@ -439,7 +448,7 @@ async fn empty_transpose2d_no_images() -> Result<()> {
         {
             let x = Tensor::from_slice_on::<f32>(&[], &[1, 0, 2, 3], &d).await?;
             let w = Tensor::from_slice_on::<f32>(&[], &[0, 1, 2, 2], &d).await?;
-            assert!(x.conv_transpose2d(&w, Config::default()).await.is_err());
+            assert!(spatial::conv_transpose2d(&x, &w, Config::default()).await.is_err());
         }
     }
     Ok(())
