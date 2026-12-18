@@ -57,13 +57,10 @@ async fn producers_keep_capacity_and_initialization_separate() -> Result<()> {
     }
     // CPU producers are readable through the writer; publishing a CPU Tensor
     // must not silently introduce the host copy this interface avoids.
-    assert!(Tensor::from_host_buffer(values, &[1]).await.is_err());
-    assert!(
-        Tensor::from_slice(&[1u32], &[1])?
-            .to_host_buffer::<u32>(&buffers)
-            .await
-            .is_err()
-    );
+    assert!(values.upload(&[1]).await.is_err());
+    let cpu = Tensor::from_slice(&[1u32], &[1])?;
+    assert!(buffers.download::<u32>(&cpu).await.is_err());
+    assert!(buffers.transfer(&cpu, &buffers).await?.shares_storage(&cpu));
     assert!(buffers.share_with(Device::Cpu).is_err());
     assert_eq!(buffers.checked_out(), 0);
     let mut values = buffers.acquire::<u32>(2)?;
@@ -98,7 +95,7 @@ async fn native(device: Device) -> Result<()> {
             writer.try_extend((0..13).map(|i| i * 19 + 3))?;
             writer.as_ptr()
         };
-        let tensor = Tensor::from_host_buffer(values, &[13]).await?;
+        let tensor = values.upload(&[13]).await?;
         assert!(tensor.device().same_device(&device.as_ref()));
         assert_eq!(tensor.numel(), 13);
         assert_eq!(tensor.storage().num_bytes(), 52);
@@ -114,68 +111,64 @@ async fn native(device: Device) -> Result<()> {
             writer.try_extend([7, 8])?;
             assert_eq!(writer.as_ptr(), address);
         }
-        let second = Tensor::from_host_buffer(values, &[2]).await?;
+        let second = values.upload(&[2]).await?;
         assert_eq!(
             tensor.to_device(&Device::Cpu).await?.as_slice::<u32>()?,
             (0..13).map(|i| i * 19 + 3).collect::<Vec<_>>()
         );
         assert_eq!(second.to_device(&Device::Cpu).await?.as_slice::<u32>()?, [7, 8]);
-        assert!(
-            Tensor::from_host_buffer(buffers.acquire::<u32>(1)?, &[1])
-                .await
-                .is_err()
-        );
+        assert!(buffers.acquire::<u32>(1)?.upload(&[1]).await.is_err());
         assert_eq!(buffers.checked_out(), 0, "shape errors release an unsubmitted producer");
-        let empty = Tensor::from_host_buffer(buffers.acquire::<u32>(0)?, &[0]).await?;
+        let empty = buffers.acquire::<u32>(0)?.upload(&[0]).await?;
         assert_eq!(empty.numel(), 0);
         assert_eq!(buffers.checked_out(), 0);
-        let future = Tensor::from_host_buffer(buffers.acquire::<u32>(1)?, &[0]);
+        let future = buffers.acquire::<u32>(1)?.upload(&[0]);
         assert_eq!(buffers.checked_out(), 1);
         drop(future);
         assert_eq!(buffers.checked_out(), 0);
         let mut values = buffers.acquire::<u32>(1)?;
         values.writer().try_push(99)?;
         drop(buffers);
-        let last = Tensor::from_host_buffer(values, &[]).await?;
+        let last = values.upload(&[]).await?;
         assert_eq!(last.to_device(&Device::Cpu).await?.as_slice::<u32>()?, [99]);
     }
     let buffers = HostBuffers::new(device.clone(), 68, 1)?;
     let parent = Tensor::from_slice_on(&(0..20u32).collect::<Vec<_>>(), &[20], &device).await?;
     let view = parent.view(clumsy_tensor::DynLayout::contiguous(&[13])?, 3)?;
-    let read = view.to_host_buffer::<u32>(&buffers).await?;
+    let read = buffers.download::<u32>(&view).await?;
     assert_eq!(&*read.as_slice(), &(3..16u32).collect::<Vec<_>>());
     assert_eq!(read.len(), 13);
     assert_eq!(read.capacity(), 13);
     let address = read.as_slice().as_ptr();
     assert_eq!(buffers.checked_out(), 1);
     drop(read);
-    let read = view.to_host_buffer::<u32>(&buffers).await?;
+    let read = buffers.download::<u32>(&view).await?;
     assert_eq!(read.as_slice().as_ptr(), address);
     drop(read);
-    assert!(view.to_host_buffer::<f32>(&buffers).await.is_err());
+    assert!(buffers.download::<f32>(&view).await.is_err());
     assert!(
-        parent.to_host_buffer::<u32>(&buffers).await.is_err(),
+        buffers.download::<u32>(&parent).await.is_err(),
         "readback cannot exceed fixed capacity"
     );
     let strided = parent.view(clumsy_tensor::DynLayout::strided(&[3], &[2])?, 1)?;
-    assert!(strided.to_host_buffer::<u32>(&buffers).await.is_err());
+    assert!(buffers.download::<u32>(&strided).await.is_err());
     let copy = HostBuffers::with_copy_stream(device.clone(), 68, 1)?;
     assert!(
-        view.to_host_buffer::<u32>(&copy).await.is_err(),
+        copy.download::<u32>(&view).await.is_err(),
         "aliased source cannot change streams"
     );
     let empty = parent.view(clumsy_tensor::DynLayout::contiguous(&[0])?, 0)?;
-    assert!(empty.to_host_buffer::<u32>(&buffers).await?.as_slice().is_empty());
+    assert!(buffers.download::<u32>(&empty).await?.as_slice().is_empty());
     assert_eq!(buffers.checked_out(), 0);
     assert!(
         clumsy_tensor::capture::with_capture(async {
-            view.to_host_buffer::<u32>(&buffers).await?;
+            buffers.download::<u32>(&view).await?;
             Ok(view.clone())
         })
         .await
         .is_err()
     );
-    let read = view.to_host_buffer::<u32>(&buffers).await?;
+    let read = buffers.download::<u32>(&view).await?;
     drop(buffers);
     assert_eq!(&*read.as_slice(), &(3..16u32).collect::<Vec<_>>());
     Ok(())

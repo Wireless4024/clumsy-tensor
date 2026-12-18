@@ -9,6 +9,7 @@ use clumsy_nn::{
     SourceArchive,
     TensorMut,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use serde::Deserialize;
 use std::{
@@ -84,7 +85,7 @@ async fn values(x: &Tensor) -> Result<Vec<f32>> {
 async fn same(actual: &Tensor, expected: &Tensor) -> Result<()> {
     assert_eq!(actual.shape(), expected.shape());
     assert_eq!(actual.dtype(), expected.dtype());
-    assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(actual).await?, to_le_bytes(expected).await?);
     Ok(())
 }
 async fn compare(actual: &Tensor, expected: &Tensor, name: &str, strict: bool) -> Result<()> {
@@ -109,8 +110,8 @@ async fn diagnose_internal(actual: &Tensor, expected: &Tensor, name: &str) -> Re
 async fn snapshot(cache: &PrefixCache<'_>) -> Result<Vec<Vec<u8>>> {
     let mut result = Vec::new();
     for layer in &cache.layers {
-        result.push(layer.key.to_le_bytes().await?);
-        result.push(layer.value.to_le_bytes().await?);
+        result.push(to_le_bytes(&layer.key).await?);
+        result.push(to_le_bytes(&layer.value).await?);
     }
     Ok(result)
 }
@@ -353,12 +354,12 @@ async fn session_reference(device: Device, backend: &str, strict: bool) -> Resul
         same(&left.value, &right.value).await?;
     }
     assert!(independent.with_prefix_cache(6144).is_err());
-    let final_bytes = session.state().sample().to_le_bytes().await?;
+    let final_bytes = to_le_bytes(session.state().sample()).await?;
     assert!(session.advance().await.is_err());
-    assert_eq!(session.state().sample().to_le_bytes().await?, final_bytes);
+    assert_eq!(to_le_bytes(session.state().sample()).await?, final_bytes);
     let output = session.into_latents();
     drop((model, text));
-    assert_eq!(output.to_le_bytes().await?, final_bytes);
+    assert_eq!(to_le_bytes(&output).await?, final_bytes);
     Ok(())
 }
 fn cancel_at<F: Future>(mut future: Pin<&mut F>, mut at: impl FnMut() -> Result<bool>) -> Result<()> {

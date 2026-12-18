@@ -18,6 +18,10 @@ use anyhow::{
     Context,
     ensure,
 };
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use safetensors::tensor::{
     Metadata,
     TensorInfo,
@@ -1127,7 +1131,7 @@ async fn quantize_value(
     };
     let mut bytes = vec![0; range.len()];
     source.read_owned_range(range, &mut bytes).await?;
-    let dense = crate::Tensor::from_le_bytes(&bytes, value.info.dtype, &value.info.shape, &crate::Device::Cpu).await?;
+    let dense = from_le_bytes(&bytes, value.info.dtype, &value.info.shape, &crate::Device::Cpu).await?;
     drop(bytes);
     let encoded = clumsy_tensor::quantized::quantize_direct(&dense, quantization)
         .await
@@ -1169,7 +1173,7 @@ async fn merge_value(
     source.read_owned_range(range, &mut bytes).await?;
     let base = match value.info.encoding {
         None => {
-            crate::Tensor::from_le_bytes(&bytes, value.info.dtype, &value.info.shape, &cpu)
+            from_le_bytes(&bytes, value.info.dtype, &value.info.shape, &cpu)
                 .await?
                 .to_dtype(DType::F32)
                 .await?
@@ -1216,7 +1220,7 @@ async fn merge_value(
             "non-finite merged weight {}",
             value.info.name
         );
-        (stored.to_le_bytes().await?, values)
+        (to_le_bytes(&stored).await?, values)
     };
     ensure!(
         bytes.len() == value.bytes,

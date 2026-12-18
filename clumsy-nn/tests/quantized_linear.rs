@@ -24,6 +24,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 
 #[cfg(feature = "ggml")]
 #[clumsy_compute_macros::test]
@@ -131,12 +132,12 @@ async fn run(device: Device) {
     let output = layer.forward_single(&x).await.unwrap();
     let activated = layer.clone().with_activation(clumsy_nn::Activation::Silu);
     assert_eq!(
-        activated.forward_single(&x).await.unwrap().to_le_bytes().await.unwrap(),
-        expected.silu().await.unwrap().to_le_bytes().await.unwrap()
+        to_le_bytes(&activated.forward_single(&x).await.unwrap()).await.unwrap(),
+        to_le_bytes(&expected.silu().await.unwrap()).await.unwrap()
     );
     let scoped = clumsy_nn::amp::autocast_bf16(layer.forward_single(&x)).await.unwrap();
     assert_eq!(scoped.dtype(), x.dtype());
-    assert_eq!(scoped.to_le_bytes().await.unwrap(), output.to_le_bytes().await.unwrap());
+    assert_eq!(to_le_bytes(&scoped).await.unwrap(), to_le_bytes(&output).await.unwrap());
     assert_eq!(
         clumsy_tensor::quantized::encoded_bytes(&store.get("proj.weight").unwrap())
             .await
@@ -144,8 +145,8 @@ async fn run(device: Device) {
         codes
     );
     assert_eq!(
-        output.to_le_bytes().await.unwrap(),
-        expected.to_le_bytes().await.unwrap()
+        to_le_bytes(&output).await.unwrap(),
+        to_le_bytes(&expected).await.unwrap()
     );
     let one = Tensor::from_slice_on(&[activation; 64], &[64], &device).await.unwrap();
     assert_eq!(
@@ -214,11 +215,10 @@ async fn run(device: Device) {
         codes
     );
     assert_eq!(
-        reloaded.forward_single(&x).await.unwrap()[0]
-            .to_le_bytes()
+        to_le_bytes(&reloaded.forward_single(&x).await.unwrap()[0])
             .await
             .unwrap(),
-        expected.to_le_bytes().await.unwrap()
+        to_le_bytes(&expected).await.unwrap()
     );
 }
 #[clumsy_compute_macros::test]

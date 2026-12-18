@@ -1,4 +1,5 @@
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use serde_json::Value;
 
 fn config() -> AdamWConfig {
@@ -48,8 +49,8 @@ async fn compare(a: &VarStore, b: &VarStore) -> Result<()> {
     assert_eq!(*a.metadata(), *b.metadata());
     for info in a.info() {
         assert_eq!(
-            a.get(&info.name)?.to_le_bytes().await?,
-            b.get(&info.name)?.to_le_bytes().await?
+            to_le_bytes(&a.get(&info.name)?).await?,
+            to_le_bytes(&b.get(&info.name)?).await?
         );
     }
     Ok(())
@@ -102,13 +103,13 @@ async fn missing_gradients_and_exclusions_skip_all_parameter_local_effects() -> 
     assert_eq!(values(adam.moments("tied")?.0).await?, [1.5]);
     assert_eq!(values(adam.moments("p")?.1).await?, [6.75]);
     assert_eq!(adam.parameter_update_count("tied")?, 1);
-    let p = model.get("p")?.to_le_bytes().await?;
+    let p = to_le_bytes(&model.get("p")?).await?;
     assert_eq!(
         adam.step_with(async |p: &NamedVar| Ok((p.name() == "q").then(|| g.clone())))
             .await?,
         1
     );
-    assert_eq!(model.get("p")?.to_le_bytes().await?, p);
+    assert_eq!(to_le_bytes(&model.get("p")?).await?, p);
     assert_eq!(adam.parameter_update_count("p")?, 1);
     assert_eq!(
         adam.step_with(async |p: &NamedVar| Ok((p.name() == "p").then(|| Tensor::from_slice(&[-1f32], &[1]).unwrap())))

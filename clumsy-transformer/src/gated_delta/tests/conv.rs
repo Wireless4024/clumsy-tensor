@@ -6,6 +6,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
@@ -107,8 +108,8 @@ async fn cpu_delta_conv4() -> Result<()> {
     let rounded = weights.to_dtype(DType::BF16).await?;
     for (x, w) in [(&strided, &weights), (&input, &rounded)] {
         let (actual, state) = conv(x, w, None, History::Last).await?;
-        assert_eq!(actual.to_le_bytes().await?, output.to_le_bytes().await?);
-        assert_eq!(state.to_le_bytes().await?, next.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&output).await?);
+        assert_eq!(to_le_bytes(&state).await?, to_le_bytes(&next).await?);
     }
     let captured = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("input", &input)?;
@@ -128,7 +129,7 @@ async fn every_prefix_has_the_same_window_as_a_separate_call() -> Result<()> {
     assert_eq!(out.as_slice::<f32>()?, &[20., 26., 32., 38.]);
     for n in 1..=4 {
         let (_, next) = conv(&input.narrow(1, 0, n)?, &weight, Some(&past), History::Last).await?;
-        assert_eq!(next.to_le_bytes().await?, history.narrow(2, n, 3)?.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&next).await?, to_le_bytes(&history.narrow(2, n, 3)?).await?);
     }
     Ok(())
 }

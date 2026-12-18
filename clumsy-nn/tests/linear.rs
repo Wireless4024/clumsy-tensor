@@ -3,6 +3,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 
 async fn fixture(device: &Device, bias: bool) -> Result<(VarStore, Linear)> {
     let store = VarStore::new();
@@ -173,7 +174,7 @@ async fn linear_activation_preserves_gradients_capture_and_autocast() -> Result<
     let actual = amp::autocast_bf16(activated.forward(&inputs)).await?;
     let rounded = amp::autocast_bf16(layer.forward(&inputs)).await?;
     assert_eq!(actual.dtype(), DType::BF16);
-    assert_eq!(actual.to_le_bytes().await?, rounded.relu().await?.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&rounded.relu().await?).await?);
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
@@ -141,7 +142,7 @@ async fn contract(d: &Device) -> Result<()> {
         let (shape, want) = reference(&x, &w, c)?;
         let a = x.to_device(d).await?;
         let b = w.to_device(d).await?;
-        let before = [a.to_le_bytes().await?, b.to_le_bytes().await?];
+        let before = [to_le_bytes(&a).await?, to_le_bytes(&b).await?];
         if i == 0 {
             clumsy_reference_phase(1);
         }
@@ -155,7 +156,7 @@ async fn contract(d: &Device) -> Result<()> {
         assert_eq!(out.start_offset(), 0);
         assert!(out.device().same_device(&d.as_ref()));
         assert!(!out.shares_storage(&a) && !out.shares_storage(&b));
-        assert_eq!([a.to_le_bytes().await?, b.to_le_bytes().await?], before);
+        assert_eq!([to_le_bytes(&a).await?, to_le_bytes(&b).await?], before);
     }
     let x = Tensor::from_slice_on(&[2f32], &[1; 4], d).await?;
     let w = Tensor::from_slice_on(&[1f32, 2., 3., 4.], &[1, 1, 2, 2], d).await?;
@@ -209,16 +210,17 @@ async fn contract(d: &Device) -> Result<()> {
         .view(DynLayout::strided(&[2, 0, 2, 3], &[usize::MAX; 4])?, 0)?;
     let w = Tensor::from_slice_on::<f32>(&[], &[0, 1, 2, 2], d).await?;
     assert_eq!(
-        spatial::conv_transpose2d(
-            &x,
-            &w,
-            Config {
-                groups: 2,
-                ..Default::default()
-            }
+        to_le_bytes(
+            &spatial::conv_transpose2d(
+                &x,
+                &w,
+                Config {
+                    groups: 2,
+                    ..Default::default()
+                }
+            )
+            .await?
         )
-        .await?
-        .to_le_bytes()
         .await?,
         [0u8; 192]
     );
@@ -262,8 +264,8 @@ async fn contract(d: &Device) -> Result<()> {
     .await?;
     assert!(t.layout().dims().eq(x.layout().dims()));
     assert_eq!(
-        y.mul(&u).await?.sum(.., false).await?.to_le_bytes().await?,
-        x.mul(&t).await?.sum(.., false).await?.to_le_bytes().await?
+        to_le_bytes(&y.mul(&u).await?.sum(.., false).await?).await?,
+        to_le_bytes(&x.mul(&t).await?.sum(.., false).await?).await?
     );
     d.synchronize().await
 }

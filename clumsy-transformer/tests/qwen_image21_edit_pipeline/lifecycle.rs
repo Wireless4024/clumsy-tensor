@@ -1,5 +1,6 @@
 //! Admission before payload and cancellation during the two new resident phases.
 use super::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::progress::LoadProgress;
 use std::cell::Cell;
 
@@ -144,15 +145,16 @@ fn cancellations_case(device: Device, multiple: bool) -> Result<()> {
         ))
     })?;
     let expected = clumsy_runtime::block_on(async {
-        edit_case_observed(
-            &mut pipeline,
-            &pixels,
-            answers.load_tensor("initial", &device).await?,
-            options(),
-            |_| Ok(()),
+        to_le_bytes(
+            &edit_case_observed(
+                &mut pipeline,
+                &pixels,
+                answers.load_tensor("initial", &device).await?,
+                options(),
+                |_| Ok(()),
+            )
+            .await?,
         )
-        .await?
-        .to_le_bytes()
         .await
     })?;
     clumsy_runtime::block_on(device.synchronize())?;
@@ -206,15 +208,16 @@ fn cancellations_case(device: Device, multiple: bool) -> Result<()> {
         println!("EDIT_PIPELINE_CANCEL_CLEANUP {device:?} {phase:?}");
     }
     let retried = clumsy_runtime::block_on(async {
-        edit_case_observed(
-            &mut pipeline,
-            &pixels,
-            answers.load_tensor("initial", &device).await?,
-            options(),
-            |_| Ok(()),
+        to_le_bytes(
+            &edit_case_observed(
+                &mut pipeline,
+                &pixels,
+                answers.load_tensor("initial", &device).await?,
+                options(),
+                |_| Ok(()),
+            )
+            .await?,
         )
-        .await?
-        .to_le_bytes()
         .await
     })?;
     assert_eq!(

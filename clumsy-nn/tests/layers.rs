@@ -3,6 +3,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 
 #[cfg(feature = "wgpu")]
 #[clumsy_compute_macros::test]
@@ -192,7 +193,7 @@ async fn module_recipes_roundtrip_parameters_and_configuration() -> Result<()> {
         let archive = model.to_safetensors().await?;
         let restored = Model::from_safetensors(&archive, Device::Cpu, LoadMode::Inference, &registry).await?;
         let actual = restored.forward(std::slice::from_ref(&input)).await?.remove(0);
-        assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&expected).await?);
         assert!(actual.layout().dims().eq(expected.layout().dims()));
         assert!(restored.store().get("layer.weight").is_ok());
     }
@@ -236,10 +237,8 @@ async fn norm_modules_capture_and_replay_through_generic_operation_adapters() ->
         )
         .await?;
         assert_eq!(
-            restored.forward(std::slice::from_ref(&input)).await?[0]
-                .to_le_bytes()
-                .await?,
-            captured.output.to_le_bytes().await?
+            to_le_bytes(&restored.forward(std::slice::from_ref(&input)).await?[0]).await?,
+            to_le_bytes(&captured.output).await?
         );
     }
     Ok(())

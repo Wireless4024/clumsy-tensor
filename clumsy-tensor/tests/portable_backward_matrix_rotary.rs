@@ -10,6 +10,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     DType,
@@ -157,8 +158,8 @@ async fn check(device: Device, native: bool) -> Result<()> {
             assert!(rotated.requires_grad());
             assert!(!rotated.shares_storage(&x));
             assert!(rotated.layout().is_contiguous());
-            let actual_bytes = rotated.to_le_bytes().await?;
-            let expected_bytes = reference.to_le_bytes().await?;
+            let actual_bytes = to_le_bytes(&rotated).await?;
+            let expected_bytes = to_le_bytes(&reference).await?;
             for (index, (a, b)) in actual_bytes
                 .as_chunks::<2>()
                 .0
@@ -296,8 +297,8 @@ async fn native_rotary_tracked_uses_eager_with_forward_only_image() -> Result<()
     let c = Tensor::from_slice_on(&[BF16::ONE; 32], &[1, 1, 32], &device).await?;
     let s = Tensor::from_slice_on(&[BF16::ZERO; 32], &[1, 1, 32], &device).await?;
     assert_eq!(
-        rotary_split_half(&x, &c, &s, true).await?.to_le_bytes().await?,
-        x.to_le_bytes().await?
+        to_le_bytes(&rotary_split_half(&x, &c, &s, true).await?).await?,
+        to_le_bytes(&x).await?
     );
     let x = x.with_grad()?;
     let seed = Tensor::from_slice_on(&[1f32; 256], &[1, 1, 256], &device).await?;

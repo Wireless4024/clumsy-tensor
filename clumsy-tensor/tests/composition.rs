@@ -3,6 +3,10 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     DType,
@@ -57,7 +61,7 @@ async fn inner_axis_bits(owner: &Device) -> Result<()> {
         // composition must copy their representations without interpreting them.
         let pattern = [0, 0, 0x80, 0x7f, 1, 0, 0xc0, 0x7f, 0, 0, 0, 0x80, 1, 0, 0, 0];
         let bytes: Vec<u8> = (0..6 * width).map(|i| pattern[i % pattern.len()]).collect();
-        let input = Tensor::from_le_bytes(&bytes, dtype, &[2, 3], owner).await?;
+        let input = from_le_bytes(&bytes, dtype, &[2, 3], owner).await?;
         let left = input.narrow(1, 1, 2)?;
         let right = input.narrow(1, 0, 1)?;
         let empty = input.narrow(1, 3, 0)?;
@@ -68,14 +72,14 @@ async fn inner_axis_bits(owner: &Device) -> Result<()> {
                 .collect::<Vec<_>>()
         };
         let joined = shape::cat(&[&left, &empty, &right], 1).await?;
-        assert_eq!(joined.to_le_bytes().await?, expected(&[1, 2, 0, 4, 5, 3]));
+        assert_eq!(to_le_bytes(&joined).await?, expected(&[1, 2, 0, 4, 5, 3]));
         assert!(joined.layout().is_contiguous() && !joined.shares_storage(&input));
         let one = shape::cat(&[&empty, &left, &empty], 1).await?;
-        assert_eq!(one.to_le_bytes().await?, expected(&[1, 2, 4, 5]));
+        assert_eq!(to_le_bytes(&one).await?, expected(&[1, 2, 4, 5]));
         let broadcast = right.broadcast_as(&[2, 2])?;
         let stacked = shape::stack(&[&left, &broadcast], 2).await?;
-        assert_eq!(stacked.to_le_bytes().await?, expected(&[1, 0, 2, 0, 4, 3, 5, 3]));
-        assert_eq!(input.to_le_bytes().await?, bytes);
+        assert_eq!(to_le_bytes(&stacked).await?, expected(&[1, 0, 2, 0, 4, 3, 5, 3]));
+        assert_eq!(to_le_bytes(&input).await?, bytes);
     }
     // A whole-input permutation can require the generic copy metadata path even
     // though each old per-row piece was rank one.
@@ -88,7 +92,7 @@ async fn inner_axis_bits(owner: &Device) -> Result<()> {
             [value, value].into_iter().flat_map(f32::to_le_bytes)
         })
         .collect();
-    assert_eq!(output.to_le_bytes().await?, expected);
+    assert_eq!(to_le_bytes(&output).await?, expected);
     Ok(())
 }
 async fn exercise(owner: &Device) -> Result<()> {

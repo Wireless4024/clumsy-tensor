@@ -21,6 +21,7 @@ use clumsy_runtime::{
         ReadRequest,
     },
 };
+use clumsy_tensor::bytes::from_le_bytes;
 use std::{
     borrow::Cow,
     path::Path,
@@ -93,7 +94,7 @@ pub async fn from_bytes(bytes: &[u8], device: &Device) -> Result<Tensor> {
     if fortran {
         shape.reverse();
     }
-    let value = Tensor::from_le_bytes(&payload, dtype, &shape, device).await?;
+    let value = from_le_bytes(&payload, dtype, &shape, device).await?;
     if fortran {
         value.permute(&(0..shape.len()).rev().collect::<Vec<_>>())
     } else {

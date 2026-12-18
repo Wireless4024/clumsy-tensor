@@ -1,5 +1,6 @@
 //! Small real files: header-only inventory, resident adapters, and checked ranges.
 use clumsy_nn::*;
+use clumsy_tensor::bytes::from_le_bytes;
 use safetensors::{
     SafeTensors,
     tensor::TensorView,
@@ -238,7 +239,7 @@ async fn leading_expert_ranges_fetch_only_the_requested_representation() -> Resu
     let mut bytes = vec![0; 32];
     source.read_range(&range, &mut bytes).await?;
     assert_eq!(
-        Tensor::from_le_bytes(&bytes, DType::F32, &[2, 4], &Device::Cpu)
+        from_le_bytes(&bytes, DType::F32, &[2, 4], &Device::Cpu)
             .await?
             .as_slice::<f32>()?,
         [16., 17., 18., 19., 20., 21., 22., 23.]

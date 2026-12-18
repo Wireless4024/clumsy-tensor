@@ -10,6 +10,7 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::shape;
 use clumsy_transformer::{
     U24,
@@ -496,7 +497,7 @@ async fn composition_case(
         }
     );
     let (expected, cache_bytes) = manual(first, &reference, &mut answers, &device, &label, strict).await?;
-    let expected_bytes = expected.to_le_bytes().await?;
+    let expected_bytes = to_le_bytes(&expected).await?;
     drop(expected);
     device.synchronize().await?;
     let baseline = used(&device)?;
@@ -518,7 +519,7 @@ async fn composition_case(
     assert_eq!(actual.dtype(), DType::BF16);
     assert!(actual.is_storage_unique());
     assert_eq!(
-        actual.to_le_bytes().await?,
+        to_le_bytes(&actual).await?,
         expected_bytes,
         "serial edit composition changed output bits"
     );

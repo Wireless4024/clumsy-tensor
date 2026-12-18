@@ -68,106 +68,111 @@ impl Tensor {
     /// the fixed mask is saved metadata and has no gradient.
     /// This does not make unsafe arithmetic in other graph nodes lazy or safe.
     /// Captured execution remains unsupported.
-    pub async fn where_cond(&self, on_true: &Self, on_false: &Self) -> Result<Self> {
-        let attempt = self.select_values(on_true, on_false).await;
-        crate::execution::or_last_resort(
-            on_true,
-            attempt,
-            [self, on_true, on_false],
-            async |[mask, on_true, on_false]| Box::pin(mask.where_cond(&on_true, &on_false)).await,
-        )
-        .await
+    pub fn where_cond(&self, on_true: &Self, on_false: &Self) -> impl Future<Output = Result<Self>> {
+        where_cond(self, on_true, on_false)
     }
-    async fn select_values(&self, on_true: &Self, on_false: &Self) -> Result<Self> {
-        let inputs = [self, on_true, on_false];
-        for input in inputs {
-            if input.quantization().is_some() {
-                return Err(TensorError::EncodedOperation {
-                    operation: "where_cond",
-                }
-                .into());
-            }
-        }
-        crate::capture::reject("where_cond capture is not implemented")?;
-        if on_true.dtype() != on_false.dtype() {
-            return Err(TensorError::DType {
-                expected: on_true.dtype(),
-                actual: on_false.dtype(),
+}
+
+async fn where_cond(mask: &Tensor, on_true: &Tensor, on_false: &Tensor) -> Result<Tensor> {
+    let attempt = select_values(mask, on_true, on_false).await;
+    crate::execution::or_last_resort(
+        on_true,
+        attempt,
+        [mask, on_true, on_false],
+        async |[mask, on_true, on_false]| Box::pin(where_cond(&mask, &on_true, &on_false)).await,
+    )
+    .await
+}
+
+async fn select_values(mask: &Tensor, on_true: &Tensor, on_false: &Tensor) -> Result<Tensor> {
+    let inputs = [mask, on_true, on_false];
+    for input in inputs {
+        if input.quantization().is_some() {
+            return Err(TensorError::EncodedOperation {
+                operation: "where_cond",
             }
             .into());
         }
-        let gradient = gradient(&[on_true, on_false], "where_cond")?;
-        let (output, axes) = broadcast(&inputs)?;
-        macro_rules! run {
-            ($I:ty,$T:ty) => {{
-                let bytes = family::output_bytes(output.numel(), size_of::<$T>())?;
-                match on_true.device() {
-                    #[cfg(feature = "dynamic")]
-                    crate::DeviceRef::Dynamic(device) => {
-                        match select_dynamic::<$I, $T>(device, &inputs, &output, &axes).await? {
-                            Dynamic::Selected(result) => Ok(result),
-                            Dynamic::Moved(moved) => {
-                                return Box::pin(moved[0].select_values(&moved[1], &moved[2])).await;
-                            }
-                        }
-                    }
-                    _ => {
-                        if let Some(moved) = family::prepare(
-                            family::Family::Ternary,
-                            on_true,
-                            &inputs,
-                            bytes,
-                            <$I as WhereKernel<$T>>::KERNEL,
-                            "where_cond",
-                        )
-                        .await?
-                        {
-                            return Box::pin(moved[0].select_values(&moved[1], &moved[2])).await;
-                        }
-                        select::<$I, $T>(&inputs, &output, &axes)
-                    }
-                }
-            }};
-        }
-        macro_rules! values {
-            ($I:ty) => {
-                match on_true.dtype() {
-                    DType::F32 => run!($I, f32),
-                    DType::F64 => run!($I, f64),
-                    DType::DECIMAL128 => run!($I, clumsy_compute::BigDecimal<3>),
-                    DType::DECIMAL512 => run!($I, clumsy_compute::BigDecimal<15>),
-                    DType::F16 => run!($I, crate::F16),
-                    DType::BF16 => run!($I, crate::BF16),
-                    DType::U8 => run!($I, u8),
-                    DType::U16 => run!($I, u16),
-                    DType::U32 => run!($I, u32),
-                    DType::I64 => run!($I, i64),
-                    dtype => Err(TensorError::UnsupportedOperation {
-                        operation: "where_cond values",
-                        dtype,
-                    }
-                    .into()),
-                }
-            };
-        }
-        let result = match self.dtype() {
-            DType::U8 => values!(u8),
-            DType::U16 => values!(u16),
-            DType::U32 => values!(u32),
-            DType::I64 => values!(i64),
-            dtype => Err(TensorError::UnsupportedOperation {
-                operation: "where_cond mask",
-                dtype,
-            }
-            .into()),
-        }?;
-        let result = if let Some(gradient) = gradient {
-            backward::record(result, self, on_true, on_false, gradient)?
-        } else {
-            result
-        };
-        Ok(result)
     }
+    crate::capture::reject("where_cond capture is not implemented")?;
+    if on_true.dtype() != on_false.dtype() {
+        return Err(TensorError::DType {
+            expected: on_true.dtype(),
+            actual: on_false.dtype(),
+        }
+        .into());
+    }
+    let gradient = gradient(&[on_true, on_false], "where_cond")?;
+    let (output, axes) = broadcast(&inputs)?;
+    macro_rules! run {
+        ($I:ty,$T:ty) => {{
+            let bytes = family::output_bytes(output.numel(), size_of::<$T>())?;
+            match on_true.device() {
+                #[cfg(feature = "dynamic")]
+                crate::DeviceRef::Dynamic(device) => {
+                    match select_dynamic::<$I, $T>(device, &inputs, &output, &axes).await? {
+                        Dynamic::Selected(result) => Ok(result),
+                        Dynamic::Moved(moved) => {
+                            return Box::pin(select_values(&moved[0], &moved[1], &moved[2])).await;
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(moved) = family::prepare(
+                        family::Family::Ternary,
+                        on_true,
+                        &inputs,
+                        bytes,
+                        <$I as WhereKernel<$T>>::KERNEL,
+                        "where_cond",
+                    )
+                    .await?
+                    {
+                        return Box::pin(select_values(&moved[0], &moved[1], &moved[2])).await;
+                    }
+                    select::<$I, $T>(&inputs, &output, &axes)
+                }
+            }
+        }};
+    }
+    macro_rules! values {
+        ($I:ty) => {
+            match on_true.dtype() {
+                DType::F32 => run!($I, f32),
+                DType::F64 => run!($I, f64),
+                DType::DECIMAL128 => run!($I, clumsy_compute::BigDecimal<3>),
+                DType::DECIMAL512 => run!($I, clumsy_compute::BigDecimal<15>),
+                DType::F16 => run!($I, crate::F16),
+                DType::BF16 => run!($I, crate::BF16),
+                DType::U8 => run!($I, u8),
+                DType::U16 => run!($I, u16),
+                DType::U32 => run!($I, u32),
+                DType::I64 => run!($I, i64),
+                dtype => Err(TensorError::UnsupportedOperation {
+                    operation: "where_cond values",
+                    dtype,
+                }
+                .into()),
+            }
+        };
+    }
+    let result = match mask.dtype() {
+        DType::U8 => values!(u8),
+        DType::U16 => values!(u16),
+        DType::U32 => values!(u32),
+        DType::I64 => values!(i64),
+        dtype => Err(TensorError::UnsupportedOperation {
+            operation: "where_cond mask",
+            dtype,
+        }
+        .into()),
+    }?;
+    let result = if let Some(gradient) = gradient {
+        backward::record(result, mask, on_true, on_false, gradient)?
+    } else {
+        result
+    };
+    Ok(result)
 }
 /// What a dynamic device made of a selection.
 #[cfg(feature = "dynamic")]

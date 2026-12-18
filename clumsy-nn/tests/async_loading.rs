@@ -3,6 +3,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -420,7 +421,7 @@ async fn fp8_compound_tiny_slots(device: Device, label: &str) -> Result<()> {
         assert_eq!(buffers.peak_checked_out(), 1);
         assert_eq!(buffers.checked_out(), 0);
         if packed {
-            let raw = value.to_le_bytes().await?;
+            let raw = to_le_bytes(&value).await?;
             assert!(raw[..offset].iter().all(|&b| b == 0));
             assert_eq!(&raw[offset..offset + case.native.len()], case.native.as_slice());
             assert_eq!(raw, expected_raw);
@@ -540,7 +541,7 @@ async fn tensor_fp8_compound_slots(fixture: &Fixture, device: &Device) -> Result
         assert_eq!(buffers.checked_out(), 0);
         assert_eq!(buffers.peak_checked_out(), 1);
         let raw = if packed {
-            value.to_le_bytes().await?
+            to_le_bytes(&value).await?
         } else {
             clumsy_tensor::quantized::encoded_bytes(&value).await?
         };
@@ -1925,8 +1926,8 @@ fn canonical_sources_do_not_share_replicas_between_execution_owners() -> Result<
             assert!(!first.shares_storage(&second));
             assert!(!first.device().same_device(&second.device()));
             assert_eq!(
-                first.to_device(&Device::Cpu).await?.to_le_bytes().await?,
-                second.to_device(&Device::Cpu).await?.to_le_bytes().await?
+                to_le_bytes(&first.to_device(&Device::Cpu).await?).await?,
+                to_le_bytes(&second.to_device(&Device::Cpu).await?).await?
             );
             (first.finish()).await?;
             (second.finish()).await?;
@@ -2013,7 +2014,7 @@ fn cuda_rolling_large_sources_overlap_fixture() -> Result<()> {
                 }))
             .await?;
             let weight = (weights[2].acquire()).await?;
-            assert!(weight.to_le_bytes().await?.iter().all(|&v| v == 13));
+            assert!(to_le_bytes(&weight).await?.iter().all(|&v| v == 13));
             (weight.finish()).await?;
             assert_eq!(p.stats()?.active_leases, 0);
             assert!(p.stats()?.cache.peak_allocated_bytes[0] <= (2 * bytes) as u64);
@@ -2036,7 +2037,7 @@ async fn prefetch_with_completion_policy(device: Device, label: &str) -> Result<
         let prepared = loader.prepare(layer.execution_group().unwrap()).await?;
         let weight = loader.acquire(layer.weight()).await?;
         assert_eq!(
-            weight.to_le_bytes().await?,
+            to_le_bytes(&weight).await?,
             [1f32, 0., 0., 1.].map(f32::to_le_bytes).as_flattened()
         );
         weight.finish().await?;

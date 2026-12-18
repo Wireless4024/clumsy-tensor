@@ -1,5 +1,6 @@
 use clumsy_compute::ops;
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 
 struct Network;
 #[module]
@@ -60,8 +61,8 @@ async fn unary_identities_round_trip_through_the_builtin_registry() -> Result<()
     )
     .await?;
     assert_eq!(
-        restored.forward_single(&input).await?[0].to_le_bytes().await?,
-        captured.output.to_le_bytes().await?
+        to_le_bytes(&restored.forward_single(&input).await?[0]).await?,
+        to_le_bytes(&captured.output).await?
     );
     for name in [
         "identity", "neg", "abs", "exp", "log", "sqrt", "rsqrt", "recip", "sigmoid", "silu", "tanh", "gelu", "sin",
@@ -113,8 +114,8 @@ async fn configured_rounding_reciprocal_and_roots_round_trip_through_capture() -
             )
             .await?;
             assert_eq!(
-                restored.forward_single(&input).await?[0].to_le_bytes().await?,
-                captured.output.to_le_bytes().await?
+                to_le_bytes(&restored.forward_single(&input).await?[0]).await?,
+                to_le_bytes(&captured.output).await?
             );
             assert!(json.contains("mode") && json.contains("policy"));
         }

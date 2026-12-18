@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::operation::linalg::solve_lower_unit;
 use clumsy_tensor::{
     DType,
     Device,
@@ -180,7 +181,7 @@ async fn check(device: Device) -> Result<()> {
             let a = if needed[0] { a.with_grad()? } else { a };
             let b = if needed[1] { b.with_grad()? } else { b };
             let g = input(&seed, case, cols, &device).await?;
-            let output = a.solve_lower_unit(&b).await?;
+            let output = solve_lower_unit(&a, &b).await?;
             let host = output.to_device(&Device::Cpu).await?;
             for (&actual, &expected) in host.as_slice::<f32>()?.iter().zip(expected_output.iter()) {
                 assert!((f64::from(actual) - expected).abs() <= 1e-5 * expected.abs().max(1.));

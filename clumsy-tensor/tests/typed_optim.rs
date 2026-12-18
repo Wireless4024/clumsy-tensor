@@ -1,3 +1,4 @@
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::optim::{
     AdamWConfig,
     Bnb8AdamWUpdate,
@@ -72,7 +73,7 @@ async fn bf16_gradient_uses_f32_optimizer_arithmetic() -> Result<()> {
     let mut m = TensorMut::full(0f32, &[1], &Device::Cpu).await?;
     let mut v = TensorMut::full(0f32, &[1], &Device::Cpu).await?;
     let g = Tensor::from_slice(&[3f32], &[1])?.to_dtype(DType::BF16).await?;
-    let before = g.to_le_bytes().await?;
+    let before = to_le_bytes(&g).await?;
     let update = TypedAdamWUpdate::new(
         &AdamWConfig {
             nesterov: false,
@@ -88,7 +89,7 @@ async fn bf16_gradient_uses_f32_optimizer_arithmetic() -> Result<()> {
     assert_eq!(p.as_slice::<f32>()?, &[1.25]);
     assert_eq!(m.as_slice::<f32>()?, &[3.]);
     assert_eq!(v.as_slice::<f32>()?, &[9.]);
-    assert_eq!(g.to_le_bytes().await?, before);
+    assert_eq!(to_le_bytes(&g).await?, before);
     Ok(())
 }
 

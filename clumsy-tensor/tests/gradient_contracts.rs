@@ -7,6 +7,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     DType,
     DTypeCapabilities,
@@ -201,7 +202,7 @@ async fn graph_backward_records_inside_no_grad_and_preflight_preserves_window() 
     assert_eq!(second.get(&x)?.unwrap().as_slice::<f64>()?, [0.]);
     assert_eq!(second.get(&seed)?.unwrap().as_slice::<f64>()?, [4.]);
     let mut store = backward(&y, None, BackwardMode::Detached).await?;
-    let before = store.get(&x)?.unwrap().to_le_bytes().await?;
+    let before = to_le_bytes(store.get(&x)?.unwrap()).await?;
     let error = store
         .accumulate(&y, Some(&Tensor::from_slice(&[1f32], &[])?))
         .await
@@ -210,7 +211,7 @@ async fn graph_backward_records_inside_no_grad_and_preflight_preserves_window() 
         error.downcast_ref::<TensorError>(),
         Some(TensorError::DType { .. })
     ));
-    assert_eq!(store.get(&x)?.unwrap().to_le_bytes().await?, before);
+    assert_eq!(to_le_bytes(store.get(&x)?.unwrap()).await?, before);
     store.check_valid()?;
     Ok(())
 }

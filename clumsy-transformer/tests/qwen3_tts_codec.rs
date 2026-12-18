@@ -18,6 +18,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::shape;
 use clumsy_transformer::qwen::qwen3_tts::codec::{
     Codes,
@@ -225,12 +226,7 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
     let root = fixtures::fixture("qwen3_tts_codec");
     let codes = fixed_codes()?;
     let config = lora::config("decoder.pre_transformer.input_proj");
-    let base = Decoder::load(&root, device.clone())
-        .await?
-        .decode(&codes)
-        .await?
-        .to_le_bytes()
-        .await?;
+    let base = to_le_bytes(&Decoder::load(&root, device.clone()).await?.decode(&codes).await?).await?;
     let dir =
         peft::Directory(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("codec-peft-{}", std::process::id())));
 
@@ -239,7 +235,7 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
         let params = model.parameters()?;
         ensure!(params.len() == 2, "only the selected A/B factors should train");
         let wave = model.decode(&codes).await?;
-        ensure!(wave.to_le_bytes().await? == base, "zero-B decoder differs from base");
+        ensure!(to_le_bytes(&wave).await? == base, "zero-B decoder differs from base");
         let grads = backward(&wave.sqr().await?.mean(.., false).await?, None, BackwardMode::Detached).await?;
         let mut optimizer = AdamW::new(
             params.clone(),
@@ -252,7 +248,7 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
         )
         .await?;
         ensure!(optimizer.step(&grads).await? == 2);
-        let updated = model.decode(&codes).await?.to_le_bytes().await?;
+        let updated = to_le_bytes(&model.decode(&codes).await?).await?;
         ensure!(updated != base, "adapter update did not change the waveform");
         let factors = clumsy_nn::LoraFactors::from_parameters(&config, &params).await?;
         clumsy_nn::peft::save(&dir.0, &config, &factors, None, None).await?;
@@ -265,7 +261,7 @@ async fn fixed_codes_projection_adapter_reload() -> Result<()> {
     let reopened = frozen.decode(&codes).await?;
     ensure!(reopened.dtype() == DType::F32 && !reopened.requires_grad());
     ensure!(
-        reopened.to_le_bytes().await? == trained,
+        to_le_bytes(&reopened).await? == trained,
         "frozen adapter changed the trained waveform"
     );
     Ok(())
@@ -313,7 +309,7 @@ async fn fixed_codes_waveform_backward() -> Result<()> {
         );
     }
     let output = params.get("decoder.decoder.6.conv.weight")?.variable().tensor();
-    let before = output.to_le_bytes().await?;
+    let before = to_le_bytes(output).await?;
     let mut optimizer = AdamW::new(
         params.clone(),
         AdamWConfig {
@@ -325,7 +321,7 @@ async fn fixed_codes_waveform_backward() -> Result<()> {
     .await?;
     let stepped = optimizer.step(&grads).await?;
     ensure!(
-        stepped == params.len() && before != output.to_le_bytes().await?,
+        stepped == params.len() && before != to_le_bytes(output).await?,
         "missing codec AdamW update"
     );
     eprintln!(

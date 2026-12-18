@@ -72,6 +72,8 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
+use clumsy_tensor::operation::creation::from_slice_aligned;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
@@ -187,7 +189,7 @@ fn ulps(actual: f32, expected: f32) -> u32 {
 
 /// The 16-bit words of a dense BF16 tensor.
 async fn narrow_words(tensor: &Tensor) -> Result<Vec<u16>> {
-    let bytes = tensor.to_le_bytes().await?;
+    let bytes = to_le_bytes(tensor).await?;
     Ok(bytes
         .as_chunks::<2>()
         .0
@@ -784,7 +786,7 @@ async fn wgpu_selection_agrees_with_the_cpu() -> Result<()> {
             &four_no.to_device(&Device::Cpu).await?,
         )
         .await?;
-    assert_eq!(selected.to_le_bytes().await?, expected.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&selected).await?, to_le_bytes(&expected).await?);
     let error = host_mask.where_cond(&device_yes, &device_no).await.unwrap_err();
     assert_eq!(
         error.downcast_ref::<TensorError>(),
@@ -1081,7 +1083,7 @@ async fn wgpu_casts_agree_with_the_cpu() -> Result<()> {
     let turned = host.to_device(&owner).await?.permute(&[1, 0])?;
     let actual = turned.to_dtype(DType::I32).await?;
     let expected = host.permute(&[1, 0])?.to_dtype(DType::I32).await?;
-    assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&expected).await?);
     owner.synchronize().await?;
     Ok(())
 }
@@ -1113,7 +1115,7 @@ async fn wgpu_dense_attention_streams_visible_keys_on_owner() -> Result<()> {
     let computed = sdpa(&moved[0], &moved[1], &moved[2], 8, 0.125, None).await?;
     let expected = sdpa(&host[0], &host[1], &host[2], 8, 0.125, None).await?;
     assert!(computed.device().same_device(&owner.as_ref()));
-    assert_eq!(computed.to_le_bytes().await?, expected.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&computed).await?, to_le_bytes(&expected).await?);
     // Strided grouped K/V, unequal Q/K lengths, and more than one key block.
     let run = async |device: &Device| -> Result<Vec<Tensor>> {
         let q = host[0].to_device(device).await?;
@@ -1128,7 +1130,7 @@ async fn wgpu_dense_attention_streams_visible_keys_on_owner() -> Result<()> {
     };
     for (actual, expected) in run(&owner).await?.iter().zip(run(&Device::Cpu).await?) {
         assert!(actual.device().same_device(&owner.as_ref()));
-        assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(actual).await?, to_le_bytes(&expected).await?);
     }
     let refusal = sdpa(&moved[0].with_grad()?, &moved[1], &moved[2], 8, 0.125, None)
         .await
@@ -1450,7 +1452,7 @@ async fn wgpu_random_constructors_and_dropout_share_full_width_streams() -> Resu
         .into_tensor();
     let host = cpu.uniform(shape, DType::F32, &Device::Cpu, 0., 1.).await?;
     assert!(uniform.device().same_device(&owner.as_ref()));
-    assert_eq!(uniform.to_le_bytes().await?, host.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&uniform).await?, to_le_bytes(&host).await?);
     let normal = Rng::thread_default()
         .normal(shape, DType::BF16, &owner, 0., 1.)
         .await?
@@ -1472,10 +1474,10 @@ async fn wgpu_random_constructors_and_dropout_share_full_width_streams() -> Resu
     assert_eq!(replay.stream(), 2);
     assert!(dropped.device().same_device(&owner.as_ref()));
     let expected = replay.apply(&host.permute(&[1, 0])?).await?;
-    assert_eq!(dropped.to_le_bytes().await?, expected.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&dropped).await?, to_le_bytes(&expected).await?);
     assert_eq!(
-        replay.apply(&source).await?.to_le_bytes().await?,
-        expected.to_le_bytes().await?
+        to_le_bytes(&replay.apply(&source).await?).await?,
+        to_le_bytes(&expected).await?
     );
 
     // Replay also accepts stream IDs above 32 bits. These contiguous views
@@ -1486,11 +1488,11 @@ async fn wgpu_random_constructors_and_dropout_share_full_width_streams() -> Resu
         let view = |x: &Tensor| x.view(DynLayout::contiguous(&[256])?, 1);
         let expected = high.apply(&view(&base)?).await?;
         let actual = high.apply(&view(&base.to_device(&owner).await?)?).await?;
-        assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?, "{dtype:?}");
+        assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&expected).await?, "{dtype:?}");
     }
     let special = Tensor::from_slice_on(&[f32::NAN, f32::INFINITY, -0.], &[3], &owner).await?;
     assert!(rng.dropout(&special, 0.).await?.0.shares_storage(&special));
-    assert_eq!(rng.dropout(&special, 1.).await?.0.to_le_bytes().await?, [0; 12]);
+    assert_eq!(to_le_bytes(&rng.dropout(&special, 1.).await?.0).await?, [0; 12]);
     let empty = rng.uniform(&[0, 3], DType::F32, &owner, 0., 1.).await?;
     assert!(rng.dropout(&empty, 0.3).await?.1.is_empty());
     let constant = rng.normal(&[3], DType::F32, &owner, 2., 0.).await?;
@@ -1634,7 +1636,7 @@ async fn wgpu_wide_pointwise_packs_broadcast_views_on_device() -> Result<()> {
             assert!(result.device().same_device(&base.device()));
             assert!(result.layout().is_contiguous());
             assert!(result.layout().dims().eq([2; 7]));
-            results.push(result.to_le_bytes().await?);
+            results.push(to_le_bytes(&result).await?);
         }
         Ok(results)
     };
@@ -1655,7 +1657,7 @@ async fn wgpu_wide_pointwise_packs_broadcast_views_on_device() -> Result<()> {
     .await?;
     assert_eq!(captured.trace.nodes.len(), 1);
     assert_eq!(captured.trace.nodes[0].operation.kind, "clumsy.math.neg");
-    assert_eq!(captured.output.to_le_bytes().await?, expected[2]);
+    assert_eq!(to_le_bytes(&captured.output).await?, expected[2]);
     assert!(
         clumsy_tensor::capture::with_capture(async {
             clumsy_tensor::capture::input("wide", &wide)?;
@@ -1747,7 +1749,7 @@ async fn wgpu_byte_transfers_preserve_regions_reinterpret_views_and_cancellation
     drop(bytes);
     assert_eq!(region.to_device(&Device::Cpu).await?.as_slice::<u8>()?, [1, 2, 3, 4]);
     let bits: Vec<u8> = [99f32, 1., 2., 3.].into_iter().flat_map(f32::to_ne_bytes).collect();
-    let view = Tensor::from_slice_aligned(&bits, &[bits.len()], 64)?
+    let view = from_slice_aligned(&bits, &[bits.len()], 64)?
         .reinterpret(DType::F32)?
         .view(DynLayout::contiguous(&[3])?, 1)?;
     let moved = view.to_device(&owner).await?;
@@ -2265,7 +2267,7 @@ async fn wgpu_fp8_encodes_and_decodes_on_owner() -> Result<()> {
             ),
         ] {
             assert!(decoded.device().same_device(&owner.as_ref()));
-            assert_eq!(decoded.to_le_bytes().await?, expected.to_le_bytes().await?);
+            assert_eq!(to_le_bytes(&decoded).await?, to_le_bytes(&expected).await?);
         }
         Ok(())
     }
@@ -2431,7 +2433,7 @@ async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Re
             assert!(actual.device().same_device(&owner.as_ref()));
             assert_eq!(actual.shape(), expected.shape());
             assert_eq!(actual.dtype(), expected.dtype());
-            assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?, "{dims:?}");
+            assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&expected).await?, "{dims:?}");
         }
     }
     let narrow = Tensor::from_slice_on(&[BF16::from_f32(3.), BF16::from_f32(-2.)], &[1, 2], &owner).await?;
@@ -3125,8 +3127,8 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
     };
     assert!(computed.device().same_device(&owner.as_ref()));
     assert_eq!(
-        computed.to_le_bytes().await?,
-        rms_norm(&short, &scale, 1e-6).await?.to_le_bytes().await?
+        to_le_bytes(&computed).await?,
+        to_le_bytes(&rms_norm(&short, &scale, 1e-6).await?).await?
     );
     owner.synchronize().await?;
     Ok(())
@@ -3238,7 +3240,7 @@ async fn wgpu_f32_products_preserve_precision_layout_and_capture() -> Result<()>
     }
     let a = matrix(&[3, 0], 3)?.to_device(&owner).await?;
     let b = matrix(&[0, 4], 3)?.to_device(&owner).await?;
-    assert_eq!(a.matmul(&b, None).await?.to_le_bytes().await?, [0; 48]);
+    assert_eq!(to_le_bytes(&a.matmul(&b, None).await?).await?, [0; 48]);
     assert_eq!(
         b.matmul(&matrix(&[4, 1], 3)?.to_device(&owner).await?, None)
             .await?
@@ -3413,8 +3415,8 @@ async fn wgpu_f32_products_decode_scaled_weights_at_the_requested_precision() ->
         assert_eq!(product.dtype(), activation);
         assert!(product.device().same_device(&owner.as_ref()));
         assert_eq!(
-            product.to_le_bytes().await?,
-            x.matmul(&weight, None).await?.to_le_bytes().await?
+            to_le_bytes(&product).await?,
+            to_le_bytes(&x.matmul(&weight, None).await?).await?
         );
     }
     let codes = Tensor::from_slice_on(&[1u32; 3], &[1, 3], &owner).await?;
@@ -3499,8 +3501,8 @@ async fn wgpu_narrow_matmul_backward_reduces_before_rounding() -> Result<()> {
             .with_grad_dtype(dw)?;
         let y = x.matmul(&w, None).await?;
         assert_eq!(
-            y.to_le_bytes().await?,
-            expected.to_dtype(primal).await?.to_le_bytes().await?
+            to_le_bytes(&y).await?,
+            to_le_bytes(&expected.to_dtype(primal).await?).await?
         );
         assert_eq!(y.gradient_spec().unwrap().dtype(), dy);
         // The first dW value is 1 + 2^-8 minus 1. Narrowing each batch
@@ -3794,21 +3796,12 @@ async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
     let decoded = clumsy_tensor::quantized::dequantize::<f32>(&moved).await?;
     assert!(decoded.device().same_device(&owner.as_ref()));
     assert_eq!(
-        decoded.to_le_bytes().await?,
-        clumsy_tensor::quantized::dequantize::<f32>(&encoded)
-            .await?
-            .to_le_bytes()
-            .await?
+        to_le_bytes(&decoded).await?,
+        to_le_bytes(&clumsy_tensor::quantized::dequantize::<f32>(&encoded).await?).await?
     );
     assert_eq!(
-        clumsy_tensor::quantized::dequantize::<F16>(&moved)
-            .await?
-            .to_le_bytes()
-            .await?,
-        clumsy_tensor::quantized::dequantize::<F16>(&encoded)
-            .await?
-            .to_le_bytes()
-            .await?
+        to_le_bytes(&clumsy_tensor::quantized::dequantize::<F16>(&moved).await?).await?,
+        to_le_bytes(&clumsy_tensor::quantized::dequantize::<F16>(&encoded).await?).await?
     );
     // A non-contiguous seven-axis view exceeds the decoder's inline packet.
     let view = |w: &Tensor| w.reshape(&[2, 2, 2, 2, 2, 2, 24])?.permute(&[1, 0, 2, 3, 4, 5, 6]);
@@ -3823,11 +3816,8 @@ async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
     };
     assert!(decoded.device().same_device(&owner.as_ref()));
     assert_eq!(
-        decoded.to_le_bytes().await?,
-        clumsy_tensor::quantized::dequantize::<f32>(&view(&encoded)?)
-            .await?
-            .to_le_bytes()
-            .await?
+        to_le_bytes(&decoded).await?,
+        to_le_bytes(&clumsy_tensor::quantized::dequantize::<f32>(&view(&encoded)?).await?).await?
     );
 
     let (out, hidden) = (8usize, 256usize);
@@ -3866,7 +3856,7 @@ async fn wgpu_ggml_reconstruction_and_mixed_products() -> Result<()> {
             .await?;
         assert!(product.device().same_device(&owner.as_ref()));
         assert_eq!(product.dtype(), activation);
-        assert_eq!(product.to_le_bytes().await?, expected.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&product).await?, to_le_bytes(&expected).await?);
     }
     Ok(())
 }

@@ -15,6 +15,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     F16,
@@ -513,8 +514,8 @@ async fn block_training_optimizer(device: &Device) -> Result<()> {
             .to_dtype(dtype)
             .await?
             .with_grad_dtype(gradient_dtype)?;
-        let input_before = input.to_le_bytes().await?;
-        let canonical_before = canonical.to_le_bytes().await?;
+        let input_before = to_le_bytes(&input).await?;
+        let canonical_before = to_le_bytes(&canonical).await?;
         let seed = Tensor::from_slice_on(&vec![1f32; 2 * N], &[2, N], device).await?;
         let old = layer.forward_single(&input).await?;
         assert_eq!(old.dtype(), dtype);
@@ -524,7 +525,7 @@ async fn block_training_optimizer(device: &Device) -> Result<()> {
         let old_values = values(&old).await?;
         assert_eq!(old_values, expected_output);
         assert_eq!(values(&tied.forward_single(&input).await?).await?, expected_output);
-        assert_eq!(canonical.to_le_bytes().await?, canonical_before);
+        assert_eq!(to_le_bytes(&canonical).await?, canonical_before);
         let gradients = backward(&old, Some(&seed), BackwardMode::Detached).await?;
         let da = gradients.get(&input)?.expect("original activation gradient");
         let dw = gradients.get(&canonical)?.expect("canonical weight gradient");
@@ -596,7 +597,7 @@ async fn block_training_optimizer(device: &Device) -> Result<()> {
             values(fresh_gradients.get(&input)?.expect("fresh activation gradient")).await?,
             expected_da
         );
-        assert_eq!(input.to_le_bytes().await?, input_before);
+        assert_eq!(to_le_bytes(&input).await?, input_before);
         assert_eq!(store.parameters().len(), 1);
         let info = store.info();
         assert_eq!(info.len(), 1);

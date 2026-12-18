@@ -27,8 +27,8 @@ enum Bytes {
 }
 /// An immutable, contiguous CPU snapshot registered for one execution owner.
 /// A queued upload retains the same backing, even if the cache drops its handle.
-/// This is not a mutable alias of the original Tensor. Pinning copies once;
-/// repeated uploads do not allocate staging or copy the host payload.
+/// This is not a mutable alias of the original Tensor. Repeated uploads
+/// do not allocate staging or copy the host payload.
 #[derive(Clone)]
 pub struct PinnedTensor {
     bytes: Bytes,
@@ -98,6 +98,21 @@ impl PinnedTensor {
             layout,
         })
     }
+    /// Snapshot a dense CPU tensor's logical values in immutable host memory
+    /// registered for `device`. Mutating the source cannot race later uploads.
+    pub async fn from_tensor(input: &Tensor, device: &Device) -> Result<Self> {
+        ensure!(
+            matches!(input.device(), crate::DeviceRef::Cpu),
+            "pinning requires a CPU tensor"
+        );
+        Self::from_le_bytes(
+            &crate::bytes::to_le_bytes(input).await?,
+            StorageFormat::Dense(input.dtype()),
+            &input.shape(),
+            device,
+        )
+    }
+
     /// Copy checked little-endian bytes into registered, immutable host storage.
     /// The caller accounts for these bytes in its host budget. Native registration
     /// can block/fail; no pageable fallback or second copy is hidden on failure.
@@ -192,23 +207,6 @@ impl PinnedTensor {
             _ => anyhow::bail!("pinned snapshot device differs from destination"),
         };
         Ok(())
-    }
-}
-impl Tensor {
-    /// Copy a CPU tensor into an immutable registered snapshot. Original aliases
-    /// remain independent: mutating them cannot race a later pinned upload.
-    pub async fn pin_memory(&self, device: &Device) -> Result<PinnedTensor> {
-        ensure!(
-            matches!(self.device(), crate::DeviceRef::Cpu),
-            "pin_memory requires a CPU tensor"
-        );
-        let dims = self.layout().dims().collect::<Vec<_>>();
-        PinnedTensor::from_le_bytes(
-            &self.to_le_bytes().await?,
-            StorageFormat::Dense(self.dtype()),
-            &dims,
-            device,
-        )
     }
 }
 impl TensorPool {

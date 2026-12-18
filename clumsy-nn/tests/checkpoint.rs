@@ -1,5 +1,9 @@
 use clumsy_nn::builtin;
 use clumsy_nn::*;
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use serde_json::Value;
 
 async fn model(store: VarStore) -> Result<Model> {
@@ -42,10 +46,7 @@ async fn all_supported_file_formats_preserve_bits_shapes_and_scalar_attributes()
             .map(|i| [0, 0x80, 0xff, 0x7f, 0x55, 0xaa][i % 6])
             .collect();
         let name = format!("v{index}");
-        store.insert_constant(
-            &name,
-            Tensor::from_le_bytes(&bytes, dtype, &[2, 3], &Device::Cpu).await?,
-        )?;
+        store.insert_constant(&name, from_le_bytes(&bytes, dtype, &[2, 3], &Device::Cpu).await?)?;
         expected.push((name, dtype, bytes));
     }
     store.insert_constant("empty", Tensor::from_slice(&[] as &[f64], &[0, 2])?)?;
@@ -63,7 +64,7 @@ async fn all_supported_file_formats_preserve_bits_shapes_and_scalar_attributes()
     for (name, dtype, bytes) in expected {
         let tensor = loaded.store().get(&name)?;
         assert_eq!(tensor.dtype(), dtype);
-        assert_eq!(tensor.to_le_bytes().await?, bytes);
+        assert_eq!(to_le_bytes(&tensor).await?, bytes);
     }
     assert_eq!(
         loaded.store().get("scalar")?.as_slice::<f64>()?[0].to_bits(),
@@ -211,7 +212,7 @@ async fn malformed_files_and_unsupported_packing_fail_without_fallback() -> Resu
     let f4 = VarStore::new();
     f4.insert_constant(
         "f4",
-        Tensor::from_le_bytes(&[1, 2, 3], DType::F4E2M1FN, &[3], &Device::Cpu).await?,
+        from_le_bytes(&[1, 2, 3], DType::F4E2M1FN, &[3], &Device::Cpu).await?,
     )?;
     assert!(model(f4).await?.to_safetensors().await.is_err());
     Ok(())

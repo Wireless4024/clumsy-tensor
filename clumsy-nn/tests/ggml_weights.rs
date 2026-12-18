@@ -23,6 +23,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::spatial;
 
 #[clumsy_compute_macros::test]
@@ -49,8 +50,8 @@ async fn pointwise_conv1d_q8_0_uses_whole_channel_rows() -> Result<()> {
     );
     let trained = clumsy_tensor::quantized::pointwise_weight(&master, format).await?;
     let frozen = clumsy_tensor::quantized::pointwise_weight(&imported, format).await?;
-    assert_eq!(trained.to_le_bytes().await?, frozen.to_le_bytes().await?);
-    assert_ne!(trained.to_le_bytes().await?, master.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&trained).await?, to_le_bytes(&frozen).await?);
+    assert_ne!(to_le_bytes(&trained).await?, to_le_bytes(&master).await?);
 
     // Two frames per channel and a different upstream seed per output row
     // make the expected gradient sensitive to the OIW orientation.
@@ -97,11 +98,8 @@ async fn pointwise_conv1d_q8_0_uses_whole_channel_rows() -> Result<()> {
         Some(format)
     );
     assert_eq!(
-        clumsy_tensor::quantized::pointwise_weight(&aligned, format)
-            .await?
-            .to_le_bytes()
-            .await?,
-        frozen.reshape(&[192])?.narrow(0, 32, 64)?.to_le_bytes().await?
+        to_le_bytes(&clumsy_tensor::quantized::pointwise_weight(&aligned, format).await?).await?,
+        to_le_bytes(&frozen.reshape(&[192])?.narrow(0, 32, 64)?).await?
     );
     let unaligned = flat.narrow(0, 1, 64)?.reshape(&shape)?;
     let strided = flat.narrow(0, 0, 64)?.reshape(&[32, 2, 1])?.permute(&[1, 0, 2])?;
@@ -134,11 +132,8 @@ async fn pointwise_weight_uses_the_stored_codec_not_its_encoder() -> Result<()> 
         Some(format)
     );
     assert_eq!(
-        trained.to_le_bytes().await?,
-        clumsy_tensor::quantized::pointwise_weight(&packed, format)
-            .await?
-            .to_le_bytes()
-            .await?
+        to_le_bytes(&trained).await?,
+        to_le_bytes(&clumsy_tensor::quantized::pointwise_weight(&packed, format).await?).await?
     );
     let err = clumsy_tensor::quantized::pointwise_weight(&dense.reshape(&[4, 128, 1])?, format)
         .await
@@ -156,10 +151,7 @@ async fn pointwise_weight_uses_the_stored_codec_not_its_encoder() -> Result<()> 
         Some(read_only)
     );
     assert_eq!(
-        clumsy_tensor::quantized::pointwise_weight(&frozen, read_only)
-            .await?
-            .to_le_bytes()
-            .await?,
+        to_le_bytes(&clumsy_tensor::quantized::pointwise_weight(&frozen, read_only).await?).await?,
         vec![0; data.len() * 2]
     );
     assert!(
@@ -216,15 +208,13 @@ async fn fp8_grid_weight_admission_and_pointwise_row_views() -> Result<()> {
             Some(format)
         );
         assert_eq!(
-            clumsy_tensor::quantized::pointwise_weight(&rows, format)
-                .await?
-                .to_le_bytes()
-                .await?,
-            clumsy_tensor::quantized::dequantize::<BF16>(&matrix)
-                .await?
-                .narrow(0, 2, 2)?
-                .to_le_bytes()
-                .await?
+            to_le_bytes(&clumsy_tensor::quantized::pointwise_weight(&rows, format).await?).await?,
+            to_le_bytes(
+                &clumsy_tensor::quantized::dequantize::<BF16>(&matrix)
+                    .await?
+                    .narrow(0, 2, 2)?
+            )
+            .await?
         );
         assert!(
             clumsy_tensor::quantized::pointwise_weight(
@@ -362,7 +352,7 @@ async fn mixed_gguf_layer_qat_updates_and_reloads() -> Result<()> {
         for (_, _, training, _, _) in &layers {
             let y = training.forward_single(&input).await?;
             if step == 0 {
-                initial.push(y.detach().to_le_bytes().await?);
+                initial.push(to_le_bytes(&y.detach()).await?);
             }
             let y = y.to_dtype(DType::F32).await?;
             terms.push(y.mul_same_shape(&y).await?.mean(.., false).await?);
@@ -394,7 +384,7 @@ async fn mixed_gguf_layer_qat_updates_and_reloads() -> Result<()> {
             .filter(|(a, b)| a != b)
             .count();
         assert!(changed > 0);
-        let output = no_grad(layer.forward_single(&input)).await?.to_le_bytes().await?;
+        let output = to_le_bytes(&no_grad(layer.forward_single(&input)).await?).await?;
         assert_ne!(output, initial[i], "{scope}");
         println!("{scope}: {fmt:?}, {changed}/{} packed bytes changed", before.len());
         expected.push(output);
@@ -411,7 +401,7 @@ async fn mixed_gguf_layer_qat_updates_and_reloads() -> Result<()> {
             clumsy_tensor::quantized::encoded_bytes(&saved.get(&name)?).await?
         );
         let layer = linear_b(width, master.layout().dim(0), false, vb.pp(scope)).await?;
-        assert_eq!(layer.forward_single(&input).await?.to_le_bytes().await?, output);
+        assert_eq!(to_le_bytes(&layer.forward_single(&input).await?).await?, output);
     }
     println!(
         "MIXED_LAYER_QAT_PASS {device:?}: two BNB8 updates, packed reload {} bytes",
@@ -459,7 +449,7 @@ async fn weight_qat_updates_the_dense_master() -> Result<()> {
         let before = pack(master.detach()).await?;
         let output = layer.forward_single(&input).await?;
         let expected = input.matmul(&before.permute(&[1, 0])?, None).await?;
-        assert_eq!(output.to_le_bytes().await?, expected.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&output).await?, to_le_bytes(&expected).await?);
         let gradients = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         let dw = gradients.get(&master)?.expect("dense weight gradient");
         assert!(
@@ -487,8 +477,8 @@ async fn weight_qat_updates_the_dense_master() -> Result<()> {
         );
         let updated = layer.forward_single(&input).await?;
         let expected = input.matmul(&after.permute(&[1, 0])?, None).await?;
-        assert_eq!(updated.to_le_bytes().await?, expected.to_le_bytes().await?);
-        assert_ne!(output.to_le_bytes().await?, updated.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&updated).await?, to_le_bytes(&expected).await?);
+        assert_ne!(to_le_bytes(&output).await?, to_le_bytes(&updated).await?);
     }
     Ok(())
 }
@@ -543,7 +533,7 @@ async fn native_state_linear_and_bf16_paged_attention() -> Result<()> {
             let projection = layer.forward_single(&input).await?.reshape(&[4, heads, 64])?;
             assert_eq!(projection.dtype(), DType::BF16);
             assert!(projection.quantization().is_none());
-            assert_eq!(projection.to_le_bytes().await?, expected[i].to_le_bytes().await?);
+            assert_eq!(to_le_bytes(&projection).await?, to_le_bytes(&expected[i]).await?);
             assert!(weight.shares_storage(layer.weight().as_tensor()?));
             actual.push(projection);
         }
@@ -570,12 +560,12 @@ async fn native_state_linear_and_bf16_paged_attention() -> Result<()> {
             let v = expected[2].narrow(0, start, count)?;
             let reference = baseline.append_attention(0, &batch, &q, &k, &v, 0.125).await?;
             assert_eq!(output.dtype(), DType::BF16);
-            assert_eq!(output.to_le_bytes().await?, reference.to_le_bytes().await?);
+            assert_eq!(to_le_bytes(&output).await?, to_le_bytes(&reference).await?);
             let output = output.to_device(&Device::Cpu).await?;
             assert!(output.as_slice::<BF16>()?.iter().all(|x| x.to_f32().is_finite()));
         }
         assert!(storage.shares_storage(&cache.storage()));
-        assert_eq!(storage.to_le_bytes().await?, baseline.storage().to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&storage).await?, to_le_bytes(&baseline.storage()).await?);
         println!(
             "GGML_PAGED_WEIGHT_PASS {device:?} {}: packed state/Linear, BF16 QKV/cache, prefill and append",
             format.name()

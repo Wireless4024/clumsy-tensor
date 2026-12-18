@@ -12,6 +12,7 @@ use clumsy_nn::{
     Tensor,
     TensorMut,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::{
     creation,
     shape,
@@ -119,7 +120,7 @@ async fn values(tensor: &Tensor) -> Result<Vec<f32>> {
 async fn same(actual: &Tensor, expected: &Tensor, name: &str) -> Result<()> {
     assert_eq!(actual.shape(), expected.shape(), "{name}");
     assert_eq!(actual.dtype(), expected.dtype(), "{name}");
-    assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?, "{name}");
+    assert_eq!(to_le_bytes(actual).await?, to_le_bytes(expected).await?, "{name}");
     Ok(())
 }
 async fn compare(actual: &Tensor, expected: &Tensor, name: &str, strict: bool) -> Result<()> {

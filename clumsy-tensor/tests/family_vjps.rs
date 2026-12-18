@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -257,7 +258,7 @@ async fn family_cases(device: &Device, families: &[Family], dtypes: &[DType]) ->
         ];
         let mut before = Vec::new();
         for input in &inputs {
-            before.push(input.to_le_bytes().await?);
+            before.push(to_le_bytes(input).await?);
         }
         for &family in families {
             let ordinary = execute(family, &inputs).await?;
@@ -278,26 +279,23 @@ async fn family_cases(device: &Device, families: &[Family], dtypes: &[DType]) ->
             let seed = tensor(&values, &shape, ordinary.dtype(), device).await?;
             let mut expected = backward(&ordinary, Some(&seed), BackwardMode::Detached).await?;
             let gradient = expected.get(&inputs[0])?.expect("original input gradient");
-            let want = gradient.to_le_bytes().await?;
-            let want_after_zero = tensor(&[0.], &[], gradient.dtype(), device)
-                .await?
-                .add(gradient)
-                .await?
-                .to_le_bytes()
-                .await?;
+            let want = to_le_bytes(gradient).await?;
+            let want_after_zero = to_le_bytes(
+                &tensor(&[0.], &[], gradient.dtype(), device)
+                    .await?
+                    .add(gradient)
+                    .await?,
+            )
+            .await?;
             if let Some(replayed) = replayed {
                 assert_eq!(
-                    ordinary.to_le_bytes().await?,
-                    replayed.to_le_bytes().await?,
+                    to_le_bytes(&ordinary).await?,
+                    to_le_bytes(&replayed).await?,
                     "{family:?} forward"
                 );
                 let actual = backward(&replayed, Some(&seed), BackwardMode::Detached).await?;
                 assert_eq!(
-                    actual
-                        .get(&inputs[0])?
-                        .expect("checkpoint boundary gradient")
-                        .to_le_bytes()
-                        .await?,
+                    to_le_bytes(actual.get(&inputs[0])?.expect("checkpoint boundary gradient")).await?,
                     want,
                     "{family:?} replay VJP"
                 );
@@ -311,17 +309,14 @@ async fn family_cases(device: &Device, families: &[Family], dtypes: &[DType]) ->
             let zero = operation::invoke(StructuralZero, std::array::from_ref(&ordinary)).await?;
             expected.accumulate(&zero, None).await?;
             assert_eq!(
-                expected.get(&inputs[0])?.unwrap().to_le_bytes().await?,
+                to_le_bytes(expected.get(&inputs[0])?.unwrap()).await?,
                 want,
                 "{family:?} zero erased earlier contributions"
             );
             expected.reset();
             expected.accumulate(&zero, None).await?;
             assert!(
-                expected
-                    .get(&inputs[0])?
-                    .unwrap()
-                    .to_le_bytes()
+                to_le_bytes(expected.get(&inputs[0])?.unwrap())
                     .await?
                     .iter()
                     .all(|b| *b == 0),
@@ -329,13 +324,13 @@ async fn family_cases(device: &Device, families: &[Family], dtypes: &[DType]) ->
             );
             expected.accumulate(&ordinary, Some(&seed)).await?;
             assert_eq!(
-                expected.get(&inputs[0])?.unwrap().to_le_bytes().await?,
+                to_le_bytes(expected.get(&inputs[0])?.unwrap()).await?,
                 want_after_zero,
                 "{family:?} accumulation after zero"
             );
         }
         for (input, before) in inputs.iter().zip(before) {
-            assert_eq!(input.to_le_bytes().await?, before);
+            assert_eq!(to_le_bytes(input).await?, before);
         }
     }
     println!(
@@ -358,7 +353,7 @@ async fn families(device: Device) -> Result<()> {
         let dx = gradients.get(&narrow)?.unwrap();
         assert_eq!(output.dtype(), dtype);
         assert_eq!(dx.dtype(), DType::F32);
-        assert_eq!(dx.to_le_bytes().await?, replay.apply(&seed).await?.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(dx).await?, to_le_bytes(&replay.apply(&seed).await?).await?);
     }
     Ok(())
 }

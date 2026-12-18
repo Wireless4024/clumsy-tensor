@@ -5,6 +5,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 
 async fn scalar(value: &Tensor) -> Result<f32> {
     Ok(value.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0])
@@ -151,24 +152,26 @@ async fn replay(source: Tensor, device: Device) -> Result<()> {
     let original = backward(&forward(&x).await?, None, BackwardMode::Detached).await?;
     let restored = backward(&model.forward_single(&x).await?[0], None, BackwardMode::Detached).await?;
     assert_eq!(
-        original
-            .get(&x)
-            .unwrap()
-            .unwrap()
-            .detach()
-            .to_device(&Device::Cpu)
-            .await?
-            .to_le_bytes()
-            .await?,
-        restored
-            .get(&x)
-            .unwrap()
-            .unwrap()
-            .detach()
-            .to_device(&Device::Cpu)
-            .await?
-            .to_le_bytes()
-            .await?
+        to_le_bytes(
+            &original
+                .get(&x)
+                .unwrap()
+                .unwrap()
+                .detach()
+                .to_device(&Device::Cpu)
+                .await?
+        )
+        .await?,
+        to_le_bytes(
+            &restored
+                .get(&x)
+                .unwrap()
+                .unwrap()
+                .detach()
+                .to_device(&Device::Cpu)
+                .await?
+        )
+        .await?
     );
     device.synchronize().await?;
     Ok(())

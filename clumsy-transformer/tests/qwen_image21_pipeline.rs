@@ -8,6 +8,7 @@ use clumsy_nn::{
     SourceArchive,
     Tensor,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use clumsy_transformer::{
     progress::LoadProgress,
@@ -126,7 +127,7 @@ async fn manual(sources: Sources, device: &Device) -> Result<Tensor> {
     Ok(rgba)
 }
 async fn composition(device: Device, first: Sources, second: Sources, quantized: bool) -> Result<()> {
-    let expected = manual(first, &device).await?.to_le_bytes().await?;
+    let expected = to_le_bytes(&manual(first, &device).await?).await?;
     device.synchronize().await?;
     let baseline = used(&device)?;
     let mut pipeline = Pipeline::new(second, device.clone(), LoadOptions::default())?;
@@ -141,7 +142,7 @@ async fn composition(device: Device, first: Sources, second: Sources, quantized:
     assert_eq!(actual.dtype(), DType::BF16);
     assert!(actual.is_storage_unique());
     assert_eq!(
-        actual.to_le_bytes().await?,
+        to_le_bytes(&actual).await?,
         expected,
         "component composition changed output bits"
     );
@@ -285,7 +286,7 @@ async fn composition(device: Device, first: Sources, second: Sources, quantized:
     );
     // Reuse the exact owner and captured sources; no component stays resident.
     let again = pipeline.generate(PROMPT, initial(&device).await?, options()).await?;
-    assert_eq!(again.to_le_bytes().await?, expected);
+    assert_eq!(to_le_bytes(&again).await?, expected);
     println!(
         "PIPELINE_COMPOSITION {device:?} q8={quantized} rgba_bytes={} different=0",
         expected.len()
@@ -537,11 +538,7 @@ async fn cpu_pipeline_rejects_in_memory_checkpoints() -> Result<()> {
 
 async fn failures(device: Device) -> Result<()> {
     let mut pipeline = Pipeline::new(sources().await?, device.clone(), LoadOptions::default())?;
-    let expected = pipeline
-        .generate(PROMPT, initial(&device).await?, options())
-        .await?
-        .to_le_bytes()
-        .await?;
+    let expected = to_le_bytes(&pipeline.generate(PROMPT, initial(&device).await?, options()).await?).await?;
     device.synchronize().await?;
     let baseline = used(&device)?;
     for stop in [
@@ -569,11 +566,7 @@ async fn failures(device: Device) -> Result<()> {
         println!("PIPELINE_FAILURE_CLEANUP {device:?} {stop}");
     }
     assert_eq!(
-        pipeline
-            .generate(PROMPT, initial(&device).await?, options())
-            .await?
-            .to_le_bytes()
-            .await?,
+        to_le_bytes(&pipeline.generate(PROMPT, initial(&device).await?, options()).await?).await?,
         expected
     );
     Ok(())
@@ -609,11 +602,7 @@ fn cancellations(device: Device) -> Result<()> {
         )
     })?;
     let expected = clumsy_runtime::block_on(async {
-        pipeline
-            .generate(PROMPT, initial(&device).await?, options())
-            .await?
-            .to_le_bytes()
-            .await
+        to_le_bytes(&pipeline.generate(PROMPT, initial(&device).await?, options()).await?).await
     })?;
     clumsy_runtime::block_on(device.synchronize())?;
     let baseline = used(&device)?;
@@ -666,11 +655,7 @@ fn cancellations(device: Device) -> Result<()> {
         println!("PIPELINE_CANCEL_CLEANUP {device:?} {stop}");
     }
     let retried = clumsy_runtime::block_on(async {
-        pipeline
-            .generate(PROMPT, initial(&device).await?, options())
-            .await?
-            .to_le_bytes()
-            .await
+        to_le_bytes(&pipeline.generate(PROMPT, initial(&device).await?, options()).await?).await
     })?;
     assert_eq!(retried, expected);
     Ok(())

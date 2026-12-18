@@ -12,6 +12,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::ArchiveConfig;
 use clumsy_transformer::qwen::qwen3_5::Config;
 use clumsy_transformer::rotary::{
@@ -433,7 +434,7 @@ async fn external_gguf_lora_sft_step() -> Result<()> {
         let directory = std::path::PathBuf::from(directory);
         let hf_base = env::var("CLUMSY_PEFT_HF_BASE")?;
         drop((loss, logits, gradients, optimizer));
-        let adapted = model.forward(&tokens, Logits::All).await?.to_le_bytes().await?;
+        let adapted = to_le_bytes(&model.forward(&tokens, Logits::All).await?).await?;
         peft::save(&model, &directory, &hf_base, peft::HfTextTower::ConditionalGeneration).await?;
         let store = model.training_state().context("missing factors")?;
         let a = store.get(&format!("{target}.lora.a.weight"))?.detach();
@@ -481,7 +482,7 @@ async fn external_gguf_lora_sft_step() -> Result<()> {
             )
             .await?;
         anyhow::ensure!(
-            restored.forward(&tokens, Logits::All).await?.to_le_bytes().await? == adapted,
+            to_le_bytes(&restored.forward(&tokens, Logits::All).await?).await? == adapted,
             "reopened GGUF + PEFT logits changed"
         );
         println!("PEFT_ROUNDTRIP logits_bytes={} identical=true", adapted.len());

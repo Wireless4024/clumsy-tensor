@@ -198,7 +198,7 @@ impl StoredBytes {
             }
         }
         bytes
-            .checked_add(Tensor::retained_bytes(host)?)
+            .checked_add(crate::memory::retained_bytes(host)?)
             .context("stored allocation extent overflow")
     }
 }

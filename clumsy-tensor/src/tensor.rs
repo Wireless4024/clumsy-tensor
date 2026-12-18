@@ -16,7 +16,7 @@ use std::rc::Rc;
 mod ops;
 pub(crate) mod reinterpret;
 mod shape;
-mod special_prefix;
+mod transfer;
 mod unary;
 pub use ops::Pending;
 
@@ -418,7 +418,7 @@ impl Tensor {
     /// `from_boxed_slice`. FP4 uses the same one-byte-per-scalar ownership path.
     /// <https://doc.rust-lang.org/std/vec/struct.Vec.html#method.into_boxed_slice>
     pub fn from_vec<T: TensorElement>(values: Vec<T>, dims: &[usize]) -> Result<Self> {
-        let layout = Self::checked_layout(values.len(), dims)?;
+        let layout = crate::layout::checked_contiguous(values.len(), dims)?;
         let storage = if values.len() == values.capacity() {
             Storage::from_boxed_slice(values.into_boxed_slice())
         } else {
@@ -429,12 +429,8 @@ impl Tensor {
 
     /// Copy borrowed values into exact-size, 64-byte-aligned CPU storage.
     pub fn from_slice<T: TensorElement>(values: &[T], dims: &[usize]) -> Result<Self> {
-        Self::from_slice_aligned(values, dims, 64)
-    }
-    /// Copy with a requested power-of-two base alignment; no padded elements.
-    pub fn from_slice_aligned<T: TensorElement>(values: &[T], dims: &[usize], alignment: usize) -> Result<Self> {
-        let layout = Self::checked_layout(values.len(), dims)?;
-        Self::from_storage(Storage::from_slice_aligned(values, alignment)?, layout, 0)
+        let layout = crate::layout::checked_contiguous(values.len(), dims)?;
+        Self::from_storage(Storage::from_slice(values)?, layout, 0)
     }
     /// Copy directly onto a device, without constructing a temporary CPU Tensor.
     ///
@@ -451,29 +447,8 @@ impl Tensor {
     /// # }
     /// ```
     pub async fn from_slice_on<T: TensorElement>(values: &[T], dims: &[usize], device: &Device) -> Result<Self> {
-        let layout = Self::checked_layout(values.len(), dims)?;
+        let layout = crate::layout::checked_contiguous(values.len(), dims)?;
         Self::from_storage(Storage::from_slice_on(values, device).await?, layout, 0)
-    }
-
-    /// Upload a producer's initialized prefix directly from registered host memory.
-    /// The destination is the CUDA/HIP owner selected by HostBuffers at setup.
-    /// No intermediate host allocation, host copy or dtype conversion is performed.
-    /// The owned slot survives DMA; dropping an in-flight future may block to drain
-    /// it, and forgetting it retains the slot. CPU upload is not supported.
-    /// Setup, allocation and last-owner destruction can still block.
-    pub async fn from_host_buffer<T: TensorElement>(buffer: crate::HostBuffer<T>, dims: &[usize]) -> Result<Self> {
-        let layout = Self::checked_layout(buffer.len(), dims)?;
-        Self::from_storage(buffer.into_storage().await?, layout, 0)
-    }
-
-    /// Read a contiguous dense CUDA/HIP view directly into a reusable registered
-    /// slot. Only the logical offset/length is copied, with no intermediate Vec.
-    /// The buffers must use this Tensor's compute stream, not a copy stream.
-    /// This is a host observation, not an autograd edge. Noncontiguous/encoded
-    /// tensors and CPU owners are rejected rather than copied or converted.
-    /// Cancellation/forget have the same owned-DMA lifetime as from_host_buffer.
-    pub async fn to_host_buffer<T: TensorElement>(&self, buffers: &crate::HostBuffers) -> Result<crate::HostBuffer<T>> {
-        buffers.read_tensor(self).await
     }
 
     /// Move byte-addressable fixed-size CPU data without reallocating or copying.
@@ -489,20 +464,8 @@ impl Tensor {
     /// # Ok::<(), clumsy_tensor::Error>(())
     /// ```
     pub fn from_boxed_slice<T: TensorElement>(values: Box<[T]>, dims: &[usize]) -> Result<Self> {
-        let layout = Self::checked_layout(values.len(), dims)?;
+        let layout = crate::layout::checked_contiguous(values.len(), dims)?;
         Self::from_storage(Storage::from_boxed_slice(values), layout, 0)
-    }
-
-    fn checked_layout(len: usize, dims: &[usize]) -> Result<DynLayout> {
-        let layout = DynLayout::contiguous(dims).map_err(TensorError::from)?;
-        if len != layout.numel() {
-            return Err(TensorError::ElementCount {
-                expected: layout.numel(),
-                actual: len,
-            }
-            .into());
-        }
-        Ok(layout)
     }
 
     /// Move backend storage into a read-only tensor with a validated layout and
@@ -803,20 +766,6 @@ impl Tensor {
     pub fn storage(&self) -> &Storage {
         &self.0.storage
     }
-    /// Count distinct retained root allocations, including backing outside small
-    /// views or representation regions. Clones count once; independent copies count twice.
-    pub fn retained_bytes<'a>(values: impl IntoIterator<Item = &'a Self>) -> Result<u64> {
-        let mut owners = std::collections::HashSet::new();
-        let mut bytes = 0u64;
-        for value in values {
-            if owners.insert(value.0.storage.allocation_identity()) {
-                bytes = bytes
-                    .checked_add(value.0.storage.retained_bytes() as u64)
-                    .ok_or_else(|| anyhow::anyhow!("retained tensor byte extent overflow"))?;
-            }
-        }
-        Ok(bytes)
-    }
     /// Whether dropping this local handle releases the final numerical owner.
     /// Includes cloned handles AND independently shared layout views. This is not
     /// a GPU completion test or permission to overwrite a submitted allocation.
@@ -826,81 +775,6 @@ impl Tensor {
     /// Borrow the execution identity. Use device().to_owned() to retain an owner.
     pub fn device(&self) -> DeviceRef<'_> {
         self.0.storage.device()
-    }
-    /// Transfer the exact backing and preserve this view's layout and offset.
-    /// Same-owner transfers only clone the handle. GPU completion is awaited;
-    /// CUDA/HIP transit uses one shared registered host allocation. Setup and
-    /// cancellation can block. Other cross-owner routes use host staging. This API
-    /// works independently of the calling thread's automatic-transfer permission.
-    /// Tracked CPU/CUDA/HIP transfers preserve the cotangent contract and return
-    /// logical gradients to the original owner; capture/shader gradients are separate.
-    #[cfg_attr(feature = "fastrace", fastrace::trace(name = "clumsy_tensor::tensor::to_device"))]
-    pub async fn to_device(&self, device: &Device) -> Result<Self> {
-        let bytes = self.0.storage.read_encoded()?.num_bytes() as u64;
-        let _span = clumsy_gpu_driver::profiling::Span::start(c"clumsy.tensor.to_device", bytes);
-        // Preserve the selected view's minimum, not incidental source allocation
-        // over-alignment. Encoded reconstruction does not reinterpret its bytes.
-        #[cfg(feature = "dynamic")]
-        let view_alignment = if self.quantization().is_some() || self.is_empty() {
-            1
-        } else {
-            reinterpret::alignment(self.dtype()).unwrap_or(1)
-        };
-        self.transfer_to(
-            device,
-            self.0.storage.copy_to(
-                device,
-                #[cfg(feature = "dynamic")]
-                view_alignment,
-            ),
-        )
-        .await
-    }
-    /// Transfer the full backing through shared CUDA/HIP buffers, chunked at their
-    /// fixed capacity. Layout, absolute offset, encoding, decode interpretation and
-    /// autograd are preserved exactly as in to_device. No CPU payload copy occurs.
-    /// Each call processes one chunk at a time; completion wake latency can limit
-    /// throughput for small slots. Extra slots permit separate concurrent requests.
-    /// Source buffers must use its compute stream; target must be its shared peer.
-    /// Registration is reused, but destination allocation and cancellation may block.
-    pub async fn to_device_with_buffers(
-        &self,
-        source: &crate::HostBuffers,
-        target: &crate::HostBuffers,
-    ) -> Result<Self> {
-        self.transfer_to(
-            &target.device().to_owned(),
-            self.0.storage.copy_with_buffers(source, target),
-        )
-        .await
-    }
-    async fn transfer_to(
-        &self,
-        device: &Device,
-        storage: impl core::future::Future<Output = Result<Storage>>,
-    ) -> Result<Self> {
-        if self.device().same_device(&device.as_ref()) {
-            return Ok(self.clone());
-        }
-        crate::capture::reject("cross-device transfer inside captured forward")?;
-        let tracked = crate::autograd::recording() && self.requires_grad();
-        let storage = storage.await?;
-        Self::validate(&storage, &self.0.layout, self.0.offset, self.dtype())?;
-        if self.0.view_dtype.is_some() && self.quantization().is_none() {
-            reinterpret::validate_alignment(&storage, self.dtype(), self.0.offset, self.is_empty())?;
-        }
-        let output = Self::new(
-            StorageRc::new_in(storage, StorageHeaderAlloc),
-            self.0.layout.clone(),
-            self.0.offset,
-            self.0.view_dtype,
-        );
-        let output = if tracked {
-            crate::autograd::builtin::transfer(output, self)?
-        } else {
-            output
-        };
-        Ok(output)
     }
     #[inline]
     pub fn start_offset(&self) -> usize {

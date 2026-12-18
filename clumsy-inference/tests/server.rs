@@ -1756,6 +1756,8 @@ fn export_cli_bundles_each_architecture_for_offline_source_independent_serving()
 #[test]
 #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
 fn quantized_export_bundles_encode_projections_and_serve_without_source_assets() {
+    use clumsy_tensor::bytes::to_le_bytes;
+
     for (name, expected) in [("smollm3", 28), ("qwen3_5", 15), ("gemma4", 24)] {
         let mut server = Server::start_model(name, &[], false, Some(32));
         server.shutdown();
@@ -1852,8 +1854,8 @@ fn quantized_export_bundles_encode_projections_and_serve_without_source_assets()
                     encoded += 1;
                 } else {
                     assert_eq!(
-                        value.to_le_bytes().await?,
-                        original.to_le_bytes().await?,
+                        to_le_bytes(&value).await?,
+                        to_le_bytes(&original).await?,
                         "{}",
                         info.name
                     );

@@ -19,6 +19,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::{
     creation,
     shape,
@@ -186,7 +187,7 @@ async fn diffusers_adapter_predicts_trained_velocity() -> Result<()> {
     let (trained, latent, text, _) = fixed_flow_case(&device, TrainingWeights::Lora(config.clone())).await?;
     // The ordinary training path is the oracle: install known, nonzero A/B and save
     // exactly those values using the denoiser checkpoint's Diffusers spelling.
-    let plain = trained.velocity(&latent, &text, 0.5).await?.to_le_bytes().await?;
+    let plain = to_le_bytes(&trained.velocity(&latent, &text, 0.5).await?).await?;
     let parameters = trained.parameters()?;
     let mut factors = Vec::new();
     for (param, file, seed) in [("a", "down", 7), ("b", "up", 13)] {
@@ -201,10 +202,10 @@ async fn diffusers_adapter_predicts_trained_velocity() -> Result<()> {
         factors.push((
             format!("transformer.{SCOPE}.lora.{file}.weight"),
             shape,
-            var.tensor().to_le_bytes().await?,
+            to_le_bytes(var.tensor()).await?,
         ));
     }
-    let expected = trained.velocity(&latent, &text, 0.5).await?.to_le_bytes().await?;
+    let expected = to_le_bytes(&trained.velocity(&latent, &text, 0.5).await?).await?;
     assert_ne!(expected, plain);
     drop(parameters);
     let export = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -216,7 +217,7 @@ async fn diffusers_adapter_predicts_trained_velocity() -> Result<()> {
         Transformer::load_with_adapter(flow_directory(), device.clone(), Default::default(), &exported).await?;
     assert_eq!(
         expected,
-        served.velocity(&latent, &text, 0.5).await?.to_le_bytes().await?
+        to_le_bytes(&served.velocity(&latent, &text, 0.5).await?).await?
     );
     drop(served);
     drop(exported);
@@ -258,7 +259,7 @@ async fn diffusers_adapter_predicts_trained_velocity() -> Result<()> {
     assert!(frozen.parameters().is_err() && frozen.set_activation_checkpointing(true).is_err());
     assert_eq!(
         expected,
-        frozen.velocity(&latent, &text, 0.5).await?.to_le_bytes().await?
+        to_le_bytes(&frozen.velocity(&latent, &text, 0.5).await?).await?
     );
     drop(adapter);
     drop(frozen);
@@ -284,7 +285,7 @@ async fn diffusers_adapter_predicts_trained_velocity() -> Result<()> {
         let model =
             Transformer::load_with_adapter(flow_directory(), device.clone(), Default::default(), &adjusted).await?;
         assert_eq!(
-            &model.velocity(&latent, &text, 0.5).await?.to_le_bytes().await?,
+            &to_le_bytes(&model.velocity(&latent, &text, 0.5).await?).await?,
             reference
         );
     }
@@ -349,7 +350,7 @@ async fn fixed_velocity_overfit() -> Result<()> {
     );
     let params = model.parameters()?;
     let probe = params.get("img_in.weight")?.variable().tensor();
-    let before = probe.to_le_bytes().await?;
+    let before = to_le_bytes(probe).await?;
     let mut optimizer = AdamW::new(
         params.clone(),
         AdamWConfig {
@@ -392,7 +393,7 @@ async fn fixed_velocity_overfit() -> Result<()> {
             "incomplete DiT optimizer step"
         );
     }
-    ensure!(before != probe.to_le_bytes().await?, "img_in.weight did not change");
+    ensure!(before != to_le_bytes(probe).await?, "img_in.weight did not change");
     eprintln!(
         "AdamW stepped {} denoiser parameters; img_in.weight changed",
         params.len()

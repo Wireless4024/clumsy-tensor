@@ -3,6 +3,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 #[path = "support/peft.rs"]
 mod peft;
 use anyhow::{
@@ -123,7 +124,7 @@ async fn qwen35_visual_merger_adapter_reaches_image_logits() -> Result<()> {
     )
     .await?;
     assert_eq!(opt.step(&grads).await?, 2);
-    assert_ne!(before.to_le_bytes().await?, forward().await?.to_le_bytes().await?);
+    assert_ne!(to_le_bytes(&before).await?, to_le_bytes(&forward().await?).await?);
     Ok(())
 }
 
@@ -282,7 +283,7 @@ async fn qwen35_frozen_adapter_matches_trained_image_logits() -> Result<()> {
     let prepare = async |model: &AutoTransformerModel| paired_image::prompt(model, &image, 1, &[7, 9, 13]).await;
     let logits = async |model: &AutoTransformerModel| -> Result<Vec<u8>> {
         let prompt = prepare(model).await?;
-        model.forward_prepared(&prompt, Logits::All).await?.to_le_bytes().await
+        to_le_bytes(&model.forward_prepared(&prompt, Logits::All).await?).await
     };
 
     let trained = load(ModelLoadOptions {
@@ -373,17 +374,18 @@ async fn qwen35_frozen_adapter_matches_trained_image_logits() -> Result<()> {
     .await?;
     let prefill = async |model: &mut AutoTransformerModel| -> Result<Vec<u8>> {
         let prompt = prepare(model).await?;
-        model
-            .append_prepared(
-                &[PreparedLaneInput {
-                    lane: 0,
-                    input: prompt.full(),
-                }],
-                Logits::All,
-            )
-            .await?
-            .to_le_bytes()
-            .await
+        to_le_bytes(
+            &model
+                .append_prepared(
+                    &[PreparedLaneInput {
+                        lane: 0,
+                        input: prompt.full(),
+                    }],
+                    Logits::All,
+                )
+                .await?,
+        )
+        .await
     };
     let decoded = prefill(&mut frozen).await?;
     assert_eq!(decoded, prefill(&mut resumed).await?);

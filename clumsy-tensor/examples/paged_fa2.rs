@@ -17,6 +17,7 @@ use clumsy_tensor::autograd::{
     self,
     BackwardMode,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     DType,
@@ -188,7 +189,7 @@ async fn backward(
     for (name, input) in [("dq", &query), ("dk", &key), ("dv", &value)] {
         let tensor = gradients.get(input)?.ok_or_else(|| anyhow::anyhow!("missing {name}"))?;
         let actual = tensor.to_dtype(DType::F32).await?.to_device(&Device::Cpu).await?;
-        fs::write(output.join(format!("{name}.bin")), actual.to_le_bytes().await?)?;
+        fs::write(output.join(format!("{name}.bin")), to_le_bytes(&actual).await?)?;
         let actual = actual.as_slice::<f32>()?;
         let expected = data(&root.join(format!("expected_{name}.bin")))?;
         anyhow::ensure!(actual.len() == expected.len(), "wrong {name} reference size");
@@ -311,7 +312,7 @@ async fn main() -> Result<()> {
         .to_device(&Device::Cpu)
         .await?;
     fs::create_dir(&output)?;
-    fs::write(output.join("output.bin"), actual.to_le_bytes().await?)?;
+    fs::write(output.join("output.bin"), to_le_bytes(&actual).await?)?;
     let expected = data(&root.join("expected.bin"))?;
     let actual = actual.as_slice::<f32>()?;
     anyhow::ensure!(actual.len() == expected.len(), "expected output shape differs");

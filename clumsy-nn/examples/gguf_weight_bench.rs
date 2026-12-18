@@ -25,6 +25,7 @@ mod bench {
         Result,
         Tensor,
     };
+    use clumsy_tensor::bytes::to_le_bytes;
     use clumsy_tensor::{
         BF16,
         DynLayout,
@@ -406,11 +407,11 @@ mod bench {
             let weight_bytes = if host_weight.quantization().is_some() {
                 clumsy_tensor::quantized::encoded_bytes(&host_weight).await?
             } else {
-                host_weight.to_le_bytes().await?
+                to_le_bytes(&host_weight).await?
             };
             std::fs::write(directory.join("weight.bin"), &weight_bytes)?;
-            std::fs::write(directory.join("input.bin"), host_input.to_le_bytes().await?)?;
-            std::fs::write(directory.join("output.bin"), output.to_le_bytes().await?)?;
+            std::fs::write(directory.join("input.bin"), to_le_bytes(&host_input).await?)?;
+            std::fs::write(directory.join("output.bin"), to_le_bytes(&output).await?)?;
             let source_row_bytes = info.length / source_n;
             let manifest = json!({
                 "schema":"clumsy.gguf-weight-execution-dump.v1", "case":case,

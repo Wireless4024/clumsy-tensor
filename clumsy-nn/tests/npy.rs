@@ -4,6 +4,7 @@ use clumsy_nn::{
     Result,
     npy,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -35,7 +36,7 @@ async fn check_numpy_files(device: &Device) -> Result<()> {
     assert_eq!(value.device(), device.as_ref());
     let expected = [1.25f32, -2.5, 3.75, 4.5, 5.5, -6.25];
     assert_eq!(
-        value.to_le_bytes().await?,
+        to_le_bytes(&value).await?,
         expected.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()
     );
     let path = fixture("npy-fortran-be-f64.npy");
@@ -45,7 +46,7 @@ async fn check_numpy_files(device: &Device) -> Result<()> {
     assert_eq!(value.layout().strides().collect::<Vec<_>>(), [1, 2]);
     assert_eq!(value.device(), device.as_ref());
     assert_eq!(
-        value.to_le_bytes().await?,
+        to_le_bytes(&value).await?,
         expected
             .into_iter()
             .map(f64::from)
@@ -99,7 +100,7 @@ async fn numeric_dtypes_versions_scalars_and_empty_arrays() -> Result<()> {
         let value = npy::from_bytes(&array(&header, (index % 3 + 1) as u8, &payload), &Device::Cpu).await?;
         assert_eq!(value.dtype(), dtype);
         assert_eq!(value.layout().dims().collect::<Vec<_>>(), [3]);
-        assert_eq!(value.to_le_bytes().await?, expected);
+        assert_eq!(to_le_bytes(&value).await?, expected);
     }
     let bits = 0x7ff8_0000_0000_0042u64;
     let scalar = array(
@@ -113,7 +114,7 @@ async fn numeric_dtypes_versions_scalars_and_empty_arrays() -> Result<()> {
     let empty = array("{'descr': '<f4', 'fortran_order': True, 'shape': (2, 0, 3)}", 2, &[]);
     let value = npy::from_bytes(&empty, &Device::Cpu).await?;
     assert_eq!(value.layout().dims().collect::<Vec<_>>(), [2, 0, 3]);
-    assert!(value.to_le_bytes().await?.is_empty());
+    assert!(to_le_bytes(&value).await?.is_empty());
     Ok(())
 }
 

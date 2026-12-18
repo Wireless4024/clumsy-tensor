@@ -3,6 +3,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     Device,
@@ -29,9 +30,9 @@ async fn exercise(device: Device) -> Result<()> {
         alias.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
         [1., 4., 3., 6., 9., 9.]
     );
-    let before = alias.to_le_bytes().await?;
+    let before = to_le_bytes(&alias).await?;
     assert!(output.set_rows(&[0, 1, 3], &packed).await.is_err());
-    assert_eq!(alias.to_le_bytes().await?, before);
+    assert_eq!(to_le_bytes(&alias).await?, before);
     assert!(output.set_rows(&[0, 1, 2], &alias).await.is_err());
     assert!(shape::gather_rows(&input, &[3]).await.is_err());
     assert!(shape::gather_rows(&parent, &[0]).await.is_err());

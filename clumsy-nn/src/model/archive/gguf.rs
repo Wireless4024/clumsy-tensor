@@ -15,6 +15,7 @@ use anyhow::{
     ensure,
 };
 use clumsy_runtime::fs::File;
+use clumsy_tensor::bytes::from_le_bytes;
 use clumsy_tensor::{
     QuantizedFormat,
     StorageFormat,
@@ -310,7 +311,7 @@ impl<'a> GgufArchive<'a> {
         let info = self.tensor(name)?;
         let bytes = self.bytes(name).await?;
         match info.source_format {
-            StorageFormat::Dense(dtype) => Tensor::from_le_bytes(&bytes, dtype, &info.shape, device).await,
+            StorageFormat::Dense(dtype) => from_le_bytes(&bytes, dtype, &info.shape, device).await,
             StorageFormat::Encoded(format) => clumsy_tensor::quantized::from_encoded_format(format, &bytes, device)
                 .await?
                 .reshape(&info.shape),

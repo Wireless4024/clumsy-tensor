@@ -9,7 +9,6 @@ use crate::{
     DType,
     Result,
     Role,
-    Tensor,
     TensorMut,
     VarStore,
 };
@@ -17,6 +16,7 @@ use anyhow::{
     Context,
     ensure,
 };
+use clumsy_tensor::bytes::from_le_bytes;
 
 impl Placement {
     /// Select whole opted-in projection weights before declaring groups. Dense BF16/F32 targets require
@@ -268,7 +268,7 @@ impl Placement {
                         info.gradient_dtype = Some(DType::F32);
                         store.insert_state(&info, crate::store::Entry::Parameter(variable), true)
                     } else if selective {
-                        Tensor::from_le_bytes(&bytes[..count], info.dtype, &info.shape, device).await
+                        from_le_bytes(&bytes[..count], info.dtype, &info.shape, device).await
                     } else if info.role == Role::Parameter {
                         let value = TensorMut::from_le_bytes(&bytes[..count], info.dtype, &info.shape, device).await?;
                         let value = value.with_grad_dtype(info.gradient_dtype.unwrap_or(info.dtype))?;
@@ -277,7 +277,7 @@ impl Placement {
                         store.insert_state(
                             &info,
                             crate::store::Entry::Constant(
-                                Tensor::from_le_bytes(&bytes[..count], info.dtype, &info.shape, device).await?,
+                                from_le_bytes(&bytes[..count], info.dtype, &info.shape, device).await?,
                             ),
                             false,
                         )

@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -451,8 +452,8 @@ async fn dropout_contract(device: Device) -> Result<()> {
         .collect::<Vec<_>>();
     close(&host(&y).await?, &expected, 1e-14);
     assert_eq!(
-        replay.apply(&x).await?.detach().to_le_bytes().await?,
-        y.detach().to_le_bytes().await?
+        to_le_bytes(&replay.apply(&x).await?.detach()).await?,
+        to_le_bytes(&y.detach()).await?
     );
     assert_eq!(rng.position(), 1);
     let seed = Tensor::from_slice_on(&vec![0.25f64; 259], &[7, 37], &device).await?;
@@ -467,8 +468,8 @@ async fn dropout_contract(device: Device) -> Result<()> {
     );
     let graph = backward(&y, Some(&seed), BackwardMode::Recorded).await?;
     assert_eq!(
-        graph.get(&x)?.unwrap().to_le_bytes().await?,
-        grads.get(&x)?.unwrap().to_le_bytes().await?
+        to_le_bytes(graph.get(&x)?.unwrap()).await?,
+        to_le_bytes(grads.get(&x)?.unwrap()).await?
     );
     assert_eq!(rng.position(), 1);
     let (_, next) = rng.clone().dropout(&x, 0.3).await?;
@@ -496,8 +497,8 @@ async fn dropout_contract(device: Device) -> Result<()> {
         .await?
         .with_grad()?;
     let (zero, all) = rng.dropout(&special, 1.).await?;
-    assert_eq!(zero.detach().to_le_bytes().await?, vec![0; 24]);
-    assert_eq!(all.apply(&special).await?.detach().to_le_bytes().await?, vec![0; 24]);
+    assert_eq!(to_le_bytes(&zero.detach()).await?, vec![0; 24]);
+    assert_eq!(to_le_bytes(&all.apply(&special).await?.detach()).await?, vec![0; 24]);
     assert_eq!(
         host(
             backward(&zero, None, BackwardMode::Detached)
@@ -526,7 +527,7 @@ async fn dropout_contract(device: Device) -> Result<()> {
             .await?
             .to_dtype(dtype)
             .await?;
-        assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&expected).await?);
     }
     assert!(
         clumsy_tensor::capture::with_capture(async { rng.dropout(&x, 0.3).await.map(|(y, _)| y) })

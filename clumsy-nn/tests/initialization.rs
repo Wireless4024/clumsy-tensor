@@ -1,4 +1,5 @@
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use std::collections::BTreeMap;
 
 #[clumsy_compute_macros::test]
@@ -70,12 +71,12 @@ async fn factories_share_defaults_and_no_bias_uses_only_one_random_stream() -> R
     )
     .await?;
     assert_eq!(
-        left.weight().as_tensor()?.to_le_bytes().await?,
-        right.weight().as_tensor()?.to_le_bytes().await?
+        to_le_bytes(left.weight().as_tensor()?).await?,
+        to_le_bytes(right.weight().as_tensor()?).await?
     );
     assert_eq!(
-        left.bias().unwrap().as_tensor()?.to_le_bytes().await?,
-        right.bias().unwrap().as_tensor()?.to_le_bytes().await?
+        to_le_bytes(left.bias().unwrap().as_tensor()?).await?,
+        to_le_bytes(right.bias().unwrap().as_tensor()?).await?
     );
     assert_eq!((left_rng.position(), right_rng.position()), (2, 2));
     assert_eq!(a.named_parameter("bias")?.policy().decay, ParameterDecay::Disabled);
@@ -87,8 +88,8 @@ async fn factories_share_defaults_and_no_bias_uses_only_one_random_stream() -> R
     assert_eq!(store.len(), 1);
     assert_eq!(rng.position(), 1);
     assert_eq!(
-        left.weight().as_tensor()?.to_le_bytes().await?,
-        layer.weight().as_tensor()?.to_le_bytes().await?
+        to_le_bytes(left.weight().as_tensor()?).await?,
+        to_le_bytes(layer.weight().as_tensor()?).await?
     );
     // An unused bias is not looked up or validated when the switch is false.
     store.insert_parameter("bias", TensorMut::from_slice(&[1f64], &[1])?)?;
@@ -178,20 +179,24 @@ async fn lazy_parameter_creation_shares_rng_and_hits_ignore_initializer_hints() 
         .await?;
     let replay = Rng::new(71);
     assert_eq!(
-        a.to_le_bytes().await?,
-        replay
-            .normal(&[31], DType::F32, &Device::Cpu, 0., 1.)
-            .await?
-            .to_le_bytes()
-            .await?
+        to_le_bytes(&a).await?,
+        to_le_bytes(
+            replay
+                .normal(&[31], DType::F32, &Device::Cpu, 0., 1.)
+                .await?
+                .as_tensor()
+        )
+        .await?
     );
     assert_eq!(
-        b.to_le_bytes().await?,
-        replay
-            .normal(&[31], DType::F64, &Device::Cpu, 0., 1.)
-            .await?
-            .to_le_bytes()
-            .await?
+        to_le_bytes(&b).await?,
+        to_le_bytes(
+            replay
+                .normal(&[31], DType::F64, &Device::Cpu, 0., 1.)
+                .await?
+                .as_tensor()
+        )
+        .await?
     );
     assert_eq!(rng.position(), 2);
     Ok(())
@@ -214,12 +219,12 @@ async fn layer_defaults_seed_replay_overrides_bias_policy_and_empty_fans() -> Re
     )
     .await?;
     assert_eq!(
-        layer.weight().as_tensor()?.to_le_bytes().await?,
-        replay.weight().as_tensor()?.to_le_bytes().await?
+        to_le_bytes(layer.weight().as_tensor()?).await?,
+        to_le_bytes(replay.weight().as_tensor()?).await?
     );
     assert_eq!(
-        layer.bias().unwrap().as_tensor()?.to_le_bytes().await?,
-        replay.bias().unwrap().as_tensor()?.to_le_bytes().await?
+        to_le_bytes(layer.bias().unwrap().as_tensor()?).await?,
+        to_le_bytes(replay.bias().unwrap().as_tensor()?).await?
     );
     let values = layer.weight().as_tensor()?.as_slice::<f32>()?;
     assert!(values.iter().all(|x| x.is_finite()));
@@ -373,8 +378,8 @@ async fn model_build_threads_seed_and_checkpoint_load_cannot_be_relaxed_by_a_con
     let model = Model::build(spec.clone(), VarStore::new(), Device::Cpu, &registry, rng.clone()).await?;
     let replay = Model::from_json(&spec.to_json()?, VarStore::new(), Device::Cpu, &registry, Rng::new(33)).await?;
     assert_eq!(
-        model.store().get("weight")?.to_le_bytes().await?,
-        replay.store().get("weight")?.to_le_bytes().await?
+        to_le_bytes(&model.store().get("weight")?).await?,
+        to_le_bytes(&replay.store().get("weight")?).await?
     );
     assert_eq!(rng.position(), 2);
     let loaded = Model::from_safetensors(
@@ -385,8 +390,8 @@ async fn model_build_threads_seed_and_checkpoint_load_cannot_be_relaxed_by_a_con
     )
     .await?;
     assert_eq!(
-        model.store().get("weight")?.to_le_bytes().await?,
-        loaded.store().get("weight")?.to_le_bytes().await?
+        to_le_bytes(&model.store().get("weight")?).await?,
+        to_le_bytes(&loaded.store().get("weight")?).await?
     );
     let manifest = serde_json::json!({ "model": spec, "state": [] });
     let metadata = std::collections::HashMap::from([(MODEL_METADATA_KEY.to_string(), manifest.to_string())]);
@@ -446,8 +451,8 @@ async fn lora_uses_common_seeded_initializers_and_resume_does_not_call_them() ->
             .await?;
             assert_eq!(rng.position(), 1);
             assert_eq!(
-                dense.forward_single(&input).await?[0].to_le_bytes().await?,
-                adapted.forward_single(&input).await?[0].to_le_bytes().await?
+                to_le_bytes(&dense.forward_single(&input).await?[0]).await?,
+                to_le_bytes(&adapted.forward_single(&input).await?[0]).await?
             );
             let resumed = Model::from_safetensors(
                 &adapted.to_safetensors().await?,
@@ -458,8 +463,8 @@ async fn lora_uses_common_seeded_initializers_and_resume_does_not_call_them() ->
             .await?;
             assert_eq!(rng.position(), 1);
             assert_eq!(
-                adapted.forward_single(&input).await?[0].to_le_bytes().await?,
-                resumed.forward_single(&input).await?[0].to_le_bytes().await?
+                to_le_bytes(&adapted.forward_single(&input).await?[0]).await?,
+                to_le_bytes(&resumed.forward_single(&input).await?[0]).await?
             );
             assert_eq!(adapted.adapter_parameters()?.len(), 2);
             Ok(())

@@ -10,6 +10,7 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::decoder::KvFormat;
 use clumsy_transformer::smollm::smollm3::{
     ForwardPoint,
@@ -32,7 +33,7 @@ async fn save(path: &Path, value: &Tensor) -> Result<()> {
     let mut bytes = b"\x93NUMPY\x01\x00".to_vec();
     bytes.extend(u16::try_from(header.len())?.to_le_bytes());
     bytes.extend(header.bytes());
-    bytes.extend(value.to_le_bytes().await?);
+    bytes.extend(to_le_bytes(&value).await?);
     fs::write(path, bytes)?;
     Ok(())
 }
@@ -120,7 +121,7 @@ async fn trace(
         }
         let ordinary = session.forward(&tokens[start..]).await?;
         ensure!(
-            ordinary.to_le_bytes().await? == logits.to_le_bytes().await?,
+            to_le_bytes(&ordinary).await? == to_le_bytes(&logits).await?,
             "observations changed forward logits"
         );
         eprintln!("SMOLLM3_TRACE observed/unobserved logits bit-identical");

@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
@@ -380,7 +381,7 @@ async fn full_values_and_freshness(device: &Device) -> Result<()> {
             })
             .collect::<Box<[_]>>();
         let t = data(&data_values, shape, device, 1).await?.with_grad()?;
-        before.push(t.to_le_bytes().await?);
+        before.push(to_le_bytes(&t).await?);
         values.push(t);
     }
     let x: [Tensor; 6] = values.try_into().unwrap();
@@ -398,8 +399,8 @@ async fn full_values_and_freshness(device: &Device) -> Result<()> {
     for negative_zero in [false, true] {
         let rseed = strided_seed([1, h, 1, W], negative_zero, device).await?;
         let nseed = strided_seed([1, h, W, W], negative_zero, device).await?;
-        let rbefore = rseed.to_le_bytes().await?;
-        let nbefore = nseed.to_le_bytes().await?;
+        let rbefore = to_le_bytes(&rseed).await?;
+        let nbefore = to_le_bytes(&nseed).await?;
         for roots in 0..3 {
             let aroots = match roots {
                 0 => vec![(&actual.0, &rseed)],
@@ -421,11 +422,11 @@ async fn full_values_and_freshness(device: &Device) -> Result<()> {
                 assert!(!a.shares_storage(&rseed) && !a.shares_storage(&nseed));
             }
         }
-        assert_eq!(rseed.to_le_bytes().await?, rbefore);
-        assert_eq!(nseed.to_le_bytes().await?, nbefore);
+        assert_eq!(to_le_bytes(&rseed).await?, rbefore);
+        assert_eq!(to_le_bytes(&nseed).await?, nbefore);
     }
     for (input, bytes) in x.iter().zip(before) {
-        assert_eq!(input.to_le_bytes().await?, bytes);
+        assert_eq!(to_le_bytes(input).await?, bytes);
     }
     let seed = strided_seed([1, h, 1, W], false, device).await?;
     let first = backward(&actual.0, Some(&seed), BackwardMode::Detached).await?;

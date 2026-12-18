@@ -1,3 +1,5 @@
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     DynLayout,
     Tensor,
@@ -285,17 +287,10 @@ async fn fill_set_and_strided_copy(device: clumsy_tensor::Device) {
         .view(layout, 1)
         .unwrap();
     assert_eq!(
-        expected
-            .to_device(&device)
-            .await
-            .unwrap()
-            .copy()
-            .await
-            .unwrap()
-            .to_le_bytes()
+        to_le_bytes(&expected.to_device(&device).await.unwrap().copy().await.unwrap())
             .await
             .unwrap(),
-        expected.to_le_bytes().await.unwrap()
+        to_le_bytes(&expected).await.unwrap()
     );
     assert!(value.with_grad().unwrap().requires_grad());
     device.synchronize().await.unwrap();

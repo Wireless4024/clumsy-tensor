@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::operation::linalg::solve_lower_unit;
 use clumsy_tensor::{
     Device,
     Result,
@@ -78,9 +79,9 @@ async fn check(device: Device) -> Result<()> {
         }
         let a = Tensor::from_slice_on(&a, &[2, rows, rows], &device).await?;
         let b = Tensor::from_slice_on(&b, &[2, rows, 3], &device).await?;
-        let output = a.solve_lower_unit(&b).await?.to_device(&Device::Cpu).await?;
+        let output = solve_lower_unit(&a, &b).await?.to_device(&Device::Cpu).await?;
         assert_eq!(&*output.as_slice::<f32>()?, x.as_slice());
-        assert!(a.solve_lower_unit(&b.narrow(1, 0, rows - 1)?).await.is_err());
+        assert!(solve_lower_unit(&a, &b.narrow(1, 0, rows - 1)?).await.is_err());
     }
     let empty = Tensor::from_slice_on(&[] as &[f32], &[2, 0], &device).await?;
     assert_eq!(empty.cumsum(-1).await?.numel(), 0);
@@ -146,7 +147,7 @@ async fn check_backward(device: &Device) -> Result<()> {
         let a = if tracked[0] { a.with_grad()? } else { a };
         let b = if tracked[1] { b.with_grad()? } else { b };
         let gradients = backward(
-            &a.solve_lower_unit(&b).await?,
+            &solve_lower_unit(&a, &b).await?,
             Some(&seed_tensor),
             BackwardMode::Detached,
         )

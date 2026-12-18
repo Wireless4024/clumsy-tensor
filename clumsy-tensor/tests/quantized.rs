@@ -5,6 +5,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 #[cfg(feature = "ggml")]
 use clumsy_tensor::{
     BF16,
@@ -97,7 +98,7 @@ async fn run(device: &Device) {
         assert!(q.add(&q).await.is_err());
         assert!(q.identity().await.is_err());
         assert!(q.copy().await.is_err());
-        assert!(q.to_le_bytes().await.is_err());
+        assert!(to_le_bytes(&q).await.is_err());
         assert!(q.as_slice::<f32>().is_err());
         assert!(q.as_slice::<u8>().is_err());
         assert!(TensorMut::copy(&q).await.is_err());

@@ -650,7 +650,7 @@ binary/view gradient accumulation uses a disjoint Add result followed by a
 data-family copy into the existing gradient slot. Unary rules fuse overwrite/add
 into their arity traversal. Matmul and AdamW also use their existing families.
 There is no CPU fallback for this arithmetic. Initializer checks, scalar inspection,
-serialization and merge validation explicitly read back values; `to_le_bytes`
+serialization and merge validation explicitly read back values; `bytes::to_le_bytes`
 detaches its readback and does not create a device-transfer derivative.
 
 Transparent NN capture emits explicit detaches for base parameters. The resulting

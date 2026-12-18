@@ -1,5 +1,6 @@
 //! Canonical expert ranges and bounded, generation-published immutable export.
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use std::{
     collections::BTreeMap,
     fs,
@@ -52,11 +53,12 @@ async fn bounded_bf16_preparation_preserves_shapes_aliases_and_source() -> Resul
     }
     p.resolve(None)?;
     let metadata = BTreeMap::from([("example.v1".into(), std::rc::Rc::from("dense BF16"))]);
-    let expected = Tensor::from_slice(&values, &[1, 1, 1, 9])?
-        .to_dtype(DType::BF16)
-        .await?
-        .to_le_bytes()
-        .await?;
+    let expected = to_le_bytes(
+        &Tensor::from_slice(&values, &[1, 1, 1, 9])?
+            .to_dtype(DType::BF16)
+            .await?,
+    )
+    .await?;
     for bytes in [4, 7, 17] {
         let output = f.0.join(format!("bf16-{bytes}.safetensors"));
         let report = p.export_file_as_bf16(&output, bytes, &metadata).await?;
@@ -70,11 +72,11 @@ async fn bounded_bf16_preparation_preserves_shapes_aliases_and_source() -> Resul
         assert_eq!(archive.inspect_state()?.aliases, store.aliases());
         let loaded = VarStore::from_archive(archive, Device::Cpu, LoadMode::Inference).await?;
         assert_eq!(loaded.get("conv")?.shape(), [1, 1, 1, 9]);
-        assert_eq!(loaded.get("conv")?.to_le_bytes().await?, expected);
+        assert_eq!(to_le_bytes(&loaded.get("conv")?).await?, expected);
         assert!(loaded.get("tied")?.shares_storage(&loaded.get("conv")?));
         assert_eq!(
-            loaded.get("already")?.to_le_bytes().await?,
-            store.get("already")?.to_le_bytes().await?
+            to_le_bytes(&loaded.get("already")?).await?,
+            to_le_bytes(&store.get("already")?).await?
         );
         assert!(loaded.get("empty")?.numel() == 0);
         assert_eq!(loaded.get("scalar")?.as_slice::<BF16>()?, [BF16::ONE]);
@@ -697,8 +699,8 @@ async fn check_quantized_export<B: clumsy_tensor::EncodedBlock>(quantization: Qu
     for name in ["embedding", "norm"] {
         assert!(!loaded.get(name)?.quantization().is_some());
         assert_eq!(
-            loaded.get(name)?.to_le_bytes().await?,
-            store.get(name)?.to_le_bytes().await?
+            to_le_bytes(&loaded.get(name)?).await?,
+            to_le_bytes(&store.get(name)?).await?
         );
     }
     let accepted = fs::read(&output)?;
@@ -827,8 +829,8 @@ async fn encoding_policy_mixes_codecs_and_reconciles_canonical_aliases() -> Resu
     assert!(loaded.get("late")?.shares_storage(&loaded.get("late_alias")?));
     assert!(loaded.get("shared")?.shares_storage(&loaded.get("embedding")?));
     assert_eq!(
-        loaded.get("embedding")?.to_le_bytes().await?,
-        store.get("shared")?.to_le_bytes().await?
+        to_le_bytes(&loaded.get("embedding")?).await?,
+        to_le_bytes(&store.get("shared")?).await?
     );
     assert_eq!(fs::read(&source)?, original);
 

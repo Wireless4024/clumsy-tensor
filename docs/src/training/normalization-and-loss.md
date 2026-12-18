@@ -158,7 +158,7 @@ On [WGPU](../features/clumsy-tensor.md#random-numbers), use dropout and replay
 for forward execution only. The differentiation rules below apply to CPU, CUDA and HIP.
 
 ```rust
-use clumsy_tensor::{Result, Rng, Tensor};
+use clumsy_tensor::{Result, Rng, Tensor, bytes::to_le_bytes};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
@@ -166,7 +166,7 @@ async fn run() -> Result<()> {
     let rng = Rng::new(42);
     let (output, replay) = rng.dropout(&input, 0.25).await?;
     assert_eq!(rng.position(), 1);
-    assert_eq!(output.to_le_bytes().await?, replay.apply(&input).await?.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&output).await?, to_le_bytes(&replay.apply(&input).await?).await?);
     assert_eq!(rng.position(), 1);
     Ok(())
 }

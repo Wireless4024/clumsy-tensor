@@ -19,6 +19,10 @@ use anyhow::{
     bail,
     ensure,
 };
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use safetensors::{
     Dtype,
     tensor::TensorView,
@@ -364,7 +368,7 @@ pub(crate) async fn restore(
             continue;
         }
         let shape: Vec<_> = entry.tensor().layout().dims().collect();
-        let value = Tensor::from_le_bytes(
+        let value = from_le_bytes(
             tensors.bytes(&name).await?,
             entry.tensor().dtype(),
             &shape,
@@ -404,7 +408,7 @@ async fn state_bytes(tensor: &Tensor) -> Result<Vec<u8>> {
     if tensor.quantization().is_some() {
         clumsy_tensor::quantized::encoded_bytes(tensor).await
     } else {
-        tensor.to_le_bytes().await
+        to_le_bytes(tensor).await
     }
 }
 pub(crate) struct NamedBytes {

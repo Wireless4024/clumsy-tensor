@@ -19,6 +19,10 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use clumsy_transformer::qwen::{
     image2_1::{
         dit::{
@@ -232,14 +236,11 @@ async fn prepare_encoder(root: &Path, extra: Option<Entry>) -> Result<Config> {
     for (actual, reference) in entries.iter_mut().zip(&mut expected) {
         actual.name = encoder_name(&actual.name)?;
         if actual.name == "token_embd.weight" {
-            let dense = Tensor::from_le_bytes(&actual.bytes, DType::BF16, &actual.shape, &Device::Cpu).await?;
+            let dense = from_le_bytes(&actual.bytes, DType::BF16, &actual.shape, &Device::Cpu).await?;
             let packed = clumsy_tensor::quantized::quantize::<clumsy_compute::encoding::Q8_0>(&dense).await?;
             actual.kind = 8;
             actual.bytes = clumsy_tensor::quantized::encoded_bytes(&packed).await?;
-            reference.bytes = clumsy_tensor::quantized::dequantize::<BF16>(&packed)
-                .await?
-                .to_le_bytes()
-                .await?;
+            reference.bytes = to_le_bytes(&clumsy_tensor::quantized::dequantize::<BF16>(&packed).await?).await?;
         } else if actual.kind == 30 {
             actual.kind = 0;
             actual.bytes = f32_storage(&actual.bytes);
@@ -421,7 +422,7 @@ async fn stock_gguf_qat_velocity() -> Result<()> {
     ensure!(params.len() == 1, "unexpected trainable denoiser weights");
     let master = params.get(NAME)?.variable().tensor().clone();
     ensure!(master.dtype() == DType::BF16, "expected BF16 master");
-    let before = master.to_le_bytes().await?;
+    let before = to_le_bytes(&master).await?;
     let mut optimizer = AdamW::new(
         params,
         AdamWConfig {
@@ -438,7 +439,7 @@ async fn stock_gguf_qat_velocity() -> Result<()> {
     let latent = noise.mul_scalar(BF16::from_f32(0.5)).await?;
     let text = inputs.load_tensor("rect2x4.conditioning", &device).await?;
     let velocity = model.velocity(&latent, &text, 0.5).await?;
-    let initial = velocity.to_le_bytes().await?;
+    let initial = to_le_bytes(&velocity).await?;
     let residual = velocity
         .to_dtype(DType::F32)
         .await?
@@ -452,11 +453,8 @@ async fn stock_gguf_qat_velocity() -> Result<()> {
             == 1,
         "no denoiser update"
     );
-    ensure!(master.to_le_bytes().await? != before, "unchanged master");
-    let expected = no_grad(model.velocity(&latent, &text, 0.5))
-        .await?
-        .to_le_bytes()
-        .await?;
+    ensure!(to_le_bytes(&master).await? != before, "unchanged master");
+    let expected = to_le_bytes(&no_grad(model.velocity(&latent, &text, 0.5)).await?).await?;
     ensure!(initial != expected, "unchanged post-update velocity");
 
     let patch = root.join("patch.safetensors");
@@ -485,7 +483,7 @@ async fn stock_gguf_qat_velocity() -> Result<()> {
     ] {
         let reloaded = Transformer::from_archive(config.clone(), source, device.clone(), Default::default()).await?;
         ensure!(
-            reloaded.velocity(&latent, &text, 0.5).await?.to_le_bytes().await? == expected,
+            to_le_bytes(&reloaded.velocity(&latent, &text, 0.5).await?).await? == expected,
             "reloaded velocity differs"
         );
     }
@@ -556,8 +554,8 @@ async fn exact_trace(actual: BTreeMap<String, Tensor>, expected: BTreeMap<String
         let expected = &expected[&name];
         assert_eq!(actual.shape(), expected.shape(), "{name}");
         assert_eq!(
-            actual.to_le_bytes().await?,
-            expected.to_le_bytes().await?,
+            to_le_bytes(&actual).await?,
+            to_le_bytes(expected).await?,
             "stock/native boundary {name}"
         );
     }
@@ -780,15 +778,15 @@ async fn inference_loaders(device: Device, require_mmq: bool) -> Result<()> {
         );
         let packed = projection_input.matmul(&physical.permute(&[1, 0])?, None).await?;
         let legacy = projection_input.matmul(&weight.permute(&[1, 0])?, None).await?;
-        let observed = expected["transformer_blocks.0.attn.to_q"].to_le_bytes().await?;
+        let observed = to_le_bytes(&expected["transformer_blocks.0.attn.to_q"]).await?;
         assert_eq!(
             observed,
-            packed.to_le_bytes().await?,
+            to_le_bytes(&packed).await?,
             "inference must use packed MMQ arithmetic"
         );
         assert_ne!(
             observed,
-            legacy.to_le_bytes().await?,
+            to_le_bytes(&legacy).await?,
             "fixture must distinguish multirow policies"
         );
     }

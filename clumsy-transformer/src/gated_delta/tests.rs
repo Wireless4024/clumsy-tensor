@@ -3,6 +3,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::reduction;
 mod conv;
 mod norm;
@@ -51,13 +52,13 @@ async fn paired_slots(device: &Device) -> Result<()> {
         selector.set_slice(&[0, src as u32]).await?;
         let past = conv.narrow(0, src, 1)?.reshape(&[1, c, 4])?;
         let (expected, next) = delta::conv(&input, &weights, Some(&past), delta::History::Last).await?;
-        let old = conv.to_le_bytes().await?;
+        let old = to_le_bytes(&conv).await?;
         let mixed = delta::slots::conv(&mut conv, &slot, &input, &weights).await?;
-        assert_eq!(mixed.to_le_bytes().await?, expected.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&mixed).await?, to_le_bytes(&expected).await?);
         let mut updated = old;
         let start = (src ^ 1) * c * 8;
-        updated[start..start + c * 8].copy_from_slice(&next.to_le_bytes().await?);
-        assert_eq!(conv.to_le_bytes().await?, updated);
+        updated[start..start + c * 8].copy_from_slice(&to_le_bytes(&next).await?);
+        assert_eq!(to_le_bytes(&conv).await?, updated);
 
         let host = state.to_device(&Device::Cpu).await?;
         let mut target = host.as_slice::<f32>()?.to_vec();
@@ -420,7 +421,7 @@ async fn cpu_delta_gates_match_eager() -> Result<()> {
     assert!(backward(&g, None, BackwardMode::Detached).await?.get(&rate)?.is_some());
     assert!(backward(&beta, None, BackwardMode::Detached).await?.get(&b)?.is_some());
     let (_, strided) = delta::gates(&x, &x.transpose(0, 1)?, &w, &w).await?;
-    assert_eq!(strided.to_le_bytes().await?, beta.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&strided).await?, to_le_bytes(&beta).await?);
     assert!(delta::gates(&x, &x, &w.narrow(0, 0, 1)?, &w).await.is_err());
     let captured = clumsy_tensor::capture::with_capture(async {
         clumsy_tensor::capture::input("a", &x)?;
@@ -569,8 +570,8 @@ async fn native_delta_norm_matches_eager_rows() -> Result<()> {
     );
     let float = input.to_dtype(DType::F32).await?;
     assert_eq!(
-        delta::normalize(&float).await?.to_le_bytes().await?,
-        delta::normalize(&input).await?.to_le_bytes().await?
+        to_le_bytes(&delta::normalize(&float).await?).await?,
+        to_le_bytes(&delta::normalize(&input).await?).await?
     );
     Ok(())
 }

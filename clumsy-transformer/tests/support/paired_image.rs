@@ -6,6 +6,8 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+#[cfg(feature = "ggml")]
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -95,7 +97,7 @@ pub async fn qat_round_trip(
         logits.narrow(0, input.tokens().len() - 2, 1)
     };
     let dense = AutoTransformerModel::load_with_options(checkpoint, device.clone(), inference_options()).await?;
-    let baseline = forward(&dense).await?.to_le_bytes().await?;
+    let baseline = to_le_bytes(&forward(&dense).await?).await?;
     let qat = AutoTransformerModel::load_with_options(
         checkpoint,
         device.clone(),
@@ -112,7 +114,7 @@ pub async fn qat_round_trip(
     ensure!(params.len() == 1);
     let master = params.get(&weight)?.variable().tensor().clone();
     let before = forward(&qat).await?;
-    let initial = before.to_le_bytes().await?;
+    let initial = to_le_bytes(&before).await?;
     ensure!(initial != baseline, "visual QAT bypassed the encoded forward");
     let answer = U24::new(*suffix.last().context("missing labeled answer")?);
     let target = Tensor::from_slice_on(&[answer], &[1], &device).await?;
@@ -133,7 +135,7 @@ pub async fn qat_round_trip(
     )
     .await?;
     ensure!(opt.step(&grads).await? == 1);
-    let trained = forward(&qat).await?.to_le_bytes().await?;
+    let trained = to_le_bytes(&forward(&qat).await?).await?;
     ensure!(trained != initial, "visual update did not reach the answer logits");
 
     let dir = super::peft::Directory(
@@ -159,7 +161,7 @@ pub async fn qat_round_trip(
         AutoTransformerModel::from_checkpoint(SourceArchive::open(&path).await?, device, inference_options()).await?;
     let result = forward(&restored).await?;
     ensure!(
-        !result.requires_grad() && result.to_le_bytes().await? == trained,
+        !result.requires_grad() && to_le_bytes(&result).await? == trained,
         "deployment logits differ"
     );
     Ok(())

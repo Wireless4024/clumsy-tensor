@@ -4,6 +4,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -173,7 +174,7 @@ async fn base_values(model: &Model) -> Result<BTreeMap<String, Vec<u8>>> {
     for info in model.spec().lora.as_ref().unwrap().retained_state() {
         values.insert(
             info.name.to_string(),
-            model.store().get(&info.name)?.to_le_bytes().await?,
+            to_le_bytes(&model.store().get(&info.name)?).await?,
         );
     }
     Ok(values)
@@ -339,12 +340,12 @@ async fn first_updates_on(device: &Device) -> Result<()> {
     let mut adam = optimizer(&model).await?;
     let a = model.store().get("model.first.lora.a.weight")?;
     let b = model.store().get("model.first.lora.b.weight")?;
-    let initial_a = a.to_le_bytes().await?;
-    let initial_b = b.to_le_bytes().await?;
+    let initial_a = to_le_bytes(&a).await?;
+    let initial_b = to_le_bytes(&b).await?;
     let (input, target) = data_on(device).await?;
     run(&model, &mut adam, 1).await?;
-    assert_eq!(a.to_le_bytes().await?, initial_a);
-    assert_ne!(b.to_le_bytes().await?, initial_b);
+    assert_eq!(to_le_bytes(&a).await?, initial_a);
+    assert_ne!(to_le_bytes(&b).await?, initial_b);
     let gradients = backward(&loss(&model, &input, &target).await?, None, BackwardMode::Detached).await?;
     assert!(
         gradients
@@ -359,7 +360,7 @@ async fn first_updates_on(device: &Device) -> Result<()> {
             .any(|value| *value != 0.)
     );
     run(&model, &mut adam, 1).await?;
-    assert_ne!(a.to_le_bytes().await?, initial_a);
+    assert_ne!(to_le_bytes(&a).await?, initial_a);
     Ok(())
 }
 

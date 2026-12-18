@@ -449,12 +449,12 @@ impl HostBuffers {
     /// // input belongs to CUDA. Prepare once, outside the transfer loop.
     /// let source=HostBuffers::new(input.device().to_owned(),1024*1024,2)?;
     /// let target=source.share_with(Device::hip(0)?)?;
-    /// let output=input.to_device_with_buffers(&source,&target).await?;
+    /// let output = source.transfer(input, &target).await?;
     /// // For a contiguous dense input, read/inspect/re-upload only its view:
-    /// let host=input.to_host_buffer::<f32>(&source).await?;
+    /// let host = source.download::<f32>(input).await?;
     /// let first=host.as_slice().first().copied();
     /// let count=host.len();
-    /// let packed=clumsy_tensor::Tensor::from_host_buffer(host.rebind(&target)?,&[count]).await?;
+    /// let packed = host.rebind(&target)?.upload(&[count]).await?;
     /// # let _=(output,first,packed);
     /// # Ok(())
     /// # }

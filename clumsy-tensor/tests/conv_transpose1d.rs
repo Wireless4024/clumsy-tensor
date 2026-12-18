@@ -1,3 +1,4 @@
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
@@ -164,7 +165,7 @@ async fn contract(device: &Device) -> Result<()> {
         let (dims, want) = oracle(&x, &w, c)?;
         let a = x.to_device(device).await?;
         let b = w.to_device(device).await?;
-        let before = [a.to_le_bytes().await?, b.to_le_bytes().await?];
+        let before = [to_le_bytes(&a).await?, to_le_bytes(&b).await?];
         if case == 0 {
             clumsy_transpose1d_phase(1);
         }
@@ -178,7 +179,7 @@ async fn contract(device: &Device) -> Result<()> {
         assert!(!out.shares_storage(&a) && !out.shares_storage(&b));
         assert!(out.device().same_device(&device.as_ref()));
         assert_eq!(host(&out).await?, want, "transpose case {case}");
-        assert_eq!([a.to_le_bytes().await?, b.to_le_bytes().await?], before);
+        assert_eq!([to_le_bytes(&a).await?, to_le_bytes(&b).await?], before);
     }
     let x = Tensor::from_slice_on(&[1f32, 2., 3.], &[1, 1, 3], device).await?;
     let w = Tensor::from_slice_on(&[1f32, 10., 100.], &[1, 1, 3], device).await?;
@@ -228,16 +229,17 @@ async fn contract(device: &Device) -> Result<()> {
         .await?
         .view(DynLayout::strided(&[0, 2, 2], &[usize::MAX; 3])?, 0)?;
     assert_eq!(
-        spatial::conv_transpose1d(
-            &x,
-            &w,
-            Config {
-                groups: 2,
-                ..Default::default()
-            }
+        to_le_bytes(
+            &spatial::conv_transpose1d(
+                &x,
+                &w,
+                Config {
+                    groups: 2,
+                    ..Default::default()
+                }
+            )
+            .await?
         )
-        .await?
-        .to_le_bytes()
         .await?,
         [0u8; 128]
     );
@@ -279,15 +281,16 @@ async fn arithmetic(device: &Device) -> Result<()> {
     integers!(u8, u16, u32, i64);
     let x = Tensor::from_slice_on(&[9_007_199_254_740_993i64], &[1; 3], device).await?;
     assert_eq!(
-        spatial::conv_transpose1d(
-            &x,
-            &Tensor::from_slice_on(&[1i64], &[1; 3], device).await?,
-            Config::default()
+        to_le_bytes(
+            &spatial::conv_transpose1d(
+                &x,
+                &Tensor::from_slice_on(&[1i64], &[1; 3], device).await?,
+                Config::default()
+            )
+            .await?
         )
-        .await?
-        .to_le_bytes()
         .await?,
-        x.to_le_bytes().await?
+        to_le_bytes(&x).await?
     );
     // Structurally absent taps/stride holes never multiply nonfinite weights.
     let x = Tensor::from_slice_on(&[2f32], &[1; 3], device).await?;

@@ -21,6 +21,7 @@ use anyhow::{
     Context,
     ensure,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use std::{
     cell::OnceCell,
     collections::BTreeMap,
@@ -260,7 +261,7 @@ impl Declarations {
                 target.check_saved(scope, config.rank, [&values[0], &values[1]])?;
                 let mut placed = Vec::with_capacity(2);
                 for (value, shape) in values.iter().zip(&shapes) {
-                    placed.push(TensorMut::from_le_bytes(&value.to_le_bytes().await?, DType::F32, shape, owner).await?);
+                    placed.push(TensorMut::from_le_bytes(&to_le_bytes(value).await?, DType::F32, shape, owner).await?);
                 }
                 let b = placed.pop().expect("B factor");
                 (placed.pop().expect("A factor"), b)

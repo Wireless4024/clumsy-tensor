@@ -500,6 +500,7 @@ async fn compare_image_bundles(before: &Path, after: &Path, newly_quantized: boo
         SourceArchive,
         VarStore,
     };
+    use clumsy_tensor::bytes::to_le_bytes;
     let before = SourceArchive::open(before).await?;
     let after = SourceArchive::open(after).await?;
     assert_eq!(
@@ -548,8 +549,8 @@ async fn compare_image_bundles(before: &Path, after: &Path, newly_quantized: boo
         } else {
             assert!(prior.encoding.is_none());
             assert_eq!(
-                value.to_le_bytes().await?,
-                original.to_le_bytes().await?,
+                to_le_bytes(&value).await?,
+                to_le_bytes(&original).await?,
                 "{}",
                 info.name
             );

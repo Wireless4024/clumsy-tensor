@@ -14,6 +14,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::{
     PretrainedOptions,
     qwen::qwen3_embedding::{
@@ -179,13 +180,13 @@ async fn check_pooled_adapter(weights: Option<&std::path::Path>) -> Result<()> {
             .context("missing resident GGUF query projection")?;
         ensure!(query.encoding == Some(clumsy_compute::encoding::QuantizedFormat::Q8_0));
     }
-    let frozen = baseline.to_le_bytes().await?;
-    ensure!(model.encode(&ids).await?.to_le_bytes().await? == frozen);
+    let frozen = to_le_bytes(&baseline).await?;
+    ensure!(to_le_bytes(&model.encode(&ids).await?).await? == frozen);
     lora::qualify(SCOPE, model.parameters()?, &baseline.narrow(0, 0, 16)?, async || {
         forward(&model).await
     })
     .await?;
-    ensure!(model.encode(&ids).await?.to_le_bytes().await? == frozen);
+    ensure!(to_le_bytes(&model.encode(&ids).await?).await? == frozen);
     Ok(())
 }
 
@@ -432,7 +433,7 @@ async fn contrastive_roundtrip(train: TrainingWeights, selected: Option<&str>) -
         .variable()
         .tensor()
         .clone();
-    let original = watched.to_le_bytes().await?;
+    let original = to_le_bytes(&watched).await?;
     let unit = async |ids: &[U24]| {
         let x = model.encode(ids).await?.to_dtype(DType::F32).await?;
         x.div(&x.mul(&x).await?.sum(.., false).await?.sqrt().await?).await
@@ -460,7 +461,7 @@ async fn contrastive_roundtrip(train: TrainingWeights, selected: Option<&str>) -
     )
     .await?;
     assert_eq!(optimizer.step(&grads).await?, count);
-    assert_ne!(original, watched.to_le_bytes().await?);
+    assert_ne!(original, to_le_bytes(&watched).await?);
     let after = model.embedding(&query, None).await?;
     assert_ne!(before, after);
 

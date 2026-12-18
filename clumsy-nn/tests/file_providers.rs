@@ -1,5 +1,6 @@
 //! Identical logical sources and placement across explicit I/O policies.
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use safetensors::tensor::TensorView;
 use std::{
     collections::BTreeMap,
@@ -100,8 +101,8 @@ async fn compare_provider(provider: IoProvider, device: Device, label: &str) -> 
         let actual = layers[index].forward_single(&input).await?;
         assert!(actual.device().same_device(&device.as_ref()));
         assert_eq!(
-            actual.to_device(&Device::Cpu).await?.to_le_bytes().await?,
-            reference[index].forward_single(&input).await?.to_le_bytes().await?
+            to_le_bytes(&actual.to_device(&Device::Cpu).await?).await?,
+            to_le_bytes(&reference[index].forward_single(&input).await?).await?
         );
         assert!(placement.stats()?.cache.peak_allocated_bytes[0] <= 24);
     }

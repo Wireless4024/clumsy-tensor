@@ -4,6 +4,7 @@ use clumsy_compute::ops::{
     OperationConfig,
 };
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 
 #[clumsy_compute_macros::test]
 async fn captured_clamp_is_one_unary_node_and_replays_from_a_checkpoint() -> Result<()> {
@@ -30,7 +31,7 @@ async fn captured_clamp_is_one_unary_node_and_replays_from_a_checkpoint() -> Res
     )
     .await?;
     let output = loaded.forward_single(&input).await?.remove(0);
-    assert_eq!(output.to_le_bytes().await?, captured.output.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&output).await?, to_le_bytes(&captured.output).await?);
     Ok(())
 }
 
@@ -54,8 +55,8 @@ async fn builtin_factory_reconstructs_all_bound_dtypes_and_rejects_invalid_confi
             )
             .await?;
             assert_eq!(
-                model.forward_single(&input).await?[0].to_le_bytes().await?,
-                input.apply(Clamp::new(min, max)?).await?.to_le_bytes().await?
+                to_le_bytes(&model.forward_single(&input).await?[0]).await?,
+                to_le_bytes(&input.apply(Clamp::new(min, max)?).await?).await?
             );
         }};
     }

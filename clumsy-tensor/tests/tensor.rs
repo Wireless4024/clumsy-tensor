@@ -1,3 +1,7 @@
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
@@ -47,7 +51,7 @@ async fn array_backed_scalars_keep_components_and_use_only_supported_conversions
     assert_eq!(tensor.as_slice::<BigInteger<3>>().unwrap()[1].limbs, [0, 0, 1 << 31]);
     assert!(tensor.as_slice::<u32>().is_err());
     assert!(tensor.to_dtype(DType::U32).await.is_err());
-    assert!(tensor.to_le_bytes().await.is_err());
+    assert!(to_le_bytes(&tensor).await.is_err());
     let integers = [0, 1, 1 << 31, u32::MAX]
         .map(|v| UBigInteger { limbs: [v, 2, 3] })
         .to_vec()
@@ -64,7 +68,7 @@ async fn array_backed_scalars_keep_components_and_use_only_supported_conversions
     assert!(tensor.as_slice::<BigInteger<3>>().is_err());
     assert!(tensor.as_slice::<u32>().is_err());
     assert!(tensor.to_dtype(DType::U32).await.is_err());
-    assert!(tensor.to_le_bytes().await.is_err());
+    assert!(to_le_bytes(&tensor).await.is_err());
     let bits = [0x7ff8_0000_0000_0042, (-0.0f64).to_bits(), 1.0f64.to_bits(), 0];
     let expansion = FloatExpansion64 {
         limbs: bits.map(f64::from_bits),
@@ -80,7 +84,7 @@ async fn array_backed_scalars_keep_components_and_use_only_supported_conversions
     );
     assert!(tensor.to_dtype(DType::F64).await.unwrap().as_slice::<f64>().unwrap()[0].is_nan());
     assert_eq!(
-        tensor.to_le_bytes().await.unwrap(),
+        to_le_bytes(&tensor).await.unwrap(),
         bits.into_iter().flat_map(u64::to_le_bytes).collect::<Vec<_>>()
     );
     let bits = [0x7fc0_0042, (-0.0f32).to_bits(), 1.0f32.to_bits()];
@@ -99,7 +103,7 @@ async fn array_backed_scalars_keep_components_and_use_only_supported_conversions
     assert!(tensor.as_slice::<FloatExpansion64<3>>().is_err());
     assert!(tensor.to_dtype(DType::F32).await.is_err());
     assert_eq!(
-        tensor.to_le_bytes().await.unwrap(),
+        to_le_bytes(&tensor).await.unwrap(),
         bits.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()
     );
 }
@@ -139,8 +143,8 @@ async fn decimals_preserve_coefficient_and_i32_scale_in_typed_storage() {
             .await
             .is_err()
     );
-    let bytes = tensor.to_le_bytes().await.unwrap();
-    let restored = Tensor::from_le_bytes(&bytes, tensor.dtype(), &[2, 2], &clumsy_tensor::Device::Cpu)
+    let bytes = to_le_bytes(&tensor).await.unwrap();
+    let restored = from_le_bytes(&bytes, tensor.dtype(), &[2, 2], &clumsy_tensor::Device::Cpu)
         .await
         .unwrap();
     for (stored, value) in restored.as_slice::<Decimal>().unwrap().iter().zip(&values) {

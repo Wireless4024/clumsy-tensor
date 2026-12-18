@@ -18,6 +18,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use clumsy_transformer::qwen::qwen3_tts::{
     ModelIdentity,
@@ -440,10 +441,10 @@ async fn fixed_clip_output_adapter_reload() -> Result<()> {
         let params = model.parameters()?;
         assert_eq!(params.len(), 2);
         let b = params.get("speaker_encoder.fc.lora.b.weight")?.variable().clone();
-        let initial = b.tensor().to_le_bytes().await?;
+        let initial = to_le_bytes(b.tensor()).await?;
         let embedding = model.encode(&wave, SAMPLE_RATE).await?;
-        let bare = base.to_le_bytes().await?;
-        assert_eq!(embedding.to_le_bytes().await?, bare);
+        let bare = to_le_bytes(&base).await?;
+        assert_eq!(to_le_bytes(&embedding).await?, bare);
         let loss = embedding
             .to_dtype(DType::F32)
             .await?
@@ -465,8 +466,8 @@ async fn fixed_clip_output_adapter_reload() -> Result<()> {
         )
         .await?;
         assert_eq!(optimizer.step(&grads).await?, 2);
-        assert_ne!(b.tensor().to_le_bytes().await?, initial);
-        let trained = model.encode(&wave, SAMPLE_RATE).await?.to_le_bytes().await?;
+        assert_ne!(to_le_bytes(b.tensor()).await?, initial);
+        let trained = to_le_bytes(&model.encode(&wave, SAMPLE_RATE).await?).await?;
         assert_ne!(trained, bare);
 
         let dir = peft::Directory(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
@@ -477,14 +478,14 @@ async fn fixed_clip_output_adapter_reload() -> Result<()> {
         let factors = clumsy_nn::LoraFactors::from_parameters(&config, &params).await?;
         clumsy_nn::peft::save(&dir.0, &config, &factors, None, None).await?;
         b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
-        assert_eq!(model.encode(&wave, SAMPLE_RATE).await?.to_le_bytes().await?, bare);
+        assert_eq!(to_le_bytes(&model.encode(&wave, SAMPLE_RATE).await?).await?, bare);
         let file = clumsy_nn::peft::AdapterFile::open(&dir.0).await?;
         let frozen = Encoder::load_with_adapter(&path, device.clone(), &file).await?;
         assert!(frozen.parameters().is_err());
         let reopened = frozen.encode(&wave, SAMPLE_RATE).await?;
         assert_eq!(reopened.dtype(), dtype);
         assert!(!reopened.requires_grad());
-        assert_eq!(reopened.to_le_bytes().await?, trained);
+        assert_eq!(to_le_bytes(&reopened).await?, trained);
     }
     Ok(())
 }
@@ -533,8 +534,8 @@ async fn fixed_clip_output_q8_0_reload() -> Result<()> {
     )
     .await?;
     assert_eq!(optimizer.step(&grads).await?, 1);
-    let trained = model.encode(&wave, SAMPLE_RATE).await?.to_le_bytes().await?;
-    assert_ne!(trained, before.to_le_bytes().await?);
+    let trained = to_le_bytes(&model.encode(&wave, SAMPLE_RATE).await?).await?;
+    assert_ne!(trained, to_le_bytes(&before).await?);
 
     let dir =
         peft::Directory(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("speaker-qat-{}", std::process::id())));
@@ -569,7 +570,7 @@ async fn fixed_clip_output_q8_0_reload() -> Result<()> {
     assert!(frozen.parameters().is_err());
     let reopened = frozen.encode(&wave, SAMPLE_RATE).await?;
     assert!(!reopened.requires_grad());
-    assert_eq!(reopened.to_le_bytes().await?, trained);
+    assert_eq!(to_le_bytes(&reopened).await?, trained);
     assert!(Encoder::load_for_training(&file, device, None).await.is_err());
     Ok(())
 }
@@ -599,7 +600,7 @@ async fn fixed_clip_packed_output_uses_stored_scale() -> Result<()> {
         let dense = if name.as_ref() == WEIGHT {
             let encoded = clumsy_tensor::quantized::quantize_with::<ScaledF8E4M3FN>(&value, Fp8Scale::AbsMax).await?;
             let decoded = clumsy_tensor::quantized::dequantize::<BF16>(&encoded).await?;
-            assert_ne!(decoded.to_le_bytes().await?, value.to_le_bytes().await?);
+            assert_ne!(to_le_bytes(&decoded).await?, to_le_bytes(&value).await?);
             packed.insert_quantized_parameter(&name, encoded)?;
             decoded
         } else {
@@ -616,12 +617,13 @@ async fn fixed_clip_packed_output_uses_stored_scale() -> Result<()> {
     let run = async |store: &VarStore, name: &str| -> Result<Vec<u8>> {
         let file = dir.0.join(name);
         store.save(&file).await?;
-        Encoder::load(file, device.clone())
-            .await?
-            .encode(&wave, SAMPLE_RATE)
-            .await?
-            .to_le_bytes()
-            .await
+        to_le_bytes(
+            &Encoder::load(file, device.clone())
+                .await?
+                .encode(&wave, SAMPLE_RATE)
+                .await?,
+        )
+        .await
     };
     assert_eq!(
         run(&packed, "packed.safetensors").await?,
@@ -696,7 +698,7 @@ async fn fixed_clip_backward(dtype: DType) -> Result<()> {
             .any(|&x| x != 0.)
     );
     let output = params.get("speaker_encoder.fc.weight")?.variable().tensor();
-    let before = output.to_le_bytes().await?;
+    let before = to_le_bytes(output).await?;
     let mut optimizer = AdamW::new(
         params.clone(),
         AdamWConfig {
@@ -708,7 +710,7 @@ async fn fixed_clip_backward(dtype: DType) -> Result<()> {
     .await?;
     let stepped = optimizer.step(&grads).await?;
     ensure!(
-        stepped == params.len() && before != output.to_le_bytes().await?,
+        stepped == params.len() && before != to_le_bytes(output).await?,
         "missing speaker AdamW update"
     );
     eprintln!("AdamW stepped {stepped} weights; speaker_encoder.fc.weight changed");

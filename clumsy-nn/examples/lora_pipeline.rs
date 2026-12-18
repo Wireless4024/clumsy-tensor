@@ -1,6 +1,7 @@
 //! Run with: cargo run -p clumsy-nn --release --example lora_pipeline
 use clumsy_nn::*;
 use clumsy_tensor::GradStore;
+use clumsy_tensor::bytes::to_le_bytes;
 
 // Existing dense models keep their field types, constructor and forward code.
 struct Network {
@@ -156,13 +157,14 @@ async fn main() -> Result<()> {
     )
     .await?;
     anyhow::ensure!(
-        model.forward_single(&input).await?.remove(0).to_le_bytes().await?
-            == pretrained
-                .forward_single(&input.detach().to_device(&Device::Cpu).await?)
-                .await?
-                .remove(0)
-                .to_le_bytes()
-                .await?,
+        to_le_bytes(&model.forward_single(&input).await?.remove(0)).await?
+            == to_le_bytes(
+                &pretrained
+                    .forward_single(&input.detach().to_device(&Device::Cpu).await?)
+                    .await?
+                    .remove(0)
+            )
+            .await?,
         "startup changed the dense output"
     );
     let initial_loss = loss(&model, &input, &target)
@@ -193,8 +195,8 @@ async fn main() -> Result<()> {
     anyhow::ensure!(final_loss < 1e-6, "training did not converge: {final_loss}");
     for info in pretrained.store().info() {
         anyhow::ensure!(
-            model.store().get(&info.name)?.to_le_bytes().await?
-                == pretrained.store().get(&info.name)?.to_le_bytes().await?,
+            to_le_bytes(&model.store().get(&info.name)?).await?
+                == to_le_bytes(&pretrained.store().get(&info.name)?).await?,
             "frozen parameter changed: {}",
             info.name
         );

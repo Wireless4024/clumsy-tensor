@@ -1,4 +1,5 @@
 //! Public native indexing, validation and cross-family integration.
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::autograd::{backward, BackwardMode};
 use super::*;
 use clumsy_tensor::operation::{
@@ -40,10 +41,10 @@ pub(super) async fn forward_terminal(device: &Device, dtype: DType) -> Result<()
             .await?
             .with_grad()?;
         let before = [
-            x.to_le_bytes().await?,
-            source.to_le_bytes().await?,
-            vector.to_le_bytes().await?,
-            matrix.to_le_bytes().await?,
+            to_le_bytes(&x).await?,
+            to_le_bytes(&source).await?,
+            to_le_bytes(&vector).await?,
+            to_le_bytes(&matrix).await?,
         ];
         let read_seed = strided(dtype, &[1., 2., 3., 4., 5., 6., 7., 8.], &[2, 4], device).await?;
         for (y, want, gradient) in [
@@ -104,10 +105,10 @@ pub(super) async fn forward_terminal(device: &Device, dtype: DType) -> Result<()
         }
         assert_eq!(
             [
-                x.to_le_bytes().await?,
-                source.to_le_bytes().await?,
-                vector.to_le_bytes().await?,
-                matrix.to_le_bytes().await?
+                to_le_bytes(&x).await?,
+                to_le_bytes(&source).await?,
+                to_le_bytes(&vector).await?,
+                to_le_bytes(&matrix).await?
             ],
             before
         );

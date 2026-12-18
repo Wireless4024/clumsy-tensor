@@ -1,4 +1,5 @@
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use serde_json::Value;
 
 fn builder(state: &VarStore) -> VarBuilder {
@@ -93,9 +94,9 @@ macro_rules! policy {
             assert_eq!(model.to_safetensors().await?, before);
             assert_eq!(state.to_safetensors().await?, state_before);
             let g = g.to_dtype(DType::BF16).await?;
-            let input = g.to_le_bytes().await?;
+            let input = to_le_bytes(&g).await?;
             assert_eq!(optimizer.step_with(async |_| Ok(Some(g.clone()))).await?, 1);
-            assert_eq!(g.to_le_bytes().await?, input);
+            assert_eq!(to_le_bytes(&g).await?, input);
             let saved_model = model.to_safetensors().await?;
             let saved_state = state.to_safetensors().await?;
             optimizer.step_with(async |_| Ok(Some(g.clone()))).await?;

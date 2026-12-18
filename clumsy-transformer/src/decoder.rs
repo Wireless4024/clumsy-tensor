@@ -434,7 +434,7 @@ impl Lane {
         self.enabled && self.restoring.strong_count() == 0
     }
     fn host_bytes(&self) -> u64 {
-        Tensor::retained_bytes(
+        clumsy_tensor::memory::retained_bytes(
             self.snapshot
                 .iter()
                 .chain(&self.checkpoint)
@@ -886,7 +886,7 @@ impl<'a, M: TokenModel> TokenDecoder<'a, M> {
         };
         let anchor = state.checkpoint.clone();
         let snapshot = state.snapshot.as_ref().unwrap().clone();
-        let bytes = Tensor::retained_bytes(
+        let bytes = clumsy_tensor::memory::retained_bytes(
             snapshot
                 .tensors()
                 .chain(prepared.iter().flat_map(PreparedPrompt::tensors))

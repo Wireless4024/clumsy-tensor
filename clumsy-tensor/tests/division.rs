@@ -2,6 +2,8 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+#[cfg(feature = "cuda")]
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     Device,
     Tensor,
@@ -193,11 +195,8 @@ async fn cuda_division_selects_the_leaf_by_policy_within_the_working_range() {
     let x = Tensor::from_slice_on(&a, &[len], &gpu).await.unwrap();
     let y = Tensor::from_slice_on(&b, &[len], &gpu).await.unwrap();
     assert_eq!(
-        x.div(&y).await.unwrap().to_le_bytes().await.unwrap(),
-        x.div_custom(&y, Policy::Full)
-            .await
-            .unwrap()
-            .to_le_bytes()
+        to_le_bytes(&x.div(&y).await.unwrap()).await.unwrap(),
+        to_le_bytes(&x.div_custom(&y, Policy::Full).await.unwrap())
             .await
             .unwrap()
     );

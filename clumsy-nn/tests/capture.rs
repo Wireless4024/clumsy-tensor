@@ -11,6 +11,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use std::cell::Cell;
@@ -347,7 +348,7 @@ async fn caught_unsupported_access_and_effects_still_invalidate_export() -> Resu
                     let _ = x.get::<f32>(&[]);
                 }
                 2 => {
-                    let _ = x.to_le_bytes().await;
+                    let _ = to_le_bytes(&x).await;
                 }
                 3 => {
                     let _ = value.fill(9f32).await;

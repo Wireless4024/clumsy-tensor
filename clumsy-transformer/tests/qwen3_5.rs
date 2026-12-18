@@ -28,6 +28,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
@@ -637,7 +638,7 @@ async fn cached_block_rejection_replays_only_the_accepted_prefix() -> Result<()>
             "state.1.values",
         ] {
             ensure!(
-                actual[name].to_le_bytes().await? == gold[name].to_le_bytes().await?,
+                to_le_bytes(&actual[name]).await? == to_le_bytes(&gold[name]).await?,
                 "{name} differs at {position}"
             );
         }
@@ -800,12 +801,12 @@ async fn speculative_block_keeps_a_prefix_without_another_forward() -> Result<()
         let single = decode(&mut clean, pos + row as u32, &[id]).await?;
         clean.storage_mut().commit();
         ensure!(
-            block.logits.narrow(0, row, 1)?.to_le_bytes().await? == single["logits"].to_le_bytes().await?,
+            to_le_bytes(&block.logits.narrow(0, row, 1)?).await? == to_le_bytes(&single["logits"]).await?,
             "speculative row {row} differs from its decode step"
         );
         ensure!(
-            block.hidden[1].narrow(0, row, 1)?.to_le_bytes().await?
-                == single["model.norm.output"].to_le_bytes().await?,
+            to_le_bytes(&block.hidden[1].narrow(0, row, 1)?).await?
+                == to_le_bytes(&single["model.norm.output"]).await?,
             "final hidden state of speculative row {row} differs from its decode step"
         );
     }
@@ -819,7 +820,7 @@ async fn speculative_block_keeps_a_prefix_without_another_forward() -> Result<()
         "state.1.values",
     ] {
         ensure!(
-            actual[name].to_le_bytes().await? == gold[name].to_le_bytes().await?,
+            to_le_bytes(&actual[name]).await? == to_le_bytes(&gold[name]).await?,
             "{name} differs after keeping {kept} rows"
         );
     }
@@ -970,7 +971,7 @@ async fn external_qwen35_mtp_drafts_from_its_own_history() -> Result<()> {
         .await?;
         let mut bytes = Vec::new();
         for tensor in &tensors {
-            bytes.push(tensor.to_le_bytes().await?);
+            bytes.push(to_le_bytes(tensor).await?);
         }
         ensure!(
             bytes.len() == 2 * DRAFTS,

@@ -19,6 +19,7 @@ use clumsy_nn::{
     VarStore,
     no_grad,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::{
     AutoTransformerModel as Model,
     Logits,
@@ -194,10 +195,7 @@ async fn main() -> Result<()> {
         Output::Native(mode) => mode,
         Output::Gguf => QatExport::TrainableOnly,
     };
-    let expected = no_grad(model.forward(&held[0], Logits::All))
-        .await?
-        .to_le_bytes()
-        .await?;
+    let expected = to_le_bytes(&no_grad(model.forward(&held[0], Logits::All)).await?).await?;
     let path = dir.join("trained.safetensors");
     model.save_weight_qat(&path, mode).await?;
     drop(model);
@@ -217,7 +215,7 @@ async fn main() -> Result<()> {
         }
     };
     ensure!(
-        trained.forward(&held[0], Logits::All).await?.to_le_bytes().await? == expected,
+        to_le_bytes(&trained.forward(&held[0], Logits::All).await?).await? == expected,
         "reloaded logits differ from the QAT forward"
     );
     if matches!(output, Output::Gguf) {

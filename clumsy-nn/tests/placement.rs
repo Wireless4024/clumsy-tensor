@@ -3,6 +3,8 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+#[cfg(all(feature = "cuda", feature = "hip"))]
+use clumsy_tensor::bytes::to_le_bytes;
 #[path = "common/rounded_weight.rs"]
 mod rounded_weight;
 use clumsy_nn::*;
@@ -576,8 +578,8 @@ async fn mixed_owner_registered_model_matches_cpu_and_first_owner_defaults() -> 
     )
     .await?;
     assert_eq!(
-        output[0].to_le_bytes().await?,
-        reference.forward_single(&input()?).await?[0].to_le_bytes().await?
+        to_le_bytes(&output[0]).await?,
+        to_le_bytes(&reference.forward_single(&input()?).await?[0]).await?
     );
     let stats = placement.stats()?;
     assert_eq!(stats.source.payload_bytes, 72);

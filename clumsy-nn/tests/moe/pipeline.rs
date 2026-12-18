@@ -1,5 +1,6 @@
 //! Read-ahead uses the same router order, source bytes and exact cache limits.
 use super::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -87,7 +88,7 @@ async fn parity(device: Device, label: &str) -> Result<()> {
         );
         let erased = modules.into_iter().map(DynModule::new).collect::<Vec<_>>();
         let (small, _) = (routes.execute_pipelined(&input, 2, 3, &loader, &erased)).await?;
-        assert_eq!(small.output.to_le_bytes().await?, out.output.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&small.output).await?, to_le_bytes(&out.output).await?);
         assert!(small.stats.peak_buffered_rows <= 3);
         assert!(p.stats()?.cache.peak_allocated_bytes[0] <= budget);
         p.trim_evictable().await?;

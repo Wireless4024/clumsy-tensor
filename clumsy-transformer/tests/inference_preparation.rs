@@ -4,6 +4,7 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::tuning::{
     ModelProfile,
     ModelProfileReport,
@@ -408,17 +409,18 @@ async fn actual_model(device: Device, native: bool) -> Result<()> {
     // Two-token supplied appends use the same eager route before and after
     // preparation. Snapshot the logits before restoring the original request.
     let expected_logits = tuning::without_tuning(|| async {
-        model
-            .append(
-                &[LaneInput {
-                    lane: 1,
-                    tokens: &continuation,
-                }],
-                Logits::Last,
-            )
-            .await?
-            .to_le_bytes()
-            .await
+        to_le_bytes(
+            &model
+                .append(
+                    &[LaneInput {
+                        lane: 1,
+                        tokens: &continuation,
+                    }],
+                    Logits::Last,
+                )
+                .await?,
+        )
+        .await
     })
     .await?;
     model.reset(1)?;
@@ -528,17 +530,18 @@ async fn actual_model(device: Device, native: bool) -> Result<()> {
     assert_eq!(model.info(1)?.seq_len, 2);
     assert_eq!(model.cache_usage()?, before);
     let actual_logits = tuning::without_tuning(|| async {
-        model
-            .append(
-                &[LaneInput {
-                    lane: 1,
-                    tokens: &continuation,
-                }],
-                Logits::Last,
-            )
-            .await?
-            .to_le_bytes()
-            .await
+        to_le_bytes(
+            &model
+                .append(
+                    &[LaneInput {
+                        lane: 1,
+                        tokens: &continuation,
+                    }],
+                    Logits::Last,
+                )
+                .await?,
+        )
+        .await
     })
     .await?;
     assert_eq!(

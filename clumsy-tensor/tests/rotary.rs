@@ -6,6 +6,7 @@ use clumsy_kernels::nn::rotary::{
     Rotary64Args,
     clumsy_rotary64_head256_bf16,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::shape;
 use clumsy_tensor::{
     Device,
@@ -52,11 +53,11 @@ async fn check(device: Device) -> Result<()> {
         let x = Tensor::from_slice_on(&values, &[1, heads + 1, 256], &device)
             .await?
             .narrow(1, 1, heads)?;
-        let expected = eager(&x, &c, &s).await?.to_le_bytes().await?;
+        let expected = to_le_bytes(&eager(&x, &c, &s).await?).await?;
         for cached in [false, true] {
             let y = rotary_split_half(&x, &c, &s, cached).await?;
             assert!(y.layout().is_contiguous() && y.layout().dims().eq([1, heads, 256]));
-            assert_eq!(y.to_le_bytes().await?, expected);
+            assert_eq!(to_le_bytes(&y).await?, expected);
         }
         if matches!(device, Device::Cpu) {
             let mut y = vec![BF16::ZERO; heads * 256];
@@ -79,8 +80,8 @@ async fn check(device: Device) -> Result<()> {
         assert!(rotary_split_half(&x, &c, &s.narrow(2, 0, 31)?, true).await.is_err());
         let strided = x.reshape(&[1, 256, heads])?.permute(&[0, 2, 1])?;
         assert_eq!(
-            rotary_split_half(&strided, &c, &s, true).await?.to_le_bytes().await?,
-            eager(&strided, &c, &s).await?.to_le_bytes().await?
+            to_le_bytes(&rotary_split_half(&strided, &c, &s, true).await?).await?,
+            to_le_bytes(&eager(&strided, &c, &s).await?).await?
         );
         let captured = clumsy_tensor::capture::with_capture(async {
             clumsy_tensor::capture::input("x", &x)?;

@@ -1,4 +1,4 @@
-//! Composable preflight for additional persistent allocations. Requirements are
+//! Retained storage accounting and preflight for additional allocations. Requirements are
 //! kept by execution owner, then checked together by shared memory domain.
 //! A check is a snapshot, not a reservation: retain allocation error handling,
 //! serialize competing admissions, and include any separately known workspace
@@ -8,6 +8,7 @@ use crate::{
     DeviceMemory,
     DeviceSelector,
     Result,
+    Tensor,
 };
 use anyhow::Context;
 pub use clumsy_gpu_driver::{
@@ -16,6 +17,23 @@ pub use clumsy_gpu_driver::{
 };
 #[cfg(feature = "dynamic")]
 pub use clumsy_kernels::backend::AllocationPressure;
+
+/// Count distinct root allocations retained by these tensors, including
+/// backing outside a view or nested storage region. Clones count once;
+/// independent copies count twice. This is not a sum of logical view sizes.
+pub fn retained_bytes<'a>(values: impl IntoIterator<Item = &'a Tensor>) -> Result<u64> {
+    let mut owners = std::collections::HashSet::new();
+    let mut bytes = 0u64;
+    for value in values {
+        let storage = value.storage();
+        if owners.insert(storage.allocation_identity()) {
+            bytes = bytes
+                .checked_add(storage.retained_bytes() as u64)
+                .context("retained tensor byte extent overflow")?;
+        }
+    }
+    Ok(bytes)
+}
 
 /// An accounting key, never an execution handle or a way to open a device.
 /// Different backends are separate even if they address the same hardware.

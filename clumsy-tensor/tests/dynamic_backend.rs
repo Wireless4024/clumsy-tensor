@@ -2,6 +2,8 @@
 //! No concrete device, buffer, module or dispatch implementation is visible here.
 #![cfg(feature = "dynamic")]
 
+use clumsy_tensor::bytes::to_le_bytes;
+use clumsy_tensor::operation::creation::from_slice_aligned;
 use clumsy_tensor::operation::{
     creation,
     shape,
@@ -221,7 +223,7 @@ async fn transfers_preserve_views_byte_regions_encoded_storage_and_empty_values(
     assert_eq!(back.layout(), view.layout());
     assert_eq!(back.start_offset(), 1);
     assert_eq!(back.storage().num_bytes(), host.storage().num_bytes());
-    assert_eq!(back.to_le_bytes().await?, view.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&back).await?, to_le_bytes(&view).await?);
 
     let bytes = Tensor::from_slice_on(&[9u8, 1, 2, 3, 4, 8], &[6], &owner).await?;
     // SAFETY: any U8 byte is valid; the checked interior range is initialized.
@@ -256,20 +258,20 @@ async fn transfers_request_alignment_for_reinterpreted_byte_storage() -> Result<
     let owner = device()?;
     let second = device()?;
     let bytes: Vec<u8> = [1f32, 2., 3., 4.].into_iter().flat_map(f32::to_ne_bytes).collect();
-    let host = Tensor::from_slice_aligned(&bytes, &[bytes.len()], 64)?;
+    let host = from_slice_aligned(&bytes, &[bytes.len()], 64)?;
     for (dtype, alignment, len) in [(DType::F32, 4, 3), (DType::U64, 8, 1)] {
         let view = host.reinterpret(dtype)?.view(DynLayout::contiguous(&[len])?, 1)?;
-        let expected = view.to_le_bytes().await?;
+        let expected = to_le_bytes(&view).await?;
         let moved = view.to_device(&owner).await?;
         assert_eq!(moved.storage().format(), StorageFormat::Dense(DType::U8));
         assert_eq!(moved.storage().alignment(), alignment);
         assert_eq!(moved.layout(), view.layout());
         assert_eq!(moved.start_offset(), view.start_offset());
-        assert_eq!(moved.to_le_bytes().await?, expected);
+        assert_eq!(to_le_bytes(&moved).await?, expected);
         let copied = moved.to_device(&second).await?;
         assert_eq!(copied.storage().format(), StorageFormat::Dense(DType::U8));
         assert_eq!(copied.storage().alignment(), alignment);
-        assert_eq!(copied.to_le_bytes().await?, expected);
+        assert_eq!(to_le_bytes(&copied).await?, expected);
     }
     Ok(())
 }
@@ -314,8 +316,8 @@ async fn encoded_matmul_admission_does_not_require_native_kernel_exports() -> Re
             assert!(product.device().same_device(&owner.as_ref()));
             assert_eq!(product.dtype(), activation.dtype());
             assert_eq!(
-                product.to_device(&Device::Cpu).await?.to_le_bytes().await?,
-                wanted.to_le_bytes().await?
+                to_le_bytes(&product.to_device(&Device::Cpu).await?).await?,
+                to_le_bytes(&wanted).await?
             );
         }
     }
@@ -372,7 +374,7 @@ async fn native_dynamic_transfer_interop_preserves_views_and_results() -> Result
     let dynamic = device()?;
     let host = Tensor::from_slice(&[99f32, 1., 4., 2., 5., 3., 6., 88.], &[8])?;
     let view = host.view(DynLayout::strided(&[2, 3], &[1, 2])?, 1)?;
-    let expected = view.to_le_bytes().await?;
+    let expected = to_le_bytes(&view).await?;
     let uploaded = view.to_device(&native).await?;
     let moved = uploaded.to_device(&dynamic).await?;
     assert!(moved.device().same_device(&dynamic.as_ref()));
@@ -384,10 +386,10 @@ async fn native_dynamic_transfer_interop_preserves_views_and_results() -> Result
     let readback = returned.to_device(&Device::Cpu).await?;
     assert_eq!(readback.layout(), view.layout());
     assert_eq!(readback.start_offset(), view.start_offset());
-    assert_eq!(readback.to_le_bytes().await?, expected);
+    assert_eq!(to_le_bytes(&readback).await?, expected);
 
     let bytes: Vec<u8> = [99f32, 1., 2., 3.].into_iter().flat_map(f32::to_ne_bytes).collect();
-    let byte_view = Tensor::from_slice_aligned(&bytes, &[bytes.len()], 64)?
+    let byte_view = from_slice_aligned(&bytes, &[bytes.len()], 64)?
         .reinterpret(DType::F32)?
         .view(DynLayout::contiguous(&[3])?, 1)?;
     let native_view = byte_view.to_device(&native).await?;
@@ -718,8 +720,8 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
             assert!(computed.device().same_device(&owner.as_ref()), "{}", $name);
             assert_eq!(computed.shape(), expected.shape(), "{}", $name);
             assert_eq!(
-                computed.to_le_bytes().await?,
-                expected.to_le_bytes().await?,
+                to_le_bytes(&computed).await?,
+                to_le_bytes(&expected).await?,
                 "{}",
                 $name
             );
@@ -803,8 +805,8 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
         let computed = rms_norm(&moved_narrow, &moved_narrow_weight, 1e-5).await?;
         assert!(computed.device().same_device(&owner.as_ref()));
         assert_eq!(
-            computed.to_le_bytes().await?,
-            rms_norm(&narrow, &narrow_weight, 1e-5).await?.to_le_bytes().await?
+            to_le_bytes(&computed).await?,
+            to_le_bytes(&rms_norm(&narrow, &narrow_weight, 1e-5).await?).await?
         );
         let tracked = moved_narrow.clone().with_grad()?;
         let refusal = rms_norm(&tracked, &moved_narrow_weight, 1e-5).await.unwrap_err();
@@ -886,7 +888,7 @@ async fn declined_dense_attention_is_computed_by_the_cpu_when_transfers_are_perm
         assert!(computed.device().same_device(&owner.as_ref()), "{name}");
         assert_eq!(computed.dtype(), DType::BF16, "{name}");
         assert_eq!(computed.shape(), expected.shape(), "{name}");
-        assert_eq!(computed.to_le_bytes().await?, expected.to_le_bytes().await?, "{name}");
+        assert_eq!(to_le_bytes(&computed).await?, to_le_bytes(&expected).await?, "{name}");
     }
     // A tracked query keeps the refusal: its backward would run on the device.
     let tracked = moved[0].clone().with_grad_dtype(DType::BF16)?;

@@ -34,6 +34,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::{
     decoder::KvFormat,
     smollm::smollm3::{
@@ -308,7 +309,7 @@ async fn main() -> Result<()> {
     .await?;
     let train_before = evaluate(&model, &options.train, &options).await?;
     let validation_before = evaluate(&model, &options.validation, &options).await?;
-    let initial_embedding = store.get("model.embed_tokens.weight")?.to_le_bytes().await?;
+    let initial_embedding = to_le_bytes(&store.get("model.embed_tokens.weight")?).await?;
     let trace = Arc::new(Mutex::new(PreparationTrace {
         trainer: std::thread::current().id(),
         intervals: Vec::new(),
@@ -372,7 +373,7 @@ async fn main() -> Result<()> {
         completed == options.steps,
         "training data supplied only {completed} windows within {ROW_LIMIT} records"
     );
-    let final_embedding = store.get("model.embed_tokens.weight")?.to_le_bytes().await?;
+    let final_embedding = to_le_bytes(&store.get("model.embed_tokens.weight")?).await?;
     ensure!(
         initial_embedding != final_embedding,
         "the embedding parameter did not change"

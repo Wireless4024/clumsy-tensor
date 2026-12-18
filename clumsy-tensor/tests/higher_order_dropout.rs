@@ -9,6 +9,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::loss::{
     Reduction,
@@ -217,14 +218,14 @@ async fn replay_contract(device: &Device, dtype: DType) -> Result<()> {
             assert!(y.shares_storage(&x));
         }
         if p == 1. {
-            assert_eq!(y.to_le_bytes().await?, vec![0; 17 * dtype.size_in_bytes()]);
+            assert_eq!(to_le_bytes(&y).await?, vec![0; 17 * dtype.size_in_bytes()]);
         }
     }
     // Even an interior p whose integer threshold is all-drop reserves a stream.
     let rng = Rng::new(73);
     let (all, replay) = rng.dropout(&x, 1. - 2f64.powi(-40)).await?;
     assert_eq!(rng.position(), 1);
-    assert_eq!(all.to_le_bytes().await?, vec![0; 17 * dtype.size_in_bytes()]);
+    assert_eq!(to_le_bytes(&all).await?, vec![0; 17 * dtype.size_in_bytes()]);
     backward(&all, Some(&seed), BackwardMode::Recorded).await?;
     replay.apply(&seed).await?;
     assert_eq!(rng.position(), 1);

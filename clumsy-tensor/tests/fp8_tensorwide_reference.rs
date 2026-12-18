@@ -8,6 +8,10 @@ use anyhow::{
     bail,
     ensure,
 };
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use clumsy_tensor::{
     BF16,
     DType,
@@ -295,7 +299,7 @@ async fn check_layout(
     let output_key = format!("{id}.{}", if batch { "output_batch" } else { "output" });
     let (expected, expected_dtype) = dense_saved(tensors, &output_key, output_shape)?;
     ensure!(expected_dtype == output.dtype(), "{label}: reference output dtype");
-    let output_pass = compare_output(&output.to_le_bytes().await?, &expected, output.dtype(), label)?;
+    let output_pass = compare_output(&to_le_bytes(&output).await?, &expected, output.dtype(), label)?;
     Ok(quantization_pass && output_pass)
 }
 
@@ -321,10 +325,10 @@ async fn check_case(tensors: &SafeTensors<'_>, case: &Value, device: &Device) ->
         case["source_dtype"] == format!("{dtype:?}"),
         "{id}: source dtype metadata"
     );
-    let activation = Tensor::from_le_bytes(&a_bytes, dtype, &a_shape, device).await?;
+    let activation = from_le_bytes(&a_bytes, dtype, &a_shape, device).await?;
     let (batch_bytes, batch_dtype) = dense_saved(tensors, &format!("{id}.a_batch"), &batch_shape)?;
     ensure!(batch_dtype == dtype, "{id}: batch dtype");
-    let batch = Tensor::from_le_bytes(&batch_bytes, dtype, &batch_shape, device).await?;
+    let batch = from_le_bytes(&batch_bytes, dtype, &batch_shape, device).await?;
     let weight_codes = tensors.tensor(&format!("{id}.w_codes"))?;
     ensure!(
         weight_codes.dtype() == Dtype::U8 && weight_codes.shape() == w_shape,
@@ -371,7 +375,7 @@ async fn check_case(tensors: &SafeTensors<'_>, case: &Value, device: &Device) ->
         "{id}: view fixture is unexpectedly contiguous"
     );
     ensure!(
-        strided.to_le_bytes().await? == a_bytes,
+        to_le_bytes(&strided).await? == a_bytes,
         "{id}: strided fixture changed logical values"
     );
     passed &= check_layout(
@@ -385,10 +389,10 @@ async fn check_case(tensors: &SafeTensors<'_>, case: &Value, device: &Device) ->
     )
     .await?;
     ensure!(
-        activation.to_le_bytes().await? == a_bytes,
+        to_le_bytes(&activation).await? == a_bytes,
         "{id}: activation input changed"
     );
-    ensure!(batch.to_le_bytes().await? == batch_bytes, "{id}: batch input changed");
+    ensure!(to_le_bytes(&batch).await? == batch_bytes, "{id}: batch input changed");
     ensure!(
         clumsy_tensor::quantized::encoded_bytes(&weight).await? == packed_weight,
         "{id}: imported weight changed"

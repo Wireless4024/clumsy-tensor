@@ -1,6 +1,7 @@
 #![cfg(feature = "cuda")]
 use clumsy_nn::builtin;
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 
 fn specification() -> Result<ModelSpec> {
     let nodes = vec![
@@ -61,7 +62,7 @@ async fn native_graph_checkpoint_and_restore_use_the_requested_execution_owner()
         let input = Tensor::from_slice_on(&data, &[n], &device).await?;
         let result = loaded.forward(&[input]).await?.remove(0);
         let expected = cpu.forward(&[Tensor::from_slice(&data, &[n])?]).await?.remove(0);
-        assert_eq!(result.to_le_bytes().await?, expected.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&result).await?, to_le_bytes(&expected).await?);
         comparisons += n;
     }
     store.get_mutable("gain")?.fill(4f32).await?;
@@ -120,7 +121,7 @@ async fn direct_fill_and_byte_io_preserve_narrow_and_wide_bits_on_cuda() -> Resu
             })
             .collect();
         let value = TensorMut::from_le_bytes(&bytes, dtype, &[17], &device).await?;
-        assert_eq!(value.to_le_bytes().await?, bytes);
+        assert_eq!(to_le_bytes(&value).await?, bytes);
     }
     let value = TensorMut::full(-0f64, &[17], &device).await?;
     assert!(

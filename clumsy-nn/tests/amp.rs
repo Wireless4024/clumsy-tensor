@@ -1,4 +1,5 @@
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     Gemm,
     GradStore,
@@ -42,7 +43,7 @@ async fn bf16_autocast_projections_accumulate_on_original_parameters() -> Result
                     x.matmul(&wt, None).await?
                 };
                 assert_eq!(y.dtype(), DType::BF16);
-                assert_eq!(y.to_le_bytes().await?, raw.to_le_bytes().await?);
+                assert_eq!(to_le_bytes(&y).await?, to_le_bytes(&raw).await?);
                 let wide = y.to_dtype(DType::F32).await?;
                 Ok::<_, Error>((wide.clone(), wide.sum(.., false).await?))
             })

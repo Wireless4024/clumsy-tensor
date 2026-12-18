@@ -1,5 +1,6 @@
 //! Checkpoint bytes describe values; caller configuration selects construction and execution.
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use safetensors::{
     SafeTensors,
     tensor::TensorView,
@@ -309,7 +310,7 @@ async fn plain_tensor_loading_preserves_dtype_until_explicit_conversion() -> Res
     assert!(variables.get(&[2, 2], "unsupported.weight").await.is_err());
     assert!(variables.get_with_hints(&[2], "missing", Init::Zeros).await.is_err());
     let loaded = variables.get_existing("shared.weight").await?;
-    assert_eq!(loaded.to_le_bytes().await?, weight.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&loaded).await?, to_le_bytes(&weight).await?);
     let bindings = std::collections::BTreeMap::from([("weight".into(), "shared.weight".into())]);
     let linear = linear(2, 2, variables.pp("proj").with_bindings(&bindings)?).await?;
     assert!(linear.weight().as_tensor()?.shares_storage(&loaded));

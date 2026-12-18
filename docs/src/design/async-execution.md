@@ -61,7 +61,7 @@ Tensor handle and does not wait for prior work.
 | Ordinary same-owner CUDA/HIP arithmetic | Work has been validated and submitted; there is no unconditional completion wait after every kernel. |
 | GPU-to-CPU `to_device` | Readback is complete and the resulting CPU values can be read. |
 | CUDA/HIP `Tensor::from_slice_on` | Borrowed values have been copied through owned staging and the upload is complete, following the owner's completion policy. |
-| Owned upload through `Tensor::from_host_buffer` | DMA has finished using the host lease; the slot can be reused. |
+| Owned upload through `HostBuffer::upload` | DMA has finished using the host lease; the slot can be reused. |
 | CPU binary arithmetic [forked across Rayon](#forked-cpu-arithmetic) | Every output value has been written; the executor could run other tasks meanwhile. |
 | `device.cooperate().await` | A CPU scheduling checkpoint has completed; GPU owners complete immediately without waiting for submitted work. |
 | `device.synchronize().await` | Work up to the recorded stream point has completed. |
@@ -88,7 +88,7 @@ distinct owners stage through host memory and retain that upload limitation.
 GPU readback and the shared CUDA/HIP transit path follow each owner's completion
 policy, cooperating with the executor in the default mode.
 For reusable, owned upload buffers, use `HostBuffers` and
-`Tensor::from_host_buffer`. The
+`HostBuffer::upload`. The
 [storage routes](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/storage.rs)
 and [driver upload implementation](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-gpu-driver/src/resource.rs)
 make this distinction explicit.

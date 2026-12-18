@@ -3,6 +3,7 @@ use clumsy_compute::ops::{
     GeluVariant,
 };
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 
 struct Layer(Option<Gelu>);
 #[module]
@@ -32,8 +33,8 @@ async fn gelu_conveniences_capture_one_operation_and_replay_its_configuration() 
         )
         .await?;
         assert_eq!(
-            restored.forward_single(&input).await?[0].to_le_bytes().await?,
-            captured.output.to_le_bytes().await?
+            to_le_bytes(&restored.forward_single(&input).await?[0]).await?,
+            to_le_bytes(&captured.output).await?
         );
         assert!(json.contains(match variant {
             GeluVariant::Full => "full",

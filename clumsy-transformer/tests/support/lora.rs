@@ -18,6 +18,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 
 pub fn config(scope: &str) -> LoraConfig {
@@ -48,12 +49,12 @@ pub async fn qualify(
         VarBuilder::from_store(VarStore::new(), DType::F32, baseline.device().to_owned()),
     )
     .await?;
-    let baseline = baseline.to_le_bytes().await?;
+    let baseline = to_le_bytes(baseline).await?;
     for step in 0..2 {
         let output = forward().await?;
         if step == 0 {
             ensure!(
-                output.to_le_bytes().await? == baseline,
+                to_le_bytes(&output).await? == baseline,
                 "{scope}: zero-B forward differs"
             );
         }
@@ -79,10 +80,10 @@ pub async fn qualify(
         }
         ensure!(optimizer.step(&grads).await? == 2, "{scope}: incomplete update");
     }
-    ensure!(forward().await?.to_le_bytes().await? != baseline, "{scope}: no effect");
+    ensure!(to_le_bytes(&forward().await?).await? != baseline, "{scope}: no effect");
     b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
     ensure!(
-        forward().await?.to_le_bytes().await? == baseline,
+        to_le_bytes(&forward().await?).await? == baseline,
         "{scope}: reset differs"
     );
     Ok(())

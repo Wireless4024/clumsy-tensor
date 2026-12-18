@@ -1,5 +1,6 @@
 use clumsy_nn::*;
 use clumsy_tensor::GradStore;
+use clumsy_tensor::bytes::to_le_bytes;
 
 fn config() -> LinearConfig {
     LinearConfig {
@@ -52,8 +53,8 @@ async fn same(a: &VarStore, b: &VarStore) -> Result<()> {
     assert_eq!(*a.metadata(), *b.metadata());
     for info in a.info() {
         assert_eq!(
-            a.get(&info.name)?.to_le_bytes().await?,
-            b.get(&info.name)?.to_le_bytes().await?
+            to_le_bytes(&a.get(&info.name)?).await?,
+            to_le_bytes(&b.get(&info.name)?).await?
         );
     }
     Ok(())

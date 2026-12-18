@@ -1,3 +1,4 @@
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
@@ -163,7 +164,7 @@ async fn contract(device: &Device) -> Result<()> {
         let (dims, want) = oracle(&x, &w, config)?;
         let a = x.to_device(device).await?;
         let b = w.to_device(device).await?;
-        let before = [a.to_le_bytes().await?, b.to_le_bytes().await?];
+        let before = [to_le_bytes(&a).await?, to_le_bytes(&b).await?];
         if case == 0 {
             clumsy_conv2d_phase(1);
         }
@@ -177,7 +178,7 @@ async fn contract(device: &Device) -> Result<()> {
         assert!(!output.shares_storage(&a) && !output.shares_storage(&b));
         assert!(output.device().same_device(&device.as_ref()));
         assert_eq!(host(&output).await?, want, "Conv2D case {case}");
-        assert_eq!([a.to_le_bytes().await?, b.to_le_bytes().await?], before);
+        assert_eq!([to_le_bytes(&a).await?, to_le_bytes(&b).await?], before);
     }
     // Independent spatial settings reduce to the accepted Conv1D path along
     // either singleton axis, including grouped and asymmetric padded inputs.
@@ -199,36 +200,38 @@ async fn contract(device: &Device) -> Result<()> {
         dilation: 3,
         padding: Conv1dPadding::Explicit([2, 3]),
     };
-    let expected = spatial::conv1d(&x, &w, c).await?.to_le_bytes().await?;
+    let expected = to_le_bytes(&spatial::conv1d(&x, &w, c).await?).await?;
     assert_eq!(
-        spatial::conv2d(
-            &x.reshape(&[2, 2, 1, 9])?,
-            &w.reshape(&[4, 1, 1, 3])?,
-            Conv2dConfig {
-                groups: 2,
-                stride: [1, 2],
-                dilation: [1, 3],
-                padding: [[0, 0], [2, 3]]
-            }
+        to_le_bytes(
+            &spatial::conv2d(
+                &x.reshape(&[2, 2, 1, 9])?,
+                &w.reshape(&[4, 1, 1, 3])?,
+                Conv2dConfig {
+                    groups: 2,
+                    stride: [1, 2],
+                    dilation: [1, 3],
+                    padding: [[0, 0], [2, 3]]
+                }
+            )
+            .await?
         )
-        .await?
-        .to_le_bytes()
         .await?,
         expected
     );
     assert_eq!(
-        spatial::conv2d(
-            &x.reshape(&[2, 2, 9, 1])?,
-            &w.reshape(&[4, 1, 3, 1])?,
-            Conv2dConfig {
-                groups: 2,
-                stride: [2, 1],
-                dilation: [3, 1],
-                padding: [[2, 3], [0, 0]]
-            }
+        to_le_bytes(
+            &spatial::conv2d(
+                &x.reshape(&[2, 2, 9, 1])?,
+                &w.reshape(&[4, 1, 3, 1])?,
+                Conv2dConfig {
+                    groups: 2,
+                    stride: [2, 1],
+                    dilation: [3, 1],
+                    padding: [[2, 3], [0, 0]]
+                }
+            )
+            .await?
         )
-        .await?
-        .to_le_bytes()
         .await?,
         expected
     );
@@ -264,16 +267,17 @@ async fn contract(device: &Device) -> Result<()> {
             .view(DynLayout::strided(&shape, &[usize::MAX; 4])?, 0)?;
         let w = Tensor::from_slice_on(&[f32::NAN; 4], &[1, 1, 2, 2], device).await?;
         assert_eq!(
-            spatial::conv2d(
-                &x,
-                &w,
-                Conv2dConfig {
-                    padding,
-                    ..Default::default()
-                }
+            to_le_bytes(
+                &spatial::conv2d(
+                    &x,
+                    &w,
+                    Conv2dConfig {
+                        padding,
+                        ..Default::default()
+                    }
+                )
+                .await?
             )
-            .await?
-            .to_le_bytes()
             .await?,
             [0u8; 16]
         );
@@ -318,15 +322,16 @@ async fn arithmetic(device: &Device) -> Result<()> {
     integers!(u8, u16, u32, i64);
     let x = Tensor::from_slice_on(&[9_007_199_254_740_993i64], &[1; 4], device).await?;
     assert_eq!(
-        spatial::conv2d(
-            &x,
-            &Tensor::from_slice_on(&[1i64], &[1; 4], device).await?,
-            Conv2dConfig::default()
+        to_le_bytes(
+            &spatial::conv2d(
+                &x,
+                &Tensor::from_slice_on(&[1i64], &[1; 4], device).await?,
+                Conv2dConfig::default()
+            )
+            .await?
         )
-        .await?
-        .to_le_bytes()
         .await?,
-        x.to_le_bytes().await?
+        to_le_bytes(&x).await?
     );
     let x = Tensor::from_slice_on(&[2f32], &[1; 4], device).await?;
     let w = Tensor::from_slice_on(

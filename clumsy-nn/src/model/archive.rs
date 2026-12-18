@@ -14,6 +14,7 @@ use anyhow::{
     ensure,
 };
 use clumsy_runtime::fs::File;
+use clumsy_tensor::bytes::from_le_bytes;
 use safetensors::tensor::{
     Metadata,
     TensorInfo,
@@ -781,7 +782,7 @@ impl<'a> SourceArchive<'a> {
     pub async fn load_tensor(&mut self, name: &str, device: &crate::Device) -> Result<crate::Tensor> {
         let info = self.tensor(name)?.clone();
         let dtype = info.tensor_dtype()?;
-        crate::Tensor::from_le_bytes(self.bytes(name).await?, dtype, &info.shape, device).await
+        from_le_bytes(self.bytes(name).await?, dtype, &info.shape, device).await
     }
     pub fn range(&self, name: &str) -> Result<SourceRange> {
         self.byte_range(name, 0..self.tensor(name)?.length)

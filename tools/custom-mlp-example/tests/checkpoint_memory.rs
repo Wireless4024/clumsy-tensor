@@ -4,6 +4,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     Device,
     Result,
@@ -74,8 +75,8 @@ async fn retained_and_peak_checkpoint_payloads() -> Result<()> {
     phase(3, 17 * 13 * 4);
     for input in &inputs {
         assert_eq!(
-            actual.get(input)?.unwrap().to_le_bytes().await?,
-            expected.get(input)?.unwrap().to_le_bytes().await?
+            to_le_bytes(actual.get(input)?.unwrap()).await?,
+            to_le_bytes(expected.get(input)?.unwrap()).await?
         );
     }
     drop(output);

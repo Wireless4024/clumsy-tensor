@@ -6,6 +6,7 @@ use clumsy_nn::{
     DType,
     Tensor,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use safetensors::tensor::TensorView;
 use std::path::{
     Path,
@@ -64,7 +65,7 @@ pub async fn weights(tensors: &[(String, Tensor)]) -> Result<Vec<u8>> {
             DType::BF16 => safetensors::Dtype::BF16,
             other => anyhow::bail!("no adapter fixture dtype for {other:?}"),
         };
-        data.push((name, dtype, tensor.shape(), tensor.to_le_bytes().await?));
+        data.push((name, dtype, tensor.shape(), to_le_bytes(tensor).await?));
     }
     let views = data
         .iter()

@@ -4,6 +4,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -182,7 +183,7 @@ async fn mixed_add_matches_cast_chain_cotangents_after_broadcast() -> Result<()>
             let got = actual.get(parent)?.unwrap();
             let want = expected.get(parent)?.unwrap();
             assert_eq!(got.dtype(), want.dtype());
-            assert_eq!(got.to_le_bytes().await?, want.to_le_bytes().await?);
+            assert_eq!(to_le_bytes(got).await?, to_le_bytes(want).await?);
         }
     }
     Ok(())

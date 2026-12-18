@@ -4,6 +4,7 @@ use anyhow::{
     ensure,
 };
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 
 struct Mlp {
     up: Linear,
@@ -62,7 +63,7 @@ async fn main() -> Result<()> {
     let spec = ModelSpec::new(ModuleSpec::typed::<Mlp>(32)?.scoped("network.mlp"), DType::F32);
     let model = Model::build(spec, VarStore::new(), Device::Cpu, &registry, Rng::new(42)).await?;
     let input = Tensor::from_slice(&[0.25f32; 32], &[1, 32])?;
-    let expected = model.forward_single(&input).await?[0].to_le_bytes().await?;
+    let expected = to_le_bytes(&model.forward_single(&input).await?[0]).await?;
     model.save(&output).await?;
     let report = Model::inspect(&output)
         .await?
@@ -78,7 +79,7 @@ async fn main() -> Result<()> {
     }
     let loaded = Model::load(&output, Device::Cpu, LoadMode::Inference, &registry).await?;
     ensure!(
-        loaded.forward_single(&input).await?[0].to_le_bytes().await? == expected,
+        to_le_bytes(&loaded.forward_single(&input).await?[0]).await? == expected,
         "resident reload changed output"
     );
     println!(

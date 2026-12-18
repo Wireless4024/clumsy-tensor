@@ -19,6 +19,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -433,13 +434,13 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
             .await?;
         let logits = model.forward_talker(condition.embeddings()).await?.logits;
         Ok((
-            condition.embeddings().to_le_bytes().await?,
+            to_le_bytes(condition.embeddings()).await?,
             logits.narrow(0, logits.layout().dim(0) - 1, 1)?,
         ))
     };
     let base = Model::load(&path, device.clone()).await?;
     let (preset, bare) = forward(&base).await?;
-    let bare = bare.to_le_bytes().await?;
+    let bare = to_le_bytes(&bare).await?;
     let config = lora::config("talker.codec_head");
     let dir =
         peft::Directory(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("tts-head-{}", std::process::id())));
@@ -457,10 +458,10 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
             .variable()
             .tensor()
             .clone();
-        let initial = leaf.to_le_bytes().await?;
+        let initial = to_le_bytes(&leaf).await?;
         let (voice, logits) = forward(&model).await?;
         assert_eq!(voice, preset);
-        let before = logits.to_le_bytes().await?;
+        let before = to_le_bytes(&logits).await?;
         assert_eq!(before != bare, qat, "only Q8_0 changes the initial forward");
         let loss = cross_entropy(&logits.to_dtype(DType::F32).await?, &target, -1, Reduction::Mean).await?;
         let grads = backward(&loss, None, BackwardMode::Detached).await?;
@@ -476,12 +477,12 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
         .await?;
         assert_eq!(optimizer.step(&grads).await?, params.len());
         ensure!(
-            leaf.to_le_bytes().await? != initial,
+            to_le_bytes(&leaf).await? != initial,
             "selected head parameter did not change"
         );
         let (voice, trained) = forward(&model).await?;
         assert_eq!(voice, preset);
-        let after = trained.to_le_bytes().await?;
+        let after = to_le_bytes(&trained).await?;
         ensure!(after != before, "first-code logits did not change");
         let frozen = if qat {
             let file = dir.0.join("model.safetensors");
@@ -520,7 +521,7 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
         let (voice, reopened) = forward(&frozen).await?;
         assert_eq!(voice, preset);
         ensure!(
-            !reopened.requires_grad() && reopened.to_le_bytes().await? == after,
+            !reopened.requires_grad() && to_le_bytes(&reopened).await? == after,
             "fresh inference did not reproduce trained logits"
         );
     }
@@ -776,7 +777,7 @@ async fn fixed_frame_backward() -> Result<()> {
     ];
     let mut before = Vec::new();
     for (name, _) in probes {
-        before.push(params.get(name)?.variable().tensor().to_le_bytes().await?);
+        before.push(to_le_bytes(params.get(name)?.variable().tensor()).await?);
     }
     let mut optimizer = AdamW::new(
         params.clone(),
@@ -793,7 +794,7 @@ async fn fixed_frame_backward() -> Result<()> {
         "AdamW stepped {stepped} of {count} participating weights"
     );
     for ((name, should_change), snapshot) in probes.into_iter().zip(before) {
-        let after = params.get(name)?.variable().tensor().to_le_bytes().await?;
+        let after = to_le_bytes(params.get(name)?.variable().tensor()).await?;
         ensure!(
             (snapshot != after) == should_change,
             "unexpected AdamW effect on {name}"

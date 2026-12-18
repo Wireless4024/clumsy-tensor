@@ -34,6 +34,7 @@ pub use quantized::ProjectionInput;
 mod rotary;
 pub use rotary::rotary_split_half;
 mod triangular;
+pub use triangular::solve_lower_unit;
 
 impl Tensor {
     /// Matrix multiplication of `[..., M, K]` and `[..., K, N]`, broadcasting

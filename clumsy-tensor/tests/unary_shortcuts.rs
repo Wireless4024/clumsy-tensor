@@ -4,6 +4,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     Cast,
@@ -17,7 +18,7 @@ use clumsy_tensor::{
 
 async fn check(device: &Device) -> Result<()> {
     macro_rules! compare {($x:ident;$($name:ident=>$op:ident),+) => {$(
-        assert_eq!($x.$name().await?.to_le_bytes().await?,$x.apply($op::default()).await?.to_le_bytes().await?,stringify!($name));
+        assert_eq!(to_le_bytes(&$x.$name().await?).await?,to_le_bytes(&$x.apply($op::default()).await?).await?,stringify!($name));
     )+};}
     macro_rules! dtype {($ty:ty,$exponent:expr)=>{{
         let source:Vec<$ty>=(0..1031).map(|i|(0.25f32+(i%17) as f32*0.25).conv()).collect();
@@ -26,12 +27,12 @@ async fn check(device: &Device) -> Result<()> {
         compare!(x;identity=>Identity,neg=>Neg,abs=>Abs,sqr=>Sqr,cube=>Cube,relu=>Relu,sign=>Sign,
             ceil=>Ceil,floor=>Floor,round=>Round,sqrt=>Sqrt,rsqrt=>Rsqrt,recip=>Recip,exp=>Exp,log=>Log);
         let value=0.75f32.conv::<$ty>();
-        assert_eq!(x.add_scalar(value).await?.to_le_bytes().await?,x.apply(UAdd(value)).await?.to_le_bytes().await?);
-        assert_eq!(x.sub_scalar(value).await?.to_le_bytes().await?,x.apply(USub(value)).await?.to_le_bytes().await?);
-        assert_eq!(x.mul_scalar(value).await?.to_le_bytes().await?,x.apply(UMul(value)).await?.to_le_bytes().await?);
-        assert_eq!(x.div_scalar(value).await?.to_le_bytes().await?,x.apply(UDiv(value)).await?.to_le_bytes().await?);
-        assert_eq!(x.powi(3).await?.to_le_bytes().await?,x.apply(UPowi(3)).await?.to_le_bytes().await?);
-        assert_eq!(x.powf($exponent).await?.to_le_bytes().await?,x.apply(UPowf($exponent)).await?.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&x.add_scalar(value).await?).await?,to_le_bytes(&x.apply(UAdd(value)).await?).await?);
+        assert_eq!(to_le_bytes(&x.sub_scalar(value).await?).await?,to_le_bytes(&x.apply(USub(value)).await?).await?);
+        assert_eq!(to_le_bytes(&x.mul_scalar(value).await?).await?,to_le_bytes(&x.apply(UMul(value)).await?).await?);
+        assert_eq!(to_le_bytes(&x.div_scalar(value).await?).await?,to_le_bytes(&x.apply(UDiv(value)).await?).await?);
+        assert_eq!(to_le_bytes(&x.powi(3).await?).await?,to_le_bytes(&x.apply(UPowi(3)).await?).await?);
+        assert_eq!(to_le_bytes(&x.powf($exponent).await?).await?,to_le_bytes(&x.apply(UPowf($exponent)).await?).await?);
         assert_eq!(base.to_device(&Device::Cpu).await?.as_slice::<$ty>()?.len(),source.len());
     }};}
     dtype!(f32, 0.5f32);
@@ -46,22 +47,22 @@ async fn check(device: &Device) -> Result<()> {
             compare!(x;identity=>Identity,neg=>Neg,abs=>Abs,relu=>Relu,sign=>Sign,
                 ceil=>Ceil,floor=>Floor,round=>Round,sqrt=>Sqrt,rsqrt=>Rsqrt,recip=>Recip,exp=>Exp,log=>Log);
         }
-        assert_eq!(x.powf(0.5f32).await?.to_le_bytes().await?,x.apply(UPowf(0.5f32)).await?.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&x.powf(0.5f32).await?).await?,to_le_bytes(&x.apply(UPowf(0.5f32)).await?).await?);
     }};}
     fp8!(F8E4M3FN);
     fp8!(F8E5M2);
     let x = Tensor::from_slice(&[0.25f32, 1., 2.], &[3])?.to_device(device).await?;
     assert_eq!(
-        x.sin().await?.to_le_bytes().await?,
-        x.apply(Sin).await?.to_le_bytes().await?
+        to_le_bytes(&x.sin().await?).await?,
+        to_le_bytes(&x.apply(Sin).await?).await?
     );
     assert_eq!(
-        x.cos().await?.to_le_bytes().await?,
-        x.apply(Cos).await?.to_le_bytes().await?
+        to_le_bytes(&x.cos().await?).await?,
+        to_le_bytes(&x.apply(Cos).await?).await?
     );
     assert_eq!(
-        x.powf(0.5f32).await?.to_le_bytes().await?,
-        x.apply(UPowf(0.5f32)).await?.to_le_bytes().await?
+        to_le_bytes(&x.powf(0.5f32).await?).await?,
+        to_le_bytes(&x.apply(UPowf(0.5f32)).await?).await?
     );
     assert!(
         x.powf(0.5f64).await.is_err(),
@@ -75,8 +76,8 @@ async fn check(device: &Device) -> Result<()> {
     assert!(x64.powf(0.5f32).await.is_err());
     let integers = Tensor::from_slice(&[-2i32, 0, 3], &[3])?.to_device(device).await?;
     assert_eq!(
-        integers.sqr().await?.to_le_bytes().await?,
-        integers.apply(Sqr).await?.to_le_bytes().await?
+        to_le_bytes(&integers.sqr().await?).await?,
+        to_le_bytes(&integers.apply(Sqr).await?).await?
     );
     assert!(integers.exp().await.is_err());
     assert!(integers.powf(0.5f32).await.is_err());
@@ -101,7 +102,7 @@ async fn configured_rounding_and_reciprocal(device: &Device) -> Result<()> {
         base.clone(),
         base.view(clumsy_tensor::DynLayout::strided(&[4], &[3])?, 1)?,
     ] {
-        let original = x.to_device(&Device::Cpu).await?.to_le_bytes().await?;
+        let original = to_le_bytes(&x.to_device(&Device::Cpu).await?).await?;
         let values: Vec<f32> = original
             .as_chunks::<4>()
             .0

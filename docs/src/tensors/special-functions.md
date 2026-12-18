@@ -1,7 +1,8 @@
 # Gamma and zeta
 
-The Gamma family uses the same Tensor methods and derivative machinery for
-CPU F32/F64 and registered decimals. Numerical leaves, order limits and backend
+For a single Gamma value or coefficient, use a Tensor method. For a range of
+coefficients, use `clumsy_tensor::operation::special`. CPU F32/F64 and registered
+decimals share the derivative machinery. Numerical leaves, order limits and backend
 availability depend on the dtype. Zeta and deflated zeta are decimal-only, so
 the [Li example](taylor.md#decimal-li-example) requires a decimal dtype even
 though floating log-Gamma is available.
@@ -9,7 +10,8 @@ though floating log-Gamma is available.
 ## Floating Gamma on CPU
 
 F32 and F64 support `gamma()`, `log_gamma()`, `digamma()`, `polygamma(n)`,
-`log_gamma_coefficient(n)` and `log_gamma_coefficients(first,end)` on CPU.
+`log_gamma_coefficient(n)` and `operation::special::log_gamma_coefficients(&x, first, end)`
+on CPU.
 Both terminal and recorded VJP/JVP rules are available, and their
 [automatic Taylor rules](taylor.md) use the same Tensor series composition as
 the decimal family.
@@ -25,7 +27,7 @@ let second = autograd::grad(&first[0], &[&x]).await?;
 
 Normalized log-Gamma coefficients admit forward orders **0 through 16**;
 polygamma admits orders **0 through 15**. A subsequent derivative consumes one
-more order and reports an error at the ceiling. The floating prefix method
+more order and reports an error at the ceiling. The floating prefix function
 evaluates ordinary coefficient leaves that retain the original input history.
 Decimal prefixes additionally share numerical evaluation and saved neighbors,
 as described below. Floating Gamma leaves have no native GPU exports.
@@ -80,7 +82,7 @@ Decimal Tensor work uses CPU execution; see the [autograd guide](autograd.md).
 CUDA/HIP family catalogues do not export decimal kernels, as described in
 [build configuration](../kernels/build-configuration.md#selecting-device-kernels-for-iteration).
 
-| Tensor method | Meaning | Real domain |
+| Tensor method or `operation::special` function | Meaning | Real domain |
 | --- | --- | --- |
 | `gamma()` | Gamma(x) | x>0 |
 | `log_gamma()` | log(Gamma(x)) | x>0 |
@@ -90,8 +92,8 @@ CUDA/HIP family catalogues do not export decimal kernels, as described in
 | `zeta()` | Riemann zeta, including continuation below one | x>=0; x!=1 |
 | `deflated_zeta()` | zeta(x)-1/(x-1), evaluated directly | x>=0, including x=1 |
 | `zeta_coefficient(n,deflated)` | nth normalized derivative of the selected zeta function | same domain; n<=128 |
-| `log_gamma_coefficients(first,end)` | normalized log-Gamma coefficients first through end, returned together | x>0; first<=end<=128 |
-| `zeta_coefficients(first,end,deflated)` | normalized zeta coefficients first through end, returned together | same zeta domain; first<=end<=128 |
+| `special::log_gamma_coefficients(&x, first, end)` | normalized log-Gamma coefficients first through end, returned together | x>0; first<=end<=128 |
+| `special::zeta_coefficients(&x, first, end, deflated)` | normalized zeta coefficients first through end, returned together | same zeta domain; first<=end<=128 |
 
 The scalar evaluator uses directed decimal enclosures, explicit truncation
 bounds and increasing guard precision. It returns a rounded value only when
@@ -118,12 +120,12 @@ Taylor composition is separate from a scalar normalized-derivative request;
 support for one does not establish throughput or rounding of a long composed
 series.
 
-The plural methods return one Tensor per requested degree, preserving the input
+The two range functions return one Tensor per requested degree, preserving the input
 shape, dtype, device and configured derivative history. They share recurrence
 shifts, logarithms, exponentials and Bernoulli work across degrees. Each degree
 still has its own rigorous remainder and rounding decision; a precision retry
 rebuilds the entire working prefix. Automatic special-function Taylor rules use
-these plural methods. A retained coefficient reuses its next requested neighbor
+these functions. A retained coefficient reuses its next requested neighbor
 for backward and JVP, preserving the arithmetic `(g * C_(n+1)) * (n+1)` and the
 neighbor's original input history for later derivatives. Histories attach from
 the highest degree downward, with no reference cycle or derivative-request cache.
@@ -141,7 +143,7 @@ nonzero; lower degrees are needed by intermediate recurrences. Scratch can be
 uninitialized and is overwritten before use. The unsafe API documents required
 extents, disjointness and alignment. CPU Tensor kernels allocate the same workspace
 per input element and execute that shared numerical body.
-CPU plural methods return numerical errors through Rust without crossing the
+CPU range functions return numerical errors through Rust without crossing the
 kernel's non-unwinding C ABI. CUDA/HIP Tensor requests fail at missing-kernel
 lookup rather than executing decimal arithmetic.
 

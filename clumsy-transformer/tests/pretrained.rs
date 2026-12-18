@@ -5,6 +5,7 @@ use clumsy_nn::{
     Result,
     U24,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
@@ -76,7 +77,7 @@ async fn check_direct_text(family: &str, path: &Path, tokens: &[U24], expected: 
             .await?;
             assert!(rolling.streaming_report().is_some());
             assert!(
-                rolling.forward(tokens, Logits::All).await?.to_le_bytes().await? == expected,
+                to_le_bytes(&rolling.forward(tokens, Logits::All).await?).await? == expected,
                 "rolling {path:?}"
             );
             qwen3_5::Model::load(path, device)
@@ -92,7 +93,7 @@ async fn check_direct_text(family: &str, path: &Path, tokens: &[U24], expected: 
         }
         _ => unreachable!(),
     };
-    assert!(actual.to_le_bytes().await? == expected, "{family} {path:?}");
+    assert!(to_le_bytes(&actual).await? == expected, "{family} {path:?}");
     Ok(())
 }
 
@@ -103,7 +104,7 @@ async fn direct_text_loaders_match_stock_and_sidecar_free_native() -> Result<()>
     for family in ["gemma4", "qwen3_5", "smollm3"] {
         let stock = fixture(family);
         let model = AutoTransformerModel::load(&stock, Device::from_env()?, lanes()).await?;
-        let expected = model.forward(&tokens, Logits::All).await?.to_le_bytes().await?;
+        let expected = to_le_bytes(&model.forward(&tokens, Logits::All).await?).await?;
         let dir = Directory::new()?;
         let native = model.export(&dir.0, Default::default()).await?.index;
         drop(model);
@@ -125,7 +126,7 @@ async fn direct_text_loaders_use_supported_gguf_only() -> Result<()> {
     ] {
         let path = PathBuf::from(std::env::var(env)?);
         let model = AutoTransformerModel::load(&path, Device::from_env()?, lanes()).await?;
-        let expected = model.forward(&tokens, Logits::All).await?.to_le_bytes().await?;
+        let expected = to_le_bytes(&model.forward(&tokens, Logits::All).await?).await?;
         check_direct_text(family, &path, &tokens, &expected).await?;
         let err = clumsy_transformer::smollm::smollm3::Model::load(&path, Device::Cpu)
             .await
@@ -147,9 +148,9 @@ async fn smollm3_gguf_preserves_hf_logits() -> Result<()> {
     let tokens = [1, 7, 13, 4, 9, 2].map(U24::new);
     let device = Device::from_env()?;
     let stock = AutoTransformerModel::load(fixture("smollm3"), device.clone(), lanes()).await?;
-    let expected = stock.forward(&tokens, Logits::All).await?.to_le_bytes().await?;
+    let expected = to_le_bytes(&stock.forward(&tokens, Logits::All).await?).await?;
     let gguf = AutoTransformerModel::load(&path, device, lanes()).await?;
-    assert!(gguf.forward(&tokens, Logits::All).await?.to_le_bytes().await? == expected);
+    assert!(to_le_bytes(&gguf.forward(&tokens, Logits::All).await?).await? == expected);
     check_direct_text("smollm3", &path, &tokens, &expected).await
 }
 

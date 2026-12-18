@@ -26,6 +26,7 @@ use clumsy_nn::{
     Tensor,
     TensorMut,
 };
+use clumsy_tensor::operation::linalg::solve_lower_unit;
 use clumsy_tensor::operation::shape;
 
 async fn zeros(dims: &[usize], device: &Device) -> Result<Tensor> {
@@ -214,8 +215,8 @@ async fn chunk(
     let attention = query.matmul(&key_t, None).await?.mul(&pairwise).await?;
     let cumulative_exp = cumulative.exp().await?.reshape(&[1, h, chunks, tile, 1])?;
     let decayed_k_beta = k_beta.mul(&cumulative_exp).await?;
-    let new_values = system.solve_lower_unit(&v_beta).await?;
-    let k_cumdecay = system.solve_lower_unit(&decayed_k_beta).await?;
+    let new_values = solve_lower_unit(&system, &v_beta).await?;
+    let k_cumdecay = solve_lower_unit(&system, &decayed_k_beta).await?;
     let query = query.mul(&cumulative_exp).await?;
     let last = cumulative.narrow(3, tile - 1, 1)?;
     let key = key

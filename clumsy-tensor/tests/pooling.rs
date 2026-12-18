@@ -1,3 +1,4 @@
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
@@ -70,7 +71,7 @@ async fn contract(d: &Device) -> Result<()> {
             }
         }
         let input = x.to_device(d).await?;
-        let before = input.to_le_bytes().await?;
+        let before = to_le_bytes(&input).await?;
         let config = Config { kernel, stride };
         if case == 0 {
             clumsy_reference_phase(1);
@@ -87,7 +88,7 @@ async fn contract(d: &Device) -> Result<()> {
         assert!(avg.layout().is_contiguous() && max.layout().is_contiguous());
         assert!(!avg.shares_storage(&input) && !max.shares_storage(&input));
         assert!(avg.device().same_device(&d.as_ref()));
-        assert_eq!(input.to_le_bytes().await?, before);
+        assert_eq!(to_le_bytes(&input).await?, before);
     }
     let x = Tensor::from_slice_on(&[3f32], &[1; 4], d)
         .await?
@@ -105,7 +106,7 @@ async fn contract(d: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&[-0f32, 0., 0., -0., nan, -4., nan, other], &[4, 1, 1, 2], d).await?;
     let max = spatial::max_pool2d(&x, Config::new([1, 2])).await?;
     assert_eq!(
-        max.to_le_bytes().await?,
+        to_le_bytes(&max).await?,
         [-0f32, 0., nan, other]
             .iter()
             .flat_map(|x| x.to_le_bytes())
@@ -136,7 +137,7 @@ async fn contract(d: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&values, &[cases.len(), 1, 1, 2], d).await?;
     let max = spatial::max_pool2d(&x, Config::new([1, 2])).await?;
     assert_eq!(
-        max.to_le_bytes().await?,
+        to_le_bytes(&max).await?,
         cases
             .iter()
             .flat_map(|&(_, _, want)| want.to_le_bytes())
@@ -155,7 +156,7 @@ async fn contract(d: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&values, &[cases.len(), 1, 1, 2], d).await?;
     let max = spatial::max_pool2d(&x, Config::new([1, 2])).await?;
     assert_eq!(
-        max.to_le_bytes().await?,
+        to_le_bytes(&max).await?,
         cases
             .iter()
             .flat_map(|&(_, _, want)| want.to_le_bytes())
@@ -181,11 +182,8 @@ async fn contract(d: &Device) -> Result<()> {
     );
     let x = Tensor::from_slice_on(&[i64::MIN], &[1; 4], d).await?;
     assert_eq!(
-        spatial::avg_pool2d(&x, Config::new([1; 2]))
-            .await?
-            .to_le_bytes()
-            .await?,
-        x.to_le_bytes().await?
+        to_le_bytes(&spatial::avg_pool2d(&x, Config::new([1; 2])).await?).await?,
+        to_le_bytes(&x).await?
     );
     let x = Tensor::from_slice_on(&[-9i64, 2], &[1, 1, 1, 2], d).await?;
     assert_eq!(

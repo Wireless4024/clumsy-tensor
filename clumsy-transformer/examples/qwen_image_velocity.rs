@@ -9,6 +9,7 @@ use clumsy_nn::{
     Result,
     SourceArchive,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::{
     PretrainedOptions,
     qwen::image2_1::dit::{
@@ -53,7 +54,7 @@ async fn main() -> Result<()> {
         Digest,
         Sha256,
     };
-    let digest = Sha256::digest(host.to_le_bytes().await?);
+    let digest = Sha256::digest(to_le_bytes(&host).await?);
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({

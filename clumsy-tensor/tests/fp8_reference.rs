@@ -15,6 +15,10 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -126,7 +130,7 @@ async fn load_f32(tensors: &SafeTensors<'_>, key: &str, dims: &[usize], device: 
         "{key}: dtype/shape mismatch"
     );
     let _ = f32_values(tensors, key)?;
-    Tensor::from_le_bytes(value.data(), DType::F32, dims, device).await
+    from_le_bytes(value.data(), DType::F32, dims, device).await
 }
 
 async fn host(value: &Tensor) -> Result<Vec<f32>> {
@@ -340,12 +344,12 @@ async fn check_case(tensors: &SafeTensors<'_>, case: &Value, device: &Device) ->
         "{id}: changed encoded weight"
     );
     assert_eq!(
-        a.to_le_bytes().await?,
+        to_le_bytes(&a).await?,
         tensors.tensor(&key("a"))?.data(),
         "{id}: changed activation primal"
     );
     assert_eq!(
-        w.to_le_bytes().await?,
+        to_le_bytes(&w).await?,
         tensors.tensor(&key("w"))?.data(),
         "{id}: changed weight primal"
     );
@@ -414,10 +418,10 @@ async fn check_block_case(tensors: &SafeTensors<'_>, case: &Value, device: &Devi
     };
     let (a_bytes, a_dtype) = load("a", &a_shape)?;
     let (w_bytes, w_dtype) = load("w", &w_shape)?;
-    let a = Tensor::from_le_bytes(&a_bytes, a_dtype, &a_shape, device)
+    let a = from_le_bytes(&a_bytes, a_dtype, &a_shape, device)
         .await?
         .with_grad_dtype(DType::F32)?;
-    let w = Tensor::from_le_bytes(&w_bytes, w_dtype, &w_shape, device)
+    let w = from_le_bytes(&w_bytes, w_dtype, &w_shape, device)
         .await?
         .with_grad_dtype(DType::F32)?;
     let g = load_f32(tensors, &key("g"), &output_shape, device).await?;
@@ -534,8 +538,8 @@ async fn check_block_case(tensors: &SafeTensors<'_>, case: &Value, device: &Devi
             &key(suffix),
         ));
     }
-    assert_eq!(a.to_le_bytes().await?, a_bytes, "{id}: activation primal changed");
-    assert_eq!(w.to_le_bytes().await?, w_bytes, "{id}: weight primal changed");
+    assert_eq!(to_le_bytes(&a).await?, a_bytes, "{id}: activation primal changed");
+    assert_eq!(to_le_bytes(&w).await?, w_bytes, "{id}: weight primal changed");
     let (after_codes, after_scales) = clumsy_tensor::quantized::fp8_block_parts(&encoded_w).await?;
     assert_eq!(after_codes, wc);
     assert_eq!(after_scales, sw);

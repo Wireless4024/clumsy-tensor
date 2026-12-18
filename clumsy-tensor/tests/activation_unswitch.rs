@@ -7,6 +7,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     Device,
@@ -120,10 +121,8 @@ async fn check(device: &Device) -> Result<()> {
                         }
                     }
                     assert_eq!(
-                        base.to_device(&Device::Cpu).await?.to_le_bytes().await?,
-                        Tensor::from_slice(&source, &[source.len()])?
-                            .to_le_bytes()
-                            .await?
+                        to_le_bytes(&base.to_device(&Device::Cpu).await?).await?,
+                        to_le_bytes(&Tensor::from_slice(&source, &[source.len()])?).await?
                     );
                 }};
             }
@@ -141,8 +140,8 @@ async fn check(device: &Device) -> Result<()> {
             macro_rules! convenience {
                 ($default:ident,$op:ident) => {{
                     assert_eq!(
-                        input.$default().await?.to_le_bytes().await?,
-                        input.apply($op::default()).await?.to_le_bytes().await?
+                        to_le_bytes(&input.$default().await?).await?,
+                        to_le_bytes(&input.apply($op::default()).await?).await?
                     );
                 }};
             }
@@ -233,8 +232,8 @@ async fn activation_conveniences_preserve_default_backward_rules() -> Result<()>
             let expected = backward(&input.apply($op::default()).await?, None, BackwardMode::Detached).await?;
             let actual = backward(&input.$default().await?, None, BackwardMode::Detached).await?;
             assert_eq!(
-                actual.get(&input).unwrap().unwrap().to_le_bytes().await?,
-                expected.get(&input).unwrap().unwrap().to_le_bytes().await?
+                to_le_bytes(&actual.get(&input).unwrap().unwrap()).await?,
+                to_le_bytes(&expected.get(&input).unwrap().unwrap()).await?
             );
             assert!(
                 !clumsy_tensor::no_grad(async { input.$default().await })

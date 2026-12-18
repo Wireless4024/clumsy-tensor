@@ -18,6 +18,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::{
     AutoTransformerModel,
     Logits,
@@ -78,11 +79,7 @@ async fn full_parameter_checkpoint_keeps_the_visual_component() -> Result<()> {
     let image = RgbImage::new([24, 24], (0..24 * 24 * 3).map(|i| (i % 251) as u8).collect())?;
     let prompt = async |model: &AutoTransformerModel| paired_image::prompt(model, &image, 2, &[4, 9, 16]).await;
     let answer_logits = async |model: &AutoTransformerModel| {
-        model
-            .forward_prepared(&prompt(model).await?, Logits::Last)
-            .await?
-            .to_le_bytes()
-            .await
+        to_le_bytes(&model.forward_prepared(&prompt(model).await?, Logits::Last).await?).await
     };
     let trained = AutoTransformerModel::load_with_options(
         fixtures::fixture("gemma4-image-smoke"),
@@ -150,11 +147,7 @@ async fn saved_projector_reproduces_image_logits() -> Result<()> {
     };
     let prompt = async |model: &AutoTransformerModel| paired_image::prompt(model, &image, 2, &[4, 9, 16]).await;
     let answer_logits = async |model: &AutoTransformerModel| {
-        model
-            .forward_prepared(&prompt(model).await?, Logits::Last)
-            .await?
-            .to_le_bytes()
-            .await
+        to_le_bytes(&model.forward_prepared(&prompt(model).await?, Logits::Last).await?).await
     };
     let config = clumsy_nn::LoraConfig {
         targets: vec!["model.embed_vision.embedding_projection".into()],

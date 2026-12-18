@@ -19,7 +19,7 @@
 #[cfg(feature = "wgpu")]
 extern crate clumsy_wgpu_backend as _;
 
-mod bytes;
+pub mod bytes;
 mod capabilities;
 mod data;
 mod device;

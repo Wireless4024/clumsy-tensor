@@ -26,6 +26,7 @@ use clumsy_nn::{
     Tensor,
     VarStore,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -287,7 +288,7 @@ impl Trainer {
                 other => anyhow::bail!("{name}: no safetensors encoding for {other:?}"),
             };
             let shape = tensor.layout().dims().collect::<Vec<_>>();
-            tensors.push((name, dtype, shape, tensor.to_le_bytes().await?));
+            tensors.push((name, dtype, shape, to_le_bytes(&tensor).await?));
         }
         let views = tensors
             .iter()

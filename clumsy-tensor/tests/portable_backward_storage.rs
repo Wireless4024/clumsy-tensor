@@ -16,6 +16,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     DType,
@@ -107,13 +108,13 @@ where
                 }
             }
             assert_eq!(
-                output.as_tensor().to_le_bytes().await?,
+                to_le_bytes(output.as_tensor()).await?,
                 bytes(&expected),
                 "{} flat={flat} replay={replay}",
                 case.name
             );
-            assert_eq!(ids.to_le_bytes().await?, bytes(&case.indices));
-            assert_eq!(gradient.to_le_bytes().await?, bytes(&case.gradient));
+            assert_eq!(to_le_bytes(&ids).await?, bytes(&case.indices));
+            assert_eq!(to_le_bytes(&gradient).await?, bytes(&case.gradient));
         }
     }
     Ok(())
@@ -307,8 +308,8 @@ async fn checked(device: &Device) -> Result<()> {
                 .to_dtype(dtype)
                 .await?;
             assert_eq!(
-                gradients.get(&source)?.unwrap().to_le_bytes().await?,
-                expected.to_le_bytes().await?,
+                to_le_bytes(gradients.get(&source)?.unwrap()).await?,
+                to_le_bytes(&expected).await?,
                 "checked {dtype:?} hot={hot}"
             );
         }
@@ -323,13 +324,13 @@ async fn checked(device: &Device) -> Result<()> {
     let selected = source.index_select(&vector, 0).await?;
     let seed = Tensor::from_slice_on(&vec![1f32; case.count * columns], &[case.count, columns], device).await?;
     let before = backward(&selected, Some(&seed), BackwardMode::Detached).await?;
-    let prior = before.get(&source)?.unwrap().to_le_bytes().await?;
+    let prior = to_le_bytes(before.get(&source)?.unwrap()).await?;
     ids.fill(destinations as i64).await?;
     let error = backward(&selected, Some(&seed), BackwardMode::Detached)
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("logical position 0"), "{error:#}");
-    assert_eq!(before.get(&source)?.unwrap().to_le_bytes().await?, prior);
+    assert_eq!(to_le_bytes(before.get(&source)?.unwrap()).await?, prior);
     device.synchronize().await
 }
 

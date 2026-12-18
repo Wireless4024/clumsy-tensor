@@ -1,5 +1,6 @@
 //! Ordinary downstream constructors, not catalogue-specific group registration.
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use std::collections::BTreeMap;
 
 struct Mlp {
@@ -259,8 +260,8 @@ async fn model_and_state_archives_do_not_control_runtime_groups() -> Result<()> 
     assert_eq!(loaded.to_safetensors().await?, bytes);
     let x = Tensor::from_slice(&[1f32, 2.], &[1, 2])?;
     assert_eq!(
-        loaded.forward_single(&x).await?[0].to_le_bytes().await?,
-        model.forward_single(&x).await?[0].to_le_bytes().await?
+        to_le_bytes(&loaded.forward_single(&x).await?[0]).await?,
+        to_le_bytes(&model.forward_single(&x).await?[0]).await?
     );
     let state = model.store().to_safetensors().await?;
     assert!(

@@ -1,4 +1,5 @@
 //! CPU floating Gamma-family rules, independent coefficients and retained histories.
+use clumsy_tensor::operation::special;
 #[expect(
     clippy::approx_constant,
     reason = "generated MPFR reference values remain independent literal fixtures"
@@ -120,7 +121,7 @@ async fn layouts_and_prefix(dtype: DType) -> Result<()> {
     }
     let root = scalar(dtype, 0.75).await?.with_grad()?;
     let center = root.add(&root).await?;
-    let prefix = center.log_gamma_coefficients(0, 9).await?;
+    let prefix = special::log_gamma_coefficients(&center, 0, 9).await?;
     assert_eq!(prefix.len(), 10);
     for (degree, coefficient) in prefix.iter().enumerate() {
         assert!(coefficient.requires_grad());
@@ -320,9 +321,9 @@ async fn order_boundaries(dtype: DType) -> Result<()> {
         assert!(autograd::grad(&output, &[&x]).await.is_err());
         assert!(autograd::grad_graph(&output, &[&x]).await.is_err());
     }
-    assert!(x.log_gamma_coefficients(3, 2).await.is_err());
-    assert!(x.log_gamma_coefficients(0, 17).await.is_err());
-    let prefix = x.log_gamma_coefficients(15, 16).await?;
+    assert!(special::log_gamma_coefficients(&x, 3, 2).await.is_err());
+    assert!(special::log_gamma_coefficients(&x, 0, 17).await.is_err());
+    let prefix = special::log_gamma_coefficients(&x, 15, 16).await?;
     assert_eq!(prefix.len(), 2);
     assert!(autograd::grad(&prefix[1], &[&x]).await.is_err());
     let direction = scalar(dtype, 1.).await?;

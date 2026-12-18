@@ -11,7 +11,7 @@ accepts unordered and overlapping components; normalization is not a prerequisit
 | --- | --- | --- |
 | `Tensor::reinterpret(dtype)` | View the same bits with another element width | Equal width preserves shape; otherwise resizes the last axis by byte extent |
 | `Tensor::to_dtype(dtype)` | Convert numerical values | Preserves logical shape |
-| `to_le_bytes` / `from_le_bytes` and checkpoints | Encode/decode raw component bits | Preserves logical shape; Safetensors adds a physical component axis |
+| `bytes::to_le_bytes` / `bytes::from_le_bytes` and checkpoints | Encode/decode raw component bits | Preserves logical shape; Safetensors adds a physical component axis |
 
 None of these operations silently selects another numerical conversion to bridge
 an unsupported pair. Identity `conv::<Self>()` and same-dtype `to_dtype` preserve

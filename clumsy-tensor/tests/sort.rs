@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     BF16,
@@ -27,7 +28,7 @@ pub extern "C" fn clumsy_row_sort_phase(phase: u32) {
 async fn contract(device: &Device) -> Result<()> {
     let values = [3f32, 1., 3., -2., 1., 0., 4., 4., 1., 4.];
     let input = Tensor::from_slice_on(&values, &[2, 5], device).await?;
-    let before = input.to_le_bytes().await?;
+    let before = to_le_bytes(&input).await?;
     clumsy_row_sort_phase(1);
     let a = sorting::argsort(&input, -1, Sort::default()).await?;
     let keys = sorting::sort_values(&input, -1, Sort::default()).await?;
@@ -39,17 +40,17 @@ async fn contract(device: &Device) -> Result<()> {
     );
     assert!(!a.shares_storage(&input) && !keys.shares_storage(&input));
     assert!(keys.device().same_device(&device.as_ref()) && a.dtype() == DType::U32);
-    assert_eq!(input.to_le_bytes().await?, before);
+    assert_eq!(to_le_bytes(&input).await?, before);
     for order in [SortOrder::Asc, SortOrder::Desc] {
         for stability in [SortStability::Stable, SortStability::Unstable] {
             let options = Sort { order, stability };
             let (sorted, index) = sorting::sort(&input, -1, options).await?;
             let actual = ids(&index).await?;
             let expected = input.gather(&index, 1).await?;
-            assert_eq!(sorted.to_le_bytes().await?, expected.to_le_bytes().await?);
+            assert_eq!(to_le_bytes(&sorted).await?, to_le_bytes(&expected).await?);
             assert_eq!(
-                sorted.to_le_bytes().await?,
-                sorting::sort_values(&input, -1, options).await?.to_le_bytes().await?
+                to_le_bytes(&sorted).await?,
+                to_le_bytes(&sorting::sort_values(&input, -1, options).await?).await?
             );
             for (row, columns) in actual.as_chunks::<5>().0.iter().enumerate() {
                 let mut permutation = columns.to_vec();
@@ -82,20 +83,18 @@ async fn contract(device: &Device) -> Result<()> {
         }
         assert_eq!(sorted.to_device(&Device::Cpu).await?.as_slice::<i64>()?, expected);
         assert_eq!(
-            x.gather(&sorting::argsort(&x, -1, Sort::default()).await?, x.layout().rank() - 1)
-                .await?
-                .to_le_bytes()
-                .await?,
-            sorted.to_le_bytes().await?
+            to_le_bytes(
+                &x.gather(&sorting::argsort(&x, -1, Sort::default()).await?, x.layout().rank() - 1)
+                    .await?
+            )
+            .await?,
+            to_le_bytes(&sorted).await?
         );
     }
     let x = input.reshape(&[1, 1, 2, 1, 1, 1, 5])?;
     assert_eq!(
-        sorting::sort_values(&x, -1, Sort::default())
-            .await?
-            .to_le_bytes()
-            .await?,
-        keys.to_le_bytes().await?
+        to_le_bytes(&sorting::sort_values(&x, -1, Sort::default()).await?).await?,
+        to_le_bytes(&keys).await?
     );
     let x = Tensor::from_slice_on(&(0..257).rev().map(|i| i as u32).collect::<Vec<_>>(), &[1, 257], device).await?;
     assert_eq!(
@@ -121,11 +120,8 @@ async fn contract(device: &Device) -> Result<()> {
             let mut expected = values;
             expected.sort();
             assert_eq!(
-                sorting::sort_values(&x, -1, Sort::default())
-                    .await?
-                    .to_le_bytes()
-                    .await?,
-                Tensor::from_slice(&expected, &[expected.len()])?.to_le_bytes().await?
+                to_le_bytes(&sorting::sort_values(&x, -1, Sort::default()).await?).await?,
+                to_le_bytes(&Tensor::from_slice(&expected, &[expected.len()])?).await?
             );
         }};
     }
@@ -149,10 +145,7 @@ async fn contract(device: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&values, &[values.len()], device).await?;
     values.sort_by(f32::total_cmp);
     assert_eq!(
-        sorting::sort_values(&x, -1, Sort::default())
-            .await?
-            .to_le_bytes()
-            .await?,
+        to_le_bytes(&sorting::sort_values(&x, -1, Sort::default()).await?).await?,
         values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
     );
     let mut values = [
@@ -167,10 +160,7 @@ async fn contract(device: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&values, &[values.len()], device).await?;
     values.sort_by(f64::total_cmp);
     assert_eq!(
-        sorting::sort_values(&x, -1, Sort::default())
-            .await?
-            .to_le_bytes()
-            .await?,
+        to_le_bytes(&sorting::sort_values(&x, -1, Sort::default()).await?).await?,
         values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
     );
     for half in [true, false] {
@@ -187,10 +177,7 @@ async fn contract(device: &Device) -> Result<()> {
             Tensor::from_slice_on(&values.map(BF16::from_bits), &[10], device).await?
         };
         assert_eq!(
-            sorting::sort_values(&x, -1, Sort::default())
-                .await?
-                .to_le_bytes()
-                .await?,
+            to_le_bytes(&sorting::sort_values(&x, -1, Sort::default()).await?).await?,
             ordered.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
         );
     }
@@ -237,7 +224,7 @@ async fn float_row_sorting(device: Device) -> Result<()> {
                 let input = Tensor::from_slice_on(&backing, &[backing.len()], &device)
                     .await?
                     .view(DynLayout::contiguous(&[rows, cols])?, 2)?;
-                let before = input.to_le_bytes().await?;
+                let before = to_le_bytes(&input).await?;
                 for order in [SortOrder::Asc, SortOrder::Desc] {
                     for stability in [SortStability::Stable, SortStability::Unstable] {
                         let options = Sort { order, stability };
@@ -273,13 +260,13 @@ async fn float_row_sorting(device: Device) -> Result<()> {
                             }
                         }
                         assert_eq!(
-                            sorting::sort_values(&input, -1, options).await?.to_le_bytes().await?,
+                            to_le_bytes(&sorting::sort_values(&input, -1, options).await?).await?,
                             sorted,
                             "keys {cols} {options:?}"
                         );
                     }
                 }
-                assert_eq!(input.to_le_bytes().await?, before);
+                assert_eq!(to_le_bytes(&input).await?, before);
             }
         }};
     }

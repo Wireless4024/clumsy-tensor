@@ -254,8 +254,8 @@ backward and accumulation.
 | `erf`, `normcdf`, `elu`, `affine` | R, F16, BF16 | R | No | Through `apply` | Records |
 | `gamma`, `log_gamma`, `log_gamma_coefficient`, `digamma`, `polygamma` | D. R on the CPU only | The same | The same | Yes | Records |
 | `zeta`, `deflated_zeta`, `zeta_coefficient` | D | D | D | Yes | Records |
-| `log_gamma_coefficients` | D. R on the CPU only | The same | The same | No | Rejects |
-| `zeta_coefficients` | D | D | D | No | Rejects |
+| `operation::special::log_gamma_coefficients` | D. R on the CPU only | The same | The same | No | Rejects |
+| `operation::special::zeta_coefficients` | D | D | D | No | Rejects |
 | `apply` with an operation that has no rule | No | | | Yes | Needs an `OperationConfig` |
 | `where_cond` | R, D, BF16. The mask is a constant | R, D | R, D | Yes | Rejects |
 | `clamp` with tensor bounds | R, BF16 | No | No | No | Rejects |
@@ -318,7 +318,7 @@ graph/JVP restrictions remain those of that composition.
 | `matmul` on narrow types, and the narrow and device TF32 modes of `operation::linalg::gemm` | BF16, F32 or F64 cotangents | No | No | Yes | Narrow modes reject. TF32 rejects on dynamic devices, including WGPU. On CPU, CUDA and HIP it records plain F32 |
 | `matmul` with an encoded right operand | Straight-through, BF16 or F32 cotangents. The packed weight gets no gradient | No | No | No | Records |
 | dense BF16 `matmul` with bias, `operation::linalg::scaled_mm` | Yes | No | No | No | Rejects |
-| `solve_lower_unit` | F32 | No | No | No | Rejects |
+| `operation::linalg::solve_lower_unit` | F32 | No | No | No | Rejects |
 | `ProjectionInput::rms_norm` (`ggml`) | Ordinary RMS and cast rules when tracked | As for RMS and casts | As for RMS and casts | No | Uses the ordinary operations |
 
 `ProjectionInput::rms_norm` can pack an untracked dense BF16 `[1,K]` row and
@@ -527,7 +527,7 @@ For residual fitting, `optim::newton_cg::least_squares_loss` computes
 | dense BF16 `matmul` with bias | BF16 | Yes | Yes | Yes | No |
 | `operation::linalg::scaled_mm` | F32, F16 or BF16 activations on scaled FP8 weights | Yes | Yes | Yes | No |
 | `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML, scaled or block-scaled FP8 decoded to F32, BF16 or F16 |
-| `solve_lower_unit` | F32 | Yes | Yes | Yes | No |
+| `operation::linalg::solve_lower_unit` | F32 | Yes | Yes | Yes | No |
 
 `x.matmul(&weight, Some(&bias))` takes a dense `[N]` bias. For the dense
 BF16 path the epilogue adds bias before output conversion. Otherwise the
@@ -560,7 +560,7 @@ apply to the dense product after decoding.
 | `cublaslt` | `matmul` on F32 and F64, the narrow `operation::linalg::gemm` modes, dense BF16 `matmul` with a packed bias, scaled FP8 | Clumsy's own kernels, also for a layout the library cannot express |
 | `hipblaslt` | The same without the bias epilogue | The same |
 
-`solve_lower_unit` has first-order F32 gradients for both inputs. Its adjoint
+`operation::linalg::solve_lower_unit` has first-order F32 gradients for both inputs. Its adjoint
 reuses the unit-lower solve after reversing the row order. The reverse indices
 are generated locally with a checked integer extent, so these four internal
 selections omit device-to-host bounds readbacks. Input packing, the solve
@@ -718,8 +718,9 @@ through host memory. CUDA to HIP and back use one registered host allocation.
 | `TransferQueue`, `UploadStream`, `HostBuffers` | Unregistered slots | Registered host slots | No |
 | [`HostBuffer<u8>` as `IoBuf` / `IoBufMut`](../runtime/transfers.md#direct-producer-uploads) | Yes | Yes, host memory only | No |
 | [`HipAllocation::export_dma_buf`](../runtime/index.md#tagged-host-messages) | No | HIP on Linux only, exclusive write lease | No |
-| `PinnedTensor`, `to_host_buffer`, `from_host_buffer` | No | Yes | No |
-| `to_device_with_buffers` | No | Between CUDA and HIP | No |
+| `PinnedTensor::from_tensor` | Source only | Registers an immutable CPU snapshot for upload | No |
+| `HostBuffers::download`, `HostBuffer::upload` | No | Yes | No |
+| `HostBuffers::transfer` | No | Between CUDA and HIP | No |
 | `upload_many` | Yes | One staged packet and one launch | One write per destination |
 
 ### Pools

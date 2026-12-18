@@ -15,8 +15,11 @@ use clumsy_nn::{
     PlacementOwner,
     Result,
     SourceArchive,
-    Tensor,
     linear_b,
+};
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
 };
 use clumsy_tensor::{
     BF16,
@@ -259,11 +262,7 @@ async fn check_case(root: &Path, reference: &SafeTensors<'_>, case: &Value, devi
     let (expected_decoded, decoded_dtype) = dense_saved(reference, key("decoded_weight_f32")?, &w_shape)?;
     ensure!(decoded_dtype == DType::F32, "{id}: decoded weight dtype");
     ensure!(
-        clumsy_tensor::quantized::dequantize::<f32>(&lease)
-            .await?
-            .to_le_bytes()
-            .await?
-            == expected_decoded,
+        to_le_bytes(&clumsy_tensor::quantized::dequantize::<f32>(&lease).await?).await? == expected_decoded,
         "{id}: full F32 weight reconstruction differs from upstream"
     );
     let (working_bytes, working_dtype) = dense_saved(reference, key("working_weight")?, &w_shape)?;
@@ -275,18 +274,18 @@ async fn check_case(root: &Path, reference: &SafeTensors<'_>, case: &Value, devi
         _ => unreachable!("validated dtype"),
     };
     ensure!(
-        decoded.to_le_bytes().await? == working_bytes,
+        to_le_bytes(&decoded).await? == working_bytes,
         "{id}: working weight differs from CT decompress"
     );
     lease.finish().await?;
-    let input = Tensor::from_le_bytes(&input_bytes, dtype, &a_shape, device).await?;
+    let input = from_le_bytes(&input_bytes, dtype, &a_shape, device).await?;
     let mut passed = true;
     for (label, activation) in [
         ("contiguous", input.clone()),
         ("strided", input.permute(&[1, 0])?.contiguous().await?.permute(&[1, 0])?),
     ] {
         ensure!(
-            activation.to_le_bytes().await? == input_bytes,
+            to_le_bytes(&activation).await? == input_bytes,
             "{id}: activation values changed"
         );
         let output = layer.forward_single(&activation).await?;
@@ -295,7 +294,7 @@ async fn check_case(root: &Path, reference: &SafeTensors<'_>, case: &Value, devi
             "{id}: output shape/type"
         );
         passed &= compare_output(
-            &output.to_le_bytes().await?,
+            &to_le_bytes(&output).await?,
             &expected_output,
             dtype,
             &format!("{id}.{label}"),

@@ -261,7 +261,7 @@ impl CopyWriter {
                 .context("host copy publication extent overflow")?;
         }
         let actual = StoredBytes::retained_bytes(values.iter().flat_map(|(_, value)| value.stored()))?
-            .checked_add(Tensor::retained_bytes(
+            .checked_add(clumsy_tensor::memory::retained_bytes(
                 values
                     .iter()
                     .filter_map(|(_, value)| {

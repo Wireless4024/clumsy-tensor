@@ -12,6 +12,7 @@ use anyhow::{
     Context,
     ensure,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use safetensors::{
     Dtype,
     tensor::TensorView,
@@ -98,7 +99,7 @@ async fn encode(config: &LoraConfig, factors: &LoraFactors, prefix: &str, scale:
         ensure!(a.shape()[0] == config.rank, "LoRA rank does not match {target}");
         for (name, t) in [("A", a), ("B", b)] {
             ensure!(t.dtype() == DType::F32, "expected F32 factors");
-            let mut data = t.to_le_bytes().await?;
+            let mut data = to_le_bytes(t).await?;
             if name == "B" && scale != 1. {
                 for word in data.as_chunks_mut::<4>().0 {
                     let value = f32::from_le_bytes(*word);

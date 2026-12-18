@@ -13,6 +13,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use clumsy_transformer::{
     U24,
@@ -217,7 +218,7 @@ async fn still_image_conditioner_adapters() -> Result<()> {
     let baseline = {
         let vision = VisionEncoder::load(&ck, device.clone(), Default::default()).await?;
         let text = TextEncoder::load(&ck, device.clone()).await?;
-        forward(&vision, &text).await?.to_le_bytes().await?
+        to_le_bytes(&forward(&vision, &text).await?).await?
     };
     let config = |scope: &str| {
         Some(LoraConfig {
@@ -249,7 +250,7 @@ async fn still_image_conditioner_adapters() -> Result<()> {
             let hidden = forward(&vision, &text).await?;
             if step == 0 {
                 ensure!(
-                    hidden.to_le_bytes().await? == baseline,
+                    to_le_bytes(&hidden).await? == baseline,
                     "{scope}: initial conditioning differs"
                 );
             }
@@ -269,7 +270,7 @@ async fn still_image_conditioner_adapters() -> Result<()> {
             }
             ensure!(opt.step(&grads).await? == 2, "{scope}: optimizer count");
         }
-        let trained = forward(&vision, &text).await?.to_le_bytes().await?;
+        let trained = to_le_bytes(&forward(&vision, &text).await?).await?;
         ensure!(trained != baseline, "{scope}: update did not change conditioning");
         if scope == TEXT {
             let config = text.placement().lora_config().context("missing text LoRA config")?;
@@ -287,11 +288,11 @@ async fn still_image_conditioner_adapters() -> Result<()> {
             let bare_vision = VisionEncoder::load(&ck, device.clone(), Default::default()).await?;
             let actual = forward(&bare_vision, &frozen).await?;
             assert!(!actual.requires_grad());
-            assert_eq!(actual.to_le_bytes().await?, trained);
+            assert_eq!(to_le_bytes(&actual).await?, trained);
         }
         b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
         ensure!(
-            forward(&vision, &text).await?.to_le_bytes().await? == baseline,
+            to_le_bytes(&forward(&vision, &text).await?).await? == baseline,
             "{scope}: reset did not restore base"
         );
     }
@@ -316,9 +317,9 @@ async fn still_image_conditioner_qat() -> Result<()> {
     let name = "language_model.layers.1.self_attn.q_proj.weight";
     let master = params.get(name)?.variable().tensor().clone();
     assert_eq!(master.dtype(), DType::BF16);
-    let initial = master.to_le_bytes().await?;
+    let initial = to_le_bytes(&master).await?;
     let rows = hidden(&text).await?;
-    let before = rows.to_le_bytes().await?;
+    let before = to_le_bytes(&rows).await?;
     let grads = backward(&conditioning_loss(&rows).await?, None, BackwardMode::Detached).await?;
     let mut opt = clumsy_nn::AdamW::new(
         params,
@@ -331,8 +332,8 @@ async fn still_image_conditioner_qat() -> Result<()> {
     )
     .await?;
     assert_eq!(opt.step(&grads).await?, 1);
-    assert_ne!(master.to_le_bytes().await?, initial);
-    let after = hidden(&text).await?.to_le_bytes().await?;
+    assert_ne!(to_le_bytes(&master).await?, initial);
+    let after = to_le_bytes(&hidden(&text).await?).await?;
     assert_ne!(after, before);
 
     let dir =
@@ -369,7 +370,7 @@ async fn still_image_conditioner_qat() -> Result<()> {
     assert!(frozen.parameters().is_err());
     let loaded = hidden(&frozen).await?;
     assert!(!loaded.requires_grad());
-    assert_eq!(loaded.to_le_bytes().await?, after);
+    assert_eq!(to_le_bytes(&loaded).await?, after);
     Ok(())
 }
 

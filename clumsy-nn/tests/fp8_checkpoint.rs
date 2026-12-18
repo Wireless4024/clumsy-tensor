@@ -4,6 +4,7 @@ use clumsy_compute::encoding::{
     Fp8Grid,
 };
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use safetensors::{
     Dtype,
     tensor::TensorView,
@@ -183,7 +184,7 @@ async fn paired_fp8_target_preserves_weight_and_scale_when_adopting_a_dense_head
     weight.finish().await?;
     let weight = head.weight().acquire().await?;
     assert_eq!(weight.quantization(), None);
-    assert_eq!(weight.to_le_bytes().await?, dense);
+    assert_eq!(to_le_bytes(&weight).await?, dense);
     weight.finish().await?;
     Ok(())
 }
@@ -282,8 +283,8 @@ async fn hf_tensorwide_pairing_policy_and_external_roundtrip() -> Result<()> {
             assert_eq!(original.tensor(name)?.dtype, exported.tensor(name)?.dtype);
             assert_eq!(original.tensor(name)?.shape, exported.tensor(name)?.shape);
             assert_eq!(
-                original.load_tensor(name, &Device::Cpu).await?.to_le_bytes().await?,
-                exported.load_tensor(name, &Device::Cpu).await?.to_le_bytes().await?
+                to_le_bytes(&original.load_tensor(name, &Device::Cpu).await?).await?,
+                to_le_bytes(&exported.load_tensor(name, &Device::Cpu).await?).await?
             );
         }
         let reloaded = Placement::new(
@@ -294,8 +295,8 @@ async fn hf_tensorwide_pairing_policy_and_external_roundtrip() -> Result<()> {
         reloaded.resolve(None)?;
         reloaded.materialize_resident().await?;
         assert_eq!(
-            reloaded_layer.forward_single(&input).await?.to_le_bytes().await?,
-            output.to_le_bytes().await?
+            to_le_bytes(&reloaded_layer.forward_single(&input).await?).await?,
+            to_le_bytes(&output).await?
         );
     }
     println!(
@@ -456,8 +457,8 @@ async fn hf_block_pairing_native_and_external_roundtrip() -> Result<()> {
     reloaded.resolve(None)?;
     reloaded.materialize_resident().await?;
     assert_eq!(
-        native_layer.forward_single(&input).await?.to_le_bytes().await?,
-        layer.forward_single(&input).await?.to_le_bytes().await?
+        to_le_bytes(&native_layer.forward_single(&input).await?).await?,
+        to_le_bytes(&layer.forward_single(&input).await?).await?
     );
     let external = fixture.0.join("hf");
     let too_small = fixture.0.join("too-small");
@@ -496,8 +497,8 @@ async fn hf_block_pairing_native_and_external_roundtrip() -> Result<()> {
         assert_eq!(original.tensor(name)?.dtype, exported.tensor(name)?.dtype);
         assert_eq!(original.tensor(name)?.shape, exported.tensor(name)?.shape);
         assert_eq!(
-            original.load_tensor(name, &Device::Cpu).await?.to_le_bytes().await?,
-            exported.load_tensor(name, &Device::Cpu).await?.to_le_bytes().await?,
+            to_le_bytes(&original.load_tensor(name, &Device::Cpu).await?).await?,
+            to_le_bytes(&exported.load_tensor(name, &Device::Cpu).await?).await?,
             "{name}: byte preservation"
         );
     }
@@ -857,29 +858,17 @@ async fn native_encoder_exports_hf_without_requantization() -> Result<()> {
     assert_eq!(exported.tensor("proj.weight")?.dtype, Dtype::F8_E4M3);
     assert_eq!(exported.tensor("proj.weight")?.shape, [128, 256]);
     assert_eq!(
-        exported
-            .load_tensor("proj.weight", &Device::Cpu)
-            .await?
-            .to_le_bytes()
-            .await?,
+        to_le_bytes(&exported.load_tensor("proj.weight", &Device::Cpu).await?).await?,
         codes
     );
     assert_eq!(exported.tensor("proj.weight_scale_inv")?.shape, [1, 2]);
     assert_eq!(
-        exported
-            .load_tensor("proj.weight_scale_inv", &Device::Cpu)
-            .await?
-            .to_le_bytes()
-            .await?,
+        to_le_bytes(&exported.load_tensor("proj.weight_scale_inv", &Device::Cpu).await?).await?,
         scales.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
     );
     assert_eq!(
-        exported
-            .load_tensor("vision.unused", &Device::Cpu)
-            .await?
-            .to_le_bytes()
-            .await?,
-        store.get("vision.unused")?.to_le_bytes().await?
+        to_le_bytes(&exported.load_tensor("vision.unused", &Device::Cpu).await?).await?,
+        to_le_bytes(&store.get("vision.unused")?).await?
     );
     assert!(
         exported
@@ -1132,8 +1121,8 @@ async fn hf_ue8m0_preserves_codes_and_external_bytes_with_native_f32_scales() ->
         assert_eq!(exported.tensor(&name)?.dtype, tensor.dtype);
         assert_eq!(exported.tensor(&name)?.shape, tensor.shape);
         assert_eq!(
-            original.load_tensor(&name, &Device::Cpu).await?.to_le_bytes().await?,
-            exported.load_tensor(&name, &Device::Cpu).await?.to_le_bytes().await?,
+            to_le_bytes(&original.load_tensor(&name, &Device::Cpu).await?).await?,
+            to_le_bytes(&exported.load_tensor(&name, &Device::Cpu).await?).await?,
             "{name}"
         );
     }

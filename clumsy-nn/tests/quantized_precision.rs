@@ -19,6 +19,7 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     F16,
@@ -92,11 +93,10 @@ where
         .unwrap();
     assert_eq!(model.store().get("proj.weight").unwrap().dtype(), X::DTYPE);
     assert_eq!(
-        model.forward_single(&input).await.unwrap()[0]
-            .to_le_bytes()
+        to_le_bytes(&model.forward_single(&input).await.unwrap()[0])
             .await
             .unwrap(),
-        expected.to_le_bytes().await.unwrap()
+        to_le_bytes(&expected).await.unwrap()
     );
 }
 async fn run(device: &Device) {

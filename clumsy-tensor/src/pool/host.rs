@@ -8,6 +8,7 @@ use crate::{
     Device,
     Result,
     Storage,
+    Tensor,
     TensorElement,
     TensorError,
 };
@@ -421,10 +422,15 @@ impl HostBuffers {
             _type: PhantomData,
         })
     }
+    /// Read a contiguous dense CUDA/HIP view into a registered slot on its
+    /// compute stream. Only the logical view is copied, without conversion.
+    /// This is a host observation, not an autograd edge. CPU, encoded and
+    /// noncontiguous inputs are rejected. The slot has the same cancellation
+    /// and in-flight lifetime as for [`HostBuffer::upload`].
     // Keep aliased writes excluded until readback completes. The transfer owns
     // its buffers and completion does not reborrow the tensor's storage cell.
     #[allow(clippy::await_holding_refcell_ref)]
-    pub(crate) async fn read_tensor<T: TensorElement>(&self, tensor: &crate::Tensor) -> Result<HostBuffer<T>> {
+    pub async fn download<T: TensorElement>(&self, tensor: &Tensor) -> Result<HostBuffer<T>> {
         crate::capture::reject("host-buffer readback inside capture")?;
         ensure!(
             tensor.device().same_device(&self.device()),
@@ -482,12 +488,12 @@ impl HostBuffers {
 /// The pool handle may be dropped first: the lease retains its bytes/registration.
 /// Fill a lease with a writer, or use `HostBuffer<u8>` directly as an owned
 /// [`IoBufMut`] for a receive. Only its initialized prefix is exposed by [`IoBuf`].
-/// Check the received byte count before upload with [`crate::Tensor::from_host_buffer`].
+/// Check the received byte count before calling [`Self::upload`].
 ///
 /// ```no_run
 /// # #[cfg(feature="cuda")]
 /// # async fn example() -> clumsy_tensor::Result<()> {
-/// use clumsy_tensor::{Device,HostBuffers,Tensor};
+/// use clumsy_tensor::{Device, HostBuffers};
 /// let buffers=HostBuffers::with_copy_stream(Device::cuda(0)?,1024*1024,2)?;
 /// let mut tokens=buffers.acquire::<u32>(1024*1024/4)?;
 /// {
@@ -496,7 +502,7 @@ impl HostBuffers {
 ///     for id in [101,2023,2003,102] {output.try_push(id)?;}
 /// }
 /// let count=tokens.len();
-/// let tensor=Tensor::from_host_buffer(tokens,&[count]).await?;
+/// let tensor = tokens.upload(&[count]).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -563,7 +569,7 @@ impl<T: TensorElement> HostBuffer<T> {
     }
     /// Select another registration of this same allocation, preserving initialized
     /// values without a CPU copy. The target must be a shared view of the pool.
-    /// A completed readback can then be uploaded via Tensor::from_host_buffer.
+    /// A completed readback can then be uploaded via [`Self::upload`].
     /// An error consumes/releases the lease, never exposing it to two owners.
     pub fn rebind(self, buffers: &HostBuffers) -> Result<Self> {
         #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -587,7 +593,19 @@ impl<T: TensorElement> HostBuffer<T> {
             _ => anyhow::bail!("host-buffer rebinding requires shared CUDA/HIP registration"),
         }
     }
-    pub(crate) async fn into_storage(self) -> Result<Storage> {
+    /// Upload the initialized prefix to the CUDA/HIP owner selected by the pool.
+    /// `dims` must match the prefix, not the slot capacity. No intermediate
+    /// host copy or conversion is performed. CPU slots are rejected.
+    ///
+    /// The lease survives DMA. Dropping an in-flight future may block to drain
+    /// it; forgetting it retains the slot. Allocation and last-owner destruction
+    /// can also block.
+    pub async fn upload(self, dims: &[usize]) -> Result<Tensor> {
+        let layout = crate::layout::checked_contiguous(self.len(), dims)?;
+        Tensor::from_storage(self.into_storage().await?, layout, 0)
+    }
+
+    async fn into_storage(self) -> Result<Storage> {
         crate::capture::reject("host-buffer upload inside capture")?;
         let _bytes = self.len * size_of::<T>();
         match (self.slot, self.device) {

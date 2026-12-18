@@ -179,14 +179,14 @@ async fn apply(
     }
     // The edge keeps the original logical inputs; backward reads the prepared
     // matrix operands. Scale selection and payload conversion are stop-gradient.
-    let encoded = crate::autograd::no_grad(query.fp8_to_e4()).await?;
+    let encoded = crate::autograd::no_grad(crate::quantized::fp8_to_e4(query)).await?;
     let key = if options.page_bytes == 0 {
-        crate::autograd::no_grad(key.fp8_to_e4()).await?
+        crate::autograd::no_grad(crate::quantized::fp8_to_e4(key)).await?
     } else {
         key.clone()
     };
     let value = if options.page_bytes == 0 {
-        crate::autograd::no_grad(value.fp8_to_e4()).await?
+        crate::autograd::no_grad(crate::quantized::fp8_to_e4(value)).await?
     } else {
         value.clone()
     };

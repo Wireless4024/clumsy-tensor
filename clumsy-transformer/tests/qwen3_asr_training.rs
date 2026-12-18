@@ -20,6 +20,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::loss::{
     Reduction,
@@ -72,10 +73,10 @@ async fn one_clip_projector_qat() -> Result<()> {
     assert_eq!(params.len(), 1);
     let master = params.get(WEIGHT)?.variable().tensor().clone();
     assert_eq!(master.dtype(), DType::BF16);
-    let initial = master.to_le_bytes().await?;
+    let initial = to_le_bytes(&master).await?;
     let predict = async |m: &Model| transcript_logits(m, &m.encode(&mel, 50).await?).await;
     let logits = predict(&model).await?;
-    let before = logits.to_le_bytes().await?;
+    let before = to_le_bytes(&logits).await?;
     let grads = backward(&transcript_loss(&logits).await?, None, BackwardMode::Detached).await?;
     let mut optimizer = AdamW::new(
         params,
@@ -88,8 +89,8 @@ async fn one_clip_projector_qat() -> Result<()> {
     )
     .await?;
     assert_eq!(optimizer.step(&grads).await?, 1);
-    assert_ne!(initial, master.to_le_bytes().await?);
-    let after = predict(&model).await?.to_le_bytes().await?;
+    assert_ne!(initial, to_le_bytes(&master).await?);
+    let after = to_le_bytes(&predict(&model).await?).await?;
     assert_ne!(before, after);
 
     let dir =
@@ -122,7 +123,7 @@ async fn one_clip_projector_qat() -> Result<()> {
     assert!(frozen.parameters().is_err());
     let actual = predict(&frozen).await?;
     assert!(!actual.requires_grad());
-    assert_eq!(actual.to_le_bytes().await?, after);
+    assert_eq!(to_le_bytes(&actual).await?, after);
     Ok(())
 }
 
@@ -313,10 +314,7 @@ async fn one_clip_projector_lora() -> Result<()> {
         .await?;
     let baseline = {
         let base = Model::load(root.join("model"), device.clone()).await?;
-        transcript_logits(&base, &base.encode(&mel, 50).await?)
-            .await?
-            .to_le_bytes()
-            .await?
+        to_le_bytes(&transcript_logits(&base, &base.encode(&mel, 50).await?).await?).await?
     };
     let config = LoraConfig {
         targets: vec![TARGET.into()],
@@ -343,7 +341,7 @@ async fn one_clip_projector_lora() -> Result<()> {
     for step in 0..2 {
         let logits = transcript_logits(&model, &model.encode(&mel, 50).await?).await?;
         if step == 0 {
-            assert_eq!(logits.to_le_bytes().await?, baseline);
+            assert_eq!(to_le_bytes(&logits).await?, baseline);
         }
         let grads = backward(&transcript_loss(&logits).await?, None, BackwardMode::Detached).await?;
         for (factor, active) in factors.iter().zip([step != 0, true]) {
@@ -358,10 +356,7 @@ async fn one_clip_projector_lora() -> Result<()> {
         }
         assert_eq!(optimizer.step(&grads).await?, 2);
     }
-    let trained = transcript_logits(&model, &model.encode(&mel, 50).await?)
-        .await?
-        .to_le_bytes()
-        .await?;
+    let trained = to_le_bytes(&transcript_logits(&model, &model.encode(&mel, 50).await?).await?).await?;
     assert_ne!(trained, baseline);
     let saved = clumsy_nn::LoraFactors::from_parameters(&config, &model.parameters()?).await?;
     let directory = peft::Directory(
@@ -380,14 +375,11 @@ async fn one_clip_projector_lora() -> Result<()> {
     assert!(frozen.parameters().is_err());
     let actual = transcript_logits(&frozen, &frozen.encode(&mel, 50).await?).await?;
     assert!(!actual.requires_grad());
-    assert_eq!(actual.to_le_bytes().await?, trained);
+    assert_eq!(to_le_bytes(&actual).await?, trained);
     let b = &factors[1];
     b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
     assert_eq!(
-        transcript_logits(&model, &model.encode(&mel, 50).await?)
-            .await?
-            .to_le_bytes()
-            .await?,
+        to_le_bytes(&transcript_logits(&model, &model.encode(&mel, 50).await?).await?).await?,
         baseline
     );
     Ok(())

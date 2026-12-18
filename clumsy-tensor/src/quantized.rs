@@ -28,6 +28,7 @@ pub use strategy::{
 };
 mod fp8;
 use anyhow::ensure;
+pub(crate) use fp8::fp8_to_e4;
 pub use fp8::{
     Fp8Scale,
     fp8_block_parts,
@@ -330,18 +331,16 @@ pub async fn pointwise_weight(input: &Tensor, format: QuantizedFormat) -> Result
 }
 
 #[cfg(feature = "dynamic")]
-impl Tensor {
-    /// Whether `device` has the entry [`dequantize`] launches there for
-    /// this encoded view and `dtype`, and admits the view's packet, asked
-    /// before the view moves to it. The size of the decoded values is the
-    /// allocation's to refuse.
-    pub(crate) fn dequantize_offered(&self, device: &crate::DynamicDevice, dtype: crate::DType) -> Result<()> {
-        let Some(format) = self.quantization() else {
-            return Ok(());
-        };
-        ensure!(format.supports_decode(dtype), "unsupported decoded dtype {:?}", dtype);
-        dispatch::dequantize_dynamic_offered(device, self, format, dtype)
-    }
+/// Whether `device` has the entry [`dequantize`] launches there for
+/// this encoded view and `dtype`, and admits the view's packet, asked
+/// before the view moves to it. The size of the decoded values is the
+/// allocation's to refuse.
+pub(crate) fn dequantize_offered(input: &Tensor, device: &crate::DynamicDevice, dtype: crate::DType) -> Result<()> {
+    let Some(format) = input.quantization() else {
+        return Ok(());
+    };
+    ensure!(format.supports_decode(dtype), "unsupported decoded dtype {:?}", dtype);
+    dispatch::dequantize_dynamic_offered(device, input, format, dtype)
 }
 
 /// Materialize dense `T` on the same owner, independently of the view's default

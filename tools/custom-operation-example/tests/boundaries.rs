@@ -3,6 +3,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::{
     self as api,
     BackwardContext,
@@ -71,8 +72,8 @@ impl Vjp<1, 2> for EchoBackward {
     ) -> Result<[Contribution; 1]> {
         self.calls.set(self.calls.get() + 1);
         assert_eq!(
-            cx.value(&self.input)?.to_le_bytes().await?,
-            cx.value(&self.output)?.to_le_bytes().await?
+            to_le_bytes(&cx.value(&self.input)?).await?,
+            to_le_bytes(&cx.value(&self.output)?).await?
         );
         Ok([if !needed {
             Contribution::Unrequested
@@ -205,7 +206,7 @@ async fn inference_aliases_keep_values_without_recording() -> Result<()> {
     for value in [&result.0, &result.1] {
         assert!(!value.requires_grad());
         assert!(value.shares_storage(&x));
-        assert_eq!(value.to_le_bytes().await?, x.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(value).await?, to_le_bytes(&x).await?);
     }
     assert_eq!(calls.get(), 1);
     assert_eq!(saves.get(), 0);
@@ -230,7 +231,7 @@ async fn recorded_aliases_keep_slots_and_original_history_but_no_grad_detaches()
         for value in [&result.0, &result.1] {
             assert_eq!(value.requires_grad(), record);
             assert!(value.shares_storage(&x));
-            assert_eq!(value.to_le_bytes().await?, x.to_le_bytes().await?);
+            assert_eq!(to_le_bytes(value).await?, to_le_bytes(&x).await?);
         }
         assert_eq!(x.id(), id);
         assert_eq!(saves.get(), usize::from(record));

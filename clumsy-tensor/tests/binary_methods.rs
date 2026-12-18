@@ -17,6 +17,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     Device,
@@ -34,8 +35,8 @@ async fn u8_mask_composition_preserves_all_bits_on_device() -> clumsy_tensor::Re
         .await?
         .permute(&[1, 0])?;
     let b = Tensor::from_slice_on(&[0xf0u8, 0x0f], &[2], &d).await?;
-    assert_eq!(a.bitand(&b).await?.to_le_bytes().await?, [0, 0x0a, 0x50, 0x0f]);
-    assert_eq!(a.bitor(&b).await?.to_le_bytes().await?, [0xf0, 0xaf, 0xf5, 0xff]);
+    assert_eq!(to_le_bytes(&a.bitand(&b).await?).await?, [0, 0x0a, 0x50, 0x0f]);
+    assert_eq!(to_le_bytes(&a.bitor(&b).await?).await?, [0xf0, 0xaf, 0xf5, 0xff]);
     Ok(())
 }
 
@@ -55,7 +56,7 @@ async fn ordered_mixed_add_rounds_once_for_dense_and_strided_inputs() -> clumsy_
             .await?;
         let actual = lhs.add_same_shape(update).await?;
         assert_eq!(actual.dtype(), DType::BF16);
-        assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&expected).await?);
         assert!(update.add(&lhs).await.is_err());
         assert!(lhs.mul(update).await.is_err());
     }

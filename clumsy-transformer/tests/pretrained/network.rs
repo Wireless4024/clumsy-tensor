@@ -1,4 +1,5 @@
 use super::*;
+use clumsy_tensor::bytes::from_le_bytes;
 use clumsy_transformer::HubRuntime;
 use futures_util::future::{
     Either,
@@ -235,7 +236,7 @@ async fn hub_adapter_pins_one_revision_then_works_offline() -> Result<()> {
         let bytes = (0..shape[0] * shape[1])
             .flat_map(|index| ((index % 5) as f32 / 16.).to_le_bytes())
             .collect::<Vec<_>>();
-        clumsy_nn::Tensor::from_le_bytes(&bytes, DType::F32, &shape, &Device::Cpu).await
+        from_le_bytes(&bytes, DType::F32, &shape, &Device::Cpu).await
     };
     let tensors = peft::factors(MODULE, &factor([4, 32]).await?, &factor([16, 4]).await?, DType::F32).await?;
     let config = serde_json::to_vec(&peft::config(4, 8., serde_json::json!({})))?;

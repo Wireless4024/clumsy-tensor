@@ -18,6 +18,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 
 /// Two AdamW steps over `forward`, which returns an observed output and its scalar
 /// loss. Records the bytes of each output, each factor gradient and each updated
@@ -42,14 +43,15 @@ pub async fn trajectory(
     let mut record = Vec::new();
     for step in 0..2 {
         let (output, loss) = forward().await?;
-        record.push(output.to_le_bytes().await?);
+        record.push(to_le_bytes(&output).await?);
         let gradients = backward(&loss, None, BackwardMode::Detached).await?;
         for (name, factor) in &factors {
-            let gradient = gradients
-                .get(factor)?
-                .with_context(|| format!("missing gradient {name}"))?
-                .to_le_bytes()
-                .await?;
+            let gradient = to_le_bytes(
+                gradients
+                    .get(factor)?
+                    .with_context(|| format!("missing gradient {name}"))?,
+            )
+            .await?;
             ensure!(
                 !name.ends_with(".lora.b.weight") || gradient.iter().any(|byte| *byte != 0),
                 "{name}: zero gradient at step {step}"
@@ -58,7 +60,7 @@ pub async fn trajectory(
         }
         ensure!(optimizer.step(&gradients).await? == factors.len(), "incomplete update");
         for (_, factor) in &factors {
-            record.push(factor.to_le_bytes().await?);
+            record.push(to_le_bytes(factor).await?);
         }
     }
     Ok(record)

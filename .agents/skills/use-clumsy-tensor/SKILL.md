@@ -62,6 +62,7 @@ that every operation is nonblocking.
 | Task | API and ownership effect |
 | --- | --- |
 | Copy borrowed CPU values | `Tensor::from_slice`; the Rust element type chooses dtype |
+| Require a specific CPU allocation alignment | `operation::creation::from_slice_aligned` |
 | Adopt CPU values | `Tensor::from_vec`; exact capacity is adopted, spare capacity takes a copy |
 | Construct on an explicit owner | `Tensor::from_slice_on(..., &device).await` |
 | Allocate constants, identity or ranges | `operation::creation::{full, eye, arange}`; `full(0f32, &dims, &device)` is dense, `full_like(&x, 0.)` and `ones_like(&x)` broadcast one independent scalar |
@@ -74,7 +75,10 @@ that every operation is nonblocking.
 | Remove derivative history | `detach()`; still shares numerical storage |
 | Obtain independent writable values | `TensorMut::copy(&value).await`; detached storage |
 | Read local data | `as_slice::<T>()` returns a guard for compatible contiguous CPU values |
+| Serialize values | `bytes::{to_le_bytes, from_le_bytes}` for logical dense order without history; `quantized::encoded_bytes` for physical encoded blocks |
+| Count retained storage | `memory::retained_bytes([&x, &view])?` counts distinct root allocations |
 | Move to another owner | `to_device(&device).await`; same owner can reuse storage |
+| Stage CUDA/HIP data | [Transfers](../../../docs/src/runtime/transfers.md): `HostBuffer::upload`, `HostBuffers::{download, transfer}` or `PinnedTensor::from_tensor` for an immutable CPU snapshot |
 
 Broadcast axes can have zero strides. `view(layout, offset)` is a checked raw
 storage view using an absolute element offset; tracked raw views are rejected.

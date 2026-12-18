@@ -5,6 +5,7 @@ use clumsy_compute::encoding::{
     QuantizedFormat,
 };
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use safetensors::{
     Dtype,
     tensor::TensorView,
@@ -218,7 +219,7 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
         assert_eq!(exported.tensor(name)?.dtype, *dtype);
         assert_eq!(exported.tensor(name)?.shape, *shape);
         assert_eq!(
-            &exported.load_tensor(name, &Device::Cpu).await?.to_le_bytes().await?,
+            &to_le_bytes(&exported.load_tensor(name, &Device::Cpu).await?).await?,
             bytes
         );
     }
@@ -230,8 +231,8 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     reloaded.resolve(None)?;
     reloaded.materialize_resident().await?;
     assert_eq!(
-        replay.forward_single(&input).await?.to_le_bytes().await?,
-        output.to_le_bytes().await?
+        to_le_bytes(&replay.forward_single(&input).await?).await?,
+        to_le_bytes(&output).await?
     );
 
     let native = fixture.0.join("native");
@@ -261,8 +262,8 @@ async fn compressed_mxfp8_pairing_policy_and_roundtrips() -> Result<()> {
     native.resolve(None)?;
     native.materialize_resident().await?;
     assert_eq!(
-        replay.forward_single(&input).await?.to_le_bytes().await?,
-        output.to_le_bytes().await?
+        to_le_bytes(&replay.forward_single(&input).await?).await?,
+        to_le_bytes(&output).await?
     );
     assert!(
         native

@@ -437,8 +437,8 @@ async fn native_compressed_capacity_replay_remaps_pages() -> Result<()> {
                     let exact = eager.prepare(&sequence).await?;
                     let expected = eager.append_attention(0, &exact, &q, &k, &v, 0.125).await?;
                     assert_eq!(
-                        output.to_le_bytes().await?,
-                        expected.to_le_bytes().await?,
+                        crate::bytes::to_le_bytes(&output).await?,
+                        crate::bytes::to_le_bytes(&expected).await?,
                         "{:?} end={end} capacity={capacity}",
                         layout.codec
                     );
@@ -447,8 +447,8 @@ async fn native_compressed_capacity_replay_remaps_pages() -> Result<()> {
                     assert_eq!(actual_planes.len(), expected_planes.len());
                     for (actual, expected) in actual_planes.iter().zip(&expected_planes) {
                         assert_eq!(
-                            actual.to_le_bytes().await?,
-                            expected.to_le_bytes().await?,
+                            crate::bytes::to_le_bytes(&actual).await?,
+                            crate::bytes::to_le_bytes(&expected).await?,
                             "{:?} encoded state at end={end}",
                             layout.codec
                         );
@@ -595,8 +595,8 @@ async fn cuda_capacity_preserves_split_attention() -> Result<()> {
             let actual = cache.attention(0, &padded, &query, 0.125, None).await?;
             let expected = cache.attention(0, &eager, &query, 0.125, None).await?;
             assert_eq!(
-                actual.to_le_bytes().await?,
-                expected.to_le_bytes().await?,
+                crate::bytes::to_le_bytes(&actual).await?,
+                crate::bytes::to_le_bytes(&expected).await?,
                 "{dtype:?} end={end}"
             );
             let capacity = attention_capacity_limit(&device, fp8.encoded_layout(), end)?;
@@ -616,8 +616,8 @@ async fn cuda_capacity_preserves_split_attention() -> Result<()> {
             let actual = fp8.attention(0, &padded, &query, 0.125, None).await?;
             let expected = fp8.attention(0, &eager, &query, 0.125, None).await?;
             assert_eq!(
-                actual.to_le_bytes().await?,
-                expected.to_le_bytes().await?,
+                crate::bytes::to_le_bytes(&actual).await?,
+                crate::bytes::to_le_bytes(&expected).await?,
                 "FP8 {dtype:?} end={end}"
             );
         }

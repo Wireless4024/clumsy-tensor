@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::operation::{
     creation,
@@ -755,11 +756,11 @@ async fn sort_maps(device: &Device, dtypes: &[DType]) -> Result<()> {
             } else {
                 sorting::sort(&x, -1, sort()).await?.0
             };
-            let before = y.to_le_bytes().await?;
+            let before = to_le_bytes(&y).await?;
             // Controlled linear-map witness; no derivative here reads primal
             // values. General nonlinear saved-value mutation remains invalid.
             x.set(&make(dtype, &[0., 9., -9.], &[3], device).await?).await?;
-            assert_eq!(y.to_le_bytes().await?, before);
+            assert_eq!(to_le_bytes(&y).await?, before);
             let v = make(dtype, &[5., 6., 7.], &[3], device).await?;
             exact(
                 &values(&jvp_graph(&[&y], &[x.as_tensor()], &[&v], REJECT).await?[0]).await?,

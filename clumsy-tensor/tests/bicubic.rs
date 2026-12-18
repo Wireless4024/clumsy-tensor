@@ -6,6 +6,10 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
@@ -43,7 +47,7 @@ async fn load(tensors: &SafeTensors<'_>, key: &str, device: &Device) -> Result<T
         Dtype::F64 => DType::F64,
         _ => anyhow::bail!("unexpected reference dtype"),
     };
-    Tensor::from_le_bytes(tensor.data(), dtype, tensor.shape(), device).await
+    from_le_bytes(tensor.data(), dtype, tensor.shape(), device).await
 }
 async fn compare(actual: &Tensor, expected: &Tensor, label: &str) -> Result<()> {
     ensure!(
@@ -52,7 +56,7 @@ async fn compare(actual: &Tensor, expected: &Tensor, label: &str) -> Result<()> 
     );
     if actual.dtype() == DType::U8 {
         ensure!(
-            actual.to_le_bytes().await? == expected.to_le_bytes().await?,
+            to_le_bytes(actual).await? == to_le_bytes(expected).await?,
             "{label}: integer mismatch"
         );
         return Ok(());
@@ -87,7 +91,7 @@ async fn reference(device: Device, backend: &str) -> Result<()> {
         if source.dtype() != DType::U8 {
             source = source.with_grad()?;
         }
-        let before = source.to_le_bytes().await?;
+        let before = to_le_bytes(&source).await?;
         let output = spatial::resize_bicubic2d_aa(&source, case.size).await?;
         assert!(!output.shares_storage(&source));
         let expected = load(&tensors, &format!("{}.output", case.name), &Device::Cpu).await?;
@@ -119,7 +123,7 @@ async fn reference(device: Device, backend: &str) -> Result<()> {
             let retained = vjp(&[(&gradient[0], &tangent)], &[&seed], ConstantOutputs::Reject).await?;
             compare(&retained[0], &forward, "adjoint of adjoint").await?;
         }
-        assert_eq!(source.to_le_bytes().await?, before);
+        assert_eq!(to_le_bytes(&source).await?, before);
         println!("BICUBIC_PASS {backend} {} oracle={}", case.name, case.reference_device);
         if let Some(limitation) = case.cuda_limitation {
             println!("BICUBIC_REFERENCE_LIMIT {}: {limitation}", case.name);

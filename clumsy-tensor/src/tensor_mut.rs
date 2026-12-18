@@ -34,14 +34,7 @@ impl TensorMut {
     pub fn from_storage(storage: crate::Storage, dims: &[usize]) -> Result<Self> {
         storage.require_dense("mutable encoded storage")?;
         storage.require_writable()?;
-        let layout = DynLayout::contiguous(dims).map_err(TensorError::from)?;
-        if layout.numel() != storage.len() {
-            return Err(TensorError::ElementCount {
-                expected: layout.numel(),
-                actual: storage.len(),
-            }
-            .into());
-        }
+        let layout = crate::layout::checked_contiguous(storage.len(), dims)?;
         Ok(Self(Tensor::from_storage(storage, layout, 0)?))
     }
     /// Initialize the final allocation directly through the shared data family.
@@ -50,7 +43,7 @@ impl TensorMut {
     }
     /// Decode row-major little-endian scalar bytes into independent dense storage.
     pub async fn from_le_bytes(bytes: &[u8], dtype: DType, dims: &[usize], device: &Device) -> Result<Self> {
-        Ok(Self(Tensor::from_le_bytes(bytes, dtype, dims, device).await?))
+        Ok(Self(crate::bytes::from_le_bytes(bytes, dtype, dims, device).await?))
     }
     /// Decode independent storage on CPU, numerically cast, then upload the final
     /// dtype once. This retains writable ownership of newly imported values; it
@@ -62,7 +55,7 @@ impl TensorMut {
         dims: &[usize],
         device: &Device,
     ) -> Result<Self> {
-        let value = Tensor::from_le_bytes(bytes, source_dtype, dims, &Device::Cpu).await?;
+        let value = crate::bytes::from_le_bytes(bytes, source_dtype, dims, &Device::Cpu).await?;
         Ok(Self(value.to_dtype(dtype).await?.to_device(device).await?))
     }
     pub fn from_vec<T: TensorElement>(values: Vec<T>, dims: &[usize]) -> Result<Self> {

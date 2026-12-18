@@ -7,6 +7,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     DType,
@@ -85,7 +86,7 @@ async fn bytes(value: &Tensor) -> Result<Vec<u8>> {
     if value.quantization().is_some() {
         clumsy_tensor::quantized::encoded_bytes(value).await
     } else {
-        value.to_le_bytes().await
+        to_le_bytes(value).await
     }
 }
 async fn reference_input(input: &Tensor) -> Result<Tensor> {

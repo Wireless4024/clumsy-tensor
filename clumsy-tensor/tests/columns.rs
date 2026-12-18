@@ -1,3 +1,4 @@
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
@@ -121,7 +122,7 @@ async fn contract(device: &Device) -> Result<()> {
         let input = Tensor::from_slice_on(&values, &[values.len()], device)
             .await?
             .view(layout, 1)?;
-        let before = input.to_le_bytes().await?;
+        let before = to_le_bytes(&input).await?;
         if case == 0 {
             clumsy_reference_phase(1);
         }
@@ -134,7 +135,7 @@ async fn contract(device: &Device) -> Result<()> {
         assert!(output.layout().dims().eq(shape));
         assert_eq!(host(&columns).await?, want);
         assert_eq!(host(&output).await?, folded);
-        assert_eq!(input.to_le_bytes().await?, before);
+        assert_eq!(to_le_bytes(&input).await?, before);
         assert!(!columns.shares_storage(&input) && !output.shares_storage(&columns));
         assert!(columns.device().same_device(&device.as_ref()));
         assert_eq!(columns.start_offset(), 0);
@@ -151,11 +152,8 @@ async fn contract(device: &Device) -> Result<()> {
     assert_eq!(host(&cols).await?, [1., 2., 2., 3., 3., 4.]);
     assert_eq!(host(&spatial::fold1d(&cols, 4, c).await?).await?, [1., 4., 6., 4.]);
     assert_eq!(
-        spatial::unfold2d(&x.reshape(&[1, 1, 1, 4])?, Patch2dConfig::new([1, 3]))
-            .await?
-            .to_le_bytes()
-            .await?,
-        cols.to_le_bytes().await?
+        to_le_bytes(&spatial::unfold2d(&x.reshape(&[1, 1, 1, 4])?, Patch2dConfig::new([1, 3])).await?).await?,
+        to_le_bytes(&cols).await?
     );
     let c = Patch1dConfig {
         kernel: 2,
@@ -171,15 +169,12 @@ async fn contract(device: &Device) -> Result<()> {
         padding: [[0, 0], [2, 1]],
     };
     assert_eq!(
-        cols.to_le_bytes().await?,
-        spatial::unfold2d(&x.reshape(&[1, 1, 1, 4])?, c2)
-            .await?
-            .to_le_bytes()
-            .await?
+        to_le_bytes(&cols).await?,
+        to_le_bytes(&spatial::unfold2d(&x.reshape(&[1, 1, 1, 4])?, c2).await?).await?
     );
     assert_eq!(
-        spatial::fold1d(&cols, 4, c).await?.to_le_bytes().await?,
-        spatial::fold2d(&cols, [1, 4], c2).await?.to_le_bytes().await?
+        to_le_bytes(&spatial::fold1d(&cols, 4, c).await?).await?,
+        to_le_bytes(&spatial::fold2d(&cols, [1, 4], c2).await?).await?
     );
     // The extraction/fold dot identity checks the transpose, not invertibility.
     let image = Tensor::from_slice_on(&(1..=12).map(|x| x as f32).collect::<Vec<_>>(), &[1, 1, 3, 4], device).await?;
@@ -222,11 +217,8 @@ async fn arithmetic(device: &Device) -> Result<()> {
     let bits = [f32::from_bits(0x7fc12345), -0., f32::from_bits(1)];
     let x = Tensor::from_slice_on(&bits, &[1, 1, 3], device).await?;
     assert_eq!(
-        spatial::unfold1d(&x, Patch1dConfig::new(1))
-            .await?
-            .to_le_bytes()
-            .await?,
-        x.to_le_bytes().await?
+        to_le_bytes(&spatial::unfold1d(&x, Patch1dConfig::new(1)).await?).await?,
+        to_le_bytes(&x).await?
     );
     let cfg = Patch1dConfig::new(3);
     macro_rules! narrow {($($ty:ty=>$large:expr),+) => {$(
@@ -248,11 +240,8 @@ async fn arithmetic(device: &Device) -> Result<()> {
     integers!(u8, u16, u32, i64);
     let x = Tensor::from_slice_on(&[i64::MAX], &[1, 1, 1], device).await?;
     assert_eq!(
-        spatial::unfold1d(&x, Patch1dConfig::new(1))
-            .await?
-            .to_le_bytes()
-            .await?,
-        x.to_le_bytes().await?
+        to_le_bytes(&spatial::unfold1d(&x, Patch1dConfig::new(1)).await?).await?,
+        to_le_bytes(&x).await?
     );
     Ok(())
 }

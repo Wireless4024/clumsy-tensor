@@ -202,7 +202,7 @@ mod tests {
         assert!(fp4.validate_bytes(&[16], &[1]).is_err());
         // SAFETY: bytes 32..35 hold canonical FP4 codes, as `fp4.validate_bytes` checked above.
         let packed = unsafe { root.storage_region(32..35, fp4, &[3])? };
-        assert_eq!(packed.to_le_bytes().await?, [1, 2, 15]);
+        assert_eq!(crate::bytes::to_le_bytes(&packed).await?, [1, 2, 15]);
         drop(packed);
         assert!(root.storage().write().is_err() && leaf.storage().write().is_err());
         drop(root);

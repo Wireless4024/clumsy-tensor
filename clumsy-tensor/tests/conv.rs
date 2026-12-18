@@ -1,3 +1,4 @@
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
@@ -133,7 +134,7 @@ async fn contract(device: &Device) -> Result<()> {
         let (dims, want) = oracle(&x, &w, config)?;
         let a = x.to_device(device).await?;
         let b = w.to_device(device).await?;
-        let before = [a.to_le_bytes().await?, b.to_le_bytes().await?];
+        let before = [to_le_bytes(&a).await?, to_le_bytes(&b).await?];
         if case == 0 {
             clumsy_conv1d_phase(1);
         }
@@ -147,7 +148,7 @@ async fn contract(device: &Device) -> Result<()> {
         assert!(!out.shares_storage(&a) && !out.shares_storage(&b));
         assert!(out.device().same_device(&device.as_ref()));
         assert_eq!(host(&out).await?, want, "case {case}");
-        assert_eq!([a.to_le_bytes().await?, b.to_le_bytes().await?], before);
+        assert_eq!([to_le_bytes(&a).await?, to_le_bytes(&b).await?], before);
     }
     let x = Tensor::from_slice_on(&[1f32, 2., 3., 4., 5., 6., 7., 8., 9.], &[1, 1, 9], device).await?;
     let w = Tensor::from_slice_on(&[1f32, 10.], &[1, 1, 2], device).await?;
@@ -228,7 +229,7 @@ async fn contract(device: &Device) -> Result<()> {
         },
     )
     .await?;
-    assert_eq!(output.to_le_bytes().await?, [0u8; 12]);
+    assert_eq!(to_le_bytes(&output).await?, [0u8; 12]);
     device.synchronize().await
 }
 async fn arithmetic(device: &Device) -> Result<()> {
@@ -282,11 +283,8 @@ async fn arithmetic(device: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&[9_007_199_254_740_993i64], &[1, 1, 1], device).await?;
     let w = Tensor::from_slice_on(&[1i64], &[1, 1, 1], device).await?;
     assert_eq!(
-        spatial::conv1d(&x, &w, Conv1dConfig::default())
-            .await?
-            .to_le_bytes()
-            .await?,
-        x.to_le_bytes().await?
+        to_le_bytes(&spatial::conv1d(&x, &w, Conv1dConfig::default()).await?).await?,
+        to_le_bytes(&x).await?
     );
     // Structural padding skips absent taps; numerical zeros never skip products.
     let x = Tensor::from_slice_on(&[2f32], &[1, 1, 1], device).await?;

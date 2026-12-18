@@ -1,4 +1,5 @@
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use serde_json::Value;
 
 fn builder(state: &VarStore, device: &Device) -> VarBuilder {
@@ -37,9 +38,9 @@ async fn gradient(len: usize, step: usize, dtype: DType, device: &Device) -> Res
 async fn advance(adam: &mut AdamW, begin: usize, end: usize, len: usize, dtype: DType, device: &Device) -> Result<()> {
     for step in begin..end {
         let gradient = gradient(len, step, dtype, device).await?;
-        let before = gradient.to_le_bytes().await?;
+        let before = to_le_bytes(&gradient).await?;
         assert_eq!(adam.step_with(async |_| Ok(Some(gradient.clone()))).await?, 1);
-        assert_eq!(gradient.to_le_bytes().await?, before);
+        assert_eq!(to_le_bytes(&gradient).await?, before);
     }
     Ok(())
 }

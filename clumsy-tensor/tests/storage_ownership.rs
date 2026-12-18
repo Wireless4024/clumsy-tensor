@@ -1,4 +1,5 @@
 //! Verify the allocator contract, not just numerical contents after erasure.
+use clumsy_tensor::operation::creation::from_slice_aligned;
 use clumsy_tensor::{
     CpuAllocation,
     Device,
@@ -125,7 +126,7 @@ async fn alignment_does_not_add_capacity_or_padding_elements() {
     for alignment in [1, 2, 4, 8, 16, 32, 64, 128, 256, 512] {
         for n in [0, 1, 3, 17, 68, 513] {
             let input = vec![37u8; n];
-            let tensor = Tensor::from_slice_aligned(&input, &[n], alignment).unwrap();
+            let tensor = from_slice_aligned(&input, &[n], alignment).unwrap();
             assert_eq!(tensor.storage().num_bytes(), n);
             assert_eq!(tensor.storage().len(), n);
             assert_eq!(tensor.storage().alignment(), alignment);
@@ -138,7 +139,7 @@ async fn alignment_does_not_add_capacity_or_padding_elements() {
             watch(0);
         }
     }
-    let tensor = Tensor::from_slice_aligned(&[2f32; 17], &[17], 64).unwrap();
+    let tensor = from_slice_aligned(&[2f32; 17], &[17], 64).unwrap();
     assert_eq!((tensor.storage().num_bytes(), tensor.storage().alignment()), (68, 64));
     let result = tensor.add(&tensor).await.unwrap();
     assert_eq!((result.storage().num_bytes(), result.storage().alignment()), (68, 64));
@@ -178,13 +179,18 @@ fn failed_mapper_frees_unpublished_exact_allocation() {
 async fn slice_validation_and_same_device_transfer_keep_invariants() {
     let values = [1u32, 2, 3];
     for alignment in [0, 3, 6] {
-        let error = Tensor::from_slice_aligned(&values, &[3], alignment).unwrap_err();
+        let error = from_slice_aligned(&values, &[3], alignment).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<TensorError>(),
             Some(TensorError::AllocationLayout { .. })
         ));
     }
     assert!(Tensor::from_slice(&values, &[4]).is_err());
+    let error = from_slice_aligned(&values, &[2], 128).unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<TensorError>(),
+        Some(&TensorError::ElementCount { expected: 2, actual: 3 })
+    );
     let storage = Storage::from_slice_aligned(&values, 1).unwrap();
     assert_eq!(storage.alignment(), align_of::<u32>());
     let tensor = Tensor::from_slice_on(&values, &[3], &Device::Cpu).await.unwrap();

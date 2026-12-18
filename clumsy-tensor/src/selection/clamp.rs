@@ -40,83 +40,88 @@ impl Tensor {
     /// sums use F32; each contribution converts to its BF16 or F32 gradient
     /// destination type before addition. Capture, retained
     /// derivatives, JVP and Taylor are not supported for tensor bounds.
-    pub async fn clamp(&self, min: &Self, max: &Self) -> Result<Self> {
-        let attempt = self.clamp_on_owner(min, max).await;
-        crate::execution::or_last_resort(self, attempt, [self, min, max], async |[input, min, max]| {
-            Box::pin(input.clamp(&min, &max)).await
-        })
-        .await
+    pub fn clamp(&self, min: &Self, max: &Self) -> impl Future<Output = Result<Self>> {
+        clamp(self, min, max)
     }
-    async fn clamp_on_owner(&self, min: &Self, max: &Self) -> Result<Self> {
-        let inputs = [self, min, max];
-        for input in inputs {
-            input.storage().require_dense("clamp")?;
-            if input.dtype() != self.dtype() {
-                return Err(TensorError::DType {
-                    expected: self.dtype(),
-                    actual: input.dtype(),
-                }
-                .into());
+}
+
+async fn clamp(value: &Tensor, min: &Tensor, max: &Tensor) -> Result<Tensor> {
+    let attempt = clamp_on_owner(value, min, max).await;
+    crate::execution::or_last_resort(value, attempt, [value, min, max], async |[input, min, max]| {
+        Box::pin(clamp(&input, &min, &max)).await
+    })
+    .await
+}
+
+async fn clamp_on_owner(value: &Tensor, min: &Tensor, max: &Tensor) -> Result<Tensor> {
+    let inputs = [value, min, max];
+    for input in inputs {
+        input.storage().require_dense("clamp")?;
+        if input.dtype() != value.dtype() {
+            return Err(TensorError::DType {
+                expected: value.dtype(),
+                actual: input.dtype(),
             }
+            .into());
         }
-        crate::capture::reject("tensor clamp capture is not implemented")?;
-        let grad = gradient(&inputs, "clamp")?;
-        let (layout, axes) = broadcast(&inputs)?;
-        let inline = Axes::<6>::try_prepared::<3>(&axes, layout.rank(), layout.numel());
-        let axes = if inline.is_some() { &[][..] } else { &axes };
-        macro_rules! run {
-            ($t:ty) => {{
-                let bytes = family::output_bytes(layout.numel(), size_of::<$t>())?;
-                let kernel = <$t as ClampKernel>::KERNEL;
-                if let Some(moved) =
-                    family::prepare(family::Family::Ternary, self, &inputs, bytes, kernel, "clamp").await?
-                {
-                    return Box::pin(moved[0].clamp(&moved[1], &moved[2])).await;
-                }
-                let allocation = family::launch(
-                    family::Family::Ternary,
-                    &inputs,
-                    bytes,
-                    axes,
-                    kernel,
-                    "clamp",
-                    |p, out, meta| ClampArgs {
-                        input: Global::new(p[0] as *const $t),
-                        min: Global::new(p[1] as *const $t),
-                        max: Global::new(p[2] as *const $t),
-                        output: Global::new_mut(out as *mut $t),
-                        axes: if let Some(inline) = inline {
-                            inline
-                        } else if axes.is_empty() {
-                            Axes::flat()
-                        } else {
-                            Axes::external(Global::new(meta as *const u64), layout.rank())
-                        },
-                        len: layout.numel() as u64,
+    }
+    crate::capture::reject("tensor clamp capture is not implemented")?;
+    let grad = gradient(&inputs, "clamp")?;
+    let (layout, axes) = broadcast(&inputs)?;
+    let inline = Axes::<6>::try_prepared::<3>(&axes, layout.rank(), layout.numel());
+    let axes = if inline.is_some() { &[][..] } else { &axes };
+    macro_rules! run {
+        ($t:ty) => {{
+            let bytes = family::output_bytes(layout.numel(), size_of::<$t>())?;
+            let kernel = <$t as ClampKernel>::KERNEL;
+            if let Some(moved) =
+                family::prepare(family::Family::Ternary, value, &inputs, bytes, kernel, "clamp").await?
+            {
+                return Box::pin(clamp(&moved[0], &moved[1], &moved[2])).await;
+            }
+            let allocation = family::launch(
+                family::Family::Ternary,
+                &inputs,
+                bytes,
+                axes,
+                kernel,
+                "clamp",
+                |p, out, meta| ClampArgs {
+                    input: Global::new(p[0] as *const $t),
+                    min: Global::new(p[1] as *const $t),
+                    max: Global::new(p[2] as *const $t),
+                    output: Global::new_mut(out as *mut $t),
+                    axes: if let Some(inline) = inline {
+                        inline
+                    } else if axes.is_empty() {
+                        Axes::flat()
+                    } else {
+                        Axes::external(Global::new(meta as *const u64), layout.rank())
                     },
-                )?;
-                // SAFETY: the ternary kernel initializes every element of the fresh dense allocation.
-                let storage = unsafe { Storage::initialized(self.dtype(), allocation) };
-                Tensor::from_storage(storage, layout, 0)?
-            }};
-        }
-        let result = match self.dtype() {
-            DType::BF16 => run!(crate::BF16),
-            DType::F16 => run!(crate::F16),
-            DType::F32 => run!(f32),
-            DType::F64 => run!(f64),
-            dtype => {
-                return Err(TensorError::UnsupportedOperation {
-                    operation: "clamp",
-                    dtype,
-                }
-                .into());
+                    len: layout.numel() as u64,
+                },
+            )?;
+            // SAFETY: the ternary kernel initializes every element of the fresh dense allocation.
+            let storage = unsafe { Storage::initialized(value.dtype(), allocation) };
+            Tensor::from_storage(storage, layout, 0)?
+        }};
+    }
+    let result = match value.dtype() {
+        DType::BF16 => run!(crate::BF16),
+        DType::F16 => run!(crate::F16),
+        DType::F32 => run!(f32),
+        DType::F64 => run!(f64),
+        dtype => {
+            return Err(TensorError::UnsupportedOperation {
+                operation: "clamp",
+                dtype,
             }
-        };
-        match grad {
-            Some(grad) => record_single(result, inputs.map(Clone::clone), TensorClamp, grad),
-            None => Ok(result),
+            .into());
         }
+    };
+    match grad {
+        Some(grad) => record_single(result, inputs.map(Clone::clone), TensorClamp, grad),
+        None => Ok(result),
     }
 }
 #[derive(Debug)]

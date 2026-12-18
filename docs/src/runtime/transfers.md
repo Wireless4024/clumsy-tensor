@@ -4,9 +4,16 @@ Use `Tensor::to_device(&destination).await` for explicit movement. Same-owner va
 reuse their existing backing. Cross-owner movement is explicit by default, even
 when both owners refer to the same physical GPU ordinal.
 
+For **logical dense values**, `clumsy_tensor::bytes::to_le_bytes(&input).await?`
+packs the view in row-major order; `bytes::from_le_bytes(&data, dtype, &dims, &device).await?`
+creates independent storage. Neither serializes gradient history. For physical
+encoded blocks use [`quantized::encoded_bytes`](../tensors/quantization.md).
+To count the allocations retained by a set of views, use
+`clumsy_tensor::memory::retained_bytes([&input, &view])?`.
+
 ## Dynamic provider transfers
 
-With the `dynamic` feature, `Tensor::from_slice_on`, `Tensor::from_le_bytes`, and
+With the `dynamic` feature, `Tensor::from_slice_on`, `bytes::from_le_bytes`, and
 `to_device` use the selected provider's format-aware buffer interface. Upload
 passes owned staging bytes; readback returns owned bytes after completion. Tensor
 keeps its storage read guard across a transfer, and the provider retains concrete
@@ -83,7 +90,7 @@ fixed slots used by file loading. Select a CUDA/HIP owner at setup to register
 the host allocation once, then write final output directly into a typed lease:
 
 ```rust
-use clumsy_tensor::{Device,HostBuffers,Tensor};
+use clumsy_tensor::{Device, HostBuffers};
 
 let buffers=HostBuffers::with_copy_stream(Device::cuda(0)?,1024*1024,2)?;
 let mut tokens=buffers.acquire::<u32>(1024*1024/4)?;
@@ -93,7 +100,7 @@ let mut tokens=buffers.acquire::<u32>(1024*1024/4)?;
     for token_id in [101,2023,2003,102] {output.try_push(token_id)?;}
 }
 let count=tokens.len();
-let tensor=Tensor::from_host_buffer(tokens,&[count]).await?;
+let tensor = tokens.upload(&[count]).await?;
 ```
 
 `try_extend(iterator)` also writes directly; it does not collect into a `Vec`.
@@ -112,7 +119,7 @@ freshly acquired GPU staging slot, checking the payload before upload:
 let slot = buffers.acquire::<u8>(4096)?;
 let (received, slot) = endpoint.recv_tagged(1, slot).await;
 anyhow::ensure!(received? == 4096, "incomplete tensor");
-let tensor = Tensor::from_host_buffer(slot, &[16, 256]).await?;
+let tensor = slot.upload(&[16, 256]).await?;
 ```
 
 Host registration belongs to the GPU transfer pool, not the network provider.
@@ -122,7 +129,7 @@ Pool exhaustion returns `HostBufferCapacity`; it neither grows nor waits. Keep
 the pool alive to reuse its registration. `FileLoadBuffers` and `FileLoadCapacity`
 remain compatibility names for the same pool and exhaustion error, so file reads
 and producers can share one bounded budget. CPU pools support typed writing and
-file reads, but `from_host_buffer` rejects them rather than silently adding a host
+file reads, but `HostBuffer::upload` rejects them rather than silently adding a host
 copy.
 
 Normal upload completion is awaitable, including on a dedicated copy stream.
@@ -136,6 +143,11 @@ releasing its memory; a failed completion proof retains the affected resources.
 Forgetting it keeps the slot leased. Existing borrowed-slice constructors remain
 available and retain their best-effort/synchronous native upload behavior.
 
+For repeated uploads of one dense CPU value, use
+`PinnedTensor::from_tensor(&input, &device).await?`. It snapshots the logical view
+in immutable memory registered for that CUDA/HIP owner. Later writes to `input`
+cannot change the snapshot.
+
 ## Reusable readback and shared CUDA/HIP transit
 
 `HostBuffers::share_with` registers the same allocations with the other native
@@ -148,7 +160,7 @@ to a second host allocation plus a CPU memcpy.
 // input belongs to CUDA. Reuse these buffers across transfers.
 let source=HostBuffers::new(input.device().to_owned(),1024*1024,2)?;
 let target=source.share_with(Device::hip(0)?)?;
-let output=input.to_device_with_buffers(&source,&target).await?;
+let output = source.transfer(&input, &target).await?;
 ```
 
 The full backing is copied through fixed-size chunks, preserving layout, absolute
@@ -160,10 +172,10 @@ completion wake latency can limit throughput with small slots. Extra slots permi
 separate concurrent requests, not automatic pipelining of both DMA legs.
 
 For a contiguous dense tensor whose logical bytes fit one slot,
-`tensor.to_host_buffer::<u32>(&source).await` reads its logical offset/extent
+`source.download::<u32>(&tensor).await` reads its logical offset/extent
 directly into a typed lease. `host.as_slice()` borrows completed values without
 creating a `Vec`. `host.rebind(&target)` selects the other registration without
-copying, after which `Tensor::from_host_buffer` can upload the initialized prefix.
+copying, after which `HostBuffer::upload` can upload the initialized prefix.
 This manual observation/re-upload is detached; use the full buffered transfer
 when preserving tensor metadata and autograd is intended.
 
@@ -232,7 +244,7 @@ These return one fresh tensor and take the last resort:
   and `sort_values`;
 - `where_cond`, `clamp`, `index_select`, `gather`, `scatter`, `scatter_add` and
   `index_add`;
-- `layer_norm`, `rms_norm`, `loss::cross_entropy` and `solve_lower_unit`;
+- `layer_norm`, `rms_norm`, `loss::cross_entropy` and `linalg::solve_lower_unit`;
 - dense `sdpa` attention in its causal, windowed and noncausal forms;
 - matrix products and `quantized::dequantize`;
 - convolutions, pooling, upsampling and `im2col`/`col2im`.

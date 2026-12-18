@@ -16,6 +16,8 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
@@ -783,8 +785,8 @@ async fn check_native_replay(model: Model, reference: &Reference, format: KvForm
             }
             let expected = eager.append_observed($inputs, |_, _| {}).await?;
             assert_eq!(
-                ($actual).to_le_bytes().await?,
-                expected.to_le_bytes().await?,
+                to_le_bytes($actual).await?,
+                to_le_bytes(&expected).await?,
                 "{format:?} exact replay versus eager, {}",
                 $name
             );

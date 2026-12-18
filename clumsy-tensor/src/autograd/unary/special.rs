@@ -9,6 +9,7 @@ use super::{
     Tensor,
     degree_scale,
 };
+use crate::operation::special;
 use clumsy_compute::ops::{
     Gamma,
     LogGammaCoefficient,
@@ -175,9 +176,8 @@ impl TaylorCapability for LogGammaCoefficient {
     ) -> LocalFuture<'a, Result<TaylorSeries>> {
         Box::pin(async move {
             admit(self.0, order, output.dtype())?;
-            let coefficients = x.coefficients()[0]
-                .log_gamma_coefficients(self.0 + 1, self.0 + order as u32)
-                .await?;
+            let coefficients =
+                special::log_gamma_coefficients(&x.coefficients()[0], self.0 + 1, self.0 + order as u32).await?;
             compose(x, output, order, async |j| {
                 binomial(coefficients[j - 1].clone(), self.0, j).await
             })
@@ -201,9 +201,8 @@ impl TaylorCapability for Polygamma {
                 .checked_add(1)
                 .ok_or_else(|| anyhow::anyhow!("polygamma derivative order overflow"))?;
             admit(base, order, output.dtype())?;
-            let coefficients = x.coefficients()[0]
-                .log_gamma_coefficients(base + 1, base + order as u32)
-                .await?;
+            let coefficients =
+                special::log_gamma_coefficients(&x.coefficients()[0], base + 1, base + order as u32).await?;
             compose(x, output, order, async |j| {
                 let mut coefficient = coefficients[j - 1].clone();
                 for k in j + 1..=base as usize + j {
@@ -227,9 +226,13 @@ impl TaylorCapability for ZetaCoefficient {
     ) -> LocalFuture<'a, Result<TaylorSeries>> {
         Box::pin(async move {
             admit(self.order, order, output.dtype())?;
-            let coefficients = x.coefficients()[0]
-                .zeta_coefficients(self.order + 1, self.order + order as u32, self.deflated)
-                .await?;
+            let coefficients = special::zeta_coefficients(
+                &x.coefficients()[0],
+                self.order + 1,
+                self.order + order as u32,
+                self.deflated,
+            )
+            .await?;
             compose(x, output, order, async |j| {
                 binomial(coefficients[j - 1].clone(), self.order, j).await
             })

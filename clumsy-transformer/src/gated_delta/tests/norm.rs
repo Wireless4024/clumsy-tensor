@@ -17,6 +17,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
@@ -219,7 +220,7 @@ async fn check(device: Device, native: bool) -> Result<()> {
             } else {
                 Tensor::from_slice_on(&seed, &[1, h, n, 128], &device).await?
             };
-            let before = input.to_le_bytes().await?;
+            let before = to_le_bytes(&input).await?;
             let reference = eager(&input).await?;
             let mut expected_store = backward(&reference, Some(&gradient), BackwardMode::Detached).await?;
             let expected = if native {
@@ -321,7 +322,7 @@ async fn check(device: Device, native: bool) -> Result<()> {
                         .all(|v| v.is_nan())
                 );
             }
-            assert_eq!(input.to_le_bytes().await?, before);
+            assert_eq!(to_le_bytes(&input).await?, before);
             if n == 3 {
                 let plain = input.detach();
                 for dtype in [DType::BF16, DType::F64] {

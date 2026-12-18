@@ -1,5 +1,7 @@
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use clumsy_compute::memory::Global;
+#[cfg(any(feature = "cuda", feature = "hip", feature = "wgpu"))]
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     Cast,
@@ -228,7 +230,7 @@ async fn check_distributions(device: Device) -> Result<()> {
                 assert_eq!(gpu.storage().num_bytes(), len * dtype.size_in_bytes());
                 let host = gpu.to_device(&Device::Cpu).await?;
                 if !normal {
-                    assert_eq!(cpu.to_le_bytes().await?, host.to_le_bytes().await?);
+                    assert_eq!(to_le_bytes(&cpu).await?, to_le_bytes(&host).await?);
                 } else {
                     match dtype {
                         // Standard normals permit bounded native GPU trig error; raw uniforms stay exact.
@@ -268,7 +270,7 @@ async fn check_distributions(device: Device) -> Result<()> {
     let (dropped, replay) = rng.dropout(&input, 0.5).await?;
     let host = replay.apply(&input.to_device(&Device::Cpu).await?).await?;
     assert_eq!(replay.stream(), 1);
-    assert_eq!(dropped.to_le_bytes().await?, host.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&dropped).await?, to_le_bytes(&host).await?);
     device.synchronize().await?;
     Ok(())
 }
@@ -304,8 +306,8 @@ async fn f64_unit_and_scaled_uniform(device: Device) -> Result<()> {
                 .to_device(&Device::Cpu)
                 .await?;
             assert_eq!(
-                cpu.to_le_bytes().await?,
-                gpu.to_le_bytes().await?,
+                to_le_bytes(&cpu).await?,
+                to_le_bytes(&gpu).await?,
                 "len={len} bounds={min},{max}"
             );
         }

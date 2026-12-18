@@ -11,6 +11,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     DType,
@@ -401,8 +402,8 @@ async fn rms_projection(device: &Device) -> Result<()> {
         prepared
             .project(async |row| {
                 assert_eq!(
-                    row.to_le_bytes().await?,
-                    expected.to_le_bytes().await?,
+                    to_le_bytes(row).await?,
+                    to_le_bytes(&expected).await?,
                     "dense width {k}"
                 );
                 for format in [QuantizedFormat::IQ3_S, QuantizedFormat::Q4_K] {
@@ -413,8 +414,8 @@ async fn rms_projection(device: &Device) -> Result<()> {
                         .permute(&[1, 0])?;
                     let reference = expected.matmul(&weight, None).await?;
                     assert_eq!(
-                        row.matmul(&weight, None).await?.to_le_bytes().await?,
-                        reference.to_le_bytes().await?,
+                        to_le_bytes(&row.matmul(&weight, None).await?).await?,
+                        to_le_bytes(&reference).await?,
                         "{format:?} width {k}"
                     );
                 }
@@ -425,7 +426,7 @@ async fn rms_projection(device: &Device) -> Result<()> {
             .await?
             .project(async |row| {
                 assert!(row.requires_grad());
-                assert_eq!(row.to_le_bytes().await?, expected.to_le_bytes().await?);
+                assert_eq!(to_le_bytes(row).await?, to_le_bytes(&expected).await?);
                 Ok(())
             })
             .await?;

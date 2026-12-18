@@ -358,7 +358,7 @@ impl Fp8PagedKv {
         if crate::autograd::recording() && (query.requires_grad() || !self.history[layer].is_empty()) {
             return training::paged(self, layer, batch, query, &key, &value, options).await;
         }
-        let query_encoded = query.fp8_to_e4().await?;
+        let query_encoded = crate::quantized::fp8_to_e4(query).await?;
         attention(batch, &query_encoded, &key, &value, options, false)
             .await?
             .0
@@ -467,9 +467,9 @@ pub(super) async fn sdpa(
     if crate::autograd::recording() && [query, key, value].iter().any(|v| v.requires_grad()) {
         return training::direct(&batch, query, key, value, options).await;
     }
-    let q = query.fp8_to_e4().await?;
-    let k = key.fp8_to_e4().await?;
-    let v = value.fp8_to_e4().await?;
+    let q = crate::quantized::fp8_to_e4(query).await?;
+    let k = crate::quantized::fp8_to_e4(key).await?;
+    let v = crate::quantized::fp8_to_e4(value).await?;
     attention(&batch, &q, &k, &v, options, false)
         .await?
         .0

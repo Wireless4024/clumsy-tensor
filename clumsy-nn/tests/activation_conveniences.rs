@@ -1,4 +1,5 @@
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     Sigmoid,
     SigmoidVariant,
@@ -66,8 +67,8 @@ async fn check(device: &Device) -> Result<()> {
                 let json = captured.spec.to_json()?;
                 let restored = Model::from_json(&json, VarStore::new(), device.clone(), &registry, Rng::new(0)).await?;
                 assert_eq!(
-                    restored.forward_single(&input).await?[0].to_le_bytes().await?,
-                    captured.output.to_le_bytes().await?
+                    to_le_bytes(&restored.forward_single(&input).await?[0]).await?,
+                    to_le_bytes(&captured.output).await?
                 );
             }
         }

@@ -20,6 +20,7 @@ use clumsy_nn::{
     ResidencyState,
     SourceArchive,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::{
     AutoTransformerModel,
     decoder::DecoderConfig,
@@ -122,8 +123,7 @@ async fn load(directory: &Path) -> Result<Value> {
         let scale_name = format!("{}.{suffix}", name.strip_suffix(".weight").unwrap());
         let scales = source.load_tensor(&scale_name, &Device::Cpu).await?;
         let expected_scales = if mxfp8 {
-            scales
-                .to_le_bytes()
+            to_le_bytes(&scales)
                 .await?
                 .into_iter()
                 .map(|code| clumsy_compute::F8E8M0FNU::from_bits(code).to_f32())
@@ -131,7 +131,7 @@ async fn load(directory: &Path) -> Result<Value> {
         } else {
             scales.to_dtype(DType::F32).await?.as_slice::<f32>()?.to_vec()
         };
-        let expected_codes = source.load_tensor(name, &Device::Cpu).await?.to_le_bytes().await?;
+        let expected_codes = to_le_bytes(&source.load_tensor(name, &Device::Cpu).await?).await?;
         let (format, bytes) = encoding(shape)?;
         let placement = Placement::new(source, vec![PlacementOwner::new("cpu", Device::Cpu, bytes as u64)])?;
         let weight = placement

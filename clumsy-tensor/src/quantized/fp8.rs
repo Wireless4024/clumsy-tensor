@@ -127,108 +127,105 @@ impl<B: ScaledFp8> QuantizationStrategy<B> for Fp8Scale {
     }
 }
 
-impl Tensor {
-    /// Canonical attention input. E4 views retain their storage and scale; dense
-    /// values use the normal quantizer. E5 views are converted from F32 logical
-    /// values directly into E4 storage, without a dense reconstruction allocation.
-    pub(crate) async fn fp8_to_e4(&self) -> Result<Self> {
-        match self.quantization() {
-            None => return crate::quantized::quantize_with::<ScaledF8E4M3FN>(self, Fp8Scale::AbsMax).await,
-            Some(QuantizedFormat::ScaledF8E4M3FN) => return Ok(self.clone()),
-            Some(QuantizedFormat::ScaledF8E5M2) => {}
-            _ => anyhow::bail!("FP8 conversion requires dense or tensor-scaled FP8 storage"),
-        }
-        crate::capture::reject("FP8 conversion inside capture")?;
-        let result = crate::no_grad(async {
-            use crate::operation::kernel::Kernel;
-            use clumsy_compute::memory::Global;
-            use clumsy_kernels::data::block_codec::{
-                E5M2PeakArgs,
-                clumsy_fp8_e5m2_peak,
-            };
-            let source = self.detach();
-            let owner = source.device().to_owned();
-            let dims: Vec<_> = source.layout().dims().collect();
-            let metadata = if source.layout().is_contiguous() {
-                Vec::new()
-            } else {
-                source
-                    .layout()
-                    .dims()
-                    .chain(source.layout().strides())
-                    .map(|v| v as u64)
-                    .collect::<Vec<_>>()
-            };
-            let format = QuantizedFormat::ScaledF8E4M3FN;
-            let bytes = format.bytes_for_shape(&dims)?;
-            #[cfg(feature = "dynamic")]
-            if let crate::Device::Dynamic(device) = &owner {
-                let read = source.storage().read_encoded()?;
-                if bytes > i32::MAX as usize
-                    || read.num_bytes() > i32::MAX as usize
-                    || metadata.iter().any(|&word| word > u32::MAX as u64)
-                {
-                    return Err(crate::execution::dynamic::unsupported(
-                        device,
-                        "FP8 transcode outside shader index limits",
-                    ));
-                }
-            }
-            let axes = Tensor::from_slice_on(&metadata, &[metadata.len()], &owner).await?;
-            let chunks = source.numel().div_ceil(FP8_TRANSCODE_CHUNK);
-            let peak = if chunks == 0 {
-                Tensor::from_slice_on(&[0f32], &[1], &owner).await?
-            } else {
-                // SAFETY: `source` is ScaledF8E5M2 (matched above) and its view lies in storage; `encoded` checks
-                // extent and alignment, `axes` holds rank dims then strides (empty when contiguous), and the kernel
-                // writes the one F32 per FP8_TRANSCODE_CHUNK chunk that `partials` holds.
-                let [partials] = unsafe {
-                    Kernel::new(&owner, &DATA, &clumsy_fp8_e5m2_peak::TYPED)
-                        .allocate(
-                            &[&source, &axes],
-                            [crate::ValueSpec::dense::<f32>(&[chunks], owner.clone())?],
-                            &[],
-                            &(),
-                            |input, output, _| {
-                                Ok(E5M2PeakArgs {
-                                    source: e5m2_source(input)?,
-                                    output: Global::new_mut(output[0].dense::<f32>()?),
-                                })
-                            },
-                        )
-                        .await?
-                };
-                partials.max(.., false).await?
-            };
-            let header = absmax_header(&peak, ScaledF8E4M3FN::MAX).await?;
-            let mut output =
-                Allocation::new_format(bytes, crate::StorageFormat::Encoded(format), source.device()).await?;
-            crate::data::copy_into(&header, &mut output, 0).await?;
-            match source.device() {
-                #[cfg(feature = "dynamic")]
-                crate::DeviceRef::Dynamic(_) => {
-                    super::dispatch::shader::transcode(&source, &axes, &header, &mut output).await?;
-                }
-                _ => super::dispatch::transcode_e5m2(&source, &axes, &mut output)?,
-            }
-            // SAFETY: `output` is exactly 16 + numel bytes: the copied header carries `from_abs_max`'s positive finite
-            // scale, and `transcode_e5m2` (capture rejected, so status is checked) wrote every payload byte on the
-            // owner's stream.
-            Tensor::from_storage(
-                unsafe { Storage::encoded(format, output) },
-                DynLayout::contiguous(&dims)?,
-                0,
-            )?
-            .with_dequant_dtype(self.dtype())
-        })
-        .await?;
-        let result = if crate::autograd::recording() && self.requires_grad() {
-            super::straight_through(self, result, "quantize_scaled_fp8")?
-        } else {
-            result
-        };
-        Ok(result)
+/// Canonical attention input. E4 views retain their storage and scale; dense
+/// values use the normal quantizer. E5 views are converted from F32 logical
+/// values directly into E4 storage, without a dense reconstruction allocation.
+pub(crate) async fn fp8_to_e4(value: &Tensor) -> Result<Tensor> {
+    match value.quantization() {
+        None => return crate::quantized::quantize_with::<ScaledF8E4M3FN>(value, Fp8Scale::AbsMax).await,
+        Some(QuantizedFormat::ScaledF8E4M3FN) => return Ok(value.clone()),
+        Some(QuantizedFormat::ScaledF8E5M2) => {}
+        _ => anyhow::bail!("FP8 conversion requires dense or tensor-scaled FP8 storage"),
     }
+    crate::capture::reject("FP8 conversion inside capture")?;
+    let result = crate::no_grad(async {
+        use crate::operation::kernel::Kernel;
+        use clumsy_compute::memory::Global;
+        use clumsy_kernels::data::block_codec::{
+            E5M2PeakArgs,
+            clumsy_fp8_e5m2_peak,
+        };
+        let source = value.detach();
+        let owner = source.device().to_owned();
+        let dims: Vec<_> = source.layout().dims().collect();
+        let metadata = if source.layout().is_contiguous() {
+            Vec::new()
+        } else {
+            source
+                .layout()
+                .dims()
+                .chain(source.layout().strides())
+                .map(|v| v as u64)
+                .collect::<Vec<_>>()
+        };
+        let format = QuantizedFormat::ScaledF8E4M3FN;
+        let bytes = format.bytes_for_shape(&dims)?;
+        #[cfg(feature = "dynamic")]
+        if let crate::Device::Dynamic(device) = &owner {
+            let read = source.storage().read_encoded()?;
+            if bytes > i32::MAX as usize
+                || read.num_bytes() > i32::MAX as usize
+                || metadata.iter().any(|&word| word > u32::MAX as u64)
+            {
+                return Err(crate::execution::dynamic::unsupported(
+                    device,
+                    "FP8 transcode outside shader index limits",
+                ));
+            }
+        }
+        let axes = Tensor::from_slice_on(&metadata, &[metadata.len()], &owner).await?;
+        let chunks = source.numel().div_ceil(FP8_TRANSCODE_CHUNK);
+        let peak = if chunks == 0 {
+            Tensor::from_slice_on(&[0f32], &[1], &owner).await?
+        } else {
+            // SAFETY: `source` is ScaledF8E5M2 (matched above) and its view lies in storage; `encoded` checks
+            // extent and alignment, `axes` holds rank dims then strides (empty when contiguous), and the kernel
+            // writes the one F32 per FP8_TRANSCODE_CHUNK chunk that `partials` holds.
+            let [partials] = unsafe {
+                Kernel::new(&owner, &DATA, &clumsy_fp8_e5m2_peak::TYPED)
+                    .allocate(
+                        &[&source, &axes],
+                        [crate::ValueSpec::dense::<f32>(&[chunks], owner.clone())?],
+                        &[],
+                        &(),
+                        |input, output, _| {
+                            Ok(E5M2PeakArgs {
+                                source: e5m2_source(input)?,
+                                output: Global::new_mut(output[0].dense::<f32>()?),
+                            })
+                        },
+                    )
+                    .await?
+            };
+            partials.max(.., false).await?
+        };
+        let header = absmax_header(&peak, ScaledF8E4M3FN::MAX).await?;
+        let mut output = Allocation::new_format(bytes, crate::StorageFormat::Encoded(format), source.device()).await?;
+        crate::data::copy_into(&header, &mut output, 0).await?;
+        match source.device() {
+            #[cfg(feature = "dynamic")]
+            crate::DeviceRef::Dynamic(_) => {
+                super::dispatch::shader::transcode(&source, &axes, &header, &mut output).await?;
+            }
+            _ => super::dispatch::transcode_e5m2(&source, &axes, &mut output)?,
+        }
+        // SAFETY: `output` is exactly 16 + numel bytes: the copied header carries `from_abs_max`'s positive finite
+        // scale, and `transcode_e5m2` (capture rejected, so status is checked) wrote every payload byte on the
+        // owner's stream.
+        Tensor::from_storage(
+            unsafe { Storage::encoded(format, output) },
+            DynLayout::contiguous(&dims)?,
+            0,
+        )?
+        .with_dequant_dtype(value.dtype())
+    })
+    .await?;
+    let result = if crate::autograd::recording() && value.requires_grad() {
+        super::straight_through(value, result, "quantize_scaled_fp8")?
+    } else {
+        result
+    };
+    Ok(result)
 }
 
 /// Copy plain dense FP8 bits into one encoded allocation with a fixed,

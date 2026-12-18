@@ -1,5 +1,6 @@
 //! Small immutable-cache fixtures; capacity and exact values, not throughput claims.
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use safetensors::tensor::TensorView;
 use std::{
     fs,
@@ -311,8 +312,8 @@ async fn cycle(device: Device, label: &str) -> Result<()> {
         let got = layers[i].forward_single(&input()?).await?;
         assert!(got.device().same_device(&device.as_ref()));
         assert_eq!(
-            got.to_device(&Device::Cpu).await?.to_le_bytes().await?,
-            reference[i].forward_single(&input()?).await?.to_le_bytes().await?
+            to_le_bytes(&got.to_device(&Device::Cpu).await?).await?,
+            to_le_bytes(&reference[i].forward_single(&input()?).await?).await?
         );
         let stats = p.stats()?;
         assert!(stats.cache.allocated_bytes[0] <= 48 && stats.cache.peak_allocated_bytes[0] <= 48);

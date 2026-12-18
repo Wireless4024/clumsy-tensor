@@ -6,6 +6,7 @@ use clumsy_compute::ops::{
     UnaryOp,
 };
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 
 #[clumsy_compute_macros::test]
 async fn concrete_compute_configs_use_the_same_builtin_graph_format() -> Result<()> {
@@ -70,8 +71,8 @@ async fn reloaded_power_keeps_f32_exponents_for_narrow_inputs() -> Result<()> {
             .await?;
             assert_eq!(loaded.spec(), model.spec());
             assert_eq!(
-                loaded.forward(std::slice::from_ref(&x)).await?[0].to_le_bytes().await?,
-                x.powf(exponent).await?.to_le_bytes().await?
+                to_le_bytes(&loaded.forward(std::slice::from_ref(&x)).await?[0]).await?,
+                to_le_bytes(&x.powf(exponent).await?).await?
             );
         }};
     }

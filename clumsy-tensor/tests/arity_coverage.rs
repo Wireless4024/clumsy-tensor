@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     DType,
     Device,
@@ -20,9 +21,9 @@ async fn selection(device: &Device) -> Result<()> {
         .view(DynLayout::strided(&[2, 2], &[1, 2])?, 1)?;
     let no = Tensor::from_slice_on(&[100f64, 200.], &[2], device).await?;
     let before = [
-        mask.to_le_bytes().await?,
-        yes.to_le_bytes().await?,
-        no.to_le_bytes().await?,
+        to_le_bytes(&mask).await?,
+        to_le_bytes(&yes).await?,
+        to_le_bytes(&no).await?,
     ];
     let result = mask.where_cond(&yes, &no).await?;
     assert!(result.layout().dims().eq([2, 2]));
@@ -33,9 +34,9 @@ async fn selection(device: &Device) -> Result<()> {
     );
     assert_eq!(
         [
-            mask.to_le_bytes().await?,
-            yes.to_le_bytes().await?,
-            no.to_le_bytes().await?
+            to_le_bytes(&mask).await?,
+            to_le_bytes(&yes).await?,
+            to_le_bytes(&no).await?
         ],
         before
     );
@@ -55,7 +56,7 @@ async fn selection(device: &Device) -> Result<()> {
                 .await?;
             let yes = Tensor::from_slice_on(&yes, &[len], device).await?;
             let no = Tensor::from_slice_on(&no, &[len], device).await?;
-            assert_eq!(mask.where_cond(&yes, &no).await?.to_le_bytes().await?, expected);
+            assert_eq!(to_le_bytes(&mask.where_cond(&yes, &no).await?).await?, expected);
         }
     }
     let scalar = Tensor::from_slice_on(&[-1i64], &[], device).await?;
@@ -65,8 +66,8 @@ async fn selection(device: &Device) -> Result<()> {
         let yes = Tensor::from_slice_on(&values, &vec![2; rank], device).await?;
         let no = Tensor::from_slice_on(&[-1f32], &[], device).await?;
         assert_eq!(
-            scalar.where_cond(&yes, &no).await?.to_le_bytes().await?,
-            yes.to_le_bytes().await?
+            to_le_bytes(&scalar.where_cond(&yes, &no).await?).await?,
+            to_le_bytes(&yes).await?
         );
     }
     let yes = Tensor::from_slice_on(&[1u32, 2, 3], &[1, 3], device).await?;
@@ -87,8 +88,8 @@ async fn selection(device: &Device) -> Result<()> {
     let no_bits = Tensor::from_slice_on(&[0f64, 1.], &[2], device).await?;
     let high = Tensor::from_slice_on(&[256u32, 65_536], &[2], device).await?;
     assert_eq!(
-        high.where_cond(&yes_bits, &no_bits).await?.to_le_bytes().await?,
-        yes_bits.to_le_bytes().await?
+        to_le_bytes(&high.where_cond(&yes_bits, &no_bits).await?).await?,
+        to_le_bytes(&yes_bits).await?
     );
     let empty = Tensor::from_slice_on::<u8>(&[], &[0, 3], device).await?;
     assert_eq!(empty.where_cond(&yes, &yes).await?.numel(), 0);
@@ -128,11 +129,12 @@ async fn functions(device: &Device) -> Result<()> {
         }
     }
     assert_eq!(
-        x.gelu_erf().await?.to_le_bytes().await?,
-        x.apply(clumsy_tensor::Gelu::new(clumsy_tensor::GeluVariant::Full))
-            .await?
-            .to_le_bytes()
-            .await?
+        to_le_bytes(&x.gelu_erf().await?).await?,
+        to_le_bytes(
+            &x.apply(clumsy_tensor::Gelu::new(clumsy_tensor::GeluVariant::Full))
+                .await?
+        )
+        .await?
     );
     let edge = Tensor::from_slice_on(&[f32::NEG_INFINITY, -0., 0., f32::INFINITY, f32::NAN], &[5], device).await?;
     let erf = edge.erf().await?.to_device(&Device::Cpu).await?;
@@ -234,22 +236,23 @@ async fn functions(device: &Device) -> Result<()> {
             .iter()
             .flat_map(|v| v.mul_add(mul, -1.).to_le_bytes())
             .collect::<Vec<_>>();
-        assert_eq!(input.abs().await?.to_le_bytes().await?, abs);
-        assert_eq!(input.affine(mul, -1f32).await?.to_le_bytes().await?, affine);
+        assert_eq!(to_le_bytes(&input.abs().await?).await?, abs);
+        assert_eq!(to_le_bytes(&input.affine(mul, -1f32).await?).await?, affine);
     }
     // Compare dense grouped Tanh (including its tail) with the same backend's
     // small scalar entry. The HIP specialization must not change the result.
-    let reference = Tensor::from_slice_on(&values[..31], &[31], device)
-        .await?
-        .tanh()
-        .await?
-        .to_le_bytes()
-        .await?;
+    let reference = to_le_bytes(
+        &Tensor::from_slice_on(&values[..31], &[31], device)
+            .await?
+            .tanh()
+            .await?,
+    )
+    .await?;
     let input = storage.view(DynLayout::strided(&[n], &[1])?, 4)?;
     let expected = (4..n + 4)
         .flat_map(|at| reference[4 * (at % 31)..4 * (at % 31 + 1)].iter().copied())
         .collect::<Vec<_>>();
-    assert_eq!(input.tanh().await?.to_le_bytes().await?, expected);
+    assert_eq!(to_le_bytes(&input.tanh().await?).await?, expected);
     Ok(())
 }
 #[clumsy_compute_macros::test]
@@ -287,8 +290,8 @@ async fn expanded_value_operations_preserve_gradients() -> Result<()> {
     )
     .await?;
     assert_eq!(
-        alias.get(&x).unwrap().unwrap().to_le_bytes().await?,
-        full.get(&x).unwrap().unwrap().to_le_bytes().await?
+        to_le_bytes(alias.get(&x).unwrap().unwrap()).await?,
+        to_le_bytes(full.get(&x).unwrap().unwrap()).await?
     );
     Ok(())
 }

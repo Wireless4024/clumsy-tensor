@@ -4,6 +4,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 
 const SCOPE: &str = "encoder.readout";
 const FACTOR_BYTES: u64 = (32 + 2) * 4;
@@ -59,7 +60,7 @@ async fn storage(t: &Tensor) -> Result<Vec<u8>> {
     if t.quantization().is_some() {
         clumsy_tensor::quantized::encoded_bytes(t).await
     } else {
-        t.to_le_bytes().await
+        to_le_bytes(t).await
     }
 }
 
@@ -94,8 +95,8 @@ async fn exercise(base: &Tensor) -> Result<()> {
     .await?;
     assert_eq!(opt.step(&gradients).await?, 2);
     assert_ne!(
-        layer.forward_single_t(&input, true).await?.to_le_bytes().await?,
-        initial.to_le_bytes().await?
+        to_le_bytes(&layer.forward_single_t(&input, true).await?).await?,
+        to_le_bytes(&initial).await?
     );
     let live = layer.weight().acquire().await?;
     assert!(!live.requires_grad());
@@ -400,8 +401,8 @@ async fn merged_export_adds_the_update_to_a_dense_base() -> Result<()> {
         assert_eq!((plain.tensors, plain.merged.len()), (1, 0), "{dtype:?}");
         let stored = VarStore::load(&plain.index, Device::Cpu, LoadMode::Inference).await?;
         assert_eq!(
-            stored.get(&name)?.to_le_bytes().await?,
-            base.to_le_bytes().await?,
+            to_le_bytes(&stored.get(&name)?).await?,
+            to_le_bytes(&base).await?,
             "{dtype:?}"
         );
         let report = placement
@@ -414,8 +415,8 @@ async fn merged_export_adds_the_update_to_a_dense_base() -> Result<()> {
         // The F32 sum, rounded once to the stored type.
         let sum = base.to_dtype(DType::F32).await?.add_same_shape(&update).await?;
         let exact = sum.to_dtype(dtype).await?;
-        assert_ne!(exact.to_le_bytes().await?, base.to_le_bytes().await?, "{dtype:?}");
-        assert_eq!(weight.to_le_bytes().await?, exact.to_le_bytes().await?, "{dtype:?}");
+        assert_ne!(to_le_bytes(&exact).await?, to_le_bytes(&base).await?, "{dtype:?}");
+        assert_eq!(to_le_bytes(&weight).await?, to_le_bytes(&exact).await?, "{dtype:?}");
         std::fs::remove_dir_all(directory)?;
         // The report measures that rounding against the update: none for F32, some for BF16.
         let measured = &report.merged[0];
@@ -486,8 +487,8 @@ async fn merged_export_reports_each_weight_with_its_own_update() -> Result<()> {
         );
         let exact = Tensor::from_slice(&[1f32; 8], &[2, 4])?.add_same_shape(update).await?;
         assert_eq!(
-            merged.get(&name)?.to_le_bytes().await?,
-            exact.to_le_bytes().await?,
+            to_le_bytes(&merged.get(&name)?).await?,
+            to_le_bytes(&exact).await?,
             "{name}"
         );
     }

@@ -14,6 +14,7 @@ use clumsy_compute::{
         UnaryOp,
     },
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     DType,
@@ -189,8 +190,8 @@ where
         );
     }
     assert_eq!(
-        gpu.to_device(&Device::Cpu).await.unwrap().to_le_bytes().await.unwrap(),
-        input.to_le_bytes().await.unwrap()
+        to_le_bytes(&gpu.to_device(&Device::Cpu).await.unwrap()).await.unwrap(),
+        to_le_bytes(&input).await.unwrap()
     );
 }
 #[clumsy_compute_macros::test]
@@ -313,7 +314,7 @@ async fn hip_storage_owners_and_lifetimes() {
     let host = view.to_device(&Device::Cpu).await.unwrap();
     assert_eq!(host.layout(), view.layout());
     assert_eq!(host.start_offset(), view.start_offset());
-    assert_eq!(host.to_le_bytes().await.unwrap(), view.to_le_bytes().await.unwrap());
+    assert_eq!(to_le_bytes(&host).await.unwrap(), to_le_bytes(&view).await.unwrap());
     assert!(format!("{x}").contains("Hip"));
     let (expected, output) = {
         let layout = DynLayout::strided(&[2; 7], &[1093, 364, 121, 59, 28, 13, 5]).unwrap();
@@ -385,7 +386,7 @@ async fn hip_native_families_and_unsupported_boundaries() {
     update.apply(&mut p, &mut m, &mut v, &x).await.unwrap();
     p.fill(1f32).await.unwrap();
     p.set(&x).await.unwrap();
-    assert_eq!(p.to_le_bytes().await.unwrap(), x.to_le_bytes().await.unwrap());
+    assert_eq!(to_le_bytes(&p).await.unwrap(), to_le_bytes(&x).await.unwrap());
     let rng = clumsy_tensor::Rng::new(17);
     assert_eq!(rng.uniform(&[4], DType::F32, &device, 0., 1.).await.unwrap().numel(), 4);
     assert_eq!(rng.position(), 1);
@@ -755,17 +756,14 @@ async fn hip_cuda_transfers_preserve_pending_views_and_destination_ownership() {
         drop(result);
         let host = expected.view(layout.clone(), 3).unwrap();
         assert_eq!(
-            transferred.to_le_bytes().await.unwrap(),
-            host.to_le_bytes().await.unwrap()
+            to_le_bytes(&transferred).await.unwrap(),
+            to_le_bytes(&host).await.unwrap()
         );
         assert_eq!(
-            transferred
-                .view(DynLayout::contiguous(&[64]).unwrap(), 0)
-                .unwrap()
-                .to_le_bytes()
+            to_le_bytes(&transferred.view(DynLayout::contiguous(&[64]).unwrap(), 0).unwrap())
                 .await
                 .unwrap(),
-            expected.to_le_bytes().await.unwrap()
+            to_le_bytes(&expected).await.unwrap()
         );
         compare::<f32>(&host.neg().await.unwrap(), &output).await;
     }

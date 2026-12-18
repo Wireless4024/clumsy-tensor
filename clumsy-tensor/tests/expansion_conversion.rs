@@ -2,6 +2,10 @@ use clumsy_compute::{
     FloatExpansion32 as E32,
     FloatExpansion64 as E64,
 };
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -62,15 +66,15 @@ async fn oracle(device: &Device) -> Result<()> {
             }
         }
         let len = inputs.len() / from.size_in_bytes();
-        let input = Tensor::from_le_bytes(&inputs, from, &[len], device).await?;
+        let input = from_le_bytes(&inputs, from, &[len], device).await?;
         let output = input.to_dtype(to).await?;
         assert_eq!(output.dtype(), to);
         assert!(output.layout().dims().eq([len]));
         assert!(output.device().same_device(&input.device()));
         assert_eq!(output.storage().num_bytes(), outputs.len());
-        assert_eq!(output.to_le_bytes().await?, outputs, "{from:?} -> {to:?}");
+        assert_eq!(to_le_bytes(&output).await?, outputs, "{from:?} -> {to:?}");
         for (case, expected) in errors {
-            let input = Tensor::from_le_bytes(&case.bytes, from, &[], device).await?;
+            let input = from_le_bytes(&case.bytes, from, &[], device).await?;
             let error = input.to_dtype(to).await.unwrap_err();
             assert_eq!(
                 error.downcast_ref::<TensorError>(),
@@ -86,12 +90,9 @@ async fn oracle(device: &Device) -> Result<()> {
                 })
             );
         }
-        let empty = Tensor::from_le_bytes(&[], from, &[0, 3], device)
-            .await?
-            .to_dtype(to)
-            .await?;
+        let empty = from_le_bytes(&[], from, &[0, 3], device).await?.to_dtype(to).await?;
         assert!(empty.layout().dims().eq([0, 3]));
-        assert!(empty.to_le_bytes().await?.is_empty());
+        assert!(to_le_bytes(&empty).await?.is_empty());
     }
     device.synchronize().await
 }
@@ -178,34 +179,34 @@ async fn component_codec(device: &Device) -> Result<()> {
         let bytes: Vec<_> = (0..12 * width)
             .map(|i| [0, 0x80, 0xff, 0x7f, 0x42, 0x55, 0xaa, 0][i % 8])
             .collect();
-        let input = Tensor::from_le_bytes(&bytes, dtype, &[3, 4], device).await?;
-        assert_eq!(input.to_le_bytes().await?, bytes);
+        let input = from_le_bytes(&bytes, dtype, &[3, 4], device).await?;
+        assert_eq!(to_le_bytes(&input).await?, bytes);
         let view = input.view(DynLayout::strided(&[2, 2], &[4, 1])?, 5)?;
         let expected: Vec<_> = [5, 6, 9, 10]
             .into_iter()
             .flat_map(|i| bytes[i * width..(i + 1) * width].iter().copied())
             .collect();
-        assert_eq!(view.to_le_bytes().await?, expected);
-        assert_eq!(view.copy().await?.to_le_bytes().await?, expected);
-        assert_eq!(view.contiguous().await?.to_le_bytes().await?, expected);
+        assert_eq!(to_le_bytes(&view).await?, expected);
+        assert_eq!(to_le_bytes(&view.copy().await?).await?, expected);
+        assert_eq!(to_le_bytes(&view.contiguous().await?).await?, expected);
         let mut destination = TensorMut::from_le_bytes(&vec![0; 4 * width], dtype, &[2, 2], device).await?;
         destination.set(&view).await?;
-        assert_eq!(destination.to_tensor().to_le_bytes().await?, expected);
+        assert_eq!(to_le_bytes(&destination.to_tensor()).await?, expected);
         // Singleton/empty axes may carry arbitrarily large unused strides.
         let singleton = input.view(DynLayout::strided(&[1, 1], &[usize::MAX, usize::MAX])?, 0)?;
-        assert_eq!(singleton.copy().await?.to_le_bytes().await?, bytes[..width]);
+        assert_eq!(to_le_bytes(&singleton.copy().await?).await?, bytes[..width]);
         let mut target = TensorMut::from_le_bytes(&vec![0; width], dtype, &[1, 1], device).await?;
         target.set(&singleton).await?;
-        assert_eq!(target.to_tensor().to_le_bytes().await?, bytes[..width]);
+        assert_eq!(to_le_bytes(&target.to_tensor()).await?, bytes[..width]);
         let empty = input.view(DynLayout::strided(&[0, 2], &[usize::MAX, usize::MAX])?, 0)?;
-        assert!(empty.copy().await?.to_le_bytes().await?.is_empty());
-        let scalar = Tensor::from_le_bytes(&bytes[..width], dtype, &[], device).await?;
+        assert!(to_le_bytes(&empty.copy().await?).await?.is_empty());
+        let scalar = from_le_bytes(&bytes[..width], dtype, &[], device).await?;
         assert!(scalar.to_dtype(dtype).await?.shares_storage(&scalar));
         let pool = TensorPool::new(expected.len());
         let pooled = pool
             .load_bytes(&expected, StorageFormat::Dense(dtype), &[2, 2], device, expected.len())
             .await?;
-        assert_eq!(pooled.to_le_bytes().await?, expected);
+        assert_eq!(to_le_bytes(&pooled).await?, expected);
     }
     device.synchronize().await
 }

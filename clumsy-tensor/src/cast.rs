@@ -46,80 +46,85 @@ impl Tensor {
     /// round directly to F32/F64 nearest/even, including subnormals, signed
     /// underflow zero and overflow infinity. These casts support graph VJP/JVP
     /// and coefficientwise Taylor under the real-cast derivative convention.
-    pub async fn to_dtype(&self, dtype: DType) -> Result<Self> {
-        let attempt = self.to_dtype_on_owner(dtype).await;
-        crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
-            Box::pin(input.to_dtype(dtype)).await
-        })
-        .await
+    pub fn to_dtype(&self, dtype: DType) -> impl Future<Output = Result<Self>> {
+        cast(self, dtype)
     }
-    async fn to_dtype_on_owner(&self, dtype: DType) -> Result<Self> {
-        if dtype == self.dtype() {
-            return Ok(self.clone());
-        }
-        self.storage().require_dense("to_dtype")?;
-        let expansion = expansion_dtype(self.dtype()) || expansion_dtype(dtype);
-        let decimal = matches!(self.dtype(), DType::DECIMAL128 | DType::DECIMAL512)
-            || matches!(dtype, DType::DECIMAL128 | DType::DECIMAL512);
-        if decimal {
-            crate::capture::reject("decimal numerical conversion inside forward capture")?;
-        }
-        if expansion {
-            if self.requires_grad() {
-                return Err(TensorError::BackwardNotSupported {
-                    operation: "expansion to_dtype",
-                }
-                .into());
-            }
-            crate::capture::reject("expansion numerical conversion inside forward capture")?;
-        }
-        if crate::autograd::recording()
-            && self.requires_grad()
-            && !matches!(dtype, DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512)
-            && !(dtype == DType::BF16 && self.dtype() == DType::F32)
-        {
-            return Err(TensorError::BackwardNotSupported { operation: "to_dtype" }.into());
-        }
-        let allocation = if decimal {
-            dispatch_decimal(self, dtype).await?
-        } else if expansion {
-            dispatch_expansion(self, dtype).await?
-        } else {
-            match self.device() {
-                #[cfg(feature = "dynamic")]
-                crate::DeviceRef::Dynamic(device) => dispatch_dynamic(device, self, dtype).await?,
-                _ => dispatch(self, dtype)?,
-            }
-        };
-        let layout = DynLayout::contiguous(&self.layout().dims().collect::<Vec<_>>())?;
-        // SAFETY: each dispatch path returns a fresh allocation of numel `dtype` values whose cast or checked-cast
-        // entry writes every logical element, inline on CPU or enqueued on the source owner's stream; checked
-        // casts return it only after a clean status readback.
-        let result = Tensor::from_storage(unsafe { Storage::initialized(dtype, allocation) }, layout, 0)?;
-        let result = if crate::autograd::recording() && self.requires_grad() {
-            let gradient = if dtype == DType::BF16 {
-                crate::spec::services::<crate::BF16>()
-            } else {
-                family::float_gradient(dtype, "to_dtype")?
-            };
-            let graph = matches!(
-                self.dtype(),
-                DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512
-            ) && dtype != DType::BF16
-                && self.backprop().expect("tracked cast input").gradient.dtype == self.dtype();
-            crate::operation::record::record_single(result, [self.clone()], backward::Cast { graph }, gradient)?
-        } else {
-            result
-        };
-        crate::capture::view(
-            "clumsy.view.cast",
-            || serde_json::json!({"dtype": format!("{dtype:?}")}),
-            self,
-            &result,
-            || crate::capture::ShapeRule::Preserve { input: 0 },
-        )?;
-        Ok(result)
+}
+
+async fn cast(input: &Tensor, dtype: DType) -> Result<Tensor> {
+    let attempt = cast_on_owner(input, dtype).await;
+    crate::execution::or_last_resort(input, attempt, [input], async |[input]| {
+        Box::pin(cast(&input, dtype)).await
+    })
+    .await
+}
+
+async fn cast_on_owner(input: &Tensor, dtype: DType) -> Result<Tensor> {
+    if dtype == input.dtype() {
+        return Ok(input.clone());
     }
+    input.storage().require_dense("to_dtype")?;
+    let expansion = expansion_dtype(input.dtype()) || expansion_dtype(dtype);
+    let decimal = matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512)
+        || matches!(dtype, DType::DECIMAL128 | DType::DECIMAL512);
+    if decimal {
+        crate::capture::reject("decimal numerical conversion inside forward capture")?;
+    }
+    if expansion {
+        if input.requires_grad() {
+            return Err(TensorError::BackwardNotSupported {
+                operation: "expansion to_dtype",
+            }
+            .into());
+        }
+        crate::capture::reject("expansion numerical conversion inside forward capture")?;
+    }
+    if crate::autograd::recording()
+        && input.requires_grad()
+        && !matches!(dtype, DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512)
+        && !(dtype == DType::BF16 && input.dtype() == DType::F32)
+    {
+        return Err(TensorError::BackwardNotSupported { operation: "to_dtype" }.into());
+    }
+    let allocation = if decimal {
+        dispatch_decimal(input, dtype).await?
+    } else if expansion {
+        dispatch_expansion(input, dtype).await?
+    } else {
+        match input.device() {
+            #[cfg(feature = "dynamic")]
+            crate::DeviceRef::Dynamic(device) => dispatch_dynamic(device, input, dtype).await?,
+            _ => dispatch(input, dtype)?,
+        }
+    };
+    let layout = DynLayout::contiguous(&input.layout().dims().collect::<Vec<_>>())?;
+    // SAFETY: each dispatch path returns a fresh allocation of numel `dtype` values whose cast or checked-cast
+    // entry writes every logical element, inline on CPU or enqueued on the source owner's stream; checked
+    // casts return it only after a clean status readback.
+    let result = Tensor::from_storage(unsafe { Storage::initialized(dtype, allocation) }, layout, 0)?;
+    let result = if crate::autograd::recording() && input.requires_grad() {
+        let gradient = if dtype == DType::BF16 {
+            crate::spec::services::<crate::BF16>()
+        } else {
+            family::float_gradient(dtype, "to_dtype")?
+        };
+        let graph = matches!(
+            input.dtype(),
+            DType::F32 | DType::F64 | DType::DECIMAL128 | DType::DECIMAL512
+        ) && dtype != DType::BF16
+            && input.backprop().expect("tracked cast input").gradient.dtype == input.dtype();
+        crate::operation::record::record_single(result, [input.clone()], backward::Cast { graph }, gradient)?
+    } else {
+        result
+    };
+    crate::capture::view(
+        "clumsy.view.cast",
+        || serde_json::json!({"dtype": format!("{dtype:?}")}),
+        input,
+        &result,
+        || crate::capture::ShapeRule::Preserve { input: 0 },
+    )?;
+    Ok(result)
 }
 
 mod backward {

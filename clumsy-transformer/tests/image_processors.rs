@@ -5,6 +5,10 @@ use clumsy_nn::{
     Result,
     Tensor,
 };
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use clumsy_transformer::{
     gemma::gemma4,
     image::{
@@ -46,7 +50,7 @@ async fn compare(
         "{name}: pixel shape/dtype"
     );
     let actual = pixels.to_device(&Device::Cpu).await?;
-    let reference = Tensor::from_le_bytes(expected.data(), DType::F32, expected.shape(), &Device::Cpu).await?;
+    let reference = from_le_bytes(expected.data(), DType::F32, expected.shape(), &Device::Cpu).await?;
     let mut maximum = 0.0f32;
     for (index, (&a, &b)) in actual
         .as_slice::<f32>()?
@@ -66,7 +70,7 @@ async fn compare(
         "{name}: position shape/dtype"
     );
     ensure!(
-        positions.to_le_bytes().await? == expected.data(),
+        to_le_bytes(positions).await? == expected.data(),
         "{name}: position/grid mismatch"
     );
     assert_eq!(plan.pixel_shape(), pixels.shape().as_slice());

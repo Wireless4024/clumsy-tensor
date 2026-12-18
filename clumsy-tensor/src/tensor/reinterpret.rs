@@ -75,7 +75,7 @@ impl Tensor {
     /// address aligned for that dtype. Integer/floating primitives except padded
     /// FP4, and nonzero FloatExpansion32/64 limb counts, are admitted targets.
     /// Encoded quantized storage is not a dense bitcast source. Bitcasts use
-    /// native byte order; [`Self::to_le_bytes`] is a separate byte encoding.
+    /// native byte order; [`crate::bytes::to_le_bytes`] is a separate byte encoding.
     ///
     /// A dtype change rejects tracked inputs, including inside `no_grad`; call
     /// [`Self::detach`] explicitly. No bitcast derivative or straight-through

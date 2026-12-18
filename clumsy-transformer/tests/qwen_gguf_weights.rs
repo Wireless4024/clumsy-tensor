@@ -4,6 +4,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 #[path = "support/metrics.rs"]
 mod metrics;
@@ -77,11 +78,7 @@ async fn hf_peft_checks_gguf_projection_coordinates() -> Result<()> {
                 },
             )
             .await?;
-        model
-            .forward(&[1, 3, 4, 7].map(U24::new), Logits::All)
-            .await?
-            .to_le_bytes()
-            .await
+        to_le_bytes(&model.forward(&[1, 3, 4, 7].map(U24::new), Logits::All).await?).await
     };
     // A single nonzero A column and B row select one input/output coordinate.
     // Qwen HF head 1 starts at channel 8 (GGUF: 16); Smol HF channel 1 maps to GGUF channel 2.
@@ -248,9 +245,9 @@ async fn train_selected<const N: usize>(
     for name in names {
         let master = params.get(name)?.variable().tensor();
         assert_eq!(master.dtype(), DType::BF16);
-        masters.push((name, master.clone(), master.to_le_bytes().await?));
+        masters.push((name, master.clone(), to_le_bytes(master).await?));
     }
-    let before = no_grad(model.forward(tokens, Logits::All)).await?.to_le_bytes().await?;
+    let before = to_le_bytes(&no_grad(model.forward(tokens, Logits::All)).await?).await?;
     let mut opt = AdamW::new(
         params,
         AdamWConfig {
@@ -269,9 +266,9 @@ async fn train_selected<const N: usize>(
         N
     );
     for (name, master, before) in masters {
-        assert_ne!(master.to_le_bytes().await?, before, "unchanged QAT master {name}");
+        assert_ne!(to_le_bytes(&master).await?, before, "unchanged QAT master {name}");
     }
-    let expected = no_grad(model.forward(tokens, Logits::All)).await?.to_le_bytes().await?;
+    let expected = to_le_bytes(&no_grad(model.forward(tokens, Logits::All)).await?).await?;
     assert_ne!(before, expected);
     Ok((model, expected))
 }
@@ -310,7 +307,7 @@ async fn gemma_exact_embedding_scopes_match_stock_logits() -> Result<()> {
             .await?
             .load_model(device.clone(), qat_inference())
             .await?;
-        model.forward(&tokens, Logits::All).await?.to_le_bytes().await
+        to_le_bytes(&model.forward(&tokens, Logits::All).await?).await
     };
     assert_eq!(
         logits("CLUMSY_GEMMA_LORA_GGUF").await?,
@@ -332,7 +329,7 @@ async fn gemma_exact_embedding_scopes_match_stock_logits() -> Result<()> {
     let loaded =
         AutoTransformerModel::from_checkpoint(SourceArchive::open(&file).await?, device, qat_inference()).await?;
     assert_eq!(
-        loaded.forward(&tokens, Logits::All).await?.to_le_bytes().await?,
+        to_le_bytes(&loaded.forward(&tokens, Logits::All).await?).await?,
         expected
     );
     std::fs::remove_file(file)?;
@@ -407,14 +404,14 @@ async fn q8_qat_roundtrip(env: &str, scope: &str, name: &str, invalid: &str) -> 
         )
         .await?;
     assert_eq!(
-        replaced.forward(&tokens, Logits::All).await?.to_le_bytes().await?,
+        to_le_bytes(&replaced.forward(&tokens, Logits::All).await?).await?,
         expected
     );
     drop(replaced);
     let loaded =
         AutoTransformerModel::from_checkpoint(SourceArchive::open(&full).await?, device, qat_inference()).await?;
     assert_eq!(
-        loaded.forward(&tokens, Logits::All).await?.to_le_bytes().await?,
+        to_le_bytes(&loaded.forward(&tokens, Logits::All).await?).await?,
         expected
     );
     std::fs::remove_dir_all(dir)?;
@@ -540,14 +537,14 @@ async fn selective_qat_both_exports_reload_decoder_logits() -> Result<()> {
         .load_model(device.clone(), inference.clone())
         .await?;
     let logits = plain.forward(&tokens, Logits::All).await?;
-    assert_eq!(logits.to_le_bytes().await?.len(), expected.len());
+    assert_eq!(to_le_bytes(&logits).await?.len(), expected.len());
     drop(plain);
     let loaded =
         AutoTransformerModel::from_checkpoint(SourceArchive::open(&full).await?, device.clone(), inference.clone())
             .await?;
     assert_eq!(
         expected,
-        loaded.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+        to_le_bytes(&loaded.forward(&tokens, Logits::All).await?).await?
     );
     drop(loaded);
     let base_plan = PretrainedSource::resolve(&base, Default::default())
@@ -584,7 +581,7 @@ async fn selective_qat_both_exports_reload_decoder_logits() -> Result<()> {
     let loaded = plan.load(device).await?;
     assert_eq!(
         expected,
-        loaded.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+        to_le_bytes(&loaded.forward(&tokens, Logits::All).await?).await?
     );
     std::fs::remove_dir_all(dir)?;
     Ok(())
@@ -683,20 +680,14 @@ async fn check_block_checkpoint<const N: usize>(path: &std::path::Path, targets:
         let mut observed = Vec::new();
         for _ in 0..2 {
             let logits = model.forward(&tokens, Logits::All).await?;
-            observed.push(logits.to_le_bytes().await?);
+            observed.push(to_le_bytes(&logits).await?);
             let grads = backward(&causal_lm_loss(&logits, &labels).await?, None, BackwardMode::Detached).await?;
             for factor in &factors {
-                observed.push(
-                    grads
-                        .get(factor)?
-                        .context("missing A/B gradient")?
-                        .to_le_bytes()
-                        .await?,
-                );
+                observed.push(to_le_bytes(grads.get(factor)?.context("missing A/B gradient")?).await?);
             }
             ensure!(opt.step(&grads).await? == factors.len());
             for factor in &factors {
-                observed.push(factor.to_le_bytes().await?);
+                observed.push(to_le_bytes(factor).await?);
             }
         }
         Ok(observed)
@@ -745,7 +736,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
             },
         )
         .await?;
-        model.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+        to_le_bytes(&model.forward(&tokens, Logits::All).await?).await?
     };
     let training = ModelLoadOptions {
         mode: LoadMode::Training,
@@ -799,7 +790,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
     for step in 0..2 {
         let logits = model.forward(&tokens, Logits::All).await?;
         if step == 0 {
-            ensure!(logits.to_le_bytes().await? == baseline);
+            ensure!(to_le_bytes(&logits).await? == baseline);
         }
         let loss = causal_lm_loss(&logits, &labels).await?;
         ensure!(loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0].is_finite());
@@ -819,7 +810,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
         }
         ensure!(opt.step(&grads).await? == 2);
     }
-    let adapted = model.forward(&tokens, Logits::All).await?.to_le_bytes().await?;
+    let adapted = to_le_bytes(&model.forward(&tokens, Logits::All).await?).await?;
     ensure!(adapted != baseline);
 
     // The trained factors on an inference load of the same GGUF reproduce the adapted
@@ -863,7 +854,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
     };
     let frozen = load(serving(true)).await?;
     ensure!(
-        frozen.forward(&tokens, Logits::All).await?.to_le_bytes().await? == adapted,
+        to_le_bytes(&frozen.forward(&tokens, Logits::All).await?).await? == adapted,
         "saved factors on an inference load differ from the trained model"
     );
     let (replayed, stats) = generate(frozen).await?;
@@ -887,7 +878,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
         .join(format!("../target/qwen-peft-{}-{format:?}", std::process::id()));
     peft::save(&model, &directory, "tiny-qwen-text", peft::HfTextTower::CausalLm).await?;
     b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
-    ensure!(model.forward(&tokens, Logits::All).await?.to_le_bytes().await? == baseline);
+    ensure!(to_le_bytes(&model.forward(&tokens, Logits::All).await?).await? == baseline);
     drop((model, opt));
     // The written directory names the decoder as the standalone HF text model does. A
     // training load continues from its factors and an inference load applies them.
@@ -899,7 +890,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
     })
     .await?;
     ensure!(restored.parameters()?.len() == 2);
-    ensure!(restored.forward(&tokens, Logits::All).await?.to_le_bytes().await? == adapted);
+    ensure!(to_le_bytes(&restored.forward(&tokens, Logits::All).await?).await? == adapted);
     drop(restored);
     let served = load(ModelLoadOptions {
         adapter: Some(adapter),
@@ -908,7 +899,7 @@ async fn check_text_sft_adapters(format: clumsy_tensor::QuantizedFormat) -> Resu
     .await?;
     ensure!(
         served.training_state().is_none()
-            && served.forward(&tokens, Logits::All).await?.to_le_bytes().await? == adapted,
+            && to_le_bytes(&served.forward(&tokens, Logits::All).await?).await? == adapted,
         "the PEFT directory on an inference load differs from the trained model"
     );
     std::fs::remove_dir_all(directory)?;

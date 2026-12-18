@@ -19,6 +19,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use clumsy_transformer::{
     U24,
@@ -150,20 +151,15 @@ async fn fixed_rgba_decoder_adapter_reload() -> Result<()> {
     let vae = std::env::var("CLUMSY_IMAGE21_GRAD_VAE")?;
     let rgba = fixed_rgba(&device, 32).await?;
     let latents = Encoder::load(&vae, device.clone()).await?.encode(&rgba).await?;
-    let base = Decoder::load(&vae, device.clone())
-        .await?
-        .decode(&latents)
-        .await?
-        .to_le_bytes()
-        .await?;
+    let base = to_le_bytes(&Decoder::load(&vae, device.clone()).await?.decode(&latents).await?).await?;
     let config = lora::config(SCOPE);
     let decoder = Decoder::load_for_training(&vae, device.clone(), Some(config.clone())).await?;
     let params = decoder.parameters()?;
     assert_eq!(params.len(), 2);
     let b = params.get("post_quant_conv.lora.b.weight")?.variable().clone();
-    let initial = b.tensor().to_le_bytes().await?;
+    let initial = to_le_bytes(b.tensor()).await?;
     let reconstruction = decoder.decode(&latents).await?;
-    assert_eq!(reconstruction.to_le_bytes().await?, base);
+    assert_eq!(to_le_bytes(&reconstruction).await?, base);
     let loss = reconstruction
         .to_dtype(DType::F32)
         .await?
@@ -186,8 +182,8 @@ async fn fixed_rgba_decoder_adapter_reload() -> Result<()> {
     )
     .await?;
     assert_eq!(optimizer.step(&grads).await?, 2);
-    assert_ne!(b.tensor().to_le_bytes().await?, initial);
-    let trained = decoder.decode(&latents).await?.to_le_bytes().await?;
+    assert_ne!(to_le_bytes(b.tensor()).await?, initial);
+    let trained = to_le_bytes(&decoder.decode(&latents).await?).await?;
     assert_ne!(trained, base);
     let dir = peft::Directory(
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("vae-post-quant-{}", std::process::id())),
@@ -195,13 +191,13 @@ async fn fixed_rgba_decoder_adapter_reload() -> Result<()> {
     let factors = clumsy_nn::LoraFactors::from_parameters(&config, &params).await?;
     clumsy_nn::peft::save(&dir.0, &config, &factors, None, None).await?;
     b.mutable().set(&creation::full_like(b.tensor(), 0.).await?).await?;
-    assert_eq!(decoder.decode(&latents).await?.to_le_bytes().await?, base);
+    assert_eq!(to_le_bytes(&decoder.decode(&latents).await?).await?, base);
     let file = clumsy_nn::peft::AdapterFile::open(&dir.0).await?;
     let frozen = Decoder::load_with_adapter(&vae, device, &file).await?;
     assert!(frozen.parameters().is_err());
     let pixels = frozen.decode(&latents).await?;
     assert!(!pixels.requires_grad());
-    assert_eq!(pixels.to_le_bytes().await?, trained);
+    assert_eq!(to_le_bytes(&pixels).await?, trained);
     Ok(())
 }
 
@@ -216,20 +212,15 @@ async fn fixed_rgba_decoder_pointwise_qat() -> Result<()> {
     let vae = PathBuf::from(std::env::var("CLUMSY_IMAGE21_GRAD_VAE")?);
     let rgba = fixed_rgba(&device, 32).await?;
     let latents = Encoder::load(&vae, device.clone()).await?.encode(&rgba).await?;
-    let bare = Decoder::load(&vae, device.clone())
-        .await?
-        .decode(&latents)
-        .await?
-        .to_le_bytes()
-        .await?;
+    let bare = to_le_bytes(&Decoder::load(&vae, device.clone()).await?.decode(&latents).await?).await?;
     let decoder = Decoder::load_for_post_quant_qat(&vae, device.clone(), clumsy_nn::QuantizedFormat::Q8_0).await?;
     let params = decoder.parameters()?;
     assert_eq!(params.len(), 1);
     let master = params.get(WEIGHT)?.variable().tensor().clone();
     assert_eq!(master.shape(), [64, 64, 1, 1]);
-    let initial = master.to_le_bytes().await?;
+    let initial = to_le_bytes(&master).await?;
     let pixels = decoder.decode(&latents).await?;
-    let before = pixels.to_le_bytes().await?;
+    let before = to_le_bytes(&pixels).await?;
     assert_ne!(before, bare, "training forward bypassed the encoder");
     let loss = pixels
         .to_dtype(DType::F32)
@@ -257,8 +248,8 @@ async fn fixed_rgba_decoder_pointwise_qat() -> Result<()> {
     )
     .await?;
     assert_eq!(optimizer.step(&grads).await?, 1);
-    assert_ne!(master.to_le_bytes().await?, initial);
-    let trained = decoder.decode(&latents).await?.to_le_bytes().await?;
+    assert_ne!(to_le_bytes(&master).await?, initial);
+    let trained = to_le_bytes(&decoder.decode(&latents).await?).await?;
     assert_ne!(trained, before);
 
     let dir =
@@ -295,7 +286,7 @@ async fn fixed_rgba_decoder_pointwise_qat() -> Result<()> {
     assert!(frozen.parameters().is_err());
     let reopened = frozen.decode(&latents).await?;
     assert!(!reopened.requires_grad());
-    assert_eq!(reopened.to_le_bytes().await?, trained);
+    assert_eq!(to_le_bytes(&reopened).await?, trained);
     Ok(())
 }
 
@@ -374,7 +365,7 @@ async fn fixed_rgba_reconstruction_backward() -> Result<()> {
         grads.get(last)?.context("decoder output convolution")?,
     )
     .await?;
-    let before = (first.to_le_bytes().await?, last.to_le_bytes().await?);
+    let before = (to_le_bytes(first).await?, to_le_bytes(last).await?);
     let mut optimizer = AdamW::new(
         params.clone(),
         AdamWConfig {
@@ -386,7 +377,7 @@ async fn fixed_rgba_reconstruction_backward() -> Result<()> {
     .await?;
     let stepped = optimizer.step(&grads).await?;
     ensure!(
-        stepped == params.len() && first.to_le_bytes().await? != before.0 && last.to_le_bytes().await? != before.1,
+        stepped == params.len() && to_le_bytes(first).await? != before.0 && to_le_bytes(last).await? != before.1,
         "missing reconstruction update"
     );
     eprintln!(

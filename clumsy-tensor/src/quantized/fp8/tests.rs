@@ -83,7 +83,7 @@ async fn conversion(device: &Device) -> Result<()> {
                 let input = allocation
                     .view(DynLayout::strided(&dims, &strides)?, offset)?
                     .with_dequant_dtype(dtype)?;
-                let output = input.fp8_to_e4().await?;
+                let output = fp8_to_e4(&input).await?;
                 assert_eq!(output.quantization(), Some(QuantizedFormat::ScaledF8E4M3FN));
                 assert_eq!(output.dtype(), dtype);
                 assert_eq!(output.layout().dims().collect::<Vec<_>>(), dims);
@@ -100,7 +100,7 @@ async fn conversion(device: &Device) -> Result<()> {
         let mut bytes = 0.7f32.to_le_bytes().to_vec();
         bytes.resize(16 + len, 0);
         let input = crate::quantized::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
-        let output = input.fp8_to_e4().await?;
+        let output = fp8_to_e4(&input).await?;
         let mut expected = 1f32.to_le_bytes().to_vec();
         expected.resize(16 + len, 0);
         assert_eq!(
@@ -116,7 +116,7 @@ async fn conversion(device: &Device) -> Result<()> {
     let view = allocation
         .view(DynLayout::strided(&[2, 2, 3], &[20, 8, 2])?, 1)?
         .with_dequant_dtype(DType::BF16)?;
-    let converted = view.fp8_to_e4().await?;
+    let converted = fp8_to_e4(&view).await?;
     assert!(converted.shares_storage(&view));
     assert_eq!(converted.start_offset(), view.start_offset());
     assert_eq!(
@@ -129,13 +129,13 @@ async fn conversion(device: &Device) -> Result<()> {
         bytes.resize(16, 0);
         bytes.push(code);
         let input = crate::quantized::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
-        assert!(input.fp8_to_e4().await.is_err(), "nonfinite E5 code {code:#04x}");
+        assert!(fp8_to_e4(&input).await.is_err(), "nonfinite E5 code {code:#04x}");
     }
     let mut bytes = f32::MAX.to_le_bytes().to_vec();
     bytes.resize(16, 0);
     bytes.push(0x40); // 2 * finite source scale overflows during logical decoding.
     let input = crate::quantized::from_encoded_format(QuantizedFormat::ScaledF8E5M2, &bytes, device).await?;
-    assert!(input.fp8_to_e4().await.is_err(), "nonfinite decoded logical input");
+    assert!(fp8_to_e4(&input).await.is_err(), "nonfinite decoded logical input");
     println!(
         "FP8_TRANSCODE_PASS {device:?}: every finite E5 code, F32 scale oracle, three decode dtypes, strided origins, chunk tails, nonfinite rejection"
     );

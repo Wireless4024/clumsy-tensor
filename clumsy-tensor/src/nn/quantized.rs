@@ -523,7 +523,7 @@ pub(super) fn dense_product_offered(device: &crate::DynamicDevice, lhs: &Tensor,
     let weight = rhs.detach();
     let stored = storage_order(&weight)?;
     let source = stored.as_ref().unwrap_or(&weight);
-    source.dequantize_offered(device, weight.dtype())?;
+    crate::quantized::dequantize_offered(source, device, weight.dtype())?;
     // The decoded values are contiguous in the order they decode.
     let dense = DynLayout::contiguous(source.layout())?;
     let dense = match stored {

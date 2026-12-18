@@ -3,6 +3,7 @@ use clumsy_compute::{
     BigDecimal,
     BigInteger,
 };
+use clumsy_tensor::operation::special;
 use clumsy_tensor::{
     Device,
     Result,
@@ -16,11 +17,11 @@ const REJECT: ConstantOutputs = ConstantOutputs::Reject;
 #[path = "common/decimal_fixture.rs"]
 mod decimal_fixture;
 use decimal_fixture::value;
-async fn prefix(input: &Tensor, first: u32, end: u32, function: &str) -> Result<Vec<Tensor>> {
+async fn prefix(input: &Tensor, first: u32, end: u32, function: &str) -> Result<Box<[Tensor]>> {
     match function {
-        "log_gamma" => input.log_gamma_coefficients(first, end).await,
-        "zeta" => input.zeta_coefficients(first, end, false).await,
-        "deflated_zeta" => input.zeta_coefficients(first, end, true).await,
+        "log_gamma" => special::log_gamma_coefficients(input, first, end).await,
+        "zeta" => special::zeta_coefficients(input, first, end, false).await,
+        "deflated_zeta" => special::zeta_coefficients(input, first, end, true).await,
         _ => unreachable!(),
     }
 }
@@ -248,11 +249,8 @@ macro_rules! width {
                     core::array::from_ref(&center),
                     descriptions,
                     async |[x]: &[Tensor; 1]| {
-                        let mut values = prefix(x, 1, 3, "log_gamma").await?;
-                        let high = values.pop().unwrap();
-                        let middle = values.pop().unwrap();
-                        let low = values.pop().unwrap();
-                        Ok([low, middle, high])
+                        let values: Box<[Tensor; 3]> = prefix(x, 1, 3, "log_gamma").await?.try_into().unwrap();
+                        Ok(*values)
                     },
                 )
                 .await?;

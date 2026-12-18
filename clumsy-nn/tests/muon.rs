@@ -4,6 +4,7 @@ use clumsy_compute::{
     Scalar,
 };
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::optim::OptimizerElement;
 use serde::{
     Serialize,
@@ -77,7 +78,7 @@ async fn advance<T: Number>(optimizer: &mut Muon<T>, trace: &[Value], device: &D
             .dims()
             .collect();
         let gradient = Tensor::from_slice_on(&values, &shape, device).await?;
-        let original = gradient.to_le_bytes().await?;
+        let original = to_le_bytes(&gradient).await?;
         assert_eq!(
             optimizer
                 .step_with(async |p| {
@@ -87,7 +88,7 @@ async fn advance<T: Number>(optimizer: &mut Muon<T>, trace: &[Value], device: &D
                 .await?,
             1
         );
-        assert_eq!(gradient.to_le_bytes().await?, original);
+        assert_eq!(to_le_bytes(&gradient).await?, original);
         let value = optimizer
             .parameters()
             .get("matrix")?
@@ -123,7 +124,7 @@ async fn trajectory<T: Number>(device: &Device) -> Result<()> {
         model.declare_parameter_policy("matrix", policy())?;
         model.alias("tied", "matrix")?;
         model.insert_parameter("head", TensorMut::full(T::ONE, &shape, device).await?)?;
-        let head = model.get("head")?.to_le_bytes().await?;
+        let head = to_le_bytes(&model.get("head")?).await?;
         let state = VarStore::new();
         let config = MuonConfig::<T> {
             learning_rate: n("1", 1),
@@ -149,7 +150,7 @@ async fn trajectory<T: Number>(device: &Device) -> Result<()> {
         assert_eq!(loaded.to_safetensors().await?, model.to_safetensors().await?);
         assert_eq!(loaded_state.to_safetensors().await?, state.to_safetensors().await?);
         assert_eq!(optimizer.parameter_update_count("tied")?, 4);
-        assert_eq!(model.get("head")?.to_le_bytes().await?, head);
+        assert_eq!(to_le_bytes(&model.get("head")?).await?, head);
         model.restore_safetensors(&model_bytes).await?;
         state.restore_safetensors(&state_bytes).await?;
         assert_eq!(optimizer.step_count()?, 2);

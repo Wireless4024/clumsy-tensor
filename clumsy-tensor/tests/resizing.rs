@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::spatial;
 use clumsy_tensor::{
     BF16,
@@ -85,7 +86,7 @@ async fn contract(d: &Device) -> Result<()> {
             }
         }
         let input = x.to_device(d).await?;
-        let before = input.to_le_bytes().await?;
+        let before = to_le_bytes(&input).await?;
         if case == 0 {
             clumsy_reference_phase(1);
         }
@@ -104,7 +105,7 @@ async fn contract(d: &Device) -> Result<()> {
             assert_eq!(out.start_offset(), 0);
             assert!(!out.shares_storage(&input));
         }
-        assert_eq!(input.to_le_bytes().await?, before);
+        assert_eq!(to_le_bytes(&input).await?, before);
     }
     let input = Tensor::from_slice_on(&[1f32, 3., 5., 7.], &[1, 1, 2, 2], d).await?;
     assert_eq!(
@@ -141,13 +142,13 @@ async fn contract(d: &Device) -> Result<()> {
         .flat_map(|x| x.to_le_bytes())
         .collect::<Vec<_>>();
     assert_eq!(
-        spatial::upsample_nearest2d(&x, [1, 6]).await?.to_le_bytes().await?,
+        to_le_bytes(&spatial::upsample_nearest2d(&x, [1, 6]).await?).await?,
         wanted
     );
     let x = Tensor::from_slice_on(&[9_007_199_254_740_993i64, i64::MIN, i64::MAX], &[1, 1, 1, 3], d).await?;
     assert_eq!(
-        spatial::upsample_nearest2d(&x, [1, 3]).await?.to_le_bytes().await?,
-        x.to_le_bytes().await?
+        to_le_bytes(&spatial::upsample_nearest2d(&x, [1, 3]).await?).await?,
+        to_le_bytes(&x).await?
     );
     let x = Tensor::from_slice_on(&[4_000_000_001u32, 4_000_000_003], &[1, 1, 1, 2], d).await?;
     assert_eq!(

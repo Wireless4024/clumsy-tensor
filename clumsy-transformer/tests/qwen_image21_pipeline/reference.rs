@@ -22,6 +22,7 @@ use clumsy_nn::{
     BF16,
     DType,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::qwen::image2_1::{
     scheduler::model_timestep,
     vae::DecodeOptions,
@@ -168,8 +169,8 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
     let initial = answers.load_tensor("initial", &device).await?;
     assert_eq!(initial.shape(), reference.latent_shape);
     assert_eq!(
-        initial.to_le_bytes().await?,
-        super::initial(&device).await?.to_le_bytes().await?
+        to_le_bytes(&initial).await?,
+        to_le_bytes(&super::initial(&device).await?).await?
     );
     let schedule = first.scheduler.schedule(2, 4, STEPS)?;
     assert_eq!(schedule.timesteps(), reference.timesteps);
@@ -275,12 +276,8 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
             .advance(&answers.load_tensor(&format!("velocities.{index}"), &device).await?)
             .await?;
         assert_eq!(
-            replay.sample().to_le_bytes().await?,
-            answers
-                .load_tensor(&format!("samples.{}", index + 1), &device)
-                .await?
-                .to_le_bytes()
-                .await?,
+            to_le_bytes(replay.sample()).await?,
+            to_le_bytes(&answers.load_tensor(&format!("samples.{}", index + 1), &device).await?).await?,
             "recorded-velocity Euler replay changed step {index}"
         );
     }
@@ -330,8 +327,8 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
         difference.report(&format!("{label}.same_input.{name}"));
         if name == "denormalized" {
             assert_eq!(
-                tensor.to_le_bytes().await?,
-                expected.to_le_bytes().await?,
+                to_le_bytes(&tensor).await?,
+                to_le_bytes(&expected).await?,
                 "latent denormalization changed bits"
             );
         }
@@ -394,8 +391,8 @@ async fn check(device: Device, backend: &str, first: Sources, second: Sources, q
     assert_eq!(output.shape(), reference.output_shape);
     assert_eq!(output.dtype(), DType::BF16);
     assert_eq!(
-        output.to_le_bytes().await?,
-        trace.get("rgba").to_le_bytes().await?,
+        to_le_bytes(&output).await?,
+        to_le_bytes(trace.get("rgba")).await?,
         "40-step public Pipeline changed component-composition bits"
     );
     println!("PIPELINE_FULL_COMPOSITION {label}: steps={STEPS} rgba_bytes=16384 different=0");

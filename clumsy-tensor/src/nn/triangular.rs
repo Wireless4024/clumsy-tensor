@@ -23,19 +23,18 @@ use clumsy_kernels::nn::triangular::{
     clumsy_solve_lower_unit_f32,
 };
 
-impl Tensor {
-    /// Solve A*X=B for F32 unit-lower A and F32 B on the same CPU/CUDA/HIP owner.
-    /// A is `[...,N,N]`; B is `[...,N,K]` with identical batch dimensions.
-    /// Diagonal/upper A entries are ignored. Inputs are packed without mutation;
-    /// X is fresh. First-order F32 gradients of ignored A entries are zero.
-    pub async fn solve_lower_unit(&self, rhs: &Tensor) -> Result<Self> {
-        let attempt = invoke(SolveLowerUnit, &[self.clone(), rhs.clone()]).await;
-        crate::execution::or_last_resort(self, attempt, [self, rhs], async |[matrix, rhs]| {
-            Box::pin(matrix.solve_lower_unit(&rhs)).await
-        })
-        .await
-    }
+/// Solve A*X=B for F32 unit-lower A and F32 B on the same CPU/CUDA/HIP owner.
+/// A is `[...,N,N]`; B is `[...,N,K]` with identical batch dimensions.
+/// Diagonal/upper A entries are ignored. Inputs are packed without mutation;
+/// X is fresh. First-order F32 gradients of ignored A entries are zero.
+pub async fn solve_lower_unit(matrix: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+    let attempt = invoke(SolveLowerUnit, &[matrix.clone(), rhs.clone()]).await;
+    crate::execution::or_last_resort(matrix, attempt, [matrix, rhs], async |[matrix, rhs]| {
+        Box::pin(solve_lower_unit(&matrix, &rhs)).await
+    })
+    .await
 }
+
 struct SolveLowerUnit;
 impl Operation for SolveLowerUnit {
     const KEY: &'static str = "clumsy.function.solve_lower_unit";
@@ -162,8 +161,7 @@ impl Vjp<2, 1> for Backward {
         let rhs = unsafe { grad.index_select_unchecked(&reverse, rank - 2).await? };
         // SAFETY: solve_lower_unit preserves its RHS shape, including the row extent and empty domains.
         let db = unsafe {
-            adjoint
-                .solve_lower_unit(&rhs)
+            solve_lower_unit(&adjoint, &rhs)
                 .await?
                 .index_select_unchecked(&reverse, rank - 2)
                 .await?

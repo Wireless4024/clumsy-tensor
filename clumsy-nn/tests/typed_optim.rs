@@ -5,6 +5,7 @@ use clumsy_compute::{
 };
 use clumsy_nn::*;
 use clumsy_tensor::DynLayout;
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::optim::OptimizerElement;
 use serde::{
     Serialize,
@@ -177,8 +178,8 @@ async fn compare(a: &VarStore, b: &VarStore) -> Result<()> {
     assert_eq!(*a.metadata(), *b.metadata());
     for info in a.info() {
         assert_eq!(
-            a.get(&info.name)?.to_le_bytes().await?,
-            b.get(&info.name)?.to_le_bytes().await?
+            to_le_bytes(&a.get(&info.name)?).await?,
+            to_le_bytes(&b.get(&info.name)?).await?
         );
     }
     Ok(())
@@ -222,9 +223,9 @@ async fn trajectory<T: Number>(device: &Device) -> Result<()> {
             let mut split = None;
             for (step, g) in [3, -1, 0, 2].into_iter().enumerate() {
                 let g = gradient::<T>(g, count, device).await?;
-                let before = g.to_le_bytes().await?;
+                let before = to_le_bytes(&g).await?;
                 adam.step_with(async |_| Ok(Some(g.clone()))).await?;
-                assert_eq!(g.to_le_bytes().await?, before);
+                assert_eq!(to_le_bytes(&g).await?, before);
                 let key = if nesterov { "nadam" } else { "adam" };
                 for (tensor, reference) in [
                     (&model.get("p")?, &fixture[key][step][0]),

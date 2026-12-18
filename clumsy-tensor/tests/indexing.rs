@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     Device,
@@ -26,10 +27,10 @@ async fn operations(device: &Device) -> Result<()> {
     let per_element = Tensor::from_slice_on(&[1u32, 1, u32::MAX, 0, 2, 0, 2, u32::MAX], &[2, 4], device).await?;
     let source = Tensor::from_slice_on(&[1f32, 2., 3., 4., 5., 6., 7., 8.], &[2, 4], device).await?;
     let before = [
-        base.to_le_bytes().await?,
-        ids.to_le_bytes().await?,
-        per_element.to_le_bytes().await?,
-        source.to_le_bytes().await?,
+        to_le_bytes(&base).await?,
+        to_le_bytes(&ids).await?,
+        to_le_bytes(&per_element).await?,
+        to_le_bytes(&source).await?,
     ];
     clumsy_indexing_phase(1);
     let selected = base.index_select(&ids, 1).await?;
@@ -47,10 +48,10 @@ async fn operations(device: &Device) -> Result<()> {
     assert!(selected.device().same_device(&device.as_ref()));
     assert_eq!(
         [
-            base.to_le_bytes().await?,
-            ids.to_le_bytes().await?,
-            per_element.to_le_bytes().await?,
-            source.to_le_bytes().await?
+            to_le_bytes(&base).await?,
+            to_le_bytes(&ids).await?,
+            to_le_bytes(&per_element).await?,
+            to_le_bytes(&source).await?
         ],
         before
     );
@@ -81,7 +82,7 @@ async fn operations(device: &Device) -> Result<()> {
     let nan = Tensor::from_slice_on(&[f32::from_bits(0x7fc12345), -0.], &[2], device).await?;
     let reverse = Tensor::from_slice_on(&[1u16, 0, u16::MAX], &[3], device).await?;
     assert_eq!(
-        nan.index_select(&reverse, 0).await?.to_le_bytes().await?,
+        to_le_bytes(&nan.index_select(&reverse, 0).await?).await?,
         [
             (-0f32).to_le_bytes(),
             f32::from_bits(0x7fc12345).to_le_bytes(),
@@ -95,8 +96,8 @@ async fn operations(device: &Device) -> Result<()> {
     let empty = Tensor::from_slice_on::<f32>(&[], &[2, 0], device).await?;
     let empty_ids = Tensor::from_slice_on::<u32>(&[], &[2, 0], device).await?;
     assert_eq!(
-        base.scatter_add(&empty_ids, &empty, 1).await?.to_le_bytes().await?,
-        base.to_le_bytes().await?
+        to_le_bytes(&base.scatter_add(&empty_ids, &empty, 1).await?).await?,
+        to_le_bytes(&base).await?
     );
     let masked = Tensor::from_slice_on(&[u32::MAX], &[1], device).await?;
     assert_eq!(host(&empty.index_select(&masked, 1).await?).await?, [0., 0.]);
@@ -113,7 +114,7 @@ async fn operations(device: &Device) -> Result<()> {
     let bad = Tensor::from_slice_on(&[0u32, 0], &[2, 1], device).await?;
     let src = Tensor::from_slice_on(&[1f32, 2.], &[2, 1], device).await?;
     assert!(empty.scatter(&bad, &src, 1).await.is_err());
-    assert_eq!(before[0], base.to_le_bytes().await?);
+    assert_eq!(before[0], to_le_bytes(&base).await?);
     // A bad index must not leave the GPU context faulted.
     assert_eq!(host(&base.index_select(&ids, 1).await?).await?, host(&selected).await?);
     // Empty layouts have no addressable elements, and may legally carry strides
@@ -133,19 +134,21 @@ async fn operations(device: &Device) -> Result<()> {
         .await?
         .view(DynLayout::strided(&[3, 0], &[usize::MAX, 1])?, 0)?;
     assert_eq!(
-        base.scatter(&ids, &empty, 1).await?.to_le_bytes().await?,
-        base.to_le_bytes().await?
+        to_le_bytes(&base.scatter(&ids, &empty, 1).await?).await?,
+        to_le_bytes(&base).await?
     );
     assert_eq!(
-        base.scatter_add(&ids, &empty, 1).await?.to_le_bytes().await?,
-        base.to_le_bytes().await?
+        to_le_bytes(&base.scatter_add(&ids, &empty, 1).await?).await?,
+        to_le_bytes(&base).await?
     );
     assert_eq!(
-        base.index_add(&Tensor::from_slice_on::<u32>(&[], &[0], device).await?, &empty, 1)
-            .await?
-            .to_le_bytes()
-            .await?,
-        base.to_le_bytes().await?
+        to_le_bytes(
+            &base
+                .index_add(&Tensor::from_slice_on::<u32>(&[], &[0], device).await?, &empty, 1)
+                .await?
+        )
+        .await?,
+        to_le_bytes(&base).await?
     );
     // Three-byte IDs stay packed across transfer, strided copy and native reads.
     let table = Tensor::from_slice_on(
@@ -162,7 +165,7 @@ async fn operations(device: &Device) -> Result<()> {
     .await?
     .view(DynLayout::strided(&[5], &[2])?, 0)?;
     let packed = ids.contiguous().await?;
-    assert_eq!(packed.to_le_bytes().await?.len(), 15);
+    assert_eq!(to_le_bytes(&packed).await?.len(), 15);
     assert_eq!(
         packed.to_device(&Device::Cpu).await?.as_slice::<U24>()?,
         [0, 65_536, 299_999, U24::MAX, 65_536].map(U24::new)
@@ -172,8 +175,8 @@ async fn operations(device: &Device) -> Result<()> {
         [0., 65_536., 299_999., 0., 65_536.]
     );
     assert_eq!(
-        table.index_select(&packed, 0).await?.to_le_bytes().await?,
-        table.index_select(&ids, 0).await?.to_le_bytes().await?
+        to_le_bytes(&table.index_select(&packed, 0).await?).await?,
+        to_le_bytes(&table.index_select(&ids, 0).await?).await?
     );
     assert!(
         table
@@ -200,7 +203,7 @@ async fn arithmetic(device: &Device) -> Result<()> {
     let base = Tensor::from_slice_on(&[0f64], &[1], device).await?;
     let source = Tensor::from_slice_on(&[9_007_199_254_740_992f64, 1., -9_007_199_254_740_992.], &[3], device).await?;
     assert_eq!(
-        base.index_add(&ids, &source, 0).await?.to_le_bytes().await?,
+        to_le_bytes(&base.index_add(&ids, &source, 0).await?).await?,
         0f64.to_le_bytes()
     );
     let one = Tensor::from_slice_on(&[0u32], &[1], device).await?;
@@ -226,14 +229,14 @@ async fn arithmetic(device: &Device) -> Result<()> {
     let half = Tensor::from_slice_on(&[F16::from_f32(2048.)], &[1], device).await?;
     let half_source = Tensor::from_slice_on(&[F16::from_f32(1.); 2], &[2], device).await?;
     assert_eq!(
-        half.index_add(&ids, &half_source, 0).await?.to_le_bytes().await?,
-        half.to_le_bytes().await?
+        to_le_bytes(&half.index_add(&ids, &half_source, 0).await?).await?,
+        to_le_bytes(&half).await?
     );
     let bf = Tensor::from_slice_on(&[BF16::from_f32(256.)], &[1], device).await?;
     let bf_source = Tensor::from_slice_on(&[BF16::from_f32(1.); 2], &[2], device).await?;
     assert_eq!(
-        bf.index_add(&ids, &bf_source, 0).await?.to_le_bytes().await?,
-        bf.to_le_bytes().await?
+        to_le_bytes(&bf.index_add(&ids, &bf_source, 0).await?).await?,
+        to_le_bytes(&bf).await?
     );
     Ok(())
 }
@@ -282,16 +285,16 @@ async fn read_layouts(device: &Device) -> Result<()> {
         }
         let selected = source.index_select(&vector, 2).await?;
         assert_eq!(selected.layout().dims().collect::<Vec<_>>(), [1, 2, 4, 2, len]);
-        assert_eq!(selected.to_le_bytes().await?, expected);
-        assert_eq!(source.gather(&broadcast, 2).await?.to_le_bytes().await?, expected);
+        assert_eq!(to_le_bytes(&selected).await?, expected);
+        assert_eq!(to_le_bytes(&source.gather(&broadcast, 2).await?).await?, expected);
         let rows = source.view(DynLayout::strided(&[3, row], &[row * stride, stride])?, start)?;
         let row_ids = vector.view(DynLayout::strided(&[4, row], &[1, 0])?, 0)?;
         assert_eq!(
-            rows.index_select(&vector, 0).await?.to_le_bytes().await?,
+            to_le_bytes(&rows.index_select(&vector, 0).await?).await?,
             expected[..4 * row * 4]
         );
         assert_eq!(
-            rows.gather(&row_ids, 0).await?.to_le_bytes().await?,
+            to_le_bytes(&rows.gather(&row_ids, 0).await?).await?,
             expected[..4 * row * 4]
         );
 
@@ -309,10 +312,10 @@ async fn read_layouts(device: &Device) -> Result<()> {
             };
             expected.extend_from_slice(&value.to_le_bytes());
         }
-        assert_eq!(source.gather(&dense, 2).await?.to_le_bytes().await?, expected);
+        assert_eq!(to_le_bytes(&source.gather(&dense, 2).await?).await?, expected);
         let dense_rows = dense.view(DynLayout::contiguous(&[4, row])?, 0)?;
         assert_eq!(
-            rows.gather(&dense_rows, 0).await?.to_le_bytes().await?,
+            to_le_bytes(&rows.gather(&dense_rows, 0).await?).await?,
             expected[..4 * row * 4]
         );
     }
@@ -371,21 +374,21 @@ async fn scatter_layouts(device: &Device) -> Result<()> {
                 .await?
                 .view(DynLayout::strided(&source_shape, &[2 * source_shape[1], 2])?, 1)?;
             let before = [
-                base.to_le_bytes().await?,
-                source.to_le_bytes().await?,
-                ids.to_le_bytes().await?,
+                to_le_bytes(&base).await?,
+                to_le_bytes(&source).await?,
+                to_le_bytes(&ids).await?,
             ];
             let output = base.scatter(&ids, &source, axis).await?;
             assert_eq!(
-                output.to_le_bytes().await?,
+                to_le_bytes(&output).await?,
                 expected.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()
             );
             assert!(!output.shares_storage(&base));
             assert_eq!(
                 [
-                    base.to_le_bytes().await?,
-                    source.to_le_bytes().await?,
-                    ids.to_le_bytes().await?
+                    to_le_bytes(&base).await?,
+                    to_le_bytes(&source).await?,
+                    to_le_bytes(&ids).await?
                 ],
                 before
             );
@@ -422,7 +425,7 @@ async fn scatter_layouts(device: &Device) -> Result<()> {
                 let add_source = Tensor::from_slice_on(&add_data, &[add_data.len()], device)
                     .await?
                     .view(DynLayout::strided(&source_shape, &add_strides)?, 1)?;
-                let add_before = [add_source.to_le_bytes().await?, vector_ids.to_le_bytes().await?];
+                let add_before = [to_le_bytes(&add_source).await?, to_le_bytes(&vector_ids).await?];
                 let mut expected = (0..count * 5).map(|i| base_data[1 + 2 * i]).collect::<Vec<_>>();
                 for row in 0..source_shape[0] {
                     for column in 0..source_shape[1] {
@@ -449,7 +452,7 @@ async fn scatter_layouts(device: &Device) -> Result<()> {
                     base.scatter_add(&ids, &add_source, axis).await?
                 };
                 assert_eq!(
-                    output.to_le_bytes().await?,
+                    to_le_bytes(&output).await?,
                     expected.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
                 );
                 assert!(!output.shares_storage(&base));
@@ -460,7 +463,7 @@ async fn scatter_layouts(device: &Device) -> Result<()> {
                         .scatter_add(&ids, &add_source.to_dtype(clumsy_tensor::DType::F64).await?, axis)
                         .await?;
                     assert_eq!(
-                        output.to_le_bytes().await?,
+                        to_le_bytes(&output).await?,
                         expected
                             .iter()
                             .flat_map(|&v| (v as f64).to_le_bytes())
@@ -468,11 +471,11 @@ async fn scatter_layouts(device: &Device) -> Result<()> {
                     );
                 }
                 assert_eq!(
-                    [add_source.to_le_bytes().await?, vector_ids.to_le_bytes().await?],
+                    [to_le_bytes(&add_source).await?, to_le_bytes(&vector_ids).await?],
                     add_before
                 );
             }
-            assert_eq!(base.to_le_bytes().await?, before[0]);
+            assert_eq!(to_le_bytes(&base).await?, before[0]);
         }
     }
     Ok(())

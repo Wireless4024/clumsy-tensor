@@ -3,6 +3,7 @@ use clumsy_runtime::{
     block_on,
     yield_now,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use std::{
     future::Future,
     pin::pin,
@@ -35,12 +36,12 @@ async fn check(init: Init) -> Result<()> {
         .tensor(&[8], DType::F32, &Device::Cpu, &expected_rng)
         .await?;
     assert_eq!(
-        layer.weight().as_tensor()?.to_le_bytes().await?,
-        weight.to_le_bytes().await?
+        to_le_bytes(layer.weight().as_tensor()?).await?,
+        to_le_bytes(&weight).await?
     );
     assert_eq!(
-        layer.bias().unwrap().as_tensor()?.to_le_bytes().await?,
-        bias.to_le_bytes().await?
+        to_le_bytes(layer.bias().unwrap().as_tensor()?).await?,
+        to_le_bytes(&bias).await?
     );
     assert_eq!(sequence.position(), expected_rng.position());
     Ok(())
@@ -62,12 +63,12 @@ async fn unscoped_default_is_kaiming_normal_in_both_working_types() -> Result<()
             .tensor(&[8], dtype, &Device::Cpu, &expected_rng)
             .await?;
         assert_eq!(
-            layer.weight().as_tensor()?.to_le_bytes().await?,
-            weight.to_le_bytes().await?
+            to_le_bytes(layer.weight().as_tensor()?).await?,
+            to_le_bytes(&weight).await?
         );
         assert_eq!(
-            layer.bias().unwrap().as_tensor()?.to_le_bytes().await?,
-            bias.to_le_bytes().await?
+            to_le_bytes(layer.bias().unwrap().as_tensor()?).await?,
+            to_le_bytes(&bias).await?
         );
         assert_eq!(rng.position(), 2);
     }
@@ -180,8 +181,8 @@ async fn factory_reads_scope_when_executed_and_does_not_change_existing_layers()
     let after = linear_b(2, 1, false, vb.pp("after")).await?;
     let expected = DEFAULT.tensor(&[1, 2], DType::F32, &Device::Cpu, &Rng::new(71)).await?;
     assert_eq!(
-        after.weight().as_tensor()?.to_le_bytes().await?,
-        expected.to_le_bytes().await?
+        to_le_bytes(after.weight().as_tensor()?).await?,
+        to_le_bytes(&expected).await?
     );
     assert_eq!(rng.position(), 1);
     Ok(())
@@ -312,12 +313,12 @@ async fn cuda_factory_resolves_host_scope_and_rounds_at_the_existing_storage_bou
                 .tensor(&[8], dtype, &device, &expected_rng)
                 .await?;
             assert_eq!(
-                layer.weight().as_tensor()?.to_le_bytes().await?,
-                weight.to_le_bytes().await?
+                to_le_bytes(layer.weight().as_tensor()?).await?,
+                to_le_bytes(&weight).await?
             );
             assert_eq!(
-                layer.bias().unwrap().as_tensor()?.to_le_bytes().await?,
-                bias.to_le_bytes().await?
+                to_le_bytes(layer.bias().unwrap().as_tensor()?).await?,
+                to_le_bytes(&bias).await?
             );
             assert_eq!(rng.position(), expected_rng.position());
         }

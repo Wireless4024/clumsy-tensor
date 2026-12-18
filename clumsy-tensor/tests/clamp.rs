@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     Clamp,
     DType,
@@ -120,18 +121,14 @@ async fn invalid_bounds_reject_even_for_empty_inputs_and_dtype_mismatch_is_expli
         [0.5; 5]
     );
     assert_eq!(
-        input
-            .apply(Clamp::new(f32::NEG_INFINITY, f32::INFINITY)?)
-            .await?
-            .to_le_bytes()
-            .await?,
-        input.to_le_bytes().await?
+        to_le_bytes(&input.apply(Clamp::new(f32::NEG_INFINITY, f32::INFINITY)?).await?).await?,
+        to_le_bytes(&input).await?
     );
     let nan = f32::from_bits(0x7fc0_1234);
     let nan = Tensor::from_slice(&[nan], &[1])?;
     assert_eq!(
-        nan.apply(Clamp::new(-1f32, 1f32)?).await?.to_le_bytes().await?,
-        nan.to_le_bytes().await?
+        to_le_bytes(&nan.apply(Clamp::new(-1f32, 1f32)?).await?).await?,
+        to_le_bytes(&nan).await?
     );
     Ok(())
 }

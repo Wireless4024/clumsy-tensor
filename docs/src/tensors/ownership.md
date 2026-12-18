@@ -22,6 +22,10 @@ Equal element counts are required for reshape, and each view must fit the
 addressable storage span. Broadcast axes can have zero strides. Empty dimensions
 are valid; they do not waive shape, dtype, or owner checks.
 
+To count storage held by multiple views, use `memory::retained_bytes([&x, &view])?`.
+It counts each root allocation once, even for a narrow view. To save only the
+logical dense values, use [`bytes::to_le_bytes(&view).await?`](../runtime/transfers.md).
+
 ## CPU access
 
 `as_slice::<T>()` returns `TensorRead<T>`, a guard dereferencing to `[T]`, for

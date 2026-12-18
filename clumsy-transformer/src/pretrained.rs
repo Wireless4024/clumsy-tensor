@@ -24,6 +24,7 @@ use clumsy_nn::{
     Result,
     SourceArchive,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use std::path::{
     Component,
     Path,
@@ -449,7 +450,7 @@ impl ModelLoadPlan {
                     for extent in factor.shape() {
                         values.update((extent as u64).to_le_bytes());
                     }
-                    values.update(factor.to_le_bytes().await?);
+                    values.update(to_le_bytes(factor).await?);
                 }
             }
             let values: String = values.finalize().iter().map(|byte| format!("{byte:02x}")).collect();

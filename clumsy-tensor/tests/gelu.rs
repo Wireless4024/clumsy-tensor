@@ -7,6 +7,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     BF16,
     Device,
@@ -77,16 +78,16 @@ async fn check(device: &Device) -> Result<()> {
                 }
             }
             assert_eq!(
-                base.gelu().await?.to_le_bytes().await?,
-                base.apply(Gelu::new(GeluVariant::Tanh)).await?.to_le_bytes().await?
+                to_le_bytes(&base.gelu().await?).await?,
+                to_le_bytes(&base.apply(Gelu::new(GeluVariant::Tanh)).await?).await?
             );
             assert_eq!(
-                base.gelu().await?.to_le_bytes().await?,
-                base.apply(Gelu::default()).await?.to_le_bytes().await?
+                to_le_bytes(&base.gelu().await?).await?,
+                to_le_bytes(&base.apply(Gelu::default()).await?).await?
             );
             assert_eq!(
-                base.to_device(&Device::Cpu).await?.to_le_bytes().await?,
-                Tensor::from_slice(&source, &[source.len()])?.to_le_bytes().await?
+                to_le_bytes(&base.to_device(&Device::Cpu).await?).await?,
+                to_le_bytes(&Tensor::from_slice(&source, &[source.len()])?).await?
             );
         }};
     }
@@ -100,12 +101,12 @@ async fn check(device: &Device) -> Result<()> {
     }
     let one = Tensor::from_slice(&[1f32], &[1])?.to_device(device).await?;
     assert_ne!(
-        one.gelu().await?.to_le_bytes().await?,
-        one.apply(Gelu::new(GeluVariant::Full)).await?.to_le_bytes().await?
+        to_le_bytes(&one.gelu().await?).await?,
+        to_le_bytes(&one.apply(Gelu::new(GeluVariant::Full)).await?).await?
     );
     assert_ne!(
-        one.gelu().await?.to_le_bytes().await?,
-        one.apply(Gelu::new(GeluVariant::Quick)).await?.to_le_bytes().await?
+        to_le_bytes(&one.gelu().await?).await?,
+        to_le_bytes(&one.apply(Gelu::new(GeluVariant::Quick)).await?).await?
     );
     assert!(
         Tensor::from_slice(&[1u32], &[1])?

@@ -1,6 +1,7 @@
 //! Mixed representations use the same physical block through both loading paths.
 use clumsy_compute::encoding::Q8_0;
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use core::num::NonZeroU32;
 use std::{
     fs,
@@ -121,20 +122,18 @@ async fn check_values(f: &Fixture, weights: &[Weight], values: &[WeightLease], a
             );
             if cfg!(feature = "ggml") || value.quantization() != Some(clumsy_tensor::QuantizedFormat::Q8_0) {
                 assert_eq!(
-                    clumsy_tensor::quantized::dequantize::<f32>(value)
-                        .await?
-                        .to_device(&Device::Cpu)
-                        .await?
-                        .to_le_bytes()
-                        .await?,
-                    clumsy_tensor::quantized::dequantize::<f32>(&expected)
-                        .await?
-                        .to_le_bytes()
-                        .await?
+                    to_le_bytes(
+                        &clumsy_tensor::quantized::dequantize::<f32>(value)
+                            .await?
+                            .to_device(&Device::Cpu)
+                            .await?
+                    )
+                    .await?,
+                    to_le_bytes(&clumsy_tensor::quantized::dequantize::<f32>(&expected).await?).await?
                 );
             }
         } else {
-            assert_eq!(value.to_le_bytes().await?, expected.to_le_bytes().await?);
+            assert_eq!(to_le_bytes(value).await?, to_le_bytes(&expected).await?);
         }
     }
     let q8 = values

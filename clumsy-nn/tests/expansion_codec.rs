@@ -1,4 +1,8 @@
 use clumsy_nn::*;
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 use core::num::NonZeroU32;
 use std::{
     fs,
@@ -59,7 +63,7 @@ async fn expansion_checkpoint_preserves_logical_schema_and_all_component_bits() 
         )?;
         store.insert_constant(
             &format!("s{i}"),
-            Tensor::from_le_bytes(&payload(dtype, 1), dtype, &[], &Device::Cpu).await?,
+            from_le_bytes(&payload(dtype, 1), dtype, &[], &Device::Cpu).await?,
         )?;
         store.insert_buffer(
             &format!("e{i}"),
@@ -82,18 +86,18 @@ async fn expansion_checkpoint_preserves_logical_schema_and_all_component_bits() 
     assert_eq!(loaded.info(), store.info());
     assert!(loaded.get("tied")?.shares_storage(&loaded.get("v0")?));
     for (i, dtype) in TYPES.into_iter().enumerate() {
-        assert_eq!(loaded.get(&format!("v{i}"))?.to_le_bytes().await?, payload(dtype, 6));
-        assert_eq!(loaded.get(&format!("s{i}"))?.to_le_bytes().await?, payload(dtype, 1));
+        assert_eq!(to_le_bytes(&loaded.get(&format!("v{i}"))?).await?, payload(dtype, 6));
+        assert_eq!(to_le_bytes(&loaded.get(&format!("s{i}"))?).await?, payload(dtype, 1));
         let owner = loaded.get(&format!("v{i}"))?;
         loaded
             .set(
                 &format!("v{i}"),
-                &Tensor::from_le_bytes(&vec![0; dtype.size_in_bytes() * 6], dtype, &[2, 3], &Device::Cpu).await?,
+                &from_le_bytes(&vec![0; dtype.size_in_bytes() * 6], dtype, &[2, 3], &Device::Cpu).await?,
             )
             .await?;
         loaded.restore_safetensors(&bytes).await?;
         assert!(owner.shares_storage(&loaded.get(&format!("v{i}"))?));
-        assert_eq!(owner.to_le_bytes().await?, payload(dtype, 6));
+        assert_eq!(to_le_bytes(&owner).await?, payload(dtype, 6));
     }
     let mut archive = SourceArchive::from_bytes(&bytes)?;
     let raw = archive.load_tensor("v0", &Device::Cpu).await?;
@@ -175,7 +179,7 @@ async fn expansion_checkpoint_and_streamed_export_keep_component_alignment() -> 
             VarStore::from_archive(SourceArchive::open(&path).await?, Device::Cpu, LoadMode::Inference).await?;
         let retained = loaded.get("exp.weight")?;
         drop(loaded);
-        assert_eq!(retained.to_le_bytes().await?, bytes);
+        assert_eq!(to_le_bytes(&retained).await?, bytes);
         let placement = Placement::new(
             SourceArchive::open(&path).await?,
             vec![PlacementOwner::new("cpu", Device::Cpu, 64)],
@@ -193,7 +197,7 @@ async fn expansion_checkpoint_and_streamed_export_keep_component_alignment() -> 
         placement.resolve(None)?;
         placement.materialize_resident().await?;
         let value = expansion.acquire().await?;
-        assert_eq!(value.to_le_bytes().await?, bytes);
+        assert_eq!(to_le_bytes(&value).await?, bytes);
         value.finish().await?;
         let value = double.acquire().await?;
         assert_eq!(value.as_slice::<f64>()?, [7.]);
@@ -217,7 +221,7 @@ async fn expansion_checkpoint_and_streamed_export_keep_component_alignment() -> 
         let component = clumsy_tensor::StorageFormat::Dense(dtype).storage_alignment() as u64;
         assert_eq!(exported.tensor("exp.weight")?.offset % component, 0);
         let loaded = VarStore::from_archive(exported, Device::Cpu, LoadMode::Inference).await?;
-        assert_eq!(loaded.get("exp.weight")?.to_le_bytes().await?, bytes);
+        assert_eq!(to_le_bytes(&loaded.get("exp.weight")?).await?, bytes);
         assert_eq!(loaded.get("double.weight")?.as_slice::<f64>()?, [7.]);
     }
     Ok(())

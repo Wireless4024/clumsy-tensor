@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::normalization::{
     layer_norm,
@@ -473,7 +474,7 @@ async fn cpu_normalization_returns_canonical_layouts_for_contiguous_views() -> R
         (rms_norm(&x, &weight, 0.).await?, rms_norm(&dense, &weight, 0.).await?),
     ] {
         assert_eq!(output.layout(), &canonical);
-        assert_eq!(output.to_le_bytes().await?, reference.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&output).await?, to_le_bytes(&reference).await?);
     }
     let empty = x.view(DynLayout::strided(&[0, 4], &[4, 1])?, 0)?;
     assert_eq!(

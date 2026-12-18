@@ -1,4 +1,4 @@
-//! Dense constants, identity matrices, ranges and independent scalar broadcasts.
+//! Aligned CPU copies, dense constants, identity matrices, ranges and independent scalar broadcasts.
 //! For writable storage use [`TensorMut::full`]. For random values draw from
 //! [`crate::Rng`] and freeze the result with [`TensorMut::into_tensor`].
 use crate::{
@@ -18,6 +18,14 @@ use crate::{
     TensorMut,
 };
 use anyhow::ensure;
+
+/// Copy exactly `dims` worth of values into CPU storage with the requested
+/// power-of-two base alignment (at least the element alignment). No elements
+/// are added for padding. For the default alignment use [`Tensor::from_slice`].
+pub fn from_slice_aligned<T: TensorElement>(values: &[T], dims: &[usize], alignment: usize) -> Result<Tensor> {
+    let layout = crate::layout::checked_contiguous(values.len(), dims)?;
+    Tensor::from_storage(crate::Storage::from_slice_aligned(values, alignment)?, layout, 0)
+}
 
 /// Element types with a known zero and one for [`eye`]. For other types use
 /// [`full`] with an explicit value.

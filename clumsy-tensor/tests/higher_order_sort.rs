@@ -10,6 +10,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
@@ -546,7 +547,7 @@ async fn cpu_ties_and_exceptional_bits() -> Result<()> {
                 _ => unreachable!(),
             }
             .with_grad()?;
-            let original = x.to_le_bytes().await?;
+            let original = to_le_bytes(&x).await?;
             let width = original.len() / 12;
             let (y, ids) = sorting::sort(&x, -1, sort).await?;
             assert!(!ids.requires_grad());
@@ -558,8 +559,8 @@ async fn cpu_ties_and_exceptional_bits() -> Result<()> {
                 .iter()
                 .flat_map(|&i| original[i * width..(i + 1) * width].iter().copied())
                 .collect::<Vec<_>>();
-            assert_eq!(y.to_le_bytes().await?, expected);
-            assert_eq!(sorting::sort_values(&x, -1, sort).await?.to_le_bytes().await?, expected);
+            assert_eq!(to_le_bytes(&y).await?, expected);
+            assert_eq!(to_le_bytes(&sorting::sort_values(&x, -1, sort).await?).await?, expected);
             let mut ordered = (0..12).collect::<Vec<_>>();
             ordered.sort_by(|&a, &b| {
                 let order = if dtype == DType::F32 {
@@ -608,7 +609,7 @@ async fn cpu_ties_and_exceptional_bits() -> Result<()> {
                     .unwrap(),
             )
             .await?;
-            assert_eq!(x.to_le_bytes().await?, original);
+            assert_eq!(to_le_bytes(&x).await?, original);
         }
     }
     Ok(())
@@ -629,13 +630,13 @@ async fn cpu_saved_permutation() -> Result<()> {
                     pair
                 };
                 let map = permutation(&data, 3, sort);
-                let before = y.to_le_bytes().await?;
+                let before = to_le_bytes(&y).await?;
                 let mut copy = TensorMut::copy(&ids).await?;
                 copy.fill(u32::MAX).await?;
                 // Controlled linear-map witness: no derivative reads primal values. This
                 // does not authorize mutation of saved values in general nonlinear graphs.
                 x.set(&make(dtype, &[0., 9., -9.], &[3]).await?).await?;
-                assert_eq!(y.to_le_bytes().await?, before);
+                assert_eq!(to_le_bytes(&y).await?, before);
                 let seed = make(dtype, &seed_data, &[3]).await?.with_grad()?;
                 let v = make(dtype, &direction, &[3]).await?.with_grad()?;
                 let g = backward(&y, Some(&seed), BackwardMode::Recorded)

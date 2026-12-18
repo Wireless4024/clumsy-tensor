@@ -16,6 +16,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::{
     U24,
     chat::{
@@ -402,7 +403,7 @@ async fn prepared_labels_drive_real_smollm_gradients_and_parameter_updates() -> 
     .await?;
     let preparer = CausalLmPreparer::new(tokenizer()?, config(8))?;
     let sample = preparer.prompt_completion("hello ", "answer end")?;
-    let before = store.get("model.embed_tokens.weight")?.to_le_bytes().await?;
+    let before = to_le_bytes(&store.get("model.embed_tokens.weight")?).await?;
     let loss = model.sft_loss(&sample.input_ids, &sample.labels).await?;
     assert!(loss.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0].is_finite());
     let gradients = backward(&loss, None, BackwardMode::Detached).await?;
@@ -421,6 +422,6 @@ async fn prepared_labels_drive_real_smollm_gradients_and_parameter_updates() -> 
     assert!(nonzero);
     assert_eq!(optimizer.step(&gradients).await?, parameters.len());
     assert_eq!(optimizer.step_count()?, 1);
-    assert_ne!(store.get("model.embed_tokens.weight")?.to_le_bytes().await?, before);
+    assert_ne!(to_le_bytes(&store.get("model.embed_tokens.weight")?).await?, before);
     Ok(())
 }

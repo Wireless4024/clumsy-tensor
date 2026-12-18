@@ -4,6 +4,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 
 #[clumsy_compute_macros::test]
 async fn trained_linear_round_trips_through_peft() -> Result<()> {
@@ -43,8 +44,8 @@ async fn trained_linear_round_trips_through_peft() -> Result<()> {
     )
     .await?;
     assert_eq!(optimizer.step(&grad).await?, 2);
-    let expected = layer.forward_single(&input).await?.to_le_bytes().await?;
-    assert_ne!(initial.to_le_bytes().await?, expected);
+    let expected = to_le_bytes(&layer.forward_single(&input).await?).await?;
+    assert_ne!(to_le_bytes(&initial).await?, expected);
     let factors = LoraFactors::from_parameters(&config, &train.parameters()).await?;
     let external = std::env::var_os("CLUMSY_PEFT_REFERENCE_EXPORT");
     let dir = external.as_ref().map(std::path::PathBuf::from).unwrap_or_else(|| {
@@ -60,7 +61,7 @@ async fn trained_linear_round_trips_through_peft() -> Result<()> {
     frozen.set_lora_factors(weights)?;
     frozen.resolve(None)?;
     frozen.materialize_frozen_lora().await?;
-    assert_eq!(layer.forward_single(&input).await?.to_le_bytes().await?, expected);
+    assert_eq!(to_le_bytes(&layer.forward_single(&input).await?).await?, expected);
     if external.is_none() {
         std::fs::remove_dir_all(dir)?;
     }

@@ -182,7 +182,7 @@ impl EncodedLayout {
 
 /// An owned encoded region. Parts 0/1 are K/V payload; TurboQuant parts 2/3
 /// are K/V F32 norms. Parameter objects use parts 0/1 for K/V exact plans.
-/// A small subview still retains its root allocation; account with Tensor::retained_bytes.
+/// A small subview still retains its root allocation; account with [`StoredBytes::retained_bytes`].
 #[derive(Clone)]
 pub struct EncodedRange {
     part: usize,
@@ -778,8 +778,8 @@ mod tests {
         // SAFETY: the nested CPU range also contains only immutable, valid U8 bytes.
         let nested = unsafe { region.storage_region(1..3, crate::StorageFormat::Dense(DType::U8), &[2])? };
         let copy = nested.copy().await?;
-        assert_eq!(Tensor::retained_bytes([&root, &region, &nested])?, 64);
-        assert_eq!(Tensor::retained_bytes([&nested, &copy])?, 66);
+        assert_eq!(crate::memory::retained_bytes([&root, &region, &nested])?, 64);
+        assert_eq!(crate::memory::retained_bytes([&nested, &copy])?, 66);
         Ok(())
     }
 }

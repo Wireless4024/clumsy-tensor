@@ -1,4 +1,5 @@
 use super::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use std::{
     cell::RefCell,
     future::Future,
@@ -88,7 +89,7 @@ async fn exercise_async(device: Device, label: &str) -> Result<()> {
         Ok(loader.forward_single(&erased[id], rows).await?.remove(0))
     }))
     .await?;
-    assert_eq!(small.output.to_le_bytes().await?, run.output.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&small.output).await?, to_le_bytes(&run.output).await?);
     assert!(small.stats.peak_buffered_rows <= 3);
     assert!(
         (routes.execute(&input, 2, 16, async |id, rows| {

@@ -200,7 +200,7 @@ async fn run(device: Device) -> Result<()> {
                     if tag >= 13 {
                         ("DMA-BUF", dma_buf(&device, slot.as_ref(), &dims)?)
                     } else {
-                        ("staged", Tensor::from_host_buffer(slot, &dims).await?)
+                        ("staged", slot.upload(&dims).await?)
                     }
                     #[cfg(not(feature = "hip"))]
                     unreachable!()
@@ -223,7 +223,7 @@ async fn run(device: Device) -> Result<()> {
                     .acquire::<u8>(len)?
                     .writer()
                     .try_extend((0..len).map(|i| !pattern(tag, i)))?;
-                verify(copied.to_host_buffer::<u8>(&buffers).await?.as_ref());
+                verify(buffers.download::<u8>(&copied).await?.as_ref());
             } else {
                 verify(&copied.as_slice::<u8>()?);
             }

@@ -3,6 +3,10 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
 mod fixtures;
 #[path = "support/peft.rs"]
 mod peft;
@@ -163,7 +167,7 @@ async fn check_adapter(
 ) -> Result<()> {
     let tokens = [1, 7, 13, 4, 9, 2].map(U24::new);
     let base = load(inference_options()).await?;
-    let baseline = base.forward(&tokens, Logits::All).await?.to_le_bytes().await?;
+    let baseline = to_le_bytes(&base.forward(&tokens, Logits::All).await?).await?;
     drop(base);
     let model = load(ModelLoadOptions {
         mode: LoadMode::Training,
@@ -195,7 +199,7 @@ async fn check_adapter(
     );
     let a = store.get(&a_name)?;
     let b = store.get(&b_name)?;
-    let zero_b = b.to_le_bytes().await?;
+    let zero_b = to_le_bytes(&b).await?;
     let mut optimizer = AdamW::new(
         params,
         AdamWConfig {
@@ -209,7 +213,7 @@ async fn check_adapter(
     for step in 0..2 {
         let logits = model.forward(&tokens, Logits::All).await?;
         if step == 0 {
-            assert_eq!(logits.to_le_bytes().await?, baseline);
+            assert_eq!(to_le_bytes(&logits).await?, baseline);
         }
         let gradients = backward(&causal_lm_loss(&logits, &tokens).await?, None, BackwardMode::Detached).await?;
         for (factor, active) in [(&a, step != 0), (&b, true)] {
@@ -224,21 +228,20 @@ async fn check_adapter(
         }
         assert_eq!(optimizer.step(&gradients).await?, 2);
     }
-    assert_ne!(b.to_le_bytes().await?, zero_b);
+    assert_ne!(to_le_bytes(&b).await?, zero_b);
     assert_ne!(
-        model.forward(&tokens, Logits::All).await?.to_le_bytes().await?,
+        to_le_bytes(&model.forward(&tokens, Logits::All).await?).await?,
         baseline
     );
     // Disable the learned residual. The live model must still reproduce the original base exactly.
     store
         .set(
             &b_name,
-            &clumsy_nn::Tensor::from_le_bytes(&zero_b, DType::F32, &b.layout().dims().collect::<Vec<_>>(), device)
-                .await?,
+            &from_le_bytes(&zero_b, DType::F32, &b.layout().dims().collect::<Vec<_>>(), device).await?,
         )
         .await?;
     assert_eq!(
-        model.forward(&tokens, Logits::All).await?.to_le_bytes().await?,
+        to_le_bytes(&model.forward(&tokens, Logits::All).await?).await?,
         baseline
     );
     Ok(())
@@ -282,12 +285,12 @@ async fn dense_qat_reloads_selected_projection() -> Result<()> {
     let params = qat.parameters()?;
     assert_eq!(params.len(), 1);
     let master = params.get(&name)?.variable().tensor().clone();
-    let before = master.to_le_bytes().await?;
+    let before = to_le_bytes(&master).await?;
     let dense = load(inference_options()).await?.forward(&tokens, Logits::All).await?;
     let logits = qat.forward(&tokens, Logits::All).await?;
     assert_ne!(
-        logits.to_le_bytes().await?,
-        dense.to_le_bytes().await?,
+        to_le_bytes(&logits).await?,
+        to_le_bytes(&dense).await?,
         "dense forward bypassed QAT"
     );
     let grads = backward(&causal_lm_loss(&logits, &tokens).await?, None, BackwardMode::Detached).await?;
@@ -305,9 +308,9 @@ async fn dense_qat_reloads_selected_projection() -> Result<()> {
     )
     .await?;
     assert_eq!(opt.step(&grads).await?, 1);
-    assert_ne!(before, master.to_le_bytes().await?);
-    let expected = qat.forward(&tokens, Logits::All).await?.to_le_bytes().await?;
-    assert_ne!(expected, logits.to_le_bytes().await?);
+    assert_ne!(before, to_le_bytes(&master).await?);
+    let expected = to_le_bytes(&qat.forward(&tokens, Logits::All).await?).await?;
+    assert_ne!(expected, to_le_bytes(&logits).await?);
     let directory = peft::Directory(scratch("dense-qat"));
     std::fs::create_dir(&directory.0)?;
     let full = directory.0.join("deploy.safetensors");
@@ -342,7 +345,7 @@ async fn dense_qat_reloads_selected_projection() -> Result<()> {
     let reloaded =
         AutoTransformerModel::from_checkpoint(SourceArchive::open(&full).await?, device, inference_options()).await?;
     assert_eq!(
-        reloaded.forward(&tokens, Logits::All).await?.to_le_bytes().await?,
+        to_le_bytes(&reloaded.forward(&tokens, Logits::All).await?).await?,
         expected
     );
     Ok(())
@@ -714,7 +717,7 @@ async fn factor(shape: [usize; 2], scale: f32) -> Result<clumsy_nn::Tensor> {
     let bytes = (0..shape[0] * shape[1])
         .flat_map(|index| (scale * ((index % 7) as f32 - 3.)).to_le_bytes())
         .collect::<Vec<_>>();
-    clumsy_nn::Tensor::from_le_bytes(&bytes, DType::F32, &shape, &Device::Cpu).await
+    from_le_bytes(&bytes, DType::F32, &shape, &Device::Cpu).await
 }
 
 /// Two AdamW steps on the trainable factors of `model`. Returns the logits afterwards.
@@ -735,7 +738,7 @@ async fn train(model: &AutoTransformerModel, device: &Device, tokens: &[U24]) ->
             .step(&backward(&causal_lm_loss(&logits, tokens).await?, None, BackwardMode::Detached).await?)
             .await?;
     }
-    model.forward(tokens, Logits::All).await?.to_le_bytes().await
+    to_le_bytes(&model.forward(tokens, Logits::All).await?).await
 }
 
 /// Train `targets` for two steps. Returns the adapted logits and host copies of the trained factors.
@@ -797,10 +800,10 @@ async fn frozen_adapter(
     let mut base = load(inference_options()).await?;
     let mut frozen = load(serving()).await?;
     assert!(frozen.training_state().is_none() && frozen.parameters().is_err());
-    assert_ne!(adapted, base.forward(&tokens, Logits::All).await?.to_le_bytes().await?);
+    assert_ne!(adapted, to_le_bytes(&base.forward(&tokens, Logits::All).await?).await?);
     assert_eq!(
         adapted,
-        frozen.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+        to_le_bytes(&frozen.forward(&tokens, Logits::All).await?).await?
     );
 
     // The factors are resident backing of the load, one member per factor, beside a base
@@ -828,7 +831,7 @@ async fn frozen_adapter(
     assert_eq!(resumed.parameters()?.len(), 2 * targets.len());
     assert_eq!(
         adapted,
-        resumed.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+        to_le_bytes(&resumed.forward(&tokens, Logits::All).await?).await?
     );
     let prompt = [LaneInput {
         lane: 0,
@@ -836,17 +839,17 @@ async fn frozen_adapter(
     }];
     let cached = frozen.append(&prompt, Logits::All).await?;
     assert!(!cached.requires_grad());
-    let cached = cached.to_le_bytes().await?;
-    assert_eq!(cached, resumed.append(&prompt, Logits::All).await?.to_le_bytes().await?);
-    assert_ne!(cached, base.append(&prompt, Logits::All).await?.to_le_bytes().await?);
+    let cached = to_le_bytes(&cached).await?;
+    assert_eq!(cached, to_le_bytes(&resumed.append(&prompt, Logits::All).await?).await?);
+    assert_ne!(cached, to_le_bytes(&base.append(&prompt, Logits::All).await?).await?);
     for token in &tokens[3..] {
         let step = [LaneInput {
             lane: 0,
             tokens: std::slice::from_ref(token),
         }];
-        let decoded = frozen.append(&step, Logits::Last).await?.to_le_bytes().await?;
-        assert_eq!(decoded, resumed.append(&step, Logits::Last).await?.to_le_bytes().await?);
-        assert_ne!(decoded, base.append(&step, Logits::Last).await?.to_le_bytes().await?);
+        let decoded = to_le_bytes(&frozen.append(&step, Logits::Last).await?).await?;
+        assert_eq!(decoded, to_le_bytes(&resumed.append(&step, Logits::Last).await?).await?);
+        assert_ne!(decoded, to_le_bytes(&base.append(&step, Logits::Last).await?).await?);
     }
     drop((base, frozen, resumed));
 
@@ -961,13 +964,13 @@ async fn qwen35_load_plan_carries_the_adapter() -> Result<()> {
     }
 
     let plain = base.load(device.clone()).await?;
-    let plain = plain.forward(&tokens, Logits::All).await?.to_le_bytes().await?;
+    let plain = to_le_bytes(&plain.forward(&tokens, Logits::All).await?).await?;
     let first = adapted.load(device.clone()).await?;
-    let logits = first.forward(&tokens, Logits::All).await?.to_le_bytes().await?;
+    let logits = to_le_bytes(&first.forward(&tokens, Logits::All).await?).await?;
     drop(first);
     assert_ne!(logits, plain);
     let again = adapted.load(device).await?;
-    assert_eq!(logits, again.forward(&tokens, Logits::All).await?.to_le_bytes().await?);
+    assert_eq!(logits, to_le_bytes(&again.forward(&tokens, Logits::All).await?).await?);
     Ok(())
 }
 
@@ -992,7 +995,7 @@ async fn resumes((config, bytes): (TransformerConfig, Vec<u8>), target: &str) ->
     .await?;
     assert_eq!(
         adapted,
-        resumed.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+        to_le_bytes(&resumed.forward(&tokens, Logits::All).await?).await?
     );
     // The saved values are the trainable parameters of the resumed load.
     assert_eq!(resumed.parameters()?.len(), 2);
@@ -1250,7 +1253,7 @@ async fn check_qwen_export(
     .await?;
     let trained = train(&training, device, &tokens).await?;
     let bare = load(inference_options()).await?.forward(&tokens, Logits::All).await?;
-    assert_ne!(trained, bare.to_le_bytes().await?);
+    assert_ne!(trained, to_le_bytes(&bare).await?);
     for (tower, prefix) in [
         (HfTextTower::CausalLm, "model.layers."),
         (HfTextTower::ConditionalGeneration, "model.language_model.layers."),
@@ -1268,7 +1271,7 @@ async fn check_qwen_export(
         .await?;
         assert_eq!(
             trained,
-            frozen.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+            to_le_bytes(&frozen.forward(&tokens, Logits::All).await?).await?
         );
     }
     Ok(())
@@ -1295,7 +1298,7 @@ async fn qwen35_peft_adapter_matches_trained_model() -> Result<()> {
     let logits = async |options: ModelLoadOptions| -> Result<Vec<u8>> {
         let model = load(options).await?;
         assert!(model.training_state().is_none());
-        model.forward(&tokens, Logits::All).await?.to_le_bytes().await
+        to_le_bytes(&model.forward(&tokens, Logits::All).await?).await
     };
     let serving = |adapter: AdapterSource| ModelLoadOptions {
         adapter: Some(adapter),
@@ -1352,7 +1355,7 @@ async fn qwen35_peft_adapter_matches_trained_model() -> Result<()> {
     assert_eq!(resumed.parameters()?.len(), 2 * QWEN_PROJECTIONS.len());
     assert_eq!(
         adapted,
-        resumed.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+        to_le_bytes(&resumed.forward(&tokens, Logits::All).await?).await?
     );
     Ok(())
 }
@@ -1370,16 +1373,17 @@ async fn qwen35_half_precision_peft_adapter_is_widened_exactly() -> Result<()> {
     let mut factors = LoraFactors::new();
     factors.insert(QWEN, &a, &b).await?;
     let logits = async |options: ModelLoadOptions| -> Result<Vec<u8>> {
-        AutoTransformerModel::from_archive(
-            config.clone(),
-            SourceArchive::from_bytes(&bytes)?,
-            device.clone(),
-            options,
+        to_le_bytes(
+            &AutoTransformerModel::from_archive(
+                config.clone(),
+                SourceArchive::from_bytes(&bytes)?,
+                device.clone(),
+                options,
+            )
+            .await?
+            .forward(&tokens, Logits::All)
+            .await?,
         )
-        .await?
-        .forward(&tokens, Logits::All)
-        .await?
-        .to_le_bytes()
         .await
     };
     let expected = logits(ModelLoadOptions {
@@ -1395,8 +1399,8 @@ async fn qwen35_half_precision_peft_adapter_is_widened_exactly() -> Result<()> {
             assert_eq!(stored.dtype(), dtype);
             let source = if name.ends_with("lora_A.weight") { &a } else { &b };
             assert_eq!(
-                stored.to_dtype(DType::F32).await?.to_le_bytes().await?,
-                source.to_le_bytes().await?,
+                to_le_bytes(&stored.to_dtype(DType::F32).await?).await?,
+                to_le_bytes(source).await?,
                 "{name} is not exact in {dtype:?}"
             );
         }
@@ -1469,19 +1473,19 @@ async fn qwen35_load_plan_reads_the_peft_adapter() -> Result<()> {
         },
     )
     .await?;
-    let expected = direct.forward(&tokens, Logits::All).await?.to_le_bytes().await?;
+    let expected = to_le_bytes(&direct.forward(&tokens, Logits::All).await?).await?;
     drop(direct);
     let plain = base.load(device.clone()).await?;
     assert_ne!(
         expected,
-        plain.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+        to_le_bytes(&plain.forward(&tokens, Logits::All).await?).await?
     );
     drop(plain);
     for _ in 0..2 {
         let model = adapted.load(device.clone()).await?;
         assert_eq!(
             expected,
-            model.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+            to_le_bytes(&model.forward(&tokens, Logits::All).await?).await?
         );
     }
 
@@ -1530,7 +1534,7 @@ async fn resumes_from_peft((config, bytes): (TransformerConfig, Vec<u8>), target
     assert_eq!(resumed.parameters()?.len(), 2);
     assert_eq!(
         adapted,
-        resumed.forward(&tokens, Logits::All).await?.to_le_bytes().await?
+        to_le_bytes(&resumed.forward(&tokens, Logits::All).await?).await?
     );
     assert_ne!(adapted, train(&resumed, &device, &tokens).await?);
     Ok(())
@@ -1559,7 +1563,7 @@ async fn peft_inference(
     };
     let (adapted, factors) = trained_factors(&load, &device, targets, &tokens).await?;
     let base = load(inference_options()).await?;
-    assert_ne!(base.forward(&tokens, Logits::All).await?.to_le_bytes().await?, adapted);
+    assert_ne!(to_le_bytes(&base.forward(&tokens, Logits::All).await?).await?, adapted);
 
     let mut resumed = load(ModelLoadOptions {
         mode: LoadMode::Training,
@@ -1571,7 +1575,7 @@ async fn peft_inference(
     let steps = [&tokens[..5], &tokens[5..]].map(|tokens| [LaneInput { lane: 0, tokens }]);
     let mut cached = Vec::new();
     for step in &steps {
-        cached.push(resumed.append(step, Logits::All).await?.to_le_bytes().await?);
+        cached.push(to_le_bytes(&resumed.append(step, Logits::All).await?).await?);
     }
     for &module in file_names {
         let directory = peft::directory(
@@ -1587,11 +1591,11 @@ async fn peft_inference(
         .await?;
         assert!(frozen.training_state().is_none() && frozen.parameters().is_err());
         assert_eq!(
-            frozen.forward(&tokens, Logits::All).await?.to_le_bytes().await?,
+            to_le_bytes(&frozen.forward(&tokens, Logits::All).await?).await?,
             adapted
         );
         for (step, expected) in steps.iter().zip(&cached) {
-            assert_eq!(&frozen.append(step, Logits::All).await?.to_le_bytes().await?, expected);
+            assert_eq!(&to_le_bytes(&frozen.append(step, Logits::All).await?).await?, expected);
         }
     }
     Ok(())

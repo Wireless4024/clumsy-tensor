@@ -23,6 +23,7 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
@@ -71,11 +72,11 @@ async fn trajectory(model: &impl TokenModel<Observation = String>, replay: bool)
                 crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
             )
             .await?;
-        results.push(logits.to_le_bytes().await?);
+        results.push(to_le_bytes(&logits).await?);
         held.get_or_insert(logits);
     }
     assert_eq!(
-        held.unwrap().to_le_bytes().await?,
+        to_le_bytes(&held.unwrap()).await?,
         results[0],
         "previous logits were overwritten"
     );
@@ -248,16 +249,16 @@ async fn speculative(model: &Model, replay: bool) -> Result<Vec<Vec<u8>>> {
         if let Some(layers) = layers {
             let block = clumsy_nn::no_grad(model.forward_speculative(&mut cache, &step(&lanes), layers)).await?;
             ensure!(block.hidden.len() == layers.len(), "missing layer output");
-            results.push(block.logits.to_le_bytes().await?);
+            results.push(to_le_bytes(&block.logits).await?);
             for hidden in &block.hidden {
-                results.push(hidden.to_le_bytes().await?);
+                results.push(to_le_bytes(&hidden).await?);
             }
             if kept < tokens.len() {
                 cache.keep_rows(&block, kept).await?;
             }
         } else {
             let logits = clumsy_nn::no_grad(model.forward_generated_token(&mut cache, &step(&lanes))).await?;
-            results.push(logits.to_le_bytes().await?);
+            results.push(to_le_bytes(&logits).await?);
         }
         expect(&cache, captures, replays);
         cache.storage_mut().commit();
@@ -359,7 +360,7 @@ async fn transfer_trajectory(model: &impl TokenModel<Observation = String>, repl
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;
-    results.push(logits.to_le_bytes().await?);
+    results.push(to_le_bytes(&logits).await?);
     let before = decoder.cache().replay_stats();
     // Hold actual prepared source permissions across decode so the eager branch
     // cannot disappear merely because a tiny background copy finishes quickly.
@@ -387,7 +388,7 @@ async fn transfer_trajectory(model: &impl TokenModel<Observation = String>, repl
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;
-    results.push(logits.to_le_bytes().await?);
+    results.push(to_le_bytes(&logits).await?);
     assert_eq!(
         decoder.cache().replay_stats(),
         before,
@@ -406,7 +407,7 @@ async fn transfer_trajectory(model: &impl TokenModel<Observation = String>, repl
             crate::decoder::workload::Traffic::Preparation(crate::decoder::workload::WorkloadRole::Generated),
         )
         .await?;
-    results.push(logits.to_le_bytes().await?);
+    results.push(to_le_bytes(&logits).await?);
     assert_eq!(
         decoder.cache().replay_stats(),
         if replay {

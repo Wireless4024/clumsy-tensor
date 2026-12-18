@@ -2,6 +2,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     DType,
     Device,
@@ -179,7 +180,7 @@ mod backward {
                 let calls = std::rc::Rc::new(Calls::default());
                 let y = checkpoint::mlp(&prepared, calls.clone()).await?;
                 let reference = reference(&prepared).await?;
-                assert_eq!(y.to_le_bytes().await?, reference.to_le_bytes().await?);
+                assert_eq!(to_le_bytes(&y).await?, to_le_bytes(&reference).await?);
                 assert_eq!(calls.forward.get(), 1);
                 assert_eq!(calls.saved.get(), 0);
                 assert_eq!(calls.backward.get(), 0);
@@ -264,7 +265,7 @@ mod backward {
         let raw = fixture(dtype, dims, device, strided).await?;
         let mut before = Vec::with_capacity(raw.len());
         for value in &raw {
-            before.push(value.to_le_bytes().await?);
+            before.push(to_le_bytes(value).await?);
         }
         let inputs = tracked(&raw, needed)?;
         let mut prepared = inputs.clone();
@@ -273,7 +274,7 @@ mod backward {
         let calls = op.calls.clone();
         let y = operation::invoke(op, &prepared).await?;
         let expected = reference(&prepared).await?;
-        assert_eq!(y.to_le_bytes().await?, expected.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&y).await?, to_le_bytes(&expected).await?);
         let seed = tensor(dtype, &[dims[0], dims[3]], 13, device, true).await?;
         let loss = y.mul(&seed).await?.sum(.., false).await?;
         let reference_loss = expected.mul(&seed).await?.sum(.., false).await?;
@@ -305,7 +306,7 @@ mod backward {
             assert_eq!(calls.backward.get(), 3);
         }
         for (value, before) in raw.iter().zip(before) {
-            assert_eq!(value.to_le_bytes().await?, before);
+            assert_eq!(to_le_bytes(value).await?, before);
         }
         drop(loss);
         drop(y);

@@ -28,6 +28,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_transformer::decoder::{
     DecoderConfig,
     DecoderStep,
@@ -88,7 +89,7 @@ async fn bytes(value: &Tensor) -> Result<Vec<u8>> {
     if value.quantization().is_some() {
         clumsy_tensor::quantized::encoded_bytes(&value.detach()).await
     } else {
-        value.to_le_bytes().await
+        to_le_bytes(value).await
     }
 }
 

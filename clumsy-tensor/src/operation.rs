@@ -34,11 +34,12 @@ pub mod checkpoint;
 pub mod creation;
 pub mod fma;
 pub mod kernel;
-/// Matrix products with an explicit numerical policy.
+/// Matrix products with an explicit numerical policy and unit-lower solves.
 pub mod linalg {
     pub use crate::nn::{
         gemm,
         scaled_mm,
+        solve_lower_unit,
     };
 }
 pub mod loss;
@@ -59,6 +60,7 @@ pub mod reduction {
 }
 pub mod shape;
 pub mod sorting;
+pub mod special;
 /// Convolution, sliding windows and image resampling on the input's device.
 /// [`unfold2d`] extracts patches into independent columns; [`fold2d`] sums
 /// overlapping contributions rather than averaging them.

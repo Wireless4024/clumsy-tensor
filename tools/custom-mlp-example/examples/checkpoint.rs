@@ -3,6 +3,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::{
     Device,
     Result,
@@ -42,7 +43,7 @@ async fn main() -> Result<()> {
     let reference = clumsy_tensor::operation::invoke(original, &inputs).await?;
     let replay_calls = std::rc::Rc::new(custom_mlp_example::Calls::default());
     let output = checkpoint::mlp(&inputs, replay_calls.clone()).await?;
-    assert_eq!(reference.to_le_bytes().await?, output.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&reference).await?, to_le_bytes(&output).await?);
     assert_eq!(replay_calls.forward.get(), 1);
     assert_eq!(replay_calls.saved.get(), 0);
     {
@@ -51,8 +52,8 @@ async fn main() -> Result<()> {
         let actual = backward(&output, Some(&seed), BackwardMode::Detached).await?;
         for input in &inputs {
             assert_eq!(
-                expected.get(input)?.unwrap().to_le_bytes().await?,
-                actual.get(input)?.unwrap().to_le_bytes().await?
+                to_le_bytes(expected.get(input)?.unwrap()).await?,
+                to_le_bytes(actual.get(input)?.unwrap()).await?
             );
         }
         assert_eq!(calls.backward.get(), 1);

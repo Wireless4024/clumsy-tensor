@@ -3,6 +3,7 @@
 #![recursion_limit = "256"]
 
 use clumsy_nn::*;
+use clumsy_tensor::bytes::to_le_bytes;
 use safetensors::tensor::TensorView;
 use std::{
     fs,
@@ -190,7 +191,7 @@ async fn exercise(device: Device, label: &str) -> Result<()> {
             Ok(erased[id].forward_single(x).await?.remove(0))
         })
         .await?;
-    assert_eq!(small.output.to_le_bytes().await?, run.output.to_le_bytes().await?);
+    assert_eq!(to_le_bytes(&small.output).await?, to_le_bytes(&run.output).await?);
     assert!(small.stats.peak_buffered_rows <= 3);
     assert!(small.stats.token_batches > 1);
     assert!(p.stats()?.cache.peak_allocated_bytes[0] <= 48);

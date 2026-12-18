@@ -15,6 +15,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
+use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,
@@ -341,13 +342,13 @@ async fn whisper_frozen_peft_cross_attention_values() -> Result<()> {
         .await?
         .forward(&audio, prefix, Logits::All)
         .await?;
-    assert_ne!(actual.to_le_bytes().await?, bare.to_le_bytes().await?);
+    assert_ne!(to_le_bytes(&actual).await?, to_le_bytes(&bare).await?);
     let encoder = adapted.encode(&audio).await?;
     let prepared = adapted.prepare_decoder(&encoder).await?;
     for prefix in [&prefix[..1], prefix] {
         let cached = prepared.decode(prefix, Logits::Last).await?;
         let fresh = adapted.decode(&encoder, prefix, Logits::Last).await?;
-        assert_eq!(cached.to_le_bytes().await?, fresh.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&cached).await?, to_le_bytes(&fresh).await?);
     }
 
     // Never silently apply just the decoder half of an adapter for both towers.
@@ -474,9 +475,9 @@ async fn whisper_q8_0_cross_attention_value() -> Result<()> {
     assert_eq!(parameters.len(), 1);
     let master = parameters.get(WEIGHT)?.variable().tensor().clone();
     assert_eq!(master.dtype(), DType::F32);
-    let initial = master.to_le_bytes().await?;
+    let initial = to_le_bytes(&master).await?;
     let logits = model.forward(&audio, prefix, Logits::All).await?;
-    let before = logits.to_le_bytes().await?;
+    let before = to_le_bytes(&logits).await?;
     let targets = Tensor::from_slice_on(&transcript[1..], &[prefix.len()], &device).await?;
     let loss = cross_entropy(&logits, &targets, -1, Reduction::Mean).await?;
     assert_eq!(loss.dtype(), DType::F32);
@@ -492,10 +493,10 @@ async fn whisper_q8_0_cross_attention_value() -> Result<()> {
     )
     .await?;
     assert_eq!(optimizer.step(&gradients).await?, 1);
-    assert_ne!(initial, master.to_le_bytes().await?);
+    assert_ne!(initial, to_le_bytes(&master).await?);
     let trained = model.forward(&audio, prefix, Logits::All).await?;
     assert!(values(&trained).await?.iter().all(|v| v.is_finite()));
-    let after = trained.to_le_bytes().await?;
+    let after = to_le_bytes(&trained).await?;
     assert_ne!(before, after);
 
     let dir =
@@ -531,7 +532,7 @@ async fn whisper_q8_0_cross_attention_value() -> Result<()> {
     assert!(frozen.parameters().is_err());
     let reopened = frozen.forward(&audio, prefix, Logits::All).await?;
     assert!(!reopened.requires_grad());
-    assert_eq!(reopened.to_le_bytes().await?, after);
+    assert_eq!(to_le_bytes(&reopened).await?, after);
     Ok(())
 }
 
@@ -649,7 +650,7 @@ async fn check_references(device: Device, backend: &str) -> Result<()> {
         let prefix = &tokens[..length];
         let actual = prepared.decode(prefix, Logits::Last).await?;
         let expected = model.decode(&encoder, prefix, Logits::Last).await?;
-        assert_eq!(actual.to_le_bytes().await?, expected.to_le_bytes().await?);
+        assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&expected).await?);
     }
     let unpadded = features.transpose(0, 1)?.contiguous().await?.transpose(0, 1)?;
     compare(&model.encode(&unpadded).await?, &encoder, "strided_mel_input").await?;
