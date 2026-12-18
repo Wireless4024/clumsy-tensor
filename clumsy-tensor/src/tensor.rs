@@ -85,7 +85,9 @@ pub enum TensorError {
     EncodedOperation { operation: &'static str },
     #[error("backward is not implemented for {operation}; detach explicitly for forward-only use")]
     BackwardNotSupported { operation: &'static str },
-    #[error("graph-building backward is not implemented for {operation}; use backward() for its first-order rule")]
+    #[error(
+        "graph-building backward is not implemented for {operation}; use BackwardMode::Detached for its first-order rule"
+    )]
     HigherOrderNotSupported { operation: &'static str },
     #[error("JVP is not implemented for {operation} in the requested mode (graph={graph})")]
     JvpNotSupported { operation: &'static str, graph: bool },
