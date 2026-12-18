@@ -277,6 +277,7 @@ fn main() {
             "cuDeviceGetCount",
             "cuDeviceGet",
             "cuDeviceGetName",
+            "cuDeviceTotalMem_v2",
             "cuDeviceGetAttribute",
             "cuDevicePrimaryCtxRetain",
             "cuDevicePrimaryCtxRelease_v2",
