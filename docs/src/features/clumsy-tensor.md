@@ -662,6 +662,7 @@ be accepted. See [model loading](../models/loading.md) and
 | `TurboQuantPagedKv` | BF16 projections, 1 to 8 bits each for keys and values | Yes | No | No |
 | `Q8PagedKv`, with `ggml` | BF16 projections | Yes | No | No |
 | `sdpa`, `sdpa_masked_window`, `sdpa_noncausal` | BF16 keys and values, BF16 or F32 queries | Yes | Forward | First order on CPU/CUDA/HIP. A tracked query must be BF16 |
+| `sdpa_padded_prefix` | Real rows only; ordinary noncausal inference, BF16 masked rounding when recording gradients for any Q, K or V | Yes | Forward | First order on CPU/CUDA/HIP |
 | `sdpa_masked_noncausal` | BF16 queries, keys and values | Yes | Forward | First order on CPU/CUDA/HIP |
 
 The head dimension is at most 512 for every entry except `F32PagedKv`, which

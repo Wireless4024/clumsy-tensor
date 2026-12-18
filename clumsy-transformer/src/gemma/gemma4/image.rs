@@ -218,7 +218,7 @@ impl ImageProcessor {
             };
             patches.push(packed);
         }
-        let pixel_values = shape::stack(&patches.iter().collect::<Vec<_>>(), 0).await?;
+        let pixel_values = shape::stack(&patches, 0).await?;
         Ok(PreparedImages { pixel_values, plan })
     }
 }

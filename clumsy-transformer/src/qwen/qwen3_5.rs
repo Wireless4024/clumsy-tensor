@@ -2202,7 +2202,7 @@ impl Delta {
         weight.finish().await?;
         let mixed = match convolutions.as_slice() {
             [output] => output.contiguous().await?,
-            _ => shape::cat(&convolutions.iter().collect::<Vec<_>>(), 1).await?,
+            _ => shape::cat(&convolutions, 1).await?,
         };
         let (query, key, value) = self.split_qkv(&mixed, c).await?;
         let (g, beta) = self.gates(&a, &b).await?;
@@ -2243,7 +2243,7 @@ impl Delta {
             }
             offset += count;
         }
-        let core = shape::cat(&cores.iter().collect::<Vec<_>>(), 1).await?;
+        let core = shape::cat(&cores, 1).await?;
         let core = core.reshape(&[n * vh, vd])?;
         let z = z.reshape(&[n * vh, vd])?;
         let output = self.norm.gated(&core, &z).await?;

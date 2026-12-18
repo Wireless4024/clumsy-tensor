@@ -63,7 +63,7 @@ pub mod shape;
 pub mod sorting;
 pub mod special;
 /// Convolution, sliding windows and image resampling on the input's device.
-/// [`unfold2d`] extracts patches into independent columns; [`fold2d`] sums
+/// [`spatial::unfold2d`] extracts patches into independent columns; [`spatial::fold2d`] sums
 /// overlapping contributions rather than averaging them.
 pub mod spatial {
     pub use crate::columns::{

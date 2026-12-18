@@ -67,7 +67,7 @@ impl TokenTable {
             for id in tokens {
                 rows.push(clumsy_tensor::quantized::dequantize::<BF16>(&table.narrow(0, id.get() as usize, 1)?).await?);
             }
-            shape::cat(&rows.iter().collect::<Vec<_>>(), 0).await
+            shape::cat(&rows, 0).await
         }
         .await;
         table.finish().await?;

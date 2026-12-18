@@ -568,7 +568,7 @@ impl MarkovHead {
                 previous = unsafe { self.target_ids.index_select_unchecked(&draft, 0).await? };
                 proposals.push(previous.clone());
             }
-            shape::cat(&proposals.iter().collect::<Vec<_>>(), 0).await
+            shape::cat(&proposals, 0).await
         })
         .await
     }

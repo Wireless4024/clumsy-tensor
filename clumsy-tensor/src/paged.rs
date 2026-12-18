@@ -1041,6 +1041,21 @@ pub async fn sdpa_noncausal(query: &Tensor, key: &Tensor, value: &Tensor, scale:
     sdpa_dense(query, key, value, None, scale, None, false).await
 }
 
+/// Attention over the real rows of a padded sequence. During gradient recording
+/// for any of Q, K or V, reproduce the explicit padding mask's BF16 probability
+/// rounding. Inference uses ordinary [`sdpa_noncausal`] arithmetic.
+pub async fn sdpa_padded_prefix(query: &Tensor, key: &Tensor, value: &Tensor, scale: f32) -> Result<Tensor> {
+    if tracks_attention(query, key, value) {
+        sdpa_masked_noncausal(query, key, value, scale).await
+    } else {
+        sdpa_noncausal(query, key, value, scale).await
+    }
+}
+
+fn tracks_attention(query: &Tensor, key: &Tensor, value: &Tensor) -> bool {
+    crate::autograd::recording() && [query, key, value].iter().any(|v| v.requires_grad())
+}
+
 /// BF16 bidirectional SDPA on the real prefix of padding-masked K/V. Preserve
 /// the explicit-mask tile order and probability rounding without allocating
 /// a square padding mask or computing the discarded query rows.
@@ -1107,7 +1122,7 @@ async fn sdpa_dense_on_owner(
         "SDPA inputs belong to different devices"
     );
     ensure!(window != Some(0), "invalid SDPA window");
-    let tracked = crate::autograd::recording() && [query, key, value].iter().any(|v| v.requires_grad());
+    let tracked = tracks_attention(query, key, value);
     let padded = dim.next_power_of_two().max(32) as usize;
     let reference_rows = flash::tile_rows(padded);
     let grouped = count == 1;

@@ -221,7 +221,7 @@ async fn exercise(owner: &Device) -> Result<()> {
         [1., 6.]
     );
     assert!(shape::cat(&[&part, &part], 0).await.is_err());
-    assert!(shape::cat(&[], 0).await.is_err());
+    assert!(shape::cat(&[] as &[Tensor], 0).await.is_err());
     assert!(shape::cat(&[&source], 2).await.is_err());
     assert!(
         shape::cat(&[&source, &source.to_dtype(DType::F64).await?], 0)

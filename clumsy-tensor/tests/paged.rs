@@ -18,6 +18,7 @@ use clumsy_tensor::{
         sdpa_masked_noncausal,
         sdpa_masked_window,
         sdpa_noncausal,
+        sdpa_padded_prefix,
     },
 };
 #[path = "../examples/common/paged_reference.rs"]
@@ -682,6 +683,37 @@ async fn paged_gradients(device: &Device) -> Result<()> {
     }
     Ok(())
 }
+#[clumsy_compute_macros::test]
+async fn padded_prefix_tracks_each_attention_input() -> Result<()> {
+    let sample = |offset| {
+        let data = (0..96).map(|i| value(offset, i / 32, 0, i % 32)).collect();
+        projection(data, [3, 1, 32], &Device::Cpu, false, DType::BF16)
+    };
+    let inputs = [sample(0).await?, sample(1).await?, sample(2).await?];
+    let [q, k, v] = &inputs;
+    let inference = sdpa_padded_prefix(q, k, v, 0.125).await?;
+    assert_eq!(
+        inference.as_slice::<BF16>()?,
+        sdpa_noncausal(q, k, v, 0.125).await?.as_slice::<BF16>()?
+    );
+    let seed = sample(3).await?;
+    for index in 0..3 {
+        let mut tracked = inputs.clone();
+        tracked[index] = tracked[index].with_grad_dtype(DType::BF16)?;
+        let [q, k, v] = &tracked;
+        let actual = sdpa_padded_prefix(q, k, v, 0.125).await?;
+        let expected = sdpa_masked_noncausal(q, k, v, 0.125).await?;
+        assert_eq!(actual.as_slice::<BF16>()?, expected.as_slice::<BF16>()?);
+        let a = backward(&actual, Some(&seed), BackwardMode::Detached).await?;
+        let b = backward(&expected, Some(&seed), BackwardMode::Detached).await?;
+        assert_eq!(
+            a.get(&tracked[index])?.unwrap().as_slice::<BF16>()?,
+            b.get(&tracked[index])?.unwrap().as_slice::<BF16>()?
+        );
+    }
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 async fn cpu_bf16_paged_gradients() -> Result<()> {
     paged_gradients(&Device::Cpu).await

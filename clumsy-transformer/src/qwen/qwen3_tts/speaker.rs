@@ -398,7 +398,7 @@ impl Encoder {
                 .await?;
             states.push(hidden.clone());
         }
-        let hidden = shape::cat(&states.iter().collect::<Vec<_>>(), 1).await?;
+        let hidden = shape::cat(&states, 1).await?;
         let hidden = self.aggregate.forward(&hidden, "mfa", observe).await?;
         let pooled = self.pool.forward(&hidden, observe).await?;
         let output = self.output.forward(&pooled, "fc", observe).await?.squeeze(2)?;

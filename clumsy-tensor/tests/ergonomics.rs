@@ -201,20 +201,29 @@ async fn stack_chunk_and_split_compose_cat_and_narrow() -> Result<()> {
     let rows = shape::stack(&[&a, &b], 0).await?;
     assert_eq!(rows.shape(), [2, 2]);
     assert_eq!(rows.as_slice::<f32>()?, &[1., 2., 3., 4.]);
-    let columns = shape::stack(&[&a, &b], -1).await?;
+    let owned = vec![a.clone(), b.clone()];
+    let columns = shape::stack(&owned, -1).await?;
     assert_eq!(columns.as_slice::<f32>()?, &[1., 3., 2., 4.]);
-    assert!(shape::stack(&[], 0).await.is_err());
+    assert!(shape::stack(&owned[..0], 0).await.is_err());
     let longer = Tensor::from_slice(&[1.0f32, 2.0, 3.0], &[3])?;
     assert!(shape::stack(&[&a, &longer], 0).await.is_err());
     assert!(shape::stack(&[&a, &b], 2).await.is_err());
 
     let x = Tensor::from_slice(&[1u32, 2, 3, 4, 5], &[5])?;
     let parts = shape::chunk(&x, 2, 0)?;
+    assert_eq!(shape::cat(&parts, 0).await?.as_slice::<u32>()?, &[1, 2, 3, 4, 5]);
     assert_eq!(parts.iter().map(|part| part.shape()[0]).collect::<Vec<_>>(), [3, 2]);
     assert_eq!(parts[1].as_slice::<u32>()?, &[4, 5]);
     assert!(x.shares_storage(&parts[0]));
     assert_eq!(shape::chunk(&x, 10, 0)?.len(), 5);
     let pieces = shape::split(&x, 2, 0)?;
+    fn check_slice(parts: impl shape::TensorSlice) {
+        assert_eq!(parts.len(), 3);
+        assert!(!parts.is_empty());
+        assert_eq!(parts.get(2).unwrap().shape(), [1]);
+        assert!(parts.get(parts.len()).is_none());
+    }
+    check_slice(&*pieces);
     assert_eq!(pieces.len(), 3);
     assert_eq!(pieces[2].as_slice::<u32>()?, &[5]);
     assert!(shape::split(&x, 0, 0).is_err());

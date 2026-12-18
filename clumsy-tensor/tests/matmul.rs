@@ -196,6 +196,7 @@ async fn projection_rejects_the_same_invalid_activation_as_apply() -> Result<()>
             weight: &x,
             bias: None,
             fp8_scale: None,
+            bf16_bias_before_rounding: false,
         };
         let ordinary = x.matmul(&x, None).await?.apply(Polygamma(16)).await.unwrap_err();
         let fused = projection.apply(&x, Some(Polygamma(16))).await.unwrap_err();

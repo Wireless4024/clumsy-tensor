@@ -1066,7 +1066,7 @@ async fn check(root: &Path, checkpoint: &Path, device: Device, strict: bool, see
             position += rows;
         }
         assert_eq!(session.len(), count);
-        let logits = shape::cat(&pieces.iter().collect::<Vec<_>>(), 0).await?;
+        let logits = shape::cat(&pieces, 0).await?;
         let expected = answers
             .load_tensor(&format!("{}.cached_logits", case.name), &Device::Cpu)
             .await?;

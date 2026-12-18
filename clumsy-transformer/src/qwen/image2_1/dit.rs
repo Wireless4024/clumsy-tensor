@@ -652,7 +652,7 @@ impl Transformer {
                 parts.push(pack_latents(reference.latents, c.in_channels).await?);
             }
             parts.push(packed);
-            shape::cat(&parts.iter().collect::<Vec<_>>(), 0).await?
+            shape::cat(&parts, 0).await?
         };
         observe("packed_latents", &packed);
         let image = self.inputs.image.forward_single(&packed).await?;
@@ -691,7 +691,7 @@ impl Transformer {
                     parts.push(text.narrow(0, text_cursor, suffix)?);
                 }
                 parts.push(image.narrow(0, image_cursor, image_rows)?);
-                shape::cat(&parts.iter().collect::<Vec<_>>(), 0).await?
+                shape::cat(&parts, 0).await?
             }
         } else {
             image
@@ -1010,7 +1010,7 @@ impl Block {
             target
         } else {
             attention.push(target);
-            shape::cat(&attention.iter().collect::<Vec<_>>(), 0).await?
+            shape::cat(&attention, 0).await?
         };
         observe("attn.attention", &attention);
         let attention = self.output.forward_single(&attention.reshape(&[n, c.width])?).await?;

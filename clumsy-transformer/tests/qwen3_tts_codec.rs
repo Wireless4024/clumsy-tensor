@@ -410,7 +410,7 @@ async fn check_streaming(root: &Path, device: Device, backend: &str) -> Result<(
                 .await?;
                 chunks.push(chunk);
             }
-            let joined = shape::cat(&chunks.iter().collect::<Vec<_>>(), 2).await?;
+            let joined = shape::cat(&chunks, 2).await?;
             // This is an unchanged donor full-sequence reference, independent
             // of both the native offline path and the native stream cache.
             compare(&joined, &donor, &format!("{name}.stream_donor")).await?;

@@ -140,7 +140,9 @@ and unsupported CUDA layouts use the shared ordered F32 fallback, which adds
 bias after its complete dot product. These reduction schedules do not promise
 identical rounding across backends. `Linear` uses this bias rounding under
 [BF16 autocast](precision-contracts.md#opt-in-bf16-projection-autocast).
-Outside autocast, a BF16 `Linear` adds bias to the rounded product.
+Outside autocast, a dense BF16 `Linear` adds bias to the rounded product by
+default. Select `with_bf16_bias_before_rounding()` to use the biased matmul
+order without autocast. Encoded products keep their own bias order.
 
 First-order gradients follow configurable BF16 matrix multiplication's declared
 cotangent dtypes and reduce broadcast dimensions, including the bias gradient.
@@ -280,8 +282,9 @@ semantics between primitives, so float to integer truncates and saturates. The s
 dtype returns the existing handle; a pair compute does not convert fails with
 `UnsupportedCast`. Supported tracked casts to F32/F64, including widening narrow
 floating inputs, return gradients in the input's declared cotangent dtype, not
-necessarily its forward storage dtype. Converting a tracked value to a different
-integer or narrow dtype still fails rather than inventing an estimator.
+necessarily its forward storage dtype. [Tracked F32 to BF16](precision-contracts.md)
+also supports first-order gradients. Other conversions to a different integer
+or narrow dtype reject tracked inputs.
 
 ## Configured arithmetic
 

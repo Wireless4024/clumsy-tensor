@@ -236,7 +236,7 @@ impl Res2Net {
             };
             parts.push(block.forward(&next, &format!("{name}.blocks.{index}"), observe).await?);
         }
-        let output = shape::cat(&parts.iter().collect::<Vec<_>>(), 1).await?;
+        let output = shape::cat(&parts, 1).await?;
         observe(name, &output);
         Ok(output)
     }

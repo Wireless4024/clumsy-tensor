@@ -97,9 +97,7 @@ impl Attached {
         })
     }
     pub(crate) async fn context_from_layers(&self, layers: &[Tensor]) -> Result<Tensor> {
-        self.drafter
-            .context(&shape::cat(&layers.iter().collect::<Vec<_>>(), 1).await?)
-            .await
+        self.drafter.context(&shape::cat(layers, 1).await?).await
     }
     /// Propose after the lane's newest token. Query KV from its position on is
     /// provisional; later kept context replaces it. IDs stay on the history device.

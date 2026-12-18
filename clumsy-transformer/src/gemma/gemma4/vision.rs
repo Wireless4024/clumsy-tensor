@@ -672,8 +672,8 @@ impl Block {
         let k = rotate(&k, cos, sin).await?;
         observe("query", &q);
         observe("key", &k);
-        let attention = if padding_mask && q.requires_grad() {
-            clumsy_nn::sdpa_masked_noncausal(&q, &k, &v, 1.).await?
+        let attention = if padding_mask {
+            clumsy_nn::sdpa_padded_prefix(&q, &k, &v, 1.).await?
         } else {
             clumsy_nn::sdpa_noncausal(&q, &k, &v, 1.).await?
         }
@@ -711,5 +711,5 @@ async fn rotate(input: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
                 .await?,
         );
     }
-    shape::cat(&parts.iter().collect::<Vec<_>>(), 2).await
+    shape::cat(&parts, 2).await
 }

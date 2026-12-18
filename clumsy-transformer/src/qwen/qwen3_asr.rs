@@ -450,7 +450,7 @@ impl Model {
             if end < tokens.len() {
                 pieces.push(embeddings.narrow(0, end, tokens.len() - end)?);
             }
-            shape::cat(&pieces.iter().collect::<Vec<_>>(), 0).await
+            shape::cat(&pieces, 0).await
         }
         .await;
         execution.finish().await?;

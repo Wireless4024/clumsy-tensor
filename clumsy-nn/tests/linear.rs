@@ -5,6 +5,22 @@ use clumsy_tensor::autograd::{
 };
 use clumsy_tensor::bytes::to_le_bytes;
 
+#[clumsy_compute_macros::test]
+async fn dense_bf16_bias_rounding_order() -> Result<()> {
+    let store = VarStore::new();
+    let x = BF16::from_f32(1.0078125);
+    store.insert_parameter("weight", TensorMut::from_slice(&[x], &[1, 1])?)?;
+    store.insert_parameter("bias", TensorMut::from_slice(&[BF16::from_f32(-1.015625)], &[1])?)?;
+    let layer = linear_b(1, 1, true, VarBuilder::from_store(store, DType::BF16, Device::Cpu)).await?;
+    let input = Tensor::from_slice(&[x], &[1, 1])?;
+    // (1 + 2^-7)^2 loses its 2^-14 term if rounded before cancellation.
+    let ordinary = layer.forward_single(&input).await?;
+    let biased = layer.with_bf16_bias_before_rounding().forward_single(&input).await?;
+    assert_eq!(ordinary.as_slice::<BF16>()?[0].to_f32(), 0.0);
+    assert_eq!(biased.as_slice::<BF16>()?[0].to_f32(), 1.0 / 16384.0);
+    Ok(())
+}
+
 async fn fixture(device: &Device, bias: bool) -> Result<(VarStore, Linear)> {
     let store = VarStore::new();
     store.insert_parameter(

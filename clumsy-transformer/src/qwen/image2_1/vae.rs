@@ -436,7 +436,7 @@ impl Attention {
             output.device().synchronize().await?;
             chunks.push(output);
         }
-        let hidden = shape::cat(&chunks.iter().collect::<Vec<_>>(), 0)
+        let hidden = shape::cat(&chunks, 0)
             .await?
             .reshape(&[1, height, width, channels])?
             .permute(&[0, 3, 1, 2])?

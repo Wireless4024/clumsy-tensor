@@ -888,7 +888,7 @@ pub(crate) async fn last_resort<const N: usize>(
 pub(crate) async fn last_resort_of(
     device: &DynamicDevice,
     refusal: anyhow::Error,
-    inputs: &[&Tensor],
+    inputs: impl crate::operation::shape::TensorSlice,
     run: impl core::ops::AsyncFnOnce(Vec<Tensor>) -> Result<Tensor>,
 ) -> Result<Tensor> {
     let Some(&declined) = refusal.downcast_ref::<UnsupportedOperation>() else {
@@ -897,7 +897,7 @@ pub(crate) async fn last_resort_of(
     if declined.operation == NO_DECODER
         || super::NO_CPU_FALLBACK.try_with(|_| ()).is_some()
         || crate::capture::is_recording_session()
-        || (crate::autograd::recording() && inputs.iter().any(|input| input.requires_grad()))
+        || (crate::autograd::recording() && inputs.tensors().any(Tensor::requires_grad))
     {
         return Err(refusal);
     }
@@ -905,7 +905,7 @@ pub(crate) async fn last_resort_of(
         return Err(refusal.context("transfer::set_auto_transfer(true) lets the CPU compute what the device declines"));
     }
     let mut moved = Vec::with_capacity(inputs.len());
-    for input in inputs {
+    for input in inputs.tensors() {
         moved.push(input.to_device(&crate::Device::Cpu).await?);
     }
     // Erase the CPU retry here, after admission. It can re-enter the same

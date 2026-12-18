@@ -422,7 +422,7 @@ async fn check(root: &Path, kind: ModelKind, device: Device, strict: bool) -> Re
             offset += chunk;
             ensure!(session.len() == offset, "{}: published cache length", case.name);
         }
-        let cached = shape::cat(&pieces.iter().collect::<Vec<_>>(), 0).await?;
+        let cached = shape::cat(&pieces, 0).await?;
         let key = format!("{}.cached_logits", case.name);
         let expected = answers.load_tensor(&key, &Device::Cpu).await?;
         if let Err(error) = compare(&cached, &expected, &key, strict).await {

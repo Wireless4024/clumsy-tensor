@@ -87,6 +87,7 @@ pub use clumsy_tensor::paged::{
     sdpa_masked_noncausal,
     sdpa_masked_window,
     sdpa_noncausal,
+    sdpa_padded_prefix,
 };
 pub use clumsy_tensor::profiling;
 pub use clumsy_tensor::spectral;

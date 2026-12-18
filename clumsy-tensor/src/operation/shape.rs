@@ -1,7 +1,10 @@
 //! Reference-shaped views, splitting and packing. [`split`] and [`chunk`]
 //! share storage; [`cat`], [`stack`] and [`gather_rows`] pack independent values.
 pub use crate::data::{
-    composition::cat,
+    composition::{
+        TensorSlice,
+        cat,
+    },
     rows::gather_rows,
 };
 use crate::{
@@ -97,20 +100,20 @@ pub fn broadcast_like(input: &Tensor, reference: &Tensor) -> Result<Tensor> {
 /// let b = Tensor::from_slice(&[3.0f32, 4.0], &[2])?;
 /// let rows = stack(&[&a, &b], 0).await?;
 /// assert_eq!(rows.shape(), [2, 2]);
-/// let columns = stack(&[&a, &b], -1).await?;
+/// let columns = stack(&[a, b], -1).await?;
 /// assert_eq!(columns.as_slice::<f32>()?, &[1.0, 3.0, 2.0, 4.0]);
 /// # Ok::<(), clumsy_tensor::Error>(())
 /// # })?;
 /// # Ok::<(), clumsy_tensor::Error>(())
 /// ```
-pub async fn stack(inputs: &[&Tensor], axis: impl Dim) -> Result<Tensor> {
-    let first = *inputs.first().context("stack needs at least one input")?;
+pub async fn stack(inputs: impl TensorSlice, axis: impl Dim) -> Result<Tensor> {
+    let first = inputs.get(0).context("stack needs at least one input")?;
     let axis = insertion_axis(first.layout(), axis, "stack")?;
     let mut expanded = Vec::with_capacity(inputs.len());
-    for input in inputs {
+    for input in inputs.tensors() {
         expanded.push(input.unsqueeze(axis)?);
     }
-    cat(&expanded.iter().collect::<Vec<_>>(), axis).await.context("stack")
+    cat(&expanded, axis).await.context("stack")
 }
 
 /// Split one axis into views of at most `size` elements each; the last view

@@ -18,7 +18,6 @@ use super::{
         audio_rows,
     },
 };
-use crate::qwen::dense::project;
 use anyhow::{
     Context,
     ensure,
@@ -125,8 +124,12 @@ impl Encoder {
             .pp("multi_modal_projector")
             .with_group("audio_projector", async |v| {
                 Ok((
-                    linear_b(c.d_model, c.d_model, true, v.pp("linear_1")).await?,
-                    linear_b(c.d_model, c.output_dim, true, v.pp("linear_2")).await?,
+                    linear_b(c.d_model, c.d_model, true, v.pp("linear_1"))
+                        .await?
+                        .with_bf16_bias_before_rounding(),
+                    linear_b(c.d_model, c.output_dim, true, v.pp("linear_2"))
+                        .await?
+                        .with_bf16_bias_before_rounding(),
                 ))
             })
             .await?;
@@ -172,7 +175,7 @@ impl Encoder {
             let rows = (valid - index * 100).min(100).div_ceil(8);
             chunks.push(x.narrow(0, 0, rows)?);
         }
-        let mut hidden = shape::cat(&chunks.iter().collect::<Vec<_>>(), 0).await?;
+        let mut hidden = shape::cat(&chunks, 0).await?;
         drop(chunks);
         observe("packed", &hidden);
         let block = c.block();
@@ -187,11 +190,11 @@ impl Encoder {
         }
         hidden = self.post.forward_single(&hidden).await?;
         observe("ln_post", &hidden);
-        hidden = project(&self.project1, &hidden).await?;
+        hidden = self.project1.forward_single(&hidden).await?;
         observe("projector.linear_1", &hidden);
         hidden = c.activation_function.forward_single(&hidden).await?;
         observe("projector.activation", &hidden);
-        hidden = project(&self.project2, &hidden).await?;
+        hidden = self.project2.forward_single(&hidden).await?;
         observe("projector.linear_2", &hidden);
         Ok(hidden)
     }
@@ -234,12 +237,24 @@ impl Layer {
             Ok(Self {
                 norm1: layer_norm(h, 1e-5, v.pp("self_attn_layer_norm")).await?,
                 norm2: layer_norm(h, 1e-5, v.pp("final_layer_norm")).await?,
-                q: linear_b(h, h, true, v.pp("self_attn.q_proj")).await?,
-                k: linear_b(h, h, true, v.pp("self_attn.k_proj")).await?,
-                v: linear_b(h, h, true, v.pp("self_attn.v_proj")).await?,
-                o: linear_b(h, h, true, v.pp("self_attn.out_proj")).await?,
-                fc1: linear_b(h, c.intermediate, true, v.pp("fc1")).await?,
-                fc2: linear_b(c.intermediate, h, true, v.pp("fc2")).await?,
+                q: linear_b(h, h, true, v.pp("self_attn.q_proj"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
+                k: linear_b(h, h, true, v.pp("self_attn.k_proj"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
+                v: linear_b(h, h, true, v.pp("self_attn.v_proj"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
+                o: linear_b(h, h, true, v.pp("self_attn.out_proj"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
+                fc1: linear_b(h, c.intermediate, true, v.pp("fc1"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
+                fc2: linear_b(c.intermediate, h, true, v.pp("fc2"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
             })
         })
         .await
@@ -249,9 +264,9 @@ impl Layer {
         observe("self_attn_layer_norm", &norm);
         let rows = x.layout().dim(0);
         let head = c.width / c.heads;
-        let q = project(&self.q, &norm).await?;
-        let k = project(&self.k, &norm).await?;
-        let v = project(&self.v, &norm).await?;
+        let q = self.q.forward_single(&norm).await?;
+        let k = self.k.forward_single(&norm).await?;
+        let v = self.v.forward_single(&norm).await?;
         observe("self_attn.q_proj", &q);
         observe("self_attn.k_proj", &k);
         observe("self_attn.v_proj", &v);
@@ -271,20 +286,18 @@ impl Layer {
                 .await?,
             );
         }
-        let attention = shape::cat(&output.iter().collect::<Vec<_>>(), 0)
-            .await?
-            .reshape(&[rows, c.width])?;
+        let attention = shape::cat(&output, 0).await?.reshape(&[rows, c.width])?;
         observe("self_attn.attention", &attention);
-        let attention = project(&self.o, &attention).await?;
+        let attention = self.o.forward_single(&attention).await?;
         observe("self_attn.out_proj", &attention);
         let residual = x.add(&attention).await?;
         let norm = self.norm2.forward_single(&residual).await?;
         observe("final_layer_norm", &norm);
-        let hidden = project(&self.fc1, &norm).await?;
+        let hidden = self.fc1.forward_single(&norm).await?;
         observe("fc1", &hidden);
         let hidden = c.activation.forward_single(&hidden).await?;
         observe("activation", &hidden);
-        let hidden = project(&self.fc2, &hidden).await?;
+        let hidden = self.fc2.forward_single(&hidden).await?;
         observe("fc2", &hidden);
         residual.add(&hidden).await
     }

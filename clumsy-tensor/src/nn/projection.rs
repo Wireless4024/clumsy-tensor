@@ -32,6 +32,10 @@ pub struct Projection<'a> {
     pub weight: &'a Tensor,
     pub bias: Option<&'a Tensor>,
     pub fp8_scale: Option<Fp8Scale>,
+    /// For dense BF16, add the bias in F32 before rounding the product, with
+    /// the same device, backward and capture restrictions as [`Tensor::matmul`].
+    /// Autocast always uses this order; encoded products never do.
+    pub bf16_bias_before_rounding: bool,
 }
 
 impl Projection<'_> {
@@ -48,9 +52,8 @@ impl Projection<'_> {
                 "projection requires bias shape [N]"
             );
         }
-        let autocast = self.fp8_scale.is_none()
-            && self.weight.quantization().is_none()
-            && input.quantization().is_none()
+        let dense = self.fp8_scale.is_none() && self.weight.quantization().is_none() && input.quantization().is_none();
+        let autocast = dense
             && crate::amp::casts_dense_projection(input.dtype(), self.weight.dtype(), self.bias.map(Tensor::dtype));
         if !autocast && (activation.is_some() || self.bias.is_some()) && self.can_finish_on_cpu(input) {
             input.device().cooperate().await;
@@ -62,7 +65,8 @@ impl Projection<'_> {
             crate::tuning::unenrolled(crate::tuning::ProfileFamily::Matmul);
             return Ok(output);
         }
-        let output = if autocast && let Some(bias) = self.bias {
+        let accumulate_bias = autocast || (dense && self.bf16_bias_before_rounding && input.dtype() == DType::BF16);
+        let output = if accumulate_bias && let Some(bias) = self.bias {
             input.matmul(self.weight, Some(bias)).await?
         } else {
             let product = match self.fp8_scale {

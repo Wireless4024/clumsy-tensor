@@ -429,7 +429,7 @@ async fn changed_rows(input: &Tensor, rows: Range<usize>, delta: f32) -> Result<
     if rows.end < input.layout().dim(0) {
         parts.push(input.narrow(0, rows.end, input.layout().dim(0) - rows.end)?);
     }
-    shape::cat(&parts.iter().collect::<Vec<_>>(), 0).await
+    shape::cat(&parts, 0).await
 }
 async fn contracts(device: Device) -> Result<()> {
     let reference = metadata("cpu")?;

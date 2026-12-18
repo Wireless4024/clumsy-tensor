@@ -166,10 +166,7 @@ pub(super) async fn steps(
         states.push(next.clone());
         state = next;
     }
-    let output = shape::cat(&outputs.iter().collect::<Vec<_>>(), 1)
-        .await?
-        .to_dtype(dtype)
-        .await?;
+    let output = shape::cat(&outputs, 1).await?.to_dtype(dtype).await?;
     Ok((output, states))
 }
 
@@ -260,9 +257,7 @@ async fn chunk(
             )
             .await?;
     }
-    let output = shape::cat(&outputs.iter().collect::<Vec<_>>(), 2)
-        .await?
-        .narrow(2, 0, n)?;
+    let output = shape::cat(&outputs, 2).await?.narrow(2, 0, n)?;
     Ok((
         output
             .permute(&[0, 2, 1, 3])?

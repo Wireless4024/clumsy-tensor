@@ -24,6 +24,10 @@ before creating the view. An empty slice keeps a valid origin and has no payload
 work. Frozen encoded views can cross block boundaries where the consuming codec
 supports the resulting logical mapping.
 
+`shape::cat` and `shape::stack` accept a borrowed slice, array or vector of
+`Tensor` or `TensorMut` handles or references. Pass `&values` directly; the
+`shape::TensorSlice` interface borrows each handle by index.
+
 `shape::cat(&[&a, &b], axis)` packs dense values into independent, contiguous
 storage. Every input has the same rank and forward dtype; non-axis dimensions
 must agree. Inputs can have offsets or arbitrary readable strides. One input

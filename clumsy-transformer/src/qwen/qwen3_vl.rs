@@ -805,7 +805,7 @@ async fn replace_rows(input: &Tensor, range: &Range<usize>, rows: &Tensor) -> Re
     if range.end < count {
         parts.push(input.narrow(0, range.end, count - range.end)?);
     }
-    shape::cat(&parts.iter().collect::<Vec<_>>(), 0).await
+    shape::cat(&parts, 0).await
 }
 
 fn visual_positions(count: usize, image_ranges: &[Range<usize>], features: &[VisualFeatures]) -> Result<Vec<[u32; 3]>> {

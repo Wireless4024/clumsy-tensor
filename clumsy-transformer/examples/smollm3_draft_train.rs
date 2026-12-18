@@ -184,7 +184,7 @@ async fn capture(model: &Model, prompt: &[u32], generate: usize, keep_prefill_lo
         }
     }
     async fn rows(v: Vec<Tensor>) -> Result<Tensor> {
-        shape::cat(&v.iter().collect::<Vec<_>>(), 0).await
+        shape::cat(&v, 0).await
     }
     Ok(Trace {
         hidden: rows(hidden).await?,

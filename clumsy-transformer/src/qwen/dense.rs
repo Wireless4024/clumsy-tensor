@@ -71,14 +71,6 @@ impl Config {
     }
 }
 
-pub(crate) async fn project(layer: &Linear, input: &Tensor) -> Result<Tensor> {
-    if layer.bias().is_some() && !layer.uses_encoded_weight() {
-        crate::vision::affine(layer, input).await
-    } else {
-        layer.forward_single(input).await
-    }
-}
-
 /// Each slab belongs to one request. Only `position` publishes a valid prefix;
 /// failed appends can leave private tail writes, which the next append overwrites.
 pub(crate) struct Cache {
@@ -293,9 +285,9 @@ impl Transformer {
         let shape = [n, c.num_key_value_heads, c.head_dim];
         for (i, layer) in self.layers.iter().enumerate() {
             let layer = &layer.body;
-            let key = project(&layer.key, context).await?.reshape(&shape)?;
+            let key = layer.key.forward_single(context).await?.reshape(&shape)?;
             let key = rotary.apply(&layer.key_norm.forward_single(&key).await?).await?;
-            let value = project(&layer.value, context).await?.reshape(&shape)?;
+            let value = layer.value.forward_single(context).await?.reshape(&shape)?;
             history
                 .kv
                 .append_kv(history.first + i, history.batch, &key, &value)
@@ -374,10 +366,18 @@ impl Layer {
         Ok(Self {
             input_norm: Bf16RmsNorm::load(h, eps, v.pp("input_layernorm").with_dtype(norms[0])).await?,
             post_norm: Bf16RmsNorm::load(h, eps, v.pp("post_attention_layernorm").with_dtype(norms[1])).await?,
-            query: linear_b(h, q, c.attention_bias, v.pp("self_attn.q_proj")).await?,
-            key: linear_b(h, kv, c.attention_bias, v.pp("self_attn.k_proj")).await?,
-            value: linear_b(h, kv, c.attention_bias, v.pp("self_attn.v_proj")).await?,
-            output: linear_b(q, h, c.attention_bias, v.pp("self_attn.o_proj")).await?,
+            query: linear_b(h, q, c.attention_bias, v.pp("self_attn.q_proj"))
+                .await?
+                .with_bf16_bias_before_rounding(),
+            key: linear_b(h, kv, c.attention_bias, v.pp("self_attn.k_proj"))
+                .await?
+                .with_bf16_bias_before_rounding(),
+            value: linear_b(h, kv, c.attention_bias, v.pp("self_attn.v_proj"))
+                .await?
+                .with_bf16_bias_before_rounding(),
+            output: linear_b(q, h, c.attention_bias, v.pp("self_attn.o_proj"))
+                .await?
+                .with_bf16_bias_before_rounding(),
             query_norm: Bf16RmsNorm::load(c.head_dim, eps, v.pp("self_attn.q_norm").with_dtype(norms[2])).await?,
             key_norm: Bf16RmsNorm::load(c.head_dim, eps, v.pp("self_attn.k_norm").with_dtype(norms[3])).await?,
             gate: linear_b(h, c.intermediate_size, false, v.pp("mlp.gate_proj")).await?,
@@ -396,9 +396,9 @@ impl Layer {
         let n = input.layout().dim(0);
         let norm = self.input_norm.forward_single(input).await?;
         observe("input_layernorm", &norm);
-        let q = project(&self.query, &norm).await?;
-        let k = project(&self.key, &norm).await?;
-        let v = project(&self.value, &norm).await?;
+        let q = self.query.forward_single(&norm).await?;
+        let k = self.key.forward_single(&norm).await?;
+        let v = self.value.forward_single(&norm).await?;
         observe("self_attn.q_proj", &q);
         observe("self_attn.k_proj", &k);
         observe("self_attn.v_proj", &v);
@@ -425,11 +425,10 @@ impl Layer {
             clumsy_nn::sdpa(&q, &k, &v, 0, scale, None).await?
         };
         observe("self_attn.attention", &attention);
-        let attention = project(
-            &self.output,
-            &attention.reshape(&[n, c.num_attention_heads * c.head_dim])?,
-        )
-        .await?;
+        let attention = self
+            .output
+            .forward_single(&attention.reshape(&[n, c.num_attention_heads * c.head_dim])?)
+            .await?;
         observe("self_attn.o_proj", &attention);
         let residual = input.add(&attention).await?;
         let norm = self.post_norm.forward_single(&residual).await?;

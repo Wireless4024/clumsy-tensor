@@ -328,7 +328,7 @@ pub(crate) async fn merge_embeddings(hidden: Tensor, lanes: &[crate::decoder::La
     if cursor < base {
         pieces.push(hidden.narrow(0, cursor, base - cursor)?);
     }
-    shape::cat(&pieces.iter().collect::<Vec<_>>(), 0).await
+    shape::cat(&pieces, 0).await
 }
 
 #[cfg(test)]

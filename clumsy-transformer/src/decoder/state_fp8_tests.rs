@@ -75,7 +75,7 @@ impl TokenModel for Model {
             3 => return Tensor::from_vec(vec![0f32], &[1, 1]),
             _ => {}
         }
-        shape::cat(&outputs.iter().collect::<Vec<_>>(), 0).await
+        shape::cat(&outputs, 0).await
     }
 }
 async fn page(storage: &LaneStorage, index: u32) -> Result<(Vec<u8>, Vec<BF16>)> {

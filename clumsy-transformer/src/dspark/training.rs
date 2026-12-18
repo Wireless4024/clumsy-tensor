@@ -158,7 +158,7 @@ impl Trainer {
         let execution = self.placement.prepare_execution(&self.device).await?;
         let markov = self.drafter.markov(&self.device).await?;
         let result = async {
-            let features = shape::cat(&sequence.taps.iter().collect::<Vec<_>>(), 1).await?;
+            let features = shape::cat(&sequence.taps, 1).await?;
             let context = self.drafter.context(&features).await?;
             let masks = vec![mask; block - 1];
             let (mut scores, mut labels) = (Vec::new(), Vec::new());
@@ -226,7 +226,7 @@ impl Trainer {
             if labels.iter().all(|&label| label == u32::MAX) {
                 return Ok(None);
             }
-            let scores = shape::cat(&scores.iter().collect::<Vec<_>>(), 0).await?;
+            let scores = shape::cat(&scores, 0).await?;
             let top = extreme_index(&scores, 1, Extremum::Max, true)?
                 .to_device(&Device::Cpu)
                 .await?;

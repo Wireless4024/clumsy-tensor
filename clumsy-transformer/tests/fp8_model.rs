@@ -176,7 +176,7 @@ async fn first_scale(store: &VarStore, config: &Config, format: Format, tokens: 
         .iter()
         .map(|token| embedding.narrow(0, token.get() as usize, 1))
         .collect::<Result<Vec<_>>>()?;
-    let input = shape::cat(&rows.iter().collect::<Vec<_>>(), 0).await?;
+    let input = shape::cat(&rows, 0).await?;
     let normalized = clumsy_nn::normalization::rms_norm(
         &input,
         &store.get("model.layers.0.input_layernorm.weight")?,

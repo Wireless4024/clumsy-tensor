@@ -42,7 +42,6 @@ pub use super::codec::LoadOptions;
 use crate::qwen::dense::{
     Cache,
     Transformer,
-    project,
 };
 pub use config::{
     Config,
@@ -311,8 +310,11 @@ impl Model {
             true,
             v.pp("text_projection.linear_fc1"),
         )
-        .await?;
-        let text_fc2 = linear_b(c.text_hidden_size, h, true, v.pp("text_projection.linear_fc2")).await?;
+        .await?
+        .with_bf16_bias_before_rounding();
+        let text_fc2 = linear_b(c.text_hidden_size, h, true, v.pp("text_projection.linear_fc2"))
+            .await?
+            .with_bf16_bias_before_rounding();
         let codec_embedding = embedding(c.stack.vocab_size, h, v.pp("model.codec_embedding")).await?;
         let talker = Transformer::load(v.pp("model"), &c.stack.backbone, &c.stack.rope).await?;
         let talker_head = linear_b(h, c.stack.vocab_size, false, v.pp("codec_head")).await?;
@@ -329,7 +331,11 @@ impl Model {
         );
         config.check_prompt_controls()?;
         let predictor_projection = if predictor_width != h {
-            Some(linear_b(h, predictor_width, true, v.pp("code_predictor.small_to_mtp_projection")).await?)
+            Some(
+                linear_b(h, predictor_width, true, v.pp("code_predictor.small_to_mtp_projection"))
+                    .await?
+                    .with_bf16_bias_before_rounding(),
+            )
         } else {
             None
         };
@@ -434,7 +440,7 @@ impl Model {
     }
     async fn text(&self, ids: &[u32]) -> Result<Tensor> {
         let input = self.lookup(&self.text_embedding, ids).await?;
-        let hidden = project(&self.text_fc1, &input).await?;
+        let hidden = self.text_fc1.forward_single(&input).await?;
         let hidden = self
             .config
             .talker_config
@@ -443,7 +449,7 @@ impl Model {
             .hidden_act
             .forward_single(&hidden)
             .await?;
-        project(&self.text_fc2, &hidden).await
+        self.text_fc2.forward_single(&hidden).await
     }
 
     /// Consume the complete Qwen assistant wrapper emitted by the speech text
@@ -533,7 +539,7 @@ impl Model {
                 rows.push(instruction);
             }
             rows.extend([role, meta, before_text, content, last]);
-            let input = shape::cat(&rows.iter().collect::<Vec<_>>(), 0).await?;
+            let input = shape::cat(&rows, 0).await?;
             observe("input", &input);
             Ok(Conditioning { input, pad })
         }
@@ -602,7 +608,7 @@ impl Model {
                         .await?,
                 );
             }
-            let input = shape::cat(&rows.iter().collect::<Vec<_>>(), 0).await?;
+            let input = shape::cat(&rows, 0).await?;
             observe("input", &input);
             let input = self.project_predictor(&input).await?;
             observe("projected_input", &input);
@@ -621,7 +627,7 @@ impl Model {
                 observe(&format!("head.{i}"), &value);
                 logits.push(value);
             }
-            let output = shape::cat(&logits.iter().collect::<Vec<_>>(), 0).await?;
+            let output = shape::cat(&logits, 0).await?;
             observe("logits", &output);
             Ok(output)
         }
@@ -685,7 +691,7 @@ impl Model {
                 cache.publish(input.layout().dim(0))?;
                 logits.push(output);
             }
-            shape::cat(&logits.iter().collect::<Vec<_>>(), 0).await
+            shape::cat(&logits, 0).await
         }
         .await;
         execution.finish().await?;
@@ -694,7 +700,7 @@ impl Model {
 
     async fn project_predictor(&self, input: &Tensor) -> Result<Tensor> {
         if let Some(projection) = &self.predictor_projection {
-            project(projection, input).await
+            projection.forward_single(input).await
         } else {
             Ok(input.clone())
         }
@@ -720,7 +726,7 @@ impl Model {
                     .await?,
             );
         }
-        shape::cat(&rows.iter().collect::<Vec<_>>(), 0)
+        shape::cat(&rows, 0)
             .await?
             .to_dtype(DType::F32)
             .await?

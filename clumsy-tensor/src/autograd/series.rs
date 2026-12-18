@@ -262,7 +262,7 @@ impl TaylorSeries {
             for value in inputs {
                 values.push(value.get_or_zero(degree).await?);
             }
-            shape::cat(&values.iter().collect::<Vec<_>>(), axis).await
+            shape::cat(&values, axis).await
         })
         .await
     }

@@ -231,7 +231,7 @@ impl ImageProcessor {
                 .reshape(&[geometry.patch_rows, plan.pixel_shape[1]])?;
             patches.push(packed);
         }
-        let pixel_values = shape::cat(&patches.iter().collect::<Vec<_>>(), 0).await?;
+        let pixel_values = shape::cat(&patches, 0).await?;
         Ok(PreparedImages { pixel_values, plan })
     }
 }

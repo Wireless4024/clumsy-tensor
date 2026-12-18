@@ -22,6 +22,11 @@ use crate::{
 /// Explicit accumulation and optimizer updates preserve the existing storage.
 #[derive(Clone, Debug)]
 pub struct TensorMut(Tensor);
+impl AsRef<Tensor> for TensorMut {
+    fn as_ref(&self) -> &Tensor {
+        &self.0
+    }
+}
 impl core::ops::Deref for TensorMut {
     type Target = Tensor;
     fn deref(&self) -> &Tensor {

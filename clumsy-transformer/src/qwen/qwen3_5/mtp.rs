@@ -204,7 +204,7 @@ impl Mtp {
         model.placement.trim_evictable().await?;
         match drafts.as_slice() {
             [single] => Ok(single.clone()),
-            _ => shape::cat(&drafts.iter().collect::<Vec<_>>(), 0).await,
+            _ => shape::cat(&drafts, 0).await,
         }
     }
 }

@@ -484,7 +484,7 @@ impl BatchedTensor {
                 None => Ok(input.value.clone()),
             })
             .collect::<Result<Vec<_>>>()?;
-        let result = shape::cat(&values.iter().collect::<Vec<_>>(), dim + usize::from(batch.is_some())).await?;
+        let result = shape::cat(&values, dim + usize::from(batch.is_some())).await?;
         Self::new(result, batch.as_ref().map(|_| 0), batch)
     }
     pub async fn where_cond(&self, on_true: &Self, on_false: &Self) -> Result<Self> {

@@ -154,6 +154,12 @@ crate::tls_pool!(pub(crate) BackpropBox, BackpropAlloc = Box<crate::autograd::Ba
 #[derive(Clone)]
 pub struct Tensor(TensorRc);
 
+impl AsRef<Tensor> for Tensor {
+    fn as_ref(&self) -> &Tensor {
+        self
+    }
+}
+
 // The storage visitor selects the ordered BinaryOp<L, R> and its output type once.
 // Named methods add no dtype table, traversal, or operation-specific allocation.
 macro_rules! binary_methods {

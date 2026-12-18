@@ -1,7 +1,8 @@
-//! Inference-first tensor bootstrap: shared layouts, owned CPU data, and views.
+//! Start with [`Tensor`] for values and views, [`TensorMut`] for shared mutation,
+//! and [`operation`] for standalone operations such as [`operation::shape::cat`].
 //!
 //! CPU, CUDA and HIP share kernel bodies and launch arguments.
-//! TensorMut adds explicit shared mutation; `autograd` records operation-owned
+//! [`autograd`] records operation-owned
 //! derivatives with explicit cotangent contracts and per-operation backend coverage.
 //! GPU features remain optional.
 

@@ -121,21 +121,6 @@ pub(crate) fn check_patch_geometry(plan: &ImagePlan, patch: usize, merge: usize)
     Ok(())
 }
 
-/// BF16 operands with the ordinary vendor reduction policy and final bias epilogue.
-/// Keep the biased Linear boundary distinct from ordinary matmul plus BF16 add.
-pub(crate) async fn affine(layer: &Linear, input: &Tensor) -> Result<Tensor> {
-    let weight = layer.weight().acquire().await?;
-    let bias = layer
-        .bias()
-        .context("affine projection requires bias")?
-        .acquire()
-        .await?;
-    let output = input.matmul(&weight.permute(&[1, 0])?, Some(&bias)).await;
-    bias.finish().await?;
-    weight.finish().await?;
-    layer.apply_adapter(input, output?).await
-}
-
 /// Unrepeated F32 axial angles, shape `[patch_rows, 2, inverse.len()]`.
 /// Families own the axis order, repetition, rotation pairing and BF16 boundaries.
 pub(crate) async fn angles(positions: &[[f32; 2]], inverse: &[f32], device: &Device) -> Result<Tensor> {

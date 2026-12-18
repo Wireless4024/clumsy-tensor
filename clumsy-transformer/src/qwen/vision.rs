@@ -18,7 +18,6 @@ use super::qwen3_5::image::{
     PreparedImages,
 };
 use crate::image::product;
-use crate::qwen::dense::project;
 use crate::rotary::{
     self,
     Frequencies,
@@ -233,8 +232,12 @@ impl Tower {
             .with_group("merger", async |v| {
                 Ok((
                     clumsy_nn::layer_norm(h, 1e-6, v.pp("norm")).await?,
-                    linear_b(merged, merged, true, v.pp("linear_fc1")).await?,
-                    linear_b(merged, config.merger.out_hidden_size, true, v.pp("linear_fc2")).await?,
+                    linear_b(merged, merged, true, v.pp("linear_fc1"))
+                        .await?
+                        .with_bf16_bias_before_rounding(),
+                    linear_b(merged, config.merger.out_hidden_size, true, v.pp("linear_fc2"))
+                        .await?
+                        .with_bf16_bias_before_rounding(),
                 ))
             })
             .await?;
@@ -353,11 +356,14 @@ impl Tower {
             let merged = c.merger.merged_width(c.block.hidden_size)?;
             hidden = self.merger_norm.forward_single(&hidden).await?;
             trace("merger.norm", &hidden);
-            hidden = project(&self.merger_fc1, &hidden.reshape(&[image.visual_rows, merged])?).await?;
+            hidden = self
+                .merger_fc1
+                .forward_single(&hidden.reshape(&[image.visual_rows, merged])?)
+                .await?;
             trace("merger.fc1", &hidden);
             hidden = hidden.gelu_erf().await?;
             trace("merger.activation", &hidden);
-            hidden = project(&self.merger_fc2, &hidden).await?;
+            hidden = self.merger_fc2.forward_single(&hidden).await?;
             trace("features", &hidden);
             output.push(VisionOutput {
                 hidden_states: hidden,
@@ -446,8 +452,12 @@ impl DeepStackMerger {
                 Ok(Self {
                     width,
                     norm: clumsy_nn::layer_norm(width, 1e-6, v.pp("norm")).await?,
-                    fc1: linear_b(width, width, true, v.pp("linear_fc1")).await?,
-                    fc2: linear_b(width, c.out_hidden_size, true, v.pp("linear_fc2")).await?,
+                    fc1: linear_b(width, width, true, v.pp("linear_fc1"))
+                        .await?
+                        .with_bf16_bias_before_rounding(),
+                    fc2: linear_b(width, c.out_hidden_size, true, v.pp("linear_fc2"))
+                        .await?
+                        .with_bf16_bias_before_rounding(),
                 })
             })
             .await
@@ -457,11 +467,11 @@ impl DeepStackMerger {
         // per-patch normalization before spatial merging.
         let hidden = self.norm.forward_single(&input.reshape(&[rows, self.width])?).await?;
         observe("norm", &hidden);
-        let hidden = project(&self.fc1, &hidden).await?;
+        let hidden = self.fc1.forward_single(&hidden).await?;
         observe("fc1", &hidden);
         let hidden = hidden.gelu_erf().await?;
         observe("activation", &hidden);
-        let hidden = project(&self.fc2, &hidden).await?;
+        let hidden = self.fc2.forward_single(&hidden).await?;
         observe("features", &hidden);
         Ok(hidden)
     }
@@ -482,10 +492,18 @@ impl Block {
                 Ok(Self {
                     norm1: clumsy_nn::layer_norm(c.hidden_size, 1e-6, v.pp("norm1")).await?,
                     norm2: clumsy_nn::layer_norm(c.hidden_size, 1e-6, v.pp("norm2")).await?,
-                    qkv: linear_b(c.hidden_size, product(&[3, c.hidden_size])?, true, v.pp("attn.qkv")).await?,
-                    projection: linear_b(c.hidden_size, c.hidden_size, true, v.pp("attn.proj")).await?,
-                    fc1: linear_b(c.hidden_size, c.intermediate_size, true, v.pp("mlp.linear_fc1")).await?,
-                    fc2: linear_b(c.intermediate_size, c.hidden_size, true, v.pp("mlp.linear_fc2")).await?,
+                    qkv: linear_b(c.hidden_size, product(&[3, c.hidden_size])?, true, v.pp("attn.qkv"))
+                        .await?
+                        .with_bf16_bias_before_rounding(),
+                    projection: linear_b(c.hidden_size, c.hidden_size, true, v.pp("attn.proj"))
+                        .await?
+                        .with_bf16_bias_before_rounding(),
+                    fc1: linear_b(c.hidden_size, c.intermediate_size, true, v.pp("mlp.linear_fc1"))
+                        .await?
+                        .with_bf16_bias_before_rounding(),
+                    fc2: linear_b(c.intermediate_size, c.hidden_size, true, v.pp("mlp.linear_fc2"))
+                        .await?
+                        .with_bf16_bias_before_rounding(),
                 })
             })
             .await
@@ -500,7 +518,7 @@ impl Block {
     ) -> Result<Tensor> {
         let norm = self.norm1.forward_single(input).await?;
         observe("norm1", &norm);
-        let qkv = project(&self.qkv, &norm).await?;
+        let qkv = self.qkv.forward_single(&norm).await?;
         observe("qkv", &qkv);
         let count = input.layout().dim(0);
         let dim = c.hidden_size / c.num_heads;
@@ -525,16 +543,16 @@ impl Block {
             .await?
             .reshape(&[count, c.hidden_size])?;
         observe("attention_raw", &attention);
-        let attention = project(&self.projection, &attention).await?;
+        let attention = self.projection.forward_single(&attention).await?;
         observe("attention", &attention);
         let hidden = input.add(&attention).await?;
         let norm = self.norm2.forward_single(&hidden).await?;
         observe("norm2", &norm);
-        let mlp = project(&self.fc1, &norm).await?;
+        let mlp = self.fc1.forward_single(&norm).await?;
         observe("fc1", &mlp);
         let mlp = c.hidden_act.forward_single(&mlp).await?;
         observe("activation", &mlp);
-        let mlp = project(&self.fc2, &mlp).await?;
+        let mlp = self.fc2.forward_single(&mlp).await?;
         observe("mlp", &mlp);
         let hidden = hidden.add(&mlp).await?;
         observe("output", &hidden);

@@ -143,6 +143,7 @@ pub struct Linear {
     tuning: Option<crate::tuning::ProfileContext>,
     config: LinearConfig,
     projection_policy: Option<ProjectionPolicy>,
+    bf16_bias_before_rounding: bool,
     #[cfg(feature = "ggml")]
     packed_decode: bool,
 }
@@ -164,6 +165,15 @@ impl Linear {
     /// ```
     pub fn with_activation(mut self, activation: Activation) -> Self {
         self.config.activation = activation;
+        self
+    }
+
+    /// Add dense BF16 bias to the F32 accumulator before rounding to BF16,
+    /// instead of adding to the rounded product. This uses the biased
+    /// [`Tensor::matmul`] contract. Encoded weights and LoRA are unaffected.
+    /// Like FP8 compute, this is an execution policy, not serialized geometry.
+    pub fn with_bf16_bias_before_rounding(mut self) -> Self {
+        self.bf16_bias_before_rounding = true;
         self
     }
 
@@ -362,6 +372,7 @@ async fn bind_linear(config: LinearConfig, variables: VarBuilder) -> Result<Line
         tuning: variables.tuning_context().cloned(),
         config,
         projection_policy: None,
+        bf16_bias_before_rounding: false,
     };
     #[cfg(feature = "ggml")]
     let variables = match source_qat {
@@ -497,6 +508,7 @@ impl ModuleImpl for Linear {
             weight: &weight,
             bias,
             fp8_scale,
+            bf16_bias_before_rounding: self.bf16_bias_before_rounding,
         };
         let matrix;
         let rows = if rank == 1 {
