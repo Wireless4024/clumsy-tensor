@@ -429,6 +429,46 @@ fn failed_hub_get_is_not_cached_even_when_the_size_matches() -> Result<()> {
     })
 }
 
+#[clumsy_compute_macros::test]
+async fn missing_get_after_resolution_is_not_an_absent_generation_config() -> Result<()> {
+    let hub = MockHub::with_files(BTreeMap::from([
+        (
+            "config.json".into(),
+            include_bytes!("../fixtures/smollm3/config.json").to_vec(),
+        ),
+        ("generation_config.json".into(), br#"{"eos_token_id":2}"#.to_vec()),
+    ]))?;
+    let dir = Directory::new()?;
+    let source = PretrainedSource::resolve("clumsy-test/generation", hub.options(&dir.0)).await?;
+    hub.mode.store(9, Ordering::SeqCst);
+    let error = source.load_generation_eos().await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<hf_hub::HFError>(),
+        Some(hf_hub::HFError::Http { context }) if context.status.as_u16() == 404
+    ));
+    hub.mode.store(0, Ordering::SeqCst);
+    assert_eq!(source.load_generation_eos().await?, Some(vec![U24::new(2)]));
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn forbidden_hub_lookup_does_not_retry_a_cached_branch() -> Result<()> {
+    use clumsy_transformer::pretrained::HubFiles;
+    let hub = MockHub::with_files(BTreeMap::from([("asset.bin".into(), b"cached".to_vec())]))?;
+    let dir = Directory::new()?;
+    let mut options = hub.options(&dir.0);
+    options.subfolder.clear();
+    let resolve = || HubFiles::resolve("clumsy-test/forbidden", options.clone(), "asset.bin");
+    resolve().await?;
+    hub.mode.store(10, Ordering::SeqCst);
+    let error = resolve().await.err().expect("the Hub denied access");
+    assert!(matches!(
+        error.downcast_ref::<hf_hub::HFError>(),
+        Some(hf_hub::HFError::Forbidden { .. })
+    ));
+    Ok(())
+}
+
 fn serve(
     mut stream: TcpStream,
     files: &BTreeMap<String, Vec<u8>>,
@@ -452,6 +492,11 @@ fn serve(
     let path = fields.next().unwrap();
     requests.lock().unwrap().push((method.into(), path.into()));
     let filename = path.rsplit('/').next().unwrap();
+    // Deny just the first lookup. An unintended retry would succeed.
+    if method == "HEAD" && mode.compare_exchange(10, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+        stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        return Ok(());
+    }
     if matches!(filename, "tokenizer.json" | "model.safetensors") && method == "HEAD" {
         match mode.load(Ordering::SeqCst) {
             1 => {
@@ -472,7 +517,9 @@ fn serve(
             _ => {}
         }
     }
-    if let Some(bytes) = files.get(filename) {
+    if let Some(bytes) = files.get(filename)
+        && !(method == "GET" && mode.load(Ordering::SeqCst) == 9)
+    {
         // Mode 3 serves the old HEAD then advances main. Both commits have valid
         // headers and tensor names; only the stored scalar differs.
         let moved = path.contains("/resolve/main/") && mode.load(Ordering::SeqCst) == 4;
@@ -488,13 +535,21 @@ fn serve(
         let sent = bytes.len() - usize::from(short);
         let mode = mode.load(Ordering::SeqCst);
         let redirect = method == "HEAD" && mode == 7;
+        if redirect && path.starts_with("/cdn/") {
+            // The CDN serves the file length but not the Hub's revision headers.
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {sent}\r\nConnection: close\r\n\r\n"
+            )?;
+            return Ok(());
+        }
         let length = if method == "HEAD" && mode == 6 {
             String::new()
         } else {
             format!("Content-Length: {}\r\n", if redirect { 1 } else { sent })
         };
         let location = if redirect {
-            format!("Location: http://{}/{filename}\r\n", stream.local_addr()?)
+            format!("Location: http://{}/cdn/{filename}\r\n", stream.local_addr()?)
         } else {
             String::new()
         };

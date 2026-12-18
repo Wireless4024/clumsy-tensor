@@ -44,10 +44,12 @@ Xet progress-task ownership fix from
 [upstream PR #205](https://github.com/huggingface/hf-hub/pull/205), revision
 `2b55e860a331a547600e75259165a8837bf6fb42`. The
 [vendor inventory](../vendor/hf-hub/THIRD_PARTY_NOTICES.md) records the release
-base, modifications and complete upstream license. The vendored client also
-fetches non-Xet cache misses by the commit resolved by HEAD. Cargo's root patch
-does not propagate to dependent workspaces: they need equivalent fixes for Xet
-progress-task cancellation and snapshot-consistent downloads from moving refs.
+base, modifications and complete upstream license. Cargo's root patch does not
+propagate to dependents. Clumsy pins and checks ordinary HTTP downloads when
+the public metadata lookup returns Hub headers. Xet and SDK fallback transfers
+(including redirects that lose those headers) use the selected client's
+guarantees. The vendored fixes for Xet progress cancellation and non-Xet cache
+downloads do not apply to the registry client on those paths.
 
 This inventory does not describe the complete optional HF/Xet/TLS dependency
 closure. Binary distributors must account for the graph selected in `Cargo.lock`.

@@ -221,6 +221,18 @@ pub(super) fn is_commit(revision: &str) -> bool {
     revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+// Only the initial lookup can establish that an optional asset is absent.
+// A 404 after resolution is a failed transfer, not permission to use defaults.
+fn transfer_error(error: HFError) -> HFError {
+    match error {
+        HFError::EntryNotFound {
+            context: Some(context), ..
+        } => HFError::Http { context },
+        HFError::EntryNotFound { .. } => HFError::Other(format!("resolved Hub file disappeared: {error}")),
+        _ => error,
+    }
+}
+
 async fn download_file(
     repo: &Repository,
     filename: &str,
@@ -249,12 +261,16 @@ async fn download_file(
         .revision(revision)
         .send()
         .await;
+    // The public metadata request can lose Hub headers at a CDN. Leave those
+    // redirects, Xet and network fallback to the SDK, never an access denial.
     let meta = match metadata {
-        Ok(meta) if meta.xet_hash.is_none() => meta,
-        Err(error @ (HFError::AuthRequired { .. } | HFError::RateLimited { .. })) => return Err(error.into()),
-        // The public metadata request follows redirects and can lose the Hub
-        // headers at a CDN. Let the SDK handle those, Xet and cache fallback.
-        _ => return Ok(download.revision(revision).progress(progress).send().await?),
+        Ok(meta) => Some(meta),
+        Err(HFError::MalformedResponse { .. } | HFError::Request { .. }) => None,
+        Err(HFError::Http { context }) if context.status.is_server_error() => None,
+        Err(error) => return Err(error.into()),
+    };
+    let Some(meta) = meta.filter(|meta| meta.xet_hash.is_none()) else {
+        return Ok(download.revision(revision).progress(progress).send().await?);
     };
     let commit = meta.commit_hash.as_str();
     ensure!(
@@ -277,7 +293,8 @@ async fn download_file(
             .local_dir(stage.0.clone())
             .progress(progress)
             .send()
-            .await?;
+            .await
+            .map_err(transfer_error)?;
         let received = fs::metadata(&file)?.len();
         // get_file_metadata also reports zero when the size is unknown.
         ensure!(
@@ -290,7 +307,7 @@ async fn download_file(
 
     // The SDK owns snapshot links (copies on Windows). A commit-only request
     // doesn't save the original branch or tag for offline lookups.
-    let path = download.send().await?;
+    let path = download.send().await.map_err(transfer_error)?;
     ensure!(
         super::snapshot_revision(&path, filename)? == commit,
         "Hub returned a different commit"

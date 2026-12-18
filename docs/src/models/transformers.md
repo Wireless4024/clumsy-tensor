@@ -819,7 +819,8 @@ the model directory or Hub ID: the loader resolves all files referenced by
 Repository IDs require the optional `hf-hub` feature, not a workspace patch.
 For ordinary HTTP downloads with Hub metadata, Clumsy requests the resolved
 commit and checks the advertised nonzero size before sharing new cache entries.
-The Hub client handles Xet transfers and offline lookups. The default
+The Hub client handles offline lookups. Xet transfers and fallback downloads
+where a redirect hides Hub metadata rely on the client's own checks. The default
 `HubRuntime::Owned` creates a download thread that owns its Tokio runtime,
 client and repository. The application can keep using Clumsy's owned local runtime:
 
