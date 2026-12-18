@@ -1,5 +1,9 @@
 //! Public native indexing, validation and cross-family integration.
 use super::*;
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 
 async fn strided(dtype: DType, data: &[f64], shape: &[usize], device: &Device) -> Result<Tensor> {
     let mut backing = vec![99.; data.len() * 2 + 1];
@@ -350,11 +354,8 @@ pub(super) async fn training_loss(device: &Device, dtype: DType) -> Result<()> {
         0.,
     );
     let s = [c[0] + c[1], c[2] + c[3], c[4] + c[5]];
-    let loss = dropped
-        .cross_entropy_last_dim(&Tensor::from_slice_on(&[1u32; 3], &[3], device).await?)
-        .await?
-        .sum_all()
-        .await?;
+    let labels = Tensor::from_slice_on(&[1u32; 3], &[3], device).await?;
+    let loss = cross_entropy(&dropped, &labels, -1, Reduction::Sum).await?;
     let expected_g = [s[1] / 2., (s[0] + s[2]) / 2., 0.];
     let diagonal = [s[1] * s[1] / 4., (s[0] * s[0] + s[2] * s[2]) / 4., 0.];
     let cubic = [-3. * s[1] / 2., -3. * (s[0] + s[2]) / 2., 0.];

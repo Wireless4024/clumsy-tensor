@@ -10,6 +10,10 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_transformer::{
     AutoTransformerModel,
     Logits,
@@ -105,12 +109,10 @@ pub fn windows(tokens: usize, context: usize, stride: usize) -> Result<Vec<Windo
 // does not change the model's BF16 activation/FP32 attention policy.
 pub async fn nll(logits: &Tensor, targets: &[U24]) -> Result<f64> {
     let targets = Tensor::from_slice_on(targets, &[targets.len()], &logits.device().to_owned()).await?;
-    let losses = logits
-        .to_dtype(DType::F64)
+    let total = cross_entropy(&logits.to_dtype(DType::F64).await?, &targets, -1, Reduction::Sum)
         .await?
-        .cross_entropy_unreduced(&targets, -1)
+        .to_device(&Device::Cpu)
         .await?;
-    let total = losses.sum_all().await?.to_device(&Device::Cpu).await?;
     let total = total.as_slice::<f64>()?[0];
     ensure!(total.is_finite(), "nonfinite NLL");
     Ok(total)

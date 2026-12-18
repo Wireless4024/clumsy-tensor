@@ -260,7 +260,7 @@ async fn check(device: &Device) -> Result<()> {
         for dtype in [DType::BF16, DType::F32] {
             let x = make(&data, &shape, true, true, device).await?.with_grad_dtype(dtype)?;
             let g = make(&seeds, &shape, dtype == DType::BF16, true, device).await?;
-            let y = x.softmax_last_dim().await?;
+            let y = x.softmax(-1).await?;
             let expected = softmax_reference(&y, &g).await?;
             let grads = y.backward_with(&g).await?;
             same(grads.get(&x)?.unwrap(), &expected).await?;
@@ -294,7 +294,7 @@ async fn check(device: &Device) -> Result<()> {
     for dtype in [DType::BF16, DType::F32] {
         let x = make(&data, &shape, true, false, device).await?.with_grad_dtype(dtype)?;
         let g = make(&special, &shape, dtype == DType::BF16, false, device).await?;
-        let p = x.softmax_last_dim().await?;
+        let p = x.softmax(-1).await?;
         let grads = p.backward_with(&g).await?;
         same(grads.get(&x)?.unwrap(), &softmax_reference(&p, &g).await?).await?;
     }
@@ -302,7 +302,7 @@ async fn check(device: &Device) -> Result<()> {
         for dtype in [DType::BF16, DType::F32] {
             let x = make(&[], &shape, true, false, device).await?.with_grad_dtype(dtype)?;
             let g = make(&[], &shape, dtype == DType::BF16, false, device).await?;
-            let softmax = x.softmax_last_dim().await?.backward_with(&g).await?;
+            let softmax = x.softmax(-1).await?.backward_with(&g).await?;
             same(softmax.get(&x)?.unwrap(), &g).await?;
         }
     }
@@ -312,7 +312,7 @@ async fn check(device: &Device) -> Result<()> {
     let g = make(&[0.37], &[1], false, false, device)
         .await?
         .view(DynLayout::strided(&shape, &[0, 0])?, 0)?;
-    let y = x.softmax_last_dim().await?;
+    let y = x.softmax(-1).await?;
     let grads = y.backward_with(&g).await?;
     same(grads.get(&x)?.unwrap(), &softmax_reference(&y, &g).await?).await?;
 
@@ -328,7 +328,7 @@ async fn check(device: &Device) -> Result<()> {
             .await?
             .with_grad_dtype(dtype)?;
         let g = make(&seeds, &shape, dtype == DType::BF16, false, device).await?;
-        let y = x.softmax_last_dim().await?;
+        let y = x.softmax(-1).await?;
         let grads = y.backward_with(&g).await?;
         same(grads.get(&x)?.unwrap(), &softmax_reference(&y, &g).await?).await?;
         let dx = grads

@@ -8,6 +8,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     DType,
     Device,
@@ -62,8 +63,8 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
             ("gather", x.gather(&partial, 1).await?),
             ("scatter", x.scatter(&indices, &source, 1).await?),
             ("scatter_add", x.scatter_add(&indices, &source, 1).await?),
-            ("sort_values", x.sort_last_dim(sort()).await?.0),
-            ("sort_keys", x.sort_keys_last_dim(sort()).await?),
+            ("sort_pair", sorting::sort(&x, -1, sort()).await?.0),
+            ("sort_values", sorting::sort_values(&x, -1, sort()).await?),
         ] {
             for graph in [false, true] {
                 let result = if graph {
@@ -241,8 +242,8 @@ async fn apply(kind: usize, inputs: &[Tensor]) -> Result<Tensor> {
             )
             .await
         }
-        8 => Ok(x.sort_last_dim(sort()).await?.0),
-        9 => x.sort_keys_last_dim(sort()).await,
+        8 => Ok(sorting::sort(x, -1, sort()).await?.0),
+        9 => sorting::sort_values(x, -1, sort()).await,
         _ => unreachable!(),
     }
 }
@@ -688,10 +689,10 @@ async fn sort_maps(device: &Device, dtypes: &[DType]) -> Result<()> {
                     let x = strided(dtype, &data, &[1, 8], device, 2).await?.with_grad()?;
                     let v = strided(dtype, &direction, &[1, 8], device, 3).await?.with_grad()?;
                     let options = Sort { order, stability };
-                    let (pair, ids) = x.sort_last_dim(options).await?;
+                    let (pair, ids) = sorting::sort(&x, -1, options).await?;
                     assert!(!ids.requires_grad());
                     let y = if keys {
-                        x.sort_keys_last_dim(options).await?
+                        sorting::sort_values(&x, -1, options).await?
                     } else {
                         pair
                     };
@@ -741,9 +742,9 @@ async fn sort_maps(device: &Device, dtypes: &[DType]) -> Result<()> {
                 .await?
                 .with_grad()?;
             let y = if keys {
-                x.sort_keys_last_dim(sort()).await?
+                sorting::sort_values(&x, -1, sort()).await?
             } else {
-                x.sort_last_dim(sort()).await?.0
+                sorting::sort(&x, -1, sort()).await?.0
             };
             let before = y.to_le_bytes().await?;
             // Controlled linear-map witness; no derivative here reads primal
@@ -776,8 +777,8 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                 x.narrow(1, 0, 0)?,
                 Tensor::cat(&[&x, &x], 0).await?,
                 x.gather_rows(&[]).await?,
-                x.sort_last_dim(sort()).await?.0,
-                x.sort_keys_last_dim(sort()).await?,
+                sorting::sort(&x, -1, sort()).await?.0,
+                sorting::sort_values(&x, -1, sort()).await?,
             ] {
                 let tangent = jvp_graph(&[&y], &[&x], &[&v], REJECT).await?.remove(0);
                 metadata(&tangent, &y);

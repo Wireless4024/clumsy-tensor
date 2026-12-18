@@ -17,6 +17,10 @@ use clumsy_tensor::autograd::{
     grad_graph,
     vjp,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::{
     Conv2dConfig,
     Pool2dConfig,
@@ -345,7 +349,7 @@ impl Model {
                     .mul_scalar(0.5f64)
                     .await
             }
-            Self::Conv { .. } => prediction.cross_entropy(y).await,
+            Self::Conv { .. } => cross_entropy(&prediction, y, -1, Reduction::Mean).await,
         }
     }
     async fn accuracy(self, p: &[Tensor], x: &Tensor, y: &Tensor) -> Result<Option<f64>> {

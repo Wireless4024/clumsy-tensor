@@ -38,7 +38,7 @@ async fn check(device: &Device) -> Result<()> {
                     })
                     .collect();
                 let input = Tensor::from_slice_on(&data, &[rows, cols], device).await?;
-                let actual = input.softmax_last_dim().await?.to_device(&Device::Cpu).await?;
+                let actual = input.softmax(-1).await?.to_device(&Device::Cpu).await?;
                 let mut expected = Vec::new();
                 if cols > 0 {
                     for row in data.chunks(cols) {
@@ -113,7 +113,7 @@ async fn check(device: &Device) -> Result<()> {
                 data[4 * cols..].fill(-100.);
                 data[4 * cols] = 0.;
                 let input = Tensor::from_slice_on(&data, &[5, cols], device).await?;
-                let output = input.softmax_last_dim().await?.to_device(&Device::Cpu).await?;
+                let output = input.softmax(-1).await?.to_device(&Device::Cpu).await?;
                 let out = output.as_slice::<$ty>()?;
                 assert!(out[..3 * cols].iter().all(|v| v.is_nan()));
                 if cols == 1 {
@@ -135,10 +135,10 @@ async fn check(device: &Device) -> Result<()> {
                 let input = Tensor::from_slice_on(&backing, &[backing.len()], device)
                     .await?
                     .view(DynLayout::strided(&[3, 33], &strides)?, 1)?;
-                let actual = input.softmax_last_dim().await?.to_device(&Device::Cpu).await?;
+                let actual = input.softmax(-1).await?.to_device(&Device::Cpu).await?;
                 let cpu = Tensor::from_slice(&backing, &[backing.len()])?
                     .view(DynLayout::strided(&[3, 33], &strides)?, 1)?
-                    .softmax_last_dim()
+                    .softmax(-1)
                     .await?;
                 for (&a, &b) in actual.as_slice::<$ty>()?.iter().zip(cpu.as_slice::<$ty>()?.iter()) {
                     assert!((a as f64 - b as f64).abs() <= $atol + $rtol * (b as f64).abs());

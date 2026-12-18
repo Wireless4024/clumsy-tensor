@@ -26,6 +26,10 @@ use clumsy_nn::{
     Tensor,
     VarStore,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use std::path::{
     Path,
     PathBuf,
@@ -230,7 +234,10 @@ impl Trainer {
                     .sum(),
             };
             let labels = Tensor::from_slice_on(&labels, &[labels.len()], &self.device).await?;
-            Ok(Some((scores.cross_entropy(&labels).await?, agreement)))
+            Ok(Some((
+                cross_entropy(&scores, &labels, -1, Reduction::Mean).await?,
+                agreement,
+            )))
         }
         .await;
         markov.finish().await?;

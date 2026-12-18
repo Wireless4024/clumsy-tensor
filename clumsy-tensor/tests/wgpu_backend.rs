@@ -1685,12 +1685,12 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
         stepped.sum_all().await.unwrap_err(),
         Tensor::from_slice_on(&[BF16::from_f32(1.); 4], &[4], &owner)
             .await?
-            .softmax_last_dim()
+            .softmax(-1)
             .await
             .unwrap_err(),
         Tensor::from_slice_on(&[1f64; 4], &[4], &owner)
             .await?
-            .softmax_last_dim()
+            .softmax(-1)
             .await
             .unwrap_err(),
     ] {
@@ -2539,7 +2539,7 @@ async fn wgpu_softmax_uses_packed_rows_and_restores_axis_order() -> Result<()> {
         let data: Vec<_> = (0..11 * cols + 2).map(|i| (i * 17 % 97) as f32 / 6. - 8.).collect();
         let backing = Tensor::from_slice_on(&data, &[data.len()], &owner).await?;
         let input = backing.view(DynLayout::contiguous(&[11, cols])?, 1)?;
-        let result = input.softmax_last_dim().await?;
+        let result = input.softmax(-1).await?;
         assert!(result.device().same_device(&owner.as_ref()));
         assert_eq!(result.shape(), [11, cols]);
         let actual = f32_values(&result).await?;
@@ -2597,7 +2597,7 @@ async fn wgpu_softmax_uses_packed_rows_and_restores_axis_order() -> Result<()> {
     }
     for shape in [[0, 3], [2, 0]] {
         let x = Tensor::from_slice_on::<f32>(&[], &shape, &owner).await?.with_grad()?;
-        let empty = x.softmax_last_dim().await?;
+        let empty = x.softmax(-1).await?;
         assert!(empty.device().same_device(&owner.as_ref()));
         assert_eq!(empty.shape(), shape);
         assert_eq!(empty.backward().await?.get(&x)?.unwrap().shape(), shape);

@@ -635,7 +635,7 @@ division-by-zero error. A zero-sized mapped batch with nonempty logical
 samples is distinct: its mean is an empty result. See [vmap](vmap.md).
 
 
-`softmax_last_dim` uses a finite row maximum and the existing decimal exponential,
+`x.softmax(-1)` uses a finite row maximum and the existing decimal exponential,
 widened sum and division, without a binary-float conversion. It records the smooth
 softmax derivative rather than a derivative of the stabilizing maximum. The
 ordinary-coefficient rule follows `y' = y * (x' - sum(y*x'))`, retaining primal

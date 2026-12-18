@@ -62,7 +62,7 @@ async fn check(device: &Device) -> Result<()> {
     let mut logits = vec![-16f32; cols];
     logits[0] = 0.;
     let input = Tensor::from_slice_on(&logits, &[1, cols], device).await?;
-    let actual = input.softmax_last_dim().await?.to_device(&Device::Cpu).await?;
+    let actual = input.softmax(-1).await?.to_device(&Device::Cpu).await?;
     let expected = 1. / (1. + (cols - 1) as f64 * (-16f64).exp());
     assert!(
         (actual.as_slice::<f32>()?[0] as f64 - expected).abs() <= 8e-7,

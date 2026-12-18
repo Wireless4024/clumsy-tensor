@@ -15,6 +15,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_transformer::qwen::qwen3_tts::generator::{
     CodeFrame,
     Config,
@@ -451,7 +455,7 @@ async fn fixed_frame_semantic_head_round_trips() -> Result<()> {
         assert_eq!(voice, preset);
         let before = logits.to_le_bytes().await?;
         assert_eq!(before != bare, qat, "only Q8_0 changes the initial forward");
-        let loss = logits.to_dtype(DType::F32).await?.cross_entropy(&target).await?;
+        let loss = cross_entropy(&logits.to_dtype(DType::F32).await?, &target, -1, Reduction::Mean).await?;
         let grads = loss.backward().await?;
         let mut optimizer = AdamW::new(
             params.clone(),
@@ -568,7 +572,7 @@ async fn fixed_frame_talker_block_replay_matches_eager() -> Result<()> {
                 .await?;
             let talker = model.forward_talker(condition.embeddings()).await?;
             let logits = talker.logits.narrow(0, talker.hidden.layout().dim(0) - 1, 1)?;
-            let loss = logits.to_dtype(DType::F32).await?.cross_entropy(&label).await?;
+            let loss = cross_entropy(&logits.to_dtype(DType::F32).await?, &label, -1, Reduction::Mean).await?;
             Ok((logits, loss))
         })
         .await
@@ -623,16 +627,20 @@ async fn fixed_frame_backward() -> Result<()> {
     let expected_residual = answers.load_tensor("frame.logits", &Device::Cpu).await?;
     let targets = case.codes.map(|c| c as usize);
     let labels = Tensor::from_slice_on(&case.codes.map(U24::new), &[16], &device).await?;
-    let semantic_loss = semantic
-        .to_dtype(DType::F32)
-        .await?
-        .cross_entropy(&labels.narrow(0, 0, 1)?)
-        .await?;
-    let residual_loss = residual
-        .to_dtype(DType::F32)
-        .await?
-        .cross_entropy(&labels.narrow(0, 1, 15)?)
-        .await?;
+    let semantic_loss = cross_entropy(
+        &semantic.to_dtype(DType::F32).await?,
+        &labels.narrow(0, 0, 1)?,
+        -1,
+        Reduction::Mean,
+    )
+    .await?;
+    let residual_loss = cross_entropy(
+        &residual.to_dtype(DType::F32).await?,
+        &labels.narrow(0, 1, 15)?,
+        -1,
+        Reduction::Mean,
+    )
+    .await?;
     let strict = !matches!(device, Device::Cpu);
     for (actual, expected, labels, loss, name) in [
         (&semantic, &expected_semantic, &targets[..1], &semantic_loss, "semantic"),
@@ -835,8 +843,8 @@ async fn fixed_frame_overfit() -> Result<()> {
             .await?
             .to_dtype(DType::F32)
             .await?;
-        let sem_loss = semantic.cross_entropy(&labels.narrow(0, 0, 1)?).await?;
-        let res_loss = residual.cross_entropy(&labels.narrow(0, 1, 15)?).await?;
+        let sem_loss = cross_entropy(&semantic, &labels.narrow(0, 0, 1)?, -1, Reduction::Mean).await?;
+        let res_loss = cross_entropy(&residual, &labels.narrow(0, 1, 15)?, -1, Reduction::Mean).await?;
         if step == 0 || step.is_power_of_two() || step == UPDATES {
             let losses = (values(&sem_loss).await?[0], values(&res_loss).await?[0]);
             ensure!(

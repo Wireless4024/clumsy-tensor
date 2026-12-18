@@ -16,6 +16,10 @@ use clumsy_nn::{
     VarBuilder,
     VarStore,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_transformer::{
     Logits,
     qwen::qwen3_asr::{
@@ -42,7 +46,7 @@ async fn transcript_logits(model: &Model, audio: &Tensor) -> Result<Tensor> {
 
 async fn transcript_loss(logits: &Tensor) -> Result<Tensor> {
     let targets = Tensor::from_slice_on(&[11, 12, 1].map(U24::new), &[3], &logits.device().to_owned()).await?;
-    logits.to_dtype(DType::F32).await?.cross_entropy(&targets).await
+    cross_entropy(&logits.to_dtype(DType::F32).await?, &targets, -1, Reduction::Mean).await
 }
 
 #[cfg(feature = "ggml")]

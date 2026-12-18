@@ -77,7 +77,7 @@ macro_rules! width {
                         make(&data, &[rows, 3], device).await?,
                         strided(&data, rows, 3, device).await?,
                     ] {
-                        let y = x.softmax_last_dim().await?;
+                        let y = x.softmax(-1).await?;
                         assert!(y.device().same_device(&x.device()));
                         assert!(y.layout().dims().eq([rows, 3]));
                         close(&y, &field(fixture, expected)).await?;
@@ -85,7 +85,7 @@ macro_rules! width {
                 }
                 for shape in [[0, 3], [2, 0], [0, 0]] {
                     let x = make(&[], &shape, device).await?.with_grad()?;
-                    let y = x.softmax_last_dim().await?;
+                    let y = x.softmax(-1).await?;
                     assert!(y.layout().dims().eq(shape));
                     close(&y, &[]).await?;
                     close(&autograd::grad(&y.sum_all().await?, &[&x]).await?[0], &[]).await?;
@@ -99,7 +99,7 @@ macro_rules! width {
                 let x = make(&[integer(1000), integer(-1000)], &[2, 1], device)
                     .await?
                     .with_grad()?;
-                let y = x.softmax_last_dim().await?;
+                let y = x.softmax(-1).await?;
                 close(&y, &[Decimal::ONE; 2]).await?;
                 close(
                     &autograd::grad(&y.sum_all().await?, &[&x]).await?[0],
@@ -107,7 +107,7 @@ macro_rules! width {
                 )
                 .await?;
                 let scalar = make(&[Decimal::ZERO], &[], device).await?;
-                assert!(scalar.softmax_last_dim().await.is_err());
+                assert!(scalar.softmax(-1).await.is_err());
                 Ok(())
             }
             async fn derivatives(device: &Device, fixture: &serde_json::Value) -> Result<()> {
@@ -120,7 +120,7 @@ macro_rules! width {
                 let v = strided(&field(fixture, "direction"), 2, 3, device)
                     .await?
                     .with_grad()?;
-                let y = x.softmax_last_dim().await?;
+                let y = x.softmax(-1).await?;
                 let direct = autograd::vjp(&[(&y, &g)], &[&x], REJECT).await?.remove(0);
                 let retained = autograd::vjp_graph(&[(&y, &g)], &[&x], REJECT).await?.remove(0);
                 assert!(!direct.requires_grad());
@@ -171,7 +171,7 @@ macro_rules! width {
                 let b = make(&[Decimal::ZERO; 2], &[1, 2], device).await?.with_grad()?;
                 let zero = b.detach();
                 let coefficients = [&v, &b, &zero, &zero, &zero];
-                let y = x.softmax_last_dim().await?;
+                let y = x.softmax(-1).await?;
                 let half = Decimal::ONE / integer(2);
                 let quarter = Decimal::ONE / integer(4);
                 let expected = [

@@ -144,9 +144,9 @@ On WGPU an entry runs where the device grants one of its [records](../backends/s
 
 | Operation | Element types | WGPU |
 | --- | --- | --- |
-| `sort`, `sort_keys`, `arg_sort` and their `_last_dim` forms | U8, U16, U32, I64, F16, BF16, F32, F64 | No |
+| [`operation::sorting::{sort, sort_values, argsort}`](../tensors/sorting.md) | U8, U16, U32, I64, F16, BF16, F32, F64 | No |
 | `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | Values F32, F64, F16, BF16, U8, U16, U32, I64. Indices U8, U16, U24, U32, I64 | Same types with matching [indexing shaders](clumsy-kernels.md#indexing-shader-builds); F64 optional. F32 and BF16 first-order value gradients tested. No index gradients or capture |
-| Cross-entropy | Logits F32, F64. Labels U8, U16, U24, U32, I64 | No |
+| [`operation::loss::cross_entropy`](../training/normalization-and-loss.md#cross-entropy-from-logits) | Logits F32, F64. Labels U8, U16, U24, U32, I64 | No |
 
 First-order vector selection backward on CPU/CUDA/HIP uses bounded membership
 bitmaps above the loaded full-list shared capacity when at least 32 off-axis
@@ -286,11 +286,11 @@ a gradient.
 | `sum` and `mean`, every form | Yes | Yes | Yes | The `_all` and `_to_shape` forms | Records |
 | `sum_squares_f64` | As `to_dtype(F64).sqr().sum_all()` | As the composition | As the composition | As the composition | Records cast, square and sum |
 | `min` and `max`, every form | R | R | No | No | Records |
-| `argmin`, `argmax`, `arg_sort` | Constant: the index result is never recorded | | | | |
+| `argmin`, `argmax`, `argsort` | Constant: the index result is never recorded | | | | |
 | `softmax` | R, D, BF16 | R, D | R, D | No | Records |
 | `cumsum` | F32 | No | No | No | Rejects |
 | `layer_norm`, `rms_norm` | R, BF16 | R | No | No | Records |
-| Cross-entropy, every form | R | R | No | No | Rejects |
+| Cross-entropy, all reductions | R | R | No | No | Rejects |
 | `Rng::dropout` | R. F16 and BF16 with F32 cotangents | R | No | No | Rejects |
 
 `sum_squares_f64` adds no differentiation or capture rule. Tracked inputs,
@@ -303,7 +303,7 @@ graph/JVP restrictions remain those of that composition.
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
 | `index_select`, `gather`, `scatter`, `scatter_add`, `index_add` | R, BF16 | R | No | No | Rejects |
-| `sort` and its forms | R, BF16, for the values | R | No | No | Rejects |
+| `sort` and `sort_values` | R, BF16, for the values | R | No | No | Rejects |
 
 ### Matrix products
 
@@ -502,9 +502,8 @@ entries are in the generated
 
 ### Loss
 
-Cross-entropy is the only classification loss: `cross_entropy`, `cross_entropy_mean`,
-`cross_entropy_last_dim` and `cross_entropy_unreduced`. Logits are F32 or F64
-and labels U8, U16, U24, U32 or I64. The label type's maximum value means
+`operation::loss::cross_entropy` is the only classification loss. Choose a
+class axis and `Reduction::{None, Mean, Sum}`. The label type's maximum value means
 "ignore". There are no class weights, label smoothing or probability targets.
 For residual fitting, `optim::newton_cg::least_squares_loss` computes
 `0.5 * sum(r^2)` over F32, F64, DECIMAL128 or DECIMAL512 residual blocks; see

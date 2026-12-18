@@ -18,114 +18,125 @@ use clumsy_kernels::reduce::cross_entropy::{
     CrossEntropyKernel,
 };
 
-impl Tensor {
-    /// Per-target loss along `dim`. Targets omit that axis, preserving all other
-    /// axes in order. Uses the same dtype, masking and gradient rules as
-    /// `cross_entropy_last_dim`; non-last class axes are packed by the same row kernel.
-    pub async fn cross_entropy_unreduced(&self, targets: &Tensor, dim: impl crate::Dim) -> Result<Tensor> {
-        let dim = dim.to_index(self.layout(), "cross entropy")?;
-        self.movedim(dim, crate::D::Minus1)?.cross_entropy_rows(targets).await
-    }
-    /// Per-row unweighted cross-entropy from raw F32/F64 logits. Targets are
-    /// U8/U16/U24/U32/I64 and have the logits' shape without the final class axis.
-    /// The target dtype's maximum is ignored (zero loss and gradient); every other
-    /// label must be in [0, classes). No class weights or smoothing.
-    /// CPU/CUDA/HIP. Matching F32/F64 logits gradients can retain a graph for
-    /// repeated differentiation.
-    pub async fn cross_entropy_last_dim(&self, targets: &Tensor) -> Result<Tensor> {
-        self.cross_entropy_unreduced(targets, crate::D::Minus1).await
-    }
-    async fn cross_entropy_rows(&self, targets: &Tensor) -> Result<Tensor> {
-        let attempt = self.cross_entropy_rows_on_owner(targets).await;
-        crate::execution::or_last_resort(self, attempt, [self, targets], async |[logits, targets]| {
-            Box::pin(logits.cross_entropy_rows(&targets)).await
-        })
-        .await
-    }
-    async fn cross_entropy_rows_on_owner(&self, targets: &Tensor) -> Result<Tensor> {
-        self.storage().require_dense("cross entropy")?;
-        targets.storage().require_dense("cross entropy labels")?;
-        ensure!(self.layout().rank() != 0, "cross entropy requires a class axis");
-        ensure!(
-            matches!(self.dtype(), DType::F32 | DType::F64),
-            "cross entropy requires F32 or F64 logits"
-        );
-        ensure!(
-            matches!(
-                targets.dtype(),
-                DType::U8 | DType::U16 | DType::U24 | DType::U32 | DType::I64
-            ),
-            "unsupported cross entropy label dtype"
-        );
-        let shape = self.layout().dims().take(self.layout().rank() - 1).collect::<Vec<_>>();
-        ensure!(
-            targets.layout().dims().eq(shape.iter().copied()),
-            "cross entropy target shape must omit the class axis"
-        );
-        let cols = self.layout().dim(self.layout().rank() - 1);
-        let rows = targets.numel();
-        ensure!(
-            rows == 0 || cols != 0,
-            "nonempty cross entropy requires at least one class"
-        );
-        crate::capture::reject("cross entropy capture")?;
-        let tracked = family::track_values(&[self], "cross entropy")?;
-        macro_rules! run {
-            ($T:ty,$I:ty) => {{
-                let moved = family::prepare(
-                    family::Family::Reduce,
-                    self,
-                    &[self, targets],
-                    family::output_bytes(rows, size_of::<$T>())?,
-                    <$T as CrossEntropyKernel<$I>>::FORWARD,
-                    "cross entropy",
-                )
-                .await?;
-                let (source, targets) = moved
-                    .as_ref()
-                    .map_or((self, targets), |values| (&values[0], &values[1]));
-                let source = source.contiguous().await?;
-                let targets = targets.contiguous().await?;
-                let result = forward::<$T, $I>(&source, &targets, &shape, rows, cols).await?;
-                let result = if tracked {
-                    vjp::record(result, source, targets)?
-                } else {
-                    result
-                };
-                Ok(result)
-            }};
+/// How to combine individual losses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reduction {
+    /// Return one loss per target.
+    None,
+    /// Return the scalar mean over supervised targets.
+    Mean,
+    /// Return the scalar sum.
+    Sum,
+}
+
+/// Unweighted cross-entropy from raw F32/F64 logits along the class axis `dim`.
+///
+/// Targets are U8/U16/U24/U32/I64 with the logits' shape minus that axis.
+/// The target dtype's maximum is ignored (zero loss and gradient); every
+/// other label must be in `[0, classes)`. With no supervised targets, the
+/// sum is zero and the mean is NaN, both with zero logits gradients.
+/// Matching F32/F64 logits gradients can retain a graph for repeated
+/// differentiation on CPU, CUDA and HIP.
+pub async fn cross_entropy(
+    logits: &Tensor,
+    targets: &Tensor,
+    dim: impl crate::Dim,
+    reduction: Reduction,
+) -> Result<Tensor> {
+    let dim = dim.to_index(logits.layout(), "cross entropy")?;
+    let source = logits.movedim(dim, crate::D::Minus1)?;
+    let losses = rows(&source, targets).await?;
+    match reduction {
+        Reduction::None => Ok(losses),
+        Reduction::Sum => losses.sum_all().await,
+        Reduction::Mean => {
+            let count = supervised_rows(&source, targets).await?.sum_all().await?;
+            losses.sum_all().await?.div(&count).await
         }
-        macro_rules! values {
-            ($I:ty) => {
-                match self.dtype() {
-                    DType::F32 => run!(f32, $I),
-                    DType::F64 => run!(f64, $I),
-                    _ => unreachable!(),
-                }
+    }
+}
+
+async fn rows(logits: &Tensor, targets: &Tensor) -> Result<Tensor> {
+    let attempt = rows_on_owner(logits, targets).await;
+    crate::execution::or_last_resort(logits, attempt, [logits, targets], async |[logits, targets]| {
+        Box::pin(rows(&logits, &targets)).await
+    })
+    .await
+}
+
+async fn rows_on_owner(logits: &Tensor, targets: &Tensor) -> Result<Tensor> {
+    logits.storage().require_dense("cross entropy")?;
+    targets.storage().require_dense("cross entropy labels")?;
+    ensure!(logits.layout().rank() != 0, "cross entropy requires a class axis");
+    ensure!(
+        matches!(logits.dtype(), DType::F32 | DType::F64),
+        "cross entropy requires F32 or F64 logits"
+    );
+    ensure!(
+        matches!(
+            targets.dtype(),
+            DType::U8 | DType::U16 | DType::U24 | DType::U32 | DType::I64
+        ),
+        "unsupported cross entropy label dtype"
+    );
+    let shape = logits
+        .layout()
+        .dims()
+        .take(logits.layout().rank() - 1)
+        .collect::<Box<[_]>>();
+    ensure!(
+        targets.layout().dims().eq(shape.iter().copied()),
+        "cross entropy target shape must omit the class axis"
+    );
+    let cols = logits.layout().dim(logits.layout().rank() - 1);
+    let rows = targets.numel();
+    ensure!(
+        rows == 0 || cols != 0,
+        "nonempty cross entropy requires at least one class"
+    );
+    crate::capture::reject("cross entropy capture")?;
+    let tracked = family::track_values(&[logits], "cross entropy")?;
+    macro_rules! run {
+        ($T:ty,$I:ty) => {{
+            let moved = family::prepare(
+                family::Family::Reduce,
+                logits,
+                &[logits, targets],
+                family::output_bytes(rows, size_of::<$T>())?,
+                <$T as CrossEntropyKernel<$I>>::FORWARD,
+                "cross entropy",
+            )
+            .await?;
+            let (source, targets) = moved
+                .as_ref()
+                .map_or((logits, targets), |values| (&values[0], &values[1]));
+            let source = source.contiguous().await?;
+            let targets = targets.contiguous().await?;
+            let result = forward::<$T, $I>(&source, &targets, &shape, rows, cols).await?;
+            let result = if tracked {
+                vjp::record(result, source, targets)?
+            } else {
+                result
             };
-        }
-        match targets.dtype() {
-            DType::U8 => values!(u8),
-            DType::U16 => values!(u16),
-            DType::U24 => values!(crate::U24),
-            DType::U32 => values!(u32),
-            DType::I64 => values!(i64),
-            _ => unreachable!(),
-        }
+            Ok(result)
+        }};
     }
-    /// Mean over supervised rows only. Empty or entirely masked batches have a
-    /// NaN mean and zero logits gradients, matching an empty supervised reduction.
-    pub async fn cross_entropy(&self, targets: &Tensor) -> Result<Tensor> {
-        self.cross_entropy_mean(targets, crate::D::Minus1).await
+    macro_rules! values {
+        ($I:ty) => {
+            match logits.dtype() {
+                DType::F32 => run!(f32, $I),
+                DType::F64 => run!(f64, $I),
+                _ => unreachable!(),
+            }
+        };
     }
-    /// Mean cross-entropy along `dim`, excluding ignored targets from the divisor.
-    /// `cross_entropy(targets)` is the last-axis convenience for this reduction.
-    pub async fn cross_entropy_mean(&self, targets: &Tensor, dim: impl crate::Dim) -> Result<Tensor> {
-        let dim = dim.to_index(self.layout(), "cross entropy")?;
-        let source = self.movedim(dim, crate::D::Minus1)?;
-        let losses = source.cross_entropy_rows(targets).await?;
-        let count = supervised_rows(&source, targets).await?.sum_all().await?;
-        losses.sum_all().await?.div(&count).await
+    match targets.dtype() {
+        DType::U8 => values!(u8),
+        DType::U16 => values!(u16),
+        DType::U24 => values!(crate::U24),
+        DType::U32 => values!(u32),
+        DType::I64 => values!(i64),
+        _ => unreachable!(),
     }
 }
 // Index-select already owns the maximum-index mask convention. A broadcast scalar
@@ -355,7 +366,7 @@ mod vjp {
             let mut value = if let Some(direction) = tangents[0] {
                 let mut rows = seed.layout().dims().collect::<Vec<_>>();
                 rows.push(1);
-                let probability = crate::reduce::softmax_vjp(&input.softmax_last_dim().await?, direction).await?;
+                let probability = crate::reduce::softmax_vjp(&input.softmax(-1).await?, direction).await?;
                 Some(mask_rows(&probability.mul(&seed.reshape(&rows)?).await?, input, labels).await?)
             } else {
                 None
@@ -384,7 +395,7 @@ mod vjp {
             rows.push(1);
             if needed[0] {
                 let weighted = grad.mul(&seed.reshape(&rows)?).await?;
-                let value = crate::reduce::softmax_vjp(&input.softmax_last_dim().await?, &weighted).await?;
+                let value = crate::reduce::softmax_vjp(&input.softmax(-1).await?, &weighted).await?;
                 sink.contribute(0, Contribution::Value(mask_rows(&value, input, labels).await?))
                     .await?;
             } else {

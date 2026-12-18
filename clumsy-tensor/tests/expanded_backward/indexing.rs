@@ -1,4 +1,5 @@
 use super::*;
+use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     DType,
     DynLayout,
@@ -41,7 +42,7 @@ async fn reference(device: Device) -> Result<()> {
     for order in [SortOrder::Asc, SortOrder::Desc] {
         for stability in [SortStability::Stable, SortStability::Unstable] {
             finite_difference(&device, &[(&data, &[2, 3])], async |v| {
-                v[0].sort_keys_last_dim(Sort { order, stability }).await
+                sorting::sort_values(&v[0], -1, Sort { order, stability }).await
             })
             .await?;
         }
@@ -113,12 +114,15 @@ async fn reference(device: Device) -> Result<()> {
     let x = Tensor::from_slice_on(&[2f64, 1., 2.], &[3], &device)
         .await?
         .with_grad()?;
-    let (y, ids) = x
-        .sort_last_dim(Sort {
+    let (y, ids) = sorting::sort(
+        &x,
+        -1,
+        Sort {
             order: SortOrder::Desc,
             stability: SortStability::Stable,
-        })
-        .await?;
+        },
+    )
+    .await?;
     assert!(!ids.requires_grad());
     let g = y
         .backward_with(&Tensor::from_slice_on(&[1f64, 2., 3.], &[3], &device).await?)
@@ -177,7 +181,7 @@ async fn empty_index_gradients_need_no_images() -> Result<()> {
             x.gather(&ids, 1).await?,
             x.scatter(&ids, &x, 1).await?,
             x.scatter_add(&ids, &x, 1).await?,
-            x.sort_keys_last_dim(Sort::default()).await?,
+            sorting::sort_values(&x, -1, Sort::default()).await?,
         ] {
             assert_eq!(y.backward().await?.get(&x).unwrap().unwrap().numel(), 0);
         }

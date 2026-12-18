@@ -16,6 +16,10 @@ use clumsy_kernels::reduce::cross_entropy::{
     CrossEntropyKernel,
     backward_plan,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::{
     Device,
     DynLayout,
@@ -184,7 +188,7 @@ async fn recorded_seed(device: &Device) -> Result<()> {
         .await?
         .view(DynLayout::strided(&[rows], &[2])?, 0)?
         .with_grad()?;
-    let loss = input.cross_entropy_last_dim(&labels).await?;
+    let loss = cross_entropy(&input, &labels, -1, Reduction::None).await?;
     let ordinary = loss.backward_with(&seed).await?;
     let recorded = loss.backward_graph_with(&seed).await?;
     let first = recorded.get(&input)?.unwrap();

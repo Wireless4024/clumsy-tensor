@@ -23,6 +23,10 @@ use clumsy_nn::{
     VarStore,
     linear_b,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_transformer::{
     Logits,
     decoder::{
@@ -453,7 +457,10 @@ async fn main() -> Result<()> {
                 scores.backward_with(&seed).await?
             } else {
                 let labels = Tensor::from_slice_on(&tr.seq.choices[1..], &[n], &device).await?;
-                scores.cross_entropy(&labels).await?.backward().await?
+                cross_entropy(&scores, &labels, -1, Reduction::Mean)
+                    .await?
+                    .backward()
+                    .await?
             };
             optimizer.step(&gradients).await?;
             completed += 1;

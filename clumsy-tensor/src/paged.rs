@@ -905,7 +905,7 @@ impl<const BF16_STORAGE: bool> PagedKv<BF16_STORAGE> {
                 })
                 .await?
         };
-        let weights = scores.softmax_last_dim().await?;
+        let weights = scores.softmax(-1).await?;
         let output = ValueSpec::dense::<f32>(&[batch.tokens, heads as usize, self.dim as usize], self.device.clone())?;
         // SAFETY: AV uses QK's validated mapping; `weights` is the contiguous [tokens, heads, max_len] F32 softmax of
         // the scores, and the kernel writes all `query.numel()` values of the fresh [tokens, heads, dim] output.

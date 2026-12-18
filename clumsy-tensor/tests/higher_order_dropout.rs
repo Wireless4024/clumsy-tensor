@@ -5,6 +5,10 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -429,7 +433,7 @@ async fn joint_class_loss(device: &Device, dtype: DType) -> Result<()> {
     let c = coefficients(dtype, replay);
     assert!(c.contains(&0.) && c.iter().any(|c| *c != 0.));
     let labels = Tensor::from_slice_on(&[0u32, 2, 1], &[3], device).await?;
-    let loss = dropped.mul(&w).await?.add(&b).await?.cross_entropy(&labels).await?;
+    let loss = cross_entropy(&dropped.mul(&w).await?.add(&b).await?, &labels, -1, Reduction::Mean).await?;
     let expected = model_reference(&data, &weights, &biases, &c, &targets, &direction, &wd, &bd);
     let first = grad_graph(&loss, &input).await?;
     let h = hvp_graph(&loss, &input, &dirs).await?;
@@ -476,9 +480,13 @@ async fn normalized_loss(device: &Device, dtype: DType) -> Result<()> {
     let (dropped, replay) = rng.dropout(&normalized, 0.5).await?;
     let c = coefficients(dtype, replay);
     assert_eq!(c, [0., 2., 2.]);
-    let loss = dropped
-        .cross_entropy_last_dim(&Tensor::from_slice_on(&[1u32], &[], device).await?)
-        .await?;
+    let loss = cross_entropy(
+        &dropped,
+        &Tensor::from_slice_on(&[1u32], &[], device).await?,
+        -1,
+        Reduction::None,
+    )
+    .await?;
     let first = grad_graph(&loss, &[&x]).await?.remove(0);
     let h = hvp_graph(&loss, &[&x], &[&v]).await?.remove(0);
     let third = vjp(&[(&h, &v)], &[&x], ConstantOutputs::Allow).await?.remove(0);

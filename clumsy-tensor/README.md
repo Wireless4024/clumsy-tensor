@@ -178,10 +178,15 @@ operations; reference-based view helpers retain explicit shape dependencies.
 Ordinary dispatch does not construct or evaluate symbolic shapes.
 
 ```rust
+use clumsy_tensor::operation::loss::{cross_entropy, Reduction};
+use clumsy_tensor::operation::sorting;
+
 let rows = x.sum(-1).await?;
 let columns = x.mean_keepdim((0, clumsy_tensor::D::Minus1)).await?;
 let probabilities = x.softmax(-1).await?;
-let losses = logits.cross_entropy_unreduced(&targets, -1).await?;
+let cumulative = probabilities.cumsum(-1).await?;
+let indices = sorting::argsort(&x, -1, clumsy_tensor::Sort::default()).await?;
+let losses = cross_entropy(&logits, &targets, -1, Reduction::None).await?;
 ```
 
 `sum`, `mean`, `min`, and `max` remove selected axes; their `_keepdim` forms retain
@@ -194,10 +199,13 @@ axis order; their outputs may be strided.
 
 Shape extents are separate from axis selections. `reshape` and `_to_shape`
 reductions accept the existing `Axes` interface, including `&DynLayout`, without
-turning shape metadata into a vector. Existing last-axis convenience methods
-remain available. `cross_entropy` still means last-axis **mean** loss;
-`cross_entropy_mean(targets, dim)` and `cross_entropy_unreduced(targets, dim)`
-make the reduction explicit. Ignored targets are excluded from the mean.
+turning shape metadata into a vector.
+
+Use `-1` for the last axis. [Sorting](../docs/src/tensors/sorting.md) returns
+indices with `argsort`, values with `sort_values`, or both with `sort`.
+[Cross-entropy](../docs/src/training/normalization-and-loss.md#cross-entropy-from-logits)
+takes a class axis and a reduction: `None` for one loss per target, `Sum` for
+the total, or `Mean` for the mean over non-ignored targets.
 
 ## License and attribution
 

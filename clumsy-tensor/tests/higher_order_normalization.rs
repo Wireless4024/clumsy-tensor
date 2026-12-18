@@ -26,7 +26,7 @@ enum Rule {
 impl Rule {
     async fn apply(self, x: &Tensor, w: &Tensor, b: &Tensor, eps: f64) -> Result<Tensor> {
         match self {
-            Self::Softmax => x.softmax_last_dim().await,
+            Self::Softmax => x.softmax(-1).await,
             Self::Layer => layer_norm(x, w, b, eps).await,
             Self::Rms => rms_norm(x, w, eps).await,
         }
@@ -401,7 +401,7 @@ async fn softmax_calculus(device: &Device, dtype: DType) -> Result<()> {
         let g = make(dtype, &gdata, &[3], device).await?.with_grad()?;
         let v = make(dtype, &vdata, &[3], device).await?.with_grad()?;
         let u = make(dtype, &udata, &[3], device).await?;
-        let y = x.softmax_last_dim().await?;
+        let y = x.softmax(-1).await?;
         let first = y.backward_graph_with(&g).await?.get(&x)?.unwrap().clone();
         let h = hvp_graph(&y.mul(&g).await?.sum_all().await?, &[&x], &[&v]).await?;
         let (q, hv, jv, third) = softmax_reference(&data, &gdata, &vdata);
@@ -453,7 +453,7 @@ async fn softmax_taylor(device: &Device, dtype: DType) -> Result<()> {
     let v = make(dtype, &[1., 0.], &[1, 2], device).await?.with_grad()?;
     let zero = make(dtype, &[0.; 2], &[1, 2], device).await?.with_grad()?;
     let coefficients = [&v, &zero, &zero, &zero, &zero];
-    let y = x.softmax_last_dim().await?;
+    let y = x.softmax(-1).await?;
     let expected = [
         [0.5, 0.5],
         [0.25, -0.25],

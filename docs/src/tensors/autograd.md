@@ -1002,7 +1002,7 @@ Their recorded indexing adjoints support direct tangents too, so these maps
 close under forward-over-reverse and further derivatives. Missing input tangents
 produce independent zero segments; overwrite scatter keeps last-writer selection
 and additive updates keep source-axis order. Softmax, LayerNorm, RMSNorm,
-fixed-replay dropout, and class-index cross-entropy (row and mean) also support
+fixed-replay dropout, and class-index cross-entropy (all reductions) also support
 direct JVP, including their recorded derivative producers. These families retain
 actual direction/seed history for repeated JVP/VJP and forward-over-reverse
 products. Other opaque producers still need their own tangent rules; existing

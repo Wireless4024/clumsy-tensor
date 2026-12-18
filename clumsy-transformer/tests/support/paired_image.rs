@@ -2,6 +2,10 @@ use anyhow::{
     Context,
     Result,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_transformer::{
     AutoTransformerModel,
     ModelLoadOptions,
@@ -108,10 +112,7 @@ pub async fn qat_round_trip(
     ensure!(initial != baseline, "visual QAT bypassed the encoded forward");
     let answer = U24::new(*suffix.last().context("missing labeled answer")?);
     let target = Tensor::from_slice_on(&[answer], &[1], &device).await?;
-    let grads = before
-        .to_dtype(DType::F32)
-        .await?
-        .cross_entropy(&target)
+    let grads = cross_entropy(&before.to_dtype(DType::F32).await?, &target, -1, Reduction::Mean)
         .await?
         .backward()
         .await?;

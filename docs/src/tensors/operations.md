@@ -208,7 +208,7 @@ position of an extreme and keep the axis with extent one; which tied position
 they return depends on [strict math](../kernels/arithmetic-policy.md#strict-math-is-opt-in),
 as described below.
 `mean_to_shape` and `mean_all` divide the sum by the count, so an empty mean is
-NaN; their derivatives use the existing recorded operations. `softmax_last_dim`,
+NaN; their derivatives use the existing recorded operations. `x.softmax(-1)`,
 `normalization::layer_norm(&x, &weight, &bias, eps)` and
 `normalization::rms_norm(&x, &weight, eps)` run over a dense copy's last
 dimension in the input dtype: F32, F64 or BF16, with per-column parameters of

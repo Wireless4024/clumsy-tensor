@@ -31,7 +31,7 @@ async fn check(device: Device) -> Result<()> {
     for (rows, cols) in [(8, 64), (64, 64), (3, 1031)] {
         let values = (0..rows * cols).map(|i| (i % 17) as f32 - 8.).collect::<Vec<_>>();
         let input = Tensor::from_slice_on(&values, &[rows, cols], &device).await?;
-        let output = input.cumsum_last_dim().await?.to_device(&Device::Cpu).await?;
+        let output = input.cumsum(-1).await?.to_device(&Device::Cpu).await?;
         let output = output.as_slice::<f32>()?;
         for row in 0..rows {
             let mut sum = 0.;
@@ -46,7 +46,7 @@ async fn check(device: Device) -> Result<()> {
         .permute(&[1, 0])?;
     assert_eq!(
         input
-            .cumsum_last_dim()
+            .cumsum(-1)
             .await?
             .to_device(&Device::Cpu)
             .await?
@@ -79,7 +79,7 @@ async fn check(device: Device) -> Result<()> {
         assert!(a.solve_lower_unit(&b.narrow(1, 0, rows - 1)?).await.is_err());
     }
     let empty = Tensor::from_slice_on(&[] as &[f32], &[2, 0], &device).await?;
-    assert_eq!(empty.cumsum_last_dim().await?.numel(), 0);
+    assert_eq!(empty.cumsum(-1).await?.numel(), 0);
     check_backward(&device).await?;
     Ok(())
 }
@@ -99,7 +99,7 @@ async fn check_backward(device: &Device) -> Result<()> {
     let empty = Tensor::from_slice_on(&[] as &[f32], &[2, 0], device)
         .await?
         .with_grad()?;
-    let gradients = empty.cumsum_last_dim().await?.backward_with(&empty.detach()).await?;
+    let gradients = empty.cumsum(-1).await?.backward_with(&empty.detach()).await?;
     assert_eq!(gradients.get(&empty)?.unwrap().numel(), 0);
 
     const N: usize = 4;

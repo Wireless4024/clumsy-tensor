@@ -1,4 +1,8 @@
 #![cfg(any(feature = "cuda", feature = "hip"))]
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -289,11 +293,15 @@ async fn families(origin: &Device, target: &Device) -> Result<()> {
         }
     }
     transfer::set_auto_transfer(true);
-    let y = x.cross_entropy_last_dim(&labels).await?;
+    let y = cross_entropy(&x, &labels, -1, Reduction::None).await?;
     transfer::set_auto_transfer(false);
-    let r = reference_x
-        .cross_entropy_last_dim(&Tensor::from_slice(&[0u32, 2], &[2])?)
-        .await?;
+    let r = cross_entropy(
+        &reference_x,
+        &Tensor::from_slice(&[0u32, 2], &[2])?,
+        -1,
+        Reduction::None,
+    )
+    .await?;
     close(&y, &r).await?;
     close(
         y.backward().await?.get(&x)?.unwrap(),

@@ -228,11 +228,11 @@ These return one fresh tensor and take the last resort:
 
 - unary and binary operations, comparisons, `to_dtype`, `contiguous`/`copy`,
   `cat`/`stack`, `gather_rows` and `zeros`/`ones`/`full`;
-- `sum`/`mean`, `min`/`max`, `argmin`/`argmax`, `softmax`, `cumsum` and `sort`
-  keys and indices;
+- `sum`/`mean`, `min`/`max`, `argmin`/`argmax`, `softmax`, `cumsum`, `argsort`
+  and `sort_values`;
 - `where_cond`, `clamp`, `index_select`, `gather`, `scatter`, `scatter_add` and
   `index_add`;
-- `layer_norm`, `rms_norm`, `cross_entropy` and `solve_lower_unit`;
+- `layer_norm`, `rms_norm`, `loss::cross_entropy` and `solve_lower_unit`;
 - dense `sdpa` attention in its causal, windowed and noncausal forms;
 - matrix products and `Tensor::dequantize`;
 - convolutions, pooling, upsampling and `im2col`/`col2im`.

@@ -1,4 +1,8 @@
 //! Small resident classifier: normalization, replayable dropout and class loss.
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::operation::normalization::layer_norm;
 use clumsy_tensor::{
     Device,
@@ -28,8 +32,7 @@ async fn main() -> Result<()> {
     let evaluate = async |gamma: &Tensor, beta: &Tensor, weight: &Tensor| -> Result<f32> {
         no_grad(async {
             let logits = layer_norm(&input, gamma, beta, 0.03).await?.matmul(weight).await?;
-            Ok(logits
-                .cross_entropy(&labels)
+            Ok(cross_entropy(&logits, &labels, -1, Reduction::Mean)
                 .await?
                 .to_device(&Device::Cpu)
                 .await?
@@ -43,7 +46,7 @@ async fn main() -> Result<()> {
     for _ in 0..24 {
         let normalized = layer_norm(&input, &gamma, &beta, 0.03).await?;
         let (training, _replay) = rng.dropout(&normalized, 0.25).await?;
-        let loss = training.matmul(&weight).await?.cross_entropy(&labels).await?;
+        let loss = cross_entropy(&training.matmul(&weight).await?, &labels, -1, Reduction::Mean).await?;
         gradients.reset();
         loss.backward_into(None, &mut gradients).await?;
         no_grad(async {

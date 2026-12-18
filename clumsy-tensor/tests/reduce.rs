@@ -19,7 +19,7 @@ async fn bf16_softmax_uses_stored_probabilities() -> Result<()> {
     let seed = Tensor::from_slice_on(&[1f32, 1., 1., 0.75, -1.125, 0.5], &[2, 3], &device).await?;
     for dtype in [DType::BF16, DType::F32] {
         let x = logits.with_grad_dtype(dtype)?;
-        let p = x.softmax_last_dim().await?;
+        let p = x.softmax(-1).await?;
         assert_eq!(p.to_dtype(DType::F32).await?.as_slice::<f32>()?, &[171. / 512.; 6]);
         let grads = p.backward_with(&seed.to_dtype(dtype).await?).await?;
         let dx = grads.get(&x)?.unwrap();
@@ -316,7 +316,7 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
             );
             let rows = Tensor::from_slice_on(&[1 as $ty, 2., 3., 0., 0., 0.], &[2, 3], device).await?;
             close(
-                values(rows.softmax_last_dim().await?).await?,
+                values(rows.softmax(-1).await?).await?,
                 &[
                     0.09003057317038046,
                     0.24472847105479764,
@@ -328,7 +328,7 @@ async fn reference(device: &Device, f64: bool) -> Result<()> {
             );
             // A transposed view is normalised through its dense copy: rows [1,0], [2,0], [3,0].
             close(
-                values(rows.permute(&[1, 0])?.softmax_last_dim().await?).await?,
+                values(rows.permute(&[1, 0])?.softmax(-1).await?).await?,
                 &[
                     0.7310585786300049,
                     0.2689414213699951,
@@ -531,7 +531,7 @@ async fn cpu_mean_rows_and_extreme_values_have_gradients() -> Result<()> {
     assert!(!input.argmin(1).await?.requires_grad());
     assert!(
         input
-            .softmax_last_dim()
+            .softmax(-1)
             .await?
             .backward()
             .await?

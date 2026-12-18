@@ -1,7 +1,12 @@
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::operation::normalization::{
     layer_norm,
     rms_norm,
 };
+use clumsy_tensor::operation::sorting;
 use clumsy_tensor::operation::{
     self,
     BackwardContext,
@@ -29,7 +34,7 @@ async fn operation_signatures_reject_before_forward_or_rng_reservation() -> Resu
     let input = Tensor::from_slice(&[1f32, 2., 3.], &[1, 3])?.with_grad_dtype(DType::F64)?;
     let rng = Rng::new(19);
     let rejected = [
-        input.softmax_last_dim().await.is_err(),
+        input.softmax(-1).await.is_err(),
         input.min_to_shape(&[1, 1]).await.is_err(),
         input.max_to_shape(&[1, 1]).await.is_err(),
         rng.dropout(&input, 0.3).await.is_err(),
@@ -152,14 +157,11 @@ async fn execute(family: Family, [x, w, b, ids]: &[Tensor; 4]) -> Result<Tensor>
                 .await
         }
         Family::IndexAdd => rows.index_add(ids, &w.broadcast_as(&[2, 3])?, 1).await,
-        Family::Sort => rows.sort_keys_last_dim(Sort::default()).await,
-        Family::Softmax => rows.softmax_last_dim().await,
+        Family::Sort => sorting::sort_values(&rows, -1, Sort::default()).await,
+        Family::Softmax => rows.softmax(-1).await,
         Family::LayerNorm => layer_norm(&rows, w, b, 1e-5).await,
         Family::RmsNorm => rms_norm(&rows, w, 1e-5).await,
-        Family::Loss => {
-            rows.cross_entropy_last_dim(&ids.view(DynLayout::contiguous(&[2])?, 0)?)
-                .await
-        }
+        Family::Loss => cross_entropy(&rows, &ids.view(DynLayout::contiguous(&[2])?, 0)?, -1, Reduction::None).await,
         Family::Dropout => DropoutReplay::new(31, 7, rows.numel(), 0.3)?.apply(&rows).await,
         Family::Conv1d => {
             x.reshape(&[1, 1, 6])?

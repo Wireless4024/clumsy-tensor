@@ -11,10 +11,15 @@ use clumsy_nn::{
     Tensor,
     npy,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::operation::normalization::{
     layer_norm,
     rms_norm,
 };
+use clumsy_tensor::operation::sorting;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -180,7 +185,7 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
                 rms_norm(x, get("weight")?, eps).await?
             }
         }
-        Operation::Softmax => x.softmax_last_dim().await?,
+        Operation::Softmax => x.softmax(-1).await?,
         Operation::Rsqrt => x.rsqrt().await?,
         Operation::Silu => x.silu().await?,
         Operation::Sigmoid => x.sigmoid().await?,
@@ -209,7 +214,7 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
         Operation::Sub => x.sub(get("rhs")?).await?,
         Operation::Mul => x.mul(get("rhs")?).await?,
         Operation::Div => x.div(get("rhs")?).await?,
-        Operation::CrossEntropy => x.cross_entropy_last_dim(get("targets")?).await?,
+        Operation::CrossEntropy => cross_entropy(x, get("targets")?, -1, Reduction::None).await?,
         Operation::Conv1d | Operation::Conv2d | Operation::ConvTranspose1d | Operation::ConvTranspose2d => {
             let c = case
                 .convolution
@@ -322,9 +327,9 @@ async fn evaluate(case: &Case, values: &BTreeMap<String, Tensor>) -> Result<Tens
                 stability: clumsy_tensor::SortStability::Stable,
             };
             match case.op {
-                Operation::SortKeys => x.sort_keys_last_dim(sort).await?,
-                Operation::Sort => x.sort_last_dim(sort).await?.0,
-                _ => x.arg_sort_last_dim(sort).await?,
+                Operation::SortKeys => sorting::sort_values(x, -1, sort).await?,
+                Operation::Sort => sorting::sort(x, -1, sort).await?.0,
+                _ => sorting::argsort(x, -1, sort).await?,
             }
         }
         Operation::Dropout => {

@@ -1,24 +1,24 @@
 # Sorting tensor rows
 
-Sort along one axis with explicit direction and stability. The input is
-unchanged, and results are independent tensors on the same owner: the
-`_last_dim` methods return contiguous tensors, and a non-last axis keeps axis
-order and may return strided views.
+Use `clumsy_tensor::operation::sorting` to sort along one axis. Pass `-1` for
+the last axis. The input is unchanged, and results are independent tensors on
+the same owner. Last-axis results are contiguous; sorting along another axis
+preserves axis order and may return strided views.
 
-| Method | Result |
+| Function | Result |
 | --- | --- |
-| `x.arg_sort_last_dim(options)` | U32 column indices with the same shape as `x`. |
-| `x.sort_keys_last_dim(options)` | Sorted values only; untracked execution allocates no index tensor. |
-| `x.sort_last_dim(options)` | `(sorted_values, indices)`, using argsort followed by checked gather. |
-| `x.arg_sort(options, axis)`, `x.sort_keys(options, axis)`, `x.sort(options, axis)` | The same results along any axis. |
+| `argsort(&x, dim, options)` | U32 indices along `dim` with the same shape as `x`. |
+| `sort_values(&x, dim, options)` | Sorted values only; untracked execution allocates no index tensor. |
+| `sort(&x, dim, options)` | `(sorted_values, indices)`, using argsort followed by checked gather. |
 
 ```rust
+use clumsy_tensor::operation::sorting::{argsort, sort, sort_values};
 use clumsy_tensor::{Result, Sort, SortOrder, SortStability, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let x = Tensor::from_slice(&[3.0f32, 1.0, 3.0], &[3])?;
-    let (values, indices) = x.sort_last_dim(Sort::default()).await?;
+    let (values, indices) = sort(&x, -1, Sort::default()).await?;
     assert_eq!(values.as_slice::<f32>()?, [1.0, 3.0, 3.0]);
     assert_eq!(indices.as_slice::<u32>()?, [1, 0, 2]);
 
@@ -26,8 +26,8 @@ async fn run() -> Result<()> {
         order: SortOrder::Desc,
         stability: SortStability::Stable,
     };
-    assert_eq!(x.arg_sort_last_dim(descending).await?.as_slice::<u32>()?, [0, 2, 1]);
-    assert_eq!(x.sort_keys_last_dim(descending).await?.as_slice::<f32>()?, [3.0, 3.0, 1.0]);
+    assert_eq!(argsort(&x, -1, descending).await?.as_slice::<u32>()?, [0, 2, 1]);
+    assert_eq!(sort_values(&x, -1, descending).await?.as_slice::<f32>()?, [3.0, 3.0, 1.0]);
     Ok(())
 }
 ```
@@ -61,7 +61,7 @@ and does not promise stable ties.
 
 ## Layouts and execution costs
 
-At least one dimension is required; a scalar has no last axis. The last dimension
+At least one dimension is required; a scalar has no axes. The selected dimension
 must not exceed `u32::MAX`, so emitted indices never use indexing's reserved
 maximum sentinel. This shape limit is checked even for empty tensors.
 Nonzero input offsets are supported. Noncontiguous and broadcast views are
@@ -82,11 +82,11 @@ Stable argsort preserves original column order for equal keys. Unstable sorting
 permits equal-key reordering; the tile and merge paths keep column order when
 they carry indices. Keys-only sorting writes just values.
 
-For an already contiguous untracked input, argsort and keys-only sorting submit
+For contiguous untracked rows, `argsort` and `sort_values` submit
 these numerical passes without downloading the values. Rows outside the wide
-F32/F64 path each need one kernel dispatch. The pair-returning method also
+F32/F64 path each need one kernel dispatch. `sort` also
 uses [checked gather](indexing.md), including its eight-byte native bounds-status
-readback. For untracked inputs, the keys-only method avoids both the index
+readback. For untracked inputs, `sort_values` avoids both the index
 allocation and that validation wait. Strided inputs can add a device copy before
 sorting. No hidden CPU sorting fallback is used: the one CPU route is a WGPU
 owner's opt-in [last resort](../runtime/transfers.md#automatic-input-transfers),
@@ -95,13 +95,13 @@ which logs a warning.
 ## Gradients and unsupported paths
 
 F32, F64 and BF16 sorted values support first-order reverse mode by scattering
-the cotangent through the saved permutation. This applies to both the values-only
-and the values-plus-indices APIs, including their axis-selecting variants.
+the cotangent through the saved permutation. This applies to both `sort_values`
+and `sort` along any axis.
 For BF16, `with_grad()` uses F32 cotangents; use `with_grad_dtype(DType::BF16)`
 for BF16 cotangents. BF16 sorted values do not support JVPs or graph-producing
 backward. F16 sorting remains forward-only.
 
-A tracked keys-only call uses argsort and checked gather, retaining an index
+A tracked `sort_values` call uses argsort and checked gather, retaining an index
 tensor even though it returns only values. Stable ties use original-axis order;
 unstable ties use the actual saved permutation. Index outputs are untracked:
 the derivative reorders values without differentiating the ordering decision.

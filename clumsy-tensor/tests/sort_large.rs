@@ -1,4 +1,5 @@
 //! Large-row contracts and opt-in completion timing through the public owner API.
+use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     Device,
     DynLayout,
@@ -49,8 +50,8 @@ async fn contract(device: &Device) -> Result<()> {
                         });
                         expected.extend(indices);
                     }
-                    let indices = input.arg_sort_last_dim(sort).await?;
-                    let keys = input.sort_keys_last_dim(sort).await?;
+                    let indices = sorting::argsort(&input, -1, sort).await?;
+                    let keys = sorting::sort_values(&input, -1, sort).await?;
                     assert!(!indices.shares_storage(&input) && !keys.shares_storage(&input));
                     assert_eq!(indices.to_device(&Device::Cpu).await?.as_slice::<u32>()?, expected);
                     let actual = keys.to_device(&Device::Cpu).await?;
@@ -87,14 +88,12 @@ async fn contract(device: &Device) -> Result<()> {
                     order,
                     stability: SortStability::Stable,
                 };
-                let indices = input
-                    .arg_sort_last_dim(sort)
+                let indices = sorting::argsort(&input, -1, sort)
                     .await?
                     .to_device(&Device::Cpu)
                     .await?;
                 assert_eq!(indices.as_slice::<u32>()?, (0..8193).collect::<Vec<_>>());
-                let keys = input
-                    .sort_keys_last_dim(sort)
+                let keys = sorting::sort_values(&input, -1, sort)
                     .await?
                     .to_device(&Device::Cpu)
                     .await?;
@@ -106,8 +105,8 @@ async fn contract(device: &Device) -> Result<()> {
             }
             let empty = Tensor::from_slice_on(&[] as &[$ty], &[0, 4097], device).await?;
             for output in [
-                empty.arg_sort_last_dim(Sort::default()).await?,
-                empty.sort_keys_last_dim(Sort::default()).await?,
+                sorting::argsort(&empty, -1, Sort::default()).await?,
+                sorting::sort_values(&empty, -1, Sort::default()).await?,
             ] {
                 assert_eq!(output.numel(), 0);
                 assert!(output.layout().dims().eq([0, 4097]));
@@ -123,7 +122,7 @@ async fn contract(device: &Device) -> Result<()> {
     let mut expected: Vec<_> = values.iter().skip(1).step_by(2).take(4097).copied().collect();
     expected.sort_by(f32::total_cmp);
     assert_eq!(
-        view.sort_keys_last_dim(Sort::default())
+        sorting::sort_values(&view, -1, Sort::default())
             .await?
             .to_device(&Device::Cpu)
             .await?
@@ -170,7 +169,7 @@ async fn large_row_completion_timings() -> Result<()> {
                     for round in 0..9 {
                         device.synchronize().await?;
                         let start = Instant::now();
-                        let output = if indices { input.arg_sort_last_dim(Sort::default()).await? } else { input.sort_keys_last_dim(Sort::default()).await? };
+                        let output = if indices { sorting::argsort(&input, -1, Sort::default()).await? } else { sorting::sort_values(&input, -1, Sort::default()).await? };
                         device.synchronize().await?;
                         let us = start.elapsed().as_secs_f64() * 1e6;
                         // Readback and checking follow the measured allocation,

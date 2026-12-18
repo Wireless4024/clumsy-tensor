@@ -145,7 +145,7 @@ impl Attention {
             Some(mask) => scores.add(mask).await?,
             None => scores,
         };
-        let probabilities = scores.softmax_last_dim().await?;
+        let probabilities = scores.softmax(-1).await?;
         let context = probabilities
             .matmul(&kv.value)
             .await?

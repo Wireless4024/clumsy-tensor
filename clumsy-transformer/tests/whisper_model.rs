@@ -11,6 +11,10 @@ use clumsy_nn::{
     Tensor,
     U24,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_transformer::{
     Logits,
     whisper::{
@@ -286,7 +290,10 @@ async fn whisper_frozen_peft_cross_attention_values() -> Result<()> {
     let prefix = &transcript[..transcript.len() - 1];
     let logits = training.forward(&audio, prefix, Logits::All).await?;
     let targets = Tensor::from_slice_on(&transcript[1..], &[prefix.len()], &device).await?;
-    let gradients = logits.cross_entropy(&targets).await?.backward().await?;
+    let gradients = cross_entropy(&logits, &targets, -1, Reduction::Mean)
+        .await?
+        .backward()
+        .await?;
     let parameters = training.parameters()?;
     let mut optimizer = clumsy_nn::AdamW::new(
         parameters.clone(),
@@ -371,7 +378,7 @@ async fn whisper_teacher_forced_backward() -> Result<()> {
     let len = transcript.len() - 1;
     let logits = model.forward(&audio, &transcript[..len], Logits::All).await?;
     let targets = Tensor::from_slice_on(&transcript[1..], &[len], &device).await?;
-    let loss = logits.cross_entropy(&targets).await?;
+    let loss = cross_entropy(&logits, &targets, -1, Reduction::Mean).await?;
     compare(
         &logits.detach(),
         &reference.load_tensor("logits", &Device::Cpu).await?,
@@ -465,7 +472,7 @@ async fn whisper_q8_0_cross_attention_value() -> Result<()> {
     let logits = model.forward(&audio, prefix, Logits::All).await?;
     let before = logits.to_le_bytes().await?;
     let targets = Tensor::from_slice_on(&transcript[1..], &[prefix.len()], &device).await?;
-    let loss = logits.cross_entropy(&targets).await?;
+    let loss = cross_entropy(&logits, &targets, -1, Reduction::Mean).await?;
     assert_eq!(loss.dtype(), DType::F32);
     let gradients = loss.backward().await?;
     let mut optimizer = clumsy_nn::AdamW::new(

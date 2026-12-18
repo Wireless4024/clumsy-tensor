@@ -49,6 +49,10 @@ use clumsy_nn::{
     VarStore,
     WeightBlocks,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use std::{
     future::Future,
     path::Path,
@@ -167,7 +171,7 @@ pub async fn causal_lm_loss(logits: &Tensor, labels: &[U24]) -> Result<Tensor> {
         .chain([U24::new(U24::MAX)])
         .collect::<Vec<_>>();
     let targets = Tensor::from_slice_on(&targets, &[targets.len()], &logits.device().to_owned()).await?;
-    logits.to_dtype(DType::F32).await?.cross_entropy(&targets).await
+    cross_entropy(&logits.to_dtype(DType::F32).await?, &targets, -1, Reduction::Mean).await
 }
 
 /// Explicit loading policy. The default is resident inference on the supplied

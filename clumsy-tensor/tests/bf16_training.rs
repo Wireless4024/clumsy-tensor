@@ -1,5 +1,9 @@
 // Reference values are exact BF16 dyadic fractions written in full; truncating digits would hide that.
 #![allow(clippy::excessive_precision)]
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::{
     BF16,
     Clamp,
@@ -478,11 +482,13 @@ async fn bf16_embedding_norm_gating_projection_and_masked_loss() -> Result<()> {
         ],
     )
     .await?;
-    let loss = logits
-        .to_dtype(DType::F32)
-        .await?
-        .cross_entropy(&Tensor::from_slice_on(&[1u32, u32::MAX, 2], &[3], &device).await?)
-        .await?;
+    let loss = cross_entropy(
+        &logits.to_dtype(DType::F32).await?,
+        &Tensor::from_slice_on(&[1u32, u32::MAX, 2], &[3], &device).await?,
+        -1,
+        Reduction::Mean,
+    )
+    .await?;
     close(&loss, &[1.5158114433288574]).await?;
     let grads = loss.backward().await?;
     for parameter in [&p, &w, &m] {

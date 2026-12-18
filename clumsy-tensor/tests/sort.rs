@@ -1,3 +1,4 @@
+use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     BF16,
     DType,
@@ -24,8 +25,8 @@ async fn contract(device: &Device) -> Result<()> {
     let input = Tensor::from_slice_on(&values, &[2, 5], device).await?;
     let before = input.to_le_bytes().await?;
     clumsy_row_sort_phase(1);
-    let a = input.arg_sort_last_dim(Sort::default()).await?;
-    let keys = input.sort_keys_last_dim(Sort::default()).await?;
+    let a = sorting::argsort(&input, -1, Sort::default()).await?;
+    let keys = sorting::sort_values(&input, -1, Sort::default()).await?;
     clumsy_row_sort_phase(2);
     assert_eq!(ids(&a).await?, [3, 1, 4, 0, 2, 0, 3, 1, 2, 4]);
     assert_eq!(
@@ -38,13 +39,13 @@ async fn contract(device: &Device) -> Result<()> {
     for order in [SortOrder::Asc, SortOrder::Desc] {
         for stability in [SortStability::Stable, SortStability::Unstable] {
             let options = Sort { order, stability };
-            let (sorted, index) = input.sort_last_dim(options).await?;
+            let (sorted, index) = sorting::sort(&input, -1, options).await?;
             let actual = ids(&index).await?;
             let expected = input.gather(&index, 1).await?;
             assert_eq!(sorted.to_le_bytes().await?, expected.to_le_bytes().await?);
             assert_eq!(
                 sorted.to_le_bytes().await?,
-                input.sort_keys_last_dim(options).await?.to_le_bytes().await?
+                sorting::sort_values(&input, -1, options).await?.to_le_bytes().await?
             );
             for (row, columns) in actual.as_chunks::<5>().0.iter().enumerate() {
                 let mut permutation = columns.to_vec();
@@ -68,7 +69,7 @@ async fn contract(device: &Device) -> Result<()> {
         DynLayout::strided(&[2, 4], &[3, 0])?,
     ] {
         let x = data.view(layout, 2)?;
-        let sorted = x.sort_keys_last_dim(Sort::default()).await?;
+        let sorted = sorting::sort_values(&x, -1, Sort::default()).await?;
         let cpu = x.to_device(&Device::Cpu).await?.contiguous().await?;
         let row = x.layout().dim(x.layout().rank() - 1);
         let mut expected = cpu.as_slice::<i64>()?.to_vec();
@@ -77,7 +78,7 @@ async fn contract(device: &Device) -> Result<()> {
         }
         assert_eq!(sorted.to_device(&Device::Cpu).await?.as_slice::<i64>()?, expected);
         assert_eq!(
-            x.gather(&x.arg_sort_last_dim(Sort::default()).await?, x.layout().rank() - 1)
+            x.gather(&sorting::argsort(&x, -1, Sort::default()).await?, x.layout().rank() - 1)
                 .await?
                 .to_le_bytes()
                 .await?,
@@ -86,12 +87,15 @@ async fn contract(device: &Device) -> Result<()> {
     }
     let x = input.reshape(&[1, 1, 2, 1, 1, 1, 5])?;
     assert_eq!(
-        x.sort_keys_last_dim(Sort::default()).await?.to_le_bytes().await?,
+        sorting::sort_values(&x, -1, Sort::default())
+            .await?
+            .to_le_bytes()
+            .await?,
         keys.to_le_bytes().await?
     );
     let x = Tensor::from_slice_on(&(0..257).rev().map(|i| i as u32).collect::<Vec<_>>(), &[1, 257], device).await?;
     assert_eq!(
-        ids(&x.sort_keys_last_dim(Sort::default()).await?).await?,
+        ids(&sorting::sort_values(&x, -1, Sort::default()).await?).await?,
         (0..257).collect::<Vec<_>>()
     );
     let wide = [i64::MAX, i64::MIN, 9_007_199_254_740_993, 9_007_199_254_740_992, -1, 0];
@@ -99,7 +103,7 @@ async fn contract(device: &Device) -> Result<()> {
     let mut expected = wide;
     expected.sort();
     assert_eq!(
-        x.sort_keys_last_dim(Sort::default())
+        sorting::sort_values(&x, -1, Sort::default())
             .await?
             .to_device(&Device::Cpu)
             .await?
@@ -113,7 +117,10 @@ async fn contract(device: &Device) -> Result<()> {
             let mut expected = values;
             expected.sort();
             assert_eq!(
-                x.sort_keys_last_dim(Sort::default()).await?.to_le_bytes().await?,
+                sorting::sort_values(&x, -1, Sort::default())
+                    .await?
+                    .to_le_bytes()
+                    .await?,
                 Tensor::from_slice(&expected, &[expected.len()])?.to_le_bytes().await?
             );
         }};
@@ -138,7 +145,10 @@ async fn contract(device: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&values, &[values.len()], device).await?;
     values.sort_by(f32::total_cmp);
     assert_eq!(
-        x.sort_keys_last_dim(Sort::default()).await?.to_le_bytes().await?,
+        sorting::sort_values(&x, -1, Sort::default())
+            .await?
+            .to_le_bytes()
+            .await?,
         values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
     );
     let mut values = [
@@ -153,7 +163,10 @@ async fn contract(device: &Device) -> Result<()> {
     let x = Tensor::from_slice_on(&values, &[values.len()], device).await?;
     values.sort_by(f64::total_cmp);
     assert_eq!(
-        x.sort_keys_last_dim(Sort::default()).await?.to_le_bytes().await?,
+        sorting::sort_values(&x, -1, Sort::default())
+            .await?
+            .to_le_bytes()
+            .await?,
         values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
     );
     for half in [true, false] {
@@ -170,7 +183,10 @@ async fn contract(device: &Device) -> Result<()> {
             Tensor::from_slice_on(&values.map(BF16::from_bits), &[10], device).await?
         };
         assert_eq!(
-            x.sort_keys_last_dim(Sort::default()).await?.to_le_bytes().await?,
+            sorting::sort_values(&x, -1, Sort::default())
+                .await?
+                .to_le_bytes()
+                .await?,
             ordered.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()
         );
     }
@@ -184,7 +200,7 @@ async fn cpu_row_sorting() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires CUDA data/indexing images"]
 async fn cuda_row_sorting() -> Result<()> {
-    contract(&Device::cuda(0)?).await
+    contract(&clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?).await
 }
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
@@ -235,7 +251,7 @@ async fn float_row_sorting(device: Device) -> Result<()> {
                             sorted.extend(indices.iter().flat_map(|&i| row[i as usize].to_le_bytes()));
                             expected.extend(indices);
                         }
-                        let actual = ids(&input.arg_sort_last_dim(options).await?).await?;
+                        let actual = ids(&sorting::argsort(&input, -1, options).await?).await?;
                         if stability == SortStability::Stable {
                             assert_eq!(actual, expected, "indices {cols} {options:?}");
                         }
@@ -253,7 +269,7 @@ async fn float_row_sorting(device: Device) -> Result<()> {
                             }
                         }
                         assert_eq!(
-                            input.sort_keys_last_dim(options).await?.to_le_bytes().await?,
+                            sorting::sort_values(&input, -1, options).await?.to_le_bytes().await?,
                             sorted,
                             "keys {cols} {options:?}"
                         );
@@ -308,7 +324,7 @@ async fn float_row_sorting(device: Device) -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt HIP data/indexing images"]
 async fn hip_row_sorting() -> Result<()> {
-    contract(&Device::hip(0)?).await
+    contract(&clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?).await
 }
 
 async fn empty(device: &Device) -> Result<()> {
@@ -328,12 +344,16 @@ async fn empty(device: &Device) -> Result<()> {
                 stability: SortStability::Unstable,
             },
         ] {
-            let (keys, index) = x.sort_last_dim(options).await?;
+            let (keys, index) = sorting::sort(&x, -1, options).await?;
             assert_eq!(keys.numel(), 0);
             assert_eq!(index.numel(), 0);
             assert_eq!(index.dtype(), DType::U32);
             assert_eq!(
-                x.sort_keys_last_dim(options).await?.layout().dims().collect::<Vec<_>>(),
+                sorting::sort_values(&x, -1, options)
+                    .await?
+                    .layout()
+                    .dims()
+                    .collect::<Vec<_>>(),
                 shape
             );
         }
@@ -344,26 +364,25 @@ async fn empty(device: &Device) -> Result<()> {
 async fn invalid_requests_and_empty_sorting() -> Result<()> {
     empty(&Device::Cpu).await?;
     let scalar = Tensor::from_slice(&[1f32], &[])?;
-    assert!(scalar.arg_sort_last_dim(Sort::default()).await.is_err());
-    assert!(scalar.sort_last_dim(Sort::default()).await.is_err());
+    assert!(sorting::argsort(&scalar, -1, Sort::default()).await.is_err());
+    assert!(sorting::sort(&scalar, -1, Sort::default()).await.is_err());
     let x = Tensor::from_slice(&[1u64, 2], &[2])?;
-    assert!(x.sort_keys_last_dim(Sort::default()).await.is_err());
+    assert!(sorting::sort_values(&x, -1, Sort::default()).await.is_err());
     let zero = Tensor::from_slice::<u64>(&[], &[0])?;
-    assert!(zero.arg_sort_last_dim(Sort::default()).await.is_err());
+    assert!(sorting::argsort(&zero, -1, Sort::default()).await.is_err());
     let value = Tensor::from_slice(&[1f32], &[1])?;
     let huge = value.view(DynLayout::strided(&[u32::MAX as usize + 1], &[0])?, 0)?;
-    assert!(huge.arg_sort_last_dim(Sort::default()).await.is_err());
-    assert!(huge.sort_keys_last_dim(Sort::default()).await.is_err());
+    assert!(sorting::argsort(&huge, -1, Sort::default()).await.is_err());
+    assert!(sorting::sort_values(&huge, -1, Sort::default()).await.is_err());
     let encoded = Tensor::from_slice(&[clumsy_tensor::F8E4M3FN::ONE; 32], &[32])?
         .with_fp8_scale(1.)
         .await?;
-    assert!(encoded.sort_keys_last_dim(Sort::default()).await.is_err());
+    assert!(sorting::sort_values(&encoded, -1, Sort::default()).await.is_err());
     {
         let tracked = value.with_grad()?;
-        assert!(!tracked.arg_sort_last_dim(Sort::default()).await?.requires_grad());
+        assert!(!sorting::argsort(&tracked, -1, Sort::default()).await?.requires_grad());
         assert!(
-            tracked
-                .sort_keys_last_dim(Sort::default())
+            sorting::sort_values(&tracked, -1, Sort::default())
                 .await?
                 .backward()
                 .await?
@@ -372,8 +391,7 @@ async fn invalid_requests_and_empty_sorting() -> Result<()> {
                 .is_some()
         );
         assert!(
-            tracked
-                .sort_last_dim(Sort::default())
+            sorting::sort(&tracked, -1, Sort::default())
                 .await?
                 .0
                 .backward()
@@ -383,13 +401,13 @@ async fn invalid_requests_and_empty_sorting() -> Result<()> {
                 .is_some()
         );
         assert!(
-            !clumsy_tensor::no_grad(async { tracked.sort_keys_last_dim(Sort::default()).await })
+            !clumsy_tensor::no_grad(async { sorting::sort_values(&tracked, -1, Sort::default()).await })
                 .await?
                 .requires_grad()
         );
     }
     assert!(
-        clumsy_tensor::capture::with_capture(async { value.sort_keys_last_dim(Sort::default()).await })
+        clumsy_tensor::capture::with_capture(async { sorting::sort_values(&value, -1, Sort::default()).await })
             .await
             .is_err()
     );

@@ -21,9 +21,9 @@ above prepare inputs using the existing transfer policy before invoking that sam
 operation. Kernels, numerical policy and derivative formulas are shared, not
 reimplemented by a second dispatcher.
 
-Tensor softmax also accepts positive axes and `D::Minus1` through `Dim`.
-`softmax_last_dim()` remains a last-axis convenience. A non-last axis is packed
-for the same row kernel, then restored to its original position.
+`x.softmax(dim)` accepts positive and negative axes through `Dim`. Use `-1` or
+`D::Minus1` for the last axis. A non-last axis is packed for the same row kernel,
+then restored to its original position.
 
 For a model, use parameter-owning `clumsy_nn` modules instead:
 
@@ -89,22 +89,24 @@ outputs still need an executable kernel; they are not an empty-dispatch shortcut
 
 ## Cross-entropy from logits
 
-`logits.cross_entropy_unreduced(&targets, -1)` returns one loss for each row along the
-selected class axis. Targets have the logits' shape without that axis. For `[N, C]`
-logits, targets and unreduced output are `[N]`; rank-one logits take a scalar target.
-`logits.cross_entropy_mean(&targets, dim)` takes the mean over supervised targets.
-`cross_entropy_last_dim(&targets)` and `cross_entropy(&targets)` remain last-axis
-conveniences for unreduced and mean loss, respectively.
-Use `.sum_all()` on the unreduced result for a sum instead.
+Call `cross_entropy(&logits, &targets, dim, reduction)` with the class axis
+`dim` and raw logits. Targets have the logits' shape without that axis. For
+`[N, C]` logits use `-1` and `[N]` targets; for `[N, C, H, W]` use `1` and
+`[N, H, W]` targets. Rank-one logits take a scalar target.
+
+- `Reduction::None` returns one loss per target, with the targets' shape.
+- `Reduction::Mean` returns the scalar mean over supervised targets.
+- `Reduction::Sum` returns their scalar sum.
 
 ```rust
+use clumsy_tensor::operation::loss::{cross_entropy, Reduction};
 use clumsy_tensor::{Result, Tensor};
 
 fn main() -> Result<()> {clumsy_runtime::block_on(run())}
 async fn run() -> Result<()> {
     let logits = Tensor::from_slice(&[2.0f32, 0.0, -1.0, 0.0, 1.0, 2.0], &[2, 3])?;
     let labels = Tensor::from_slice(&[0u32, 2], &[2])?;
-    let loss = logits.cross_entropy(&labels).await?;
+    let loss = cross_entropy(&logits, &labels, -1, Reduction::Mean).await?;
     assert!(loss.as_slice::<f32>()?[0].is_finite());
     Ok(())
 }
@@ -120,16 +122,16 @@ operation. Pass raw logits, not probabilities.
 The loss uses `(maximum - selected_logit) + log(sum(exp(logit - maximum)))`.
 The shifted expression avoids losing the log term when all logits share a large
 common offset. Backward multiplies `softmax - one_hot(target)` by each row's
-cotangent. Labels are not differentiable. Empty batches have an empty unreduced
-loss, a NaN mean, and empty logits gradients; nonempty batches require at least
-one class.
+cotangent. Labels are not differentiable. Empty and fully ignored batches have
+a zero sum, a NaN mean and zero logits gradients. Nonempty batches require at
+least one class.
 
-With matching F32/F64 gradients, row and mean cross-entropy support graph-building
+With matching F32/F64 gradients, all three reductions support graph-building
 backward, joint Hessian-vector products and repeated differentiation. The first
 backward still uses the fused class kernel. Its recorded derivative reuses the
 shared softmax rule and a unit-seed class gradient, retaining the original
 cotangent's history and later seed/logit cross terms. Mean loss keeps full scalar
-division by the row count. These graphs use ordinary operations; they do not
+division by the supervised row count. These graphs use ordinary operations; they do not
 promise a single launch for a whole derivative or finite higher derivatives for
 nonfinite logits. Fixed-replay dropout can compose with these loss graphs.
 
@@ -225,7 +227,7 @@ scale and bias cotangents. BF16 normalization does not support graph-producing
 backward or JVP. RMSNorm retains its separate rounding boundary before the
 learned scale multiply.
 
-Class-index cross-entropy and mean reduction support graph-building backward
+Class-index cross-entropy supports graph-building backward
 with matching F32/F64 gradients, including joint model Hessians. Dropout also
 supports matching F32/F64 graph-building backward and retains reusable terminal
 `GradStore` accumulation. Nontrivial F16/BF16 dropout keeps F32 first-order

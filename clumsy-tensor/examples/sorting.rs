@@ -1,4 +1,5 @@
 //! Explicit last-axis sorting; choose an owner through CLUMSY_DEVICE.
+use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     Device,
     Result,
@@ -13,7 +14,7 @@ async fn main() -> Result<()> {
     let device = Device::from_env()?;
     let input = Tensor::from_slice_on(&[3f32, 1., 3., 2., 5., 4.], &[2, 3], &device).await?;
     let ascending = Sort::default();
-    let (values, indices) = input.sort_last_dim(ascending).await?;
+    let (values, indices) = sorting::sort(&input, -1, ascending).await?;
     assert_eq!(
         values.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
         [1., 3., 3., 2., 4., 5.]
@@ -26,7 +27,7 @@ async fn main() -> Result<()> {
         order: SortOrder::Desc,
         stability: SortStability::Stable,
     };
-    let keys = input.sort_keys_last_dim(descending).await?;
+    let keys = sorting::sort_values(&input, -1, descending).await?;
     assert_eq!(
         keys.to_device(&Device::Cpu).await?.as_slice::<f32>()?,
         [3., 3., 1., 5., 4., 2.]

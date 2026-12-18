@@ -5,6 +5,10 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -35,8 +39,8 @@ async fn family_graph_admission() -> Result<()> {
         };
         for (name, y) in [
             ("UDiv", divided),
-            ("class loss", x.cross_entropy_last_dim(&labels).await?),
-            ("mean loss", x.cross_entropy(&labels).await?),
+            ("class loss", cross_entropy(&x, &labels, -1, Reduction::None).await?),
+            ("mean loss", cross_entropy(&x, &labels, -1, Reduction::Mean).await?),
         ] {
             if let Err(error) = y.backward_graph().await {
                 failures.push(format!("{name}/{dtype:?}: {error:#}"));
@@ -181,7 +185,7 @@ async fn first_order_contract(device: &Device, dtype: DType) -> Result<()> {
     let g = strided(dtype, &incoming, &[9], device).await?.with_grad()?;
     for kind in LABELS {
         let target = labels(kind, &[0, 1, 2, 0, 1, 2, 0, 1, 2], &[9], device).await?;
-        let y = x.cross_entropy_last_dim(&target).await?;
+        let y = cross_entropy(&x, &target, -1, Reduction::None).await?;
         let direct = y.backward_with(&g).await?;
         let graph = clumsy_tensor::no_grad(async { y.backward_graph_with(&g).await }).await?;
         parity(graph.get(&x)?.unwrap(), direct.get(&x)?.unwrap()).await?;
@@ -225,9 +229,13 @@ async fn row_calculus(device: &Device, dtype: DType) -> Result<()> {
             let g = make(dtype, &[0.75], &[], device).await?.with_grad()?;
             let v = make(dtype, &direction, &[3], device).await?.with_grad()?;
             let u = make(dtype, &other, &[3], device).await?;
-            let y = x
-                .cross_entropy_last_dim(&labels(kind, &[target as i64], &[], device).await?)
-                .await?;
+            let y = cross_entropy(
+                &x,
+                &labels(kind, &[target as i64], &[], device).await?,
+                -1,
+                Reduction::None,
+            )
+            .await?;
             let first = y.backward_graph_with(&g).await?.get(&x)?.unwrap().clone();
             let h = vjp_graph(&[(&first, &v)], &[&x], ConstantOutputs::Allow)
                 .await?
@@ -286,7 +294,7 @@ async fn seed_history(device: &Device, dtype: DType) -> Result<()> {
     let x = make(dtype, &data, &[3], device).await?.with_grad()?;
     let v = make(dtype, &direction, &[3], device).await?.with_grad()?;
     let target = labels(Label::U32, &[1], &[], device).await?;
-    let y = x.cross_entropy_last_dim(&target).await?;
+    let y = cross_entropy(&x, &target, -1, Reduction::None).await?;
     let expected = reference(&data, 1, &direction);
     for seed in [0.75, 0., f64::NAN, f64::INFINITY] {
         let g = make(dtype, &[seed], &[], device).await?.with_grad()?;
@@ -303,8 +311,7 @@ async fn seed_history(device: &Device, dtype: DType) -> Result<()> {
     for data in [[0.; 3], data] {
         let x = make(dtype, &data, &[3], device).await?.with_grad()?;
         let g = x.sum_all().await?.add(&make(dtype, &[2.], &[], device).await?).await?;
-        let first = x
-            .cross_entropy_last_dim(&target)
+        let first = cross_entropy(&x, &target, -1, Reduction::None)
             .await?
             .backward_graph_with(&g)
             .await?
@@ -326,7 +333,7 @@ async fn seed_history(device: &Device, dtype: DType) -> Result<()> {
     }
     // A zero-valued input-dependent direction must retain its later chain term.
     let x = make(dtype, &[0.; 3], &[3], device).await?.with_grad()?;
-    let h = hvp_graph(&x.cross_entropy_last_dim(&target).await?, &[&x], &[&x])
+    let h = hvp_graph(&cross_entropy(&x, &target, -1, Reduction::None).await?, &[&x], &[&x])
         .await?
         .remove(0);
     close(&values(&h).await?, &[0.; 3], tol);
@@ -391,13 +398,13 @@ async fn joint_model(device: &Device, dtype: DType) -> Result<()> {
     let db = make(dtype, &bd, &[3], device).await?.with_grad()?;
     let input = [&a, &w, &b];
     let dirs = [&da, &dw, &db];
-    let loss = a
-        .mul(&w)
-        .await?
-        .add(&b)
-        .await?
-        .cross_entropy(&labels(Label::U16, &[0, 2, 1], &[3], device).await?)
-        .await?;
+    let loss = cross_entropy(
+        &a.mul(&w).await?.add(&b).await?,
+        &labels(Label::U16, &[0, 2, 1], &[3], device).await?,
+        -1,
+        Reduction::Mean,
+    )
+    .await?;
     let expected = model_reference(&data, &weights, &biases, &targets, &direction, &wd, &bd);
     close(&values(&loss).await?, &[expected.loss], tol);
     let first = grad_graph(&loss, &input).await?;
@@ -532,7 +539,7 @@ async fn views_and_broadcast(device: &Device, dtype: DType) -> Result<()> {
     let target = labels(Label::I64, &[99, 0, 99, 1, 99, 2, 99, 0, 99], &[9], device)
         .await?
         .view(DynLayout::strided(&[2, 2], &[4, 2])?, 1)?;
-    let y = x.cross_entropy_last_dim(&target).await?;
+    let y = cross_entropy(&x, &target, -1, Reduction::None).await?;
     let first = y.backward_graph_with(&seed).await?.get(&root)?.unwrap().clone();
     parity(&first, y.backward_with(&seed).await?.get(&root)?.unwrap()).await?;
     let v = make(dtype, &transpose(&direction), &[3, 2, 2], device).await?;
@@ -553,14 +560,18 @@ async fn views_and_broadcast(device: &Device, dtype: DType) -> Result<()> {
     let expanded = x.broadcast_as(&[2, 3])?;
     let seed = make(dtype, &[0.5, 1.25], &[2], device).await?;
     let v = make(dtype, &direction[..3], &[1, 3], device).await?;
-    let first = expanded
-        .cross_entropy_last_dim(&labels(Label::U8, &[0, 2], &[2], device).await?)
-        .await?
-        .backward_graph_with(&seed)
-        .await?
-        .get(&x)?
-        .unwrap()
-        .clone();
+    let first = cross_entropy(
+        &expanded,
+        &labels(Label::U8, &[0, 2], &[2], device).await?,
+        -1,
+        Reduction::None,
+    )
+    .await?
+    .backward_graph_with(&seed)
+    .await?
+    .get(&x)?
+    .unwrap()
+    .clone();
     let a = reference(&data[..3], 0, &direction[..3]);
     let b = reference(&data[..3], 2, &direction[..3]);
     close(
@@ -582,9 +593,9 @@ async fn shapes_and_validation(device: &Device, dtype: DType) -> Result<()> {
     for dims in [vec![0, 3], vec![0, 0], vec![2, 0, 3]] {
         let x = make(dtype, &[], &dims, device).await?.with_grad()?;
         let target = labels(Label::U32, &[], &dims[..dims.len() - 1], device).await?;
-        let rows = x.cross_entropy_last_dim(&target).await?;
+        let rows = cross_entropy(&x, &target, -1, Reduction::None).await?;
         assert_eq!(rows.numel(), 0);
-        let mean = x.cross_entropy(&target).await?;
+        let mean = cross_entropy(&x, &target, -1, Reduction::Mean).await?;
         assert!(values(&mean).await?[0].is_nan());
         let first = grad_graph(&mean, &[&x]).await?.remove(0);
         let second = vjp_graph(&[(&first, &first.ones_like().await?)], &[&x], ConstantOutputs::Allow)
@@ -603,8 +614,7 @@ async fn shapes_and_validation(device: &Device, dtype: DType) -> Result<()> {
     let target = labels(Label::U16, &[0, 0], &[2], device).await?;
     let g = make(dtype, &[0.75, -1.25], &[2], device).await?.with_grad()?;
     let v = x.ones_like().await?;
-    let first = x
-        .cross_entropy_last_dim(&target)
+    let first = cross_entropy(&x, &target, -1, Reduction::None)
         .await?
         .backward_graph_with(&g)
         .await?
@@ -620,8 +630,7 @@ async fn shapes_and_validation(device: &Device, dtype: DType) -> Result<()> {
     }
     let x = make(dtype, &[0.; 6], &[2, 3], device).await?.with_grad()?;
     for kind in LABELS {
-        let error = x
-            .cross_entropy_last_dim(&labels(kind, &[0, 3], &[2], device).await?)
+        let error = cross_entropy(&x, &labels(kind, &[0, 3], &[2], device).await?, -1, Reduction::None)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("row 1"), "{kind:?}: {error:#}");
@@ -632,39 +641,54 @@ async fn shapes_and_validation(device: &Device, dtype: DType) -> Result<()> {
             Label::U32 => u32::MAX as i64,
             Label::I64 => i64::MAX,
         };
-        let masked = x
-            .cross_entropy_last_dim(&labels(kind, &[0, maximum], &[2], device).await?)
-            .await?;
+        let masked = cross_entropy(
+            &x,
+            &labels(kind, &[0, maximum], &[2], device).await?,
+            -1,
+            Reduction::None,
+        )
+        .await?;
         close(&values(&masked).await?, &[3f64.ln(), 0.], tolerance(dtype));
     }
     assert!(
-        x.cross_entropy_last_dim(&labels(Label::I64, &[0, -1], &[2], device).await?)
+        cross_entropy(
+            &x,
+            &labels(Label::I64, &[0, -1], &[2], device).await?,
+            -1,
+            Reduction::None
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        cross_entropy(&x, &labels(Label::U8, &[0], &[1], device).await?, -1, Reduction::None)
             .await
             .is_err()
     );
     assert!(
-        x.cross_entropy_last_dim(&labels(Label::U8, &[0], &[1], device).await?)
+        cross_entropy(&x, &make(dtype, &[0., 1.], &[2], device).await?, -1, Reduction::None)
             .await
             .is_err()
     );
     assert!(
-        x.cross_entropy_last_dim(&make(dtype, &[0., 1.], &[2], device).await?)
-            .await
-            .is_err()
+        cross_entropy(
+            &make(dtype, &[], &[2, 0], device).await?,
+            &labels(Label::U8, &[0, 0], &[2], device).await?,
+            -1,
+            Reduction::None
+        )
+        .await
+        .is_err()
     );
     assert!(
-        make(dtype, &[], &[2, 0], device)
-            .await?
-            .cross_entropy_last_dim(&labels(Label::U8, &[0, 0], &[2], device).await?)
-            .await
-            .is_err()
-    );
-    assert!(
-        make(dtype, &[], &[0], device)
-            .await?
-            .cross_entropy_last_dim(&labels(Label::U8, &[0], &[], device).await?)
-            .await
-            .is_err()
+        cross_entropy(
+            &make(dtype, &[], &[0], device).await?,
+            &labels(Label::U8, &[0], &[], device).await?,
+            -1,
+            Reduction::None
+        )
+        .await
+        .is_err()
     );
     println!(
         "LOSS_SHAPES {dtype:?}: empty mean/continued gradients, one class, all label validators and rejected shapes"
@@ -680,9 +704,13 @@ async fn cpu_seed_admission() -> Result<()> {
             .await?
             .with_grad()?;
         let seed = make(dtype, &[0.75], &[1], &Device::Cpu).await?.with_grad_dtype(other)?;
-        let y = x
-            .cross_entropy_last_dim(&labels(Label::U32, &[1], &[1], &Device::Cpu).await?)
-            .await?;
+        let y = cross_entropy(
+            &x,
+            &labels(Label::U32, &[1], &[1], &Device::Cpu).await?,
+            -1,
+            Reduction::None,
+        )
+        .await?;
         // Terminal backward consumes cotangent values without following their tape.
         parity(
             y.backward_with(&seed).await?.get(&x)?.unwrap(),

@@ -1,3 +1,8 @@
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
+use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     D,
     DType,
@@ -114,23 +119,19 @@ async fn selected_reductions_and_strided_shapes() -> Result<()> {
 }
 
 const LOGITS: [f64; 12] = [3., 1., 4., 0., 2., 5., 6., -1., 0., 4., 2., 3.];
-fn expected_loss() -> (Vec<f64>, Vec<f64>) {
+fn expected_loss() -> ([f64; 4], [f64; 12]) {
     let labels = [1, 2, 0, usize::MAX];
-    let mut losses = Vec::new();
-    let mut probabilities = vec![0.; 12];
+    let mut losses = [0.; 4];
+    let mut probabilities = [0.; 12];
     for batch in 0..2 {
         for position in 0..2 {
             let row = batch * 2 + position;
-            let logits = (0..3)
-                .map(|class| LOGITS[batch * 6 + class * 2 + position])
-                .collect::<Vec<_>>();
+            let logits = [0, 1, 2].map(|class| LOGITS[batch * 6 + class * 2 + position]);
             let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let sum = logits.iter().map(|x| (x - max).exp()).sum::<f64>();
-            losses.push(if labels[row] == usize::MAX {
-                0.
-            } else {
-                max - logits[labels[row]] + sum.ln()
-            });
+            if labels[row] != usize::MAX {
+                losses[row] = max - logits[labels[row]] + sum.ln();
+            }
             for class in 0..3 {
                 probabilities[batch * 6 + class * 2 + position] = (logits[class] - max).exp() / sum;
             }
@@ -145,29 +146,34 @@ async fn nonlast_softmax_loss_scan_and_sort() -> Result<()> {
     let x = Tensor::from_slice_on(&LOGITS, &[2, 3, 2], &device).await?;
     let targets = Tensor::from_slice_on(&[1u32, 2, 0, u32::MAX], &[2, 2], &device).await?;
     let (losses, probabilities) = expected_loss();
-    let actual = x.cross_entropy_unreduced(&targets, -2).await?;
+    let actual = cross_entropy(&x, &targets, -2, Reduction::None).await?;
     assert!(actual.layout().dims().eq([2, 2]));
     close(&values(&actual).await?, &losses);
-    close(
-        &values(&x.cross_entropy_mean(&targets, 1).await?).await?,
-        &[losses.iter().sum::<f64>() / 3.],
-    );
+    let total = losses.iter().sum::<f64>();
+    for (reduction, expected) in [(Reduction::Sum, total), (Reduction::Mean, total / 3.)] {
+        let loss = cross_entropy(&x, &targets, 1, reduction).await?;
+        assert_eq!(loss.layout().rank(), 0);
+        close(&values(&loss).await?, &[expected]);
+    }
     close(&values(&x.softmax(D::Minus2).await?).await?, &probabilities);
     let last = x.movedim(1, -1)?;
-    close(&values(&last.cross_entropy_last_dim(&targets).await?).await?, &losses);
-    assert_eq!(
-        values(&last.softmax(-1).await?).await?,
-        values(&last.softmax_last_dim().await?).await?
+    close(
+        &values(&cross_entropy(&last, &targets, -1, Reduction::None).await?).await?,
+        &losses,
     );
-    let (sorted, index) = x.sort(Sort::default(), -2).await?;
+    close(&values(&last.softmax(-1).await?.movedim(-1, 1)?).await?, &probabilities);
+    let (sorted, index) = sorting::sort(&x, -2, Sort::default()).await?;
     close(
         &values(&sorted).await?,
         &[2., 0., 3., 1., 4., 5., 0., -1., 2., 3., 6., 4.],
     );
     assert_eq!(ids(&index).await?, [2, 1, 0, 0, 1, 2, 1, 0, 2, 2, 0, 1]);
-    assert_eq!(ids(&x.arg_sort(Sort::default(), 1).await?).await?, ids(&index).await?);
+    assert_eq!(
+        ids(&sorting::argsort(&x, 1, Sort::default()).await?).await?,
+        ids(&index).await?
+    );
     close(
-        &values(&x.sort_keys(Sort::default(), 1).await?).await?,
+        &values(&sorting::sort_values(&x, 1, Sort::default()).await?).await?,
         &values(&sorted).await?,
     );
     let scanned = x.to_dtype(DType::F32).await?.cumsum(-2).await?;
@@ -220,16 +226,21 @@ async fn axis_adapters_preserve_gradients() -> Result<()> {
     let device = Device::from_env()?;
     let x = Tensor::from_slice_on(&LOGITS, &[2, 3, 2], &device).await?.with_grad()?;
     let targets = Tensor::from_slice_on(&[1u32, 2, 0, u32::MAX], &[2, 2], &device).await?;
-    let loss = x.cross_entropy_mean(&targets, -2).await?;
-    let gradients = loss.backward().await?;
     let (_, mut expected) = expected_loss();
     expected[2] -= 1.;
     expected[5] -= 1.;
     expected[6] -= 1.;
-    for i in 0..12 {
-        expected[i] = if i >= 6 && i % 2 == 1 { 0. } else { expected[i] / 3. };
+    for i in [7, 9, 11] {
+        expected[i] = 0.;
     }
-    close(&values(gradients.get(&x)?.unwrap()).await?, &expected);
+    for (reduction, divisor) in [(Reduction::Sum, 1.), (Reduction::Mean, 3.)] {
+        let loss = cross_entropy(&x, &targets, -2, reduction).await?;
+        let gradients = loss.backward().await?;
+        close(
+            &values(gradients.get(&x)?.unwrap()).await?,
+            &expected.map(|g| g / divisor),
+        );
+    }
     let total = x.permute((-1, 0, 1))?.sum((0, -1)).await?.sum_all().await?;
     let gradients = total.backward().await?;
     assert_eq!(values(gradients.get(&x)?.unwrap()).await?, [1.; 12]);

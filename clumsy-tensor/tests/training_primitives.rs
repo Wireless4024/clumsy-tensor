@@ -1,3 +1,7 @@
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::operation::normalization::{
     layer_norm,
     rms_norm,
@@ -75,7 +79,7 @@ async fn norm_contract(device: Device) -> Result<()> {
     let dot = |values: Vec<f64>| values.iter().zip(&g).map(|(a, b)| a * b).sum::<f64>();
     for kind in 0..3 {
         let output = match kind {
-            0 => leaf.softmax_last_dim().await?,
+            0 => leaf.softmax(-1).await?,
             1 => layer_norm(&leaf, &weight, &bias, 0.03).await?,
             _ => rms_norm(&leaf, &weight, 0.03).await?,
         };
@@ -173,7 +177,7 @@ async fn norm_contract(device: Device) -> Result<()> {
             .await?
             .with_grad()?;
         for y in [
-            x.softmax_last_dim().await?,
+            x.softmax(-1).await?,
             layer_norm(&x, &w, &b, 0.03).await?,
             rms_norm(&x, &w, 0.03).await?,
         ] {
@@ -237,11 +241,11 @@ async fn loss_contract(device: Device) -> Result<()> {
         Tensor::from_slice_on(&[clumsy_tensor::U24::new(2), clumsy_tensor::U24::new(0)], &[2], &device).await?,
     ];
     for target in &ids {
-        let output = x.cross_entropy_last_dim(target).await?;
+        let output = cross_entropy(&x, target, -1, Reduction::None).await?;
         close(&host(&output).await?, &wanted, 1e-12);
         let grads = output.backward_with(&seed).await?;
         close(&host(grads.get(&x).unwrap().unwrap()).await?, &gradient, 2e-7);
-        let mean = x.cross_entropy(target).await?;
+        let mean = cross_entropy(&x, target, -1, Reduction::Mean).await?;
         close(&host(&mean).await?, &[wanted.iter().sum::<f64>() / 2.], 1e-12);
         let grad = mean.backward().await?;
         close(
@@ -260,7 +264,7 @@ async fn loss_contract(device: Device) -> Result<()> {
         Tensor::from_slice_on(&[3u32, 0], &[2], &device).await?,
         Tensor::from_slice_on(&[-1i64, 0], &[2], &device).await?,
     ] {
-        assert!(x.cross_entropy(&bad).await.is_err());
+        assert!(cross_entropy(&x, &bad, -1, Reduction::Mean).await.is_err());
     }
     for labels in [
         Tensor::from_slice_on(&[2u32, u32::MAX], &[2], &device).await?,
@@ -275,11 +279,11 @@ async fn loss_contract(device: Device) -> Result<()> {
         .await?,
     ] {
         close(
-            &host(&x.cross_entropy_last_dim(&labels).await?).await?,
+            &host(&cross_entropy(&x, &labels, -1, Reduction::None).await?).await?,
             &[wanted[0], 0.],
             1e-12,
         );
-        let mean = x.cross_entropy(&labels).await?;
+        let mean = cross_entropy(&x, &labels, -1, Reduction::Mean).await?;
         close(&host(&mean).await?, &[wanted[0]], 1e-12);
         let expected = finite_difference(&data, |v| losses(v, &[2, 0], 3)[0]);
         let first = mean.backward_graph().await?.get(&x)?.unwrap().clone();
@@ -299,8 +303,15 @@ async fn loss_contract(device: Device) -> Result<()> {
         .await?
         .with_grad()?;
     let ignored = Tensor::from_slice_on(&[255u8], &[1], &device).await?;
-    close(&host(&many.cross_entropy_last_dim(&ignored).await?).await?, &[0.], 0.);
-    let mean = many.cross_entropy(&ignored).await?;
+    close(
+        &host(&cross_entropy(&many, &ignored, -1, Reduction::None).await?).await?,
+        &[0.],
+        0.,
+    );
+    let sum = cross_entropy(&many, &ignored, -1, Reduction::Sum).await?;
+    assert_eq!(host(&sum).await?, [0.]);
+    assert_eq!(host(sum.backward().await?.get(&many)?.unwrap()).await?, [0.; 256]);
+    let mean = cross_entropy(&many, &ignored, -1, Reduction::Mean).await?;
     assert!(host(&mean).await?[0].is_nan());
     assert!(
         host(mean.backward().await?.get(&many)?.unwrap())
@@ -311,9 +322,13 @@ async fn loss_contract(device: Device) -> Result<()> {
     let huge = Tensor::from_slice_on(&[1e30f64; 3], &[1, 3], &device).await?;
     close(
         &host(
-            &huge
-                .cross_entropy(&Tensor::from_slice_on(&[1u32], &[1], &device).await?)
-                .await?,
+            &cross_entropy(
+                &huge,
+                &Tensor::from_slice_on(&[1u32], &[1], &device).await?,
+                -1,
+                Reduction::Mean,
+            )
+            .await?,
         )
         .await?,
         &[3f64.ln()],
@@ -321,20 +336,32 @@ async fn loss_contract(device: Device) -> Result<()> {
     );
     let empty = Tensor::from_slice_on::<f64>(&[], &[0, 3], &device).await?.with_grad()?;
     let labels = Tensor::from_slice_on::<u32>(&[], &[0], &device).await?;
-    let mean = empty.cross_entropy(&labels).await?;
+    let sum = cross_entropy(&empty, &labels, -1, Reduction::Sum).await?;
+    assert_eq!(host(&sum).await?, [0.]);
+    assert_eq!(sum.backward().await?.get(&empty)?.unwrap().numel(), 0);
+    let mean = cross_entropy(&empty, &labels, -1, Reduction::Mean).await?;
     assert!(host(&mean).await?[0].is_nan());
     assert_eq!(mean.backward().await?.get(&empty).unwrap().unwrap().numel(), 0);
     let no_classes = Tensor::from_slice_on::<f64>(&[], &[1, 0], &device).await?;
     assert!(
-        no_classes
-            .cross_entropy(&Tensor::from_slice_on(&[0u32], &[1], &device).await?)
-            .await
-            .is_err()
+        cross_entropy(
+            &no_classes,
+            &Tensor::from_slice_on(&[0u32], &[1], &device).await?,
+            -1,
+            Reduction::Mean
+        )
+        .await
+        .is_err()
     );
     assert!(
-        x.cross_entropy(&Tensor::from_slice_on(&[0f32, 1.], &[2], &device).await?)
-            .await
-            .is_err()
+        cross_entropy(
+            &x,
+            &Tensor::from_slice_on(&[0f32, 1.], &[2], &device).await?,
+            -1,
+            Reduction::Mean
+        )
+        .await
+        .is_err()
     );
     assert_eq!(host(&x).await?, data);
     Ok(())
@@ -347,13 +374,13 @@ async fn cpu_cross_entropy_gradients_and_bounds() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt CUDA reduction and data images"]
 async fn cuda_cross_entropy_gradients_and_bounds() -> Result<()> {
-    loss_contract(Device::cuda(0)?).await
+    loss_contract(DeviceSelector::Cuda(0).open_with_env_images()?).await
 }
 #[cfg(feature = "hip")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt HIP reduction and data images"]
 async fn hip_cross_entropy_gradients_and_bounds() -> Result<()> {
-    loss_contract(Device::hip(0)?).await
+    loss_contract(DeviceSelector::Hip(0).open_with_env_images()?).await
 }
 
 async fn dropout_contract(device: Device) -> Result<()> {
@@ -523,7 +550,7 @@ async fn empty_training_outputs_need_no_kernel_images() -> Result<()> {
         let p = Tensor::from_slice_on::<f32>(&[], &[0], &device).await?.with_grad()?;
         let rng = Rng::new(3);
         for y in [
-            x.softmax_last_dim().await?,
+            x.softmax(-1).await?,
             layer_norm(&x, &p, &p, 0.03).await?,
             rms_norm(&x, &p, 0.03).await?,
             rng.dropout(&x, 0.3).await?.0,
@@ -533,7 +560,7 @@ async fn empty_training_outputs_need_no_kernel_images() -> Result<()> {
         let x = Tensor::from_slice_on::<f32>(&[], &[0, 3], &device).await?.with_grad()?;
         let labels = Tensor::from_slice_on::<u32>(&[], &[0], &device).await?;
         assert_eq!(
-            x.cross_entropy_last_dim(&labels)
+            cross_entropy(&x, &labels, -1, Reduction::None)
                 .await?
                 .backward()
                 .await?
@@ -583,7 +610,7 @@ async fn f32_composition(device: Device, trace: bool) -> Result<Vec<Vec<f32>>> {
     }
     let normalized = rms_norm(&layer_norm(&x, &gamma, &beta, 0.03).await?, &gamma, 0.03)
         .await?
-        .softmax_last_dim()
+        .softmax(-1)
         .await?;
     let norm_grads = normalized.backward_with(&seed).await?;
     if trace {
@@ -594,7 +621,7 @@ async fn f32_composition(device: Device, trace: bool) -> Result<Vec<Vec<f32>>> {
     if trace {
         clumsy_training_phase(3);
     }
-    let loss = logits.cross_entropy(&labels).await?;
+    let loss = cross_entropy(&logits, &labels, -1, Reduction::Mean).await?;
     let grads = loss.backward().await?;
     if trace {
         clumsy_training_phase(4);
@@ -642,13 +669,7 @@ async fn cpu_composed_f32_training_and_optional_gradients() -> Result<()> {
     assert_eq!(grad.len().unwrap(), 1);
     assert!(grad.get(&gamma).unwrap().is_some());
     let nan = Tensor::from_slice(&[f32::NEG_INFINITY; 3], &[1, 3])?;
-    assert!(
-        nan.softmax_last_dim()
-            .await?
-            .as_slice::<f32>()?
-            .iter()
-            .all(|x| x.is_nan())
-    );
+    assert!(nan.softmax(-1).await?.as_slice::<f32>()?.iter().all(|x| x.is_nan()));
     {
         clumsy_tensor::capture::with_capture(async {
             clumsy_tensor::capture::input("input", &x)?;
@@ -659,7 +680,7 @@ async fn cpu_composed_f32_training_and_optional_gradients() -> Result<()> {
         .await?;
         assert!(
             clumsy_tensor::capture::with_capture(async {
-                x.cross_entropy(&Tensor::from_slice(&[0u32, 1], &[2])?).await
+                cross_entropy(&x, &Tensor::from_slice(&[0u32, 1], &[2])?, -1, Reduction::Mean).await
             })
             .await
             .is_err()

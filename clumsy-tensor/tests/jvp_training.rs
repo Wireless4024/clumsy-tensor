@@ -9,6 +9,10 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::operation::normalization::{
     layer_norm,
     rms_norm,
@@ -50,12 +54,12 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         let dw = w.ones_like().await?;
         let db = b.ones_like().await?;
         for (name, y) in [
-            ("softmax", x.softmax_last_dim().await?),
+            ("softmax", x.softmax(-1).await?),
             ("layer_norm", layer_norm(&x, &w, &b, 0.25).await?),
             ("rms_norm", rms_norm(&x, &w, 0.25).await?),
             ("dropout", replay.apply(&x).await?),
-            ("class_loss", x.cross_entropy_last_dim(&labels).await?),
-            ("mean_loss", x.cross_entropy(&labels).await?),
+            ("class_loss", cross_entropy(&x, &labels, -1, Reduction::None).await?),
+            ("mean_loss", cross_entropy(&x, &labels, -1, Reduction::Mean).await?),
         ] {
             for graph in [false, true] {
                 let result = if graph {
@@ -70,7 +74,10 @@ async fn admission(device: &Device, dtypes: &[DType]) -> Result<()> {
         }
         for (name, y) in [
             ("dropout_adjoint", replay.apply(&x).await?),
-            ("class_loss_adjoint", x.cross_entropy_last_dim(&labels).await?),
+            (
+                "class_loss_adjoint",
+                cross_entropy(&x, &labels, -1, Reduction::None).await?,
+            ),
         ] {
             let seed = y.ones_like().await?.with_grad()?;
             let ds = seed.ones_like().await?;
@@ -284,7 +291,7 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
         let rng = Rng::new(0);
         let (y, replay) = rng.dropout(&layer_norm(&x, &w, &b, 1.).await?, 0.5).await?;
         close(&replay_reference(dtype, replay, &[1.; 3]), &[0., 2., 2.], 0.);
-        let mut current = y.cross_entropy(&label).await?;
+        let mut current = cross_entropy(&y, &label, -1, Reduction::Mean).await?;
         for expected in [10. / 3., 56. / 9., -700. / 27., -5600. / 27.] {
             current = jvp_graph(&[&current], &[&x], &[&v], REJECT).await?.remove(0);
             close(&values(&current).await?, &[expected], tol(dtype) * 6.);
@@ -305,11 +312,13 @@ async fn composition(device: &Device, dtypes: &[DType]) -> Result<()> {
         let labels = Tensor::from_slice_on(&[1u32, 2], &[2], device).await?;
         let replay = DropoutReplay::new(73, 1, 6, 0.3)?;
         let model = async |x: &Tensor, w: &Tensor, b: &Tensor| {
-            replay
-                .apply(&layer_norm(x, w, b, 0.25).await?)
-                .await?
-                .cross_entropy(&labels)
-                .await
+            cross_entropy(
+                &replay.apply(&layer_norm(x, w, b, 0.25).await?).await?,
+                &labels,
+                -1,
+                Reduction::Mean,
+            )
+            .await
         };
         let loss = model(&x, &w, &b).await?;
         let inputs = [&x, &w, &b];
@@ -362,7 +371,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             let v = x.ones_like().await?;
             let z = w.ones_like().await?;
             for y in [
-                x.softmax_last_dim().await?,
+                x.softmax(-1).await?,
                 layer_norm(&x, &w, &b, 0.25).await?,
                 rms_norm(&x, &w, 0.25).await?,
                 DropoutReplay::new(73, 0, 0, 0.3)?.apply(&x).await?,
@@ -371,8 +380,14 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             }
             if shape[0] == 0 {
                 let label = Tensor::from_slice_on(&[] as &[u32], &[0], device).await?;
-                modes(&x.cross_entropy_last_dim(&label).await?, &[&x], &[&v], &[]).await?;
-                let loss = x.cross_entropy(&label).await?;
+                modes(
+                    &cross_entropy(&x, &label, -1, Reduction::None).await?,
+                    &[&x],
+                    &[&v],
+                    &[],
+                )
+                .await?;
+                let loss = cross_entropy(&x, &label, -1, Reduction::Mean).await?;
                 for value in [
                     jvp(&[&loss], &[&x], &[&v], REJECT).await?.remove(0),
                     jvp_graph(&[&loss], &[&x], &[&v], REJECT).await?.remove(0),
@@ -392,9 +407,11 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
                     jvp(&[y], &[&x], &[&v], REJECT).await
                 }
             };
-            classes(&run(&x.softmax_last_dim().await?).await?.remove(0), &[-0., -0.]).await?;
+            classes(&run(&x.softmax(-1).await?).await?.remove(0), &[-0., -0.]).await?;
             classes(
-                &run(&x.cross_entropy_last_dim(&labels).await?).await?.remove(0),
+                &run(&cross_entropy(&x, &labels, -1, Reduction::None).await?)
+                    .await?
+                    .remove(0),
                 &[0., 0.],
             )
             .await?;
@@ -415,7 +432,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
         let x = make(dtype, &[0.; 3], &[3], device).await?.with_grad()?;
         let v = make(dtype, &[1., -2., 1.], &[3], device).await?;
         let mut label = TensorMut::from_slice_on(&[1u32], &[], device).await?;
-        let y = x.cross_entropy(&label).await?;
+        let y = cross_entropy(&x, &label, -1, Reduction::Mean).await?;
         let seed = y.ones_like().await?.with_grad()?;
         let k = vjp_graph(&[(&y, &seed)], &[&x], REJECT).await?.remove(0);
         for graph in [false, true] {
@@ -457,7 +474,7 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
             .with_grad_dtype(if dtype == DType::F32 { DType::F64 } else { DType::F32 });
         if matches!(device, Device::Cpu) {
             let wrong = wrong?;
-            let error = jvp_graph(&[&x.softmax_last_dim().await?], &[&x], &[&wrong], REJECT)
+            let error = jvp_graph(&[&x.softmax(-1).await?], &[&x], &[&wrong], REJECT)
                 .await
                 .unwrap_err();
             assert!(format!("{error:#}").contains("matching primal and cotangent dtypes"));
@@ -522,7 +539,7 @@ async fn cpu_wide_softmax_derivatives() -> Result<()> {
             let x = make(dtype, &data, &shape, device).await?.with_grad()?;
             let g = strided(dtype, &incoming, &shape, device).await?;
             let v = strided(dtype, &direction, &shape, device).await?;
-            let y = x.softmax_last_dim().await?;
+            let y = x.softmax(-1).await?;
             let mut reverse = Vec::new();
             let mut forward = Vec::new();
             for ((row, g), v) in data.chunks(cols).zip(incoming.chunks(cols)).zip(direction.chunks(cols)) {
@@ -566,23 +583,21 @@ async fn softmax_loss(device: &Device, dtypes: &[DType]) -> Result<()> {
             soft.extend(p.iter().zip(d).map(|(p, d)| p * (d - mean)));
             loss.push(mean - d[target]);
         }
-        modes(&x.softmax_last_dim().await?, &[&x], &[&v], &soft).await?;
+        modes(&x.softmax(-1).await?, &[&x], &[&v], &soft).await?;
         let labels = [
             Tensor::from_slice_on(&[1u8, 2], &[2], device).await?,
             Tensor::from_slice_on(&[1u16, 2], &[2], device).await?,
             Tensor::from_slice_on(&[1u32, 2], &[2], device).await?,
             Tensor::from_slice_on(&[1i64, 2], &[2], device).await?,
         ];
+        let total = loss.iter().sum::<f64>();
         for label in &labels {
-            let y = x.cross_entropy_last_dim(label).await?;
+            let y = cross_entropy(&x, label, -1, Reduction::None).await?;
             let tangent = modes(&y, &[&x], &[&v], &loss).await?;
-            modes(
-                &x.cross_entropy(label).await?,
-                &[&x],
-                &[&v],
-                &[loss.iter().sum::<f64>() / 2.],
-            )
-            .await?;
+            for (reduction, expected) in [(Reduction::Mean, total / 2.), (Reduction::Sum, total)] {
+                let reduced = cross_entropy(&x, label, -1, reduction).await?;
+                modes(&reduced, &[&x], &[&v], &[expected]).await?;
+            }
             let g = make(dtype, &[0.5, -1.25], &[2], device).await?;
             let reverse = vjp(&[(&y, &g)], &[&x], REJECT).await?.remove(0);
             close(
@@ -600,10 +615,13 @@ async fn softmax_loss(device: &Device, dtypes: &[DType]) -> Result<()> {
         let shifted = async |sign: f64| -> Result<Vec<f64>> {
             let data: Vec<_> = data.iter().zip(direction).map(|(x, v)| x + sign * step * v).collect();
             values(
-                &make(dtype, &data, &[2, 3], device)
-                    .await?
-                    .cross_entropy_last_dim(&labels[2])
-                    .await?,
+                &cross_entropy(
+                    &make(dtype, &data, &[2, 3], device).await?,
+                    &labels[2],
+                    -1,
+                    Reduction::None,
+                )
+                .await?,
             )
             .await
         };
@@ -621,8 +639,8 @@ async fn softmax_loss(device: &Device, dtypes: &[DType]) -> Result<()> {
         let x = make(dtype, &[0.; 3], &[3], device).await?.with_grad()?;
         let v = make(dtype, &[1., -2., 1.], &[3], device).await?;
         let label = Tensor::from_slice_on(&[1u32], &[], device).await?;
-        let mut soft = x.softmax_last_dim().await?;
-        let mut loss = x.cross_entropy(&label).await?;
+        let mut soft = x.softmax(-1).await?;
+        let mut loss = cross_entropy(&x, &label, -1, Reduction::Mean).await?;
         for expected in [
             [1. / 3., -2. / 3., 1. / 3.],
             [-1. / 3., 2. / 3., -1. / 3.],
@@ -647,7 +665,7 @@ async fn private_loss(device: &Device, dtypes: &[DType]) -> Result<()> {
         let x = make(dtype, &[0.; 3], &[3], device).await?.with_grad()?;
         let v = make(dtype, &[1., -2., 1.], &[3], device).await?.with_grad()?;
         let label = Tensor::from_slice_on(&[1u32], &[], device).await?;
-        let y = x.cross_entropy(&label).await?;
+        let y = cross_entropy(&x, &label, -1, Reduction::Mean).await?;
         let seed = make(dtype, &[2.], &[], device).await?.with_grad()?;
         let ds = make(dtype, &[3.], &[], device).await?.with_grad()?;
         let k = vjp_graph(&[(&y, &seed)], &[&x], REJECT).await?.remove(0);

@@ -27,8 +27,12 @@ use clumsy_kernels::reduce::{
 };
 
 impl Tensor {
-    /// Inclusive F32 sums along `dim`, preserving axis order. The result may be
-    /// strided for a non-last axis. Uses `cumsum_last_dim`'s kernel and AD policy.
+    /// Inclusive F32 sums along `dim`, preserving axis order. The result is
+    /// contiguous for the last axis and may be strided for a non-last axis.
+    /// CPU/CUDA/HIP share Sklansky scans and Fast's single-row register scan.
+    /// Wide Fast rows use two ordered passes over bounded device-sized partitions.
+    /// Floating-point rounding follows the selected partition. Strided inputs are packed;
+    /// first-order F32 cotangents use an inclusive sum in the reverse direction.
     pub async fn cumsum(&self, dim: impl crate::Dim) -> Result<Self> {
         let dim = dim.to_index(self.layout(), "cumsum")?;
         let attempt = async {
@@ -38,14 +42,6 @@ impl Tensor {
         }
         .await;
         crate::execution::or_last_resort(self, attempt, [self], async |[input]| Box::pin(input.cumsum(dim)).await).await
-    }
-    /// Inclusive F32 sums along the last axis, returning fresh contiguous storage.
-    /// CPU/CUDA/HIP share Sklansky scans and Fast's single-row register scan.
-    /// Wide Fast rows use two ordered passes over bounded device-sized partitions.
-    /// Floating-point rounding follows the selected partition. Strided inputs are packed;
-    /// first-order F32 cotangents use an inclusive sum in the reverse direction.
-    pub async fn cumsum_last_dim(&self) -> Result<Self> {
-        self.cumsum(crate::D::Minus1).await
     }
 }
 struct Cumsum;
@@ -59,11 +55,11 @@ impl TensorOperation<1, 1> for Cumsum {
     fn resolve(&self, [input]: &[ValueSpec; 1], [gradient]: &[Option<GradientSpec>; 1]) -> Result<[OutputSpec; 1]> {
         anyhow::ensure!(
             input.dtype == DType::F32 && input.layout.rank() > 0,
-            "cumsum_last_dim requires ranked F32 input"
+            "cumsum requires ranked F32 input"
         );
         anyhow::ensure!(
             gradient.as_ref().is_none_or(|g| g.dtype() == DType::F32),
-            "cumsum_last_dim requires F32 cotangents"
+            "cumsum requires F32 cotangents"
         );
         let dims = input.layout.dims().collect::<Vec<_>>();
         Ok([OutputSpec {
@@ -166,7 +162,7 @@ impl Vjp<1, 1> for Cumsum {
             let value = grad
                 .index_select(&reverse, crate::D::Minus1)
                 .await?
-                .cumsum_last_dim()
+                .cumsum(-1)
                 .await?
                 .index_select(&reverse, crate::D::Minus1)
                 .await?;

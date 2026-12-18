@@ -196,7 +196,7 @@ async fn chunk(
     let k_beta = key.mul(&beta).await?.reshape(&[1, h, chunks, tile, k])?;
     let query = query.reshape(&[1, h, chunks, tile, k])?;
     let key = key.reshape(&[1, h, chunks, tile, k])?;
-    let cumulative = decay.cumsum_last_dim().await?;
+    let cumulative = decay.cumsum(-1).await?;
     let pairwise = cumulative
         .reshape(&[1, h, chunks, tile, 1])?
         .sub(&cumulative.reshape(&[1, h, chunks, 1, tile])?)

@@ -10,6 +10,10 @@ use clumsy_tensor::autograd::{
     vjp,
 };
 use clumsy_tensor::operation::checkpoint::region;
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::{
     DType,
     Device,
@@ -194,8 +198,8 @@ async fn classifier(inputs: &[Tensor; 3], layer: bool, nested: bool, calls: Rc<C
     };
     // Class-index loss consumes logits, not the separately returned probabilities.
     let labels = Tensor::from_slice_on(&[0u32], &[], &device).await?;
-    let probability = normalized.softmax_last_dim().await?;
-    let loss = normalized.cross_entropy_last_dim(&labels).await?;
+    let probability = normalized.softmax(-1).await?;
+    let loss = cross_entropy(&normalized, &labels, -1, Reduction::None).await?;
     Ok([normalized, probability, loss])
 }
 async fn model(dtype: DType, device: &Device, graph: bool, layer: bool, nested: bool) -> Result<()> {

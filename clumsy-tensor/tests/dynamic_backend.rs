@@ -14,12 +14,18 @@ use clumsy_compute::{
     },
 };
 use clumsy_kernels::backend::UnsupportedOperation;
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
+use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     DType,
     Device,
     DynLayout,
     Module,
     Result,
+    Sort,
     StorageFormat,
     Tensor,
     TensorError,
@@ -725,7 +731,7 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
     falls_back!("sum", |x, _rows, _weight| x.sum(1));
     falls_back!("max", |x, _rows, _weight| x.max(1));
     falls_back!("argmax", |x, _rows, _weight| x.argmax(1));
-    falls_back!("softmax", |x, _rows, _weight| x.softmax_last_dim());
+    falls_back!("softmax", |x, _rows, _weight| x.softmax(-1));
     falls_back!("index_select", |x, rows, _weight| x.index_select(rows, 0));
     falls_back!("rms_norm", |x, _rows, weight| rms_norm(x, weight, 1e-5));
     falls_back!("cumsum", |x, _rows, _weight| x.cumsum(1));
@@ -742,8 +748,18 @@ async fn declined_operations_are_computed_by_the_cpu_when_transfers_are_permitte
         "refused LayerNorm must not allocate output or statistics"
     );
     falls_back!("layer_norm", |x, _rows, weight| layer_norm(x, weight, weight, 1e-5));
-    falls_back!("arg_sort", |x, _rows, _weight| x
-        .arg_sort_last_dim(clumsy_tensor::Sort::default()));
+    falls_back!("argsort", |x, _rows, _weight| sorting::argsort(x, -1, Sort::default()));
+    falls_back!("sort_values", |x, _rows, _weight| sorting::sort_values(
+        x,
+        -1,
+        Sort::default()
+    ));
+    falls_back!("cross_entropy", |x, rows, _weight| cross_entropy(
+        x,
+        rows,
+        -1,
+        Reduction::Sum
+    ));
     // These BF16 rows are wide enough for the reduce family's workgroup
     // entry. This provider declines it, so permitted transfers fall back
     // to the CPU. A tracked input keeps its refusal.

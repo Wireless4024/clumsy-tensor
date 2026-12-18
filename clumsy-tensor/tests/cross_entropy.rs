@@ -6,6 +6,10 @@ use clumsy_kernels::reduce::cross_entropy::{
     CrossEntropyArgs,
     CrossEntropyKernel,
 };
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::{
     Device,
     DynLayout,
@@ -60,15 +64,18 @@ async fn check(device: Device) -> Result<()> {
                         .await?
                         .view(DynLayout::contiguous(&[rows, cols])?, origin)?;
                     let labels = Tensor::from_slice_on(&vec![target as i64; rows], &[rows], &device).await?;
-                    let actual = input
-                        .cross_entropy_last_dim(&labels)
+                    let actual = cross_entropy(&input, &labels, -1, Reduction::None)
                         .await?
                         .to_device(&Device::Cpu)
                         .await?;
                     let cpu = Tensor::from_slice(&data, &[rows, cols])?;
-                    let expected = cpu
-                        .cross_entropy_last_dim(&Tensor::from_slice(&vec![target as i64; rows], &[rows])?)
-                        .await?;
+                    let expected = cross_entropy(
+                        &cpu,
+                        &Tensor::from_slice(&vec![target as i64; rows], &[rows])?,
+                        -1,
+                        Reduction::None,
+                    )
+                    .await?;
                     let expected = expected.as_slice::<$ty>()?;
                     let close = |a: $ty, b: $ty| {
                         if b.is_nan() {
@@ -91,8 +98,7 @@ async fn check(device: Device) -> Result<()> {
                     targets[9] = cols as i64;
                     let bad = Tensor::from_slice_on(&targets, &[rows], &device).await?;
                     assert!(
-                        input
-                            .cross_entropy_last_dim(&bad)
+                        cross_entropy(&input, &bad, -1, Reduction::None)
                             .await
                             .unwrap_err()
                             .to_string()
@@ -141,7 +147,7 @@ async fn check(device: Device) -> Result<()> {
             }
             let input = Tensor::from_slice_on::<$ty>(&[], &[0, 4096], &device).await?;
             let labels = Tensor::from_slice_on::<i64>(&[], &[0], &device).await?;
-            assert_eq!(input.cross_entropy_last_dim(&labels).await?.numel(), 0);
+            assert_eq!(cross_entropy(&input, &labels, -1, Reduction::None).await?.numel(), 0);
         }};
     }
     dtype!(f32, 1e-6, 1e-5);
@@ -153,12 +159,12 @@ async fn check(device: Device) -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires current CUDA cross-entropy artifacts"]
 async fn cuda_cross_entropy_edges_and_replay() -> Result<()> {
-    check(Device::cuda(0)?).await
+    check(clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?).await
 }
 
 #[cfg(feature = "hip")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires current HIP cross-entropy artifacts"]
 async fn hip_cross_entropy_edges_and_replay() -> Result<()> {
-    check(Device::hip(0)?).await
+    check(clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?).await
 }

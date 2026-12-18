@@ -655,8 +655,14 @@ impl Tensor {
         let sum = self.sum_to_shape(dims).await?;
         divide_mean(sum, count).await
     }
-    /// Softmax along `dim`, preserving the shape. Non-last axes use a packed row
+    /// Softmax along `dim`, preserving the shape and dtype. Each row subtracts
+    /// its maximum, exponentiates and normalizes. Non-last axes use a packed row
     /// kernel followed by a view restoring axis order; the result may be strided.
+    /// F32/F64 and registered decimals support graph derivatives and automatic
+    /// Taylor propagation. Decimals use finite arithmetic and widened sums.
+    /// BF16 uses F32 forward arithmetic and a first-order VJP using the stored
+    /// BF16 probabilities, with products rounded to the cotangent dtype before summation.
+    ///
     /// Shader execution supports F32 inputs whose rows can be packed on the
     /// device and whose selected workgroup fits the adapter. Backward uses
     /// the stored probabilities and device reductions.
@@ -667,15 +673,6 @@ impl Tensor {
             .await?
             .movedim(crate::D::Minus1, dim)
     }
-    /// Softmax over the last dimension of a dense copy, in the input dtype: each
-    /// row subtracts its maximum, exponentiates and normalises. F32/F64 use the
-    /// optimized row kernels; registered decimals use their finite arithmetic and
-    /// widened sum. Both support graph derivatives and automatic Taylor propagation.
-    /// BF16 uses F32 forward arithmetic and a first-order VJP using the stored
-    /// BF16 probabilities, with products rounded to the cotangent dtype before summation.
-    pub async fn softmax_last_dim(&self) -> Result<Self> {
-        self.softmax(crate::D::Minus1).await
-    }
     async fn softmax_rows(&self) -> Result<Self> {
         let attempt = self.softmax_rows_on_owner().await;
         crate::execution::or_last_resort(self, attempt, [self], async |[input]| {
@@ -685,7 +682,7 @@ impl Tensor {
     }
     async fn softmax_rows_on_owner(&self) -> Result<Self> {
         if !matches!(self.dtype(), DType::BF16 | DType::DECIMAL128 | DType::DECIMAL512) {
-            require_float(self, "softmax_last_dim")?;
+            require_float(self, "softmax")?;
         }
         if self.layout().rank() == 0 {
             return Err(TensorError::Layout(LayoutError::RankMismatch).into());
@@ -718,7 +715,7 @@ impl Tensor {
             )
             .await;
         }
-        family::track_values(&[self], "softmax_last_dim")?;
+        family::track_values(&[self], "softmax")?;
         let source = self.contiguous().await?;
         let (rows, cols) = rows_and_cols(&source);
         let result = if matches!(self.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
@@ -1051,7 +1048,7 @@ async fn real_softmax<T: TensorElement + RowKernel>(source: &Tensor, rows: usize
             source.layout(),
             &[],
             T::softmax(cols),
-            "softmax_last_dim",
+            "softmax",
             |input, output, _| RowArgs {
                 source: Global::new(input),
                 output: Global::new_mut(output),

@@ -30,7 +30,7 @@ async fn check_wide_scan(device: Device) -> Result<()> {
             .collect::<Vec<_>>();
         let expected = exact_prefix(&values);
         let input = Tensor::from_slice_on(&values, &[1, cols], &device).await?;
-        check_values(input.cumsum_last_dim().await?, &[1, cols], &expected).await?;
+        check_values(input.cumsum(-1).await?, &[1, cols], &expected).await?;
     }
 
     let cols = 16385usize;
@@ -48,7 +48,7 @@ async fn check_wide_scan(device: Device) -> Result<()> {
         .narrow(1, 0, 1)?
         .permute(&[1, 0])?;
     assert!(!strided.layout().is_contiguous());
-    check_values(strided.cumsum_last_dim().await?, &[1, cols], &expected).await?;
+    check_values(strided.cumsum(-1).await?, &[1, cols], &expected).await?;
     // Move a genuinely strided non-last axis into the same wide-row caller.
     let column = strided.permute(&[1, 0])?;
     check_values(column.cumsum(0).await?, &[cols, 1], &expected).await?;
@@ -58,7 +58,7 @@ async fn check_wide_scan(device: Device) -> Result<()> {
         .map(|i| ((i * 7 + 5) % 19) as f32 / 16. - 9. / 16.)
         .collect::<Vec<_>>();
     let seed = Tensor::from_slice_on(&seed_values, &[1, cols], &device).await?;
-    let gradients = tracked.cumsum_last_dim().await?.backward_with(&seed).await?;
+    let gradients = tracked.cumsum(-1).await?.backward_with(&seed).await?;
     let actual = gradients.get(&tracked)?.unwrap();
     let mut expected = vec![0.; cols];
     let mut suffix = 0f64;
@@ -165,7 +165,7 @@ async fn check_reverse_backward(device: Device) -> Result<()> {
     let input = Tensor::from_slice_on(&vec![0.25f32; cols], &[1, cols], &device)
         .await?
         .with_grad()?;
-    let output = input.cumsum_last_dim().await?;
+    let output = input.cumsum(-1).await?;
     // Ordinary backward uses a one-scalar broadcast seed. It must be packed
     // before a dense reverse scan, including Fast's first partitioned width.
     let gradients = output.backward().await?;
@@ -209,7 +209,7 @@ async fn check_reverse_backward(device: Device) -> Result<()> {
     assert!(
         Tensor::from_slice_on(&[1f64, 2.], &[2], &device)
             .await?
-            .cumsum_last_dim()
+            .cumsum(-1)
             .await
             .is_err()
     );

@@ -1,7 +1,8 @@
-//! Typed operation authoring over the ordinary Tensor graph. This boundary is
-//! opaque: forward runs once without an inner tape; one shared producer owns its
-//! output slots. Numerical kernels, transfers and capture descriptions are not
-//! inferred from a callback. Capture uses the same invocation and OperationConfig.
+//! Standalone operations and typed operation authoring over the Tensor graph.
+//! The [`invoke`] boundary is opaque: forward runs once without an inner tape;
+//! one shared producer owns its output slots. Numerical kernels, transfers and
+//! capture descriptions are not inferred from a callback. Capture uses the same
+//! invocation and OperationConfig.
 use crate::{
     GradientSpec,
     OutputSpec,
@@ -32,7 +33,9 @@ pub use sink::{
 pub mod checkpoint;
 pub mod fma;
 pub mod kernel;
+pub mod loss;
 pub mod pointwise;
+pub mod sorting;
 pub use crate::nn::{
     Projection,
     rotary_split_half,

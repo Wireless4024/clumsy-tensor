@@ -249,7 +249,7 @@ async fn softmax_retains_contiguous_singleton_strides_and_resets_offset() -> Res
     let input = backing.view(clumsy_tensor::DynLayout::contiguous(&[1, 3, 4])?, 5)?;
     let captured = capture::with_capture(async {
         capture::input("activation", &input)?;
-        input.permute([1, 0, 2])?.softmax_last_dim().await
+        input.permute([1, 0, 2])?.softmax(-1).await
     })
     .await?;
     let analysis = captured.trace.infer_shapes(&[InputAxis {
@@ -262,7 +262,7 @@ async fn softmax_retains_contiguous_singleton_strides_and_resets_offset() -> Res
     let actual = backing
         .view(clumsy_tensor::DynLayout::contiguous(&[1, 3, 7])?, 5)?
         .permute([1, 0, 2])?
-        .softmax_last_dim()
+        .softmax(-1)
         .await?;
     assert_eq!(derived.shape, actual.shape());
     assert_eq!(derived.strides, actual.layout().strides().collect::<Vec<_>>());

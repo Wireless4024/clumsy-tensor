@@ -426,7 +426,7 @@ impl Attention {
         for start in (0..tokens).step_by(rows) {
             let query = query.narrow(0, start, rows.min(tokens - start))?;
             let scores = query.matmul(&key).await?;
-            let probabilities = scores.softmax_last_dim().await?;
+            let probabilities = scores.softmax(-1).await?;
             let output = probabilities.matmul(&value).await?.to_dtype(DType::BF16).await?;
             // Complete this chunk before submitting another so pending native
             // work cannot retain an unbounded queue of score allocations.

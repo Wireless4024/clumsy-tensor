@@ -6,6 +6,7 @@ use clumsy_tensor::autograd::{
     vjp,
     vjp_graph,
 };
+use clumsy_tensor::operation::sorting;
 use clumsy_tensor::{
     BF16,
     DType,
@@ -48,9 +49,9 @@ fn options() -> [Sort; 4] {
 }
 async fn sorted(x: &Tensor, sort: Sort, keys: bool) -> Result<Tensor> {
     if keys {
-        x.sort_keys_last_dim(sort).await
+        sorting::sort_values(x, -1, sort).await
     } else {
-        let (y, ids) = x.sort_last_dim(sort).await?;
+        let (y, ids) = sorting::sort(x, -1, sort).await?;
         assert_eq!(ids.dtype(), DType::U32);
         assert!(!ids.requires_grad());
         Ok(y)
@@ -139,7 +140,7 @@ async fn family_graph_admission() -> Result<()> {
         for sort in options() {
             for keys in [false, true] {
                 let x = make(dtype, &[3., 1., 2., -1., -3., -2.], &[2, 3]).await?.with_grad()?;
-                assert!(!x.arg_sort_last_dim(sort).await?.requires_grad());
+                assert!(!sorting::argsort(&x, -1, sort).await?.requires_grad());
                 let y = sorted(&x, sort, keys).await?;
                 assert!(y.requires_grad());
                 assert!(!y.shares_storage(&x));
@@ -504,7 +505,7 @@ async fn cpu_ties_and_exceptional_bits() -> Result<()> {
             .with_grad()?;
             let original = x.to_le_bytes().await?;
             let width = original.len() / 12;
-            let (y, ids) = x.sort_last_dim(sort).await?;
+            let (y, ids) = sorting::sort(&x, -1, sort).await?;
             assert!(!ids.requires_grad());
             let map = ids.as_slice::<u32>()?.iter().map(|&i| i as usize).collect::<Vec<_>>();
             let mut all = map.clone();
@@ -515,7 +516,7 @@ async fn cpu_ties_and_exceptional_bits() -> Result<()> {
                 .flat_map(|&i| original[i * width..(i + 1) * width].iter().copied())
                 .collect::<Vec<_>>();
             assert_eq!(y.to_le_bytes().await?, expected);
-            assert_eq!(x.sort_keys_last_dim(sort).await?.to_le_bytes().await?, expected);
+            assert_eq!(sorting::sort_values(&x, -1, sort).await?.to_le_bytes().await?, expected);
             let mut ordered = (0..12).collect::<Vec<_>>();
             ordered.sort_by(|&a, &b| {
                 let order = if dtype == DType::F32 {
@@ -548,7 +549,7 @@ async fn cpu_ties_and_exceptional_bits() -> Result<()> {
             close(&values(&reverse[1]).await?, &[0.; 12], 0.);
             // Keys-only unstable ties have no observable index order: compare terminal parity,
             // not a second argsort's incidental tie permutation.
-            let keys = x.sort_keys_last_dim(sort).await?;
+            let keys = sorting::sort_values(&x, -1, sort).await?;
             parity(
                 keys.backward_graph_with(&seed).await?.get(&x)?.unwrap(),
                 keys.backward_with(&seed).await?.get(&x)?.unwrap(),
@@ -568,8 +569,12 @@ async fn cpu_saved_permutation() -> Result<()> {
         for sort in options() {
             for keys in [false, true] {
                 let mut x = TensorMut::copy(&make(dtype, &data, &[3]).await?).await?.with_grad()?;
-                let (pair, ids) = x.sort_last_dim(sort).await?;
-                let y = if keys { x.sort_keys_last_dim(sort).await? } else { pair };
+                let (pair, ids) = sorting::sort(&x, -1, sort).await?;
+                let y = if keys {
+                    sorting::sort_values(&x, -1, sort).await?
+                } else {
+                    pair
+                };
                 let map = permutation(&data, 3, sort);
                 let before = y.to_le_bytes().await?;
                 let mut copy = TensorMut::copy(&ids).await?;
@@ -623,13 +628,13 @@ async fn bf16_sorted_values_first_order() -> Result<()> {
                 inverse.map(|i| f64::from(seeds[i])),
             )
         };
-        let (sorted, indices) = x.sort(sort, 0).await?;
+        let (sorted, indices) = sorting::sort(&x, 0, sort).await?;
         assert_eq!(indices.dtype(), DType::U32);
         assert!(!indices.requires_grad());
         let indices = indices.to_device(&Device::Cpu).await?.contiguous().await?;
         assert_eq!(indices.as_slice::<u32>()?, [1, 2, 0, 0, 2, 1]);
 
-        for y in [sorted, x.sort_keys(sort, 0).await?] {
+        for y in [sorted, sorting::sort_values(&x, 0, sort).await?] {
             metadata(&y, &x);
             assert_eq!(y.gradient_spec().unwrap().dtype(), dtype);
             assert_eq!(values(&y).await?, [1., 1., 3., 2., 3., 2.]);
@@ -688,7 +693,7 @@ async fn cpu_empty_and_admission_boundaries() -> Result<()> {
                 let other = if dtype == DType::F32 { DType::F64 } else { DType::F32 };
                 let mixed = x.detach().with_grad_dtype(other)?;
                 assert!(sorted(&mixed, sort, keys).await.is_err());
-                assert!(!mixed.arg_sort_last_dim(sort).await?.requires_grad());
+                assert!(!sorting::argsort(&mixed, -1, sort).await?.requires_grad());
                 let bad = seed.detach().with_grad_dtype(other)?;
                 y.backward_with(&bad).await?;
                 assert!(
@@ -703,7 +708,7 @@ async fn cpu_empty_and_admission_boundaries() -> Result<()> {
                             .is_err()
                     );
                     assert!(
-                        clumsy_tensor::capture::with_capture(async { x.arg_sort_last_dim(sort).await })
+                        clumsy_tensor::capture::with_capture(async { sorting::argsort(&x, -1, sort).await })
                             .await
                             .is_err()
                     );
@@ -716,9 +721,9 @@ async fn cpu_empty_and_admission_boundaries() -> Result<()> {
         .to_dtype(DType::F16)
         .await?
         .with_grad()?;
-    assert!(!x.arg_sort_last_dim(Sort::default()).await?.requires_grad());
-    assert!(x.sort_keys_last_dim(Sort::default()).await.is_err());
-    assert!(x.sort_last_dim(Sort::default()).await.is_err());
+    assert!(!sorting::argsort(&x, -1, Sort::default()).await?.requires_grad());
+    assert!(sorting::sort_values(&x, -1, Sort::default()).await.is_err());
+    assert!(sorting::sort(&x, -1, Sort::default()).await.is_err());
     Ok(())
 }
 

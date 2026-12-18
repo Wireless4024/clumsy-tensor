@@ -352,7 +352,7 @@ impl Attention {
             .add(mask)
             .await?;
         let output = scores
-            .softmax_last_dim()
+            .softmax(-1)
             .await?
             .matmul(&v)
             .await?

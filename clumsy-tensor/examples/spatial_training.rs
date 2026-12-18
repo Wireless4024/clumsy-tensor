@@ -1,6 +1,10 @@
 //! Train convolution weights through ELU, bilinear resizing, overlap folding,
 //! pooling and class loss. Select CPU/CUDA/HIP with CLUMSY_DEVICE.
 use clumsy_compute::ops::UMul;
+use clumsy_tensor::operation::loss::{
+    Reduction,
+    cross_entropy,
+};
 use clumsy_tensor::{
     Conv2dConfig,
     Device,
@@ -31,7 +35,7 @@ async fn main() -> Result<()> {
         padding: [[0, 0], [0, 0]],
     };
     let loss = async |weight: &Tensor| -> Result<Tensor> {
-        input
+        let logits = input
             .conv2d(weight, Conv2dConfig::default())
             .await?
             .elu(1f32)
@@ -47,9 +51,8 @@ async fn main() -> Result<()> {
                 stride: [1, 1],
             })
             .await?
-            .reshape(&[4, 2])?
-            .cross_entropy(&labels)
-            .await
+            .reshape(&[4, 2])?;
+        cross_entropy(&logits, &labels, -1, Reduction::Mean).await
     };
     let number =
         async |t: &Tensor| -> Result<f32> { Ok(t.detach().to_device(&Device::Cpu).await?.as_slice::<f32>()?[0]) };

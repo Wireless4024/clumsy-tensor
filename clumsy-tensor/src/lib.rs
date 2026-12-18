@@ -62,7 +62,6 @@ mod cast;
 mod columns;
 mod conv;
 mod indexing;
-mod loss;
 mod pooling;
 mod reduce;
 mod resize;
@@ -72,9 +71,8 @@ pub use clumsy_kernels::conv::{
     Patch1dConfig,
     Patch2dConfig,
 };
-mod sort;
 pub mod spectral;
-pub use sort::{
+pub use clumsy_kernels::data::row_sort::{
     Sort,
     SortOrder,
     SortStability,
