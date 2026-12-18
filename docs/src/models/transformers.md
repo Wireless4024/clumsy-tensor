@@ -816,9 +816,12 @@ See [server file preparation](../inference/serving.md#split-gguf-files) for an e
 For sharded HF safetensors, pass
 the model directory or Hub ID: the loader resolves all files referenced by
 `model.safetensors.index.json` at the same revision.
-Repository IDs require optional `hf-hub`. The default `HubRuntime::Owned` creates
-a download thread that owns its Tokio runtime, client and repository. The
-application can keep using Clumsy's owned local runtime:
+Repository IDs require the optional `hf-hub` feature, not a workspace patch.
+For ordinary HTTP downloads with Hub metadata, Clumsy requests the resolved
+commit and checks the advertised nonzero size before sharing new cache entries.
+The Hub client handles Xet transfers and offline lookups. The default
+`HubRuntime::Owned` creates a download thread that owns its Tokio runtime,
+client and repository. The application can keep using Clumsy's owned local runtime:
 
 ```rust,ignore
 let model = AutoTransformerModel::from_pretrained(

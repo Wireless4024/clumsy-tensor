@@ -86,8 +86,9 @@ pub(crate) fn read_bounded_json(path: &Path, max_bytes: u64) -> Result<serde_jso
 }
 
 /// Named assets from one immutable Hub revision, independent of model architecture.
-/// Files stay in hf-hub's shared cache. Dropping an acquisition cancels its transfer;
-/// cached blobs are retained for a later attempt. Composite recipes can share one
+/// Files stay in hf-hub's shared cache. Dropping an acquisition discards staged
+/// HTTP files but retains cached blobs. See [`HubRuntime::CurrentTokio`] for
+/// Xet cancellation limits. Composite recipes can share one
 /// progress observer because asset names include repository and commit identity.
 #[cfg(feature = "hf-hub")]
 pub struct HubFiles {
@@ -184,7 +185,7 @@ impl HubFiles {
 
     pub async fn new(repository: &str, options: PretrainedOptions) -> Result<Self> {
         ensure!(
-            options.revision.len() == 40 && options.revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            hub::is_commit(&options.revision),
             "asset recipes require an immutable 40-digit Hub commit"
         );
         ensure!(
@@ -1086,10 +1087,7 @@ fn snapshot_revision(path: &Path, filename: &str) -> Result<String> {
         .file_name()
         .and_then(|name| name.to_str())
         .context("invalid Hub revision")?;
-    ensure!(
-        revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "invalid resolved Hub commit"
-    );
+    ensure!(hub::is_commit(revision), "invalid resolved Hub commit");
     Ok(revision.to_owned())
 }
 

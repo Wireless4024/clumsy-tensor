@@ -401,6 +401,34 @@ async fn unknown_or_redirect_body_size_does_not_reject_a_complete_asset() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn failed_hub_get_is_not_cached_even_when_the_size_matches() -> Result<()> {
+    use clumsy_transformer::pretrained::HubFiles;
+    let hub = MockHub::with_files(BTreeMap::from([("asset.bin".to_owned(), b"denied".to_vec())]))?;
+    let dir = Directory::new()?;
+    let mut options = hub.options(&dir.0);
+    options.subfolder.clear();
+    options.hub_runtime = HubRuntime::CurrentTokio;
+    hub.mode.store(8, Ordering::SeqCst);
+    current_tokio(async {
+        let result = HubFiles::resolve("clumsy-test/auth", options.clone(), "asset.bin").await;
+        let error = result.err().expect("a successful HEAD does not authorize the GET");
+        assert!(matches!(
+            error.downcast_ref::<hf_hub::HFError>(),
+            Some(hf_hub::HFError::AuthRequired { .. })
+        ));
+        options.local_files_only = true;
+        options.revision = COMMIT.into();
+        assert!(
+            HubFiles::resolve("clumsy-test/auth", options, "asset.bin")
+                .await
+                .is_err()
+        );
+        Ok(())
+    })
+}
+
 fn serve(
     mut stream: TcpStream,
     files: &BTreeMap<String, Vec<u8>>,
@@ -473,7 +501,13 @@ fn serve(
         write!(
             stream,
             "HTTP/1.1 {}\r\n{length}ETag: \"{commit}-{filename}\"\r\nX-Repo-Commit: {commit}\r\n{location}Connection: close\r\n\r\n",
-            if redirect { "302 Found" } else { "200 OK" },
+            if redirect {
+                "302 Found"
+            } else if method == "GET" && mode == 8 {
+                "401 Unauthorized"
+            } else {
+                "200 OK"
+            },
         )?;
         if method != "HEAD" {
             if moved {

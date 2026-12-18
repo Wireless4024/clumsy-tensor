@@ -327,7 +327,8 @@ bounded capacity growth, commands and the fixture's limits.
 `cuda`/`hip` enable their backend, while `cublaslt`/`hipblaslt` additionally
 select the corresponding vendor GEMM adapter.
 
-`hf-hub` enables repository IDs; local loading needs no Hub feature.
+`hf-hub` enables repository IDs and offline cache reuse without a Cargo patch.
+Local loading needs no Hub feature.
 `parquet` enables the optional dataset format.
 `image-io` enables PNG/JPEG/WebP decoding; raw RGB8 and numerical image ownership
 do not require codec support. The service needs `image-io` plus an explicit

@@ -14,12 +14,24 @@ use futures_util::future::{
     Either,
     select,
 };
+use hf_hub::{
+    HFError,
+    RepoType,
+};
 use std::{
+    fs,
     panic::{
         AssertUnwindSafe,
         catch_unwind,
     },
-    path::PathBuf,
+    path::{
+        Path,
+        PathBuf,
+    },
+    sync::atomic::{
+        AtomicU64,
+        Ordering,
+    },
 };
 use tokio::sync::{
     mpsc,
@@ -205,6 +217,10 @@ fn open_repository(
     Ok(client.repository(kind, owner, name))
 }
 
+pub(super) fn is_commit(revision: &str) -> bool {
+    revision.len() == 40 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 async fn download_file(
     repo: &Repository,
     filename: &str,
@@ -213,12 +229,100 @@ async fn download_file(
     offline: bool,
     progress: Option<LoadProgress>,
 ) -> Result<PathBuf> {
-    Ok(repo
-        .download_file()
-        .filename(filename)
+    super::validate_relative(filename)?;
+    super::validate_relative(revision)?;
+    let download = repo.download_file().filename(filename);
+    let pinned = is_commit(revision);
+    if offline || pinned {
+        let cached = download.clone().revision(revision).local_files_only(true).send().await;
+        if offline || cached.is_ok() {
+            return Ok(cached?);
+        }
+    }
+
+    // The registry hf-hub 1.0.0 cache GET follows the requested branch, not
+    // the commit returned by HEAD. Resolve once before requesting the body.
+    let progress = DownloadLog::new(progress_name, progress);
+    let metadata = repo
+        .get_file_metadata()
+        .filepath(filename)
         .revision(revision)
-        .local_files_only(offline)
-        .progress(DownloadLog::new(progress_name, progress))
         .send()
-        .await?)
+        .await;
+    let meta = match metadata {
+        Ok(meta) if meta.xet_hash.is_none() => meta,
+        Err(error @ (HFError::AuthRequired { .. } | HFError::RateLimited { .. })) => return Err(error.into()),
+        // The public metadata request follows redirects and can lose the Hub
+        // headers at a CDN. Let the SDK handle those, Xet and cache fallback.
+        _ => return Ok(download.revision(revision).progress(progress).send().await?),
+    };
+    let commit = meta.commit_hash.as_str();
+    ensure!(
+        is_commit(commit) && (!pinned || commit == revision),
+        "invalid Hub commit for {filename}"
+    );
+    super::validate_relative(&meta.etag)?;
+    ensure!(!meta.etag.contains('/'), "invalid Hub ETag for {filename}");
+    let folder = format!("{}--{}", repo.repo_type().plural(), repo.repo_path().replace('/', "--"));
+    let root = repo.client().cache_dir().join(folder);
+    let blob = root.join("blobs").join(&meta.etag);
+    let download = download.revision(commit);
+    if !blob.try_exists()? {
+        // Unlike the cache GET, local_dir checks HTTP status. Keep the bytes
+        // private until the transfer agrees with the Hub's advertised size.
+        fs::create_dir_all(root.join("blobs"))?;
+        let stage = StagingDir::new(&root)?;
+        let file = download
+            .clone()
+            .local_dir(stage.0.clone())
+            .progress(progress)
+            .send()
+            .await?;
+        let received = fs::metadata(&file)?.len();
+        // get_file_metadata also reports zero when the size is unknown.
+        ensure!(
+            meta.file_size == 0 || received == meta.file_size,
+            "download size mismatch for {filename}: expected {} bytes, received {received}",
+            meta.file_size
+        );
+        fs::rename(file, &blob)?;
+    }
+
+    // The SDK owns snapshot links (copies on Windows). A commit-only request
+    // doesn't save the original branch or tag for offline lookups.
+    let path = download.send().await?;
+    ensure!(
+        super::snapshot_revision(&path, filename)? == commit,
+        "Hub returned a different commit"
+    );
+    if !pinned {
+        let reference = root.join("refs").join(revision);
+        fs::create_dir_all(reference.parent().context("missing Hub ref parent")?)?;
+        fs::write(reference, commit)?;
+    }
+    Ok(path)
+}
+
+/// A cancelled download drops its partial file, never a shared cache entry.
+struct StagingDir(PathBuf);
+
+impl StagingDir {
+    fn new(root: &Path) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = root.join(format!(".clumsy-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
