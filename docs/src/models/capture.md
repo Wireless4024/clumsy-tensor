@@ -15,8 +15,10 @@ The NN capture result also owns snapshots of its automatically discovered
 constants and the original metadata trace, including intermediate layouts and
 optional operation shape rules.
 
-Reference `Tensor::matmul` records a `clumsy.nn.matmul` node with a dedicated
-Tensor replay adapter. Linear forwards trace into permutation, matmul and
+Reference `Tensor::matmul` records `clumsy.nn.matmul` without bias or
+`clumsy.nn.matmul_bias` with a third input. The latter keeps the `[N]` bias
+constraint in shape analysis and on replay. Dense BF16 products with bias
+do not support capture. Linear forwards trace into permutation, matmul and
 optional broadcast addition. The `*_same_shape` arithmetic methods record
 distinct checked nodes and suppress their inner ordinary arithmetic event, so
 the equality precondition is enforced on replay even if input boundary shapes

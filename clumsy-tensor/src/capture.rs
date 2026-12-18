@@ -181,19 +181,22 @@ impl Session {
         Ok(())
     }
 }
+// A nested future shares the recorder, origin and failure flag, but its mode
+// belongs to its own polls (including cancellation), not to sibling futures.
+#[derive(Clone)]
 struct CaptureContext {
     origin: Rc<()>,
     mode: Cell<Mode>,
-    failed: Cell<bool>,
-    session: RefCell<Session>,
+    failed: Rc<Cell<bool>>,
+    session: Rc<RefCell<Session>>,
 }
 impl CaptureContext {
     fn new() -> Self {
         Self {
             origin: Rc::new(()),
             mode: Cell::new(Mode::Recording),
-            failed: Cell::new(false),
-            session: RefCell::new(Session::default()),
+            failed: Rc::default(),
+            session: Rc::default(),
         }
     }
 }
@@ -711,8 +714,12 @@ pub(crate) async fn opaque_prepared<T: TensorOutputs>(
         value_id(input)?;
     }
     let grad = gradients();
-    let guard = ModeGuard::enter(Mode::Opaque);
-    let mut result = checked(work.await)?;
+    let mut result = CONTEXT
+        .scope(CONTEXT.with(Clone::clone), async {
+            let _guard = ModeGuard::enter(Mode::Opaque);
+            checked(work.await)
+        })
+        .await?;
     let mut seen = HashSet::new();
     result.visit_mut(&mut |value| {
         if value.capture_identity().is_some()
@@ -722,7 +729,6 @@ pub(crate) async fn opaque_prepared<T: TensorOutputs>(
             *value = value.capture_fresh_alias();
         }
     });
-    drop(guard);
     let input_refs: Vec<_> = inputs.iter().collect();
     let mut output_refs = Vec::new();
     // TensorOutputs' visitor does not let borrowed references escape. Clones here

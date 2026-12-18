@@ -301,6 +301,29 @@ async fn cancellation_restores_the_live_capture_and_drops_under_its_own_context(
     Ok(())
 }
 
+#[test]
+fn suspended_biased_matmul_does_not_hide_a_sibling_host_read() -> Result<()> {
+    let x = Tensor::from_slice(&[1f32], &[1, 1])?;
+    let w = Tensor::from_slice(&[2f32], &[1, 1])?;
+    let b = Tensor::from_slice(&[3f32], &[1])?;
+    let mut capture = pin!(with_capture(async {
+        input("x", &x)?;
+        let mut product = pin!(x.matmul(&w, Some(&b)));
+        // Outside the scheduler the first CPU cooperation checkpoint yields.
+        assert!(
+            product
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(x.get::<f32>(&[0, 0]).is_err());
+        Ok(x.clone())
+    }));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(capture.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 async fn caught_failures_stay_with_the_suspended_capture() -> Result<()> {
     let x = Tensor::from_slice(&[2f32], &[])?;
