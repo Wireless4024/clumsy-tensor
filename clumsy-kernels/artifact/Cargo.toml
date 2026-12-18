@@ -3,6 +3,7 @@ name = "clumsy-kernels-artifact"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Kernel-family artifact parsing: embed device images and derive their entry symbol tables"
 

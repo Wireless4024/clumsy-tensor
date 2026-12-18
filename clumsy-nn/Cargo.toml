@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 description = "Named model state and configuration-driven Clumsy models"
 license = "(MIT OR Apache-2.0) AND MIT"
+repository.workspace = true
 publish.workspace = true
+readme = "README.md"
 
 [dependencies]
 clumsy-simd = { workspace = true, features = ["std"] }

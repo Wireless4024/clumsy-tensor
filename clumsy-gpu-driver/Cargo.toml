@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 # AMD-derived interface declarations retain their MIT source notices.
 license = "(MIT OR Apache-2.0) AND MIT"
+repository.workspace = true
 publish.workspace = true
 description = "Local CUDA/HIP resource ownership over selected or header-generated native APIs"
 links = "clumsy_gpu_driver"

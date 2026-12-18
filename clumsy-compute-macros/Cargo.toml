@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 # Original code is dual-licensed; the expression rewriter includes reassoc's 0BSD code.
 license = "(MIT OR Apache-2.0) AND 0BSD"
+repository.workspace = true
 publish.workspace = true
 description = "Shared CPU and GPU kernel attributes and build-time configuration"
 

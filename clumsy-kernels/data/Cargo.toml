@@ -3,6 +3,7 @@ name = "clumsy-kernels-data"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Data kernels for fill, copy, random sampling, dropout, casts, block codecs, sorting and scans"
 

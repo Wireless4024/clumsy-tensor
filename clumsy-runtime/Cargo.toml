@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Local cooperative runtime with owned io_uring I/O and thread-affine fallback"
 # Buffer interfaces retain MIT notices; generated libfabric declarations use its BSD option.
 license = "(MIT OR Apache-2.0) AND MIT AND BSD-2-Clause"
+repository.workspace = true
 publish.workspace = true
 
 [features]

@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Generated, target-gated GPU intrinsics for LLVM NVVM and AMDGPU backends"
 # The bundled TableGen snapshot retains LLVM's license and exception.
 license = "(MIT OR Apache-2.0) AND (Apache-2.0 WITH LLVM-exception)"
+repository.workspace = true
 publish.workspace = true
 readme = "README.md"
 

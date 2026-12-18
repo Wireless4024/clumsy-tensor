@@ -3,7 +3,9 @@ name = "clumsy-nn-macros"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
+readme = "README.md"
 description = "Typed module signatures and adapters from ordinary forward methods"
 
 [lib]

@@ -3,6 +3,7 @@ name = "clumsy-data-loader"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Asynchronous datasets and portable training records"
 readme = "README.md"

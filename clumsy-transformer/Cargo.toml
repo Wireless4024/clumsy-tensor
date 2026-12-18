@@ -3,6 +3,7 @@ name = "clumsy-transformer"
 version.workspace = true
 edition.workspace = true
 license = "(MIT OR Apache-2.0) AND Apache-2.0 AND ISC"
+repository.workspace = true
 publish.workspace = true
 description = "Transformer model integration over Clumsy tensors and neural-network modules"
 readme = "README.md"

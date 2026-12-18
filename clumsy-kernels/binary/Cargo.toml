@@ -3,6 +3,7 @@ name = "clumsy-kernels-binary"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Independent binary kernel family with shared CPU and device algorithms"
 

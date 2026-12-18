@@ -85,6 +85,7 @@ exclude = ["vendor/tblgen", "vendor/cudaforge", "vendor/hf-hub", "vendor/dirs-sy
 resolver = "3"
 
 [workspace.package]
+repository = "https://github.com/Wireless4024/clumsy-tensor"
 version = "0.1.0"
 edition = "2024"
 description = "Inference-first tensor runtime; design-stage foundation"

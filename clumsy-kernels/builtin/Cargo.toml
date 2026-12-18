@@ -3,6 +3,7 @@ name = "clumsy-kernels-builtin"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Optional build-time carrier for Clumsy's built-in CUDA images, with no runtime"
 

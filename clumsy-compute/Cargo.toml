@@ -5,6 +5,7 @@ edition.workspace = true
 description = "Low-level CPU and GPU compute primitives: datatypes, layouts, SIMD, and memory access"
 # Aggregate source-package licenses; see THIRD_PARTY_NOTICES.md for file ownership.
 license = "(MIT OR Apache-2.0) AND MIT AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND SunPro AND 0BSD"
+repository.workspace = true
 publish.workspace = true
 
 [[example]]
