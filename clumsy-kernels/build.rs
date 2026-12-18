@@ -356,8 +356,8 @@ fn bundle_sms() -> Vec<u32> {
     sms
 }
 
-// The PTX the carrier built for one family. A registry package has no carrier,
-// so it embeds no CUDA image and the loader reads them at run time.
+// The PTX the carrier built for one family. A registry package has no carrier:
+// it embeds only a bundle store's archives and otherwise loads images at run time.
 #[cfg(feature = "cuda")]
 fn carrier_ptx(name: &str) -> Option<&'static str> {
     #[cfg(feature = "cuda-carrier")]

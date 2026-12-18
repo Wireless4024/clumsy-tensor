@@ -528,8 +528,8 @@ never builds CUDA kernels. With `default-features = false`, `cuda`/`hip` enables
 execution and external modules without selecting built-in family images. The
 `cuda` feature activates the build-only `clumsy-kernels-builtin` carrier through
 `cuda-carrier`; `kernel-*` selectors weakly forward the chosen artifacts to it. A
-registry package has [no carrier](../builtin/README.md#registry-packages) and loads
-its CUDA images at run time. `built-in` is the
+registry package has [no carrier](../builtin/README.md#registry-packages): it
+builds no PTX itself and takes CUDA images from a bundle store or at run time. `built-in` is the
 catalogue convenience selection, while individual selectors can choose a smaller
 set. [The family catalogue](../families.rs) owns the module identities, including
 the optional GGML family. Host kernel argument/preparation types are compiled

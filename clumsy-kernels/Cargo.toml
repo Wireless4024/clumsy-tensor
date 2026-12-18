@@ -151,9 +151,10 @@ fastrace = ["dep:fastrace", "dep:serde", "dep:serde_json", "clumsy-gpu-driver/fa
 autotune = ["dep:anyhow", "dep:log", "dep:sha2", "dep:serde", "dep:serde_json", "dep:smallvec", "clumsy-compute/serde", "clumsy-kernels-binary/serde", "clumsy-kernels-ggml/serde"]
 # Typed backend SDK and local erased provider registry; tuning is independently optional.
 backend = ["dep:anyhow"]
-# Embeds the CUDA catalogue the carrier builds through artifact dependencies.
-# A registry package has neither this feature nor the carrier
-# (tools/strip-cuda-carrier.py) and loads its CUDA images at run time.
+# Implied by `cuda`: the carrier builds the catalogue PTX through artifact
+# dependencies. A registry package has neither this feature nor the carrier
+# (tools/strip-cuda-carrier.py); it builds no PTX and takes CUDA images from a
+# bundle store or at run time.
 cuda-carrier = ["dep:clumsy-kernels-builtin"]
 cuda = ["autotune", "dep:clumsy-simd", "cuda-carrier", "dep:clumsy-kernels-artifact", "clumsy-kernels-artifact/archive", "dep:clumsy-gpu-driver", "clumsy-gpu-driver/cuda", "dep:cudaforge"]
 hip = ["autotune", "dep:clumsy-gpu-driver", "clumsy-gpu-driver/hip", "dep:clumsy-kernels-artifact", "clumsy-kernels-artifact/archive"]

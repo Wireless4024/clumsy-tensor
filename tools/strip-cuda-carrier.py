@@ -29,7 +29,7 @@ def strip(text: str) -> str:
     text = re.sub(rf"(?m)(?:^#.*\n)*^{CARRIER}\s*=.*\n", "", text)
     text = re.sub(rf"(?m)(?:^#.*\n)*^{FEATURE}\s*=.*\n", "", text)
     # Every feature value that names either: the owner, `dep:` and `?/` forms.
-    return re.sub(rf'\s*"(?:{FEATURE}|(?:dep:)?{CARRIER}[^"]*)",?', "", text)
+    return re.sub(rf'\s*"(?:{FEATURE}|dep:{CARRIER}|{CARRIER}\??/[^"]*)",?', "", text)
 
 
 def verify(text: str) -> dict:
@@ -57,6 +57,8 @@ def main() -> int:
     parser.add_argument("manifest", type=pathlib.Path)
     parser.add_argument("--check", action="store_true", help="verify the result without writing it")
     args = parser.parse_args()
+    if not __debug__:
+        sys.exit("run without -O: the verification is written as assertions")
 
     original = args.manifest.read_text()
     assert tomllib.loads(original)["package"]["name"] == "clumsy-kernels", "not the clumsy-kernels manifest"

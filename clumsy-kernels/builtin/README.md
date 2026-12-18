@@ -15,12 +15,14 @@ their PTX with the shared `ModuleBuilder`. Host preparation crates remain indepe
 
 Cargo parses artifact dependencies only under `-Z bindeps`, and the facade's
 default `built-in` feature names this package through weak dependency features.
-A registry consumer would therefore need that flag just to resolve its
-dependencies. [`tools/strip-cuda-carrier.py`](../../tools/strip-cuda-carrier.py)
-removes `cuda-carrier`, this dependency and every selector that forwards to it
-from the `clumsy-kernels` manifest of an exported tree before it is packaged.
-That package's `cuda` feature embeds no image; the loader reads them from
-[`CLUMSY_KERNEL_IMAGES`](../../docs/src/backends/cuda.md).
+A registry consumer would therefore need that flag to build at all. [`tools/strip-cuda-carrier.py`](../../tools/strip-cuda-carrier.py)
+removes `cuda-carrier`, this dependency and every feature value that forwards to
+it from the `clumsy-kernels` manifest of an exported tree before it is packaged.
+The selectors stay as empty features, so a consumer naming one still resolves.
+That package's `cuda` feature builds no PTX of its own: it embeds only the
+archives of a [`CLUMSY_KERNEL_BUNDLE`](../README.md) store, and otherwise the
+loader takes images from [`CLUMSY_KERNEL_IMAGES`](../../docs/src/backends/cuda.md)
+or `Device::cuda_with_images`.
 
 Original carrier code uses MIT OR Apache-2.0. Embedded images retain the terms
 of their kernel source, linked compute code and device libraries. Their notices
