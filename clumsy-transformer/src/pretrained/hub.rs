@@ -261,11 +261,12 @@ async fn download_file(
         .revision(revision)
         .send()
         .await;
-    // The public metadata request can lose Hub headers at a CDN. Leave those
-    // redirects, Xet and network fallback to the SDK, never an access denial.
+    // The public HEAD follows absolute redirects, so a 404 or missing headers
+    // may come from a CDN. Let the SDK check the Hub response itself before
+    // treating the file as absent. Never retry an access denial.
     let meta = match metadata {
         Ok(meta) => Some(meta),
-        Err(HFError::MalformedResponse { .. } | HFError::Request { .. }) => None,
+        Err(HFError::EntryNotFound { .. } | HFError::MalformedResponse { .. } | HFError::Request { .. }) => None,
         Err(HFError::Http { context }) if context.status.is_server_error() => None,
         Err(error) => return Err(error.into()),
     };

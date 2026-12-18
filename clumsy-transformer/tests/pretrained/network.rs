@@ -446,7 +446,8 @@ async fn missing_get_after_resolution_is_not_an_absent_generation_config() -> Re
         error.downcast_ref::<hf_hub::HFError>(),
         Some(hf_hub::HFError::Http { context }) if context.status.as_u16() == 404
     ));
-    hub.mode.store(0, Ordering::SeqCst);
+    // A CDN HEAD 404 on retry doesn't mean the Hub file is absent.
+    hub.mode.store(11, Ordering::SeqCst);
     assert_eq!(source.load_generation_eos().await?, Some(vec![U24::new(2)]));
     Ok(())
 }
@@ -534,12 +535,13 @@ fn serve(
         let short = method == "GET" && mode.load(Ordering::SeqCst) == 5;
         let sent = bytes.len() - usize::from(short);
         let mode = mode.load(Ordering::SeqCst);
-        let redirect = method == "HEAD" && mode == 7;
+        let redirect = method == "HEAD" && matches!(mode, 7 | 11);
         if redirect && path.starts_with("/cdn/") {
-            // The CDN serves the file length but not the Hub's revision headers.
+            // The CDN doesn't return the Hub's revision headers.
+            let status = if mode == 11 { "404 Not Found" } else { "200 OK" };
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {sent}\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 {status}\r\nContent-Length: {sent}\r\nConnection: close\r\n\r\n"
             )?;
             return Ok(());
         }
