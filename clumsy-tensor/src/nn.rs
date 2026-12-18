@@ -20,6 +20,7 @@ use clumsy_kernels::nn::{
     PreparedMatmul,
     arguments::MatmulKernel,
 };
+use futures_util::FutureExt;
 mod backward;
 #[cfg(feature = "dynamic")]
 pub(crate) use backward::matmul_gradients_offered;
@@ -116,12 +117,9 @@ async fn product(lhs: &Tensor, rhs: &Tensor, bias: Option<&Tensor>) -> Result<Te
         })?
     {
         // Keep the extra capture state out of ordinary model futures.
-        return Box::pin(crate::capture::opaque_prepared(
-            description,
-            &[lhs.clone(), rhs.clone(), bias.clone()],
-            work,
-        ))
-        .await;
+        return crate::capture::opaque_prepared(description, &[lhs.clone(), rhs.clone(), bias.clone()], work)
+            .boxed_local()
+            .await;
     }
     work.await
 }
@@ -246,8 +244,6 @@ fn prepare(lhs: &Tensor, rhs: &Tensor) -> Result<PreparedMatmul, TensorError> {
 }
 
 async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
-    #[cfg(not(feature = "dynamic"))]
-    let _ = policy;
     let capture = crate::capture::Attempt::new();
     let result = async {
         let mixed = !lhs.device().same_device(&rhs.device());
@@ -262,22 +258,18 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             .into());
         }
         let prepared = prepare(lhs, rhs)?;
+        if lhs.quantization().is_none() && rhs.quantization().is_none() {
+            return wide_matmul(lhs, rhs, prepared, policy).await;
+        }
         #[cfg(feature = "dynamic")]
         if let crate::DeviceRef::Dynamic(device) = lhs.device() {
-            let encoded = lhs.quantization().is_some() || rhs.quantization().is_some();
-            let tracked = if encoded {
-                quantized::validate_semantic(lhs, rhs)?;
-                crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad())
-            } else {
-                backward::tracked(lhs, rhs)?
-            };
+            quantized::validate_semantic(lhs, rhs)?;
+            let tracked = crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad());
             crate::execution::family::output_bytes(prepared.output_layout().numel(), lhs.dtype().size_in_bytes())?;
             // An encoded weight its provider does not multiply decodes on the
             // device and the dense product takes its values, as on every
             // other device.
-            let decoded = rhs.quantization().is_some()
-                && lhs.quantization().is_none()
-                && !crate::execution::dynamic::provider_multiplies(device, lhs, rhs, &prepared, policy)?;
+            let decoded = !crate::execution::dynamic::provider_multiplies(device, lhs, rhs, &prepared, policy)?;
             // Check the product, any decode and required adjoints before
             // transfer and allocation. A provider accepting the semantic
             // product needs neither a shader module nor a native export.
@@ -295,8 +287,8 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
             // What the device declines, the CPU computes when implicit
             // transfers are permitted.
             if let Err(refusal) = admitted {
-                return crate::execution::dynamic::last_resort(device, refusal, [lhs, rhs], async |[lhs, rhs]| {
-                    Box::pin(matmul(&lhs, &rhs, policy)).await
+                return crate::execution::dynamic::last_resort(device, refusal, [lhs, rhs], |inputs| {
+                    quantized::matmul(inputs, prepared)
                 })
                 .await;
             }
@@ -315,8 +307,8 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
                 Ok(allocation) => allocation,
                 // A provider may still decline when it prepares the launch.
                 Err(refusal) => {
-                    return crate::execution::dynamic::last_resort(device, refusal, [lhs, rhs], async |[lhs, rhs]| {
-                        Box::pin(matmul(&lhs, &rhs, policy)).await
+                    return crate::execution::dynamic::last_resort(device, refusal, [lhs, rhs], |inputs| {
+                        quantized::matmul(inputs, prepared)
                     })
                     .await;
                 }
@@ -333,58 +325,63 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
                 crate::capture::ShapeRule::Matmul
             })?;
             return if tracked {
-                if encoded {
-                    backward::quantized(output, lhs, rhs)
-                } else {
-                    backward::record(output, lhs, rhs)
-                }
+                backward::quantized(output, lhs, rhs)
             } else {
                 Ok(output)
             };
         }
-        let moved;
-        if mixed && lhs.quantization().is_none() && rhs.quantization().is_none() {
-            backward::tracked(lhs, rhs)?;
-        }
         let rhs = if mixed {
-            prepared
-                .output_layout()
-                .numel()
-                .checked_mul(lhs.dtype().size_in_bytes())
-                .filter(|&n| n <= isize::MAX as usize)
-                .ok_or(TensorError::StorageBounds)?;
-            if lhs.quantization().is_some() || rhs.quantization().is_some() {
-                quantized::preflight(lhs, rhs, &prepared)?;
-            } else {
-                match lhs.dtype() {
-                    DType::F32 => preflight::<f32>(lhs, &prepared)?,
-                    DType::F64 => preflight::<f64>(lhs, &prepared)?,
-                    DType::DECIMAL128 => preflight::<clumsy_compute::BigDecimal<3>>(lhs, &prepared)?,
-                    DType::DECIMAL512 => preflight::<clumsy_compute::BigDecimal<15>>(lhs, &prepared)?,
-                    dtype => {
-                        return Err(TensorError::UnsupportedOperation {
-                            operation: "matmul",
-                            dtype,
-                        }
-                        .into());
-                    }
-                }
-            }
-            moved = crate::transfer::prepare_input(rhs, lhs.device()).await?;
-            moved.as_ref()
+            crate::execution::family::output_bytes(prepared.output_layout().numel(), lhs.dtype().size_in_bytes())?;
+            quantized::preflight(lhs, rhs, &prepared)?;
+            crate::transfer::prepare_input(rhs, lhs.device()).await?.into_owned()
         } else {
-            rhs
+            rhs.clone()
         };
-        lhs.device().cooperate().await;
-        if lhs.quantization().is_some() || rhs.quantization().is_some() {
-            return quantized::matmul(lhs, rhs, prepared).await;
-        }
-        let tracked = backward::tracked(lhs, rhs)?;
-        let allocation = match lhs.dtype() {
-            DType::F32 => execute::<f32>(lhs, rhs, &prepared)?,
-            DType::F64 => execute::<f64>(lhs, rhs, &prepared)?,
-            DType::DECIMAL128 => execute::<clumsy_compute::BigDecimal<3>>(lhs, rhs, &prepared)?,
-            DType::DECIMAL512 => execute::<clumsy_compute::BigDecimal<15>>(lhs, rhs, &prepared)?,
+        quantized::matmul([lhs.clone(), rhs], prepared).await
+    }
+    .await
+    .context("matmul");
+    capture.finish(result)
+}
+
+// Ordinary wide products and decoded weights share the dense execution
+// owner. A decoded F32 pair cannot need codec selection a second time.
+async fn wide_matmul(lhs: &Tensor, rhs: &Tensor, prepared: PreparedMatmul, policy: Gemm) -> Result<Tensor> {
+    let tracked = backward::tracked(lhs, rhs)?;
+    let mixed = !lhs.device().same_device(&rhs.device());
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = lhs.device() {
+        use crate::execution::dynamic;
+        crate::execution::family::output_bytes(prepared.output_layout().numel(), lhs.dtype().size_in_bytes())?;
+        let moved;
+        let (rhs, result) = match dynamic::matmul_preflight(device, lhs, rhs, &prepared, policy) {
+            Ok(()) => {
+                moved = crate::transfer::prepare_input(rhs, lhs.device()).await?;
+                lhs.device().cooperate().await;
+                (&*moved, dynamic::matmul(lhs, &moved, &prepared, policy).await)
+            }
+            Err(error) => (rhs, Err(error)),
+        };
+        return match result {
+            Ok(allocation) => finish_dense(lhs, rhs, prepared, allocation, tracked),
+            Err(refusal) => {
+                dynamic::last_resort(device, refusal, [lhs, rhs], async |[lhs, rhs]| {
+                    lhs.device().cooperate().await;
+                    native_dense(&lhs, &rhs, prepared, false)
+                })
+                .await
+            }
+        };
+    }
+    #[cfg(not(feature = "dynamic"))]
+    let _ = policy;
+    if mixed {
+        crate::execution::family::output_bytes(prepared.output_layout().numel(), lhs.dtype().size_in_bytes())?;
+        match lhs.dtype() {
+            DType::F32 => preflight::<f32>(lhs, &prepared)?,
+            DType::F64 => preflight::<f64>(lhs, &prepared)?,
+            DType::DECIMAL128 => preflight::<clumsy_compute::BigDecimal<3>>(lhs, &prepared)?,
+            DType::DECIMAL512 => preflight::<clumsy_compute::BigDecimal<15>>(lhs, &prepared)?,
             dtype => {
                 return Err(TensorError::UnsupportedOperation {
                     operation: "matmul",
@@ -392,24 +389,50 @@ async fn matmul(lhs: &Tensor, rhs: &Tensor, policy: Gemm) -> Result<Tensor> {
                 }
                 .into());
             }
-        };
-        // SAFETY: `execute` allocates exactly `numel * size_of::<T>()` output bytes and fully writes them (vendor,
-        // autotuned, native or CPU GEMM, including k = 0), synchronously on CPU or enqueued on the owner's stream.
-        let storage = unsafe { Storage::initialized(lhs.dtype(), allocation) };
-        let output = Tensor::from_storage(storage, prepared.into_output_layout(), 0)?;
-        crate::capture::binary("clumsy.nn.matmul", lhs, rhs, &output, || {
-            crate::capture::ShapeRule::Matmul
-        })?;
-        let output = if tracked {
-            backward::record(output, lhs, rhs)?
-        } else {
-            output
-        };
-        Ok(output)
+        }
     }
-    .await
-    .context("matmul");
-    capture.finish(result)
+    let rhs = crate::transfer::prepare_input(rhs, lhs.device()).await?;
+    lhs.device().cooperate().await;
+    native_dense(lhs, &rhs, prepared, tracked)
+}
+
+fn native_dense(lhs: &Tensor, rhs: &Tensor, prepared: PreparedMatmul, tracked: bool) -> Result<Tensor> {
+    let allocation = match lhs.dtype() {
+        DType::F32 => execute::<f32>(lhs, rhs, &prepared)?,
+        DType::F64 => execute::<f64>(lhs, rhs, &prepared)?,
+        DType::DECIMAL128 => execute::<clumsy_compute::BigDecimal<3>>(lhs, rhs, &prepared)?,
+        DType::DECIMAL512 => execute::<clumsy_compute::BigDecimal<15>>(lhs, rhs, &prepared)?,
+        dtype => {
+            return Err(TensorError::UnsupportedOperation {
+                operation: "matmul",
+                dtype,
+            }
+            .into());
+        }
+    };
+    finish_dense(lhs, rhs, prepared, allocation, tracked)
+}
+
+fn finish_dense(
+    lhs: &Tensor,
+    rhs: &Tensor,
+    prepared: PreparedMatmul,
+    allocation: Allocation,
+    tracked: bool,
+) -> Result<Tensor> {
+    // SAFETY: the admitted native, CPU or dynamic product initializes the
+    // complete fresh output in lhs.dtype(), including when K is zero.
+    let storage = unsafe { Storage::initialized(lhs.dtype(), allocation) };
+    let output = Tensor::from_storage(storage, prepared.into_output_layout(), 0)?;
+    crate::capture::binary("clumsy.nn.matmul", lhs, rhs, &output, || {
+        crate::capture::ShapeRule::Matmul
+    })?;
+    let output = if tracked {
+        backward::record(output, lhs, rhs)?
+    } else {
+        output
+    };
+    Ok(output)
 }
 
 fn preflight<T: TensorElement + MatmulKernel>(lhs: &Tensor, prepared: &PreparedMatmul) -> Result<()> {

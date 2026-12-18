@@ -17,8 +17,6 @@
 //! # Ok::<(), clumsy_nn::Error>(())
 //! ```
 
-type LocalFuture<'a, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + 'a>>;
-
 pub mod action;
 mod activation;
 mod adaptation;

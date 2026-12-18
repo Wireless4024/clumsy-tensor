@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Warn about named Rust functions whose entire body forwards an await."""
+"""Warn about Rust async functions and closures that only forward an await."""
 import argparse
 import json
 import os
@@ -16,25 +16,44 @@ def nodes(node):
     return [c for c in node.get("children", ()) if c["type"] == "Node"]
 
 
-def forwards_await(fn):
-    if not children(fn, "ASYNC_KW"):
-        return False
-    for block in children(fn, "BLOCK_EXPR"):
-        for body in children(block, "STMT_LIST"):
-            statements = nodes(body)
-            if len(statements) != 1:
-                continue
-            expr = statements[0]
-            if expr["kind"] == "EXPR_STMT":
-                # `return child.await;` forwards the value; `child.await;` discards it.
-                returns = children(expr, "RETURN_EXPR")
-                if not returns:
-                    continue
-                expr = returns[0]
-            if expr["kind"] == "RETURN_EXPR":
-                return bool(children(expr, "AWAIT_EXPR"))
-            return expr["kind"] == "AWAIT_EXPR"
+def has_inner_await(expr):
+    pending = nodes(expr)
+    while pending:
+        node = pending.pop()
+        if node["kind"] == "AWAIT_EXPR":
+            return True
+        # Nested functions, closures and async blocks own their suspension points.
+        if node["kind"] in ("FN", "CLOSURE_EXPR") or children(node, "ASYNC_KW"):
+            continue
+        pending.extend(nodes(node))
     return False
+
+
+def forwards_await(item):
+    if not children(item, "ASYNC_KW"):
+        return False
+    # The body is the final node of a definition. Closures can omit the braces.
+    expr = nodes(item)[-1]
+    if expr["kind"] == "BLOCK_EXPR":
+        if children(expr, "ASYNC_KW"):
+            return False  # `async |x| async { ... }` returns another future.
+        body, = children(expr, "STMT_LIST")
+        statements = nodes(body)
+        if len(statements) != 1:
+            return False
+        expr = statements[0]
+    if expr["kind"] == "EXPR_STMT":
+        # `return child.await;` forwards the value; `child.await;` discards it.
+        returns = children(expr, "RETURN_EXPR")
+        if not returns:
+            return False
+        expr = returns[0]
+    if expr["kind"] == "RETURN_EXPR":
+        values = nodes(expr)
+        if not values:  # `return;`
+            return False
+        expr = values[-1]
+    return expr["kind"] == "AWAIT_EXPR" and not has_inner_await(expr)
 
 
 def scan(path):
@@ -49,7 +68,11 @@ def scan(path):
             raise ValueError(f"{path}:{n['start'][1] + 1}: Rust syntax error")
         if n["kind"] == "FN" and forwards_await(n):
             name, = children(n, "NAME")
-            yield name["start"][1] + 1, source[name["start"][0]:name["end"][0]].decode()
+            text = source[name["start"][0]:name["end"][0]].decode()
+            yield name["start"][1] + 1, f"`{text}`"
+        elif n["kind"] == "CLOSURE_EXPR" and forwards_await(n):
+            keyword, = children(n, "ASYNC_KW")
+            yield keyword["start"][1] + 1, "async closure"
         pending.extend(reversed(nodes(n)))
 
 
@@ -77,9 +100,9 @@ def main():
     p.add_argument("paths", nargs="*", type=Path, help="Rust files or source directories; default: changed Rust files")
     args = p.parse_args()
     for path in rust_files(args.paths):
-        for line, name in scan(path):
-            print(f"{path}:{line}: warning[tail-await]: `{name}` only forwards an await; "
-                  "check construction timing before returning the future directly", flush=True)
+        for line, label in scan(path):
+            print(f"{path}:{line}: warning[tail-await]: {label} only forwards an await; "
+                  "check borrows and construction timing before returning the future directly", flush=True)
     return 0
 
 

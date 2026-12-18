@@ -12,7 +12,6 @@ use clumsy_compute::ops::{
     Silu,
     SiluVariant,
     Tanh,
-    UnaryOp,
 };
 use clumsy_tensor::operation::Projection;
 use serde::{
@@ -50,26 +49,27 @@ pub enum Activation {
 impl Activation {
     /// Resolve the recipe once, whether applied alone or on a projection.
     pub(crate) async fn apply(self, input: &Tensor, projection: Option<Projection<'_>>) -> Result<Tensor> {
-        async fn run<Op>(input: &Tensor, projection: Option<Projection<'_>>, op: Option<Op>) -> Result<Tensor>
-        where
-            Op: UnaryOp<f32, Output = f32> + UnaryOp<f64, Output = f64> + 'static,
-        {
-            match (projection, op) {
-                (Some(projection), op) => projection.apply(input, op).await,
-                (None, Some(op)) => input.apply(op).await,
-                (None, None) => Ok(input.clone()),
-            }
+        macro_rules! apply {
+            ($op:expr) => {
+                match projection {
+                    Some(projection) => projection.apply(input, Some($op)).await,
+                    None => input.apply($op).await,
+                }
+            };
         }
         match self {
-            Self::Gelu => run(input, projection, Some(Gelu::new(GeluVariant::Full))).await,
-            Self::GeluTanh => run(input, projection, Some(Gelu::new(GeluVariant::Tanh))).await,
-            Self::QuickGelu => run(input, projection, Some(Gelu::new(GeluVariant::Quick))).await,
-            Self::Silu => run(input, projection, Some(Silu::default())).await,
-            Self::SiluNative => run(input, projection, Some(Silu::new(SiluVariant::Native))).await,
-            Self::Relu => run(input, projection, Some(Relu)).await,
-            Self::Sigmoid => run(input, projection, Some(Sigmoid::default())).await,
-            Self::Tanh => run(input, projection, Some(Tanh::default())).await,
-            Self::Linear => run(input, projection, None::<Identity>).await,
+            Self::Gelu => apply!(Gelu::new(GeluVariant::Full)),
+            Self::GeluTanh => apply!(Gelu::new(GeluVariant::Tanh)),
+            Self::QuickGelu => apply!(Gelu::new(GeluVariant::Quick)),
+            Self::Silu => apply!(Silu::default()),
+            Self::SiluNative => apply!(Silu::new(SiluVariant::Native)),
+            Self::Relu => apply!(Relu),
+            Self::Sigmoid => apply!(Sigmoid::default()),
+            Self::Tanh => apply!(Tanh::default()),
+            Self::Linear => match projection {
+                Some(projection) => projection.apply(input, None::<Identity>).await,
+                None => Ok(input.clone()),
+            },
         }
     }
 }

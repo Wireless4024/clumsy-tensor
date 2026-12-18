@@ -16,6 +16,8 @@ use anyhow::{
     bail,
     ensure,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -128,18 +130,18 @@ trait ErasedBackend {
         request: &'a Request<'_>,
         init: Option<Initialization<'a>>,
         group: Option<&'a crate::ExecutionGroup>,
-    ) -> crate::LocalFuture<'a, Result<crate::Weight>>;
+    ) -> LocalBoxFuture<'a, Result<crate::Weight>>;
     fn get<'a>(
         &'a self,
         request: &'a Request<'_>,
         init: Option<Initialization<'a>>,
-    ) -> crate::LocalFuture<'a, Result<Tensor>>;
-    fn get_existing<'a>(&'a self, name: &'a str) -> crate::LocalFuture<'a, Result<Tensor>>;
+    ) -> LocalBoxFuture<'a, Result<Tensor>>;
+    fn get_existing<'a>(&'a self, name: &'a str) -> LocalBoxFuture<'a, Result<Tensor>>;
     fn get_mutable<'a>(
         &'a self,
         request: &'a Request<'_>,
         init: Option<Initialization<'a>>,
-    ) -> crate::LocalFuture<'a, Result<TensorMut>>;
+    ) -> LocalBoxFuture<'a, Result<TensorMut>>;
     fn execution_group(&self, name: &str) -> Result<Option<crate::ExecutionGroup>>;
     fn is_placement(&self) -> bool;
     fn check_group_declaration(&self) -> Result<()>;
@@ -155,25 +157,25 @@ impl<B: Backend> ErasedBackend for B {
         request: &'a Request<'_>,
         init: Option<Initialization<'a>>,
         group: Option<&'a crate::ExecutionGroup>,
-    ) -> crate::LocalFuture<'a, Result<crate::Weight>> {
-        Box::pin(Backend::get_weight(self, request, init, group))
+    ) -> LocalBoxFuture<'a, Result<crate::Weight>> {
+        Backend::get_weight(self, request, init, group).boxed_local()
     }
     fn get<'a>(
         &'a self,
         request: &'a Request<'_>,
         init: Option<Initialization<'a>>,
-    ) -> crate::LocalFuture<'a, Result<Tensor>> {
-        Box::pin(Backend::get(self, request, init))
+    ) -> LocalBoxFuture<'a, Result<Tensor>> {
+        Backend::get(self, request, init).boxed_local()
     }
-    fn get_existing<'a>(&'a self, name: &'a str) -> crate::LocalFuture<'a, Result<Tensor>> {
-        Box::pin(Backend::get_existing(self, name))
+    fn get_existing<'a>(&'a self, name: &'a str) -> LocalBoxFuture<'a, Result<Tensor>> {
+        Backend::get_existing(self, name).boxed_local()
     }
     fn get_mutable<'a>(
         &'a self,
         request: &'a Request<'_>,
         init: Option<Initialization<'a>>,
-    ) -> crate::LocalFuture<'a, Result<TensorMut>> {
-        Box::pin(Backend::get_mutable(self, request, init))
+    ) -> LocalBoxFuture<'a, Result<TensorMut>> {
+        Backend::get_mutable(self, request, init).boxed_local()
     }
     fn execution_group(&self, name: &str) -> Result<Option<crate::ExecutionGroup>> {
         Backend::execution_group(self, name)

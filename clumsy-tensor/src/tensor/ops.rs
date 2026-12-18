@@ -18,6 +18,8 @@ use core::{
         Poll,
     },
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
 /// The not-yet-executed result of an operator expression. Await it to run the
 /// operation; dropping it without awaiting runs nothing.
@@ -37,10 +39,10 @@ use core::{
 /// # Ok::<(), clumsy_tensor::Error>(())
 /// ```
 #[must_use = "an operator expression runs only when awaited"]
-pub struct Pending(Pin<Box<dyn Future<Output = Result<Tensor>>>>);
+pub struct Pending(LocalBoxFuture<'static, Result<Tensor>>);
 impl Pending {
     fn new(work: impl Future<Output = Result<Tensor>> + 'static) -> Self {
-        Self(Box::pin(work))
+        Self(work.boxed_local())
     }
 }
 impl Future for Pending {

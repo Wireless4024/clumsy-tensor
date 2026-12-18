@@ -8,6 +8,7 @@ use crate::{
     TensorElement,
     TensorError,
 };
+use futures_util::FutureExt;
 pub(crate) mod composition;
 pub(crate) mod rows;
 use clumsy_kernels::data::{
@@ -21,7 +22,10 @@ use clumsy_kernels::data::{
 
 #[cfg(feature = "dynamic")]
 use clumsy_kernels::data::arguments::FillKernel;
-use futures_util::future::Either;
+use futures_util::future::{
+    Either,
+    LocalBoxFuture,
+};
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use anyhow::Context;
@@ -51,7 +55,7 @@ pub(crate) async fn scalar_like(tensor: &Tensor, value: f64) -> Result<Tensor> {
 // A CPU or native fill or copy is complete or enqueued on return. A dynamic
 // device's allocation and launch are still to be awaited, and so is the copy
 // a U24 fill is made of, on every owner.
-type Pending<'a, T> = Either<T, crate::LocalFuture<'a, Result<T>>>;
+type Pending<'a, T> = Either<T, LocalBoxFuture<'a, Result<T>>>;
 
 async fn settle<T>(pending: Result<Pending<'_, T>>) -> Result<T> {
     match pending? {
@@ -77,7 +81,7 @@ trait Fill<T: TensorElement> {
 impl<T: TensorElement> Fill<T> for () {
     default fn apply<'a>(target: &'a Tensor, value: T) -> Result<Pending<'a, ()>> {
         if T::DTYPE == DType::U24 {
-            return Ok(Either::Right(Box::pin(fill_by_copy(target, value))));
+            return Ok(Either::Right(fill_by_copy(target, value).boxed_local()));
         }
         Err(TensorError::UnsupportedOperation {
             operation: "fill",
@@ -92,7 +96,7 @@ impl<T: TensorElement> Fill<T> for () {
         pool: Option<&'a crate::TensorPool>,
     ) -> Result<Pending<'a, Tensor>> {
         if T::DTYPE == DType::U24 {
-            return Ok(Either::Right(Box::pin(full_by_copy(value, dims, device, pool))));
+            return Ok(Either::Right(full_by_copy(value, dims, device, pool).boxed_local()));
         }
         Err(TensorError::UnsupportedOperation {
             operation: "full",
@@ -150,9 +154,10 @@ impl<T: TensorElement + StoredWord> Fill<T> for () {
         let mut storage = target.storage().write()?;
         #[cfg(feature = "dynamic")]
         if matches!(&*storage, Allocation::Dynamic(_)) {
-            return Ok(Either::Right(Box::pin(async move {
-                fill_dynamic(&mut storage, target.start_offset(), target.numel(), value).await
-            })));
+            return Ok(Either::Right(
+                async move { fill_dynamic(&mut storage, target.start_offset(), target.numel(), value).await }
+                    .boxed_local(),
+            ));
         }
         fill_allocation(&mut storage, target.start_offset(), target.numel(), value).map(Either::Left)
     }
@@ -170,12 +175,15 @@ impl<T: TensorElement + StoredWord> Fill<T> for () {
             .ok_or(TensorError::Layout(crate::LayoutError::ArithmeticOverflow))?;
         #[cfg(feature = "dynamic")]
         if let crate::Device::Dynamic(dynamic) = device {
-            return Ok(Either::Right(Box::pin(async move {
-                let allocation = filled_dynamic(dynamic, &layout, value).await?;
-                // SAFETY: the launch wrote every value of this exactly sized allocation, or it holds
-                // none; an error drops it unpublished.
-                Tensor::from_storage(unsafe { crate::Storage::initialized(T::DTYPE, allocation) }, layout, 0)
-            })));
+            return Ok(Either::Right(
+                async move {
+                    let allocation = filled_dynamic(dynamic, &layout, value).await?;
+                    // SAFETY: the launch wrote every value of this exactly sized allocation, or it holds
+                    // none; an error drops it unpublished.
+                    Tensor::from_storage(unsafe { crate::Storage::initialized(T::DTYPE, allocation) }, layout, 0)
+                }
+                .boxed_local(),
+            ));
         }
         let mut allocation = if let Some(pool) = pool {
             pool.acquire(bytes, device.as_ref())?
@@ -206,8 +214,8 @@ pub(crate) async fn full_in<T: TensorElement>(
     if let crate::Device::Dynamic(dynamic) = device {
         return match attempt {
             Err(refusal) => {
-                crate::execution::dynamic::last_resort(dynamic, refusal, [], async |[]| {
-                    Box::pin(full_in(value, dims, &crate::Device::Cpu, None)).await
+                crate::execution::dynamic::last_resort(dynamic, refusal, [], |_| {
+                    full_in(value, dims, &crate::Device::Cpu, None)
                 })
                 .await
             }
@@ -463,30 +471,33 @@ where
         if source.is_empty() {
             return Ok(Either::Left(()));
         }
-        return Ok(Either::Right(Box::pin(async move {
-            let Allocation::Dynamic(written) = &*target else {
-                return Err(TensorError::BackendMismatch.into());
-            };
-            let end = offset
-                .checked_add(source.numel())
-                .and_then(|end| end.checked_mul(size_of::<T>()))
-                .ok_or(TensorError::StorageBounds)?;
-            // Only a private encoder destination can be writable and encoded.
-            // Copy its header, codes or scales as storage words without ever
-            // changing the backing format or publishing a dense alias.
-            let format = match written.buffer().spec().format() {
-                clumsy_kernels::backend::Format::Encoded(codec) => crate::StorageFormat::Encoded(codec),
-                clumsy_kernels::backend::Format::Dense(_) => crate::StorageFormat::Dense(T::DTYPE),
-            };
-            let mut region = Allocation::Dynamic(written.region(offset * size_of::<T>()..end, format)?);
-            settle(copy_dynamic(
-                source,
-                written.device(),
-                &prepared,
-                Some((&source_storage, &mut region)),
-            ))
-            .await
-        })));
+        return Ok(Either::Right(
+            async move {
+                let Allocation::Dynamic(written) = &*target else {
+                    return Err(TensorError::BackendMismatch.into());
+                };
+                let end = offset
+                    .checked_add(source.numel())
+                    .and_then(|end| end.checked_mul(size_of::<T>()))
+                    .ok_or(TensorError::StorageBounds)?;
+                // Only a private encoder destination can be writable and encoded.
+                // Copy its header, codes or scales as storage words without ever
+                // changing the backing format or publishing a dense alias.
+                let format = match written.buffer().spec().format() {
+                    clumsy_kernels::backend::Format::Encoded(codec) => crate::StorageFormat::Encoded(codec),
+                    clumsy_kernels::backend::Format::Dense(_) => crate::StorageFormat::Dense(T::DTYPE),
+                };
+                let mut region = Allocation::Dynamic(written.region(offset * size_of::<T>()..end, format)?);
+                settle(copy_dynamic(
+                    source,
+                    written.device(),
+                    &prepared,
+                    Some((&source_storage, &mut region)),
+                ))
+                .await
+            }
+            .boxed_local(),
+        ));
     }
     #[cfg(any(feature = "cuda", feature = "hip"))]
     let target_range = offset * size_of::<T>()..(offset + source.numel()) * size_of::<T>();
@@ -710,24 +721,27 @@ fn copy_entry<'a, T: TensorElement + Stored, A: 'a>(
     let Some((from, destination)) = grants else {
         return Ok(Either::Left(()));
     };
-    Ok(Either::Right(Box::pin(async move {
-        let (table, axes);
-        let (inputs, reads): (&[&Tensor], &[&Allocation]) = if words.is_empty() {
-            (&[source], &[from])
-        } else {
-            table = Tensor::from_slice_on(words, &[words.len()], &owner).await?;
-            axes = table.storage().read()?;
-            (&[source, &table], &[from, &axes])
-        };
-        // SAFETY: the caller holds the source read and exclusive exact destination
-        // region. The validated source layout counts storage words; any external
-        // axes are initialized and read-granted until submission.
-        unsafe {
-            Kernel::new(&owner, &DATA, &entry)
-                .built_in(device, inputs, reads, &[written], &[destination], bind)
-                .await
+    Ok(Either::Right(
+        async move {
+            let (table, axes);
+            let (inputs, reads): (&[&Tensor], &[&Allocation]) = if words.is_empty() {
+                (&[source], &[from])
+            } else {
+                table = Tensor::from_slice_on(words, &[words.len()], &owner).await?;
+                axes = table.storage().read()?;
+                (&[source, &table], &[from, &axes])
+            };
+            // SAFETY: the caller holds the source read and exclusive exact destination
+            // region. The validated source layout counts storage words; any external
+            // axes are initialized and read-granted until submission.
+            unsafe {
+                Kernel::new(&owner, &DATA, &entry)
+                    .built_in(device, inputs, reads, &[written], &[destination], bind)
+                    .await
+            }
         }
-    })))
+        .boxed_local(),
+    ))
 }
 
 pub(crate) async fn copy_new(source: &Tensor) -> Result<Tensor> {
@@ -739,7 +753,7 @@ pub(crate) async fn copy_new(source: &Tensor) -> Result<Tensor> {
 pub(crate) async fn copy_new_in(source: &Tensor, pool: Option<&crate::TensorPool>) -> Result<Tensor> {
     let attempt = copy_on_owner(source, pool).await;
     crate::execution::or_last_resort(source, attempt, [source], async |[source]| {
-        Box::pin(copy_new_in(&source, None)).await
+        copy_new_in(&source, None).await
     })
     .await
 }

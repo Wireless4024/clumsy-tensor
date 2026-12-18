@@ -15,6 +15,8 @@ use clumsy_compute::{
     LiteralValue,
     LiteralVisitor,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 use serde::{
     Deserialize,
     Serialize,
@@ -132,9 +134,9 @@ impl Init {
             device: &'a Device,
         }
         impl<'a> LiteralVisitor for Fill<'a> {
-            type Output = crate::LocalFuture<'a, Result<TensorMut>>;
+            type Output = LocalBoxFuture<'a, Result<TensorMut>>;
             fn visit<T: LiteralValue>(self, value: T) -> Self::Output {
-                Box::pin(TensorMut::full(value, self.shape, self.device))
+                TensorMut::full(value, self.shape, self.device).boxed_local()
             }
         }
         literal.visit(Fill { shape, device })?.await

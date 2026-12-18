@@ -1517,8 +1517,13 @@ impl Model {
         // Explicit diagnostic requests need not match the attached head's layers.
         let attached_layers =
             matches!((inputs, speculation.as_ref()), (DraftInputs::Layers(ids), Some(block)) if ids == block.layers);
-        let mut run = async |range: std::ops::Range<usize>, mut hidden: Tensor| -> Result<Tensor> {
-            for index in range {
+        let mut start = 0;
+        let mut run = async |cluster: usize, mut hidden: Tensor| -> Result<Tensor> {
+            let end = match &model.streaming {
+                Some(plan) => start + plan.clusters[cluster].groups().len(),
+                None => model.layers.len(),
+            };
+            for index in start..end {
                 let layer = &model.layers[index];
                 let past = lanes
                     .iter()
@@ -1549,32 +1554,39 @@ impl Model {
                     LayerState::Recurrent(_) => None,
                 });
                 let mut rows = speculation.is_some().then(Rows::default);
-                let (output, state) = layer
-                    .group
-                    .execute(&[hidden], false, async |inputs| {
-                        if checkpoint {
-                            return Ok((layer.checkpoint(&inputs[0], rotary, c, index, &counts).await?, None));
-                        }
-                        layer
-                            .body
-                            .forward(
-                                &inputs[0],
-                                &counts,
-                                &past,
-                                history,
-                                rotary,
-                                c,
-                                index,
-                                &mut |name, tensor| {
-                                    if let Some(observe) = &mut observe {
-                                        observe(name, tensor)
-                                    }
-                                },
-                                rows.as_mut(),
-                            )
-                            .await
-                    })
-                    .await?;
+                let (output, state) = if checkpoint {
+                    let output = layer
+                        .group
+                        .execute(&[hidden], false, |inputs: &[Tensor]| {
+                            layer.checkpoint(inputs[0].clone(), rotary, c, index, &counts)
+                        })
+                        .await?;
+                    (output, None)
+                } else {
+                    layer
+                        .group
+                        .execute(&[hidden], false, async |inputs| {
+                            layer
+                                .body
+                                .forward(
+                                    &inputs[0],
+                                    &counts,
+                                    &past,
+                                    history,
+                                    rotary,
+                                    c,
+                                    index,
+                                    &mut |name, tensor| {
+                                        if let Some(observe) = &mut observe {
+                                            observe(name, tensor)
+                                        }
+                                    },
+                                    rows.as_mut(),
+                                )
+                                .await
+                        })
+                        .await?
+                };
                 hidden = output;
                 if let Some(slots) = &mut tapped {
                     layer.capture_output(&hidden, slots);
@@ -1643,19 +1655,13 @@ impl Model {
                     model.placement.trim_evictable().await?;
                 }
             }
+            start = end;
             Ok(hidden)
         };
         let hidden = if let Some(plan) = &model.streaming {
-            let mut start = 0;
-            plan.run(hidden, true, async |index, input| {
-                let end = start + plan.clusters[index].groups().len();
-                let output = run(start..end, input).await;
-                start = end;
-                output
-            })
-            .await?
+            plan.run(hidden, true, run).await?
         } else {
-            run(0..model.layers.len(), hidden).await?
+            run(0, hidden).await?
         };
         // Select before norm unless the attached head needs every normalized row.
         let hidden = if let Some(slots) = &mut tapped
@@ -1821,7 +1827,7 @@ impl PlacedLayer {
 
     async fn checkpoint(
         &self,
-        input: &Tensor,
+        input: Tensor,
         rotary: &Rotary,
         c: &Config,
         index: usize,
@@ -1829,7 +1835,7 @@ impl PlacedLayer {
     ) -> Result<Tensor> {
         use clumsy_nn::activation_checkpoint::inferred_region;
         let (weights, bind) = self.group.lora_replay_inputs(&self.variables)?;
-        let mut ports = vec![input.clone(), rotary.cos.clone(), rotary.sin.clone()];
+        let mut ports = vec![input, rotary.cos.clone(), rotary.sin.clone()];
         ports.extend(weights);
         let (dtypes, layout) = (self.delta_dtypes, self.layout);
         let (c, counts) = (c.clone(), counts.to_vec());

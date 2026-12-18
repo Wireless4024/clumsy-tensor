@@ -21,11 +21,12 @@ use crate::operation::{
     },
 };
 use crate::{
-    LocalFuture,
     Result,
     Tensor,
     TensorError,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 use std::{
     collections::{
         HashMap,
@@ -545,8 +546,8 @@ impl Targets for ProducerTargets<'_> {
     fn needed(&self, input: usize) -> bool {
         self.inputs[input].requires_grad()
     }
-    fn contribute(&mut self, input: usize, value: Contribution) -> LocalFuture<'_, Result<()>> {
-        Box::pin(async move {
+    fn contribute(&mut self, input: usize, value: Contribution) -> LocalBoxFuture<'_, Result<()>> {
+        async move {
             let tensor = &self.inputs[input];
             match value {
                 Contribution::Unrequested => Ok(()),
@@ -575,10 +576,10 @@ impl Targets for ProducerTargets<'_> {
                         .await
                 }
             }
-        })
+        }.boxed_local()
     }
-    fn write<'a>(&'a mut self, input: usize, writer: &'a mut dyn DestinationWriter) -> LocalFuture<'a, Result<()>> {
-        Box::pin(async move {
+    fn write<'a>(&'a mut self, input: usize, writer: &'a mut dyn DestinationWriter) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
             if !self.detach {
                 return Err(TensorError::HigherOrderNotSupported {
                     operation: "direct gradient destination",
@@ -602,7 +603,8 @@ impl Targets for ProducerTargets<'_> {
                     Ok(())
                 })
                 .await
-        })
+        }
+        .boxed_local()
     }
 }
 

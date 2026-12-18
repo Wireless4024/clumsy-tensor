@@ -1063,16 +1063,7 @@ async fn sdpa_dense(
 ) -> Result<Tensor> {
     let attempt = sdpa_dense_on_owner(query, key, value, position, scale, window, round_probability).await;
     crate::execution::or_last_resort(query, attempt, [query, key, value], async |[query, key, value]| {
-        Box::pin(sdpa_dense(
-            &query,
-            &key,
-            &value,
-            position,
-            scale,
-            window,
-            round_probability,
-        ))
-        .await
+        sdpa_dense_on_owner(&query, &key, &value, position, scale, window, round_probability).await
     })
     .await
 }

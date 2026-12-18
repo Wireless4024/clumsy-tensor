@@ -14,11 +14,16 @@ use clumsy_compute::{
     ops::UnaryOp,
 };
 use clumsy_kernels::unary;
-use futures_util::future::Either;
+#[cfg(feature = "dynamic")]
+use futures_util::FutureExt;
+use futures_util::future::{
+    Either,
+    LocalBoxFuture,
+};
 
 // Native and inline CPU execution return directly; a dynamic device's
 // allocation, preparation and launch need an erased future.
-type UnaryOutput<'a> = Either<Tensor, crate::LocalFuture<'a, Result<Tensor>>>;
+type UnaryOutput<'a> = Either<Tensor, LocalBoxFuture<'a, Result<Tensor>>>;
 
 pub(crate) async fn map_unary<Op: 'static>(op: Op, input: &Tensor) -> Result<Tensor> {
     let capture = crate::capture::Attempt::new();
@@ -132,24 +137,27 @@ where
             Allocation::Hip(source) => super::hip::Unary::<T>::execute(&self, source, input.start_offset(), &prepared)?,
             #[cfg(feature = "dynamic")]
             Allocation::Dynamic(_) => {
-                return Ok(Either::Right(Box::pin(async move {
-                    let launch = match <Self as super::dynamic::Unary<T>>::execute(&self, input, allocation, &prepared)
-                    {
-                        Ok(launch) => launch.await,
-                        Err(refusal) => Err(refusal),
-                    };
-                    match (launch, input.device()) {
-                        (Ok(output), _) => finish(self, crate::PooledAllocation::unpooled(output), prepared),
-                        // The operation is still owned here, so the CPU can apply it.
-                        (Err(refusal), crate::DeviceRef::Dynamic(device)) => {
-                            super::dynamic::last_resort(device, refusal, [input], async |[input]| {
-                                Box::pin(apply_unary(self, &input)).await
-                            })
-                            .await
+                return Ok(Either::Right(
+                    async move {
+                        let launch =
+                            match <Self as super::dynamic::Unary<T>>::execute(&self, input, allocation, &prepared) {
+                                Ok(launch) => launch.await,
+                                Err(refusal) => Err(refusal),
+                            };
+                        match (launch, input.device()) {
+                            (Ok(output), _) => finish(self, crate::PooledAllocation::unpooled(output), prepared),
+                            // The operation is still owned here, so the CPU can apply it.
+                            (Err(refusal), crate::DeviceRef::Dynamic(device)) => {
+                                super::dynamic::last_resort(device, refusal, [input], async |[input]| {
+                                    apply_unary(self, &input).await
+                                })
+                                .await
+                            }
+                            (Err(refusal), _) => Err(refusal),
                         }
-                        (Err(refusal), _) => Err(refusal),
                     }
-                })));
+                    .boxed_local(),
+                ));
             }
         };
         Ok(Either::Left(finish(self, allocation, prepared)?))

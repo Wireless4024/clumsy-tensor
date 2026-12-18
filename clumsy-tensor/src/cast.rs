@@ -47,22 +47,15 @@ impl Tensor {
     /// underflow zero and overflow infinity. These casts support graph VJP/JVP
     /// and coefficientwise Taylor under the real-cast derivative convention.
     pub fn to_dtype(&self, dtype: DType) -> impl Future<Output = Result<Self>> {
-        cast(self, dtype)
+        crate::execution::on_owner([self], move |[input]: [Tensor; 1]| cast_on_owner(input, dtype))
     }
 }
 
-async fn cast(input: &Tensor, dtype: DType) -> Result<Tensor> {
-    let attempt = cast_on_owner(input, dtype).await;
-    crate::execution::or_last_resort(input, attempt, [input], async |[input]| {
-        Box::pin(cast(&input, dtype)).await
-    })
-    .await
-}
-
-async fn cast_on_owner(input: &Tensor, dtype: DType) -> Result<Tensor> {
+async fn cast_on_owner(input: Tensor, dtype: DType) -> Result<Tensor> {
     if dtype == input.dtype() {
-        return Ok(input.clone());
+        return Ok(input);
     }
+    let input = &input;
     input.storage().require_dense("to_dtype")?;
     let expansion = expansion_dtype(input.dtype()) || expansion_dtype(dtype);
     let decimal = matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512)

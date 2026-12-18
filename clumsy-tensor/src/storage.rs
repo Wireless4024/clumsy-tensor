@@ -13,6 +13,8 @@ use clumsy_compute::{
     Scalar,
     memory::MemoryValue,
 };
+#[cfg(feature = "dynamic")]
+use futures_util::FutureExt;
 use std::cell::{
     Cell,
     OnceCell,
@@ -149,7 +151,7 @@ impl Allocation {
         match device {
             #[cfg(feature = "dynamic")]
             DeviceRef::Dynamic(device) => Ok(Self::Dynamic(
-                Box::pin(DynamicAllocation::new(format, bytes, device)).await?,
+                DynamicAllocation::new(format, bytes, device).boxed_local().await?,
             )),
             _ => {
                 let _ = format;
@@ -336,12 +338,9 @@ impl Storage {
             Device::Dynamic(device) => Ok(Self::new(
                 T::DTYPE,
                 Allocation::Dynamic(
-                    Box::pin(DynamicAllocation::copy(
-                        StorageFormat::Dense(T::DTYPE),
-                        bytes(values),
-                        device,
-                    ))
-                    .await?,
+                    DynamicAllocation::copy(StorageFormat::Dense(T::DTYPE), bytes(values), device)
+                        .boxed_local()
+                        .await?,
                 ),
             )),
         }
@@ -501,7 +500,7 @@ impl Storage {
         match (&*self.read_encoded()?, device) {
             #[cfg(feature = "dynamic")]
             (Allocation::Cpu(value), Device::Dynamic(device)) => {
-                Box::pin(async {
+                async {
                     // SAFETY: published CPU storage is fully initialized; the read
                     // guard excludes writers while bytes are copied into owned staging.
                     let bytes = unsafe { value.slice::<u8>() };
@@ -511,12 +510,13 @@ impl Storage {
                             DynamicAllocation::copy_aligned(self.format, bytes, view_alignment, device).await?,
                         ),
                     ))
-                })
+                }
+                .boxed_local()
                 .await
             }
             #[cfg(feature = "dynamic")]
             (Allocation::Dynamic(value), target) => {
-                Box::pin(async {
+                async {
                     // SAFETY: the enclosing read guard keeps the complete published
                     // range initialized and immutable through readback/cancellation.
                     let host = unsafe { value.download().await? };
@@ -546,12 +546,13 @@ impl Storage {
                         }
                     };
                     Ok(Self::with_format(self.format, allocation))
-                })
+                }
+                .boxed_local()
                 .await
             }
             #[cfg(all(feature = "dynamic", feature = "cuda"))]
             (Allocation::Cuda(value), Device::Dynamic(device)) => {
-                Box::pin(async {
+                async {
                     // SAFETY: the published range stays read-borrowed through native completion.
                     let host = unsafe { value.download().await? };
                     // SAFETY: readback returned a completely initialized CPU allocation.
@@ -562,12 +563,13 @@ impl Storage {
                             DynamicAllocation::copy_aligned(self.format, bytes, view_alignment, device).await?,
                         ),
                     ))
-                })
+                }
+                .boxed_local()
                 .await
             }
             #[cfg(all(feature = "dynamic", feature = "hip"))]
             (Allocation::Hip(value), Device::Dynamic(device)) => {
-                Box::pin(async {
+                async {
                     // SAFETY: the published range stays read-borrowed through native completion.
                     let host = unsafe { value.download().await? };
                     // SAFETY: readback returned a completely initialized CPU allocation.
@@ -578,7 +580,8 @@ impl Storage {
                             DynamicAllocation::copy_aligned(self.format, bytes, view_alignment, device).await?,
                         ),
                     ))
-                })
+                }
+                .boxed_local()
                 .await
             }
             #[cfg(feature = "hip")]

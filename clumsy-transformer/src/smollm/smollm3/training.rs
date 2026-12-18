@@ -61,8 +61,8 @@ impl<M: Module> Model<M> {
     /// Each invocation owns a fresh paged cache; saved backward values outlive it.
     /// Training parameters must come from a training VarBuilder/VarStore. This
     /// does not change leaf tracking or detach parameters supplied by the caller.
-    pub async fn forward_sequence(&self, tokens: &[U24]) -> Result<Tensor> {
-        TransformerModel::forward(self, tokens, Logits::All).await
+    pub fn forward_sequence(&self, tokens: &[U24]) -> impl Future<Output = Result<Tensor>> {
+        TransformerModel::forward(self, tokens, Logits::All)
     }
     /// Next-token SFT loss. Labels align with input tokens before shifting:
     /// logits at position i predict labels[i+1]; the final logit is masked.

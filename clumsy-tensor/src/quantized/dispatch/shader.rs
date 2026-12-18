@@ -44,12 +44,10 @@ use clumsy_kernels::data::block_codec::{
     Fp8BlockEncodeKernel,
     clumsy_fp8_e5m2_to_e4,
 };
-use core::{
-    future::Future,
-    pin::Pin,
-};
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
-type Pending<'a> = Pin<Box<dyn Future<Output = Result<(TensorMut, Option<TensorMut>)>> + 'a>>;
+type Pending<'a> = LocalBoxFuture<'a, Result<(TensorMut, Option<TensorMut>)>>;
 
 /// Check the actual packet before fitting a scale or allocating an output.
 /// The encoder reads header bytes on device, not during admission.
@@ -226,7 +224,7 @@ unsafe fn launch<'a, A: 'static, const N: usize>(
     }
     let _read = inputs[0].storage().read_encoded()?;
     Kernel::new(&owner, &clumsy_kernels::DATA, &entry).offered_fresh(device, &inputs, &specs, &bind)?;
-    Ok(Box::pin(async move {
+    Ok(async move {
         // Invalid input can leave codes unwritten, and the status is an
         // atomic OR. Use initialized outputs even on a failed invocation.
         let mut payload = TensorMut::full(0u8, &[len], &owner).await?;
@@ -247,5 +245,6 @@ unsafe fn launch<'a, A: 'static, const N: usize>(
         let host = status.to_device(&Device::Cpu).await?;
         check_status(host.as_slice::<u32>()?[0])?;
         Ok((payload, scales))
-    }))
+    }
+    .boxed_local())
 }

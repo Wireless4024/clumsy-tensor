@@ -2,7 +2,6 @@
 //! Outer coefficient leaves retain their primal histories for later gradients.
 use super::{
     DType,
-    LocalFuture,
     Result,
     TaylorCapability,
     TaylorSeries,
@@ -16,6 +15,8 @@ use clumsy_compute::ops::{
     Polygamma,
     ZetaCoefficient,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
 // Descending attachment retains only the next coefficient, never this output.
 // The original input remains the sole differentiation input; the saved sibling
@@ -173,8 +174,8 @@ impl TaylorCapability for LogGammaCoefficient {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             admit(self.0, order, output.dtype())?;
             let coefficients =
                 special::log_gamma_coefficients(&x.coefficients()[0], self.0 + 1, self.0 + order as u32).await?;
@@ -182,7 +183,8 @@ impl TaylorCapability for LogGammaCoefficient {
                 binomial(coefficients[j - 1].clone(), self.0, j).await
             })
             .await
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for Polygamma {
@@ -194,8 +196,8 @@ impl TaylorCapability for Polygamma {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let base = self
                 .0
                 .checked_add(1)
@@ -211,7 +213,8 @@ impl TaylorCapability for Polygamma {
                 Ok(coefficient)
             })
             .await
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for ZetaCoefficient {
@@ -223,8 +226,8 @@ impl TaylorCapability for ZetaCoefficient {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             admit(self.order, order, output.dtype())?;
             let coefficients = special::zeta_coefficients(
                 &x.coefficients()[0],
@@ -237,7 +240,8 @@ impl TaylorCapability for ZetaCoefficient {
                 binomial(coefficients[j - 1].clone(), self.order, j).await
             })
             .await
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for Gamma {
@@ -249,12 +253,13 @@ impl TaylorCapability for Gamma {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             admit(0, order, output.dtype())?;
             let logarithm = x.coefficients()[0].log_gamma().await?;
             let series = LogGammaCoefficient(0).propagate(x, &logarithm, order).await?;
             clumsy_compute::ops::Exp.propagate(&series, output, order).await
-        })
+        }
+        .boxed_local()
     }
 }

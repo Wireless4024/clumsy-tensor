@@ -16,6 +16,7 @@ use anyhow::{
     ensure,
 };
 pub use clumsy_compute::ops::Operation;
+use futures_util::FutureExt;
 mod saves;
 pub(crate) mod sink;
 pub use saves::BackwardContext as DerivativeContext;
@@ -347,7 +348,10 @@ pub async fn invoke<Op: TensorOperation<I, O>, const I: usize, const O: usize>(
             Ok(forward.output)
         };
         if let Some(description) = capture {
-            return crate::capture::opaque_prepared(description, inputs, work).await;
+            // Keep capture state out of the ordinary forward future.
+            return crate::capture::opaque_prepared(description, inputs, work)
+                .boxed_local()
+                .await;
         }
         work.await
     }

@@ -58,7 +58,7 @@ pub async fn layer_norm(input: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64
     }
     .await;
     crate::execution::or_last_resort(input, attempt, [input, weight, bias], async |[input, weight, bias]| {
-        Box::pin(layer_norm(&input, &weight, &bias, eps)).await
+        layer_norm(&input, &weight, &bias, eps).await
     })
     .await
 }
@@ -74,7 +74,7 @@ pub async fn rms_norm(input: &Tensor, weight: &Tensor, eps: f64) -> Result<Tenso
     }
     .await;
     crate::execution::or_last_resort(input, attempt, [input, weight], async |[input, weight]| {
-        Box::pin(rms_norm(&input, &weight, eps)).await
+        rms_norm(&input, &weight, eps).await
     })
     .await
 }

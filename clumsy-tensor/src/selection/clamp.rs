@@ -26,6 +26,7 @@ use clumsy_kernels::ternary::clamp::{
     ClampArgs,
     ClampKernel,
 };
+use futures_util::FutureExt;
 mod backward;
 
 impl Tensor {
@@ -48,7 +49,7 @@ impl Tensor {
 async fn clamp(value: &Tensor, min: &Tensor, max: &Tensor) -> Result<Tensor> {
     let attempt = clamp_on_owner(value, min, max).await;
     crate::execution::or_last_resort(value, attempt, [value, min, max], async |[input, min, max]| {
-        Box::pin(clamp(&input, &min, &max)).await
+        clamp_on_owner(&input, &min, &max).await
     })
     .await
 }
@@ -77,7 +78,7 @@ async fn clamp_on_owner(value: &Tensor, min: &Tensor, max: &Tensor) -> Result<Te
             if let Some(moved) =
                 family::prepare(family::Family::Ternary, value, &inputs, bytes, kernel, "clamp").await?
             {
-                return Box::pin(clamp(&moved[0], &moved[1], &moved[2])).await;
+                return clamp(&moved[0], &moved[1], &moved[2]).boxed_local().await;
             }
             let allocation = family::launch(
                 family::Family::Ternary,

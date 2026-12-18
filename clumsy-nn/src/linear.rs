@@ -477,19 +477,44 @@ impl ModuleImpl for Linear {
         } else {
             weight
         };
+        let rank = input.layout().rank();
+        ensure!(rank >= 1, "Linear input must have rank at least one");
+        ensure!(
+            input.dim(-1)? == weight.layout().dim(1),
+            "Linear input feature dimension mismatch"
+        );
+        let frozen_weight;
+        let frozen_bias;
+        let (weight, bias) = if self.frozen {
+            frozen_weight = weight.detach();
+            frozen_bias = bias.as_deref().map(Tensor::detach);
+            (&frozen_weight, frozen_bias.as_ref())
+        } else {
+            (weight, bias.as_deref())
+        };
+        let (weight, fp8_scale) = projection_weight(input, weight, self.projection_policy).await?;
+        let projection = Projection {
+            weight: &weight,
+            bias,
+            fp8_scale,
+        };
+        let matrix;
+        let rows = if rank == 1 {
+            matrix = input.contiguous().await?.reshape(&[1, input.numel()])?;
+            &matrix
+        } else {
+            input
+        };
         // A residual belongs inside the activation, not on top of it.
         let activation = if self.adapter.is_some() {
             Activation::Linear
         } else {
             self.config.activation
         };
-        let base = if self.frozen {
-            let weight = weight.detach();
-            let bias = bias.as_deref().map(Tensor::detach);
-            forward_with(input, &weight, bias.as_ref(), self.projection_policy, activation).await?
-        } else {
-            forward_with(input, weight, bias.as_deref(), self.projection_policy, activation).await?
-        };
+        let mut base = activation.apply(rows, Some(projection)).await?;
+        if rank == 1 {
+            base = base.reshape(&[self.config.out_features])?;
+        }
         if self.adapter.is_none() {
             return Ok(base);
         }
@@ -497,23 +522,12 @@ impl ModuleImpl for Linear {
         self.config.activation.apply(&adapted, None).await
     }
 }
-pub(crate) async fn forward(input: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
-    forward_with(input, weight, bias, None, Activation::Linear).await
-}
-async fn forward_with(
+
+async fn projection_weight(
     input: &Tensor,
     weight: &Tensor,
-    bias: Option<&Tensor>,
     policy: Option<ProjectionPolicy>,
-    activation: Activation,
-) -> Result<Tensor> {
-    let rank = input.layout().rank();
-    ensure!(rank >= 1, "Linear input must have rank at least one");
-    ensure!(
-        input.dim(-1)? == weight.layout().dim(1),
-        "Linear input feature dimension mismatch"
-    );
-    let out_features = weight.layout().dim(0);
+) -> Result<(Tensor, Option<crate::Fp8Scale>)> {
     let prepared_weight = match policy {
         #[cfg(feature = "ggml")]
         Some(ProjectionPolicy::WeightTraining(format)) => {
@@ -564,24 +578,7 @@ async fn forward_with(
         }
         _ => None,
     };
-    let matrix;
-    let input = if rank == 1 {
-        matrix = input.contiguous().await?.reshape(&[1, input.numel()])?;
-        &matrix
-    } else {
-        input
-    };
-    let projection = Projection {
-        weight: &weight,
-        bias,
-        fp8_scale: activation_scale,
-    };
-    let output = activation.apply(input, Some(projection)).await?;
-    if rank == 1 {
-        output.reshape(&[out_features])
-    } else {
-        Ok(output)
-    }
+    Ok((weight, activation_scale))
 }
 impl SerializableModule for Linear {
     type Config = LinearConfig;

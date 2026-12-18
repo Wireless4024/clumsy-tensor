@@ -29,8 +29,8 @@ use clumsy_kernels::nn::triangular::{
 /// X is fresh. First-order F32 gradients of ignored A entries are zero.
 pub async fn solve_lower_unit(matrix: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     let attempt = invoke(SolveLowerUnit, &[matrix.clone(), rhs.clone()]).await;
-    crate::execution::or_last_resort(matrix, attempt, [matrix, rhs], async |[matrix, rhs]| {
-        Box::pin(solve_lower_unit(&matrix, &rhs)).await
+    crate::execution::or_last_resort(matrix, attempt, [matrix, rhs], async |inputs| {
+        invoke(SolveLowerUnit, &inputs).await
     })
     .await
 }

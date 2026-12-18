@@ -319,10 +319,11 @@ async unsafe fn dispatch(
 /// when it prepares the launch, after they exist.
 ///
 /// # Safety
-/// The caller holds initialized read access to `reads`, and the entry and the
-/// packet `bind` builds agree. The entry stays inside the bound extents,
-/// writes every byte of each output and writes scratch before reading it.
-async unsafe fn launch_fresh<A, W>(
+/// The caller holds initialized read access to `reads[n]` for `inputs[n]`,
+/// and the entry and the packet `bind` builds agree. The entry stays inside
+/// the bound extents, writes every byte of each fresh output and never reads
+/// output or scratch bytes before writing them.
+pub(super) async unsafe fn launch_fresh<A, W>(
     kernel: &Kernel<'_, A, W>,
     device: &DynamicDevice,
     inputs: &[&Tensor],
@@ -331,6 +332,7 @@ async unsafe fn launch_fresh<A, W>(
     scratch: &[usize],
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
 ) -> Result<Vec<Allocation>> {
+    paired(inputs.len(), reads.len())?;
     // SAFETY: the single pass fulfills the fresh output and scratch contract.
     let (outputs, _) = unsafe {
         launch_family(
@@ -641,7 +643,8 @@ pub(super) async unsafe fn built_in<A, W>(
     writes: &[&mut Allocation],
     bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
 ) -> Result<()> {
-    paired(inputs, reads, outputs.len(), writes.len())?;
+    paired(inputs.len(), reads.len())?;
+    paired(outputs.len(), writes.len())?;
     let destinations = writes.iter().map(|write| Extent::of(write));
     let (launch, bindings) = admit(kernel, device, inputs, reads, outputs, destinations, &[], false, bind).await?;
     // SAFETY: the caller holds the read and exclusive write access this
@@ -663,29 +666,10 @@ pub(super) async unsafe fn built_in<A, W>(
     unsafe { command.run() }
 }
 
-/// As [`built_in`], into outputs this call allocates once the launch is
-/// admitted. An output with no values is allocated without a launch.
-///
-/// # Safety
-/// As for [`built_in`], with every output fresh: the entry writes each one
-/// in full and reads none of them.
-pub(super) async unsafe fn built_in_fresh<A, W>(
-    kernel: &Kernel<'_, A, W>,
-    device: &DynamicDevice,
-    inputs: &[&Tensor],
-    reads: &[&Allocation],
-    outputs: &[ValueSpec],
-    bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
-) -> Result<Vec<Allocation>> {
-    paired(inputs, reads, outputs.len(), outputs.len())?;
-    // SAFETY: the caller upholds the same contract; the outputs are fresh.
-    unsafe { launch_fresh(kernel, device, inputs, reads, outputs, &[], bind).await }
-}
-
-/// Admission binds resource `n` to value `n`, so each list pairs with its values.
-fn paired(inputs: &[&Tensor], reads: &[&Allocation], outputs: usize, writes: usize) -> Result<()> {
+/// Admission binds resource `n` to value `n`.
+fn paired(values: usize, allocations: usize) -> Result<()> {
     ensure!(
-        inputs.len() == reads.len() && outputs == writes,
+        values == allocations,
         "a built-in launch pairs each value with its allocation"
     );
     Ok(())

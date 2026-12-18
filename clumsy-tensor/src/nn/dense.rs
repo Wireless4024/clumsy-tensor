@@ -20,6 +20,8 @@ use clumsy_kernels::nn::{
     PrepareError,
     PreparedMatmul,
 };
+#[cfg(feature = "dynamic")]
+use futures_util::FutureExt;
 
 pub(super) async fn matmul(lhs: &Tensor, rhs: &Tensor, operation: Gemm) -> Result<Tensor> {
     ensure!(
@@ -65,7 +67,7 @@ async fn declined(lhs: &Tensor, rhs: &Tensor, operation: Gemm, refusal: anyhow::
     #[cfg(feature = "dynamic")]
     if let crate::DeviceRef::Dynamic(device) = lhs.device() {
         return crate::execution::dynamic::last_resort(device, refusal, [lhs, rhs], async |[lhs, rhs]| {
-            Box::pin(matmul(&lhs, &rhs, operation)).await
+            matmul(&lhs, &rhs, operation).await
         })
         .await;
     }
@@ -82,7 +84,9 @@ async fn execute_on_owner(
     #[cfg(feature = "dynamic")]
     if matches!(lhs.device(), crate::DeviceRef::Dynamic(_)) {
         // Boxed, so a native owner's matmul does not carry the provider's launch state.
-        return Box::pin(crate::execution::dynamic::matmul(lhs, rhs, prepared, operation)).await;
+        return crate::execution::dynamic::matmul(lhs, rhs, prepared, operation)
+            .boxed_local()
+            .await;
     }
     match lhs.dtype() {
         DType::F32 => execute::<f32>(lhs, rhs, prepared, operation),

@@ -15,7 +15,6 @@ use crate::spec::{
 use crate::{
     ArithmeticIdentity,
     DType,
-    LocalFuture,
     Result,
     Tensor,
     TensorElement,
@@ -35,6 +34,8 @@ use core::{
     fmt,
     marker::PhantomData,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 mod gpu;
 mod graph;
@@ -221,7 +222,12 @@ trait TaylorCapability {
     fn supported(&self, _dtype: DType) -> bool;
     /// Spelled-out alternative configuration that does have a rule, for the preflight error.
     fn hint(&self, _dtype: DType) -> Option<&'static str>;
-    fn propagate<'a>(&'a self, _: &'a TaylorSeries, _: &'a Tensor, _: usize) -> LocalFuture<'a, Result<TaylorSeries>>;
+    fn propagate<'a>(
+        &'a self,
+        _: &'a TaylorSeries,
+        _: &'a Tensor,
+        _: usize,
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>>;
 }
 impl<T> TaylorCapability for T {
     default fn supported(&self, _dtype: DType) -> bool {
@@ -235,8 +241,9 @@ impl<T> TaylorCapability for T {
         _: &'a TaylorSeries,
         _: &'a Tensor,
         _: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move { anyhow::bail!("automatic Taylor unary unsupported for {}", core::any::type_name::<T>()) })
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move { anyhow::bail!("automatic Taylor unary unsupported for {}", core::any::type_name::<T>()) }
+            .boxed_local()
     }
 }
 async fn scaled(value: &Tensor, scale: f64) -> Result<Tensor> {
@@ -255,8 +262,8 @@ impl TaylorCapability for clumsy_compute::ops::Exp {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut y = TaylorSeries::constant(output.clone())?;
             for k in 1..=order {
                 let mut sum: Option<Tensor> = None;
@@ -268,7 +275,8 @@ impl TaylorCapability for clumsy_compute::ops::Exp {
                 y.push(degree_scale(&sum.expect("positive Taylor degree"), k, true).await?)?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Exp2 {
@@ -280,8 +288,8 @@ impl TaylorCapability for clumsy_compute::ops::Exp2 {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let input = &x.coefficients()[0];
             let device = input.device().to_owned();
             let base = match input.dtype() {
@@ -319,7 +327,8 @@ impl TaylorCapability for clumsy_compute::ops::Exp2 {
                 y.push(degree_scale(&sum.expect("positive Taylor degree").mul(&base).await?, k, true).await?)?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Cbrt {
@@ -331,8 +340,8 @@ impl TaylorCapability for clumsy_compute::ops::Cbrt {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut y = TaylorSeries::constant(output.clone())?;
             // 3*x*y'=x'*y; the real branch is smooth on either side of zero.
             // Coefficient k: 3*k*x0*yk=sum_j (4*j-3*k)*xj*y(k-j).
@@ -362,7 +371,8 @@ impl TaylorCapability for clumsy_compute::ops::Cbrt {
                 )?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Expm1 {
@@ -374,15 +384,16 @@ impl TaylorCapability for clumsy_compute::ops::Expm1 {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             // Positive degrees belong to exp(x); expm1(x0)+1 can erase its tail.
             let base = x.coefficients()[0].exp().await?;
             let exponential = clumsy_compute::ops::Exp.propagate(x, &base, order).await?;
             let mut coefficients = exponential.into_coefficients();
             coefficients[0] = output.clone();
             TaylorSeries::new(coefficients)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::TanhSlope {
@@ -394,8 +405,8 @@ impl TaylorCapability for clumsy_compute::ops::TanhSlope {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut tanh = TanhSeries::new(order)?;
             for k in 0..=order {
                 tanh.push(x.coefficient(k).await?).await?;
@@ -431,7 +442,8 @@ impl TaylorCapability for clumsy_compute::ops::TanhSlope {
                 slope.push(degree_scale(&numerator, k, true).await?)?;
             }
             Ok(slope)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Recip {
@@ -446,8 +458,8 @@ impl TaylorCapability for clumsy_compute::ops::Recip {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut y = TaylorSeries::constant(output.clone())?;
             for k in 1..=order {
                 let mut sum: Option<Tensor> = None;
@@ -464,7 +476,8 @@ impl TaylorCapability for clumsy_compute::ops::Recip {
                 )?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Rsqrt {
@@ -481,8 +494,8 @@ impl TaylorCapability for clumsy_compute::ops::Rsqrt {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut y = TaylorSeries::constant(output.clone())?;
             // 2*x*y'+x'*y=0; retain the actual input, saved output and all producers.
             for k in 1..=order {
@@ -509,7 +522,8 @@ impl TaylorCapability for clumsy_compute::ops::Rsqrt {
                 )?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Log1p {
@@ -521,8 +535,8 @@ impl TaylorCapability for clumsy_compute::ops::Log1p {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut y = TaylorSeries::constant(output.clone())?;
             let input = &x.coefficients()[0];
             let shifted = creation::ones_like(input).await?.add(input).await?;
@@ -548,7 +562,8 @@ impl TaylorCapability for clumsy_compute::ops::Log1p {
                 )?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 macro_rules! logarithm_base_taylor {
@@ -562,8 +577,8 @@ macro_rules! logarithm_base_taylor {
                 x: &'a TaylorSeries,
                 output: &'a Tensor,
                 order: usize,
-            ) -> LocalFuture<'a, Result<TaylorSeries>> {
-                Box::pin(async move {
+            ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+                async move {
                     let input = &x.coefficients()[0];
                     let device = input.device().to_owned();
                     let base = match input.dtype() {
@@ -621,7 +636,8 @@ macro_rules! logarithm_base_taylor {
                         )?;
                     }
                     Ok(y)
-                })
+                }
+                .boxed_local()
             }
         }
     };
@@ -642,8 +658,8 @@ impl TaylorCapability for clumsy_compute::ops::Sqrt {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut y = TaylorSeries::constant(output.clone())?;
             for k in 1..=order {
                 let mut numerator = x.coefficient(k).await?;
@@ -662,7 +678,8 @@ impl TaylorCapability for clumsy_compute::ops::Sqrt {
                 )?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Log {
@@ -674,8 +691,8 @@ impl TaylorCapability for clumsy_compute::ops::Log {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let input = &x.coefficients()[0];
             let base = if matches!(input.dtype(), DType::DECIMAL128 | DType::DECIMAL512) {
                 creation::ones_like(input)
@@ -718,7 +735,8 @@ impl TaylorCapability for clumsy_compute::ops::Log {
                 )?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Tanh {
@@ -736,8 +754,8 @@ impl TaylorCapability for clumsy_compute::ops::Tanh {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut cache = TanhSeries::new(order)?;
             for k in 0..=order {
                 cache.push(x.coefficient(k).await?).await?;
@@ -747,7 +765,8 @@ impl TaylorCapability for clumsy_compute::ops::Tanh {
                 y.push(coefficient.clone())?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Neg {
@@ -759,14 +778,15 @@ impl TaylorCapability for clumsy_compute::ops::Neg {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut y = TaylorSeries::constant(output.clone())?;
             for k in 1..=order {
                 y.push(x.coefficient(k).await?.neg().await?)?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 // Fixed public Abs convention: sign at the primal, zero at zero/NaN.
@@ -780,8 +800,8 @@ impl TaylorCapability for clumsy_compute::ops::Abs {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let primal = x.coefficients()[0].detach();
             let zero = crate::data::scalar_like(output, 0.).await?;
             let one = crate::data::scalar_like(output, 1.).await?;
@@ -796,7 +816,8 @@ impl TaylorCapability for clumsy_compute::ops::Abs {
                 y.push(x.coefficient(k).await?.mul(&factor).await?)?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Sqr {
@@ -808,14 +829,15 @@ impl TaylorCapability for clumsy_compute::ops::Sqr {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut y = TaylorSeries::constant(output.clone())?;
             for k in 1..=order {
                 y.push(x.mul_coefficient(x, k).await?)?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Cube {
@@ -827,8 +849,8 @@ impl TaylorCapability for clumsy_compute::ops::Cube {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut square = TaylorSeries::constant(x.coefficients()[0].mul(&x.coefficients()[0]).await?)?;
             for k in 1..=order {
                 square.push(x.mul_coefficient(x, k).await?)?;
@@ -838,7 +860,8 @@ impl TaylorCapability for clumsy_compute::ops::Cube {
                 y.push(square.mul_coefficient(x, k).await?)?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 macro_rules! bound_taylor {
@@ -855,8 +878,8 @@ macro_rules! bound_taylor {
                 x: &'a TaylorSeries,
                 output: &'a Tensor,
                 order: usize,
-            ) -> LocalFuture<'a, Result<TaylorSeries>> {
-                Box::pin(async move {
+            ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+                async move {
                     let mut y = TaylorSeries::constant(output.clone())?;
                     let $this = self;
                     for k in 1..=order {
@@ -864,7 +887,8 @@ macro_rules! bound_taylor {
                         y.push($body)?;
                     }
                     Ok(y)
-                })
+                }
+                .boxed_local()
             }
         }
     };
@@ -882,14 +906,15 @@ impl TaylorCapability for clumsy_compute::ops::Identity {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        async move {
             let mut y = TaylorSeries::constant(output.clone())?;
             for k in 1..=order {
                 y.push(x.coefficient(k).await?)?;
             }
             Ok(y)
-        })
+        }
+        .boxed_local()
     }
 }
 async fn sincos(x: &TaylorSeries, output: &Tensor, order: usize, sine: bool) -> Result<TaylorSeries> {
@@ -939,8 +964,8 @@ impl TaylorCapability for clumsy_compute::ops::Sin {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move { sincos(x, output, order, true).await })
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        sincos(x, output, order, true).boxed_local()
     }
 }
 impl TaylorCapability for clumsy_compute::ops::Cos {
@@ -952,8 +977,8 @@ impl TaylorCapability for clumsy_compute::ops::Cos {
         x: &'a TaylorSeries,
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<TaylorSeries>> {
-        Box::pin(async move { sincos(x, output, order, false).await })
+    ) -> LocalBoxFuture<'a, Result<TaylorSeries>> {
+        sincos(x, output, order, false).boxed_local()
     }
 }
 struct Local<T, Op> {

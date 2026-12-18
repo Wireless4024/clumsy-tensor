@@ -3,7 +3,6 @@ use crate::{
     DType,
     Device,
     DynLayout,
-    LocalFuture,
     Result,
     StorageFormat,
     Tensor,
@@ -12,6 +11,8 @@ use crate::{
     TensorPool,
 };
 use anyhow::ensure;
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
 /// Metadata only. A physical representation is not a gradient allocation policy.
 #[derive(Clone, Debug)]
@@ -137,11 +138,11 @@ impl GradientSpec {
 /// derived from the value domain; each graph record retains only this reference.
 pub(crate) struct GradientServices {
     pub dtype: DType,
-    zero: fn(&mut TensorMut) -> LocalFuture<'_, Result<()>>,
+    zero: fn(&mut TensorMut) -> LocalBoxFuture<'_, Result<()>>,
     #[allow(clippy::type_complexity)]
     // Keep the allocation service signature at its single table slot.
-    allocate: for<'a> fn(&'a [usize], &'a Device, Option<&'a TensorPool>) -> LocalFuture<'a, Result<TensorMut>>,
-    seed: for<'a> fn(&'a [usize], &'a Device) -> LocalFuture<'a, Result<Tensor>>,
+    allocate: for<'a> fn(&'a [usize], &'a Device, Option<&'a TensorPool>) -> LocalBoxFuture<'a, Result<TensorMut>>,
+    seed: for<'a> fn(&'a [usize], &'a Device) -> LocalBoxFuture<'a, Result<Tensor>>,
 }
 impl core::fmt::Debug for GradientServices {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -166,10 +167,10 @@ pub(crate) fn services<T: TensorElement + ArithmeticIdentity>() -> &'static Grad
     impl<T: TensorElement + ArithmeticIdentity> Typed<T> {
         const SERVICES: GradientServices = GradientServices {
             dtype: T::DTYPE,
-            zero: |target| Box::pin(target.fill(T::ZERO)),
-            allocate: |shape, owner, pool| Box::pin(TensorMut::full_in(T::ZERO, shape, owner, pool)),
+            zero: |target| target.fill(T::ZERO).boxed_local(),
+            allocate: |shape, owner, pool| TensorMut::full_in(T::ZERO, shape, owner, pool).boxed_local(),
             seed: |shape, owner| {
-                Box::pin(async move { Tensor::from_slice_on(&[T::ONE], &[], owner).await?.broadcast_as(shape) })
+                async move { Tensor::from_slice_on(&[T::ONE], &[], owner).await?.broadcast_as(shape) }.boxed_local()
             },
         };
     }

@@ -9,6 +9,8 @@ use anyhow::{
     Context,
     ensure,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
 fn matching_domain(inputs: &[Tensor], outputs: &[OutputSpec]) -> bool {
     let inputs = inputs
@@ -48,26 +50,54 @@ fn matching_domain(inputs: &[Tensor], outputs: &[OutputSpec]) -> bool {
 /// Boundary values are shared, not snapshotted; do not mutate them before reuse.
 /// Graph derivatives may retain replay-created values. Capture is unsupported.
 /// Metadata checks detect incompatible results, not arbitrary nondeterminism.
-pub async fn region<const I: usize, const O: usize>(
+pub fn region<const I: usize, const O: usize>(
     inputs: &[Tensor; I],
     outputs: [OutputSpec; O],
     replay: impl AsyncFn(&[Tensor; I]) -> Result<[Tensor; O]> + 'static,
-) -> Result<[Tensor; O]> {
+) -> impl Future<Output = Result<[Tensor; O]>> {
     run_region(inputs, Some(outputs), async move |ports| {
         replay(ports.try_into().expect("unchanged boundary arity")).await
     })
-    .await
 }
 
 /// Checkpoint a module whose installed parameters determine both the input
 /// arity and output cotangent precision. Run its ordinary forward, inspect the
 /// actual output contracts, then drop its interior tape before the next block.
 /// The repeatability and explicit dependency requirements of [`region`] apply.
-pub async fn inferred_region<const O: usize>(
+pub fn inferred_region<const O: usize>(
     inputs: &[Tensor],
     replay: impl AsyncFn(&[Tensor]) -> Result<[Tensor; O]> + 'static,
-) -> Result<[Tensor; O]> {
-    run_region(inputs, None, replay).await
+) -> impl Future<Output = Result<[Tensor; O]>> {
+    run_region(inputs, None, replay)
+}
+
+fn validate_inputs<const O: usize>(inputs: &[Tensor]) -> Result<()> {
+    crate::reject_capture("activation checkpoint region has no serialized replay recipe")?;
+    ensure!(
+        !inputs.is_empty() && O != 0,
+        "checkpoint needs boundary inputs and output slots"
+    );
+    let owner = inputs[0].device();
+    for (i, input) in inputs.iter().enumerate() {
+        ensure!(
+            input.device().same_device(&owner),
+            "checkpoint input {i} has a different owner; prepare the boundary first"
+        );
+    }
+    Ok(())
+}
+
+fn validate_outputs(owner: crate::DeviceRef<'_>, outputs: &[OutputSpec]) -> Result<()> {
+    for (i, output) in outputs.iter().enumerate() {
+        ensure!(
+            output.value.owner.as_ref().same_device(&owner),
+            "checkpoint output {i} has a different owner"
+        );
+        if let Some(g) = &output.cotangent {
+            g.validate_domain(&output.value)?;
+        }
+    }
+    Ok(())
 }
 
 async fn run_region<const O: usize>(
@@ -75,70 +105,46 @@ async fn run_region<const O: usize>(
     declared: Option<[OutputSpec; O]>,
     replay: impl AsyncFn(&[Tensor]) -> Result<[Tensor; O]> + 'static,
 ) -> Result<[Tensor; O]> {
-    async {
-        crate::reject_capture("activation checkpoint region has no serialized replay recipe")?;
-        ensure!(
-            !inputs.is_empty() && O != 0,
-            "checkpoint needs boundary inputs and output slots"
-        );
-        let owner = inputs[0].device();
-        for (i, input) in inputs.iter().enumerate() {
-            ensure!(
-                input.device().same_device(&owner),
-                "checkpoint input {i} has a different owner; prepare the boundary first"
-            );
-        }
-        let validate_outputs = |outputs: &[OutputSpec; O]| -> Result<()> {
-            for (i, output) in outputs.iter().enumerate() {
-                ensure!(
-                    output.value.owner.as_ref().same_device(&owner),
-                    "checkpoint output {i} has a different owner"
-                );
-                if let Some(g) = &output.cotangent {
-                    g.validate_domain(&output.value)?;
-                }
-            }
-            Ok(())
-        };
-        let (result, outputs) = if let Some(outputs) = declared {
-            validate_outputs(&outputs)?;
-            (crate::no_grad(replay(inputs)).await?, outputs)
-        } else {
-            let result = replay(inputs).await?;
-            let outputs = result.each_ref().map(|t| OutputSpec {
-                value: crate::ValueSpec::of(t),
-                cotangent: t.gradient_spec(),
-            });
-            validate_outputs(&outputs)?;
-            (result.map(|t| t.detach()), outputs)
-        };
-        for (i, (value, spec)) in result.iter().zip(&outputs).enumerate() {
-            spec.value
-                .validate(value)
-                .with_context(|| format!("checkpoint forward output {i}"))?;
-        }
-        if crate::autograd::recording()
-            && inputs.iter().any(Tensor::requires_grad)
-            && outputs.iter().any(|s| s.cotangent.is_some())
-        {
-            use super::record::{
-                OutputSlot,
-                Recorded,
-                attach_outputs,
-            };
-            let slots = core::array::from_fn(|i| OutputSlot::new(outputs[i].cotangent.as_ref().map(|g| g.services)));
-            let producer: std::rc::Rc<dyn Recorded> = std::rc::Rc::new(Region {
-                inputs: inputs.to_vec(),
-                outputs,
-                slots,
-                replay,
-            });
-            return attach_outputs::<_, O>(result, producer);
-        }
-        Ok(result.map(|value| value.detach()))
+    const LABEL: &str = "clumsy.checkpoint";
+    validate_inputs::<O>(inputs).context(LABEL)?;
+    let owner = inputs[0].device();
+    let (result, outputs) = if let Some(outputs) = declared {
+        validate_outputs(owner, &outputs).context(LABEL)?;
+        (crate::no_grad(replay(inputs)).await.context(LABEL)?, outputs)
+    } else {
+        let result = replay(inputs).await.context(LABEL)?;
+        let outputs = result.each_ref().map(|t| OutputSpec {
+            value: crate::ValueSpec::of(t),
+            cotangent: t.gradient_spec(),
+        });
+        validate_outputs(owner, &outputs).context(LABEL)?;
+        (result.map(|t| t.detach()), outputs)
+    };
+    for (i, (value, spec)) in result.iter().zip(&outputs).enumerate() {
+        spec.value
+            .validate(value)
+            .with_context(|| format!("checkpoint forward output {i}"))
+            .context(LABEL)?;
     }
-    .await
-    .context("clumsy.checkpoint")
+    if crate::autograd::recording()
+        && inputs.iter().any(Tensor::requires_grad)
+        && outputs.iter().any(|s| s.cotangent.is_some())
+    {
+        use super::record::{
+            OutputSlot,
+            Recorded,
+            attach_outputs,
+        };
+        let slots = core::array::from_fn(|i| OutputSlot::new(outputs[i].cotangent.as_ref().map(|g| g.services)));
+        let producer: std::rc::Rc<dyn Recorded> = std::rc::Rc::new(Region {
+            inputs: inputs.to_vec(),
+            outputs,
+            slots,
+            replay,
+        });
+        return attach_outputs::<_, O>(result, producer).context(LABEL);
+    }
+    Ok(result.map(|value| value.detach()))
 }
 
 struct Region<F, const O: usize> {
@@ -283,12 +289,12 @@ impl<const O: usize> super::record::PreparedVjp for GraphReplay<O> {
         self: Box<Self>,
         gradients: &'a [Option<Tensor>],
         targets: &'a mut dyn super::sink::Targets,
-    ) -> crate::LocalFuture<'a, Result<()>>
+    ) -> LocalBoxFuture<'a, Result<()>>
     where
         Self: 'a,
     {
         let Self { replay, prepared } = *self;
-        Box::pin(replay.backward(gradients, targets, true, Some(prepared)))
+        replay.backward(gradients, targets, true, Some(prepared)).boxed_local()
     }
 }
 impl<F: AsyncFn(&[Tensor]) -> Result<[Tensor; O]> + 'static, const O: usize> super::record::Recorded for Region<F, O> {
@@ -313,8 +319,8 @@ impl<F: AsyncFn(&[Tensor]) -> Result<[Tensor; O]> + 'static, const O: usize> sup
     fn prepare_taylor(
         &self,
         graph: bool,
-    ) -> crate::LocalFuture<'_, Result<Option<Box<dyn super::record::PreparedTaylor>>>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'_, Result<Option<Box<dyn super::record::PreparedTaylor>>>> {
+        async move {
             let replay = self.replay(true, |i| self.inputs[i].requires_grad()).await?;
             let outputs = replay
                 .outputs
@@ -325,10 +331,11 @@ impl<F: AsyncFn(&[Tensor]) -> Result<[Tensor; O]> + 'static, const O: usize> sup
             Ok(Some(
                 crate::autograd::prepare_taylor_boundary(outputs, &replay.inputs, graph).await?,
             ))
-        })
+        }
+        .boxed_local()
     }
-    fn prepare_graph(&self) -> crate::LocalFuture<'_, Result<Option<Box<dyn super::record::PreparedVjp>>>> {
-        Box::pin(async {
+    fn prepare_graph(&self) -> LocalBoxFuture<'_, Result<Option<Box<dyn super::record::PreparedVjp>>>> {
+        async {
             let replay = self.replay(true, |i| self.inputs[i].requires_grad()).await?;
             let prepared = crate::autograd::prepare_backward_boundary(
                 replay
@@ -342,10 +349,11 @@ impl<F: AsyncFn(&[Tensor]) -> Result<[Tensor; O]> + 'static, const O: usize> sup
             Ok(Some(
                 Box::new(GraphReplay { replay, prepared }) as Box<dyn super::record::PreparedVjp>
             ))
-        })
+        }
+        .boxed_local()
     }
-    fn prepare_jvp(&self, graph: bool) -> crate::LocalFuture<'_, Result<Option<Box<dyn super::record::PreparedJvp>>>> {
-        Box::pin(async move {
+    fn prepare_jvp(&self, graph: bool) -> LocalBoxFuture<'_, Result<Option<Box<dyn super::record::PreparedJvp>>>> {
+        async move {
             let replay = self.replay(true, |i| self.inputs[i].requires_grad()).await?;
             let outputs = replay
                 .outputs
@@ -356,7 +364,8 @@ impl<F: AsyncFn(&[Tensor]) -> Result<[Tensor; O]> + 'static, const O: usize> sup
             Ok(Some(
                 crate::autograd::prepare_jvp_boundary(outputs, &replay.inputs, graph).await?,
             ))
-        })
+        }
+        .boxed_local()
     }
     fn backward<'a>(
         &'a self,
@@ -365,8 +374,8 @@ impl<F: AsyncFn(&[Tensor]) -> Result<[Tensor; O]> + 'static, const O: usize> sup
         gradients: &'a [Option<Tensor>],
         targets: &'a mut dyn super::sink::Targets,
         graph: bool,
-    ) -> crate::LocalFuture<'a, Result<()>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
             ensure!(!graph, "checkpoint graph replay was not prepared");
             ensure!(gradients.len() == O, "checkpoint cotangent arity mismatch");
             if gradients.iter().all(Option::is_none) {
@@ -376,6 +385,7 @@ impl<F: AsyncFn(&[Tensor]) -> Result<[Tensor; O]> + 'static, const O: usize> sup
                 .await?
                 .backward(gradients, targets, false, None)
                 .await
-        })
+        }
+        .boxed_local()
     }
 }

@@ -22,6 +22,8 @@ use anyhow::{
     Context,
     ensure,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 use std::collections::{
     HashMap,
     HashSet,
@@ -153,14 +155,11 @@ impl Plan {
     }
 }
 impl PreparedJvp for Plan {
-    fn tangents<'a>(
-        self: Box<Self>,
-        tangents: &'a [Option<&Tensor>],
-    ) -> crate::LocalFuture<'a, Result<Vec<Option<Tensor>>>>
+    fn tangents<'a>(self: Box<Self>, tangents: &'a [Option<&Tensor>]) -> LocalBoxFuture<'a, Result<Vec<Option<Tensor>>>>
     where
         Self: 'a,
     {
-        Box::pin((*self).evaluate(tangents))
+        (*self).evaluate(tangents).boxed_local()
     }
 }
 pub(crate) async fn prepare_boundary(

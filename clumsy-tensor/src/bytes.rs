@@ -16,6 +16,8 @@ use crate::{
     TensorError,
 };
 use anyhow::ensure;
+#[cfg(feature = "dynamic")]
+use futures_util::FutureExt;
 
 /// Decode exact row-major little-endian scalar bytes into owned storage.
 /// No conversion, padding, graph, or borrowed file owner is implied. FP4 uses
@@ -33,12 +35,9 @@ pub async fn from_le_bytes(bytes: &[u8], dtype: DType, dims: &[usize], device: &
         Device::Hip(device) => Allocation::Hip(crate::HipAllocation::copy(&native, device)?),
         #[cfg(feature = "dynamic")]
         Device::Dynamic(device) => Allocation::Dynamic(
-            Box::pin(crate::storage::DynamicAllocation::copy(
-                crate::StorageFormat::Dense(dtype),
-                &native,
-                device,
-            ))
-            .await?,
+            crate::storage::DynamicAllocation::copy(crate::StorageFormat::Dense(dtype), &native, device)
+                .boxed_local()
+                .await?,
         ),
     };
     // All scalar representations are padding-free bytes; FP4's upper bits

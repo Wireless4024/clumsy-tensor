@@ -144,8 +144,7 @@ pub trait ModuleImpl {
     async fn forward_impl_t(&self, parameters: &Self::Parameters, train: bool) -> Result<Self::Output>;
 }
 
-#[inline]
-async fn run<M: ModuleImpl>(module: &M, inputs: &[Tensor], train: bool) -> Result<M::Output> {
+pub(crate) fn parameters<M: ModuleImpl>(inputs: &[Tensor]) -> Result<&M::Parameters> {
     let parameters = M::Parameters::from_slice(inputs).ok_or_else(|| {
         anyhow::anyhow!(
             "{} expects {} inputs {:?}, got {}",
@@ -160,34 +159,18 @@ async fn run<M: ModuleImpl>(module: &M, inputs: &[Tensor], train: bool) -> Resul
         "{} has inconsistent parameter names",
         M::module_name()
     );
-    let checked_output = |output: M::Output| {
-        ensure!(
-            output.as_tensors().len() == M::output_names().len(),
-            "{} expects outputs {:?}, returned {}",
-            M::module_name(),
-            M::output_names(),
-            output.as_tensors().len()
-        );
-        Ok(output)
-    };
-    let forward = async {
-        if let Some(group) = module.execution_group() {
-            module.validate_placement_inputs(parameters)?;
-            group
-                .execute(inputs, train, async |prepared: &[Tensor]| {
-                    let parameters = M::Parameters::from_slice(prepared)
-                        .ok_or_else(|| anyhow::anyhow!("module rejected prepared parameters"))?;
-                    checked_output(module.forward_impl_t(parameters, train).await?)
-                })
-                .await
-        } else {
-            checked_output(module.forward_impl_t(parameters, train).await?)
-        }
-    };
-    match module.tuning_context() {
-        Some(context) => context.scope(|| forward).await,
-        None => forward.await,
-    }
+    Ok(parameters)
+}
+
+pub(crate) fn checked_output<M: ModuleImpl>(output: M::Output) -> Result<M::Output> {
+    ensure!(
+        output.as_tensors().len() == M::output_names().len(),
+        "{} expects outputs {:?}, returned {}",
+        M::module_name(),
+        M::output_names(),
+        output.as_tensors().len()
+    );
+    Ok(output)
 }
 impl<M: ModuleImpl> Module for M {
     type Output = M::Output;
@@ -200,12 +183,38 @@ impl<M: ModuleImpl> Module for M {
     fn signature(&self) -> Signature {
         Signature::named(M::parameter_names(), M::output_names())
     }
+    // This implementation owns forward_t. Calling it only constructs the
+    // future; user-provided ModuleImpl methods still run on the first poll.
+    fn forward(&self, inputs: &[Tensor]) -> impl Future<Output = Result<M::Output>> {
+        self.forward_t(inputs, false)
+    }
+    fn forward_single_t(&self, input: &Tensor, train: bool) -> impl Future<Output = Result<M::Output>> {
+        self.forward_t(std::slice::from_ref(input), train)
+    }
     #[inline]
     async fn forward_t(&self, inputs: &[Tensor], train: bool) -> Result<M::Output> {
-        if crate::capture::is_active() {
-            return crate::capture::typed_forward(self, inputs, train, || run(self, inputs, train)).await;
+        let forward = async {
+            if crate::capture::is_active() {
+                return crate::capture::typed_forward(self, inputs, train).await;
+            }
+            let params = parameters::<M>(inputs)?;
+            if let Some(group) = self.execution_group() {
+                self.validate_placement_inputs(params)?;
+                group
+                    .execute(inputs, train, async |prepared| {
+                        let params = M::Parameters::from_slice(prepared)
+                            .ok_or_else(|| anyhow::anyhow!("module rejected prepared parameters"))?;
+                        checked_output::<M>(self.forward_impl_t(params, train).await?)
+                    })
+                    .await
+            } else {
+                checked_output::<M>(self.forward_impl_t(params, train).await?)
+            }
+        };
+        match self.tuning_context() {
+            Some(context) => context.scope(|| forward).await,
+            None => forward.await,
         }
-        run(self, inputs, train).await
     }
     async fn forward_into(&self, inputs: &[Tensor], outputs: &mut Vec<Tensor>, train: bool) -> Result<()> {
         outputs.clear();

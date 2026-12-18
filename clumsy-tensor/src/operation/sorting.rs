@@ -65,7 +65,7 @@ pub async fn sort(input: &Tensor, dim: impl crate::Dim, options: Sort) -> Result
 async fn sort_rows(input: &Tensor, options: Sort, indices: bool) -> Result<Tensor> {
     let attempt = sort_rows_on_owner(input, options, indices).await;
     crate::execution::or_last_resort(input, attempt, [input], async |[input]| {
-        Box::pin(sort_rows(&input, options, indices)).await
+        sort_rows_on_owner(&input, options, indices).await
     })
     .await
 }

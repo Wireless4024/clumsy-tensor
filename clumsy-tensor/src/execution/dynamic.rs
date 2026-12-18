@@ -56,6 +56,8 @@ use clumsy_kernels::{
         },
     },
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
 /// Only DATA copy takes external axes through a shader binding. For a
 /// pointwise entry whose inline packet is too small, pack the *broadcast*
@@ -83,7 +85,7 @@ pub(super) trait Unary<T: TensorElement>: ops::UnaryOp<T> {
         input: &'a Tensor,
         source: &'a Allocation,
         prepared: &'a clumsy_kernels::unary::Prepared,
-    ) -> Result<crate::LocalFuture<'a, Result<Allocation>>>;
+    ) -> Result<LocalBoxFuture<'a, Result<Allocation>>>;
 }
 impl<T: TensorElement, Op: ops::UnaryOp<T> + 'static> Unary<T> for Op {
     default fn execute<'a>(
@@ -91,7 +93,7 @@ impl<T: TensorElement, Op: ops::UnaryOp<T> + 'static> Unary<T> for Op {
         input: &'a Tensor,
         _: &'a Allocation,
         _: &'a clumsy_kernels::unary::Prepared,
-    ) -> Result<crate::LocalFuture<'a, Result<Allocation>>> {
+    ) -> Result<LocalBoxFuture<'a, Result<Allocation>>> {
         Err(match input.device() {
             crate::DeviceRef::Dynamic(device) => unsupported(device, core::any::type_name::<Op>()),
             _ => crate::TensorError::BackendMismatch.into(),
@@ -109,11 +111,11 @@ where
         input: &'a Tensor,
         source: &'a Allocation,
         prepared: &'a clumsy_kernels::unary::Prepared,
-    ) -> Result<crate::LocalFuture<'a, Result<Allocation>>> {
+    ) -> Result<LocalBoxFuture<'a, Result<Allocation>>> {
         let crate::DeviceRef::Dynamic(device) = input.device() else {
             return Err(crate::TensorError::BackendMismatch.into());
         };
-        Ok(Box::pin(async move {
+        Ok(async move {
             let layout = prepared.output_layout();
             super::family::output_bytes(layout.numel(), size_of::<T>())?;
             let owner = crate::Device::Dynamic(device.clone());
@@ -149,7 +151,8 @@ where
             output
                 .pop()
                 .ok_or_else(|| anyhow::anyhow!("a unary launch returns its one output"))
-        }))
+        }
+        .boxed_local())
     }
 }
 
@@ -369,7 +372,7 @@ where
         a: &'a Allocation,
         b: &'a Allocation,
         prepared: &'a binary::Prepared,
-    ) -> Result<crate::LocalFuture<'a, Result<Allocation>>>;
+    ) -> Result<LocalBoxFuture<'a, Result<Allocation>>>;
 }
 /// An operation without a family entry runs only as a semantic operation.
 impl<T: TensorElement, R: TensorElement, Op: BinaryOp<T, R> + 'static> BinaryEntry<T, R> for Op
@@ -396,15 +399,13 @@ where
         a: &'a Allocation,
         b: &'a Allocation,
         prepared: &'a binary::Prepared,
-    ) -> Result<crate::LocalFuture<'a, Result<Allocation>>> {
+    ) -> Result<LocalBoxFuture<'a, Result<Allocation>>> {
         let crate::DeviceRef::Dynamic(device) = lhs.device() else {
             return Err(crate::TensorError::BackendMismatch.into());
         };
         let config =
             semantic::<T, R, Op>(self, device, lhs, rhs, prepared)?.ok_or_else(|| unsupported(device, name))?;
-        Ok(Box::pin(semantic_binary::<T, R, Op>(
-            config, device, lhs, rhs, a, b, prepared,
-        )))
+        Ok(semantic_binary::<T, R, Op>(config, device, lhs, rhs, a, b, prepared).boxed_local())
     }
 }
 
@@ -514,17 +515,15 @@ where
         a: &'a Allocation,
         b: &'a Allocation,
         prepared: &'a binary::Prepared,
-    ) -> Result<crate::LocalFuture<'a, Result<Allocation>>> {
+    ) -> Result<LocalBoxFuture<'a, Result<Allocation>>> {
         let crate::DeviceRef::Dynamic(device) = lhs.device() else {
             return Err(crate::TensorError::BackendMismatch.into());
         };
         if let Some(config) = semantic::<T, R, Op>(self, device, lhs, rhs, prepared)? {
-            return Ok(Box::pin(semantic_binary::<T, R, Op>(
-                config, device, lhs, rhs, a, b, prepared,
-            )));
+            return Ok(semantic_binary::<T, R, Op>(config, device, lhs, rhs, a, b, prepared).boxed_local());
         }
         let flat = packed_binary(prepared)?;
-        Ok(Box::pin(async move {
+        Ok(async move {
             let (left, right, left_read, right_read);
             let (lhs, rhs, a, b, prepared) = if let Some(flat) = &flat {
                 let dims: Vec<_> = flat.output_layout().dims().collect();
@@ -559,7 +558,8 @@ where
             output
                 .pop()
                 .ok_or_else(|| anyhow::anyhow!("a binary launch returns its one output"))
-        }))
+        }
+        .boxed_local())
     }
 }
 
@@ -908,9 +908,9 @@ pub(crate) async fn last_resort_of(
     for input in inputs {
         moved.push(input.to_device(&crate::Device::Cpu).await?);
     }
-    // A failure of the CPU's own run carries the whole text of the device's
-    // refusal as its context.
-    let computed = match run(moved).await {
+    // Erase the CPU retry here, after admission. It can re-enter the same
+    // operation without embedding its future in the ordinary execution path.
+    let computed = match run(moved).boxed_local().await {
         Ok(computed) => computed,
         Err(error) => return Err(error.context(format!("{refusal:#}"))),
     };

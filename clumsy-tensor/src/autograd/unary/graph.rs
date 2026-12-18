@@ -1,7 +1,6 @@
 //! Record the same compute-owned recipes used by scalar first-order kernels.
 use crate::{
     DType,
-    LocalFuture,
     Result,
     Tensor,
     TensorElement,
@@ -24,6 +23,8 @@ use clumsy_compute::ops::{
         DerivativeSign,
     },
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
 pub(super) trait Capability<T> {
     fn supported() -> bool;
@@ -32,43 +33,50 @@ pub(super) trait Capability<T> {
         input: &'a Tensor,
         output: &'a Tensor,
         grad: &'a Tensor,
-    ) -> LocalFuture<'a, Result<Tensor>>;
+    ) -> LocalBoxFuture<'a, Result<Tensor>>;
 }
 impl<T, Op> Capability<T> for Op {
     default fn supported() -> bool {
         false
     }
-    default fn gradient<'a>(&'a self, _: &'a Tensor, _: &'a Tensor, _: &'a Tensor) -> LocalFuture<'a, Result<Tensor>> {
-        Box::pin(async {
+    default fn gradient<'a>(
+        &'a self,
+        _: &'a Tensor,
+        _: &'a Tensor,
+        _: &'a Tensor,
+    ) -> LocalBoxFuture<'a, Result<Tensor>> {
+        async {
             Err(TensorError::HigherOrderNotSupported {
                 operation: core::any::type_name::<Op>(),
             }
             .into())
-        })
+        }
+        .boxed_local()
     }
 }
 // Fractional powers are an optional recipe leaf, not a prerequisite for
 // recording identities and polynomial arithmetic in other numeric formats.
 trait Power<T: TensorElement> {
-    fn apply(value: &Tensor, exponent: T) -> LocalFuture<'_, Result<Tensor>>;
+    fn apply(value: &Tensor, exponent: T) -> LocalBoxFuture<'_, Result<Tensor>>;
 }
 impl<T: TensorElement> Power<T> for () {
-    default fn apply(_value: &Tensor, _exponent: T) -> LocalFuture<'_, Result<Tensor>> {
-        Box::pin(async {
+    default fn apply(_value: &Tensor, _exponent: T) -> LocalBoxFuture<'_, Result<Tensor>> {
+        async {
             Err(TensorError::UnsupportedOperation {
                 operation: "powf derivative",
                 dtype: T::DTYPE,
             }
             .into())
-        })
+        }
+        .boxed_local()
     }
 }
 impl<T: TensorElement> Power<T> for ()
 where
     Powf: BinaryOp<T>,
 {
-    fn apply(value: &Tensor, exponent: T) -> LocalFuture<'_, Result<Tensor>> {
-        Box::pin(value.apply(UPowf(exponent)))
+    fn apply(value: &Tensor, exponent: T) -> LocalBoxFuture<'_, Result<Tensor>> {
+        value.apply(UPowf(exponent)).boxed_local()
     }
 }
 struct Algebra<'a>(&'a Tensor);
@@ -186,8 +194,8 @@ impl<T: TensorElement, Op: AsyncUnaryVjpRecipe<T>> Capability<T> for Op {
         input: &'a Tensor,
         output: &'a Tensor,
         grad: &'a Tensor,
-    ) -> LocalFuture<'a, Result<Tensor>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<Tensor>> {
+        async move {
             if !<Self as Capability<T>>::supported() {
                 return Err(TensorError::HigherOrderNotSupported {
                     operation: core::any::type_name::<Op>(),
@@ -195,6 +203,7 @@ impl<T: TensorElement, Op: AsyncUnaryVjpRecipe<T>> Capability<T> for Op {
                 .into());
             }
             self.evaluate(&Algebra(input), input, output, grad).await
-        })
+        }
+        .boxed_local()
     }
 }

@@ -25,6 +25,8 @@ use anyhow::{
     Context,
     ensure,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 use std::collections::{
     HashMap,
     HashSet,
@@ -222,11 +224,11 @@ impl PreparedTaylor for Plan {
         self: Box<Self>,
         coefficients: &'a [Option<&TaylorSeries>],
         order: usize,
-    ) -> crate::LocalFuture<'a, Result<Vec<Option<TaylorSeries>>>>
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<TaylorSeries>>>>
     where
         Self: 'a,
     {
-        Box::pin((*self).evaluate(coefficients, order))
+        (*self).evaluate(coefficients, order).boxed_local()
     }
 }
 pub(crate) async fn prepare_boundary(

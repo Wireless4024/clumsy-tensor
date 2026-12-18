@@ -312,8 +312,6 @@ pub fn no_grad<F: core::future::Future>(work: F) -> impl core::future::Future<Ou
     recording::in_mode(false, work)
 }
 
-pub(crate) type LocalFuture<'a, T> = core::pin::Pin<Box<dyn core::future::Future<Output = T> + 'a>>;
-
 /// Reject an unsupported effect when this Tensor dependency is capturing. A
 /// caught rejection still invalidates the active capture.
 #[inline]

@@ -11,6 +11,8 @@ use anyhow::{
     Context,
     ensure,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
 impl Tensor {
     /// A logical axis subrange sharing this allocation. Unlike raw view, start is
@@ -152,7 +154,9 @@ async fn concatenate_on_owner(inputs: &[&Tensor], dim: usize) -> Result<Tensor> 
                         .into_owned(),
                 );
             }
-            return Box::pin(concatenate_on_owner(&prepared.iter().collect::<Vec<_>>(), dim)).await;
+            return concatenate_on_owner(&prepared.iter().collect::<Vec<_>>(), dim)
+                .boxed_local()
+                .await;
         }
         let pack_axis = bytes != 0
             && shape[..dim].iter().any(|&n| n > 1)
@@ -365,8 +369,8 @@ impl crate::operation::record::Recorded for Concat {
         output: &'a Tensor,
         inputs: &'a [crate::autograd::TaylorSeries],
         order: usize,
-    ) -> crate::LocalFuture<'a, Result<Vec<Option<crate::autograd::TaylorSeries>>>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<crate::autograd::TaylorSeries>>>> {
+        async move {
             ensure!(inputs.len() == self.inputs.len(), "cat Taylor input arity mismatch");
             let mut result = crate::autograd::TaylorSeries::constant(output.clone())?;
             for k in 1..=order {
@@ -377,7 +381,8 @@ impl crate::operation::record::Recorded for Concat {
                 result.push(cat(&values.iter().collect::<Vec<_>>(), self.dim).await?)?;
             }
             Ok(vec![Some(result)])
-        })
+        }
+        .boxed_local()
     }
     fn tangents<'a>(
         &'a self,
@@ -385,8 +390,8 @@ impl crate::operation::record::Recorded for Concat {
         _: &'a Tensor,
         tangents: &'a [Option<&Tensor>],
         _: bool,
-    ) -> crate::LocalFuture<'a, Result<Vec<Option<Tensor>>>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<Tensor>>>> {
+        async move {
             ensure!(tangents.len() == self.inputs.len(), "cat JVP input arity mismatch");
             if tangents.iter().all(Option::is_none) {
                 return Ok(vec![None]);
@@ -401,7 +406,8 @@ impl crate::operation::record::Recorded for Concat {
                 });
             }
             Ok(vec![Some(cat(&values.iter().collect::<Vec<_>>(), self.dim).await?)])
-        })
+        }
+        .boxed_local()
     }
     fn backward<'a>(
         &'a self,
@@ -410,8 +416,8 @@ impl crate::operation::record::Recorded for Concat {
         gradients: &'a [Option<Tensor>],
         targets: &'a mut dyn crate::operation::sink::Targets,
         _: bool,
-    ) -> crate::LocalFuture<'a, Result<()>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
             use crate::operation::Contribution;
             if crate::autograd::recording()
                 && let Some(grad) = &gradients[0]
@@ -440,6 +446,7 @@ impl crate::operation::record::Recorded for Concat {
                 start += length;
             }
             Ok(())
-        })
+        }
+        .boxed_local()
     }
 }

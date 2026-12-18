@@ -75,20 +75,13 @@ impl StreamingPlan {
     /// lookahead and cluster leases. The callback owns numerical order and state.
     /// A placement without a configured weight loader fails before the callback
     /// runs; this does not substitute synchronous acquisition for a streaming policy.
-    pub async fn run(
+    pub fn run(
         &self,
         input: Tensor,
         wrap: bool,
         run: impl AsyncFnMut(usize, Tensor) -> Result<Tensor>,
-    ) -> Result<Tensor> {
-        let placement = &self
-            .clusters
-            .first()
-            .context("empty streaming schedule")?
-            .group
-            .placement;
-        let loader = super::WeightLoader::configured(placement)?;
-        loader.groups().run(&self.clusters, input, wrap, run).await
+    ) -> impl Future<Output = Result<Tensor>> {
+        GroupLoader::run_schedule(None, &self.clusters, input, wrap, run)
     }
 }
 pub(super) enum Unit {
@@ -569,28 +562,48 @@ mod asynchronous {
         /// One lookahead, admitted before current compute submission. Explicit
         /// selective schedules may reuse the outgoing unit when it has completed.
         /// `wrap` warms the first cluster during the final cluster for the next pass.
-        pub async fn run(
+        pub fn run(
             &self,
+            clusters: &[ExecutionCluster],
+            input: Tensor,
+            wrap: bool,
+            run: impl AsyncFnMut(usize, Tensor) -> Result<Tensor>,
+        ) -> impl Future<Output = Result<Tensor>> {
+            Self::run_schedule(Some(self), clusters, input, wrap, run)
+        }
+
+        pub(super) async fn run_schedule(
+            loader: Option<&Self>,
             clusters: &[ExecutionCluster],
             mut input: Tensor,
             wrap: bool,
             mut run: impl AsyncFnMut(usize, Tensor) -> Result<Tensor>,
         ) -> Result<Tensor> {
-            ensure!(!clusters.is_empty(), "empty streaming schedule");
+            let first = clusters.first().context("empty streaming schedule")?;
+            // Resolve the plan's loader on first poll, just like an explicit
+            // loader's first acquisition. Both use the same lookahead loop.
+            let configured;
+            let loader = match loader {
+                Some(loader) => loader,
+                None => {
+                    configured = WeightLoader::configured(&first.group.placement)?.groups();
+                    &configured
+                }
+            };
             let mut ready = None;
             for (index, current) in clusters.iter().enumerate() {
                 let prepared = match ready.take() {
                     Some(value) => value,
-                    None => self.prepare(current).await?,
+                    None => loader.prepare(current).await?,
                 };
                 let execute = async {
                     let result = run(index, input).await;
                     prepared.finish().await?;
                     result
                 };
-                let next = clusters.get(index + 1).or_else(|| wrap.then(|| &clusters[0]));
+                let next = clusters.get(index + 1).or(wrap.then_some(first));
                 input = if let Some(next) = next {
-                    let mut loading = pin!(self.prepare(next));
+                    let mut loading = pin!(loader.prepare(next));
                     #[cfg(feature = "fastrace")]
                     let phase = fastrace::Span::enter_with_local_parent("placement.lookahead")
                         .with_property(|| ("placement.current_cluster_index", index.to_string()));

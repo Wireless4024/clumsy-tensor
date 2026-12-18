@@ -17,6 +17,8 @@ pub use clumsy_compute::encoding::{
     QuantizedBlock as EncodedBlock,
     QuantizedFormat,
 };
+#[cfg(feature = "dynamic")]
+use futures_util::FutureExt;
 mod dispatch;
 mod strategy;
 pub use strategy::{
@@ -202,12 +204,9 @@ pub async fn from_encoded_format(format: QuantizedFormat, bytes: &[u8], device: 
         Device::Hip(device) => Allocation::Hip(crate::HipAllocation::copy(bytes, device)?),
         #[cfg(feature = "dynamic")]
         Device::Dynamic(device) => Allocation::Dynamic(
-            Box::pin(crate::storage::DynamicAllocation::copy(
-                StorageFormat::Encoded(format),
-                bytes,
-                device,
-            ))
-            .await?,
+            crate::storage::DynamicAllocation::copy(StorageFormat::Encoded(format), bytes, device)
+                .boxed_local()
+                .await?,
         ),
     };
     // SAFETY: `validate_bytes` accepted complete valid blocks with at most isize::MAX values, and `allocation`
@@ -379,7 +378,7 @@ pub async fn dequantize<T: crate::TensorElement>(input: &Tensor) -> Result<Tenso
             // transfers are permitted.
             Err(refusal) => {
                 return crate::execution::dynamic::last_resort(device, refusal, [input], async |[encoded]| {
-                    Box::pin(dequantize::<T>(&encoded)).await
+                    dequantize::<T>(&encoded).await
                 })
                 .await;
             }

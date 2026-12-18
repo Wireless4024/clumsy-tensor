@@ -37,6 +37,8 @@ Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUT
   Keep approved numerical contracts. Fix stale assertions and docs when intended behavior changes.
 - **No backward compatibility before 1.0.** When replacing an API, update its in-tree callers and remove the old API in the same change. Do not retain aliases, deprecated wrappers or fallback paths to keep the old API working.
 - **Match owned storage to its lifetime.** Store uniquely owned strings and sequences whose length is fixed at runtime as `Box<str>` and `Box<[T]>`. Build with `String` or `Vec<T>` while the length changes. When multiple owners retain the same local string, carry one `Rc<str>` downstream and clone the handle, not the text. Borrow `&str` or `&[T]` for readers that need no ownership.
+- **Keep async code simple.** Cloning a `Tensor` is cheap: it shares the header without allocating or copying tensor data. Borrow for inspection, move when possible, and clone when sharing ownership simplifies lifetimes across awaits.
+  Avoid unnecessary async wrappers. Return the inner future directly when doing so preserves behavior and lifetimes. Keep hot paths concrete; prefer `.boxed_local()` when boxing is necessary.
 - **Share CPU/CUDA/HIP algorithms.** Put backend differences behind memory and execution adapters.
   Exercise the shared path on CPU. Verify the loaded artifact contains the change. Report failures and untested native paths; compilation is not execution.
 - **Batch kernel families within one CPU budget.** Do not invoke the builder once per family in sequence when it can build the requested families together. Pass the family set in one call per compatible backend and target configuration.

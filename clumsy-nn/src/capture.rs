@@ -151,13 +151,15 @@ pub(crate) fn adaptation_scope(plan: Option<&crate::LoraPlan>) -> Result<Adaptat
 }
 // The typed wrapper, not model authors, supplies boundaries and nested scopes.
 // No recorder borrow spans the user's forward, and no state callback runs when off.
-pub(crate) fn typed_forward<M: ModuleImpl, F: core::future::Future<Output = Result<M::Output>>>(
+pub(crate) fn typed_forward<M: ModuleImpl>(
     module: &M,
     inputs: &[Tensor],
     train: bool,
-    forward: impl FnOnce() -> F,
 ) -> impl core::future::Future<Output = Result<M::Output>> {
-    // Construct the numerical future at its await site, not in each enclosing scope's initial state.
+    use crate::module::typed::{
+        checked_output,
+        parameters,
+    };
     in_context(move || {
         recording::scope(M::module_name(), async move {
             recording::evaluation(train)?;
@@ -172,14 +174,12 @@ pub(crate) fn typed_forward<M: ModuleImpl, F: core::future::Future<Output = Resu
             }
             CONTEXT.with(|context| context.module_depth.set(next));
             let _depth = Depth(previous);
-            ensure!(
-                inputs.len() == M::parameter_count(),
-                "{} expects {} inputs {:?}, got {}",
-                M::module_name(),
-                M::parameter_count(),
-                M::parameter_names(),
-                inputs.len()
-            );
+            let params = parameters::<M>(inputs)?;
+            // A placed module must fail admission before any weight loads.
+            if let Some(group) = module.execution_group() {
+                module.validate_placement_inputs(params)?;
+                group.check_execution(inputs, train)?;
+            }
             if root {
                 for (name, value) in M::parameter_names().iter().zip(inputs) {
                     input(name, value)?;
@@ -188,7 +188,7 @@ pub(crate) fn typed_forward<M: ModuleImpl, F: core::future::Future<Output = Resu
             if let Some(store) = module.var_store() {
                 variables(store)?;
             }
-            let value = forward().await?;
+            let value = checked_output::<M>(module.forward_impl_t(params, train).await?)?;
             if root {
                 for (name, tensor) in M::output_names().iter().zip(value.as_tensors()) {
                     output(name, tensor)?;

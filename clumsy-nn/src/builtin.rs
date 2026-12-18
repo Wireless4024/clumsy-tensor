@@ -20,6 +20,8 @@ use clumsy_compute::ops::{
     ScalarConfigFamily,
 };
 use clumsy_tensor::operation::reduction;
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 pub use ops::{
     EmptyConfig as Empty,
     PowiConfig,
@@ -270,11 +272,12 @@ fn load_bound<Op: ScalarConfigFamily>(
     config: serde_json::Value,
     _: &ModuleRegistry,
     _: VarBuilder,
-) -> crate::LocalFuture<'_, Result<DynModule>> {
-    Box::pin(async move {
+) -> LocalBoxFuture<'_, Result<DynModule>> {
+    async move {
         let config = serde_json::from_value(config)?;
         Ok(Op::from_scalar_config(config, BoundModule(config))?)
-    })
+    }
+    .boxed_local()
 }
 fn register_bound<Op: ScalarConfigFamily>(registry: &mut ModuleRegistry) -> Result<()> {
     registry.register_factory(Op::KEY, Op::VERSION, load_bound::<Op>)
@@ -297,12 +300,8 @@ where
     unary(ops::Clamp::new(min, max)?)
 }
 
-fn load_clamp(
-    config: serde_json::Value,
-    _: &ModuleRegistry,
-    _: VarBuilder,
-) -> crate::LocalFuture<'_, Result<DynModule>> {
-    Box::pin(async move {
+fn load_clamp(config: serde_json::Value, _: &ModuleRegistry, _: VarBuilder) -> LocalBoxFuture<'_, Result<DynModule>> {
+    async move {
         let config: ops::ClampConfig = serde_json::from_value(config)?;
         macro_rules! typed {
             ($ty:ty) => {
@@ -316,7 +315,8 @@ fn load_clamp(
             crate::DType::BF16 => typed!(clumsy_compute::BF16),
             dtype => anyhow::bail!("clamp does not support scalar bounds with dtype {dtype:?}"),
         })
-    })
+    }
+    .boxed_local()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

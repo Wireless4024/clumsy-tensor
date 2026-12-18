@@ -31,14 +31,21 @@ impl LoraState {
     pub fn scaling(&self) -> f64 {
         self.scale
     }
-    pub(crate) async fn forward(&self, input: &Tensor) -> Result<Tensor> {
-        let hidden = crate::linear::forward(input, &self.a, None).await?;
-        let update = crate::linear::forward(&hidden, &self.b, None).await?;
-        update.apply(UMul(self.scale as f32)).await
-    }
     /// The scaled update for a projection's input, in factor precision.
     pub(crate) async fn residual(&self, input: &Tensor) -> Result<Tensor> {
-        self.forward(&input.to_dtype(self.a.dtype()).await?).await
+        let mut input = input.to_dtype(self.a.dtype()).await?;
+        let vector = input.layout().rank() == 1;
+        if vector {
+            input = input.contiguous().await?.reshape(&[1, input.numel()])?;
+        }
+        // Both factors are dense, bias-free matrices. Keep a single input row
+        // in matrix form across the two products.
+        let hidden = input.matmul(&self.a.permute(&[1, 0])?, None).await?;
+        let mut update = hidden.matmul(&self.b.permute(&[1, 0])?, None).await?;
+        if vector {
+            update = update.reshape(&[self.b.dim(0)?])?;
+        }
+        update.apply(UMul(self.scale as f32)).await
     }
 }
 /// Add a factor-precision residual to the output of its projection. A half-precision

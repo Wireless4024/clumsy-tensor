@@ -7,7 +7,6 @@ use super::{
     sink::Targets,
 };
 use crate::{
-    LocalFuture,
     OutputSpec,
     Result,
     Tensor,
@@ -23,6 +22,8 @@ use anyhow::{
     Context,
     ensure,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 use std::rc::Rc;
 
 /// One value identity per output position, even when numerical storage aliases.
@@ -47,12 +48,15 @@ pub(crate) trait PreparedVjp {
         self: Box<Self>,
         gradients: &'a [Option<Tensor>],
         targets: &'a mut dyn Targets,
-    ) -> LocalFuture<'a, Result<()>>
+    ) -> LocalBoxFuture<'a, Result<()>>
     where
         Self: 'a;
 }
 pub(crate) trait PreparedJvp {
-    fn tangents<'a>(self: Box<Self>, tangents: &'a [Option<&Tensor>]) -> LocalFuture<'a, Result<Vec<Option<Tensor>>>>
+    fn tangents<'a>(
+        self: Box<Self>,
+        tangents: &'a [Option<&Tensor>],
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<Tensor>>>>
     where
         Self: 'a;
 }
@@ -61,7 +65,7 @@ pub(crate) trait PreparedTaylor {
         self: Box<Self>,
         coefficients: &'a [Option<&TaylorSeries>],
         order: usize,
-    ) -> LocalFuture<'a, Result<Vec<Option<TaylorSeries>>>>
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<TaylorSeries>>>>
     where
         Self: 'a;
 }
@@ -71,14 +75,14 @@ pub(crate) trait Recorded: core::fmt::Debug {
     fn slots(&self) -> &[OutputSlot];
     fn saved_values<'a>(&'a self, _: &mut dyn FnMut(&'a Tensor)) {}
     fn supports_graph(&self) -> bool;
-    fn prepare_graph(&self) -> LocalFuture<'_, Result<Option<Box<dyn PreparedVjp>>>> {
-        Box::pin(async { Ok(None) })
+    fn prepare_graph(&self) -> LocalBoxFuture<'_, Result<Option<Box<dyn PreparedVjp>>>> {
+        async { Ok(None) }.boxed_local()
     }
     fn supports_jvp(&self, _: bool) -> bool {
         false
     }
-    fn prepare_jvp(&self, _: bool) -> LocalFuture<'_, Result<Option<Box<dyn PreparedJvp>>>> {
-        Box::pin(async { Ok(None) })
+    fn prepare_jvp(&self, _: bool) -> LocalBoxFuture<'_, Result<Option<Box<dyn PreparedJvp>>>> {
+        async { Ok(None) }.boxed_local()
     }
     fn supports_taylor(&self, _: bool) -> bool {
         false
@@ -87,8 +91,8 @@ pub(crate) trait Recorded: core::fmt::Debug {
     fn taylor_hint(&self) -> Option<&'static str> {
         None
     }
-    fn prepare_taylor(&self, _: bool) -> LocalFuture<'_, Result<Option<Box<dyn PreparedTaylor>>>> {
-        Box::pin(async { Ok(None) })
+    fn prepare_taylor(&self, _: bool) -> LocalBoxFuture<'_, Result<Option<Box<dyn PreparedTaylor>>>> {
+        async { Ok(None) }.boxed_local()
     }
     fn taylor<'a>(
         &'a self,
@@ -96,8 +100,8 @@ pub(crate) trait Recorded: core::fmt::Debug {
         _: &'a Tensor,
         _: &'a [TaylorSeries],
         _: usize,
-    ) -> LocalFuture<'a, Result<Vec<Option<TaylorSeries>>>> {
-        Box::pin(async move { anyhow::bail!("automatic Taylor rule unavailable for {}", self.key()) })
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<TaylorSeries>>>> {
+        async move { anyhow::bail!("automatic Taylor rule unavailable for {}", self.key()) }.boxed_local()
     }
     fn tangents<'a>(
         &'a self,
@@ -105,14 +109,15 @@ pub(crate) trait Recorded: core::fmt::Debug {
         _: &'a Tensor,
         _: &'a [Option<&Tensor>],
         graph: bool,
-    ) -> LocalFuture<'a, Result<Vec<Option<Tensor>>>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<Tensor>>>> {
+        async move {
             Err(TensorError::JvpNotSupported {
                 operation: self.key(),
                 graph,
             }
             .into())
-        })
+        }
+        .boxed_local()
     }
     fn backward<'a>(
         &'a self,
@@ -121,7 +126,7 @@ pub(crate) trait Recorded: core::fmt::Debug {
         gradients: &'a [Option<Tensor>],
         targets: &'a mut dyn Targets,
         graph: bool,
-    ) -> LocalFuture<'a, Result<()>>;
+    ) -> LocalBoxFuture<'a, Result<()>>;
 }
 
 /// Compact single-output adapter to the same producer/sink used by custom ops.
@@ -197,13 +202,14 @@ impl<R: SingleRule<N>, const N: usize> Recorded for Single<R, N> {
         output: &'a Tensor,
         inputs: &'a [TaylorSeries],
         order: usize,
-    ) -> LocalFuture<'a, Result<Vec<Option<TaylorSeries>>>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<TaylorSeries>>>> {
+        async move {
             let values = inputs
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("Taylor input arity mismatch"))?;
             Ok(vec![Some(self.rule.taylor(values, output, order).await?)])
-        })
+        }
+        .boxed_local()
     }
     fn tangents<'a>(
         &'a self,
@@ -211,13 +217,14 @@ impl<R: SingleRule<N>, const N: usize> Recorded for Single<R, N> {
         output: &'a Tensor,
         tangents: &'a [Option<&Tensor>],
         _: bool,
-    ) -> LocalFuture<'a, Result<Vec<Option<Tensor>>>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<Tensor>>>> {
+        async move {
             let tangents = tangents
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("JVP input arity mismatch"))?;
             Ok(vec![self.rule.tangent(&self.inputs, output, tangents).await?])
-        })
+        }
+        .boxed_local()
     }
     fn backward<'a>(
         &'a self,
@@ -226,8 +233,8 @@ impl<R: SingleRule<N>, const N: usize> Recorded for Single<R, N> {
         gradients: &'a [Option<Tensor>],
         targets: &'a mut dyn Targets,
         _: bool,
-    ) -> LocalFuture<'a, Result<()>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
             async {
                 let mut finalized = [false; N];
                 let mut sink = GradientSink {
@@ -256,7 +263,8 @@ impl<R: SingleRule<N>, const N: usize> Recorded for Single<R, N> {
             }
             .await
             .with_context(|| self.rule.key())
-        })
+        }
+        .boxed_local()
     }
 }
 pub(crate) fn record_single<R: SingleRule<N>, const N: usize>(
@@ -289,7 +297,7 @@ trait TangentRule<const I: usize, const O: usize> {
         &'a self,
         cx: &'a BackwardContext<'_>,
         tangents: &'a [Option<&Tensor>; I],
-    ) -> LocalFuture<'a, Result<[Option<Tensor>; O]>>;
+    ) -> LocalBoxFuture<'a, Result<[Option<Tensor>; O]>>;
 }
 impl<T, const I: usize, const O: usize> TangentRule<I, O> for T {
     default fn supports_jvp(&self, _: bool) -> bool {
@@ -299,8 +307,8 @@ impl<T, const I: usize, const O: usize> TangentRule<I, O> for T {
         &'a self,
         _: &'a BackwardContext<'_>,
         _: &'a [Option<&Tensor>; I],
-    ) -> LocalFuture<'a, Result<[Option<Tensor>; O]>> {
-        Box::pin(async { anyhow::bail!("operation has no direct JVP") })
+    ) -> LocalBoxFuture<'a, Result<[Option<Tensor>; O]>> {
+        async { anyhow::bail!("operation has no direct JVP") }.boxed_local()
     }
 }
 impl<T: super::Jvp<I, O>, const I: usize, const O: usize> TangentRule<I, O> for T {
@@ -311,8 +319,8 @@ impl<T: super::Jvp<I, O>, const I: usize, const O: usize> TangentRule<I, O> for 
         &'a self,
         cx: &'a BackwardContext<'_>,
         tangents: &'a [Option<&Tensor>; I],
-    ) -> LocalFuture<'a, Result<[Option<Tensor>; O]>> {
-        Box::pin(super::Jvp::tangents(self, cx, tangents))
+    ) -> LocalBoxFuture<'a, Result<[Option<Tensor>; O]>> {
+        super::Jvp::tangents(self, cx, tangents).boxed_local()
     }
 }
 // Optional typed Taylor rules: existing backward authors need not implement
@@ -325,7 +333,7 @@ trait TaylorRule<const I: usize, const O: usize> {
         inputs: &'a [TaylorSeries; I],
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<[Option<TaylorSeries>; O]>>;
+    ) -> LocalBoxFuture<'a, Result<[Option<TaylorSeries>; O]>>;
 }
 impl<T, const I: usize, const O: usize> TaylorRule<I, O> for T {
     default fn supports_taylor(&self, _: bool) -> bool {
@@ -337,8 +345,8 @@ impl<T, const I: usize, const O: usize> TaylorRule<I, O> for T {
         _: &'a [TaylorSeries; I],
         _: &'a Tensor,
         _: usize,
-    ) -> LocalFuture<'a, Result<[Option<TaylorSeries>; O]>> {
-        Box::pin(async { anyhow::bail!("operation has no automatic Taylor coefficient rule") })
+    ) -> LocalBoxFuture<'a, Result<[Option<TaylorSeries>; O]>> {
+        async { anyhow::bail!("operation has no automatic Taylor coefficient rule") }.boxed_local()
     }
 }
 impl<T: super::Taylor<I, O>, const I: usize, const O: usize> TaylorRule<I, O> for T {
@@ -351,8 +359,8 @@ impl<T: super::Taylor<I, O>, const I: usize, const O: usize> TaylorRule<I, O> fo
         inputs: &'a [TaylorSeries; I],
         output: &'a Tensor,
         order: usize,
-    ) -> LocalFuture<'a, Result<[Option<TaylorSeries>; O]>> {
-        Box::pin(super::Taylor::coefficients(self, cx, inputs, output, order))
+    ) -> LocalBoxFuture<'a, Result<[Option<TaylorSeries>; O]>> {
+        super::Taylor::coefficients(self, cx, inputs, output, order).boxed_local()
     }
 }
 impl<Op: Operation, B, const I: usize, const O: usize> core::fmt::Debug for Typed<Op, B, I, O> {
@@ -390,8 +398,8 @@ impl<Op: Operation, B: Vjp<I, O>, const I: usize, const O: usize> Recorded for T
         output: &'a Tensor,
         inputs: &'a [TaylorSeries],
         order: usize,
-    ) -> LocalFuture<'a, Result<Vec<Option<TaylorSeries>>>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<TaylorSeries>>>> {
+        async move {
             let inputs = inputs
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("Taylor input arity mismatch"))?;
@@ -406,7 +414,8 @@ impl<Op: Operation, B: Vjp<I, O>, const I: usize, const O: usize> Recorded for T
                     .into_iter()
                     .collect(),
             )
-        })
+        }
+        .boxed_local()
     }
     fn tangents<'a>(
         &'a self,
@@ -414,8 +423,8 @@ impl<Op: Operation, B: Vjp<I, O>, const I: usize, const O: usize> Recorded for T
         _: &'a Tensor,
         tangents: &'a [Option<&Tensor>],
         graph: bool,
-    ) -> LocalFuture<'a, Result<Vec<Option<Tensor>>>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<Vec<Option<Tensor>>>> {
+        async move {
             let tangents = tangents
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("JVP input arity mismatch"))?;
@@ -428,7 +437,8 @@ impl<Op: Operation, B: Vjp<I, O>, const I: usize, const O: usize> Recorded for T
                 .await?
                 .into_iter()
                 .collect())
-        })
+        }
+        .boxed_local()
     }
     fn backward<'a>(
         &'a self,
@@ -437,8 +447,8 @@ impl<Op: Operation, B: Vjp<I, O>, const I: usize, const O: usize> Recorded for T
         gradients: &'a [Option<Tensor>],
         targets: &'a mut dyn Targets,
         graph: bool,
-    ) -> LocalFuture<'a, Result<()>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
             async {
                 ensure!(gradients.len() == O, "output cotangent arity mismatch");
                 let gradients = core::array::from_fn(|i| gradients[i].as_ref());
@@ -468,7 +478,8 @@ impl<Op: Operation, B: Vjp<I, O>, const I: usize, const O: usize> Recorded for T
             }
             .await
             .with_context(|| Op::KEY)
-        })
+        }
+        .boxed_local()
     }
 }
 

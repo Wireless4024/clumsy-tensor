@@ -15,11 +15,15 @@ use clumsy_compute::{
     ops::BinaryOp,
 };
 use clumsy_kernels::binary;
-use futures_util::future::Either;
+use futures_util::FutureExt;
+use futures_util::future::{
+    Either,
+    LocalBoxFuture,
+};
 
 // Inline work returns directly. Only suspended preparation or forked CPU
 // work needs an erased future.
-type BinaryOutput<'a> = Either<Tensor, crate::LocalFuture<'a, Result<Tensor>>>;
+type BinaryOutput<'a> = Either<Tensor, LocalBoxFuture<'a, Result<Tensor>>>;
 mod parallel;
 mod unary;
 pub(crate) use unary::map_unary;
@@ -83,27 +87,40 @@ pub(crate) async fn or_last_resort<const N: usize>(
     attempt
 }
 
-pub(crate) async fn map_binary<Op: 'static>(
-    op: &Op,
+/// Execute on the first input's owner. Only a dynamic backend can decline
+/// and need a second invocation; a native-only build uses the owner's future
+/// directly. Both invocations take ownership of their handles.
+pub(crate) fn on_owner<const N: usize>(
+    inputs: [&Tensor; N],
+    run: impl AsyncFnOnce([Tensor; N]) -> Result<Tensor> + Copy,
+) -> impl Future<Output = Result<Tensor>> {
+    let attempt = run(inputs.map(Tensor::clone));
+    #[cfg(feature = "dynamic")]
+    return async move { or_last_resort(inputs[0], attempt.await, inputs, run).await };
+    #[cfg(not(feature = "dynamic"))]
+    attempt
+}
+
+pub(crate) fn map_binary<'a, Op: 'static>(
+    op: &'a Op,
     operation: &'static str,
-    lhs: &Tensor,
-    rhs: &Tensor,
-) -> Result<Tensor> {
-    let attempt = binary_on_owner(op, operation, lhs, rhs).await;
-    or_last_resort(lhs, attempt, [lhs, rhs], async |[lhs, rhs]| {
-        Box::pin(map_binary(op, operation, &lhs, &rhs)).await
-    })
-    .await
+    lhs: &'a Tensor,
+    rhs: &'a Tensor,
+) -> impl Future<Output = Result<Tensor>> + 'a {
+    on_owner([lhs, rhs], move |inputs| binary_on_owner(op, operation, inputs))
 }
 
 // Input grants exclude aliased writes across native metadata uploads, dynamic
 // preparation and forked CPU work. None reborrow these storage cells.
 #[allow(clippy::await_holding_refcell_ref)]
-async fn binary_on_owner<Op: 'static>(op: &Op, operation: &'static str, lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> {
+async fn binary_on_owner<Op: 'static>(op: &Op, operation: &'static str, values: [Tensor; 2]) -> Result<Tensor> {
+    let [lhs, rhs] = &values;
     lhs.device().cooperate().await;
     let capture = crate::capture::Attempt::new();
     let result = crate::tuning::observe(crate::tuning::ProfileFamily::Binary, || async {
-        let output = {
+        let mut moved = None;
+        loop {
+            let rhs = moved.as_ref().unwrap_or(rhs);
             let lhs_storage = lhs.storage().read()?;
             let rhs_storage = rhs.storage().read()?;
             let inputs = match (&*lhs_storage, &*rhs_storage) {
@@ -135,18 +152,16 @@ async fn binary_on_owner<Op: 'static>(op: &Op, operation: &'static str, lhs: &Te
                 };
             }
             match crate::capabilities::runtime_scalars!(dispatch)? {
-                Some(Either::Left(output)) => Some(output),
-                Some(Either::Right(future)) => Some(future.await?),
-                None => None,
+                Some(Either::Left(output)) => return Ok(output),
+                Some(Either::Right(future)) => return future.await,
+                None if moved.is_some() => return Err(TensorError::BackendMismatch.into()),
+                None => {}
             }
-        };
-        if let Some(output) = output {
-            return Ok(output);
+            // Preflight succeeded. Release both read grants before moving the
+            // right operand, then dispatch with the transferred graph value.
+            drop((lhs_storage, rhs_storage));
+            moved = Some(crate::transfer::prepare_input(rhs, lhs.device()).await?.into_owned());
         }
-        // Typed preflight succeeded and access guards have left scope before
-        // transfer can yield. Re-enter with the prepared graph value.
-        let rhs = crate::transfer::prepare_input(rhs, lhs.device()).await?;
-        Box::pin(binary_on_owner(op, operation, lhs, &rhs)).await
     })
     .await
     .context(operation);
@@ -256,9 +271,9 @@ where
                     // held across the await of the returned future, so no writer reaches either input.
                     match unsafe { parallel::fork(self, &args, output, [lhs, rhs]) } {
                         Ok(forked) => {
-                            return Ok(Some(Either::Right(Box::pin(async move {
-                                finish(forked.join().await?, prepared)
-                            }))));
+                            return Ok(Some(Either::Right(
+                                async move { finish(forked.join().await?, prepared) }.boxed_local(),
+                            )));
                         }
                         Err(output) => output,
                     }
@@ -299,11 +314,14 @@ where
             )?,
             #[cfg(feature = "dynamic")]
             Inputs::Dynamic(a, b) => {
-                return Ok(Some(Either::Right(Box::pin(async move {
-                    let allocation =
-                        dynamic::BinaryEntry::<T, R>::execute(self, _operation, lhs, rhs, a, b, &prepared)?.await?;
-                    finish(crate::PooledAllocation::unpooled(allocation), prepared)
-                }))));
+                return Ok(Some(Either::Right(
+                    async move {
+                        let allocation =
+                            dynamic::BinaryEntry::<T, R>::execute(self, _operation, lhs, rhs, a, b, &prepared)?.await?;
+                        finish(crate::PooledAllocation::unpooled(allocation), prepared)
+                    }
+                    .boxed_local(),
+                )));
             }
         };
         Ok(Some(Either::Left(finish(allocation, prepared)?)))

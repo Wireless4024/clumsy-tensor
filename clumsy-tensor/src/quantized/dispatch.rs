@@ -31,6 +31,11 @@ use clumsy_compute::{
 use clumsy_kernels::data::block_codec::Codecs as Data;
 #[cfg(feature = "ggml")]
 use clumsy_kernels::ggml::block_codec::Codecs as Ggml;
+#[cfg(feature = "dynamic")]
+use futures_util::{
+    FutureExt,
+    future::LocalBoxFuture,
+};
 
 #[cfg(feature = "dynamic")]
 pub(super) mod shader;
@@ -115,7 +120,7 @@ where
 }
 /// A decode in flight on a dynamic device.
 #[cfg(feature = "dynamic")]
-type DynamicDecode<'a> = core::pin::Pin<Box<dyn core::future::Future<Output = Result<Allocation>> + 'a>>;
+type DynamicDecode<'a> = LocalBoxFuture<'a, Result<Allocation>>;
 
 /// [`dequantize`] on a dynamic device, whose launch is asynchronous: the same
 /// entry of the format's family, from the module that device loads.
@@ -125,14 +130,15 @@ pub(super) fn dequantize_dynamic(source: &Tensor, format: QuantizedFormat, dtype
         format,
         decode,
         dequantize_dynamic_as(source, format, dtype),
-        Box::pin(async move {
+        async move {
             Err(match source.device() {
                 crate::DeviceRef::Dynamic(device) => {
                     crate::execution::dynamic::unsupported(device, crate::execution::dynamic::NO_DECODER)
                 }
                 _ => anyhow::anyhow!("dynamic decode of a value another device owns"),
             })
-        })
+        }
+        .boxed_local()
     )
 }
 /// Whether `device` has the entry [`dequantize_dynamic`] launches for this
@@ -189,16 +195,17 @@ where
     crate::BF16: DecodeKernel<B, F>,
 {
     match dtype {
-        DType::F32 => Box::pin(decode_dynamic::<F, f32, B>(source, format)),
-        DType::F16 => Box::pin(decode_dynamic::<F, crate::F16, B>(source, format)),
-        DType::BF16 => Box::pin(decode_dynamic::<F, crate::BF16, B>(source, format)),
-        dtype => Box::pin(async move {
+        DType::F32 => decode_dynamic::<F, f32, B>(source, format).boxed_local(),
+        DType::F16 => decode_dynamic::<F, crate::F16, B>(source, format).boxed_local(),
+        DType::BF16 => decode_dynamic::<F, crate::BF16, B>(source, format).boxed_local(),
+        dtype => async move {
             Err(TensorError::UnsupportedOperation {
                 operation: "dequantize",
                 dtype,
             }
             .into())
-        }),
+        }
+        .boxed_local(),
     }
 }
 /// The distance in values from a view's first value to its last, or `None`

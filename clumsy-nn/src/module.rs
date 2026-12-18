@@ -9,6 +9,8 @@ use anyhow::{
     Context,
     ensure,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 use serde::{
     Deserialize,
     Serialize,
@@ -16,7 +18,7 @@ use serde::{
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
-mod typed;
+pub(crate) mod typed;
 pub use typed::{
     ModuleImpl,
     ModuleOutput,
@@ -84,7 +86,7 @@ trait ErasedModule {
         inputs: &'a [Tensor],
         outputs: &'a mut Vec<Tensor>,
         train: bool,
-    ) -> crate::LocalFuture<'a, Result<()>>;
+    ) -> LocalBoxFuture<'a, Result<()>>;
     fn placement_group(&self, inputs: &[Tensor]) -> Result<Option<crate::ExecutionGroup>>;
 }
 impl<M: Module> ErasedModule for M {
@@ -93,8 +95,8 @@ impl<M: Module> ErasedModule for M {
         inputs: &'a [Tensor],
         outputs: &'a mut Vec<Tensor>,
         train: bool,
-    ) -> crate::LocalFuture<'a, Result<()>> {
-        Box::pin(self.forward_into(inputs, outputs, train))
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        self.forward_into(inputs, outputs, train).boxed_local()
     }
     fn placement_group(&self, inputs: &[Tensor]) -> Result<Option<crate::ExecutionGroup>> {
         Module::placement_group(self, inputs)
@@ -230,7 +232,7 @@ pub trait SerializableModule: Module + Sized + 'static {
     }
     async fn load(config: Self::Config, registry: &ModuleRegistry, variables: VarBuilder) -> Result<Self>;
 }
-type Factory = for<'a> fn(Value, &'a ModuleRegistry, VarBuilder) -> crate::LocalFuture<'a, Result<DynModule>>;
+type Factory = for<'a> fn(Value, &'a ModuleRegistry, VarBuilder) -> LocalBoxFuture<'a, Result<DynModule>>;
 #[derive(Default)]
 pub struct ModuleRegistry {
     factories: BTreeMap<(String, u32), Factory>,
@@ -250,12 +252,13 @@ impl ModuleRegistry {
             config: Value,
             registry: &ModuleRegistry,
             variables: VarBuilder,
-        ) -> crate::LocalFuture<'_, Result<DynModule>> {
-            Box::pin(async move {
+        ) -> LocalBoxFuture<'_, Result<DynModule>> {
+            async move {
                 let config = serde_json::from_value(config)
                     .with_context(|| format!("configuration for {}@{}", M::KEY, M::VERSION))?;
                 Ok(DynModule::new(M::load(config, registry, variables).await?))
-            })
+            }
+            .boxed_local()
         }
         self.register_factory(M::KEY, M::VERSION, load::<M>)
     }

@@ -19,6 +19,7 @@ use clumsy_kernels::cuda::{
     CudaSlice,
     UseGuard,
 };
+use futures_util::FutureExt;
 
 // Only a frozen upload to the allocation's own stream hands off its write
 // permission at enqueue. The completion keeps both buffers alive until DMA
@@ -153,11 +154,14 @@ where
         }
         // Capture needs the driver's exact static-upload record/replay check.
         // Also await rather than detach without a scheduler or a free cache slot.
-        Ok(Either::Right(Box::pin(async move {
-            let metadata = CudaAllocation::copy_async(prepared.metadata(), device)
-                .await
-                .context("upload binary layout metadata")?;
-            submit(prepared, metadata.data)
-        })))
+        Ok(Either::Right(
+            async move {
+                let metadata = CudaAllocation::copy_async(prepared.metadata(), device)
+                    .await
+                    .context("upload binary layout metadata")?;
+                submit(prepared, metadata.data)
+            }
+            .boxed_local(),
+        ))
     }
 }

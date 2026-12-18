@@ -1055,7 +1055,7 @@ impl fmt::Debug for ExecutionGroup {
 impl ExecutionGroup {
     // Protected resident/deferred storage can outlive forward through ordinary
     // saved Tensor owners. Streamed cache slots need a separate backward policy.
-    fn check_execution(&self, inputs: &[Tensor], train: bool) -> Result<()> {
+    pub(crate) fn check_execution(&self, inputs: &[Tensor], train: bool) -> Result<()> {
         let runtime = self
             .placement
             .inner
@@ -1068,7 +1068,7 @@ impl ExecutionGroup {
                 || (!train && inputs.iter().all(|t| !t.requires_grad())),
             "streamed groups do not support training or tracked inputs; select protected resident/deferred weights"
         );
-        Ok(())
+        clumsy_tensor::capture::reject("placed module execution inside capture")
     }
     pub fn owner(&self) -> Result<Device> {
         let runtime = self
@@ -1132,7 +1132,6 @@ impl ExecutionGroup {
     ) -> Result<T> {
         log::trace!("group_execute_begin group={}", self.id);
         self.check_execution(inputs, train)?;
-        clumsy_tensor::capture::reject("placed module execution inside capture")?;
         let owner = self.owner()?;
         let lease = self.acquire().await?;
         log::trace!("group_inputs_begin group={} device={owner:?}", self.id);

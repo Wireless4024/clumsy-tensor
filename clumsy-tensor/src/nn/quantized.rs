@@ -83,16 +83,13 @@ impl ProjectionInput {
     /// Run each projection on the supplied handle. A single contiguous,
     /// untracked BF16 row can share its Q8 pack across GGML products while
     /// the row is read-locked. Dense products always see the original input.
-    pub async fn project<R>(self, projections: impl AsyncFnOnce(&Tensor) -> Result<R>) -> Result<R> {
-        let input = self.input.clone();
-        self.scope(projections(&input)).await
-    }
-
     #[allow(
         clippy::await_holding_refcell_ref,
         reason = "the read guard keeps the packed row valid across projections"
     )]
-    async fn scope<R>(self, projections: impl Future<Output = Result<R>>) -> Result<R> {
+    pub async fn project<R>(self, projections: impl AsyncFnOnce(&Tensor) -> Result<R>) -> Result<R> {
+        let input = self.input.clone();
+        let projections = projections(&input);
         #[cfg(feature = "ggml")]
         if self.input.dtype() == DType::BF16
             && self.input.quantization().is_none()
@@ -102,7 +99,6 @@ impl ProjectionInput {
             && self.input.layout().is_contiguous()
             && !crate::capture::is_recording_session()
         {
-            let input = self.input.clone();
             let _read = input.storage().read()?;
             return PROJECTION.scope(self, projections).await;
         }
@@ -357,17 +353,8 @@ pub(super) fn preflight(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul) -
         .into()),
     }
 }
-pub(super) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: PreparedMatmul) -> Result<Tensor> {
-    validate(lhs, rhs)?;
-    let output = product(lhs, rhs, prepared, Operand::Activation).await?;
-    crate::capture::binary("clumsy.nn.matmul", lhs, rhs, &output, || {
-        crate::capture::ShapeRule::Matmul
-    })?;
-    if crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad()) {
-        super::backward::quantized(output, lhs, rhs)
-    } else {
-        Ok(output)
-    }
+pub(super) fn matmul(inputs: [Tensor; 2], prepared: PreparedMatmul) -> impl Future<Output = Result<Tensor>> {
+    product(inputs, prepared, Operand::Activation)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -414,7 +401,7 @@ pub(super) async fn activation_adjoint(grad: &Tensor, transposed_weight: &Tensor
             return decoded_adjoint(grad, transposed_weight, rows_per_slab).await;
         }
     }
-    product(grad, transposed_weight, prepared, Operand::Cotangent).await
+    product([grad.clone(), transposed_weight.clone()], prepared, Operand::Cotangent).await
 }
 
 #[cfg(all(feature = "ggml", any(feature = "cuda", feature = "hip", test)))]
@@ -564,12 +551,8 @@ pub(super) async fn dense_product(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> 
         None => decoded(&weight).await?,
     };
     let activation = lhs.detach();
-    // The F32 product is this function's caller, so its future is boxed.
-    if activation.dtype() == dense.dtype() {
-        return match dense.dtype() {
-            DType::F32 => Box::pin(super::matmul(&activation, &dense, Default::default())).await,
-            _ => super::dense::matmul(&activation, &dense, Default::default()).await,
-        };
+    if activation.dtype() == dense.dtype() && dense.dtype() != DType::F32 {
+        return super::dense::matmul(&activation, &dense, Default::default()).await;
     }
     // Operands of two dtypes widen exactly to F32, and the narrow decoded
     // weight is released before the product.
@@ -578,13 +561,21 @@ pub(super) async fn dense_product(lhs: &Tensor, rhs: &Tensor) -> Result<Tensor> 
         let narrow = dense;
         narrow.to_dtype(DType::F32).await?
     };
-    Box::pin(super::matmul(&activation, &dense, Default::default()))
-        .await?
-        .to_dtype(lhs.dtype())
-        .await
+    let prepared = super::prepare(&activation, &dense)?;
+    let result = super::wide_matmul(&activation, &dense, prepared, Default::default()).await?;
+    if lhs.dtype() == DType::F32 {
+        Ok(result)
+    } else {
+        result.to_dtype(lhs.dtype()).await
+    }
 }
 
-async fn product(lhs: &Tensor, rhs: &Tensor, prepared: PreparedMatmul, operand: Operand) -> Result<Tensor> {
+async fn product(inputs: [Tensor; 2], prepared: PreparedMatmul, operand: Operand) -> Result<Tensor> {
+    let [lhs, rhs] = &inputs;
+    if operand == Operand::Activation {
+        lhs.device().cooperate().await;
+        validate(lhs, rhs)?;
+    }
     let allocation = match lhs.dtype() {
         DType::F32 => execute::<f32>(lhs, rhs, &prepared, operand)?,
         DType::F16 => execute::<crate::F16>(lhs, rhs, &prepared, operand)?,
@@ -597,16 +588,23 @@ async fn product(lhs: &Tensor, rhs: &Tensor, prepared: PreparedMatmul, operand: 
             .into());
         }
     };
-    let Some(allocation) = allocation else {
-        return dense_product(lhs, rhs).await;
+    let output = if let Some(allocation) = allocation {
+        // SAFETY: `execute` allocates exactly `numel * size_of::<T>()` output bytes and the selected quantized
+        // GEMM writes every value, synchronously on CPU or enqueued on the owner's stream.
+        let storage = unsafe { Storage::initialized(lhs.dtype(), allocation) };
+        Tensor::from_storage(storage, prepared.into_output_layout(), 0)?
+    } else {
+        dense_product(lhs, rhs).await?
     };
-    // SAFETY: `execute` allocates exactly `numel * size_of::<T>()` output bytes and the selected quantized GEMM writes
-    // every value, synchronously on CPU or enqueued on the owner's stream.
-    Tensor::from_storage(
-        unsafe { Storage::initialized(lhs.dtype(), allocation) },
-        prepared.into_output_layout(),
-        0,
-    )
+    if operand == Operand::Activation {
+        crate::capture::binary("clumsy.nn.matmul", lhs, rhs, &output, || {
+            crate::capture::ShapeRule::Matmul
+        })?;
+        if crate::autograd::recording() && (lhs.requires_grad() || rhs.requires_grad()) {
+            return super::backward::quantized(output, lhs, rhs);
+        }
+    }
+    Ok(output)
 }
 /// The product through an entry that multiplies the weight as stored, or
 /// `None` when no entry does.

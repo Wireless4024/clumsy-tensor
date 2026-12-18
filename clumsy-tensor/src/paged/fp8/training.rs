@@ -16,6 +16,8 @@ use clumsy_kernels::nn::paged::flash::prepare::{
     PrepareArgs,
     clumsy_attention_backward_prepare,
 };
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
 #[derive(Clone)]
 pub(super) struct Producer {
@@ -278,8 +280,8 @@ impl Recorded for Attention {
         gradients: &'a [Option<Tensor>],
         targets: &'a mut dyn Targets,
         graph: bool,
-    ) -> crate::LocalFuture<'a, Result<()>> {
-        Box::pin(async move {
+    ) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
             ensure!(!graph, "FP8 attention supports first-order gradients only");
             let values = if let Some(grad) = &gradients[0] {
                 Some(self.gradients(grad).await?)
@@ -307,7 +309,8 @@ impl Recorded for Attention {
                 targets.contribute(i, contribution).await?;
             }
             Ok(())
-        })
+        }
+        .boxed_local()
     }
 }
 impl Attention {

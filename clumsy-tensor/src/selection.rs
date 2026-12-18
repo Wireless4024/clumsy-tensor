@@ -12,6 +12,7 @@ use crate::{
 use clumsy_kernels::binary::prepare;
 use clumsy_kernels::ternary::WhereArgs;
 use clumsy_kernels::ternary::WhereKernel;
+use futures_util::FutureExt;
 mod backward;
 mod clamp;
 pub(crate) mod destination;
@@ -79,7 +80,7 @@ async fn where_cond(mask: &Tensor, on_true: &Tensor, on_false: &Tensor) -> Resul
         on_true,
         attempt,
         [mask, on_true, on_false],
-        async |[mask, on_true, on_false]| Box::pin(where_cond(&mask, &on_true, &on_false)).await,
+        async |[mask, on_true, on_false]| select_values(&mask, &on_true, &on_false).await,
     )
     .await
 }
@@ -113,7 +114,7 @@ async fn select_values(mask: &Tensor, on_true: &Tensor, on_false: &Tensor) -> Re
                     match select_dynamic::<$I, $T>(device, &inputs, &output, &axes).await? {
                         Dynamic::Selected(result) => Ok(result),
                         Dynamic::Moved(moved) => {
-                            return Box::pin(select_values(&moved[0], &moved[1], &moved[2])).await;
+                            return select_values(&moved[0], &moved[1], &moved[2]).boxed_local().await;
                         }
                     }
                 }
@@ -128,7 +129,7 @@ async fn select_values(mask: &Tensor, on_true: &Tensor, on_false: &Tensor) -> Re
                     )
                     .await?
                     {
-                        return Box::pin(select_values(&moved[0], &moved[1], &moved[2])).await;
+                        return select_values(&moved[0], &moved[1], &moved[2]).boxed_local().await;
                     }
                     select::<$I, $T>(&inputs, &output, &axes)
                 }

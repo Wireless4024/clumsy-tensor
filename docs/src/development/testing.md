@@ -15,24 +15,6 @@ package's ordinary suite. Use `cargo test --doc -p <package>` for doctests alone
 `--all-targets` links examples and benches and does not run doctests. For library
 documentation, use `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p <package>`.
 
-Workspace Clippy lints deny `clippy::redundant_async_block`, so plain
-`cargo clippy` rejects redundant **async blocks** without `-D warnings`.
-To inspect **named forwarding methods** separately, run from the workspace root:
-
-```sh
-# Scan changed Rust files (including new files), or name a source directory.
-python3 tools/scan-async-forwarders.py
-python3 tools/scan-async-forwarders.py clumsy-nn/src
-```
-
-The scanner uses the pinned `rust-analyzer` syntax tree. It reports named
-`async fn`s whose entire body is `expr.await` or `return expr.await;`, without
-expanding macros or evaluating `cfg`. These are review suggestions, not
-Clippy lints or automatic fixes: returning the inner future directly moves its
-construction to call time. That matters if an argument or a trait override
-has side effects, even when the caller drops the future without polling.
-Candidates do not fail the scanner.
-
 The checkout's Cargo configuration defaults `RUST_MIN_STACK` to 16 MiB for
 Rust test threads without overriding an existing setting. On Windows the
 executable's main-thread stack is separate; see [Windows setup](../getting-started/windows.md).
@@ -52,6 +34,36 @@ relevant features on the same check. Reuse the same feature set and profile
 across checks where possible. Don't enumerate feature combinations, wrap Cargo,
 or schedule rustc: Cargo already owns that work, and each added feature
 combination can leave another build graph on disk.
+
+## Async forwarders
+
+The workspace denies `clippy::redundant_async_block` for redundant async
+**blocks**. To inspect `async fn` bodies and `async |…|` or `async move |…|`
+closures, run the advisory scanner from the workspace root:
+
+```sh
+python3 tools/scan-async-forwarders.py                # Changed Rust files, including new files
+python3 tools/scan-async-forwarders.py clumsy-nn/src  # Or a specific file or directory
+```
+
+The scanner uses the pinned `rust-analyzer` syntax tree without expanding
+macros or evaluating `cfg`. A `warning[tail-await]` means the entire body is
+`expr.await` or `return expr.await;`, including closures without braces.
+An earlier await in the same body, even in an argument or method chain,
+rules it out. Awaits in nested functions, closures or async blocks belong to
+those bodies instead.
+Findings do not fail the command. Before returning the future directly, check
+whether constructing it at call time rather than first poll would run side
+effects early or leave it borrowing a callback's local inputs.
+
+Compilation, not the number of warnings, checks recursion depth. For example,
+to check the shared decoder and training paths with tracing enabled:
+
+```sh
+cargo check --locked -p clumsy-transformer -p clumsy-nn \
+  --features ggml,fastrace,parquet,image-io \
+  --example wikitext_train --test multimodal --test qwen3_5 --test moe
+```
 
 ## Pre-release checks and manual tagging
 

@@ -4,9 +4,7 @@
 //! byte vocabulary and one EOS. Windows overlap one token and never join rows.
 //! The producer prepares the next document while the local trainer uses the
 //! current one. No checkpoint/tokenizer download or full-corpus collection occurs.
-// With `fastrace`, tracing wraps each traced future and the layout of `main`
-// nests past the default limit of 128. The avoidable layers are tracked in
-// https://github.com/Wireless4024/clumsy-tensor/issues/62.
+// Leave room for tracing wrappers in the training future's layout.
 #![recursion_limit = "256"]
 
 use anyhow::{

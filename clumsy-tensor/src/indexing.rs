@@ -93,7 +93,7 @@ async fn execute(
             Err(refusal) => {
                 let inputs: Vec<&Tensor> = [Some(source), Some(indices), base].into_iter().flatten().collect();
                 crate::execution::dynamic::last_resort_of(device, refusal, &inputs, async |moved: Vec<Tensor>| {
-                    Box::pin(execute(&moved[0], &moved[1], moved.get(2), dim, op, name, checked)).await
+                    execute_on_owner(&moved[0], &moved[1], moved.get(2), dim, op, name, checked).await
                 })
                 .await
             }

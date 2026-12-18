@@ -60,7 +60,7 @@ pub async fn cross_entropy(
 async fn rows(logits: &Tensor, targets: &Tensor) -> Result<Tensor> {
     let attempt = rows_on_owner(logits, targets).await;
     crate::execution::or_last_resort(logits, attempt, [logits, targets], async |[logits, targets]| {
-        Box::pin(rows(&logits, &targets)).await
+        rows_on_owner(&logits, &targets).await
     })
     .await
 }

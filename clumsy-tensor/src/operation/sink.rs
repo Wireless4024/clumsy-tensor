@@ -1,5 +1,4 @@
 use crate::{
-    LocalFuture,
     Result,
     Tensor,
     TensorMut,
@@ -9,6 +8,8 @@ use anyhow::{
     ensure,
 };
 pub use clumsy_kernels::unary::backward::WriteMode;
+use futures_util::FutureExt;
+use futures_util::future::LocalBoxFuture;
 
 /// An input-aligned VJP result. Unrequested is valid only for an unneeded input;
 /// Zero is a requested structural zero, not an omitted gradient or a numerical
@@ -23,17 +24,17 @@ pub enum Contribution {
 /// is internal: authors cannot route another operation's gradient destinations.
 pub(crate) trait Targets {
     fn needed(&self, input: usize) -> bool;
-    fn contribute(&mut self, input: usize, value: Contribution) -> LocalFuture<'_, Result<()>>;
-    fn write<'a>(&'a mut self, input: usize, writer: &'a mut dyn DestinationWriter) -> LocalFuture<'a, Result<()>>;
+    fn contribute(&mut self, input: usize, value: Contribution) -> LocalBoxFuture<'_, Result<()>>;
+    fn write<'a>(&'a mut self, input: usize, writer: &'a mut dyn DestinationWriter) -> LocalBoxFuture<'a, Result<()>>;
 }
 pub(crate) trait DestinationWriter {
-    fn write<'a>(&'a mut self, target: &'a mut TensorMut, mode: WriteMode) -> LocalFuture<'a, Result<()>>;
+    fn write<'a>(&'a mut self, target: &'a mut TensorMut, mode: WriteMode) -> LocalBoxFuture<'a, Result<()>>;
 }
 struct Writer<F>(Option<F>);
 impl<F: AsyncFnOnce(&mut TensorMut, WriteMode) -> Result<()>> DestinationWriter for Writer<F> {
-    fn write<'a>(&'a mut self, target: &'a mut TensorMut, mode: WriteMode) -> LocalFuture<'a, Result<()>> {
+    fn write<'a>(&'a mut self, target: &'a mut TensorMut, mode: WriteMode) -> LocalBoxFuture<'a, Result<()>> {
         let writer = self.0.take().expect("one destination callback");
-        Box::pin(async move { writer(target, mode).await })
+        async move { writer(target, mode).await }.boxed_local()
     }
 }
 

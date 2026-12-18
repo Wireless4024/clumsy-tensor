@@ -32,6 +32,8 @@ use clumsy_compute::{
     TypedKernel,
     memory::MemoryValue,
 };
+#[cfg(feature = "dynamic")]
+use futures_util::FutureExt;
 use std::cell::Ref;
 use std::ops::Range;
 type OperandRanges = [(usize, Vec<Range<usize>>)];
@@ -311,7 +313,7 @@ impl<'a, A, W> Kernel<'a, A, W> {
     /// the packet agree, reads are initialized, and every destination is
     /// exactly the bytes the entry writes.
     #[cfg(feature = "dynamic")]
-    pub(crate) async unsafe fn built_in(
+    pub(crate) unsafe fn built_in(
         &self,
         device: &crate::DynamicDevice,
         inputs: &[&Tensor],
@@ -319,27 +321,28 @@ impl<'a, A, W> Kernel<'a, A, W> {
         outputs: &[ValueSpec],
         writes: &[&mut Allocation],
         bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
-    ) -> Result<()> {
+    ) -> impl Future<Output = Result<()>> {
         // SAFETY: the caller upholds the same contract.
-        unsafe { resources::built_in(self, device, inputs, reads, outputs, writes, bind).await }
+        unsafe { resources::built_in(self, device, inputs, reads, outputs, writes, bind) }
     }
     /// As [`Self::built_in`], into fresh outputs allocated once the device
     /// admits the launch.
     ///
     /// # Safety
     /// The contract of the dynamic resources' fresh built-in launch: as for
-    /// [`Self::built_in`], and the entry writes every output in full.
+    /// [`Self::built_in`], and the entry writes every output in full without
+    /// reading it.
     #[cfg(feature = "dynamic")]
-    pub(crate) async unsafe fn built_in_fresh(
+    pub(crate) unsafe fn built_in_fresh(
         &self,
         device: &crate::DynamicDevice,
         inputs: &[&Tensor],
         reads: &[&Allocation],
         outputs: &[ValueSpec],
         bind: impl FnOnce(&[Input<'_>], &[Output<'_>], &[Scratch]) -> Result<A>,
-    ) -> Result<Vec<Allocation>> {
-        // SAFETY: the caller upholds the same contract.
-        unsafe { resources::built_in_fresh(self, device, inputs, reads, outputs, bind).await }
+    ) -> impl Future<Output = Result<Vec<Allocation>>> {
+        // SAFETY: the caller upholds the fresh launch contract; there is no scratch.
+        unsafe { resources::launch_fresh(self, device, inputs, reads, outputs, &[], bind) }
     }
     /// Whether `device` takes this entry for `inputs` and fresh `outputs`,
     /// asked before a value moves to it; [`Self::built_in_fresh`] asks again
@@ -543,7 +546,9 @@ impl<'a, A, W> Kernel<'a, A, W> {
                 // contract; `bind` builds the same packet over resource offsets.
                 // Boxed, so a native owner's call does not carry this state.
                 return unsafe {
-                    Box::pin(resources::allocate(&current, device, inputs, outputs, scratch, bind)).await
+                    resources::allocate(&current, device, inputs, outputs, scratch, bind)
+                        .boxed_local()
+                        .await
                 };
             }
             let run = current.preflight(inputs, outputs, scratch)?;
@@ -614,7 +619,9 @@ impl<'a, A, W> Kernel<'a, A, W> {
                 // on every owner; `bind` builds the same packet over resource offsets.
                 // Boxed, so a native owner's call does not carry this state.
                 return unsafe {
-                    Box::pin(resources::write_into(&current, device, inputs, outputs, scratch, bind)).await
+                    resources::write_into(&current, device, inputs, outputs, scratch, bind)
+                        .boxed_local()
+                        .await
                 };
             }
             let descriptions = current.writable_specs(inputs, outputs)?;
