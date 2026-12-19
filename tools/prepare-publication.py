@@ -3,15 +3,20 @@
 
 A checkout is not publishable as it stands:
 
-- The workspace sets `publish = false`, so nothing is uploaded from a checkout
-  by accident. The export gets `publish = true`.
+- The workspace sets `publish = false` and its members inherit it, so nothing
+  is uploaded from a checkout by accident. Each named package gets its own
+  `publish = true`; the rest of the export stays unpublishable.
 - `clumsy-kernels` names the CUDA carrier, which a registry package cannot
   carry. `strip-cuda-carrier.py` removes it.
-- A package may have a dev-dependency on a package that depends on it. A
-  registry accepts an upload only when every dependency that carries a version
-  is already there, dev-dependencies included, so neither of the two could go
-  first. Those dev-dependencies are removed. The published package cannot build
-  the tests that used them.
+- A package may have a dev-dependency that depends back on it, directly or
+  through other packages. A registry accepts an upload only when every
+  dependency that carries a version is already there, dev-dependencies
+  included, so no package of such a loop could go first. Those dev-dependencies
+  are removed. The published package cannot build the tests that used them.
+- `Cargo.lock` records the development graph, where local forks stand in for
+  some registry packages. Cargo derives each package's own lock from it, and a
+  version pinned for a fork can fail to build with the registry package. The
+  export loses the file, so each package resolves as its users' builds will.
 
 Run it on an export of the tree being published, never on a checkout, and name
 the packages of the release:
@@ -20,7 +25,8 @@ the packages of the release:
     tools/prepare-publication.py EXPORT clumsy-tensor clumsy-nn ... > order.txt
 
 Each printed package has its dependencies printed before it, dev-dependencies
-included.
+included. A second run on the same export changes nothing and prints the same
+order.
 """
 
 import argparse
@@ -33,7 +39,7 @@ import tomllib
 
 KINDS = ("dependencies", "build-dependencies", "dev-dependencies")
 DEV = "dev-dependencies"
-SECTION = re.compile(r"(?m)^\[.*\]\s*(?:#.*)?$")
+SECTION = re.compile(r"(?m)^\[.*\][ \t]*(?:#.*)?$")
 
 
 def tables(manifest: dict):
@@ -43,23 +49,17 @@ def tables(manifest: dict):
             yield kind, owner.get(kind, {})
 
 
-def enable_publication(root: pathlib.Path) -> dict:
-    """Set the workspace's inherited `publish` to true and return the parsed manifest."""
-    path = root / "Cargo.toml"
+def enable_publication(path: pathlib.Path) -> None:
+    """Give a package its own `publish = true` where it inherits the workspace's setting."""
     text = path.read_text()
     expected = tomllib.loads(text)
-    start = re.search(r"(?m)^\[workspace\.package\]\s*$", text)
-    if expected["workspace"]["package"].get("publish") is not False or not start:
-        sys.exit("the workspace manifest does not set `publish = false`: is this an untouched export?")
-    end = SECTION.search(text, start.end())
-    stop = end.start() if end else len(text)
-    section, count = re.subn(r"(?m)^publish\s*=\s*false\s*$", "publish = true", text[start.end() : stop])
-    text = text[: start.end()] + section + text[stop:]
-    expected["workspace"]["package"]["publish"] = True
-    if count != 1 or tomllib.loads(text) != expected:
-        sys.exit("could not set `publish = true` in [workspace.package] alone")
-    path.write_text(text)
-    return expected
+    if expected["package"].get("publish") in (None, True):
+        return
+    edited, count = re.subn(r"(?m)^publish\.workspace[ \t]*=[ \t]*true[ \t]*$", "publish = true", text)
+    expected["package"]["publish"] = True
+    if count != 1 or tomllib.loads(edited) != expected:
+        sys.exit(f"{path}: could not set `publish = true` in [package] alone")
+    path.write_text(edited)
 
 
 def members(root: pathlib.Path, workspace: dict) -> dict:
@@ -104,13 +104,21 @@ def main() -> int:
     if (root / ".git").exists():
         sys.exit(f"{root} is a checkout: run this on an export")
 
-    workspace = enable_publication(root)
-    if "clumsy-kernels" in release:
-        strip = pathlib.Path(__file__).with_name("strip-cuda-carrier.py")
-        subprocess.run([sys.executable, strip, root / "clumsy-kernels" / "Cargo.toml"], check=True, stdout=sys.stderr)
+    # Every refusal that needs no edit comes before the first one.
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())
     manifests = members(root, workspace)
     if missing := sorted(release - manifests.keys()):
         sys.exit(f"not workspace members: {missing}")
+    for name in sorted(release):
+        declared = tomllib.loads(manifests[name].read_text())["package"].get("publish")
+        if declared not in (None, True, {"workspace": True}):
+            sys.exit(f"{name} sets its own `publish`")
+    for name in sorted(release):
+        enable_publication(manifests[name])
+    (root / "Cargo.lock").unlink(missing_ok=True)
+    if "clumsy-kernels" in release:
+        strip = pathlib.Path(__file__).with_name("strip-cuda-carrier.py")
+        subprocess.run([sys.executable, strip, manifests["clumsy-kernels"]], check=True, stdout=sys.stderr)
     shared = workspace["workspace"].get("dependencies", {})
 
     # Edges between the packages of the release. A dev-dependency is kept apart
@@ -118,10 +126,7 @@ def main() -> int:
     needs = {name: set() for name in release}
     tests = {name: {} for name in release}
     for name in sorted(release):
-        manifest = tomllib.loads(manifests[name].read_text())
-        if manifest["package"].get("publish") not in (None, True, {"workspace": True}):
-            sys.exit(f"{name} sets its own `publish`")
-        for kind, table in tables(manifest):
+        for kind, table in tables(tomllib.loads(manifests[name].read_text())):
             for key, spec in table.items():
                 spec = spec if isinstance(spec, dict) else {"version": spec}
                 entry = shared.get(key, {}) if spec.get("workspace") else spec
@@ -133,8 +138,8 @@ def main() -> int:
                     tests[name].setdefault(target, set()).add(key)
                 elif target in release:
                     needs[name].add(target)
-                elif "version" in entry:
-                    # Cargo drops a dev-dependency without a version from the package; any other must be uploaded.
+                elif "version" in entry or kind != DEV:
+                    # Cargo leaves a dev-dependency without a version out of the package; any other must be uploaded.
                     sys.exit(f"{name} has {target} in its {kind}, which is not in the release")
 
     def reaches(start: str, goal: str) -> bool:
@@ -154,7 +159,7 @@ def main() -> int:
             remove_dev_dependencies(manifests[name], {key for target in cyclic[name] for key in tests[name][target]})
             print(f"{name}: removed dev-dependencies on {sorted(cyclic[name])}", file=sys.stderr)
     order = graphlib.TopologicalSorter(
-        {name: needs[name] | (tests[name].keys() - cyclic[name]) for name in sorted(release)}
+        {name: sorted(needs[name] | (tests[name].keys() - cyclic[name])) for name in sorted(release)}
     )
     try:
         print("\n".join(order.static_order()))
