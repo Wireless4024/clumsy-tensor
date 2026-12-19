@@ -18,6 +18,8 @@ default `built-in` feature names this package through weak dependency features.
 A registry consumer would therefore need that flag to build at all. [`tools/strip-cuda-carrier.py`](../../tools/strip-cuda-carrier.py)
 removes `cuda-carrier`, this dependency and every feature value that forwards to
 it from the `clumsy-kernels` manifest of an exported tree before it is packaged.
+[`tools/prepare-publication.py`](../../tools/prepare-publication.py) runs it
+together with the other changes an export needs before its packages are uploaded.
 The selectors stay as empty features, so a consumer naming one still resolves.
 That package's `cuda` feature builds no PTX of its own: it embeds only the
 archives of a [`CLUMSY_KERNEL_BUNDLE`](../README.md#compressed-distribution-and-embedding) store, and otherwise the
