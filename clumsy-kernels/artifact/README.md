@@ -138,7 +138,7 @@ use encoded flags from this shared policy instead of Cargo's target blocks.
 
 ## Install the GPU build tool
 
-From a checkout (the package has not been published to crates.io):
+From a checkout:
 
 ```sh
 cargo install --path clumsy-kernels/artifact --features cli --locked
@@ -147,11 +147,13 @@ cargo install --path clumsy-kernels/artifact --features cli --locked
 Use `--features spirv` instead to include the shader compiler as well as CUDA
 and AMDGPU. Installing the tool does not build device images. Kernel projects
 need their own dated Rust toolchain and dependency resolution: Cargo does not
-inherit `[patch.crates-io]` entries from dependencies. Until the Clumsy packages
-are published together, supply matching local package overrides, as in the
+inherit `[patch.crates-io]` entries from dependencies. Supply matching local
+package overrides, as in the
 [downstream example](../../tools/downstream-kernel-example). Unpacked `.crate`
 snapshots can supply those paths; the installed builders do not need the source
-checkout. Registry publication is separate from building or installing this CLI.
+checkout. The package is also on crates.io; installing the tool from there, and
+resolving a kernel project's Clumsy dependencies from the registry, have not
+been tried.
 
 ### Build CUDA
 

@@ -1,12 +1,14 @@
 # Installation
 
-**A checkout is the well-trodden start.** The library crates are also on
-crates.io: a project that depends on `clumsy-tensor` builds and runs on the CPU
-with a nightly toolchain, and takes
-[GPU kernels from a release download](#gpu-kernels-for-a-registry-package).
-That route is lightly exercised. The instructions below use the full
-repository. Future releases aim to make it easier to add Clumsy to a project
-without cloning this repository.
+**A checkout is the well-trodden start.** `clumsy-tensor`, `clumsy-nn`,
+`clumsy-transformer` and the Clumsy crates they depend on are also on
+crates.io. A project that depends on `clumsy-tensor` builds and runs on the CPU
+with a nightly toolchain that has the [`llvm-tools` component](#rust-toolchain).
+For a GPU it takes
+[kernels from a release download](#gpu-kernels-for-a-registry-package), a route
+that has not been run. The instructions below use the full repository. Future
+releases aim to make it easier to add Clumsy to a project without cloning this
+repository.
 
 Use this workspace's `rust-toolchain.toml`; Clumsy uses nightly language and
 library features permanently. Run build commands from the repository root.
@@ -195,8 +197,9 @@ projects. Use `--features spirv` to include SPIR-V/WGSL compilation. Repository
 and defaults. The installed tool includes its CUDA scheduler and LLVM plugin
 sources; device outputs are written under the calling project, without requiring
 the Clumsy checkout at build time. The independent project still needs the
-appropriate Rust/SDK prerequisites and matching dependency overrides until the
-Clumsy packages are published together.
+appropriate Rust/SDK prerequisites and matching dependency overrides. The tool's
+package is on crates.io; installing it from there, and resolving a kernel
+project's Clumsy dependencies from the registry, have not been tried.
 
 See the [author-tool guide](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/README.md#install-the-gpu-build-tool)
 for complete CUDA/AMDGPU commands, stock-linker selection and output paths, and

@@ -71,9 +71,16 @@ source keeps the default PyTorch operation order.
 ## Publishing the crates
 
 The crates of a release are uploaded from an export of the released commit,
-never from a checkout. Prepare the export and get the upload order:
+never from a checkout. The release is `clumsy-tensor`, `clumsy-nn` and
+`clumsy-transformer` with every workspace crate they depend on outside
+dev-dependencies, less the CUDA carrier `clumsy-kernels-builtin`.
+`clumsy-inference`, `clumsy-misc`, `clumsy-gymnasium`,
+`clumsy-reinforcement-learning`, the examples and the build tooling are not
+uploaded. With `$packages` naming the release, prepare the export and get the
+upload order:
 
 ```sh
+mkdir -p "$export"
 git archive "$tag" | tar -x -C "$export"
 tools/prepare-publication.py "$export" $packages > order.txt
 ```

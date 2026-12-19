@@ -78,16 +78,19 @@ depends on its target.
 
 ## Ground rules
 
-- **Dependency use is lightly exercised.** The library crates are on crates.io.
+- **Dependency use is lightly exercised.** `clumsy-tensor`, `clumsy-nn`,
+  `clumsy-transformer` and the Clumsy crates they depend on are on crates.io.
   A project that depends on `clumsy-tensor` builds and runs on the CPU with a
-  nightly toolchain; for CUDA or HIP it takes its
-  [kernels from a release download](docs/src/getting-started/installation.md#gpu-kernels-for-a-registry-package).
-  The workspace is developed and tested from a checkout, so a
+  nightly toolchain that has the `llvm-tools` component. For CUDA or HIP a
+  registry build takes its
+  [kernels from a release download](docs/src/getting-started/installation.md#gpu-kernels-for-a-registry-package);
+  that route has not been run. `clumsy-inference`, `clumsy-misc`,
+  `clumsy-gymnasium` and `clumsy-reinforcement-learning` are not on the
+  registry: build them from a checkout, or take the inference executable from a
+  [release](https://github.com/Wireless4024/clumsy-tensor/releases). The
+  workspace is developed and tested from a checkout, so a
   [local checkout](README.md#develop-in-a-local-devcontainer) or a
   [Codespace](README.md#try-in-github-codespaces) is the well-trodden start.
-  `clumsy-inference` is not on the registry: take it from a
-  [release](https://github.com/Wireless4024/clumsy-tensor/releases) or build it
-  from source.
 - **Nightly Rust, permanently.** The checked-in `nightly-2026-12-16` is the last
   known working toolchain. Each release updates the pin after validating a
   newer nightly. Newer nightlies are intended to work; the date is a

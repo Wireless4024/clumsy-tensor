@@ -250,7 +250,7 @@ line repeats the revision. The build takes it from the first source that has it:
 | Source | Used for | Gives |
 | --- | --- | --- |
 | `CLUMSY_BUILD_REVISION` and `CLUMSY_BUILD_DATE` | A build with no Git directory, such as the [inference Dockerfile](../development/distribution.md#release-assets-come-from-the-dockerfile) | Both values, exactly as set |
-| `.cargo_vcs_info.json` in the package | A package from crates.io | The commit, and `-dirty` when it was packaged from a changed tree |
+| `.cargo_vcs_info.json` in the package | A package that `cargo package` made from a checkout | The commit, and `-dirty` when it was packaged from a changed tree |
 | Git, when it tracks the package | `cargo build` in a checkout | The commit, its date, and `-dirty` when tracked files differ from the commit |
 
 With none of them the executable reports `unknown revision`. In a checkout the
