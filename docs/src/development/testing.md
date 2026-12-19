@@ -91,13 +91,16 @@ driver could not list devices (and its error), it listed only integrated
 ones, or it listed none. The suite then ends with `RELEASE_SUITE_UNVERIFIED`,
 naming the cases; that is not a suite pass.
 `RELEASE_TEST_DEVICE` names the card each device case ran on.
-On a CUDA card below `sm_89`, `cuda-math` runs without its FP8 tests and is
-reported unverified when the rest pass: an image for an older processor
+On a CUDA card from `sm_80` to `sm_88`, `cuda-math` runs without the tests that
+need `sm_89` and is reported unverified when the rest pass: an image for an
+older processor
 [does not export](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning)
-FP8 attention or the wide FP8 matrix tiles. Among the targets this case runs,
+FP8 attention or the larger FP8 matrix tiles. Among the targets this case runs,
 a CUDA device test that calls them carries `cuda_sm89_` in its name, which is
 what the suite skips, and the `fp8_attention` target has no other CUDA device
-test.
+test. Below `sm_80` the case does not run and is reported unverified: its
+`mma_gemm` tests need the native TF32 and F16 matrix tiles, which start at
+`sm_80`.
 
 Device cases never read a caller's image directory; a run builds the images
 it loads, each backend into its own fresh store under
