@@ -294,13 +294,18 @@ target that have no image. Supply the images in one of two ways:
   one directory, each with its receipt beside it (`nn.cuda.tar.zst` with
   `nn.cuda.receipt.json`, `nn.hip.tar.zst` with `nn.hip.receipt.json`, and so on
   for every family), and build with `CLUMSY_KERNEL_BUNDLE` naming that directory.
-  A HIP archive embeds only under the compiler release its receipt names, with
-  the same `vendor-math` choice.
+  A HIP archive embeds only into a build its receipt matches: the same compiler
+  release and `vendor-math` choice, and for a build with `ggml` an `nn` and a
+  `ggml` archive built with it. [HIP](../backends/hip.md#build-images-for-your-gpu)
+  lists the checks.
 - **Load them at run time.** Point `CLUMSY_KERNEL_IMAGES` at that same directory,
   or at one of loose images. `Device::from_env` and the other
   [environment-aware constructors](environment.md) read it; an application that
-  opens its device another way passes the images itself, as
-  [CUDA](../backends/cuda.md) and [HIP](../backends/hip.md) describe.
+  opens its device another way passes the images itself, for example
+  `Device::cuda_with_images(0, Image::from_directory(dir)?)` or its
+  `hip_with_images` counterpart, as
+  [distribution archives](../kernels/build-configuration.md#distribution-archives)
+  describes.
 
 ## LLVM 23 build host
 

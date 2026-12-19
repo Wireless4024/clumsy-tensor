@@ -35,8 +35,8 @@ fn selected(name: &str, images: &[StoredImage], explicit: Option<(String, PathBu
 
 /// Embed every chosen processor for a required family. An explicit family file
 /// replaces the store entry for its processor and preserves other processors.
-/// Once any HIP image is supplied to the build, every required family must have
-/// one. With none supplied the family embeds nothing and takes its image at run time.
+/// Once an image of any required family is supplied to the build, every required
+/// family must have one. With none supplied the family embeds nothing and takes its image at run time.
 pub fn embed(name: &str, images: &[StoredImage], supplied: bool, module: &mut ModuleBuilder) -> Vec<String> {
     let variable = format!("CLUMSY_AMDGPU_{}", name.to_uppercase());
     let explicit = explicit_image(name);
@@ -83,18 +83,24 @@ pub fn embed(name: &str, images: &[StoredImage], supplied: bool, module: &mut Mo
     processors
 }
 
-/// Whether any family names an explicit image file.
-pub fn overridden(families: &[&str]) -> bool {
-    families
-        .iter()
-        .any(|name| env::var_os(format!("CLUMSY_AMDGPU_{}", name.to_uppercase())).is_some())
+/// Whether the family names an explicit image file.
+pub fn overridden(name: &str) -> bool {
+    explicit_path(name).1.is_some()
+}
+
+// The family's variable and the file it names. Cargo reruns the script when the
+// variable changes.
+fn explicit_path(name: &str) -> (String, Option<PathBuf>) {
+    let variable = format!("CLUMSY_AMDGPU_{}", name.to_uppercase());
+    println!("cargo::rerun-if-env-changed={variable}");
+    let path = env::var_os(&variable).map(PathBuf::from);
+    (variable, path)
 }
 
 fn explicit_image(name: &str) -> Option<(String, PathBuf, Vec<u8>)> {
-    let variable = format!("CLUMSY_AMDGPU_{}", name.to_uppercase());
-    println!("cargo::rerun-if-env-changed={variable}");
+    let (variable, path) = explicit_path(name);
     println!("cargo::rerun-if-changed=build/hip.rs");
-    env::var_os(&variable).map(PathBuf::from).map(|path| {
+    path.map(|path| {
         let bytes = fs::read(&path)
             .unwrap_or_else(|error| panic!("read AMD {name} {}: {error}; check {variable}", path.display()));
         let (target, _) = hsaco::entries(&bytes)

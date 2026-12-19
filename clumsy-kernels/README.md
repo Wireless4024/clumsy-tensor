@@ -371,7 +371,7 @@ Under `hip,built-in`, the build collects every processor for each required famil
 from `target/kernels/images`, or `target/kernels/vendor-math/images` with vendor
 math. This does not require `bundle`. Both paths are resolved from the parent of
 the `clumsy-kernels` package directory, which for a registry package holds no
-store. With no HIP image supplied by a store, an archive or a family override,
+store. With no image of a required family supplied by a store, an archive or a family override,
 the build embeds none and each family takes its image at run time; a workspace
 build prints one warning. `cargo xtask amdgpu` and
 `cargo xtask cuda` publish loader-shaped images and adjacent receipts to those
@@ -384,8 +384,8 @@ image, so it never joins the default store.
 `CLUMSY_KERNEL_BUNDLE=<dir>` replaces the default store. A per-family
 `CLUMSY_AMDGPU_<FAMILY>` file replaces only its processor's store entry; other
 processors remain. Each chosen image contributes its actual entries to the symbol
-table. Once any HIP image is supplied, missing required families fail the build, as do invalid images or receipts and mislabeled
-targets fail the build. Loose store cubins are ignored for embedding: only assemblies
+table. Once an image of any required family is supplied, missing required families fail the build, as do invalid images or receipts and mislabeled
+targets. Loose store cubins are ignored for embedding: only assemblies
 of the current packaged PTX are attached to the CUDA variant. At load the loose CUDA order is a
 supplied image, then an embedded cubin for the exact SM
 (`ModuleSource::EmbeddedCubin`), then the PTX, for the eager and lazy owners

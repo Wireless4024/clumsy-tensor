@@ -56,12 +56,20 @@ fn embed(out: &Path) {
     } else {
         Vec::new()
     };
-    // The HIP catalogue is all or nothing. With no image from a store, an archive or a
-    // family file, the build embeds none and every family takes its image at run time.
+    // The HIP catalogue is all or nothing. With no image for a family this build embeds,
+    // from a store, an archive or a family file, the build embeds none and every family
+    // takes its image at run time. Images of other modules decide nothing.
     #[cfg(feature = "hip")]
-    let supplied = images.iter().any(|image| image.backend == Backend::Hip)
-        || archives.iter().any(|archive| archive.backend == Backend::Hip)
-        || hip::overridden(FAMILIES);
+    let supplied = FAMILIES.iter().any(|&name| {
+        archives
+            .iter()
+            .any(|archive| archive.module.as_ref() == name && archive.backend == Backend::Hip)
+            || (hip_required(name)
+                && (images
+                    .iter()
+                    .any(|image| image.module == name && image.backend == Backend::Hip)
+                    || hip::overridden(name)))
+    });
     #[cfg(feature = "cuda")]
     let portable = {
         println!("cargo::rerun-if-env-changed=CLUMSY_CUDA_PORTABLE");
@@ -143,8 +151,7 @@ fn embed(out: &Path) {
         {
             Some((name, hip::embed_archive(name, archive, &mut module)))
         } else {
-            (cfg!(feature = "built-in") && (name != "ggml" || cfg!(feature = "ggml")))
-                .then(|| (name, hip::embed(name, images, supplied, &mut module)))
+            hip_required(name).then(|| (name, hip::embed(name, images, supplied, &mut module)))
         };
         #[cfg(not(feature = "hip"))]
         let processors = None;
@@ -172,6 +179,12 @@ fn embed(out: &Path) {
     }
     #[cfg(not(feature = "hip"))]
     drop(processors);
+}
+
+// Whether this build takes the family's HIP image from the image store or a family file.
+#[cfg(feature = "hip")]
+fn hip_required(name: &str) -> bool {
+    cfg!(feature = "built-in") && (name != "ggml" || cfg!(feature = "ggml"))
 }
 
 // Shader archives come from the workspace store or the explicit bundle. Cargo

@@ -120,8 +120,9 @@ or malformed image, the message names that variable instead. A host built
 without `ggml` accepts an image built with it. The receipt does not record
 device sources: rebuild the images after editing a kernel.
 
-The built-in HIP images are all or nothing. With none supplied by a store, an
-archive or a `CLUMSY_AMDGPU_<FAMILY>` override, the build embeds none; a
+The built-in HIP images are all or nothing. With none supplied for a family the
+build embeds, by a store, an archive or a `CLUMSY_AMDGPU_<FAMILY>` override, the
+build embeds none; a
 workspace build prints one warning. Every family then takes its image at run
 time, and a missing one is an error at first use. Once any is supplied, the
 rules above apply to every family.
