@@ -476,7 +476,11 @@ cfg_if::cfg_if! {
         pub struct MissingImage(pub &'static str, pub Target);
         impl core::fmt::Display for MissingImage {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                write!(f, "module {} has no image for {}", self.0, self.1)
+                write!(
+                    f,
+                    "module {} has no image for {}; supply one at run time through CLUMSY_KERNEL_IMAGES, or embed a kernel store at build time with CLUMSY_KERNEL_BUNDLE",
+                    self.0, self.1
+                )
             }
         }
         impl core::error::Error for MissingImage {}

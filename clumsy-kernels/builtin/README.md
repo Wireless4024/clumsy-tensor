@@ -22,7 +22,8 @@ The selectors stay as empty features, so a consumer naming one still resolves.
 That package's `cuda` feature builds no PTX of its own: it embeds only the
 archives of a [`CLUMSY_KERNEL_BUNDLE`](../README.md#compressed-distribution-and-embedding) store, and otherwise the
 loader takes images from [`CLUMSY_KERNEL_IMAGES`](../../docs/src/backends/cuda.md)
-or `Device::cuda_with_images`.
+or `Device::cuda_with_images`. The [installation guide](../../docs/src/getting-started/installation.md#gpu-kernels-for-a-registry-package)
+shows both routes for CUDA and HIP.
 
 Original carrier code uses MIT OR Apache-2.0. Embedded images retain the terms
 of their kernel source, linked compute code and device libraries. Their notices

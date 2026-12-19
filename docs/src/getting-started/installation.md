@@ -282,6 +282,22 @@ describe the appropriate toolchain and image path.
 Cloning a selected device reuses its execution owner. Do not repeatedly reopen an
 ordinal for individual layers.
 
+### GPU kernels for a registry package
+
+A package from a registry builds no GPU kernel images, and this version does
+not download them. With `cuda` or `hip` enabled and nothing supplied, the build
+succeeds and the first GPU operation reports the module and target that have no
+image. Supply the images in one of two ways:
+
+- **Embed them at build time.** Put the kernel archives published with the
+  matching [release](https://github.com/Wireless4024/clumsy-tensor/releases) in
+  one directory, each with its receipt beside it (`nn.cuda.tar.zst` with
+  `nn.cuda.receipt.json`, `nn.hip.tar.zst` with `nn.hip.receipt.json`, and so on
+  for every family), and build with `CLUMSY_KERNEL_BUNDLE` naming that directory.
+- **Load them at run time.** Point `CLUMSY_KERNEL_IMAGES` at a directory of
+  loose images, as [CUDA](../backends/cuda.md) and [HIP](../backends/hip.md)
+  describe.
+
 ## LLVM 23 build host
 
 `clumsy-gpu-intrinsics` requires LLVM 23 development libraries, libclang and a

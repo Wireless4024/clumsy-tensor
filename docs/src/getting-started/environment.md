@@ -266,8 +266,9 @@ There is no core ARITY image slot. Prefixes alone are not
 variable names.
 
 `vendor-math` uses the separate `target/kernels/vendor-math/` tree.
-A HIP `built-in` build fails when a core-family image or the receipt beside it is
-missing. The chosen store supplies every available processor for each family,
+A HIP `built-in` build fails when its store lacks a core-family image or the
+receipt beside it. With no store and no override it embeds nothing, and images
+load at run time. The chosen store supplies every available processor for each family,
 independently of `bundle`; per-family overrides replace only their own processor. An extension package
 that embeds a HIP image fails the same way when the image is missing, at its
 override or at its conventional path; explicit invalid files or store
@@ -279,7 +280,8 @@ image store are ignored in favor of current PTX, while a family's CUDA
 distribution archive there is embedded in its place; HIP code objects are
 embedded. Normal packaging does not automatically choose the local GPU.
 A [registry package](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/builtin/README.md#registry-packages)
-has no current PTX, so for CUDA it embeds only a family's archive.
+has no current PTX, so for CUDA it embeds only the families' archives from
+`CLUMSY_KERNEL_BUNDLE`.
 See [kernel build selection](../kernels/build-configuration.md).
 
 ## Authoring tool executables

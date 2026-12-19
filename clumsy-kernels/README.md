@@ -370,8 +370,11 @@ Under `hip,built-in`, the build collects every processor for each required famil
 from `target/kernels/images`, or `target/kernels/vendor-math/images` with vendor
 math. This does not require `bundle`. Both paths are resolved from the parent of
 the `clumsy-kernels` package directory, which for a registry package holds no
-store. `cargo xtask amdgpu` and `cargo xtask cuda`
-publish loader-shaped images and adjacent receipts there; `--out-dir` selects an
+store. A store that is present must hold every required family; with no store
+and no family override the build embeds no HIP image, says so in one warning,
+and each family takes its image at run time. `cargo xtask amdgpu` and
+`cargo xtask cuda` publish loader-shaped images and adjacent receipts to those
+paths; `--out-dir` selects an
 explicit store and allows publishing feature selections. A selected build without
 `--out-dir` keeps its isolated working output. So does a CUDA build for a
 suffixed architecture such as `sm_90a`: a runtime directory load rejects such an

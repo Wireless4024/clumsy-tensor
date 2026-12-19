@@ -47,6 +47,8 @@ fn embed(out: &Path) {
     #[cfg(feature = "spirv")]
     let shaders = &shaders;
     #[cfg(feature = "hip")]
+    let stored = store.is_some();
+    #[cfg(feature = "hip")]
     let images = if cfg!(feature = "built-in") {
         store
             .as_ref()
@@ -137,7 +139,7 @@ fn embed(out: &Path) {
             Some((name, hip::embed_archive(name, archive, &mut module)))
         } else {
             (cfg!(feature = "built-in") && (name != "ggml" || cfg!(feature = "ggml")))
-                .then(|| (name, hip::embed(name, images, &mut module)))
+                .then(|| (name, hip::embed(name, images, stored, &mut module)))
         };
         #[cfg(not(feature = "hip"))]
         let processors = None;
@@ -150,7 +152,16 @@ fn embed(out: &Path) {
         processors
     });
     #[cfg(feature = "hip")]
-    warn_partial_processors(&processors.into_iter().flatten().collect::<Vec<_>>());
+    {
+        let families: Vec<_> = processors.into_iter().flatten().collect();
+        if !families.is_empty() && families.iter().all(|(_, embedded)| embedded.is_empty()) {
+            println!(
+                "cargo::warning=no AMD image store: no HIP image is embedded, so every family loads its image at run time; run {} or set CLUMSY_KERNEL_BUNDLE to embed them",
+                amd_rebuild("<gfx>")
+            );
+        }
+        warn_partial_processors(&families);
+    }
     #[cfg(not(feature = "hip"))]
     drop(processors);
 }
