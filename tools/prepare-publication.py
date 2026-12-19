@@ -15,8 +15,8 @@ A checkout is not publishable as it stands:
   are removed. The published package cannot build the tests that used them.
 - `Cargo.lock` records the development graph, where local forks stand in for
   some registry packages. Cargo derives each package's own lock from it, and a
-  version pinned for a fork can fail to build with the registry package. The
-  export loses the file, so each package resolves as its users' builds will.
+  version chosen while a fork stood in can fail to build with the registry
+  package. The export loses the file, so each package's lock is resolved afresh.
 
 Run it on an export of the tree being published, never on a checkout, and name
 the packages of the release:
@@ -25,8 +25,8 @@ the packages of the release:
     tools/prepare-publication.py EXPORT clumsy-tensor clumsy-nn ... > order.txt
 
 Each printed package has its dependencies printed before it, dev-dependencies
-included. A second run on the same export changes nothing and prints the same
-order.
+included. A second run with the same names changes no manifest and prints the
+same order.
 """
 
 import argparse
@@ -104,15 +104,20 @@ def main() -> int:
     if (root / ".git").exists():
         sys.exit(f"{root} is a checkout: run this on an export")
 
-    # Every refusal that needs no edit comes before the first one.
+    # Names and `publish` settings are checked before the first edit. The
+    # dependency checks read the stripped manifest and come after it; a run they
+    # stop is repeated with the corrected names.
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
     manifests = members(root, workspace)
     if missing := sorted(release - manifests.keys()):
         sys.exit(f"not workspace members: {missing}")
-    for name in sorted(release):
+    inherited = workspace["workspace"].get("package", {}).get("publish")
+    for name in sorted(manifests):
         declared = tomllib.loads(manifests[name].read_text())["package"].get("publish")
-        if declared not in (None, True, {"workspace": True}):
+        if name in release and declared not in (None, True, {"workspace": True}):
             sys.exit(f"{name} sets its own `publish`")
+        if name not in release and (inherited if declared == {"workspace": True} else declared) is not False:
+            sys.exit(f"{name} is publishable and not in the release")
     for name in sorted(release):
         enable_publication(manifests[name])
     (root / "Cargo.lock").unlink(missing_ok=True)
