@@ -48,12 +48,14 @@ struct State {
 enum Acquisition {
     Text(Selection),
     Preset(Box<presets::Selection>),
+    #[cfg(feature = "hf-hub")]
     Library(Box<library::Acquisition>),
 }
 impl Acquisition {
     fn source_mut(&mut self) -> Option<&mut Selection> {
         match self {
             Self::Text(source) => Some(source),
+            #[cfg(feature = "hf-hub")]
             Self::Library(source) => Some(&mut source.source),
             Self::Preset(_) => None,
         }
@@ -288,6 +290,7 @@ impl Downloads {
             ));
         }
         let library = match &selection {
+            #[cfg(feature = "hf-hub")]
             Acquisition::Library(selected) => Some(selected.library.clone()),
             _ => None,
         };
@@ -478,11 +481,6 @@ impl Downloads {
             Acquisition::Preset(selection) => self.start_preset(next_id, *selection),
             #[cfg(feature = "hf-hub")]
             Acquisition::Library(selection) => self.start_library(next_id, model.expect("library ID"), *selection),
-            #[cfg(not(feature = "hf-hub"))]
-            Acquisition::Library(_) => Err(ApiError::invalid(
-                "source",
-                "Hub acquisition requires the hf-hub feature",
-            )),
         }
     }
     pub async fn shutdown(&self) {

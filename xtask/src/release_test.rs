@@ -105,8 +105,8 @@ const IMAGES: [&str; 4] = [
     "CLUMSY_KERNEL_IMAGES",
 ];
 
-/// A case either ran and passed, or could not run on this machine. The second
-/// is reported as unverified and is never counted as a pass.
+/// A case either ran in full and passed, or could not run in full on this
+/// machine. The second is reported as unverified and is never counted as a pass.
 enum Outcome {
     Passed,
     Unverified(String),
@@ -225,6 +225,8 @@ impl Runner<'_> {
             Case::CpuDefault | Case::CpuGgmlTrace | Case::CudaVendorSdk | Case::HipVendorSdk => None,
         };
         let mut command = cargo(self.root);
+        // An image for a CUDA processor below sm_89 exports no FP8 attention.
+        let mut fp8_attention = true;
         if let Some(backend) = backend {
             let Some(card) = self.card(backend)? else {
                 let cards = self.cards.as_deref().unwrap_or_default();
@@ -238,6 +240,13 @@ impl Runner<'_> {
                 card.name
             );
             isolate(&mut command, &card)?;
+            if backend == Backend::Cuda {
+                fp8_attention = card
+                    .target
+                    .strip_prefix("sm_")
+                    .and_then(|sm| sm.parse::<u32>().ok())
+                    .is_none_or(|sm| sm >= 89);
+            }
             // Every device case runs with the store this run built for its backend.
             // CUDA's built-in kernels are compiled with the test, so a CUDA test that
             // opens the card without a directory runs those; HIP's are code objects
@@ -316,12 +325,21 @@ impl Runner<'_> {
                 &["families"],
                 "hip_",
             )?,
-            Case::CudaMath => device_tests(
-                &mut command,
-                &["--release", "-p", "clumsy-tensor", "--features", "cuda,ggml,fastrace"],
-                &[MATH, CUDA_MATH].concat(),
-                "cuda_",
-            )?,
+            Case::CudaMath => {
+                let mut targets = [MATH, CUDA_MATH].concat();
+                targets.retain(|&target| fp8_attention || target != "fp8_attention");
+                device_tests(
+                    &mut command,
+                    &["--release", "-p", "clumsy-tensor", "--features", "cuda,ggml,fastrace"],
+                    &targets,
+                    "cuda_",
+                )?;
+                if !fp8_attention {
+                    return Ok(Outcome::Unverified(
+                        "fp8_attention needs a CUDA card of sm_89 or later; the other targets passed".into(),
+                    ));
+                }
+            }
             Case::HipMath => device_tests(
                 &mut command,
                 &["--release", "-p", "clumsy-tensor", "--features", "hip,ggml,fastrace"],

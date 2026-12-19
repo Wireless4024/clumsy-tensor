@@ -7,10 +7,7 @@ use clumsy_compute::{
     TypedKernel,
     encoding::{
         self,
-        ggml::{
-            activation::Scales,
-            vecdot::VectorWeight,
-        },
+        ggml::activation::Scales,
     },
     memory::{
         Global,
@@ -29,7 +26,10 @@ use clumsy_compute::{
 use clumsy_compute::{
     encoding::{
         QuantizedFormat,
-        ggml::activation::Q8Block,
+        ggml::{
+            activation::Q8Block,
+            vecdot::VectorWeight,
+        },
     },
     launch::{
         Gpu,

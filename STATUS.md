@@ -59,8 +59,8 @@ mode, so check the operation before assuming a backend has it.
 
 ### Hardware it has run on
 
-An image that builds has not thereby run. A target in the last state below is
-[compiled; runtime untested](docs/src/kernels/architecture.md#select-kernels-by-instruction-capability),
+An image that builds has not thereby run. A target marked compiled, runtime
+untested below [has only been built](docs/src/kernels/architecture.md#select-kernels-by-instruction-capability),
 which is not evidence that it fails.
 
 | Target | Run on | What ran |

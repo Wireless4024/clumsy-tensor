@@ -247,7 +247,7 @@ command execution. `clumsy-transformer` emits facade records without installing
 a global logger, so library consumers retain control over their backend.
 
 The filter order is `--log-filter`, then `RUST_LOG`, then
-`warn,clumsy_inference=info,clumsy_transformer=info`. Diagnostics go to stderr;
+`warn,clumsy_inference=info,clumsy_transformer=info,clumsy_kernels=info`. Diagnostics go to stderr;
 `devices` and `self-test` retain their command output on stdout.
 
 ```sh

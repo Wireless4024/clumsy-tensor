@@ -95,7 +95,7 @@ been reproduced. There is no atomic reservation of several cards.
 | `CLUMSY_PLACEMENT` | Default empty; group-prefix placement specification | Explicit `Placement::from_env()` and inference startup; in the CLI, `--placement` wins even when empty |
 | `CLUMSY_KV_CACHE_TYPE` | `bf16`, `fp8`, `q8_0`, `turboquant:K:V`; widths 1–8 | Explicit environment-aware examples/helpers; `KvFormat::from_env()` defaults to Q8_0 with `ggml`, BF16 otherwise; checkpoint PPL defaults to BF16 |
 | `CLUMSY_GRAPH_CAPTURE` | `0/false` or `1/true`; absent permits replay | See [native replay eligibility](../models/decoding.md#native-decode-replay). `0` or `false` disables replay even when explicitly requested. |
-| `RUST_LOG` | Log directives | CLI `--log-filter` wins; default `warn,clumsy_inference=info,clumsy_transformer=info` |
+| `RUST_LOG` | Log directives | CLI `--log-filter` wins; default `warn,clumsy_inference=info,clumsy_transformer=info,clumsy_kernels=info` |
 | `CLUMSY_TRACE_FILE` | Fresh JSON Lines file path; absent disables file output | `TraceProbe::from_env`, used by the Tensor trace client and inference; empty paths, existing destinations and missing parent directories fail. Inference requires its `fastrace` build feature; the variable alone enables tracing |
 | `HF_TOKEN` | Optional Hub credential | Ordinary Hub-client authentication; the loader also allows its token-file configuration |
 | `CLUMSY_INFERENCE_API_KEY` | Unset by default; nonempty ASCII token without whitespace | `clumsy-inference serve` checks the [bearer key](../inference/serving.md#optional-http-bearer-key) on every HTTP request |

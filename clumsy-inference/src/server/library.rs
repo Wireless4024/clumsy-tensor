@@ -13,12 +13,12 @@ use profiles::models::{
 pub(super) mod cache_cleanup;
 pub(super) mod inspection;
 
+#[cfg(feature = "hf-hub")]
 #[derive(Clone, Serialize)]
 pub(super) struct Acquisition {
     #[serde(flatten)]
     pub source: Selection,
     pub library: LibrarySource,
-    #[cfg(feature = "hf-hub")]
     #[serde(skip)]
     pub client: hf_hub::HFClient,
 }

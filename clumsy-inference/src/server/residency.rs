@@ -44,7 +44,7 @@ impl<T> Resident<T> {
 }
 
 /// Direct media phases own the FIFO even on a server without selected text.
-#[cfg(any(feature = "image-io", feature = "audio-io", test))]
+#[cfg(any(feature = "image-io", feature = "audio-io"))]
 pub(super) async fn prepare_media(
     shared: &Shared,
     text: Option<&Rc<Service>>,

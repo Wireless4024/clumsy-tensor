@@ -108,8 +108,9 @@ cache instead of compiling.
 
 The [released executable and kernel archives](../development/distribution.md#release-assets-come-from-the-dockerfile)
 hold PTX only, because their builder has no NVIDIA SDK and so no assembler for
-cubins. The first request on a card therefore waits for the driver, and the
-server prints nothing while it does: it has not hung. The wait grows with the
+cubins. The first request on a card therefore waits for the driver. The server
+logs one line when that compilation starts and nothing more until it ends: it
+has not hung. The wait grows with the
 amount of PTX for the card's target, which is 159 MB across the families for
 `sm_75`, 120 MB for `sm_80` to `sm_88` and 122 MB from `sm_89`, and with a
 slower host CPU.
@@ -141,7 +142,7 @@ name the driver branch that introduced each level:
 | `sm_89`, `sm_90`, `sm_100`, `sm_103`, `sm_120` | 8.8 | 575 or later |
 | `sm_88`, `sm_110` | 9.0 | 580 or later |
 
-A card between two rows uses the highest target at or below its own. An older
+A card whose target is not listed uses the highest target at or below its own. An older
 driver refuses the image when a module loads. The levels are the
 [inference Dockerfile's](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-inference/Dockerfile)
 target list; a build from source [chooses its own](../development/cuda-debugging.md#1-which-switches-to-change).

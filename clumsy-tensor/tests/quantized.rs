@@ -1,6 +1,7 @@
 #[cfg(feature = "ggml")]
 use clumsy_compute::encoding::Q8_0;
 use clumsy_compute::encoding::ScaledF8E4M3FN;
+#[cfg(feature = "ggml")]
 use clumsy_tensor::autograd::{
     BackwardMode,
     backward,

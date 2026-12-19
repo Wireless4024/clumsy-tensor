@@ -198,6 +198,15 @@ impl Loaded<Cuda> {
         source: ModuleSource,
     ) -> Result<Self> {
         core::ffi::CStr::from_bytes_with_nul(&image).context("expected one NUL-terminated PTX module")?;
+        // The driver compiles a whole PTX module when it first loads and keeps the
+        // result in its own cache, so the first such load can take minutes in silence.
+        static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+        ANNOUNCED.call_once(|| {
+            log::info!(
+                "the NVIDIA driver compiles kernel modules from PTX on their first load, starting with {name}; \
+                 this can take minutes and its cache makes later starts fast"
+            );
+        });
         // SAFETY: the variant supplies trusted PTX code; the check above
         // verifies its terminating NUL. DriverModule retains the complete
         // module bytes and context for the native executable's lifetime.

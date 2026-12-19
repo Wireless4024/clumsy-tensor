@@ -8,6 +8,7 @@ const SCAN_LIMIT: usize = 1024;
 struct Query {
     value: String,
     scope: String,
+    #[cfg(feature = "hf-hub")]
     revision: String,
 }
 impl Query {
@@ -61,7 +62,12 @@ impl Query {
                 "use a nonempty revision of at most 256 bytes",
             ));
         }
-        Ok(Self { value, scope, revision })
+        Ok(Self {
+            value,
+            scope,
+            #[cfg(feature = "hf-hub")]
+            revision,
+        })
     }
 }
 
@@ -321,6 +327,7 @@ mod tests {
                 let query = Query {
                     value: value.clone(),
                     scope: scope.into(),
+                    #[cfg(feature = "hf-hub")]
                     revision: "main".into(),
                 };
                 let response = complete(&query, &controller).await?;
@@ -339,6 +346,7 @@ mod tests {
                             &Query {
                                 value: selected.into(),
                                 scope: scope.into(),
+                                #[cfg(feature = "hf-hub")]
                                 revision: "main".into(),
                             },
                             &controller,
@@ -373,6 +381,8 @@ mod tests {
             "q=https%3A%2F%2Fhuggingface.co%2Forg%2Frepo%2Ftree%2Frelease%2Fweights&scope=hub",
         ))
         .unwrap();
+        assert_eq!(query.scope, "hub");
+        #[cfg(feature = "hf-hub")]
         assert_eq!(query.revision, "release");
         assert!(
             Query::parse(Some(
