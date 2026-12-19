@@ -440,7 +440,21 @@ async fn hip_bf16_paged_fa2() -> Result<()> {
     paged(&Device::hip_with_images(0, images)?).await
 }
 
-async fn paged_gradients(device: &Device) -> Result<()> {
+/// Every element is finite and within the native gradient tolerance of `expected`.
+async fn close(tensor: &Tensor, expected: &[f32], name: &str) -> Result<()> {
+    let actual = tensor.to_device(&Device::Cpu).await?.to_dtype(DType::F32).await?;
+    assert_eq!(actual.numel(), expected.len(), "{name}");
+    for (i, (&actual, &expected)) in actual.as_slice::<f32>()?.iter().zip(expected).enumerate() {
+        assert!(
+            actual.is_finite() && (actual - expected).abs() <= 3e-5 + 3e-5 * expected.abs(),
+            "{name}[{i}]: {actual} != {expected}"
+        );
+    }
+    Ok(())
+}
+
+/// `fp8` adds the FP8 empty row, which a CUDA image below sm_89 does not export.
+async fn paged_gradients(device: &Device, fp8: bool) -> Result<()> {
     let reference: serde_json::Value = serde_json::from_str(include_str!("fixtures/paged_backward.json"))?;
     let values = |source: &serde_json::Value, name: &str| {
         source[name]
@@ -450,17 +464,6 @@ async fn paged_gradients(device: &Device) -> Result<()> {
             .map(|x| x.as_f64().unwrap() as f32)
             .collect::<Vec<_>>()
     };
-    async fn close(tensor: &Tensor, expected: &[f32], name: &str) -> Result<()> {
-        let actual = tensor.to_device(&Device::Cpu).await?.to_dtype(DType::F32).await?;
-        assert_eq!(actual.numel(), expected.len(), "{name}");
-        for (i, (&actual, &expected)) in actual.as_slice::<f32>()?.iter().zip(expected).enumerate() {
-            assert!(
-                actual.is_finite() && (actual - expected).abs() <= 3e-5 + 3e-5 * expected.abs(),
-                "{name}[{i}]: {actual} != {expected}"
-            );
-        }
-        Ok(())
-    }
     for mode in 0..3 {
         let chunked = mode == 1;
         let q = projection(values(&reference, "q"), [3, 4, 4], device, !chunked, DType::BF16)
@@ -636,9 +639,17 @@ async fn paged_gradients(device: &Device) -> Result<()> {
             close(gradients.get(input)?.unwrap(), &expected, name).await?;
         }
     }
-    // The only score overflows to negative infinity, so the row has no
-    // probability mass. Its saved LSE must rebuild a zero probability: every
-    // gradient is zero, not NaN.
+    empty_rows(device, &["empty row", "masked empty row", "masked noncausal empty row"]).await?;
+    if fp8 {
+        empty_rows(device, &["FP8 empty row"]).await?;
+    }
+    Ok(())
+}
+
+/// The only score overflows to negative infinity, so the row has no
+/// probability mass. Its saved LSE must rebuild a zero probability: every
+/// gradient is zero, not NaN.
+async fn empty_rows(device: &Device, names: &[&str]) -> Result<()> {
     let mut q_values = vec![0f32; 8];
     q_values[0] = 1e20;
     let mut k_values = vec![0f32; 8];
@@ -653,12 +664,7 @@ async fn paged_gradients(device: &Device) -> Result<()> {
         .await?
         .with_grad_dtype(DType::BF16)?;
     let seed = projection(vec![1f32; 8], [1, 1, 8], device, false, DType::BF16).await?;
-    for name in [
-        "empty row",
-        "masked empty row",
-        "masked noncausal empty row",
-        "FP8 empty row",
-    ] {
+    for &name in names {
         let output = match name {
             "empty row" => sdpa(&q, &k, &v, 0, 0.5, None).await?,
             "masked empty row" => sdpa_masked_window(&q, &k, &v, 0.5, 1).await?,
@@ -683,6 +689,7 @@ async fn paged_gradients(device: &Device) -> Result<()> {
     }
     Ok(())
 }
+
 #[clumsy_compute_macros::test]
 async fn padded_prefix_tracks_each_attention_input() -> Result<()> {
     let sample = |offset| {
@@ -716,7 +723,7 @@ async fn padded_prefix_tracks_each_attention_input() -> Result<()> {
 
 #[clumsy_compute_macros::test]
 async fn cpu_bf16_paged_gradients() -> Result<()> {
-    paged_gradients(&Device::Cpu).await
+    paged_gradients(&Device::Cpu, true).await
 }
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
@@ -730,7 +737,21 @@ async fn cuda_bf16_paged_gradients() -> Result<()> {
     } else {
         Device::cuda(0)?
     };
-    paged_gradients(&device).await
+    paged_gradients(&device, false).await
+}
+#[cfg(feature = "cuda")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires SM89+ and current CUDA images"]
+async fn cuda_sm89_fp8_empty_row_has_zero_gradients() -> Result<()> {
+    let device = if let Ok(directory) = std::env::var("CLUMSY_TEST_KERNEL_IMAGES") {
+        Device::cuda_with_images(
+            0,
+            clumsy_kernels::Image::from_directory(std::path::Path::new(&directory))?,
+        )?
+    } else {
+        Device::cuda(0)?
+    };
+    empty_rows(&device, &["FP8 empty row"]).await
 }
 #[cfg(feature = "hip")]
 #[clumsy_compute_macros::test]
@@ -738,5 +759,5 @@ async fn cuda_bf16_paged_gradients() -> Result<()> {
 async fn hip_bf16_paged_gradients() -> Result<()> {
     let images =
         clumsy_kernels::Image::from_directory(std::path::Path::new(&std::env::var("CLUMSY_TEST_KERNEL_IMAGES")?))?;
-    paged_gradients(&Device::hip_with_images(0, images)?).await
+    paged_gradients(&Device::hip_with_images(0, images)?, true).await
 }

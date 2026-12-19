@@ -96,7 +96,7 @@ or the intrinsic generator.
 | Prepare or audit an independent candidate review | [review-candidate](../review-candidate/SKILL.md) |
 | Connect Open WebUI to the local Responses and Images APIs | [connect-openwebui](../connect-openwebui/SKILL.md) |
 | Qualify a release candidate before manual tagging | [release-procedure](../release-procedure/SKILL.md) |
-| Find, claim or coordinate an issue, or integrate work for a pull request | [github-development](../github-development/SKILL.md) |
+| Find, open, claim or coordinate an issue, or integrate work for a pull request | [github-development](../github-development/SKILL.md) |
 | On explicit request only: review a production path or map a crate for wasted work and needless complexity | [un-clumcy](../un-clumcy/SKILL.md) |
 
 Keep tensor, model and device owners on their owning thread/stream. The runtime

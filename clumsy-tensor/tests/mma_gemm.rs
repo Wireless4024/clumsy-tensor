@@ -252,7 +252,7 @@ async fn hip_default_f64_preserves_layouts_and_fused_order() -> Result<()> {
 }
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires SM89+ and the current NN CUDA image"]
+#[ignore = "requires CUDA and the current NN image"]
 async fn cuda_configurable_dense_storage_and_layouts() -> Result<()> {
     all(&cuda()?).await
 }
@@ -351,7 +351,7 @@ async fn tf32_input_rounding(device: &Device, native: bool) -> Result<()> {
 }
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires SM89+ and the current NN CUDA image"]
+#[ignore = "requires SM80+ and the current NN CUDA image"]
 fn cuda_dynamic_shared_optin_preserves_requested_grid() -> Result<()> {
     use clumsy_compute::launch::LaunchDecision;
     use clumsy_kernels::nn::matmul::mma::{

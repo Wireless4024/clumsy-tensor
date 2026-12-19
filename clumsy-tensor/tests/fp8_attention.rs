@@ -663,7 +663,7 @@ async fn cpu_fp8_backward() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires SM89+ and current CUDA NN/DATA images"]
-async fn cuda_fp8_attention() -> Result<()> {
+async fn cuda_sm89_fp8_attention() -> Result<()> {
     let images =
         clumsy_kernels::Image::from_directory(std::path::Path::new(&std::env::var("CLUMSY_TEST_KERNEL_IMAGES")?))?;
     let device = Device::cuda_with_images(0, images)?;

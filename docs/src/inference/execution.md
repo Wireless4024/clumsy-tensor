@@ -230,7 +230,7 @@ may be cancelled in selection loops while their persistent receiver keeps queued
 data. Cancelling a pending send drops its unsent command and releases its owners;
 accepted commands retain admission until the generation owner cleans them up.
 Token delivery drains before its generation result. Dropping an HTTP body or
-the stdin channel's output cancels that operation; admission remains held until its
+the stdin transport's response handle cancels that operation; admission remains held until its
 queued or active work is cleaned up.
 
 The owner yields after every tick so ready CPU futures cannot starve HTTP

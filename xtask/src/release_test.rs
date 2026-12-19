@@ -34,7 +34,7 @@ pub struct Options {
     list: bool,
     /// Run only this case. By default run the fixed suite and stop at the first failure.
     /// A device case whose backend has no discrete card, and `cuda-math` on a card below
-    /// sm_89, are reported as unverified, not failed.
+    /// sm_89, which runs without its FP8 tests, are reported as unverified, not failed.
     #[arg(long, value_enum)]
     case: Option<Case>,
     /// Populate the managed SDK cache before each selected SDK check. Downloads require
@@ -96,10 +96,13 @@ const MATH: &[&str] = &[
 /// Tensor targets that have device tests on CUDA only.
 const CUDA_MATH: &[&str] = &["division", "jvp_extrema", "unary_shortcuts"];
 
-/// The lowest CUDA processor `cuda-math` runs on. Its FP8 attention, FP8
-/// matrix-tile and paged FP8 tests call entries that an image for an older
-/// processor does not export.
-const CUDA_MATH_FLOOR: u32 = 89;
+/// The CUDA processor from which an image exports FP8 attention and the wide
+/// FP8 matrix tiles. A CUDA device test of [`MATH`] that calls them carries
+/// [`CUDA_FP8_TESTS`] in its name.
+const CUDA_FP8_FLOOR: u32 = 89;
+const CUDA_FP8_TESTS: &str = "cuda_sm89_";
+/// Tensor targets whose every CUDA device test needs [`CUDA_FP8_FLOOR`].
+const CUDA_FP8_TARGETS: &[&str] = &["fp8_attention"];
 
 /// Image directories a caller may have exported. A device case never reads a
 /// caller's, because nothing says it matches the source under test; it reads
@@ -111,8 +114,8 @@ const IMAGES: [&str; 4] = [
     "CLUMSY_KERNEL_IMAGES",
 ];
 
-/// A case either ran and passed, or could not run on this machine. The second
-/// is reported as unverified and is never counted as a pass.
+/// A case either ran in full and passed, or could not run in full on this
+/// machine. The second is reported as unverified and is never counted as a pass.
 enum Outcome {
     Passed,
     Unverified(String),
@@ -231,6 +234,8 @@ impl Runner<'_> {
             Case::CpuDefault | Case::CpuGgmlTrace | Case::CudaVendorSdk | Case::HipVendorSdk => None,
         };
         let mut command = cargo(self.root);
+        // The card `cuda-math` runs on, when its image exports no FP8 entries.
+        let mut without_fp8 = None;
         if let Some(backend) = backend {
             let Some(card) = self.card(backend)? else {
                 let cards = self.cards.as_deref().unwrap_or_default();
@@ -243,11 +248,8 @@ impl Runner<'_> {
                 card.target,
                 card.name
             );
-            if matches!(case, Case::CudaMath) && below(&card.target, CUDA_MATH_FLOOR) {
-                return Ok(Outcome::Unverified(format!(
-                    "cuda-math needs a CUDA card of sm_{CUDA_MATH_FLOOR} or later and {} is {}",
-                    card.name, card.target
-                )));
+            if matches!(case, Case::CudaMath) && below(&card.target, CUDA_FP8_FLOOR) {
+                without_fp8 = Some(format!("{} is {}", card.name, card.target));
             }
             isolate(&mut command, &card)?;
             // Every device case runs with the store this run built for its backend.
@@ -321,24 +323,41 @@ impl Runner<'_> {
                 &["--release", "-p", "clumsy-kernels", "--features", "cuda,ggml"],
                 &["families"],
                 "cuda_",
+                &[],
             )?,
             Case::HipFamilies => device_tests(
                 &mut command,
                 &["--release", "-p", "clumsy-kernels", "--features", "hip,ggml"],
                 &["families"],
                 "hip_",
+                &[],
             )?,
-            Case::CudaMath => device_tests(
-                &mut command,
-                &["--release", "-p", "clumsy-tensor", "--features", "cuda,ggml,fastrace"],
-                &[MATH, CUDA_MATH].concat(),
-                "cuda_",
-            )?,
+            Case::CudaMath => {
+                let mut targets = [MATH, CUDA_MATH].concat();
+                let mut skip: &[&str] = &[];
+                if without_fp8.is_some() {
+                    targets.retain(|target| !CUDA_FP8_TARGETS.contains(target));
+                    skip = &[CUDA_FP8_TESTS];
+                }
+                device_tests(
+                    &mut command,
+                    &["--release", "-p", "clumsy-tensor", "--features", "cuda,ggml,fastrace"],
+                    &targets,
+                    "cuda_",
+                    skip,
+                )?;
+                if let Some(card) = without_fp8 {
+                    return Ok(Outcome::Unverified(format!(
+                        "{card}, below sm_{CUDA_FP8_FLOOR}: its FP8 tests did not run and the other cuda-math tests passed"
+                    )));
+                }
+            }
             Case::HipMath => device_tests(
                 &mut command,
                 &["--release", "-p", "clumsy-tensor", "--features", "hip,ggml,fastrace"],
                 MATH,
                 "hip_",
+                &[],
             )?,
             Case::CudaVendorSdk => sdk(self.root, self.prefetch_vendor, "cublaslt")?,
             Case::HipVendorSdk => sdk(self.root, self.prefetch_vendor, "hipblaslt")?,
@@ -637,7 +656,13 @@ fn passed(output: &[u8], names: &[&str]) -> Result<bool> {
 /// Run the ignored tests whose names contain `filter` in each target. Every
 /// target must pass at least one, so a renamed or compiled-out device test
 /// cannot leave its target counted as qualified.
-fn device_tests(command: &mut Command, cargo_args: &[&str], targets: &[&str], filter: &str) -> Result<()> {
+fn device_tests(
+    command: &mut Command,
+    cargo_args: &[&str],
+    targets: &[&str],
+    filter: &str,
+    skip: &[&str],
+) -> Result<()> {
     // Qualification wants every failing target named, not only the first.
     command.args(["test", "--locked", "--no-fail-fast"]).args(cargo_args);
     for target in targets {
@@ -653,6 +678,9 @@ fn device_tests(command: &mut Command, cargo_args: &[&str], targets: &[&str], fi
         "--test-threads=1",
         filter,
     ]);
+    for name in skip {
+        command.args(["--skip", name]);
+    }
     let output = command.stderr(Stdio::inherit()).output().context("run Cargo test")?;
     io::stdout().write_all(&output.stdout).context("write libtest events")?;
     ensure!(
@@ -757,12 +785,12 @@ mod tests {
     }
 
     #[test]
-    fn cuda_math_runs_only_from_its_processor_floor() {
+    fn cuda_math_skips_fp8_tests_below_their_processor_floor() {
         for target in ["sm_75", "sm_80", "sm_86", "sm_88"] {
-            assert!(below(target, CUDA_MATH_FLOOR), "{target}");
+            assert!(below(target, CUDA_FP8_FLOOR), "{target}");
         }
         for target in ["sm_89", "sm_90", "sm_100", "sm_120", "sm_", "gfx1201"] {
-            assert!(!below(target, CUDA_MATH_FLOOR), "{target}");
+            assert!(!below(target, CUDA_FP8_FLOOR), "{target}");
         }
     }
     #[test]

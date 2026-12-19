@@ -244,7 +244,7 @@ macro_rules! mma_cases {
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "requires SM89+ and the exact CUDA NN image in CLUMSY_GEMM_IMAGES"]
-fn cuda_mma_exact_grid_and_dynamic_shared_reuse() -> Result<()> {
+fn cuda_sm89_mma_exact_grid_and_dynamic_shared_reuse() -> Result<()> {
     let device = clumsy_tensor::CudaDevice::with_images(0, images()?)?;
     mma_cases!(device, |kernel, bytes| device.set_max_dynamic_shared_bytes(
         &clumsy_kernels::NN,
