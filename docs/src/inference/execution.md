@@ -262,7 +262,9 @@ cargo run --locked --release -p clumsy-inference -- \
   --max-seq-len 1024 --prefill-chunk-size 32
 ```
 
-Info records cover command/model/server startup and completed requests.
+Info records cover command/model/server startup, the first load of a
+[PTX kernel module](../backends/cuda.md#first-load-of-a-ptx-image) and
+completed requests.
 Debug adds file resolution, decoder/cache allocation, queue admission,
 cancellation, prefix reuse, snapshot operations and generation finishes.
 Trace adds tokenizer sizes and per-batch counts. Records contain IDs, counts,

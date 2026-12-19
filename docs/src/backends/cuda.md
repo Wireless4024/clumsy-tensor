@@ -109,8 +109,8 @@ cache instead of compiling.
 The [released executable and kernel archives](../development/distribution.md#release-assets-come-from-the-dockerfile)
 hold PTX only, because their builder has no NVIDIA SDK and so no assembler for
 cubins. The first request on a card therefore waits for the driver. The server
-logs one line when that compilation starts and nothing more until it ends: it
-has not hung. The wait grows with the
+logs one line when it loads its first PTX module and none for the later ones,
+so a first request that waits in silence has not hung. The wait grows with the
 amount of PTX for the card's target, which is 159 MB across the families for
 `sm_75`, 120 MB for `sm_80` to `sm_88` and 122 MB from `sm_89`, and with a
 slower host CPU.
