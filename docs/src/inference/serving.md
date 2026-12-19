@@ -857,9 +857,11 @@ Qwen or Gemma text checkpoint without changing the backend build.
 A GPU build selects its backend and embedded images explicitly. Complete the
 [native build prerequisites](../getting-started/scientific-examples.md#native-build-prerequisites),
 including the NVPTX Rust target, LLVM host tools and CUDA toolkit. Select the
-installed NVIDIA GPU's compilation target with the repository helper:
+installed NVIDIA GPU's compilation target with the repository helper, which
+needs the builder once:
 
 ```sh
+cargo build --release --locked -p xtask --target-dir target
 source tools/cuda-env.sh --gpu 0
 cargo run --locked --release -p clumsy-inference --features cuda,built-in -- \
   serve "HuggingFaceTB/SmolLM3-3B" \
@@ -905,8 +907,8 @@ See [backend qualification limits](limitations.md#backend-and-execution).
 
 #### Fastest build for your own machine
 
-The recipes above need only the compiler toolchain. With the vendor's SDK
-installed as well, a build for one machine goes further:
+A build for one machine can take more from the vendor's SDK than the recipes
+above do:
 
 - the kernels are assembled for exactly your card during the build, so an NVIDIA
   card compiles nothing on its [first load](../backends/cuda.md#first-load-of-a-ptx-image);
@@ -914,17 +916,19 @@ installed as well, a build for one machine goes further:
   or [hipBLASLt](../backends/hip.md#optional-hipblaslt-gemm), where it supports them;
 - device math functions come from the [vendor's math library](../backends/vendor-math.md).
 
-The SDK is the extra installation, on top of the
-[native build prerequisites](../getting-started/scientific-examples.md#native-build-prerequisites):
-the CUDA toolkit with `cublasLt.h` for NVIDIA, or ROCm with its device bitcode
-and the hipBLASLt development headers for AMD. The
+Beyond the
+[native build prerequisites](../getting-started/scientific-examples.md#native-build-prerequisites),
+that takes the CUDA toolkit's assembler, device math library and `cublasLt.h`
+for NVIDIA, from CUDA 12.9 or later so that the assembler reads PTX 8.8, or
+ROCm's device bitcode and the hipBLASLt library for AMD. The
 [development containers](../getting-started/devcontainers.md#choose-a-variant-in-the-editor)
 `Dockerfile.nvidia`, `Dockerfile.amdgpu` and `Dockerfile.full` already hold
-them, so the commands below run there as they are.
+them.
 
-On NVIDIA:
+On NVIDIA, where the environment helper needs the builder once:
 
 ```sh
+cargo build --release --locked -p xtask --target-dir target
 source tools/cuda-env.sh --gpu 0
 export CLUMSY_BUNDLE_SMS=$(nvidia-smi --id=0 --query-gpu=compute_cap --format=csv,noheader | tr -d .)
 cargo build --locked --release -p clumsy-inference \

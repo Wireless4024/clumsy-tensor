@@ -57,6 +57,25 @@ over it.
 Support depends on the operation, the element type and the differentiation
 mode, so check the operation before assuming a backend has it.
 
+### Hardware it has run on
+
+An image that builds has not thereby run. A target in the last state below is
+[compiled; runtime untested](docs/src/kernels/architecture.md#select-kernels-by-instruction-capability),
+which is not evidence that it fails.
+
+| Target | Run on | What ran |
+| --- | --- | --- |
+| CUDA `sm_89` | RTX 4080 on the [development machine](docs/src/machines/development-machine.md); RTX 4070 | The test suites on the RTX 4080; the released images on both |
+| CUDA `sm_75`, `sm_86`, `sm_120` | RTX 2080 Ti, RTX 3090, RTX 5060 Ti | The released images: the self-test and text generation with a 9B GGUF model |
+| CUDA `sm_80`, `sm_87`, `sm_88`, `sm_90`, `sm_100`, `sm_103`, `sm_110` | Nothing | Compiled; runtime untested |
+| CUDA `sm_70` | Nothing | Code generation covers it; the released images do not include it |
+| HIP `gfx1201` | RX 9070 XT on the development machine | The test suites and the released images |
+| HIP, the other 27 released processors from `gfx1010` to `gfx1310` | Nothing | Compiled; runtime untested |
+
+The NVIDIA runs used drivers 535, 570, 580, 595 and 620; the
+[driver each image needs](docs/src/backends/cuda.md#driver-versions-for-the-released-images)
+depends on its target.
+
 ## Ground rules
 
 - **Dependency use may not work out of the box yet.** The workspace uses local

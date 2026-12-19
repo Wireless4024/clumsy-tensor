@@ -278,7 +278,8 @@ which may compile when paired with a CUDA 12 SDK, but nothing promises that it
 works. The RX 5500 XT (Navi 14) is the weakest RDNA 1 chip. This states what
 is expected to work, not what is allowed to run: kernels are still
 [selected by instruction capability](../kernels/architecture.md#select-kernels-by-instruction-capability),
-and no card is refused for sitting below this floor.
+and no card is refused for sitting below this floor. The project status lists the
+[hardware each target has run on](https://github.com/Wireless4024/clumsy-tensor/blob/main/STATUS.md#hardware-it-has-run-on).
 
 For native CUDA/HIP kernel builds, complete the [LLVM host setup](#llvm-23-build-host)
 below first. Enable `cuda` or `hip` in the application. Building and loading the

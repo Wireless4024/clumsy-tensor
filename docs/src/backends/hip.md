@@ -45,8 +45,9 @@ output. Payload pointers exclude the fixed scale headers; separate device scale
 pointers are rebound for every enqueue. Unsupported views and block-scaled FP8
 use the shared kernel.
 
-Install the matching hipBLASLt development headers for compilation. Runtime
-loading is lazy and supports `CLUMSY_HIPBLASLT_LIBRARY`. Each execution stream
+The build needs no hipBLASLt headers; install the matching hipBLASLt library
+where the program runs. Runtime loading is lazy and supports
+`CLUMSY_HIPBLASLT_LIBRARY`. Each execution stream
 owns its handle, plan cache and workspace; the ordinary conservative HIP
 allocation policy is preserved. See [vendor GEMM](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/vendor-gemm.md).
 
