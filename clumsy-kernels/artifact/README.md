@@ -151,9 +151,10 @@ inherit `[patch.crates-io]` entries from dependencies. Supply matching local
 package overrides, as in the
 [downstream example](../../tools/downstream-kernel-example). Unpacked `.crate`
 snapshots can supply those paths; the installed builders do not need the source
-checkout. The package is also on crates.io; installing the tool from there, and
-resolving a kernel project's Clumsy dependencies from the registry, have not
-been tried.
+checkout. The package is also on crates.io:
+`cargo install clumsy-kernels-artifact --features cli --locked` installs the
+tool without a checkout. Building a kernel project whose Clumsy dependencies
+come from the registry has not been tried.
 
 ### Build CUDA
 

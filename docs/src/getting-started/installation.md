@@ -6,7 +6,8 @@ crates.io. A project that depends on `clumsy-tensor` builds and runs on the CPU
 with a nightly toolchain that has the [`llvm-tools` component](#rust-toolchain).
 For a GPU it takes
 [kernels from a release download](#gpu-kernels-for-a-registry-package), a route
-that has not been run. The instructions below use the full repository. Future
+that has run one small program on one NVIDIA and one AMD card. The instructions
+below use the full repository. Future
 releases aim to make it easier to add Clumsy to a project without cloning this
 repository.
 
@@ -198,8 +199,10 @@ and defaults. The installed tool includes its CUDA scheduler and LLVM plugin
 sources; device outputs are written under the calling project, without requiring
 the Clumsy checkout at build time. The independent project still needs the
 appropriate Rust/SDK prerequisites and matching dependency overrides. The tool's
-package is on crates.io; installing it from there, and resolving a kernel
-project's Clumsy dependencies from the registry, have not been tried.
+package is on crates.io, and
+`cargo install clumsy-kernels-artifact --features cli --locked` installs it
+without a checkout. Building a kernel project whose Clumsy dependencies come
+from the registry has not been tried.
 
 See the [author-tool guide](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/artifact/README.md#install-the-gpu-build-tool)
 for complete CUDA/AMDGPU commands, stock-linker selection and output paths, and

@@ -84,7 +84,9 @@ depends on its target.
   nightly toolchain that has the `llvm-tools` component. For CUDA or HIP a
   registry build takes its
   [kernels from a release download](docs/src/getting-started/installation.md#gpu-kernels-for-a-registry-package);
-  that route has not been run. `clumsy-inference`, `clumsy-misc`,
+  that route has run one small tensor program on an RTX 4080 and an RX 9070 XT,
+  with the kernels embedded at build time and with them loaded at run time.
+  `clumsy-inference`, `clumsy-misc`,
   `clumsy-gymnasium` and `clumsy-reinforcement-learning` are not on the
   registry: build them from a checkout, or take the inference executable from a
   [release](https://github.com/Wireless4024/clumsy-tensor/releases). The
