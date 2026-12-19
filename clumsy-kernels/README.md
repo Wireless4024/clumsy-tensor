@@ -4,8 +4,8 @@ For manual optimized diagnostics and target selection, see [CUDA debugging](../d
 
 This host aggregator reexports `unary`, `binary`, `ternary`, `data`, `nn`, `ggml`, `optim`, `reduce`, `indexing`, `conv` and `transformer` and embeds their GPU artifacts
 when `built-in` and the selected CUDA or HIP feature are enabled. It does not contain a second implementation of their algorithms.
-A [registry package](builtin/README.md#registry-packages) builds no CUDA PTX: it
-embeds only the images supplied to its build.
+A [registry package](builtin/README.md#registry-packages) builds no CUDA PTX: for
+CUDA it embeds only the archives of a `CLUMSY_KERNEL_BUNDLE` store.
 
 Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
 names the tested toolchain.
@@ -368,8 +368,9 @@ A [registry package](builtin/README.md#registry-packages) carries no PTX to
 assemble, so `bundle` attaches nothing there.
 Under `hip,built-in`, the build collects every processor for each required family
 from `target/kernels/images`, or `target/kernels/vendor-math/images` with vendor
-math. This does not require `bundle`. Both paths are resolved from the parent of the
-`clumsy-kernels` package directory, so only a build inside this workspace finds them. `cargo xtask amdgpu` and `cargo xtask cuda`
+math. This does not require `bundle`. Both paths are resolved from the parent of
+the `clumsy-kernels` package directory, which for a registry package holds no
+store. `cargo xtask amdgpu` and `cargo xtask cuda`
 publish loader-shaped images and adjacent receipts there; `--out-dir` selects an
 explicit store and allows publishing feature selections. A selected build without
 `--out-dir` keeps its isolated working output. So does a CUDA build for a
@@ -416,7 +417,7 @@ An archived module replaces the ordinary CUDA PTX variant or HIP image set.
 `CLUMSY_AMDGPU_<FAMILY>` override still replaces only its matching processor.
 Known HIP images retain the package-selection and receipt checks described
 above. Enable `built-in` only when the host should also request its ordinary
-complete catalogue; its Cargo CUDA artifact dependencies still compile.
+complete catalogue; in this workspace its Cargo CUDA artifact dependencies still compile.
 
 Runtime loading decodes only through the selected image and retains it until
 unload. Ordinary CUDA archives use an exact cubin, or the highest bundled SM's

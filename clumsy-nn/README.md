@@ -24,7 +24,8 @@ async fn main() -> clumsy_nn::Result<()> {
 
 Construction and forward passes are async, and the application chooses the
 executor. `#[clumsy_tensor::main]` needs `clumsy-tensor` as a direct dependency;
-`clumsy_tensor::block_on` runs the same future from a synchronous `main`.
+`clumsy_tensor::block_on` runs the same future from a synchronous `main`. Inside
+another executor, await [`clumsy_runtime::nested`](../docs/src/runtime/index.md#embed-in-tokio).
 
 See the [model construction and round-trip example](src/lib.rs) for building,
 saving and running a model on the CPU.

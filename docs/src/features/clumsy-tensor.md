@@ -802,4 +802,5 @@ levels and the cache layout.
 | `vendor-header`, `vendor-library`, `vendor-math`, `fast-cpu-compile`, `fastrace` | Passed down to the crates that own them |
 | `taylor-green-kernels`, `hamiltonian-kernels` | Narrow kernel selections for two examples, for use without `built-in` |
 
-The [feature guide](../getting-started/features.md) describes each one.
+The [feature guide](../getting-started/features.md) describes each one, and what
+`built-in` and `bundle` leave out of a registry package.

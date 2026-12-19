@@ -20,5 +20,5 @@ module's numerical behaviour is the forward method its author writes.
 
 `Constructor` expands to plain Rust. The code `ModelConfiguration` generates
 names `clumsy_nn`, `serde` and `serde_json`, so a crate deriving it depends on
-all three directly. The `module` attribute names `clumsy_nn`, or the path given
-as `crate_path`.
+all three directly. The `module` attribute names `clumsy_nn`, or the
+`crate_path` given, only in the `var_store` method that `state = ...` adds.

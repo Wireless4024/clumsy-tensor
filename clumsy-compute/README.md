@@ -166,7 +166,8 @@ limits live with the [RNG implementation](src/rng.rs).
 
 ## Build and extend
 
-Use the workspace's [nightly setup](../docs/src/getting-started/installation.md).
+Building this crate needs nightly Rust; the [installation guide](../docs/src/getting-started/installation.md#rust-toolchain)
+names the tested toolchain.
 The default crate is `no_std`; `std` opts into the host runtime and includes
 `alloc`. [Cargo.toml](Cargo.toml) owns the feature list.
 
