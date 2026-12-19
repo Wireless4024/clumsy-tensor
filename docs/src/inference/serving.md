@@ -13,13 +13,13 @@ nightly toolchain. Model and backend capabilities remain separate; see
 
 For a first conversation, use
 [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) on CPU with a short
-context. Run from the workspace root on Linux. On other platforms, omit
-`--stdin` and use the dashboard or HTTP API.
+context. Run from the workspace root, then chat in the dashboard at
+`http://127.0.0.1:8000/` or call the [Responses API](responses.md).
 
 ```sh
 cargo run --locked --release -p clumsy-inference -- \
   serve Qwen/Qwen3.5-0.8B --device cpu \
-  --max-seq-len 1024 --prefill-chunk-size 32 --stdin
+  --max-seq-len 1024 --prefill-chunk-size 32
 ```
 
 This selects the text tower with resident checkpoint weights on one device,
@@ -381,7 +381,7 @@ editing uses [`/api/models/defaults`](#save-defaults-without-reloading). Device,
 lane, packing, placement and generation-default edits take effect on the next
 load. Read-only previews remain available in every lifecycle state.
 
-Stdio-only `--no-http` requires MODEL and `--stdin` or `--stdin-json`. Dynamic
+Stdio-only `--no-http` requires MODEL and `--stdin-json`. Dynamic
 model management uses HTTP, including the embedded
 [dashboard controls](sessions.md#manage-models-in-the-browser).
 
@@ -762,7 +762,7 @@ MODEL=/models/Qwen3.5-0.8B
 # Or: MODEL=/models/gemma-4-E2B-it
 # Or: MODEL=/models/SmolLM3-3B
 target/release/clumsy-inference serve "$MODEL" --device 'hip(0)' \
-  --max-seq-len 1024 --prefill-chunk-size 32 --lanes 2 --stdin
+  --max-seq-len 1024 --prefill-chunk-size 32 --lanes 2
 ```
 
 Use `/api/models/load` to replace the checkpoint in the running server, or pass
@@ -1195,11 +1195,11 @@ For example, after the first successful command:
 
 ```sh
 clumsy-inference serve Qwen/Qwen3.5-0.8B --device cpu \
-  --max-seq-len 1024 --prefill-chunk-size 32 --stdin
-# Reuse the saved model settings; stdin is still a process transport option.
-clumsy-inference serve Qwen/Qwen3.5-0.8B --stdin
+  --max-seq-len 1024 --prefill-chunk-size 32
+# Reuse the saved model settings.
+clumsy-inference serve Qwen/Qwen3.5-0.8B
 # A one-run override unless --save-profile is also supplied.
-clumsy-inference serve Qwen/Qwen3.5-0.8B --max-seq-len 2048 --stdin
+clumsy-inference serve Qwen/Qwen3.5-0.8B --max-seq-len 2048
 ```
 
 A minimal hand-edited settings file is:
@@ -1461,7 +1461,7 @@ cargo run --locked --release -p clumsy-inference -- \
   export ./models/qwen3.5-0.8b ./qwen3.5-0.8b.safetensors --offline
 
 clumsy-inference serve ./qwen3.5-0.8b.safetensors --offline --device cpu \
-  --max-seq-len 1024 --prefill-chunk-size 32 --stdin
+  --max-seq-len 1024 --prefill-chunk-size 32
 ```
 
 The file contains the loaded immutable weights, architecture/configuration, effective EOS,
@@ -1590,7 +1590,7 @@ can be served directly as a single file, an index, or a configless directory:
 ```sh
 clumsy-inference serve ./checkpoints/trained.safetensors \
   --chat-assets ./models/original-model --device cpu \
-  --max-seq-len 1024 --stdin
+  --max-seq-len 1024
 ```
 
 The native archive supplies architecture, configuration, and any saved EOS override
@@ -1655,9 +1655,8 @@ Model preferences in this table show the built-in defaults, before profile mergi
 | `--cache-dir` | Hub client default | Hub cache root |
 | `--offline` | Off | Resolve Hub files only from the existing cache |
 | `--chat-date` | UTC date at prompt preparation or session creation | Fixed [template date](../models/transformers.md#chat-templates) in English, e.g. `--chat-date "03 May 2024"` |
-| `--stdin` | Off | Interactive line-based chat and commands; answer text on stdout |
 | `--stdin-json` | Off | NDJSON commands and events on stdin/stdout |
-| `--no-http` | Off | Stdio-only operation; requires one stdin mode |
+| `--no-http` | Off | Stdio-only operation; requires `--stdin-json` |
 
 ## Next steps
 

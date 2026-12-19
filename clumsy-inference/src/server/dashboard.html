@@ -334,8 +334,8 @@
             <div id="sessions" class="session-list"></div>
             <div class="sidebar-bottom">
               <span class="eyebrow">SHARED CONVERSATIONS</span>
-              <p>Browser and terminal share these sessions. History lives in memory.</p>
-              <details><summary>Terminal controls</summary><code>/use SESSION_ID<br>/compact<br>/stop<br>/status</code><p>Start with <code>--stdin</code> or <code>--stdin-json</code>.</p></details>
+              <p>Browser and stdin share these sessions. History lives in memory.</p>
+              <details><summary>Stdin controls</summary><code>{"type":"session.select","session_id":"SESSION_ID"}<br>{"type":"compact"}<br>{"type":"cancel"}<br>{"type":"status"}</code><p>Start with <code>--stdin-json</code>.</p></details>
             </div>
           </nav>
           <section class="workspace" aria-label="Chat">

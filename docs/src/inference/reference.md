@@ -8,7 +8,7 @@ setting, API contract or limitation.
 | --- | --- |
 | Aliases, file selection, quantization or cache cleanup | [Model library](model-library.md) |
 | Load options, profiles, precedence, adapters or memory budgets | [Server and configuration](serving.md) |
-| Conversation history, terminal chat or compaction | [Sessions](sessions.md) |
+| Conversation history, stdin control or compaction | [Sessions](sessions.md) |
 | An OpenAI-compatible client | [Client setup](openai-clients.md), [Responses API](responses.md) |
 | Open WebUI connections | [Open WebUI](openwebui.md) |
 | Image-input request fields and bounds | [Image chat](images.md) |

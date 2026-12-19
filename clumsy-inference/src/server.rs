@@ -279,11 +279,8 @@ pub(crate) struct Serve {
     /// Reproducible UTC date for chat templates (DD Month YYYY).
     #[arg(long)]
     chat_date: Option<ChatDate>,
-    /// Read terminal chat/commands from stdin; generated text goes to stdout.
-    #[arg(long, conflicts_with = "stdin_json")]
-    stdin: bool,
     /// Read JSON commands and emit JSON events on stdout, one record per line.
-    #[arg(long, conflicts_with = "stdin")]
+    #[arg(long)]
     stdin_json: bool,
     /// Run only the stdin transport, without binding an HTTP listener.
     #[arg(long)]
@@ -900,8 +897,8 @@ pub(crate) async fn run(options: Serve, matches: &clap::ArgMatches) -> Result<()
         auth::ApiKey::from_env()?
     };
     ensure!(
-        !options.no_http || options.stdin || options.stdin_json,
-        "--no-http requires --stdin or --stdin-json"
+        !options.no_http || options.stdin_json,
+        "--no-http requires --stdin-json"
     );
     ensure!(!options.no_http || options.model.is_some(), "--no-http requires MODEL");
     ensure!(
@@ -914,7 +911,7 @@ pub(crate) async fn run(options: Serve, matches: &clap::ArgMatches) -> Result<()
     );
     #[cfg(not(target_os = "linux"))]
     ensure!(
-        !options.stdin && !options.stdin_json,
+        !options.stdin_json,
         "the stdin transport currently requires Linux; HTTP works on this platform"
     );
     let profiles_root = if options.no_profile {
@@ -954,15 +951,9 @@ pub(crate) async fn run(options: Serve, matches: &clap::ArgMatches) -> Result<()
     let (driver_stop, driver_stopped) = oneshot::channel();
     let mut driver = clumsy_runtime::spawn(controller.clone().run(changes, driver_stopped));
     // Terminal and keep-alive connections retain the controller, not a model.
-    let mut terminal = if options.stdin || options.stdin_json {
-        Some(clumsy_runtime::spawn(terminal::run(
-            controller.clone(),
-            options.stdin_json,
-            options.no_http,
-        )))
-    } else {
-        None
-    };
+    let mut terminal = options
+        .stdin_json
+        .then(|| clumsy_runtime::spawn(terminal::run(controller.clone(), options.no_http)));
     let mut shutdown = Box::pin(shutdown_signal().fuse());
     let mut stop = Box::pin(shutdown_requested.fuse());
     let accept = || async {

@@ -1,4 +1,4 @@
-# Dashboard, sessions and terminal chat
+# Dashboard, sessions and stdin control
 
 The dashboard is embedded in the binary; it needs no frontend build, external
 assets or CDN. It shows asset/download state, individual weight groups, actual
@@ -158,7 +158,7 @@ destructive: a failed follow-up may require re-prefill on retry. See
 ```sh
 cargo run --locked --release -p clumsy-inference --features cuda,built-in -- \
   serve "HuggingFaceTB/SmolLM3-3B" \
-  --device 'cuda(0)' --max-seq-len 32768 --stdin
+  --device 'cuda(0)' --max-seq-len 32768 --stdin-json
 
 # The same service without an HTTP listener:
 cargo run --locked --release -p clumsy-inference --features cuda,built-in -- \
@@ -166,43 +166,31 @@ cargo run --locked --release -p clumsy-inference --features cuda,built-in -- \
   --device 'cuda(0)' --stdin-json --no-http
 ```
 
-In `--stdin` mode, a normal line is a user turn. Answer deltas go directly to
-stdout; session IDs, status, phases and timings go to stderr. Commands are:
+`--stdin-json` adds a local control channel on the process's stdin and stdout,
+one JSON record per line, as the [NDJSON protocol](#ndjson-protocol) describes.
 
-| Command | Action |
-|---|---|
-| `/help` | List terminal commands |
-| `/new [instructions]` | Create and select a session |
-| `/use SESSION_ID` | Select a browser or terminal session |
-| `/sessions` | List shared sessions |
-| `/compact` | Append a terminal handover request and compact the selected session |
-| `/auto on` or `/auto off` | Change automatic compaction for an idle selected session |
-| `/stop` | Cancel the active terminal operation (or selected session), clearing its pending terminal turns |
-| `/status` | Read the same status shown by the dashboard |
-| `/quit` | Stop the server |
-
-Terminal input remains readable while an answer streams. Lines are limited to
-1 MiB; at most 16 terminal operations wait behind the active one, also bounded
+Stdin remains readable while an answer streams. Lines are limited to
+1 MiB; at most 16 stdin operations wait behind the active one, also bounded
 by the shared admission capacity. A turn accepted during preload binds to that
 attempt, and pending turns count as model activity before generation starts.
 Unload/replacement rejects while this work remains. Idle or failed models reject
 new turns; failed loads discard their queued turns instead of replaying them
 against a retry. With HTTP enabled, the reader remains available after a load
-failure so later API recovery restores terminal chat. Status, help, session
+failure so later API recovery restores it. Status, session
 creation/selection and cancellation remain usable without a loaded model.
 
-EOF drains already queued terminal work
-and closes the terminal adapter; an enabled HTTP server continues. Stdio-only
+EOF drains already queued stdin work
+and closes the transport; an enabled HTTP server continues. Stdio-only
 mode exits after that drain and requires MODEL at startup. A failed stdio-only
 load exits unsuccessfully. Ctrl-C does not require another input line.
 
 Stdin is opt-in and best-effort. If its input/output handles cannot be opened,
-the adapter logs `stdin_disabled`; HTTP and ordinary logs continue. Docker's
+the transport logs `stdin_disabled`; HTTP and ordinary logs continue. Docker's
 closed or `/dev/null` stdin is ordinary EOF, not a startup failure. In stdio-only
 mode, unavailable input exits cleanly; a real read/write or UTF-8 protocol error
 after initialization returns a failure status.
 
-The terminal adapter currently supports Linux files, pipes and TTYs. Pollable
+The stdin transport currently supports Linux files, pipes and TTYs. Pollable
 descriptors use independent nonblocking handles through `/proc/self/fd`; it does
 not change inherited stdin/stdout/stderr flags or terminal modes. Regular files
 use bounded ordinary reads/writes and can still block on one filesystem I/O;
@@ -227,11 +215,23 @@ the selected session (created lazily on the first message).
 {"type":"quit"}
 ```
 
+| Input `type` | Action |
+|---|---|
+| `session.create` | Create and select a session |
+| `session.select` | Select a browser or stdin session |
+| `sessions` | List shared sessions |
+| `message` | Run one user turn in the given or selected session |
+| `compact` | Append a handover request and compact the given or selected session |
+| `session.auto` | Change automatic compaction for an idle selected session |
+| `cancel` | Cancel the active stdin operation (or the given or selected session), clearing its pending stdin turns |
+| `status` | Read the same status shown by the dashboard |
+| `quit` | Stop the server |
+
 Output is NDJSON too: `session.selected`, `response.created`, `phase`,
 `response.reasoning_text.delta`, `response.output_text.delta`, and `response.done`
-carry their relevant IDs/data. Plain terminal output contains only answer text.
+carry their relevant IDs/data.
 `response.done` includes the final response and metrics. `error` carries an error
-envelope. Status/help/session-list commands emit matching typed records. Logs
+envelope. Status and session-list commands emit matching typed records. Logs
 remain on stderr. This is a local control protocol, not an HTTP proxy.
 
 ### Local session API

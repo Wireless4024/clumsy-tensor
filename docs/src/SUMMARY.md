@@ -101,7 +101,7 @@
 - [Reference](inference/reference.md)
   - [Model library](inference/model-library.md)
   - [Server and configuration](inference/serving.md)
-  - [Sessions and terminal chat](inference/sessions.md)
+  - [Sessions and stdin control](inference/sessions.md)
   - [OpenAI clients](inference/openai-clients.md)
   - [Responses API](inference/responses.md)
   - [Open WebUI](inference/openwebui.md)

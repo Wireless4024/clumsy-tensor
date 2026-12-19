@@ -1,8 +1,8 @@
 use super::*;
 
 #[cfg(not(target_os = "linux"))]
-pub(super) async fn run(_service: Rc<Controller>, _json: bool, _stdio_only: bool) -> Result<()> {
-    anyhow::bail!("the terminal adapter currently requires Linux; HTTP is available on this platform")
+pub(super) async fn run(_service: Rc<Controller>, _stdio_only: bool) -> Result<()> {
+    anyhow::bail!("the stdin transport currently requires Linux; HTTP is available on this platform")
 }
 
 #[cfg(target_os = "linux")]
@@ -120,38 +120,28 @@ mod linux {
             }
         }
     }
+    /// Writes one typed JSON record per line.
     struct Writer {
         output: Descriptor,
-        json: bool,
     }
     impl Writer {
-        async fn value(&self, kind: &str, value: Value) -> Result<()> {
-            if self.json {
-                let mut value = value;
-                value["type"] = kind.into();
-                self.output.write(format!("{value}\n").as_bytes()).await?;
-            } else {
-                eprintln!("{kind}: {value}");
-            }
+        async fn value(&self, kind: &str, mut value: Value) -> Result<()> {
+            value["type"] = kind.into();
+            self.output.write(format!("{value}\n").as_bytes()).await?;
             Ok(())
         }
         async fn error(&self, error: ApiError) -> Result<()> {
             self.value("error", error.value()).await
         }
         async fn delta(&self, output: &Output, delta: &str) -> Result<()> {
-            if self.json {
-                self.value(
-                    "response.output_text.delta",
-                    json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"delta":delta}),
-                )
-                .await
-            } else {
-                self.output.write(delta.as_bytes()).await?;
-                Ok(())
-            }
+            self.value(
+                "response.output_text.delta",
+                json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"delta":delta}),
+            )
+            .await
         }
         async fn reasoning(&self, output: &Output, delta: &str) -> Result<()> {
-            if self.json && !delta.is_empty() {
+            if !delta.is_empty() {
                 self.value(
                     "response.reasoning_text.delta",
                     json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"delta":delta}),
@@ -195,54 +185,8 @@ mod linux {
         Sessions,
         #[serde(rename = "status")]
         Status,
-        #[serde(rename = "help")]
-        Help,
         #[serde(rename = "quit")]
         Quit,
-    }
-    fn parse(line: &str, json: bool) -> std::result::Result<Input, ApiError> {
-        if json {
-            return serde_json::from_str(line).map_err(|e| ApiError::invalid("stdin", e.to_string()));
-        }
-        let (command, argument) = line.split_once(' ').unwrap_or((line, ""));
-        Ok(match command {
-            "/help" => Input::Help,
-            "/status" => Input::Status,
-            "/sessions" => Input::Sessions,
-            "/stop" => Input::Cancel { session_id: None },
-            "/compact" => Input::Compact { session_id: None },
-            "/quit" => Input::Quit,
-            "/new" => Input::Create {
-                instructions: Some(argument.into()),
-                max_output_tokens: None,
-                auto_compact: None,
-            },
-            "/use" => Input::Select {
-                session_id: argument.trim().into(),
-            },
-            "/auto" => Input::Auto {
-                enabled: match argument.trim() {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err(ApiError::invalid("stdin", "use /auto on or /auto off")),
-                },
-            },
-            command if command.starts_with('/') => {
-                return Err(ApiError::invalid("stdin", "unknown terminal command; use /help"));
-            }
-            _ => Input::Message {
-                input: line.into(),
-                session_id: None,
-                max_output_tokens: None,
-                temperature: None,
-                top_p: None,
-                seed: None,
-                reasoning: None,
-                reasoning_effort: None,
-                thinking_budget: None,
-                answer_reserve_tokens: None,
-            },
-        })
     }
     struct Pending {
         model: Rc<Service>,
@@ -310,7 +254,7 @@ mod linux {
         Ok(id)
     }
 
-    pub(crate) async fn run(service: Rc<Controller>, json: bool, stdio_only: bool) -> Result<()> {
+    pub(crate) async fn run(service: Rc<Controller>, stdio_only: bool) -> Result<()> {
         let input = match Descriptor::open(0, false) {
             Ok(input) => input,
             Err(error) => {
@@ -330,10 +274,7 @@ mod linux {
             pending: Vec::new(),
             eof: false,
         };
-        let writer = Writer { output, json };
-        if !json {
-            eprintln!("Terminal chat ready. /help for commands; text streams to stdout. Waiting for model readiness.");
-        }
+        let writer = Writer { output };
         let mut current = None;
         let mut pending = VecDeque::<Pending>::new();
         let mut active: Option<Output> = None;
@@ -368,7 +309,7 @@ mod linux {
                 line=async {if eof {std::future::pending().await} else {lines.next().await}}.fuse()=>{
                     let Some(line)=line? else {eof=true;continue;};
                     if line.trim().is_empty() {continue;}
-                    let input=match parse(&line,json) {Ok(input)=>input,Err(error)=>{writer.error(error).await?;continue;}};
+                    let input:Input=match serde_json::from_str(&line) {Ok(input)=>input,Err(error)=>{writer.error(ApiError::invalid("stdin", error.to_string())).await?;continue;}};
                     match input {
                         Input::Message {input,session_id,max_output_tokens,temperature,top_p,seed,reasoning,reasoning_effort,thinking_budget,answer_reserve_tokens}=>{
                             let id=session_id.map(Ok).unwrap_or_else(||selected(&service,&mut current));
@@ -415,7 +356,6 @@ mod linux {
                             let value=json!({"sessions":service.sessions.borrow().list(),"selected":current});
                             writer.value("sessions",value).await?;
                         },
-                        Input::Help=>writer.value("help",json!({"commands":["/new [instructions]","/use SESSION_ID","/sessions","/compact","/auto on|off","/stop","/status","/quit"],"note":"One user turn per line. EOF drains pending terminal work; /quit stops the server."})).await?,
                         Input::Quit=>{
                             if let Some(output)=&active {output.cancel.cancel(ApiError::cancelled());}
                             if let Some(stop)=service.shutdown.borrow_mut().take() {let _=stop.send(());}
@@ -456,12 +396,7 @@ mod linux {
                         Some(Ok(Event::Phase(phase)))=>writer.value("phase",json!({"request_id":output.meta.id,"session_id":output.meta.session_id,"phase":phase})).await?,
                         Some(Ok(Event::Finished(result)))=>{
                             if let Some(reasoning) = &mut reasoning_stream { writer.reasoning(output, &reasoning.finish()).await?; }
-                            if !json {
-                                if let Some(summary)=result.response.get("summary").and_then(Value::as_str) {writer.output.write(summary.as_bytes()).await?;}
-                                writer.output.write(b"\n").await?;
-                            }
-                            if json {writer.value("response.done",json!({"session_id":output.meta.session_id,"response":result.response,"metrics":result.metrics})).await?;}
-                            else {writer.value("metrics",json!({"session_id":output.meta.session_id,"metrics":result.metrics})).await?;}
+                            writer.value("response.done",json!({"session_id":output.meta.session_id,"response":result.response,"metrics":result.metrics})).await?;
                             active=None;
                         },
                         Some(Err(error))=>{writer.error(error).await?;active=None;},
@@ -516,7 +451,6 @@ mod linux {
             assert!(filled > 0);
             let writer = Writer {
                 output: Descriptor::Pollable(PollFd::new(output)?),
-                json: true,
             };
             let mut write = Box::pin(writer.value("status", controller.status()));
             assert!(futures_util::poll!(&mut write).is_pending());
