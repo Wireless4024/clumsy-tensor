@@ -588,14 +588,10 @@ impl NativeLoader for Cuda {
             .native
             .function(&CString::new(name)?)
             .map_err(|error| {
-                // A supplied image need not contain everything in the embedded table.
-                // If the table describes this very image, a contradiction is an error.
-                if (matches!(
-                    loaded.state.source,
-                    ModuleSource::SuppliedCubin | ModuleSource::SuppliedPtx
-                ) || variant.is_none_or(|variant| variant.symbols().is_empty()))
-                    && error.kind() == ErrorKind::NotFound
-                {
+                // The host table is the union of every target's entries, and an
+                // image exports some entries only for a processor with their
+                // instruction, so any image may lack a name the table declares.
+                if error.kind() == ErrorKind::NotFound {
                     anyhow::Error::new(crate::SymbolError::Missing {
                         module: module_name,
                         name,
@@ -607,27 +603,47 @@ impl NativeLoader for Cuda {
             })
             .with_context(|| std::format!("resolve {module_name}::{name}"))?;
         let api = loaded.native.device().api();
-        let mut count = 0;
-        // SAFETY: loaded.native owns this resolved function in the bound context;
-        // count is writable for the driver's parameter-count result.
-        unsafe { check(api.cuFuncGetParamCount(raw, &mut count))? };
-        ensure!(
-            count == abi.params.len(),
-            "kernel {name} takes {count} parameters, the host signature expects {}",
-            abi.params.len()
-        );
-        for (index, param) in abi.params.iter().enumerate() {
-            let (mut offset, mut actual) = (0, 0);
-            // SAFETY: index is below the count just queried for this live
-            // function; both output references have the driver's usize type.
-            unsafe { check(api.cuFuncGetParamInfo(raw, index, &mut offset, &mut actual))? };
+        // A driver without the parameter query cannot report a kernel's parameter
+        // list, so there the kernel is launched on the host signature unchecked.
+        if let Some(param_info) = api.param_info() {
+            let expected = abi.params.len();
+            // The driver rejects the first index past a kernel's parameters, so the
+            // count is found by asking, up to one past the host's. That needs no
+            // direct count query, which only newer drivers export.
+            let mut count = 0;
+            while count <= expected {
+                let (mut offset, mut actual) = (0, 0);
+                // SAFETY: loaded.native owns this resolved function in the bound
+                // context; both output references have the driver's usize type. An
+                // index past the parameters only makes the driver return an error.
+                let status = unsafe { param_info(raw, count, &mut offset, &mut actual) };
+                if status == sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE {
+                    break;
+                }
+                check(status)?;
+                count += 1;
+            }
             ensure!(
-                (offset, actual) == (param.offset, param.layout.size()),
-                "kernel {name} parameter {index}: offset {offset}, bytes {actual}; host {} expects offset {}, bytes {}",
-                param.type_name(),
-                param.offset,
-                param.layout.size()
+                count <= expected,
+                "kernel {name} takes more than {expected} parameters, the number in the host signature"
             );
+            ensure!(
+                count == expected,
+                "kernel {name} takes {count} parameters, the host signature expects {expected}"
+            );
+            for (index, param) in abi.params.iter().enumerate() {
+                let (mut offset, mut actual) = (0, 0);
+                // SAFETY: index is below the count just queried for this live
+                // function; both output references have the driver's usize type.
+                unsafe { check(param_info(raw, index, &mut offset, &mut actual))? };
+                ensure!(
+                    (offset, actual) == (param.offset, param.layout.size()),
+                    "kernel {name} parameter {index}: offset {offset}, bytes {actual}; host {} expects offset {}, bytes {}",
+                    param.type_name(),
+                    param.offset,
+                    param.layout.size()
+                );
+            }
         }
         let resources = gpu::resources(raw, api)?;
         let function = Rc::new(Function {
@@ -1597,7 +1613,10 @@ mod tests {
         let error = modules
             .resources(&BINARY, &two_params::TYPED)
             .expect_err("extra parameter");
-        assert!(std::format!("{error:#}").contains("takes 2 parameters"), "{error:#}");
+        assert!(
+            std::format!("{error:#}").contains("takes more than 1 parameters"),
+            "{error:#}"
+        );
         use clumsy_compute::ParamAbi;
         let mut abi = KernelAbi::of::<[u64; 2]>();
         abi.params = const { &[ParamAbi::at::<u64>(0), ParamAbi::at::<u32>(8)] };

@@ -870,7 +870,9 @@ The CUDA artifact dependencies generate PTX from the kernel crates and embed it
 in this executable. No prior `target/kernels` image or separate `cargo build` is
 needed. At runtime, CUDA assembles or reuses cached device code for the selected
 GPU. The first build and first assembly can take time; subsequent runs reuse
-unchanged outputs. See [CUDA images and tools](../backends/cuda.md#toolchain-and-images).
+unchanged outputs. See [CUDA images and tools](../backends/cuda.md#toolchain-and-images)
+and [first load of a PTX image](../backends/cuda.md#first-load-of-a-ptx-image),
+which also shows the build that embeds cubins for your card.
 
 A successful build is not a GPU execution qualification. Choose a context and
 lane count that fit the selected device. With no saved preference, this build
@@ -1579,7 +1581,7 @@ Model preferences in this table show the built-in defaults, before profile mergi
 | `--host-backup-policy` | `early` | `early` also backs up eligible idle contexts; `pressure` preserves on demand |
 | `--max-batch-tokens` | `512` | Aggregate prefill/decode work per model step |
 | `--max-queued-tokens` | `1048576` | Waiting prompt-token occupancy |
-| `--kv-format` | Saved preference, otherwise the [model/build default](limitations.md#paged-attention-and-cache-formats) | `bf16`, `fp8`, `q8_0` or `turboquant:K:V`; select `bf16` for dense history or reference comparisons |
+| `--kv-format` | Saved preference, otherwise the [model/build default](limitations.md#paged-attention-and-cache-formats) | `bf16`, `fp8`, `q8_0` or `turboquant:K:V`; select `bf16` for dense history or reference comparisons. On CUDA, `fp8` needs an SM89 or later card |
 | `--compaction-max-tokens` | `1024` | Reserved handover output allowance, paired with the automatic 4096-token context; terminal instruction/template overhead is additional |
 | `--lanes` | `1` | Decoder lanes; also bounds evictable retained image contexts |
 | `--prefill-chunk-size` | `512` | Maximum prefill tokens per lane per tick |

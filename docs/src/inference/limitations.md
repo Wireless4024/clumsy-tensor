@@ -301,6 +301,11 @@ Decoder construction allocates a fixed cache slab. Reset, eviction and compactio
 release page references for reuse; they do not shrink the allocation. Live lanes,
 protected session prefixes and cached descendants can retain shared pages.
 
+On CUDA, the FP8 cache format needs an SM89 or later card. The image for an
+older processor has [no FP8 attention](../tensors/paged-attention.md#scaled-fp8-attention),
+so a model loaded there with `--kv-format fp8` fails at its first attention;
+choose `bf16` or `q8_0` instead.
+
 Resident mode forbids additional lower-tier KV preservation. The server defaults to Host;
 Host and configured Disk modes permit exact BF16, Q8_0, FP8 and TurboQuant checkpoints, offload, restore
 and checkpoint-based fork. Encoded transfers preserve the complete codec bytes

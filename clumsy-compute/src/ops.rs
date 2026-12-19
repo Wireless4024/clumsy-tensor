@@ -662,7 +662,10 @@ bigint_shift!(BigInteger, Shr::shr; u32, u64);
 
 /// Shared build-time algorithm preference. `clumsy.numerical.policy` selects the
 /// default consumed by participating operation implementations, not a runtime
-/// Tensor option. Host and device artifacts must use the same configuration.
+/// Tensor option. Kernels built with `Fast` also run under a host built with
+/// another policy: a kernel takes a path that needs host preparation only when
+/// its launch or arguments show the host prepared it. A host built with `Fast`
+/// needs kernels built with `Fast`.
 /// This does not change dtype or the independent Full/Approx arithmetic policy.
 #[clumsy_compute_macros::clumsy_config("clumsy.numerical.policy")]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

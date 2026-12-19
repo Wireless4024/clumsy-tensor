@@ -365,11 +365,15 @@ unsafe fn run<const D: usize, const NR: usize, const DR: usize, const SW: u32, c
 pub fn admit<const D: usize>(args: &Args) -> Result<u64, LaunchError> {
     super::admit::<D, _, _, _>(&args.attention)
 }
+// A CUDA image exports these entries only for a processor with FP8 matrix
+// instructions. Elsewhere every matrix site would carry the software atom, several
+// times the code of the instruction, so that image has no FP8 attention.
 macro_rules! entries {($(($name:ident,$d:literal,$nr:literal,$dr:literal,$sw:literal)),+)=>{paste::paste! {
     $(#[clumsy_compute::kernel(plan)]
     fn [<$name _plan>](args:&Args,_:&(),context:&LaunchContext<'_>)->PlanResult {plan(admit::<$d>(args)?,context,shared_bytes($d,2))}
     #[clumsy_compute::kernel(launch=[<$name _plan>], admit=admit::<$d>,
-                            shader_exclude="tiled attention requires the FP8 matrix engine and launch-owned scratch")]
+                            shader_exclude="tiled attention requires the FP8 matrix engine and launch-owned scratch",
+                            cuda_requires=cfg(target_feature="sm_89"))]
     /// # Safety
     /// Valid mapped payload/header regions and four full native subgroups along X; the launch
     /// allocates Q plus two disjoint K/V shared stages. Outputs do not alias inputs.
@@ -386,7 +390,8 @@ macro_rules! entries {($(($name:ident,$d:literal,$nr:literal,$dr:literal,$sw:lit
     #[clumsy_compute::kernel(plan)]
     fn [<$name _single_plan>](args:&Args,_:&(),context:&LaunchContext<'_>)->PlanResult {plan(admit::<$d>(args)?,context,shared_bytes($d,1))}
     #[clumsy_compute::kernel(launch=[<$name _single_plan>], admit=admit::<$d>,
-                            shader_exclude="tiled attention requires the FP8 matrix engine and launch-owned scratch")]
+                            shader_exclude="tiled attention requires the FP8 matrix engine and launch-owned scratch",
+                            cuda_requires=cfg(target_feature="sm_89"))]
     /// # Safety
     /// Same mapped regions and non-aliasing outputs as the two-stage entry; Q
     /// and one K/V stage fit the launch's shared allocation. Four full subgroups launch.

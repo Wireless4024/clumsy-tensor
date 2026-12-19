@@ -2,8 +2,9 @@
 name: release-procedure
 description: >
   Run Clumsy's pre-release checks, fix failing cases, and identify the exact
-  commit ready for manual tagging. Use for release qualification, not routine
-  package tests, dependency updates, or publication.
+  commit ready for manual tagging. Also says where release assets come from.
+  Use for release qualification and release assets, not routine package tests,
+  dependency updates, or publication.
 ---
 
 # Qualify a commit before manual tagging
@@ -38,3 +39,18 @@ description: >
    Stop before tagging if any required case failed, was not run, or was tested
    on another commit. Running this procedure does not create a tag, push a
    ref, or publish a package.
+
+## Release assets
+
+The files attached to a release are the `release-files` export of the inference
+Dockerfile at the released commit. Read
+[release assets come from the Dockerfile](../../../docs/src/development/distribution.md#release-assets-come-from-the-dockerfile)
+before building, testing or describing them.
+
+- Attach the downloads that `deploy/inference/release.py` packs from that export: the executable, `cuda.tar`, `hip.tar` and `notice.zip`. Never attach, or propose attaching, an archive
+  or executable built another way, including one built in a development
+  container.
+- The recipe is the provenance. Do not audit an asset by listing SDK inputs
+  that might have leaked into it; rebuild it and compare hashes.
+- The Fast numerical policy and PTX-only CUDA archives are the distribution's
+  design. Do not report them as defects or risks.

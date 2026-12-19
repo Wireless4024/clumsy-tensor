@@ -31,7 +31,7 @@ Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUT
 
 ## Working rules
 
-- **Minimize total wall-clock time to the agreed deliverable.** Follow [focused verification](#focused-verification) for development and [review every explicit release command](#explicit-release-commands) before running it.
+- **Minimize total wall-clock time to the agreed deliverable.** Follow [focused verification](#focused-verification) for development and [give a reason for every explicit release command](#explicit-release-commands) before running it.
 - **Implement the agreed scope.** Follow the operator’s request, the approved plan and documented commitments. Existing code, tests and review findings are evidence, not authority to add requirements.
   Fix concrete correctness or safety defects. Don’t redesign for a hypothetical caller or turn a reviewer’s proposed stronger guarantee into an acceptance gate.
   Keep approved numerical contracts. Fix stale assertions and docs when intended behavior changes.
@@ -48,6 +48,8 @@ Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUT
   Members use `workspace = true`, including for build, dev and target-specific dependencies. Set consumer features and optionality locally.
   Inherit a separate workspace alias with the full spec for each distinct artifact/target configuration. Keep host-library dependencies separate.
 - **Bound searches.** Use `rg` in the checkout or a known dependency path. Do not recursively scan system, home or mount roots.
+- **Release assets come from the Dockerfile.** The files attached to a release are the [`release-files` export](docs/src/development/distribution.md#release-assets-come-from-the-dockerfile) of the inference Dockerfile at the released commit. That recipe is their provenance: its builder holds no NVIDIA SDK, and a rebuild is meant to reproduce the same hashes.
+  Never attach, or propose attaching, anything built another way. Do not audit an asset by listing SDK inputs that might have leaked in, and do not report the distribution's Fast numerical policy or PTX-only CUDA archives as defects: both are its design.
 
 ### Tensor API ownership
 
@@ -77,15 +79,13 @@ For separately requested work outside focused verification, explain the cost and
 
 ### Explicit release commands
 
-**Implicit release needs no reason file or review.** A tool, script or alias may select release mode internally, as the [`cargo xtask` alias](.cargo/config.toml) does for `cargo xtask amdgpu` when building HSACO objects.
+**Implicit release needs no recorded reason.** A tool, script or alias may select release mode internally, as the [`cargo xtask` alias](.cargo/config.toml) does for `cargo xtask amdgpu` when building HSACO objects.
 
-**Explicit release requires prior review.** If you supply `--release` or Cargo's `-r`, `--profile release` or `--profile=release`, follow these steps for each invocation. Passing the flag through a variable or writing a wrapper to supply it still counts as explicit.
+**Explicit release needs a stated reason, not a review.** If you supply `--release` or Cargo's `-r`, `--profile release` or `--profile=release`, write the exact command (omit secrets) and one line on why a default-profile run cannot provide the evidence in the task note before running it. Passing the flag through a variable or writing a wrapper to supply it still counts as explicit.
 
-1. Create a new ignored `.agents/scratchpad/<slug>/release-<id>.md` with the exact command (omit secrets), expected wall time, evidence needed and why a default-profile run cannot provide it. Reserve release for requested performance measurements, release qualification or a tool that requires it.
-2. Have a fresh independent agent read the file and approve or reject the command based on necessity, scope and cheaper alternatives **without running it**. Record the reviewer's identity and verdict in the file before execution.
-3. Run only the exact command approved, once. If review is missing, blocked or negative, do not run it. Use an adequate default-profile check or report the blocker. A retry or changed command needs a new file and review.
+Reserve release for evidence that needs release output: a requested performance measurement, artifact bytes or sizes comparable with a release, release qualification, or a tool that requires it. Use the default profile for correctness. A run expected to exceed five minutes still needs the operator's approval under [focused verification](#focused-verification).
 
-For example, `cargo xtask cuda … --release` and `cargo build --release -p xtask` both require review. The [release suite](#candidate-review-commits-and-independent-context) still requires an explicit operator request.
+For example, `cargo xtask cuda … --release` and `cargo build --release -p xtask` both need a recorded reason. The [release suite](#candidate-review-commits-and-independent-context) still requires an explicit operator request.
 
 ## Durable comments and documentation
 

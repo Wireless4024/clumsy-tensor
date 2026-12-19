@@ -70,7 +70,7 @@ not install a compiler, GPU SDK, model checkpoint or Python package.
 | Skill | What it helps with |
 | --- | --- |
 | [build-and-verify](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/build-and-verify/SKILL.md) | Toolchain prerequisites, focused tests, feature selection and matching device images. |
-| [release-procedure](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/release-procedure/SKILL.md) | Pre-release checks, focused failure retests and the verified commit to tag manually. |
+| [release-procedure](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/release-procedure/SKILL.md) | Pre-release checks, focused failure retests, the verified commit to tag manually and where release assets come from. |
 | [bump-dependencies](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/bump-dependencies/SKILL.md) | Workspace release versions, targeted dependency and lockfile updates, local patches and publication boundaries. |
 | [add-gpu-intrinsic-lowering](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/add-gpu-intrinsic-lowering/SKILL.md) | Raw intrinsic generation, compute adapters and AMD LLVM passes. |
 | [add-new-op](https://github.com/Wireless4024/clumsy-tensor/blob/main/.agents/skills/add-new-op/SKILL.md) | Scalar math, typed Tensor operations, native exports and capture identities. |

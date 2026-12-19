@@ -28,10 +28,20 @@ mod cuda {
     }
     mod signatures {
         use super::header::*;
-        // Compile each selected prototype against the header-generated function field.
+        // Compile each selected prototype against the header-generated function field. The
+        // header declares the `or_older` and `optional` entries under their listed names,
+        // and its table requires them.
         macro_rules! native_api {
-            ($($(#[$meta:meta])* fn $name:ident($($arg:ident:$ty:ty),*)->$result:ty;)+) => {
-                const _:fn(&Api)=|api| {$($(#[$meta])* let _:unsafe extern "C" fn($($ty),*)->$result=api.$name;)+};
+            (
+                $($(#[$meta:meta])* fn $name:ident($($arg:ident:$ty:ty),*)->$result:ty;)+
+                $(or_older: $(fn $new:ident($($new_arg:ident:$new_ty:ty),*)->$new_result:ty=$old:ident;)+)?
+                $(optional: $(fn $maybe:ident($($maybe_arg:ident:$maybe_ty:ty),*)->$maybe_result:ty;)+)?
+            ) => {
+                const _:fn(&Api)=|api| {
+                    $($(#[$meta])* let _:unsafe extern "C" fn($($ty),*)->$result=api.$name;)+
+                    $($(let _:unsafe extern "C" fn($($new_ty),*)->$new_result=api.$new;)+)?
+                    $($(let _:unsafe extern "C" fn($($maybe_ty),*)->$maybe_result=api.$maybe;)+)?
+                };
             };
         }
         include!("../src/sys/abi/cuda_functions.rs");

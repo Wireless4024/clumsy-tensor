@@ -2,21 +2,36 @@
 
 import filecmp
 import hashlib
+import io
 import json
 import mmap
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = "clumsy-inference"
 
 
+def revision():
+    """Name the checkout for the executable: the build context carries no Git directory."""
+    def git(*arguments):
+        return subprocess.check_output(["git", *arguments], cwd=ROOT, text=True).strip()
+    # Untracked files are not part of a commit and do not make the tree differ from it.
+    dirty = "-dirty" if git("--no-optional-locks", "status", "--porcelain", "--untracked-files=no") else ""
+    return {
+        "CLUMSY_BUILD_REVISION": git("rev-parse", "--short=12", "HEAD") + dirty,
+        "CLUMSY_BUILD_DATE": git("show", "-s", "--format=%cs", "HEAD"),
+    }
+
+
 def build(work):
     # One Bake graph shares the installed binary, not just a source revision.
-    common = {"context": ".", "dockerfile": "clumsy-inference/Dockerfile"}
+    common = {"context": ".", "dockerfile": "clumsy-inference/Dockerfile", "args": revision()}
     targets = {
         "image": {**common, "target": "server", "output": ["type=docker"]},
         "files": {**common, "target": "release-files", "output": [f"type=local,dest={work / 'files'}"]},
@@ -41,6 +56,28 @@ def check_image(image, work):
         subprocess.run(["docker", "rm", "-v", container], check=True, stdout=subprocess.DEVNULL)
 
 
+def store_tar(path, members):
+    """Write `(name, bytes)` members as a plain tar, so equal inputs give equal bytes."""
+    with tarfile.open(path, "w", format=tarfile.USTAR_FORMAT) as archive:
+        for name, data in sorted(members):
+            # A new entry has no owner and a zero timestamp; only the mode is set.
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            entry.mode = 0o644
+            archive.addfile(entry, io.BytesIO(data))
+
+
+def store_zip(path, members):
+    """Write `(name, bytes)` members uncompressed, so equal inputs give equal bytes."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED) as archive:
+        for name, data in sorted(members):
+            # The earliest ZIP timestamp and one mode stand in for the build's own.
+            entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            entry.create_system = 3
+            entry.external_attr = 0o644 << 16
+            archive.writestr(entry, data)
+
+
 def pack(files, output):
     binary = files / BINARY
     kernels = files / "kernels"
@@ -59,16 +96,19 @@ def pack(files, output):
                 name = f"{family}.{backend}"
                 archive, receipt = name + ".tar.zst", name + ".receipt.json"
                 data = (kernels / archive).read_bytes()
-                record = json.loads((kernels / receipt).read_bytes())
+                text = (kernels / receipt).read_bytes()
+                record = json.loads(text)
                 manifest = record["manifest"]
                 if (manifest["backend"] != backend or manifest["module"] != family
                         or hashlib.sha256(data).hexdigest() != record["archive_sha256"]
                         or not data or executable.find(data) < 0):
                     raise ValueError(f"{archive} does not match its receipt and executable")
-                members.extend((archive, receipt))
-            subprocess.run(["cmake", "-E", "tar", "cf", output / f"{backend}.tar.zst", "--zstd", "--", *members],
-                           cwd=kernels, check=True)
-    shutil.make_archive(str(output / "notice"), "zip", notices)
+                members.extend(((archive, data), (receipt, text)))
+            # The archives are already compressed, so the collection adds no second layer.
+            store_tar(output / f"{backend}.tar", members)
+    store_zip(output / "notice.zip",
+              [(path.relative_to(notices).as_posix(), path.read_bytes())
+               for path in notices.rglob("*") if path.is_file()])
     shutil.copy2(binary, output / BINARY)
 
 

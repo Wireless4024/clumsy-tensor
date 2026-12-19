@@ -581,7 +581,15 @@ async fn attention(
         kernel::entry(dim, shared_limit).context("unsupported FP8 attention tile or insufficient shared memory")?;
     #[cfg(feature = "cuda")]
     if let Device::Cuda(device) = &device {
-        device.set_max_dynamic_shared_bytes(&MODULE, entry, _shared)?;
+        device
+            .set_max_dynamic_shared_bytes(&MODULE, entry, _shared)
+            .map_err(|error| match error.downcast_ref::<clumsy_kernels::SymbolError>() {
+                // An image for a processor without FP8 matrix instructions exports no FP8 attention.
+                Some(clumsy_kernels::SymbolError::Missing { .. }) => error.context(
+                    "the loaded CUDA image has no FP8 attention: it needs a processor with FP8 matrix instructions, sm_89 or later",
+                ),
+                _ => error,
+            })?;
     }
     let rows = flash::tile_rows(dim);
     let tile_count = metadata.tiles.layout().dim(0);

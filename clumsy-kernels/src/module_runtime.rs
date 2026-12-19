@@ -82,9 +82,8 @@ impl Ineligibility {
 }
 
 impl<T> Probe<T> {
-    // Only a validated loader absence marker or a device/function geometry
-    // failure rejects the candidate. A driver's raw NotFound is fatal when
-    // the selected image contradicts its own entry table.
+    // Only a loader's absence marker or a device/function geometry failure
+    // rejects the candidate. Any other failure is fatal.
     pub(crate) fn from_result(result: Result<T>) -> Result<Self> {
         match result {
             Ok(value) => Ok(Self::Eligible(value)),

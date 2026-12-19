@@ -110,6 +110,12 @@ impl<T: Copy, Op: BinaryKernel<T, Output = T>> Exported<T> for Op {}
 fn check(code: sys::CUresult) -> Result<()> {
     clumsy_kernels::cuda::check(code).map_err(Into::into)
 }
+// The parameter ABI checks need the driver's parameter query, which older drivers lack.
+fn param_info() -> Result<sys::ParamInfo> {
+    sys::api()?
+        .param_info()
+        .ok_or_else(|| anyhow::anyhow!("this CUDA driver does not export cuFuncGetParamInfo"))
+}
 struct Buffer {
     address: sys::CUdeviceptr,
 }
@@ -184,7 +190,7 @@ impl Module {
         let (mut offset, mut size) = (0, 0);
         // SAFETY: `function` was just returned for this live module; both out-pointers are valid locals.
         unsafe {
-            check(sys::api()?.cuFuncGetParamInfo(function, 0, &mut offset, &mut size))?;
+            check(param_info()?(function, 0, &mut offset, &mut size))?;
         }
         assert_eq!((offset, size), (0, bytes), "compiled aggregate parameter ABI differs");
         Ok(function)
@@ -550,7 +556,7 @@ fn signature<T: TestFloat, Op: Exported<T>>(
             let (mut offset, mut size) = (0, 0);
             // SAFETY: `function` is a live export of `module` and both out-pointers are valid locals; the
             // out-of-range parameter index only makes the driver return CUDA_ERROR_INVALID_VALUE.
-            let status = unsafe { sys::api()?.cuFuncGetParamInfo(function, 1, &mut offset, &mut size) };
+            let status = unsafe { param_info()?(function, 1, &mut offset, &mut size) };
             assert_eq!(status, sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE);
         }
         return Ok(());

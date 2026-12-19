@@ -46,7 +46,11 @@ mod synthesize;
 mod transcribe;
 
 #[derive(Parser)]
-#[command(version, about = "Clumsy transformer inference and device/weight diagnostics")]
+// The build script appends the source revision to the package version.
+#[command(
+    version = env!("CLUMSY_INFERENCE_VERSION"),
+    about = "Clumsy transformer inference and device/weight diagnostics"
+)]
 struct Cli {
     #[command(flatten)]
     observability: observability::Options,
@@ -145,7 +149,11 @@ async fn async_main(command: Command, matches: clap::ArgMatches) -> Result<()> {
         Command::Transcribe(_) => "transcribe",
         Command::Synthesize(_) => "synthesize",
     };
-    log::info!("command_started command={name}");
+    log::info!(
+        "command_started command={name} version={} revision={}",
+        env!("CARGO_PKG_VERSION"),
+        env!("CLUMSY_INFERENCE_REVISION")
+    );
     if let Command::Serve(options) = command {
         return server::run(options, matches.subcommand_matches("serve").expect("serve arguments")).await;
     }

@@ -184,62 +184,71 @@ fn query_tiles_sum_shared_pages_and_preserve_padded_channels() {
             }
         }
         for entry in [clumsy_paged_backward_bf16::TYPED, clumsy_masked_backward_bf16::TYPED] {
-            let mut dq = vec![123f32; rows * dim + 8].into_boxed_slice();
-            if matches!(NumericalPolicy::default(), NumericalPolicy::Fast) {
-                dq[4..4 + rows * dim].fill(0.0);
-            }
-            let mut dk = vec![0f32; 9 * HEADS * dim + 8].into_boxed_slice();
-            let mut dv = vec![0f32; 9 * HEADS * dim + 8].into_boxed_slice();
-            dk[..4].fill(123.0);
-            dk[4 + 9 * HEADS * dim..].fill(123.0);
-            dv[..4].fill(123.0);
-            dv[4 + 9 * HEADS * dim..].fill(123.0);
-            let args = BackwardArgs {
-                query: Global::new(query.as_ptr()),
-                cache: Global::new(cache.as_ptr()),
-                output: Global::new(output.as_ptr()),
-                grad: Global::new(grad.as_ptr()),
-                lse: Global::new(lse.as_ptr()),
-                tables: Global::new(pages.as_ptr()),
-                queries: Global::new(queries.as_ptr()),
-                dq: Global::new_mut(dq.as_mut_ptr().wrapping_add(4)),
-                dk: Global::new_mut(dk.as_mut_ptr().wrapping_add(4)),
-                dv: Global::new_mut(dv.as_mut_ptr().wrapping_add(4)),
-                query_strides: [(HEADS * dim * 2) as u64, (dim * 2) as u64, 2],
-                value_offset: (9 * dim) as u64,
-                tokens: TOKENS as u32,
-                heads: HEADS as u32,
-                kv_heads: 1,
-                dim: dim as u32,
-                block_size: 3,
-                scale: 0.5,
-                window: 0,
-                causal: 0,
-                key_length: 8,
-                tiles: Global::new(tiles.as_ptr()),
-                tile_count: 2,
-                group_count: 1,
-                groups: Global::new(groups.as_ptr()),
-                delta: Global::new(std::ptr::null()),
-                dq_accum: Global::new_mut(std::ptr::null_mut()),
-                tile_rows: 64,
-                requested: 7,
-                schedule: 0,
-            };
-            unsafe { prepared_dispatch(entry, args) };
-            for buffer in [&dq, &dk, &dv] {
-                assert_eq!(&buffer[..4], &[123.0; 4]);
-                assert_eq!(&buffer[buffer.len() - 4..], &[123.0; 4]);
-            }
-            for (index, actual) in dq[4..4 + rows * dim].iter().enumerate() {
-                let expected = dim as f32 / 16.0 * if index % dim % 2 == 0 { 1.0 } else { -1.0 };
-                assert_eq!(*actual, expected, "dim={dim}, element={index}");
-            }
-            assert!(dk[4..4 + 9 * HEADS * dim].iter().all(|value| *value == 0.0));
-            for slot in 0..9 {
-                let expected = if slot == 5 { 0.0 } else { TOKENS as f32 / 8.0 };
-                for value in &dv[4 + slot * HEADS * dim..4 + (slot + 1) * HEADS * dim] {
-                    assert_eq!(*value, expected, "dim={dim}, slot={slot}");
+            for prepare in [true, false] {
+                let mut dq = vec![123f32; rows * dim + 8].into_boxed_slice();
+                if matches!(NumericalPolicy::default(), NumericalPolicy::Fast) {
+                    dq[4..4 + rows * dim].fill(0.0);
+                }
+                let mut dk = vec![0f32; 9 * HEADS * dim + 8].into_boxed_slice();
+                let mut dv = vec![0f32; 9 * HEADS * dim + 8].into_boxed_slice();
+                dk[..4].fill(123.0);
+                dk[4 + 9 * HEADS * dim..].fill(123.0);
+                dv[..4].fill(123.0);
+                dv[4 + 9 * HEADS * dim..].fill(123.0);
+                let args = BackwardArgs {
+                    query: Global::new(query.as_ptr()),
+                    cache: Global::new(cache.as_ptr()),
+                    output: Global::new(output.as_ptr()),
+                    grad: Global::new(grad.as_ptr()),
+                    lse: Global::new(lse.as_ptr()),
+                    tables: Global::new(pages.as_ptr()),
+                    queries: Global::new(queries.as_ptr()),
+                    dq: Global::new_mut(dq.as_mut_ptr().wrapping_add(4)),
+                    dk: Global::new_mut(dk.as_mut_ptr().wrapping_add(4)),
+                    dv: Global::new_mut(dv.as_mut_ptr().wrapping_add(4)),
+                    query_strides: [(HEADS * dim * 2) as u64, (dim * 2) as u64, 2],
+                    value_offset: (9 * dim) as u64,
+                    tokens: TOKENS as u32,
+                    heads: HEADS as u32,
+                    kv_heads: 1,
+                    dim: dim as u32,
+                    block_size: 3,
+                    scale: 0.5,
+                    window: 0,
+                    causal: 0,
+                    key_length: 8,
+                    tiles: Global::new(tiles.as_ptr()),
+                    tile_count: 2,
+                    group_count: 1,
+                    groups: Global::new(groups.as_ptr()),
+                    delta: Global::new(std::ptr::null()),
+                    dq_accum: Global::new_mut(std::ptr::null_mut()),
+                    tile_rows: 64,
+                    requested: 7,
+                    schedule: 0,
+                };
+                // A caller that prepared nothing still passes its saved tiles, as a host
+                // built with another numerical policy does. The entry then takes the
+                // scalar path whichever policy built it.
+                if prepare {
+                    unsafe { prepared_dispatch(entry, args) };
+                } else {
+                    unsafe { entry.dispatch(args) };
+                }
+                for buffer in [&dq, &dk, &dv] {
+                    assert_eq!(&buffer[..4], &[123.0; 4]);
+                    assert_eq!(&buffer[buffer.len() - 4..], &[123.0; 4]);
+                }
+                for (index, actual) in dq[4..4 + rows * dim].iter().enumerate() {
+                    let expected = dim as f32 / 16.0 * if index % dim % 2 == 0 { 1.0 } else { -1.0 };
+                    assert_eq!(*actual, expected, "dim={dim}, element={index}");
+                }
+                assert!(dk[4..4 + 9 * HEADS * dim].iter().all(|value| *value == 0.0));
+                for slot in 0..9 {
+                    let expected = if slot == 5 { 0.0 } else { TOKENS as f32 / 8.0 };
+                    for value in &dv[4 + slot * HEADS * dim..4 + (slot + 1) * HEADS * dim] {
+                        assert_eq!(*value, expected, "dim={dim}, slot={slot}");
+                    }
                 }
             }
         }
@@ -516,6 +525,12 @@ fn check_key_group_launches(args: &BackwardArgs) {
         LaunchContext,
         LaunchDecision,
         LaunchError,
+    };
+    // The host plans from prepared arguments. Planning reads neither buffer.
+    let args = &BackwardArgs {
+        delta: Global::new(core::ptr::NonNull::dangling().as_ptr()),
+        dq_accum: Global::new_mut(core::ptr::NonNull::dangling().as_ptr()),
+        ..*args
     };
     for (backend, subgroup_size) in [(Backend::Cuda, 32), (Backend::Hip, 32), (Backend::Hip, 64)] {
         let mut gpu = Gpu {

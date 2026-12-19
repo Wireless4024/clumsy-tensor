@@ -96,6 +96,77 @@ Start with [CUDA kernel optimization](../development/cuda-optimization.md) for
 source/counter diagnosis and lessons from native comparisons.
 For custom entry declarations see [launch policies](../kernels/launch.md).
 
+## First load of a PTX image
+
+A CUDA image is either a cubin, which is machine code for one SM, or PTX, which
+is text the NVIDIA driver compiles for the installed card when a module first
+loads. The driver compiles the whole module, not only the entries a model
+calls, and keeps the result in its
+[compute cache](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-cache-path),
+`~/.nv/ComputeCache` on Linux. A later start on the same machine reads the
+cache instead of compiling.
+
+The [released executable and kernel archives](../development/distribution.md#release-assets-come-from-the-dockerfile)
+hold PTX only, because their builder has no NVIDIA SDK and so no assembler for
+cubins. The first request on a card therefore waits for the driver, and the
+server prints nothing while it does: it has not hung. The wait grows with the
+amount of PTX for the card's target, which is 256 MB across the families for
+`sm_75`, 204 MB for `sm_80` to `sm_88` and 122 MB from `sm_89`, and with a
+slower host CPU. Measured with a 9B model, as the time the first request spent
+in the driver:
+
+| Target | Measured on | Driver compilation on the first request |
+| --- | --- | ---: |
+| `sm_75` | RTX 2080 Ti | about 20 minutes |
+| `sm_86` | RTX 3090 | about 10 minutes |
+| `sm_89` and later | RTX 4070, RTX 4080, RTX 5060 Ti | 2 to 5.5 minutes |
+
+The model download and load come on top of that. The last row spans a 2016
+Xeon at the slow end and a current desktop CPU at the fast end. Later starts
+on those machines reached the first token in 10 to 22 seconds, model load
+included, and the cache held 65 to 356 MB, inside the driver's default limit
+of 1 GiB (`CUDA_CACHE_MAXSIZE`). Keep the cache directory, or name another with
+`CUDA_CACHE_PATH`, and the wait is paid once per card and driver.
+
+### Build cubins for your card
+
+A build from source on a machine with the CUDA toolkit assembles cubins at
+build time, and a start with a matching cubin compiles nothing. Complete the
+[native build prerequisites](../getting-started/scientific-examples.md#native-build-prerequisites),
+then select the card and name its SM for the bundle:
+
+```sh
+source tools/cuda-env.sh --gpu 0
+export CLUMSY_BUNDLE_SMS=$(nvidia-smi --id=0 --query-gpu=compute_cap --format=csv,noheader | tr -d .)
+cargo build --locked --release -p clumsy-inference --features cuda,bundle
+```
+
+`cuda-env.sh` points the kernel build at the card's SM. The `bundle` feature
+runs `ptxas` over that PTX for each SM in
+[`CLUMSY_BUNDLE_SMS`](../getting-started/environment.md#device-bitcode-and-embedded-images)
+and embeds the cubins beside it. The work the driver would have done on the
+first request happens once, in the build.
+
+Two more features use the SDK, which is why the release has neither:
+
+- [`vendor-math`](vendor-math.md) routes the listed device math functions to
+  CUDA libdevice.
+- [`cublaslt`](#optional-cublaslt-gemm) prefers cuBLASLt for the dense GEMMs it
+  supports. The build needs `cublasLt.h` and libclang, and the library is
+  loaded at run time.
+
+```sh
+cargo build --locked --release -p clumsy-inference \
+  --features cuda,bundle,vendor-math,clumsy-transformer/cublaslt
+```
+
+A build from source keeps the default
+[numerical policy](../kernels/build-configuration.md#numerical-algorithm-policy);
+add `CLUMSY_CONFIG_SET=clumsy.numerical.policy=Fast` to match the release. An
+executable built this way contains output of the NVIDIA SDK: read
+[distributing one binary for NVIDIA and AMD](../development/distribution.md#distributing-one-binary-for-nvidia-and-amd)
+before passing it on.
+
 ## Rust allocation inside kernels
 
 A kernel crate that needs allocation enables `alloc` on its own

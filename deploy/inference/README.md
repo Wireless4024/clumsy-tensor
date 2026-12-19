@@ -134,8 +134,8 @@ startup command, retain its model arguments **and** use the loopback listener.
 
 ## Local release dry run
 
-From the repository root on Linux x86-64, use Docker with Buildx Bake, Python
-3.11+ and CMake with Zstandard archive support:
+From the repository root on Linux x86-64, use Docker with Buildx Bake and Python
+3.11+:
 
 ```sh
 python3 deploy/inference/release.py
@@ -144,14 +144,21 @@ python3 deploy/inference/release.py
 This builds an untagged local image and exports the files from the same Docker
 build. It prints the image ID, a new directory under `target/dist/` and SHA-256
 checksums. It does not push an image, tag a commit or create a GitHub release.
+It passes the checkout's commit and commit date to the build, so
+`clumsy-inference --version` names them, with `-dirty` when tracked files differ
+from that commit.
 
 | File | Contents |
 | --- | --- |
 | `clumsy-inference` | The optimized Linux executable with function names but no debug sections, compared byte for byte with the one in the image |
-| `cuda.tar.zst`, `hip.tar.zst` | Optional collections of the original per-family kernel archives and receipts, checked against the embedded bytes and receipt hashes |
+| `cuda.tar`, `hip.tar` | Optional collections of the original per-family kernel archives and receipts, checked against the embedded bytes and receipt hashes |
 | `notice.zip` | The image's Clumsy and ROCm notice directories plus `Cargo.lock` |
 
-The executable already contains the kernels. The two collections are for
+The three collections store their members uncompressed, in name order and with a
+fixed timestamp, so the same export always packs to the same bytes. The kernel
+archives inside the two tar files are already compressed.
+
+The executable already contains the kernels. The two tar files are for
 people reusing those kernels, not extra installation steps. The standalone
 executable needs compatible host drivers and libraries; it does not include
 the container's ROCm runtime. Only the image sets `RUST_BACKTRACE=1` by

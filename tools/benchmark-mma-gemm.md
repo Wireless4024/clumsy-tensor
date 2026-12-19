@@ -78,8 +78,9 @@ exports or prepacking passes select a reference rounding schedule.
 - `clumsy-tensor/src/nn/dense.rs`: forward binding, guarded native enqueue and ALU fallback.
 
 Native NVIDIA atoms require SM80 for TF32/FP16/BF16 and SM89 for FP8.
-Portable software atoms and explicit low-level exports exist for other targets,
-but their availability does not enable automatic native-MMA selection.
+Portable software atoms exist for other targets, where a CUDA image exports only
+the Compact tile of the explicit low-level entries. Their availability does not
+enable automatic native-MMA selection.
 Host selection checks device eligibility and otherwise uses ALU.
 
 This gives the shared policy/argument/selection surface without freezing a

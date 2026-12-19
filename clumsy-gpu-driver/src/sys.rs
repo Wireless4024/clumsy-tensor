@@ -1,7 +1,8 @@
 //! Selected ABI subsets, or installed SDK bindings with `vendor-header`.
 //! cuBLASLt is the exception: its bindings always come from the installed SDK header.
 //! Core HIP loads libamdhip64; optional math libraries load lazily. No compiler library is required.
-//! Both symbol-table implementations resolve every selected function before use.
+//! Both symbol-table implementations resolve every selected function before use. The
+//! selected CUDA table marks the two an older driver may lack; `sys/abi.rs` gives the rules.
 
 #[cfg(all(any(feature = "cuda", feature = "hip"), not(feature = "vendor-header")))]
 #[macro_use]
@@ -313,6 +314,19 @@ pub mod cuda {
         include!("sys/abi/cuda.rs");
     }
     pub use bindings::*;
+    /// The prototype of `cuFuncGetParamInfo`.
+    pub type ParamInfo = unsafe extern "C" fn(CUfunction, usize, *mut usize, *mut usize) -> CUresult;
+    impl Api {
+        /// The driver's query for the offset and size of one kernel parameter, or `None`
+        /// on a driver that does not export it. The selected table resolves it
+        /// optionally; a `vendor-header` table requires it like every generated symbol.
+        pub fn param_info(&self) -> Option<ParamInfo> {
+            #[cfg(feature = "vendor-header")]
+            return Some(self.cuFuncGetParamInfo);
+            #[cfg(not(feature = "vendor-header"))]
+            self.cuFuncGetParamInfo
+        }
+    }
     static API: super::OnceLock<Result<Api, super::LoadError>> = super::OnceLock::new();
     pub(super) fn cached_api() -> Option<&'static Api> {
         API.get()?.as_ref().ok()

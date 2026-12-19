@@ -168,8 +168,10 @@ uses a tiled matrix algorithm under `Fast` for head dimensions up to 128 when
 saved query tiles and their group ranges are available. Its BF16 operand boundaries
 remain unchanged, but F32 reductions and scaled dQ partial accumulation can change
 rounding order. Other policies and unsupported dimensions
-retain the scalar algorithm. Build the host and kernel images with the same
-configuration: this choice changes the backward launch plan and shared storage.
+retain the scalar algorithm, and so does a kernel whose host did not prepare the
+tiled launch. Kernel images built with `Fast` therefore run under a host built
+with any policy. A host built with `Fast` needs `Fast` kernel images, because it
+prepares that launch plan and shared storage.
 [LayerNorm statistics][rows] always use the
 shared one-pass Welford algorithm, independently of this setting. Use independent
 accuracy checks as well as any operation-specific reference comparisons.

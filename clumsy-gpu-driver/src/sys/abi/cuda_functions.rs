@@ -46,11 +46,8 @@ native_api! {
     fn cuEventQuery(hEvent:CUevent)->CUresult;
     fn cuEventSynchronize(hEvent:CUevent)->CUresult;
     fn cuEventDestroy_v2(hEvent:CUevent)->CUresult;
-    fn cuEventElapsedTime_v2(pMilliseconds:*mut f32,hStart:CUevent,hEnd:CUevent)->CUresult;
     fn cuFuncGetAttribute(pi:*mut core::ffi::c_int,attrib:CUfunction_attribute,hfunc:CUfunction)->CUresult;
     fn cuFuncSetAttribute(hfunc:CUfunction,attrib:CUfunction_attribute,value:core::ffi::c_int)->CUresult;
-    fn cuFuncGetParamCount(func:CUfunction,paramCount:*mut usize)->CUresult;
-    fn cuFuncGetParamInfo(func:CUfunction,paramIndex:usize,paramOffset:*mut usize,paramSize:*mut usize)->CUresult;
     fn cuLaunchKernel(f:CUfunction,gridDimX:core::ffi::c_uint,gridDimY:core::ffi::c_uint,gridDimZ:core::ffi::c_uint,blockDimX:core::ffi::c_uint,blockDimY:core::ffi::c_uint,blockDimZ:core::ffi::c_uint,sharedMemBytes:core::ffi::c_uint,hStream:CUstream,kernelParams:*mut *mut core::ffi::c_void,extra:*mut *mut core::ffi::c_void)->CUresult;
     fn cuLaunchCooperativeKernel(f:CUfunction,gridDimX:core::ffi::c_uint,gridDimY:core::ffi::c_uint,gridDimZ:core::ffi::c_uint,blockDimX:core::ffi::c_uint,blockDimY:core::ffi::c_uint,blockDimZ:core::ffi::c_uint,sharedMemBytes:core::ffi::c_uint,hStream:CUstream,kernelParams:*mut *mut core::ffi::c_void)->CUresult;
     fn cuGraphInstantiateWithFlags(phGraphExec:*mut CUgraphExec,hGraph:CUgraph,flags:core::ffi::c_ulonglong)->CUresult;
@@ -59,4 +56,10 @@ native_api! {
     fn cuGraphExecDestroy(hGraphExec:CUgraphExec)->CUresult;
     fn cuGraphDestroy(hGraph:CUgraph)->CUresult;
     fn cuOccupancyMaxActiveBlocksPerMultiprocessor(numBlocks:*mut core::ffi::c_int,func:CUfunction,blockSize:core::ffi::c_int,dynamicSMemSize:usize)->CUresult;
+    // Drivers older than the one that introduced the `_v2` name export only the original.
+    or_older:
+    fn cuEventElapsedTime_v2(pMilliseconds:*mut f32,hStart:CUevent,hEnd:CUevent)->CUresult=cuEventElapsedTime;
+    // Older drivers cannot report a kernel's parameter list.
+    optional:
+    fn cuFuncGetParamInfo(func:CUfunction,paramIndex:usize,paramOffset:*mut usize,paramSize:*mut usize)->CUresult;
 }

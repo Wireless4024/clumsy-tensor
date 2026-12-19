@@ -62,6 +62,15 @@ fallback, software for the FP8 paths, for everything else: every level then has
 the same operations and entries, and the level decides only how one is carried
 out. The processor sets the lowest level that compiles, 7.8 for `sm_89`.
 
+A processor without the instruction is the one exception to equal entries. A
+software matrix atom is many times the code of the instruction, at every site
+that would use it, and the driver compiles a whole module on its
+[first load](../backends/cuda.md#first-load-of-a-ptx-image). An image for such a
+processor therefore exports
+[only the smallest dense matrix tile and no FP8 attention](alu-gemm.md#native-mma-policy-and-launch-tuning).
+The host never selects a software matrix entry automatically, so the operations
+it serves are unchanged.
+
 Report compilation, native correctness, and measured performance separately.
 For example, a compatible target whose image builds but has not run on hardware
 is **compiled; runtime untested**. Missing hardware is not evidence of failure

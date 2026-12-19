@@ -10,7 +10,7 @@ description: >-
 # Build and verify a Clumsy change
 
 Use the selected checkout's [focused verification rules](../../../AGENTS.md#focused-verification).
-The [review requirement for explicit release commands](../../../AGENTS.md#explicit-release-commands)
+The [reason required for explicit release commands](../../../AGENTS.md#explicit-release-commands)
 also applies to recipes in linked guides. Use the
 [installation guide](../../../docs/src/getting-started/installation.md) for setup
 or missing prerequisites, the [testing guide](../../../docs/src/development/testing.md)
@@ -29,8 +29,9 @@ for image or feature selection. Run only the checks relevant to the task.
    Report missing tools directly. Do not silently change compiler versions,
    dependency versions or numerical tolerances to obtain a pass.
    For a diagnostic script that uses `tools/device_rustflags.py`, reuse a matching
-   prebuilt xtask (`CLUMSY_XTASK` may name it). If missing, get the required review
-   before `cargo build --release --locked -p xtask --target-dir target`.
+   prebuilt xtask (`CLUMSY_XTASK` may name it). If missing, record the
+   [reason](../../../AGENTS.md#explicit-release-commands) before
+   `cargo build --release --locked -p xtask --target-dir target`.
    See the [flag query contract](../../../docs/src/kernels/build-configuration.md#device-compiler-flags).
 4. Keep generated outputs in the selected checkout and respect its storage
    policy. Follow the [CPU budget and family batching rule](../../../AGENTS.md#working-rules):
@@ -61,8 +62,8 @@ Use `--locked`; add `--offline` only when dependencies are already cached.
 Do not enumerate feature combinations, wrap Cargo or schedule rustc.
 
 Use `cargo xtask <command>` for its built-in tasks. Its automatic release
-selection needs no reason file. Direct Cargo checks of `-p xtask` require
-release and therefore [prior review](../../../AGENTS.md#explicit-release-commands).
+selection needs no recorded reason. Direct Cargo checks of `-p xtask` require
+release and therefore a [recorded reason](../../../AGENTS.md#explicit-release-commands).
 Use [release-procedure](../release-procedure/SKILL.md) only for requested
 pre-release qualification or manual tag handoff.
 

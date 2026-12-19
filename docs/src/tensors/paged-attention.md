@@ -105,6 +105,8 @@ unrelated pages do not share a scale. It accepts head dimensions 1–512 and loc
 logical BF16/F32 inputs. Queries and K/V append independently accept dense values
 or tensor-scaled E4M3FN/E5M2 storage, including mixtures of those representations.
 See [scaled tensor storage](scaled-fp8.md) for the header and decode convention.
+On CUDA, FP8 attention needs an image built for SM89 or later. An image for an
+older processor does not export it, and the first attention reports that.
 
 `paged::sdpa_fp8(query, key, value, position, scale, window)` explicitly selects
 E4M3FN matrix arithmetic for direct causal attention. Each operand may be dense

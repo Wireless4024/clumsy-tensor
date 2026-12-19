@@ -212,20 +212,20 @@ This is a weight-loading limitation, not an FP8 KV failure.
 
 ## Reproduce with `auto_bench`
 
-Use `cuda.tar.zst` and `hip.tar.zst` from the **same inference build**. These
+Use `cuda.tar` and `hip.tar` from the **same inference build**. These
 collections contain the [distribution archives](../kernels/build-configuration.md#distribution-archives)
 and their receipts. Unpack the outer collections only: the benchmark embeds the
 compressed per-family archives, not a directory of loose kernels.
 
 From the repository root, set `dist` to the directory containing both downloads.
-Use a clean shell without per-family HIP overrides and CMake with Zstandard support.
+Use a clean shell without per-family HIP overrides.
 
 ```sh
 dist=/absolute/path/to/downloads
 mkdir -p target
 export CLUMSY_KERNEL_BUNDLE="$(mktemp -d "$PWD/target/bench-kernels.XXXXXX")"
 for backend in cuda hip; do
-  cmake -E chdir "$CLUMSY_KERNEL_BUNDLE" cmake -E tar xf "$dist/$backend.tar.zst"
+  tar -xf "$dist/$backend.tar" -C "$CLUMSY_KERNEL_BUNDLE"
 done
 
 unset CLUMSY_KERNEL_IMAGES CLUMSY_GRAPH_CAPTURE

@@ -256,6 +256,11 @@ checkpoint checks do not require compiled kernel images.
 For the existing Linux archive-building workflow, CPU requirements and included
 notices, see [Building inference archives](../development/distribution.md).
 
+On an NVIDIA card the released executable compiles its kernels the first time
+they load, which takes from a couple of minutes to about twenty depending on
+the card. [First load of a PTX image](../backends/cuda.md#first-load-of-a-ptx-image)
+has the measured times and the build from source that avoids the wait.
+
 ## GPU
 
 Install the SDK for your selected backend using NVIDIA's
@@ -306,6 +311,19 @@ target that have no image. Supply the images in one of two ways:
   `hip_with_images` counterpart, as
   [distribution archives](../kernels/build-configuration.md#distribution-archives)
   describes.
+
+The published archives come from the
+[release export of the inference Dockerfile](../development/distribution.md#release-assets-come-from-the-dockerfile)
+as two downloads, `cuda.tar` and `hip.tar`. Unpack the ones you need into one
+directory with `tar -xf`; the files inside stay compressed.
+Their CUDA archives hold PTX, which the NVIDIA driver compiles when a module
+first loads; [that first load takes minutes](../backends/cuda.md#first-load-of-a-ptx-image).
+They are built with the Fast
+[numerical policy](../kernels/build-configuration.md#numerical-algorithm-policy)
+and run under a host built with the default one. Build the host with
+`CLUMSY_CONFIG_SET=clumsy.numerical.policy=Fast` to take the fast paths
+throughout, or build the kernels from source for the default PyTorch operation
+order.
 
 ## LLVM 23 build host
 

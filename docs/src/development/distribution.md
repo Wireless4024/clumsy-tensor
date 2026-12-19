@@ -4,6 +4,68 @@ This is the maintainer workflow for creating a Linux inference archive.
 For a first build from source, start with [installation](../getting-started/installation.md)
 and [serving a model](../inference/serving.md).
 
+## Release assets come from the Dockerfile
+
+The files attached to a Clumsy release come from the `release-files` export of the
+[inference Dockerfile](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-inference/Dockerfile),
+built from the repository root at the released commit:
+
+```sh
+docker build -f clumsy-inference/Dockerfile --target release-files \
+  --build-arg CLUMSY_BUILD_REVISION="$(git rev-parse --short=12 HEAD)" \
+  --build-arg CLUMSY_BUILD_DATE="$(git show -s --format=%cs HEAD)" \
+  --output type=local,dest=release-files .
+```
+
+The export holds the `clumsy-inference` executable, `kernels/` with one
+`<family>.<backend>.tar.zst` archive and its receipt for every kernel family on
+CUDA and HIP, and `notices/`. The executable embeds the same archives, and so
+does the Docker image.
+
+The two build arguments [name the commit](../getting-started/environment.md#source-revision-of-the-inference-executable)
+in the executable, because the build context carries no Git directory. They
+are part of the executable's bytes: a build without them reports an unknown
+revision and hashes differently, while the kernel archives are the same either
+way. A released executable prints both values with `clumsy-inference --version`.
+
+The [release dry run](https://github.com/Wireless4024/clumsy-tensor/blob/main/deploy/inference/README.md#local-release-dry-run)
+runs that build and packs the export into the four downloads: the executable
+unchanged, `cuda.tar` and `hip.tar` holding each backend's archives and
+receipts, and `notice.zip`. The two tar files add no second compression. Unpack
+the ones you need into one directory and name that directory in
+`CLUMSY_KERNEL_BUNDLE` or `CLUMSY_KERNEL_IMAGES`.
+
+**The recipe is the provenance.** The builder is Ubuntu with the pinned Rust
+toolchain, LLVM 23 and the ROCm device libraries. It holds no NVIDIA SDK, so no
+step of it can assemble a cubin or link `libdevice`: CUDA kernels leave it as
+Rust/LLVM PTX, for the [reason given below](#distributing-one-binary-for-nvidia-and-amd).
+The driver compiles that PTX on a card's
+[first load](../backends/cuda.md#first-load-of-a-ptx-image), which takes minutes.
+Its build context excludes every `target/` directory, where image stores live,
+so nothing built elsewhere enters. A file is a release asset because this
+recipe built it, not because it was inspected for SDK material afterwards. An
+archive or executable built any other way is a test input and is never
+attached, whichever flags produced it. That includes one built in a development
+container that has the CUDA Toolkit installed.
+
+**A rebuild reproduces the release.** The same command at the released commit,
+with the same two build arguments,
+is meant to produce the same bytes, so an asset is checked by building it:
+compare `sha256sum` of each file with the downloaded one. Each receipt
+also records its archive's digest as `archive_sha256`. The commit pins the
+sources, every crate (`Cargo.lock`) and the compiler (`rust-toolchain.toml`),
+and neither the archive writer nor the packing step stores timestamps or owners. The base image and APT
+packages are resolved when the builder is created.
+
+**The distribution uses the Fast numerical policy.** The recipe sets
+`clumsy.numerical.policy=Fast` for the host and both kernel builds.
+[Fast](../kernels/build-configuration.md#numerical-algorithm-policy) selects a
+dedicated fast algorithm where one exists. That changes the order of
+operations, not the arithmetic: it is not an approximation. The distribution
+ships without vendor math libraries, and the fast variants offset that. These
+kernels also run under a host built with the default policy. A build from
+source keeps the default PyTorch operation order.
+
 ## Distributing one binary for NVIDIA and AMD
 
 If your fork ships one binary for NVIDIA GPUs **and for AMD-only systems**,

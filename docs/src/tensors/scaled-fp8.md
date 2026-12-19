@@ -348,9 +348,10 @@ See [graph ownership](../design/graphs.md).
 
 Paged FP8 attention and explicit FP8 matrix computation share the FP8 matrix
 adapter. It selects native instructions on CUDA SM89+ images whose PTX level
-has them and, for F32 accumulators, HIP gfx1200/gfx1201 wave32. Other CUDA
-images, other HIP configurations and CPU retain software execution of the same
-matrix interface.
+has them and, for F32 accumulators, HIP gfx1200/gfx1201 wave32. An SM89+ image
+at an older PTX level, other HIP configurations and CPU retain software
+execution of the same matrix interface. A CUDA image for a processor below SM89
+[exports neither paged FP8 attention nor the larger FP8 matrix tiles](../kernels/alu-gemm.md#native-mma-policy-and-launch-tuning).
 Scalar and 128x128 FP8 Linear weights automatically select the activation
 conversion boundary above. Imported 1x32 and other encoded Linear weights retain
 their weight-only consumers. Dense Linear

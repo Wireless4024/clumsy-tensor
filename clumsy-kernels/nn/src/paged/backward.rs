@@ -132,7 +132,7 @@ fn plan(args: &BackwardArgs, _: &(), context: &LaunchContext<'_>) -> PlanResult 
 /// Unscaled partials are atomically accumulated there; conversion follows main
 /// to publish logical scaled dQ. Preparation must run before every invocation.
 /// The scalar path ignores delta/dq_accum and overwrites logical dq.
-/// Missing tiles or groups select that scalar path, including under Fast.
+/// Missing tiles, groups, delta or dq_accum select that scalar path, including under Fast.
 /// Native Fast tile launches use exactly 256 work items in complete native subgroups along X and the
 /// dynamic shared extent returned by the launch plan; other axes have size one.
 pub unsafe fn clumsy_paged_backward_bf16(a: BackwardArgs) {

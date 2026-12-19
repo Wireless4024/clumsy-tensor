@@ -149,8 +149,19 @@ pub(crate) fn plan<T: ConvValue>(
         nn::quantized::matrix,
     };
     let matrix_schedule = context.gpu.subgroup_size == 32;
+    // A workgroup size of 128 identifies the shared matrix schedule to an image
+    // built with Fast, whichever policy built the host. Resource limits may
+    // shrink a direct launch to 128, so every direct launch reserves that size.
+    let direct = || {
+        let direct = LaunchPlan::elementwise(args.len(), context)?;
+        if matches!(&direct, LaunchDecision::Run(plan) if plan.config.workgroup_size[0] == MATRIX_WORKGROUP_SIZE) {
+            LaunchPlan::linear(args.len(), 64, 4, context)
+        } else {
+            Ok(direct)
+        }
+    };
     match implementation(args, matrix_schedule) {
-        Implementation::Scalar => LaunchPlan::elementwise(args.len(), context),
+        Implementation::Scalar => direct(),
         Implementation::Rows => clumsy_compute::row::plan(args.len(), context),
         Implementation::Matrix => {
             let size = args.output_size();
@@ -168,16 +179,7 @@ pub(crate) fn plan<T: ConvValue>(
                 .min(u64::from(context.gpu.compute_unit_count) * 8)
                 .min(u64::from(context.gpu.max_grid(0, MATRIX_WORKGROUP_SIZE)));
             if workgroups * accumulator_subgroups < u64::from(context.gpu.compute_unit_count) * 2 {
-                let direct = LaunchPlan::elementwise(args.len(), context)?;
-                // For matrix-eligible shapes, a workgroup size of 128 identifies the
-                // shared schedule in the image. Resource limits may shrink a
-                // direct launch to 128, so reserve that size explicitly.
-                return if matches!(&direct, LaunchDecision::Run(plan) if plan.config.workgroup_size[0] == MATRIX_WORKGROUP_SIZE)
-                {
-                    LaunchPlan::linear(args.len(), 64, 4, context)
-                } else {
-                    Ok(direct)
-                };
+                return direct();
             }
             LaunchPlan::subgroups(
                 tiles,

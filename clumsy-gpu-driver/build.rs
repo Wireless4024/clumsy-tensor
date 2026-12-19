@@ -308,7 +308,6 @@ fn main() {
             "cuModuleLoadData",
             "cuModuleUnload",
             "cuModuleGetFunction",
-            "cuFuncGetParamCount",
             "cuFuncGetParamInfo",
             "cuFuncGetAttribute",
             "cuFuncSetAttribute",

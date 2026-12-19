@@ -52,6 +52,10 @@ docker run --rm --name clumsy-inference --gpus all \
   "$CLUMSY_INFERENCE_IMAGE"
 ```
 
+The first request on a card waits while the NVIDIA driver compiles the bundled
+PTX, [from a couple of minutes to about twenty](../backends/cuda.md#first-load-of-a-ptx-image).
+The driver's cache lives in the named volume, so later starts skip that wait.
+
 ### AMD
 
 Choose the render node for your AMD GPU; `renderD128` is an example, not an

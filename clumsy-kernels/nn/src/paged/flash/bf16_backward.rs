@@ -34,6 +34,10 @@ pub(crate) fn padded_dimension(dim: u32) -> Option<usize> {
         None
     }
 }
+/// The tiled path needs what only the host's preparation supplies: its launch
+/// shape and shared storage, the row delta and a cleared accumulator. A caller
+/// that prepared none of it leaves `delta` and `dq_accum` null, as a host built
+/// with another numerical policy does, and gets the scalar path.
 #[inline(always)]
 pub(crate) fn dimension(a: &BackwardArgs) -> Option<usize> {
     if a.tokens != 0
@@ -41,6 +45,8 @@ pub(crate) fn dimension(a: &BackwardArgs) -> Option<usize> {
         && !a.tiles.as_ptr().is_null()
         && a.group_count != 0
         && !a.groups.as_ptr().is_null()
+        && !a.delta.as_ptr().is_null()
+        && !a.dq_accum.as_ptr().is_null()
     {
         padded_dimension(a.dim)
     } else {

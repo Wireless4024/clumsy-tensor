@@ -226,7 +226,11 @@ FP16-accumulator atom from 8.7. Between the two, the FP16-accumulator atom runs
 the FP32 instruction and rounds to FP16 once per atom; below 8.4 both are the
 software atom. Every level exports the same entries. A software atom and an
 instruction may round a sum differently, so results are not bit-identical
-across levels. The low-level selector checks CUDA SM capability; the owning
+across levels. The processor does change the entries: an image for a processor
+without a storage type's instruction, below SM80 for TF32/FP16/BF16 and below
+SM89 for FP8, exports only that type's Compact tile and its `_m_tail` entry,
+and an image below SM89 exports no paged FP8 attention. Those are the entries
+where a software atom at every matrix site multiplies the code. The low-level selector checks CUDA SM capability; the owning
 `ModuleRuntime::dense_kernel` additionally checks the selected image's native
 matrix flags and loaded function before choosing a native entry.
 

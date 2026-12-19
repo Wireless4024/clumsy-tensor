@@ -410,6 +410,7 @@ struct KernelOptions {
     admit: Option<Path>,
     work: Option<Type>,
     selection: Option<syn::Ident>,
+    cuda_requires: Option<syn::Meta>,
     max_threads: Option<syn::Expr>,
     min_blocks: Option<syn::Expr>,
     shader_workgroup: Option<syn::Expr>,
@@ -454,6 +455,14 @@ impl Parse for KernelOptions {
                     return Err(syn::Error::new_spanned(key, "duplicate selection"));
                 }
                 result.selection = Some(input.parse()?);
+            } else if key == "cuda_requires" {
+                let predicate: syn::Meta = input.parse()?;
+                if !matches!(&predicate, syn::Meta::List(list) if list.path.is_ident("cfg")) {
+                    return Err(syn::Error::new_spanned(predicate, "cuda_requires takes cfg(predicate)"));
+                }
+                if result.cuda_requires.replace(predicate).is_some() {
+                    return Err(syn::Error::new_spanned(key, "duplicate CUDA requirement"));
+                }
             } else if key == "shader_workgroup" {
                 if result.shader_workgroup.replace(input.parse()?).is_some() {
                     return Err(syn::Error::new_spanned(key, "duplicate shader workgroup"));
@@ -478,7 +487,7 @@ impl Parse for KernelOptions {
             } else {
                 return Err(syn::Error::new_spanned(
                     key,
-                    "expected entry, launch, admit, work, selection, max_threads, min_blocks, shader_workgroup or shader_exclude",
+                    "expected entry, launch, admit, work, selection, cuda_requires, max_threads, min_blocks, shader_workgroup or shader_exclude",
                 ));
             }
             if !input.is_empty() {
@@ -541,6 +550,10 @@ impl Parse for KernelOptions {
 /// and `all-dtypes` override their respective filters for ordinary dtypes. Decimal
 /// kernel bodies are host-only; no device selector enables them. Host bodies and
 /// typed descriptors remain available.
+/// `cuda_requires = cfg(predicate)` builds the CUDA device body only where the
+/// predicate holds, for an entry that is worth exporting only on a processor with
+/// some instruction. Every other body and the typed descriptor remain, so the
+/// host must not launch the entry on an image built without it.
 /// `shader_workgroup = [X, Y, Z]` declares an exact shader worker shape; otherwise
 /// the builder chooses its common shape. The shader provider uses a capped
 /// one-dimensional grid, so entries must traverse remaining work themselves.
@@ -767,6 +780,9 @@ fn expand(function: ItemFn, options: KernelOptions) -> syn::Result<Tokens> {
     gpu.attrs.push(parse_quote!(#[unsafe(no_mangle)]));
     let mut amd = gpu.clone();
     amd.sig.abi = Some(parse_quote!(extern "gpu-kernel"));
+    if let Some(predicate) = &options.cuda_requires {
+        gpu.attrs.push(parse_quote!(#[#predicate]));
+    }
     if let Some(max) = &options.max_threads {
         for (entry, prefix, suffix) in [
             (
@@ -1065,6 +1081,31 @@ mod tests {
         }
         let options = syn::parse_str("selection=invalid").unwrap();
         assert!(expand(parse_quote! {unsafe fn entry(args:Args) {}}, options).is_err());
+    }
+
+    #[test]
+    fn cuda_requirement_gates_only_the_cuda_body() {
+        let options = syn::parse_str("cuda_requires=cfg(target_feature=\"sm_89\")").unwrap();
+        let text = expand(parse_quote! {pub unsafe fn entry(args:Args) {body(args);}}, options)
+            .unwrap()
+            .to_string();
+        assert_eq!(text.matches("cfg (target_feature = \"sm_89\")").count(), 1);
+        let cuda = &text[text.find("extern \"ptx-kernel\"").unwrap()..text.find("extern \"gpu-kernel\"").unwrap()];
+        assert!(
+            text[..text.find("extern \"ptx-kernel\"").unwrap()]
+                .ends_with("# [cfg (target_feature = \"sm_89\")] pub unsafe ")
+        );
+        assert!(!cuda.contains("sm_89"));
+        assert_eq!(text.matches("body (args)").count(), 4);
+        assert_eq!(text.matches("pub const TYPED").count(), 4);
+        for invalid in [
+            "cuda_requires=target_feature",
+            "cuda_requires=all(target_feature=\"sm_89\")",
+        ] {
+            assert!(syn::parse_str::<KernelOptions>(invalid).is_err());
+        }
+        let twice = "cuda_requires=cfg(target_feature=\"sm_89\"),cuda_requires=cfg(target_feature=\"sm_80\")";
+        assert!(syn::parse_str::<KernelOptions>(twice).is_err());
     }
 
     #[test]

@@ -155,10 +155,16 @@ and MSVC's signed enum aliases, and every selected HIP and hipBLASLt
 symbol resolves in those SDKs' libraries; the CUDA driver library and device
 execution are unqualified there.
 These are qualification baselines, not claims that every older or newer runtime
-is compatible. The loader requires every selected symbol, including CUDA's
-`cuFuncGetParamCount` (CUDA 13.2 driver API), and keeps the loaded library
-alive for the lifetime of its API table. Only the subset used by Clumsy
-is exposed; this is not a complete SDK binding crate.
+is compatible. The loader requires every selected symbol and keeps the loaded
+library alive for the lifetime of its API table. The selected CUDA table makes
+two exceptions for older NVIDIA drivers: it resolves `cuEventElapsedTime_v2`
+under the original name `cuEventElapsedTime`, which has the same prototype,
+when the driver lacks the new one, and it loads without `cuFuncGetParamInfo`,
+in which case a kernel's parameter list is not checked against the host
+signature when the kernel is resolved. NVIDIA driver 580 (CUDA 13.0) exports
+both newer symbols and driver 535 (CUDA 12.2) exports neither. A
+`vendor-header` build requires both, like every symbol it generates. Only the
+subset used by Clumsy is exposed; this is not a complete SDK binding crate.
 
 ```sh
 # Runtime libraries are needed when used, but this build needs no SDK headers.

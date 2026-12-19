@@ -313,15 +313,19 @@ mod native {
             };
             let api = device.api();
             let abi = TYPED.abi();
-            let mut count = 0;
-            // SAFETY: live function in the bound context; writable driver-sized outputs.
-            unsafe { check(api.cuFuncGetParamCount(function, &mut count))? };
-            assert_eq!(count, abi.params.len());
+            let param_info = api
+                .param_info()
+                .ok_or("this CUDA driver does not export cuFuncGetParamInfo")?;
             for (index, param) in abi.params.iter().enumerate() {
                 let (mut offset, mut bytes) = (0, 0);
-                unsafe { check(api.cuFuncGetParamInfo(function, index, &mut offset, &mut bytes))? };
+                // SAFETY: live function in the bound context; writable driver-sized outputs.
+                unsafe { check(param_info(function, index, &mut offset, &mut bytes))? };
                 assert_eq!((offset, bytes), (param.offset, param.layout.size()));
             }
+            let (mut offset, mut bytes) = (0, 0);
+            // SAFETY: as above; the index past the parameters only makes the driver return an error.
+            let past = unsafe { param_info(function, abi.params.len(), &mut offset, &mut bytes) };
+            assert_eq!(past, sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE);
             let get = |attribute| -> TestResult<u32> {
                 let mut value = 0;
                 unsafe { check(api.cuFuncGetAttribute(&mut value, attribute, function))? };

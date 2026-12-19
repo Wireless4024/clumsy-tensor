@@ -1,5 +1,7 @@
-//! Portable MMA exports and checked host selection. Explicit entries may use
-//! software atoms; automatic selection uses only qualified native MMA, otherwise ALU.
+//! MMA exports and checked host selection. Explicit entries may use software
+//! atoms; automatic selection uses only qualified native MMA, otherwise ALU.
+//! A CUDA image whose processor lacks an atom's instruction exports that atom's
+//! Compact tile only.
 use super::alu::AluMatmulKernel;
 use crate::arguments::{
     Kernel,
@@ -130,8 +132,9 @@ fn plan<T, D: Copy + Into<u64> + TryFrom<u64>>(
     }
 }
 
-/// Concrete portable entries. Native availability controls automatic selection,
-/// not whether a caller can explicitly execute the software atom.
+/// Concrete entries. Native availability controls automatic selection. A caller
+/// can still execute the software atom explicitly, through the Compact tile: it
+/// is the only one a CUDA image exports for a processor without the instruction.
 pub trait MmaMatmulKernel: AluMatmulKernel {
     const MINIMUM_SM: u32;
     /// Optional 64×128 entry with u32 traversal and pointer-width addresses.
@@ -155,6 +158,9 @@ macro_rules! entry {
         entry!($name, $planner, $s, $atom, $tile, $packet, Mma);
     };
     ($name:ident,$planner:ident,$s:ty,$atom:ty,$tile:ident,$packet:ident,$engine:ty) => {
+        entry!($name, $planner, $s, $atom, $tile, $packet, $engine;);
+    };
+    ($name:ident,$planner:ident,$s:ty,$atom:ty,$tile:ident,$packet:ident,$engine:ty;$($option:tt)*) => {
         #[clumsy_compute::kernel(plan)]
         pub fn $planner(args: &$packet<$s>, work: &MmaLaunch, context: &LaunchContext<'_>) -> PlanResult {
             plan(
@@ -164,7 +170,7 @@ macro_rules! entry {
                 GemmConfig::<$engine, $s, { Shape::$tile }>::REQUIREMENTS,
             )
         }
-        #[clumsy_compute::kernel(launch=$planner,work=MmaLaunch,shader_workgroup=[128,1,1])]
+        #[clumsy_compute::kernel(launch=$planner,work=MmaLaunch,shader_workgroup=[128,1,1] $($option)*)]
         /// # Safety
         /// The selected entry's plan, atom, buffers and convergent workgroup
         /// satisfy clumsy_compute::nn::gemm::mma::run.
@@ -183,17 +189,20 @@ macro_rules! entry {
         }
     };
 }
+// A CUDA image for a processor without `$native` computes the atom in software,
+// at many times the code of the instruction. Such an image exports the Compact
+// tile alone, which keeps the software atom callable without the larger tiles.
 macro_rules! variants {
-    ($mode:ident,$s:ty,$atom:ty) => {
+    ($mode:ident,$s:ty,$atom:ty,$($native:tt)+) => {
         paste::paste! {
             entry!([<clumsy_matmul_mma_ $mode _compact>],[<plan_ $mode _compact>],$s,$atom,Compact);
-            entry!([<clumsy_matmul_mma_ $mode _wide>],[<plan_ $mode _wide>],$s,$atom,Wide);
-            entry!([<clumsy_matmul_mma_ $mode _large>],[<plan_ $mode _large>],$s,$atom,Large);
-            entry!([<clumsy_matmul_mma_ $mode _deep>],[<plan_ $mode _deep>],$s,$atom,Deep);
+            entry!([<clumsy_matmul_mma_ $mode _wide>],[<plan_ $mode _wide>],$s,$atom,Wide,WideMatmulArgs,Mma;,cuda_requires=cfg($($native)+));
+            entry!([<clumsy_matmul_mma_ $mode _large>],[<plan_ $mode _large>],$s,$atom,Large,WideMatmulArgs,Mma;,cuda_requires=cfg($($native)+));
+            entry!([<clumsy_matmul_mma_ $mode _deep>],[<plan_ $mode _deep>],$s,$atom,Deep,WideMatmulArgs,Mma;,cuda_requires=cfg($($native)+));
             entry!([<clumsy_matmul_mma_ $mode _compact_m_tail>],[<plan_ $mode _compact_m_tail>],$s,$atom,Compact,WideMatmulArgs,Mma<3,true>);
-            entry!([<clumsy_matmul_mma_ $mode _wide_m_tail>],[<plan_ $mode _wide_m_tail>],$s,$atom,Wide,WideMatmulArgs,Mma<3,true>);
-            entry!([<clumsy_matmul_mma_ $mode _large_m_tail>],[<plan_ $mode _large_m_tail>],$s,$atom,Large,WideMatmulArgs,Mma<3,true>);
-            entry!([<clumsy_matmul_mma_ $mode _deep_m_tail>],[<plan_ $mode _deep_m_tail>],$s,$atom,Deep,WideMatmulArgs,Mma<3,true>);
+            entry!([<clumsy_matmul_mma_ $mode _wide_m_tail>],[<plan_ $mode _wide_m_tail>],$s,$atom,Wide,WideMatmulArgs,Mma<3,true>;,cuda_requires=cfg($($native)+));
+            entry!([<clumsy_matmul_mma_ $mode _large_m_tail>],[<plan_ $mode _large_m_tail>],$s,$atom,Large,WideMatmulArgs,Mma<3,true>;,cuda_requires=cfg($($native)+));
+            entry!([<clumsy_matmul_mma_ $mode _deep_m_tail>],[<plan_ $mode _deep_m_tail>],$s,$atom,Deep,WideMatmulArgs,Mma<3,true>;,cuda_requires=cfg($($native)+));
         }
     };
 }
@@ -204,24 +213,24 @@ use clumsy_compute::{
     },
     nn::gemm::mma::DenseTf32,
 };
-variants!(tf32_f32, f32, DenseTf32);
-variants!(f16_f32,F16,FloatMma<F16,f32>);
+variants!(tf32_f32, f32, DenseTf32, target_feature = "sm_80");
+variants!(f16_f32,F16,FloatMma<F16,f32>,target_feature="sm_80");
 #[cfg(not(clumsy_cuda))]
 entry!(clumsy_matmul_mma_f16_f32_wide_s1,plan_f16_f32_wide_s1,F16,FloatMma<F16,f32>,Wide,WideMatmulArgs,Mma<1>);
 #[cfg(not(clumsy_cuda))]
 entry!(clumsy_matmul_mma_f16_f32_wide_s1_m_tail,plan_f16_f32_wide_s1_m_tail,F16,FloatMma<F16,f32>,Wide,WideMatmulArgs,Mma<1,true>);
-variants!(f16_f16,F16,FloatMma<F16,F16>);
-variants!(bf16_f32,BF16,FloatMma<BF16,f32>);
+variants!(f16_f16,F16,FloatMma<F16,F16>,target_feature="sm_80");
+variants!(bf16_f32,BF16,FloatMma<BF16,f32>,target_feature="sm_80");
 #[cfg(not(clumsy_cuda))]
 entry!(clumsy_matmul_mma_bf16_f32_wide_s1,plan_bf16_f32_wide_s1,BF16,FloatMma<BF16,f32>,Wide,WideMatmulArgs,Mma<1>);
 #[cfg(not(clumsy_cuda))]
 entry!(clumsy_matmul_mma_bf16_f32_wide_s1_m_tail,plan_bf16_f32_wide_s1_m_tail,BF16,FloatMma<BF16,f32>,Wide,WideMatmulArgs,Mma<1,true>);
-entry!(clumsy_matmul_mma_bf16_f32_wide_u32,plan_bf16_f32_wide_u32,BF16,FloatMma<BF16,f32>,Wide,MatmulArgs);
-entry!(clumsy_matmul_mma_bf16_f32_wide_u32_m_tail,plan_bf16_f32_wide_u32_m_tail,BF16,FloatMma<BF16,f32>,Wide,MatmulArgs,Mma<3,true>);
-variants!(f8e4m3fn_f32,F8E4M3FN,FloatMma<F8E4M3FN,f32>);
-variants!(f8e4m3fn_f16,F8E4M3FN,FloatMma<F8E4M3FN,F16>);
-variants!(f8e5m2_f32,F8E5M2,FloatMma<F8E5M2,f32>);
-variants!(f8e5m2_f16,F8E5M2,FloatMma<F8E5M2,F16>);
+entry!(clumsy_matmul_mma_bf16_f32_wide_u32,plan_bf16_f32_wide_u32,BF16,FloatMma<BF16,f32>,Wide,MatmulArgs,Mma;,cuda_requires=cfg(target_feature="sm_80"));
+entry!(clumsy_matmul_mma_bf16_f32_wide_u32_m_tail,plan_bf16_f32_wide_u32_m_tail,BF16,FloatMma<BF16,f32>,Wide,MatmulArgs,Mma<3,true>;,cuda_requires=cfg(target_feature="sm_80"));
+variants!(f8e4m3fn_f32,F8E4M3FN,FloatMma<F8E4M3FN,f32>,target_feature="sm_89");
+variants!(f8e4m3fn_f16,F8E4M3FN,FloatMma<F8E4M3FN,F16>,target_feature="sm_89");
+variants!(f8e5m2_f32,F8E5M2,FloatMma<F8E5M2,f32>,target_feature="sm_89");
+variants!(f8e5m2_f16,F8E5M2,FloatMma<F8E5M2,F16>,target_feature="sm_89");
 
 macro_rules! kernels {
     ($mode:ident,$tile:expr)=>{kernels!($mode,$tile,)};

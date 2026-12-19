@@ -326,9 +326,11 @@ can regenerate declarations when the source API still matches; it cannot enable
 its optional Cargo dependency after feature resolution or adapt arbitrary APIs.
 Preserve exact versioned symbols and structure/resource contracts, including
 CUDA's [per-function ABI rules](https://docs.nvidia.com/cuda/cuda-driver-api/version-mixing-rules.html).
-The current CUDA owner requires symbols such as `cuFuncGetParamInfo` and
-`cuEventElapsedTime_v2`; HIP requires `hipGetDevicePropertiesR0600`. Supporting an
-older API without those symbols needs an explicit capability/fallback adapter.
+The selected CUDA table has such adapters for the two symbols an older driver
+lacks: `cuEventElapsedTime_v2` falls back to `cuEventElapsedTime`, and without
+`cuFuncGetParamInfo` the kernel parameter check is skipped. Every other selected
+symbol is required, as is HIP's `hipGetDevicePropertiesR0600`. Supporting an older
+API without one of those needs its own explicit capability/fallback adapter.
 
 ### Acquisition and qualification
 

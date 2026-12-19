@@ -241,6 +241,22 @@ Catalog generation records defaults and allowed choices; it does not select
 behavior or dump effective overrides. Use [build-time configuration](../kernels/build-configuration.md)
 for available policy paths and examples.
 
+## Source revision of the inference executable
+
+`clumsy-inference --version` names the source revision the executable was built
+from, such as `0.1.0 (adfb6b9ad121, 2026-12-19)`, and the `command_started` log
+line repeats the revision. The build takes it from the first source that has it:
+
+| Source | Used for | Gives |
+| --- | --- | --- |
+| `CLUMSY_BUILD_REVISION` and `CLUMSY_BUILD_DATE` | A build with no Git directory, such as the [inference Dockerfile](../development/distribution.md#release-assets-come-from-the-dockerfile) | Both values, exactly as set |
+| `.cargo_vcs_info.json` in the package | A package from crates.io | The commit, and `-dirty` when it was packaged from a changed tree |
+| Git, when it tracks the package | `cargo build` in a checkout | The commit, its date, and `-dirty` when tracked files differ from the commit |
+
+With none of them the executable reports `unknown revision`. In a checkout the
+`-dirty` mark is read when Git last moved `HEAD` or rewrote its index, so an edit
+Git has not seen yet may still build as a clean revision.
+
 ## Device bitcode and embedded images
 
 These are build-time selectors, distinct from runtime `CLUMSY_KERNEL_IMAGES`.

@@ -32,6 +32,11 @@ ARG CLUMSY_BUNDLE_SMS=75:ptx74,80:ptx74,86:ptx74,87:ptx74,88:ptx90,89,90,100,103
 ARG CLUMSY_BUNDLE_PTX=8.8
 # HIP needs an exact processor match, including integrated wave32 GPUs.
 ARG CLUMSY_BUNDLE_GFX=gfx1010,gfx1011,gfx1012,gfx1013,gfx1030,gfx1031,gfx1032,gfx1033,gfx1034,gfx1035,gfx1036,gfx1100,gfx1101,gfx1102,gfx1103,gfx1150,gfx1151,gfx1152,gfx1153,gfx1154,gfx1170,gfx1171,gfx1172,gfx1200,gfx1201,gfx1250,gfx1251,gfx1310
+# The executable reports the revision it was built from. The context carries no Git
+# directory, so the release dry run passes the commit and its date; without them the
+# executable reports an unknown revision. Only the host build reads these.
+ARG CLUMSY_BUILD_REVISION=
+ARG CLUMSY_BUILD_DATE=
 # Both GPU builders and the host must compile with the same numerical policy.
 ENV CLUMSY_CUDA_PORTABLE=1 CLUMSY_CONFIG_SET=clumsy.numerical.policy=Fast
 # Each backend shares the builder's CPUs across targets, then packages its families.
