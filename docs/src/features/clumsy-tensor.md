@@ -131,13 +131,17 @@ On WGPU an entry runs where the device grants one of its [records](../backends/s
 ### Reductions and normalization
 
 Use `..` for all axes and `keepdim` to retain selected axes at size one.
-Target-shape reductions, `sum_squares_f64`, `extreme_index` and `extreme_index_on_owner` live in
+Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
+`extreme_index_on_owner` and `max_with_index` live in
 [`operation::reduction`](../tensors/operations.md#reductions-and-row-access).
 
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
 | --- | --- | --- |
 | `sum`, `mean`, `sum_to_shape`, `mean_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions, including backward and reduction of broadcast gradients |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
+| `sum_squares_to_shape` | Those of `sqr` followed by `sum_to_shape`, in the input's type | As the composition |
+| `weighted_sum_to_shape`, `weighted_mean_to_shape` | Those of `mul`, `sum_to_shape` and `div`. The weights have the input's shape | As the composition |
+| `max_with_index` | F32, F64, BF16. The value is gathered at the strict index | No: it uses `extreme_index` |
 | `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64 | F32, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
 | `argmin`, `argmax`, `extreme_index_on_owner` | F32, F64, BF16 | F32 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, including backward. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
@@ -267,7 +271,8 @@ backward and accumulation.
 
 The piecewise operations use a zero gradient where they are flat, not a
 straight-through estimate. `maximum`, `minimum` and the `min` and `max`
-reductions split a tie equally. The float special functions stop at order 16
+reductions split a tie equally; `max_with_index` gives it to the lowest index.
+The float special functions stop at order 16
 and `polygamma` at orders 0 to 15; the decimal ones go to 128, and decimal
 `polygamma` to order 127. `exp2`, `cbrt`,
 `expm1` and `log2` exist for decimals only. `log10` also runs on F32, without
@@ -293,6 +298,9 @@ a gradient.
 | --- | --- | --- | --- | --- | --- |
 | `sum` and `mean`, every form | Yes | Yes | Yes | `BatchedTensor` full and target-shape forms | Records |
 | `sum_squares_f64` | As `to_dtype(F64).sqr().sum(.., false)` | As the composition | As the composition | As the composition | Records cast, square and sum |
+| `sum_squares_to_shape` | R, one rule that keeps the input and no squared copy | JVP for R. No graph: use `sqr` and a sum | No | No | Records square and sum |
+| `weighted_sum_to_shape`, `weighted_mean_to_shape` | As `mul`, `sum_to_shape` and `div`, for the input and the weights | As the composition | As the composition | No | As the composition |
+| `max_with_index` | As `gather` at the selected index. The index is constant | As `gather` | As `gather` | No | Rejects, as `gather` does |
 | `min` and `max`, every form | R | R | No | No | Records |
 | `argmin`, `argmax`, `argsort` | Constant: the index result is never recorded | | | | |
 | `softmax` | R, D, BF16 | R, D | R, D | No | Records |

@@ -30,14 +30,24 @@ use clumsy_kernels::reduce::{
         RowKernel,
     },
 };
+mod max_index;
 pub mod normalization;
 mod scan;
 mod sum_squares;
+mod weighted;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use anyhow::Context;
 pub(crate) use backward::softmax_vjp;
 
-pub use sum_squares::sum_squares_f64;
+pub use max_index::max_with_index;
+pub use sum_squares::{
+    sum_squares_f64,
+    sum_squares_to_shape,
+};
+pub use weighted::{
+    weighted_mean_to_shape,
+    weighted_sum_to_shape,
+};
 
 impl Tensor {
     /// Sum over `dims`. `..` selects every axis, `()` selects none, and negative

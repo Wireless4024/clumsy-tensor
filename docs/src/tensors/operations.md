@@ -211,6 +211,16 @@ a scalar. A sum follows the backend's reduction tree. Empty sums produce zero.
 Means divide by the count, so an empty mean gives NaN where floating-point
 division preserves NaNs, and an error for finite-only decimals.
 
+Three more reductions in the same module return what a later combination needs.
+`sum_squares_to_shape(&x, &[3])` is the sum of the squared input, with one
+derivative rule of its own in place of a square followed by a sum.
+`weighted_sum_to_shape(&x, &w, &[3])` returns the pair `(Σ w·x, Σ w)` for weights
+of the input's shape, and `weighted_mean_to_shape` divides it. Pairs taken over
+separate parts add up before the division, which gives the mean over all of
+them. `max_with_index(&x, axis)` returns the maximum and its U32 index and keeps
+the axis with extent one. It selects the lowest index on a tie whatever the
+strict-math setting, and its gradient goes to that element alone.
+
 Empty minima and maxima give positive and negative infinity respectively. A
 NaN makes its output bucket NaN. `argmin(axis)` and `argmax(axis)` return the
 U32 position of an extreme and keep the axis with extent one. Tie selection
