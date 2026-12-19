@@ -903,6 +903,63 @@ instead of built-in math, pass `--vendor-math` to `xtask amdgpu` **and** add
 repeat the preparation step after changing the kernel sources or GPU target.
 See [backend qualification limits](limitations.md#backend-and-execution).
 
+#### Fastest build for your own machine
+
+The recipes above need only the compiler toolchain. With the vendor's SDK
+installed as well, a build for one machine goes further:
+
+- the kernels are assembled for exactly your card during the build, so an NVIDIA
+  card compiles nothing on its [first load](../backends/cuda.md#first-load-of-a-ptx-image);
+- dense matrix products go to the vendor's BLAS, [cuBLASLt](../backends/cuda.md#optional-cublaslt-gemm)
+  or [hipBLASLt](../backends/hip.md#optional-hipblaslt-gemm), where it supports them;
+- device math functions come from the [vendor's math library](../backends/vendor-math.md).
+
+The SDK is the extra installation, on top of the
+[native build prerequisites](../getting-started/scientific-examples.md#native-build-prerequisites):
+the CUDA toolkit with `cublasLt.h` for NVIDIA, or ROCm with its device bitcode
+and the hipBLASLt development headers for AMD. The
+[development containers](../getting-started/devcontainers.md#choose-a-variant-in-the-editor)
+`Dockerfile.nvidia`, `Dockerfile.amdgpu` and `Dockerfile.full` already hold
+them, so the commands below run there as they are.
+
+On NVIDIA:
+
+```sh
+source tools/cuda-env.sh --gpu 0
+export CLUMSY_BUNDLE_SMS=$(nvidia-smi --id=0 --query-gpu=compute_cap --format=csv,noheader | tr -d .)
+cargo build --locked --release -p clumsy-inference \
+  --features cuda,bundle,vendor-math,clumsy-transformer/cublaslt
+target/release/clumsy-inference serve "HuggingFaceTB/SmolLM3-3B" --device 'cuda(0)'
+```
+
+On AMD, name the processor `rocminfo` reports for your card, `gfx1201` for an
+RX 9070 XT:
+
+```sh
+cargo xtask amdgpu --gfx gfx1201 --wave 32 --all-families --ggml --vendor-math --clean
+cargo build --locked --release -p clumsy-inference \
+  --features hip,built-in,vendor-math,clumsy-transformer/hipblaslt
+target/release/clumsy-inference serve "HuggingFaceTB/SmolLM3-3B" --device 'hip(0)'
+```
+
+The release selects the Fast
+[numerical policy](../kernels/build-configuration.md#numerical-algorithm-policy),
+which takes an operation's dedicated fast path where it has one; a build from
+source keeps PyTorch's operation order unless you ask for the same. Export it
+before the first command of either recipe, so that the kernels and the host
+agree:
+
+```sh
+export CLUMSY_CONFIG_SET=clumsy.numerical.policy=Fast
+```
+
+The result is an executable for this machine. It is built for this CPU, holds
+kernels for this card only, and loads the vendor's BLAS when it starts work, so
+run it where the SDK's libraries are installed. It also contains output of that
+SDK: read
+[distributing one binary for NVIDIA and AMD](../development/distribution.md#distributing-one-binary-for-nvidia-and-amd)
+before passing it on.
+
 ### Packed resident weights
 
 Serving normally packs immutable weights into compact blocks of up to 256 MiB.

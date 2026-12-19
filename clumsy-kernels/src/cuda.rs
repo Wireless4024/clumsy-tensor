@@ -66,8 +66,9 @@ use compiler::Compiler;
 
 /// How a loaded slot acquired its executable image; no runtime policy switching.
 /// A supplied cubin may differ from the PTX the symbol table describes, so the
-/// driver's parameter query checks it instead; a bundled one was assembled from
-/// that very PTX at build time, so the table applies to it as to compiled code.
+/// driver's parameter query checks it instead, where the driver exports one; a
+/// bundled one was assembled from that very PTX at build time, so the table
+/// applies to it as to compiled code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModuleSource {
     SuppliedCubin,
@@ -1990,7 +1991,7 @@ mod tests {
         plain.check("plain", "anything", 1, 1).unwrap();
         assert_eq!(
             std::format!("{}", check_symbol(&DATA, add.name(), 160, 8).unwrap_err()),
-            "data declares no entry clumsy_add_f32_contiguous"
+            "data has no entry clumsy_add_f32_contiguous"
         );
     }
 

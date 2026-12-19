@@ -94,6 +94,10 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
 - **Decimal Tensor arithmetic on a GPU.** The CUDA and HIP kernel catalogues
   have no decimal entries. Use the CPU; no feature flag is needed. See the
   [decimal Li example](clumsy-tensor/examples/decimal_li.rs).
+- **FP8 paged attention on CUDA cards below SM89.** An image for such a
+  processor [exports no FP8 attention](docs/src/tensors/paged-attention.md#scaled-fp8-attention),
+  so `Fp8PagedKv`, `sdpa_fp8` and `--kv-format fp8` fail at the first attention
+  there. Use the BF16 or Q8_0 cache format.
 - **FP8 encoding on WGSL-only adapters for every scale policy.** Tensor WGPU
   supports [scaled FP8](docs/src/features/clumsy-tensor.md#quantized-storage),
   but the [grid encoders](docs/src/features/clumsy-kernels.md#data-shader-entries)

@@ -27,6 +27,8 @@ in the executable, because the build context carries no Git directory. They
 are part of the executable's bytes: a build without them reports an unknown
 revision and hashes differently, while the kernel archives are the same either
 way. A released executable prints both values with `clumsy-inference --version`.
+The command names the commit as given, so run it from a tree whose tracked files
+match that commit; the dry run below marks a tree that differs `-dirty` itself.
 
 The [release dry run](https://github.com/Wireless4024/clumsy-tensor/blob/main/deploy/inference/README.md#local-release-dry-run)
 runs that build and packs the export into the four downloads: the executable

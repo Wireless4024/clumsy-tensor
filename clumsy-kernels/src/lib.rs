@@ -85,7 +85,7 @@ pub enum SymbolError {
 impl core::fmt::Display for SymbolError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Missing { module, name } => write!(f, "{module} declares no entry {name}"),
+            Self::Missing { module, name } => write!(f, "{module} has no entry {name}"),
             Self::Parameter {
                 module,
                 name,
@@ -397,9 +397,11 @@ impl Variant {
     /// that helper emits it; an unsorted table fails compilation in a static and
     /// panics in a runtime call. Loaders check embedded entries against a
     /// nonempty table before resolving them; embedded HIP images require one.
-    /// CUDA also queries the loaded function's parameters, while HIP checks
-    /// the selected code object's metadata. Supplied images on both backends
-    /// bypass this table and use those image-specific checks.
+    /// CUDA also queries the loaded function's parameters where the driver
+    /// exports that query, while HIP checks the selected code object's metadata.
+    /// Supplied images on both backends bypass this table and use those
+    /// image-specific checks; a CUDA driver without the query leaves a supplied
+    /// image unchecked.
     pub const fn with_symbols(mut self, symbols: &'static [Symbol]) -> Self {
         assert!(sorted(symbols), "symbols must be sorted by name");
         self.symbols = symbols;

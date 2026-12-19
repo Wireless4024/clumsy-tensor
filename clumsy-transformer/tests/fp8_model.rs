@@ -392,7 +392,7 @@ async fn cpu_fp8_model() -> Result<()> {
 }
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires CLUMSY_DEVICE=cuda and current CLUMSY_KERNEL_IMAGES; native replay must be enabled"]
+#[ignore = "requires CLUMSY_DEVICE=cuda on SM89+ and current CLUMSY_KERNEL_IMAGES; native replay must be enabled"]
 async fn cuda_fp8_model_replay() -> Result<()> {
     let device = Device::from_env()?;
     assert!(matches!(device, Device::Cuda(_)));

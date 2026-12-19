@@ -351,8 +351,8 @@ FP8 partial tails need private provisional pages because scale growth rewrites
 valid values. Automatic decoder capacity includes one extra page per lane when
 page size exceeds one. Explicit byte budgets include provisional pages within
 the pool; generation can run fitting subsets using one shared spare. CUDA FP8 attention
-runs on [matrix instructions or software atoms](../tensors/paged-attention.md#scaled-fp8-attention)
-by the image's processor and PTX level. The HIP shared F32 matrix adapter selects native FP8
+needs [an image built for SM89 or later](../tensors/paged-attention.md#scaled-fp8-attention),
+which runs it on matrix instructions or software atoms by its PTX level. The HIP shared F32 matrix adapter selects native FP8
 WMMA for gfx1200/gfx1201 wave32 code objects with WMMA enabled; other HIP
 targets/waves retain software execution. This matrix capability does not establish
 wider model/training or performance qualification. See the

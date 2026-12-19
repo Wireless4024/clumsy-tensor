@@ -110,23 +110,40 @@ The [released executable and kernel archives](../development/distribution.md#rel
 hold PTX only, because their builder has no NVIDIA SDK and so no assembler for
 cubins. The first request on a card therefore waits for the driver, and the
 server prints nothing while it does: it has not hung. The wait grows with the
-amount of PTX for the card's target, which is 256 MB across the families for
-`sm_75`, 204 MB for `sm_80` to `sm_88` and 122 MB from `sm_89`, and with a
-slower host CPU. Measured with a 9B model, as the time the first request spent
-in the driver:
+amount of PTX for the card's target, which is 159 MB across the families for
+`sm_75`, 120 MB for `sm_86` and 122 MB for `sm_89`, and with a slower host CPU.
+Measured with a 9B model, as the time the first request spent in the driver:
 
 | Target | Measured on | Driver compilation on the first request |
 | --- | --- | ---: |
-| `sm_75` | RTX 2080 Ti | about 20 minutes |
-| `sm_86` | RTX 3090 | about 10 minutes |
+| `sm_75` | RTX 2080 Ti | about 7 minutes |
+| `sm_86` | RTX 3090 | about 3 minutes |
 | `sm_89` and later | RTX 4070, RTX 4080, RTX 5060 Ti | 2 to 5.5 minutes |
 
 The model download and load come on top of that. The last row spans a 2016
 Xeon at the slow end and a current desktop CPU at the fast end. Later starts
 on those machines reached the first token in 10 to 22 seconds, model load
-included, and the cache held 65 to 356 MB, inside the driver's default limit
+included, and the cache held 65 to 229 MB, inside the driver's default limit
 of 1 GiB (`CUDA_CACHE_MAXSIZE`). Keep the cache directory, or name another with
 `CUDA_CACHE_PATH`, and the wait is paid once per card and driver.
+
+### Driver versions for the released images
+
+The released executable needs no CUDA toolkit where it runs, only the NVIDIA
+driver. The driver has to read the PTX level of the image for its card, and
+[NVIDIA's PTX release notes](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html)
+name the driver branch that introduced each level:
+
+| Card's target | PTX level of its released image | Driver that reads it |
+| --- | --- | --- |
+| `sm_75`, `sm_80`, `sm_86`, `sm_87` | 7.4 | 470 or later; 535 is the oldest one tested |
+| `sm_89`, `sm_90`, `sm_100`, `sm_103`, `sm_120` | 8.8 | 575 or later |
+| `sm_88`, `sm_110` | 9.0 | 580 or later |
+
+An older driver refuses the image when a module loads. The levels are the
+[inference Dockerfile's](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-inference/Dockerfile)
+target list; a build from source [chooses its own](../development/cuda-debugging.md#1-which-switches-to-change).
+The driver table also [adapts to a driver older than 580](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-gpu-driver/README.md#native-setup).
 
 ### Build cubins for your card
 

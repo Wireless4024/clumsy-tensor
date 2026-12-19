@@ -21,8 +21,8 @@ const SHORT: usize = 12;
 
 struct Revision {
     /// The commit, followed by `-dirty` when the source differed from it.
-    name: String,
-    date: Option<String>,
+    name: Box<str>,
+    date: Option<Box<str>>,
 }
 
 fn main() {
@@ -36,7 +36,7 @@ fn main() {
         Some(Revision { name, date: None }) => format!("{release} ({name})"),
         None => format!("{release} (unknown revision)"),
     };
-    let name = revision.map_or_else(|| String::from("unknown"), |revision| revision.name);
+    let name = revision.map_or_else(|| Box::from("unknown"), |revision| revision.name);
     println!("cargo::rustc-env=CLUMSY_INFERENCE_VERSION={version}");
     println!("cargo::rustc-env=CLUMSY_INFERENCE_REVISION={name}");
 }
@@ -51,7 +51,7 @@ fn supplied() -> Option<Revision> {
             !value.contains(['\n', '\r']),
             "{name} must be a single line, found {value:?}"
         );
-        (!value.is_empty()).then(|| value.to_owned())
+        (!value.is_empty()).then(|| Box::<str>::from(value))
     };
     let name = read("CLUMSY_BUILD_REVISION");
     let date = read("CLUMSY_BUILD_DATE");
@@ -91,20 +91,23 @@ fn checkout(package: &Path) -> Option<Revision> {
     // Git rewrites these when a commit, checkout or staging changes the answer. An
     // edit Git has not seen changes none of them, so the mark can lag behind the
     // source until Git next looks. Cargo reruns a script that watches a missing path
-    // on every build, so only existing files are watched.
+    // on every build, so only existing files are watched. Git answers relative to
+    // the package directory unless its own directory is given as an absolute path.
     for file in ["HEAD", "index", "logs/HEAD"] {
-        if let Some(path) = git(&["rev-parse", "--path-format=absolute", "--git-path", file])
-            && Path::new(&path).exists()
+        if let Some(path) = git(&["rev-parse", "--git-path", file]).map(|path| package.join(path))
+            && path.exists()
         {
-            println!("cargo::rerun-if-changed={path}");
+            println!("cargo::rerun-if-changed={}", path.display());
         }
     }
     Some(Revision {
         name: named(&commit, dirty),
-        date: git(&["show", "-s", "--format=%cs", "HEAD"]).filter(|date| !date.is_empty()),
+        date: git(&["show", "-s", "--format=%cs", "HEAD"])
+            .filter(|date| !date.is_empty())
+            .map(String::into_boxed_str),
     })
 }
 
-fn named(commit: &str, dirty: bool) -> String {
-    format!("{commit}{}", if dirty { "-dirty" } else { "" })
+fn named(commit: &str, dirty: bool) -> Box<str> {
+    format!("{commit}{}", if dirty { "-dirty" } else { "" }).into()
 }

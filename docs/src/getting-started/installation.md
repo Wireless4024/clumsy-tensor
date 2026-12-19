@@ -257,7 +257,7 @@ For the existing Linux archive-building workflow, CPU requirements and included
 notices, see [Building inference archives](../development/distribution.md).
 
 On an NVIDIA card the released executable compiles its kernels the first time
-they load, which takes from a couple of minutes to about twenty depending on
+they load, which takes from a couple of minutes to about seven depending on
 the card. [First load of a PTX image](../backends/cuda.md#first-load-of-a-ptx-image)
 has the measured times and the build from source that avoids the wait.
 

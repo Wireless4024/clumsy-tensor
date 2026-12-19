@@ -68,8 +68,10 @@ that would use it, and the driver compiles a whole module on its
 [first load](../backends/cuda.md#first-load-of-a-ptx-image). An image for such a
 processor therefore exports
 [only the smallest dense matrix tile and no FP8 attention](alu-gemm.md#native-mma-policy-and-launch-tuning).
-The host never selects a software matrix entry automatically, so the operations
-it serves are unchanged.
+The host never selects a software dense matrix tile automatically, so dense
+matrix products are unchanged there. FP8 attention has no other CUDA route:
+it is [unavailable](../tensors/paged-attention.md#scaled-fp8-attention) on such
+an image.
 
 Report compilation, native correctness, and measured performance separately.
 For example, a compatible target whose image builds but has not run on hardware

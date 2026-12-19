@@ -631,7 +631,7 @@ mod tests {
 
         #[test]
         #[ignore = "requires a CUDA device"]
-        fn probe_reports_an_image_that_lacks_an_entry_its_table_declares() {
+        fn probe_skips_an_entry_its_table_declares_but_its_image_lacks() {
             let params = Box::leak(Box::new([(0, core::alloc::Layout::new::<Args>())]));
             let symbols = Box::leak(Box::new([Symbol {
                 name: "declared",
@@ -648,17 +648,28 @@ mod tests {
                     .with_symbols(symbols),
             );
             probe(&module, |runtime| {
-                let error = runtime
-                    .probe(&kernel("declared", Some(fits)), &ARGS, &())
-                    .err()
-                    .expect("the image contradicts its own symbol table");
+                let Probe::Ineligible(absent) = runtime.probe(&kernel("declared", Some(fits)), &ARGS, &()).unwrap()
+                else {
+                    panic!("an entry the image does not export should reject the candidate");
+                };
+                assert_eq!(absent.reason(), IneligibilityReason::MissingEntry);
+                assert_eq!(
+                    absent.error().downcast_ref(),
+                    Some(&SymbolError::Missing {
+                        module: "probe_declared",
+                        name: "declared"
+                    })
+                );
+                // The driver's own report stays in the chain.
                 #[allow(clippy::unnecessary_cast, reason = "SDK-generated enums can be signed")]
                 let not_found = sys::cudaError_enum_CUDA_ERROR_NOT_FOUND as u32;
                 assert_eq!(
-                    error.downcast_ref::<clumsy_gpu_driver::Error>().and_then(|e| e.code()),
+                    absent
+                        .error()
+                        .downcast_ref::<clumsy_gpu_driver::Error>()
+                        .and_then(|e| e.code()),
                     Some(not_found)
                 );
-                assert!(error.downcast_ref::<SymbolError>().is_none());
             });
         }
     }

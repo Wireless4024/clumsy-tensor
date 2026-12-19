@@ -266,7 +266,7 @@ impl Runner {
             ($modules:ident, $wrong_descriptor:literal) => {{
                 reject(
                     $modules.resources(&clumsy_kernels::DATA, &kernel).map(|_| ()),
-                    "data declares no entry",
+                    "data has no entry",
                 );
                 reject(
                     $modules.resources(&clumsy_kernels::OPTIM, &wrong).map(|_| ()),

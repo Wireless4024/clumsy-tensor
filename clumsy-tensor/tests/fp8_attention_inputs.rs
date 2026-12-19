@@ -392,7 +392,7 @@ async fn cpu_fp8_attention_input_gradients() -> Result<()> {
 }
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires current CUDA NN/DATA images"]
+#[ignore = "requires SM89+ and current CUDA NN/DATA images"]
 async fn cuda_fp8_attention_inputs() -> Result<()> {
     let images =
         clumsy_kernels::Image::from_directory(std::path::Path::new(&std::env::var("CLUMSY_TEST_KERNEL_IMAGES")?))?;

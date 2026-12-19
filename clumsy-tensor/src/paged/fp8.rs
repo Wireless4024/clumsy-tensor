@@ -586,7 +586,7 @@ async fn attention(
             .map_err(|error| match error.downcast_ref::<clumsy_kernels::SymbolError>() {
                 // An image for a processor without FP8 matrix instructions exports no FP8 attention.
                 Some(clumsy_kernels::SymbolError::Missing { .. }) => error.context(
-                    "the loaded CUDA image has no FP8 attention: it needs a processor with FP8 matrix instructions, sm_89 or later",
+                    "the loaded CUDA image has no FP8 attention: only an image built for sm_89 or later exports it",
                 ),
                 _ => error,
             })?;

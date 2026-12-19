@@ -63,7 +63,9 @@ table unless `Variant::with_symbols` attaches one; embedded HIP images require
 a nonempty matching table. CUDA checks the loaded function's parameters through
 the driver, while HIP checks the selected code object's metadata. Supplied
 images on both backends bypass the variant's table and use these loaded-image
-checks.
+checks. An NVIDIA driver [without the parameter query](../clumsy-gpu-driver/README.md#native-setup)
+has no loaded-image check: a supplied CUDA image is launched there on the host
+signature alone.
 
 
 ## Downstream extensions and optional built-ins

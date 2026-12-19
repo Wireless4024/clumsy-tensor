@@ -550,7 +550,7 @@ async fn cpu_fp8_model_training_updates_dense_parameters() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires CLUMSY_DEVICE=cuda and CLUMSY_KERNEL_IMAGES with current full-model CUDA artifacts"]
+#[ignore = "requires CLUMSY_DEVICE=cuda on SM89+ and CLUMSY_KERNEL_IMAGES with current full-model CUDA artifacts"]
 async fn cuda_fp8_model_first_order_gradients() -> Result<()> {
     let device = Device::from_env()?;
     assert!(matches!(&device, Device::Cuda(_)), "select CUDA with CLUMSY_DEVICE");
@@ -559,7 +559,7 @@ async fn cuda_fp8_model_first_order_gradients() -> Result<()> {
 
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires CLUMSY_DEVICE=cuda and CLUMSY_KERNEL_IMAGES with current full-model CUDA artifacts"]
+#[ignore = "requires CLUMSY_DEVICE=cuda on SM89+ and CLUMSY_KERNEL_IMAGES with current full-model CUDA artifacts"]
 async fn cuda_fp8_model_training_updates_dense_parameters() -> Result<()> {
     let device = Device::from_env()?;
     assert!(matches!(&device, Device::Cuda(_)), "select CUDA with CLUMSY_DEVICE");
