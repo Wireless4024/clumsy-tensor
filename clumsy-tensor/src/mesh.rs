@@ -35,7 +35,7 @@ pub use pieces::{
     PieceSet,
 };
 
-// A label travels with the plan that carries it, so every label type crosses threads.
+// Every type here is plain data that another thread may read.
 const _: () = {
     const fn crosses_threads<T: Send + Sync>() {}
     crosses_threads::<MeshError>();

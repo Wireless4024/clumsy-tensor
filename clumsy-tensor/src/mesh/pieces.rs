@@ -117,7 +117,8 @@ impl PieceMap {
         (global < self.extent()).then(|| self.bounds.partition_point(|&bound| bound <= global) - 1)
     }
 
-    /// Whether both maps cut the axis into the same pieces, whoever holds them.
+    /// Whether both maps cut the axis into the same pieces with the same granule, whoever
+    /// holds them.
     pub fn same_cut(&self, other: &Self) -> bool {
         self.granule == other.granule && self.bounds == other.bounds
     }
@@ -126,8 +127,8 @@ impl PieceMap {
     pub fn held_by(&self, holder: u32) -> PieceSet {
         let mut pieces = Vec::new();
         let mut len = 0;
-        for (piece, &owner) in self.holders.iter().enumerate() {
-            if owner == holder {
+        for (piece, &held_at) in self.holders.iter().enumerate() {
+            if held_at == holder {
                 let global = self.bounds[piece]..self.bounds[piece + 1];
                 let local = len;
                 len += global.len();

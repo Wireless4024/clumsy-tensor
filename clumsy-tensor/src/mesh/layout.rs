@@ -26,7 +26,8 @@ pub enum ReduceKind {
 /// What the local tensors along one mesh axis mean for the logical value.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Spread {
-    /// Each coordinate holds complete values for its pieces of one tensor axis.
+    /// Each coordinate holds the values of its pieces of one tensor axis. They are complete
+    /// unless another axis leaves them partial.
     Shard { tensor_axis: usize, pieces: Arc<PieceMap> },
     /// Each coordinate holds a copy of the range the other axes select. It is the whole value
     /// only when no other axis shards it.
@@ -63,7 +64,7 @@ impl MeshLayout {
         })
     }
 
-    /// The layout of every value in a World of one.
+    /// A value at the only coordinate of a World of one, which holds it whole.
     pub fn world_of_one() -> Self {
         Self {
             mesh: MeshShape::ONE,
@@ -71,7 +72,8 @@ impl MeshLayout {
         }
     }
 
-    /// The same value spread along `axis` instead of living at one index of it.
+    /// The same value spread along `axis`. This replaces how it was placed there before: the
+    /// one index it lived at, or an earlier spread.
     ///
     /// A shard's piece map must name as many holders as the axis has coordinates, a tensor axis
     /// is cut along one mesh axis at most, and every partial spread of one value waits for the

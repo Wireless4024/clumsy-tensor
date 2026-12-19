@@ -336,6 +336,15 @@ fn a_layout_labels_each_mesh_axis() {
         ),
         Err(MeshError::TensorAxisCutTwice { tensor_axis: 1 })
     );
+    let again = Spread::Shard {
+        tensor_axis: 1,
+        pieces: hidden.clone(),
+    };
+    assert_eq!(
+        weight.clone().across(MeshAxis::Slice, again),
+        Ok(weight.clone()),
+        "an axis may be spread again"
+    );
     let batch = Arc::new(PieceMap::new(6, 1, &[3], &[0, 1], 2).unwrap());
     let two_cuts = weight
         .across(
