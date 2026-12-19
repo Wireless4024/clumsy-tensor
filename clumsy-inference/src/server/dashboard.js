@@ -297,7 +297,7 @@ async function selectSession(id, redraw = true, refresh = false, allowActive = f
       const empty = document.createElement("div"); empty.className = "empty-state"; empty.id = "empty";
       const heading = document.createElement("h2"), text = document.createElement("p");
       heading.textContent = session.summary ? "A fresh context, with a handover." : "Ready when you are.";
-      text.textContent = session.summary ? "Your original instructions and conversation summary are retained." : "Messages from the terminal appear in this same session.";
+      text.textContent = session.summary ? "Your original instructions and conversation summary are retained." : "Messages sent over stdin appear in this same session.";
       empty.append(heading, text); $("chat").append(empty);
     }
     $("output-limit").value = session.settings.max_output_tokens;

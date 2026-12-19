@@ -1,9 +1,9 @@
 ---
 name: github-development
 description: >-
-  Find, classify or claim Clumsy issues, coordinate local work or integrate
-  reviewed branches for one pull request. Use for issue triage, “what’s next?”
-  and “take next”, not every edit or local review.
+  Find, open, classify or claim Clumsy issues, coordinate local work or integrate
+  reviewed branches for one pull request. Use for opening an issue, issue triage,
+  “what’s next?” and “take next”, not every edit or local review.
 ---
 
 # Coordinate on GitHub, implement locally

@@ -252,7 +252,7 @@ is null, including when an answer reserve was supplied alone.
 The actual loaded template must change when `enable_thinking` is set, prefill
 `<think>`, and preserve its closing marker through tokenization. Other reasoning
 formats are rejected explicitly. The same controls work on local session turns
-and terminal NDJSON messages. They apply to each turn independently; internal
+and stdin NDJSON messages. They apply to each turn independently; internal
 handover compaction remains nonthinking and summarizes the ordinary conversation.
 
 When a segment uses thinking, output contains a `reasoning` item with an empty
@@ -651,7 +651,7 @@ legitimately return `compaction_not_useful` instead of a handover.
 `responses.compact` accepts `model`, `input` and optional `instructions`. It uses
 the same terminal handover, compaction allowance, admission limit, cancellation
 and shared-prefix cleanup as named sessions. It does not create or modify a
-dashboard/terminal session. Its response has `object: "response.compaction"`,
+dashboard/stdin session. Its response has `object: "response.compaction"`,
 `id`, `created_at`, `output` and actual generation `usage`.
 Image-bearing histories are rejected by compaction; they remain available for
 ordinary generation within the configured context.

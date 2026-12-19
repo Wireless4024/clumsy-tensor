@@ -3,7 +3,7 @@
 Use `clumsy-transformer` to [load a checkpoint and append tokens](#local-auto-api)
 inside your application. The library reuses `SourceArchive`, placement and
 Tensor execution. It does not start a server or install a runtime or logger.
-For a conversation in the dashboard or terminal, start with the
+For a conversation in the dashboard, start with the
 [`clumsy-inference` CPU chat recipe](../inference/serving.md) instead.
 
 ## Run a local numerical model

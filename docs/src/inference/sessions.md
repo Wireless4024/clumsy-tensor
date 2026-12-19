@@ -176,7 +176,7 @@ attempt, and pending turns count as model activity before generation starts.
 Unload/replacement rejects while this work remains. Idle or failed models reject
 new turns; failed loads discard their queued turns instead of replaying them
 against a retry. With HTTP enabled, the reader remains available after a load
-failure so later API recovery restores it. Status, session
+failure, so a model loaded later through the API serves stdin turns again. Status, session
 creation/selection and cancellation remain usable without a loaded model.
 
 EOF drains already queued stdin work
@@ -223,7 +223,7 @@ the selected session (created lazily on the first message).
 | `message` | Run one user turn in the given or selected session |
 | `compact` | Append a handover request and compact the given or selected session |
 | `session.auto` | Change automatic compaction for an idle selected session |
-| `cancel` | Cancel the active stdin operation (or the given or selected session), clearing its pending stdin turns |
+| `cancel` | Cancel the given session, else the session of the active or starting stdin operation, else the selected one, and clear that session's pending stdin turns |
 | `status` | Read the same status shown by the dashboard |
 | `quit` | Stop the server |
 

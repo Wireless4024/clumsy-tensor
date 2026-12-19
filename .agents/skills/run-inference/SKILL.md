@@ -2,7 +2,7 @@
 name: run-inference
 description: >-
   Run and diagnose Clumsy's local inference CLI, dark dashboard, streaming
-  Responses API and terminal sessions. Use for a first chat setup, model-loading
+  Responses API and stdin sessions. Use for a first chat setup, model-loading
   readiness, backend selection, still-image chat, bounded speech transcription,
   session compaction or inference
   feature questions.
@@ -112,7 +112,7 @@ For a first CPU conversation, use Qwen3.5-0.8B with a short context:
 ```sh
 cargo run --locked --release -p clumsy-inference -- \
   serve Qwen/Qwen3.5-0.8B --device cpu \
-  --max-seq-len 1024 --prefill-chunk-size 32 --stdin
+  --max-seq-len 1024 --prefill-chunk-size 32
 ```
 
 This downloads approximately 1.75 GB of weights plus chat assets. A supplied
@@ -183,7 +183,7 @@ The following example selects GPU 0; change both selections for another device:
 ```sh
 source tools/cuda-env.sh --gpu 0
 cargo run --locked --release -p clumsy-inference --features cuda,built-in -- \
-  serve HuggingFaceTB/SmolLM3-3B --device 'cuda(0)' --stdin
+  serve HuggingFaceTB/SmolLM3-3B --device 'cuda(0)'
 ```
 
 This can download roughly 6.15 GB of weights plus chat assets. The same SmolLM3
@@ -386,8 +386,8 @@ but does not encrypt them; use an SSH tunnel for remote access.
 
 ## Sessions and code owners
 
-Use [sessions](../../../docs/src/inference/sessions.md) for named conversations,
-`--stdin`, or `--stdin-json --no-http`. Answers use stdout; diagnostics use
+Use [sessions](../../../docs/src/inference/sessions.md) for named conversations
+or `--stdin-json --no-http`. Records use stdout; diagnostics use
 stderr. Unavailable stdin must not prevent HTTP startup. Compaction is
 capability/context-dependent, accepts plain text histories without tool call or
 result items, and commits only a useful successful handover.

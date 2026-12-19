@@ -50,7 +50,7 @@ pub(crate) fn init(options: &Options) -> Result<Guard> {
             .log_filter
             .clone()
             .or_else(|| std::env::var("RUST_LOG").ok())
-            .unwrap_or_else(|| "warn,clumsy_inference=info,clumsy_transformer=info,clumsy_kernels=info".into());
+            .unwrap_or_else(|| "warn,clumsy_inference=info,clumsy_transformer=info,clumsy_kernels::cuda=info".into());
         let filter = spec
             .parse::<logforth::filter::RustLogFilter>()
             .context("invalid log filter")?;

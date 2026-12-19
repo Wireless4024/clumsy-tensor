@@ -60,7 +60,7 @@ terminal snapshot after the acquisition future drops; late transfer callbacks
 cannot alter a completed attempt. Shutdown signals and awaits these workers.
 Their limits and persistence are in [catalog and downloads](serving.md#discover-and-prepare-models).
 
-Connections and the terminal reader retain the controller. Inference admission
+Connections and the stdin reader retain the controller. Inference admission
 selects an instance before reading the request body; all subsequent tokenization,
 sampling, generation, eviction and publication use that captured instance.
 An old callback cannot publish progress or metrics into its replacement. Session
@@ -183,7 +183,7 @@ captured instance; management-body readers consume transport capacity without
 making their own requested model transition busy. Keeping only
 the submission channel bounded would allow the batcher's internal queue to grow
 after that channel was drained. An admission slot remains owned by its generation
-request until completion/cancellation cleanup. Pending terminal turns and queued
+request until completion/cancellation cleanup. Pending stdin turns and queued
 history eviction retain the same instance activity. Deleting a session acquires
 admission before removing it; detached cleanup owns context release and prefix
 eviction before the first queue await, keeping the permit even if the caller
@@ -192,7 +192,7 @@ releases queued, running or completed state. Non-streaming handlers retain a lea
 through final response construction. Active lane counts alone cannot establish
 safe retirement.
 Validation errors release their permit.
-Failed instances revoke queued terminal admissions independently of terminal
+Failed instances revoke queued stdin admissions independently of stdin
 output backpressure. Activation removes that revocable registration before a
 permit is transferred to generation, so real owner cleanup remains protected.
 During generation, the HTTP task also peeks the underlying socket so EOF can
@@ -230,7 +230,7 @@ may be cancelled in selection loops while their persistent receiver keeps queued
 data. Cancelling a pending send drops its unsent command and releases its owners;
 accepted commands retain admission until the generation owner cleans them up.
 Token delivery drains before its generation result. Dropping an HTTP body or
-terminal output cancels that operation; admission remains held until its
+the stdin channel's output cancels that operation; admission remains held until its
 queued or active work is cleaned up.
 
 The owner yields after every tick so ready CPU futures cannot starve HTTP
@@ -247,7 +247,7 @@ command execution. `clumsy-transformer` emits facade records without installing
 a global logger, so library consumers retain control over their backend.
 
 The filter order is `--log-filter`, then `RUST_LOG`, then
-`warn,clumsy_inference=info,clumsy_transformer=info,clumsy_kernels=info`. Diagnostics go to stderr;
+`warn,clumsy_inference=info,clumsy_transformer=info,clumsy_kernels::cuda=info`. Diagnostics go to stderr;
 `devices` and `self-test` retain their command output on stdout.
 
 ```sh

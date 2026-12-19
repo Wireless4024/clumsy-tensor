@@ -181,7 +181,7 @@ retire; an image history needs a compatible image-enabled load to continue.
 ### FIFO model residency
 
 The server runs one logical inference transaction at a time, in admission order.
-Text Responses, session/terminal turns, compaction, image generation, audio
+Text Responses, session/stdin turns, compaction, image generation, audio
 transcription, speech synthesis and embedding requests
 share the same queue. `--max-pending-requests` bounds active and waiting requests;
 exhaustion returns `429 server_busy`. Body readers already occupy a slot, so a
@@ -372,7 +372,7 @@ successful restoration. It preserves logical request metrics and artifacts;
 the worker's numerical cache is recreated. Health reflects numerical readiness;
 model listing keeps the selected alias visible while it is suspended or loading.
 
-`--profiles-dir`, `--no-profile`, listener settings, request capacity and terminal
+`--profiles-dir`, `--no-profile`, listener settings, request capacity and stdin
 options belong to the persistent server. CLI model settings apply to its optional
 preload; later HTTP loads supply their own request overrides and read the shared
 profile root. Successful API loads initialize missing preferences and preserve

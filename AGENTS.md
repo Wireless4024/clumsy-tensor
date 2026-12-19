@@ -24,7 +24,7 @@ Load the [skills](docs/src/development/ai-skills.md) that fit the task.
 | Choose checks, rebuild images or clean caches | [build-and-verify](.agents/skills/build-and-verify/SKILL.md) |
 | Port or optimize a kernel; investigate parity | [optimize-kernel](.agents/skills/optimize-kernel/SKILL.md) |
 | Reuse third-party material | [reuse-third-party-code](.agents/skills/reuse-third-party-code/SKILL.md) |
-| Select, claim or coordinate a task; integrate work for a PR | [github-development](.agents/skills/github-development/SKILL.md) |
+| Open or classify an issue; select, claim or coordinate a task; integrate work for a PR | [github-development](.agents/skills/github-development/SKILL.md) |
 | Prepare or audit a committed candidate | [review-candidate](.agents/skills/review-candidate/SKILL.md) |
 
 Use the [design chapters](docs/src/design/index.md) for rationale and [CONTRIBUTING.md](CONTRIBUTING.md) for contribution and licensing rules.
@@ -144,7 +144,7 @@ If selective cleanup would take more than five steps, stop sorting files. Once n
 
 ## Local task state
 
-Follow [Tracking a task](CONTRIBUTING.md#tracking-a-task) and use [github-development](.agents/skills/github-development/SKILL.md) at selection, ownership changes and publication.
+Follow [Tracking a task](CONTRIBUTING.md#tracking-a-task) and use [github-development](.agents/skills/github-development/SKILL.md) when opening an issue and at selection, ownership changes and publication.
 GitHub issues own the backlog, priorities, dependencies and assignments. A local entry is neither a claim nor approval to start.
 
 **Execution index:** All checkouts share one ignored `.agents/tasks/index.md`: **Active by checkout**, then **one numbered queue** of selected implementation chunks in execution order.

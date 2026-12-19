@@ -317,7 +317,7 @@ mod linux {
                                 Ok(id) if pending.len()<16=>match Pending::new(&service,id,Turn {input:input.into(),max_output_tokens,temperature,top_p,seed,reasoning,reasoning_effort,thinking_budget,answer_reserve_tokens,stream:true,..Default::default()},false) {
                                     Ok(next)=>pending.push_back(next),Err(error)=>writer.error(error).await?,
                                 },
-                                Ok(_)=>writer.error(ApiError::new(StatusCode::TOO_MANY_REQUESTS,"terminal_queue_full","at most 16 terminal operations may wait")).await?,
+                                Ok(_)=>writer.error(ApiError::new(StatusCode::TOO_MANY_REQUESTS,"stdin_queue_full","at most 16 stdin operations may wait")).await?,
                                 Err(error)=>writer.error(error).await?,
                             }
                         },
@@ -327,7 +327,7 @@ mod linux {
                                 Ok(id) if pending.len()<16=>match Pending::new(&service,id,Turn::default(),true) {
                                     Ok(next)=>pending.push_back(next),Err(error)=>writer.error(error).await?,
                                 },
-                                Ok(_)=>writer.error(ApiError::new(StatusCode::TOO_MANY_REQUESTS,"terminal_queue_full","at most 16 terminal operations may wait")).await?,
+                                Ok(_)=>writer.error(ApiError::new(StatusCode::TOO_MANY_REQUESTS,"stdin_queue_full","at most 16 stdin operations may wait")).await?,
                                 Err(error)=>writer.error(error).await?,
                             }
                         },

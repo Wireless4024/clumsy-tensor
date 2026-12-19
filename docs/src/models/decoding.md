@@ -10,7 +10,7 @@ the borrow does not reset the lane.
 prefixes. Each `TokenModel` declares its layout and arithmetic.
 `AutoTransformerModel` exposes [multi-lane append](#append-and-commit) and
 [continuous generation](#continuous-generation-and-service-sessions). A named
-browser or terminal session records a conversation, not a permanent lane
+browser or stdin session records a conversation, not a permanent lane
 reservation. For optional draft models, see [Gemma 4 assisted decoding](#gemma-4-assisted-decoding)
 and [DSpark draft scoring](#dspark-draft-scoring).
 
