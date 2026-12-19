@@ -478,7 +478,7 @@ cfg_if::cfg_if! {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
                 write!(
                     f,
-                    "module {} has no image for {}; supply one at run time through CLUMSY_KERNEL_IMAGES, or embed a kernel store at build time with CLUMSY_KERNEL_BUNDLE",
+                    "module {} has no image for {}: none was embedded at build time (CLUMSY_KERNEL_BUNDLE) or supplied at run time (CLUMSY_KERNEL_IMAGES)",
                     self.0, self.1
                 )
             }

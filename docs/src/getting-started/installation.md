@@ -286,17 +286,21 @@ ordinal for individual layers.
 
 A package from a registry builds no GPU kernel images, and this version does
 not download them. With `cuda` or `hip` enabled and nothing supplied, the build
-succeeds and the first GPU operation reports the module and target that have no
-image. Supply the images in one of two ways:
+succeeds and the first operation that loads a kernel reports the module and
+target that have no image. Supply the images in one of two ways:
 
 - **Embed them at build time.** Put the kernel archives published with the
   matching [release](https://github.com/Wireless4024/clumsy-tensor/releases) in
   one directory, each with its receipt beside it (`nn.cuda.tar.zst` with
   `nn.cuda.receipt.json`, `nn.hip.tar.zst` with `nn.hip.receipt.json`, and so on
   for every family), and build with `CLUMSY_KERNEL_BUNDLE` naming that directory.
-- **Load them at run time.** Point `CLUMSY_KERNEL_IMAGES` at a directory of
-  loose images, as [CUDA](../backends/cuda.md) and [HIP](../backends/hip.md)
-  describe.
+  A HIP archive embeds only under the compiler release its receipt names, with
+  the same `vendor-math` choice.
+- **Load them at run time.** Point `CLUMSY_KERNEL_IMAGES` at that same directory,
+  or at one of loose images. `Device::from_env` and the other
+  [environment-aware constructors](environment.md) read it; an application that
+  opens its device another way passes the images itself, as
+  [CUDA](../backends/cuda.md) and [HIP](../backends/hip.md) describe.
 
 ## LLVM 23 build host
 

@@ -108,8 +108,8 @@ directories. The next host build embeds the chosen published files.
 
 Each published image has its receipt beside it, for example
 `optim.gfx1201.receipt.json`. A
-host build with the built-in images stops when its store lacks a family's image
-or receipt or holds a malformed one, when the receipt names another image, compiler or math
+host build that embeds the built-in images stops when a family's image or receipt is
+missing or malformed, when the receipt names another image, compiler or math
 selection than the host's, or when the image manifest's resolved package
 features do not cover the host's required exports. The full built-in catalogue
 requires unrestricted pointwise operations and dtypes; a host built with `ggml`
@@ -120,10 +120,11 @@ or malformed image, the message names that variable instead. A host built
 without `ggml` accepts an image built with it. The receipt does not record
 device sources: rebuild the images after editing a kernel.
 
-With no image store at all and no `CLUMSY_AMDGPU_<FAMILY>` override, the build
-embeds no HIP image and says so in one warning. Every family then takes its
-image at run time, and a missing one is an error at first use that names both
-ways to supply it.
+The built-in HIP images are all or nothing. With none supplied by a store, an
+archive or a `CLUMSY_AMDGPU_<FAMILY>` override, the build embeds none; a
+workspace build prints one warning. Every family then takes its image at run
+time, and a missing one is an error at first use. Once any is supplied, the
+rules above apply to every family.
 
 `CLUMSY_AMDGPU_<FAMILY>` explicitly overrides a code object at build time; the
 override needs its receipt beside it too. It replaces the store entry for that

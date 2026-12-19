@@ -300,8 +300,8 @@ Compiler changes require intrinsic-linking and generated-signature checks.
 Intrinsic linking, repr(simd), simd_ffi and native f16 are private nightly ABI
 facilities in the device build, not a public scalar-type choice.
 The two workspace-wide commands below enable every feature, `hip` included, so
-the host build stops until the AMD images exist, `clumsy-misc`'s among them.
-Each stop names the command that builds the missing image.
+`clumsy-misc`'s host build stops until its AMD image exists and names the command
+that builds it. `clumsy-kernels` embeds no HIP image until its store holds them.
 
 ```sh
 cargo test -p clumsy-gpu-intrinsics --locked

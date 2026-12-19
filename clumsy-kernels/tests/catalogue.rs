@@ -53,7 +53,7 @@ fn downstream_override_is_scoped_to_one_backend() {
         });
         for (backend, enabled) in [
             (BackendKey::CUDA, cfg!(feature = "cuda")),
-            (BackendKey::HIP, cfg!(feature = "hip")),
+            (BackendKey::HIP, cfg!(feature = "hip") && cfg!(clumsy_hip_embedded)),
         ] {
             with_variant(module, backend, |resolved, variant| {
                 assert_eq!(resolved, Some(id));

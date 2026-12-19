@@ -35,9 +35,9 @@ fn selected(name: &str, images: &[StoredImage], explicit: Option<(String, PathBu
 
 /// Embed every chosen processor for a required family. An explicit family file
 /// replaces the store entry for its processor and preserves other processors.
-/// A store that is present must hold the family. With no store and no explicit
-/// file the family embeds nothing and takes its image at run time.
-pub fn embed(name: &str, images: &[StoredImage], stored: bool, module: &mut ModuleBuilder) -> Vec<String> {
+/// Once any HIP image is supplied to the build, every required family must have
+/// one. With none supplied the family embeds nothing and takes its image at run time.
+pub fn embed(name: &str, images: &[StoredImage], supplied: bool, module: &mut ModuleBuilder) -> Vec<String> {
     let variable = format!("CLUMSY_AMDGPU_{}", name.to_uppercase());
     let explicit = explicit_image(name);
     let paths = selected(
@@ -45,7 +45,7 @@ pub fn embed(name: &str, images: &[StoredImage], stored: bool, module: &mut Modu
         images,
         explicit.as_ref().map(|(gfx, path, _)| (gfx.clone(), path.clone())),
     );
-    if paths.is_empty() && !stored {
+    if paths.is_empty() && !supplied {
         return Vec::new();
     }
     assert!(
@@ -81,6 +81,13 @@ pub fn embed(name: &str, images: &[StoredImage], stored: bool, module: &mut Modu
         processors.push(gfx);
     }
     processors
+}
+
+/// Whether any family names an explicit image file.
+pub fn overridden(families: &[&str]) -> bool {
+    families
+        .iter()
+        .any(|name| env::var_os(format!("CLUMSY_AMDGPU_{}", name.to_uppercase())).is_some())
 }
 
 fn explicit_image(name: &str) -> Option<(String, PathBuf, Vec<u8>)> {
@@ -231,14 +238,14 @@ mod tests {
         assert!(extra.iter().any(|(gfx, _)| gfx == "gfx90a"));
     }
     #[test]
-    fn a_family_without_a_store_embeds_nothing() {
+    fn a_build_with_no_hip_image_embeds_nothing() {
         let directory = env::temp_dir().join(format!("clumsy-hip-no-store-{}", std::process::id()));
         let mut module = ModuleBuilder::at("binary", &directory, &directory).unwrap();
         assert!(embed("binary", &[], false, &mut module).is_empty());
     }
     #[test]
     #[should_panic(expected = "no AMD binary image in the selected image store")]
-    fn a_present_store_must_hold_the_family() {
+    fn a_supplied_catalogue_must_hold_the_family() {
         let directory = env::temp_dir().join(format!("clumsy-hip-empty-store-{}", std::process::id()));
         let mut module = ModuleBuilder::at("binary", &directory, &directory).unwrap();
         embed("binary", &[], true, &mut module);

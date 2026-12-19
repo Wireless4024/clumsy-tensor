@@ -266,9 +266,9 @@ There is no core ARITY image slot. Prefixes alone are not
 variable names.
 
 `vendor-math` uses the separate `target/kernels/vendor-math/` tree.
-A HIP `built-in` build fails when its store lacks a core-family image or the
-receipt beside it. With no store and no override it embeds nothing, and images
-load at run time. The chosen store supplies every available processor for each family,
+A HIP `built-in` build that is supplied any HIP image fails when a core-family
+image or the receipt beside it is missing. Supplied none, it embeds nothing and
+images load at run time. The chosen store supplies every available processor for each family,
 independently of `bundle`; per-family overrides replace only their own processor. An extension package
 that embeds a HIP image fails the same way when the image is missing, at its
 override or at its conventional path; explicit invalid files or store

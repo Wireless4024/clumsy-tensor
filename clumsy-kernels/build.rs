@@ -28,6 +28,7 @@ use std::fs;
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=families.rs");
+    println!("cargo::rustc-check-cfg=cfg(clumsy_hip_embedded)");
     #[cfg(any(feature = "cuda", feature = "hip", feature = "spirv"))]
     embed(&PathBuf::from(env::var_os("OUT_DIR").unwrap()));
 }
@@ -47,8 +48,6 @@ fn embed(out: &Path) {
     #[cfg(feature = "spirv")]
     let shaders = &shaders;
     #[cfg(feature = "hip")]
-    let stored = store.is_some();
-    #[cfg(feature = "hip")]
     let images = if cfg!(feature = "built-in") {
         store
             .as_ref()
@@ -57,6 +56,12 @@ fn embed(out: &Path) {
     } else {
         Vec::new()
     };
+    // The HIP catalogue is all or nothing. With no image from a store, an archive or a
+    // family file, the build embeds none and every family takes its image at run time.
+    #[cfg(feature = "hip")]
+    let supplied = images.iter().any(|image| image.backend == Backend::Hip)
+        || archives.iter().any(|archive| archive.backend == Backend::Hip)
+        || hip::overridden(FAMILIES);
     #[cfg(feature = "cuda")]
     let portable = {
         println!("cargo::rerun-if-env-changed=CLUMSY_CUDA_PORTABLE");
@@ -139,7 +144,7 @@ fn embed(out: &Path) {
             Some((name, hip::embed_archive(name, archive, &mut module)))
         } else {
             (cfg!(feature = "built-in") && (name != "ggml" || cfg!(feature = "ggml")))
-                .then(|| (name, hip::embed(name, images, stored, &mut module)))
+                .then(|| (name, hip::embed(name, images, supplied, &mut module)))
         };
         #[cfg(not(feature = "hip"))]
         let processors = None;
@@ -156,9 +161,12 @@ fn embed(out: &Path) {
         let families: Vec<_> = processors.into_iter().flatten().collect();
         if !families.is_empty() && families.iter().all(|(_, embedded)| embedded.is_empty()) {
             println!(
-                "cargo::warning=no AMD image store: no HIP image is embedded, so every family loads its image at run time; run {} or set CLUMSY_KERNEL_BUNDLE to embed them",
+                "cargo::warning=no AMD image was supplied to this build: no HIP image is embedded and every family loads its image at run time; run {} or set CLUMSY_KERNEL_BUNDLE to embed them",
                 amd_rebuild("<gfx>")
             );
+        }
+        if families.iter().any(|(_, embedded)| !embedded.is_empty()) {
+            println!("cargo::rustc-cfg=clumsy_hip_embedded");
         }
         warn_partial_processors(&families);
     }
@@ -312,9 +320,15 @@ fn image_store() -> Option<ImageStore> {
             "CLUMSY_KERNEL_BUNDLE={} is not a directory",
             store.directory().display()
         );
-        // Per-family overrides may supply the complete set. Each missing family
-        // otherwise reports its rebuild command without watching a missing path.
-        return None;
+        // Cargo reruns a script that watches a missing path on every build, so only an
+        // existing store is watched. A workspace that has a `target` directory gets an
+        // empty store, so images published later are still noticed.
+        if package.parent().is_some_and(|root| root.join("target").is_dir()) {
+            let _ = std::fs::create_dir_all(store.directory());
+        }
+        if !store.directory().is_dir() {
+            return None;
+        }
     }
     println!("cargo::rerun-if-changed={}", store.directory().display());
     let images = store.images().expect("native images");
