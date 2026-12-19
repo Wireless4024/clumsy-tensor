@@ -68,6 +68,46 @@ ships without vendor math libraries, and the fast variants offset that. These
 kernels also run under a host built with the default policy. A build from
 source keeps the default PyTorch operation order.
 
+## Publishing the crates
+
+The crates of a release are uploaded from an export of the released commit,
+never from a checkout. Prepare the export and get the upload order:
+
+```sh
+git archive "$tag" | tar -x -C "$export"
+tools/prepare-publication.py "$export" $packages > order.txt
+```
+
+[`tools/prepare-publication.py`](https://github.com/Wireless4024/clumsy-tensor/blob/main/tools/prepare-publication.py)
+explains each change it makes: it marks the named packages publishable, removes
+the CUDA carrier, the development lock file and the dev-dependencies that would
+make a loop, and prints the packages with every dependency before its user.
+
+Upload one package at a time, in that order, from the export:
+
+```sh
+cargo publish -p "$package"
+```
+
+- **One at a time.** The workspace declares its own crates as registry
+  dependencies and patches them to local paths. Cargo's check before an upload
+  builds the package against the registry, so each dependency has to be there
+  first; a single command for the whole set cannot find them.
+- **Kernel families need `--features std`** for that check. They are `no_std`
+  libraries unless `std` is on, and do not build alone without it. This applies
+  to `clumsy-kernels-binary`, `-conv`, `-data`, `-ggml`, `-indexing`, `-nn`,
+  `-optim`, `-reduce`, `-ternary`, `-transformer` and `-unary`.
+- **crates.io limits new crate names** to five at once and then one every ten
+  minutes. A refused upload names the time the next one is accepted, and
+  nothing was uploaded for it.
+- **An upload cannot be undone.** A version can be yanked, never replaced. Run
+  `cargo publish --dry-run` for the first package before the real one.
+
+The packages hold no version-control record, because an export has no Git
+directory. They build no GPU kernel images either:
+[GPU kernels for a registry package](../getting-started/installation.md#gpu-kernels-for-a-registry-package)
+says how a consumer supplies them.
+
 ## Distributing one binary for NVIDIA and AMD
 
 If your fork ships one binary for NVIDIA GPUs **and for AMD-only systems**,

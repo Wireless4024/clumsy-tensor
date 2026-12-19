@@ -43,7 +43,7 @@ Help us learn, build, and make that promise real.
   [Codespace](#try-in-github-codespaces) suits reading code, editing and
   lightweight checks.
 - **Expect an alpha, nightly-Rust workspace.** APIs may change before 1.0, and
-  [dependency use may not work out of the box yet](STATUS.md#ground-rules). CUDA is the main
+  [dependency use is lightly exercised](STATUS.md#ground-rules). CUDA is the main
   optimization target; HIP has less tuning, and CPU is an unoptimized correctness
   oracle.
 
@@ -324,7 +324,7 @@ scalar execution under Miri and on GPU targets.
   something small to run.
 
 [STATUS.md](STATUS.md) has the table by crate, the ground rules (nightly Rust,
-no out-of-the-box dependency use, `anyhow` errors), what is not supported and
+lightly exercised dependency use, `anyhow` errors), what is not supported and
 what is planned.
 
 The book records checked workloads and their limits. Start with

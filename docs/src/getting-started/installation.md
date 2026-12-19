@@ -1,7 +1,10 @@
 # Installation
 
-**Start from a checkout for now.** Using Clumsy as a dependency in another
-project may not work out of the box yet. The instructions below use the full
+**A checkout is the well-trodden start.** The library crates are also on
+crates.io: a project that depends on `clumsy-tensor` builds and runs on the CPU
+with a nightly toolchain, and takes
+[GPU kernels from a release download](#gpu-kernels-for-a-registry-package).
+That route is lightly exercised. The instructions below use the full
 repository. Future releases aim to make it easier to add Clumsy to a project
 without cloning this repository.
 

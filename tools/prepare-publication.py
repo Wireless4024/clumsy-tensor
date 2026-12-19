@@ -105,8 +105,9 @@ def main() -> int:
         sys.exit(f"{root} is a checkout: run this on an export")
 
     # Names and `publish` settings are checked before the first edit. The
-    # dependency checks read the stripped manifest and come after it; a run they
-    # stop is repeated with the corrected names.
+    # dependency checks read the stripped manifest and come after it. A run they
+    # stop has already marked its packages: repeat it with names added, or on a
+    # fresh export when a name has to go.
     workspace = tomllib.loads((root / "Cargo.toml").read_text())
     manifests = members(root, workspace)
     if missing := sorted(release - manifests.keys()):
