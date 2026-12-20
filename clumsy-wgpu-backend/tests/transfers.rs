@@ -35,7 +35,9 @@ fn unaligned_partial_uploads_preserve_canaries_and_queue_order() -> Result<()> {
             .context("unexpected oversized buffer")?;
         assert!(!error.is::<clumsy_kernels::backend::AllocationPressure>());
         assert!(
-            (clumsy_wgpu_backend::SHADER_PASSTHROUGH | clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES)
+            (clumsy_wgpu_backend::SHADER_PASSTHROUGH
+                | clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES
+                | clumsy_wgpu_backend::TIMESTAMP_QUERY)
                 .contains(clumsy_wgpu_backend::device_features(device.as_ref()).context("not WGPU")?)
         );
         let mut expected: Vec<u8> = (0..31).map(|at| at as u8 ^ 0xa5).collect();

@@ -184,8 +184,7 @@ fn float_controls(adapter: &wgpu::Adapter) -> FloatControls {
 #[derive(Debug, PartialEq, Eq)]
 struct Arguments {
     adapter: usize,
-    /// Whether the device enables the optional shader features its adapter
-    /// offers. Without them every entry runs its most portable record.
+    /// Enable the optional shader features and pass timestamps the adapter offers.
     optional: bool,
 }
 impl Arguments {
@@ -408,7 +407,7 @@ impl Device {
         // shader feature the adapter offers is enabled here, unless the
         // arguments decline them, and each record's requirements are compared
         // with the grant.
-        let (features, float_controls, subgroups) = if passthrough && optional {
+        let (mut features, float_controls, subgroups) = if passthrough && optional {
             (
                 adapter.features() & crate::artifact::OPTIONAL_SHADER_FEATURES,
                 float_controls(&adapter),
@@ -417,14 +416,17 @@ impl Device {
         } else {
             (wgpu::Features::empty(), FloatControls::default(), Subgroups::default())
         };
+        if passthrough {
+            features |= wgpu::Features::PASSTHROUGH_SHADERS;
+        }
+        // Pass timestamps are independent of the shader form and its record requirements.
+        if optional {
+            features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        }
         let (raw, queue) = clumsy_runtime::block_on_bare(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("clumsy-wgpu"),
             required_limits: requested_limits(&adapter.limits()),
-            required_features: if passthrough {
-                wgpu::Features::PASSTHROUGH_SHADERS | features
-            } else {
-                wgpu::Features::empty()
-            },
+            required_features: features,
             ..Default::default()
         }))
         .context("open WGPU device")?;
@@ -1166,6 +1168,49 @@ mod tests {
             }
             device.check_error()
         })
+    }
+
+    #[test]
+    #[ignore = "requires a reserved hardware adapter"]
+    fn native_pass_timing_counts_repetitions_and_declines_without_queries() -> Result<()> {
+        // An overwrite-only workload cannot distinguish n dispatches from one.
+        const COUNT: &str = "
+            @group(0) @binding(0) var<storage, read_write> counts: array<u32>;
+            @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3u) {
+                counts[id.x] += 1u;
+            }";
+        for features in ["features=none", "features=all"] {
+            clumsy_runtime::block_on_bare(async {
+                let device = Rc::new(Device::open(&selected(features)?)?);
+                let pipeline = Pipeline::create(&device, "count", Source::Wgsl(COUNT), 64, &[true]).await?;
+                let spec = BufferSpec::new(Format::Dense(DType::U32), 4096, 4)?;
+                let buffer = Rc::new(device.allocate(spec).await?);
+                // SAFETY: this test exclusively owns the counters and orders all accesses on one queue.
+                unsafe { transfer::write(device.clone(), buffer.clone(), 0, vec![0; 4096]).await? };
+                let dispatch =
+                    crate::dispatch::Dispatch::new(&device, Rc::new(pipeline), &[&buffer.raw], &[0; 4], 1024).await?;
+                let enabled = device.raw.features().contains(crate::TIMESTAMP_QUERY);
+                if features == "features=none" {
+                    assert!(!enabled);
+                }
+                assert!(dispatch.time(&device, 0).await.is_err());
+                for n in [1, 7] {
+                    let measurement = dispatch.time(&device, n).await?;
+                    assert_eq!(measurement.is_some(), enabled);
+                    if let Some(sample) = measurement {
+                        assert_eq!(sample.repetitions, n);
+                        assert!(sample.mean_us().is_finite() && sample.mean_us() > 0.);
+                    }
+                }
+                dispatch.run(&device)?;
+                // SAFETY: the read follows all writes to this private allocation.
+                let bytes = unsafe { transfer::read(device, buffer, 0..4096).await? };
+                let expected: u32 = if enabled { 9 } else { 1 };
+                assert_eq!(bytes, expected.to_le_bytes().repeat(1024));
+                Ok::<_, anyhow::Error>(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

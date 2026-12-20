@@ -2,6 +2,9 @@
 //! family entries (`cargo xtask spirv`).
 #![cfg(feature = "wgpu")]
 
+#[path = "wgpu_backend/timing.rs"]
+mod timing;
+
 use clumsy_compute::{
     BF16,
     F4E2M1FN,
@@ -121,9 +124,11 @@ fn device() -> Result<Device> {
         let info = clumsy_wgpu_backend::adapter_info(value.erased()).expect("selected WGPU owner");
         let features = clumsy_wgpu_backend::device_features(value.erased()).expect("selected WGPU owner");
         assert!(
-            (clumsy_wgpu_backend::SHADER_PASSTHROUGH | clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES)
+            (clumsy_wgpu_backend::SHADER_PASSTHROUGH
+                | clumsy_wgpu_backend::OPTIONAL_SHADER_FEATURES
+                | clumsy_wgpu_backend::TIMESTAMP_QUERY)
                 .contains(features),
-            "qualification allows shader passthrough and the optional shader features only"
+            "unexpected WGPU device features: {features:?}"
         );
         eprintln!("WGPU_TENSOR_ADAPTER {info:?}");
     }

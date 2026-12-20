@@ -228,8 +228,12 @@ Input and weight gradients use those same statistics, not a second estimate.
 
 Each of these built-in launches is admitted before allocating its result,
 except for copies into fresh storage, which allocate the destination first
-and admit each copy after. Native multi-entry preparation and `Prepared::time`
-currently report unsupported for Dynamic. Tensor's
+and admit each copy after. Native multi-entry preparation is unsupported on
+Dynamic. `Prepared::time(n)` delegates to the provider's optional `Backend::time`
+on the retained command. Return `Ok(None)` without running it if timing is
+unavailable, as the default does. Otherwise time all `n` repetitions on the
+device and complete the measurement before returning, as in
+[WGPU](wgpu.md#prepared-kernel-timing). Tensor's
 [dynamic backend test](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/dynamic_backend.rs)
 shows the full calling pattern for the example provider's `example_scale`
 entry: the packet, its `admit` predicate and the binding callback.
@@ -336,6 +340,5 @@ Ordinary supported Add/matmul preserve Tensor's forward-capture and gradient
 metadata rules. Actual backward execution still needs the provider to implement
 the operations used by that derivative, or the same permission for the ones that
 take the last resort; a gradient accumulated in place always needs the provider.
-Native graph capture, general device
-timing and a complete accelerator training surface are not supplied by this
-generic integration.
+Native graph capture and a complete accelerator training surface are not
+supplied by this generic integration.

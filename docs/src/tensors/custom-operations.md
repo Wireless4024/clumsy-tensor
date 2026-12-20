@@ -331,7 +331,8 @@ and `second_launch_decision()` describe preparation, not a frozen replay policy.
 
 `time(n)` returns `DeviceTiming { elapsed_ms, repetitions, method }`; `mean_us()`
 divides the batch interval by its repetition count. CUDA/HIP use native events
-around retained graph replay.
+around retained graph replay. [WGPU](../backends/wgpu.md#prepared-kernel-timing)
+uses timestamps around one compute pass when the device enables them.
 
 Timing synchronously completes its measurement through the backend's existing
 completion owner. CPU, empty invocations and zero repetitions return errors
@@ -400,8 +401,8 @@ Prepared Dynamic execution retains the provider's concrete command together with
 Tensor's input read guards and output write guards. Repeated `run()` does not
 rebuild the packet, load modules, recover resource types or consult the provider
 registry. The SDK owns resource completion and cancellation; retained handles do
-not replace the Tensor access guards. Dynamic device timing and native multi-entry
-preparation are currently unsupported.
+not replace the Tensor access guards. Device timing requires provider support;
+native multi-entry preparation is unsupported.
 
 The separate [backend example](https://github.com/Wireless4024/clumsy-tensor/tree/main/tools/backend-sdk-example)
 registers `example_scale` and demonstrates this schema. The public Tensor

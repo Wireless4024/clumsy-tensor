@@ -20,8 +20,8 @@ Select `CLUMSY_DEVICE=wgpu` or `CLUMSY_DEVICE='wgpu(adapter=0)'`.
 
 The provider accepts `adapter=<ordinal>` and `features=<all|none>`, separated
 by a comma, each at most once; an empty argument string is `adapter=0,features=all`.
-`features=none` opens the device without the optional shader features and
-selects a portable record where one exists; entries without a compatible record are refused.
+`features=none` disables both optional shader features and [pass timestamps](../docs/src/backends/wgpu.md#prepared-kernel-timing).
+It selects a portable record where one exists; entries without a compatible record are refused.
 The ordinal indexes the enumerated discrete/integrated hardware adapters: the
 Vulkan ones, or the Metal ones on an Apple platform that offers no Vulkan 1.2
 or newer adapter.
@@ -46,7 +46,7 @@ already initialized erased owner, without opening another device.
 | Kernel launches | Any embedded family entry through `Operation::Kernel`, with the entry's own packet; `supports` answers from the named module's embedded entry table |
 | Retained dispatch | Pipeline, bind group, and grid retained through the public erased SDK |
 | Numerical behavior | Native shader F32 arithmetic; F16 and BF16 values [converted in software](../docs/src/backends/spirv.md#current-profile-and-numerical-policy), except that an F16 entry runs its [native record](../docs/src/backends/spirv.md#entry-records) in 16-bit floats where the device grants it |
-| Optional tuning | No alternatives or timer in this provider; prepare options do not enroll a tuner |
+| Timing | `Prepared::time(n)` uses one compute pass with `TIMESTAMP_QUERY` where available; no tuner is enrolled |
 
 Semantic binary and matmul operations, a kernel launch that names no module
 or an entry its module lacks, encoded arithmetic, and optional wide arithmetic
