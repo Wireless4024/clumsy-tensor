@@ -154,8 +154,9 @@ preset's `workspace_bytes` reserve applies to embedding work, not later chat
 prefill. Admission remains a snapshot and cannot prevent another process
 consuming memory afterward.
 
-Streaming or lazy text loads, visual-input preparation, image/audio work,
+Streaming or lazy text loads, visual-input preparation, audio, CPU image work,
 embedding reconfiguration/clear and shutdown retire the idle embedding model.
+A direct GPU image request retires embeddings only on the image GPU.
 Embedding requests suspend text if they lack a complete text resource and
 device plan. Retention does not enable parallel requests or automatically
 select another registered chat model.

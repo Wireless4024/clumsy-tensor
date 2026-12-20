@@ -30,9 +30,10 @@ ID, not source code. The persistent server can load, unload and replace models
 through the [management API](serving.md#start-idle-and-manage-models), with one
 selected logical text model. Configured image, Whisper/Qwen3-ASR transcription,
 Qwen3-TTS synthesis and Qwen3 embedding tasks use the same
-serial inference FIFO. The embedding task can retain weights alongside a
-supported resident text worker under combined memory admission; this does not
-enable parallel transactions. General multi-model chat routing is not implemented.
+bounded inference queue. Only plain chat and direct image requests on
+[separate GPUs](serving.md#fifo-model-residency) can run together. The embedding
+task can retain weights alongside supported resident text but still takes an
+exclusive turn. General multi-model chat routing is not implemented.
 Conditional-generation names select the implemented decoder tower. An explicit
 `ModelLoadOptions::images` / `serve --images` request additionally loads its
 supported visual component and processor assets through the same resident
@@ -160,8 +161,8 @@ The default `retention: "auto"` reuses embedding weights across batches and
 preserves supported resident text when both fit. `retention: "release"` uses
 per-batch loading and text suspension. Warm batches still check their actual
 working set. Text prefill workspace uses explicit device headroom; the retained
-persistent plan is not a universal activation bound. Visual/media phases retire
-idle embedding weights. Resident text replacements keep them when the pair fits. See the
+persistent plan is not a universal activation bound. Direct GPU image jobs
+retire only embeddings on their device. Resident text replacements keep them when the pair fits. See the
 [residency contract](embeddings.md#lifecycle-and-observability).
 
 Bounded trained CUDA checks cover the 0.6B BF16 model with cuBLASLt, Q8 vector
@@ -314,7 +315,7 @@ dense history interchange. Exact restored lanes keep their pages private until
 reset because token-identical cached pages can have different FP8 scales.
 Manual live checkpoints preserve a caller-acknowledged request boundary. Host and Disk modes
 also park live generation requests with bounded async backups and restores;
-the HTTP FIFO still serializes transactions. Native copies use persistent copy
+the HTTP FIFO still serializes text turns. Native copies use persistent copy
 streams, with ordinary kernels used while shared-slab range leases are held.
 The first early-backup policy considers completed retained contexts.
 
@@ -433,9 +434,9 @@ input, `previous_response_id`, encrypted compaction items and hosted response
 storage are not implemented.
 
 The separate [image API](image-generation.md) runs one Qwen-Image 2.1 generation
-or reference edit through the shared inference FIFO. The controller
-releases text when an image reaches the head and reloads text on the next text
-request. Both image routes return one base64 RGBA PNG and share bounded seeds,
+or reference edit at a time. On a shared GPU the controller releases text
+for the image and reloads it on the next text request. Both image routes
+return one base64 RGBA PNG and share bounded seeds,
 steps, phase progress and cancellation through native cleanup. The Images
 dashboard generates from text; multipart `POST /v1/images/edits` and
 [Open WebUI's Images playground](openwebui.md#edit-reference-images) accept

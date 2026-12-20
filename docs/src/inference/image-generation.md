@@ -13,7 +13,7 @@ For generated-file editing inside a saved conversation, stock
 [Open WebUI Native image functions](openwebui.md#generate-and-edit-with-native-chat-tools)
 use these same image endpoints and return textual file references to the chat model.
 
-This direct interface uses automatic FIFO text/image switching.
+This direct interface lets you keep chatting on a separate GPU.
 The [Responses image tool](responses.md#image-generation-tool) provides
 model-selected prompt-only generation. Reference/edit inputs through that tool,
 masks and batch generation are unsupported. Seeded CPU/CUDA fixtures exercise the serial pipeline
@@ -200,9 +200,14 @@ when enabling a pair of references at this area, then save that profile.
 
 ### Shared FIFO residency
 
-Text and image requests share one bounded FIFO. When an image request reaches
-the head, the controller releases the text numerical worker, then runs the image
-components one at a time. The selected cache mode controls whether compatible
+Select one device for the whole image preset. The prompt encoder, vision and
+reference path for edits, denoiser and VAE run there, one phase at a time.
+Their weights need not all fit at once. A resident plain-text model on another
+GPU can continue generating without unloading. Both jobs count against the
+same request capacity and host memory limits, including pinned staging.
+
+On the same GPU, the controller waits for earlier work to finish, releases
+the text worker and runs the image job. The selected cache mode controls whether compatible
 completed text state is discarded or preserved before that release. Text stays
 `released` after the image finishes; the next queued text request reloads the
 captured model and uses a compatible saved checkpoint when available. See
@@ -585,6 +590,7 @@ does not mean VAE decoding or output encoding has finished. Text `ready` stays
 false when only image components are configured.
 
 Top-level `scheduler` reports `policy: "fifo"`, `active`, `waiting` and `capacity`.
+`active` means at least one request owns a turn. `waiting` excludes all active turns.
 Waiting image requests do not replace the current job or acquire a job ID until
 dispatch. Disconnect their HTTP request to cancel while waiting. The FIFO slot
 remains occupied through native cleanup for requests that have started.
@@ -666,11 +672,12 @@ provide larger ceilings; the actual expanded prefix and phase memory are still
 checked. These ceilings are not preallocated reservations or a claim that the
 workload fits 16 GB. Multiple references add their requirements together.
 
-A rejected phase memory policy returns HTTP 503 with
-`error.code = "memory_admission_failed"`; the latest job retains the structured
-rejection report. Cleanup completes before a retry or configuration change is
-admitted. Allocation or execution failures outside that policy remain ordinary
-generation errors.
+Phase memory rejection or a recognized device memory shortage returns HTTP 503
+with `error.code = "memory_admission_failed"`. The error names the phase and
+device; the job retains the admission report when available. The server does
+not move the work or unload a resident chat model on another GPU to make room.
+Cleanup completes before another image runs. Other execution failures remain
+ordinary generation errors.
 
 For example, a 1024×1024 output has a 0.5 MiB initial BF16 latent, an 8 MiB BF16
 RGBA output and a 16 MiB F32 conversion before interleaving/PNG encoding.

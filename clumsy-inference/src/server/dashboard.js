@@ -158,7 +158,7 @@ function controls() {
     : busy ? "A response is in progress. Stop it or wait before sending another message."
     : state?.state === "released" ? "Sending a message resumes the text model. Reloading may take a moment."
     : ["loading", "reloading", "releasing"].includes(state?.state) ? "The model is preparing. Your message will wait until it is ready."
-    : state?.scheduler?.active ? "Another request is running. Your message will wait in the queue." : "");
+    : state?.scheduler?.active ? "Another request is running. Your message may need to wait for the device." : "");
   $("send").title = sendReason;
   if ($("chat-action-reason")) { $("chat-action-reason").textContent = sendReason; $("chat-action-reason").hidden = !sendReason; }
   $("allow-artifacts").disabled = !canRequestText() || busy || Boolean(toolReason);

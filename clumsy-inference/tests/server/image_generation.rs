@@ -241,6 +241,9 @@ fn direct_image_png_validation_and_fifo_handoff() {
     let (code, rejected) = server.request("POST", "/v1/images/generations", &request(2).to_string());
     assert_eq!(code, 503, "{rejected}");
     assert_eq!(rejected["error"]["code"], "memory_admission_failed");
+    let device: clumsy_tensor::DeviceSelector = limited["device"].as_str().unwrap().parse().unwrap();
+    let message = rejected["error"]["message"].as_str().unwrap();
+    assert!(message.contains(&format!("conditioning on {device}")), "{rejected}");
     let rejected_status = image_status(&server, false);
     assert_eq!(rejected_status["accepted_requests"], 0);
     assert_eq!(

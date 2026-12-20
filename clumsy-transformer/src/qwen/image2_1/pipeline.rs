@@ -373,12 +373,22 @@ impl Pipeline {
         // This guard outlives the inner future and all its component owners.
         // Cancellation drains their stream-ordered frees before this borrow ends.
         let mut cleanup = Cleanup(Some(&self.device));
+        // A loader may fail its own preflight before the first Admitted event.
+        let mut stage = "initializing";
         let result = self
-            .generate_inner(prompt, references, latents, options, &mut observe)
+            .generate_inner(prompt, references, latents, options, &mut observe, &mut stage)
             .await;
-        self.device.synchronize().await?;
-        cleanup.0 = None;
-        result
+        let drained = self.device.synchronize().await;
+        if drained.is_ok() {
+            cleanup.0 = None;
+        }
+        drained.and(result).map_err(|error| {
+            if error.is::<clumsy_nn::resource::Denied>() || clumsy_tensor::memory::is_memory_pressure(&error) {
+                error.context(format!("image {stage} on {}", self.device))
+            } else {
+                error
+            }
+        })
     }
     async fn generate_inner(
         &self,
@@ -387,6 +397,7 @@ impl Pipeline {
         latents: Tensor,
         options: GenerateOptions,
         observe: &mut impl FnMut(Event) -> Result<()>,
+        stage: &mut &'static str,
     ) -> Result<Tensor> {
         // The input has moved into this future before waiting, so it also drops
         // before the outer cleanup guard on cancellation of this first wait.
@@ -544,6 +555,7 @@ impl Pipeline {
         };
         let features = if let Some(plan) = &reference_plan {
             let source = self.sources.vision.as_ref().context("missing visual source")?;
+            *stage = Phase::Vision.name();
             let encoder = vision::VisionEncoder::from_archive_admitted(
                 source.checkpoint.config.clone(),
                 source.checkpoint.weights.fork(),
@@ -582,6 +594,7 @@ impl Pipeline {
             Vec::new()
         };
 
+        *stage = Phase::Conditioning.name();
         let encoder = TextEncoder::from_archive_admitted(
             self.sources.text_encoder.config.clone(),
             self.sources.text_encoder.weights.fork(),
@@ -617,6 +630,7 @@ impl Pipeline {
         self.released(Phase::Conditioning, observe).await?;
 
         let reference_latents = if !references.is_empty() {
+            *stage = Phase::ReferenceEncoding.name();
             let encoder = vae::Encoder::from_archive_admitted(
                 self.sources.decoder.config.clone(),
                 self.sources.decoder.weights.fork(),
@@ -659,6 +673,7 @@ impl Pipeline {
             Vec::new()
         };
 
+        *stage = Phase::Denoising.name();
         let transformer = dit::Transformer::from_archive_admitted(
             self.sources.transformer.config.clone(),
             self.sources.transformer.weights.fork(),
@@ -728,6 +743,7 @@ impl Pipeline {
         drop(reference_latents);
         self.released(Phase::Denoising, observe).await?;
 
+        *stage = Phase::Decoding.name();
         let decoder = vae::Decoder::from_archive_admitted(
             self.sources.decoder.config.clone(),
             self.sources.decoder.weights.fork(),

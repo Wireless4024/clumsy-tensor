@@ -34,7 +34,7 @@ ordinary chat users do not need the Clumsy credential; trusted WebUI administrat
 | Speech playback | Point TTS directly at Clumsy; select a CustomVoice preset or a saved Base voice using its exact model alias and voice ID. |
 | Voice creation and storage | Design, preview and save in Clumsy's Speech playground; the model-bound prompt and reference WAV live beside its speech profile. |
 | Conversation/image storage | Open WebUI stores its database and image uploads under its configured data directory. |
-| FIFO text/image switching | Clumsy releases text for an image and runs image components serially. A server tool restores text within its parent response; direct Images requests restore it on the next text request. |
+| FIFO text/image switching | Direct Images requests can run alongside plain chat on a separate GPU. On one GPU, the next text request restores chat. A server image tool releases and restores text within its parent response. |
 | Stop | Cancels active streamed text, queued text and active Native image generation/editing in chat through the client transport. |
 | Model management | Use provider `llama.cpp` with Responses and dynamic discovery for explicit download, load and unload. Clumsy retains source mappings and the latest acquisition state. Use Clumsy's API to remove eligible owned downloads; the stock picker has deletion limitations below. |
 | Document retrieval | Configure the dedicated Qwen3 embedding task and select OpenAI embeddings under Documents. Keep the normal chat model for answering; see [document retrieval](#document-retrieval). |

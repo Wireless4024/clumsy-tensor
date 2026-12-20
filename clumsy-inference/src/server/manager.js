@@ -1200,7 +1200,7 @@ function imageGenerator(request = api, now = () => performance.now()) {
       if (!this.image?.enabled) return "Image generation requires an executable built with image-io.";
       if (!this.connected) return "Reconnect to the server to generate images.";
       if (!this.available) return "Wait for model cleanup or server shutdown.";
-      return this.configured ? "Requests run in FIFO order. Text suspends automatically; image components load one at a time." : "Choose a saved local profile or download a preset.";
+      return this.configured ? "FIFO on one GPU. Chat can continue on another GPU. Image components load one at a time." : "Choose a saved local profile or download a preset.";
     },
     get progress() {
       if (this.pending === "generate" && !this.imageBusy) return "Waiting for its turn";
@@ -1211,7 +1211,7 @@ function imageGenerator(request = api, now = () => performance.now()) {
       if (job.state === "cancelled") return "Image request cancelled";
       if (job.state === "failed") return job.error?.error?.message || "Image generation failed";
       return job.phase === "denoising" ? `Denoising · step ${job.completed_steps} of ${job.total_steps}`
-        : ({ suspending_text: "Suspending text model", opening: "Opening components", initializing: "Creating initial noise", vision: "Encoding reference features", conditioning: "Encoding prompt",
+        : ({ preparing: "Preparing image device", opening: "Opening components", initializing: "Creating initial noise", vision: "Encoding reference features", conditioning: "Encoding prompt",
           reference_encoding: "Encoding reference latents", decoding: "Decoding image", encoding: "Encoding PNG" }[job.phase] || "Generating image");
     },
     get completedSteps() { return this.image?.job?.completed_steps || 0; },

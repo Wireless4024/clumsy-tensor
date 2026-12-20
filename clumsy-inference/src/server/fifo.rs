@@ -9,7 +9,8 @@ pub(super) struct Queue {
 }
 struct Entry {
     acquired: Cell<bool>,
-    changed: Notify,
+    // Unknown bodies, CPU, and transactions which can change residency fence all GPUs.
+    gpu: Cell<Option<DeviceSelector>>,
 }
 pub(super) struct Ticket {
     queue: Rc<Queue>,
@@ -34,7 +35,7 @@ impl Queue {
         }
         let entry = Rc::new(Entry {
             acquired: Cell::new(false),
-            changed: Notify::new(),
+            gpu: Cell::new(None),
         });
         entries.push_back(entry.clone());
         drop(entries);
@@ -49,21 +50,46 @@ impl Queue {
     }
     pub fn status(&self) -> Value {
         let entries = self.entries.borrow();
-        let active = entries.front().is_some_and(|entry| entry.acquired.get());
-        json!({"policy":"fifo", "active":active, "waiting":entries.len() - usize::from(active), "capacity":self.capacity})
+        let active = entries.iter().filter(|entry| entry.acquired.get()).count();
+        json!({"policy":"fifo", "active":active != 0, "waiting":entries.len() - active, "capacity":self.capacity})
     }
 }
 impl Ticket {
-    pub fn is_head(&self) -> bool {
+    pub fn narrow(&self, device: DeviceSelector) {
+        if device != DeviceSelector::Cpu {
+            assert!(!self.entry.acquired.get() && self.entry.gpu.get().is_none());
+            self.entry.gpu.set(Some(device));
+            self.queue.changed.notify_waiters();
+        }
+    }
+    // Include earlier waiters, not just current owners: neither a slow upload
+    // nor cancellation of the current owner may change same-device order.
+    fn can_pass(&self, allows: impl Fn(DeviceSelector) -> bool) -> bool {
         self.queue
             .entries
             .borrow()
-            .front()
-            .is_some_and(|entry| Rc::ptr_eq(entry, &self.entry))
+            .iter()
+            .take_while(|entry| !Rc::ptr_eq(entry, &self.entry))
+            .all(|entry| entry.gpu.get().is_some_and(&allows))
+    }
+    pub fn is_head(&self) -> bool {
+        let gpu = self.entry.gpu.get();
+        self.can_pass(|earlier| gpu.is_some_and(|device| device != earlier))
+    }
+    /// Earlier exclusive work can release or replace the worker. Resolve its
+    /// actual placement only after that work (including cleanup) has left.
+    pub async fn wait_for_placement(&self) {
+        loop {
+            let changed = self.queue.changed.notified();
+            if self.can_pass(|_| true) {
+                return;
+            }
+            changed.await;
+        }
     }
     pub async fn wait(&self) {
         loop {
-            let changed = self.entry.changed.notified();
+            let changed = self.queue.changed.notified();
             if self.is_head() {
                 if !self.entry.acquired.replace(true) {
                     self.queue.changed.notify_waiters();
@@ -82,11 +108,7 @@ impl Drop for Ticket {
             .position(|entry| Rc::ptr_eq(entry, &self.entry))
             .expect("live FIFO ticket");
         entries.remove(index);
-        let next = (index == 0).then(|| entries.front().cloned()).flatten();
         drop(entries);
-        if let Some(next) = next {
-            next.changed.notify_waiters();
-        }
         self.queue.changed.notify_waiters();
     }
 }
@@ -94,6 +116,41 @@ impl Drop for Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[clumsy_compute_macros::test]
+    async fn gpu_fifo_respects_waiters_barriers_and_cleanup_without_blocking_another_gpu() -> Result<()> {
+        let queue = Queue::new(4, Rc::new(Notify::new()));
+        let upload = queue.enqueue()?;
+        let cuda = queue.enqueue()?;
+        let hip = queue.enqueue()?;
+        hip.narrow(DeviceSelector::Hip(0));
+        assert!(cuda.wait_for_placement().now_or_never().is_none());
+        assert!(hip.wait().now_or_never().is_none());
+        upload.narrow(DeviceSelector::Cuda(0));
+        cuda.wait_for_placement().await;
+        cuda.narrow(DeviceSelector::Cuda(0));
+        assert!(cuda.wait().now_or_never().is_none());
+        hip.wait().now_or_never().expect("independent of both CUDA tickets");
+        upload.wait().await;
+        let barrier = queue.enqueue()?;
+        assert!(queue.enqueue().is_err());
+        assert_eq!(queue.status()["waiting"], 2);
+        let cleanup = upload.clone();
+        drop(upload);
+        assert!(cuda.wait().now_or_never().is_none());
+        drop(cleanup);
+        cuda.wait().now_or_never().expect("CUDA cleanup complete");
+        drop(hip);
+        let retry = queue.enqueue()?;
+        retry.narrow(DeviceSelector::Hip(0));
+        assert!(barrier.wait().now_or_never().is_none());
+        assert!(retry.wait().now_or_never().is_none());
+        drop(barrier);
+        retry
+            .wait()
+            .now_or_never()
+            .expect("cancelled barrier no longer fences HIP");
+        Ok(())
+    }
     #[clumsy_compute_macros::test]
     async fn fifo_follows_enqueue_order_and_last_cleanup_owner() -> Result<()> {
         let queue = Queue::new(3, Rc::new(Notify::new()));
