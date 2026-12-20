@@ -130,23 +130,26 @@ No Hub download and no full-size model is part of them.
 
 ## Retained embeddings and text restoration
 
-Prepare the generated SmolLM3 fixture under
-`clumsy-transformer/tests/fixtures/generated/smollm3` and the
+Prepare the generated SmolLM3 and Qwen3.5 fixtures under
+`clumsy-transformer/tests/fixtures/generated/` and the
 [tiny Qwen3 embedding fixture](../clumsy-transformer/manual-tests/qwen/qwen3_embedding.md#qwen3-embeddings).
+The CPU switch test pads declared backing and workspace to exercise the
+12 GiB boundary without allocating gigabytes. It switches text models twice
+with one retained embedding model, then exceeds the budget by one byte.
 The cancellation regression loads real CPU embedding weights and pauses their
 retirement at a controlled barrier while the text restoration is cancelled.
 It requires the next FIFO request to remain blocked until retirement completes.
 
 ```sh
 CLUMSY_DEVICE=cpu CLUMSY_EMBEDDING_MODEL=/absolute/path/to/tiny/model \
-cargo test --locked --release -p clumsy-inference --bin clumsy-inference \
-  cancelled_text_restore_retains_embedding_cleanup_admission -- --ignored --nocapture
+cargo test --locked --no-default-features -p clumsy-inference --bin clumsy-inference \
+  -- --ignored text_switch_ cancelled_text_restore_retains_embedding_cleanup_admission
 ```
 
 This checks cleanup ownership and cancellation ordering; native numerical and
 OpenWebUI retrieval checks remain separate qualification.
 
-Prepare the generated Qwen3.5 fixture as well for actual HTTP coexistence and
+For HTTP coexistence and
 pressure fallback in Host and Disk modes:
 
 ```sh

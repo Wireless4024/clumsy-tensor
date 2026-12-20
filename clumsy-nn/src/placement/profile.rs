@@ -178,6 +178,12 @@ impl<'de> Deserialize<'de> for PlacementProfile {
     }
 }
 impl PlacementProfile {
+    /// True when every group is resident regardless of which rule matches.
+    pub fn fully_resident(&self) -> bool {
+        self.default_residency == Residency::Resident
+            && self.rules.iter().all(|rule| rule.residency == Residency::Resident)
+    }
+
     /// Semicolon-separated group-prefix assignments, for example
     /// `model.layers.[18..36]=hip(0)`. Ranges select decimal path components
     /// with an exclusive end; omitted bounds mean zero/no upper bound.

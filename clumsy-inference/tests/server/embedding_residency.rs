@@ -155,6 +155,26 @@ fn embedding_coexistence_pressure_and_text_restore_follow_cache_mode() {
             after_reuse["embeddings"]["residency"]["hits"].as_u64().unwrap(),
             warm["embeddings"]["residency"]["hits"].as_u64().unwrap() + 1
         );
+        let mut replacement = load.clone();
+        replacement["served_model_name"] = "other-text".into();
+        replacement["overrides"]["max_seq_len"] = 32.into();
+        for selection in [&replacement, &load] {
+            assert_eq!(
+                server.request("POST", "/api/models/load", &selection.to_string()).0,
+                202
+            );
+            let selected = server.wait_state("ready");
+            assert_eq!(selected["embeddings"]["residency"]["resident"], true);
+            let (code, reused) = embed();
+            assert_eq!(code, 200, "{reused}");
+            assert_eq!(reused["data"], vector["data"]);
+            let status = server.wait_state("ready");
+            assert_eq!(
+                status["embeddings"]["residency"]["loads"],
+                warm["embeddings"]["residency"]["loads"]
+            );
+        }
+        let ready = server.wait_state("ready");
         run(&first);
 
         // The identical batch's observed joint peak includes the text worker's

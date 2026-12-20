@@ -124,6 +124,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor GGML dequantize | With the `ggml` feature and the [GGML archive](../features/clumsy-kernels.md#ggml-shader-entries), `quantized::dequantize` has entries for F32, F16 and BF16 in all thirteen formats. The IQ codebooks are [shader constants](spirv.md#constant-tables). Non-contiguous views can carry up to six axes with 32-bit dimensions and strides. Value indices must stay below 2^31. BF16 reconstruction matched the CPU bit for bit in all thirteen formats on the adapters above. That comparison does not qualify every F32 or F16 entry, or their WGSL translations. |
 | Tensor fill and copy | `TensorMut::full` and `fill`, and copies (`TensorMut::copy`, `set`, `set_region`, `set_rows`, row gathers and concatenation), tested for dense scalars of 8, 16, 24 and 32 bits. A strided copy carries up to four axes inline, then uses a read-only table of dimensions and strides. Both must fit 32 bits in storage words. U24 adds an inner byte axis and counts strides in bytes. Each launch declares exactly the bytes it writes. |
 | Tensor random numbers | [Uniform and normal fills, dropout and mask replay](../features/clumsy-tensor.md#random-numbers) use the data family on the selected device. Dropout is forward only. F64 needs an optional shader record. |
+| Dense AdamW | [F32 parameters, gradients and moments](#first-order-training) on one owner. The `optim` family updates the parameter and both moments in place. |
 | Tensor indexing | [Selection, gather and updates](../features/clumsy-tensor.md#sorting-indexing-and-loss), including dense `clumsy-nn` embedding lookup with its `wgpu` feature. Use same-owner inputs with fewer than 2^31 logical elements per tensor and per axis. Bounds checking reads back one U64 status per 1,024 IDs, not the table or the IDs. Updates preserve source order. |
 | Rotary and attention | The cached [`rotary_split_half`](../features/clumsy-tensor.md#split-half-rotary) kernel supports BF16 forward and F32 input gradients with frozen factors. [Dense and paged attention](../features/clumsy-tensor.md#paged-attention) supports forward execution with grouped heads and KV append; BF16 streaming needs SPIR-V. |
 | Kernel entries | An embedded family entry with a shader form and an `admit` predicate, through `Operation::Kernel`, with the packet Tensor's `Kernel` binding callback builds. Tensor refuses an entry without them before binding its packet. Each device extracts the module's archive once and compiles only the entries it uses. Later launches reuse the pipelines. |
@@ -156,6 +157,25 @@ MoltenVK by default does the same to a module that restricts no float
 behavior, which every portable record is. The first record of a float entry
 restricts it and has not run on a Mac. Results for NaN, infinity and subnormal
 inputs are therefore not established on a Mac by either route.
+
+## First-order training
+
+With the [shader store](#enable-and-select) built, run one F32 linear regression
+step on WGPU with automatic transfers off:
+
+```sh
+CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_AUTO_TRANSFER=0 \
+  cargo test --locked -p clumsy-nn --no-default-features --features wgpu \
+  --test adamw_training -- --ignored --exact wgpu_accumulated_linear_adamw
+```
+
+The test accumulates squared-error gradients from two microbatches into one
+`GradStore`. It checks the weight, bias, gradients and both AdamW moments on
+the selected owner, then reads them back explicitly for comparison with the
+analytical first step. Select `MomentPolicy::Dense` with `AdamW::new_with_options`;
+the [automatic policy](../training/optimizers.md#bnb8-moments-and-master-weights)
+can select BNB8, which has no WGPU Tensor update route. This example does not
+establish higher-order differentiation or transformer training.
 
 ## Qwen3.5 text inference
 

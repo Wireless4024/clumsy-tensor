@@ -37,7 +37,7 @@ async fn reference(device: &Device, sizes: &[usize]) -> Result<()> {
                 *g = ((i % 13) as i32 - 6 + step as i32) as f32 / 4.;
             }
             let backing = Tensor::from_slice_on(&input, &[len + 2], device).await?;
-            let gradient = backing.view(DynLayout::contiguous(&[len])?, 1)?;
+            let gradient = backing.view(DynLayout::contiguous(&[len])?, 1)?.with_grad()?;
             for (expected, &g) in expected.iter_mut().zip(&input[1..len + 1]) {
                 expected[1] = 0.5 * expected[1] + 0.5 * f64::from(g);
                 expected[2] = 0.25 * expected[2] + 0.75 * f64::from(g).powi(2);
@@ -49,6 +49,7 @@ async fn reference(device: &Device, sizes: &[usize]) -> Result<()> {
             AdamWUpdate::new(&config, step)?
                 .apply(&mut p, &mut m, &mut v, &gradient)
                 .await?;
+            assert!(gradient.requires_grad());
             assert_eq!(values(&backing).await?, input);
         }
         for (role, tensor) in [p.as_tensor(), m.as_tensor(), v.as_tensor()].into_iter().enumerate() {
@@ -170,6 +171,17 @@ async fn stable_second_moment(device: &Device) -> Result<()> {
 async fn cpu_adamw_matches_independent_f64_oracle_across_tails_and_steps() -> Result<()> {
     reference(&Device::Cpu, &[0, 1, 17, 31, 32, 33, 255, 256, 257, 4095, 4096, 4097]).await?;
     pytorch_reference(&Device::Cpu).await
+}
+
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires a WGPU adapter and the optim shader family"]
+async fn wgpu_adamw_updates_offset_gradients_and_moments() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(matches!(&device, Device::Dynamic(d) if d.erased().backend().name() == "wgpu"));
+    assert!(!clumsy_tensor::transfer::auto_transfer_enabled());
+    reference(&device, &[0, 1, 63, 64, 65, 4097]).await?;
+    pytorch_reference(&device).await
 }
 
 #[clumsy_compute_macros::test]

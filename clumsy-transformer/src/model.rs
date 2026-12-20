@@ -250,6 +250,8 @@ pub struct ModelLoadOptions {
     /// Caller-owned host backing that remains live during this load. It counts
     /// toward the managed host cap but is not retained by the returned model.
     pub retained_host_bytes: u64,
+    /// Live backing of a peer for this attempt only, never a captured source.
+    pub retained_peer: Option<crate::pretrained::RetainedPeer>,
     pub progress: Option<crate::progress::LoadProgress>,
     /// Explicit visual component loading. Text-only loads leave this absent.
     pub images: Option<ImageLoadOptions>,
@@ -333,6 +335,7 @@ impl Default for ModelLoadOptions {
             weight_streaming: None,
             phase_memory: Default::default(),
             retained_host_bytes: 0,
+            retained_peer: None,
             progress: None,
             images: None,
             drafting: Default::default(),
@@ -475,7 +478,7 @@ impl ModelLoadOptions {
             "retained host usage exceeds addressable byte extent"
         );
         ensure!(
-            self.phase_memory == Default::default()
+            (self.phase_memory == Default::default() && self.retained_peer.is_none())
                 || (self.mode == LoadMode::Inference && self.weight_streaming.is_none()),
             "phase memory policy requires resident inference loading"
         );
@@ -550,14 +553,7 @@ impl ModelLoadOptions {
                 lora.check()?;
             }
             let profile = self.resolved_placement()?;
-            ensure!(
-                profile.default_residency == clumsy_nn::Residency::Resident
-                    && profile
-                        .rules
-                        .iter()
-                        .all(|r| r.residency == clumsy_nn::Residency::Resident),
-                "LoRA requires resident base weights"
-            );
+            ensure!(profile.fully_resident(), "LoRA requires resident base weights");
         }
         if self.images.is_some() {
             ensure!(

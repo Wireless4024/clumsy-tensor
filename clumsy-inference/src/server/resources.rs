@@ -6,14 +6,29 @@ use clumsy_nn::resource::{
     MemoryPolicy,
     Phase,
 };
+use clumsy_tensor::memory::{
+    AllocationMemory,
+    MemoryDomain,
+};
+
+impl ApiError {
+    pub(super) fn memory_admission(error: anyhow::Error, peer: Option<&Bundle>, remaining: MemoryPolicy) -> Self {
+        let mut response = Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory_admission_failed",
+            format!("{error:#}"),
+        );
+        response.retry_after_eviction = peer.is_some_and(|bundle| bundle.can_relieve(&error, remaining));
+        response
+    }
+}
 
 pub(super) struct State {
     pub bundle: RefCell<Option<Bundle>>,
     pub policy: MemoryPolicy,
     host_budget: RefCell<Option<Bundle>>,
     #[cfg(test)]
-    pub capacity:
-        RefCell<Option<Rc<dyn Fn(DeviceSelector) -> Result<Option<clumsy_tensor::memory::AllocationMemory>>>>>,
+    pub capacity: RefCell<Option<Rc<dyn Fn(MemoryDomain) -> Result<Option<AllocationMemory>>>>>,
 }
 
 impl State {
@@ -67,7 +82,7 @@ impl Service {
         operation: &engine::Operation,
         visual: bool,
     ) -> Result<(), ApiError> {
-        if self.embeddings.resident_resources().is_none() {
+        if self.embeddings.resident_device().is_none() {
             return Ok(());
         }
         let bundle = self.resources.bundle.borrow().clone();
@@ -91,10 +106,11 @@ impl Service {
         let phases = [Phase::new("resident_text", bundle.all_components())];
         match self.check_resources(&bundle, &phases, &live, &operation.accounting) {
             Ok(()) => Ok(()),
-            Err(error) if error.code == "memory_admission_failed" => {
+            Err(error) if error.retry_after_eviction => {
                 self.embeddings
                     .evict(Some(operation.permit.clone()), "text_memory_pressure")
-                    .await
+                    .await?;
+                self.check_resources(&bundle, &phases, &live, &operation.accounting)
             }
             Err(error) => Err(error),
         }
@@ -144,24 +160,24 @@ impl Service {
         let phase = Phase::new("save_text_state", bundle.all_components());
         self.check_resources(&bundle, &[phase], &live, &RefCell::new(tools::Accounting::default()))
     }
-    fn resource_capacity(&self, selector: DeviceSelector) -> Result<Option<clumsy_tensor::memory::AllocationMemory>> {
+    fn resource_capacity(&self, domain: MemoryDomain) -> Result<Option<AllocationMemory>> {
         #[cfg(test)]
         if let Some(provider) = self.resources.capacity.borrow().as_ref() {
-            return provider(selector);
+            return provider(domain);
         }
         if let Some(device) = self.device.borrow().as_ref()
-            && device.selector()? == selector
+            && device.memory_domain() == domain
         {
             return device.allocation_memory();
         }
         if let Some(device) = self.embeddings.resident_device()
-            && device.selector()? == selector
+            && device.memory_domain() == domain
         {
             return device.allocation_memory();
         }
         // After completed teardown there is no old Device in the recipe. This
         // temporary owner queries the current pool and retains no numerical state.
-        selector.open()?.allocation_memory()
+        domain.native()?.open()?.allocation_memory()
     }
     fn check_resources(
         &self,
@@ -172,10 +188,13 @@ impl Service {
     ) -> Result<(), ApiError> {
         let mut bundle = bundle.clone();
         let mut live = live.to_vec();
-        if let Some(retained) = self.embeddings.resident_resources() {
+        let mut policy = self.resources.policy;
+        let peer = self.embeddings.retained_peer();
+        if let Some(peer) = &peer {
+            policy = policy.combined(peer.policy);
             let first = bundle.backings.len();
             bundle
-                .append("retained_embedding/", &retained)
+                .append("retained_embedding/", &peer.resources)
                 .map_err(ApiError::internal)?;
             live.extend(first..bundle.backings.len());
         }
@@ -186,24 +205,14 @@ impl Service {
         )
         .map_err(ApiError::internal)?;
         live.push(output);
-        let policy = self
-            .embeddings
-            .resident_policy()
-            .map_or(self.resources.policy, |policy| {
-                residency::combined_policy(self.resources.policy, policy)
-            });
         let report = bundle
-            .evaluate(phases, &live, policy, |domain| self.resource_capacity(domain.native()?))
+            .evaluate(phases, &live, policy, |domain| self.resource_capacity(domain))
             .map_err(ApiError::internal)?;
         self.status.borrow_mut().memory_admission = Some(report.clone());
         accounting.borrow_mut().memory_admissions.push(report.clone());
         self.changed.notify_waiters();
         report.require().map_err(|error| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "memory_admission_failed",
-                error.to_string(),
-            )
+            ApiError::memory_admission(error, peer.as_ref().map(|p| &p.resources), self.resources.policy)
         })
     }
     pub(super) fn claim_phase(&self, permit: &Rc<Admission>) -> Result<(), ApiError> {

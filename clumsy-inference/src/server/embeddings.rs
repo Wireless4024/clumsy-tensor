@@ -232,12 +232,26 @@ impl Manager {
                 "retiring":self.state.retiring.get(),"loads":self.state.loads.get(),"hits":self.state.hits.get(),
                 "evictions":self.state.evictions.get(),"last_eviction":*self.state.last_eviction.borrow()}})
     }
-    pub(super) fn resident_resources(&self) -> Option<clumsy_nn::resource::Bundle> {
+    pub(super) fn retained_peer(&self) -> Option<clumsy_transformer::pretrained::RetainedPeer> {
         self.state
             .resident
             .borrow()
             .as_ref()
-            .map(|entry| entry.numerical.resources.clone())
+            .map(|entry| clumsy_transformer::pretrained::RetainedPeer {
+                resources: entry.numerical.resources.clone(),
+                device: entry.numerical.device.clone(),
+                policy: entry.configuration.settings.phase_memory,
+            })
+    }
+    pub(super) fn should_evict(&self, error: &anyhow::Error, remaining: MemoryPolicy) -> bool {
+        if let Some(api) = error.downcast_ref::<ApiError>() {
+            return api.retry_after_eviction;
+        }
+        self.state
+            .resident
+            .borrow()
+            .as_ref()
+            .is_some_and(|entry| entry.numerical.resources.can_relieve(error, remaining))
     }
     pub(super) fn resident_device(&self) -> Option<Device> {
         self.state
@@ -245,13 +259,6 @@ impl Manager {
             .borrow()
             .as_ref()
             .map(|entry| entry.numerical.device.clone())
-    }
-    pub(super) fn resident_policy(&self) -> Option<MemoryPolicy> {
-        self.state
-            .resident
-            .borrow()
-            .as_ref()
-            .map(|entry| entry.configuration.settings.phase_memory)
     }
     /// Retirement keeps its own FIFO reference until device cleanup completes,
     /// even if the requesting transport or text operation disconnects.
@@ -598,22 +605,19 @@ fn phase(state: &State, phase: &str) {
         job["phase"] = phase.into();
     }
 }
-fn execution_error(error: anyhow::Error, state: &State) -> ApiError {
-    if let Some(denied) = error.downcast_ref::<Denied>() {
-        if let Some(job) = state.job.borrow_mut().as_mut() {
-            job["memory_admission"] = json!(denied.report);
-        }
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "memory_admission_failed",
-            format!("{error:#}"),
-        )
-    } else if error.downcast_ref::<clumsy_tensor::memory::MemoryShortfall>().is_some() {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "memory_admission_failed",
-            format!("{error:#}"),
-        )
+fn execution_error(
+    error: anyhow::Error,
+    state: &State,
+    peer: Option<&clumsy_nn::resource::Bundle>,
+    remaining: MemoryPolicy,
+) -> ApiError {
+    if let Some(denied) = error.downcast_ref::<Denied>()
+        && let Some(job) = state.job.borrow_mut().as_mut()
+    {
+        job["memory_admission"] = json!(denied.report);
+    }
+    if error.is::<Denied>() || clumsy_tensor::memory::is_memory_pressure(&error) {
+        ApiError::memory_admission(error, peer, remaining)
     } else {
         ApiError::internal(format!("{error:#}"))
     }
@@ -638,20 +642,15 @@ async fn execute(
     cancel: &Rc<engine::Cancellation>,
     batch: BatchRequest<'_>,
 ) -> Result<Vec<Vec<f32>>, ApiError> {
-    let mut peer = if config.settings.retention == residency::Retention::Auto {
-        text.and_then(|text| text.resident_resources())
+    let mut peer = if let Some(text) = text {
+        phase(state, "checking_text");
+        futures_util::select_biased! {
+            error = cancel.wait().fuse() => return Err(error),
+            result = text.prepare_for_peer(permit, cancel, config.settings.retention).fuse() => result?,
+        }
     } else {
         None
     };
-    if peer.is_none()
-        && let Some(text) = text
-    {
-        phase(state, "suspending_text");
-        futures_util::select_biased! {
-            error = cancel.wait().fuse() => return Err(error),
-            result = text.suspend_for_media(permit, cancel).fuse() => result?,
-        }
-    }
     let mut runtime = clumsy_runtime::Runtime::new().map_err(ApiError::internal)?;
     let mut loaded = state.resident.borrow_mut().take();
     if loaded
@@ -681,7 +680,7 @@ async fn execute(
             .ok_or_else(|| ApiError::invalid("configuration", "retained checkpoint extent overflow"))?;
         let (retained_resources, retained_devices) = peer.clone().unwrap_or_default();
         let phase_memory = if peer.is_some() {
-            residency::combined_policy(config.settings.phase_memory, text.unwrap().resources.policy)
+            config.settings.phase_memory.combined(text.unwrap().resources.policy)
         } else {
             config.settings.phase_memory
         };
@@ -696,13 +695,14 @@ async fn execute(
             ..Default::default()
         };
         phase(state, "embedding");
+        let failure = |error| execution_error(error, state, peer.as_ref().map(|p| &p.0), config.settings.phase_memory);
         result = residency::run_request_work(&mut runtime, cancel, async {
             if loaded.is_none() {
                 let model = config
                     .embedder
                     .load_for_batch(batch.inputs, Some(batch.dimensions), device.clone(), options.clone())
                     .await
-                    .map_err(|error| execution_error(error, state))?;
+                    .map_err(failure)?;
                 let resources = model.resident_resources().map_err(ApiError::internal)?;
                 state.loads.set(state.loads.get() + 1);
                 state.in_use.set(true);
@@ -722,7 +722,7 @@ async fn execute(
                 .value
                 .embed(batch.inputs, Some(batch.dimensions), options)
                 .await
-                .map_err(|error| execution_error(error, state))
+                .map_err(failure)
         })
         .await;
         phase(state, "draining");
@@ -730,11 +730,7 @@ async fn execute(
             result = Err(ApiError::internal(error));
             break;
         }
-        if peer.is_some()
-            && result
-                .as_ref()
-                .is_err_and(|error| error.code == "memory_admission_failed")
-        {
+        if peer.is_some() && result.as_ref().is_err_and(|error| error.retry_after_eviction) {
             if let Some(job) = state.job.borrow_mut().as_mut() {
                 job["residency_fallback"] = "suspend_text".into();
             }
@@ -754,7 +750,7 @@ async fn execute(
             phase(state, "suspending_text");
             let suspended = futures_util::select_biased! {
                 error = cancel.wait().fuse() => Err(error),
-                result = text.unwrap().suspend_for_media(permit, cancel).fuse() => result,
+                result = text.unwrap().prepare_for_peer(permit, cancel, residency::Retention::Release).fuse() => result,
             };
             if let Err(error) = suspended {
                 result = Err(error);
@@ -960,13 +956,11 @@ pub(super) async fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[clumsy_compute_macros::test]
-    #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
-    async fn cancelled_text_restore_retains_embedding_cleanup_admission() -> Result<()> {
-        let (service, _receiver) = crate::server::tests::service(64, 2, "{{ messages[0].content }}")?;
+    async fn text_recipe(service: &Service, fixture: &str) -> Result<Rc<residency::Recipe>> {
         let tokenizer = service.ready()?.tokenizer;
-        let text_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../clumsy-transformer/tests/fixtures/generated/smollm3");
+        let text_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../clumsy-transformer/tests/fixtures/generated")
+            .join(fixture);
         let source = PretrainedSource::resolve(
             text_path.to_str().context("text fixture path")?,
             PretrainedOptions {
@@ -995,6 +989,10 @@ mod tests {
             prefill_chunk_size: std::num::NonZeroUsize::new(16).unwrap(),
             generation_limits: Default::default(),
         });
+        Ok(recipe)
+    }
+
+    async fn retain_embedding(service: &Service, phase_memory: MemoryPolicy) -> Result<()> {
         let directory =
             std::env::var("CLUMSY_EMBEDDING_MODEL").context("set CLUMSY_EMBEDDING_MODEL to the tiny fixture")?;
         let settings = Settings {
@@ -1002,6 +1000,7 @@ mod tests {
             weights: None,
             device: "cpu".into(),
             offline: true,
+            phase_memory,
             ..Default::default()
         };
         let embedder = Embedder::resolve(
@@ -1028,6 +1027,233 @@ mod tests {
                 resources,
             },
         });
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
+    #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
+    async fn text_switch_embedding_waits_for_a_compatible_replacement() -> Result<()> {
+        let (service, _receiver) = crate::server::tests::service(64, 2, "{{ messages[0].content }}")?;
+        let recipe = text_recipe(&service, "smollm3").await?;
+        retain_embedding(&service, MemoryPolicy::default()).await?;
+        let state = &service.embeddings.state;
+        let config = state.resident.borrow().as_ref().unwrap().configuration.clone();
+        let inputs = [config.embedder.tokenize("alpha beta")?];
+        let permit = service.admit()?;
+        permit.wait_turn().await?;
+        let cancel = Rc::new(engine::Cancellation::default());
+        service.mark_released();
+        service.phase.set(ModelState::Loading);
+        let mut request = std::pin::pin!(execute(
+            state,
+            &config,
+            Some(&service),
+            &permit,
+            &cancel,
+            BatchRequest {
+                inputs: &inputs,
+                dimensions: 32,
+                retained: transport::retained_ingress_bytes(service.capacity)?,
+            },
+        ));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let _worker = recipe.load(&service).await?;
+        service.mark_ready();
+        assert_eq!(request.await?[0].len(), 32);
+        assert_eq!(service.phase.get(), ModelState::Ready);
+        assert_eq!(state.hits.get(), 1);
+        assert_eq!(state.evictions.get(), 0);
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
+    #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
+    async fn text_switch_keeps_a_compatible_embedding_across_replacements() -> Result<()> {
+        use clumsy_nn::resource::Arena;
+        const GIB: u64 = 1 << 30;
+        let (mut service, _receiver) = crate::server::tests::service(64, 2, "{{ messages[0].content }}")?;
+        Rc::get_mut(&mut service).unwrap().resources.policy.host_bytes = Some(12 * GIB);
+        let a = text_recipe(&service, "smollm3").await?;
+        let c = text_recipe(&service, "qwen3_5").await?;
+        // Pad the real CPU declarations, not the allocations. Workspace and
+        // resident backing together must fit exactly, including pinned staging.
+        for recipe in [&a, &c] {
+            drop(recipe.plan.load(Device::Cpu).await?);
+        }
+        let ingress = transport::retained_ingress_bytes(service.capacity)?;
+        let a_bytes = a.plan.memory_admission().unwrap().peak_host_bytes + ingress;
+        let c_bytes = c.plan.memory_admission().unwrap().peak_host_bytes + ingress;
+        retain_embedding(&service, MemoryPolicy::default()).await?;
+        let state = &service.embeddings.state;
+        {
+            let mut resident = state.resident.borrow_mut();
+            let resources = &mut resident.as_mut().unwrap().numerical.resources;
+            let bytes: u64 = resources.backings.iter().map(|b| b.bytes).sum();
+            resources.backing("B", Arena::Host { pinned: false }, 4 * GIB - bytes);
+        }
+        let permit = service.admit()?;
+        permit.wait_turn().await?;
+        for (recipe, total, bytes) in [(&a, 8 * GIB, a_bytes), (&c, 6 * GIB, c_bytes), (&a, 8 * GIB, a_bytes)] {
+            permit.phase_workspace.set(total - bytes);
+            drop(recipe.load_for(&service, Some(&permit), None).await?);
+            let report = recipe.plan.memory_admission().unwrap();
+            assert_eq!(report.peak_host_bytes, total + 4 * GIB);
+            assert!(report.accepted && !report.verified_fit);
+            assert_eq!(state.evictions.get(), 0);
+            assert!(state.resident.borrow().is_some());
+            service.drain_transfers().await;
+            service.mark_released();
+        }
+        drop(permit);
+        // A replacement has no request permit. Pad B so the queued ingress
+        // included in a_bytes is what puts the pair one byte over budget.
+        {
+            let mut resident = state.resident.borrow_mut();
+            let resources = &mut resident.as_mut().unwrap().numerical.resources;
+            resources.backing("extra", Arena::Host { pinned: false }, 8 * GIB - a_bytes + 1);
+        }
+        drop(a.load(&service).await?);
+        assert_eq!(a.plan.memory_admission().unwrap().peak_host_bytes, a_bytes);
+        assert_eq!(state.evictions.get(), 1);
+        assert!(!state.retiring.get() && state.resident.borrow().is_none());
+        service.drain_transfers().await;
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
+    #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
+    async fn text_switch_retries_only_typed_pressure_after_cleanup() -> Result<()> {
+        let (service, _receiver) = crate::server::tests::service(64, 2, "{{ messages[0].content }}")?;
+        retain_embedding(&service, MemoryPolicy::default()).await?;
+        let state = &service.embeddings.state;
+        for reason in ["shader out of memory", "validation", "device lost", "source read"] {
+            let error = service
+                .load_text::<()>(None, async |peer| {
+                    assert!(peer.is_some());
+                    anyhow::bail!("{reason}")
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), reason);
+            assert_eq!(state.evictions.get(), 0);
+        }
+        let attempts = Cell::new(0);
+        let error = service
+            .load_text::<()>(None, async |peer| {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    assert!(peer.is_some() && service.device.borrow().is_some());
+                } else {
+                    assert!(peer.is_none() && service.device.borrow().is_none());
+                    assert!(service.ready.borrow().is_none());
+                    assert!(!state.retiring.get() && state.resident.borrow().is_none());
+                }
+                Err(clumsy_tensor::memory::MemoryShortfall {
+                    report: Default::default(),
+                }
+                .into())
+            })
+            .await
+            .unwrap_err();
+        assert!(error.is::<clumsy_tensor::memory::MemoryShortfall>());
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(state.evictions.get(), 1);
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
+    #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
+    async fn text_switch_rechecks_headroom_after_peer_teardown() -> Result<()> {
+        use clumsy_nn::resource::{
+            Arena,
+            Bundle,
+        };
+        use clumsy_tensor::memory::{
+            AllocationMemory,
+            MemoryDomain,
+        };
+        let (mut service, _receiver) = crate::server::tests::service(64, 2, "{{ messages[0].content }}")?;
+        Rc::get_mut(&mut service)
+            .unwrap()
+            .resources
+            .policy
+            .device_headroom_bytes = 8;
+        retain_embedding(&service, service.resources.policy).await?;
+        let domain = MemoryDomain::Shared { backend: "test", id: 1 };
+        let mut bundle = Bundle::default();
+        let weights = bundle.backing("live", Arena::Provider { owner: 1, domain }, 64);
+        bundle.component("text", [weights])?;
+        *service.resources.bundle.borrow_mut() = Some(bundle);
+        let state = service.embeddings.state.clone();
+        *service.resources.capacity.borrow_mut() = Some(Rc::new(move |requested| {
+            if requested != domain {
+                return Ok(None);
+            }
+            assert!(!state.retiring.get());
+            Ok(Some(AllocationMemory {
+                device: clumsy_tensor::DeviceMemory {
+                    free_bytes: 6 + state.evictions.get(),
+                    total_bytes: 128,
+                },
+                pool: None,
+            }))
+        }));
+        // A CPU peer with the same policy cannot relieve this domain. Both
+        // request admission and a loader denial must leave it in place.
+        {
+            let (op, _output, _done) = service.operation(None, 1, Sampling::default(), None, service.admit()?);
+            op.permit.wait_turn().await?;
+            let error = service.admit_retained_text(&op, false).await.unwrap_err();
+            assert_eq!(error.code, "memory_admission_failed");
+            let denied = {
+                let accounting = op.accounting.borrow();
+                assert_eq!(accounting.memory_admissions.len(), 1);
+                accounting.memory_admissions[0].clone()
+            };
+            let error = service
+                .load_text(None, async |peer| {
+                    assert!(peer.is_some());
+                    denied.require()
+                })
+                .await
+                .unwrap_err();
+            assert!(error.is::<Denied>());
+            assert_eq!(service.embeddings.state.evictions.get(), 0);
+        }
+        // The same peer can matter if it imposes the larger headroom.
+        {
+            let mut resident = service.embeddings.state.resident.borrow_mut();
+            let config = Rc::get_mut(&mut resident.as_mut().unwrap().configuration).unwrap();
+            config.settings.phase_memory.device_headroom_bytes = 16;
+        }
+        let (op, _output, _done) = service.operation(None, 1, Sampling::default(), None, service.admit()?);
+        op.permit.wait_turn().await?;
+        let error = service.admit_retained_text(&op, false).await.unwrap_err();
+        assert_eq!(error.code, "memory_admission_failed");
+        let reports = &op.accounting.borrow().memory_admissions;
+        assert_eq!(reports.len(), 2);
+        for (report, headroom, free) in [(&reports[0], 16, 6), (&reports[1], 8, 7)] {
+            let device = &report.phases[0].devices[0];
+            assert_eq!(device.additional_bytes, headroom);
+            assert_eq!(device.free_bytes, Some(free));
+            assert_eq!(device.shortfall_bytes, Some(headroom - free));
+        }
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
+    #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
+    async fn cancelled_text_restore_retains_embedding_cleanup_admission() -> Result<()> {
+        let (service, _receiver) = crate::server::tests::service(64, 2, "{{ messages[0].content }}")?;
+        let recipe = text_recipe(&service, "smollm3").await?;
+        retain_embedding(
+            &service,
+            MemoryPolicy {
+                host_bytes: Some(1),
+                ..Default::default()
+            },
+        )
+        .await?;
         service.mark_released();
         service.phase.set(ModelState::Reloading);
         let first = service.admit()?;
@@ -1045,8 +1271,10 @@ mod tests {
             first,
             reply,
         ));
-        assert!(futures_util::poll!(&mut restore).is_pending());
-        assert!(service.embeddings.state.retiring.get());
+        while !service.embeddings.state.retiring.get() {
+            assert!(futures_util::poll!(&mut restore).is_pending());
+            clumsy_runtime::yield_now().await;
+        }
         assert!(service.embeddings.state.resident.borrow().is_none());
         cancel.cancel(ApiError::cancelled());
         assert!(restore.await.is_err());

@@ -18,6 +18,16 @@ pub use clumsy_gpu_driver::{
 #[cfg(feature = "dynamic")]
 pub use clumsy_kernels::backend::AllocationPressure;
 
+/// A typed preflight shortage or a recoverable provider allocation failure.
+/// Device loss, shader errors and invalid requests must not trigger eviction.
+pub fn is_memory_pressure(error: &anyhow::Error) -> bool {
+    #[cfg(feature = "dynamic")]
+    if error.is::<AllocationPressure>() {
+        return true;
+    }
+    error.is::<MemoryShortfall>()
+}
+
 /// Count distinct root allocations retained by these tensors, including
 /// backing outside a view or nested storage region. Clones count once;
 /// independent copies count twice. This is not a sum of logical view sizes.
@@ -377,6 +387,15 @@ mod tests {
             }),
         }
     }
+    #[cfg(feature = "dynamic")]
+    #[test]
+    fn recovery_requires_typed_allocation_pressure() {
+        let pressure = AllocationPressure {
+            backend: clumsy_kernels::BackendKey::WGPU,
+        };
+        assert!(!is_memory_pressure(&anyhow::Error::msg(pressure.to_string())));
+        assert!(is_memory_pressure(&anyhow::anyhow!("allocator").context(pressure)));
+    }
     #[test]
     fn exact_fit_shortfall_and_unmeasured_capacity() -> Result<()> {
         let mut requirements = MemoryRequirements::default();
@@ -388,6 +407,7 @@ mod tests {
         assert_eq!(fit.devices[0].shortfall_bytes, Some(0));
         assert!(fit.verified_fit());
         let error = requirements.preflight_with(|_| Ok(Some(snapshot(59, 0)))).unwrap_err();
+        assert!(is_memory_pressure(&error));
         assert_eq!(
             error.downcast_ref::<MemoryShortfall>().unwrap().report.devices[0].shortfall_bytes,
             Some(1)

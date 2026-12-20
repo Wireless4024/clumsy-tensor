@@ -160,8 +160,8 @@ The default `retention: "auto"` reuses embedding weights across batches and
 preserves supported resident text when both fit. `retention: "release"` uses
 per-batch loading and text suspension. Warm batches still check their actual
 working set. Text prefill workspace uses explicit device headroom; the retained
-persistent plan is not a universal activation bound. Visual/media phases and
-text replacement retire idle embedding weights. See the
+persistent plan is not a universal activation bound. Visual/media phases retire
+idle embedding weights. Resident text replacements keep them when the pair fits. See the
 [residency contract](embeddings.md#lifecycle-and-observability).
 
 Bounded trained CUDA checks cover the 0.6B BF16 model with cuBLASLt, Q8 vector

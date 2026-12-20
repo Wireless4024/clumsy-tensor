@@ -55,7 +55,20 @@ fn provider_owners_share_one_domain_budget_but_not_live_backing() -> Result<()> 
     assert!(check(Capacity::Budget(124))?.verified_fit);
     let denied = check(Capacity::Budget(123))?;
     assert!(!denied.verified_fit);
-    assert!(denied.require().unwrap_err().is::<Denied>());
+    let error = denied.require().unwrap_err();
+    assert!(error.is::<Denied>());
+    let mut peer = Bundle::default();
+    peer.backing(
+        "independent",
+        Arena::Provider {
+            owner: 3,
+            domain: MemoryDomain::Shared { backend: "test", id: 8 },
+        },
+        80,
+    );
+    assert!(!peer.can_relieve(&error, policy));
+    peer.backing("shared", Arena::Provider { owner: 4, domain }, 80);
+    assert!(peer.can_relieve(&error, policy));
     let device = &denied.phases[0].devices[0];
     assert_eq!(device.budget_bytes, Some(123));
     assert_eq!(device.free_bytes, None);
@@ -170,6 +183,14 @@ fn host_union_includes_cpu_and_pinned_once_and_retains_unselected_live() -> Resu
         |_| Ok(None),
     )?;
     assert_eq!(pinned_denied.phases[0].pinned_shortfall_bytes, Some(1));
+    let mut peer = Bundle::default();
+    peer.backing("cpu", Arena::on(&Device::Cpu)?, 80);
+    assert!(peer.can_relieve(&report.require().unwrap_err(), policy));
+    let error = pinned_denied.require().unwrap_err();
+    assert!(!peer.can_relieve(&error, pinned_denied.policy));
+    assert!(peer.can_relieve(&error, MemoryPolicy::default()));
+    peer.backing("staging", Arena::Host { pinned: true }, 20);
+    assert!(peer.can_relieve(&error, pinned_denied.policy));
     Ok(())
 }
 
