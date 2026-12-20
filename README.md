@@ -1,5 +1,11 @@
 # ![Clumsy's Tensor](docs/assets/clumsys-tensor-banner.svg)
 
+**[Documentation](https://wireless4024.github.io/clumsy-tensor/)** ·
+[Getting started](https://wireless4024.github.io/clumsy-tensor/getting-started/installation.html) ·
+[Inference](https://wireless4024.github.io/clumsy-tensor/inference/index.html) ·
+[Releases](https://github.com/Wireless4024/clumsy-tensor/releases) ·
+[Discord](https://discord.gg/pZw7XxVDar)
+
 **A tensor library in Rust: one kernel source, one process and one driving
 thread across CPU, CUDA and HIP, plus a prototype SPIR-V path. Autodiff,
 quantized weights and inference are built on it.**

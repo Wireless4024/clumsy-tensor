@@ -1,6 +1,9 @@
 # Clumsy's Tensor documentation
 
-Read the [guide](src/index.md) or browse the [table of contents](src/SUMMARY.md).
+**[Read the documentation online](https://wireless4024.github.io/clumsy-tensor/)** for the published release.
+
+For this checkout, read the [guide](src/index.md) or browse the
+[table of contents](src/SUMMARY.md).
 
 Start with [serving a model](src/inference/serving.md),
 [paged attention](src/tensors/paged-attention.md),
