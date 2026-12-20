@@ -23,6 +23,7 @@ use super::rules::{
     compose,
     fits,
 };
+use super::tape::Tape;
 use super::value::Handle;
 use super::{
     Exchange,
@@ -34,6 +35,7 @@ use super::{
     OpKey,
     PlannedValue,
     RegionOutput,
+    Run,
     SemanticPlan,
     Spread,
     Step,
@@ -70,6 +72,7 @@ pub(super) struct Seat {
     pub(super) pass: u64,
     pub(super) device: Device,
     pub(super) exchange: Rc<dyn Exchange>,
+    pub(super) tape: Rc<RefCell<Tape>>,
 }
 
 /// A step that passed its check.
@@ -111,6 +114,8 @@ pub async fn dry_run<const I: usize, const O: usize>(
             Some(InputFault::Shape)
         } else if label.layout.partial_kind().is_some() {
             Some(InputFault::Partial)
+        } else if tracked && label.cotangent().is_none() {
+            Some(InputFault::Cotangent)
         } else {
             None
         };
@@ -139,17 +144,16 @@ pub async fn dry_run<const I: usize, const O: usize>(
 /// `inputs` are this coordinate's local tensors on `device`: a replica whole, a shard as the
 /// pieces the coordinate holds, and `None` for a value that does not live here. Each step is
 /// checked against the row before it computes, and a run that leaves the row is refused. The
-/// outputs are local tensors in the same sense.
+/// outputs of the [`Run`] are local tensors in the same sense.
 ///
 /// Every coordinate of the mesh runs the same region with the same `pass` and an `exchange`
 /// that reaches the others. A transition hands data over under keys made of `pass`, its entry
 /// in the row and the two coordinates, so `pass` belongs to one run among those in flight on
 /// the exchange. What a coordinate receives is decoded on `device`.
 ///
-/// A run is the forward pass only. The result of a transition is not tracked, and no cotangent
-/// crosses one: a gradient taken from a local output reaches the local tensors of this
-/// coordinate back to the last transition, which for a value other coordinates also use is one
-/// share of its gradient.
+/// What is tracked is the row's to say. The history of every input ends at the run, the
+/// recording mode around the call is not read, and a step records exactly when its row tracks
+/// its result. [`Run::backward`] is the way back to the inputs.
 pub async fn follow<const I: usize, const O: usize>(
     plan: &Rc<SemanticPlan>,
     coord: MeshCoord,
@@ -158,7 +162,7 @@ pub async fn follow<const I: usize, const O: usize>(
     exchange: Rc<dyn Exchange>,
     inputs: [Option<Tensor>; I],
     region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
-) -> crate::Result<[Option<Tensor>; O]> {
+) -> crate::Result<Run<I, O>> {
     let mesh = plan.mesh();
     mesh.check(coord)?;
     for (value, planned) in plan.values().iter().enumerate() {
@@ -191,6 +195,14 @@ pub async fn follow<const I: usize, const O: usize>(
         if !fits {
             return Err(refuse(input, InputFault::Payload).into());
         }
+        // A caller's leaf takes its cotangent back in the element type it declared.
+        let declared = local.as_ref().and_then(Tensor::gradient_spec);
+        let given = plan.cotangent(ValueId(input as u32));
+        if let (Some(declared), Some(given)) = (declared, given)
+            && declared.dtype() != given.format.value_dtype()
+        {
+            return Err(refuse(input, InputFault::Cotangent).into());
+        }
     }
     let id = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
     let seat = Seat {
@@ -199,26 +211,37 @@ pub async fn follow<const I: usize, const O: usize>(
         pass,
         device: device.clone(),
         exchange,
+        tape: Tape::new(plan),
     };
+    let mut locals = Vec::with_capacity(I);
+    for (input, local) in inputs.iter().enumerate() {
+        locals.push(match local {
+            Some(local) => Some(seat.admit(ValueId(input as u32), local)?),
+            None => None,
+        });
+    }
+    let mut locals = locals.into_iter();
+    let handles = core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), locals.next().flatten()));
     let scope = Scope {
         id,
         mode: Mode::Follow {
-            seat,
+            seat: seat.clone(),
             next: Cell::new(0),
         },
     };
-    let mut input = 0;
-    let handles = inputs.map(|local| {
-        input += 1;
-        MeshValue::input(id, ValueId(input - 1), local)
-    });
-    SCOPE
+    let mut outputs = SCOPE
         .scope(scope, async move {
             let outputs = region(handles).await?;
             SCOPE.with(|scope| scope.close(&outputs))?;
-            Ok(outputs.map(RegionOutput::into_local))
+            Ok::<_, anyhow::Error>(outputs.map(RegionOutput::into_local))
         })
-        .await
+        .await?;
+    for (output, local) in outputs.iter_mut().enumerate() {
+        if let Some(tensor) = local {
+            *tensor = seat.hand_out(plan.outputs()[output], tensor)?;
+        }
+    }
+    Ok(Run { seat, outputs })
 }
 
 /// Check one operation of the current region and record it as the next step. `partial` is the

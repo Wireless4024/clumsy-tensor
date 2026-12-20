@@ -15,7 +15,9 @@
 //! [`MeshPartial`]. [`dry_run`] records it as a [`SemanticPlan`]: its steps, the exchanges its
 //! transitions perform, and the exchanges its backward pass owes. [`follow`] then runs the same
 //! region at one coordinate on its local tensors: every step is checked against the row, and a
-//! transition hands its payloads to the other coordinates through an [`Exchange`].
+//! transition hands its payloads to the other coordinates through an [`Exchange`]. The [`Run`]
+//! it returns takes cotangents of the outputs back to the inputs, through the backward
+//! exchanges of the row.
 //!
 //! Labels and plans are plain data. They name no tensor or device, only a storage format, so
 //! they can be built, compared and sent to another thread without touching a payload.
@@ -30,6 +32,7 @@ mod plan;
 mod refusal;
 mod rules;
 mod scope;
+mod tape;
 mod transit;
 mod value;
 
@@ -85,6 +88,7 @@ pub use scope::{
     dry_run,
     follow,
 };
+pub use tape::Run;
 pub use value::{
     MeshPartial,
     MeshValue,

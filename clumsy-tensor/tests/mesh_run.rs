@@ -17,6 +17,7 @@ use clumsy_tensor::mesh::{
     PieceMap,
     Refusal,
     RegionOutput,
+    Run,
     Spread,
     ValueLabel,
     dry_run,
@@ -32,6 +33,7 @@ use clumsy_tensor::{
     Tensor,
     TensorMut,
 };
+use futures_util::TryFutureExt;
 use futures_util::future::{
     try_join,
     try_join4,
@@ -102,7 +104,7 @@ async fn gathered_shards_give_the_original() -> Result<()> {
     let exchange = Rc::new(LocalExchange::new());
     let run = |slice| {
         let inputs = [Some(whole.clone())];
-        follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region)
+        follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region).map_ok(Run::into_outputs)
     };
     let outputs = try_join(run(0), run(1)).await?;
     for (slice, [shard, gathered]) in [(0, outputs.0), (1, outputs.1)] {
@@ -136,7 +138,9 @@ async fn a_reduction_matches_the_single_owner_product() -> Result<()> {
         let weight = held(&weight, 1, &pieces, slice).await?;
         Ok::<_, Error>([Some(input), Some(weight)])
     };
-    let run = |slice, inputs| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region);
+    let run = |slice, inputs| {
+        follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region).map_ok(Run::into_outputs)
+    };
     let (first, second) = try_join(run(0, local(0).await?), run(1, local(1).await?)).await?;
     let [first, second] = [first, second].map(|[sum]| sum.unwrap());
     // The local history of a tracked input ends at the transition.
@@ -162,7 +166,9 @@ async fn run_alone(
     region: impl AsyncFnOnce([MeshValue; 2]) -> Result<[RegionOutput; 1]>,
 ) -> Result<[Option<Tensor>; 1]> {
     let exchange = Rc::new(LocalExchange::new());
-    follow(plan, at(0), PASS, &Device::Cpu, exchange, inputs, region).await
+    follow(plan, at(0), PASS, &Device::Cpu, exchange, inputs, region)
+        .map_ok(Run::into_outputs)
+        .await
 }
 
 #[clumsy_compute_macros::test]
@@ -175,13 +181,17 @@ async fn a_hand_off_is_a_copy() -> Result<()> {
     // The root hands its value over, then overwrites its own tensor.
     let mut source = TensorMut::from_slice(&[1f64, 2., 3.], &[3])?;
     let inputs = [Some(source.to_tensor())];
-    let [sent] = follow(&plan, at(1), PASS, &Device::Cpu, exchange.clone(), inputs, region).await?;
+    let [sent] = follow(&plan, at(1), PASS, &Device::Cpu, exchange.clone(), inputs, region)
+        .map_ok(Run::into_outputs)
+        .await?;
     assert_eq!(exchange.pending(), 1);
     source.fill(0f64).await?;
     assert_eq!(values(&sent.unwrap()).await?, [0., 0., 0.]);
 
     // The slice that does not hold the value still follows the row and receives what was sent.
-    let [received] = follow(&plan, at(0), PASS, &Device::Cpu, exchange.clone(), [None], region).await?;
+    let [received] = follow(&plan, at(0), PASS, &Device::Cpu, exchange.clone(), [None], region)
+        .map_ok(Run::into_outputs)
+        .await?;
     assert_eq!(values(&received.unwrap()).await?, [1., 2., 3.]);
     assert_eq!(exchange.pending(), 0);
     Ok(())
@@ -212,7 +222,9 @@ async fn a_scattered_reduction_gives_each_slice_its_pieces() -> Result<()> {
         let weight = held(&weight, 1, &pieces, slice).await?;
         Ok::<_, Error>([Some(input), Some(weight)])
     };
-    let run = |slice, inputs| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region);
+    let run = |slice, inputs| {
+        follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region).map_ok(Run::into_outputs)
+    };
     let outputs = try_join(run(0, local(0).await?), run(1, local(1).await?)).await?;
     for (slice, [scattered]) in [(0, outputs.0), (1, outputs.1)] {
         let expected = held(&expected, 0, &rows, slice).await?;
@@ -281,6 +293,7 @@ async fn two_slices_give_the_block_a_world_of_one_gives() -> Result<()> {
         inputs,
         block,
     )
+    .map_ok(Run::into_outputs)
     .await?;
     let reference = values(&reference.unwrap()).await?;
     assert_eq!(exchange.pending(), 0);
@@ -303,7 +316,9 @@ async fn two_slices_give_the_block_a_world_of_one_gives() -> Result<()> {
         let down = held(&down, 1, &pieces, slice).await?;
         Ok::<_, Error>([x.clone(), g.clone(), gate, up, down].map(Some))
     };
-    let run = |slice, inputs| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, block);
+    let run = |slice, inputs| {
+        follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, block).map_ok(Run::into_outputs)
+    };
     let (first, second) = try_join(run(0, local(0).await?), run(1, local(1).await?)).await?;
     let [first, second] = [first, second].map(|[sum]| sum.unwrap());
     let first = values(&first).await?;
@@ -332,6 +347,7 @@ async fn a_slice_without_a_piece_is_refused() -> Result<()> {
     let exchange = Rc::new(LocalExchange::new());
     let inputs = [Some(ramp(&[4], 1.))];
     let error = follow(&plan, at(0), PASS, &Device::Cpu, exchange, inputs, region)
+        .map_ok(Run::into_outputs)
         .await
         .unwrap_err();
     assert_eq!(refusal(&error).cause, Cause::EmptyShard { value: 1, axis: SLICE });
@@ -349,6 +365,7 @@ async fn a_run_ends_where_its_row_ends() -> Result<()> {
         let exchange = Rc::new(LocalExchange::new());
         let inputs = [Some(ramp(&[3], 1.))];
         let error = follow(&plan, at(0), PASS, &Device::Cpu, exchange, inputs, region)
+            .map_ok(Run::into_outputs)
             .await
             .unwrap_err();
         Ok::<_, Error>(refusal(&error).clone())
@@ -379,11 +396,24 @@ async fn a_run_ends_where_its_row_ends() -> Result<()> {
     let refused = run(long).await?;
     assert_eq!((refused.cause, refused.at.map(|at| at.step)), (Cause::Strayed, Some(2)));
 
+    // The last step of this row feeds no output. Stopping before it hands back the same
+    // outputs, and the run is refused all the same.
+    let unused = Rc::new(dry_run(two(), [across(&[3], Spread::Replica)], other).await?);
+    let exchange = Rc::new(LocalExchange::new());
+    let inputs = [Some(ramp(&[3], 1.))];
+    let error = follow(&unused, at(0), PASS, &Device::Cpu, exchange, inputs, short)
+        .map_ok(Run::into_outputs)
+        .await
+        .unwrap_err();
+    let refused = refusal(&error).clone();
+    assert_eq!((refused.cause, refused.at), (Cause::Strayed, None));
+
     // A region with another number of inputs, and a coordinate the mesh does not have.
     let exchange = Rc::new(LocalExchange::new());
     let pair = async |[value, _]: [MeshValue; 2]| Ok([RegionOutput::from(value)]);
     let inputs = [Some(ramp(&[3], 1.)), None];
     let error = follow(&plan, at(0), PASS, &Device::Cpu, exchange.clone(), inputs, pair)
+        .map_ok(Run::into_outputs)
         .await
         .unwrap_err();
     let count = Cause::Input {
@@ -393,6 +423,7 @@ async fn a_run_ends_where_its_row_ends() -> Result<()> {
     assert_eq!(refusal(&error).cause, count);
     let inputs = [Some(ramp(&[3], 1.))];
     let error = follow(&plan, at(2), PASS, &Device::Cpu, exchange, inputs, row)
+        .map_ok(Run::into_outputs)
         .await
         .unwrap_err();
     assert!(error.downcast_ref::<MeshError>().is_some());
@@ -444,7 +475,9 @@ async fn a_coordinate_without_the_value_still_follows_the_row() -> Result<()> {
     let plan = Rc::new(dry_run(two(), [pinned], region).await?);
     let exchange = Rc::new(LocalExchange::new());
     let source = ramp(&[3], 0.5);
-    let run = |slice, input| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), [input], region);
+    let run = |slice, input| {
+        follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), [input], region).map_ok(Run::into_outputs)
+    };
     let (absent, root) = try_join(run(0, None), run(1, Some(source.clone()))).await?;
     let expected = values(&source.silu().await?).await?;
     for [received] in [absent, root] {
@@ -484,7 +517,7 @@ async fn an_exchange_stays_inside_its_line_of_the_axis() -> Result<()> {
     };
     let run = |replica, slice, inputs| {
         let coord = MeshCoord::new(replica, 0, slice);
-        follow(&plan, coord, PASS, &Device::Cpu, exchange.clone(), inputs, region)
+        follow(&plan, coord, PASS, &Device::Cpu, exchange.clone(), inputs, region).map_ok(Run::into_outputs)
     };
     let sums = try_join4(
         run(0, 0, local(0, 0).await?),

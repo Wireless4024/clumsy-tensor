@@ -27,7 +27,10 @@ use super::{
     ReduceKind,
     Spread,
 };
-use crate::StorageFormat;
+use crate::{
+    DTypeCapabilities,
+    StorageFormat,
+};
 
 /// What the rulebook knows about one value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +55,18 @@ impl ValueLabel {
             }
         }
         Some(dims)
+    }
+
+    /// The label of this value's cotangent: spread as [`declared_cotangent`] says, of the same
+    /// shape, and of the element type a leaf of this format takes by convention, whichever
+    /// operation sends it back. `None` when the format has no cotangent.
+    pub fn cotangent(&self) -> Option<Self> {
+        let dtype = self.format.default_gradient_dtype()?;
+        Some(Self {
+            layout: declared_cotangent(&self.layout).ok()?,
+            dims: self.dims.clone(),
+            format: StorageFormat::Dense(dtype),
+        })
     }
 }
 

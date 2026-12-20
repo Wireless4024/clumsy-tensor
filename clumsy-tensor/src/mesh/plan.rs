@@ -89,9 +89,9 @@ pub struct Use {
 pub enum ExchangeEntry {
     /// The transition this step performs.
     Forward { step: u32 },
-    /// The cotangents these uses send back to `value` are spread differently from the value's
-    /// own cotangent, and `transition` brings them to it. It is derived from the cotangents, not
-    /// by reversing the forward entries.
+    /// The cotangents these uses send back to `value` are all spread one way, which is not the
+    /// way of the value's own cotangent, and `transition` brings their sum to it. It is derived
+    /// from the cotangents, not by reversing the forward entries.
     Backward {
         value: ValueId,
         transition: Transition,
@@ -159,6 +159,40 @@ impl SemanticPlan {
 
     pub fn outputs(&self) -> &[ValueId] {
         &self.outputs
+    }
+
+    /// The label of the cotangent of `id`, or `None` when no cotangent flows back to it.
+    pub fn cotangent(&self, id: ValueId) -> Option<ValueLabel> {
+        let value = self.value(id)?;
+        if value.tracked { value.label.cotangent() } else { None }
+    }
+
+    /// The backward entry that collects what operand slot `used` sends back, as its index in
+    /// [`Self::entries`].
+    pub fn backward_entry(&self, used: Use) -> Option<u32> {
+        let lists =
+            |entry: &ExchangeEntry| matches!(entry, ExchangeEntry::Backward { uses, .. } if uses.contains(&used));
+        Some(self.entries.iter().position(lists)? as u32)
+    }
+
+    /// The label of what each coordinate hands to backward entry `entry`: the cotangent its
+    /// uses send back, before the entry's transition brings it to the value's own.
+    pub fn contribution(&self, entry: u32) -> Option<ValueLabel> {
+        let ExchangeEntry::Backward { value, uses, .. } = self.entries.get(entry as usize)? else {
+            return None;
+        };
+        let used = uses.first()?;
+        let step = self.steps.get(used.step as usize)?;
+        let labels: Vec<&ValueLabel> = step
+            .operands
+            .iter()
+            .map(|&operand| &self.values[operand.0 as usize].label)
+            .collect();
+        let layout = adjoint(&step.class, &labels).ok()?.get(used.operand as usize)?.clone();
+        Some(ValueLabel {
+            layout,
+            ..self.cotangent(*value)?
+        })
     }
 }
 
@@ -256,8 +290,9 @@ impl PlanBuilder {
     }
 
     /// The exchanges one value's cotangent needs. Uses whose contribution is spread like the
-    /// value's own cotangent add it where it is. The others are grouped by the transition that
-    /// brings their sum to the value.
+    /// value's own cotangent add it where it is. The others are grouped by how theirs is spread,
+    /// so the members of a group can be added where they are, and each group gets the transition
+    /// that brings its sum to the value.
     fn backward(&self, value: usize, mut uses: Vec<(Use, MeshLayout)>) -> Result<Vec<ExchangeEntry>, Refusal> {
         uses.sort_by_key(|(used, _)| *used);
         let Some(&(first, _)) = uses.first() else {
@@ -272,7 +307,7 @@ impl PlanBuilder {
         };
         let declared =
             declared_cotangent(&self.values[value].label.layout).map_err(|error| refuse(first, error.into()))?;
-        let mut groups: Vec<(Transition, Vec<Use>)> = Vec::new();
+        let mut groups: Vec<(Transition, &MeshLayout, Vec<Use>)> = Vec::new();
         for (used, contributed) in &uses {
             let exchange = cotangent_exchange(contributed, &declared).map_err(|axis| {
                 let cause = Cause::Illegal {
@@ -286,15 +321,18 @@ impl PlanBuilder {
             let Some(transition) = exchange else {
                 continue;
             };
-            match groups.iter_mut().find(|(grouped, _)| *grouped == transition) {
-                Some((_, members)) => members.push(*used),
-                None => groups.push((transition, vec![*used])),
+            let same = |(grouped, spread, _): &&mut (Transition, &MeshLayout, Vec<Use>)| {
+                *grouped == transition && *spread == contributed
+            };
+            match groups.iter_mut().find(same) {
+                Some((_, _, members)) => members.push(*used),
+                None => groups.push((transition, contributed, vec![*used])),
             }
         }
         let value = ValueId(value as u32);
         Ok(groups
             .into_iter()
-            .map(|(transition, uses)| ExchangeEntry::Backward {
+            .map(|(transition, _, uses)| ExchangeEntry::Backward {
                 value,
                 transition,
                 uses: uses.into(),

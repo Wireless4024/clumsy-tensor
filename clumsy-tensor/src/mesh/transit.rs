@@ -13,6 +13,7 @@ use super::{
     PieceSet,
     Spread,
     Transition,
+    ValueLabel,
 };
 use crate::bytes::{
     from_le_bytes,
@@ -34,12 +35,45 @@ pub(super) async fn run(seat: &Seat, step: u32, source: Option<&Tensor>) -> Resu
     };
     let from = &plan.values()[planned.operands[0].0 as usize].label;
     let to = &plan.values()[plan.inputs() + step as usize].label;
+    if let Transition::TakeShard {
+        axis,
+        tensor_axis,
+        pieces,
+    } = transition
+    {
+        if !to.layout.holds(seat.coord) {
+            return Ok(None);
+        }
+        let whole = source
+            .context("the source of a transition has no local tensor here")?
+            .detach();
+        let held = pieces.held_by(seat.coord.index(*axis));
+        return Ok(Some(take(&whole, *tensor_axis, &held).await?));
+    }
+    let entry = plan
+        .forward_entry(step)
+        .context("an exchanging transition has an entry")?;
+    exchange(seat, entry, transition, from, to, source).await
+}
+
+/// Carry out entry `entry` of the seat's plan at this coordinate: `transition` takes what is
+/// spread as `from` to what is spread as `to`. A forward entry moves a value, a backward entry
+/// a cotangent, and the two labels say which shape and element type each coordinate holds.
+/// `None` means the result does not live at this coordinate.
+pub(super) async fn exchange(
+    seat: &Seat,
+    entry: u32,
+    transition: &Transition,
+    from: &ValueLabel,
+    to: &ValueLabel,
+    source: Option<&Tensor>,
+) -> Result<Option<Tensor>> {
     let Some(dims) = to.local_dims(seat.coord) else {
         return Ok(None);
     };
     let axis = transition.axis();
     let own = seat.coord.index(axis);
-    let extent = plan.mesh().extent(axis);
+    let extent = seat.plan.mesh().extent(axis);
     // The history of the source ends here.
     let source = source.map(Tensor::detach);
     let present = || {
@@ -48,16 +82,6 @@ pub(super) async fn run(seat: &Seat, step: u32, source: Option<&Tensor>) -> Resu
             .context("the source of a transition has no local tensor here")
     };
 
-    if let Transition::TakeShard {
-        tensor_axis, pieces, ..
-    } = transition
-    {
-        return Ok(Some(take(present()?, *tensor_axis, &pieces.held_by(own)).await?));
-    }
-
-    let entry = plan
-        .forward_entry(step)
-        .context("an exchanging transition has an entry")?;
     let peers = || (0..extent).filter(|&peer| peer != own);
     let send = |peer: u32, bytes: Box<[u8]>| {
         let key = ExchangeKey::new(seat.pass, entry, seat.coord, seat.coord.with(axis, peer));
@@ -123,7 +147,7 @@ pub(super) async fn run(seat: &Seat, step: u32, source: Option<&Tensor>) -> Resu
         }
         Transition::AllGather { .. } => {
             let Some(Spread::Shard { tensor_axis, pieces }) = from.layout.spread(axis) else {
-                anyhow::bail!("step {step} gathers a value that is not sharded along its axis");
+                anyhow::bail!("entry {entry} gathers what is not sharded along its axis");
             };
             let mine = present()?;
             share(mine).await?;
@@ -158,7 +182,7 @@ async fn add(sum: Option<Tensor>, term: Tensor) -> Result<Tensor> {
 
 /// The pieces of `set` cut out of tensor axis `tensor_axis` of a whole local tensor, in global
 /// order.
-async fn take(whole: &Tensor, tensor_axis: usize, set: &PieceSet) -> Result<Tensor> {
+pub(super) async fn take(whole: &Tensor, tensor_axis: usize, set: &PieceSet) -> Result<Tensor> {
     let parts = set
         .ranges()
         .map(|(global, _)| whole.narrow(tensor_axis, global.start, global.len()))

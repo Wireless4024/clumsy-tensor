@@ -17,8 +17,9 @@ use super::{
 /// everything before that.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
-    /// The step of the region that was refused. `None` when the rulebook was asked about bare
-    /// labels.
+    /// The step of the region that was refused. `None` when no step was: the rulebook was asked
+    /// about bare labels, an input or a cotangent was turned down, or a run was refused when it
+    /// ended.
     pub at: Option<RefusedAt>,
     pub cause: Cause,
 }
@@ -62,6 +63,13 @@ pub enum Cause {
     /// The run left its plan: this step is not the one the row has here, or the region ended
     /// with steps or outputs other than the row's.
     Strayed,
+    /// The local result of the step is not what the row says: its format, whether it is
+    /// tracked, or the element type of its cotangent.
+    Tape,
+    /// The cotangent given for this output is not the one its row takes at this coordinate: it
+    /// is for an output no cotangent flows back from or that does not live here, or it has
+    /// another shape, element type or device.
+    Cotangent { output: u32 },
     /// A mesh operation ran outside a region.
     NoPlan,
     /// The value belongs to another region.
@@ -76,6 +84,9 @@ pub enum InputFault {
     Shape,
     /// It is a partial. A region starts from whole values.
     Partial,
+    /// It is tracked, and its format has no cotangent or its local tensor declares another
+    /// element type for its own than the row gives it.
+    Cotangent,
     /// The plan has another number of inputs. This is the first one without a counterpart.
     Count,
     /// Its local tensor is missing where the value lives, present where it does not, on
@@ -183,6 +194,8 @@ impl fmt::Display for Cause {
                 )
             }
             Self::Strayed => f.write_str("the run left its plan"),
+            Self::Tape => f.write_str("the local result is not tracked the way its row says"),
+            Self::Cotangent { output } => write!(f, "output {output} does not take this cotangent here"),
             Self::NoPlan => f.write_str("a mesh operation ran outside a region"),
             Self::ForeignValue => f.write_str("the value belongs to another region"),
         }

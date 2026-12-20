@@ -14,6 +14,7 @@ use clumsy_compute::ops::{
 
 use super::scope::{
     Recorded,
+    Seat,
     record,
 };
 use super::{
@@ -136,12 +137,12 @@ impl From<MeshPartial> for RegionOutput {
     }
 }
 
-/// Whether the result of a recorded step has a local tensor to compute at this coordinate.
-fn computes(recorded: &Recorded) -> bool {
-    recorded.run.as_ref().is_some_and(|(seat, step)| {
-        let result = seat.plan.inputs() + *step as usize;
-        seat.plan.values()[result].label.layout.holds(seat.coord)
-    })
+/// Where and as which step a recorded step computes, when its result lives at this coordinate.
+fn computing(recorded: &Recorded) -> Option<(&Seat, u32)> {
+    let (seat, step) = recorded.run.as_ref()?;
+    let result = seat.plan.inputs() + *step as usize;
+    let lives = seat.plan.values()[result].label.layout.holds(seat.coord);
+    lives.then_some((seat, *step))
 }
 
 fn local(operand: &Held) -> Result<&Tensor> {
@@ -159,10 +160,12 @@ async fn unary(
     compute: impl AsyncFnOnce(&Tensor) -> Result<Tensor>,
 ) -> Result<Held> {
     let recorded = record(op, class, &[source.handle], partial)?;
-    let local = if computes(&recorded) {
-        Some(compute(local(source)?).await?)
-    } else {
-        None
+    let local = match computing(&recorded) {
+        Some((seat, step)) => {
+            let source = seat.operand(step, 0, local(source)?)?;
+            Some(seat.compute(step, compute(&source)).await?)
+        }
+        None => None,
     };
     Ok(Held {
         handle: recorded.handle,
@@ -178,10 +181,13 @@ async fn binary(
     compute: impl AsyncFnOnce(&Tensor, &Tensor) -> Result<Tensor>,
 ) -> Result<Held> {
     let recorded = record(op, class, &[lhs.handle, rhs.handle], partial)?;
-    let local = if computes(&recorded) {
-        Some(compute(local(lhs)?, local(rhs)?).await?)
-    } else {
-        None
+    let local = match computing(&recorded) {
+        Some((seat, step)) => {
+            let lhs = seat.operand(step, 0, local(lhs)?)?;
+            let rhs = seat.operand(step, 1, local(rhs)?)?;
+            Some(seat.compute(step, compute(&lhs, &rhs)).await?)
+        }
+        None => None,
     };
     Ok(Held {
         handle: recorded.handle,
@@ -213,7 +219,10 @@ async fn transition(transition: Transition, source: &Held) -> Result<Held> {
     let op = OpKey::transition(transition.kind());
     let recorded = record(op, OpClass::Transition(transition), &[source.handle], false)?;
     let local = match &recorded.run {
-        Some((seat, step)) => transit::run(seat, *step, source.local.as_ref()).await?,
+        Some((seat, step)) => match transit::run(seat, *step, source.local.as_ref()).await? {
+            Some(result) => Some(seat.arrived(*step, &result)?),
+            None => None,
+        },
         None => None,
     };
     Ok(Held {
