@@ -52,8 +52,12 @@ const DOMAIN: u64 = u64::from_be_bytes(*b"meshdraw");
 /// Which numbers a draw gets.
 ///
 /// The generator key is derived from `seed` and `site`, and `stream` selects one stream under
-/// it. A draw therefore shares no numbers with an [`Rng`](crate::Rng) of the same seed, nor
-/// with another site or stream, up to a collision of two derived 64-bit keys.
+/// it. A draw is therefore independent of what an [`Rng`](crate::Rng) of the same seed gives,
+/// and of every other site and stream, as far as two 64-bit keys do not happen to coincide.
+///
+/// No mesh coordinate enters the address. The copies of a replica are one value, so replicas
+/// that need different numbers, as for the samples each one trains on, shard the sample axis of
+/// one global value along the replica axis.
 ///
 /// The row of a region records `site` and refuses a second draw with the same one. `seed` and
 /// `stream` are run values like the pass number: nothing compares them between coordinates, so
@@ -81,7 +85,7 @@ impl DrawKey {
 /// bits.
 #[derive(Clone, Copy, Debug)]
 pub enum Distribution {
-    /// Values in `[min, max)`.
+    /// Values in `[min, max)`, up to the final rounding of the element type.
     Uniform {
         min: f64,
         max: f64,
@@ -118,7 +122,8 @@ impl PartialEq for Distribution {
 
 impl Eq for Distribution {}
 
-/// Draw a value spread as `label` says from the uniform distribution over `[min, max)`.
+/// Draw a value spread as `label` says from the uniform distribution over `[min, max)`. The
+/// final rounding of a BF16 value can reach `max`.
 ///
 /// `label` is declared like an input of the region: replicas, shards and pinned indices over
 /// the region's mesh, the global shape, and a dense F32, F64 or BF16 format. Each coordinate
@@ -129,11 +134,15 @@ impl Eq for Distribution {}
 /// is refused. See [`DrawKey`] for what it cannot check.
 ///
 /// The values are defined by their address, not by how they are filled. A coordinate fills each
-/// run of consecutive global indices it holds on its own, so a shard along the last tensor axis
-/// costs one launch per row. Uniform values are the same bits on every backend. Normal values
-/// are the same bits on one backend and build, and agree within rounding across backends, so a
-/// replica on a mixed mesh is one value only that closely. A draw is refused while a graph is
-/// captured.
+/// run of consecutive global indices it holds with a launch and an allocation of its own and
+/// joins them, so a shard along the last tensor axis costs at least one of each per row.
+/// Uniform values are the same bits on every backend. Normal values are the same bits on one
+/// backend and build, and agree within rounding across backends, so a replica on a mixed mesh
+/// is one value only that closely. A coordinate that launches a fill is refused while a graph
+/// is captured.
+///
+/// Only values are drawn here. A dropout mask is not: [`Rng::dropout`](crate::Rng::dropout)
+/// addresses its mask from element zero of the tensor it is given.
 pub async fn uniform(key: DrawKey, label: ValueLabel, min: f64, max: f64) -> Result<MeshValue> {
     draw(UNIFORM, key, label, Distribution::Uniform { min, max }).await
 }
@@ -179,9 +188,14 @@ async fn fill(seat: &Seat, step: u32, key: DrawKey) -> Result<Tensor> {
         [] => Ok(addressed(seed, stream, 0, &dims, &seat.device, sampler)
             .await?
             .into_tensor()),
-        [(first, _)] => Ok(addressed(seed, stream, first, &dims, &seat.device, sampler)
-            .await?
-            .into_tensor()),
+        [(first, len)] => {
+            anyhow::ensure!(
+                len == dims.iter().product::<usize>(),
+                "the one run of a draw is every element held here"
+            );
+            let whole = addressed(seed, stream, first, &dims, &seat.device, sampler).await?;
+            Ok(whole.into_tensor())
+        }
         _ => {
             let mut parts = Vec::with_capacity(runs.len());
             for (first, len) in runs {

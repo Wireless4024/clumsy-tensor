@@ -218,7 +218,7 @@ pub(super) fn cotangent_exchange(
 }
 
 /// Whether `pieces` cuts tensor axis `tensor_axis` of a value with these global dims.
-pub(super) fn fits(dims: &[usize], tensor_axis: usize, pieces: &PieceMap) -> bool {
+fn fits(dims: &[usize], tensor_axis: usize, pieces: &PieceMap) -> bool {
     dims.get(tensor_axis) == Some(&pieces.extent())
 }
 

@@ -241,43 +241,60 @@ async fn shards_along_two_mesh_axes_draw_their_own_elements() -> Result<()> {
     let mesh = MeshShape::new(2, 1, 2).unwrap();
     let rows = Arc::new(PieceMap::new(4, 1, &[1, 3], &[0, 1, 0], 2).unwrap());
     let columns = Arc::new(PieceMap::new(6, 1, &[1, 4], &[0, 1, 0], 2).unwrap());
-    let layout = MeshLayout::at(mesh, MeshCoord::ORIGIN)?
-        .across(MeshAxis::Replica, shard(0, &rows))?
-        .across(SLICE, shard(1, &columns))?;
-    let label = label(layout, &[4, 6], DType::F64);
-    let mut seen = Vec::new();
-    for (replica, slice) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-        let coord = MeshCoord::new(replica, 0, slice);
-        let indices = held_indices(&label, coord);
-        let local = drawn(mesh, coord, KEY, &label, UNIT).await?.unwrap();
-        let expected: Vec<f64> = indices.iter().map(|&index| unit_f64(KEY, index)).collect();
-        assert_eq!(f64s(&local).await?, expected);
-        seen.extend(indices);
+    let origin = MeshLayout::at(mesh, MeshCoord::ORIGIN)?;
+    // Which mesh axis cuts which tensor axis does not matter, nor the order they come in.
+    let layouts = [
+        origin
+            .clone()
+            .across(MeshAxis::Replica, shard(0, &rows))?
+            .across(SLICE, shard(1, &columns))?,
+        origin
+            .across(MeshAxis::Replica, shard(1, &columns))?
+            .across(SLICE, shard(0, &rows))?,
+    ];
+    for layout in layouts {
+        let label = label(layout, &[4, 6], DType::F64);
+        let mut seen = Vec::new();
+        for (replica, slice) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let coord = MeshCoord::new(replica, 0, slice);
+            let indices = held_indices(&label, coord);
+            let local = drawn(mesh, coord, KEY, &label, UNIT).await?.unwrap();
+            let expected: Vec<f64> = indices.iter().map(|&index| unit_f64(KEY, index)).collect();
+            assert_eq!(f64s(&local).await?, expected);
+            seen.extend(indices);
+        }
+        // Together they hold every element once.
+        seen.sort_unstable();
+        assert_eq!(seen, (0..24).collect::<Vec<u64>>());
     }
-    // Together they hold every element once.
-    seen.sort_unstable();
-    assert_eq!(seen, (0..24).collect::<Vec<u64>>());
     Ok(())
 }
 
 #[clumsy_compute_macros::test]
 async fn long_runs_are_cut_from_the_whole_draw() -> Result<()> {
-    // Rows of 701 start at every residue of the generator's blocks, and the first slice holds
-    // two runs of more than three hundred elements in each.
-    let dims = [3, 701];
+    // The first slice holds two runs of more than three hundred elements in each row of 701,
+    // and over the three rows they start at every residue of the generator's blocks.
     let pieces = Arc::new(PieceMap::new(701, 1, &[1, 302, 304, 607], &[1, 0, 1, 0, 1], 2).unwrap());
+    cut_from_the_whole(&[3, 701], &pieces).await?;
+    // A whole draw that starts on a block, against short runs that start inside one.
+    let pieces = Arc::new(PieceMap::new(8, 1, &[1, 4], &[0, 1, 0], 2).unwrap());
+    cut_from_the_whole(&[4, 8], &pieces).await
+}
+
+/// Each slice's shard along the last axis is the held pieces of what one owner draws.
+async fn cut_from_the_whole(dims: &[usize], pieces: &Arc<PieceMap>) -> Result<()> {
     let distributions = [
         Distribution::Normal { mean: 0.5, std: 2. },
         Distribution::Uniform { min: -1., max: 3. },
     ];
     for dtype in [DType::F64, DType::F32, DType::BF16] {
         for distribution in distributions {
-            let reference = whole(KEY, &dims, dtype, distribution).await?;
+            let reference = whole(KEY, dims, dtype, distribution).await?;
             assert_eq!(reference.dtype(), dtype);
-            let label = label(over(shard(1, &pieces)), &dims, dtype);
+            let label = label(over(shard(1, pieces)), dims, dtype);
             for slice in 0..2 {
                 let local = drawn(two(), at(slice), KEY, &label, distribution).await?.unwrap();
-                let expected = held(&reference, 1, &pieces, slice).await?;
+                let expected = held(&reference, 1, pieces, slice).await?;
                 assert_eq!(*local.shape(), *expected.shape());
                 assert_eq!(
                     bits(&local).await?,
