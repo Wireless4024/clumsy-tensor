@@ -180,26 +180,31 @@ retire; an image history needs a compatible image-enabled load to continue.
 
 ### FIFO model residency
 
-The server runs one logical inference transaction at a time, in admission order.
-Text Responses, session/stdin turns, compaction, image generation, audio
-transcription, speech synthesis and embedding requests
-share the same queue. `--max-pending-requests` bounds active and waiting requests;
-exhaustion returns `429 server_busy`. Body readers already occupy a slot, so a
-later complete body cannot overtake an earlier admitted request. Internal tool
-phases keep their parent's slot. Multiple configured decoder lanes do not enable
-concurrent server transactions under this policy.
+Choose different GPUs for resident chat and direct image generation or editing
+to let them run together. For example, `cuda(0)` and `hip(0)` are different
+devices. The image job leaves the other GPU's text worker, KV cache and recurrent
+state in place. No switch or manual unload is needed.
 
-A media request at the head waits for completed text cleanup, retires idle
-embeddings and destroys the text worker. Auto-retained embeddings can coexist
-with admitted text; combined-memory pressure uses this same suspension path.
+Requests sharing a GPU run in arrival order through cleanup. This includes
+plain text Responses, Chat Completions, session/stdin turns and compaction.
+The server still runs one text request at a time, even with multiple decoder lanes.
+CPU, split or nonresident text, tools, visual chat, audio and embeddings use
+exclusive admission. Tool phases keep their parent's slot.
+
+`--max-pending-requests` bounds active and waiting requests **together** across
+devices; exhaustion returns `429 server_busy`. Reading a body already occupies
+a slot. Until the server knows which resources a request needs, later requests
+cannot pass it. Host and pinned memory limits still apply across both GPUs.
+
+On a shared device, an image request waits for text cleanup and releases the
+text worker. Audio also releases text. Auto-retained embeddings can coexist
+with admitted text; combined-memory pressure can trigger suspension.
 The default `--cache-mode host` exports the last completed ordinary-text context
 before release. `--cache-mode resident` discards completed numerical KV;
 the next text turn evaluates its full rendered prompt. Configured
-`--cache-mode disk` preserves numerical state in its managed disk tier. Image conditioning,
-denoising and decoding load serially for image requests. The text instance identity and immutable
-reload recipe remain selected, but no text numerical owner stays resident. The
-server does not proactively reload text after media or embedding work. A later text request
-restores it only when that request reaches the head.
+`--cache-mode disk` preserves numerical state in its managed disk tier. After
+suspension, the text instance and immutable reload recipe remain selected.
+The server reloads the worker only when the next text request takes its turn.
 
 In Host and Disk modes, the detached checkpoint contains committed tokens, exact encoded
 attention history (BF16, Q8_0, FP8 or TurboQuant) and all initialized recurrent
@@ -212,8 +217,7 @@ This is one bounded performance cache for the most recent text context, not
 conversation persistence. The FIFO currently re-creates visual contexts from
 their source images after suspension. The generation engine supports live Host/Disk
 parking when several requests are admitted; the HTTP FIFO still serializes
-transactions. There is no
-mid-generation server preemption.
+text turns. There is no mid-generation server preemption.
 
 Host capture checks the existing phase memory policy before copying, including live
 model backing, the configured host-copy capacity, registered transfer staging
@@ -362,10 +366,9 @@ is occupied. There is one selected text model and one configured image pipeline.
 The [model registry](#explicit-provider-model-management) records selectable
 sources. The [embedding task](embeddings.md#lifecycle-and-observability) can
 retain its numerical model alongside supported resident text while combined
-admission permits. Image/audio transitions retire that idle embedding owner.
-The server still executes one FIFO transaction at a time and selects one text
-instance; arbitrary simultaneous chat-model residency and automatic cross-model
-routing are separate capabilities.
+admission permits. Audio retires idle embeddings; a direct GPU image job
+retires them only on its own GPU. The server does not automatically route
+between multiple resident chat models.
 The explicit [tool release/replay policy](responses.md#release-and-replay) keeps
 the selected service identity while increasing `worker_generation` on each
 successful restoration. It preserves logical request metrics and artifacts;

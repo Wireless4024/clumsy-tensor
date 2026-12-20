@@ -68,6 +68,7 @@ pub(super) fn service_with_compaction(
         compaction_max_tokens: budget,
         compaction: RefCell::new(None),
         ready: RefCell::new(Some(Ready {
+            resident_gpu: None,
             tools: tokenizer.supports_qwen3_tools(),
             sampling: Sampling::default(),
             tokenizer,

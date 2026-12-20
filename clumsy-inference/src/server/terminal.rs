@@ -232,7 +232,7 @@ mod linux {
                 let permit = next.permit.activate()?;
                 futures_util::select_biased! {
                     error = cancellation.wait().fuse() => return Err(error),
-                    ready = next.model.enter_session(&next.id, &permit, &cancellation).fuse() => ready?,
+                    ready = next.model.enter_session(&next.id, &next.turn, &permit, &cancellation).fuse() => ready?,
                 }
                 next.model.start_session(&next.id, next.turn, next.compact, permit)
             });

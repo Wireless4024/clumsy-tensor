@@ -34,7 +34,12 @@ mod enabled {
         Engine,
         engine::general_purpose::STANDARD,
     };
-    use clumsy_nn::resource::Denied;
+    use clumsy_nn::resource::{
+        Arena,
+        Bundle,
+        Denied,
+        MemoryPolicy,
+    };
     use clumsy_tensor::{
         DType,
         Rng,
@@ -175,22 +180,21 @@ mod enabled {
                 adapter,
             })
         }
+        fn loading(&self, retained_host_bytes: u64) -> LoadOptions {
+            LoadOptions {
+                phase_memory: self.phase_memory,
+                retained_host_bytes,
+                ..Default::default()
+            }
+        }
         fn pipeline_from_sources(
             &self,
             sources: OpenedSources,
             device: Device,
-            retained_host_bytes: u64,
+            loading: LoadOptions,
         ) -> Result<Pipeline, ApiError> {
-            let pipeline = Pipeline::new(
-                sources.components,
-                device,
-                LoadOptions {
-                    phase_memory: self.phase_memory,
-                    retained_host_bytes,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
+            let pipeline = Pipeline::new(sources.components, device, loading)
+                .map_err(|e| ApiError::invalid("configuration", format!("{e:#}")))?;
             Ok(match sources.adapter {
                 Some(adapter) => pipeline.with_denoiser_adapter(adapter),
                 None => pipeline,
@@ -199,12 +203,12 @@ mod enabled {
         async fn pipeline(
             &self,
             device: Device,
-            retained_host_bytes: u64,
+            loading: LoadOptions,
             prompt: Option<&str>,
             references: &[ReferencePixels],
         ) -> Result<Pipeline, ApiError> {
             let sources = self.sources(prompt, references).await?;
-            self.pipeline_from_sources(sources, device, retained_host_bytes)
+            self.pipeline_from_sources(sources, device, loading)
         }
     }
     struct Configured {
@@ -305,14 +309,23 @@ mod enabled {
             self.configured.borrow().as_ref().map(|c| c.settings.model.clone())
         }
         pub fn bind_tool(&self) -> Result<ToolBinding, ApiError> {
-            let config = self.configured.borrow().clone().ok_or_else(|| {
+            Ok(ToolBinding {
+                config: self.configuration()?,
+            })
+        }
+        fn configuration(&self) -> Result<Rc<Configured>, ApiError> {
+            self.configured.borrow().clone().ok_or_else(|| {
                 ApiError::new(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "image_not_configured",
                     "configure image components through /api/images/configuration",
                 )
-            })?;
-            Ok(ToolBinding { config })
+            })
+        }
+        fn bind_direct(&self, permit: &Admission) -> Result<Rc<Configured>, ApiError> {
+            let config = self.configuration()?;
+            permit.ticket()?.narrow(config.selector);
+            Ok(config)
         }
         pub fn status(&self) -> Value {
             json!({"enabled":true, "busy":self.busy(),
@@ -402,7 +415,7 @@ mod enabled {
                                     let pipeline = config.settings.pipeline_from_sources(
                                         sources,
                                         device.clone(),
-                                        retained_host_bytes,
+                                        config.settings.loading(retained_host_bytes),
                                     )?;
                                     let generated = execute_pipeline(
                                         pipeline,
@@ -514,7 +527,7 @@ mod enabled {
         // Metadata validation only. Each request captures its own immutable source
         // generation and charges the then-current retained host backing.
         let fixed_steps = {
-            let opening = settings.pipeline(device, 0, None, &[]).fuse();
+            let opening = settings.pipeline(device, settings.loading(0), None, &[]).fuse();
             futures_util::pin_mut!(opening);
             futures_util::select_biased! {
                 error = cancel.wait().fuse() => return Err(error),
@@ -719,6 +732,99 @@ mod enabled {
         }
         phase(state, "finished");
     }
+    // A peer keeps its own device budget. Its host allocations and reservations
+    // spend the same RAM and pinned limits as every image phase. Pinned bytes
+    // are already part of the total; only reduce the separate pinned allowance.
+    fn retain_host(
+        loading: &mut LoadOptions,
+        bundle: &Bundle,
+        policy: MemoryPolicy,
+        pinned_bytes: &mut u64,
+    ) -> Result<()> {
+        let shared = loading.phase_memory.combined(policy);
+        loading.phase_memory.host_bytes = shared.host_bytes;
+        loading.phase_memory.pinned_bytes = shared.pinned_bytes;
+        for backing in &bundle.backings {
+            let pinned = match backing.arena {
+                Arena::Host { pinned } => pinned,
+                Arena::Device {
+                    device: DeviceSelector::Cpu,
+                    ..
+                } => false,
+                _ => continue,
+            };
+            loading.retained_host_bytes = loading
+                .retained_host_bytes
+                .checked_add(backing.bytes)
+                .context("retained image host backing overflow")?;
+            if pinned {
+                *pinned_bytes = pinned_bytes
+                    .checked_add(backing.bytes)
+                    .context("retained pinned backing overflow")?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare_image(
+        shared: &Shared,
+        text: Option<&Rc<Service>>,
+        permit: &Rc<Admission>,
+        cancel: &Rc<engine::Cancellation>,
+        config: &Configured,
+        workspace: u64,
+    ) -> Result<LoadOptions, ApiError> {
+        let device = config.selector;
+        if device == DeviceSelector::Cpu
+            || shared
+                .embeddings
+                .resident_device()
+                .is_none_or(|peer| peer.selector().ok() == Some(device))
+        {
+            shared.embeddings.evict(Some(permit.clone()), "media").await?;
+        }
+        if cancel.is_cancelled() {
+            return Err(ApiError::cancelled());
+        }
+        if let Some(text) = text {
+            text.prepare_for_image(permit, cancel, device).await?;
+        }
+        let retained = transport::retained_ingress_bytes(shared.capacity)?
+            + shared.artifacts.borrow().managed_bytes()
+            + shared.media_budget.managed_bytes()
+            + shared.output_budget.managed_bytes()
+            + workspace;
+        let mut loading = config.settings.loading(retained);
+        let mut pinned = 0;
+        let denied = |error: anyhow::Error| {
+            ApiError::memory_admission(
+                error.context(format!("image preparation on {device}")),
+                None,
+                config.settings.phase_memory,
+            )
+        };
+        if let Some(text) = text {
+            if text.phase.get() == ModelState::Ready {
+                let bundle = text.resources.bundle.borrow();
+                let bundle = bundle
+                    .as_ref()
+                    .ok_or_else(|| ApiError::internal("missing resident text resources"))?;
+                retain_host(&mut loading, bundle, text.resources.policy, &mut pinned).map_err(denied)?;
+            } else {
+                loading.retained_host_bytes += text.host_cache_bytes();
+            }
+        }
+        if let Some(peer) = shared.embeddings.retained_peer() {
+            retain_host(&mut loading, &peer.resources, peer.policy, &mut pinned).map_err(denied)?;
+        }
+        if let Some(limit) = &mut loading.phase_memory.pinned_bytes {
+            *limit = limit
+                .checked_sub(pinned)
+                .context("retained backing exceeds the pinned memory limit")
+                .map_err(denied)?;
+        }
+        Ok(loading)
+    }
     async fn execute(
         config: &Configured,
         device: &Device,
@@ -726,11 +832,11 @@ mod enabled {
         references: &[ReferencePixels],
         parameters: &Parameters,
         state: &State,
-        retained: u64,
+        loading: LoadOptions,
     ) -> Result<GeneratedImage, ApiError> {
         let settings = &config.settings;
         let pipeline = settings
-            .pipeline(device.clone(), retained, Some(&request.prompt), references)
+            .pipeline(device.clone(), loading, Some(&request.prompt), references)
             .await?;
         execute_pipeline(pipeline, settings, device, request, references, parameters, state).await
     }
@@ -743,6 +849,18 @@ mod enabled {
         parameters: &Parameters,
         state: &State,
     ) -> Result<GeneratedImage, ApiError> {
+        let execution_error = |error: anyhow::Error| {
+            if let Some(denied) = error.downcast_ref::<Denied>()
+                && let Some(job) = state.job.borrow_mut().as_mut()
+            {
+                job["memory_admission"] = json!(denied.report);
+            }
+            if error.is::<Denied>() || clumsy_tensor::memory::is_memory_pressure(&error) {
+                ApiError::memory_admission(error, None, settings.phase_memory)
+            } else {
+                ApiError::internal(format!("{error:#}"))
+            }
+        };
         phase(state, "initializing");
         let latents = Rng::new(parameters.seed)
             .normal(
@@ -753,7 +871,8 @@ mod enabled {
                 1.,
             )
             .await
-            .map_err(ApiError::internal)?
+            .with_context(|| format!("image initialization on {device}"))
+            .map_err(execution_error)?
             .into_tensor();
         let options = GenerateOptions {
             max_tokens: settings.max_tokens,
@@ -814,30 +933,19 @@ mod enabled {
                 .generate_observed(&request.prompt, latents, options, observe)
                 .await
         }
-        .map_err(|error| {
-            if let Some(denied) = error.downcast_ref::<Denied>() {
-                if let Some(job) = state.job.borrow_mut().as_mut() {
-                    job["memory_admission"] = json!(denied.report);
-                }
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "memory_admission_failed",
-                    format!("{error:#}"),
-                )
-            } else {
-                ApiError::internal(format!("{error:#}"))
-            }
-        })?;
+        .map_err(execution_error)?;
         phase(state, "encoding");
-        let host = rgba.to_device(&Device::Cpu).await.map_err(ApiError::internal)?;
+        let encoding_error =
+            |error: anyhow::Error| execution_error(error.context(format!("image encoding on {device}")));
+        let host = rgba.to_device(&Device::Cpu).await.map_err(encoding_error)?;
         drop(rgba);
         let floats = host
             .to_dtype(DType::F32)
             .await
-            .map_err(ApiError::internal)?
+            .map_err(encoding_error)?
             .contiguous()
             .await
-            .map_err(ApiError::internal)?;
+            .map_err(encoding_error)?;
         drop(host);
         let values = floats.as_slice::<f32>().map_err(ApiError::internal)?;
         let bytes = rgba8_from_planar(&values).map_err(ApiError::internal)?;
@@ -901,6 +1009,7 @@ mod enabled {
         // Bind the logical text generation before any await. Management rejects
         // changes while this ticket exists, including while its body is read.
         let text = controller.pending_instance().ok();
+        let config = controller.images.bind_direct(&permit)?;
         let options = extensions::read::<extensions::ImageOptions>(request.headers())?;
         let (mut request, upload) = if editing {
             let (request, upload) = edit::parse(request).await?;
@@ -914,13 +1023,6 @@ mod enabled {
             extensions::merge("seed", &mut request.seed, options.seed)?;
             extensions::merge("steps", &mut request.steps, options.steps)?;
         }
-        let config = controller.images.configured.borrow().clone().ok_or_else(|| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "image_not_configured",
-                "configure image components through /api/images/configuration",
-            )
-        })?;
         let parameters = request.validate(&config.settings, config.fixed_steps)?;
         if editing && config.settings.vision_encoder_weights.is_none() {
             return Err(ApiError::new(
@@ -941,6 +1043,15 @@ mod enabled {
             .map(|upload| edit::prepare(upload, parameters.width * parameters.height, config.settings.max_pixels))
             .collect::<Result<Vec<_>, _>>()?;
         let operation = controller.images.begin(controller)?;
+        // A configuration validation already in flight at enqueue can finish
+        // while the upload is read. Never run it under the old device ticket.
+        if !Rc::ptr_eq(&config, &controller.images.configuration()?) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "image_busy",
+                "image configuration changed; retry",
+            ));
+        }
         let id = controller.id("image");
         let state = operation.0.clone();
         let cancel = Rc::new(engine::Cancellation::default());
@@ -949,46 +1060,46 @@ mod enabled {
             "total_steps":parameters.steps,"seed":parameters.seed.to_string(),"width":parameters.width,"height":parameters.height,"error":null}));
         // Known conversion/PNG/base64/JSON backing, separate from the pipeline's
         // own latent/prefix/RGBA charges. This is not an activation estimator.
-        let retained = controller.artifacts.borrow().managed_bytes()
-            + controller.media_budget.managed_bytes()
-            + controller.output_budget.managed_bytes()
-            + (parameters.width * parameters.height) as u64 * 64
-            + 1024 * 1024;
+        let workspace = (parameters.width * parameters.height) as u64 * 64 + 1024 * 1024;
         let owner = ResponseOwner(cancel.clone());
         let (done, result) = oneshot::channel();
         let shared = controller.shared.clone();
         let worker = clumsy_runtime::spawn(async move {
-            phase(&state, "suspending_text");
-            let suspended = futures_util::select_biased! {
+            phase(&state, "preparing");
+            let prepared = futures_util::select_biased! {
                 error = cancel.wait().fuse() => {
                     cancelling(&state);
                     Err(error)
                 },
-                result = residency::prepare_media(&shared, text.as_ref(), &permit, &cancel).fuse() => result,
+                result = prepare_image(&shared, text.as_ref(), &permit, &cancel, &config, workspace).fuse() => result,
             };
-            let retained = retained + text.as_ref().map_or(0, |text| text.host_cache_bytes());
-            let result =
-                match suspended.and_then(|()| config.selector.open_with_env_images().map_err(ApiError::internal)) {
-                    Ok(device) => {
-                        let result = {
-                            let work =
-                                execute(&config, &device, &request, &references, &parameters, &state, retained).fuse();
-                            futures_util::pin_mut!(work);
-                            futures_util::select_biased! {
-                                error = cancel.wait().fuse() => {
-                                    cancelling(&state);
-                                    Err(error)
-                                },
-                                result = work => result,
-                            }
-                        }; // Drop all numerical futures before the final drain.
-                        // Do not retain a separate image execution owner when a text
-                        // model can next acquire the device.
-                        let cleanup = crate::drain(device).await.map_err(ApiError::internal);
-                        cleanup.and(result)
-                    }
-                    Err(error) => Err(error),
-                };
+            let result = match prepared.and_then(|loading| {
+                config
+                    .selector
+                    .open_with_env_images()
+                    .map(|device| (device, loading))
+                    .map_err(ApiError::internal)
+            }) {
+                Ok((device, loading)) => {
+                    let result = {
+                        let work =
+                            execute(&config, &device, &request, &references, &parameters, &state, loading).fuse();
+                        futures_util::pin_mut!(work);
+                        futures_util::select_biased! {
+                            error = cancel.wait().fuse() => {
+                                cancelling(&state);
+                                Err(error)
+                            },
+                            result = work => result,
+                        }
+                    }; // Drop all numerical futures before the final drain.
+                    // Do not retain a separate image execution owner when a text
+                    // model can next acquire the device.
+                    let cleanup = crate::drain(device).await.map_err(ApiError::internal);
+                    cleanup.and(result)
+                }
+                Err(error) => Err(error),
+            };
             drop(references);
             let result = result.map(|image| image.into_http_response(&id));
             finished(&state, &result);
@@ -1136,9 +1247,9 @@ mod enabled {
 
         fn configure(manager: &Manager, settings: Settings) {
             *manager.configured.borrow_mut() = Some(Rc::new(Configured {
+                selector: settings.device.parse().unwrap(),
                 settings,
                 fixed_steps: None,
-                selector: DeviceSelector::Cpu,
                 profile: None,
                 profile_directory: None,
             }));
@@ -1166,6 +1277,139 @@ mod enabled {
             let permit = Admission::acquire(&shared.transports, shared.capacity)?;
             permit.enqueue(shared)?;
             Ok(permit)
+        }
+
+        // CPU fixture: exercise the real admission/transition owners without
+        // pretending that a device selector opens a GPU or produces tokens.
+        #[clumsy_compute_macros::test]
+        async fn gpu_fifo_keeps_text_ready_in_both_orders_and_after_image_failures() -> Result<()> {
+            let (mut text, _worker) = crate::server::tests::service(64, 2, "{{ messages[0].content }}")?;
+            let gpu = DeviceSelector::Cuda(0);
+            text.ready.borrow_mut().as_mut().unwrap().resident_gpu = Some(gpu);
+            let resources = &mut Rc::get_mut(&mut text).unwrap().resources;
+            resources.policy = MemoryPolicy {
+                host_bytes: Some(1 << 32),
+                pinned_bytes: Some(32),
+                device_headroom_bytes: 4096,
+            };
+            let bundle = resources.bundle.get_mut().as_mut().unwrap();
+            bundle.reserve("staging", Arena::Host { pinned: true }, 17);
+            bundle.backing("cache", Arena::Host { pinned: false }, 40);
+            bundle.backing("cpu", Arena::on(&Device::Cpu)?, 7);
+            bundle.backing(
+                "weights",
+                Arena::Device {
+                    device: gpu,
+                    pooled: false,
+                },
+                4096,
+            );
+            let cancel = Rc::new(engine::Cancellation::default());
+            let worker = text.ready()?.queue;
+            let generation = text.worker_generation.get();
+            let session = text.create_session(Default::default())?;
+            let turn = serde_json::from_value(json!({"input":"t1 t4"}))?;
+            let start_chat = || {
+                let permit = text.admit()?;
+                text.enter_session(&session, &turn, &permit, &cancel)
+                    .now_or_never()
+                    .expect("CUDA blocked by HIP")?;
+                Ok::<_, ApiError>(permit)
+            };
+            for image_first in [false, true] {
+                for attempt in ["cancel", "deny", "retry"] {
+                    let mut settings = fixture_settings();
+                    settings.device = "hip(0)".into();
+                    settings.phase_memory = MemoryPolicy {
+                        host_bytes: None,
+                        pinned_bytes: Some(if attempt == "deny" { 16 } else { 48 }),
+                        device_headroom_bytes: 128,
+                    };
+                    configure(&text.images, settings);
+                    let chat = if image_first { None } else { Some(start_chat()?) };
+                    let image = admit(&text)?;
+                    let config = text.images.bind_direct(&image)?;
+                    image.wait_turn().now_or_never().expect("HIP blocked by CUDA")?;
+                    let image_cancel = Rc::new(engine::Cancellation::default());
+                    if attempt == "cancel" {
+                        image_cancel.cancel(ApiError::cancelled());
+                    }
+                    let loading = prepare_image(&text, Some(&text), &image, &image_cancel, &config, 23).await;
+                    let chat = match chat {
+                        Some(chat) => chat,
+                        None => start_chat()?,
+                    };
+                    assert!(chat.owns_turn() && image.owns_turn());
+                    assert_eq!(text.fifo.status()["waiting"], 0);
+                    match attempt {
+                        "cancel" => assert_eq!(loading.err().unwrap().code, "request_cancelled"),
+                        "deny" => {
+                            let error = loading.err().unwrap();
+                            assert_eq!(error.code, "memory_admission_failed");
+                            assert!(error.message.contains("image preparation on hip(0)"));
+                        }
+                        _ => {
+                            let loading = loading?;
+                            assert_eq!(
+                                loading.retained_host_bytes,
+                                transport::retained_ingress_bytes(2)? + 64 + 23
+                            );
+                            assert_eq!(loading.phase_memory.host_bytes, text.resources.policy.host_bytes);
+                            assert_eq!(loading.phase_memory.pinned_bytes, Some(15));
+                            assert_eq!(loading.phase_memory.device_headroom_bytes, 128);
+                        }
+                    }
+                    assert!(worker.same_channel(&text.ready()?.queue));
+                    assert_eq!(text.worker_generation.get(), generation);
+                }
+            }
+            assert!(text.fifo.is_idle());
+            Ok(())
+        }
+
+        #[clumsy_compute_macros::test]
+        async fn gpu_fifo_same_device_suspends_then_resumes_after_cleanup() -> Result<()> {
+            let (text, _worker) = crate::server::tests::service(64, 3, "{{ messages[0].content }}")?;
+            text.ready.borrow_mut().as_mut().unwrap().resident_gpu = Some(DeviceSelector::Hip(0));
+            let mut settings = fixture_settings();
+            settings.device = "hip(0)".into();
+            configure(&text.images, settings);
+            let (tx, mut changes) = mpsc::channel(1);
+            *text.lifecycle.borrow_mut() = Some(tx);
+            let cancel = Rc::new(engine::Cancellation::default());
+            let chat = text.admit()?;
+            text.enter_request(&chat, &cancel, true).await?;
+            let image = admit(&text)?;
+            let config = text.images.bind_direct(&image)?;
+            assert!(image.wait_turn().now_or_never().is_none());
+            let next = text.admit()?;
+            let mut resume = Box::pin(text.enter_request(&next, &cancel, true));
+            assert!(futures_util::poll!(&mut resume).is_pending());
+            drop(chat);
+            image.wait_turn().now_or_never().expect("image turn")?;
+            let ready = text.ready()?;
+            {
+                let mut prepare = Box::pin(prepare_image(&text, Some(&text), &image, &cancel, &config, 0));
+                assert!(futures_util::poll!(&mut prepare).is_pending());
+                let lifecycle::Change::Suspend { reply, .. } = changes.try_recv()? else {
+                    panic!("expected suspend")
+                };
+                text.mark_released();
+                reply.send(Ok(())).unwrap();
+                prepare.await?;
+            }
+            assert!(futures_util::poll!(&mut resume).is_pending());
+            assert!(changes.is_empty());
+            drop(image);
+            assert!(futures_util::poll!(&mut resume).is_pending());
+            let lifecycle::Change::Resume { reply, .. } = changes.try_recv()? else {
+                panic!("expected resume")
+            };
+            *text.ready.borrow_mut() = Some(ready);
+            text.mark_ready();
+            reply.send(Ok(())).unwrap();
+            resume.await?;
+            Ok(())
         }
 
         #[clumsy_compute_macros::test]

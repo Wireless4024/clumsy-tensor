@@ -1066,6 +1066,25 @@ Native Q8 archives and GGUF inference retain their respective numerical policies
 each must reproduce its own PNG for a fixed seed, with cross-format equality also
 checked on CPU. Transformer-owned GGUF loader tests check native packed selection.
 
+For a two-GPU check, use the [chat and image presets](../docs/src/inference/index.md)
+on `cuda(0)` and `hip(0)` in one server. Use separate HTTP connections and the
+direct Images endpoint, not a model-selected tool. Record `/api/status` with
+timestamps alongside the streaming Responses events and the PNG result.
+
+1. Run a deterministic plain-text prompt and an exact continuation without an
+   image. Require positive `usage.input_tokens_details.cached_tokens`. Replay
+   the same pair from a fresh text load for each comparison below.
+2. Send the continuation during denoising. Then reverse the order: start a long
+   streamed continuation and submit the image after its first text delta. In
+   both runs require text deltas during the image job, a decoded PNG of the
+   requested size, unchanged `instance_id` and `worker_generation` within the
+   run, and continuation cache hits matching the control.
+3. Cancel during denoising. Separately set the image `phase_memory.host_bytes`
+   to `1` and check for a 503 naming conditioning and `hip(0)`. After each
+   case, check chat and retry the image with normal limits after cleanup.
+4. Select the same GPU for both. Check queue order, automatic text release
+   and restoration on the next turn as in the single-device fixture above.
+
 The one- and multiple-reference edit cases additionally cover multipart `image`/`image[]`
 through all three mounts, Open WebUI's scalar fields, a missing visual source,
 malformed uploads, same-seed PNG repeatability, mixed generation/edit FIFO

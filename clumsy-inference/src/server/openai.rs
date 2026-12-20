@@ -493,7 +493,9 @@ pub(super) async fn execute(
     if let Some(reasoning) = &mut reasoning {
         reasoning.tool_boundary = policy.enabled() || tool_history;
     }
-    service.enter_http(&permit, &peer).await?;
+    let image_url = image_url(&spec.input);
+    let plain_text = spec.tools.is_empty() && !tool_history && image_url.is_none();
+    service.enter_http(&permit, &peer, plain_text).await?;
     let ready = service.ready()?;
     let sampling = ready.request_sampling(spec.temperature, spec.top_p, spec.seed)?;
     if policy.enabled() || tool_history {
@@ -511,7 +513,6 @@ pub(super) async fn execute(
         return transport::respond(output, stream, peer, false, chat_usage).await;
     }
     let messages = messages(&spec.input, spec.instructions, true)?;
-    let image_url = image_url(&spec.input);
     if image_url.is_some() {
         service.require_images()?;
     }
@@ -565,7 +566,7 @@ pub(super) async fn compact(
             "image conversation compaction is not supported",
         ));
     }
-    service.enter_http(&permit, &peer).await?;
+    service.enter_http(&permit, &peer, true).await?;
     // Instructions stay outside the lossy history; clients resend them next turn.
     let messages = messages(&spec.input, None, false)?
         .into_iter()

@@ -1,4 +1,4 @@
-//! Exclusive logical admission and temporary numerical worker replacement.
+//! Device admission and temporary numerical worker replacement.
 use super::*;
 
 /// Retention changes numerical lifetime, independently of FIFO scheduling.
@@ -39,8 +39,8 @@ impl<T> Resident<T> {
     }
 }
 
-/// Direct media phases own the FIFO even on a server without selected text.
-#[cfg(any(feature = "image-io", feature = "audio-io"))]
+/// Direct audio phases own the FIFO even on a server without selected text.
+#[cfg(feature = "audio-io")]
 pub(super) async fn prepare_media(
     shared: &Shared,
     text: Option<&Rc<Service>>,
@@ -218,11 +218,13 @@ impl Recipe {
         }
         // The first transition policy has one lane and one execution owner.
         // Split placement, streaming and visual owners need coordinated release.
+        let resident = generator.placement().is_resident_on(&device)?;
         service
             .can_release
-            .set(tools && service.lanes == 1 && images.is_none() && generator.placement().is_resident_on(&device)?);
+            .set(tools && service.lanes == 1 && images.is_none() && resident);
         let (queue, receiver) = mpsc::channel(service.capacity + 1);
         *service.ready.borrow_mut() = Some(Ready {
+            resident_gpu: (resident && self.device != DeviceSelector::Cpu).then_some(self.device),
             tools,
             images,
             sampling: self.sampling,
@@ -384,22 +386,47 @@ impl Service {
             }
         }
     }
-    pub async fn enter_http(&self, permit: &Rc<Admission>, peer: &LocalSocket) -> Result<(), ApiError> {
+    fn resident_gpu(&self) -> Option<DeviceSelector> {
+        if self.phase.get() != ModelState::Ready {
+            return None;
+        }
+        self.ready.borrow().as_ref()?.resident_gpu
+    }
+    pub(super) async fn enter_request(
+        &self,
+        permit: &Rc<Admission>,
+        cancel: &Rc<engine::Cancellation>,
+        plain_text: bool,
+    ) -> Result<(), ApiError> {
+        if plain_text {
+            let ticket = permit.ticket()?;
+            ticket.wait_for_placement().await;
+            if let Some(gpu) = self.resident_gpu() {
+                ticket.narrow(gpu);
+            }
+        }
+        self.enter(permit, cancel).await
+    }
+    pub async fn enter_http(
+        &self,
+        permit: &Rc<Admission>,
+        peer: &LocalSocket,
+        plain_text: bool,
+    ) -> Result<(), ApiError> {
         let cancel = Rc::new(engine::Cancellation::default());
         let _owner = CancelOnDrop(cancel.clone());
         futures_util::select_biased! {
             read = peer.peer_read().fuse() => Err(transport::peer_error(read)),
-            result = self.enter(permit, &cancel).fuse() => result,
+            result = self.enter_request(permit, &cancel, plain_text).fuse() => result,
         }
     }
     /// A pending replacement has no usable plan yet. Wait for its actual
     /// residency before choosing between sharing and suspension.
-    pub(super) async fn prepare_for_peer(
+    async fn wait_for_residency(
         &self,
         permit: &Rc<Admission>,
         cancel: &Rc<engine::Cancellation>,
-        retention: Retention,
-    ) -> Result<Option<(clumsy_nn::resource::Bundle, Vec<Device>)>, ApiError> {
+    ) -> Result<bool, ApiError> {
         ensure_head(permit)?;
         loop {
             let changed = self.changed.notified();
@@ -407,17 +434,50 @@ impl Service {
                 return Err(ApiError::cancelled());
             }
             match self.phase.get() {
-                ModelState::Released => return Ok(None),
-                ModelState::Ready => break,
+                ModelState::Released => return Ok(false),
+                ModelState::Ready => return Ok(true),
                 ModelState::Loading | ModelState::Releasing | ModelState::Reloading => changed.await,
                 _ => return Err(ApiError::unavailable()),
             }
+        }
+    }
+    #[cfg(feature = "image-io")]
+    pub(super) async fn prepare_for_image(
+        &self,
+        permit: &Rc<Admission>,
+        cancel: &Rc<engine::Cancellation>,
+        image: DeviceSelector,
+    ) -> Result<(), ApiError> {
+        if !self.wait_for_residency(permit, cancel).await? {
+            return Ok(());
+        }
+        if image != DeviceSelector::Cpu && self.resident_gpu().is_some_and(|gpu| gpu != image) {
+            return Ok(());
+        }
+        self.suspend_for_peer(permit, cancel).await
+    }
+    pub(super) async fn prepare_for_peer(
+        &self,
+        permit: &Rc<Admission>,
+        cancel: &Rc<engine::Cancellation>,
+        retention: Retention,
+    ) -> Result<Option<(clumsy_nn::resource::Bundle, Vec<Device>)>, ApiError> {
+        if !self.wait_for_residency(permit, cancel).await? {
+            return Ok(None);
         }
         if retention == Retention::Auto
             && let Some(resources) = self.resident_resources()
         {
             return Ok(Some(resources));
         }
+        self.suspend_for_peer(permit, cancel).await?;
+        Ok(None)
+    }
+    async fn suspend_for_peer(
+        &self,
+        permit: &Rc<Admission>,
+        cancel: &Rc<engine::Cancellation>,
+    ) -> Result<(), ApiError> {
         let queue = self.lifecycle.borrow().clone().ok_or_else(ApiError::unavailable)?;
         let (reply, result) = oneshot::channel();
         queue
@@ -429,8 +489,7 @@ impl Service {
             })
             .await
             .map_err(|_| ApiError::unavailable())?;
-        result.await.map_err(|_| ApiError::unavailable())??;
-        Ok(None)
+        result.await.map_err(|_| ApiError::unavailable())?
     }
     pub fn clear_numerical_status(&self) {
         let mut status = self.status.borrow_mut();

@@ -40,6 +40,10 @@ profile. Use `cache_dir` for a nondefault Hub cache. Start a bounded trial with
 a small size within `max_pixels`. Two steps suffice for a base-model smoke test.
 For `qwen-image-2.1-turbo-q4-k-m` use the fixed eight-step checkpoint schedule;
 omit `steps` or send `8`. Loading support does not establish image quality.
+For concurrent plain chat and direct Images requests, select different GPUs
+for resident text and the image preset. Check streamed tokens during image
+work and unchanged `worker_generation`; compare cache hits with a no-image
+control. On one GPU verify [FIFO handoff](../../../docs/src/inference/serving.md#fifo-model-residency) instead.
 
 For image editing, select the separate `qwen-image-2.1-q8-gguf-edit` preset.
 It adds the pinned BF16 visual source and editing resource defaults while

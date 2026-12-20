@@ -511,13 +511,14 @@ impl Admission {
             .get()
             .map_or(0.0, |time| time.duration_since(self.started).as_secs_f64() * 1000.0)
     }
-    async fn wait_turn(&self) -> Result<(), ApiError> {
-        let ticket = self
-            .fifo
+    fn ticket(&self) -> Result<Rc<fifo::Ticket>, ApiError> {
+        self.fifo
             .borrow()
             .clone()
-            .ok_or_else(|| ApiError::internal("missing inference admission"))?;
-        ticket.wait().await;
+            .ok_or_else(|| ApiError::internal("missing inference admission"))
+    }
+    async fn wait_turn(&self) -> Result<(), ApiError> {
+        self.ticket()?.wait().await;
         if !self.live.get() {
             return Err(ApiError::unavailable());
         }
@@ -577,6 +578,7 @@ impl Drop for PendingAdmission {
 
 #[derive(Clone)]
 struct Ready {
+    resident_gpu: Option<DeviceSelector>,
     tools: bool,
     sampling: Sampling,
     tokenizer: Rc<ChatTokenizer>,

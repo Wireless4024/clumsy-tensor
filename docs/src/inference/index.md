@@ -103,10 +103,10 @@ a repository found on Hugging Face is not automatically a supported model.
    sunlight” and choose **Generate PNG**. Return to the same chat and ask:
    “What was the project code?”
 
-The requests take turns even on different cards. You can send your message
-while the picture is being made. Clumsy waits for the image to finish, then
-reloads the chat model automatically. There's no need to press **Reload model**
-or start a new conversation. See [how switching works](image-generation.md#shared-fifo-residency).
+On different GPUs you can keep chatting while the picture is being made.
+On one GPU the requests take turns and Clumsy reloads the chat model when
+it's needed. There's no need to press **Reload model** or start a new
+conversation. See [how switching works](image-generation.md#shared-fifo-residency).
 
 ## Check, stop and come back
 

@@ -359,11 +359,12 @@ impl Service {
     pub async fn enter_session(
         &self,
         id: &str,
+        turn: &Turn,
         permit: &Rc<Admission>,
         cancel: &Rc<engine::Cancellation>,
     ) -> Result<(), ApiError> {
         let request = self.id("waiting");
-        {
+        let plain_text = {
             let mut store = self.sessions.borrow_mut();
             let session = store
                 .entries
@@ -380,13 +381,14 @@ impl Service {
                 id: request.clone(),
                 cancel: cancel.clone(),
             });
-        }
+            turn.tools.is_empty() && turn.input.images().is_empty() && session.media.is_none() && !session.has_tools()
+        };
         let _lease = SessionLease {
             store: self.sessions.clone(),
             id: id.into(),
             request,
         };
-        self.enter(permit, cancel).await
+        self.enter_request(permit, cancel, plain_text).await
     }
     pub fn set_auto_compact(&self, id: &str, enabled: bool) -> std::result::Result<(), ApiError> {
         if enabled {

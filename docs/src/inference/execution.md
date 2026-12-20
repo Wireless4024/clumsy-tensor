@@ -29,7 +29,8 @@ point through `clumsy_runtime::nested`. A persistent controller owns lifecycle
 transitions; one Clumsy task owns each model instance's generator. The current
 admission policy selects one logical text instance, with default selection kept
 separate from the instance's loading and generation owners. A bounded process
-FIFO serializes text, media and embedding transactions through their final cleanup.
+FIFO keeps each GPU in arrival order through final cleanup. Plain chat and a
+direct image job can run together on separate GPUs.
 A media transaction can release the text numerical worker; the selected cache
 mode controls whether compatible completed text state is preserved. The next text
 transaction reloads the worker on demand. See

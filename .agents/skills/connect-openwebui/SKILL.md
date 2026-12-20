@@ -120,9 +120,10 @@ Exercise the actual browser with the configured services:
   existing numerical diagnostics and report the actual trial outcome.
   Download the result before leaving: the playground grid clears on reload.
   A retrievable saved output file does not imply persisted playground history.
-- Observe Clumsy release the text worker for the image and restore it for the
-  next text request. Do not infer numerical KV reuse from a successful reply.
-- Stop active text, queued text behind an image, and an active chat image. Use
+- On a shared GPU observe Clumsy release text for the image and restore it on
+  the next turn. On separate GPUs check that plain chat continues during a
+  direct image job. Do not infer numerical KV reuse from a successful reply.
+- Stop active text, queued text behind a same-device image, and an active chat image. Use
   separate chats for the queued text and active image because Open WebUI's Stop
   action is scoped to a chat. Confirm cleanup drains and the other chat continues.
 - Try a bounded invalid image size, verify a visible error, restore the valid

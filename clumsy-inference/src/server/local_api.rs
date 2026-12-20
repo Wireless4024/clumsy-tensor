@@ -151,7 +151,7 @@ pub(super) async fn session_response(
     futures_util::select_biased! {
         error = cancel.wait().fuse() => return Err(error),
         read = peer.peer_read().fuse() => return Err(transport::peer_error(read)),
-        ready = service.enter_session(id, &permit, &cancel).fuse() => ready?,
+        ready = service.enter_session(id, &turn, &permit, &cancel).fuse() => ready?,
     }
     let output = service.start_session(id, turn, compact, permit.clone())?;
     transport::respond(output, streaming, peer, true, None).await

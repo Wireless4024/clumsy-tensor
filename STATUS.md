@@ -30,7 +30,7 @@ ones included.
 | `clumsy-tensor` | Prototype | Storage, views, dispatch and autograd. |
 | `clumsy-nn`, `clumsy-nn-macros` | Prototype | Modules, named state, optimizers and checkpoints. |
 | `clumsy-transformer` | Prototype | Model integration and decoder state. |
-| `clumsy-inference` | Prototype | OpenAI-compatible text serving with [optional HTTP bearer auth](docs/src/inference/serving.md#optional-http-bearer-key), sessions, image generation, transcription, speech, embeddings and the command line. |
+| `clumsy-inference` | Prototype | OpenAI-compatible text serving with [optional HTTP bearer auth](docs/src/inference/serving.md#optional-http-bearer-key), sessions, [chat and image generation on separate GPUs](docs/src/inference/serving.md#fifo-model-residency), transcription, speech, embeddings and the command line. |
 | `clumsy-runtime` | Prototype | The local cooperative runtime, owned-buffer I/O, [Linux DMA-BUF reads](docs/src/runtime/file-io.md#linux-dma-buf-reads), [tagged messages](docs/src/runtime/index.md#tagged-host-messages) over libfabric (OFI) or framed TCP, and [CPU domains](docs/src/runtime/index.md#domains-and-pool-selection): on Linux, a Rayon pool pinned to a CPU set, with optional page placement on the domain's memory nodes. |
 | `clumsy-wgpu-backend` and the [backend SDK](docs/src/backends/dynamic.md) | Prototype | Registered execution providers, with WGPU as the first one. [Tensor and NN preflight](docs/src/models/resource-preflight.md#allocator-aware-gpu-capacity) accepts provider snapshots or explicit budgets. WGPU leaves free memory unmeasured. |
 | `clumsy-data-loader` | Prototype | Dataset readers. |
