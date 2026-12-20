@@ -6,9 +6,11 @@ use std::sync::Arc;
 use clumsy_tensor::mesh::{
     Cause,
     Declared,
+    InputFault,
     LocalExchange,
     MeshAxis,
     MeshCoord,
+    MeshError,
     MeshLayout,
     MeshShape,
     MeshValue,
@@ -30,7 +32,10 @@ use clumsy_tensor::{
     Tensor,
     TensorMut,
 };
-use futures_util::future::try_join;
+use futures_util::future::{
+    try_join,
+    try_join4,
+};
 
 const SLICE: MeshAxis = MeshAxis::Slice;
 const PASS: u64 = 7;
@@ -127,13 +132,15 @@ async fn a_reduction_matches_the_single_owner_product() -> Result<()> {
     let plan = Rc::new(dry_run(two(), inputs, region).await?);
     let exchange = Rc::new(LocalExchange::new());
     let local = async |slice| {
-        let input = held(&input, 1, &pieces, slice).await?;
+        let input = held(&input, 1, &pieces, slice).await?.with_grad()?;
         let weight = held(&weight, 1, &pieces, slice).await?;
         Ok::<_, Error>([Some(input), Some(weight)])
     };
     let run = |slice, inputs| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region);
     let (first, second) = try_join(run(0, local(0).await?), run(1, local(1).await?)).await?;
     let [first, second] = [first, second].map(|[sum]| sum.unwrap());
+    // The local history of a tracked input ends at the transition.
+    assert!(!first.requires_grad() && !second.requires_grad());
     // Every coordinate adds the same terms in the same order.
     assert_eq!(values(&first).await?, values(&second).await?);
     assert_eq!(values(&first).await?, values(&expected).await?);
@@ -215,7 +222,11 @@ async fn a_scattered_reduction_gives_each_slice_its_pieces() -> Result<()> {
     // A local tensor must be the one the label gives this coordinate.
     let whole = [Some(input.clone()), Some(weight.clone())];
     let error = run(0, whole).await.unwrap_err();
-    assert!(matches!(refusal(&error).cause, Cause::Input { input: 0, .. }));
+    let payload = Cause::Input {
+        input: 0,
+        fault: InputFault::Payload,
+    };
+    assert_eq!(refusal(&error).cause, payload);
     Ok(())
 }
 
@@ -324,5 +335,168 @@ async fn a_slice_without_a_piece_is_refused() -> Result<()> {
         .await
         .unwrap_err();
     assert_eq!(refusal(&error).cause, Cause::EmptyShard { value: 1, axis: SLICE });
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn a_run_ends_where_its_row_ends() -> Result<()> {
+    let row = async |[value]: [MeshValue; 1]| {
+        let squashed = value.silu().await?;
+        Ok([RegionOutput::from(squashed.mul(&value).await?)])
+    };
+    let plan = Rc::new(dry_run(two(), [across(&[3], Spread::Replica)], row).await?);
+    let run = async |region| {
+        let exchange = Rc::new(LocalExchange::new());
+        let inputs = [Some(ramp(&[3], 1.))];
+        let error = follow(&plan, at(0), PASS, &Device::Cpu, exchange, inputs, region)
+            .await
+            .unwrap_err();
+        Ok::<_, Error>(refusal(&error).clone())
+    };
+    type Region = fn([MeshValue; 1]) -> std::pin::Pin<Box<dyn Future<Output = Result<[RegionOutput; 1]>>>>;
+
+    // Fewer steps, and other outputs after every step: the run is refused when it ends.
+    let short: Region = |[value]| Box::pin(async move { Ok([RegionOutput::from(value.silu().await?)]) });
+    let other: Region = |[value]| {
+        Box::pin(async move {
+            let squashed = value.silu().await?;
+            squashed.mul(&value).await?;
+            Ok([RegionOutput::from(squashed)])
+        })
+    };
+    for region in [short, other] {
+        let refused = run(region).await?;
+        assert_eq!((refused.cause, refused.at), (Cause::Strayed, None));
+    }
+
+    // One step more than the row has is refused where it starts.
+    let long: Region = |[value]| {
+        Box::pin(async move {
+            let product = value.silu().await?.mul(&value).await?;
+            Ok([RegionOutput::from(product.silu().await?)])
+        })
+    };
+    let refused = run(long).await?;
+    assert_eq!((refused.cause, refused.at.map(|at| at.step)), (Cause::Strayed, Some(2)));
+
+    // A region with another number of inputs, and a coordinate the mesh does not have.
+    let exchange = Rc::new(LocalExchange::new());
+    let pair = async |[value, _]: [MeshValue; 2]| Ok([RegionOutput::from(value)]);
+    let inputs = [Some(ramp(&[3], 1.)), None];
+    let error = follow(&plan, at(0), PASS, &Device::Cpu, exchange.clone(), inputs, pair)
+        .await
+        .unwrap_err();
+    let count = Cause::Input {
+        input: 1,
+        fault: InputFault::Count,
+    };
+    assert_eq!(refusal(&error).cause, count);
+    let inputs = [Some(ramp(&[3], 1.))];
+    let error = follow(&plan, at(2), PASS, &Device::Cpu, exchange, inputs, row)
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<MeshError>().is_some());
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn a_run_keeps_the_outcome_its_row_states() -> Result<()> {
+    let pieces = Arc::new(PieceMap::new(4, 1, &[2], &[0, 1], 2).unwrap());
+    let shard = Spread::Shard {
+        tensor_axis: 1,
+        pieces: pieces.clone(),
+    };
+    let contributions =
+        async |[input, weight]: [MeshValue; 2]| Ok([RegionOutput::from(input.linear_partial(&weight).await?)]);
+    let inputs = [across(&[3, 4], shard.clone()), across(&[2, 4], shard)];
+    let plan = Rc::new(dry_run(two(), inputs, contributions).await?);
+    let local = async || {
+        let input = held(&ramp(&[3, 4], 0.5), 1, &pieces, 0).await?;
+        let weight = held(&ramp(&[2, 4], 0.25), 1, &pieces, 0).await?;
+        Ok::<_, Error>([Some(input), Some(weight)])
+    };
+
+    // The same product stated as a whole value is the same step with another outcome.
+    let whole = async |[input, weight]: [MeshValue; 2]| Ok([RegionOutput::from(input.linear(&weight).await?)]);
+    let error = run_alone(&plan, local().await?, whole).await.unwrap_err();
+    let outcome = Cause::WrongOutcome {
+        expected_partial: false,
+    };
+    assert_eq!(refusal(&error).cause, outcome);
+    assert_eq!(refusal(&error).at.map(|at| at.step), Some(0));
+
+    // A partial handed back is this coordinate's term of the sum.
+    let [term] = run_alone(&plan, local().await?, contributions).await?;
+    let [input, weight] = local().await?.map(Option::unwrap);
+    let expected = input.matmul(&weight.transpose(-2, -1)?, None).await?;
+    assert_eq!(values(&term.unwrap()).await?, values(&expected).await?);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn a_coordinate_without_the_value_still_follows_the_row() -> Result<()> {
+    // The activation runs where the value lives. The other slice records the step and waits.
+    let region = async |[value]: [MeshValue; 1]| {
+        let squashed = value.silu().await?;
+        Ok([RegionOutput::from(squashed.broadcast_from(SLICE, 1).await?)])
+    };
+    let pinned = declared(MeshLayout::at(two(), at(1)).unwrap(), &[3]);
+    let plan = Rc::new(dry_run(two(), [pinned], region).await?);
+    let exchange = Rc::new(LocalExchange::new());
+    let source = ramp(&[3], 0.5);
+    let run = |slice, input| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), [input], region);
+    let (absent, root) = try_join(run(0, None), run(1, Some(source.clone()))).await?;
+    let expected = values(&source.silu().await?).await?;
+    for [received] in [absent, root] {
+        assert_eq!(values(&received.unwrap()).await?, expected);
+    }
+    assert_eq!(exchange.pending(), 0);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn an_exchange_stays_inside_its_line_of_the_axis() -> Result<()> {
+    let mesh = MeshShape::new(2, 1, 2).unwrap();
+    let pieces = Arc::new(PieceMap::new(4, 1, &[2], &[0, 1], 2).unwrap());
+    let shard = Spread::Shard {
+        tensor_axis: 1,
+        pieces: pieces.clone(),
+    };
+    let label = |dims: &[usize]| {
+        let layout = MeshLayout::at(mesh, MeshCoord::ORIGIN).unwrap();
+        let layout = layout.across(MeshAxis::Replica, Spread::Replica).unwrap();
+        declared(layout.across(SLICE, shard.clone()).unwrap(), dims)
+    };
+    let region = async |[input, weight]: [MeshValue; 2]| {
+        let sum = input.linear_partial(&weight).await?.all_reduce(SLICE).await?;
+        Ok([RegionOutput::from(sum)])
+    };
+    let plan = Rc::new(dry_run(mesh, [label(&[3, 4]), label(&[2, 4])], region).await?);
+    let exchange = Rc::new(LocalExchange::new());
+    let weight = ramp(&[2, 4], 0.25);
+    // The two replicas are given different numbers, which copies never hold, so a payload that
+    // crossed from one to the other would show in the sums.
+    let input = |replica: u32| ramp(&[3, 4], 0.5 * f64::from(replica + 1));
+    let local = async |replica, slice| {
+        let input = held(&input(replica), 1, &pieces, slice).await?;
+        let weight = held(&weight, 1, &pieces, slice).await?;
+        Ok::<_, Error>([Some(input), Some(weight)])
+    };
+    let run = |replica, slice, inputs| {
+        let coord = MeshCoord::new(replica, 0, slice);
+        follow(&plan, coord, PASS, &Device::Cpu, exchange.clone(), inputs, region)
+    };
+    let sums = try_join4(
+        run(0, 0, local(0, 0).await?),
+        run(0, 1, local(0, 1).await?),
+        run(1, 0, local(1, 0).await?),
+        run(1, 1, local(1, 1).await?),
+    )
+    .await?;
+    for (replica, [sum]) in [(0, sums.0), (0, sums.1), (1, sums.2), (1, sums.3)] {
+        let expected = input(replica).matmul(&weight.transpose(-2, -1)?, None).await?;
+        assert_eq!(values(&sum.unwrap()).await?, values(&expected).await?);
+    }
+    assert_eq!(exchange.pending(), 0);
     Ok(())
 }

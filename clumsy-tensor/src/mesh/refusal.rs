@@ -10,7 +10,11 @@ use super::{
     TransitionKind,
 };
 
-/// An operation the rulebook turned down. No arithmetic has run when one is returned.
+/// An operation, an input or a whole run that was turned down.
+///
+/// A refused step has done no arithmetic and no exchange. A run refused when it ends, because
+/// it took fewer steps than its row or handed back other outputs, has computed and exchanged
+/// everything before that.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// The step of the region that was refused. `None` when the rulebook was asked about bare
@@ -72,10 +76,11 @@ pub enum InputFault {
     Shape,
     /// It is a partial. A region starts from whole values.
     Partial,
-    /// The plan has another number of inputs.
+    /// The plan has another number of inputs. This is the first one without a counterpart.
     Count,
-    /// Its local tensor is missing where the value lives, present where it does not, or not of
-    /// the shape and format its label gives this coordinate.
+    /// Its local tensor is missing where the value lives, present where it does not, on
+    /// another device than the run's, or not of the shape and format its label gives this
+    /// coordinate.
     Payload,
 }
 

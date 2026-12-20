@@ -94,6 +94,10 @@ pub struct Declared {
 /// for a value it does not hold, so the sender and the receiver of an exchange agree on its
 /// entry. A step is tracked when recording is on and one of its operands is tracked, so a
 /// region under [`no_grad`](crate::no_grad) owes no backward exchange.
+///
+/// A region takes its steps one at a time: it awaits each before it starts the next. The row
+/// lists them in that order, and a run that starts two at once may meet them in another one and
+/// be refused.
 pub async fn dry_run<const I: usize, const O: usize>(
     mesh: MeshShape,
     inputs: [Declared; I],
@@ -132,14 +136,20 @@ pub async fn dry_run<const I: usize, const O: usize>(
 
 /// Run `region` at `coord` by following `plan`, the row a dry run of the same region gave.
 ///
-/// `inputs` are this coordinate's local tensors: a replica whole, a shard as the pieces the
-/// coordinate holds, and `None` for a value that does not live here. Each step is checked
-/// against the row before it computes, and a run that leaves the row is refused. The outputs
-/// are local tensors in the same sense.
+/// `inputs` are this coordinate's local tensors on `device`: a replica whole, a shard as the
+/// pieces the coordinate holds, and `None` for a value that does not live here. Each step is
+/// checked against the row before it computes, and a run that leaves the row is refused. The
+/// outputs are local tensors in the same sense.
 ///
 /// Every coordinate of the mesh runs the same region with the same `pass` and an `exchange`
 /// that reaches the others. A transition hands data over under keys made of `pass`, its entry
-/// in the row and the two coordinates, and its result is not tracked.
+/// in the row and the two coordinates, so `pass` belongs to one run among those in flight on
+/// the exchange. What a coordinate receives is decoded on `device`.
+///
+/// A run is the forward pass only. The result of a transition is not tracked, and no cotangent
+/// crosses one: a gradient taken from a local output reaches the local tensors of this
+/// coordinate back to the last transition, which for a value other coordinates also use is one
+/// share of its gradient.
 pub async fn follow<const I: usize, const O: usize>(
     plan: &Rc<SemanticPlan>,
     coord: MeshCoord,
@@ -150,7 +160,7 @@ pub async fn follow<const I: usize, const O: usize>(
     region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
 ) -> crate::Result<[Option<Tensor>; O]> {
     let mesh = plan.mesh();
-    mesh.check(coord).map_err(|error| Refusal::from(Cause::from(error)))?;
+    mesh.check(coord)?;
     for (value, planned) in plan.values().iter().enumerate() {
         for axis in MeshAxis::ALL {
             let Some(Spread::Shard { pieces, .. }) = planned.label.layout.spread(axis) else {
@@ -167,13 +177,15 @@ pub async fn follow<const I: usize, const O: usize>(
         Refusal::from(Cause::Input { input, fault })
     };
     if plan.inputs() != I {
-        return Err(refuse(plan.inputs(), InputFault::Count).into());
+        return Err(refuse(plan.inputs().min(I), InputFault::Count).into());
     }
     for (input, local) in inputs.iter().enumerate() {
         let label = &plan.values()[input].label;
         let fits = match (label.local_dims(coord), local) {
             (None, None) => true,
-            (Some(dims), Some(local)) => *local.shape() == *dims && local.format() == label.format,
+            (Some(dims), Some(local)) => {
+                local.device() == device.as_ref() && *local.shape() == *dims && local.format() == label.format
+            }
             _ => false,
         };
         if !fits {

@@ -40,50 +40,60 @@ pub(super) async fn run(seat: &Seat, step: u32, source: Option<&Tensor>) -> Resu
     let axis = transition.axis();
     let own = seat.coord.index(axis);
     let extent = plan.mesh().extent(axis);
-    let present = || source.context("the source of a transition has no local tensor here");
+    // The history of the source ends here.
+    let source = source.map(Tensor::detach);
+    let present = || {
+        source
+            .as_ref()
+            .context("the source of a transition has no local tensor here")
+    };
 
     if let Transition::TakeShard {
         tensor_axis, pieces, ..
     } = transition
     {
-        let taken = take(present()?, *tensor_axis, &pieces.held_by(own)).await?;
-        return Ok(Some(taken.detach()));
+        return Ok(Some(take(present()?, *tensor_axis, &pieces.held_by(own)).await?));
     }
 
     let entry = plan
         .forward_entry(step)
         .context("an exchanging transition has an entry")?;
-    let send = |peer: u32, bytes: Vec<u8>| {
+    let peers = || (0..extent).filter(|&peer| peer != own);
+    let send = |peer: u32, bytes: Box<[u8]>| {
         let key = ExchangeKey::new(seat.pass, entry, seat.coord, seat.coord.with(axis, peer));
         seat.exchange.send(key, bytes)
+    };
+    // Every peer gets the same tensor. An axis of one coordinate has no peer, and nothing is
+    // read back from the device.
+    let share = async |tensor: &Tensor| {
+        if extent > 1 {
+            let bytes = to_le_bytes(tensor).await?.into_boxed_slice();
+            for peer in peers() {
+                send(peer, bytes.clone())?;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
     };
     let receive = async |peer: u32, dims: &[usize]| {
         let key = ExchangeKey::new(seat.pass, entry, seat.coord.with(axis, peer), seat.coord);
         let bytes = seat.exchange.receive(key).await?;
         from_le_bytes(&bytes, to.format.value_dtype(), dims, &seat.device).await
     };
-    let peers = (0..extent).filter(|&peer| peer != own);
 
     let result = match transition {
         Transition::BroadcastFrom { root, .. } if own == *root => {
             let whole = present()?;
-            let bytes = to_le_bytes(whole).await?;
-            for peer in peers {
-                send(peer, bytes.clone())?;
-            }
-            whole.detach()
+            share(whole).await?;
+            whole.clone()
         }
         Transition::BroadcastFrom { root, .. } => receive(*root, &dims).await?,
         Transition::AllReduce { .. } => {
             let mine = present()?;
-            let bytes = to_le_bytes(mine).await?;
-            for peer in peers {
-                send(peer, bytes.clone())?;
-            }
+            share(mine).await?;
             let mut sum = None;
             for index in 0..extent {
                 let term = if index == own {
-                    mine.detach()
+                    mine.clone()
                 } else {
                     receive(index, &dims).await?
                 };
@@ -95,11 +105,11 @@ pub(super) async fn run(seat: &Seat, step: u32, source: Option<&Tensor>) -> Resu
             tensor_axis, pieces, ..
         } => {
             let mine = present()?;
-            for peer in peers {
+            for peer in peers() {
                 let part = take(mine, *tensor_axis, &pieces.held_by(peer)).await?;
-                send(peer, to_le_bytes(&part).await?)?;
+                send(peer, to_le_bytes(&part).await?.into_boxed_slice())?;
             }
-            let kept = take(mine, *tensor_axis, &pieces.held_by(own)).await?.detach();
+            let kept = take(mine, *tensor_axis, &pieces.held_by(own)).await?;
             let mut sum = None;
             for index in 0..extent {
                 let term = if index == own {
@@ -116,15 +126,12 @@ pub(super) async fn run(seat: &Seat, step: u32, source: Option<&Tensor>) -> Resu
                 anyhow::bail!("step {step} gathers a value that is not sharded along its axis");
             };
             let mine = present()?;
-            let bytes = to_le_bytes(mine).await?;
-            for peer in peers {
-                send(peer, bytes.clone())?;
-            }
+            share(mine).await?;
             // Every piece, keyed by where it starts on the logical axis.
             let mut parts = Vec::new();
             for holder in 0..extent {
                 let shard = if holder == own {
-                    mine.detach()
+                    mine.clone()
                 } else {
                     let held = from.local_dims(seat.coord.with(axis, holder));
                     receive(holder, &held.context("a peer along the axis holds its shard")?).await?

@@ -19,13 +19,13 @@ use crate::Result;
 ///
 /// A payload is bytes with no header: the plan entry its key names says what they are. The
 /// sender keeps no reference to what it handed over, so nothing it does afterwards reaches the
-/// receiver.
+/// receiver. A key carries one payload, and one receiver waits for it.
 pub trait Exchange {
-    /// Hand `bytes` over to the receiver `key` names. A key carries one payload.
-    fn send(&self, key: ExchangeKey, bytes: Vec<u8>) -> Result<()>;
+    /// Hand `bytes` over to the receiver `key` names.
+    fn send(&self, key: ExchangeKey, bytes: Box<[u8]>) -> Result<()>;
 
     /// Wait for the payload `key` names.
-    fn receive(&self, key: ExchangeKey) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + '_>>;
+    fn receive(&self, key: ExchangeKey) -> Pin<Box<dyn Future<Output = Result<Box<[u8]>>> + '_>>;
 }
 
 /// A hand-off between coordinates that run as tasks of one thread.
@@ -36,7 +36,7 @@ pub struct LocalExchange {
 
 #[derive(Debug)]
 enum Slot {
-    Ready(Vec<u8>),
+    Ready(Box<[u8]>),
     /// The receiver arrived first.
     Waiting(Waker),
 }
@@ -54,16 +54,22 @@ impl LocalExchange {
 }
 
 impl Exchange for LocalExchange {
-    fn send(&self, key: ExchangeKey, bytes: Vec<u8>) -> Result<()> {
-        match self.slots.borrow_mut().insert(key, Slot::Ready(bytes)) {
-            Some(Slot::Ready(_)) => anyhow::bail!("{key:?} already carries a payload"),
-            Some(Slot::Waiting(receiver)) => receiver.wake(),
-            None => {}
+    fn send(&self, key: ExchangeKey, bytes: Box<[u8]>) -> Result<()> {
+        let before = {
+            let mut slots = self.slots.borrow_mut();
+            if matches!(slots.get(&key), Some(Slot::Ready(_))) {
+                anyhow::bail!("{key:?} already carries a payload");
+            }
+            slots.insert(key, Slot::Ready(bytes))
+        };
+        // The slots are released first: a waker may poll its receiver at once.
+        if let Some(Slot::Waiting(receiver)) = before {
+            receiver.wake();
         }
         Ok(())
     }
 
-    fn receive(&self, key: ExchangeKey) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + '_>> {
+    fn receive(&self, key: ExchangeKey) -> Pin<Box<dyn Future<Output = Result<Box<[u8]>>> + '_>> {
         Box::pin(poll_fn(move |context| {
             let mut slots = self.slots.borrow_mut();
             match slots.remove(&key) {

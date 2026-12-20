@@ -360,7 +360,8 @@ fn each_transition_consumes_one_spread() {
         assert_eq!(refused(&OpClass::Transition(transition.clone()), &[source]), wrong);
     }
 
-    // A transition moves dense values of any element type. An encoded value is decoded first.
+    // The rulebook leaves the element type of a dense value to the tensor operations of the run.
+    // An encoded value is decoded first.
     for (transition, source) in [
         (&all_reduce, &contributions),
         (&all_gather, &sharded),
