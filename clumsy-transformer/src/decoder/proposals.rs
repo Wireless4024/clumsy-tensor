@@ -7,7 +7,7 @@ use clumsy_nn::{
 };
 use clumsy_tensor::operation::reduction::{
     Extremum,
-    extreme_index,
+    extreme_index_on_owner,
 };
 use clumsy_tensor::operation::shape;
 
@@ -96,7 +96,7 @@ impl Proposals {
         }
     }
     pub(crate) async fn choices(self, logits: &Tensor) -> Result<(Vec<U24>, Vec<u32>)> {
-        let winners = extreme_index(logits, 1, Extremum::Max, true)?;
+        let winners = extreme_index_on_owner(logits, 1, Extremum::Max, true).await?;
         match self {
             Self::Host(ids) => Ok((ids, winners.to_device(&Device::Cpu).await?.as_slice::<u32>()?.to_vec())),
             Self::Device(d) => {

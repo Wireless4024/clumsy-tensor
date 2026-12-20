@@ -33,6 +33,8 @@ reason. For Hub resolution or interactive service use, follow the
 [pretrained loading guide](../docs/src/models/transformers.md#hub-resolution)
 or [inference quickstart](../clumsy-inference/README.md). For other tasks,
 [choose a workflow](#choose-a-workflow).
+For resident Qwen3.5-0.8B BF16 inference on Vulkan, use the
+[WGPU build and run instructions](../docs/src/backends/wgpu.md#qwen35-text-inference).
 
 ## Choose a workflow
 

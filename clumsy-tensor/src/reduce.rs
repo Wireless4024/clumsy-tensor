@@ -664,7 +664,7 @@ async fn extreme_on_owner(input: &Tensor, dims: impl crate::Axes, maximum: bool)
     let allocation = match input.dtype() {
         #[cfg(feature = "dynamic")]
         DType::F32 if matches!(input.device(), crate::DeviceRef::Dynamic(_)) => {
-            dynamic_extreme::<f32>(input, &prepared, maximum, false).await?
+            dynamic_extreme::<f32>(input, &prepared, maximum, false, clumsy_compute::math::STRICT_MATH).await?
         }
         DType::F32 => launch_extreme::<f32>(input, &prepared, maximum, false, true, operation)?,
         DType::F64 => launch_extreme::<f64>(input, &prepared, maximum, false, true, operation)?,
@@ -715,22 +715,30 @@ impl Extremum {
 
 async fn arg_extreme(input: &Tensor, axis: impl crate::Dim, which: Extremum) -> Result<Tensor> {
     let axis = axis.to_index(input.layout(), which.operation())?;
-    let attempt = arg_extreme_on_owner(input, axis, which).await;
+    let strict = clumsy_compute::math::STRICT_MATH;
+    let attempt = extreme_index_on_owner(input, axis, which, strict).await;
     crate::execution::or_last_resort(input, attempt, [input], async |[value]| {
-        arg_extreme_on_owner(&value, axis, which).await
+        extreme_index_on_owner(&value, axis, which, strict).await
     })
     .await
 }
 
-async fn arg_extreme_on_owner(input: &Tensor, axis: usize, which: Extremum) -> Result<Tensor> {
-    let strict = clumsy_compute::math::STRICT_MATH;
+/// Like [`extreme_index`], including its explicit tie and NaN policy, but also
+/// permits asynchronous providers. Never transfers the reduction to another owner.
+pub async fn extreme_index_on_owner(
+    input: &Tensor,
+    axis: impl crate::Dim,
+    which: Extremum,
+    strict: bool,
+) -> Result<Tensor> {
     #[cfg(feature = "dynamic")]
     if matches!(input.device(), crate::DeviceRef::Dynamic(_)) && matches!(input.dtype(), DType::F32 | DType::BF16) {
+        let axis = axis.to_index(input.layout(), which.operation())?;
         let prepared = index_plan(input, axis, which.operation())?;
         let maximum = which == Extremum::Max;
         let allocation = match input.dtype() {
-            DType::F32 => dynamic_extreme::<f32>(input, &prepared, maximum, true).await?,
-            DType::BF16 => dynamic_extreme::<crate::BF16>(input, &prepared, maximum, true).await?,
+            DType::F32 => dynamic_extreme::<f32>(input, &prepared, maximum, true, strict).await?,
+            DType::BF16 => dynamic_extreme::<crate::BF16>(input, &prepared, maximum, true, strict).await?,
             _ => unreachable!(),
         };
         return index_result(input, axis, maximum, strict, prepared, allocation);
@@ -757,7 +765,7 @@ fn index_plan(input: &Tensor, axis: usize, operation: &'static str) -> Result<Pr
 /// permits any tied extremum on NaN-free inputs; NaN selection is unspecified.
 /// Nonempty reductions return an in-bounds index; empty axes report zero.
 /// Indices are untracked. This explicit flag overrides the strict-math default.
-/// Dynamic devices require the async [`Tensor::argmin`] or [`Tensor::argmax`] instead.
+/// On dynamic devices use [`extreme_index_on_owner`] or the async [`Tensor::argmin`] and [`Tensor::argmax`].
 pub fn extreme_index(input: &Tensor, axis: impl crate::Dim, which: Extremum, strict: bool) -> Result<Tensor> {
     let operation = which.operation();
     let maximum = which == Extremum::Max;
@@ -912,6 +920,7 @@ async fn dynamic_extreme<T: TensorElement + ExtremeKernel>(
     prepared: &PreparedReduce,
     maximum: bool,
     index: bool,
+    strict: bool,
 ) -> Result<Allocation> {
     use crate::execution::dynamic::unsupported;
     use crate::operation::kernel::{
@@ -952,7 +961,6 @@ async fn dynamic_extreme<T: TensorElement + ExtremeKernel>(
     // in the single pass and an empty table for a scalar.
     let metadata = if metadata.is_empty() { &[0][..] } else { metadata };
     let scratch = &[size_of::<u32>()];
-    let strict = clumsy_compute::math::STRICT_MATH;
     let entry = plan.kernel(maximum, strict);
     let bind = |inputs: &[Input<'_>], outputs: &[Output<'_>], scratch: &[Scratch]| {
         let out = if index {

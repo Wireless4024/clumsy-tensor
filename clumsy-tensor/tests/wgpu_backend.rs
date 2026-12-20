@@ -2407,9 +2407,99 @@ async fn wgpu_fp8_import_preserves_codes_and_strided_scales() -> Result<()> {
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_grouped_causal_conv1d_preserves_bf16_views() -> Result<()> {
+    use clumsy_tensor::operation::spatial::conv1d;
+    use clumsy_tensor::{
+        Conv1dConfig,
+        Conv1dPadding,
+    };
+
+    let owner = device()?;
+    log_shaders(&owner, &["conv"]);
+    let values = (0..18).map(|i| BF16::from_f32(i as f32 - 8.)).collect::<Vec<_>>();
+    let input = Tensor::from_slice(&values, &[1, 6, 3])?
+        .narrow(1, 1, 5)?
+        .permute(&[0, 2, 1])?;
+    let weight = Tensor::from_slice(&values[1..13], &[3, 1, 4])?;
+    let config = Conv1dConfig {
+        groups: 3,
+        padding: Conv1dPadding::Causal,
+        ..Default::default()
+    };
+    let expected = conv1d(&input, &weight, config).await?;
+    let input = input.to_device(&owner).await?;
+    let weight = weight.to_device(&owner).await?;
+    assert_eq!(input.start_offset(), 3);
+    assert!(!input.layout().is_contiguous());
+    let result = conv1d(&input, &weight, config).await?;
+    assert!(result.device().same_device(&owner.as_ref()));
+    assert_eq!(result.shape(), expected.shape());
+    assert_eq!(to_le_bytes(&result).await?, to_le_bytes(&expected).await?);
+    assert!(
+        conv1d(&input.with_grad()?, &weight, config)
+            .await
+            .unwrap_err()
+            .is::<UnsupportedOperation>()
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
+async fn wgpu_scan_and_unit_lower_solve_on_owner() -> Result<()> {
+    use clumsy_tensor::operation::linalg::solve_lower_unit;
+
+    let owner = device()?;
+    log_shaders(&owner, &["reduce", "nn"]);
+    let rows = (0..33 * 64).map(|i| (i % 11) as f32 - 5.).collect::<Vec<_>>();
+    let input = Tensor::from_slice(&rows, &[33, 64])?;
+    let gpu = input.to_device(&owner).await?;
+    let sums = gpu.cumsum(-1).await?;
+    assert!(sums.device().same_device(&owner.as_ref()));
+    assert_eq!(f32_values(&sums).await?, f32_values(&input.cumsum(-1).await?).await?);
+    assert!(
+        gpu.with_grad()?
+            .cumsum(-1)
+            .await
+            .unwrap_err()
+            .is::<UnsupportedOperation>()
+    );
+
+    // Cross the fine band's eight-column boundary and the local row limit.
+    for (n, k) in [(64, 11), (257, 2)] {
+        let mut lower = vec![0f32; 2 * n * n];
+        for row in 1..n {
+            lower[row * n + row - 1] = 1.;
+            lower[n * n + row * n + row - 1] = -1.;
+        }
+        let a = Tensor::from_slice(&lower, &[2, n, n])?;
+        let b = Tensor::from_slice(&rows[..2 * n * k], &[2, n, k])?;
+        let expected = solve_lower_unit(&a, &b).await?;
+        let a = a.to_device(&owner).await?;
+        let b = b.to_device(&owner).await?;
+        let x = solve_lower_unit(&a, &b).await?;
+        assert!(x.device().same_device(&owner.as_ref()));
+        assert_eq!(f32_values(&x).await?, f32_values(&expected).await?);
+        assert!(
+            solve_lower_unit(&a, &b.with_grad()?)
+                .await
+                .unwrap_err()
+                .is::<UnsupportedOperation>()
+        );
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
 async fn wgpu_extrema_follow_physical_strides_and_return_logical_indices() -> Result<()> {
     let owner = device()?;
     log_shaders(&owner, &["reduce", "binary", "data"]);
+    let scores = [0., 4., 4., 2., 3., f32::NAN, 5., f32::NAN].map(BF16::from_f32);
+    let scores = Tensor::from_slice_on(&scores, &[2, 4], &owner).await?;
+    let winners = reduction::extreme_index_on_owner(&scores, 1, reduction::Extremum::Max, true).await?;
+    assert!(winners.device().same_device(&owner.as_ref()));
+    assert_eq!(winners.to_device(&Device::Cpu).await?.as_slice::<u32>()?, [1, 1]);
     let data: Vec<_> = (0..200_007).map(|i| ((i * 179) % 200_009) as f32 - 100_000.).collect();
     let host = Tensor::from_slice(&data, &[data.len()])?;
     let moved = host.to_device(&owner).await?;

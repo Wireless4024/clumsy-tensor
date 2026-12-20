@@ -53,6 +53,9 @@ with an agreed file for the physical card. Normal workloads leave it off.
 Initialization requests the largest one-dimensional workgroup within both the
 adapter's X and total-invocation limits and the shader build profile, up to 1024
 invocations. It requests the adapter's full workgroup storage limit.
+Storage buffers can use the adapter's buffer and storage-binding limits up to
+2 GiB. A whole allocation including word padding must fit both limits, and
+each shader access must end below 2 GiB.
 Other limits retain their portable defaults. This policy also
 applies with `features=none`; optional arithmetic features are a separate choice.
 Each record must fit the opened device's grant. A 16 KiB device can still run
@@ -110,6 +113,9 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor casts | `Tensor::to_dtype` between any two of U8, I8, U16, I16, U32, I32, U64, I64, F16, BF16, F32, F64, F8E4M3FN, F8E5M2 and F4E2M1FN, from F16, BF16, F32 or F64 to F8E8M0FNU, and from F8E8M0FNU to F32 or F64, with any logical origin. Tensor packs strided sources on the device first. An entry whose record declares 64-bit floats loads only where the device grants them. Every contiguous pair among U8, I8, U16, I16, U32, I32, F16, BF16 and F32 matched the CPU bit for bit on the tested values, including values outside the target's range and integers that round into a half; the other pairs have not been compared with the CPU through Tensor here. |
 | Tensor sum and mean | `sum(dims, keepdim)`, `operation::reduction::sum_to_shape` and their mean counterparts on F32 values. Nonempty reductions require fewer than 2^31 elements and 32-bit extents and strides. Full sums carry at most six axes after [sorting by stride and merging](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/reduce/src/prepare.rs); large inputs use a second launch to fold partials. Sums with multiple outputs use a separate axes table, not the six-axis packet. Backward broadcasts the incoming gradient, dividing it by the count first for means. The reverse of a broadcast sums back to the input shape. A 32-invocation workgroup reduces each retained coordinate, including on stepped, permuted and repeated views. Rounding follows the entry's tree. Empty sums give positive zero for each output. Means divide by the count on the device; zero over zero gives NaN only where the division record [keeps NaNs](spirv.md#current-profile-and-numerical-policy). |
 | Tensor extrema | `min` and `max` reduce F32 values over an axis, to a shape or to a scalar. Backward splits the gradient equally among tied winners. Async `argmin` and `argmax` take F32 or BF16, keep the axis and return untracked U32 logical indices even on strided views. Strict math selects the first NaN or the first tied winner. Empty axes give positive infinity for `min`, negative infinity for `max` and zero for indices. Nonempty reductions need SPIR-V, 512 invocations per workgroup, 32-bit axis metadata and fewer than 2^31 elements. The source end offset, output size and metadata size must each be below 2^31 bytes. |
+| Explicit index selection | `operation::reduction::extreme_index_on_owner` accepts the same WGPU inputs as `argmin` and `argmax`. Passing `true` selects strict tie and NaN handling regardless of the build default. It never moves the reduction to the CPU. |
+| Convolution | Untracked BF16 [`conv1d`](../tensors/convolution.md) on one owner, with strided NCL input and OIK weights. The padded length and packet geometry must fit in 32 bits. |
+| Scan and triangular solve | Untracked F32 `cumsum` and `operation::linalg::solve_lower_unit` pack strided inputs on the device. The [row scan](../features/clumsy-kernels.md#reduction-shader-builds) uses 512 invocations per group without a partition pass. The unit-lower solve uses 256 and 16 KiB of workgroup storage. Each input and output must fit the [buffer limits](#device-limits). |
 | Tensor softmax | `softmax(axis)` on F32 values, fewer than 2^31 in all. Use `-1` for the last axis. Tensor moves the selected axis last, packs the rows on the device within the copy limits below, and restores the axis order. Backward uses the stored probabilities, F32 pointwise operations and row sums. Widths through 2,048 need 128 invocations per workgroup; wider rows need 1,024. Empty outputs need no softmax launch. The selected entry must have a record the device can run. Dynamic declines BF16, F64, DECIMAL128 and DECIMAL512 softmax. Tensor rejects other unsupported dtypes such as F16 and U32 before asking the provider; enabling implicit transfers cannot turn those signature errors into CPU execution. |
 | Tensor LayerNorm | `layer_norm(input, weight, bias, eps)` normalizes the last dimension of an F32 input with matching F32 weight and bias vectors on the same device. Non-contiguous operands are packed within the copy limits below. For widths divisible by four and 16-byte aligned origins, a 128-invocation workgroup computes a row and its statistics together. Other rows need 512 invocations for moments and 256 for affine. The selected [entries](../features/clumsy-kernels.md#reduction-shader-builds) must be available. Backward supports all three inputs and uses the forward mean and reciprocal standard deviation, subject to the device's copy, reduction and arithmetic limits. Empty results need no normalization launch. Dynamic declines BF16, F64 and inputs of 2^31 or more values. |
 | Tensor RMSNorm | `rms_norm` of BF16 or F32 values under a weight of the same type, through the reduce family's [workgroup entries](spirv.md#work-items-and-workgroup-values): rows of at least 128 values and fewer than 2^31 values in all. A workgroup of 256 invocations normalizes one row, and a launch of fewer workgroups than rows strides over them. A source or weight that is not dense is first copied dense on the device, within the copies' limits. The squares are summed in F32 in the entry's order, which matches the CPU partition at the same packet offset and worker width, and a BF16 normalized value rounds to BF16 before the weight multiply, as on every owner. A device's F32 working values can still differ from the CPU's in their last places, which now and then rounds a normalized value to the neighbouring BF16 value, whose product with the weight then rounds at most two BF16 values from the CPU's. On the adapters above, as opened and without the optional features, every tested BF16 shape gave the CPU's bits but for 4 of 5,760 values in one, one BF16 value away, and at most 42 of 8,960,000 in another, at most two away. An F32 result has no coarser rounding to absorb that. A row's scale, the reciprocal root of its mean square, comes from a sum whose order and contraction, and a mean, square root and reciprocal whose accuracy, are the device's, and a scale some F32 values from the CPU's moves that row's results at most four times as many through the two multiplies, each rounded once in the entry's order. On the adapters above, in both records, a row's scale lay at most two F32 values from the CPU's and its results at most four, and every row whose scale matched gave the CPU's bits. F32 backward computes input and weight gradients on the same device using reductions, `rsqrt` and binary operations, within their shader limits. RMSNorm declines F64 values, shorter rows, empty inputs and tracked BF16 operands. The entries' WGSL translations are published and have not run on any adapter. |
@@ -150,6 +156,49 @@ MoltenVK by default does the same to a module that restricts no float
 behavior, which every portable record is. The first record of a float entry
 restricts it and has not run on a Mac. Results for NaN, infinity and subnormal
 inputs are therefore not established on a Mac by either route.
+
+## Qwen3.5 text inference
+
+Run the local Hugging Face **Qwen3.5-0.8B** BF16 safetensors checkpoint on a
+Vulkan adapter with SPIR-V passthrough. Use the [shader store](#enable-and-select)
+at build time. The tied embedding alone needs a 485 MiB storage binding. Keep
+the weights resident in individual typed buffers: the default packed byte
+blocks cannot expose BF16 regions on this provider. `auto_decode` selects BF16 KV.
+
+```sh
+export CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_AUTO_TRANSFER=0
+export CLUMSY_QWEN_MODEL=/path/to/Qwen3.5-0.8B
+cargo run --locked -p clumsy-transformer --no-default-features \
+  --features clumsy-nn/wgpu,unpacked-weights --example auto_decode -- \
+  "$CLUMSY_QWEN_MODEL" 'What is the capital of France?' '19 December 2026' 12
+```
+
+The example prints a reply and the finish reason. On both an RTX 4080 and an
+Apple M4 with [MoltenVK](#apple-platforms) 1.4.2, the reply began “The capital
+of France is **Paris**.” Greedy selection uses strict
+on-device indices, including for the checkpoint's multi-token prediction head.
+Tokenization and reading back the chosen IDs are host work.
+
+To check a five-token prefill and three cached steps, run:
+
+```sh
+cargo test --locked -p clumsy-transformer --no-default-features \
+  --features clumsy-nn/wgpu,unpacked-weights --test qwen3_5 -- \
+  --ignored --exact external_qwen35_resident_cached_decode --nocapture
+```
+
+This checks logits, KV prefixes, convolution and recurrent state, strict token
+selection and exact replay after reset. It explicitly reads back values for
+comparison. It does not test the direct Metal backend, training or inference-server
+residency switching.
+
+For the separate [Hugging Face numerical comparison](../development/testing.md#text-model-reference-gates),
+prepare the [trained CUDA fixture](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-transformer/MANUAL_TESTS.md#optional-full-checkpoints)
+from the same checkpoint, then replace `external_qwen35_resident_cached_decode`
+above with `external_full_qwen35_checkpoint`. On WGPU this uses resident weights
+and compares with stock HF CUDA. **Strict parity fails on both tested GPUs**:
+the top tokens agreed for fresh, cached and single-token inputs, but logits
+and layer states differed beyond `atol=rtol=3e-5`.
 
 ## Addressing, access and completion
 

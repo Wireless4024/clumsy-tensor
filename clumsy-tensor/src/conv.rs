@@ -78,6 +78,8 @@ async fn conv_transpose2d_on_owner(source: &Tensor, weight: &Tensor, config: Con
 /// empty output; empty contractions initialize nonempty outputs to +0.
 /// Matching F32/F64 graph VJP/JVP; mixed owners require auto-transfer permission.
 /// Execution follows the input owner; no encoded tensors or capture.
+/// Dynamic providers can run untracked BF16 with both operands on that owner
+/// and a padded input length and packet geometry that fit 32 bits.
 pub async fn conv1d(source: &Tensor, weight: &Tensor, config: Conv1dConfig) -> Result<Tensor> {
     let attempt = conv1d_on_owner(source, weight, config).await;
     crate::execution::or_last_resort(source, attempt, [source, weight], async |[input, weight]| {
@@ -100,6 +102,42 @@ async fn conv1d_on_owner(source: &Tensor, weight: &Tensor, config: Conv1dConfig)
     let tracked = backward::tracked(source, weight)?;
     crate::capture::reject("convolution capture is not implemented")?;
     let prepared = PreparedConv1d::new(source.layout(), weight.layout(), config)?;
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = source.device()
+        && source.dtype() == DType::BF16
+        && !tracked
+        && source.device().same_device(&weight.device())
+    {
+        use crate::BF16;
+        use crate::operation::kernel::Kernel;
+        // The shader decodes individual fields as u32, but the sum of the
+        // stride and dilation products must fit too. Preparation checked the
+        // padded length in host usize and bounded the last tap by it.
+        let [left, right] = prepared.padding();
+        if source.layout().dim(2) + left + right > u32::MAX as usize {
+            return Err(crate::execution::dynamic::unsupported(device, "conv1d padded length"));
+        }
+        let owner = source.device().to_owned();
+        let entry = <Conv1dArgs<BF16> as clumsy_compute::Entry>::KERNEL;
+        let kernel = Kernel::new(&owner, &clumsy_kernels::CONV, &entry);
+        let output = crate::ValueSpec {
+            layout: prepared.output_layout().clone(),
+            offset: 0,
+            format: crate::StorageFormat::Dense(DType::BF16),
+            dtype: DType::BF16,
+            owner: owner.clone(),
+        };
+        // SAFETY: PreparedConv1d validated both strided operands. Binding
+        // applies their logical origins and the entry writes every NCL value.
+        let [result] = unsafe {
+            kernel
+                .allocate(&[source, weight], [output], &[], &(), |i, o, _| {
+                    Ok(prepared.bind(i[0].dense::<BF16>()?, i[1].dense::<BF16>()?, o[0].dense::<BF16>()?))
+                })
+                .await?
+        };
+        return Ok(result);
+    }
     macro_rules! types {($($variant:ident=>$ty:ty),+) => {match source.dtype() {
         $(DType::$variant=>{
             let bytes=family::output_bytes(prepared.output_layout().numel(),size_of::<$ty>())?;

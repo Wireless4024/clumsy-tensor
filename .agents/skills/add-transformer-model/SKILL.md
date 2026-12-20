@@ -156,6 +156,9 @@ explicit options bypass it. Retain supplied owner policies, and let additional p
 owners use their own initialization defaults; use explicit `Placement::new`
 owners for programmatic mixed policies. Keep compact 256 MiB packing separate:
 `unpacked-weights`, per-load options and explicit placement profiles control it.
+For [Qwen3.5-0.8B text on WGPU](../../../docs/src/backends/wgpu.md#qwen35-text-inference),
+use individual typed weights and BF16 KV. Check cached state with automatic
+transfers off; replay agreement is not an HF reference comparison.
 Training retains mutable individual weights. Keep these contracts in sync with
 the [loading guide](../../../docs/src/models/transformers.md).
 

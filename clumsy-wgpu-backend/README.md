@@ -26,7 +26,7 @@ The ordinal indexes the enumerated discrete/integrated hardware adapters: the
 Vulkan ones, or the Metal ones on an Apple platform that offers no Vulkan 1.2
 or newer adapter.
 Software adapters are excluded. This ordinal need not equal another API's ordinal
-for the same physical GPU. Initialization [negotiates the compute-workgroup
+for the same physical GPU. Initialization [negotiates the buffer and compute-workgroup
 limits](../docs/src/backends/wgpu.md#device-limits) from the selected adapter. It
 requests `wgpu::Features::PASSTHROUGH_SHADERS` (exported as `SHADER_PASSTHROUGH`) only on a Vulkan 1.2 or newer
 adapter, and there also the optional shader features that adapter offers (`OPTIONAL_SHADER_FEATURES`: 16-bit and

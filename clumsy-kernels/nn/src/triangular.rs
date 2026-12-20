@@ -83,6 +83,27 @@ fn plan(
     let shared = LaunchShared::<f32>::first(args.rows as usize * (columns + TILE)).end();
     LaunchPlan::fixed_workgroup(work, workgroups, workgroup_size as u32, shared, context)
 }
+#[clumsy_compute::kernel(plan)]
+fn admit(args: &SolveLowerUnitArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    if args.batches == 0 || args.rows == 0 || args.cols == 0 {
+        return Ok(0);
+    }
+    let values = args
+        .batches
+        .checked_mul(args.rows)
+        .and_then(|n| n.checked_mul(args.rows.max(args.cols)));
+    if values.is_none_or(|n| n > i32::MAX as u64) {
+        return Err(clumsy_compute::launch::LaunchError::InvalidWork(
+            "shader solve requires fewer than 2^31 values per matrix buffer",
+        ));
+    }
+    // The shader uses only the fine band or independent columns, never the wide band.
+    if args.rows > MAX_LOCAL_ROWS as u64 {
+        Ok(args.batches * args.cols)
+    } else {
+        Ok(args.batches * args.cols.div_ceil(FINE_COLUMNS as u64) * FINE_WORKGROUP_SIZE as u64)
+    }
+}
 /// Eight-row blocked forward substitution, shared by CPU/CUDA/HIP.
 /// Diagonal tiles use FMA substitution; each trailing update subtracts one
 /// FMA-accumulated tile product, matching the reference's rounding boundaries.
@@ -94,7 +115,7 @@ fn plan(
 /// covers `rows * (columns + 8)` F32 values. Larger systems use
 /// independent per-lane columns and do not require shared memory.
 /// Shaders use the fine workgroup and reserve its maximum 16 KiB statically.
-#[clumsy_compute::kernel(launch=plan, shader_workgroup=[FINE_WORKGROUP_SIZE as u32,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, shader_workgroup=[FINE_WORKGROUP_SIZE as u32,1,1])]
 pub unsafe fn clumsy_solve_lower_unit_f32(args: SolveLowerUnitArgs) {
     if args.batches == 0 || args.rows == 0 || args.cols as usize == 0 {
         return;

@@ -263,8 +263,8 @@ These keep the refusal under either setting:
 - `sdpa_fp8`, which `sdpa` over an encoded input also is, and `Fma`: no last
   resort is wired for them;
 - a format whose decoders the build leaves out, which the CPU lacks too;
-- random numbers, dropout, the spectral transforms and `operation::reduction::extreme_index`
-  called directly;
+- random numbers, dropout, the spectral transforms and explicit index selection
+  (`operation::reduction::extreme_index` and `extreme_index_on_owner`);
 - an operation that reports something other than a capability refusal, such as
   dense BF16 `matmul` with bias, `linalg::scaled_mm`, `quantize` or an F64 sum.
 
