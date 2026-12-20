@@ -29,8 +29,9 @@ use super::{
 
 /// The identity of an operation: its key and the version of its numerical contract.
 ///
-/// A step that is one tensor operation carries that operation's key and version. A step made
-/// of several, and every transition, carries a key the mesh declares.
+/// A step that is one versioned tensor operation carries that operation's key and version. A
+/// step with no versioned operation of its own, and every transition, carries a key the mesh
+/// declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpKey {
     pub key: &'static str,
@@ -145,6 +146,15 @@ impl SemanticPlan {
 
     pub fn backward_entries(&self) -> &[ExchangeEntry] {
         &self.entries[self.forward as usize..]
+    }
+
+    /// The entry of the exchange step `step` performs, or `None` when it performs none.
+    pub fn forward_entry(&self, step: u32) -> Option<u32> {
+        let entry = self
+            .forward_entries()
+            .iter()
+            .position(|entry| matches!(entry, ExchangeEntry::Forward { step: at } if *at == step))?;
+        Some(entry as u32)
     }
 
     pub fn outputs(&self) -> &[ValueId] {

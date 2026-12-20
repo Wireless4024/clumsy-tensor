@@ -25,6 +25,7 @@ use clumsy_tensor::mesh::{
 };
 use clumsy_tensor::{
     DType,
+    QuantizedFormat,
     StorageFormat,
 };
 
@@ -357,6 +358,22 @@ fn each_transition_consumes_one_spread() {
             axis: SLICE,
         };
         assert_eq!(refused(&OpClass::Transition(transition.clone()), &[source]), wrong);
+    }
+
+    // A transition moves dense values of any element type. An encoded value is decoded first.
+    for (transition, source) in [
+        (&all_reduce, &contributions),
+        (&all_gather, &sharded),
+        (&reduce_scatter, &contributions),
+        (&take_shard, &whole),
+        (&broadcast, &rooted),
+    ] {
+        let class = OpClass::Transition(transition.clone());
+        let mut source = source.clone();
+        source.format = StorageFormat::Dense(DType::I32);
+        assert_eq!(compose(&class, &[&source]).unwrap().format, source.format);
+        source.format = StorageFormat::Encoded(QuantizedFormat::ScaledF8E4M3FN);
+        assert_eq!(refused(&class, &[&source]), Cause::Format { operand: 0 });
     }
 
     // A piece map must cut the tensor axis it is given.

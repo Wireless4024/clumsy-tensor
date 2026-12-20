@@ -53,6 +53,11 @@ pub enum Cause {
     Label(MeshError),
     /// A region cannot start from this input.
     Input { input: u32, fault: InputFault },
+    /// A run needs every coordinate along `axis` to hold a piece of this value's shard.
+    EmptyShard { value: u32, axis: MeshAxis },
+    /// The run left its plan: this step is not the one the row has here, or the region ended
+    /// with steps or outputs other than the row's.
+    Strayed,
     /// A mesh operation ran outside a region.
     NoPlan,
     /// The value belongs to another region.
@@ -67,6 +72,11 @@ pub enum InputFault {
     Shape,
     /// It is a partial. A region starts from whole values.
     Partial,
+    /// The plan has another number of inputs.
+    Count,
+    /// Its local tensor is missing where the value lives, present where it does not, or not of
+    /// the shape and format its label gives this coordinate.
+    Payload,
 }
 
 /// The layout rule an operation broke.
@@ -161,6 +171,13 @@ impl fmt::Display for Cause {
             Self::Mesh { operand } => write!(f, "operand {operand} lives on another mesh"),
             Self::Label(error) => write!(f, "the result has no layout: {error}"),
             Self::Input { input, fault } => write!(f, "a region cannot start from input {input}: {fault:?}"),
+            Self::EmptyShard { value, axis } => {
+                write!(
+                    f,
+                    "a coordinate holds no piece of value {value} along the {axis:?} axis"
+                )
+            }
+            Self::Strayed => f.write_str("the run left its plan"),
             Self::NoPlan => f.write_str("a mesh operation ran outside a region"),
             Self::ForeignValue => f.write_str("the value belongs to another region"),
         }

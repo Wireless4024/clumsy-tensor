@@ -38,6 +38,23 @@ pub struct ValueLabel {
     pub format: StorageFormat,
 }
 
+impl ValueLabel {
+    /// The shape of the local tensor at `coord`, or `None` when the value does not live there.
+    /// A sharded tensor axis is as long as the pieces the coordinate holds.
+    pub fn local_dims(&self, coord: MeshCoord) -> Option<Box<[usize]>> {
+        if !self.layout.holds(coord) {
+            return None;
+        }
+        let mut dims = self.dims.clone();
+        for axis in MeshAxis::ALL {
+            if let Some(Spread::Shard { tensor_axis, pieces }) = self.layout.spread(axis) {
+                *dims.get_mut(*tensor_axis)? = pieces.held_by(coord.index(axis)).len();
+            }
+        }
+        Some(dims)
+    }
+}
+
 /// How an operation treats the layouts of its operands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpClass {
