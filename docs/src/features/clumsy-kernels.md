@@ -137,7 +137,8 @@ Build the `conv` family for standalone SPIR-V and dispatch along X with
 `[64, 1, 1]` workgroups. Use the prepared shapes and element strides, with
 byte origins in the buffer fields. Keep each dense output disjoint from
 its inputs. These entries use the direct workers, not the CUDA/HIP
-pointwise matrix schedule or an automatic Tensor route.
+pointwise matrix schedule. For Tensor dispatch see the
+[convolution family](clumsy-tensor.md#convolution-family).
 
 | Entry | Stored values and constraints |
 | --- | --- |
@@ -156,7 +157,7 @@ Use the workgroup `[X, 1, 1]` declared by each entry and dispatch along X.
 Check device limits first: even a record without optional capabilities can
 require 1,024 invocations. F64 arithmetic requires native Float64 and the
 record's float controls, not native Int64. The sum-to-shape, tiled extrema,
-softmax and forward LayerNorm entries report shader invocation counts through
+softmax, forward row scan and forward LayerNorm entries report shader invocation counts through
 `TypedKernel::admission`. For extrema this admits a single pass over fewer
 than 2^31 nonempty input values. Use `PreparedReduce::shader_extreme_plan`
 for scalar-width tiles and keep the unused partials binding distinct.
@@ -239,7 +240,7 @@ strides count decoded elements, not compressed bytes.
 | MMA three-stage: Compact (64×64), Wide and Deep (64×128), Large (128×128) | TF32 and BF16 with F32 accumulation; F16, E4M3FN and E5M2 with F32 or F16 accumulation. | 128 |
 | MMA Wide single-stage (64×128) | BF16 or F16 with F32 accumulation. | 128 |
 | Split-K: partials, then reduction | Aligned row-major F32. Full 64×128 tiles, 1–32 equal partitions of whole K16 panels. Make all partial planes visible before the second dispatch. | 256; 64 |
-| Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup; above 256 rows each worker solves independent columns. | 256 |
+| Unit-lower solve | Dense F32, implicit diagonal. Reserve 16 KiB per workgroup. Shader admission counts one group per eight RHS columns per batch through 256 rows, then one invocation per column per batch. | 256 |
 
 The MMA entries use software matrix arithmetic, not a hardware matrix
 instruction. Supply one nonempty, dense product with 16-byte-aligned inputs,

@@ -33,6 +33,7 @@ impl Tensor {
     /// Wide Fast rows use two ordered passes over bounded device-sized partitions.
     /// Floating-point rounding follows the selected partition. Strided inputs are packed;
     /// first-order F32 cotangents use an inclusive sum in the reverse direction.
+    /// Dynamic providers use the unpartitioned forward entry for untracked inputs.
     pub async fn cumsum(&self, dim: impl crate::Dim) -> Result<Self> {
         cumsum(self, dim).await
     }
@@ -70,6 +71,15 @@ impl TensorOperation<1, 1> for Cumsum {
             gradient.as_ref().is_none_or(|g| g.dtype() == DType::F32),
             "cumsum requires F32 cotangents"
         );
+        #[cfg(feature = "dynamic")]
+        if let crate::Device::Dynamic(device) = &input.owner
+            && gradient.is_some()
+        {
+            return Err(crate::execution::dynamic::unsupported(
+                device,
+                "cumsum of a tracked input",
+            ));
+        }
         let dims = input.layout.dims().collect::<Vec<_>>();
         Ok([OutputSpec {
             value: ValueSpec::dense::<f32>(&dims, input.owner.clone())?,

@@ -232,7 +232,10 @@ first NaN wins over other values and, without NaNs, ties select the first
 extreme's logical position, including identity infinities. The default relaxed
 build may return any tied extreme and leaves NaN selection unspecified;
 `reduction::extreme_index(&x, axis, reduction::Extremum::Max, true)` explicitly
-requests a strict maximum index on CPU, CUDA or HIP. Empty blocks return zero. See
+requests a strict maximum index on CPU, CUDA or HIP. Use
+`reduction::extreme_index_on_owner(&x, axis, reduction::Extremum::Max, true).await?`
+to request the same policy on those devices or WGPU without a CPU fallback.
+Empty blocks return zero. See
 [normalization and loss](../training/normalization-and-loss.md) for class-index
 cross-entropy, replayable dropout, gradient limits and examples, and
 `clumsy-kernels/reduce/README.md` for the numerical contracts.

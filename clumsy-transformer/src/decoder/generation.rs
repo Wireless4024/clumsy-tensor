@@ -24,7 +24,7 @@ use clumsy_nn::{
 };
 use clumsy_tensor::operation::reduction::{
     Extremum,
-    extreme_index,
+    extreme_index_on_owner,
 };
 #[cfg(feature = "fastrace")]
 use fastrace::future::FutureExt;
@@ -1605,7 +1605,8 @@ impl<'a, M: TokenModel> ContinuousBatcher<'a, M> {
         // Preserve strict device argmax, including for greedy lanes in a mixed batch.
         let indices = if ready.clone().any(Option::is_none) {
             Some(
-                extreme_index(&pending.logits, 1, Extremum::Max, true)?
+                extreme_index_on_owner(&pending.logits, 1, Extremum::Max, true)
+                    .await?
                     .to_device(&Device::Cpu)
                     .await?,
             )

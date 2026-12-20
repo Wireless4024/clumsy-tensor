@@ -29,7 +29,7 @@ use clumsy_nn::{
 };
 use clumsy_tensor::operation::reduction::{
     Extremum,
-    extreme_index,
+    extreme_index_on_owner,
 };
 
 /// One representative text workload, executed before the next case begins.
@@ -373,7 +373,8 @@ impl<M: TokenModel> Drop for TemporaryLanes<'_, '_, M> {
 }
 
 async fn greedy_tokens(logits: &Tensor) -> Result<Vec<U24>> {
-    extreme_index(logits, 1, Extremum::Max, true)?
+    extreme_index_on_owner(logits, 1, Extremum::Max, true)
+        .await?
         .to_device(&Device::Cpu)
         .await?
         .as_slice::<u32>()?

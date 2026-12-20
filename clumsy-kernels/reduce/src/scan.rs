@@ -22,6 +22,7 @@ use clumsy_compute::launch::{
     LaunchConfig,
     LaunchContext,
     LaunchDecision,
+    LaunchError,
     LaunchPlan,
     PlanResult,
 };
@@ -330,6 +331,17 @@ fn log_width(rows: u64, cols: u64) -> u32 {
     ((9 + x).saturating_sub(y) / 2).clamp(4, 9)
 }
 #[clumsy_compute::kernel(plan)]
+fn admit(args: &RowArgs<f32>) -> Result<u64, LaunchError> {
+    if args.rows == 0 || args.cols == 0 {
+        return Ok(0);
+    }
+    if args.rows.checked_mul(args.cols).is_none_or(|n| n > i32::MAX as u64) {
+        return Err(LaunchError::InvalidWork("shader scan requires fewer than 2^31 values"));
+    }
+    let rows_per_workgroup = 512u64 >> log_width(args.rows, args.cols);
+    Ok(args.rows.div_ceil(rows_per_workgroup) * 512)
+}
+#[clumsy_compute::kernel(plan)]
 fn plan(args: &RowArgs<f32>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     let gpu = context.gpu;
     if args.rows == 0 || args.cols == 0 {
@@ -356,7 +368,7 @@ fn plan(args: &RowArgs<f32>, _: &(), context: &LaunchContext<'_>) -> PlanResult 
 /// # Safety
 /// Source is initialized and output is exclusive and disjoint. All extents fit
 /// usize. Native launches use 512 work items; all work items participate in each phase.
-#[clumsy_compute::kernel(launch=plan, shader_workgroup=[512,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, shader_workgroup=[512,1,1])]
 pub unsafe fn clumsy_cumsum_rows_f32(args: RowArgs<f32>) {
     row_scan::<false>(args);
 }

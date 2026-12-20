@@ -269,6 +269,7 @@ fn scan_tall_rows_keep_the_narrow_lane_partition() {
         assert_eq!(plan.config.workgroup_size, [512, 1, 1]);
         assert_eq!(plan.config.workgroup_count, [groups, 1, 1]);
         assert_eq!(plan.work_items, rows * cols);
+        assert_eq!(entry.admission().unwrap()(&args), Ok(u64::from(groups) * 512));
 
         let capped = Gpu {
             max_grid_dim: [1; 3],

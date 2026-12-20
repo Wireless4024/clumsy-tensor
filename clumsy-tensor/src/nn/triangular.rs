@@ -23,10 +23,11 @@ use clumsy_kernels::nn::triangular::{
     clumsy_solve_lower_unit_f32,
 };
 
-/// Solve A*X=B for F32 unit-lower A and F32 B on the same CPU/CUDA/HIP owner.
+/// Solve A*X=B for F32 unit-lower A and F32 B on the same owner.
 /// A is `[...,N,N]`; B is `[...,N,K]` with identical batch dimensions.
 /// Diagonal/upper A entries are ignored. Inputs are packed without mutation;
-/// X is fresh. First-order F32 gradients of ignored A entries are zero.
+/// X is fresh. Dynamic providers support forward only. On CPU/CUDA/HIP,
+/// first-order F32 gradients of ignored A entries are zero.
 pub async fn solve_lower_unit(matrix: &Tensor, rhs: &Tensor) -> Result<Tensor> {
     let attempt = invoke(SolveLowerUnit, &[matrix.clone(), rhs.clone()]).await;
     crate::execution::or_last_resort(matrix, attempt, [matrix, rhs], async |inputs| {
@@ -74,6 +75,15 @@ impl TensorOperation<2, 1> for SolveLowerUnit {
                 .all(|g| g.as_ref().is_none_or(|g| g.dtype() == DType::F32)),
             "solve_lower_unit requires F32 cotangents"
         );
+        #[cfg(feature = "dynamic")]
+        if let crate::Device::Dynamic(device) = &inputs[0].owner
+            && gradients.iter().any(Option::is_some)
+        {
+            return Err(crate::execution::dynamic::unsupported(
+                device,
+                "tracked solve_lower_unit",
+            ));
+        }
         Ok([OutputSpec {
             value: ValueSpec::dense::<f32>(&b, inputs[0].owner.clone())?,
             cotangent: Some(GradientSpec::dense::<f32>(&b, inputs[0].owner.clone())?),

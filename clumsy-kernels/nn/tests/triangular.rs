@@ -5,6 +5,26 @@ use clumsy_kernels_nn::triangular::{
 };
 
 #[test]
+fn shader_solve_counts_fine_bands_or_independent_columns() {
+    let admit = clumsy_solve_lower_unit_f32::TYPED.admission().unwrap();
+    let work = |rows, cols| {
+        admit(&SolveLowerUnitArgs {
+            a: Global::new(core::ptr::null()),
+            b: Global::new(core::ptr::null()),
+            output: Global::new_mut(core::ptr::null_mut()),
+            batches: 2,
+            rows,
+            cols,
+        })
+    };
+    assert_eq!(work(0, 9), Ok(0));
+    assert_eq!(work(256, 9), Ok(2 * 2 * 256));
+    assert_eq!(work(257, 9), Ok(2 * 9));
+    assert!(work(1 << 15, 1).is_err());
+    assert!(work(1, u64::MAX).is_err());
+}
+
+#[test]
 fn unit_lower_solve_matches_f64_with_tile_tails_and_guards() {
     const GUARD: usize = 16;
     const SENTINEL: u32 = 0x7fc0_a5a5;

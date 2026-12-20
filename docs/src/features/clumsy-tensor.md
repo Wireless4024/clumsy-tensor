@@ -62,7 +62,7 @@ Unary and binary dispatch match those 18 and nothing else.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
 | F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Unary operations without `log1p` and `log10`, arithmetic, comparisons, `max`, `min`, `where` values, `Fma`, casts, indexing, [random fills and dropout](#random-numbers). An entry that computes in F64 needs a device that grants 64-bit floats |
-| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, indexing, `argmin`, `argmax`, matmul, RMS norm, [random fills and dropout](#random-numbers), and as a decode target |
+| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, indexing, `argmin`, `argmax`, matmul, RMS norm, `conv1d`, [random fills and dropout](#random-numbers), and as a decode target |
 | F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, indexing, [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
 | F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | `sqr`, `cube`, `powf`, `powi`, `Fma`, casts and [dense matmul with F32 accumulation](#matmul-routes) |
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | Casts only |
@@ -131,7 +131,7 @@ On WGPU an entry runs where the device grants one of its [records](../backends/s
 ### Reductions and normalization
 
 Use `..` for all axes and `keepdim` to retain selected axes at size one.
-Target-shape reductions, `sum_squares_f64` and `extreme_index` live in
+Target-shape reductions, `sum_squares_f64`, `extreme_index` and `extreme_index_on_owner` live in
 [`operation::reduction`](../tensors/operations.md#reductions-and-row-access).
 
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
@@ -139,10 +139,10 @@ Target-shape reductions, `sum_squares_f64` and `extreme_index` live in
 | `sum`, `mean`, `sum_to_shape`, `mean_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions, including backward and reduction of broadcast gradients |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
 | `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64 | F32, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
-| `argmin`, `argmax` | F32, F64, BF16 | F32 and BF16 to U32. Use the async methods, not `extreme_index` |
+| `argmin`, `argmax`, `extreme_index_on_owner` | F32, F64, BF16 | F32 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, including backward. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `layer_norm`, `rms_norm` | BF16, F32, F64 | F32 including backward for both; BF16 RMSNorm forward only. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
-| `cumsum` | F32 | No |
+| `cumsum` | F32 | F32 forward only; 512 invocations per workgroup |
 
 ### Sorting, indexing and loss
 
@@ -176,8 +176,11 @@ matching indexing images on native devices. See [value gradients](../tensors/ind
 | Linear resize | F32, F64, F16, BF16, U8, U32 | see differentiation |
 | Bicubic resize | F32, F64, U8 | see differentiation |
 
-CPU, CUDA and HIP. The conv family's shader entries are embedded for WGPU, but Tensor does not route these operations to a Dynamic device; they are refused there, or computed by the CPU when implicit transfers are permitted. The kernel entries behind these rows are
-listed in the generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/conv/CAPABILITIES.md).
+The table covers CPU, CUDA and HIP. WGPU runs untracked BF16 `conv1d`
+with input and weights on the same owner, including grouped causal convolution
+on strided views. The other rows have no Tensor route on WGPU. Shader builds
+alone do not establish support. For the underlying kernels see the
+generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/conv/CAPABILITIES.md).
 
 ### Data
 
@@ -527,7 +530,7 @@ For residual fitting, `optim::newton_cg::least_squares_loss` computes
 | dense BF16 `matmul` with bias | BF16 | Yes | Yes | Yes | No |
 | `operation::linalg::scaled_mm` | F32, F16 or BF16 activations on scaled FP8 weights | Yes | Yes | Yes | No |
 | `matmul` with an encoded right operand | F32, F16 or BF16 activations | Yes | Yes | Yes | GGML, scaled or block-scaled FP8 decoded to F32, BF16 or F16 |
-| `operation::linalg::solve_lower_unit` | F32 | Yes | Yes | Yes | No |
+| `operation::linalg::solve_lower_unit` | F32 | Yes | Yes | Yes | F32 forward only; 256 invocations and 16 KiB per workgroup |
 
 `x.matmul(&weight, Some(&bias))` takes a dense `[N]` bias. For the dense
 BF16 path the epilogue adds bias before output conversion. Otherwise the
@@ -560,7 +563,7 @@ apply to the dense product after decoding.
 | `cublaslt` | `matmul` on F32 and F64, the narrow `operation::linalg::gemm` modes, dense BF16 `matmul` with a packed bias, scaled FP8 | Clumsy's own kernels, also for a layout the library cannot express |
 | `hipblaslt` | The same without the bias epilogue | The same |
 
-`operation::linalg::solve_lower_unit` has first-order F32 gradients for both inputs. Its adjoint
+On CPU, CUDA and HIP, `operation::linalg::solve_lower_unit` has first-order F32 gradients for both inputs. Its adjoint
 reuses the unit-lower solve after reversing the row order. The reverse indices
 are generated locally with a checked integer extent, so these four internal
 selections omit device-to-host bounds readbacks. Input packing, the solve

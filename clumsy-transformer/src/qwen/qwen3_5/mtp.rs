@@ -44,7 +44,7 @@ use clumsy_nn::{
 };
 use clumsy_tensor::operation::reduction::{
     Extremum,
-    extreme_index,
+    extreme_index_on_owner,
 };
 use clumsy_tensor::operation::shape;
 
@@ -191,7 +191,9 @@ impl Mtp {
                 observe(format!("mtp.{index}.lm_head.output"), &logits);
             }
             // A strict argmax over the target vocabulary is an in-bounds embedding ID.
-            let draft = extreme_index(&logits, 1, Extremum::Max, true)?.reshape(&[1])?;
+            let draft = extreme_index_on_owner(&logits, 1, Extremum::Max, true)
+                .await?
+                .reshape(&[1])?;
             if index + 1 < count {
                 embedded = DeviceProposals::from_head(draft.clone(), c.embedding.vocab_size)?
                     .feedback(&model.embedding, &model.device)

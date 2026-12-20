@@ -52,6 +52,7 @@ pub mod reduction {
     pub use crate::reduce::{
         Extremum,
         extreme_index,
+        extreme_index_on_owner,
         max_to_shape,
         mean_to_shape,
         min_to_shape,

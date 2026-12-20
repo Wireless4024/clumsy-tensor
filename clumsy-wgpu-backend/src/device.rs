@@ -332,14 +332,17 @@ fn instance() -> &'static wgpu::Instance {
     })
 }
 
-/// Request the adapter's workgroup storage and up to the maximum exported
-/// width. A smaller grant still admits smaller shaders.
+/// Whole weight tensors can exceed the portable buffer limits. A shader's
+/// byte range ends below 2^31; the last word can include private padding.
 fn requested_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
+    let buffer_size = adapter.max_buffer_size.min(1 << 31);
     let width = adapter
         .max_compute_workgroup_size_x
         .min(adapter.max_compute_invocations_per_workgroup)
         .min(1024);
     wgpu::Limits {
+        max_buffer_size: buffer_size,
+        max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size.min(buffer_size),
         max_compute_workgroup_size_x: width,
         max_compute_invocations_per_workgroup: width,
         max_compute_workgroup_storage_size: adapter.max_compute_workgroup_storage_size,
@@ -666,6 +669,19 @@ mod tests {
         ] {
             assert!(!result.unwrap_err().is::<AllocationPressure>());
         }
+    }
+
+    #[test]
+    fn storage_buffers_negotiate_whole_weight_bindings() {
+        let adapter = wgpu::Limits {
+            max_buffer_size: 1 << 30,
+            max_storage_buffer_binding_size: 512 << 20,
+            ..Default::default()
+        };
+        let limits = requested_limits(&adapter);
+        assert!(limits.check_limits(&adapter));
+        assert_eq!(storage_size(485 << 20, &limits).unwrap(), 485 << 20);
+        assert!(storage_size((512 << 20) + 1, &limits).is_err());
     }
 
     #[test]

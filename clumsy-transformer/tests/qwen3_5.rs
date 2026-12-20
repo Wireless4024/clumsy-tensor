@@ -32,6 +32,7 @@ use clumsy_tensor::bytes::to_le_bytes;
 use clumsy_tensor::operation::reduction::{
     Extremum,
     extreme_index,
+    extreme_index_on_owner,
 };
 use clumsy_transformer::decoder::{
     DecoderConfig,
@@ -133,19 +134,18 @@ async fn compare(actual: &Tensor, expected: &Tensor, tolerance: f32, name: &str)
     ensure!(a.numel() == b.numel(), "{name}: output extent mismatch");
     let a = a.as_slice::<f32>()?;
     let b = b.as_slice::<f32>()?;
-    let failed: Vec<_> = a
-        .iter()
-        .zip(b.iter())
-        .enumerate()
-        .filter(|(_, (a, b))| !a.is_finite() || !b.is_finite() || (*a - *b).abs() > tolerance + tolerance * b.abs())
-        .collect();
-    ensure!(
-        failed.is_empty(),
-        "{name}: {}/{} failing elements, first {:?}, atol=rtol={tolerance}",
-        failed.len(),
-        a.len(),
-        failed.first()
-    );
+    let mut failed =
+        a.iter().zip(b.iter()).enumerate().filter(|(_, (a, b))| {
+            !a.is_finite() || !b.is_finite() || (*a - *b).abs() > tolerance + tolerance * b.abs()
+        });
+    if let Some(first) = failed.next() {
+        let max = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        anyhow::bail!(
+            "{name}: {}/{} failing elements, first {first:?}, max abs {max:e}, atol=rtol={tolerance}",
+            1 + failed.count(),
+            a.len()
+        );
+    }
     Ok(())
 }
 async fn check_batched_decoder(device: Device) -> Result<()> {
@@ -844,6 +844,117 @@ async fn hip_qwen35_prefill_cached_reset_and_streaming() -> Result<()> {
     check(device, "cuda", 1e-2).await
 }
 
+/// Resident execution and cache consistency, not a substitute for the HF
+/// element-wise comparisons in `external_full_qwen35_checkpoint`.
+#[clumsy_compute_macros::test]
+#[ignore = "set CLUMSY_QWEN_MODEL to the local BF16 Qwen3.5-0.8B checkpoint and CLUMSY_AUTO_TRANSFER=0"]
+async fn external_qwen35_resident_cached_decode() -> Result<()> {
+    use clumsy_transformer::chat::ChatTokenizer;
+
+    let device = Device::from_env()?;
+    ensure!(!clumsy_tensor::transfer::auto_transfer_enabled());
+    let path = std::env::var("CLUMSY_QWEN_MODEL")?;
+    let tokenizer = ChatTokenizer::load(&path)?;
+    let tokens = tokenizer.encode("The capital of France is the city of")?;
+    let held_out = tokenizer.encode(" Paris")?;
+    ensure!(tokens.len() == 8 && held_out.len() == 1);
+    let model = Model::load(path, device.clone())
+        .await?
+        .with_kv_format(KvFormat::Bf16)?;
+    let mut session = model.session(tokens.len())?;
+    let vocab = model.config().embedding.vocab_size;
+    let mut snapshots = BTreeMap::<_, Tensor>::new();
+    let labels = tokens[1..]
+        .iter()
+        .chain(&held_out)
+        .copied()
+        .map(Some)
+        .collect::<Vec<_>>();
+    for replay in [false, true] {
+        let mut scores = Perplexity::default();
+        for end in 5..=tokens.len() {
+            let mut observed = BTreeMap::new();
+            let start = session.len();
+            let logits = session
+                .forward_with_observed(&tokens[start..end], Logits::All, |name, tensor| {
+                    if name.starts_with("state.") {
+                        observed.insert(name, tensor.clone());
+                    }
+                })
+                .await?;
+            assert_eq!(session.len(), end);
+            assert!(logits.layout().dims().eq([end - start, vocab]));
+            assert_eq!(logits.dtype(), DType::BF16);
+            assert_eq!(observed.len(), 2 * model.config().decoder.num_hidden_layers);
+            let winners = extreme_index_on_owner(&logits, 1, Extremum::Max, true).await?;
+            assert!(winners.device().same_device(&device.as_ref()));
+            assert!(winners.layout().dims().eq([end - start, 1]));
+            let winners = winners.to_device(&Device::Cpu).await?;
+            observed.insert("logits".into(), logits);
+            for (name, tensor) in observed {
+                ensure!(tensor.device().same_device(&device.as_ref()), "{name} left {device:?}");
+                let host = tensor
+                    .to_device(&Device::Cpu)
+                    .await?
+                    .to_dtype(DType::F32)
+                    .await?
+                    .contiguous()
+                    .await?;
+                let key = (end, name);
+                let name = &key.1;
+                if replay {
+                    let before = snapshots.remove(&key).context("unexpected replay state")?;
+                    compare(&host, &before, 0., name).await?;
+                    continue;
+                }
+                ensure!(
+                    host.as_slice::<f32>()?.iter().any(|&x| x != 0.),
+                    "empty {name} at {end}"
+                );
+                if name == "logits" {
+                    scores.add(&host, &labels[start..end]).await?;
+                    let values = host.as_slice::<f32>()?;
+                    for (row, &winner) in values.chunks_exact(vocab).zip(winners.as_slice::<u32>()?.iter()) {
+                        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                        assert_eq!(row.iter().position(|&x| x == max), Some(winner as usize));
+                    }
+                } else {
+                    let kv = name.ends_with(".keys") || name.ends_with(".values");
+                    if kv {
+                        assert_eq!(tensor.dtype(), DType::BF16);
+                        assert_eq!(tensor.layout().dim(1), end);
+                    }
+                    if start != 0 {
+                        let previous = &snapshots[&(start, name.clone())];
+                        if kv {
+                            let prefix = host.narrow(1, 0, start)?.contiguous().await?;
+                            compare(&prefix, previous, 0., name).await?;
+                        } else {
+                            ensure!(
+                                *host.as_slice::<f32>()? != *previous.as_slice::<f32>()?,
+                                "stale {name} at {end}"
+                            );
+                        }
+                    }
+                }
+                snapshots.insert(key, host);
+            }
+            let ids = winners.as_slice::<u32>()?;
+            eprintln!("QWEN_RESIDENT {device:?} replay={replay} positions={start}..{end} greedy={ids:?}");
+            if end == tokens.len() {
+                assert_eq!(ids[0], held_out[0].get());
+            }
+        }
+        if !replay {
+            assert_eq!(scores.predictions(), tokens.len());
+            eprintln!("QWEN_RESIDENT {device:?} ppl={:.6}", scores.value());
+        }
+        session.reset();
+        assert!(session.is_empty());
+    }
+    Ok(())
+}
+
 /// The MTP head's attention history must make a block of input rows equal to
 /// the same rows supplied one call at a time. Rows that drafts appended must
 /// not reach a later call: once the target rejects those drafts, the head's
@@ -1034,19 +1145,23 @@ async fn external_full_qwen35_checkpoint() -> Result<()> {
     let cuda = matches!(device, Device::Cuda(_));
     #[cfg(not(feature = "cuda"))]
     let cuda = false;
-    // Exercise streamed full-checkpoint execution. The tiny fixture separately
-    // compares streamed and resident outputs through the same entry points.
-    let profile = PlacementProfile {
+    // Dynamic providers such as WGPU use ordinary resident uploads, not
+    // the pinned host cache exercised by the CPU, CUDA and HIP tests.
+    let streamed = matches!(device, Device::Cpu) || device.as_ref().native_gpu().is_some();
+    let placement = if streamed { "streamed" } else { "resident" };
+    let profile = streamed.then_some(PlacementProfile {
         default_residency: Residency::Streamed,
         host_cache_bytes: 32 << 30,
         pin_host_cache: true,
         ..Default::default()
-    };
-    let model = Model::load_with_placement(&checkpoint, device.clone(), 5 << 30, Some(&profile))
+    });
+    let model = Model::load_with_placement(&checkpoint, device.clone(), 5 << 30, profile.as_ref())
         .await?
         .with_kv_format(KvFormat::Bf16)?;
     log::info!("full_qwen35_model_ready");
     let next = reference.next_tokens()?;
+    // Report all schedules' scores even if the first layer already differs.
+    let mut failures = 0;
     for schedule in ["fresh", "cached", "single"] {
         let mut session = model.session(reference.tokens.len())?;
         let mut offset = 0;
@@ -1083,12 +1198,14 @@ async fn external_full_qwen35_checkpoint() -> Result<()> {
             } else {
                 (name.clone(), target)
             };
-            for (point, tensor) in trace.iter().filter(|(name, _)| name.starts_with("state.")) {
+            let states = trace.iter().filter(|(name, _)| name.starts_with("state."));
+            assert_eq!(states.clone().count(), 2 * model.config().decoder.num_hidden_layers);
+            for (point, tensor) in states {
                 let suffix = point.strip_prefix("state.").unwrap();
                 let target = expected
                     .load_tensor(&format!("{element_step}.layer{suffix}"), &Device::Cpu)
                     .await?;
-                compare_hf(
+                if let Err(error) = compare_hf(
                     &device,
                     tensor,
                     &target,
@@ -1098,25 +1215,37 @@ async fn external_full_qwen35_checkpoint() -> Result<()> {
                         reference.device
                     ),
                 )
-                .await?;
+                .await
+                {
+                    failures += 1;
+                    eprintln!("HF_MISMATCH {error}");
+                }
             }
-            compare_hf(
+            if let Err(error) = compare_hf(
                 &device,
                 &actual,
                 &target,
                 tolerance,
                 &format!(
-                    "full Clumsy {device:?} vs HF {} {element_step} streamed",
+                    "full Clumsy {device:?} vs HF {} {element_step} {placement} logits",
                     reference.device
                 ),
             )
-            .await?;
-            assert_eq!(
-                model.placement().stats()?.resident_weight_bytes.values().sum::<u64>(),
-                0
-            );
+            .await
+            {
+                failures += 1;
+                eprintln!("HF_MISMATCH {error}");
+            }
+            if streamed {
+                assert_eq!(
+                    model.placement().stats()?.resident_weight_bytes.values().sum::<u64>(),
+                    0
+                );
+            } else {
+                assert!(model.placement().is_resident_on(&device)?);
+            }
             offset += count;
-            log::info!("QWEN35_FULL_PASS {name} streamed");
+            log::info!("QWEN35_FULL_STEP {name} {placement} failures={failures}");
         }
         scores.finish(
             &device,
@@ -1132,6 +1261,7 @@ async fn external_full_qwen35_checkpoint() -> Result<()> {
             );
         }
     }
+    ensure!(failures == 0, "{failures} tensors failed the HF comparison");
     Ok(())
 }
 
