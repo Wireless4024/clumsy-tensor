@@ -243,6 +243,16 @@ impl Manager {
                 policy: entry.configuration.settings.phase_memory,
             })
     }
+    pub(super) fn should_evict(&self, error: &anyhow::Error, remaining: MemoryPolicy) -> bool {
+        if let Some(api) = error.downcast_ref::<ApiError>() {
+            return api.retry_after_eviction;
+        }
+        self.state
+            .resident
+            .borrow()
+            .as_ref()
+            .is_some_and(|entry| entry.numerical.resources.can_relieve(error, remaining))
+    }
     pub(super) fn resident_device(&self) -> Option<Device> {
         self.state
             .resident
@@ -595,18 +605,19 @@ fn phase(state: &State, phase: &str) {
         job["phase"] = phase.into();
     }
 }
-fn execution_error(error: anyhow::Error, state: &State) -> ApiError {
+fn execution_error(
+    error: anyhow::Error,
+    state: &State,
+    peer: Option<&clumsy_nn::resource::Bundle>,
+    remaining: MemoryPolicy,
+) -> ApiError {
     if let Some(denied) = error.downcast_ref::<Denied>()
         && let Some(job) = state.job.borrow_mut().as_mut()
     {
         job["memory_admission"] = json!(denied.report);
     }
     if error.is::<Denied>() || clumsy_tensor::memory::is_memory_pressure(&error) {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "memory_admission_failed",
-            format!("{error:#}"),
-        )
+        ApiError::memory_admission(error, peer, remaining)
     } else {
         ApiError::internal(format!("{error:#}"))
     }
@@ -631,20 +642,15 @@ async fn execute(
     cancel: &Rc<engine::Cancellation>,
     batch: BatchRequest<'_>,
 ) -> Result<Vec<Vec<f32>>, ApiError> {
-    let mut peer = if config.settings.retention == residency::Retention::Auto {
-        text.and_then(|text| text.resident_resources())
+    let mut peer = if let Some(text) = text {
+        phase(state, "checking_text");
+        futures_util::select_biased! {
+            error = cancel.wait().fuse() => return Err(error),
+            result = text.prepare_for_peer(permit, cancel, config.settings.retention).fuse() => result?,
+        }
     } else {
         None
     };
-    if peer.is_none()
-        && let Some(text) = text
-    {
-        phase(state, "suspending_text");
-        futures_util::select_biased! {
-            error = cancel.wait().fuse() => return Err(error),
-            result = text.suspend_for_media(permit, cancel).fuse() => result?,
-        }
-    }
     let mut runtime = clumsy_runtime::Runtime::new().map_err(ApiError::internal)?;
     let mut loaded = state.resident.borrow_mut().take();
     if loaded
@@ -689,13 +695,14 @@ async fn execute(
             ..Default::default()
         };
         phase(state, "embedding");
+        let failure = |error| execution_error(error, state, peer.as_ref().map(|p| &p.0), config.settings.phase_memory);
         result = residency::run_request_work(&mut runtime, cancel, async {
             if loaded.is_none() {
                 let model = config
                     .embedder
                     .load_for_batch(batch.inputs, Some(batch.dimensions), device.clone(), options.clone())
                     .await
-                    .map_err(|error| execution_error(error, state))?;
+                    .map_err(failure)?;
                 let resources = model.resident_resources().map_err(ApiError::internal)?;
                 state.loads.set(state.loads.get() + 1);
                 state.in_use.set(true);
@@ -715,7 +722,7 @@ async fn execute(
                 .value
                 .embed(batch.inputs, Some(batch.dimensions), options)
                 .await
-                .map_err(|error| execution_error(error, state))
+                .map_err(failure)
         })
         .await;
         phase(state, "draining");
@@ -723,11 +730,7 @@ async fn execute(
             result = Err(ApiError::internal(error));
             break;
         }
-        if peer.is_some()
-            && result
-                .as_ref()
-                .is_err_and(|error| error.code == "memory_admission_failed")
-        {
+        if peer.is_some() && result.as_ref().is_err_and(|error| error.retry_after_eviction) {
             if let Some(job) = state.job.borrow_mut().as_mut() {
                 job["residency_fallback"] = "suspend_text".into();
             }
@@ -747,7 +750,7 @@ async fn execute(
             phase(state, "suspending_text");
             let suspended = futures_util::select_biased! {
                 error = cancel.wait().fuse() => Err(error),
-                result = text.unwrap().suspend_for_media(permit, cancel).fuse() => result,
+                result = text.unwrap().prepare_for_peer(permit, cancel, residency::Retention::Release).fuse() => result,
             };
             if let Err(error) = suspended {
                 result = Err(error);
@@ -1029,6 +1032,42 @@ mod tests {
 
     #[clumsy_compute_macros::test]
     #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
+    async fn text_switch_embedding_waits_for_a_compatible_replacement() -> Result<()> {
+        let (service, _receiver) = crate::server::tests::service(64, 2, "{{ messages[0].content }}")?;
+        let recipe = text_recipe(&service, "smollm3").await?;
+        retain_embedding(&service, MemoryPolicy::default()).await?;
+        let state = &service.embeddings.state;
+        let config = state.resident.borrow().as_ref().unwrap().configuration.clone();
+        let inputs = [config.embedder.tokenize("alpha beta")?];
+        let permit = service.admit()?;
+        permit.wait_turn().await?;
+        let cancel = Rc::new(engine::Cancellation::default());
+        service.mark_released();
+        service.phase.set(ModelState::Loading);
+        let mut request = std::pin::pin!(execute(
+            state,
+            &config,
+            Some(&service),
+            &permit,
+            &cancel,
+            BatchRequest {
+                inputs: &inputs,
+                dimensions: 32,
+                retained: transport::retained_ingress_bytes(service.capacity)?,
+            },
+        ));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let _worker = recipe.load(&service).await?;
+        service.mark_ready();
+        assert_eq!(request.await?[0].len(), 32);
+        assert_eq!(service.phase.get(), ModelState::Ready);
+        assert_eq!(state.hits.get(), 1);
+        assert_eq!(state.evictions.get(), 0);
+        Ok(())
+    }
+
+    #[clumsy_compute_macros::test]
+    #[ignore = "generated model fixtures: see clumsy-inference/MANUAL_TESTS.md"]
     async fn text_switch_keeps_a_compatible_embedding_across_replacements() -> Result<()> {
         use clumsy_nn::resource::Arena;
         const GIB: u64 = 1 << 30;
@@ -1065,9 +1104,16 @@ mod tests {
             service.drain_transfers().await;
             service.mark_released();
         }
-        permit.phase_workspace.set(8 * GIB - a_bytes + 1);
-        drop(a.load_for(&service, Some(&permit), None).await?);
-        assert_eq!(a.plan.memory_admission().unwrap().peak_host_bytes, 8 * GIB + 1);
+        drop(permit);
+        // A replacement has no request permit. Pad B so the queued ingress
+        // included in a_bytes is what puts the pair one byte over budget.
+        {
+            let mut resident = state.resident.borrow_mut();
+            let resources = &mut resident.as_mut().unwrap().numerical.resources;
+            resources.backing("extra", Arena::Host { pinned: false }, 8 * GIB - a_bytes + 1);
+        }
+        drop(a.load(&service).await?);
+        assert_eq!(a.plan.memory_admission().unwrap().peak_host_bytes, a_bytes);
         assert_eq!(state.evictions.get(), 1);
         assert!(!state.retiring.get() && state.resident.borrow().is_none());
         service.drain_transfers().await;
@@ -1132,14 +1178,7 @@ mod tests {
             .resources
             .policy
             .device_headroom_bytes = 8;
-        retain_embedding(
-            &service,
-            MemoryPolicy {
-                device_headroom_bytes: 16,
-                ..Default::default()
-            },
-        )
-        .await?;
+        retain_embedding(&service, service.resources.policy).await?;
         let domain = MemoryDomain::Shared { backend: "test", id: 1 };
         let mut bundle = Bundle::default();
         let weights = bundle.backing("live", Arena::Provider { owner: 1, domain }, 64);
@@ -1159,6 +1198,34 @@ mod tests {
                 pool: None,
             }))
         }));
+        // A CPU peer with the same policy cannot relieve this domain. Both
+        // request admission and a loader denial must leave it in place.
+        {
+            let (op, _output, _done) = service.operation(None, 1, Sampling::default(), None, service.admit()?);
+            op.permit.wait_turn().await?;
+            let error = service.admit_retained_text(&op, false).await.unwrap_err();
+            assert_eq!(error.code, "memory_admission_failed");
+            let denied = {
+                let accounting = op.accounting.borrow();
+                assert_eq!(accounting.memory_admissions.len(), 1);
+                accounting.memory_admissions[0].clone()
+            };
+            let error = service
+                .load_text(None, async |peer| {
+                    assert!(peer.is_some());
+                    denied.require()
+                })
+                .await
+                .unwrap_err();
+            assert!(error.is::<Denied>());
+            assert_eq!(service.embeddings.state.evictions.get(), 0);
+        }
+        // The same peer can matter if it imposes the larger headroom.
+        {
+            let mut resident = service.embeddings.state.resident.borrow_mut();
+            let config = Rc::get_mut(&mut resident.as_mut().unwrap().configuration).unwrap();
+            config.settings.phase_memory.device_headroom_bytes = 16;
+        }
         let (op, _output, _done) = service.operation(None, 1, Sampling::default(), None, service.admit()?);
         op.permit.wait_turn().await?;
         let error = service.admit_retained_text(&op, false).await.unwrap_err();

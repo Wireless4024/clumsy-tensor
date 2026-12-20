@@ -211,6 +211,55 @@ impl Bundle {
         0..self.backings.len()
     }
 
+    /// Could retiring this live peer ease every known shortfall? A peer also
+    /// contributes its policy while resident. This is not release credit: the
+    /// caller must still recheck after teardown with the remaining policy.
+    pub fn can_relieve(&self, error: &anyhow::Error, remaining: MemoryPolicy) -> bool {
+        let uses = |domain| {
+            self.backings.iter().any(|b| {
+                b.bytes != 0
+                    && match b.arena {
+                        Arena::Device { device, .. } => MemoryDomain::Native(device) == domain,
+                        Arena::Provider { domain: shared, .. } => shared == domain,
+                        Arena::Host { .. } => false,
+                    }
+            })
+        };
+        if let Some(denied) = error.downcast_ref::<Denied>() {
+            let report = &denied.report;
+            let cpu = MemoryDomain::Native(DeviceSelector::Cpu);
+            let host = report.policy.host_bytes != remaining.host_bytes
+                || uses(cpu)
+                || self
+                    .backings
+                    .iter()
+                    .any(|b| b.bytes != 0 && matches!(b.arena, Arena::Host { .. }));
+            let pinned = report.policy.pinned_bytes != remaining.pinned_bytes
+                || self
+                    .backings
+                    .iter()
+                    .any(|b| b.bytes != 0 && matches!(b.arena, Arena::Host { pinned: true }));
+            let headroom = report.policy.device_headroom_bytes > remaining.device_headroom_bytes;
+            return !report.accepted
+                && report.phases.iter().all(|phase| {
+                    (host || phase.host_shortfall_bytes.unwrap_or(0) == 0)
+                        && (pinned || phase.pinned_shortfall_bytes.unwrap_or(0) == 0)
+                        && phase.devices.iter().all(|d| {
+                            d.shortfall_bytes.unwrap_or(0) == 0 || (headroom && d.device != cpu) || uses(d.device)
+                        })
+                });
+        }
+        if let Some(shortfall) = error.downcast_ref::<memory::MemoryShortfall>() {
+            return shortfall
+                .report
+                .devices
+                .iter()
+                .all(|d| d.shortfall_bytes.unwrap_or(0) == 0 || uses(d.device));
+        }
+        // Recoverable allocation pressure may have no capacity snapshot.
+        memory::is_memory_pressure(error)
+    }
+
     /// Append an independent bundle. IDs are remapped; names never imply shared
     /// allocations across bundles. Reuse IDs within one bundle for true sharing.
     pub fn append(&mut self, prefix: &str, other: &Self) -> Result<Vec<usize>> {
@@ -379,7 +428,7 @@ impl Bundle {
                     Capacity::Measured(snapshot) => (Some(snapshot), None),
                 };
                 let device_report = DeviceReport {
-                    device: device.to_string(),
+                    device,
                     budget_bytes,
                     backing_bytes: total,
                     additional_bytes: required,
@@ -394,7 +443,7 @@ impl Bundle {
                     peak.additional_bytes = peak.additional_bytes.max(required);
                 } else {
                     report.peaks.push(Peak {
-                        device: device_report.device.clone(),
+                        device,
                         backing_bytes: total,
                         additional_bytes: required,
                     });
@@ -419,7 +468,8 @@ fn add(total: &mut u64, bytes: u64) -> Result<()> {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DeviceReport {
-    pub device: String,
+    #[serde(serialize_with = "serialize_device")]
+    pub device: MemoryDomain,
     pub budget_bytes: Option<u64>,
     pub backing_bytes: u64,
     /// Includes explicit device headroom; excludes already-live backing.
@@ -432,7 +482,8 @@ pub struct DeviceReport {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Peak {
-    pub device: String,
+    #[serde(serialize_with = "serialize_device")]
+    pub device: MemoryDomain,
     pub backing_bytes: u64,
     pub additional_bytes: u64,
 }

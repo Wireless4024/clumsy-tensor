@@ -11,6 +11,18 @@ use clumsy_tensor::memory::{
     MemoryDomain,
 };
 
+impl ApiError {
+    pub(super) fn memory_admission(error: anyhow::Error, peer: Option<&Bundle>, remaining: MemoryPolicy) -> Self {
+        let mut response = Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory_admission_failed",
+            format!("{error:#}"),
+        );
+        response.retry_after_eviction = peer.is_some_and(|bundle| bundle.can_relieve(&error, remaining));
+        response
+    }
+}
+
 pub(super) struct State {
     pub bundle: RefCell<Option<Bundle>>,
     pub policy: MemoryPolicy,
@@ -94,7 +106,7 @@ impl Service {
         let phases = [Phase::new("resident_text", bundle.all_components())];
         match self.check_resources(&bundle, &phases, &live, &operation.accounting) {
             Ok(()) => Ok(()),
-            Err(error) if error.code == "memory_admission_failed" => {
+            Err(error) if error.retry_after_eviction => {
                 self.embeddings
                     .evict(Some(operation.permit.clone()), "text_memory_pressure")
                     .await?;
@@ -177,7 +189,8 @@ impl Service {
         let mut bundle = bundle.clone();
         let mut live = live.to_vec();
         let mut policy = self.resources.policy;
-        if let Some(peer) = self.embeddings.retained_peer() {
+        let peer = self.embeddings.retained_peer();
+        if let Some(peer) = &peer {
             policy = policy.combined(peer.policy);
             let first = bundle.backings.len();
             bundle
@@ -199,11 +212,7 @@ impl Service {
         accounting.borrow_mut().memory_admissions.push(report.clone());
         self.changed.notify_waiters();
         report.require().map_err(|error| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "memory_admission_failed",
-                error.to_string(),
-            )
+            ApiError::memory_admission(error, peer.as_ref().map(|p| &p.resources), self.resources.policy)
         })
     }
     pub(super) fn claim_phase(&self, permit: &Rc<Admission>) -> Result<(), ApiError> {

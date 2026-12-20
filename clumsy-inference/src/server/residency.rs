@@ -53,7 +53,7 @@ pub(super) async fn prepare_media(
         return Err(ApiError::cancelled());
     }
     if let Some(text) = text {
-        text.suspend_for_media(permit, cancel).await?;
+        text.prepare_for_peer(permit, cancel, Retention::Release).await?;
     }
     Ok(())
 }
@@ -131,12 +131,11 @@ impl Recipe {
         if let (Some(permit), Some((_, accounting))) = (permit, observation) {
             service.check_return_resources(permit, accounting)?;
         }
-        let workspace_bytes = match permit {
-            Some(permit) => transport::retained_ingress_bytes(service.capacity)?
-                .checked_add(permit.phase_workspace.get())
-                .context("text request workspace overflow")?,
-            None => 0,
-        };
+        // HTTP bodies can queue even during an initial load or replacement,
+        // when the loader itself doesn't hold a request permit.
+        let workspace_bytes = transport::retained_ingress_bytes(service.capacity)?
+            .checked_add(permit.map_or(0, |permit| permit.phase_workspace.get()))
+            .context("text request workspace overflow")?;
         let host_bytes = service
             .artifacts
             .borrow()
@@ -303,7 +302,10 @@ impl Service {
             return attempt(None).await;
         };
         let result = attempt(Some(peer)).await;
-        if !result.as_ref().is_err_and(memory_pressure) {
+        if !result
+            .as_ref()
+            .is_err_and(|error| self.embeddings.should_evict(error, self.resources.policy))
+        {
             return result;
         }
         // No speculative release credit: drop the failed attempt, drain its
@@ -327,10 +329,7 @@ impl Service {
     }
     /// Complete, live text backing for a peer request. Multi-device placement
     /// without retained owner handles uses the ordinary suspension path.
-    pub(super) fn resident_resources(&self) -> Option<(clumsy_nn::resource::Bundle, Vec<Device>)> {
-        if self.phase.get() != ModelState::Ready {
-            return None;
-        }
+    fn resident_resources(&self) -> Option<(clumsy_nn::resource::Bundle, Vec<Device>)> {
         let bundle = self.resources.bundle.borrow().clone()?;
         let device = self.device.borrow().clone()?;
         use clumsy_nn::resource::Arena;
@@ -393,11 +392,14 @@ impl Service {
             result = self.enter(permit, &cancel).fuse() => result,
         }
     }
-    pub async fn suspend_for_media(
+    /// A pending replacement has no usable plan yet. Wait for its actual
+    /// residency before choosing between sharing and suspension.
+    pub(super) async fn prepare_for_peer(
         &self,
         permit: &Rc<Admission>,
         cancel: &Rc<engine::Cancellation>,
-    ) -> Result<(), ApiError> {
+        retention: Retention,
+    ) -> Result<Option<(clumsy_nn::resource::Bundle, Vec<Device>)>, ApiError> {
         ensure_head(permit)?;
         loop {
             let changed = self.changed.notified();
@@ -405,11 +407,16 @@ impl Service {
                 return Err(ApiError::cancelled());
             }
             match self.phase.get() {
-                ModelState::Released => return Ok(()),
+                ModelState::Released => return Ok(None),
                 ModelState::Ready => break,
                 ModelState::Loading | ModelState::Releasing | ModelState::Reloading => changed.await,
                 _ => return Err(ApiError::unavailable()),
             }
+        }
+        if retention == Retention::Auto
+            && let Some(resources) = self.resident_resources()
+        {
+            return Ok(Some(resources));
         }
         let queue = self.lifecycle.borrow().clone().ok_or_else(ApiError::unavailable)?;
         let (reply, result) = oneshot::channel();
@@ -422,7 +429,8 @@ impl Service {
             })
             .await
             .map_err(|_| ApiError::unavailable())?;
-        result.await.map_err(|_| ApiError::unavailable())?
+        result.await.map_err(|_| ApiError::unavailable())??;
+        Ok(None)
     }
     pub fn clear_numerical_status(&self) {
         let mut status = self.status.borrow_mut();

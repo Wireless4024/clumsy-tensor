@@ -364,6 +364,9 @@ struct ApiError {
     code: &'static str,
     message: String,
     param: Option<&'static str>,
+    // Keep the admission decision separate from the HTTP code: some
+    // shortages are unrelated to the idle peer and must not evict it.
+    retry_after_eviction: bool,
 }
 impl std::fmt::Display for ApiError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -395,6 +398,7 @@ impl ApiError {
             code,
             message: message.into(),
             param: None,
+            retry_after_eviction: false,
         }
     }
     fn invalid(param: &'static str, message: impl Into<String>) -> Self {
@@ -403,6 +407,7 @@ impl ApiError {
             code: "invalid_parameter",
             message: message.into(),
             param: Some(param),
+            retry_after_eviction: false,
         }
     }
     fn unavailable() -> Self {

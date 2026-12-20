@@ -110,7 +110,8 @@ OpenAI model discovery lists the configured alias with
 to this task and is not loaded through the text-model management endpoint.
 
 Embedding requests use the shared FIFO. A queued request preserves its captured
-configuration. With `retention: "auto"`, the active request first checks the
+configuration. If text is loading, the request waits for that transition before
+deciding whether the models can share memory. With `retention: "auto"`, it checks the
 combined text, embedding and request backing. A supported resident text plan
 stays loaded when both models fit; its worker generation and committed context
 remain unchanged. A retained embedding model still admits each batch's actual
@@ -119,11 +120,11 @@ input length and output dimensions. Inputs do not share a numerical KV cache.
 Memory admission combines the active policies using the smaller host/pinned
 limits and larger device headroom. Existing device allocations are marked live,
 so they consume capacity without being charged as a second allocation. Host
-staging stays charged while its owner remains alive. If admission fails while
-preserving resident text, the embedding request drains its attempted owner,
-suspends text, and retries once through the ordinary release/restore path.
-Otherwise it returns the admission error. Other execution errors are returned
-without that retry.
+staging stays charged while its owner remains alive. If retiring text can
+relieve a shortage, the embedding request drains its attempted owner, suspends
+text and retries once. A shortage in an unrelated memory domain returns an
+error without suspension. For example, retiring a CPU model won't help a
+GPU-only shortage unless that model requires extra GPU headroom.
 
 Pressure suspension follows the selected text cache mode. Resident mode evaluates
 the full next prompt again. Host and Disk preserve compatible completed text state
@@ -136,8 +137,10 @@ Loading, replacing or restoring a resident text model also checks the idle
 embedding model before loading text weights. For example, with 12 GiB of
 usable space, switching between 8 GiB and 6 GiB text models can keep a 4 GiB
 embedding model loaded if those figures include all backing and workspace.
-The old text worker retires first. If the pair doesn't fit, the server drains
-the attempt, retires the embedding model and checks the text load once more.
+The old text worker retires first. Admission includes space for queued HTTP
+requests even while loading. If retiring the embedding model can ease a
+shortage, the server drains the attempt, retires that model and rechecks the
+text load.
 Unmeasured capacity isn't a verified fit. Only a reported shortage or a typed
 recoverable allocation failure triggers a retry, not a validation error,
 shader failure or lost device.
