@@ -647,7 +647,10 @@ impl Loaded {
                     records: std::slice::from_ref(record),
                     ..*entry
                 };
-                if let Err(reason) = selected(device, &single).await? {
+                let admission = selected(device, &single)
+                    .await
+                    .with_context(|| format!("check admission for {}::{} record {index}", self.name, entry.name))?;
+                if let Err(reason) = admission {
                     eprintln!(
                         "WGPU_PIPELINE_EXCLUDED {}::{} record {index}: {reason}",
                         self.name, entry.name
