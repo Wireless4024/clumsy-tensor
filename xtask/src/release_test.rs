@@ -33,9 +33,9 @@ pub struct Options {
     #[arg(long, conflicts_with_all = ["case", "prefetch_vendor"])]
     list: bool,
     /// Run only this case. By default run the fixed suite and stop at the first failure.
-    /// A device case whose backend has no discrete card, and `cuda-math` on a card below
-    /// sm_89, are reported as unverified, not failed: from sm_80 it runs without the tests
-    /// that need sm_89, and below sm_80 it does not run.
+    /// Missing hardware is unverified, not passed: CUDA/HIP require discrete cards,
+    /// WGPU needs Vulkan SPIR-V passthrough. Below sm_89, cuda-math is unverified:
+    /// it runs a subset from sm_80 and does not run on earlier cards.
     #[arg(long, value_enum)]
     case: Option<Case>,
     /// Populate the managed SDK cache before each selected SDK check. Downloads require
@@ -50,6 +50,10 @@ enum Case {
     CpuDefault,
     /// CPU GGML matmul and fastrace span assertions.
     CpuGgmlTrace,
+    /// Build and verify all published SPIR-V records, without a GPU.
+    SpirvArtifacts,
+    /// Create WGPU pipelines for every compatible SPIR-V record on a Vulkan adapter.
+    WgpuPipelines,
     /// Real CUDA GEMM with cuBLASLt dispatch and custom kernel fallback.
     CudaCublaslt,
     /// Every CUDA kernel family against its CPU or independent reference.
@@ -188,6 +192,7 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         cards: None,
         unavailable: Vec::new(),
         images: Vec::new(),
+        spirv: None,
     };
     let mut unverified = Vec::new();
     for case in cases {
@@ -229,6 +234,8 @@ struct Runner<'a> {
     unavailable: Vec<(Backend, String)>,
     /// The image directory this run has built for a backend.
     images: Vec<(Backend, PathBuf)>,
+    /// Both shader cases use the same verified store, even without a CUDA or HIP card.
+    spirv: Option<PathBuf>,
 }
 
 impl Runner<'_> {
@@ -236,7 +243,12 @@ impl Runner<'_> {
         let backend = match case {
             Case::CudaCublaslt | Case::CudaFamilies | Case::CudaMath => Some(Backend::Cuda),
             Case::HipHipblaslt | Case::HipFamilies | Case::HipMath => Some(Backend::Hip),
-            Case::CpuDefault | Case::CpuGgmlTrace | Case::CudaVendorSdk | Case::HipVendorSdk => None,
+            Case::CpuDefault
+            | Case::CpuGgmlTrace
+            | Case::SpirvArtifacts
+            | Case::WgpuPipelines
+            | Case::CudaVendorSdk
+            | Case::HipVendorSdk => None,
         };
         let mut command = cargo(self.root);
         // The card `cuda-math` runs on, when its image lacks FP8 attention and
@@ -304,6 +316,26 @@ impl Runner<'_> {
                 ],
                 &[],
             )?,
+            Case::SpirvArtifacts => {
+                self.spirv_store()?;
+            }
+            Case::WgpuPipelines => {
+                supply(&mut command, &self.spirv_store()?);
+                let status = command
+                    .args([
+                        "run",
+                        "--locked",
+                        "-p",
+                        "clumsy-wgpu-backend",
+                        "--features",
+                        "verify-pipelines",
+                        "--example",
+                        "verify-pipelines",
+                    ])
+                    .status()
+                    .context("run WGPU pipeline verification")?;
+                return pipeline_outcome(status.code());
+            }
             Case::CudaCublaslt => test(
                 &mut command,
                 &[
@@ -379,6 +411,21 @@ impl Runner<'_> {
         Ok(Outcome::Passed)
     }
 
+    fn spirv_store(&mut self) -> Result<PathBuf> {
+        if let Some(directory) = &self.spirv {
+            return Ok(directory.clone());
+        }
+        let directory = image_store(self.root, "spirv")?;
+        let status = xtask(self.root)?
+            .args(["spirv", "--locked", "--verify", "--store"])
+            .arg(&directory)
+            .status()
+            .context("build and verify SPIR-V artifacts")?;
+        ensure!(status.success(), "SPIR-V artifact verification exited with {status}");
+        self.spirv = Some(directory.clone());
+        Ok(directory)
+    }
+
     /// The backend's first card that is not integrated with the host processor.
     fn card(&mut self, backend: Backend) -> Result<Option<Card>> {
         if self.cards.is_none() {
@@ -422,6 +469,19 @@ fn isolate(command: &mut Command, card: &Card) -> Result<()> {
     let filter = card.backend.filter();
     command.env(filter, visible(env::var(filter).ok().as_deref(), card.ordinal)?);
     Ok(())
+}
+
+// The probe reserves 77 for unavailable hardware. Build, driver and pipeline
+// errors must fail qualification, not turn into skips.
+fn pipeline_outcome(code: Option<i32>) -> Result<Outcome> {
+    match code {
+        Some(0) => Ok(Outcome::Passed),
+        Some(77) => Ok(Outcome::Unverified(
+            "no hardware adapter with Vulkan SPIR-V passthrough".into(),
+        )),
+        Some(code) => bail!("WGPU pipeline verification exited with code {code}"),
+        None => bail!("WGPU pipeline verification terminated without an exit code"),
+    }
 }
 
 /// Point a child's image directories at the one this run built, replacing any a caller exported.
@@ -739,6 +799,15 @@ mod tests {
 
     fn device(line: &str) -> Card {
         card(line.strip_prefix("DEVICE ").unwrap()).unwrap()
+    }
+
+    #[test]
+    fn pipeline_errors_and_missing_hardware_are_not_passes() {
+        assert!(matches!(pipeline_outcome(Some(0)), Ok(Outcome::Passed)));
+        assert!(matches!(pipeline_outcome(Some(77)), Ok(Outcome::Unverified(_))));
+        for error in [Some(1), Some(101), None] {
+            assert!(pipeline_outcome(error).is_err());
+        }
     }
 
     #[test]

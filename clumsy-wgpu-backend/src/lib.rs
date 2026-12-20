@@ -9,6 +9,9 @@ mod dispatch;
 mod subgroup_order;
 mod transfer;
 
+#[cfg(feature = "verify-pipelines")]
+pub use artifact::verify_pipelines;
+
 use anyhow::Result;
 use clumsy_kernels::{
     BackendKey,
