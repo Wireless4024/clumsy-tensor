@@ -214,8 +214,18 @@ impl PlanBuilder {
         }
     }
 
+    pub(super) fn mesh(&self) -> MeshShape {
+        self.mesh
+    }
+
     pub(super) fn next_step(&self) -> u32 {
         self.steps.len() as u32
+    }
+
+    /// Whether a step of the row so far draws with `site`.
+    pub(super) fn draws(&self, site: u64) -> bool {
+        let same = |step: &Step| matches!(&step.class, OpClass::Draw { site: drawn, .. } if *drawn == site);
+        self.steps.iter().any(same)
     }
 
     pub(super) fn value(&self, id: ValueId) -> &PlannedValue {

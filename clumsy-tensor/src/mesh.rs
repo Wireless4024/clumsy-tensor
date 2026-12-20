@@ -17,11 +17,14 @@
 //! region at one coordinate on its local tensors: every step is checked against the row, and a
 //! transition hands its payloads to the other coordinates through an [`Exchange`]. The [`Run`]
 //! it returns takes cotangents of the outputs back to the inputs, through the backward
-//! exchanges of the row.
+//! exchanges of the row. A region gets its random values from [`uniform`] and [`normal`]: each
+//! element is addressed by a [`DrawKey`] and its place in the global shape, so every coordinate
+//! draws the elements it holds whatever the others do.
 //!
 //! Labels and plans are plain data. They name no tensor or device, only a storage format, so
 //! they can be built, compared and sent to another thread without touching a payload.
 
+mod draw;
 mod error;
 mod exchange;
 mod handoff;
@@ -36,6 +39,12 @@ mod tape;
 mod transit;
 mod value;
 
+pub use draw::{
+    Distribution,
+    DrawKey,
+    normal,
+    uniform,
+};
 pub use error::MeshError;
 pub use exchange::ExchangeKey;
 pub use handoff::{
@@ -68,6 +77,7 @@ pub use plan::{
 pub use refusal::{
     Algorithm,
     Cause,
+    DrawFault,
     InputFault,
     Lowering,
     Refusal,
@@ -110,6 +120,7 @@ const _: () = {
     crosses_threads::<PieceSet>();
     crosses_threads::<ValueLabel>();
     crosses_threads::<OpClass>();
+    crosses_threads::<DrawKey>();
     crosses_threads::<Refusal>();
     crosses_threads::<SemanticPlan>();
 };

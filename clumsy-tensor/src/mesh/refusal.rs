@@ -20,7 +20,7 @@ use super::{
 pub struct Refusal {
     /// The step of the region that was refused. `None` when no step was: the rulebook was asked
     /// about bare labels, an operation ran outside a region, an input, a coordinate's share of
-    /// one or a cotangent was turned down, or a run was refused when it ended.
+    /// a value or a cotangent was turned down, or a run was refused when it ended.
     pub at: Option<RefusedAt>,
     pub cause: Cause,
 }
@@ -59,6 +59,8 @@ pub enum Cause {
     Label(MeshError),
     /// A region cannot start from this input.
     Input { input: u32, fault: InputFault },
+    /// A region cannot make this draw.
+    Draw(DrawFault),
     /// A run needs every coordinate along `axis` to hold a piece of this value's shard.
     EmptyShard { value: u32, axis: MeshAxis },
     /// The run left its plan: this step is not the one the row has here, or the region ended
@@ -94,6 +96,24 @@ pub enum InputFault {
     /// another device than the run's, or not of the shape and format its label gives this
     /// coordinate.
     Payload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrawFault {
+    /// Its label lives on another mesh than the region.
+    OtherMesh,
+    /// One of its piece maps does not cut the tensor axis it names.
+    Shape,
+    /// Its label is a partial. A draw is a whole value.
+    Partial,
+    /// Its format is not dense F32, F64 or BF16.
+    Format,
+    /// The parameters are not a distribution in the precision the format is sampled in.
+    Parameters,
+    /// The global shape has more elements than a stream can address.
+    Extent,
+    /// The row already has a draw with this site.
+    Site,
 }
 
 /// The layout rule an operation broke.
@@ -188,6 +208,7 @@ impl fmt::Display for Cause {
             Self::Mesh { operand } => write!(f, "operand {operand} lives on another mesh"),
             Self::Label(error) => write!(f, "the result has no layout: {error}"),
             Self::Input { input, fault } => write!(f, "a region cannot start from input {input}: {fault:?}"),
+            Self::Draw(fault) => write!(f, "a region cannot make this draw: {fault:?}"),
             Self::EmptyShard { value, axis } => {
                 write!(
                     f,

@@ -153,6 +153,23 @@ fn local(operand: &Held) -> Result<&Tensor> {
     }
 }
 
+/// A step without operands: `make` gives its result where the result lives.
+pub(super) async fn source(
+    op: OpKey,
+    class: OpClass,
+    make: impl AsyncFnOnce(&Seat, u32) -> Result<Tensor>,
+) -> Result<MeshValue> {
+    let recorded = record(op, class, &[], false)?;
+    let local = match computing(&recorded) {
+        Some((seat, step)) => Some(seat.compute(step, make(seat, step)).await?),
+        None => None,
+    };
+    Ok(MeshValue(Held {
+        handle: recorded.handle,
+        local,
+    }))
+}
+
 async fn unary(
     op: OpKey,
     class: OpClass,

@@ -14,11 +14,13 @@ use std::sync::Arc;
 use super::refusal::{
     Algorithm,
     Cause,
+    DrawFault,
     Lowering,
     Refusal,
     Rule,
 };
 use super::{
+    Distribution,
     MeshAxis,
     MeshCoord,
     MeshError,
@@ -28,6 +30,7 @@ use super::{
     Spread,
 };
 use crate::{
+    DType,
     DTypeCapabilities,
     StorageFormat,
 };
@@ -70,9 +73,16 @@ impl ValueLabel {
     }
 }
 
-/// How an operation treats the layouts of its operands.
+/// How an operation treats the layouts of its operands, or what it makes when it has none.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpClass {
+    /// No operand: a random value spread as `label` says. `site` names the logical operation
+    /// that draws, see [`DrawKey`](super::DrawKey).
+    Draw {
+        site: u64,
+        label: ValueLabel,
+        distribution: Distribution,
+    },
     /// One operand, element by element, not linear.
     Elementwise,
     /// A broadcasting sum of two operands.
@@ -305,6 +315,7 @@ fn before(operand: usize, transition: TransitionKind) -> Lowering {
 
 fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box<[MeshLayout]>), Cause> {
     let expected = match class {
+        OpClass::Draw { .. } => 0,
         OpClass::Elementwise | OpClass::Transition(_) => 1,
         OpClass::Add | OpClass::Mul | OpClass::MatMul { .. } => 2,
     };
@@ -312,6 +323,13 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         return Err(Cause::Operands {
             expected: expected as u8,
         });
+    }
+    if let OpClass::Draw {
+        label, distribution, ..
+    } = class
+    {
+        drawn(label, *distribution).map_err(Cause::Draw)?;
+        return Ok((label.clone(), Box::default()));
     }
     let first = operands[0];
     let mesh = first.layout.mesh();
@@ -337,6 +355,7 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         }
     }
     let dims = match class {
+        OpClass::Draw { label, .. } => label.dims.clone(),
         OpClass::Elementwise | OpClass::Transition(_) => first.dims.clone(),
         OpClass::Add | OpClass::Mul => broadcast(&first.dims, &operands[1].dims)
             .ok_or(Cause::Shape { operand: 1 })?
@@ -348,6 +367,7 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
     let mut back = [Vec::with_capacity(MeshAxis::COUNT), Vec::with_capacity(MeshAxis::COUNT)];
     for axis in MeshAxis::ALL {
         let rule = match class {
+            OpClass::Draw { .. } => return Err(Cause::Operands { expected: 0 }),
             OpClass::Elementwise => elementwise(slot(&first.layout, axis), axis)?,
             OpClass::Add | OpClass::Mul => {
                 let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
@@ -376,6 +396,35 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         format: first.format,
     };
     Ok((label, cotangents))
+}
+
+/// Whether every shard of the label cuts a tensor axis its shape has, with pieces that cover
+/// it.
+pub(super) fn shards_fit(label: &ValueLabel) -> bool {
+    MeshAxis::ALL.into_iter().all(|axis| match label.layout.spread(axis) {
+        Some(Spread::Shard { tensor_axis, pieces }) => fits(&label.dims, *tensor_axis, pieces),
+        _ => true,
+    })
+}
+
+/// What stops a draw from making a value with this label, if anything.
+fn drawn(label: &ValueLabel, distribution: Distribution) -> Result<(), DrawFault> {
+    if !shards_fit(label) {
+        return Err(DrawFault::Shape);
+    }
+    if label.layout.partial_kind().is_some() {
+        return Err(DrawFault::Partial);
+    }
+    let StorageFormat::Dense(dtype @ (DType::F32 | DType::F64 | DType::BF16)) = label.format else {
+        return Err(DrawFault::Format);
+    };
+    distribution.sampler(dtype).map_err(|_| DrawFault::Parameters)?;
+    // An element is addressed by its index in the global shape.
+    let count = label
+        .dims
+        .iter()
+        .try_fold(1u64, |count, &extent| count.checked_mul(extent as u64));
+    count.map(|_| ()).ok_or(DrawFault::Extent)
 }
 
 fn assemble(operands: &[&ValueLabel], outs: Vec<Out>) -> Result<MeshLayout, MeshError> {

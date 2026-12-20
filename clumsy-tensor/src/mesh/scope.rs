@@ -15,13 +15,14 @@ use anyhow::Context as _;
 use super::plan::PlanBuilder;
 use super::refusal::{
     Cause,
+    DrawFault,
     InputFault,
     Refusal,
     RefusedAt,
 };
 use super::rules::{
     compose,
-    fits,
+    shards_fit,
 };
 use super::tape::Tape;
 use super::value::Handle;
@@ -279,6 +280,18 @@ impl Scope {
         match &self.mode {
             Mode::Record(plan) => {
                 let mut plan = plan.borrow_mut();
+                if let OpClass::Draw { site, label, .. } = &class {
+                    let fault = if label.layout.mesh() != plan.mesh() {
+                        Some(DrawFault::OtherMesh)
+                    } else if plan.draws(*site) {
+                        Some(DrawFault::Site)
+                    } else {
+                        None
+                    };
+                    if let Some(fault) = fault {
+                        return Err(refuse(Cause::Draw(fault).into()));
+                    }
+                }
                 let labels: Vec<&ValueLabel> = operands.iter().map(|&operand| &plan.value(operand).label).collect();
                 let label = compose(&class, &labels).map_err(refuse)?;
                 if label.layout.partial_kind().is_some() != partial {
@@ -332,11 +345,4 @@ impl Scope {
             }
         }
     }
-}
-
-fn shards_fit(label: &ValueLabel) -> bool {
-    MeshAxis::ALL.into_iter().all(|axis| match label.layout.spread(axis) {
-        Some(Spread::Shard { tensor_axis, pieces }) => fits(&label.dims, *tensor_axis, pieces),
-        _ => true,
-    })
 }

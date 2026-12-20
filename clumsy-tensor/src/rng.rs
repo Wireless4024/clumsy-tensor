@@ -125,30 +125,8 @@ impl Rng {
         min: f64,
         max: f64,
     ) -> Result<TensorMut> {
-        ensure!(
-            min.is_finite() && max.is_finite() && min < max && (max - min).is_finite(),
-            "uniform requires finite min < max and a finite span"
-        );
-        if dtype == DType::F64 {
-            return self.generate::<f64>(shape, device, Samples::Uniform { min, max }).await;
-        }
-        let (min, max) = (min as f32, max as f32);
-        ensure!(
-            min.is_finite() && max.is_finite() && min < max && (max - min).is_finite(),
-            "uniform bounds must remain distinct and finite in F32"
-        );
-        match dtype {
-            DType::F32 => self.generate::<f32>(shape, device, Samples::Uniform { min, max }).await,
-            DType::BF16 => {
-                self.generate::<BF16>(shape, device, Samples::Uniform { min, max })
-                    .await
-            }
-            _ => Err(TensorError::UnsupportedOperation {
-                operation: "random uniform",
-                dtype,
-            }
-            .into()),
-        }
+        let sampler = Sampler::uniform(dtype, min, max)?;
+        sample(Source::Next(self), 0, shape, device, sampler).await
     }
 
     /// Box-Muller normal arithmetic in F32 for F32/BF16, or F64 for F64.
@@ -163,16 +141,110 @@ impl Rng {
         mean: f64,
         std: f64,
     ) -> Result<TensorMut> {
+        let sampler = Sampler::normal(dtype, mean, std)?;
+        sample(Source::Next(self), 0, shape, device, sampler).await
+    }
+}
+
+/// Samples `offset..` of stream `stream` under `seed`, in a fresh contiguous tensor of `shape`.
+///
+/// Sample `i` of a stream is a function of the seed, the stream, `i`, the element type and the
+/// parameters, so a range filled here holds what the same range of a longer fill holds. No
+/// generator is involved and none moves.
+pub(crate) async fn addressed(
+    seed: u64,
+    stream: u64,
+    offset: u64,
+    shape: &[usize],
+    device: &Device,
+    sampler: Sampler,
+) -> Result<TensorMut> {
+    sample(Source::Given { seed, stream }, offset, shape, device, sampler).await
+}
+
+/// Where a fill takes its seed and stream from.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    /// The next stream of a generator, reserved when the fill is bound.
+    Next(&'a Rng),
+    /// A stream the caller names.
+    Given { seed: u64, stream: u64 },
+}
+
+impl Source<'_> {
+    fn seed(self) -> u64 {
+        match self {
+            Self::Next(rng) => rng.seed,
+            Self::Given { seed, .. } => seed,
+        }
+    }
+
+    /// The stream the next [`Self::take`] gives.
+    #[cfg(feature = "dynamic")]
+    fn peek(self) -> u64 {
+        match self {
+            Self::Next(rng) => rng.position(),
+            Self::Given { stream, .. } => stream,
+        }
+    }
+
+    fn take(self) -> Result<u64> {
+        match self {
+            Self::Next(rng) => rng.reserve(),
+            Self::Given { stream, .. } => Ok(stream),
+        }
+    }
+
+    /// What a fill from this source does that a captured graph cannot replay.
+    fn effect(self) -> &'static str {
+        match self {
+            Self::Next(_) => "RNG sequence advancement",
+            Self::Given { .. } => "an addressed random draw",
+        }
+    }
+}
+
+/// A distribution whose parameters passed the checks of the precision its samples are computed
+/// in: F64 for an F64 tensor, F32 for F32 and BF16.
+#[derive(Clone, Copy)]
+pub(crate) enum Sampler {
+    F64(Samples<f64>),
+    F32(Samples<f32>),
+    BF16(Samples<f32>),
+}
+
+impl Sampler {
+    pub(crate) fn uniform(dtype: DType, min: f64, max: f64) -> Result<Self> {
+        ensure!(
+            min.is_finite() && max.is_finite() && min < max && (max - min).is_finite(),
+            "uniform requires finite min < max and a finite span"
+        );
+        if dtype == DType::F64 {
+            return Ok(Self::F64(Samples::Uniform { min, max }));
+        }
+        let (min, max) = (min as f32, max as f32);
+        ensure!(
+            min.is_finite() && max.is_finite() && min < max && (max - min).is_finite(),
+            "uniform bounds must remain distinct and finite in F32"
+        );
+        match dtype {
+            DType::F32 => Ok(Self::F32(Samples::Uniform { min, max })),
+            DType::BF16 => Ok(Self::BF16(Samples::Uniform { min, max })),
+            _ => Err(TensorError::UnsupportedOperation {
+                operation: "random uniform",
+                dtype,
+            }
+            .into()),
+        }
+    }
+
+    pub(crate) fn normal(dtype: DType, mean: f64, std: f64) -> Result<Self> {
         ensure!(
             mean.is_finite() && std.is_finite() && std >= 0.,
             "normal requires finite mean and nonnegative finite std"
         );
         if dtype == DType::F64 {
-            return if std == 0. {
-                TensorMut::full(mean, shape, device).await
-            } else {
-                self.generate::<f64>(shape, device, Samples::Normal { mean, std }).await
-            };
+            return Ok(Self::F64(Samples::Normal { mean, std }));
         }
         let requested_std = std;
         let (mean, std) = (mean as f32, std as f32);
@@ -181,21 +253,8 @@ impl Rng {
             "normal parameters must be finite and positive std must remain positive in F32"
         );
         match dtype {
-            DType::F32 => {
-                if std == 0. {
-                    TensorMut::full(mean, shape, device).await
-                } else {
-                    self.generate::<f32>(shape, device, Samples::Normal { mean, std }).await
-                }
-            }
-            DType::BF16 => {
-                if std == 0. {
-                    TensorMut::full(mean.conv::<BF16>(), shape, device).await
-                } else {
-                    self.generate::<BF16>(shape, device, Samples::Normal { mean, std })
-                        .await
-                }
-            }
+            DType::F32 => Ok(Self::F32(Samples::Normal { mean, std })),
+            DType::BF16 => Ok(Self::BF16(Samples::Normal { mean, std })),
             _ => Err(TensorError::UnsupportedOperation {
                 operation: "random normal",
                 dtype,
@@ -204,107 +263,152 @@ impl Rng {
         }
     }
 
-    async fn generate<T: TensorElement + RandomKernel>(
-        &self,
-        shape: &[usize],
-        device: &Device,
-        samples: Samples<T::Compute>,
-    ) -> Result<TensorMut> {
-        let layout = DynLayout::contiguous(shape).map_err(TensorError::from)?;
-        let len = layout.numel();
-        crate::execution::family::output_bytes(len, size_of::<T>())?;
-        if len == 0 {
-            // No kernel or RNG effect, including during graph capture.
-            let allocation = Allocation::new_format(0, crate::StorageFormat::Dense(T::DTYPE), device.as_ref()).await?;
-            // SAFETY: there are no values to initialize.
-            return TensorMut::from_storage(unsafe { Storage::initialized(T::DTYPE, allocation) }, shape);
+    /// Whether every sample is one value, so that a fill draws no random number.
+    pub(crate) fn is_constant(self) -> bool {
+        match self {
+            Self::F64(samples) => samples.constant().is_some(),
+            Self::F32(samples) | Self::BF16(samples) => samples.constant().is_some(),
         }
-        crate::capture::reject("RNG sequence advancement")?;
-        let output = ValueSpec {
-            layout,
-            offset: 0,
-            dtype: T::DTYPE,
-            format: crate::StorageFormat::Dense(T::DTYPE),
-            owner: device.clone(),
-        };
-        // SAFETY: these entries generate the entire contiguous destination from
-        // sample zero. Parameters have been checked in the working precision.
-        unsafe {
-            match samples {
-                Samples::Uniform { min, max } => {
-                    self.fill(&output, T::UNIFORM, |out, stream| UniformArgs::<T, _> {
-                        output: Global::new_mut(out),
-                        len: len as u64,
-                        seed: self.seed,
-                        stream,
-                        offset: 0,
-                        min,
-                        max,
-                    })
-                    .await
-                }
-                Samples::Normal { mean, std } => {
-                    self.fill(&output, T::NORMAL, |out, stream| NormalArgs::<T, _> {
-                        output: Global::new_mut(out),
-                        len: len as u64,
-                        seed: self.seed,
-                        stream,
-                        offset: 0,
-                        mean,
-                        std,
-                    })
-                    .await
-                }
-            }
-        }
-    }
-
-    /// # Safety
-    /// `bind` must build this entry's packet, initializing all of `output`
-    /// without reading it, for any stream ID.
-    async unsafe fn fill<T: TensorElement, A>(
-        &self,
-        output: &ValueSpec,
-        entry: TypedKernel<A>,
-        bind: impl Fn(*mut T, u64) -> A,
-    ) -> Result<TensorMut> {
-        let kernel = Kernel::new(&output.owner, &clumsy_kernels::DATA, &entry);
-        #[cfg(feature = "dynamic")]
-        if let Device::Dynamic(device) = &output.owner {
-            // SAFETY: the entry writes the full fresh output; there are no reads.
-            let allocation = unsafe {
-                crate::operation::kernel::launch_reserved(
-                    &kernel,
-                    device,
-                    &[],
-                    output,
-                    || self.position(),
-                    || self.reserve(),
-                    |_, out, stream| Ok(bind(out.dense()?, stream)),
-                )
-                .await?
-            };
-            // SAFETY: successful submission initializes all values on this owner.
-            return TensorMut::from_storage(
-                unsafe { Storage::initialized(T::DTYPE, allocation) },
-                &output.layout.dims().collect::<Vec<_>>(),
-            );
-        }
-        // SAFETY: the same packet initializes the full allocation. Native
-        // bindings already run once, after allocation and before submission.
-        let [result] = unsafe {
-            kernel
-                .allocate_mut(&[], [output.clone()], &[], &(), |_, out, _| {
-                    Ok(bind(out[0].dense()?, self.reserve()?))
-                })
-                .await?
-        };
-        Ok(result)
     }
 }
 
+/// Fill a fresh contiguous tensor of `shape` with samples `offset..` of the source's stream. A
+/// normal of zero deviation is its mean everywhere and takes no stream.
+async fn sample(
+    source: Source<'_>,
+    offset: u64,
+    shape: &[usize],
+    device: &Device,
+    sampler: Sampler,
+) -> Result<TensorMut> {
+    match sampler {
+        Sampler::F64(samples) => match samples.constant() {
+            Some(mean) => TensorMut::full(mean, shape, device).await,
+            None => generate::<f64>(source, offset, shape, device, samples).await,
+        },
+        Sampler::F32(samples) => match samples.constant() {
+            Some(mean) => TensorMut::full(mean, shape, device).await,
+            None => generate::<f32>(source, offset, shape, device, samples).await,
+        },
+        Sampler::BF16(samples) => match samples.constant() {
+            Some(mean) => TensorMut::full(mean.conv::<BF16>(), shape, device).await,
+            None => generate::<BF16>(source, offset, shape, device, samples).await,
+        },
+    }
+}
+
+async fn generate<T: TensorElement + RandomKernel>(
+    source: Source<'_>,
+    offset: u64,
+    shape: &[usize],
+    device: &Device,
+    samples: Samples<T::Compute>,
+) -> Result<TensorMut> {
+    let layout = DynLayout::contiguous(shape).map_err(TensorError::from)?;
+    let len = layout.numel();
+    crate::execution::family::output_bytes(len, size_of::<T>())?;
+    if len == 0 {
+        // No kernel or RNG effect, including during graph capture.
+        let allocation = Allocation::new_format(0, crate::StorageFormat::Dense(T::DTYPE), device.as_ref()).await?;
+        // SAFETY: there are no values to initialize.
+        return TensorMut::from_storage(unsafe { Storage::initialized(T::DTYPE, allocation) }, shape);
+    }
+    crate::capture::reject(source.effect())?;
+    let output = ValueSpec {
+        layout,
+        offset: 0,
+        dtype: T::DTYPE,
+        format: crate::StorageFormat::Dense(T::DTYPE),
+        owner: device.clone(),
+    };
+    let seed = source.seed();
+    // SAFETY: these entries generate the entire contiguous destination from sample `offset`
+    // on. Parameters have been checked in the working precision.
+    unsafe {
+        match samples {
+            Samples::Uniform { min, max } => {
+                fill(source, &output, T::UNIFORM, |out, stream| UniformArgs::<T, _> {
+                    output: Global::new_mut(out),
+                    len: len as u64,
+                    seed,
+                    stream,
+                    offset,
+                    min,
+                    max,
+                })
+                .await
+            }
+            Samples::Normal { mean, std } => {
+                fill(source, &output, T::NORMAL, |out, stream| NormalArgs::<T, _> {
+                    output: Global::new_mut(out),
+                    len: len as u64,
+                    seed,
+                    stream,
+                    offset,
+                    mean,
+                    std,
+                })
+                .await
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `bind` must build this entry's packet, initializing all of `output`
+/// without reading it, for any stream ID.
+async unsafe fn fill<T: TensorElement, A>(
+    source: Source<'_>,
+    output: &ValueSpec,
+    entry: TypedKernel<A>,
+    bind: impl Fn(*mut T, u64) -> A,
+) -> Result<TensorMut> {
+    let kernel = Kernel::new(&output.owner, &clumsy_kernels::DATA, &entry);
+    #[cfg(feature = "dynamic")]
+    if let Device::Dynamic(device) = &output.owner {
+        // SAFETY: the entry writes the full fresh output; there are no reads.
+        let allocation = unsafe {
+            crate::operation::kernel::launch_reserved(
+                &kernel,
+                device,
+                &[],
+                output,
+                || source.peek(),
+                || source.take(),
+                |_, out, stream| Ok(bind(out.dense()?, stream)),
+            )
+            .await?
+        };
+        // SAFETY: successful submission initializes all values on this owner.
+        return TensorMut::from_storage(
+            unsafe { Storage::initialized(T::DTYPE, allocation) },
+            &output.layout.dims().collect::<Vec<_>>(),
+        );
+    }
+    // SAFETY: the same packet initializes the full allocation. Native
+    // bindings already run once, after allocation and before submission.
+    let [result] = unsafe {
+        kernel
+            .allocate_mut(&[], [output.clone()], &[], &(), |_, out, _| {
+                Ok(bind(out[0].dense()?, source.take()?))
+            })
+            .await?
+    };
+    Ok(result)
+}
+
 #[derive(Clone, Copy)]
-enum Samples<C> {
+pub(crate) enum Samples<C> {
     Uniform { min: C, max: C },
     Normal { mean: C, std: C },
+}
+
+impl<C: Copy + PartialEq + Default> Samples<C> {
+    /// The value every sample has, when the distribution has no spread.
+    fn constant(self) -> Option<C> {
+        match self {
+            Self::Normal { mean, std } if std == C::default() => Some(mean),
+            _ => None,
+        }
+    }
 }
