@@ -63,6 +63,11 @@ files available; it does not load the model.**
 3. Leave settings inherited for a first run, then choose **Load model**.
 4. Wait for the model to become ready, choose **Open chat**, and send a short message.
 
+**First run on NVIDIA:** If the terminal says `loading kernel modules from PTX`,
+your first reply may take a few minutes while the NVIDIA driver
+[compiles and caches the kernels](../backends/cuda.md#first-load-of-a-ptx-image).
+This is normal. No rebuild or restart is needed.
+
 CPU inference can be slow. If loading fails, read the error on the model page;
 check the source, supported family and device before retrying. A GPU appearing
 in the list does not guarantee that the model fits its memory.
