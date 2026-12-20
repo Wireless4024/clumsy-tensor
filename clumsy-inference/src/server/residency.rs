@@ -10,16 +10,12 @@ pub(super) enum Retention {
     Release,
 }
 
-pub(super) fn combined_policy(
-    a: clumsy_nn::resource::MemoryPolicy,
-    b: clumsy_nn::resource::MemoryPolicy,
-) -> clumsy_nn::resource::MemoryPolicy {
-    let cap = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
-    clumsy_nn::resource::MemoryPolicy {
-        host_bytes: cap(a.host_bytes, b.host_bytes),
-        pinned_bytes: cap(a.pinned_bytes, b.pinned_bytes),
-        device_headroom_bytes: a.device_headroom_bytes.max(b.device_headroom_bytes),
-    }
+fn memory_pressure(error: &anyhow::Error) -> bool {
+    error.is::<clumsy_nn::resource::Denied>()
+        || clumsy_tensor::memory::is_memory_pressure(error)
+        || error
+            .downcast_ref::<ApiError>()
+            .is_some_and(|e| e.code == "memory_admission_failed")
 }
 
 /// A numerical value stays bound to its execution owner and persistent backing.
@@ -106,19 +102,41 @@ pub(super) struct Recipe {
 }
 impl Recipe {
     pub async fn load(&self, service: &Rc<Service>) -> Result<(AutoGenerator, mpsc::Receiver<Command>)> {
-        self.load_with_workspace(service, 0, None).await
+        self.load_for(service, None, None).await
     }
-    async fn load_with_workspace(
+    pub(super) async fn load_for(
         &self,
         service: &Rc<Service>,
-        workspace_bytes: u64,
+        permit: Option<&Rc<Admission>>,
         observation: Option<(&str, &RefCell<tools::Accounting>)>,
     ) -> Result<(AutoGenerator, mpsc::Receiver<Command>)> {
-        service.embeddings.evict(None, "text_load").await?;
         anyhow::ensure!(
             self.plan.memory_policy() == service.resources.policy,
             "captured memory policy differs from serving policy"
         );
+        if service.embeddings.resident_device().is_some() && !self.plan.supports_retained_peer()? {
+            service.embeddings.evict(permit.cloned(), "text_placement").await?;
+        }
+        service
+            .load_text(permit, |peer| self.load_attempt(service, permit, observation, peer))
+            .await
+    }
+    async fn load_attempt(
+        &self,
+        service: &Rc<Service>,
+        permit: Option<&Rc<Admission>>,
+        observation: Option<(&str, &RefCell<tools::Accounting>)>,
+        peer: Option<clumsy_transformer::pretrained::RetainedPeer>,
+    ) -> Result<(AutoGenerator, mpsc::Receiver<Command>)> {
+        if let (Some(permit), Some((_, accounting))) = (permit, observation) {
+            service.check_return_resources(permit, accounting)?;
+        }
+        let workspace_bytes = match permit {
+            Some(permit) => transport::retained_ingress_bytes(service.capacity)?
+                .checked_add(permit.phase_workspace.get())
+                .context("text request workspace overflow")?,
+            None => 0,
+        };
         let host_bytes = service
             .artifacts
             .borrow()
@@ -139,7 +157,7 @@ impl Recipe {
         };
         let loaded = service
             .tuning
-            .serving(self.plan.load_with_host_usage(device.clone(), host_bytes))
+            .serving(self.plan.load_with_resources(device.clone(), host_bytes, peer))
             .await;
         let mut model = loaded?;
         *service.resources.bundle.borrow_mut() = self.plan.resource_bundle();
@@ -178,7 +196,13 @@ impl Recipe {
         })?;
         let checkpoint = service.suspended.borrow().clone();
         if let Some(checkpoint) = checkpoint {
-            let inputs = generator.import_resources(&checkpoint)?;
+            let mut inputs = generator.import_resources(&checkpoint)?;
+            let workspace = inputs.reserve(
+                "text_request",
+                clumsy_nn::resource::Arena::Host { pinned: false },
+                workspace_bytes,
+            );
+            inputs.component("text_request", [workspace])?;
             service.check_checkpoint_resources(&inputs)?;
             let context = generator.import_context(&checkpoint).await?;
             service.attach_host_cache(&generator)?;
@@ -269,6 +293,38 @@ pub(super) struct Release {
 }
 
 impl Service {
+    /// Loading and restoring share the same single idle eviction candidate.
+    pub(super) async fn load_text<T>(
+        &self,
+        permit: Option<&Rc<Admission>>,
+        attempt: impl AsyncFn(Option<clumsy_transformer::pretrained::RetainedPeer>) -> Result<T>,
+    ) -> Result<T> {
+        let Some(peer) = self.embeddings.retained_peer() else {
+            return attempt(None).await;
+        };
+        let result = attempt(Some(peer)).await;
+        if !result.as_ref().is_err_and(memory_pressure) {
+            return result;
+        }
+        // No speculative release credit: drop the failed attempt, drain its
+        // transfers and finish peer retirement before a single fresh load.
+        drop(result);
+        self.discard_load().await?;
+        self.embeddings.evict(permit.cloned(), "text_load").await?;
+        attempt(None).await
+    }
+    async fn discard_load(&self) -> Result<()> {
+        self.ready.borrow_mut().take();
+        self.text_context.set(None);
+        self.drain_transfers().await;
+        // Keep the owner reachable by cancellation cleanup across the await.
+        let device = self.device.borrow().clone();
+        if let Some(device) = device {
+            device.synchronize().await?;
+        }
+        self.device.borrow_mut().take();
+        Ok(())
+    }
     /// Complete, live text backing for a peer request. Multi-device placement
     /// without retained owner handles uses the ordinary suspension path.
     pub(super) fn resident_resources(&self) -> Option<(clumsy_nn::resource::Bundle, Vec<Device>)> {
@@ -277,15 +333,24 @@ impl Service {
         }
         let bundle = self.resources.bundle.borrow().clone()?;
         let device = self.device.borrow().clone()?;
-        let device_selector = device.selector().ok()?;
-        if bundle.backings.iter().any(|backing| {
-            matches!(backing.arena, clumsy_nn::resource::Arena::Device { device: selector, .. }
-                if selector != device_selector && selector != DeviceSelector::Cpu)
+        use clumsy_nn::resource::Arena;
+        if bundle.backings.iter().any(|backing| match backing.arena {
+            Arena::Host { .. }
+            | Arena::Device {
+                device: DeviceSelector::Cpu,
+                ..
+            } => false,
+            Arena::Device { device: selector, .. } => {
+                device.memory_domain() != clumsy_tensor::memory::MemoryDomain::Native(selector)
+            }
+            Arena::Provider { owner, domain } => {
+                device.provider_owner() != Some(clumsy_tensor::memory::ProviderOwner { id: owner, domain })
+            }
         }) {
             return None;
         }
         let mut devices = vec![device];
-        if device_selector != DeviceSelector::Cpu {
+        if !matches!(devices[0], Device::Cpu) {
             devices.push(Device::Cpu);
         }
         Some((bundle, devices))
@@ -489,21 +554,14 @@ pub(super) async fn restore_fifo(
         error = cancel.wait().fuse() => Err(error),
         result = async {
             ensure_head(&permit)?;
-            service.embeddings.evict(Some(permit.clone()), "text_load").await?;
-            recipe.load(&service).await.map_err(|error| ApiError::new(
+            recipe.load_for(&service, Some(&permit), None).await.map_err(|error| ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE, "model_restore_failed", format!("restore suspended model: {error:#}")))
         }.fuse() => result,
     };
     let (generator, receiver) = match loaded {
         Ok(value) => value,
         Err(mut error) => {
-            service.ready.borrow_mut().take();
-            service.text_context.set(None);
-            service.drain_transfers().await;
-            let device = service.device.borrow_mut().take();
-            if let Some(device) = device
-                && let Err(cleanup) = device.synchronize().await
-            {
+            if let Err(cleanup) = service.discard_load().await {
                 error = ApiError::internal(format!("{}; cleanup failed: {cleanup:#}", error.message));
             }
             service.mark_released();
@@ -537,12 +595,12 @@ pub(super) async fn restore(
     let loaded = futures_util::select_biased! {
         error = cancel.wait().fuse() => Err(error),
         result = async {
-            service.embeddings.evict(Some(permit.clone()), "text_restore").await?;
-            service.check_return_resources(&permit, &accounting)?;
-            recipe.load_with_workspace(&service, permit.phase_workspace.get(), Some((&request_id, &accounting))).await
+            recipe.load_for(&service, Some(&permit), Some((&request_id, &accounting))).await
                 .map_err(|error| {
-                    let (status, code) = if error.downcast_ref::<clumsy_nn::resource::Denied>().is_some()
-                        || error.downcast_ref::<clumsy_tensor::memory::MemoryShortfall>().is_some() {
+                    if let Some(error) = error.downcast_ref::<ApiError>() {
+                        return error.clone();
+                    }
+                    let (status, code) = if memory_pressure(&error) {
                         (StatusCode::SERVICE_UNAVAILABLE, "memory_admission_failed")
                     } else {
                         (StatusCode::INTERNAL_SERVER_ERROR, "model_restore_failed")
@@ -554,12 +612,7 @@ pub(super) async fn restore(
     let (generator, receiver) = match loaded {
         Ok(loaded) => loaded,
         Err(mut error) => {
-            service.ready.borrow_mut().take();
-            service.drain_transfers().await;
-            let device = service.device.borrow_mut().take();
-            if let Some(device) = device
-                && let Err(cleanup) = device.synchronize().await
-            {
+            if let Err(cleanup) = service.discard_load().await {
                 error = ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "model_restore_failed",

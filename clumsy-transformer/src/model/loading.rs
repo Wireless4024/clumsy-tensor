@@ -117,13 +117,7 @@ impl<'a> ResidentLoading<'a> {
         let profile = profile.unwrap_or(&fallback);
         // Explicit lazy profiles use ordinary group acquisition. Concurrent
         // streaming instead owns preparation through materialize_streaming/rolling.
-        let loader = if self.asynchronous
-            && profile.default_residency == clumsy_nn::Residency::Resident
-            && profile
-                .rules
-                .iter()
-                .all(|rule| rule.residency == clumsy_nn::Residency::Resident)
-        {
+        let loader = if self.asynchronous && profile.fully_resident() {
             Some(
                 clumsy_nn::WeightLoader::new(
                     placement.clone(),
@@ -222,7 +216,7 @@ fn preflight(
         .iter()
         .all(|group| group.residency == clumsy_nn::Residency::Resident);
     anyhow::ensure!(
-        resident || options.phase_memory == Default::default(),
+        resident || (options.phase_memory == Default::default() && options.retained_peer.is_none()),
         "phase memory policy requires fully resident placement"
     );
     if resident {
@@ -233,11 +227,27 @@ fn preflight(
             options.retained_host_bytes,
         );
         combined.component("caller_host", [host])?;
+        let mut policy = options.phase_memory;
+        if let Some(peer) = &options.retained_peer {
+            combined.append("peer/", &peer.resources)?;
+            policy = policy.combined(peer.policy);
+        }
+        // Caller and peer backing follows the model's own declaration. Only
+        // those existing allocations receive live credit, not reservations.
+        let live = (host..combined.backings.len()).collect::<Vec<_>>();
         let report = combined.evaluate(
             &[clumsy_nn::resource::Phase::new("load_model", combined.all_components())],
-            &[host],
-            options.phase_memory,
-            |device| placement.resource_capacity(device),
+            &live,
+            policy,
+            |domain| {
+                if domain != execution.memory_domain()
+                    && let Some(peer) = &options.retained_peer
+                    && peer.device.memory_domain() == domain
+                {
+                    return peer.device.allocation_memory();
+                }
+                placement.resource_capacity(domain)
+            },
         )?;
         if let Some(progress) = &options.progress {
             progress.memory(bundle, report.clone());
@@ -404,6 +414,20 @@ mod tests {
             assert_eq!(placement.stats()?.source.payload_bytes, 0);
             options.phase_memory.pinned_bytes = Some(staging);
         }
+        let mut resources = clumsy_nn::resource::Bundle::default();
+        let weights = resources.backing("weights", clumsy_nn::resource::Arena::on(&Device::Cpu)?, 8);
+        resources.component("peer_weights", [weights])?;
+        options.retained_peer = Some(crate::pretrained::RetainedPeer {
+            resources,
+            device: Device::Cpu,
+            policy: Default::default(),
+        });
+        let error = preflight(&placement, &execution, &options, || unreachable!()).unwrap_err();
+        let denied = error.downcast_ref::<clumsy_nn::resource::Denied>().unwrap();
+        assert_eq!(denied.report.peak_host_bytes, 44 + staging);
+        assert_eq!(denied.report.phases[0].additional_host_bytes, 32 + staging);
+        assert_eq!(placement.stats()?.source.payload_bytes, 0);
+        options.retained_peer = None;
         preflight(&placement, &execution, &options, || unreachable!())?;
         placement.materialize_resident().await?;
         assert_eq!(placement.stats()?.cache.allocated_bytes, [16]);

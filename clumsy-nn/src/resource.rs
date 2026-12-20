@@ -69,6 +69,15 @@ impl<'de> Deserialize<'de> for MemoryPolicy {
     }
 }
 impl MemoryPolicy {
+    /// While two owners coexist, satisfy both caps and the larger headroom.
+    pub fn combined(self, other: Self) -> Self {
+        let cap = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
+        Self {
+            host_bytes: cap(self.host_bytes, other.host_bytes),
+            pinned_bytes: cap(self.pinned_bytes, other.pinned_bytes),
+            device_headroom_bytes: self.device_headroom_bytes.max(other.device_headroom_bytes),
+        }
+    }
     pub fn validate(self) -> Result<()> {
         ensure!(
             [self.host_bytes, self.pinned_bytes, Some(self.device_headroom_bytes)]

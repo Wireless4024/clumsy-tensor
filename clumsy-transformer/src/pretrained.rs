@@ -411,6 +411,15 @@ pub struct ModelLoadPlan {
     options: ModelLoadOptions,
     generation: GenerationMetadata,
 }
+/// A resident model sharing capacity with one load. Its allocations already
+/// reduce measured free space, but still count toward explicit limits.
+#[derive(Clone, Debug)]
+pub struct RetainedPeer {
+    pub resources: clumsy_nn::resource::Bundle,
+    pub device: Device,
+    pub policy: clumsy_nn::resource::MemoryPolicy,
+}
+
 impl ModelLoadPlan {
     /// Resolved configuration and weight headers for application compatibility
     /// checks. Includes physical layouts and declared encoding metadata, never
@@ -464,6 +473,10 @@ impl ModelLoadPlan {
     pub fn memory_policy(&self) -> clumsy_nn::resource::MemoryPolicy {
         self.options.phase_memory
     }
+    /// Streaming and lazy groups do not declare a complete coexistence bound.
+    pub fn supports_retained_peer(&self) -> Result<bool> {
+        Ok(self.options.weight_streaming.is_none() && self.options.resolved_placement()?.fully_resident())
+    }
     /// Full detached geometry from the most recent declaration boundary. A
     /// failed attempt that never reaches that boundary leaves this absent.
     pub fn resource_bundle(&self) -> Option<clumsy_nn::resource::Bundle> {
@@ -474,14 +487,20 @@ impl ModelLoadPlan {
     }
     /// Instantiate independent numerical owners from the captured source.
     pub async fn load(&self, device: Device) -> Result<AutoTransformerModel> {
-        self.load_with_host_usage(device, self.options.retained_host_bytes)
+        self.load_with_resources(device, self.options.retained_host_bytes, None)
             .await
     }
-    /// Include caller-owned host backing (for example committed artifacts) in
-    /// the same pre-payload admission. The immutable selection is unchanged.
-    pub async fn load_with_host_usage(&self, device: Device, retained_host_bytes: u64) -> Result<AutoTransformerModel> {
+    /// Include live caller backing and an optional resident peer in this
+    /// pre-payload admission, without adding either to the model's own bundle.
+    pub async fn load_with_resources(
+        &self,
+        device: Device,
+        retained_host_bytes: u64,
+        peer: Option<RetainedPeer>,
+    ) -> Result<AutoTransformerModel> {
         let mut options = self.options.clone();
         options.retained_host_bytes = retained_host_bytes;
+        options.retained_peer = peer;
         let mut model = AutoTransformerModel::from_archive_in_namespace(
             self.config.clone(),
             self.archive.fork(),
@@ -831,6 +850,10 @@ impl PretrainedSource {
     /// policy without allocating a model. Keep the plan to reload the same
     /// variant after releasing numerical state. Chat tokenizers remain separate.
     pub async fn model_load_plan(self, mut options: ModelLoadOptions) -> Result<ModelLoadPlan> {
+        ensure!(
+            options.retained_peer.is_none(),
+            "supply live peers at load time, not when capturing a plan"
+        );
         if options.progress.is_none() {
             options.progress = Some(self.progress.clone().unwrap_or_default());
         }

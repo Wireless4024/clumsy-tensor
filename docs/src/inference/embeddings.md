@@ -132,8 +132,18 @@ admission. A failed or cancelled text reload keeps the last valid checkpoint for
 later retry; successful restoration consumes it only after the replacement worker
 is ready.
 
-The next text request checks retained embedding backing against its own plan.
-It evicts embeddings if that combined admission fails. Configured text KV pages
+Loading, replacing or restoring a resident text model also checks the idle
+embedding model before loading text weights. For example, with 12 GiB of
+usable space, switching between 8 GiB and 6 GiB text models can keep a 4 GiB
+embedding model loaded if those figures include all backing and workspace.
+The old text worker retires first. If the pair doesn't fit, the server drains
+the attempt, retires the embedding model and checks the text load once more.
+Unmeasured capacity isn't a verified fit. Only a reported shortage or a typed
+recoverable allocation failure triggers a retry, not a validation error,
+shader failure or lost device.
+
+Each text request rechecks the pair and, if needed, checks again after
+embedding retirement. Configured text KV pages
 are already in the persistent plan; prefill temporaries are not a universal
 model-derived bound. Set `phase_memory.device_headroom_bytes` to reserve device
 space beyond declared backing. The default headroom is zero; the embedding
@@ -141,11 +151,11 @@ preset's `workspace_bytes` reserve applies to embedding work, not later chat
 prefill. Admission remains a snapshot and cannot prevent another process
 consuming memory afterward.
 
-Initial/replacement text loads, visual-input preparation, image/audio work,
-embedding reconfiguration/clear and shutdown retire the idle embedding owner.
-Text placement without a complete retained resource/owner plan uses the existing
-suspension path. Multiple models being loaded does not enable parallel server
-transactions or automatic selection of another registered chat model.
+Streaming or lazy text loads, visual-input preparation, image/audio work,
+embedding reconfiguration/clear and shutdown retire the idle embedding model.
+Embedding requests suspend text if they lack a complete text resource and
+device plan. Retention does not enable parallel requests or automatically
+select another registered chat model.
 
 Set `"overrides":{"retention":"release"}` when configuring the profile to
 release embedding weights after every batch and suspend text for embedding
