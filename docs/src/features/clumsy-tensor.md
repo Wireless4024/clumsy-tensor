@@ -139,7 +139,7 @@ Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
 | --- | --- | --- |
 | `sum`, `mean`, `sum_to_shape`, `mean_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions, including backward and reduction of broadcast gradients |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
-| `sum_squares_to_shape` | Those of `sqr` followed by `sum_to_shape`, in the input's type | As the composition |
+| `sum_squares_to_shape` | Those of `sqr` followed by `sum_to_shape`, in the input's type | The forward, as the composition. Its derivative rule has not run there |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | Those of `mul`, `sum_to_shape` and `div`. The weights have the input's shape | As the composition |
 | `max_with_index` | F32, F64, BF16. The value is gathered at the strict index | No: it uses `extreme_index` |
 | `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64 | F32, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
@@ -298,9 +298,9 @@ a gradient.
 | --- | --- | --- | --- | --- | --- |
 | `sum` and `mean`, every form | Yes | Yes | Yes | `BatchedTensor` full and target-shape forms | Records |
 | `sum_squares_f64` | As `to_dtype(F64).sqr().sum(.., false)` | As the composition | As the composition | As the composition | Records cast, square and sum |
-| `sum_squares_to_shape` | R, one rule that keeps the input and no squared copy | JVP for R. No graph: use `sqr` and a sum | No | No | Records square and sum |
+| `sum_squares_to_shape` | R, one rule that keeps the input and no squared copy | R | No | No | Records square and sum, which replay with their own rules |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | As `mul`, `sum_to_shape` and `div`, for the input and the weights | As the composition | As the composition | No | As the composition |
-| `max_with_index` | As `gather` at the selected index. The index is constant | As `gather` | As `gather` | No | Rejects, as `gather` does |
+| `max_with_index` | As `gather` at the selected index. The index is constant | As `gather` | No | No | Rejects, as `gather` does |
 | `min` and `max`, every form | R | R | No | No | Records |
 | `argmin`, `argmax`, `argsort` | Constant: the index result is never recorded | | | | |
 | `softmax` | R, D, BF16 | R, D | R, D | No | Records |

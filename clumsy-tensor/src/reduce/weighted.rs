@@ -3,6 +3,7 @@
 use crate::{
     Result,
     Tensor,
+    TensorError,
 };
 
 /// Weighted sum over the contracted axes with the weight it carries: `(Σ w·x, Σ w)`.
@@ -16,11 +17,7 @@ pub async fn weighted_sum_to_shape(
     dims: impl crate::Axes,
 ) -> Result<(Tensor, Tensor)> {
     if !input.layout().dims().eq(weights.layout().dims()) {
-        anyhow::bail!(
-            "weighted_sum_to_shape: weights of shape {:?} do not match the input's {:?}",
-            weights.layout().dims().collect::<Vec<_>>(),
-            input.layout().dims().collect::<Vec<_>>()
-        );
+        return Err(TensorError::ShapeMismatch.into());
     }
     let sum = super::sum_to_shape(&input.mul(weights).await?, dims).await?;
     let weight = super::sum_to_shape(weights, dims).await?;

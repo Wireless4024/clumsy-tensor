@@ -4,6 +4,7 @@ use clumsy_tensor::autograd::{
     BackwardMode,
     ConstantOutputs,
     backward,
+    grad_graph,
     jvp,
     jvp_graph,
 };
@@ -129,6 +130,26 @@ async fn a_sum_of_squares_matches_square_then_sum() -> Result<()> {
         close(&plain.as_slice::<f64>()?, &forward.as_slice::<f64>()?);
         close(&graph.as_slice::<f64>()?, &forward.as_slice::<f64>()?);
     }
+    // Graph mode: the first derivative is itself differentiable, and so is the tangent.
+    let input = Tensor::from_slice(&data, &[2, 3])?.with_grad()?;
+    let twice: Vec<f64> = direction.as_slice::<f64>()?.iter().map(|v| 2. * v).collect();
+    let fused = sum_squares_to_shape(&input, &ROWS).await?.sum(.., false).await?;
+    let chained = input.sqr().await?.sum(.., false).await?;
+    let first = grad_graph(&fused, &[&input]).await?.remove(0);
+    assert!(first.requires_grad());
+    close(
+        &first.as_slice::<f64>()?,
+        &grad_graph(&chained, &[&input]).await?.remove(0).as_slice::<f64>()?,
+    );
+    close(&gradient(&first.mul(&direction).await?, &input).await?, &twice);
+
+    let tracked = sum_squares_to_shape(&input, &ROWS).await?;
+    let tangent = jvp_graph(&[&tracked], &[&input], &[&direction], ConstantOutputs::Reject)
+        .await?
+        .remove(0);
+    assert!(tangent.requires_grad());
+    close(&gradient(&tangent, &input).await?, &twice);
+
     let untracked = Tensor::from_slice(&data, &[2, 3])?;
     assert!(!sum_squares_to_shape(&untracked, &ROWS).await?.requires_grad());
     assert!(
