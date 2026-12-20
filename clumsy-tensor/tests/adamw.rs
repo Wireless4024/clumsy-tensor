@@ -37,7 +37,7 @@ async fn reference(device: &Device, sizes: &[usize]) -> Result<()> {
                 *g = ((i % 13) as i32 - 6 + step as i32) as f32 / 4.;
             }
             let backing = Tensor::from_slice_on(&input, &[len + 2], device).await?;
-            let gradient = backing.view(DynLayout::contiguous(&[len])?, 1)?;
+            let gradient = backing.view(DynLayout::contiguous(&[len])?, 1)?.with_grad()?;
             for (expected, &g) in expected.iter_mut().zip(&input[1..len + 1]) {
                 expected[1] = 0.5 * expected[1] + 0.5 * f64::from(g);
                 expected[2] = 0.25 * expected[2] + 0.75 * f64::from(g).powi(2);
@@ -49,6 +49,7 @@ async fn reference(device: &Device, sizes: &[usize]) -> Result<()> {
             AdamWUpdate::new(&config, step)?
                 .apply(&mut p, &mut m, &mut v, &gradient)
                 .await?;
+            assert!(gradient.requires_grad());
             assert_eq!(values(&backing).await?, input);
         }
         for (role, tensor) in [p.as_tensor(), m.as_tensor(), v.as_tensor()].into_iter().enumerate() {

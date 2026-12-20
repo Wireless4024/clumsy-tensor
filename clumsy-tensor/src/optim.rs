@@ -181,13 +181,14 @@ impl AdamWUpdate {
             let entry = clumsy_kernels::optim::exports::clumsy_adamw_f32::TYPED;
             let kernel = Kernel::new(&owner, &clumsy_kernels::OPTIM, &entry);
             let mut writable = parameter.untracked_alias();
+            let gradient = gradient.detach();
             // SAFETY: validate checked four disjoint contiguous F32 arrays. Each
             // job updates its own three initialized values. The read binding
             // applies the gradient origin and all leases cover submission.
             return unsafe {
                 kernel
                     .write_into(
-                        &[gradient],
+                        &[&gradient],
                         &mut [&mut writable, first, second],
                         &[],
                         &(),
