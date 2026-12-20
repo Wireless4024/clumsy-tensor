@@ -723,9 +723,10 @@ one index. The operands of a step have one dense element type.
 | Any of these | A pinned value with a replica or a value pinned to the same index | Pinned |
 
 Every other pairing is refused in the dry run, and the refusal names the
-transition that repairs it when one does. An activation on a partial, a
-partial plus a whole value and a product of two partials are not methods of
-`MeshPartial`, so they do not compile.
+transition that repairs it when one does. `MeshPartial` has no activation,
+its `add` takes another partial only and its `mul` a whole value only, so an
+activation on a partial, a partial plus a whole value and a product of two
+partials do not compile.
 
 | Transition | Changes | Each coordinate sends | Its cotangent |
 | --- | --- | --- | --- |
@@ -736,8 +737,9 @@ partial plus a whole value and a product of two partials are not methods of
 | `broadcast_from` | Pinned to replica | The root sends the value to every peer | The root keeps what it holds |
 
 A value whose uses send back cotangents spread otherwise than its own gets
-them through a backward exchange of the same five kinds: a replica read
-together with shards is owed a sum over the coordinates.
+them through a backward exchange, which is an all-reduce, an all-gather or a
+broadcast: a replica read together with shards is owed a sum over the
+coordinates.
 
 | Capability | Supported |
 | --- | --- |

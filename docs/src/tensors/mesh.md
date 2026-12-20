@@ -9,10 +9,10 @@ other are named steps of it.
 
 **Today the owners are tasks of one thread in one process**, handing bytes to
 each other in memory. The module settles what a split computation means and
-computes it, forward and backward. It does not make anything faster yet: a
+computes it, forward and backward. It does not make anything faster:
+`LocalExchange` is the only implementation of the `Exchange` trait, and a
 transport between processes is
-[separate work](https://github.com/Wireless4024/clumsy-tensor/issues/52), and
-`Exchange` is the trait it will implement.
+[separate work](https://github.com/Wireless4024/clumsy-tensor/issues/52).
 
 ## Split a feed-forward block over two slices
 
@@ -41,10 +41,12 @@ Every region goes through the same four steps:
    coordinate's local tensors. Each step is checked against the row first, so
    a coordinate that takes another step is refused instead of answering a
    different question. All coordinates share one `Exchange` and one pass
-   number.
+   number, and they run together, as under `try_join` in the example: a
+   coordinate waits at an exchange until its peer has sent, and nothing times
+   out.
 4. **Send cotangents back.** `Run::backward` takes the cotangent of each
    output and returns one per input. Every coordinate that ran the region
-   calls it.
+   calls it, again together.
 
 ## How a value lies on the mesh
 
@@ -61,7 +63,8 @@ owner's place on them. Along each axis a value is one of these:
 A `PieceMap` cuts a tensor axis into pieces and names the holder of each. A
 holder's pieces need not be neighbours, and every coordinate of the axis must
 hold at least one: a run with an empty shard is refused. Two values line up
-when they hold the same pieces, so the weights of the example share one map.
+when they hold the same pieces, so the weights of the example are cut by
+equal maps.
 
 A local tensor is always in this sense. `follow` takes a replica whole and a
 shard as the held pieces, and gives its outputs back the same way.
@@ -92,9 +95,11 @@ row lists them in that order.
 
 ## Going backward
 
-`Declared::tracked` says which inputs get a cotangent, and the row derives the
-rest. The recording mode around `follow` is not read, and the history a
-caller's tensor came with ends at the run. An output of a tracked region is a
+`Declared::tracked` says which inputs get a cotangent, and the dry run derives
+the rest under the recording mode around it: a row derived under `no_grad`
+tracks nothing, and its run refuses a cotangent. The recording mode around
+`follow` is not read, and the history a caller's tensor came with ends at the
+run. An output of a tracked region is a
 leaf: compute a loss on it, read the gradient at the output and pass that to
 `Run::backward`.
 
@@ -105,8 +110,9 @@ element type is the one a leaf of that format takes by convention: F32 for
 BF16 values.
 
 The exchanges a backward pass needs are entries of the row, beside the forward
-ones. A replica that every slice reads is owed a share of its cotangent by
-each of them, and the block's one backward exchange carries those shares. A
+ones. A replica that the slices read together with their shards is owed a
+share of its cotangent by each of them, and the block's one backward exchange
+carries those shares. A
 coordinate with nothing to send for an entry sends zeros, because silence
 would leave its peers waiting.
 
@@ -138,12 +144,15 @@ value would find there, however the value is cut.
 - **One process.** `LocalExchange` is the only hand-off. It carries
   little-endian bytes that the sender reads back from its device.
 - **A split sum is added in another order.** Two owners agree with one owner
-  within rounding, not bit for bit. Steps that only touch elements are exact,
-  and the forward pass of a World of one, `MeshShape::ONE`, is the plain
-  arithmetic bit for bit.
-- **A short list of operations.** `silu`, `add`, `mul`, the two linear
-  products and the transitions. There is no reshape, indexing, normalization
-  or attention on a mesh value.
+  within rounding, not bit for bit. The forward pass of a World of one,
+  `MeshShape::ONE`, is the plain arithmetic bit for bit.
+- **A short list of operations.** `silu`, `add`, `mul`, `linear`,
+  `linear_partial`, the five transitions and the two draws. There is no
+  reshape, indexing, normalization or attention on a mesh value.
+- **An input is never a partial.** A region takes replicas, shards and pinned
+  values, and may hand a partial back.
+- **One transition per cotangent.** A use whose cotangent is spread otherwise
+  than its value's along two mesh axes is refused in the dry run.
 - **Sums only.** The other reduction kinds can be written in a label, and
   every operation refuses them.
 - **Checked on the CPU**, with F64, F32 and BF16 values. No region has run on

@@ -200,7 +200,7 @@ for more work. The following are directions, not assignments.
 - Data parallelism and tensor parallelism across several cards, beyond today's
   [layer placement](docs/src/models/placement.md). The
   [layouts, transitions and adjoints](docs/src/features/clumsy-tensor.md#distributed-values)
-  of such a split exist; running its owners on separate cards does not.
+  of such a split exist; no region has run with its owners on separate cards.
 - Sharding of parameters, gradients, optimizer state and experts.
 - Pipeline parallelism with less waiting. A stage in a plain pipeline idles
   while its neighbours work. A two-way schedule in the style of DualPipe, from

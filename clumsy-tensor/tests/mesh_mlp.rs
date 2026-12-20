@@ -123,7 +123,9 @@ async fn distance(actual: &Tensor, expected: &Tensor) -> Result<f64> {
     assert_eq!(actual.shape(), expected.shape());
     let (actual, expected) = (values(actual).await?, values(expected).await?);
     let apart = |(actual, expected): (&f64, &f64)| (actual - expected).abs() / expected.abs().max(1.);
-    Ok(actual.iter().zip(&expected).map(apart).fold(0., f64::max))
+    // A distance that is not a number stays one: `f64::max` would drop it.
+    let further = |most: f64, apart: f64| if apart.is_nan() || apart > most { apart } else { most };
+    Ok(actual.iter().zip(&expected).map(apart).fold(0., further))
 }
 
 /// What the slice `holder` has of the whole `input`: all of a replica, its pieces of a shard.
@@ -190,7 +192,9 @@ async fn slices(
         // The output is where the block's history ends: the caller's gradient stops there.
         let output = run.outputs()[0].clone().expect("a replica lives at every slice");
         let read = used_twice(&output, seed).await?;
-        sent.push(read.get(&output)?.expect("the output is a leaf").clone());
+        let cotangent = read.get(&output)?.expect("the output is a leaf").clone();
+        assert_eq!(values(&cotangent).await?, values(&seed.add(seed).await?).await?);
+        sent.push(cotangent);
         outputs.push(output);
     }
     let back = |(run, cotangent): (clumsy_tensor::mesh::Run<5, 1>, Tensor)| run.backward([Some(cotangent)]);
@@ -230,6 +234,7 @@ async fn a_world_of_one_computes_the_plain_block() -> Result<()> {
         // The row keeps its exchanges, and with one coordinate none of them has a peer.
         let pieces = Arc::new(PieceMap::whole(INNER));
         let plan = row(MeshShape::ONE, &pieces, dtype).await?;
+        assert_eq!((plan.forward_entries().len(), plan.backward_entries().len()), (1, 1));
         let exchange: Rc<dyn Exchange> = Rc::new(Nobody);
         let seen = slices(&plan, &pieces, &wholes, &seed, &exchange).await?;
         let [(alone, returned)] = &seen[..] else {
@@ -266,8 +271,12 @@ async fn two_slices_match_one_owner_forward_and_backward() -> Result<()> {
         let exchange: Rc<dyn Exchange> = carrier.clone();
         let seen = slices(&plan, &pieces, &wholes, &seed, &exchange).await?;
         assert_eq!(carrier.pending(), 0);
-        // Every slice adds the same contributions in the same order.
+        // Every slice adds the same contributions in the same order, on the way forward and
+        // on the way back to a value they all hold.
         assert_eq!(values(&seen[0].0).await?, values(&seen[1].0).await?);
+        for input in (0..CUT.len()).filter(|&input| CUT[input].is_none()) {
+            assert_eq!(values(&seen[0].1[input]).await?, values(&seen[1].1[input]).await?);
+        }
         for (slice, (distributed, returned)) in (0..).zip(&seen) {
             assert_eq!(distributed.dtype(), dtype);
             assert!(distance(distributed, &output).await? <= split);
