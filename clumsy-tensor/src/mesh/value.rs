@@ -5,7 +5,11 @@
 
 use std::sync::Arc;
 
-use clumsy_compute::ops::Silu;
+use clumsy_compute::ops::{
+    Add,
+    Mul,
+    Silu,
+};
 
 use super::scope::record;
 use super::{
@@ -18,14 +22,8 @@ use super::{
 };
 use crate::Result;
 
-const ADD: OpKey = OpKey {
-    key: "clumsy.mesh.add",
-    version: 1,
-};
-const MUL: OpKey = OpKey {
-    key: "clumsy.mesh.mul",
-    version: 1,
-};
+const ADD: OpKey = OpKey::of::<Add>();
+const MUL: OpKey = OpKey::of::<Mul>();
 const LINEAR: OpKey = OpKey {
     key: "clumsy.mesh.linear",
     version: 1,

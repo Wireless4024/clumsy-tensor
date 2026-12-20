@@ -29,8 +29,8 @@ use super::{
 
 /// The identity of an operation: its key and the version of its numerical contract.
 ///
-/// A tensor operation with a versioned key keeps it. Operations without one, and the
-/// transitions, get a key the mesh declares.
+/// A step that is one tensor operation carries that operation's key and version. A step made
+/// of several, and every transition, carries a key the mesh declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpKey {
     pub key: &'static str,
@@ -89,7 +89,8 @@ pub enum ExchangeEntry {
     /// The transition this step performs.
     Forward { step: u32 },
     /// The cotangents these uses send back to `value` are spread differently from the value's
-    /// own cotangent, and `transition` brings them to it. No forward step mirrors it.
+    /// own cotangent, and `transition` brings them to it. It is derived from the cotangents, not
+    /// by reversing the forward entries.
     Backward {
         value: ValueId,
         transition: Transition,
@@ -248,10 +249,10 @@ impl PlanBuilder {
     /// value's own cotangent add it where it is. The others are grouped by the transition that
     /// brings their sum to the value.
     fn backward(&self, value: usize, mut uses: Vec<(Use, MeshLayout)>) -> Result<Vec<ExchangeEntry>, Refusal> {
+        uses.sort_by_key(|(used, _)| *used);
         let Some(&(first, _)) = uses.first() else {
             return Ok(Vec::new());
         };
-        uses.sort_by_key(|(used, _)| *used);
         let refuse = |used: Use, cause| Refusal {
             at: Some(RefusedAt {
                 step: used.step,

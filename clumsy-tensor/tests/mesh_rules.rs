@@ -8,6 +8,7 @@ use clumsy_tensor::mesh::{
     Lowering,
     MeshAxis,
     MeshCoord,
+    MeshError,
     MeshLayout,
     MeshShape,
     OpClass,
@@ -496,4 +497,53 @@ fn labels_must_fit_together() {
     assert_eq!(refused(&OpClass::Add, &[&selected, &selected]), missing);
     let all_reduce = OpClass::Transition(Transition::AllReduce { axis: SLICE });
     assert_eq!(refused(&all_reduce, &[&selected]), missing);
+}
+
+#[test]
+fn each_mesh_axis_keeps_its_own_spread() {
+    let mesh = MeshShape::new(2, 1, 2).unwrap();
+    let dims = [4, 8];
+    let rows = Arc::new(PieceMap::new(4, 1, &[2], &[0, 1], 2).unwrap());
+    let columns = halves(8);
+    let on = |replica: Spread, slice: Spread| {
+        let layout = MeshLayout::at(mesh, MeshCoord::ORIGIN).unwrap();
+        let layout = layout.across(MeshAxis::Replica, replica).unwrap();
+        label(layout.across(SLICE, slice).unwrap(), &dims)
+    };
+    let all_reduce = OpClass::Transition(Transition::AllReduce { axis: SLICE });
+
+    // A transition leaves the other axes alone, and a partial there still gets the cotangent
+    // of its sum back.
+    let twice = on(sum(), sum());
+    assert_eq!(compose(&all_reduce, &[&twice]).unwrap(), on(sum(), Spread::Replica));
+    assert_eq!(
+        *adjoint(&all_reduce, &[&twice]).unwrap(),
+        [on(Spread::Replica, Spread::Replica).layout]
+    );
+    let sharded = on(shard(0, &rows), sum());
+    assert_eq!(
+        compose(&all_reduce, &[&sharded]).unwrap(),
+        on(shard(0, &rows), Spread::Replica)
+    );
+    assert_eq!(
+        *adjoint(&all_reduce, &[&sharded]).unwrap(),
+        [on(shard(0, &rows), Spread::Replica).layout]
+    );
+
+    // Different tensor axes may be cut along different mesh axes, the same one may not.
+    let scatter = |tensor_axis, pieces: &Arc<PieceMap>| {
+        OpClass::Transition(Transition::ReduceScatter {
+            axis: SLICE,
+            tensor_axis,
+            pieces: pieces.clone(),
+        })
+    };
+    assert_eq!(
+        compose(&scatter(1, &columns), &[&sharded]).unwrap(),
+        on(shard(0, &rows), shard(1, &columns))
+    );
+    assert_eq!(
+        refused(&scatter(0, &rows), &[&sharded]),
+        Cause::Label(MeshError::TensorAxisCutTwice { tensor_axis: 0 })
+    );
 }

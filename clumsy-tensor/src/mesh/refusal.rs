@@ -67,8 +67,6 @@ pub enum InputFault {
     Shape,
     /// It is a partial. A region starts from whole values.
     Partial,
-    /// This coordinate does not hold it, so it does not run the region.
-    NotHeld,
 }
 
 /// The layout rule an operation broke.

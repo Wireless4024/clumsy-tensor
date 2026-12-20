@@ -20,7 +20,6 @@ use super::rules::{
 use super::value::Handle;
 use super::{
     MeshAxis,
-    MeshCoord,
     MeshShape,
     MeshValue,
     OpClass,
@@ -52,19 +51,18 @@ pub struct Declared {
     pub tracked: bool,
 }
 
-/// Derive the plan row of `region` at `coord` from the labels of its inputs. Nothing is
-/// computed: each operation checks the rulebook and records its step.
+/// Derive the plan row of `region` from the labels of its inputs. Nothing is computed: each
+/// operation checks the rulebook and records its step.
 ///
-/// Every coordinate that holds the inputs runs the same region and derives the same row. A
-/// step is tracked when recording is on and one of its operands is tracked, so a region under
-/// [`no_grad`](crate::no_grad) owes no backward exchange.
+/// The row depends on no coordinate. Every coordinate of the mesh derives the same one, also
+/// for a value it does not hold, so the sender and the receiver of an exchange agree on its
+/// entry. A step is tracked when recording is on and one of its operands is tracked, so a
+/// region under [`no_grad`](crate::no_grad) owes no backward exchange.
 pub async fn dry_run<const I: usize, const O: usize>(
     mesh: MeshShape,
-    coord: MeshCoord,
     inputs: [Declared; I],
     region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
 ) -> crate::Result<SemanticPlan> {
-    mesh.check(coord).map_err(|error| Refusal::from(Cause::from(error)))?;
     let mut values = Vec::with_capacity(I);
     for (input, Declared { label, tracked }) in inputs.into_iter().enumerate() {
         let fault = if label.layout.mesh() != mesh {
@@ -73,8 +71,6 @@ pub async fn dry_run<const I: usize, const O: usize>(
             Some(InputFault::Shape)
         } else if label.layout.partial_kind().is_some() {
             Some(InputFault::Partial)
-        } else if !label.layout.holds(coord) {
-            Some(InputFault::NotHeld)
         } else {
             None
         };
