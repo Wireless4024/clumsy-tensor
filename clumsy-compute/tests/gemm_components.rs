@@ -105,6 +105,10 @@ fn reference_dense_f32_and_empty_k() {
         reference::map(&no_product);
     }
     assert!(zeros.iter().all(|&x| x.to_bits() == 0));
+    unsafe {
+        reference::map_with_epilogue(&no_product, |column, product| product + [1., 2., 3.][column]);
+    }
+    assert_eq!(zeros, [1., 2., 3., 1., 2., 3.]);
 }
 
 /// `len` values in [-0.5, 0.5) that start `shift` elements past a 16-byte boundary. They carry
