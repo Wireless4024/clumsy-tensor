@@ -583,8 +583,10 @@ curl --fail-with-body http://127.0.0.1:8080/v1/images/edits \
   actual seed, dimensions, latest phase admission report and error.
 
 The job state is `running`, `cancelling`, `succeeded`, `cancelled` or `failed`.
-The phase identifies text suspension, opening, noise creation, conditioning, denoising, decoding
-or PNG encoding. Edits also report `vision` and `reference_encoding` phases.
+The `preparing` phase means the server is preparing the image device. It does
+not imply that chat has been suspended. Other phases identify component opening,
+noise creation, conditioning, denoising, decoding or PNG encoding. Edits also
+report `vision` and `reference_encoding` phases.
 Step progress measures denoising only; reaching the last step
 does not mean VAE decoding or output encoding has finished. Text `ready` stays
 false when only image components are configured.
