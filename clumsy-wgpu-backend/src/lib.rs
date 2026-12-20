@@ -25,6 +25,7 @@ use clumsy_kernels::{
         TypedResource,
         UnsupportedOperation,
     },
+    profiling::DeviceTiming,
 };
 use std::{
     ops::Range,
@@ -87,8 +88,11 @@ pub const SHADER_PASSTHROUGH: wgpu::Features = wgpu::Features::PASSTHROUGH_SHADE
 /// it has no such record.
 pub const OPTIONAL_SHADER_FEATURES: wgpu::Features = artifact::OPTIONAL_SHADER_FEATURES;
 
-/// Features requested by this initialized owner: at most [`SHADER_PASSTHROUGH`]
-/// and the [`OPTIONAL_SHADER_FEATURES`] its adapter offers.
+/// Optional pass timestamps for explicit timing, not a shader requirement.
+pub const TIMESTAMP_QUERY: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY;
+
+/// Features enabled by this owner: at most [`SHADER_PASSTHROUGH`],
+/// [`OPTIONAL_SHADER_FEATURES`] and [`TIMESTAMP_QUERY`].
 pub fn device_features(device: &dyn ErasedDevice) -> Option<wgpu::Features> {
     device
         .as_any()
@@ -180,6 +184,14 @@ unsafe impl Backend for Wgpu {
     }
     unsafe fn run(device: &Rc<Self::Device>, dispatch: &mut Self::Dispatch) -> Result<()> {
         dispatch.run(device)
+    }
+    unsafe fn time(
+        device: &Rc<Self::Device>,
+        dispatch: &mut Self::Dispatch,
+        repetitions: usize,
+    ) -> Result<Option<DeviceTiming>> {
+        // Explicit timing is synchronous. The readback drives its own device polling.
+        clumsy_runtime::block_on_bare(dispatch.time(device, repetitions))
     }
 }
 

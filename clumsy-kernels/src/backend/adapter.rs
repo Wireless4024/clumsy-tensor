@@ -21,6 +21,7 @@ use crate::{
     ModuleSource,
     Variant,
     catalogue,
+    profiling::DeviceTiming,
 };
 use anyhow::{
     Result,
@@ -169,6 +170,10 @@ impl<B: Backend> ErasedDispatch for Dispatch<B> {
         // SAFETY: the caller renews the original grants for this repetition;
         // typed state and dependencies remain retained on this execution owner.
         unsafe { B::run(&self.device, &mut self.value) }
+    }
+    unsafe fn time(&mut self, repetitions: usize) -> Result<Option<DeviceTiming>> {
+        // SAFETY: the same retained dependencies and grants cover the entire batch.
+        unsafe { B::time(&self.device, &mut self.value, repetitions) }
     }
 }
 impl<B: Backend> ErasedDevice for Adapter<B> {

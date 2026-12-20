@@ -42,6 +42,7 @@ use crate::{
     BackendKey,
     Module,
     Variant,
+    profiling::DeviceTiming,
 };
 use anyhow::Result;
 use core::{
@@ -226,6 +227,18 @@ pub unsafe trait Backend: Sized + 'static {
     /// The original operation/access contract holds for this repetition. The
     /// caller's grants outlive enqueue; backend retention/order covers completion.
     unsafe fn run(device: &Rc<Self::Device>, dispatch: &mut Self::Dispatch) -> Result<()>;
+
+    /// Synchronously time a batch of complete repetitions on this device. Exclude
+    /// preparation and host time. `None` declines timing without running anything.
+    /// # Safety
+    /// The grants and invocation contract of [`Self::run`] hold for every repetition.
+    unsafe fn time(
+        _device: &Rc<Self::Device>,
+        _dispatch: &mut Self::Dispatch,
+        _repetitions: usize,
+    ) -> Result<Option<DeviceTiming>> {
+        Ok(None)
+    }
 }
 
 /// Opaque allocation owner. A view retains this root identity and expresses
@@ -249,6 +262,10 @@ pub trait ErasedDispatch {
     /// Every repetition obeys the access/initialization and alias contract used
     /// for preparation. Retained handles alone are not an access grant.
     unsafe fn run(&mut self) -> Result<()>;
+    /// See [`Backend::time`].
+    /// # Safety
+    /// Uphold [`Self::run`]'s access contract throughout the batch.
+    unsafe fn time(&mut self, repetitions: usize) -> Result<Option<DeviceTiming>>;
 }
 pub trait ErasedDevice: Any {
     fn as_any(&self) -> &dyn Any;

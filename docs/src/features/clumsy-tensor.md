@@ -764,7 +764,7 @@ exact size and owner. The small header caches hold 512 slots per thread each.
 | --- | --- | --- | --- | --- |
 | `capture::with_capture` | A metadata trace of the forward. `clumsy-nn` replays it | Yes | Yes | Yes |
 | `NativeGraphCapture`, `NativeGraph` | A native launch graph with fixed addresses | No | Yes | No |
-| `Prepared::time` | Repetitions of one prepared kernel, timed by device events | No | Yes | No |
+| `Prepared::time` | Repetitions of one prepared kernel, timed on the device | No | Yes | [With pass timestamps](../backends/wgpu.md#prepared-kernel-timing) |
 
 A capture session refuses anything it cannot replay: every derivative
 transform, every `TensorMut` write and optimizer step, random number

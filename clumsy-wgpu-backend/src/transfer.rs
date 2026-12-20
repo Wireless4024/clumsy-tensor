@@ -120,11 +120,24 @@ pub(crate) async unsafe fn read(device: Rc<Device>, buffer: Rc<Buffer>, range: R
     if range.is_empty() {
         return Ok(Vec::new());
     }
+    let encoder = device.raw.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("clumsy readback"),
+    });
+    readback(&device, encoder, &buffer.raw, range).await
+}
+
+/// Submit the producer and the copy together, then map at that queue boundary.
+pub(crate) async fn readback(
+    device: &Device,
+    mut encoder: wgpu::CommandEncoder,
+    source: &wgpu::Buffer,
+    range: Range<usize>,
+) -> Result<Vec<u8>> {
     let start = range.start & !3;
     let end = range.end.checked_add(3).context("WGPU readback extent overflows")? & !3;
     let size = (end - start) as u64;
     ensure!(
-        end as u64 <= buffer.padded,
+        end as u64 <= source.size(),
         "WGPU aligned readback exceeds physical allocation"
     );
     let readback = Readback(
@@ -139,10 +152,7 @@ pub(crate) async unsafe fn read(device: Rc<Device>, buffer: Rc<Buffer>, range: R
             })
             .await?,
     );
-    let mut encoder = device.raw.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("clumsy readback"),
-    });
-    encoder.copy_buffer_to_buffer(&buffer.raw, start as u64, &readback.0, 0, size);
+    encoder.copy_buffer_to_buffer(source, start as u64, &readback.0, 0, size);
     device.submit([encoder.finish()]);
     let (reply, mapped) = oneshot::channel();
     readback.0.slice(..).map_async(wgpu::MapMode::Read, move |result| {

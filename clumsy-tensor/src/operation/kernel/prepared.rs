@@ -4,20 +4,8 @@ use clumsy_compute::{
     Passes,
     launch::LaunchDecision,
 };
+pub use clumsy_kernels::profiling::DeviceTiming;
 use std::cell::RefMut;
-
-/// One device-timed batch, not individual-dispatch latency or host API time.
-#[derive(Clone, Copy, Debug)]
-pub struct DeviceTiming {
-    pub elapsed_ms: f64,
-    pub repetitions: usize,
-    pub method: &'static str,
-}
-impl DeviceTiming {
-    pub fn mean_us(&self) -> f64 {
-        self.elapsed_ms * 1000. / self.repetitions as f64
-    }
-}
 
 /// A bound invocation. Inputs stay read-borrowed and outputs exclusively borrowed
 /// until drop; scratch, resolved native entries and dynamic commands retain their execution owners.
@@ -287,6 +275,7 @@ impl<A: Copy, W> Prepared<'_, '_, A, W> {
     /// per repetition count, then use native events around graph replay. Loading,
     /// binding, graph construction/upload and allocation are outside the interval.
     /// Graph scheduling and any queue gaps are included; short kernels can remain launch dominated.
+    /// Dynamic providers may supply their own device timer on the retained command.
     /// Callers own warmup, statistical sampling and exclusive use of the GPU.
     /// Unsupported backends report an error, never host wall time.
     pub fn time(&mut self, repetitions: usize) -> Result<DeviceTiming> {
@@ -298,6 +287,17 @@ impl<A: Copy, W> Prepared<'_, '_, A, W> {
         // Explicit device timing owns its event interval, including capture/replay.
         #[cfg(feature = "fastrace")]
         let _trace = clumsy_gpu_driver::profiling::suppress_gpu();
+        let unsupported = || {
+            TensorError::UnsupportedBackend {
+                operation: "prepared kernel device timing",
+            }
+            .into()
+        };
+        #[cfg(feature = "dynamic")]
+        if let Invocation::Dynamic(dispatch) = &mut self.invocation {
+            // SAFETY: as in run(), the guards cover every repetition until drop.
+            return unsafe { dispatch.time(repetitions)? }.ok_or_else(unsupported);
+        }
         #[cfg(any(feature = "cuda", feature = "hip"))]
         {
             let owner = self.kernel.owner;
@@ -306,12 +306,7 @@ impl<A: Copy, W> Prepared<'_, '_, A, W> {
                 Device::Cuda(device) => device.stream().is_capturing()?,
                 #[cfg(feature = "hip")]
                 Device::Hip(device) => device.stream().is_capturing()?,
-                _ => {
-                    return Err(TensorError::UnsupportedBackend {
-                        operation: "prepared kernel device timing",
-                    }
-                    .into());
-                }
+                _ => return Err(unsupported()),
             };
             ensure!(!capturing, "device timing cannot nest inside stream capture");
             if self.replay.as_ref().map(|v| v.0) != Some(repetitions) {
@@ -330,10 +325,7 @@ impl<A: Copy, W> Prepared<'_, '_, A, W> {
             );
         }
         #[allow(unreachable_code)]
-        Err(TensorError::UnsupportedBackend {
-            operation: "prepared kernel device timing",
-        }
-        .into())
+        Err(unsupported())
     }
 }
 

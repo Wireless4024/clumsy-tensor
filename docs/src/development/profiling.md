@@ -59,9 +59,10 @@ an unavailable timer from a measured search; see [Shared autotuning](../kernels/
 
 Use a separate build without tracing to compare host submission latency.
 Synchronize outside the measured host batches, compare the same entry and work,
-and report cold preparation separately. `Prepared::time` captures submissions
-and measures device graph replay; its interval excludes the host discovery and
-submission work performed while building that graph.
+and report cold preparation separately. On CUDA/HIP `Prepared::time` captures
+submissions and measures device graph replay; its interval excludes the host
+discovery and submission work performed while building that graph.
+[WGPU uses compute pass timestamps](../backends/wgpu.md#prepared-kernel-timing) instead.
 
 ## Time a kernel with GPU events
 

@@ -5,6 +5,19 @@
 //! annotations are emitted only when the driver's `profiling` feature is enabled
 //! with a backend; the same calls are otherwise no-ops.
 
+/// One device-timed batch, not individual-dispatch latency or host API time.
+#[derive(Clone, Copy, Debug)]
+pub struct DeviceTiming {
+    pub elapsed_ms: f64,
+    pub repetitions: usize,
+    pub method: &'static str,
+}
+impl DeviceTiming {
+    pub fn mean_us(&self) -> f64 {
+        self.elapsed_ms * 1000. / self.repetitions as f64
+    }
+}
+
 #[cfg(feature = "fastrace")]
 mod discovery;
 #[cfg(feature = "fastrace")]
