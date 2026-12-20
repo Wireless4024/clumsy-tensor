@@ -97,9 +97,9 @@ row lists them in that order.
 
 `Declared::tracked` says which inputs get a cotangent, and the dry run derives
 the rest under the recording mode around it: a row derived under `no_grad`
-tracks nothing, and its run refuses a cotangent. The recording mode around
-`follow` is not read, and the history a caller's tensor came with ends at the
-run. An output of a tracked region is a
+tracks no step, so its outputs take no cotangent and a tracked input gets
+zeros back. The recording mode around `follow` is not read, and the history a
+caller's tensor came with ends at the run. An output of a tracked region is a
 leaf: compute a loss on it, read the gradient at the output and pass that to
 `Run::backward`.
 
