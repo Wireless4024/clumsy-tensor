@@ -260,6 +260,9 @@ route remains excluded because it needs device-wide completion ordering.
 Build `optim` for standalone SPIR-V. Pass coefficients from
 `AdamWConfig::prepare` for the current step, including the Nesterov flag.
 Use disjoint initialized buffers and dispatch along X.
+Dense AdamW admits one shader invocation per value for the
+[WGPU Tensor update](../backends/wgpu.md#first-order-training). The BNB8
+entries below are standalone shader builds, not WGPU Tensor updates.
 
 | Entry | State | Workgroup X |
 | --- | --- | --- |

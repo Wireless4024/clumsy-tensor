@@ -511,6 +511,10 @@ optimizers with schedules and parameter groups live in `clumsy-nn`. The kernel
 entries are in the generated
 [optimizer entries](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/optim/CAPABILITIES.md).
 
+On WGPU the fused [F32 AdamW step](../backends/wgpu.md#first-order-training)
+accepts disjoint contiguous parameters, gradients and dense moments on one
+owner. The gradient may start at a nonzero offset. BNB8 is not dispatched.
+
 ### Loss
 
 `operation::loss::cross_entropy` is the only classification loss. Choose a

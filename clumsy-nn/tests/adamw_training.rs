@@ -60,6 +60,82 @@ async fn same(a: &VarStore, b: &VarStore) -> Result<()> {
     Ok(())
 }
 
+async fn accumulated_linear_step(device: Device) -> Result<()> {
+    let store = VarStore::for_training()?;
+    let vb = VarBuilder::from_store(store.clone(), DType::F32, device.clone()).with_init(Init::Zeros);
+    let layer = linear(2, 1, vb.pp("linear")).await?;
+    let config = AdamWConfig {
+        beta1: 0.5,
+        beta2: 0.75,
+        epsilon: 0.25,
+        ..optimizer_config()
+    };
+    let mut adam = AdamW::new_with_options(
+        store.parameters(),
+        config,
+        StepSchedules::default(),
+        AdamWOptions {
+            moments: MomentPolicy::Dense,
+            ..Default::default()
+        },
+        vb.pp("optimizer"),
+    )
+    .await?;
+    let (input, target) = data()?;
+    let input = input.to_device(&device).await?;
+    let target = target.to_device(&device).await?;
+    let mut gradients = GradStore::new();
+    for start in [0, 3] {
+        let objective = loss(&layer, &input.narrow(0, start, 3)?, &target.narrow(0, start, 3)?).await?;
+        assert!(objective.device().same_device(&device.as_ref()));
+        gradients.accumulate(&objective, None).await?;
+    }
+    assert_eq!(adam.step(&gradients).await?, 2);
+    assert_eq!(adam.step_count()?, 1);
+
+    // At zero, dL/dW = -2 Xᵀy and dL/db = -2 sum(y) over both microbatches.
+    for (name, expected) in [("linear.weight", &[-4f32, 16.][..]), ("linear.bias", &[-6.][..])] {
+        let parameter = store.get(name)?;
+        let gradient = gradients.get(&parameter)?.unwrap();
+        let (first, second) = adam.moments(name)?;
+        for (role, value) in [gradient, first, second, &parameter].into_iter().enumerate() {
+            assert!(value.device().same_device(&device.as_ref()));
+            let host = value.to_device(&Device::Cpu).await?;
+            let actual = host.as_slice::<f32>()?;
+            assert_eq!(actual.len(), expected.len());
+            for (&x, &g) in actual.iter().zip(expected) {
+                let want = [
+                    g,
+                    0.5 * g,
+                    0.25 * g * g,
+                    -config.learning_rate * g / (g.abs() + config.epsilon),
+                ];
+                assert!(
+                    (x - want[role]).abs() <= f32::EPSILON,
+                    "{name} role {role}: {x} != {}",
+                    want[role]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn cpu_accumulated_linear_adamw() -> Result<()> {
+    accumulated_linear_step(Device::Cpu).await
+}
+
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "set CLUMSY_DEVICE to a WGPU adapter and CLUMSY_AUTO_TRANSFER=0"]
+async fn wgpu_accumulated_linear_adamw() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(matches!(&device, Device::Dynamic(d) if d.erased().backend().name() == "wgpu"));
+    assert!(!clumsy_tensor::transfer::auto_transfer_enabled());
+    accumulated_linear_step(device).await
+}
+
 #[clumsy_compute_macros::test]
 async fn linear_learns_known_weights_and_combined_checkpoint_continues_bit_exactly() -> Result<()> {
     let store = VarStore::for_training()?;

@@ -173,8 +173,39 @@ impl AdamWUpdate {
         second: &mut TensorMut,
         gradient: &Tensor,
     ) -> Result<()> {
+        self.validate(parameter, first, second, gradient)?;
+        #[cfg(feature = "dynamic")]
+        if let crate::DeviceRef::Dynamic(_) = parameter.device() {
+            use crate::operation::kernel::Kernel;
+            let owner = parameter.device().to_owned();
+            let entry = clumsy_kernels::optim::exports::clumsy_adamw_f32::TYPED;
+            let kernel = Kernel::new(&owner, &clumsy_kernels::OPTIM, &entry);
+            let mut writable = parameter.untracked_alias();
+            // SAFETY: validate checked four disjoint contiguous F32 arrays. Each
+            // job updates its own three initialized values. The read binding
+            // applies the gradient origin and all leases cover submission.
+            return unsafe {
+                kernel
+                    .write_into(
+                        &[gradient],
+                        &mut [&mut writable, first, second],
+                        &[],
+                        &(),
+                        |inputs, outputs, _| {
+                            Ok(AdamWArgs {
+                                parameter: Global::new_mut(outputs[0].dense()?),
+                                first: Global::new_mut(outputs[1].dense()?),
+                                second: Global::new_mut(outputs[2].dense()?),
+                                gradient: Global::new(inputs[0].dense()?),
+                                len: gradient.numel() as u64,
+                                coefficients: self.coefficients,
+                            })
+                        },
+                    )
+                    .await
+            };
+        }
         crate::profiling::range(c"clumsy.optim.adamw", parameter.numel() as u64, || {
-            self.validate(parameter, first, second, gradient)?;
             let mut p = parameter.storage().write()?;
             let mut m = first.storage().write()?;
             let mut v = second.storage().write()?;

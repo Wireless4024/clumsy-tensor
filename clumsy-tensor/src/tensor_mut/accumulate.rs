@@ -52,9 +52,7 @@ async fn typed<T: TensorElement + AccumulateKernel + TransposeKernel>(
     let entry = T::KERNELS[descriptor.entry() as usize];
     let kernel = Kernel::new(&owner, &clumsy_kernels::BINARY, &entry);
     let work = MapWork::scalar(target.numel() as u64);
-    // Explicit mutation already owns this writable role. Detaching this local
-    // alias preserves the caller's leaf identity without recording the update.
-    let mut writable = TensorMut(target.0.detach());
+    let mut writable = target.untracked_alias();
     let inputs = [&axes, source];
     let inputs = if shared { &inputs[..1] } else { &inputs[..] };
     // SAFETY: add_assign validated dtype/shape and rejected every nonidentity
@@ -82,7 +80,7 @@ async fn typed<T: TensorElement + AccumulateKernel + TransposeKernel>(
 
 async fn transposed<T: TensorElement + TransposeKernel>(target: &mut TensorMut, source: &Tensor) -> Result<()> {
     let owner = target.device().to_owned();
-    let mut writable = TensorMut(target.0.detach());
+    let mut writable = target.untracked_alias();
     let kernel = Kernel::new(&owner, &clumsy_kernels::BINARY, &T::TRANSPOSE);
     // SAFETY: the caller validated the distinct source and initialized writable
     // target, matched their dtype/shape, and admitted the source's [1,pitch]

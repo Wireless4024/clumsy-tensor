@@ -104,6 +104,10 @@ retained representation independently of the update coefficients.
 - `Bnb8 { min_elements }` explicitly keeps smaller tensors dense; parameters
   meeting the threshold must support BNB8.
 
+For [first-order training on WGPU](../backends/wgpu.md#first-order-training),
+use `AdamW::new_with_options` with `MomentPolicy::Dense` and F32 parameters.
+`Auto` selects by format, not by the availability of a BNB8 device kernel.
+
 Use dense moments for an inspectable baseline; consider BNB8 when optimizer
 state materially affects the memory budget. Measure training quality and the
 complete update time. The [MLP lesson](../learn/supervised-learning/mlp.md) and

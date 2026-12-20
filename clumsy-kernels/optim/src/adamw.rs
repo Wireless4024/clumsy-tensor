@@ -11,8 +11,13 @@ use clumsy_compute::{
 };
 
 #[clumsy_compute::kernel(plan)]
+pub fn admit(args: &AdamWArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    Ok(args.len)
+}
+
+#[clumsy_compute::kernel(plan)]
 pub fn plan(args: &AdamWArgs, _: &(), context: &LaunchContext<'_>) -> clumsy_compute::launch::PlanResult {
-    clumsy_compute::launch::LaunchPlan::elementwise(args.len, context)
+    clumsy_compute::launch::LaunchPlan::elementwise(admit(args)?, context)
 }
 
 /// # Safety

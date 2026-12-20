@@ -172,6 +172,17 @@ async fn cpu_adamw_matches_independent_f64_oracle_across_tails_and_steps() -> Re
     pytorch_reference(&Device::Cpu).await
 }
 
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires a WGPU adapter and the optim shader family"]
+async fn wgpu_adamw_updates_offset_gradients_and_moments() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(matches!(&device, Device::Dynamic(d) if d.erased().backend().name() == "wgpu"));
+    assert!(!clumsy_tensor::transfer::auto_transfer_enabled());
+    reference(&device, &[0, 1, 63, 64, 65, 4097]).await?;
+    pytorch_reference(&device).await
+}
+
 #[clumsy_compute_macros::test]
 async fn invalid_roles_and_borrows_fail_before_mutation() -> Result<()> {
     let update = AdamWUpdate::new(&AdamWConfig::default(), 1)?;
