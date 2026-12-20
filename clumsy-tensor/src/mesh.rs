@@ -9,14 +9,25 @@
 //! In a World of one ([`MeshShape::ONE`]) there is a single coordinate and it holds every value
 //! whole: [`MeshLayout::world_of_one`] and [`PieceMap::whole`] describe that case.
 //!
-//! The types here are plain data. They name no tensor, device or element type, so a label can be
-//! built, compared and sent to another thread without touching a payload.
+//! The rulebook works on labels alone. [`compose`] gives the label of an operation's result or
+//! the [`Refusal`] that names the missing step, and [`adjoint`] says how the cotangents it
+//! sends back are spread. A region is one member function over [`MeshValue`] and
+//! [`MeshPartial`]. [`dry_run`] records it as a [`SemanticPlan`]: its steps, the exchanges its
+//! transitions perform, and the exchanges its backward pass owes.
+//!
+//! Labels and plans are plain data. They name no tensor or device, only a storage format, so
+//! they can be built, compared and sent to another thread without touching a payload.
 
 mod error;
 mod exchange;
 mod identity;
 mod layout;
 mod pieces;
+mod plan;
+mod refusal;
+mod rules;
+mod scope;
+mod value;
 
 pub use error::MeshError;
 pub use exchange::ExchangeKey;
@@ -34,8 +45,44 @@ pub use pieces::{
     PieceMap,
     PieceSet,
 };
+pub use plan::{
+    ExchangeEntry,
+    OpKey,
+    PlannedValue,
+    SemanticPlan,
+    Step,
+    Use,
+    ValueId,
+};
+pub use refusal::{
+    Algorithm,
+    Cause,
+    InputFault,
+    Lowering,
+    Refusal,
+    RefusedAt,
+    Rule,
+};
+pub use rules::{
+    OpClass,
+    Transition,
+    TransitionKind,
+    ValueLabel,
+    adjoint,
+    compose,
+    declared_cotangent,
+};
+pub use scope::{
+    Declared,
+    dry_run,
+};
+pub use value::{
+    MeshPartial,
+    MeshValue,
+    RegionOutput,
+};
 
-// Every type here is plain data that another thread may read.
+// Labels, refusals and plans are plain data that another thread may read.
 const _: () = {
     const fn crosses_threads<T: Send + Sync>() {}
     crosses_threads::<MeshError>();
@@ -48,4 +95,8 @@ const _: () = {
     crosses_threads::<Spread>();
     crosses_threads::<PieceMap>();
     crosses_threads::<PieceSet>();
+    crosses_threads::<ValueLabel>();
+    crosses_threads::<OpClass>();
+    crosses_threads::<Refusal>();
+    crosses_threads::<SemanticPlan>();
 };

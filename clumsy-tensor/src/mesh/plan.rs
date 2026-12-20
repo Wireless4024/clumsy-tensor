@@ -1,0 +1,293 @@
+//! The plan row: the steps of one region and the exchanges they owe, as data.
+//!
+//! A row names no coordinate. Every coordinate that runs the region derives it from the same
+//! labels, so two rows can be compared before anything is exchanged.
+
+use clumsy_compute::ops::Operation;
+
+use super::refusal::{
+    Algorithm,
+    Cause,
+    Lowering,
+    Refusal,
+    RefusedAt,
+    Rule,
+};
+use super::rules::{
+    adjoint,
+    cotangent_exchange,
+    declared_cotangent,
+};
+use super::{
+    MeshLayout,
+    MeshShape,
+    OpClass,
+    Transition,
+    TransitionKind,
+    ValueLabel,
+};
+
+/// The identity of an operation: its key and the version of its numerical contract.
+///
+/// A tensor operation with a versioned key keeps it. Operations without one, and the
+/// transitions, get a key the mesh declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpKey {
+    pub key: &'static str,
+    pub version: u32,
+}
+
+impl OpKey {
+    pub const fn of<Op: Operation>() -> Self {
+        Self {
+            key: Op::KEY,
+            version: Op::VERSION,
+        }
+    }
+
+    pub const fn transition(kind: TransitionKind) -> Self {
+        let key = match kind {
+            TransitionKind::AllReduce => "clumsy.mesh.all_reduce",
+            TransitionKind::AllGather => "clumsy.mesh.all_gather",
+            TransitionKind::ReduceScatter => "clumsy.mesh.reduce_scatter",
+            TransitionKind::TakeShard => "clumsy.mesh.take_shard",
+            TransitionKind::BroadcastFrom => "clumsy.mesh.broadcast_from",
+        };
+        Self { key, version: 1 }
+    }
+}
+
+/// A value of a region. The inputs come first, then the result of each step in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ValueId(pub u32);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedValue {
+    pub label: ValueLabel,
+    /// Whether a cotangent can flow back to it.
+    pub tracked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub op: OpKey,
+    pub class: OpClass,
+    pub operands: Box<[ValueId]>,
+}
+
+/// One operand slot of one step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Use {
+    pub step: u32,
+    pub operand: u8,
+}
+
+/// One exchange between coordinates. Its index in the row is the entry of an
+/// [`ExchangeKey`](super::ExchangeKey).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExchangeEntry {
+    /// The transition this step performs.
+    Forward { step: u32 },
+    /// The cotangents these uses send back to `value` are spread differently from the value's
+    /// own cotangent, and `transition` brings them to it. No forward step mirrors it.
+    Backward {
+        value: ValueId,
+        transition: Transition,
+        uses: Box<[Use]>,
+    },
+}
+
+/// What one region does, derived from labels alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemanticPlan {
+    mesh: MeshShape,
+    inputs: u32,
+    values: Box<[PlannedValue]>,
+    steps: Box<[Step]>,
+    entries: Box<[ExchangeEntry]>,
+    forward: u32,
+    outputs: Box<[ValueId]>,
+}
+
+impl SemanticPlan {
+    pub fn mesh(&self) -> MeshShape {
+        self.mesh
+    }
+
+    /// How many of the values are inputs of the region.
+    pub fn inputs(&self) -> usize {
+        self.inputs as usize
+    }
+
+    pub fn values(&self) -> &[PlannedValue] {
+        &self.values
+    }
+
+    pub fn value(&self, id: ValueId) -> Option<&PlannedValue> {
+        self.values.get(id.0 as usize)
+    }
+
+    /// Step `s` produces value `inputs() + s`.
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    /// The forward entries in step order, then the backward entries in the order the backward
+    /// pass reaches their values.
+    pub fn entries(&self) -> &[ExchangeEntry] {
+        &self.entries
+    }
+
+    pub fn forward_entries(&self) -> &[ExchangeEntry] {
+        &self.entries[..self.forward as usize]
+    }
+
+    pub fn backward_entries(&self) -> &[ExchangeEntry] {
+        &self.entries[self.forward as usize..]
+    }
+
+    pub fn outputs(&self) -> &[ValueId] {
+        &self.outputs
+    }
+}
+
+/// The row of a region while it is being recorded.
+pub(super) struct PlanBuilder {
+    mesh: MeshShape,
+    inputs: u32,
+    values: Vec<PlannedValue>,
+    steps: Vec<Step>,
+}
+
+impl PlanBuilder {
+    pub(super) fn new(mesh: MeshShape, inputs: Vec<PlannedValue>) -> Self {
+        Self {
+            mesh,
+            inputs: inputs.len() as u32,
+            values: inputs,
+            steps: Vec::new(),
+        }
+    }
+
+    pub(super) fn next_step(&self) -> u32 {
+        self.steps.len() as u32
+    }
+
+    pub(super) fn value(&self, id: ValueId) -> &PlannedValue {
+        &self.values[id.0 as usize]
+    }
+
+    pub(super) fn push(&mut self, step: Step, value: PlannedValue) -> ValueId {
+        let id = ValueId(self.values.len() as u32);
+        self.steps.push(step);
+        self.values.push(value);
+        id
+    }
+
+    /// Close the row: list the forward exchanges, then walk the steps backward and derive every
+    /// exchange the cotangents owe.
+    pub(super) fn finish(&self, outputs: Box<[ValueId]>) -> Result<SemanticPlan, Refusal> {
+        let mut entries: Vec<ExchangeEntry> = self
+            .steps
+            .iter()
+            .zip(0..)
+            .filter(|(step, _)| matches!(&step.class, OpClass::Transition(transition) if transition.exchanges()))
+            .map(|(_, step)| ExchangeEntry::Forward { step })
+            .collect();
+        let forward = entries.len() as u32;
+
+        let mut reached = vec![false; self.values.len()];
+        for output in &outputs {
+            reached[output.0 as usize] = true;
+        }
+        let mut contributions: Vec<Vec<(Use, MeshLayout)>> = vec![Vec::new(); self.values.len()];
+        for value in (0..self.values.len()).rev() {
+            // Every use of a value comes after the step that produces it, so by now each use
+            // has said what it sends back.
+            entries.extend(self.backward(value, core::mem::take(&mut contributions[value]))?);
+            let Some(index) = value.checked_sub(self.inputs as usize) else {
+                continue;
+            };
+            if !(reached[value] && self.values[value].tracked) {
+                continue;
+            }
+            let step = &self.steps[index];
+            let labels: Vec<&ValueLabel> = step
+                .operands
+                .iter()
+                .map(|&operand| &self.value(operand).label)
+                .collect();
+            let at = Some(RefusedAt {
+                step: index as u32,
+                op: step.op,
+            });
+            let cotangents = adjoint(&step.class, &labels).map_err(|refusal| Refusal { at, ..refusal })?;
+            for ((operand, source), cotangent) in step.operands.iter().enumerate().zip(cotangents) {
+                if self.value(*source).tracked {
+                    reached[source.0 as usize] = true;
+                    let used = Use {
+                        step: index as u32,
+                        operand: operand as u8,
+                    };
+                    contributions[source.0 as usize].push((used, cotangent));
+                }
+            }
+        }
+        Ok(SemanticPlan {
+            mesh: self.mesh,
+            inputs: self.inputs,
+            values: self.values.as_slice().into(),
+            steps: self.steps.as_slice().into(),
+            entries: entries.into(),
+            forward,
+            outputs,
+        })
+    }
+
+    /// The exchanges one value's cotangent needs. Uses whose contribution is spread like the
+    /// value's own cotangent add it where it is. The others are grouped by the transition that
+    /// brings their sum to the value.
+    fn backward(&self, value: usize, mut uses: Vec<(Use, MeshLayout)>) -> Result<Vec<ExchangeEntry>, Refusal> {
+        let Some(&(first, _)) = uses.first() else {
+            return Ok(Vec::new());
+        };
+        uses.sort_by_key(|(used, _)| *used);
+        let refuse = |used: Use, cause| Refusal {
+            at: Some(RefusedAt {
+                step: used.step,
+                op: self.steps[used.step as usize].op,
+            }),
+            cause,
+        };
+        let declared =
+            declared_cotangent(&self.values[value].label.layout).map_err(|error| refuse(first, error.into()))?;
+        let mut groups: Vec<(Transition, Vec<Use>)> = Vec::new();
+        for (used, contributed) in &uses {
+            let exchange = cotangent_exchange(contributed, &declared).map_err(|axis| {
+                let cause = Cause::Illegal {
+                    rule: Rule::CotangentSpreads,
+                    operand: used.operand,
+                    axis,
+                    lowering: Lowering::Missing(Algorithm::MultiAxisCotangent),
+                };
+                refuse(*used, cause)
+            })?;
+            let Some(transition) = exchange else {
+                continue;
+            };
+            match groups.iter_mut().find(|(grouped, _)| *grouped == transition) {
+                Some((_, members)) => members.push(*used),
+                None => groups.push((transition, vec![*used])),
+            }
+        }
+        let value = ValueId(value as u32);
+        Ok(groups
+            .into_iter()
+            .map(|(transition, uses)| ExchangeEntry::Backward {
+                value,
+                transition,
+                uses: uses.into(),
+            })
+            .collect())
+    }
+}

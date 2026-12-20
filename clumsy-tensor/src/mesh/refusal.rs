@@ -1,0 +1,172 @@
+//! Refusals: why the rulebook turned an operation down, and the step that would make it legal.
+
+use core::fmt;
+
+use super::{
+    MeshAxis,
+    MeshError,
+    OpKey,
+    ReduceKind,
+    TransitionKind,
+};
+
+/// An operation the rulebook turned down. No arithmetic has run when one is returned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// The step of the region that was refused. `None` when the rulebook was asked about bare
+    /// labels.
+    pub at: Option<RefusedAt>,
+    pub cause: Cause,
+}
+
+/// The step of a region a refusal belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefusedAt {
+    pub step: u32,
+    pub op: OpKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// A layout rule forbids the operation along `axis`. `operand` is the operand the rule
+    /// objects to and `lowering` is the step that is missing.
+    Illegal {
+        rule: Rule,
+        operand: u8,
+        axis: MeshAxis,
+        lowering: Lowering,
+    },
+    /// The operation is legal, but the caller asked for the other outcome: a whole value where
+    /// the result is a partial, or a partial where it is whole.
+    WrongOutcome { expected_partial: bool },
+    /// A transition was applied to a value that is not spread the way it consumes.
+    WrongSource { transition: TransitionKind, axis: MeshAxis },
+    /// The class takes another number of operands.
+    Operands { expected: u8 },
+    /// The operand's global shape does not fit the operation or its piece map.
+    Shape { operand: u8 },
+    /// The operand is not dense, or its element type differs from operand 0.
+    Format { operand: u8 },
+    /// The operand lives on another mesh than operand 0.
+    Mesh { operand: u8 },
+    /// The labels of the result do not form a layout.
+    Label(MeshError),
+    /// A region cannot start from this input.
+    Input { input: u32, fault: InputFault },
+    /// A mesh operation ran outside a region.
+    NoPlan,
+    /// The value belongs to another region.
+    ForeignValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputFault {
+    /// It lives on another mesh than the region.
+    OtherMesh,
+    /// One of its piece maps does not cut the tensor axis it names.
+    Shape,
+    /// It is a partial. A region starts from whole values.
+    Partial,
+    /// This coordinate does not hold it, so it does not run the region.
+    NotHeld,
+}
+
+/// The layout rule an operation broke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rule {
+    /// An operation that is not linear was applied to contributions before their reduction.
+    NonlinearOnPartial,
+    /// A whole value was added to every contribution, so the reduction would count it once for
+    /// each coordinate.
+    BiasOnContribution,
+    /// Two partials were multiplied: the product of sums is not the sum of the products.
+    ProductOfPartials,
+    /// The operands are spread differently along the axis.
+    SpreadsDisagree,
+    /// The operands live at different indices of the axis.
+    SubmeshesDiffer,
+    /// The rulebook has no rules for this kind of partial.
+    KindWithoutRules(ReduceKind),
+    /// One use sends back a cotangent that is spread differently from the value's own along
+    /// more than one axis, or in a way no single transition repairs.
+    CotangentSpreads,
+}
+
+/// The step that would make a refused operation legal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lowering {
+    /// Apply this transition to the operand first.
+    Before { operand: u8, transition: TransitionKind },
+    /// No sequence of transitions makes it legal: the algorithm does not exist here.
+    Missing(Algorithm),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Algorithm {
+    /// Moving a shard from one piece map to another.
+    Reshard,
+    /// A matrix product whose operands are sharded along axes the product does not contract
+    /// together.
+    DistributedMatMul,
+    /// The rules of one kind of partial.
+    KindRules(ReduceKind),
+    /// A cotangent exchange over more than one mesh axis.
+    MultiAxisCotangent,
+}
+
+impl From<Cause> for Refusal {
+    fn from(cause: Cause) -> Self {
+        Self { at: None, cause }
+    }
+}
+
+impl From<MeshError> for Cause {
+    fn from(error: MeshError) -> Self {
+        Self::Label(error)
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.at {
+            Some(RefusedAt { step, op }) => write!(f, "step {step} ({}) is refused: {}", op.key, self.cause),
+            None => write!(f, "refused: {}", self.cause),
+        }
+    }
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Illegal {
+                rule,
+                operand,
+                axis,
+                lowering,
+            } => write!(
+                f,
+                "{rule:?} at operand {operand} along the {axis:?} axis; missing step: {lowering:?}"
+            ),
+            Self::WrongOutcome { expected_partial: true } => f.write_str("the result is whole, not a partial"),
+            Self::WrongOutcome {
+                expected_partial: false,
+            } => f.write_str("the result is a partial, not a whole value"),
+            Self::WrongSource { transition, axis } => {
+                write!(
+                    f,
+                    "{transition:?} does not consume how the value is spread along the {axis:?} axis"
+                )
+            }
+            Self::Operands { expected } => write!(f, "the operation takes {expected} operands"),
+            Self::Shape { operand } => write!(f, "the global shape of operand {operand} does not fit"),
+            Self::Format { operand } => write!(f, "operand {operand} is not dense or has another element type"),
+            Self::Mesh { operand } => write!(f, "operand {operand} lives on another mesh"),
+            Self::Label(error) => write!(f, "the result has no layout: {error}"),
+            Self::Input { input, fault } => write!(f, "a region cannot start from input {input}: {fault:?}"),
+            Self::NoPlan => f.write_str("a mesh operation ran outside a region"),
+            Self::ForeignValue => f.write_str("the value belongs to another region"),
+        }
+    }
+}
+
+impl core::error::Error for Refusal {}

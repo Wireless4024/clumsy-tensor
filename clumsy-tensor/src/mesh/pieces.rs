@@ -123,6 +123,12 @@ impl PieceMap {
         self.granule == other.granule && self.bounds == other.bounds
     }
 
+    /// Whether both maps cut the axis into the same pieces and give every piece the same holder.
+    /// The granule may differ: it limits where a cut may fall, not what a holder has.
+    pub fn same_pieces(&self, other: &Self) -> bool {
+        self.bounds == other.bounds && self.holders == other.holders && self.holder_extent == other.holder_extent
+    }
+
     /// What one holder holds. A holder with no piece gets an empty set.
     pub fn held_by(&self, holder: u32) -> PieceSet {
         let mut pieces = Vec::new();

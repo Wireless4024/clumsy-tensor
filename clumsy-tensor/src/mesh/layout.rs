@@ -112,6 +112,18 @@ impl MeshLayout {
         Ok(self)
     }
 
+    /// The same value placed along `axis` the way `other`, a value on the same mesh, is placed
+    /// there.
+    pub(super) fn placed_like(mut self, axis: MeshAxis, other: &Self) -> Result<Self, MeshError> {
+        match &other.axes[axis.index()] {
+            Placement::At(index) => {
+                self.axes[axis.index()] = Placement::At(*index);
+                Ok(self)
+            }
+            Placement::Across(spread) => self.across(axis, spread.clone()),
+        }
+    }
+
     pub fn mesh(&self) -> MeshShape {
         self.mesh
     }
