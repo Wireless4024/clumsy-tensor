@@ -174,6 +174,10 @@ covers the extra CUDA/HIP requirements.
 
 ### Run a local model
 
+The [Clumsy Inference 0.1.0 Docker image](docs/src/inference/docker.md) for
+Linux x86-64-v3 includes both CUDA and HIP kernels. The compressed download is
+**about 190 MB**. Model weights are separate.
+
 The [inference user guide](docs/src/inference/index.md) takes you from an installed
 executable or Docker image to the dashboard, model downloads and your first chat.
 It also has short [image, speech and transcription recipes](docs/src/inference/using-models.md).

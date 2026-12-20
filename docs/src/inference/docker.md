@@ -5,27 +5,27 @@ settings live in a persistent volume; you select models after opening the browse
 
 ## Choose an image
 
-Build locally from the repository root:
+The public 0.1.0 image for Linux x86-64-v3 is **about 190 MB compressed**.
+It includes NVIDIA CUDA PTX from SM 75 through SM 120 and AMD HIP wave32
+kernels for discrete and integrated GPUs. You download model weights separately.
+
+Pull the image from GitHub Container Registry without signing in:
+
+```sh
+CLUMSY_INFERENCE_IMAGE=ghcr.io/wireless4024/clumsy-inference:0.1.0
+docker pull "$CLUMSY_INFERENCE_IMAGE"
+```
+
+Or build locally from the repository root:
 
 ```sh
 docker build -f clumsy-inference/Dockerfile -t clumsy-inference:local .
 CLUMSY_INFERENCE_IMAGE=clumsy-inference:local
 ```
 
-The Linux x86-64-v3 image bundles CUDA PTX from SM 75 through SM 120 and
-AMD wave32 kernels for discrete and integrated GPUs. The builder compiles and
-packages CUDA, then HIP, before building the executable. Each backend
-[shares the available CPUs across targets](../kernels/build-configuration.md#distribution-archives).
-For a smaller build, see
-[other GPU targets](#other-gpu-targets). Weights are downloaded separately.
-
-There is no public image reference yet. If you already have an image in your
-own registry, replace the placeholder and pull it instead of building locally:
-
-```sh
-CLUMSY_INFERENCE_IMAGE='<registry>/<image>:<tag>'
-docker pull "$CLUMSY_INFERENCE_IMAGE"
-```
+The builder compiles and packages CUDA, then HIP, before building the executable.
+Each backend [shares the available CPUs across targets](../kernels/build-configuration.md#distribution-archives).
+For a smaller build, see [other GPU targets](#other-gpu-targets).
 
 ## Start one container
 
