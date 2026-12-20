@@ -35,6 +35,7 @@ puts one of four labels on each crate, from eyeballed to smoke test.
 | Write a layer or model | [Modules](models/modules.md) and [named state](models/named-state.md) |
 | Train ordinary floating-point parameters | [Datasets and preparation](training/datasets.md), [Autograd](tensors/autograd.md), [AdamW](training/optimizers.md), [LoRA](training/lora.md) |
 | Place layers across devices | [Placement](models/placement.md) |
+| Split one computation over several owners of a tensor | [Values spread over a mesh](tensors/mesh.md) |
 | Load selected experts | [Routed experts](models/routed-experts.md) |
 | Reuse file-read and upload buffers | [File I/O](runtime/file-io.md) |
 | Extend a kernel | [Kernel architecture](kernels/architecture.md) |

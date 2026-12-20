@@ -72,6 +72,7 @@ with a documented workload and check [what is not supported](STATUS.md#not-suppo
 | Use compressed weights or FP8 | [Quantized checkpoints](docs/src/models/quantized-models.md), [scaled FP8](docs/src/tensors/scaled-fp8.md) | [Quantized-model evaluation](clumsy-transformer/examples/quantized_models_ppl.rs) |
 | Explore paged attention and compressed KV caches | [Paged attention](docs/src/tensors/paged-attention.md), [TurboQuant](docs/src/tensors/turboquant.md) | [Paged-KV example](clumsy-tensor/examples/paged_kv.rs) |
 | Place or stream weights across memory budgets | [Placement](docs/src/models/placement.md), [streaming](docs/src/models/streaming.md) | [Placed MLP](clumsy-nn/examples/placed_mlp.rs), [concurrent loading](clumsy-nn/examples/concurrent_loading.rs) |
+| Split one computation over several owners of a tensor | [Values spread over a mesh](docs/src/tensors/mesh.md) | [Two-slice feed-forward block](clumsy-tensor/examples/mesh_mlp.rs) |
 | Write a kernel or add a derivative rule | [Kernel architecture](docs/src/kernels/architecture.md), [custom operations](docs/src/tensors/custom-operations.md) | [Downstream kernel and VJP example](tools/downstream-kernel-example/README.md) |
 | Integrate async execution and owned-buffer I/O | [Runtime](clumsy-runtime/README.md), [file I/O](docs/src/runtime/file-io.md) | [File provider](clumsy-nn/examples/file_provider.rs) |
 

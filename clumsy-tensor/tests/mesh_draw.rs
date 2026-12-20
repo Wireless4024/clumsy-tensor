@@ -276,7 +276,8 @@ async fn long_runs_are_cut_from_the_whole_draw() -> Result<()> {
     // and over the three rows they start at every residue of the generator's blocks.
     let pieces = Arc::new(PieceMap::new(701, 1, &[1, 302, 304, 607], &[1, 0, 1, 0, 1], 2).unwrap());
     cut_from_the_whole(&[3, 701], &pieces).await?;
-    // A whole draw that starts on a block, against short runs that start inside one.
+    // A whole draw that starts on a block, against short runs: the first slice's start on a
+    // block and the second's inside one.
     let pieces = Arc::new(PieceMap::new(8, 1, &[1, 4], &[0, 1, 0], 2).unwrap());
     cut_from_the_whole(&[4, 8], &pieces).await
 }

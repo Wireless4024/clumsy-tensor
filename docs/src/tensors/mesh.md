@@ -1,0 +1,150 @@
+# Values spread over a mesh
+
+`clumsy_tensor::mesh` describes one logical tensor that several owners hold
+together. One owner holds some rows of a weight and another the rest; a sum is
+finished only when each has added its part. You write the computation once as
+a *region*, a function over `MeshValue`s. Every owner runs that same function
+on the tensors it holds, and the places where owners must hand data to each
+other are named steps of it.
+
+**Today the owners are tasks of one thread in one process**, handing bytes to
+each other in memory. The module settles what a split computation means and
+computes it, forward and backward. It does not make anything faster yet: a
+transport between processes is
+[separate work](https://github.com/Wireless4024/clumsy-tensor/issues/52), and
+`Exchange` is the trait it will implement.
+
+## Split a feed-forward block over two slices
+
+```rust
+{{#include ../../../clumsy-tensor/examples/mesh_mlp.rs}}
+```
+
+```console
+$ CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor --no-default-features --example mesh_mlp
+the block exchanges 1 value forward and 1 backward
+slice 0 gets cotangents of the shapes [[2, 8], [4, 8], [4, 8], [8, 4]]
+slice 1 gets cotangents of the shapes [[2, 8], [2, 8], [2, 8], [8, 2]]
+refused: step 2 (clumsy.mesh.linear) is refused: SpreadsDisagree at operand 0 along the Slice axis; missing step: Before { operand: 0, transition: TakeShard }
+```
+
+Every region goes through the same four steps:
+
+1. **Label the inputs.** A `ValueLabel` is the global shape, a dense element
+   type and a `MeshLayout`: how the value lies on the mesh. A label holds no
+   tensor.
+2. **Dry-run the region.** `dry_run` runs the function on labels alone. It
+   returns a `SemanticPlan`, the row of steps and exchanges, or the `Refusal`
+   that names the step that does not fit and the transition that would repair
+   it. No tensor exists yet, so a refusal costs nothing.
+3. **Follow the row at every coordinate.** `follow` runs the region on one
+   coordinate's local tensors. Each step is checked against the row first, so
+   a coordinate that takes another step is refused instead of answering a
+   different question. All coordinates share one `Exchange` and one pass
+   number.
+4. **Send cotangents back.** `Run::backward` takes the cotangent of each
+   output and returns one per input. Every coordinate that ran the region
+   calls it.
+
+## How a value lies on the mesh
+
+A `MeshShape` has three axes: replica, stage and slice. A `MeshCoord` is one
+owner's place on them. Along each axis a value is one of these:
+
+| Along a mesh axis | A coordinate holds | Stated by |
+| --- | --- | --- |
+| Replica | A copy of the value | `Spread::Replica` |
+| Shard | Its pieces of one tensor axis, joined in their global order | `Spread::Shard` with a `PieceMap` |
+| Partial | A contribution to a sum that has not happened yet | The result of `linear_partial`; it has its own type, `MeshPartial` |
+| Pinned | The value, at one index of the axis. The other coordinates hold nothing and pass `None` | `MeshLayout::at` |
+
+A `PieceMap` cuts a tensor axis into pieces and names the holder of each. A
+holder's pieces need not be neighbours, and every coordinate of the axis must
+hold at least one: a run with an empty shard is refused. Two values line up
+when they hold the same pieces, so the weights of the example share one map.
+
+A local tensor is always in this sense. `follow` takes a replica whole and a
+shard as the held pieces, and gives its outputs back the same way.
+
+## What a region can do
+
+The [capability page](../features/clumsy-tensor.md#distributed-values) lists
+every operation with the layouts it accepts, and the five transitions that
+change a layout: `all_reduce`, `reduce_scatter`, `all_gather`, `take_shard`
+and `broadcast_from`.
+
+Three mistakes do not compile, because `MeshPartial` has only the operations a
+sum can pass through:
+
+- an activation applied to contributions, which is not the activation of
+  their sum;
+- a bias added to every contribution, which the sum would count once per
+  owner;
+- a product of two partials, which loses the cross terms.
+
+Reduce first and each of them is an ordinary operation on a whole value. What
+the types cannot see, the dry run refuses: operands cut differently, a replica
+meeting a shard it does not broadcast over, a value pinned somewhere else. The
+last line of the example's output is such a refusal.
+
+A region takes its steps one at a time and awaits each before the next. The
+row lists them in that order.
+
+## Going backward
+
+`Declared::tracked` says which inputs get a cotangent, and the row derives the
+rest. The recording mode around `follow` is not read, and the history a
+caller's tensor came with ends at the run. An output of a tracked region is a
+leaf: compute a loss on it, read the gradient at the output and pass that to
+`Run::backward`.
+
+A cotangent is spread like its value, with a replica where the value is
+partial. So the example's activations get their whole cotangent at both
+slices, and each weight gets the cotangent of the pieces its slice holds. Its
+element type is the one a leaf of that format takes by convention: F32 for
+BF16 values.
+
+The exchanges a backward pass needs are entries of the row, beside the forward
+ones. A replica that every slice reads is owed a share of its cotangent by
+each of them, and the block's one backward exchange carries those shares. A
+coordinate with nothing to send for an entry sends zeros, because silence
+would leave its peers waiting.
+
+## Random values
+
+`mesh::uniform` and `mesh::normal` draw a value inside a region. Each element
+is addressed by a `DrawKey` (seed, site and stream) and its index in the
+global shape, never by the order of calls. A coordinate therefore draws
+exactly the elements it holds and finds the numbers one owner of the whole
+value would find there, however the value is cut.
+
+- The row records the site and refuses a second draw with the same one. The
+  seed and the stream are run values: every coordinate must pass the same
+  ones, and nothing checks that.
+- No coordinate enters the address, so the copies of a replica are one value.
+  Replicas that need different numbers shard a sample axis along the replica
+  axis.
+- A drawn value is never tracked. A drawn parameter is the output of one
+  region and a tracked input of the next, as in the example.
+- A coordinate fills every run of consecutive global indices it holds with a
+  launch of its own. A shard along the last tensor axis has at least one run
+  per row.
+- Uniform values have the same bits on every backend. Normal values have the
+  same bits on one backend and build, and agree within rounding across
+  backends.
+
+## Limits
+
+- **One process.** `LocalExchange` is the only hand-off. It carries
+  little-endian bytes that the sender reads back from its device.
+- **A split sum is added in another order.** Two owners agree with one owner
+  within rounding, not bit for bit. Steps that only touch elements are exact,
+  and the forward pass of a World of one, `MeshShape::ONE`, is the plain
+  arithmetic bit for bit.
+- **A short list of operations.** `silu`, `add`, `mul`, the two linear
+  products and the transitions. There is no reshape, indexing, normalization
+  or attention on a mesh value.
+- **Sums only.** The other reduction kinds can be written in a label, and
+  every operation refuses them.
+- **Checked on the CPU**, with F64, F32 and BF16 values. No region has run on
+  a GPU.

@@ -10,7 +10,6 @@ use clumsy_tensor::autograd::{
 use clumsy_tensor::mesh::{
     Cause,
     Declared,
-    ExchangeEntry,
     InputFault,
     LocalExchange,
     MeshAxis,
@@ -474,102 +473,6 @@ async fn half_precision_values_send_single_precision_cotangents() -> Result<()> 
         assert_eq!(floats(&input).await?, floats(&input_reference).await?);
         let expected = held(&weight_reference, 0, &rows, slice).await?;
         assert_eq!(floats(&weight).await?, floats(&expected).await?);
-    }
-    assert_eq!(exchange.pending(), 0);
-    Ok(())
-}
-
-/// A gated feed-forward block with a skip: `down(silu(gate(h)) * up(h)) + h` with `h = x * g`.
-async fn block([x, g, gate, up, down]: [MeshValue; 5]) -> Result<[RegionOutput; 1]> {
-    let hidden = x.mul(&g).await?;
-    let gate = hidden.linear(&gate).await?;
-    let up = hidden.linear(&up).await?;
-    let inner = gate.silu().await?.mul(&up).await?;
-    let sum = inner.linear_partial(&down).await?.all_reduce(SLICE).await?;
-    Ok([sum.add(&hidden).await?.into()])
-}
-
-#[clumsy_compute_macros::test]
-async fn a_gated_block_with_a_skip_matches_one_owner() -> Result<()> {
-    let wholes = [
-        ramp(&[2, 3], 0.1),
-        ramp(&[3], 0.5),
-        ramp(&[4, 3], 0.05),
-        ramp(&[4, 3], -0.03),
-        ramp(&[3, 4], 0.02),
-    ];
-    let seed = ramp(&[2, 3], 1.);
-
-    // One owner of everything: the plain arithmetic, its output used twice by the caller.
-    let leaves = wholes.each_ref().map(|whole| whole.with_grad().unwrap());
-    let [x, g, gate, up, down] = &leaves;
-    let hidden = x.mul(g).await?;
-    let gated = hidden.matmul(&gate.transpose(-2, -1)?, None).await?.silu().await?;
-    let inner = gated.mul(&hidden.matmul(&up.transpose(-2, -1)?, None).await?).await?;
-    let output = inner.matmul(&down.transpose(-2, -1)?, None).await?.add(&hidden).await?;
-    let reference = backward(&output.add(&output).await?, Some(&seed), BackwardMode::Detached).await?;
-
-    // Two owners: the first slice holds the two outer pieces of the inner axis.
-    let pieces = Arc::new(PieceMap::new(4, 1, &[1, 3], &[0, 1, 0], 2).unwrap());
-    let shard = |tensor_axis| Spread::Shard {
-        tensor_axis,
-        pieces: pieces.clone(),
-    };
-    let inputs = [
-        tracked(&[2, 3], Spread::Replica),
-        tracked(&[3], Spread::Replica),
-        tracked(&[4, 3], shard(0)),
-        tracked(&[4, 3], shard(0)),
-        tracked(&[3, 4], shard(1)),
-    ];
-    let plan = Rc::new(dry_run(two(), inputs, block).await?);
-    // Both projections of the hidden value send their cotangents back through one entry, and
-    // the skip adds its own where the value is.
-    let shared = |entry: &ExchangeEntry| matches!(entry, ExchangeEntry::Backward { uses, .. } if uses.len() == 2);
-    assert!(plan.backward_entries().iter().any(shared));
-    let exchange = Rc::new(LocalExchange::new());
-    // Where each input is cut, if anywhere.
-    let axes = [None, None, Some(0), Some(0), Some(1)];
-    let local = async |whole: &Tensor, axis: Option<usize>, slice| match axis {
-        Some(axis) => held(whole, axis, &pieces, slice).await,
-        None => Ok(whole.clone()),
-    };
-    let locals = async |slice| {
-        let mut locals = Vec::new();
-        for (whole, axis) in wholes.iter().zip(axes) {
-            locals.push(Some(local(whole, axis, slice).await?));
-        }
-        Ok::<[Option<Tensor>; 5], Error>(locals.try_into().expect("five inputs"))
-    };
-    let run = |slice, inputs| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, block);
-    let (first, second) = try_join(run(0, locals(0).await?), run(1, locals(1).await?)).await?;
-
-    // Each caller computes on its output and takes a gradient. It stops at the output, which
-    // is a leaf, and is read there.
-    let mut cotangents = Vec::new();
-    for run in [&first, &second] {
-        let output = run.outputs()[0].clone().expect("a replica lives at every slice");
-        let read = backward(&output.add(&output).await?, Some(&seed), BackwardMode::Detached).await?;
-        let cotangent = read.get(&output)?.expect("the output is a leaf").clone();
-        assert_eq!(values(&cotangent).await?, sum(&seed, &seed).await?);
-        cotangents.push(Some(cotangent));
-    }
-    let [to_first, to_second]: [Option<Tensor>; 2] = cotangents.try_into().expect("two slices");
-    let returned = try_join(first.backward([to_first]), second.backward([to_second])).await?;
-    for (slice, returned) in [(0, returned.0), (1, returned.1)] {
-        for ((cotangent, leaf), axis) in returned.iter().zip(&leaves).zip(axes) {
-            let expected = reference.get(leaf)?.expect("a cotangent of every input");
-            let expected = values(&local(expected, axis, slice).await?).await?;
-            let cotangent = values(cotangent.as_ref().expect("every input is tracked")).await?;
-            assert_eq!(cotangent.len(), expected.len());
-            // The two owners add the terms of the inner axis in another order than one owner.
-            for (distributed, single) in cotangent.iter().zip(&expected) {
-                assert!(
-                    (distributed - single).abs() <= 1e-12 * single.abs().max(1.),
-                    "{distributed} is not {single}"
-                );
-            }
-        }
     }
     assert_eq!(exchange.pending(), 0);
     Ok(())

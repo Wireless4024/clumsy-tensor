@@ -701,6 +701,52 @@ performs no reduction. Larger groups and the native single-output reduction
 keep their existing composition. Both routes round the grouped result to BF16
 before widening it for an F32 cotangent request.
 
+### Distributed values
+
+`clumsy_tensor::mesh` computes [values spread over a mesh](../tensors/mesh.md):
+a region runs once per coordinate on local tensors. Along one mesh axis a
+value is a replica, a shard of one tensor axis, a partial sum, or pinned to
+one index. The operands of a step have one dense element type.
+
+| Operation | Operands along a mesh axis | Result there |
+| --- | --- | --- |
+| `silu` | Replica, shard or pinned | As the operand |
+| `add`, `mul` | Two replicas | Replica |
+| `add`, `mul` | Two shards with the same pieces of the tensor axes that broadcasting aligns | Shard |
+| `add`, `mul` | A shard and a replica that broadcasts over the cut tensor axis | Shard |
+| `linear` | Replica input and replica weight | Replica |
+| `linear` | Replica input and a weight cut by output row | Shard of the last tensor axis |
+| `linear` | Input cut along its second to last tensor axis and replica weight | Shard of that axis |
+| `linear_partial` | Input cut along its last tensor axis and weight cut by input column, with the same pieces | Partial |
+| `MeshPartial::add` | Two partials | Partial |
+| `MeshPartial::mul`, `MeshPartial::linear` | A partial and a replica | Partial |
+| Any of these | A pinned value with a replica or a value pinned to the same index | Pinned |
+
+Every other pairing is refused in the dry run, and the refusal names the
+transition that repairs it when one does. An activation on a partial, a
+partial plus a whole value and a product of two partials are not methods of
+`MeshPartial`, so they do not compile.
+
+| Transition | Changes | Each coordinate sends | Its cotangent |
+| --- | --- | --- | --- |
+| `all_reduce` | Partial to replica | Its contribution, to every peer along the axis | Stays where it is |
+| `reduce_scatter` | Partial to shard | To each peer, that peer's pieces of its contribution | Is gathered from every peer |
+| `all_gather` | Shard to replica | Its pieces, to every peer | Each coordinate keeps its own pieces |
+| `take_shard` | Replica to shard | Nothing | Is gathered from every peer |
+| `broadcast_from` | Pinned to replica | The root sends the value to every peer | The root keeps what it holds |
+
+A value whose uses send back cotangents spread otherwise than its own gets
+them through a backward exchange of the same five kinds: a replica read
+together with shards is owed a sum over the coordinates.
+
+| Capability | Supported |
+| --- | --- |
+| Reduction kind of a partial | Sum. `WeightedMean`, `SumOfSquares` and `MaxWithIndex` exist as labels that every operation refuses; their single-owner operations are under [reductions](#reductions-and-normalization) |
+| `mesh::uniform`, `mesh::normal` | F32, F64, BF16, as a replica, a shard or a pinned value. Never tracked |
+| Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory |
+| Differentiation | First order, through `Run::backward`. The cotangent of a BF16 value is F32 |
+| Element types run | F64, F32 and BF16 on the CPU. No region has run on CUDA, HIP or WGPU |
+
 ## Runtime
 
 ### Devices

@@ -27,7 +27,7 @@ ones included.
 | `clumsy-gpu-driver`, the bindings | Tracks upstream | The bound CUDA, HIP and hipBLASLt declarations. cuBLASLt bindings are generated at build time from the SDK header. |
 | `clumsy-gpu-driver`, everything above the bindings | Prototype | Resource ownership, transfers, completion and profiling. On Linux, HIP buffers can be exported as DMA-BUFs. |
 | `clumsy-compute-macros`, `clumsy-simd`, `clumsy-rustflags` | Prototype | Kernel attributes and build-time configuration, SIMD text utilities, and the target facts of a device compilation. |
-| `clumsy-tensor` | Prototype | Storage, views, dispatch and autograd. |
+| `clumsy-tensor` | Prototype | Storage, views, dispatch and autograd. [Values spread over a mesh](docs/src/tensors/mesh.md) are computed inside one process. |
 | `clumsy-nn`, `clumsy-nn-macros` | Prototype | Modules, named state, optimizers and checkpoints. |
 | `clumsy-transformer` | Prototype | Model integration and decoder state. |
 | `clumsy-inference` | Prototype | OpenAI-compatible text serving with [optional HTTP bearer auth](docs/src/inference/serving.md#optional-http-bearer-key), sessions, [chat and image generation on separate GPUs](docs/src/inference/serving.md#fifo-model-residency), transcription, speech, embeddings and the command line. |
@@ -160,7 +160,9 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   can read from a supported local block device into a HIP DMA-BUF without a
   host staging buffer. The runtime can request [GPU memory registration with
   libfabric](docs/src/runtime/index.md#tagged-device-messages), but neither
-  native registration nor hardware RDMA has been verified.
+  native registration nor hardware RDMA has been verified. A region over
+  [values spread over a mesh](docs/src/tensors/mesh.md) runs its owners as
+  tasks of one thread: [no transport carries its exchanges](https://github.com/Wireless4024/clumsy-tensor/issues/52).
 - **Everything else that no table lists.** The
   [capability tables](docs/src/features/index.md) cover `clumsy-compute`, the GPU
   intrinsics, the GPU driver, Tensor, the `clumsy-kernels` GEMM routes and selected shader entries, and two kernel families. Anything missing from them is undocumented, which is
@@ -196,7 +198,9 @@ for more work. The following are directions, not assignments.
 - Capability tables for the remaining kernel families.
 - A formal deprecation policy, starting with 1.0.0.
 - Data parallelism and tensor parallelism across several cards, beyond today's
-  [layer placement](docs/src/models/placement.md).
+  [layer placement](docs/src/models/placement.md). The
+  [layouts, transitions and adjoints](docs/src/features/clumsy-tensor.md#distributed-values)
+  of such a split exist; running its owners on separate cards does not.
 - Sharding of parameters, gradients, optimizer state and experts.
 - Pipeline parallelism with less waiting. A stage in a plain pipeline idles
   while its neighbours work. A two-way schedule in the style of DualPipe, from
