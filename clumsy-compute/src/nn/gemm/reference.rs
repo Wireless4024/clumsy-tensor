@@ -106,12 +106,13 @@ unsafe fn generate_with<T: ArithmeticIdentity + MemoryValue, A: Dense<T, Dim = u
     }
     let output = RawTensor::new(args.output(), Contiguous::new(args.len() as usize));
     let (m, n, k) = (args.m() as usize, args.n() as usize, args.k() as usize);
+    // Nonempty output guarantees N > 0 even for the empty contraction's column lookup.
+    let n = core::num::NonZeroUsize::new_unchecked(n).get();
     if k == 0 {
         output.generate(|index| finish(index % n, T::ZERO));
         return;
     }
     let m = core::num::NonZeroUsize::new_unchecked(m).get();
-    let n = core::num::NonZeroUsize::new_unchecked(n).get();
     output.generate(
         #[inline(always)]
         |index| {
