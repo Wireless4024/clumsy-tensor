@@ -68,12 +68,6 @@ impl Seat {
             .context("a tracked value of a row has a cotangent")
     }
 
-    /// The local tensor of input `id` as the run computes on it: without the caller's history,
-    /// and a leaf when the row tracks it.
-    pub(super) fn admit(&self, id: ValueId, local: &Tensor) -> Result<Tensor> {
-        self.cut(id, local)
-    }
-
     /// The local tensor of output `id` as the caller gets it: a leaf of its own when the row
     /// tracks it, so a gradient taken from it stops there and can be read there.
     pub(super) fn hand_out(&self, id: ValueId, local: &Tensor) -> Result<Tensor> {
@@ -83,8 +77,9 @@ impl Seat {
         }
     }
 
-    /// End the history of `local` and, when the row tracks value `id`, start a new one there.
-    fn cut(&self, id: ValueId, local: &Tensor) -> Result<Tensor> {
+    /// The local tensor of value `id` as the run computes on it: without the history `local`
+    /// came with, and a leaf of a new one when the row tracks the value.
+    pub(super) fn cut(&self, id: ValueId, local: &Tensor) -> Result<Tensor> {
         if !self.plan.values()[id.0 as usize].tracked {
             return Ok(local.detach());
         }
@@ -141,6 +136,16 @@ pub struct Run<const I: usize, const O: usize> {
     pub(super) outputs: [Option<Tensor>; O],
 }
 
+impl<const I: usize, const O: usize> core::fmt::Debug for Run<I, O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Run")
+            .field("coord", &self.seat.coord)
+            .field("pass", &self.seat.pass)
+            .field("outputs", &self.outputs)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<const I: usize, const O: usize> Run<I, O> {
     /// This coordinate's local tensors of the outputs: a replica whole, a shard as the held
     /// pieces, `None` for a value that does not live here. An output the row tracks is a leaf,
@@ -150,6 +155,7 @@ impl<const I: usize, const O: usize> Run<I, O> {
         &self.outputs
     }
 
+    /// The outputs of [`Self::outputs`], for a caller that runs no backward pass.
     pub fn into_outputs(self) -> [Option<Tensor>; O] {
         self.outputs
     }
@@ -195,6 +201,17 @@ impl<const I: usize, const O: usize> Run<I, O> {
             }
         }
 
+        // Nor does a pass start that an entry would stop halfway.
+        for entry in plan.backward_entries() {
+            if let ExchangeEntry::Backward {
+                transition: transition @ (Transition::ReduceScatter { .. } | Transition::TakeShard { .. }),
+                ..
+            } = entry
+            {
+                anyhow::bail!("no rule sends a cotangent back through {:?}", transition.kind());
+            }
+        }
+
         let mut store = GradStore::new();
         let local = |value: ValueId| {
             locals[value.0 as usize]
@@ -211,7 +228,7 @@ impl<const I: usize, const O: usize> Run<I, O> {
 
         let forward = plan.forward_entries().len();
         // By backward entry: what the transitions among its uses send back.
-        let mut sent_back: Vec<Option<Tensor>> = vec![None; plan.backward_entries().len()];
+        let mut sent_back: Box<[Option<Tensor>]> = vec![None; plan.backward_entries().len()].into();
         for value in (0..plan.values().len()).rev() {
             let id = ValueId(value as u32);
             let Some(declared) = plan.cotangent(id) else { continue };
@@ -225,12 +242,6 @@ impl<const I: usize, const O: usize> Run<I, O> {
                 };
                 if *at != id {
                     continue;
-                }
-                if matches!(
-                    transition,
-                    Transition::ReduceScatter { .. } | Transition::TakeShard { .. }
-                ) {
-                    anyhow::bail!("no rule sends a cotangent back through {:?}", transition.kind());
                 }
                 let entry = (forward + port) as u32;
                 let contributed = plan

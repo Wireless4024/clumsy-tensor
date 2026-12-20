@@ -143,7 +143,7 @@ async fn a_reduction_matches_the_single_owner_product() -> Result<()> {
     };
     let (first, second) = try_join(run(0, local(0).await?), run(1, local(1).await?)).await?;
     let [first, second] = [first, second].map(|[sum]| sum.unwrap());
-    // The local history of a tracked input ends at the transition.
+    // The row tracks no input, so the history the caller's tensor came with ends at the run.
     assert!(!first.requires_grad() && !second.requires_grad());
     // Every coordinate adds the same terms in the same order.
     assert_eq!(values(&first).await?, values(&second).await?);

@@ -26,7 +26,8 @@ impl ExchangeKey {
         }
     }
 
-    /// The instance of the forward or backward pass the payload belongs to.
+    /// The run the payload belongs to. The forward and the backward exchanges of one run share
+    /// its pass number and differ by entry.
     pub const fn pass(self) -> u64 {
         self.pass
     }

@@ -12,14 +12,15 @@ use super::{
 
 /// An operation, an input or a whole run that was turned down.
 ///
-/// A refused step has done no arithmetic and no exchange. A run refused when it ends, because
-/// it took fewer steps than its row or handed back other outputs, has computed and exchanged
-/// everything before that.
+/// A step is refused before its arithmetic and its exchange, with one exception:
+/// [`Cause::Tape`] judges the result of the arithmetic and comes after it. A run refused when it
+/// ends, because it took fewer steps than its row or handed back other outputs, has computed
+/// and exchanged everything before that.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// The step of the region that was refused. `None` when no step was: the rulebook was asked
-    /// about bare labels, an input or a cotangent was turned down, or a run was refused when it
-    /// ended.
+    /// about bare labels, an operation ran outside a region, an input, a coordinate's share of
+    /// one or a cotangent was turned down, or a run was refused when it ended.
     pub at: Option<RefusedAt>,
     pub cause: Cause,
 }
@@ -194,7 +195,9 @@ impl fmt::Display for Cause {
                 )
             }
             Self::Strayed => f.write_str("the run left its plan"),
-            Self::Tape => f.write_str("the local result is not tracked the way its row says"),
+            Self::Tape => {
+                f.write_str("the local result has another format, tracking or cotangent type than its row says")
+            }
             Self::Cotangent { output } => write!(f, "output {output} does not take this cotangent here"),
             Self::NoPlan => f.write_str("a mesh operation ran outside a region"),
             Self::ForeignValue => f.write_str("the value belongs to another region"),

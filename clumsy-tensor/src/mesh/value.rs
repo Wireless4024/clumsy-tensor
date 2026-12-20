@@ -1,8 +1,9 @@
 //! The values of a region. A partial is a type of its own with only the linear operations.
 //!
 //! Every method checks its operands and records its step before its first suspension point, so
-//! a refusal arrives before any arithmetic. In a dry run nothing else happens. In a run the
-//! step is then computed on this coordinate's local tensors, when its result lives here.
+//! a step the rulebook or the row turns down is refused before any arithmetic. In a dry run
+//! nothing else happens. In a run the step is then computed on this coordinate's local tensors,
+//! when its result lives here, and a result that is not what the row says is refused after it.
 
 use std::sync::Arc;
 

@@ -216,7 +216,7 @@ pub async fn follow<const I: usize, const O: usize>(
     let mut locals = Vec::with_capacity(I);
     for (input, local) in inputs.iter().enumerate() {
         locals.push(match local {
-            Some(local) => Some(seat.admit(ValueId(input as u32), local)?),
+            Some(local) => Some(seat.cut(ValueId(input as u32), local)?),
             None => None,
         });
     }
