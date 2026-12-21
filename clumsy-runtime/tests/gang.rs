@@ -306,7 +306,12 @@ fn more_than_an_inbox_crosses_both_ways_to_a_late_receiver() {
             io::Result::Ok(())
         };
         try_join(crossing(&first, 0, 1), crossing(&second, 1, 0)).await.unwrap();
-        try_join(first.finish(), second.finish()).await.unwrap();
+        // A member that parts twice at once parts once, and so does one that parts again.
+        try_join(try_join(first.finish(), first.finish()), second.finish())
+            .await
+            .unwrap();
+        first.finish().await.unwrap();
+        first.check().unwrap();
     });
 }
 

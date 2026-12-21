@@ -31,6 +31,7 @@ use crate::{
         TcpListener,
         TcpStream,
     },
+    sync::LocalSemaphore,
     tagged::{
         Policy,
         TaggedEndpoint,
@@ -124,6 +125,8 @@ pub struct Attempt {
     routes: Box<[Option<Route>]>,
     meeting: TcpStream,
     until: Instant,
+    /// One parting at a time: a goodbye is said once on each session.
+    parting: LocalSemaphore,
     finished: Cell<bool>,
 }
 
@@ -223,6 +226,7 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         routes: routes.into(),
         meeting,
         until,
+        parting: LocalSemaphore::new(1),
         finished: Cell::new(false),
     })
 }
@@ -374,8 +378,10 @@ impl Attempt {
 
     /// Part from every peer: say goodbye on each session and wait for the peer's. A session
     /// that ends without one is a failure, so a member that leaves early is told apart from
-    /// one that is done. An attempt that has finished has nothing left to part from.
+    /// one that is done. An attempt parts once: a call that finds a parting under way waits
+    /// for it and ends as it did.
     pub async fn finish(&self) -> io::Result<()> {
+        let _turn = self.parting.acquire().await;
         if !self.finished.get() {
             try_join_all(self.routes.iter().flatten().map(Route::farewell)).await?;
             self.finished.set(true);
