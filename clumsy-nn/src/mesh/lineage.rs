@@ -635,9 +635,28 @@ fn same_names(stored: &Stored) -> bool {
 
 /// Whether the parts of `manifest` are one state: of each store, every value is described the
 /// same way wherever it is held, its copies are equal, and what is held of it in parts is
-/// all of it, once.
+/// all of it, once. An alias names one value, and every part that holds the value knows it by
+/// that alias, so a seat restores the aliases of what it holds whichever parts it reads.
 fn one_state(manifest: &Manifest) -> Outcome<(), Box<str>> {
     for kind in Kind::ALL {
+        let store = kind.name();
+        let mut known: BTreeMap<&str, &str> = BTreeMap::new();
+        for part in &manifest.parts {
+            for (alias, name) in &part.stored(kind).aliases {
+                if *known.entry(alias).or_insert(name) != &**name {
+                    return Err(format!("{alias} names two values of the {store} stores").into());
+                }
+            }
+        }
+        for part in &manifest.parts {
+            let stored = part.stored(kind);
+            for (alias, name) in &known {
+                let holds = stored.state.iter().any(|info| &*info.name == *name);
+                if holds && stored.aliases.get(*alias).map(|name| &**name) != Some(*name) {
+                    return Err(format!("{name} of the {store} stores is not known as {alias} by every holder").into());
+                }
+            }
+        }
         let mut values: BTreeMap<&str, Vec<(&StateInfo, &str)>> = BTreeMap::new();
         for part in &manifest.parts {
             let stored = part.stored(kind);
@@ -647,7 +666,6 @@ fn one_state(manifest: &Manifest) -> Outcome<(), Box<str>> {
             }
         }
         for (name, holders) in values {
-            let store = kind.name();
             let (first, _) = holders[0];
             let whole = |info: &StateInfo| info.held.as_ref().map(|held| held.whole().to_vec());
             let mut covered = 0;
@@ -875,10 +893,10 @@ impl Checkpoint {
                     }
                 }
                 // An alias of a value this seat holds is part of the value's store.
-                let own: Vec<_> = live.aliases().into_iter().collect();
+                let (own, names) = (live.aliases(), live.info());
                 for (alias, name) in &aliases {
-                    let here = live.info().into_iter().any(|info| *info.name == **name);
-                    if here && !own.iter().any(|(a, n)| a == alias && n == name) {
+                    let here = names.iter().any(|info| *info.name == **name);
+                    if here && own.get(alias) != Some(name) {
                         return Err(refused(format!(
                             "the checkpoint knows {name} of the {store} store as {alias}, and {coord} does not"
                         )));

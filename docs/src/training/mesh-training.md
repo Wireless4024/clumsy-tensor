@@ -146,7 +146,8 @@ A directory is a checkpoint once its window has a mark, and not before. A
 window is left without one, with its cause, when:
 
 - a part was not written, or not within `within`;
-- a value is not described alike by every coordinate that holds it;
+- a value is not described alike, or not known by the same aliases, by every
+  coordinate that holds it;
 - two copies of a value differ, or the parts that are held of a described
   value overlap or do not cover it;
 - another replica holds another state than replica 0 wrote;
@@ -204,8 +205,11 @@ window, and a launcher ends the job without starting a gang again:
   of other dims or another element type than its parameter declares, or one
   that is not an F32, an F64 or a BF16 tensor;
 - a seed that is not an F32 or an F64 tensor;
-- a process whose samples, controls or version are not those of the first
-  window it meets;
+- a process whose samples or version are not those of the first window it
+  meets, or whose controls are not those of the first window it meets that
+  takes a step;
+- a process that asks for a checkpoint when the first window it meets takes a
+  step;
 - a checkpoint asked of a driver that keeps no lineage, and a seat with a
   value that is both encoded and described as a part;
 - a log file that is already there.

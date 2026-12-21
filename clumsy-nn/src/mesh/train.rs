@@ -573,7 +573,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// other replica holds the same, lists them, and marks the window in the ledger of the
     /// lineage. What it finds wrong leaves the window without a mark and is the cause in
     /// [`Saved::kept`]: a part that was not written, a value whose copies differ, a value
-    /// the parts do not cover. The run goes on either way.
+    /// the parts do not cover, a value its holders know by other aliases. The run goes on
+    /// either way.
     ///
     /// Nothing is returned by a replay, which writes nothing, and once the process that opens
     /// the windows has parted. A driver that keeps no lineage is [refused](gang::Refusal).
@@ -769,9 +770,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// anything of the window, since another attempt would get it wrong again: a coordinate
     /// that sends nothing back, a parameter the optimizer updates that no cotangent comes
     /// back for, a cotangent of other dims or another element type than its parameter
-    /// declares or that is not an F32, an F64 or a BF16 tensor, and a process whose samples,
-    /// controls or version are not those of the first window it meets. A process that comes
-    /// to differ later has diverged, and leaves with an error.
+    /// declares or that is not an F32, an F64 or a BF16 tensor, a process whose samples or
+    /// version are not those of the first window it meets, and one whose controls are not
+    /// those of the first window it meets that takes a step. A process that comes to differ
+    /// later has diverged, and leaves with an error.
     pub async fn step(
         &mut self,
         until: Position,

@@ -104,6 +104,8 @@ struct Asked {
 enum Odd {
     /// A value nobody describes, held alike everywhere.
     Same,
+    /// A value nobody describes, held alike everywhere, that one slice knows by another name.
+    Known,
     /// A value nobody describes, of which each slice holds another.
     Slices,
     /// A value nobody describes, of which each replica holds another.
@@ -243,7 +245,7 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
         if let Some(odd) = asked.odd {
             let short = clumsy_nn::mesh::held(&labels[2], MeshCoord::new(coord.index(REPLICA), 0, 0))?;
             let (dims, phase) = match odd {
-                Odd::Same => (vec![3], 0),
+                Odd::Same | Odd::Known => (vec![3], 0),
                 Odd::Slices => (vec![3], coord.index(SLICE)),
                 Odd::Replicas => (vec![3], coord.index(REPLICA)),
                 Odd::Short => (short.dims(), 0),
@@ -252,6 +254,9 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
             model.insert_buffer("odd", TensorMut::from_slice(&values, &dims)?)?;
             if odd == Odd::Short {
                 model.declare_held("odd", short)?;
+            }
+            if odd == Odd::Known && coord.index(SLICE) == 0 {
+                model.alias("other", "odd")?;
             }
         }
         let odd = Some(coord) == coords.last();
@@ -644,6 +649,7 @@ fn a_member_of_a_job_that_trains() {
             .map_or(0..0, |poison| numbers(poison)[0]..numbers(poison)[1]);
         let odd = world.setting("odd").map(|odd| match odd {
             "same" => Odd::Same,
+            "known" => Odd::Known,
             "slices" => Odd::Slices,
             "replicas" => Odd::Replicas,
             _ => Odd::Short,
@@ -1301,6 +1307,10 @@ fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
             "(replica 1, stage 0, slice 0) holds another state than replica 0 wrote",
         ),
         (Some(Odd::Short), "the parts of odd of the model stores do not cover it"),
+        (
+            Some(Odd::Known),
+            "odd of the model stores is not known as other by every holder",
+        ),
     ];
     for (case, (odd, cause)) in cases.into_iter().enumerate() {
         let kept = scratch(&format!("unmarked-{case}"));
