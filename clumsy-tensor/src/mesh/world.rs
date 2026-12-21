@@ -326,7 +326,8 @@ impl World {
     ///
     /// A gang is taken back in every slot or not at all, and only when its process that
     /// asked still stands as the window opens. Another member of gang 0 that holds no member
-    /// of the gang then waits for one, for half the [deadline of a pass](Self::pass_deadline).
+    /// of the gang then waits for one, up to half the
+    /// [deadline of a pass](Self::pass_deadline).
     /// When none comes the window is void, it can take as long as that deadline, and the gang
     /// is lost again.
     pub fn admit(&self, member: gang::Member) -> bool {

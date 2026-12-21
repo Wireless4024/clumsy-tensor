@@ -33,7 +33,7 @@
 //! [asks](Publisher::asking), and is no part of any window until the publisher's program
 //! [takes it back](Publisher::admit). The next window is then sealed with it under a
 //! generation of its own, and each member of the hub makes the caller it holds a session of
-//! that window. A member whose caller has yet to come waits for it, for half the deadline of
+//! that window. A member whose caller has yet to come waits for it, up to half the deadline of
 //! a pass, and then says that it holds none, which voids the window and puts the gang out
 //! again. The cohort checks nothing of what a gang that comes back holds: to bring it to
 //! the state the next window opens on is the program's. A gang that asks waits as long as
@@ -1065,7 +1065,7 @@ impl Column {
     ///
     /// The members of a gang call at the same time, each the member of the hub in its own
     /// slot, and the publisher takes a gang back on the caller of its own. So a caller that
-    /// may still come, or that is not yet held to all this member agreed, is waited for, for
+    /// may still come, or that is not yet held to all this member agreed, is waited for, up to
     /// half the deadline of a pass: a member that waits on this one inside a pass of the
     /// window keeps the other half.
     async fn join(&self, window: &Window) -> Box<[Member]> {
@@ -1294,7 +1294,7 @@ impl Publisher {
     /// stands now.
     ///
     /// Nothing is checked of what the gang holds. Every member of the hub makes the caller it
-    /// holds of the gang a session of the window. A member that holds none waits for one, for
+    /// holds of the gang a session of the window. A member that holds none waits for one, up to
     /// half the deadline of a pass, and every member in its slot is told of the window that
     /// much later. When none comes it says so: the window is then void, and the gang is
     /// expelled before the next one. The members of the gang that are sessions of that
@@ -1600,7 +1600,7 @@ impl Relay {
     /// gangs it is sealed with. Nothing once the publisher has said goodbye. A gang the
     /// publisher expels meanwhile is expelled in this slot too. A gang the window
     /// [takes back](Publisher::admit) becomes a session of this slot when this member holds
-    /// its caller. A caller that has yet to come is waited for, for half the deadline of a
+    /// its caller. A caller that has yet to come is waited for, up to half the deadline of a
     /// pass, and its gang is [reported](Self::report) out of the cohort here when it does
     /// not come.
     pub async fn opened(&self) -> io::Result<Option<Window>> {

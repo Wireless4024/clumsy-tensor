@@ -262,14 +262,14 @@ let window = hub.open(state, note).await?;
 `Publisher::asking` names the gangs that ask, in the order of their numbers,
 and `Publisher::admit` has the next window sealed with one of them. Each
 member of the hub then makes the caller it holds a session of that window. A
-member whose caller has yet to come waits for it, for half the pass deadline,
-and then says that it holds none: the window is void, and the gang is out
-again before the next one. The cohort checks nothing of what the gang holds,
-so a program takes a gang back only into a window whose state the gang can
-come by, and says how in the note of that window. A program that never calls
-`admit` leaves the gang
-waiting: the job goes on without it, and when the hub finishes the gang's
-sessions are closed and the job ends with status 1 and the gang's name.
+member whose caller has yet to come waits for it, up to half the pass
+deadline, and then says that it holds none: the window is void, and the gang
+is out again before the next one. The cohort checks nothing of what the gang
+holds, so a program takes a gang back only into a window whose state the gang
+can come by, and says how in the note of that window. A program that never
+calls `admit` leaves the gang waiting: the job goes on without it, and when
+the hub finishes the gang's sessions are closed and the job ends with status
+1 and the gang's name.
 
 A mesh program takes its end of the cohort through its `World`. Started with
 `--gangs N` each gang runs one replica of the mesh, and the sum that brings a
@@ -451,7 +451,7 @@ and the sessions and routes between members.
   `--restarts 0` it ends when the gang is lost.
 - **A gang is taken back in every slot or not at all.** The publisher sees
   the caller of its own slot only. Another member of the hub that holds no
-  caller of the gang as the window opens waits for one, for half the pass
+  caller of the gang as the window opens waits for one, up to half the pass
   deadline, and every member in its slot is told of the window that much
   later. When none comes that window is void, and it can take as long as the
   pass deadline: the members of the gang that were taken may wait for the

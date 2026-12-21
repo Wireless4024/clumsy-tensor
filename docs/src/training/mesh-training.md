@@ -214,7 +214,9 @@ What it costs, and where it stops:
   within the [pass deadline](../runtime/gangs.md#options) of the others. That
   deadline is also every wait inside a gang and the time after which a member
   is taken for stuck, so raising it for a long restore slows the detection of
-  every lost member.
+  every lost member. A process of the gang that calls the hub after the
+  window has opened is waited for, up to half that deadline, and the processes
+  in its slot start the step that much later.
 - A checkpoint without a mark takes nobody back. A window that takes a gang
   back and comes out void may not have either: the gang was lost again, or
   one of its processes had not called the hub half a pass deadline after the
@@ -240,10 +242,11 @@ What it costs, and where it stops:
   it steps, and when it asks for a checkpoint, from where its driver is after
   a step. Before its first step a process that comes back is where the epoch
   began, not where the others are.
-- A gang that starts again runs the executable the job was started with. A
-  program file that was replaced while the job ran is another build, which
-  the hub [refuses](../runtime/gangs.md#what-ends-a-gang), and a refusal ends
-  the job.
+- A gang that starts again runs the program file the job was started with,
+  as that file is when the gang starts. One that was replaced while the job
+  ran is another build, which the hub
+  [refuses](../runtime/gangs.md#what-ends-a-gang), and a refusal ends the
+  job.
 - Taking a gang back has run on the CPU in F64, on one host and one local
   filesystem, as three gangs of two members.
 

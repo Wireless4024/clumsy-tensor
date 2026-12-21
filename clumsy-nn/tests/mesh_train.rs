@@ -94,6 +94,9 @@ struct Asked {
     /// Whether this process waits, before its first step, for a checkpoint of its lineage to
     /// be marked, and cuts the parts of that checkpoint short.
     spoils: bool,
+    /// How long this process waits before its first step, in milliseconds: as long as a
+    /// restore that is slow in one slot would keep it from the window that takes it back.
+    slow: Option<u64>,
     /// What each coordinate holds beside what is trained.
     odd: Option<Odd>,
     /// Whether the stores say nothing of what their values are parts of.
@@ -374,6 +377,9 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
     // What a driver reads of its lineage is read by here, before the processes wait on each
     // other.
     world.start().await?;
+    if let Some(slow) = asked.slow {
+        world.idle(sleep(Duration::from_millis(slow))).await?;
+    }
     if let (true, Some(lineage)) = (asked.spoils, world.lineage()) {
         let marked = loop {
             match Checkpoint::latest(lineage)? {
@@ -421,7 +427,18 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
             // A gang that was lost takes longer to start again than the windows that are left
             // take, so the process that would take it back waits for it.
             if asked.admits.is_some() && world.opens() && window.verdict == Decision::Void {
-                while world.asking().is_empty() {
+                // The gangs that were killed in this window, but for the one that opens them.
+                let here = |(epoch, replica, pass): &(u64, u32, u64)| {
+                    (*epoch, *pass) == (world.epoch(), window.window) && *replica != 0
+                };
+                let lost = asked.dies.iter().filter(|kill| here(kill)).count();
+                // A gang that spoils the checkpoint it is taken back on, that comes back
+                // counting other samples or that is slow in a slot is lost in the window that
+                // takes it back, which no kill names.
+                let unnamed = ["spoils", "strays", "slow"];
+                let unnamed = unnamed.iter().any(|name| world.setting(name).is_some());
+                let lost = lost.max(usize::from(unnamed));
+                while world.asking().len() < lost {
                     world.idle(sleep(Duration::from_millis(20))).await?;
                 }
             }
@@ -694,6 +711,10 @@ fn a_member_of_a_job_that_trains() {
             let mut rate = || rates.next().unwrap().parse::<f64>().unwrap();
             (gang == bootstrap.gang.gang).then(|| [rate(), rate()])
         });
+        // The gang that its launcher started again first comes back counting other samples
+        // to the replicas than the run does, as it [spoils](Asked::spoils) a checkpoint: no
+        // other strays. What a checkpoint holds cannot differ so, since the gang restores it.
+        let strays = world.setting("strays").is_some() && bootstrap.gang.incarnation == 4;
         let asked = Asked {
             forgets: world.setting("forgets").is_some(),
             log: world.setting("log").map(PathBuf::from),
@@ -703,8 +724,11 @@ fn a_member_of_a_job_that_trains() {
             // The first incarnations of a job of three gangs are 1 to 3. The gang that its
             // launcher started again first is the next, and no other spoils anything.
             spoils: world.setting("spoils").is_some() && bootstrap.gang.incarnation == 4,
+            // Only the last member of that incarnation is slow.
+            slow: (world.setting("slow").map(|slow| numbers(slow)[0]))
+                .filter(|_| bootstrap.gang.incarnation == 4 && bootstrap.slot == 1),
             unrecorded: world.setting("unrecorded").is_some(),
-            miscounts: world.setting("counts").is_some_and(|counts| numbers(counts)[0] == gang),
+            miscounts: strays || world.setting("counts").is_some_and(|counts| numbers(counts)[0] == gang),
             poison,
             dies,
             falls,
@@ -727,13 +751,18 @@ fn a_member_of_a_job_that_trains() {
 /// Launch a job of three gangs of two members, each of which is this binary again, and say how
 /// it ended and where its members said what they were left with.
 fn job(name: &str, settings: &[(&str, String)], restarts: u32) -> (End, PathBuf) {
+    job_within(name, settings, restarts, Duration::from_secs(60))
+}
+
+/// A [`job`] whose waits on a peer have the deadline `pass_deadline`.
+fn job_within(name: &str, settings: &[(&str, String)], restarts: u32, pass_deadline: Duration) -> (End, PathBuf) {
     let seen = scratch(&format!("seen-{name}"));
     let mut all = vec![("seen", seen.to_str().unwrap().to_owned())];
     all.extend(settings.iter().cloned());
     let job = Job {
         name: "mesh training".into(),
         rendezvous_deadline: Duration::from_secs(60),
-        pass_deadline: Duration::from_secs(60),
+        pass_deadline,
         settings: Entries::new(all).unwrap(),
         members: vec![Entries::default(); 2].into(),
         gangs: 3,
@@ -944,6 +973,193 @@ fn a_gang_that_is_lost_is_taken_back_on_a_checkpoint_and_trains_on() {
 }
 
 #[test]
+fn two_gangs_that_are_lost_in_one_window_are_taken_back_together() {
+    let (logs, own) = (scratch("both-log"), scratch("both-own"));
+    // The last member of each gang but the one that opens the windows is killed inside
+    // window 1, and the process that opens them waits until both gangs ask.
+    let settings = [
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("dies", "1:1:1+1:2:1".to_owned()),
+        ("admits", "30000".to_owned()),
+        ("checkpoint", "4".to_owned()),
+    ];
+    let (ended, seen) = job("both", &settings, 2);
+    assert_eq!(ended, End::Finished);
+    // One checkpoint, of the one gang that stood, brings both back into one window.
+    let log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
+    let steps = vec![(0, Commit), (1, Void), (3, Commit), (4, Commit), (5, Commit)];
+    assert_eq!(came(&log), (steps, vec![(2, true), (6, true)]));
+    for window in &log.windows[2..] {
+        let gangs: Vec<u64> = window.sealed.iter().map(|[gang, _]| *gang).collect();
+        assert_eq!(gangs, [0, 1, 2]);
+    }
+    for (gang, slot) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+        let (hub, returned) = (member(&seen, 0, slot), member(&seen, gang, slot));
+        assert_eq!(returned.saved, hub.saved, "gang {gang} slot {slot}");
+    }
+    // The job took the steps of a process alone that lost nothing.
+    let asked = Asked {
+        log: Some(own.clone()),
+        checkpoints: vec![4],
+        ..Default::default()
+    };
+    alone(asked, UNTIL, Vec::new()).unwrap();
+    let theirs = Checkpoint::latest(&logs).unwrap().expect("the job took a checkpoint");
+    let ours = Checkpoint::latest(&own)
+        .unwrap()
+        .expect("the process took a checkpoint");
+    assert_eq!(theirs.digest(), ours.digest());
+}
+
+#[test]
+fn a_job_that_loses_its_hub_while_it_takes_a_gang_back_goes_on_from_that_checkpoint() {
+    let logs = scratch("hub-back-log");
+    // Gang 1 is lost in window 1. Window 2 is the checkpoint it is taken back on, and the
+    // last member of gang 0 is killed inside window 3, which takes it back.
+    let settings = [
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("dies", "1:1:1+1:0:3".to_owned()),
+        ("admits", "30000".to_owned()),
+    ];
+    let (ended, _) = job("hub-back", &settings, 2);
+    assert_eq!(ended, End::Finished);
+    assert_eq!(came(&Log::<f64>::read(&log_path(&logs, 1)).unwrap()).1, [(2, true)]);
+    // Every gang starts again under the next epoch, from the checkpoint the gang was to come
+    // back on, and takes the three steps that are left.
+    let again = Log::<f64>::read(&log_path(&logs, 2)).unwrap();
+    let header = again.header.as_ref().unwrap();
+    assert_eq!((header.epoch, header.start), (2, Position { version: 1, cursor: 6 }));
+    let steps: Vec<_> = again.windows.iter().map(|window| window.verdict).collect();
+    assert_eq!((steps, again.heard), (vec![Commit; 3], true));
+}
+
+/// The gangs each window of `log` is sealed with, with the incarnation of each.
+fn sealed(log: &Log<f64>) -> Vec<Vec<[u64; 2]>> {
+    log.windows.iter().map(|window| window.sealed.to_vec()).collect()
+}
+
+#[test]
+fn a_gang_that_is_lost_again_in_the_window_that_takes_it_back_is_taken_back_later() {
+    let logs = scratch("again-log");
+    // The last member of gang 1 is killed inside window 1, and the last member of its next
+    // incarnation inside window 3, which takes the gang back.
+    let settings = [
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("dies", "1:1:1+1:1:3".to_owned()),
+        ("admits", "30000".to_owned()),
+    ];
+    let (ended, seen) = job("again", &settings, 2);
+    assert_eq!(ended, End::Finished);
+    // The next try waits a step, and the incarnation after that comes back on a checkpoint
+    // of its own.
+    let log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
+    let steps = vec![(0, Commit), (1, Void), (3, Void), (4, Commit), (6, Commit), (7, Commit)];
+    assert_eq!(came(&log), (steps, vec![(2, true), (5, true)]));
+    let sealed = sealed(&log);
+    let gangs = |at: usize| sealed[at].iter().map(|[gang, _]| *gang).collect::<Vec<_>>();
+    assert_eq!(
+        [gangs(2), gangs(3), gangs(4)],
+        [vec![0, 1, 2], vec![0, 2], vec![0, 1, 2]]
+    );
+    assert!(sealed[4][1][1] > sealed[2][1][1]);
+    for slot in 0..2 {
+        let (hub, returned) = (member(&seen, 0, slot), member(&seen, 1, slot));
+        assert_eq!(returned.parameters, hub.parameters, "slot {slot}");
+    }
+}
+
+#[test]
+fn a_gang_that_is_taken_back_stays_when_another_gang_voids_its_window() {
+    let logs = scratch("other-log");
+    // The last member of gang 1 is killed inside window 1. Window 3 takes its next
+    // incarnation back, and the last member of gang 2 is killed inside it.
+    let settings = [
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("dies", "1:1:1+1:2:3".to_owned()),
+        ("admits", "30000".to_owned()),
+    ];
+    let (ended, seen) = job("other", &settings, 2);
+    assert_eq!(ended, End::Finished);
+    let log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
+    let steps = vec![(0, Commit), (1, Void), (3, Void), (4, Commit), (6, Commit), (7, Commit)];
+    assert_eq!(came(&log), (steps, vec![(2, true), (5, true)]));
+    // The window that took gang 1 back is void over gang 2, and gang 1 is in the next one
+    // all the same, as the incarnation that window 3 was sealed with.
+    let sealed = sealed(&log);
+    let gangs = |at: usize| sealed[at].iter().map(|[gang, _]| *gang).collect::<Vec<_>>();
+    assert_eq!(
+        [gangs(2), gangs(3), gangs(4)],
+        [vec![0, 1, 2], vec![0, 1], vec![0, 1, 2]]
+    );
+    assert_eq!(sealed[3][1], sealed[2][1]);
+    assert!(sealed[4][2][1] > sealed[2][2][1]);
+    for (gang, slot) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+        let (hub, returned) = (member(&seen, 0, slot), member(&seen, gang, slot));
+        assert_eq!(returned.parameters, hub.parameters, "gang {gang} slot {slot}");
+    }
+}
+
+#[test]
+fn a_gang_that_comes_back_counting_other_samples_fails_and_is_not_refused() {
+    let logs = scratch("strays-log");
+    let settings = [
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("dies", "1:1:1".to_owned()),
+        ("admits", "30000".to_owned()),
+        ("strays", "yes".to_owned()),
+    ];
+    // What differs at the window that takes a gang back is an ordinary error. A refusal
+    // would end the job as one that no other attempt can run.
+    let (ended, seen) = job("strays", &settings, 1);
+    let End::Failed(reason) = ended else {
+        panic!("{ended:?}");
+    };
+    assert!(
+        reason.starts_with("gang 1: ") && reason.contains("exit status: 1"),
+        "{reason}"
+    );
+    let told = [said(&seen, 1, 0), said(&seen, 1, 1)];
+    let takes = ["window 3 is opened with", "\"takes\":[1,2,3]", "\"takes\":[2,1,3]"];
+    assert!(
+        told.iter().any(|told| takes.iter().all(|part| told.contains(part))),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_gang_that_is_slow_in_one_slot_when_it_is_taken_back_is_lost_alone() {
+    let logs = scratch("slow-log");
+    // The last member of gang 1 is killed inside window 1. The last member of its next
+    // incarnation keeps away from window 3, which takes the gang back, for longer than the
+    // deadline of a pass, as a restore that is slow in one slot would.
+    let settings = [
+        ("log", logs.to_str().unwrap().to_owned()),
+        ("dies", "1:1:1".to_owned()),
+        ("admits", "30000".to_owned()),
+        ("slow", "8000".to_owned()),
+    ];
+    let (ended, seen) = job_within("slow", &settings, 2, Duration::from_secs(3));
+    assert_eq!(ended, End::Finished);
+    // The window is void at the deadline, and the gang is all that is lost: the gangs that
+    // stood go on under the same epoch, and the next incarnation comes back later.
+    assert!(!log_path(&logs, 2).exists());
+    let log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
+    let steps = vec![(0, Commit), (1, Void), (3, Void), (4, Commit), (6, Commit), (7, Commit)];
+    assert_eq!(came(&log), (steps, vec![(2, true), (5, true)]));
+    let sealed = sealed(&log);
+    let gangs = |at: usize| sealed[at].iter().map(|[gang, _]| *gang).collect::<Vec<_>>();
+    assert_eq!(
+        [gangs(2), gangs(3), gangs(4)],
+        [vec![0, 1, 2], vec![0, 2], vec![0, 1, 2]]
+    );
+    assert!(sealed[4][1][1] > sealed[2][1][1]);
+    for (gang, slot) in [(1, 0), (1, 1), (2, 0), (2, 1)] {
+        let (hub, other) = (member(&seen, 0, slot), member(&seen, gang, slot));
+        assert_eq!(other.parameters, hub.parameters, "gang {gang} slot {slot}");
+    }
+}
+
+#[test]
 fn a_gang_is_not_taken_back_on_a_checkpoint_that_has_no_mark() {
     let logs = scratch("unmarked-log");
     // Each replica holds another value of one name, so no checkpoint of this job is one
@@ -1000,7 +1216,8 @@ fn a_gang_that_cannot_read_the_checkpoint_it_is_taken_back_on_fails_and_the_job_
     // With one left the job goes on: the window that took the gang back is void, the next
     // try waits a step, and the incarnation after that is taken back on another checkpoint.
     let (ended, seen, log) = spoiled("spoiled-again", 2);
-    assert_eq!(ended, End::Finished);
+    let told = [said(&seen, 1, 0), said(&seen, 1, 1)];
+    assert_eq!(ended, End::Finished, "{told:?} {:?}", came(&log));
     let steps = vec![(0, Commit), (1, Void), (3, Void), (4, Commit), (6, Commit), (7, Commit)];
     assert_eq!(came(&log), (steps, vec![(2, true), (5, true)]));
     let sealed = |at: usize| log.windows[at].sealed.iter().map(|[gang, _]| *gang).collect::<Vec<_>>();

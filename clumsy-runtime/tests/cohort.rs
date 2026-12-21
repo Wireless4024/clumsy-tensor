@@ -1133,7 +1133,13 @@ fn a_gang_that_calls_again_is_taken_back_in_the_order_of_the_gangs() {
 
         // The next incarnation calls before the hub has opened another window: nobody has
         // expelled its gang yet, and the caller is held all the same, and held to what the
-        // hub agreed before it called.
+        // hub agreed before it called. A caller that says nothing holds up nobody, at either
+        // member of the hub.
+        let seats = cast.attempts[0][0].table().seats();
+        let listens = seats.iter().map(|seat| seat.cohort.clone().unwrap());
+        let silent: Vec<_> = listens
+            .map(|listens| std::net::TcpStream::connect(&*listens).unwrap())
+            .collect();
         let (members, host) = again(&cast, LATER.incarnation).await;
         let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
         let agreed = try_join_all(called.iter().map(|spoke| spoke.agree("plan", b"one")));
@@ -1157,6 +1163,7 @@ fn a_gang_that_calls_again_is_taken_back_in_the_order_of_the_gangs() {
         assert_eq!(first.2.verdict, Verdict::Commit);
         assert!(cast.hub.asking().is_empty() && !cast.hub.admit(LATER));
         assert_eq!(states[1], states[0]);
+        drop(silent);
         (members, host).1
     });
     host.join().unwrap().unwrap();

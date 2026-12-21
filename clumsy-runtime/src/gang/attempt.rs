@@ -548,6 +548,9 @@ impl Attempt {
             Either::Left((outcome, _)) => {
                 if ran {
                     self.shared.stage(Stage::Running);
+                    // A wait shorter than a beat shows its launcher no other stage: the count
+                    // is what says that this member came out of it.
+                    self.shared.moved();
                 }
                 Ok(outcome)
             }
