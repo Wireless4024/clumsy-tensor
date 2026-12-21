@@ -281,8 +281,10 @@ impl Lifelines {
 
     /// The first member that does not show it is alive and moving, and in what way: one that
     /// has been silent for `silence`, or one that runs and has neither begun nor ended a wait
-    /// on a peer for `still`. A member that has not opened its lifeline is not judged here.
-    pub fn stuck(&self, silence: Duration, still: Option<Duration>) -> Option<String> {
+    /// on a peer for `still`. The one member of a gang of one has no peer in its gang: it is
+    /// judged by its waits from the first one it begins, on a member of another gang. A
+    /// member that has not opened its lifeline is not judged here.
+    pub fn stuck(&self, silence: Duration, still: Duration) -> Option<String> {
         // A member is judged as of the last look, which is where time the launcher was away
         // is taken off: a launcher stopped since then would count that against its members.
         let now = self.looked_at;
@@ -291,8 +293,8 @@ impl Lifelines {
             if now.duration_since(heard.heard_at) > silence {
                 return Some(format!("slot {slot} has been silent for {silence:?}"));
             }
-            let still = still.filter(|_| heard.stage == Stage::Running as u8)?;
-            (now.duration_since(heard.moved_at) > still)
+            let judged = heard.stage == Stage::Running as u8 && (self.members.len() > 1 || heard.moved > 0);
+            (judged && now.duration_since(heard.moved_at) > still)
                 .then(|| format!("slot {slot} runs and has moved nothing for {still:?}"))
         })
     }

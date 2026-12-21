@@ -176,8 +176,11 @@ if attempt.gang().gang == 0 {
 attempt.finish().await?;
 ```
 
-A share is bytes of the program's own, and so is a note of up to 4096 bytes
-on a window, a report or an outcome: the cohort carries no tensor. A window
+A share is bytes of the program's own, and so is a short note on a window, a
+report or an outcome: the cohort carries no tensor. A note is said in one word
+of at most 4096 bytes together with the cohort's own fields, the gangs of a
+window among them, and a longer one ends the attempt of the member that says
+it. A window
 ends in one of three ways, the same for every gang it was opened with:
 
 | Verdict | When | What a member does |
@@ -186,8 +189,9 @@ ends in one of three ways, the same for every gang it was opened with:
 | `Skip` | the hub or a report vetoed the window, or a gang computed from another state | applies nothing |
 | `Void` | a gang of the window was lost inside it | applies nothing |
 
-The hub times a spoke: each of its waits on one has the pass deadline. A spoke
-that is late or gone is lost to the cohort, and the hub's attempt goes on. A
+The hub times a spoke: each of its waits on one has the pass deadline. Once
+the cohort has gathered, a spoke that is late or gone is lost to the cohort,
+and the hub's attempt goes on. A
 transfer that began runs to its end with the lost gang's share left out, the
 window is void, and the next one is opened without that gang. A spoke waits
 for its hub as long as the hub lives, idle to the launcher as a member
@@ -219,19 +223,20 @@ with a member of it. A refused gang is not started again.
 A job of several gangs has one count of restarts for all of them. It ends as
 soon as one of its gangs is refused, or fails with no restart left: every
 other gang is ended with it, and the status and the cause are that gang's. A
-gang other than the hub
-starts again alone, and the other gangs go on. When the hub fails every gang
-of the job ends, and all of them start again under the next *epoch* of the
-job, for one restart. No process of an earlier epoch can join a gang of the
-new one or call its hub.
+gang other than the hub starts again alone, two seconds after it failed, and
+the other gangs go on. When the hub fails every gang of the job ends, and all
+of them start again under the next *epoch* of the job, for one restart. A
+gang that fell because the hub was failing is seen to within those two
+seconds: it goes with the hub and costs no restart of its own. No process of
+an earlier epoch can join a gang of the new one or call its hub.
 
 Each member keeps a *lifeline* to its launcher and sends a sign of life over
 it ten times a second, from a thread of its own, so a member stopped as a whole
 is told apart from one whose owner thread is busy. The sign carries a count of
 the waits on a peer the member has begun and ended: that is how a member
-stuck outside a hand-off is seen. A gang of one that is the only gang of its
-job has no peer and is not judged by it, and neither is a member that is
-[idle](#serve-requests). A launcher
+stuck outside a hand-off is seen. The member of a gang of one has no peer
+until it waits on a member of another gang and is not judged by it before
+that, and neither is a member that is [idle](#serve-requests). A launcher
 that was stopped itself, with its whole job by a shell for one, does not hold
 the time it was away against its members. Until it has finished, a member
 whose launcher is gone leaves at once.
@@ -297,8 +302,9 @@ and the sessions and routes between members.
   again and keeps nothing of the failed attempt, a request it was answering
   included.
 - **A gang that starts again alone does not join its cohort again.** A hub
-  gathers once, so the gang's call is not answered, it fails again and again
-  until the restarts are spent, and the job ends with status 1. A window a
+  gathers once, so the gang's call is not answered, and it fails again and
+  again until the restarts are spent and the job ends with status 1, unless
+  the hub fails first and every gang starts again. A window a
   gang was lost in stays void for the gangs that are left.
 - **The hub answers its callers one at a time.** A caller that connects and
   says nothing holds the others back until the rendezvous deadline, which

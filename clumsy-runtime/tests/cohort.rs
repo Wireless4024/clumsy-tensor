@@ -45,7 +45,7 @@ fn member(gang: u32) -> Member {
     }
 }
 
-/// One gang of one member that has started, and the thread that hosts its meeting point.
+/// The gang `gang` of the job, which has one member.
 fn identity(gang: u32) -> Identity {
     Identity {
         job: "tests".into(),

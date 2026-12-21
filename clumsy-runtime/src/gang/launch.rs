@@ -61,7 +61,8 @@ const SILENCE: Duration = Duration::from_secs(2);
 pub struct Job {
     /// The name its members know the job by.
     pub name: Box<str>,
-    /// How long the members of a gang have to meet, prepare and start.
+    /// How long the members of a gang have to meet, prepare and start, and how long the gangs
+    /// of a job then have to join each other.
     pub rendezvous_deadline: Duration,
     /// How long a member waits on a peer inside a pass.
     pub pass_deadline: Duration,
@@ -97,10 +98,10 @@ pub enum End {
 /// gang fails as a whole. A member ends it that leaves badly or before the gang has started,
 /// that sends no beat for two seconds, or that runs a pass and neither begins nor ends a wait
 /// on a peer for the pass deadline and two seconds more; so does a gang that does not start
-/// within its rendezvous deadline. A job of one gang of one has no peer to wait on, and a
-/// member that is idle between passes is expected to move nothing: neither is judged by its
-/// waits. The members that are left then get a short while to end on their own and are killed
-/// after it. None is left when this returns a job's end.
+/// within its rendezvous deadline. A member of a gang of one has no peer until it waits on a
+/// member of another gang, and a member that is idle between passes is expected to move
+/// nothing: neither is judged by its waits. The members that are left then get a short while to end on their own and
+/// are killed after it. None is left when this returns a job's end.
 ///
 /// The hub gang is started first, and the other gangs once every member of the hub has said
 /// where it listens for them. Each member of another gang is handed the address of the hub's
@@ -108,10 +109,11 @@ pub enum End {
 ///
 /// A gang that failed is started again while the job has [restarts](Job::restarts) left, as
 /// a new incarnation: every member is a new process, and what is left of the old incarnation
-/// can neither join nor reach it. A gang other than the hub starts again alone. When the hub
-/// fails, every gang of the job ends and starts again under the next job epoch, a gang that
-/// was starting again alone among them. A gang that falls while the hub is failing is not
-/// started again on its own. Each restart is one line on standard error. A job with a gang
+/// can neither join nor reach it. A gang other than the hub starts again alone, two seconds
+/// after it failed. When the hub fails, every gang of the job ends and starts again under the
+/// next job epoch, a gang that was starting again alone among them. A gang that fell while
+/// the hub was failing, or within the two seconds before the hub was seen to, goes with the
+/// hub and costs no restart of its own. Each restart is one line on standard error. A job with a gang
 /// that was [refused](End::Refused) ends there. `program` keeps the bootstrap of the last
 /// member in its environment.
 ///
@@ -152,15 +154,16 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
         Identity { gang, ..last.clone() }
     };
     // By gang. A gang is here from its start to its end.
-    let mut gangs: Vec<Option<Running>> = (0..job.gangs).map(|_| None).collect();
-    let mut finished = vec![false; gangs.len()];
+    let mut gangs: Box<[Option<Running>]> = (0..job.gangs).map(|_| None).collect();
+    let mut finished: Box<[bool]> = gangs.iter().map(|_| false).collect();
+    // By gang: one other than the hub that failed, why, and until when the hub may turn out
+    // to be failing with it.
+    let mut fallen: Box<[Option<(Identity, Box<str>, Instant)>]> = gangs.iter().map(|_| None).collect();
     let hub = next(0);
     gangs[0] = Some(Running::start(job, hub.clone(), None, program)?);
     // Where the members of the hub listen for the other gangs, by slot, once all have said.
     let mut counterparts: Option<Box<[Box<str>]>> = (job.gangs == 1).then(Box::default);
     loop {
-        // The hub is looked at first: a gang that fell with it is then not taken for one that
-        // fell alone.
         for number in 0..job.gangs {
             let Some(running) = &mut gangs[number as usize] else {
                 continue;
@@ -178,29 +181,24 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
                 End::Refused { .. } => return clear(&mut gangs).map(|()| Some(ended)),
                 End::Failed(reason) => reason,
             };
-            let hub_fails = gangs[0].as_ref().is_some_and(|hub| hub.failing.is_some());
-            if number != 0 && hub_fails {
-                continue;
-            }
-            if *restarts == 0 {
-                let reason = if job.gangs > 1 {
-                    format!("gang {number}: {reason}").into()
-                } else {
-                    reason
-                };
-                return clear(&mut gangs).map(|()| Some(End::Failed(reason)));
-            }
-            *restarts -= 1;
-            let again = if number == 0 && job.gangs > 1 {
-                "failed, and every gang of the job starts again"
-            } else {
-                "failed and starts again"
-            };
-            // One write: the members share this standard error.
-            let line = format!("clumsy gang: {gang} {again}: {reason}\n");
-            let _ = io::stderr().write_all(line.as_bytes());
             if number == 0 {
-                return clear(&mut gangs).map(|()| None);
+                let ended = spend(job, restarts, &gang, &reason);
+                return clear(&mut gangs).map(|()| ended);
+            }
+            // The member that knows why is not always the first to leave: a hub member that
+            // fails closes its sessions with the other gangs before its process is gone, so
+            // one of them can be seen to fall a moment before the hub is.
+            fallen[number as usize] = Some((gang, reason, Instant::now() + SETTLE));
+        }
+        let hub_fails = gangs[0].as_ref().is_some_and(|hub| hub.failing.is_some());
+        for number in 1..job.gangs {
+            let held = fallen[number as usize].take_if(|(.., until)| hub_fails || Instant::now() >= *until);
+            // A gang that fell with the hub goes with it, and costs no restart of its own.
+            let Some((gang, reason, _)) = held.filter(|_| !hub_fails) else {
+                continue;
+            };
+            if let Some(ended) = spend(job, restarts, &gang, &reason) {
+                return clear(&mut gangs).map(|()| Some(ended));
             }
             let addresses = counterparts.as_deref().expect("a gang that ran was handed its hub");
             let started = Running::start(job, next(number), Some((hub.incarnation, addresses)), program)?;
@@ -224,6 +222,30 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
     }
 }
 
+/// Spend a restart on `gang`, which failed over `reason`, and say so. The answer is how the job
+/// ends when none is left to spend.
+fn spend(job: &Job, restarts: &mut u32, gang: &Identity, reason: &str) -> Option<End> {
+    let several = job.gangs > 1;
+    if *restarts == 0 {
+        let reason = if several {
+            format!("gang {}: {reason}", gang.gang)
+        } else {
+            reason.into()
+        };
+        return Some(End::Failed(reason.into()));
+    }
+    *restarts -= 1;
+    let again = if gang.gang == 0 && several {
+        "failed, and every gang of the job starts again"
+    } else {
+        "failed and starts again"
+    };
+    // One write: the members share this standard error.
+    let line = format!("clumsy gang: {gang} {again}: {reason}\n");
+    let _ = io::stderr().write_all(line.as_bytes());
+    None
+}
+
 /// End every gang that is still there, and see each of their members gone.
 fn clear(gangs: &mut [Option<Running>]) -> io::Result<()> {
     let cleared: Vec<io::Result<()>> = gangs
@@ -239,16 +261,16 @@ struct Running {
     gang: Identity,
     /// The meeting point, until every member was told to go.
     meeting: Option<Meeting>,
-    // The lifelines outlast the members: one that lost its lifeline would leave on its own,
-    // and how it left would say nothing about the gang.
-    lifelines: Lifelines,
     members: Members,
+    // The lifelines outlast the members, which are declared before them: one that lost its
+    // lifeline would leave on its own, and how it left would say nothing about the gang.
+    lifelines: Lifelines,
     started: bool,
     /// What the members published, once every one of them has arrived.
     table: Option<Table>,
     /// Once the gang has failed: what ended it besides a member that left badly, if anything
     /// did, and until when the members that are left may end on their own.
-    failing: Option<(Option<String>, Instant)>,
+    failing: Option<(Option<Box<str>>, Instant)>,
 }
 
 impl Running {
@@ -347,11 +369,8 @@ impl Running {
             return Ok(Some(End::Finished));
         }
         // A wait on a peer ends at the pass deadline by itself, and a member counts when it
-        // begins one. One that has done neither for a while longer is stuck outside a wait. A
-        // job of one gang of one has no peer to wait on and is not judged by it.
-        let peers = self.gang.slots > 1 || job.gangs > 1;
-        let still = peers.then_some(job.pass_deadline + SILENCE);
-        if let Some(stuck) = self.lifelines.stuck(SILENCE, still) {
+        // begins one. One that has done neither for a while longer is stuck outside a wait.
+        if let Some(stuck) = self.lifelines.stuck(SILENCE, job.pass_deadline + SILENCE) {
             return Ok(self.fail(Some(stuck)));
         }
         Ok(None)
@@ -361,7 +380,7 @@ impl Running {
     /// Its members get a short while to end on their own.
     fn fail(&mut self, cause: Option<String>) -> Option<End> {
         self.meeting = None;
-        self.failing = Some((cause, Instant::now() + SETTLE));
+        self.failing = Some((cause.map(Into::into), Instant::now() + SETTLE));
         None
     }
 
@@ -378,7 +397,7 @@ impl Running {
             .map(|(slot, status)| format!("slot {slot} left with {status}"));
         let badly = badly.collect::<Vec<_>>().join(", ");
         let reason = match self.failing.take().and_then(|(cause, _)| cause) {
-            Some(cause) if badly.is_empty() => cause,
+            Some(cause) if badly.is_empty() => cause.into(),
             Some(cause) => format!("{cause}; {badly}"),
             None => badly,
         };

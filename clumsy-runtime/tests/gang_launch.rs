@@ -105,6 +105,8 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
         // An owner thread busy for a while that it spends running: time it is stopped for
         // does not count.
         "computes" => (0..15).for_each(|_| std::thread::sleep(Duration::from_millis(100))),
+        // Busy for longer than a member that waits on peers may go without a wait.
+        "ponders" => std::thread::sleep(REQUEST),
         _ => {}
     }
     let own = std::process::id().to_be_bytes();
@@ -522,6 +524,13 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
         if part == "hub-dies-once" && first {
             signal_self(libc::SIGKILL);
         }
+        if part == "hub-fails-once" && first {
+            // An error of its own: the member closes its sessions and is still there for a
+            // while, so the other gangs are seen to fall before the hub is.
+            attempt.poison("an error of its own");
+            std::thread::sleep(Duration::from_millis(300));
+            return Err(io::Error::other("an error of its own"));
+        }
         if part == "slow-hub" {
             // Longer than a member that runs may go without a wait on a peer.
             attempt.idle(sleep(REQUEST)).await?;
@@ -533,14 +542,15 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
         (sum, outcome)
     } else {
         let spoke = Spoke::call(&attempt).await?;
-        #[cfg(unix)]
-        if part == "spoke-dies-once" && gang.gang == 1 && first {
-            signal_self(libc::SIGKILL);
-        }
         let window = spoke
             .opened()
             .await?
             .ok_or_else(|| io::Error::other("the hub parted"))?;
+        // Inside the window, so the hub has sealed it with this gang.
+        #[cfg(unix)]
+        if part == "spoke-dies-once" && gang.gang == 1 && first {
+            signal_self(libc::SIGKILL);
+        }
         let sum = spoke.share(&window, 0, &share).await?;
         spoke.report(window.number, window.state, Finding::Holds, b"").await?;
         let outcome = spoke.outcome(window.number).await?;
@@ -641,6 +651,55 @@ fn a_hub_that_dies_starts_every_gang_again() {
     let told = written(&launcher.stderr);
     assert_eq!(launcher.status.code(), Some(1), "{told}");
     assert!(told.contains("clumsy-gang: gang 0: "), "{told}");
+}
+
+#[test]
+fn a_hub_that_fails_after_the_other_gangs_fell_costs_one_restart() {
+    let fails = [
+        "--slots",
+        "1",
+        "--gangs",
+        "3",
+        "--restarts",
+        "1",
+        "--setting",
+        "cohort=hub-fails-once",
+    ];
+    let (launcher, _) = gang(&fails);
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    // The gangs that fell with the hub go with it: one restart, and it is the job's.
+    assert_eq!(
+        told.matches(" failed, and every gang of the job starts again: ")
+            .count(),
+        1,
+        "{told}"
+    );
+    assert!(!told.contains(" failed and starts again: "), "{told}");
+    assert_eq!(
+        holders(&launcher, "of epoch 2 holds 6 as Commit"),
+        3,
+        "{}",
+        written(&launcher.stdout)
+    );
+}
+
+#[test]
+fn gangs_of_one_that_join_no_cohort_are_not_taken_for_stuck() {
+    let ponders = [
+        "--slots",
+        "1",
+        "--gangs",
+        "2",
+        "--pass-deadline-ms",
+        "100",
+        "--member",
+        "0:role=ponders",
+    ];
+    let (launcher, took) = gang(&ponders);
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    assert!(took >= REQUEST, "the members did not stay busy: {took:?}");
 }
 
 #[cfg(unix)]
