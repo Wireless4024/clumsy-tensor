@@ -221,7 +221,9 @@ another mesh that holds the same ranges describes the value alike.
 [`clumsy_nn::mesh::held`][nn-mesh] derives it from a value's label and a
 coordinate, and `Held::new` and `Held::entire` build one by hand. Describe a
 value that is held whole too when other holders have parts of its neighbours:
-it is the description that makes the rules below apply.
+it is the description that makes the rules below apply. The steps of such
+optimizers are settled together by the driver in
+[Training a mesh program in windows](mesh-training.md).
 
 | What | For a described value |
 | --- | --- |

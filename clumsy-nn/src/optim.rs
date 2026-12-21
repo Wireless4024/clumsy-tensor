@@ -56,6 +56,7 @@ pub use policy::{
     MomentPolicy,
 };
 mod gradients;
+pub(crate) use gradients::all_finite;
 pub use gradients::{
     ClippedGradients,
     clip_grad_norm,

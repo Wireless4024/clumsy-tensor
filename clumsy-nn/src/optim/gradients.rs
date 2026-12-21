@@ -154,6 +154,45 @@ async fn scalar(value: &Tensor) -> Result<f64> {
     Ok(value.as_slice::<f64>()?[0])
 }
 
+/// Whether every element of `value`, an F32, F64 or BF16 tensor, is finite. A value on a card
+/// is reduced there, and scalars alone are read back.
+pub(crate) async fn all_finite(value: &Tensor) -> Result<bool> {
+    ensure!(
+        matches!(value.dtype(), DType::F32 | DType::F64 | DType::BF16),
+        "a {:?} value has no finite check",
+        value.dtype()
+    );
+    let value = value.detach();
+    if matches!(value.device(), DeviceRef::Cpu) {
+        let dense = value.contiguous().await?;
+        return Ok(match dense.dtype() {
+            DType::F32 => dense.as_slice::<f32>()?.iter().all(|value| value.is_finite()),
+            DType::BF16 => dense.as_slice::<BF16>()?.iter().all(|value| value.to_f32().is_finite()),
+            _ => dense.as_slice::<f64>()?.iter().all(|value| value.is_finite()),
+        });
+    }
+    if value.numel() == 0 {
+        return Ok(true);
+    }
+    if value.dtype() != DType::F64 {
+        // Every finite F32 or BF16 square, and their sum, fits F64.
+        return Ok(scalar(&reduction::sum_squares_f64(&value).await?).await?.is_finite());
+    }
+    let scale_tensor = value.abs().await?.max(.., false).await?;
+    let scale = scalar(&scale_tensor).await?;
+    if !scale.is_finite() {
+        return Ok(false);
+    }
+    // A maximum may pass over a NaN. A sum of the values, scaled so that their squares cannot
+    // overflow, does not.
+    let scaled = if scale == 0.0 {
+        value.clone()
+    } else {
+        value.div(&scale_tensor).await?
+    };
+    Ok(scalar(&scaled.sqr().await?.sum(.., false).await?).await?.is_finite())
+}
+
 async fn accumulate_norm(gradient: &Tensor, name: &str, squared_norm: &mut f64, wide_norm: &mut f64) -> Result<()> {
     if matches!(gradient.device(), DeviceRef::Cpu) {
         let dense = gradient.contiguous().await?;

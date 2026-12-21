@@ -253,7 +253,10 @@ loss only [after it reported on the void
 window](../runtime/gangs.md#run-several-gangs-as-one-job). A mean over the
 samples is the program's to divide by what is left, which
 `world.replicas(&window)` tells it. The gangs of a window are sealed after its
-note is taken, so the note cannot say which they are.
+note is taken, so the note cannot say which they are. A program that trains
+leaves all of this to the driver in
+[Training a mesh program in windows](../training/mesh-training.md), which
+opens and closes the windows, weighs the samples and applies the steps.
 
 ## Random values
 

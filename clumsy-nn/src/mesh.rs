@@ -15,6 +15,24 @@ use clumsy_tensor::mesh::{
     ValueLabel,
 };
 
+mod log;
+mod train;
+
+pub use log::{
+    Decision,
+    Header,
+    Log,
+    Position,
+    Record,
+    path as log_path,
+};
+pub use train::{
+    At,
+    Seat,
+    Settled,
+    Trainer,
+};
+
 /// What the coordinate `coord` holds of the value that `label` describes, in the terms a
 /// [`VarStore`](crate::VarStore) is [told](crate::VarStore::declare_held): the ranges of each
 /// tensor axis the label shards, whichever mesh axis shards it.
