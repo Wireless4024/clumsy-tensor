@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use clumsy_runtime::gang::{
+    Announced,
     Attempt,
     HostLanding,
     Mismatch,
@@ -118,6 +119,21 @@ impl GangExchange {
     /// Report this member ready and wait until every member is. The passes follow.
     pub fn start(&self) -> impl Future<Output = Result<()>> + '_ {
         self.attempt.start().err_into()
+    }
+
+    /// Wait for `wait`, which is something outside the gang, as [`Attempt::idle`] does.
+    pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
+        Ok(self.attempt.idle(wait).await?)
+    }
+
+    /// Announce the pass `pass` to every other member, as [`Attempt::begin`] does.
+    pub fn begin<'a>(&'a self, pass: u64, note: &'a [u8]) -> impl Future<Output = Result<()>> + 'a {
+        self.attempt.begin(pass, note).err_into()
+    }
+
+    /// Wait for the next pass another member announces, as [`Attempt::announced`] does.
+    pub fn announced(&self) -> impl Future<Output = Result<Option<Announced>>> + '_ {
+        self.attempt.announced().err_into()
     }
 
     /// Part from every other member, once every pass is done.

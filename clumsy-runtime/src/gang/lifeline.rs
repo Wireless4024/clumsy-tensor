@@ -3,10 +3,10 @@
 //!
 //! A member opens one connection to its launcher before it meets the others, says who it is
 //! and then beats at a steady pace from a thread of its own, so a member whose owner thread
-//! is busy or stuck still beats. A beat carries the member's [`Stage`] and a count of what it
-//! has moved. The launcher sends nothing. A member that finds the connection closed before it
-//! has finished knows that nobody stands by it any more: it leaves at once, without waiting
-//! on its owner thread.
+//! is busy or stuck still beats. A beat carries the member's [`Stage`] and a count of the
+//! waits on a peer it has begun or ended well. The launcher sends nothing. A member that finds
+//! the connection closed before it has finished knows that nobody stands by it any more: it
+//! leaves at once, without waiting on its owner thread.
 
 use super::{
     Bootstrap,
@@ -56,10 +56,14 @@ const AWAY: Duration = Duration::from_secs(1);
 pub(super) enum Stage {
     /// It has not been told to go.
     Preparing = 0,
-    /// It runs its passes. A member that moves nothing for long here is stuck.
+    /// It runs a pass. A member that neither begins nor ends a wait on a peer for long here
+    /// is stuck.
     Running = 1,
     /// It has parted from the gang. What it does next is its own.
     Finished = 2,
+    /// It waits for something outside its gang, a request for one, and that may take as long
+    /// as it likes.
+    Idle = 3,
 }
 
 /// What a member's beats say. Its owner thread writes it and its beating thread reads it.
@@ -105,7 +109,7 @@ impl Lifeline {
         self.0.stage.store(stage as u8, Relaxed);
     }
 
-    /// Count something this member has moved: a sign that it is not stuck.
+    /// Count a wait on a peer that begins or ends well: a sign that this member is not stuck.
     pub fn moved(&self) {
         self.0.moved.fetch_add(1, Relaxed);
     }
@@ -206,10 +210,13 @@ impl Lifelines {
         }
         let now = Instant::now();
         // A launcher that did not look for a while was stopped or starved itself, and so
-        // were its members if they were stopped with it. They are judged from now on.
-        if now.duration_since(core::mem::replace(&mut self.looked_at, now)) > AWAY {
+        // were its members if they were stopped with it. The time it was away is not held
+        // against them, and what they had been silent or still for before it is.
+        let away = now.duration_since(core::mem::replace(&mut self.looked_at, now));
+        if away > AWAY {
             for heard in self.members.iter_mut().flatten() {
-                (heard.heard_at, heard.moved_at) = (now, now);
+                heard.heard_at = (heard.heard_at + away).min(now);
+                heard.moved_at = (heard.moved_at + away).min(now);
             }
         }
         for (mut stranger, mut said) in core::mem::take(&mut self.strangers) {

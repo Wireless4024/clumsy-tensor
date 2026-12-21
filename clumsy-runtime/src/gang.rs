@@ -10,6 +10,10 @@
 //! is its command line. It watches each member over a lifeline, ends a gang whose member
 //! left badly, stopped or moves nothing, and starts it again as often as its job allows.
 //!
+//! A gang that serves requests is idle between them. The member that accepts a request
+//! [announces](Attempt::begin) each pass it takes to its peers, which
+//! [wait](Attempt::announced) for that as long as it takes: only a pass has a deadline.
+//!
 //! An attempt does not survive a failure. A member that fails, is dropped or waits past its
 //! deadline poisons its attempt, which closes every session, so its peers end as well. A new
 //! attempt is a new incarnation with new sessions, and nothing from the old one can reach it.
@@ -31,6 +35,7 @@ mod route;
 mod wire;
 
 pub use attempt::{
+    Announced,
     Attempt,
     join,
 };

@@ -2,7 +2,10 @@
 //! chunk by chunk, and never a chunk the receiver has not asked for.
 
 use super::{
-    attempt::Shared,
+    attempt::{
+        Announced,
+        Shared,
+    },
     refuse,
 };
 use crate::{
@@ -55,6 +58,10 @@ pub(super) const CHUNK: usize = 4 << 20;
 const LABEL_MAX: usize = 256;
 const AGREE_MAX: usize = 1 << 16;
 const GOODBYE: &[u8] = b"goodbye";
+/// What announces a pass, before its number and its note.
+const BEGIN: &[u8] = b"begin";
+/// The longest note a pass is announced with.
+const NOTE_MAX: usize = 1 << 12;
 
 /// Where one transfer lands. The route asks for the destination of each chunk in order and
 /// hands it back once it holds its bytes, before it asks for the next.
@@ -299,6 +306,22 @@ impl Route {
         self.guarded("agreeing with", compared).await
     }
 
+    /// Tell the peer that the pass `pass` begins, with `note`.
+    pub(super) async fn announce(&self, pass: u64, note: &[u8]) -> io::Result<()> {
+        let told = async {
+            if note.len() > NOTE_MAX {
+                return Err(io::Error::other("the note of a pass is too long"));
+            }
+            let mut begin = Vec::with_capacity(BEGIN.len() + 8 + note.len());
+            begin.extend(BEGIN);
+            begin.extend(pass.to_be_bytes());
+            begin.extend(note);
+            let sent = self.endpoint.send_tagged(CONTROL, begin).map(|(sent, _)| sent);
+            self.within("to announce a pass", sent).await
+        };
+        self.guarded("announcing a pass to", told).await
+    }
+
     /// Say goodbye and wait for the peer's.
     pub(super) async fn farewell(&self) -> io::Result<()> {
         let goodbye = self.goodbye.take();
@@ -382,18 +405,30 @@ impl Drop for Route {
     }
 }
 
-/// Wait for the peer's goodbye. A session that ends without one ends the attempt, whether or
-/// not anything waits on it at the time.
+/// Take the passes the peer announces until its goodbye. A session that ends without one ends
+/// the attempt, whether or not anything waits on it at the time.
 async fn watch(endpoint: Rc<TaggedEndpoint>, shared: Rc<Shared>, peer: u32, heard: oneshot::Sender<()>) {
-    let (read, said) = endpoint.recv_tagged(CONTROL, Vec::with_capacity(GOODBYE.len())).await;
-    match read {
-        Ok(_) if said == GOODBYE => {
+    let cause = loop {
+        let space = Vec::with_capacity(BEGIN.len() + 8 + NOTE_MAX);
+        let (read, said) = endpoint.recv_tagged(CONTROL, space).await;
+        if let Err(error) = read {
+            break format!("the session with slot {peer} ended before its goodbye: {error}");
+        }
+        if said == GOODBYE {
+            shared.part();
             // Nobody waits for it yet when this member has more to do.
             let _ = heard.send(());
+            return;
         }
-        Ok(_) => shared.poison(&format!("slot {peer} said something no route knows")),
-        Err(error) => shared.poison(&format!(
-            "the session with slot {peer} ended before its goodbye: {error}"
-        )),
-    }
+        let begun = said.strip_prefix(BEGIN).and_then(|begun| begun.split_first_chunk());
+        let Some((pass, note)) = begun else {
+            break format!("slot {peer} said something no route knows");
+        };
+        shared.announce(Announced {
+            pass: u64::from_be_bytes(*pass),
+            from: peer,
+            note: note.into(),
+        });
+    };
+    shared.poison(&cause);
 }

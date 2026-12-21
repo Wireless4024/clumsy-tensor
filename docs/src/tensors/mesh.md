@@ -61,7 +61,9 @@ Every region goes through the same four steps:
      with a closed session, and the cause is on the standard error of the
      member that met it. `GangExchange::agree` compares the digest of a row
      with every other member, and a program calls it for each row before the
-     gang starts.
+     gang starts. In a gang that
+     [serves requests](../runtime/gangs.md#serve-requests), the member that
+     accepted one tells the others each pass and they wait for it.
 4. **Send cotangents back.** `Run::backward` takes the cotangent of each
    output and returns one per input. Every coordinate that ran the region
    calls it, again together.

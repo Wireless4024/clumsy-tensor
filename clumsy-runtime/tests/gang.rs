@@ -132,6 +132,69 @@ fn a_bootstrap_is_whole_or_absent() {
 }
 
 #[test]
+fn a_pass_is_announced_to_a_peer_that_waits_for_it() {
+    // A request is longer in coming than a pass may take.
+    let (deadline, request) = (Duration::from_millis(100), Duration::from_millis(400));
+    let (_, seen) = pair(deadline, async |first, second| {
+        let accepts = async {
+            for (pass, sent) in [(5u64, &b"five"[..]), (6, b"")] {
+                first.idle(sleep(request)).await?;
+                first.begin(pass, sent).await?;
+                first.route(1)?.send(&pass.to_be_bytes(), &sent).await?;
+            }
+            first.finish().await
+        };
+        let follows = async {
+            let mut seen = Vec::new();
+            while let Some(announced) = second.announced().await? {
+                let label = announced.pass.to_be_bytes();
+                let moved = received(&second, announced.from, &label, announced.note.len()).await?;
+                assert_eq!(*moved, *announced.note);
+                seen.push((announced.pass, announced.from, announced.note));
+            }
+            // The peer said goodbye, and says so again however often it is asked.
+            assert_eq!(second.announced().await?, None);
+            second.finish().await?;
+            io::Result::Ok(seen)
+        };
+        try_join(accepts, follows).await.unwrap()
+    });
+    assert_eq!(seen, [(5, 0, b"five"[..].into()), (6, 0, [][..].into())]);
+}
+
+#[test]
+fn a_member_that_is_idle_learns_that_its_gang_has_ended() {
+    for waits_for_a_pass in [false, true] {
+        let ended = pair(LONG, async |first, second| {
+            let waits = async {
+                if waits_for_a_pass {
+                    first.announced().await.map(drop)
+                } else {
+                    first.idle(std::future::pending::<()>()).await
+                }
+            };
+            let leaves = async {
+                sleep(Duration::from_millis(50)).await;
+                drop(second);
+            };
+            both(waits, leaves).await.0
+        });
+        let told = ended.unwrap_err().to_string();
+        assert!(
+            told.contains("the session with slot 1 ended before its goodbye"),
+            "{told}"
+        );
+    }
+}
+
+#[test]
+fn a_note_has_a_longest_length() {
+    let told = pair(LONG, async |first, _second| first.begin(1, &[0; 4097]).await);
+    let told = told.unwrap_err().to_string();
+    assert!(told.contains("the note of a pass is too long"), "{told}");
+}
+
+#[test]
 fn settings_read_back_from_their_text() {
     let settings = Entries::new([("mesh", "1x1x2"), ("build", "a=b"), ("empty", "")]).unwrap();
     assert_eq!(settings.to_string(), "build=a=b,empty=,mesh=1x1x2");

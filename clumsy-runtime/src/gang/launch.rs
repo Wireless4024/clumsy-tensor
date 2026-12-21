@@ -86,10 +86,12 @@ pub enum End {
 ///
 /// The members inherit standard output and error, and read nothing from standard input. A
 /// gang fails as a whole. A member ends it that leaves badly or before the gang has started,
-/// that sends no beat for two seconds, or that runs and moves nothing for the pass deadline
-/// and two seconds more; so does a gang that does not start within its rendezvous deadline.
-/// The members that are left then get a short while to end on their own and are killed
-/// after it. None is left when this returns a gang's end.
+/// that sends no beat for two seconds, or that runs a pass and neither begins nor ends a wait
+/// on a peer for the pass deadline and two seconds more; so does a gang that does not start
+/// within its rendezvous deadline. A gang of one has no peer to wait on, and a member that is
+/// idle between passes is expected to move nothing: neither is judged by its waits. The
+/// members that are left then get a short while to end on their own and are killed after it.
+/// None is left when this returns a gang's end.
 ///
 /// A gang that failed is started again while the job has [restarts](Job::restarts) left, as
 /// a new incarnation: every member is a new process, and what is left of the old incarnation

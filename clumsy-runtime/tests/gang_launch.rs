@@ -1,11 +1,15 @@
 //! Gangs whose members are processes: this test binary, started by the `clumsy-gang` launcher.
-use clumsy_runtime::gang::{
-    Bootstrap,
-    EXIT_REFUSED,
-    Entries,
-    HostLanding,
-    join,
-    refusal,
+use clumsy_runtime::{
+    gang::{
+        Attempt,
+        Bootstrap,
+        EXIT_REFUSED,
+        Entries,
+        HostLanding,
+        join,
+        refusal,
+    },
+    time::sleep,
 };
 use futures_util::future::{
     try_join,
@@ -31,6 +35,9 @@ use std::{
 const MEMBER: &str = "a_member_the_launcher_started";
 /// A deadline no test here waits out.
 const LONG: &str = "60000";
+/// How long a request is in coming to a gang that serves: longer than a member that runs may
+/// go without a wait on a peer when the deadline of a pass is half a second.
+const REQUEST: Duration = Duration::from_secs(3);
 
 /// Run this binary as the members of a gang under the launcher, with `options`. Gives what
 /// the launcher and its members wrote and how long the launcher took.
@@ -91,6 +98,10 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
         "spins" => loop {
             std::thread::sleep(Duration::from_secs(1));
         },
+        "serves" => return serves(&attempt).await,
+        // An owner thread busy for a while that it spends running: time it is stopped for
+        // does not count.
+        "computes" => (0..15).for_each(|_| std::thread::sleep(Duration::from_millis(100))),
         _ => {}
     }
     let own = std::process::id().to_be_bytes();
@@ -112,6 +123,31 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
         Ok(())
     };
     try_join(told, heard).await?;
+    attempt.finish().await
+}
+
+/// A member of a gang that serves two requests, one pass each. The lowest slot waits for each
+/// request, announces its pass and sends every peer the number of it.
+async fn serves(attempt: &Attempt) -> io::Result<()> {
+    if attempt.slot() == 0 {
+        for pass in 1..=2u64 {
+            attempt.idle(sleep(REQUEST)).await?;
+            let number = pass.to_be_bytes();
+            attempt.begin(pass, &number).await?;
+            for peer in 1..attempt.gang().slots {
+                attempt.route(peer)?.send(b"pass", &number).await?;
+            }
+        }
+        return attempt.finish().await;
+    }
+    while let Some(announced) = attempt.announced().await? {
+        let mut landing = HostLanding::new(announced.note.len());
+        let route = attempt.route(announced.from)?;
+        route.receive(b"pass", announced.note.len(), &mut landing).await?;
+        if landing.into_bytes() != announced.pass.to_be_bytes() {
+            return Err(io::Error::other("a pass is not the one that was announced"));
+        }
+    }
     attempt.finish().await
 }
 
@@ -198,6 +234,51 @@ fn processes_meet_move_bytes_and_part() {
             assert_eq!(met, slot != peer, "{said}");
         }
     }
+}
+
+#[test]
+fn a_gang_that_is_idle_between_its_passes_is_not_taken_for_stuck() {
+    let serves: Vec<String> = (0..3).map(|slot| format!("{slot}:role=serves")).collect();
+    let mut options = vec!["--slots", "3", "--pass-deadline-ms", "500"];
+    for member in &serves {
+        options.extend(["--member", member]);
+    }
+    let (launcher, took) = gang(&options);
+    let told = written(&launcher.stderr);
+    // The same members would be ended for moving nothing if they ran while they waited.
+    assert!(launcher.status.success(), "{told}");
+    assert!(took >= 2 * REQUEST, "{took:?}");
+}
+
+/// A shell stops a job as a whole, the launcher with its members. None of them moves anything
+/// meanwhile, and that is not held against a member that computes.
+#[cfg(unix)]
+#[test]
+fn a_gang_that_was_stopped_with_its_launcher_goes_on() {
+    use std::os::unix::process::CommandExt as _;
+    let computes: Vec<String> = (0..2).map(|slot| format!("{slot}:role=computes")).collect();
+    let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+        .args(["--slots", "2", "--pass-deadline-ms", "500"])
+        .args(computes.iter().flat_map(|member| ["--member", member]))
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", MEMBER, "--nocapture"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let job = -libc::pid_t::try_from(launcher.id()).unwrap();
+    // The members have met by now and compute.
+    std::thread::sleep(Duration::from_millis(700));
+    // SAFETY: signals to the process group this test started, by numbers libc names.
+    assert_eq!(unsafe { libc::kill(job, libc::SIGSTOP) }, 0);
+    // Longer than a member that runs may go without a wait on a peer, or without a sign.
+    std::thread::sleep(Duration::from_secs(3));
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(job, libc::SIGCONT) }, 0);
+    let launcher = launcher.wait_with_output().unwrap();
+    assert!(launcher.status.success(), "{}", written(&launcher.stderr));
 }
 
 #[test]

@@ -68,6 +68,65 @@ its last digits: each backend rounds in its own order, and
 [normal draws](../tensors/mesh.md#random-values) agree across backends only within
 rounding.
 
+## Serve requests
+
+A gang that serves is idle between its requests, for as long as that takes:
+only a pass has a deadline. One member accepts the requests, and the program
+says which, by a setting of that member for one.
+
+- **`World::idle(wait)`** waits for something outside the gang: a client to
+  come, to ask, or to take what it is sent. The member is idle from there
+  until its next pass, and the launcher expects no hand-off from it. A gang
+  that ends meanwhile ends the wait with its cause.
+- **`World::begin(pass, note)`** announces a pass to the other members. The
+  member that accepted a request calls it for each pass the request takes, and
+  every member then follows its row under that pass. The note is up to 4096
+  bytes of the program's own: what the others must know of the request to run
+  their part.
+- **`World::announced()`** is where the other members wait, idle. It gives the
+  next pass with its note, or nothing once a member has parted with `finish`:
+  then this member finishes too.
+
+```rust,ignore
+if let Some(address) = world.setting("listen") {
+    let listener = TcpListener::bind(address).await?;
+    world.start().await?;
+    let mut pass = 0;
+    while let Some(request) = world.idle(asked(&listener)).await? {
+        for step in 0..request.steps {
+            pass += 1;
+            world.begin(pass, &request.note(step)).await?;
+            let frame = run(pass, &request.note(step)).await?;
+            // A client that has left ends its request and nothing else.
+            if world.idle(request.client.write_all(frame)).await?.0.is_err() {
+                break;
+            }
+        }
+    }
+} else {
+    world.start().await?;
+    while let Some(announced) = world.announced().await? {
+        run(announced.pass, &announced.note).await?;
+    }
+}
+world.finish().await?;
+```
+
+A response sent pass by pass is a stream. A member that dies in the middle of
+one ends its gang [as any failure does](#what-ends-a-gang): the member that
+accepted goes with it, and the client sees its stream close before the
+response has ended. Nothing of the request is kept. With `--restarts` the gang
+starts again and listens at the same address, and the client asks again. That
+is a new request to a new incarnation, whose passes count from the start.
+
+The library holds no server: the listener, what a client and the gang say to
+each other, and the client that asks again are the program's. The
+[block's test](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/mesh_mlp.rs)
+serves the block of the mesh guide this way, two passes and two frames for
+each request. It kills a member with the second pass in flight, once the
+member that accepted and once the other, and the same request is answered
+whole by the next incarnation.
+
 ## What ends a gang
 
 A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
@@ -92,7 +151,10 @@ it ten times a second, from a thread of its own, so a member stopped as a whole
 is told apart from one whose owner thread is busy. The sign carries a count of
 the waits on a peer the member has begun and ended: that is how a member
 stuck outside a hand-off is seen. A gang of one has no peer and is not judged
-by it. Until it has finished, a member whose launcher is gone leaves at once.
+by it, and neither is a member that is [idle](#serve-requests). A launcher
+that was stopped itself, with its whole job by a shell for one, does not hold
+the time it was away against its members. Until it has finished, a member
+whose launcher is gone leaves at once.
 
 How long a fault takes to end a gang is its *failure budget*: the time to see
 the fault, two seconds for the others to end on their own, and five for a
@@ -102,7 +164,7 @@ killed member to be gone.
 | --- | --- |
 | A member is killed, or leaves badly | at once |
 | A member is stopped | two seconds |
-| A member runs and neither begins nor ends a wait | the pass deadline and two seconds |
+| A member runs a pass and neither begins nor ends a wait | the pass deadline and two seconds |
 | The launcher is killed | a tenth of a second, by each member |
 
 A member that fails closes its sessions, so its peers end at once instead of
@@ -151,7 +213,11 @@ and the sessions and routes between members.
   computes for two seconds longer than that between two waits on a peer is
   taken for stuck, and its gang ends.
 - **A restart starts from nothing.** The launcher starts the same program
-  again and keeps nothing of the failed attempt.
+  again and keeps nothing of the failed attempt, a request it was answering
+  included.
+- **Serving is the program's.** A gang has its idle time and its announced
+  passes from the library, and no more. One member announces, and the gang
+  runs one pass at a time. `clumsy-inference` does not run as a gang.
 - **Every member uses every core.** The launcher gives the members no CPU
   sets of their own.
 - **Host bytes over framed TCP.** A payload is read back from the sender's
@@ -160,16 +226,15 @@ and the sessions and routes between members.
 - **One gang is tested on cards.** A gated feed-forward block in F32, with
   CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),
-  also after the member on either card was killed and the gang started again.
-  The example above ran on the two cards by hand. No other element type and no
-  other seating of cards is tested.
+  also after the member on either card was killed and the gang started again,
+  in one run and in the middle of a request it served. The example above ran
+  on the two cards by hand. No other element type and no other seating of
+  cards is tested.
 - **The example opens its device before the gang starts**, inside the
   rendezvous deadline. The development
   [device lock](../getting-started/environment.md#queue-gpu-jobs-across-checkouts)
   admits one process per card on its default path, so two members cannot
   share a card under it.
 
-Requests served by a gang are
-[still to come](https://github.com/Wireless4024/clumsy-tensor/issues/52).
 Members on other hosts are
 [separate work](https://github.com/Wireless4024/clumsy-tensor/issues/80).

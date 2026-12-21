@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use clumsy_runtime::gang::{
     self,
+    Announced,
     Bootstrap,
     EXIT_REFUSED,
     Entries,
@@ -51,6 +52,10 @@ enum Carrier {
 /// runs](Self::coords) over the World's [hand-off](Self::exchange) and
 /// [finishes](Self::finish). A World that is dropped before it finished ends its gang, once
 /// the hand-offs it gave out are dropped as well.
+///
+/// A program that serves requests is [idle](Self::idle) between them. The process that
+/// accepts a request [begins](Self::begin) each pass it takes, and the others wait to be
+/// [announced](Self::announced) one.
 pub struct World {
     mesh: MeshShape,
     carrier: Carrier,
@@ -131,6 +136,39 @@ impl World {
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
             Carrier::Joined(exchange) => exchange.start().await,
+        }
+    }
+
+    /// Wait for `wait`, which is something outside this World: a request to come, or its
+    /// client to take what it is sent. It may take as long as it likes: a member of a gang is
+    /// idle from here until it [begins](Self::begin) a pass or is [announced](Self::announced)
+    /// one, and only a pass has a deadline. A gang that ends meanwhile ends the wait with its
+    /// cause.
+    pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
+        match &self.carrier {
+            Carrier::Alone(_) => Ok(wait.await),
+            Carrier::Joined(exchange) => exchange.idle(wait).await,
+        }
+    }
+
+    /// Announce the pass `pass` to the other processes of this World, with a `note` on it
+    /// whose meaning is the program's: what they must know of a request to run their part.
+    /// The process that accepts a request does this for each pass the request takes, and every
+    /// process follows its row under that pass. A process alone has nobody to tell.
+    pub async fn begin(&self, pass: u64, note: &[u8]) -> Result<()> {
+        match &self.carrier {
+            Carrier::Alone(_) => Ok(()),
+            Carrier::Joined(exchange) => exchange.begin(pass, note).await,
+        }
+    }
+
+    /// Wait for the next pass another process of this World announces, as long as that takes.
+    /// Nothing when the World parts instead, and what is left is to [finish](Self::finish). A
+    /// process alone is announced nothing.
+    pub async fn announced(&self) -> Result<Option<Announced>> {
+        match &self.carrier {
+            Carrier::Alone(_) => Ok(None),
+            Carrier::Joined(exchange) => exchange.announced().await,
         }
     }
 

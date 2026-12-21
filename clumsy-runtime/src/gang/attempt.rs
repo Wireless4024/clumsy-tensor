@@ -57,13 +57,24 @@ use std::{
     cell::{
         Cell,
         OnceCell,
+        RefCell,
+    },
+    collections::VecDeque,
+    future::{
+        Future,
+        poll_fn,
     },
     io::{
         self,
         Write as _,
     },
     net::Shutdown,
+    pin::pin,
     rc::Rc,
+    task::{
+        Poll,
+        Waker,
+    },
     time::{
         Duration,
         Instant,
@@ -83,14 +94,66 @@ pub(super) struct Shared {
     sessions: Box<[TcpStream]>,
     /// The member's lifeline to its launcher, when one stands by.
     lifeline: Option<Lifeline>,
+    /// The passes peers have announced and this member has not taken.
+    announced: RefCell<VecDeque<Announced>>,
+    /// A peer has said goodbye.
+    parting: Cell<bool>,
+    /// Who waits for a peer to say something or for the attempt to end.
+    waiting: RefCell<Vec<Waker>>,
+}
+
+/// A pass a peer has announced.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Announced {
+    /// The number of the pass.
+    pub pass: u64,
+    /// The slot that announced it.
+    pub from: u32,
+    /// What the announcer says of the pass. Its meaning is the program's.
+    pub note: Box<[u8]>,
 }
 
 impl Shared {
-    /// Count something this member has moved, for whoever watches that it is not stuck.
+    /// Count a wait on a peer that begins or ends well, for whoever watches that this member
+    /// is not stuck.
     pub fn moved(&self) {
         if let Some(lifeline) = &self.lifeline {
             lifeline.moved();
         }
+    }
+
+    /// A peer has announced `pass`.
+    pub fn announce(&self, pass: Announced) {
+        self.announced.borrow_mut().push_back(pass);
+        self.wake();
+    }
+
+    /// A peer has said goodbye: the gang parts.
+    pub fn part(&self) {
+        self.parting.set(true);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        for waiting in self.waiting.take() {
+            waiting.wake();
+        }
+    }
+
+    /// Wait until `ready` gives something. It is asked again whenever a peer announces a pass
+    /// or says goodbye, and when the attempt ends.
+    async fn until<T>(&self, mut ready: impl FnMut(&Self) -> Option<T>) -> T {
+        poll_fn(|cx| {
+            if let Some(found) = ready(self) {
+                return Poll::Ready(found);
+            }
+            let mut waiting = self.waiting.borrow_mut();
+            if !waiting.iter().any(|known| known.will_wake(cx.waker())) {
+                waiting.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     fn stage(&self, stage: Stage) {
@@ -116,6 +179,7 @@ impl Shared {
         for session in &self.sessions {
             let _ = session.shutdown(Shutdown::Both);
         }
+        self.wake();
     }
 
     pub fn check(&self) -> io::Result<()> {
@@ -144,6 +208,11 @@ impl Shared {
 /// A member [joins](join), prepares what it will run, [starts](Self::start) with the others,
 /// moves bytes over its [routes](Self::route) and [finishes](Self::finish). An attempt that
 /// is dropped before it finished ends for every member.
+///
+/// A member runs from its start to its finish unless it says otherwise, and a member that
+/// runs is expected to reach a wait on a peer within the deadline of a pass. One that serves
+/// requests is [idle](Self::idle) between them. It [begins](Self::begin) each pass a request
+/// takes, and its peers wait to be [announced](Self::announced) one.
 pub struct Attempt {
     shared: Rc<Shared>,
     table: Table,
@@ -228,6 +297,9 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         poisoned: OnceCell::new(),
         sessions: sessions.iter().map(|(_, session)| session.clone()).collect(),
         lifeline,
+        announced: RefCell::default(),
+        parting: Cell::new(false),
+        waiting: RefCell::default(),
     });
     let opened = sessions.into_iter().map(|(peer, session)| async move {
         // The transport is pinned: every member must pick the same one, and a session that
@@ -392,6 +464,54 @@ impl Attempt {
             Err(_) => Err(late(self.slot(), "not every member was bound")),
         };
         told.map_err(|error| self.shared.failed(error))
+    }
+
+    /// Wait for `wait`, which is something outside the gang: a request to come, or its
+    /// client to take what it is sent. It may take as long as it likes. This member is idle
+    /// from here until it [begins](Self::begin) a pass or is [announced](Self::announced) one,
+    /// and nobody expects it to move anything. An attempt that ends meanwhile ends the wait
+    /// with its cause.
+    pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
+        self.shared.check()?;
+        self.shared.stage(Stage::Idle);
+        let ended = self.shared.until(|shared| shared.check().err());
+        match select(pin!(wait), pin!(ended)).await {
+            Either::Left((outcome, _)) => Ok(outcome),
+            Either::Right((ended, _)) => Err(ended),
+        }
+    }
+
+    /// Announce the pass `pass` to every peer, with a `note` on it whose meaning is the
+    /// program's: what a peer must know of a request to run its part, for one. The member that
+    /// accepts a request announces each pass the request takes. From here on it runs, and each
+    /// of its waits on a peer has the deadline of a pass.
+    pub async fn begin(&self, pass: u64, note: &[u8]) -> io::Result<()> {
+        self.shared.stage(Stage::Running);
+        let routes = self.routes.iter().flatten();
+        try_join_all(routes.map(|route| route.announce(pass, note))).await?;
+        Ok(())
+    }
+
+    /// Wait for the next pass a peer announces, as long as that takes: until then this member
+    /// is idle. From the announcement on it runs, and each of its waits on a peer has the
+    /// deadline of a pass. Nothing when a peer has said goodbye instead: the gang parts, and
+    /// what is left to this member is to [finish](Self::finish).
+    pub async fn announced(&self) -> io::Result<Option<Announced>> {
+        self.shared.check()?;
+        self.shared.stage(Stage::Idle);
+        let next = |shared: &Shared| {
+            if let Err(ended) = shared.check() {
+                return Some(Err(ended));
+            }
+            // What was announced before the goodbye is still run.
+            let announced = shared.announced.borrow_mut().pop_front();
+            announced.map(Some).or(shared.parting.get().then_some(None)).map(Ok)
+        };
+        let announced = self.shared.until(next).await?;
+        if announced.is_some() {
+            self.shared.stage(Stage::Running);
+        }
+        Ok(announced)
     }
 
     /// End the attempt for every member, with `cause`.
