@@ -132,9 +132,11 @@ decoders. This applies to forward products and input gradients.
   the dequantized dense product outside those bounds.
   For whole tiles on CUDA, all thirteen formats use 64 output channels per tile for `K ≤ 1024`
   when the grid has at most twice as many blocks as SMs, counting all token tiles
-  and batches. For Q5_K and Q6_K, prompts of at least 64 rows use a 64-channel,
-  64-token whole-K tile if that grid has at least two blocks per SM. Otherwise,
-  outside the short-dot range, Q8_0, Q4_K, Q5_K and IQ4_XS use 128 channels;
+  and batches. For prompts of at least 64 rows, Q5_K and Q6_K use a 64-channel,
+  64-token whole-K tile if that grid has at least two blocks per SM. IQ2_S,
+  IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS and IQ4_XS do the same only when the
+  32-token tiles pair evenly, so widening adds no padding. Otherwise, outside the short-dot range,
+  Q8_0, Q4_K, Q5_K and IQ4_XS use 128 channels;
   the others stay at 64. For long dots with too few independent
   output tiles, the default can instead distribute 128-value K panels across workers
   on 64-channel tiles. It does not benchmark the operation. Only tiles shared by

@@ -409,7 +409,7 @@ Use a one-dimensional grid and the shader's workgroup, not a CUDA/HIP plan.
 | Vector pack | Strided rows and broadcast batches; separate contiguous, unbatched F32 row entry | 32 |
 | MMVQ | All 13 registered weight formats; one to four activation rows per tile / five to eight | 128 / 64 |
 | Matrix pack | D4, Ds4 and D2s6 layouts | 32 |
-| MMQ, Split-K and Stream-K | All 13 formats at 64×16 and 64×32 (weight rows × activation rows); Q8_0, Q4_K, Q5_K and IQ4_XS also at 128×32. Q5_K and Q6_K also support whole-K 64×64. | 256 |
+| MMQ, Split-K and Stream-K | All 13 formats at 64×16 and 64×32 (weight rows × activation rows); Q8_0, Q4_K, Q5_K and IQ4_XS also at 128×32. Q5_K, Q6_K, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS and IQ4_XS also support whole-K 64×64. | 256 |
 | Split-K sum / Stream-K finish | Completed F32 planes / matching boundary slots, with F32 or BF16 output | 64 / 256 |
 
 For MMQ, complete the matching matrix pack before multiplication. Split-K
