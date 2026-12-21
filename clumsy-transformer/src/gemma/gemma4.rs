@@ -500,7 +500,12 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     },
     name: "Gemma4ForCausalLM",
     #[cfg(feature = "ggml")]
-    gguf: Some(("gemma4", crate::model::gguf_config::<Config>)),
+    gguf: Some(crate::model::GgufRegistration {
+        architecture: "gemma4",
+        config: crate::model::gguf_config::<Config>,
+        tokenizer: gguf::tokenizer,
+        extra_stops: &[],
+    }),
     aliases: &["Gemma4ForConditionalGeneration"],
     model_type: "gemma4_text",
     capabilities: ModelCapabilities {

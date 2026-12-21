@@ -503,10 +503,17 @@ const UNSCALED: &[(&str, Scaling)] = &[("type", Scaling::Text("none"))];
 // Two text blocks with minimal F32 descriptors. Config admission must depend
 // on the inventory, not a weight read or the presence of a chat template.
 fn text_header(block_count: u32, nextn: u32, scaling: &[(&str, Scaling)], part: Option<u16>) -> Vec<u8> {
-    text_fixture("qwen35", block_count, nextn, scaling, part)
+    text_fixture("qwen35", block_count, nextn, scaling, part, None)
 }
 
-fn text_fixture(family: &str, block_count: u32, nextn: u32, scaling: &[(&str, Scaling)], part: Option<u16>) -> Vec<u8> {
+fn text_fixture(
+    family: &str,
+    block_count: u32,
+    nextn: u32,
+    scaling: &[(&str, Scaling)],
+    part: Option<u16>,
+    rows: Option<u64>,
+) -> Vec<u8> {
     fn string(out: &mut Vec<u8>, text: &str) {
         out.extend((text.len() as u64).to_le_bytes());
         out.extend(text.bytes());
@@ -535,11 +542,68 @@ fn text_fixture(family: &str, block_count: u32, nextn: u32, scaling: &[(&str, Sc
         };
         field(&format!("{family}.rope.scaling.{name}"), ty, &bytes);
     }
+    let mut text_field = |key: &str, value: &str| {
+        let mut bytes = Vec::new();
+        string(&mut bytes, value);
+        field(key, 8, &bytes);
+    };
+    let mut pieces: Vec<(String, i32)> = Vec::new();
+    let merge = if family == "gemma4" {
+        text_field("tokenizer.ggml.model", "gemma4");
+        text_field(
+            "tokenizer.chat_template",
+            "{{ bos_token }}{{ messages[0].content }}{{ eos_token }}",
+        );
+        field("tokenizer.ggml.bos_token_id", 4, &2u32.to_le_bytes());
+        field("tokenizer.ggml.unknown_token_id", 4, &3u32.to_le_bytes());
+        field("tokenizer.ggml.add_bos_token", 7, &[1]);
+        pieces.extend(
+            [
+                ("<turn|>", 3),
+                ("<eos>", 1),
+                ("<bos>", 3),
+                ("<unk>", 3),
+                ("<|channel>", 4),
+                ("▁", 1),
+                ("a", 1),
+                ("▁a", 1),
+            ]
+            .map(|(s, t)| (s.to_owned(), t)),
+        );
+        pieces.extend((0..=255).map(|byte| (format!("<0x{byte:02X}>"), 6)));
+        "▁ a"
+    } else {
+        text_field("tokenizer.ggml.model", "gpt2");
+        text_field(
+            "tokenizer.ggml.pre",
+            if family == "smollm3" { "smaug-bpe" } else { "qwen35" },
+        );
+        // Only the SmolLM3 split and whole-piece lookup can produce 123 without a merge for it.
+        pieces.extend(
+            [("<|eos|>", 3), ("<|im_end|>", 3), ("12", 1), ("123", 1), ("<think>", 4)].map(|(s, t)| (s.to_owned(), t)),
+        );
+        let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect();
+        alphabet.sort_unstable();
+        pieces.extend(alphabet.into_iter().map(|c| (c.to_string(), 1)));
+        "1 2"
+    };
+    let size = pieces.len() as u64;
     let mut vocab = 8u32.to_le_bytes().to_vec();
-    vocab.extend(2u64.to_le_bytes());
-    string(&mut vocab, "a");
-    string(&mut vocab, "<|im_end|>");
+    let mut types = 5u32.to_le_bytes().to_vec();
+    vocab.extend(size.to_le_bytes());
+    types.extend(size.to_le_bytes());
+    for (token, kind) in pieces {
+        string(&mut vocab, &token);
+        types.extend(kind.to_le_bytes());
+    }
     field("tokenizer.ggml.tokens", 9, &vocab);
+    field("tokenizer.ggml.token_type", 9, &types);
+    let mut merges = 8u32.to_le_bytes().to_vec();
+    merges.extend(1u64.to_le_bytes());
+    string(&mut merges, merge);
+    field("tokenizer.ggml.merges", 9, &merges);
     field("tokenizer.ggml.eos_token_id", 4, &0u32.to_le_bytes());
     for (key, n) in [
         ("block_count", block_count),
@@ -557,6 +621,7 @@ fn text_fixture(family: &str, block_count: u32, nextn: u32, scaling: &[(&str, Sc
     for (key, value) in [("rope.freq_base", 10000f32), ("attention.layer_norm_rms_epsilon", 1e-5)] {
         field(&format!("{family}.{key}"), 6, &value.to_le_bytes());
     }
+    let embedding = [2, rows.unwrap_or(size)];
     let entries: &[(&str, &[u64])] = if family == "gemma4" {
         for (key, n) in [
             ("attention.shared_kv_layers", 0u32),
@@ -573,8 +638,13 @@ fn text_fixture(family: &str, block_count: u32, nextn: u32, scaling: &[(&str, Sc
         pattern.extend(2u64.to_le_bytes());
         pattern.extend([1, 0]);
         field("gemma4.attention.sliding_window_pattern", 9, &pattern);
-        // The tokenizer has two entries, but the model has just one output row.
-        &[("token_embd.weight", &[2, 1]), ("per_layer_token_embd.weight", &[2, 1])]
+        &[
+            ("token_embd.weight", &embedding),
+            ("per_layer_token_embd.weight", &embedding),
+        ]
+    } else if family == "smollm3" {
+        field("smollm3.vocab_size", 4, &(size as u32).to_le_bytes());
+        &[("token_embd.weight", &embedding), ("output_norm.weight", &[2])]
     } else {
         for (key, n) in [
             ("nextn_predict_layers", nextn),
@@ -587,21 +657,8 @@ fn text_fixture(family: &str, block_count: u32, nextn: u32, scaling: &[(&str, Sc
         ] {
             field(&format!("qwen35.{key}"), 4, &n.to_le_bytes());
         }
-        for (key, value) in [("model", "gpt2"), ("pre", "qwen35")] {
-            let mut text = Vec::new();
-            string(&mut text, value);
-            field(&format!("tokenizer.ggml.{key}"), 8, &text);
-        }
-        let mut types = 5u32.to_le_bytes().to_vec();
-        types.extend(2u64.to_le_bytes());
-        types.extend(1i32.to_le_bytes());
-        types.extend(3i32.to_le_bytes());
-        field("tokenizer.ggml.token_type", 9, &types);
-        let mut merges = 8u32.to_le_bytes().to_vec();
-        merges.extend(0u64.to_le_bytes());
-        field("tokenizer.ggml.merges", 9, &merges);
         &[
-            ("token_embd.weight", &[2, 2]),
+            ("token_embd.weight", &embedding),
             ("blk.0.ssm_a", &[1]),
             ("blk.1.attn_q.weight", &[2, 2]),
         ]
@@ -633,16 +690,18 @@ fn text_fixture(family: &str, block_count: u32, nextn: u32, scaling: &[(&str, Sc
     bytes.extend((entries.len() as u64).to_le_bytes());
     bytes.extend(count.to_le_bytes());
     bytes.extend(meta);
-    for (index, (name, dims)) in entries.iter().enumerate() {
+    let mut offset = 0u64;
+    for (name, dims) in entries {
         string(&mut bytes, name);
         bytes.extend((dims.len() as u32).to_le_bytes());
         for dim in *dims {
             bytes.extend(dim.to_le_bytes());
         }
         bytes.extend(0u32.to_le_bytes());
-        bytes.extend((index as u64 * 32).to_le_bytes());
+        bytes.extend(offset.to_le_bytes());
+        offset += (4 * dims.iter().product::<u64>()).next_multiple_of(32);
     }
-    bytes.resize(bytes.len().next_multiple_of(32) + entries.len() * 32, 0);
+    bytes.resize(bytes.len().next_multiple_of(32) + offset as usize, 0);
     bytes
 }
 
@@ -769,7 +828,7 @@ fn fixture_directory() -> Result<Cleanup> {
 async fn gemma_stops_must_fit_the_model_even_if_the_tokenizer_is_larger() -> Result<()> {
     let dir = fixture_directory()?;
     let path = dir.0.join("gemma.gguf");
-    let mut header = text_fixture("gemma4", 2, 0, UNSCALED, None);
+    let mut header = text_fixture("gemma4", 2, 0, UNSCALED, None, Some(1));
     insert_u32_fields(&mut header, &[("tokenizer.ggml.eot_token_id", 1)]);
     fs::write(&path, header)?;
     let source = clumsy_transformer::PretrainedSource::resolve(path.to_str().unwrap(), Default::default()).await?;
@@ -787,6 +846,90 @@ async fn gemma_stops_must_fit_the_model_even_if_the_tokenizer_is_larger() -> Res
             format!("{error:#}").contains("outside the model vocabulary"),
             "{error:#}"
         );
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn gguf_tokenization_uses_family_rules_without_sidecars() -> Result<()> {
+    use clumsy_transformer::chat::{
+        Message,
+        Role,
+    };
+    let dir = fixture_directory()?;
+    let path = dir.0.join("anything.gguf");
+    for family in ["qwen35", "smollm3", "gemma4"] {
+        fs::write(&path, text_fixture(family, 2, 0, UNSCALED, None, None))?;
+        let source = clumsy_transformer::PretrainedSource::resolve(path.to_str().unwrap(), Default::default()).await?;
+        let text = source.load_text_tokenizer().await?;
+        let ids = |s: &str, special| text.encode(s, special).unwrap().get_ids().to_vec();
+        let input = " a\t\n猫!";
+        assert_eq!(text.decode(&ids(input, false), false).unwrap(), input);
+        if family == "gemma4" {
+            assert_eq!(ids(" a", false), [7]);
+            assert_eq!(ids(" a", true), [2, 7]);
+            assert_eq!(text.decode(&ids("<eos><|channel>a", false), true).unwrap(), "a");
+            let chat = source.load_chat_tokenizer().await?;
+            let prompt = chat.render(
+                &[Message {
+                    role: Role::User,
+                    content: " a".into(),
+                }],
+                false,
+                "21 December 2026".parse()?,
+            )?;
+            assert_eq!(prompt, "<bos> a<turn|>");
+            assert_eq!(
+                chat.encode(&prompt)?.iter().map(|id| id.get()).collect::<Vec<_>>(),
+                [2, 7, 0]
+            );
+        } else {
+            let digits = ids("123", false);
+            if family == "smollm3" {
+                assert_eq!(digits, [3]);
+            } else {
+                assert_eq!(digits.len(), 3);
+            }
+            assert_eq!(ids("123", true), digits);
+            assert_eq!(text.decode(&ids("<think><|im_end|>", false), true).unwrap(), "<think>");
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn malformed_gguf_tokenizers_do_not_block_token_ids() -> Result<()> {
+    let dir = fixture_directory()?;
+    let path = dir.0.join("model.gguf");
+    for (family, field, replacement, expected) in [
+        ("qwen35", "gpt2", "oops", "tokenizer.ggml.model"),
+        ("smollm3", "smaug-bpe", "other-bpe", "tokenizer.ggml.pre"),
+        ("smollm3", "<think>", "<|eos|>", "duplicate GGUF token"),
+        ("smollm3", "1 2", "1 3", "invalid GGUF BPE tables"),
+        ("gemma4", "<0x80>", "<0xZZ>", "invalid gemma4 byte token"),
+    ] {
+        let mut header = text_fixture(family, 2, 0, UNSCALED, None, None);
+        let offset = header
+            .windows(field.len())
+            .position(|bytes| bytes == field.as_bytes())
+            .unwrap();
+        header[offset..offset + field.len()].copy_from_slice(replacement.as_bytes());
+        fs::write(&path, header)?;
+        let source = clumsy_transformer::PretrainedSource::resolve(path.to_str().unwrap(), Default::default()).await?;
+        assert_eq!(source.load_generation_eos().await?.unwrap()[0].get(), 0);
+        for error in [
+            source.load_text_tokenizer().await.err(),
+            source.load_chat_assets().await.err(),
+        ] {
+            let error = error.context("accepted malformed GGUF tokenizer")?;
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
+        source
+            .model_load_plan(clumsy_transformer::ModelLoadOptions {
+                lanes: Some(Default::default()),
+                ..Default::default()
+            })
+            .await?;
     }
     Ok(())
 }
@@ -818,13 +961,18 @@ async fn preparation_reports_gguf_inventory_without_model_or_chat_construction()
         let prepared = source.prepare().await?;
         assert_eq!(prepared.weight_files, files);
         assert_eq!(prepared.tensors, 3);
-        assert_eq!(prepared.weight_bytes, 36);
+        assert_eq!(prepared.weight_bytes, (261 * 2 + 1 + 4) * 4);
         let stops = source.load_generation_eos().await?.context("missing GGUF stops")?;
         assert_eq!(stops.iter().map(|id| id.get()).collect::<Vec<_>>(), [0, 1]);
         let tokenizer = source.load_text_tokenizer().await?;
         assert_eq!(tokenizer.token_to_id("<|im_end|>"), Some(1));
         assert!(tokenizer.get_padding().is_none() && tokenizer.get_truncation().is_none());
-        assert!(source.load_chat_tokenizer().await.is_err());
+        let error = source
+            .load_chat_tokenizer()
+            .await
+            .err()
+            .context("accepted absent template")?;
+        assert!(error.to_string().contains("tokenizer.chat_template"), "{error:#}");
     }
     #[cfg(unix)]
     {
@@ -847,7 +995,76 @@ async fn preparation_reports_gguf_inventory_without_model_or_chat_construction()
 }
 
 #[clumsy_compute_macros::test]
-#[ignore = "set CLUMSY_QWEN_GGUF to a Qwen3.5-9B Q8_0 or Qwen3.8-27B GSQ-RCO GGUF"]
+#[ignore = "set CLUMSY_GGUF_TOKENIZERS to the matched GGUF and tokenizer.json pairs in MANUAL_TESTS.md"]
+async fn external_gguf_tokenizers_match_references() -> Result<()> {
+    use clumsy_transformer::{
+        PretrainedSource,
+        chat::{
+            Message,
+            Role,
+        },
+    };
+    let root = std::path::PathBuf::from(env::var("CLUMSY_GGUF_TOKENIZERS")?);
+    for (name, specials, bos, eos) in [
+        ("smol", "<|begin_of_text|><think>1</think><|im_end|>", None, 128012),
+        ("gemma", "<bos><|channel>abc<channel|><eos><turn|>", Some(2), 106),
+        ("qwen", "<|im_start|><think>1</think><|im_end|>", None, 248046),
+    ] {
+        let source =
+            PretrainedSource::resolve(root.join(format!("{name}.gguf")).to_str().unwrap(), Default::default()).await?;
+        let reference = tokenizers::Tokenizer::from_file(root.join(format!("{name}.json"))).unwrap();
+        let text = source.load_text_tokenizer().await?;
+        for input in [
+            " \t\r\n   leading  and trailing  ",
+            "Café, 世界! 🐦\u{10ffff}",
+            "It's 1234567.89?!\n\n",
+            specials,
+        ] {
+            let expected = reference.encode(input, false).unwrap();
+            let actual = text.encode(input, false).unwrap();
+            assert_eq!(actual.get_ids(), expected.get_ids(), "{name}: {input:?}");
+            for skip in [false, true] {
+                assert_eq!(
+                    text.decode(actual.get_ids(), skip).unwrap(),
+                    reference.decode(expected.get_ids(), skip).unwrap(),
+                    "{name}: {input:?}, skip={skip}"
+                );
+            }
+        }
+        let raw = reference.encode("hello", false).unwrap();
+        let automatic: Vec<_> = bos.into_iter().chain(raw.get_ids().iter().copied()).collect();
+        assert_eq!(text.encode("hello", true).unwrap().get_ids(), automatic, "{name}");
+        assert!(
+            source
+                .load_generation_eos()
+                .await?
+                .unwrap()
+                .iter()
+                .any(|id| id.get() == eos)
+        );
+        let chat = source.load_chat_tokenizer().await?;
+        let rendered = chat.render(
+            &[Message {
+                role: Role::User,
+                content: "Hello, 世界!".into(),
+            }],
+            false,
+            "21 December 2026".parse()?,
+        )?;
+        assert!(rendered.contains("Hello, 世界!"), "{name}: {rendered:?}");
+        let ids: Vec<_> = chat.encode(&rendered)?.iter().map(|id| id.get()).collect();
+        assert_eq!(ids, reference.encode(rendered, false).unwrap().get_ids(), "{name}");
+        if let Some(bos) = bos {
+            assert_eq!(ids.first(), Some(&bos));
+            assert_eq!(ids.iter().filter(|&&id| id == bos).count(), 1);
+        }
+        println!("{name}: reference IDs, decoding, BOS/EOS and embedded chat match");
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "set CLUMSY_QWEN_GGUF to a Qwen3.5-0.8B/9B Q8_0 or Qwen3.8-27B GSQ-RCO GGUF"]
 async fn external_gguf_chat_matches_qwen35() -> Result<()> {
     use clumsy_transformer::{
         PretrainedSource,

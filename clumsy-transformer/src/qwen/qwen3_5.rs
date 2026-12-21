@@ -394,7 +394,18 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     },
     name: "Qwen3_5ForCausalLM",
     #[cfg(feature = "ggml")]
-    gguf: Some(("qwen35", crate::model::gguf_config::<Config>)),
+    gguf: Some(crate::model::GgufRegistration {
+        architecture: "qwen35",
+        config: crate::model::gguf_config::<Config>,
+        tokenizer: gguf::tokenizer,
+        extra_stops: &[
+            "<|endoftext|>",
+            "<|im_end|>",
+            "<|fim_pad|>",
+            "<|repo_name|>",
+            "<|file_sep|>",
+        ],
+    }),
     aliases: &["Qwen3_5ForConditionalGeneration"],
     model_type: "qwen3_5_text",
     capabilities: ModelCapabilities {

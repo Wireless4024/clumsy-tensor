@@ -117,6 +117,11 @@ qualification or silently route this owner through Auto/TokenModel.
    Only a new family needs an entry in the central `&[&[&Architecture]]` list.
    Keep model-specific parsing and construction at the model; avoid a growing
    config enum or model-name switches in generic serving code.
+   For GGUF text models, register the config importer, tokenizer and additional
+   stops together in `GgufRegistration`. Check the [embedded tokenizer](../../../docs/src/models/transformers.md#embedded-gguf-tokenizers)
+   against an actual conversion and matching reference. Reuse the shared
+   [BPE tables](../../../clumsy-transformer/src/chat/gguf.rs); token-ID loading
+   must not require tokenizer construction or a chat template.
 7. Advertise only qualified `ModelCapabilities`. Parsing a config does not
    establish Hub convenience, serving, training, streamed weights or encoded KV.
    Before exposing generation, verify config EOS and optional generation-config

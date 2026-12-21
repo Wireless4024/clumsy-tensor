@@ -78,8 +78,6 @@ mod registry;
 mod runtime;
 pub(crate) use loading::ResidentLoading;
 pub(crate) use loading::materialize_streaming;
-#[cfg(feature = "ggml")]
-pub(crate) use registry::gguf_config;
 pub(crate) use registry::{
     AdapterFuture,
     Architecture,
@@ -92,6 +90,11 @@ pub use registry::{
     ModelCapabilities,
     TransformerConfig,
     UnsupportedArchiveFormat,
+};
+#[cfg(feature = "ggml")]
+pub(crate) use registry::{
+    GgufRegistration,
+    gguf_config,
 };
 
 /// Source backing for streamed immutable weights, separate from CPU execution.

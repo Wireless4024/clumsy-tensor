@@ -225,7 +225,12 @@ pub(super) static ARCHITECTURE: Architecture = Architecture {
     },
     name: "SmolLM3ForCausalLM",
     #[cfg(feature = "ggml")]
-    gguf: Some(("smollm3", crate::model::gguf_config::<Config>)),
+    gguf: Some(crate::model::GgufRegistration {
+        architecture: "smollm3",
+        config: crate::model::gguf_config::<Config>,
+        tokenizer: gguf::tokenizer,
+        extra_stops: &[],
+    }),
     aliases: &[],
     model_type: "smollm3",
     capabilities: ModelCapabilities {

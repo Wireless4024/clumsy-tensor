@@ -877,16 +877,37 @@ edits are required. Broad xtask suites exclude `external_` tests.
 
 ## GGUF text geometry and chat
 
+To compare all three [embedded tokenizers](../docs/src/models/transformers.md#embedded-gguf-tokenizers),
+put these local pairs together in `CLUMSY_GGUF_TOKENIZERS` (an absolute directory).
+Name each pair `<stem>.gguf` and `<stem>.json`. Only the test reads the reference
+JSON. It compares raw IDs and decoded text with and without special tokens,
+checks automatic BOS and generation stops separately, then encodes a rendered
+chat prompt. It reads the GGUF header and inventory, not the weights.
+
+| Stem | GGUF repository, revision and file | `tokenizer.json` repository and revision |
+| --- | --- | --- |
+| `smol` | `ggml-org/SmolLM3-3B-GGUF@4965cb60b150737b68a0408c36aeefb65078f894` · `SmolLM3-Q8_0.gguf` | `HuggingFaceTB/SmolLM3-3B@fcdab600285a1a9288ed2b08a38e2499bb9cca79` |
+| `gemma` | `unsloth/gemma-4-E2B-it-GGUF@0314792d7f1f7e229411f620751375812bb9faf2` · `gemma-4-E2B-it-Q8_0.gguf` | `unsloth/gemma-4-E2B-it@d36bdd3855c82a6a1a23f7c459b749f5724ae75d` |
+| `qwen` | `unsloth/Qwen3.5-0.8B-GGUF@6ab461498e2023f6e3c1baea90a8f0fe38ab64d0` · `Qwen3.5-0.8B-Q8_0.gguf` | `Qwen/Qwen3.5-0.8B@2fc06364715b967f1860aea9cf38778875588b17` |
+
+```sh
+cargo test --locked -p clumsy-transformer --no-default-features --features ggml --test qwen_gguf external_gguf_tokenizers_match_references -- --exact --ignored --nocapture
+```
+
+Use the Qwen HF reference only for shared tokens and NFC input. The GGUF adds
+control tokens and does not normalize combining marks; the separate llama.cpp
+comparison below covers GGUF-specific behavior.
+
 To compare a dense Qwen3.5 GGUF header with the corresponding HF text config
 without loading weights, set `CLUMSY_QWEN_GGUF` and `CLUMSY_QWEN_HF_CONFIG`
 to the absolute paths of the local GGUF file and its matched `config.json`,
 respectively, then run:
 
 ```sh
-cargo test --locked -p clumsy-transformer --features ggml --test qwen_gguf -- --ignored --nocapture
+cargo test --locked -p clumsy-transformer --no-default-features --features ggml --test qwen_gguf -- --ignored --nocapture external_gguf_text_config_matches_hf_geometry external_gguf_chat_matches_qwen35
 ```
 
-The chat comparison uses the Qwen3.5-9B Q8_0 or Qwen3.8-27B GSQ-RCO
+The chat comparison uses the Qwen3.5-0.8B or 9B Q8_0 or Qwen3.8-27B GSQ-RCO
 vocabulary and tests the embedded prompt, whitespace, combining marks,
 special-token decoding and stop IDs. It does not run a model forward.
 

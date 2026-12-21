@@ -260,8 +260,9 @@ For a UTF-8 text file rather than Parquet, join the `text` rows in order with
 two newlines between rows to reproduce the same offsets.
 
 Loading GGUF weights and reconstructing the tokenizer are separate operations.
-The embedded tokenizer reader supports `gpt2` with the `qwen35` pre-tokenizer.
-For SmolLM3 or Gemma GGUF, provide the matching `--tokenizer tokenizer.json`.
+Use `--tokenizer tokenizer.json` when the file lacks a
+[supported embedded tokenizer](../models/transformers.md#embedded-gguf-tokenizers)
+or to reproduce a measurement made with an explicit reference.
 The [Unsloth tokenizer][gemma-tokenizer] used for Gemma Q8_0 matches all 262,144
 token IDs and 514,906 merges in the GGUF.
 
