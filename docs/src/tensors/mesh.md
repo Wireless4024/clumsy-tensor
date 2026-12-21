@@ -228,11 +228,16 @@ decision, `write_down` is called there, once, with the verdict and
 [every note](../runtime/gangs.md#run-several-gangs-as-one-job): it is where a
 program writes down what must outlast the decision, and what it returns is
 the note on the outcome. Every process passes the same closure, and it runs
-in one. When it fails, that process ends with nothing said, and no process
-applies the window.
+in one. When it fails, that process ends its attempt with nothing said, and
+no process applies the window.
 
-A process alone runs the same loop. It opens its own windows and decides each
-by what it found: committed, or skipped when it vetoes. `world.replicas(&window)`
+A process alone opens and closes the same windows, following every coordinate
+it runs together inside each, as step 3 says. It decides each window by what
+it found: committed, or skipped when it vetoes. Its notes are held to the
+lengths they have in a job of one gang for each replica, so a program that
+runs alone says nothing a job could not. A note that is longer, or a record
+that fails, ends its windows as it ends a member's attempt: the window stays
+undecided and every later call returns the cause. `world.replicas(&window)`
 says which replicas a window has terms of: every one alone, and those of the
 gangs that stand in a job.
 

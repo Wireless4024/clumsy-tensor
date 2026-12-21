@@ -1,6 +1,9 @@
 //! Where the coordinates of a mesh run: all in this process, or one in each member of a gang.
 
-use core::cell::Cell;
+use core::cell::{
+    Cell,
+    OnceCell,
+};
 use std::fs::File;
 use std::io::{
     self,
@@ -66,16 +69,16 @@ impl Carrier {
     }
 
     /// The cohort a window runs in, in a job of several gangs. Nothing for a process alone,
-    /// which decides its windows itself. One gang of several processes has no windows: its
-    /// members have no way to tell each other what they found, which another attempt would
-    /// not change.
+    /// which decides its windows itself. One gang has no windows, however many processes it
+    /// has: its members have no way to tell each other what they found, which another attempt
+    /// would not change.
     fn cohort(&self) -> Result<Option<&CohortExchange>> {
         match self {
             Self::Alone(_) => Ok(None),
             Self::Among(exchange) => Ok(Some(exchange)),
             Self::Joined(_) => {
-                let reason = "a World of one gang of several processes has no windows: a job of several gangs, with \
-                              one replica in each, has them, and so has a process alone";
+                let reason = "a World of one gang has no windows: a job of several gangs, with one replica in \
+                              each, has them, and so has a process alone";
                 Err(gang::Refusal::new(reason).into())
             }
         }
@@ -100,7 +103,8 @@ impl Carrier {
 /// process follows its row under the window's number as the pass, and each
 /// [closes](Self::close) the window with what it found, to learn whether the window's
 /// results are to be applied. In a job of several gangs each gang runs one replica of the
-/// mesh, and the replicas meet in the window. A process alone opens and decides its own.
+/// mesh, and the replicas meet in the window. A process alone opens and decides its own. A
+/// World of one gang has no windows, and [refuses](gang::Refusal) to open, await or close one.
 pub struct World {
     mesh: MeshShape,
     carrier: Carrier,
@@ -110,6 +114,9 @@ pub struct World {
     epoch: u64,
     /// The number of the next window a process alone opens, and the window that is open.
     windows: Cell<(u64, Option<u64>)>,
+    /// Why a process alone has no more windows: a note it could not have said in a job, or a
+    /// record that failed. A member of a job ends its attempt for either.
+    ended: OnceCell<Box<str>>,
 }
 
 /// The extents of `mesh` in the order of its axes, as the members of a job publish them.
@@ -140,6 +147,7 @@ impl World {
                 told: Default::default(),
                 epoch: 0,
                 windows: Cell::default(),
+                ended: OnceCell::new(),
             });
         };
         let several = bootstrap.gangs > 1;
@@ -176,6 +184,7 @@ impl World {
             epoch: bootstrap.gang.epoch,
             told: [bootstrap.member, bootstrap.job],
             windows: Cell::default(),
+            ended: OnceCell::new(),
         })
     }
 
@@ -250,8 +259,8 @@ impl World {
     }
 
     /// Whether this process opens the windows of its World and decides them: the member in
-    /// slot 0 of gang 0 in a job of several gangs, and a process alone. A World of one gang of
-    /// several processes has no windows.
+    /// slot 0 of gang 0 in a job of several gangs, and a process alone. A World of one gang
+    /// has no windows.
     pub fn opens(&self) -> bool {
         match &self.carrier {
             Carrier::Alone(_) => true,
@@ -282,22 +291,23 @@ impl World {
     /// sealed with that gang, and is void as well. The gangs are sealed after the note is
     /// taken, so a note cannot say which they are.
     ///
+    /// A note is no longer than [`gang::window_note_max`] allows the job, and a longer one
+    /// ends this member's attempt.
+    ///
     /// The window of a process alone is sealed with no gang and has a term of every replica.
-    /// Its note is held to the length a job's would be.
+    /// Every note of its windows is held to the length it has in a job of one gang for each
+    /// replica of the mesh, so a program that runs alone says nothing a job could not. A note
+    /// that is longer [ends its windows](Self::close), as a member's attempt ends.
     pub async fn open(&self, state: u64, note: &[u8]) -> Result<Rc<Window>> {
         if let Some(cohort) = self.carrier.cohort()? {
             return cohort.open(state, note).await;
         }
+        self.standing()?;
         let (number, open) = self.windows.get();
         if let Some(open) = open {
             return Err(Error::msg(format!("window {open} is open and was not closed")));
         }
-        if note.len() > gang::NOTE_MAX {
-            let longest = gang::NOTE_MAX;
-            return Err(Error::msg(format!(
-                "the note of window {number} is longer than {longest} bytes"
-            )));
-        }
+        self.short("a window", gang::window_note_max(self.gangs()), note)?;
         self.windows.set((number + 1, Some(number)));
         Ok(Rc::new(Window {
             generation: 0,
@@ -314,7 +324,10 @@ impl World {
     pub async fn opened(&self) -> Result<Option<Rc<Window>>> {
         match self.carrier.cohort()? {
             Some(cohort) => cohort.opened().await,
-            None => Err(Error::msg("a process alone opens its windows itself")),
+            None => {
+                self.standing()?;
+                Err(Error::msg("a process alone opens its windows itself"))
+            }
         }
     }
 
@@ -331,11 +344,17 @@ impl World {
     /// that replica's term.
     ///
     /// `record` is called in the process that decides, once, when the verdict stands and
-    /// before any other process hears it, with the verdict and [every note](Decided::notes).
+    /// before any other process hears it, with the verdict and [the notes](Decided::notes).
     /// It is where a program writes down what must outlast the decision. What it returns is
-    /// the note on the outcome, and when it fails the process ends with nothing said, so no
-    /// process applies a window whose record was not made. Every process passes the same
-    /// `record`, and it is called in one.
+    /// the note on the outcome, which is no longer than [`gang::OUTCOME_NOTE_MAX`]. When it
+    /// fails the process ends its attempt with nothing said, so no process applies a window
+    /// whose record was not made. Every process passes the same `record`, and it is called in
+    /// one.
+    ///
+    /// A process alone has no attempt to end. One whose record fails, or that says a note a
+    /// job could not, has no windows from then on: the window stays undecided, its record is
+    /// not asked for again, and every later call to open, await or close one returns the
+    /// cause.
     pub async fn close(
         &self,
         window: &Window,
@@ -347,35 +366,57 @@ impl World {
         if let Some(cohort) = self.carrier.cohort()? {
             return cohort.close(window, state, finding, note, record).await;
         }
+        self.standing()?;
         let (next, open) = self.windows.get();
         if open != Some(window.number) {
             let number = window.number;
             return Err(Error::msg(format!("window {number} is not the window that is open")));
         }
-        let longest = gang::report_note_max(1);
-        if note.len() > longest {
-            return Err(Error::msg(format!(
-                "the note of a report is longer than {longest} bytes"
-            )));
-        }
+        self.short("a report", gang::report_note_max(self.gangs()), note)?;
         let held = state == window.state && finding == Finding::Holds;
         let decided = Decided {
             verdict: if held { Verdict::Commit } else { Verdict::Skip },
-            notes: vec![(0, 0, note)],
+            notes: [(0, 0, note)].into(),
         };
-        let note = record(&decided).await?;
-        if note.len() > gang::NOTE_MAX {
-            let longest = gang::NOTE_MAX;
-            return Err(Error::msg(format!(
-                "the note of an outcome is longer than {longest} bytes"
-            )));
-        }
+        let note = record(&decided).await.map_err(|error| self.end(error))?;
+        self.short("an outcome", gang::OUTCOME_NOTE_MAX, &note)?;
         self.windows.set((next, None));
         Ok(Outcome {
             window: window.number,
             verdict: decided.verdict,
             note: note.into(),
         })
+    }
+
+    /// The gangs of the job a process alone holds its notes to: one for each replica.
+    fn gangs(&self) -> u32 {
+        self.mesh.extent(MeshAxis::Replica)
+    }
+
+    /// Whether a process alone still has windows.
+    fn standing(&self) -> Result<()> {
+        match self.ended.get() {
+            Some(cause) => Err(Error::msg(format!("the windows of this process ended: {cause}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// End the windows of a process alone for `cause`, which is returned.
+    fn end(&self, cause: Error) -> Error {
+        let _ = self.ended.set(format!("{cause:#}").into());
+        cause
+    }
+
+    /// A process alone's check of a note it says, which `what` holds `longest` bytes of in a
+    /// job of one gang for each replica. A note that is too long ends its windows.
+    fn short(&self, what: &str, longest: usize, note: &[u8]) -> Result<()> {
+        if note.len() > longest {
+            let (long, replicas) = (note.len(), self.gangs());
+            return Err(self.end(Error::msg(format!(
+                "the note of {what} takes {long} bytes, and with {replicas} replicas it holds {longest}"
+            ))));
+        }
+        Ok(())
     }
 
     /// Wait for `wait`, which is something outside this World: a request to come, or its

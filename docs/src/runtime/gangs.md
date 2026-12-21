@@ -197,22 +197,25 @@ attempt.finish().await?;
 
 A share is bytes of the program's own, and so is a short note on a window, a
 report or an outcome: the cohort carries no tensor. `add` is the program's
-too. A
-member of the hub hands it the shares of the other gangs in the order of
-their numbers, it adds the hub's own, and what it gives back is as long as a
-share. Either end can also check that the other holds the same bytes under a
-name with `agree`, as the members of one gang do with a plan: a spoke that
-holds other bytes than its hub is refused. A note is said in one word of at
-most 4096 bytes together with the cohort's own fields, the gangs of a window
-among them, and a longer one ends the publisher's attempt. A relay says the
-notes of every gang in its slot in one word, so a report's note is shorter:
-`report_note_max(gangs)` bytes, 1339 in a job of three gangs. A member whose
-note is longer ends its own attempt and nobody else's.
+too. A member of the hub hands it the shares of the other gangs in the order
+of their numbers, it adds the hub's own, and what it gives back is as long as
+a share. Either end can also check that the other holds the same bytes under
+a name with `agree`, as the members of one gang do with a plan: a spoke that
+holds other bytes than its hub is refused.
+
+A note is said in one word of at most 4096 bytes together with the cohort's
+own fields, so each kind has its bound: `window_note_max(gangs)` bytes for a
+window, which names its gangs in the same word, and `OUTCOME_NOTE_MAX` for an
+outcome. A relay says the notes of every gang in its slot in one word, so a
+report's note is shorter: `report_note_max(gangs)` bytes, 1339 in a job of
+three gangs. A note that is longer ends the attempt of the member that says
+it, as any failure of that member does: its gang's with it, and for a member
+of the hub the job's epoch. It never ends the member that would hear it.
 
 `write_down` is the program's record of the decision. It is called once, when
 the verdict stands and before any member hears it, with the verdict and the
-note of every member that reported, by gang and then by slot. What it returns
-is the note on the outcome. A record that fails ends the publisher's attempt
+note of every member of a sealed gang that stands, by gang and then by slot.
+What it returns is the note on the outcome. A record that fails ends the publisher's attempt
 with nothing said, so no member applies a window whose record was not made.
 The publisher runs meanwhile, and a launcher ends a running member that has
 moved nothing for longer than a pass may take. A window ends in one of three

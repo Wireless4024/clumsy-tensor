@@ -170,7 +170,7 @@ pub enum Finding {
 }
 
 /// What the publisher holds of a window once it is decided and before any member hears: the
-/// verdict, and the note of every member that reported.
+/// verdict, and the note of every member of a sealed gang that stands.
 pub struct Reports<'a> {
     verdict: Verdict,
     notes: &'a [(Member, u32, Box<[u8]>)],
@@ -199,19 +199,40 @@ const COLUMN_EACH: usize = 12 + 4 + 4;
 
 /// The longest note a report carries in a job of `gangs` gangs. A relay says the notes of
 /// every gang in its slot in one word, which holds [`NOTE_MAX`](super::NOTE_MAX) bytes, so
-/// the more gangs a job has the shorter each note is.
+/// the more gangs a job has the shorter each note is. In a job of more than 204 gangs that
+/// word can outgrow what one holds with no note in it at all.
 pub fn report_note_max(gangs: u32) -> usize {
     let each = (NOTE_MAX - COLUMN_FIXED) / gangs.max(1) as usize;
     each.saturating_sub(COLUMN_EACH)
 }
 
-/// A member's own check of the note it reports: one that is too long ends its attempt, and
-/// nobody else's.
-fn short(own: &Shared, gangs: u32, note: &[u8]) -> io::Result<()> {
-    let longest = report_note_max(gangs);
+// What a window's word holds beside its note: its tag, its generation, its number, its state
+// and the count of its gangs.
+const OPEN_FIXED: usize = 1 + 8 + 8 + 8 + 4;
+// What a window's word holds of each gang it is sealed with: its number and its incarnation.
+const OPEN_EACH: usize = 4 + 8;
+// What an outcome's word holds beside its note: its tag, its window and its verdict.
+const OUTCOME_FIXED: usize = 1 + 8 + 1;
+
+/// The longest note a window is opened with in a job of `gangs` gangs. A window is said in
+/// one word with the gangs it is sealed with, and the bound is that of a window sealed with
+/// every gang, so a note that fits once fits whichever gangs stand.
+pub fn window_note_max(gangs: u32) -> usize {
+    NOTE_MAX.saturating_sub(OPEN_FIXED + OPEN_EACH * gangs as usize)
+}
+
+/// The longest note an outcome carries, which is said in one word with its window and its
+/// verdict.
+pub const OUTCOME_NOTE_MAX: usize = NOTE_MAX - OUTCOME_FIXED;
+
+/// A member's own check of a note it says in a job of `gangs` gangs, where `what` holds
+/// `longest` bytes of one. A note that is too long ends the attempt of the member that says
+/// it, as any failure of that member does: its gang's with it, and for a member of the hub
+/// the job's epoch. It never ends the member that would hear it.
+fn short(own: &Shared, what: &str, gangs: u32, longest: usize, note: &[u8]) -> io::Result<()> {
     if note.len() > longest {
         let long = format!(
-            "the note of a report takes {} bytes, and in a job of {gangs} gangs it holds {longest}",
+            "the note of {what} takes {} bytes, and in a job of {gangs} gangs it holds {longest}",
             note.len()
         );
         return Err(own.failed(io::Error::other(long)));
@@ -477,14 +498,22 @@ impl Link {
                 return None;
             }
             let (state, found) = (from.u64().ok()?, finding(from.u8().ok()?).ok()?);
-            let note: Box<[u8]> = from.0.into();
-            (note.len() <= longest).then_some((state, found, note))
+            Some((state, found, Box::<[u8]>::from(from.0)))
         };
-        let report = heard.and_then(|said| read(&said));
-        if report.is_none() {
-            self.end.lose(&format!("it did not report on window {window}"));
+        match heard.and_then(|said| read(&said)) {
+            Some((_, _, note)) if note.len() > longest => {
+                let long = note.len();
+                self.end.lose(&format!(
+                    "its note on window {window} takes {long} bytes, and a report holds {longest}"
+                ));
+                None
+            }
+            None => {
+                self.end.lose(&format!("it did not report on window {window}"));
+                None
+            }
+            report => report,
         }
-        report
     }
 
     /// What this relay says of `window` in its slot: what it found there, the gangs that are
@@ -989,12 +1018,14 @@ impl Publisher {
     /// that stand are told so, and the window opens under the next generation. A gang lost
     /// from here on makes the window void.
     ///
-    /// The window is said in one word, its sealed gangs and its note included. A word holds
-    /// [`NOTE_MAX`](super::NOTE_MAX) bytes, and a window that takes more ends this member's
-    /// attempt.
+    /// The window is said in one word, its sealed gangs and its note included, so the note
+    /// is no longer than [`window_note_max`] allows the job. A longer one ends this member's
+    /// attempt with nothing opened.
     pub async fn open(&self, state: u64, note: &[u8]) -> io::Result<Window> {
         let own = &self.column.own;
         own.check()?;
+        let gangs = self.column.gangs;
+        short(own, "a window", gangs, window_note_max(gangs), note)?;
         loop {
             let mut lost = self.out.take();
             lost.extend(self.column.out());
@@ -1025,7 +1056,6 @@ impl Publisher {
             note: note.into(),
         };
         let said = open(&window);
-        fits(&said, "a window with its note").map_err(|error| own.failed(error))?;
         self.next.set(window.number + 1);
         both(self.column.tell(&window, &said), self.relay(&said)).await;
         own.check()?;
@@ -1075,8 +1105,8 @@ impl Publisher {
     /// a launcher waits on a running member is ended by it.
     ///
     /// A gang the outcome does not reach is lost, and the outcome stands. The outcome is said
-    /// in one word, its note included. A word holds [`NOTE_MAX`](super::NOTE_MAX) bytes, and an
-    /// outcome that takes more ends this member's attempt after its record was made.
+    /// in one word, its note included, so the note is no longer than [`OUTCOME_NOTE_MAX`]. A
+    /// longer one ends this member's attempt after its record was made.
     pub async fn decide(
         &self,
         window: &Window,
@@ -1086,7 +1116,8 @@ impl Publisher {
     ) -> io::Result<Outcome> {
         let me = &self.column.own;
         me.check()?;
-        short(me, self.column.gangs, note)?;
+        let gangs = self.column.gangs;
+        short(me, "a report", gangs, report_note_max(gangs), note)?;
         let (held, heard) = self.column.reports(window).await;
         let mut held = held && own == Finding::Holds;
         let hub = of(&me.gang);
@@ -1127,13 +1158,13 @@ impl Publisher {
         let reports = Reports { verdict, notes: &noted };
         let note = record(&reports).await.map_err(|error| me.failed(error))?;
         me.check()?;
+        short(me, "an outcome", self.column.gangs, OUTCOME_NOTE_MAX, &note)?;
         let decided = Outcome {
             window: window.number,
             verdict,
             note: note.into(),
         };
         let said = outcome(&decided);
-        fits(&said, "an outcome with its note").map_err(|error| me.failed(error))?;
         both(self.column.tell(window, &said), self.relay(&said)).await;
         me.check()?;
         Ok(decided)
@@ -1294,7 +1325,8 @@ impl Relay {
     pub async fn report(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
         let own = &self.column.own;
         own.check()?;
-        short(own, self.column.gangs, note)?;
+        let gangs = self.column.gangs;
+        short(own, "a report", gangs, report_note_max(gangs), note)?;
         let (held, heard) = self.column.reports(window).await;
         let held = held && state == window.state;
         own.check()?;
@@ -1443,7 +1475,7 @@ impl Spoke {
     /// program is handed every note when the window is decided. A note longer than
     /// [a report carries](report_note_max) ends this member's attempt.
     pub async fn report(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
-        short(&self.hub.own, self.gangs, note)?;
+        short(&self.hub.own, "a report", self.gangs, report_note_max(self.gangs), note)?;
         self.hub.link.say(report(window.number, state, finding, note)).await
     }
 
@@ -1497,5 +1529,34 @@ mod tests {
         assert_ne!(label(TO_HUB, &window, 1), label(FROM_HUB, &window, 1));
         assert_ne!(label(TO_HUB, &window, 1), label(TO_HUB, &window, 2));
         assert_ne!(label(TO_HUB, &window, 1), label(TO_HUB, &next, 1));
+    }
+
+    #[test]
+    fn the_longest_notes_fit_one_word_whatever_the_gangs() {
+        for gangs in [2, 3, 8, 64, 204] {
+            let member = |gang| Member { gang, incarnation: 1 };
+            // A relay's word at its fullest: a note at the bound from every gang, and every
+            // spoke gang named as one that is out besides.
+            let note = vec![0; report_note_max(gangs)];
+            let out: Vec<Member> = (1..gangs).map(member).collect();
+            let notes: Vec<(u32, &[u8])> = (0..gangs).map(|gang| (gang, &note[..])).collect();
+            fits(&column(7, Finding::Holds, &out, &notes), "a relay's report").unwrap();
+            fits(&report(7, 3, Finding::Holds, &note), "a report").unwrap();
+            // A window that is sealed with every gang, and an outcome, fill their words.
+            let window = Window {
+                generation: 1,
+                number: 7,
+                sealed: (0..gangs).map(member).collect(),
+                state: 3,
+                note: vec![0; window_note_max(gangs)].into(),
+            };
+            assert_eq!(open(&window).len(), NOTE_MAX, "{gangs} gangs");
+            let decided = Outcome {
+                window: 7,
+                verdict: Verdict::Commit,
+                note: vec![0; OUTCOME_NOTE_MAX].into(),
+            };
+            assert_eq!(outcome(&decided).len(), NOTE_MAX);
+        }
     }
 }

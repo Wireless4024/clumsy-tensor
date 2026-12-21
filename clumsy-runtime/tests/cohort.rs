@@ -8,7 +8,7 @@ use clumsy_runtime::{
         Finding,
         Identity,
         Member,
-        NOTE_MAX,
+        OUTCOME_NOTE_MAX,
         Outcome,
         Publisher,
         Relay,
@@ -20,6 +20,7 @@ use clumsy_runtime::{
         refusal,
         report_note_max,
         serve,
+        window_note_max,
     },
     time::sleep,
 };
@@ -547,12 +548,12 @@ fn a_spoke_whose_own_attempt_ends_stops_waiting_and_the_hub_goes_on() {
 }
 
 #[test]
-fn a_word_too_long_to_say_ends_the_attempt_of_the_hub() {
-    let long = [0; NOTE_MAX];
-    // A window that is too long to say is not opened.
+fn a_note_too_long_to_say_ends_the_attempt_of_the_hub() {
+    // A window whose note is one byte too long to say with every gang is not opened.
     cohort(LONG, LONG, async |cast| {
+        let long = vec![0; window_note_max(3) + 1];
         let told = cast.hub.open(0, &long).await.unwrap_err().to_string();
-        assert!(told.contains("bytes to say"), "{told}");
+        assert!(told.contains("the note of a window takes"), "{told}");
         assert!(cast.spokes[0].opened().await.is_err());
         let ended = cast.attempts[1].check().unwrap_err().to_string();
         assert!(ended.contains("the hub is gone"), "{ended}");
@@ -562,11 +563,11 @@ fn a_word_too_long_to_say_ends_the_attempt_of_the_hub() {
     cohort(LONG, LONG, async |cast| {
         let [hub, mut first, mut second] = [State::default(); 3];
         let wordy = async {
-            let window = cast.hub.open(hub.version, b"go").await?;
+            // The longest note a window takes is said.
+            let window = cast.hub.open(hub.version, &vec![0; window_note_max(3)]).await?;
             cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?;
-            cast.hub
-                .decide(&window, Finding::Holds, b"", async |_| Ok(long.to_vec()))
-                .await
+            let long = async |_: &Reports<'_>| Ok(vec![0; OUTCOME_NOTE_MAX + 1]);
+            cast.hub.decide(&window, Finding::Holds, b"", long).await
         };
         let (decided, one, two) = join3(
             wordy,
@@ -575,7 +576,7 @@ fn a_word_too_long_to_say_ends_the_attempt_of_the_hub() {
         )
         .await;
         let told = decided.unwrap_err().to_string();
-        assert!(told.contains("bytes to say"), "{told}");
+        assert!(told.contains("the note of an outcome takes"), "{told}");
         // What a gang's own wait says depends on what it was doing when the hub went. What
         // ended its attempt does not.
         for (followed, attempt) in [one, two].into_iter().zip(&cast.attempts[1..]) {
@@ -592,14 +593,16 @@ fn a_decision_is_recorded_before_any_member_hears_it() {
     // The record is made once, with the verdict, while every gang still waits for the outcome.
     cohort(LONG, LONG, async |cast| {
         let [mut first, mut second] = [State::default(); 2];
-        let made = std::cell::Cell::new(0);
+        let [made, reached] = [const { std::cell::Cell::new(0) }; 2];
         let recorded = async {
             let window = cast.hub.open(0, b"go").await?;
             cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?;
             let record = async |reports: &Reports<'_>| {
                 made.set(made.get() + 1);
                 assert_eq!(reports.verdict(), Verdict::Commit);
+                // The gangs have the time to hear an outcome that was said too early.
                 sleep(Duration::from_millis(100)).await;
+                assert_eq!(reached.get(), 0, "a gang heard the outcome before its record was made");
                 Ok(vec![made.get()])
             };
             cast.hub.decide(&window, Finding::Holds, b"", record).await
@@ -607,6 +610,7 @@ fn a_decision_is_recorded_before_any_member_hears_it() {
         let heard = async |spoke: usize, state: &mut State| {
             let seen = follow(&cast.spokes[spoke], spoke as u32 + 1, state, Finding::Holds).await;
             // Whoever hears the outcome hears it after its record.
+            reached.set(reached.get() + 1);
             assert_eq!(made.get(), 1);
             seen
         };

@@ -45,10 +45,10 @@ use crate::{
 const REPLICA: MeshAxis = MeshAxis::Replica;
 
 /// What a window came to, as the process that decides it holds it before any other hears:
-/// the verdict, and what each process said with what it found.
+/// the verdict, and what each process of a gang that stands said with what it found.
 pub struct Decided<'a> {
     pub(super) verdict: Verdict,
-    pub(super) notes: Vec<(u32, u32, &'a [u8])>,
+    pub(super) notes: Box<[(u32, u32, &'a [u8])]>,
 }
 
 impl Decided<'_> {

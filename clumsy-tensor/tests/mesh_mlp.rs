@@ -653,12 +653,50 @@ fn a_process_alone_opens_and_decides_its_windows() {
             let again = world.close(&window, state, finding, b"", async |_| Ok(Vec::new()));
             assert!(again.await.is_err());
         }
-        // A record that cannot be made leaves the window undecided.
-        let window = world.open(1, b"").await?;
+        // A note is as long as a job of one gang for each replica could say it.
+        use clumsy_runtime::gang::{
+            OUTCOME_NOTE_MAX,
+            report_note_max,
+            window_note_max,
+        };
+        let longest = [window_note_max(3), report_note_max(3), OUTCOME_NOTE_MAX];
+        let window = world.open(1, &vec![0; longest[0]]).await?;
+        let record = async |_: &Decided<'_>| Ok(vec![0; longest[2]]);
+        let said = vec![0; longest[1]];
+        world.close(&window, 1, Finding::Holds, &said, record).await?;
+
+        // A record that cannot be made ends the windows of the process: the window stays
+        // undecided, its record is not asked for again and no window is opened after it.
+        let window = world.open(2, b"").await?;
         let full = async |_: &Decided<'_>| Err(Error::msg("the disk is full"));
-        let told = world.close(&window, 1, Finding::Holds, b"", full).await.unwrap_err();
+        let told = world.close(&window, 2, Finding::Holds, b"", full).await.unwrap_err();
         assert!(told.to_string().contains("the disk is full"), "{told}");
-        world.finish().await
+        let never = async |_: &Decided<'_>| -> Result<Vec<u8>> { panic!("a record is asked for once") };
+        let again = world.close(&window, 2, Finding::Holds, b"", never).await.unwrap_err();
+        let next = world.open(2, b"").await.unwrap_err();
+        for told in [again, next] {
+            assert!(told.to_string().contains("the disk is full"), "{told}");
+        }
+        world.finish().await?;
+
+        // So does a note that a job could not say: of a window, of a report or of an outcome.
+        for long in 0..3 {
+            let world = World::enter(mesh).await?;
+            let over = |note: usize| vec![0; longest[note] + usize::from(note == long)];
+            let closed = match world.open(0, &over(0)).await {
+                Ok(window) => {
+                    let record = async |_: &Decided<'_>| Ok(over(2));
+                    let closed = world.close(&window, 0, Finding::Holds, &over(1), record).await;
+                    closed.map(drop)
+                }
+                Err(refused) => Err(refused),
+            };
+            let told = closed.unwrap_err().to_string();
+            assert!(told.contains("bytes, and with 3 replicas it holds"), "{told}");
+            let ended = world.open(0, b"").await.unwrap_err().to_string();
+            assert!(ended.contains("the windows of this process ended"), "{ended}");
+        }
+        Ok::<_, Error>(())
     };
     clumsy_runtime::run(alone).unwrap();
 }

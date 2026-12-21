@@ -57,6 +57,7 @@ pub use bootstrap::{
 pub use cohort::{
     Finding,
     Member,
+    OUTCOME_NOTE_MAX,
     Outcome,
     Publisher,
     Relay,
@@ -65,6 +66,7 @@ pub use cohort::{
     Verdict,
     Window,
     report_note_max,
+    window_note_max,
 };
 pub use launch::{
     End,
