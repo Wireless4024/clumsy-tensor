@@ -49,7 +49,8 @@ enum Carrier {
 /// The program dry-runs its regions, has the World [agree](Self::agree) on each row,
 /// [starts](Self::start), follows the rows at every coordinate [this process
 /// runs](Self::coords) over the World's [hand-off](Self::exchange) and
-/// [finishes](Self::finish). A World that is dropped before it finished ends its gang.
+/// [finishes](Self::finish). A World that is dropped before it finished ends its gang, once
+/// the hand-offs it gave out are dropped as well.
 pub struct World {
     mesh: MeshShape,
     carrier: Carrier,
@@ -61,17 +62,25 @@ impl World {
     /// A process a launcher handed a [`Bootstrap`] is a member of its gang. It joins the gang
     /// and runs the coordinate of its slot, in the order of [`Seating::in_order`]. The mesh and
     /// the digest of the running executable are settings every member must hold alike, so a
-    /// member started for another mesh or from another build is refused. Any other process is
+    /// member started for another mesh or from another build is refused. They are published
+    /// as `mesh` and `build`, names a launcher's own settings cannot use. Any other process is
     /// alone and runs every coordinate as a task of this thread.
     pub async fn enter(mesh: MeshShape) -> Result<Self> {
         let Some(bootstrap) = Bootstrap::from_env()? else {
             let carrier = Carrier::Alone(Rc::new(LocalExchange::new()));
             return Ok(Self { mesh, carrier });
         };
+        // A gang started for another mesh is refused before this member takes a seat in it.
+        let seating = Seating::in_order(mesh);
+        let (filled, slots) = (seating.slots(), bootstrap.gang.slots);
+        if filled != slots {
+            let reason = format!("the seating fills {filled} slots and the gang has {slots}");
+            return Err(gang::Refusal::new(reason).into());
+        }
         let extents = MeshAxis::ALL.map(|axis| mesh.extent(axis).to_string());
         let published = Entries::new([("mesh", extents.join("x")), ("build", build()?)])?;
         let attempt = Rc::new(gang::join(&bootstrap, &published).await?);
-        let exchange = GangExchange::new(attempt, Seating::in_order(mesh))?;
+        let exchange = GangExchange::new(attempt, seating)?;
         let carrier = Carrier::Joined(Rc::new(exchange));
         Ok(Self { mesh, carrier })
     }

@@ -49,15 +49,16 @@ A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
 | Status | The gang | What the launcher does about it |
 | --- | --- | --- |
 | 0 | started, and every member left well | nothing |
-| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs. Another attempt would be refused the same | ends the others and names the first refused slot |
+| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs. Another attempt would be refused the same | ends the others and names the lowest refused slot |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
 
 A member that fails closes its sessions, so its peers end at once instead of
 waiting for it, and each writes its cause to standard error as a line that
 starts with `clumsy gang:`. Once one member has failed the launcher gives the
-others 100 ms to end on their own, because the member that knows the reason
-is not always the first to exit. It kills what is left and returns only when
-every member is gone.
+others up to two seconds to end on their own, because the member that knows
+the reason is not always the first to exit. It kills what is left and waits
+until every member is gone. A member that is still there five seconds after
+it was killed is the launcher's own failure, with status 1.
 
 ## Options
 
@@ -70,7 +71,9 @@ every member is gone.
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
 | `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass |
 
-A name holds no `=` or comma and a value no comma. Everything after `--` is
+A name holds no `=` or comma and a value no comma. A `World` publishes
+settings of its own under the names `mesh` and `build`, so a job gives neither
+with `--setting`. Everything after `--` is
 the program and its arguments, the same for every member. The members inherit
 the launcher's environment, standard output and standard error, and read
 nothing from standard input.

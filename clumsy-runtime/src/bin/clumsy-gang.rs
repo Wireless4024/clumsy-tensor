@@ -22,7 +22,8 @@ usage: clumsy-gang --slots N [OPTION]... -- PROGRAM [ARGUMENT]...
 
 Starts PROGRAM once per slot on this host, each as one member of a gang.
 Leaves with 0 when the gang started and every member left well, with 78 when
-a member was refused, and with 1 when the gang failed in any other way.
+a member was refused, with 1 when the gang failed in any other way, and with
+2 when this command line does not read.
 
   --slots N                    the number of members
   --job NAME                   the name the members know the job by [gang]
@@ -38,6 +39,13 @@ a member was refused, and with 1 when the gang failed in any other way.
 const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|first| first == "--help" || first == "-h")
+    {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let (job, mut program) = match command_line(env::args_os().skip(1)) {
         Ok(read) => read,
         Err(wrong) => {

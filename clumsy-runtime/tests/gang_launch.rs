@@ -54,9 +54,10 @@ fn written(bytes: &[u8]) -> String {
 /// The process each slot said it is.
 fn processes(output: &Output) -> Vec<(u32, u32)> {
     let said = written(&output.stdout);
+    // A test harness that runs on one thread writes the test's name in front of the line.
     let process = |line: &str| {
-        let (slot, process) = line.strip_prefix("slot ")?.split_once(" is process ")?;
-        Some((slot.parse().ok()?, process.parse().ok()?))
+        let (slot, process) = line.split_once(" is process ")?;
+        Some((slot.rsplit(' ').next()?.parse().ok()?, process.parse().ok()?))
     };
     let mut processes: Vec<(u32, u32)> = said.lines().filter_map(process).collect();
     processes.sort();
@@ -219,10 +220,9 @@ fn a_program_that_ignores_its_gang_is_no_gang() {
     let (launcher, _) = gang(&["--slots", "2", "--member", "0:role=alone", "--member", "1:role=alone"]);
     let told = written(&launcher.stderr);
     assert_eq!(launcher.status.code(), Some(1), "{told}");
-    assert!(
-        told.contains("clumsy-gang: slot 0 left before the gang started"),
-        "{told}"
-    );
+    // Whichever of the two the launcher saw leave first.
+    assert!(told.contains("clumsy-gang: slot "), "{told}");
+    assert!(told.contains(" left before the gang started"), "{told}");
 }
 
 #[test]

@@ -36,8 +36,9 @@ use std::{
 const TICK: Duration = Duration::from_millis(2);
 /// How long the members that are left may end on their own once the gang has failed, before
 /// they are killed. The member that knows why is not always the first to leave: its peers see
-/// their sessions close and may be gone before it.
-const SETTLE: Duration = Duration::from_millis(100);
+/// their sessions close and may be gone before it, and the meeting point sees it go before it
+/// has put down what it holds and left. The wait ends as soon as every member has left.
+const SETTLE: Duration = Duration::from_secs(2);
 /// How long a killed member has to be gone.
 const REAP: Duration = Duration::from_secs(5);
 
@@ -62,7 +63,7 @@ pub enum End {
     /// The gang started and every member left well.
     Finished,
     /// A member was [refused](super::Refusal) and left with [`EXIT_REFUSED`]. Starting the
-    /// gang again would end the same.
+    /// gang again would end the same. The slot is the lowest that left so.
     Refused { slot: u32 },
     /// The gang did not start, or a member left badly. The reason names every member that
     /// left badly on its own: which of them was the first is not something a launcher sees.
@@ -75,9 +76,11 @@ pub enum End {
 /// The members inherit standard output and error, and read nothing from standard input. A
 /// member that leaves badly, or before the gang has started, ends the gang, and so does a gang
 /// that does not start within its rendezvous deadline. The members that are left then get a
-/// short while to end on their own and are killed after it. None is left when this returns.
+/// short while to end on their own and are killed after it. None is left when this returns
+/// a gang's end.
 ///
-/// The gang runs once: one that failed is not started again.
+/// The gang runs once: one that failed is not started again. `program` keeps the bootstrap of
+/// the last member in its environment.
 ///
 /// An error is the launcher's own. It could not listen, start every member or see a killed
 /// member gone, and says nothing about how the gang would have ended.
@@ -213,7 +216,7 @@ impl Members {
         self.0.iter().filter_map(badly)
     }
 
-    /// The first slot that left refused.
+    /// The lowest slot that left refused.
     fn refused(&self) -> Option<u32> {
         let refused = |member: &&Member| {
             let code = member.left.and_then(|status| status.code());
@@ -222,17 +225,26 @@ impl Members {
         self.0.iter().find(refused).map(|member| member.slot)
     }
 
-    /// Kill every member that has not left and see each of them gone.
+    /// Kill every member that has not left and see each of them gone. A member that cannot
+    /// be killed does not keep the others alive.
     fn clear(&mut self) -> io::Result<()> {
+        let mut unkilled = Ok(());
         for member in self.0.iter_mut().filter(|member| member.left.is_none()) {
-            member.child.kill()?;
-            member.killed = true;
+            match member.child.kill() {
+                Ok(()) => member.killed = true,
+                Err(error) => unkilled = unkilled.and(Err(error)),
+            }
         }
         let gone = Instant::now() + REAP;
         loop {
             self.look()?;
+            // A status with an exit code is that of a member that left on its own, just
+            // before the kill reached it.
+            for member in self.0.iter_mut().filter(|member| cfg!(unix) && member.killed) {
+                member.killed = member.left.is_none_or(|status| status.code().is_none());
+            }
             let Some(member) = self.0.iter().find(|member| member.left.is_none()) else {
-                return Ok(());
+                return unkilled;
             };
             if Instant::now() >= gone {
                 return Err(io::Error::new(

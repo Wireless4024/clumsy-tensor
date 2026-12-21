@@ -49,7 +49,7 @@ Every region goes through the same four steps:
    coordinate's local tensors. Each step is checked against the row first, so
    a coordinate that takes another step is refused instead of answering a
    different question. All coordinates use one pass number and run together,
-   as under `try_join` in the example: a coordinate waits at an exchange
+   as the tasks of one thread do in the example: a coordinate waits at an exchange
    until its peer has sent. A coordinate that is refused, fails or is dropped
    part-way poisons its hand-off, so its peers end instead of waiting. A
    poisoned hand-off carries nothing for any pass, so a retry takes a new

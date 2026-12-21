@@ -493,7 +493,8 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
             let settings = Entries::new([("seats", "2")]).unwrap();
             let job = Job { settings, ..job };
             program.stderr(Stdio::null());
-            assert_eq!(launch(&job, &mut program).unwrap(), End::Refused { slot: 0 });
+            let ended = launch(&job, &mut program).unwrap();
+            assert!(matches!(ended, End::Refused { .. }), "{ended:?}");
         }
     }
 }
