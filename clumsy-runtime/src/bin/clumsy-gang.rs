@@ -1,4 +1,5 @@
-//! Starts a program as the members of one gang on this host, and leaves as the gang ended.
+//! Starts a program as the members of one job on this host, a gang or several, and leaves as
+//! the job ended.
 
 use clumsy_runtime::gang::{
     EXIT_REFUSED,
@@ -20,12 +21,14 @@ use std::{
 const USAGE: &str = "\
 usage: clumsy-gang --slots N [OPTION]... -- PROGRAM [ARGUMENT]...
 
-Starts PROGRAM once per slot on this host, each as one member of a gang.
-Leaves with 0 when the gang started and every member left well, with 78 when
-a member was refused, with 1 when the gang failed in any other way, and with
-2 when this command line does not read.
+Starts PROGRAM once per slot of each gang on this host, each as one member of
+its gang. Leaves with 0 when every gang started and every member left well,
+with 78 when a member was refused, with 1 when the job failed in any other
+way, and with 2 when this command line does not read.
 
-  --slots N                    the number of members
+  --slots N                    the number of members of a gang
+  --gangs N                    the number of gangs, each with the same
+                               members. Gang 0 is the hub the others join [1]
   --job NAME                   the name the members know the job by [gang]
   --setting NAME=VALUE         a setting every member is handed alike
   --member SLOT:NAME=VALUE     a setting of one member, published to the others
@@ -34,7 +37,8 @@ a member was refused, with 1 when the gang failed in any other way, and with
   --pass-deadline-ms MS        how long a member waits on a peer inside a pass
                                [60000]
   --restarts N                 how many times a gang that failed is started
-                               again [0]
+                               again, over all gangs. The hub starts again
+                               with every other gang [0]
   -h, --help                   print this text
 ";
 
@@ -57,8 +61,13 @@ fn main() -> ExitCode {
     };
     match launch(&job, &mut program) {
         Ok(End::Finished) => ExitCode::SUCCESS,
-        Ok(End::Refused { slot }) => {
-            eprintln!("clumsy-gang: slot {slot} was refused, and so would another attempt be");
+        Ok(End::Refused { gang, slot }) => {
+            let of = if job.gangs > 1 {
+                format!("gang {gang} ")
+            } else {
+                String::new()
+            };
+            eprintln!("clumsy-gang: {of}slot {slot} was refused, and so would another attempt be");
             ExitCode::from(EXIT_REFUSED)
         }
         Ok(End::Failed(reason)) => {
@@ -85,6 +94,7 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
     }
 
     let mut slots: Option<u32> = None;
+    let mut gangs = 1u32;
     let mut name = "gang".to_owned();
     let mut settings = Vec::new();
     let mut of_members = Vec::new();
@@ -102,6 +112,7 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         let value = value.ok_or_else(|| format!("{option}: its value is missing or not text"))?;
         match &*option {
             "--slots" => slots = Some(number(&option, &value)?),
+            "--gangs" => gangs = number(&option, &value)?,
             "--job" => name = value,
             "--setting" => {
                 let (name, value) = setting(&option, &value)?;
@@ -121,6 +132,9 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         }
     }
     let slots = slots.filter(|slots| *slots > 0).ok_or("--slots is not given or is 0")?;
+    if gangs == 0 {
+        return Err("--gangs 0: a job has at least one gang".to_owned());
+    }
     let program = arguments.next().filter(|_| separated).ok_or("no program after `--`")?;
     let mut program = Command::new(program);
     program.args(arguments);
@@ -139,6 +153,7 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         pass_deadline: Duration::from_millis(pass_deadline),
         settings: Entries::new(settings).map_err(|error| format!("--setting: {error}"))?,
         members: (0..slots).map(of_member).collect::<Result<_, _>>()?,
+        gangs,
         restarts,
     };
     Ok((job, program))

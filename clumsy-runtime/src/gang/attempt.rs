@@ -2,6 +2,7 @@
 
 use super::{
     Bootstrap,
+    Counterpart,
     Entries,
     Hello,
     Identity,
@@ -107,6 +108,18 @@ pub(super) struct Shared {
     waits: Cell<u64>,
 }
 
+/// A member's place among the gangs of its job.
+pub(super) struct Among {
+    /// How many gangs the job has.
+    pub gangs: u32,
+    /// The hub's member in this slot, for a member of another gang.
+    pub hub: Option<Counterpart>,
+    /// Where a member of the hub listens for the other gangs, until its hub takes it.
+    pub listener: Cell<Option<TcpListener>>,
+    /// How long the gangs of the job have to join each other.
+    pub deadline: Duration,
+}
+
 /// A pass a peer has announced.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Announced {
@@ -172,7 +185,7 @@ impl Shared {
         .await
     }
 
-    fn stage(&self, stage: Stage) {
+    pub fn stage(&self, stage: Stage) {
         if let Some(lifeline) = &self.lifeline {
             lifeline.stage(stage);
         }
@@ -242,6 +255,7 @@ pub struct Attempt {
     shared: Rc<Shared>,
     table: Table,
     routes: Box<[Option<Route>]>,
+    among: Among,
     meeting: TcpStream,
     until: Instant,
     /// One parting at a time: a goodbye is said once on each session.
@@ -280,6 +294,13 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
     meeting.set_nodelay(true)?;
     // Peers reach this member the way it reaches the meeting point.
     let listener = TcpListener::bind((meeting.local_addr()?.ip(), 0)).await?;
+    // A member of the hub listens for the other gangs from before it meets its own: they are
+    // started once every member of the hub has said where.
+    let cohort = match (gang.gang, bootstrap.gangs) {
+        (0, 2..) => Some(TcpListener::bind((meeting.local_addr()?.ip(), 0)).await?),
+        _ => None,
+    };
+    let listens = cohort.as_ref().map(TcpListener::local_addr).transpose()?;
     let job = bootstrap.job.and(published)?;
     let hello = Hello {
         gang: gang.clone(),
@@ -288,6 +309,7 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
             session: listener.local_addr()?.to_string().into(),
             job: job.clone(),
             member: bootstrap.member.clone(),
+            cohort: listens.map(|listens| listens.to_string().into()),
         },
     };
     send_frame(&meeting, ToMeeting::Hello(hello).frame()).await?;
@@ -350,6 +372,12 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         shared,
         table,
         routes: routes.into(),
+        among: Among {
+            gangs: bootstrap.gangs,
+            hub: bootstrap.hub.clone(),
+            listener: Cell::new(cohort),
+            deadline: bootstrap.rendezvous_deadline,
+        },
         meeting,
         until,
         parting: LocalSemaphore::new(1),
@@ -463,6 +491,10 @@ impl Attempt {
 
     pub(super) fn shared(&self) -> &Rc<Shared> {
         &self.shared
+    }
+
+    pub(super) fn among(&self) -> &Among {
+        &self.among
     }
 
     /// What every member published, by slot.

@@ -19,6 +19,7 @@
 
 use super::{
     Attempt,
+    Counterpart,
     HostLanding,
     Identity,
     Route,
@@ -27,6 +28,7 @@ use super::{
         STAGING_SLOTS,
         Shared,
     },
+    lifeline::Stage,
     refuse,
     route::{
         CHUNK,
@@ -44,10 +46,7 @@ use super::{
 };
 use crate::{
     buf::ReadBuffers,
-    net::{
-        TcpListener,
-        TcpStream,
-    },
+    net::TcpStream,
     tagged::{
         Policy,
         TaggedEndpoint,
@@ -66,7 +65,10 @@ use std::{
         RefCell,
     },
     collections::VecDeque,
-    future::poll_fn,
+    future::{
+        Future,
+        poll_fn,
+    },
     io::{
         self,
         Write as _,
@@ -491,14 +493,22 @@ pub struct Hub {
 }
 
 impl Hub {
-    /// Take one session from the member in this slot of each other gang of the job, which
-    /// has `gangs` of them. A caller that is no such member, or that fails before its session
-    /// stands, is left out, and its gang may call again. Callers are answered one at a time.
-    /// A gather that has not seated every other gang within `deadline` ends this member's
-    /// attempt.
-    pub async fn gather(attempt: &Attempt, listener: &TcpListener, gangs: u32, deadline: Duration) -> io::Result<Self> {
+    /// Take one session from the member in this slot of each other gang of the job. A caller
+    /// that is no such member, or that fails before its session stands, is left out, and its
+    /// gang may call again. Callers are answered one at a time. A gather that has not seated
+    /// every other gang within the job's rendezvous deadline, counted from here, ends this
+    /// member's attempt.
+    ///
+    /// The member is one of the hub, gang 0 of a job of several, and gathers once: any other
+    /// is [refused](super::Refusal).
+    pub async fn gather(attempt: &Attempt) -> io::Result<Self> {
         let own = attempt.shared().clone();
         own.check()?;
+        let among = attempt.among();
+        let (gangs, deadline) = (among.gangs, among.deadline);
+        let listener = among.listener.take().ok_or_else(|| {
+            refuse("this member holds no listener for the other gangs: it is no member of a hub that has yet to gather")
+        })?;
         let hub = of(&own.gang);
         let seated = async {
             let mut links: Vec<Link> = Vec::new();
@@ -525,12 +535,15 @@ impl Hub {
             }
             io::Result::Ok(links)
         };
+        // Nobody expects this member to move anything while the other gangs come.
+        own.stage(Stage::Idle);
         let Ok(links) = timeout(deadline, seated).await else {
             let late = format!("gang {} slot {} did not hear from every spoke gang", hub.gang, own.slot);
             return Err(own.failed(io::Error::new(io::ErrorKind::TimedOut, late)));
         };
         let mut links = links.map_err(|error| own.failed(error))?;
         links.sort_by_key(|link| link.end.peer.gang);
+        own.stage(Stage::Running);
         Ok(Self {
             own,
             links: links.into(),
@@ -680,12 +693,22 @@ pub struct Spoke {
 }
 
 impl Spoke {
-    /// Call the member in this slot of the gang `hub` at `address`.
-    pub async fn call(attempt: &Attempt, address: &str, hub: Member) -> io::Result<Self> {
+    /// Call the hub's member in this slot, where the bootstrap says it listens. A hub that
+    /// has not answered within the job's rendezvous deadline, counted from here, ends this
+    /// member's attempt. A member that was handed no hub is [refused](super::Refusal).
+    pub async fn call(attempt: &Attempt) -> io::Result<Self> {
         let own = attempt.shared().clone();
         own.check()?;
+        let among = attempt.among();
+        let Some(Counterpart { incarnation, address }) = &among.hub else {
+            return Err(refuse("this member was handed no hub to call"));
+        };
+        let hub = Member {
+            gang: 0,
+            incarnation: *incarnation,
+        };
         let called = async {
-            let session = TcpStream::connect(address).await?;
+            let session = TcpStream::connect(&**address).await?;
             session.set_nodelay(true)?;
             // The call ends with the attempt from here on, also while the hub has not answered.
             own.adopt(session.clone());
@@ -696,12 +719,29 @@ impl Spoke {
             let staging = ReadBuffers::new(CHUNK, STAGING_SLOTS)?;
             Link::open(&own, session, hub, false, &staging).await
         };
-        let link = called.await.map_err(|error| own.failed(error))?;
+        // The hub answers its callers one at a time, and how long that takes is not this
+        // member's to answer for.
+        own.stage(Stage::Idle);
+        let Ok(link) = timeout(among.deadline, called).await else {
+            let late = format!("gang {} slot {} was not answered by its hub", own.gang.gang, own.slot);
+            return Err(own.failed(io::Error::new(io::ErrorKind::TimedOut, late)));
+        };
+        let link = link.map_err(|error| own.failed(error))?;
+        own.stage(Stage::Running);
         Ok(Self {
             own,
             link,
             decided: Ledger::default(),
         })
+    }
+
+    /// Wait on the hub. This member is idle meanwhile: how long the hub takes is the hub's to
+    /// answer for, and nobody expects this member to move anything.
+    async fn idle<T>(&self, wait: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        self.own.stage(Stage::Idle);
+        let waited = wait.await?;
+        self.own.stage(Stage::Running);
+        Ok(waited)
     }
 
     fn me(&self) -> Member {
@@ -778,7 +818,7 @@ impl Spoke {
     /// of the hub's that does not read.
     pub async fn opened(&self) -> io::Result<Option<Window>> {
         loop {
-            let Some(said) = self.link.hear().await? else {
+            let Some(said) = self.idle(self.link.hear()).await? else {
                 return Ok(None);
             };
             if let Some(window) = self.window(&said).map_err(|error| self.out(error))? {
@@ -794,7 +834,7 @@ impl Spoke {
         let (asked, given) = (label(TO_HUB, window, entry), label(FROM_HUB, window, entry));
         let sent = self.link.route.send(&asked, &share);
         let taken = self.link.route.receive(&given, share.len(), &mut landing);
-        try_join(sent, taken).await?;
+        self.idle(try_join(sent, taken)).await?;
         Ok(landing.into_bytes())
     }
 
@@ -818,7 +858,7 @@ impl Spoke {
     /// that is neither that nor one that changes nothing here ends this member's attempt.
     pub async fn outcome(&self, window: u64) -> io::Result<Outcome> {
         loop {
-            let Some(said) = self.link.hear().await? else {
+            let Some(said) = self.idle(self.link.hear()).await? else {
                 let parted = format!("the hub parted inside window {window}");
                 return Err(self.out(io::Error::other(parted)));
             };

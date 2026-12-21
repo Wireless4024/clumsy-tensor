@@ -5,7 +5,10 @@ use clumsy_runtime::{
         Bootstrap,
         EXIT_REFUSED,
         Entries,
+        Finding,
         HostLanding,
+        Hub,
+        Spoke,
         join,
         refusal,
     },
@@ -191,9 +194,12 @@ fn a_member_the_launcher_started() {
         }
         _ => {}
     }
-    let Err(error) = clumsy_runtime::run(member(&bootstrap, role)) else {
-        exit(0)
+    // A job of several gangs says what its members do in a setting they all hold.
+    let ran = match bootstrap.job.get("cohort") {
+        Some(part) => clumsy_runtime::run(cohort(&bootstrap, part)),
+        None => clumsy_runtime::run(member(&bootstrap, role)),
     };
+    let Err(error) = ran else { exit(0) };
     // One write, so the lines of the members do not run into each other.
     let line = format!("slot {}: {error}\n", bootstrap.slot);
     io::stderr().write_all(line.as_bytes()).unwrap();
@@ -493,4 +499,176 @@ fn members_leave_when_their_launcher_is_killed() {
     let mut told = String::new();
     launcher.stderr.take().unwrap().read_to_string(&mut told).unwrap();
     assert_eq!(told.matches(" lost its launcher and leaves").count(), 2, "{told}");
+}
+
+/// A member of a job of several gangs: it meets its gang, joins the cohort and takes part in
+/// one window, to which each gang gives its number and one more.
+async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
+    let attempt = join(bootstrap, &Entries::default()).await?;
+    attempt.start().await?;
+    let gang = attempt.gang().clone();
+    // The gangs of a job's first epoch are its first incarnations.
+    let first = gang.epoch == 1 && gang.incarnation <= u64::from(bootstrap.gangs);
+    let share = (u64::from(gang.gang) + 1).to_be_bytes();
+    let add = |shares: &[(u32, Vec<u8>)]| {
+        let numbers = shares
+            .iter()
+            .map(|(_, share)| u64::from_be_bytes(share[..].try_into().unwrap()));
+        Ok(numbers.sum::<u64>().to_be_bytes().to_vec())
+    };
+    let (sum, outcome) = if gang.gang == 0 {
+        let hub = Hub::gather(&attempt).await?;
+        #[cfg(unix)]
+        if part == "hub-dies-once" && first {
+            signal_self(libc::SIGKILL);
+        }
+        if part == "slow-hub" {
+            // Longer than a member that runs may go without a wait on a peer.
+            attempt.idle(sleep(REQUEST)).await?;
+        }
+        let window = hub.open(0, b"").await?;
+        let sum = hub.reduce(&window, 0, &share, add).await?;
+        let outcome = hub.decide(&window, Finding::Holds, b"").await?;
+        hub.finish().await?;
+        (sum, outcome)
+    } else {
+        let spoke = Spoke::call(&attempt).await?;
+        #[cfg(unix)]
+        if part == "spoke-dies-once" && gang.gang == 1 && first {
+            signal_self(libc::SIGKILL);
+        }
+        let window = spoke
+            .opened()
+            .await?
+            .ok_or_else(|| io::Error::other("the hub parted"))?;
+        let sum = spoke.share(&window, 0, &share).await?;
+        spoke.report(window.number, window.state, Finding::Holds, b"").await?;
+        let outcome = spoke.outcome(window.number).await?;
+        spoke.finish().await?;
+        (sum, outcome)
+    };
+    println!(
+        "gang {} slot {} of epoch {} holds {} as {:?}",
+        gang.gang,
+        attempt.slot(),
+        gang.epoch,
+        u64::from_be_bytes(sum[..].try_into().unwrap()),
+        outcome.verdict
+    );
+    attempt.finish().await
+}
+
+/// How many members said they hold `held`.
+fn holders(output: &Output, held: &str) -> usize {
+    written(&output.stdout)
+        .lines()
+        .filter(|line| line.ends_with(held))
+        .count()
+}
+
+#[test]
+fn several_gangs_join_a_cohort_and_reduce_a_window() {
+    let (launcher, _) = gang(&["--slots", "2", "--gangs", "3", "--setting", "cohort=window"]);
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    // Each slot reduces with the same slot of the other gangs.
+    assert_eq!(
+        holders(&launcher, "of epoch 1 holds 6 as Commit"),
+        6,
+        "{}",
+        written(&launcher.stdout)
+    );
+}
+
+#[test]
+fn a_spoke_that_waits_for_its_hub_is_not_taken_for_stuck() {
+    let slow = [
+        "--slots",
+        "2",
+        "--gangs",
+        "2",
+        "--pass-deadline-ms",
+        "500",
+        "--setting",
+        "cohort=slow-hub",
+    ];
+    let (launcher, took) = gang(&slow);
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    assert!(took >= REQUEST, "the hub did not make its spokes wait: {took:?}");
+    assert_eq!(
+        holders(&launcher, "holds 3 as Commit"),
+        4,
+        "{}",
+        written(&launcher.stdout)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hub_that_dies_starts_every_gang_again() {
+    let dies = [
+        "--slots",
+        "1",
+        "--gangs",
+        "3",
+        "--restarts",
+        "1",
+        "--setting",
+        "cohort=hub-dies-once",
+    ];
+    let (launcher, _) = gang(&dies);
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    assert_eq!(
+        told.matches(" failed, and every gang of the job starts again: ")
+            .count(),
+        1,
+        "{told}"
+    );
+    assert!(!told.contains(" failed and starts again: "), "{told}");
+    // Nothing of the first epoch was decided, and the next one holds every gang.
+    assert_eq!(
+        holders(&launcher, "of epoch 2 holds 6 as Commit"),
+        3,
+        "{}",
+        written(&launcher.stdout)
+    );
+    assert_eq!(holders(&launcher, "Commit"), 3);
+
+    // Without a restart left the job ends with the hub.
+    let (launcher, _) = gang(&["--slots", "1", "--gangs", "3", "--setting", "cohort=hub-dies-once"]);
+    let told = written(&launcher.stderr);
+    assert_eq!(launcher.status.code(), Some(1), "{told}");
+    assert!(told.contains("clumsy-gang: gang 0: "), "{told}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_spoke_gang_that_dies_starts_again_alone_and_its_window_is_void() {
+    let dies = [
+        "--slots",
+        "1",
+        "--gangs",
+        "3",
+        "--restarts",
+        "1",
+        "--setting",
+        "cohort=spoke-dies-once",
+    ];
+    let (launcher, _) = gang(&dies);
+    let told = written(&launcher.stderr);
+    // The hub and the gang that stands ran their window to its end without the lost gang.
+    assert_eq!(
+        holders(&launcher, "of epoch 1 holds 4 as Void"),
+        2,
+        "{}",
+        written(&launcher.stdout)
+    );
+    assert_eq!(told.matches(" failed and starts again: ").count(), 1, "{told}");
+    assert!(!told.contains("every gang of the job starts again"), "{told}");
+    // A gang that starts again alone finds a hub that has gathered and cannot join it, so the
+    // job ends with that gang once the restarts are spent.
+    assert_eq!(launcher.status.code(), Some(1), "{told}");
+    assert!(told.contains("clumsy-gang: gang 1: "), "{told}");
 }

@@ -127,6 +127,76 @@ each request. It kills a member once that member has begun the second pass,
 the member that accepted in one incarnation and the other member in another,
 and the incarnation after them answers the same request whole.
 
+## Run several gangs as one job
+
+With `--gangs N` the launcher starts *N* gangs as one job, each with the same
+slots and the same program. Each is a gang of its own: it meets, agrees,
+starts and fails as one. Gang 0 is the *hub*. The launcher starts it first,
+and the other gangs once every member of the hub has said where it listens
+for them.
+
+The gangs of a job join into a *cohort*, slot by slot. Each member of another
+gang, a *spoke*, holds one session with the hub's member in its own slot, and
+nothing else joins two gangs. A program that joins its gang through
+`clumsy_runtime::gang::join` takes its end of the cohort after `start`:
+
+- **`Hub::gather(&attempt)`**, at a member of gang 0, takes one session from
+  the member in its slot of every other gang.
+- **`Spoke::call(&attempt)`**, at a member of any other gang, calls the hub's
+  member in its slot, at the address the launcher handed it.
+
+Each has the rendezvous deadline, counted from the call. The hub then opens
+numbered *windows*, one round of the cohort each. In a window every gang
+sends a share of each entry, the hub reduces the shares with its own and
+sends the result back, every spoke reports what it found, and the hub alone
+decides what the window comes to.
+
+```rust,ignore
+let attempt = join(&bootstrap, &entries).await?;
+attempt.start().await?;
+if attempt.gang().gang == 0 {
+    let hub = Hub::gather(&attempt).await?;
+    for state in 0..rounds {
+        let window = hub.open(state, b"").await?;
+        let sum = hub.reduce(&window, 0, &share, add).await?;
+        let outcome = hub.decide(&window, Finding::Holds, b"").await?;
+        apply(&sum, outcome.verdict);
+    }
+    hub.finish().await?;
+} else {
+    let spoke = Spoke::call(&attempt).await?;
+    while let Some(window) = spoke.opened().await? {
+        let sum = spoke.share(&window, 0, &share).await?;
+        spoke.report(window.number, window.state, Finding::Holds, b"").await?;
+        let outcome = spoke.outcome(window.number).await?;
+        apply(&sum, outcome.verdict);
+    }
+    spoke.finish().await?;
+}
+attempt.finish().await?;
+```
+
+A share is bytes of the program's own, and so is a note of up to 4096 bytes
+on a window, a report or an outcome: the cohort carries no tensor. A window
+ends in one of three ways, the same for every gang it was opened with:
+
+| Verdict | When | What a member does |
+| --- | --- | --- |
+| `Commit` | every gang reported that the window holds, computed from the same state | applies the results |
+| `Skip` | the hub or a report vetoed the window, or a gang computed from another state | applies nothing |
+| `Void` | a gang of the window was lost inside it | applies nothing |
+
+The hub times a spoke: each of its waits on one has the pass deadline. A spoke
+that is late or gone is lost to the cohort, and the hub's attempt goes on. A
+transfer that began runs to its end with the lost gang's share left out, the
+window is void, and the next one is opened without that gang. A spoke waits
+for its hub as long as the hub lives, idle to the launcher as a member
+[between requests](#serve-requests) is, and ends its own attempt when the hub
+is gone.
+
+A `World` joins no cohort. A mesh program started with `--gangs` runs as
+gangs side by side that say nothing to each other.
+
 ## What ends a gang
 
 A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
@@ -134,7 +204,7 @@ A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
 | Status | The gang | What the launcher does about it |
 | --- | --- | --- |
 | 0 | started, and every member left well | nothing |
-| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs. Another attempt would be refused the same | ends the others and names the lowest refused slot |
+| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs. Another attempt would be refused the same | ends the others and names the lowest refused slot, with its gang in a job of several |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
 | 1 | had a member that sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
 
@@ -146,12 +216,22 @@ gone every member of the old one first, and a process of the old incarnation
 that is somehow still there can neither join the new one nor open a session
 with a member of it. A refused gang is not started again.
 
+A job of several gangs has one count of restarts for all of them. It ends as
+soon as one of its gangs is refused, or fails with no restart left: every
+other gang is ended with it, and the status and the cause are that gang's. A
+gang other than the hub
+starts again alone, and the other gangs go on. When the hub fails every gang
+of the job ends, and all of them start again under the next *epoch* of the
+job, for one restart. No process of an earlier epoch can join a gang of the
+new one or call its hub.
+
 Each member keeps a *lifeline* to its launcher and sends a sign of life over
 it ten times a second, from a thread of its own, so a member stopped as a whole
 is told apart from one whose owner thread is busy. The sign carries a count of
 the waits on a peer the member has begun and ended: that is how a member
-stuck outside a hand-off is seen. A gang of one has no peer and is not judged
-by it, and neither is a member that is [idle](#serve-requests). A launcher
+stuck outside a hand-off is seen. A gang of one that is the only gang of its
+job has no peer and is not judged by it, and neither is a member that is
+[idle](#serve-requests). A launcher
 that was stopped itself, with its whole job by a shell for one, does not hold
 the time it was away against its members. Until it has finished, a member
 whose launcher is gone leaves at once.
@@ -183,13 +263,14 @@ no such line. Its cause is what its program writes when it leaves.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--slots N` | required | The number of members |
+| `--slots N` | required | The number of members of a gang |
+| `--gangs N` | 1 | The number of gangs, each with the same members. Gang 0 is the [hub](#run-several-gangs-as-one-job) the others join |
 | `--job NAME` | `gang` | The name the members know the job by |
 | `--setting NAME=VALUE` | none | A setting every member is handed alike. Repeatable |
 | `--member SLOT:NAME=VALUE` | none | A setting of one member, published to the others. Repeatable |
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
 | `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
-| `--restarts N` | 0 | How many times a gang that failed is started again |
+| `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang |
 | `-h`, `--help` | | Print the usage and start nothing |
 
 A name holds no `=` or comma and a value no comma. A `World` publishes
@@ -215,6 +296,15 @@ and the sessions and routes between members.
 - **A restart starts from nothing.** The launcher starts the same program
   again and keeps nothing of the failed attempt, a request it was answering
   included.
+- **A gang that starts again alone does not join its cohort again.** A hub
+  gathers once, so the gang's call is not answered, it fails again and again
+  until the restarts are spent, and the job ends with status 1. A window a
+  gang was lost in stays void for the gangs that are left.
+- **The hub answers its callers one at a time.** A caller that connects and
+  says nothing holds the others back until the rendezvous deadline, which
+  ends the hub's attempt.
+- **A cohort is for a program that joins by itself.** A `World` takes no end
+  of one, and no tensor crosses between gangs.
 - **Serving is the program's.** A gang has its idle time and its announced
   passes from the library, and no more. One member announces, and the gang
   runs one pass at a time. `clumsy-inference` does not run as a gang.

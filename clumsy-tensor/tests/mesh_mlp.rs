@@ -549,6 +549,7 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
             pass_deadline: Duration::from_secs(60),
             settings: Entries::default(),
             members: vec![Entries::default(); members].into(),
+            gangs: 1,
             restarts: 0,
         };
         // Each member is this binary again, and holds its slice against the slices of one
@@ -912,6 +913,7 @@ fn serves(name: &str, members: [Entries; 2], dtype: DType, exact: bool, patience
         pass_deadline: Duration::from_secs(60),
         settings: Entries::new([("processes", seen.to_str().unwrap())]).unwrap(),
         members: members.collect(),
+        gangs: 1,
         restarts: 2,
     };
     // What the members write of their own ends is kept: it says why each one ended.

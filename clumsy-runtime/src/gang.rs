@@ -20,8 +20,9 @@
 //!
 //! The gangs of one job that compute the same thing side by side form a cohort around one of
 //! them. Each member of another gang holds one session to the member of that [`Hub`] gang in
-//! its own slot, as a [`Spoke`]. Losing a spoke gang does not end the hub's attempt: the hub
-//! decides what each of its windows comes to and goes on with the gangs that stand.
+//! its own slot, as a [`Spoke`]. Once the cohort has gathered, losing a spoke gang does not
+//! end the hub's attempt: the hub decides what each of its windows comes to and goes on with
+//! the gangs that stand.
 //!
 //! Members of one job trust each other. The checks here guard against accidents: a stray
 //! process, a member of an earlier incarnation, a build or a setting that differs.
@@ -45,7 +46,10 @@ pub use attempt::{
     Attempt,
     join,
 };
-pub use bootstrap::Bootstrap;
+pub use bootstrap::{
+    Bootstrap,
+    Counterpart,
+};
 pub use cohort::{
     Finding,
     Hub,

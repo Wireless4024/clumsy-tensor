@@ -3,6 +3,7 @@ use clumsy_runtime::{
     gang::{
         Attempt,
         Bootstrap,
+        Counterpart,
         Entries,
         Finding,
         Hub,
@@ -14,9 +15,9 @@ use clumsy_runtime::{
         Verdict,
         Window,
         join,
+        refusal,
         serve,
     },
-    net::TcpListener,
     time::sleep,
 };
 use futures_util::future::{
@@ -45,10 +46,6 @@ fn member(gang: u32) -> Member {
 }
 
 /// One gang of one member that has started, and the thread that hosts its meeting point.
-async fn gang(gang: u32, pass_deadline: Duration) -> (Attempt, JoinHandle<io::Result<()>>) {
-    seated(identity(gang), pass_deadline).await
-}
-
 fn identity(gang: u32) -> Identity {
     Identity {
         job: "tests".into(),
@@ -60,12 +57,29 @@ fn identity(gang: u32) -> Identity {
     }
 }
 
-/// The one member of the gang `identity`, started, and the thread that hosts its meeting point.
-async fn seated(identity: Identity, pass_deadline: Duration) -> (Attempt, JoinHandle<io::Result<()>>) {
+/// Where the one member of the hub listens for the other gangs, as a launcher hands it to
+/// them, with the incarnation of the hub they are to mean.
+fn hub_of(hub: &Attempt, incarnation: u64) -> Counterpart {
+    let listens = hub.table().seats()[0].cohort.clone();
+    Counterpart {
+        incarnation,
+        address: listens.expect("a member of the hub says where it listens"),
+    }
+}
+
+/// The one member of the gang `identity`, started, and the thread that hosts its meeting
+/// point. A member of another gang than the hub is handed `hub`.
+async fn seated(
+    identity: Identity,
+    hub: Option<Counterpart>,
+    pass_deadline: Duration,
+) -> (Attempt, JoinHandle<io::Result<()>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let bootstrap = Bootstrap {
         gang: identity.clone(),
         slot: 0,
+        gangs: GANGS,
+        hub,
         rendezvous: listener.local_addr().unwrap().to_string().into(),
         rendezvous_deadline: LONG,
         pass_deadline,
@@ -91,22 +105,17 @@ struct Cast {
 fn cohort<T>(hub_deadline: Duration, spoke_deadline: Duration, windows: impl AsyncFnOnce(Cast) -> T) -> T {
     let mut hosts = Vec::new();
     let done = clumsy_runtime::run(async {
-        let mut attempts = Vec::new();
+        let mut attempts: Vec<Attempt> = Vec::new();
         for number in 0..GANGS {
             let deadline = if number == 0 { hub_deadline } else { spoke_deadline };
-            let (attempt, host) = gang(number, deadline).await;
+            // The hub is started first, and the others are handed where it listens.
+            let hub = attempts.first().map(|hub| hub_of(hub, member(0).incarnation));
+            let (attempt, host) = seated(identity(number), hub, deadline).await;
             attempts.push(attempt);
             hosts.push(host);
         }
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
-        let calls = try_join_all(
-            attempts[1..]
-                .iter()
-                .map(|attempt| Spoke::call(attempt, &address, member(0))),
-        );
-        let gathered = Hub::gather(&attempts[0], &listener, GANGS, LONG);
-        let (hub, spokes) = try_join(gathered, calls).await.unwrap();
+        let calls = try_join_all(attempts[1..].iter().map(Spoke::call));
+        let (hub, spokes) = try_join(Hub::gather(&attempts[0]), calls).await.unwrap();
         windows(Cast { hub, spokes, attempts }).await
     });
     for host in hosts {
@@ -508,7 +517,10 @@ fn a_word_too_long_to_say_ends_the_attempt_of_who_says_it() {
         let (decided, followed) = both(wordy, follow(&cast.spokes[0], 1, &mut first, Finding::Holds)).await;
         let told = decided.unwrap_err().to_string();
         assert!(told.contains("bytes to say"), "{told}");
-        let ended = followed.unwrap_err().to_string();
+        // What the gang's own wait says depends on what it was doing when the hub went. What
+        // ended its attempt does not.
+        followed.unwrap_err();
+        let ended = cast.attempts[1].check().unwrap_err().to_string();
         assert!(ended.contains("the hub is gone"), "{ended}");
         assert_eq!([hub, first], [State::default(); 2]);
     });
@@ -518,14 +530,14 @@ fn a_word_too_long_to_say_ends_the_attempt_of_who_says_it() {
 fn a_caller_that_is_no_spoke_of_the_cohort_is_left_out() {
     let mut hosts = Vec::new();
     clumsy_runtime::run(async {
-        let mut started = async |identity: Identity| {
-            let (attempt, host) = seated(identity, LONG).await;
+        let mut started = async |identity: Identity, hub: Option<Counterpart>| {
+            let (attempt, host) = seated(identity, hub, LONG).await;
             hosts.push(host);
             attempt
         };
-        let hub = started(identity(0)).await;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap().to_string();
+        let hub = started(identity(0), None).await;
+        let listens = |incarnation: u64| Some(hub_of(&hub, incarnation));
+        let here = listens(member(0).incarnation);
         let other = |change: fn(&mut Identity)| {
             let mut stranger = identity(1);
             change(&mut stranger);
@@ -541,32 +553,30 @@ fn a_caller_that_is_no_spoke_of_the_cohort_is_left_out() {
         ];
         let mut callers = Vec::new();
         for stranger in strangers {
-            callers.push((started(stranger).await, member(0)));
+            callers.push(started(stranger, here.clone()).await);
         }
         // A gang of the cohort that means another incarnation of the hub.
-        let earlier = Member {
-            gang: 0,
-            incarnation: 4,
-        };
-        callers.push((started(identity(1)).await, earlier));
-        let first = started(identity(1)).await;
+        callers.push(started(identity(1), listens(4)).await);
+        let first = started(identity(1), here.clone()).await;
         // The gang that is seated calls again, as a later incarnation of it would.
-        let again = started(other(|stranger| stranger.incarnation = 60)).await;
-        let second = started(identity(2)).await;
+        let again = started(other(|stranger| stranger.incarnation = 60), here.clone()).await;
+        let second = started(identity(2), here.clone()).await;
 
         let calls = async {
-            for (caller, hub) in &callers {
-                assert!(Spoke::call(caller, &address, *hub).await.is_err());
+            for caller in &callers {
+                assert!(Spoke::call(caller).await.is_err());
                 assert!(caller.check().is_err());
             }
-            let first = Spoke::call(&first, &address, member(0)).await?;
-            assert!(Spoke::call(&again, &address, member(0)).await.is_err());
-            let second = Spoke::call(&second, &address, member(0)).await?;
+            let first = Spoke::call(&first).await?;
+            assert!(Spoke::call(&again).await.is_err());
+            let second = Spoke::call(&second).await?;
             io::Result::Ok((first, second))
         };
-        let gathered = Hub::gather(&hub, &listener, GANGS, LONG);
-        let (gathered, (one, two)) = try_join(gathered, calls).await.unwrap();
+        let (gathered, (one, two)) = try_join(Hub::gather(&hub), calls).await.unwrap();
         assert_eq!(*gathered.standing(), [member(0), member(1), member(2)]);
+        // A hub gathers once, and a member that was handed no hub has none to call.
+        assert!(Hub::gather(&hub).await.is_err_and(|error| refusal(&error).is_some()));
+        assert!(Spoke::call(&hub).await.is_err_and(|error| refusal(&error).is_some()));
 
         let [mut led, mut first, mut second] = [State::default(); 3];
         let (led, one, two) = join3(
