@@ -13,6 +13,7 @@ use clumsy_tensor::mesh::{
     Exchange,
     ExchangeEntry,
     ExchangeKey,
+    GangExchange,
     Landing,
     LocalExchange,
     MeshAxis,
@@ -42,6 +43,9 @@ use futures_util::future::{
     LocalBoxFuture,
     try_join_all,
 };
+
+#[path = "support/gang.rs"]
+mod gang;
 
 const SLICE: MeshAxis = MeshAxis::Slice;
 const PASS: u64 = 23;
@@ -166,9 +170,37 @@ async fn row(mesh: MeshShape, pieces: &Arc<PieceMap>, dtype: DType) -> Result<Rc
     Ok(Rc::new(dry_run(mesh, inputs, block).await?))
 }
 
-/// Every slice follows `plan` over `exchange`, uses its output as the single owner does and
-/// sends the cotangent back. Gives each slice's output and the cotangents of what it holds of
-/// the inputs.
+/// One slice follows `plan` over `exchange`, uses its output as the single owner does and sends
+/// the cotangent back. Gives the slice's output and the cotangents of what it holds of the
+/// inputs.
+async fn slice(
+    plan: &Rc<SemanticPlan>,
+    pieces: &PieceMap,
+    wholes: &[Tensor; 5],
+    seed: &Tensor,
+    slice: u32,
+    exchange: Rc<dyn Exchange>,
+) -> Result<(Tensor, [Tensor; 5])> {
+    let mut local = Vec::new();
+    for (input, whole) in wholes.iter().enumerate() {
+        local.push(Some(held(whole, input, pieces, slice).await?));
+    }
+    let local = <[Option<Tensor>; 5]>::try_from(local).expect("five inputs");
+    let coord = MeshCoord::new(0, 0, slice);
+    let run = follow(plan, coord, PASS, &Device::Cpu, exchange, local, block).await?;
+    // The output is where the block's history ends: the caller's gradient stops there.
+    let output = run.outputs()[0].clone().expect("a replica lives at every slice");
+    let read = used_twice(&output, seed).await?;
+    let cotangent = read.get(&output)?.expect("the output is a leaf").clone();
+    assert_eq!(values(&cotangent).await?, values(&seed.add(seed).await?).await?);
+    let returned = run.backward([Some(cotangent)]).await?;
+    Ok((
+        output,
+        returned.map(|cotangent| cotangent.expect("every input is tracked")),
+    ))
+}
+
+/// Every slice of the row runs [`slice`] over the one `exchange`.
 async fn slices(
     plan: &Rc<SemanticPlan>,
     pieces: &PieceMap,
@@ -177,35 +209,20 @@ async fn slices(
     exchange: &Rc<dyn Exchange>,
 ) -> Result<Vec<(Tensor, [Tensor; 5])>> {
     let count = plan.mesh().extent(SLICE);
-    let mut locals = Vec::new();
-    for slice in 0..count {
-        let mut local = Vec::new();
-        for (input, whole) in wholes.iter().enumerate() {
-            local.push(Some(held(whole, input, pieces, slice).await?));
-        }
-        locals.push(<[Option<Tensor>; 5]>::try_from(local).expect("five inputs"));
-    }
-    let at = |slice| MeshCoord::new(0, 0, slice);
-    let run = |(slice, local)| follow(plan, at(slice), PASS, &Device::Cpu, exchange.clone(), local, block);
-    let runs = try_join_all((0..count).zip(locals).map(run)).await?;
+    try_join_all((0..count).map(|at| slice(plan, pieces, wholes, seed, at, exchange.clone()))).await
+}
 
-    let mut outputs = Vec::new();
-    let mut sent = Vec::new();
-    for run in &runs {
-        // The output is where the block's history ends: the caller's gradient stops there.
-        let output = run.outputs()[0].clone().expect("a replica lives at every slice");
-        let read = used_twice(&output, seed).await?;
-        let cotangent = read.get(&output)?.expect("the output is a leaf").clone();
-        assert_eq!(values(&cotangent).await?, values(&seed.add(seed).await?).await?);
-        sent.push(cotangent);
-        outputs.push(output);
+/// The values of what each slice saw: its output, then its five cotangents.
+async fn seen_values(seen: &[(Tensor, [Tensor; 5])]) -> Result<Vec<Vec<Vec<f64>>>> {
+    let mut all = Vec::new();
+    for (output, cotangents) in seen {
+        let mut one = vec![values(output).await?];
+        for cotangent in cotangents {
+            one.push(values(cotangent).await?);
+        }
+        all.push(one);
     }
-    let back = |(run, cotangent): (clumsy_tensor::mesh::Run<5, 1>, Tensor)| run.backward([Some(cotangent)]);
-    let returned = try_join_all(runs.into_iter().zip(sent).map(back)).await?;
-    let returned = returned
-        .into_iter()
-        .map(|cotangents| cotangents.map(|cotangent| cotangent.expect("every input is tracked")));
-    Ok(outputs.into_iter().zip(returned).collect())
+    Ok(all)
 }
 
 /// A hand-off with nobody on the other side: it carries nothing.
@@ -356,4 +373,36 @@ async fn without_the_way_back_only_the_shards_match() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn the_members_of_a_gang_compute_what_the_slices_of_one_thread_do() {
+    // Two members, then three: every member of the three adds two contributions to its own.
+    let three = PieceMap::new(INNER, 1, &[1, 3], &[0, 1, 2], 3).unwrap();
+    let three = (MeshShape::new(1, 1, 3).unwrap(), Arc::new(three));
+    for ((mesh, pieces), (dtype, _)) in [two_owners(), three].into_iter().zip(CASES) {
+        let on_one_thread = clumsy_runtime::run(async {
+            let (wholes, seed) = (wholes(dtype).await?, wave(DIMS[0], 9., dtype).await?);
+            let plan = row(mesh, &pieces, dtype).await?;
+            let exchange: Rc<dyn Exchange> = Rc::new(LocalExchange::new());
+            seen_values(&slices(&plan, &pieces, &wholes, &seed, &exchange).await?).await
+        });
+        let on_one_thread = on_one_thread.unwrap();
+
+        // Each member derives the row itself and runs its own slice over its own sessions.
+        let members = gang::gang_of(mesh, async |exchange: Rc<GangExchange>| {
+            let (wholes, seed) = (wholes(dtype).await?, wave(DIMS[0], 9., dtype).await?);
+            let plan = row(mesh, &pieces, dtype).await?;
+            exchange.agree(&plan).await?;
+            exchange.start().await?;
+            let at = exchange.coord().index(SLICE);
+            let seen = slice(&plan, &pieces, &wholes, &seed, at, exchange).await?;
+            seen_values(&[seen]).await
+        });
+        assert_eq!(members.len(), mesh.extent(SLICE) as usize);
+        // The same operations on the same bytes in the same order.
+        for (member, alone) in members.into_iter().zip(on_one_thread) {
+            assert_eq!(member.unwrap(), [alone]);
+        }
+    }
 }

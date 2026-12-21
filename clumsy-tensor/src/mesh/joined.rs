@@ -1,0 +1,181 @@
+//! The hand-off between coordinates that run in the members of one gang.
+
+use std::rc::Rc;
+
+use clumsy_runtime::gang::{
+    Attempt,
+    HostLanding,
+    Mismatch,
+    Route,
+};
+use futures_util::FutureExt as _;
+use futures_util::future::{
+    LocalBoxFuture,
+    try_join_all,
+};
+
+use super::{
+    Exchange,
+    ExchangeKey,
+    Landing,
+    MeshAxis,
+    MeshCoord,
+    MeshShape,
+    SemanticPlan,
+};
+use crate::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
+use crate::{
+    Result,
+    Tensor,
+};
+
+/// Which slot of a gang runs which coordinate of a mesh.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Seating {
+    /// The coordinate each slot runs.
+    coords: Box<[MeshCoord]>,
+}
+
+impl Seating {
+    /// One coordinate per slot, in the order [`MeshShape::coords`] gives them.
+    pub fn in_order(mesh: MeshShape) -> Self {
+        Self {
+            coords: mesh.coords().collect(),
+        }
+    }
+
+    /// The number of slots the seating fills.
+    pub fn slots(&self) -> u32 {
+        self.coords.len() as u32
+    }
+
+    /// The coordinate `slot` runs.
+    pub fn coord(&self, slot: u32) -> Option<MeshCoord> {
+        self.coords.get(slot as usize).copied()
+    }
+
+    /// The slot that runs `coord`.
+    pub fn slot(&self, coord: MeshCoord) -> Option<u32> {
+        let at = self.coords.iter().position(|seated| *seated == coord)?;
+        Some(at as u32)
+    }
+}
+
+/// A hand-off between coordinates seated at the slots of a gang. A payload crosses as
+/// little-endian bytes over the route between the two members, named by its whole key: a
+/// receiver that waits under another key, another pass for one, is told before a byte moves.
+pub struct GangExchange {
+    attempt: Rc<Attempt>,
+    seating: Seating,
+}
+
+impl GangExchange {
+    /// The hand-off of `attempt` under `seating`, which must fill exactly the gang's slots.
+    pub fn new(attempt: Rc<Attempt>, seating: Seating) -> Result<Self> {
+        let slots = attempt.gang().slots;
+        if seating.slots() != slots {
+            anyhow::bail!("the seating fills {} slots and the gang has {slots}", seating.slots());
+        }
+        Ok(Self { attempt, seating })
+    }
+
+    /// The coordinate this member runs.
+    pub fn coord(&self) -> MeshCoord {
+        let seated = self.seating.coord(self.attempt.slot());
+        seated.expect("the seating fills the gang's slots")
+    }
+
+    /// Check with every other member that it follows `plan`, by the plan's digest. A member
+    /// that derived another row is refused, and with it the gang, before anything runs. Every
+    /// member checks its plans in the same order, before the gang [starts](Self::start).
+    pub async fn agree(&self, plan: &SemanticPlan) -> Result<()> {
+        let digest = plan.digest();
+        let slot = self.attempt.slot();
+        let peers = (0..self.seating.slots()).filter(|peer| *peer != slot);
+        let agreed = peers.map(|peer| {
+            let digest = &digest;
+            async move { self.attempt.route(peer)?.agree("plan digest", digest).await }
+        });
+        try_join_all(agreed).await?;
+        Ok(())
+    }
+
+    /// Report this member ready and wait until every member is. The passes follow.
+    pub async fn start(&self) -> Result<()> {
+        Ok(self.attempt.start().await?)
+    }
+
+    fn route(&self, peer: MeshCoord) -> Result<&Route> {
+        let slot = self.seating.slot(peer);
+        let slot = slot.ok_or_else(|| anyhow::anyhow!("no slot of the gang runs {peer:?}"))?;
+        Ok(self.attempt.route(slot)?)
+    }
+}
+
+/// The bytes that name `key` on a route.
+fn label(key: ExchangeKey) -> [u8; 36] {
+    let mut label = [0; 36];
+    label[..8].copy_from_slice(&key.pass().to_be_bytes());
+    label[8..12].copy_from_slice(&key.entry().to_be_bytes());
+    let coords = [key.sender(), key.receiver()];
+    let indices = coords
+        .iter()
+        .flat_map(|coord| MeshAxis::ALL.map(|axis| coord.index(axis)));
+    for (index, bytes) in indices.zip(label[12..].as_chunks_mut::<4>().0) {
+        *bytes = index.to_be_bytes();
+    }
+    label
+}
+
+fn key(label: &[u8]) -> Option<ExchangeKey> {
+    let label: &[u8; 36] = label.try_into().ok()?;
+    let word = |at: usize| u32::from_be_bytes(label[at..at + 4].try_into().unwrap());
+    let coord = |at: usize| MeshCoord::new(word(at), word(at + 4), word(at + 8));
+    let pass = u64::from_be_bytes(label[..8].try_into().unwrap());
+    Some(ExchangeKey::new(pass, word(8), coord(12), coord(24)))
+}
+
+/// A route's failure in the words of the mesh: a transfer the two ends name differently is
+/// told by both keys.
+fn told(error: std::io::Error) -> anyhow::Error {
+    let named = error.get_ref().and_then(|inner| inner.downcast_ref::<Mismatch>());
+    let keys = named.and_then(|mismatch| Some((key(&mismatch.asked.0)?, key(&mismatch.sent.0)?, mismatch)));
+    match keys {
+        Some((asked, sent, mismatch)) => anyhow::anyhow!(
+            "slot {} waits for {asked:?} of {} bytes and is sent {sent:?} of {} bytes",
+            mismatch.receiver,
+            mismatch.asked.1,
+            mismatch.sent.1,
+        ),
+        None => error.into(),
+    }
+}
+
+impl Exchange for GangExchange {
+    fn send<'a>(&'a self, key: ExchangeKey, payload: &'a Tensor) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
+            let route = self.route(key.receiver())?;
+            let bytes = to_le_bytes(payload).await?;
+            route.send(&label(key), &bytes).await.map_err(told)
+        }
+        .boxed_local()
+    }
+
+    fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
+        async move {
+            let route = self.route(key.sender())?;
+            let bytes = landing.dims.iter().product::<usize>() * landing.dtype.size_in_bytes();
+            let mut host = HostLanding::new(bytes);
+            route.receive(&label(key), bytes, &mut host).await.map_err(told)?;
+            from_le_bytes(&host.into_bytes(), landing.dtype, landing.dims, landing.device).await
+        }
+        .boxed_local()
+    }
+
+    fn poison(&self, cause: &str) {
+        self.attempt.poison(cause);
+    }
+}

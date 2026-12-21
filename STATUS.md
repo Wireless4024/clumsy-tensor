@@ -27,7 +27,7 @@ ones included.
 | `clumsy-gpu-driver`, the bindings | Tracks upstream | The bound CUDA, HIP and hipBLASLt declarations. cuBLASLt bindings are generated at build time from the SDK header. |
 | `clumsy-gpu-driver`, everything above the bindings | Prototype | Resource ownership, transfers, completion and profiling. On Linux, HIP buffers can be exported as DMA-BUFs. |
 | `clumsy-compute-macros`, `clumsy-simd`, `clumsy-rustflags` | Prototype | Kernel attributes and build-time configuration, SIMD text utilities, and the target facts of a device compilation. |
-| `clumsy-tensor` | Prototype | Storage, views, dispatch and autograd. [Values spread over a mesh](docs/src/tensors/mesh.md) are computed inside one process. |
+| `clumsy-tensor` | Prototype | Storage, views, dispatch and autograd. [Values spread over a mesh](docs/src/tensors/mesh.md) are computed by tasks of one thread or by the members of a gang in session over TCP. |
 | `clumsy-nn`, `clumsy-nn-macros` | Prototype | Modules, named state, optimizers and checkpoints. |
 | `clumsy-transformer` | Prototype | Model integration and decoder state. |
 | `clumsy-inference` | Prototype | OpenAI-compatible text serving with [optional HTTP bearer auth](docs/src/inference/serving.md#optional-http-bearer-key), sessions, [chat and image generation on separate GPUs](docs/src/inference/serving.md#fifo-model-residency), transcription, speech, embeddings and the command line. |
@@ -162,7 +162,7 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   libfabric](docs/src/runtime/index.md#tagged-device-messages), but neither
   native registration nor hardware RDMA has been verified. A region over
   [values spread over a mesh](docs/src/tensors/mesh.md) runs its owners as
-  tasks of one thread: [no transport carries its exchanges](https://github.com/Wireless4024/clumsy-tensor/issues/52).
+  tasks of one thread or as the members of a gang over framed TCP: [nothing starts those members as processes yet](https://github.com/Wireless4024/clumsy-tensor/issues/52).
 - **Everything else that no table lists.** The
   [capability tables](docs/src/features/index.md) cover `clumsy-compute`, the GPU
   intrinsics, the GPU driver, Tensor, the `clumsy-kernels` GEMM routes and selected shader entries, and two kernel families. Anything missing from them is undocumented, which is

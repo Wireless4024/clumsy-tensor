@@ -30,6 +30,7 @@ mod error;
 mod exchange;
 mod handoff;
 mod identity;
+mod joined;
 mod layout;
 mod pieces;
 mod plan;
@@ -57,6 +58,10 @@ pub use identity::{
     MeshAxis,
     MeshCoord,
     MeshShape,
+};
+pub use joined::{
+    GangExchange,
+    Seating,
 };
 pub use layout::{
     MeshLayout,

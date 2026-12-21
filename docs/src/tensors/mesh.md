@@ -7,11 +7,14 @@ a *region*, a function over `MeshValue`s. Every owner runs that same function
 on the tensors it holds, and the places where owners must hand data to each
 other are named steps of it.
 
-**Today the owners are tasks of one thread in one process**, handing bytes to
-each other in memory. The module settles what a split computation means and
-computes it, forward and backward. It does not make anything faster:
-`LocalExchange` is the only implementation of the `Exchange` trait, and a
-transport between processes is
+**Today the owners are tasks of one thread or the members of one gang.**
+`LocalExchange` hands bytes over in memory between tasks of one thread.
+`GangExchange` hands them over the sessions of a `clumsy_runtime::gang`
+attempt, where each member runs one coordinate and the members compare the
+digest of their rows before the gang starts. The module settles what a split
+computation means and computes it, forward and backward. It does not make
+anything faster yet: a gang's payloads cross framed TCP through host memory,
+and starting the members as processes is
 [separate work](https://github.com/Wireless4024/clumsy-tensor/issues/52).
 
 ## Split a feed-forward block over two slices
@@ -144,8 +147,10 @@ value would find there, however the value is cut.
 
 ## Limits
 
-- **One process.** `LocalExchange` is the only hand-off. It carries
-  little-endian bytes that the sender reads back from its device.
+- **Host bytes, in memory or over TCP.** `LocalExchange` and `GangExchange`
+  are the hand-offs. Both carry little-endian bytes that the sender reads
+  back from its device. Nothing starts the members of a gang as processes
+  yet.
 - **A split sum is added in another order.** Two owners agree with one owner
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.
