@@ -243,9 +243,35 @@ long as the hub lives, idle to the launcher as a member
 is gone. The publisher and a relay wait for each other the same way, at the
 end of the job too.
 
+A gang that was lost and [started again](#what-ends-a-gang) calls
+the hub as the first incarnation did, and every member of the hub that still
+stands answers the member in its slot. The hub's session with the earlier
+incarnation ends there, and the caller is held to what the cohort agreed
+before. From then on the gang *asks*: it is part of no window, and waits as a
+spoke waits for its hub. Taking it back is the publisher's program's call:
+
+```rust,ignore
+for member in hub.asking() {
+    // Bring the gang to the state the next window opens on, then:
+    hub.admit(member);
+}
+let window = hub.open(state, note).await?;
+```
+
+`Publisher::asking` names the gangs that ask, in the order of their numbers,
+and `Publisher::admit` has the next window sealed with one of them. Each
+member of the hub then makes the caller it holds a session of that window. A
+member that holds no caller of the gang says so: the window is void, and the
+gang is out again before the next one. The cohort checks nothing of what the
+gang holds, so a program takes a gang back only once the gang holds the state
+the window opens on. A program that never calls `admit` leaves the gang
+waiting: the job goes on without it, and when the hub finishes the gang's
+sessions are closed and the job ends with status 1 and the gang's name.
+
 A mesh program takes its end of the cohort through its `World`. Started with
 `--gangs N` each gang runs one replica of the mesh, and the sum that brings a
-cotangent to every replica is added by the hub's member in each slot. The
+cotangent to every replica is added by the hub's member in each slot. A
+`World` takes no gang back: a replica that was lost stays out of its job. The
 mesh guide shows [replicas in gangs](../tensors/mesh.md#replicas-in-gangs).
 
 ## What ends a gang
@@ -272,12 +298,17 @@ A job of several gangs has one count of restarts for all of them. It ends as
 soon as one of its gangs is refused, or fails with no restart left: every
 other gang is ended with it, and the status and the cause are that gang's. A
 gang other than the hub starts again alone, two seconds after its members are
-gone, and the other gangs go on. When the hub fails every gang of the job
-ends, and all of them start again under the next *epoch* of the job, for one
-restart. A gang that falls while the hub is failing, or in the two seconds
-before the launcher sees the hub fail, goes with the hub and costs no restart
-of its own. No process of an earlier epoch can join a gang of the new one or
-call its hub.
+gone, and the other gangs go on. It calls the hub that stands, and waits
+there until the hub's program
+[takes it back](#run-several-gangs-as-one-job). Once the hub gang has
+finished there is no cohort to come back to: a gang that is due to start
+again then is not started and costs no restart, and the job ends with status
+1 and that gang's cause when every other gang has ended. When the hub fails
+every gang of the job ends, and all of them start again under the next
+*epoch* of the job, for one restart. A gang that falls while the hub is
+failing, or in the two seconds before the launcher sees the hub fail, goes
+with the hub and costs no restart of its own. No process of an earlier epoch
+can join a gang of the new one or call its hub.
 
 Each member keeps a *lifeline* to its launcher and sends a sign of life over
 it ten times a second, from a thread of its own, so a member stopped as a whole
@@ -360,7 +391,7 @@ has the rules for names and for what counts as newest.
 | `--member SLOT:NAME=VALUE` | none | A setting of one member, published to the others. Repeatable |
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
 | `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
-| `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang |
+| `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang. Another gang starts again alone and [waits at the hub](#limits) until the program takes it back |
 | `--lineage DIRECTORY` | none | Where the job keeps what it [resumes from](#keep-a-lineage), made when it is not there. Without one a job numbers its epochs from 1 and keeps nothing |
 | `--base EPOCH-WINDOW` | the last epoch's last mark, or else its base | The marked window of the lineage that the first epoch of this launch resumes from |
 | `-h`, `--help` | | Print the usage and start nothing |
@@ -404,11 +435,24 @@ and the sessions and routes between members.
   cannot link fails the launch with the error of the link.
 - **Nothing is removed from a lineage.** Records, marks and what the program
   wrote stay until someone deletes the directory.
-- **A gang that starts again alone does not join its cohort again.** A
-  member of the hub gathers once, so the gang's call is not answered, and it fails again and
-  again until the restarts are spent and the job ends with status 1, unless
-  the hub fails first and every gang starts again. A window a
-  gang was lost in stays void for the gangs that are left.
+- **A gang that starts again alone is taken back only by the hub's
+  program.** The hub answers it and holds it, and nothing of its state is
+  carried over or checked by the cohort. A window a gang was lost in stays
+  void for the gangs that are left.
+- **A gang that is not taken back waits for the rest of the job.** Its
+  processes stay, idle, with whatever they loaded, and cost no further
+  restart. So with `--restarts` above 0 a job whose program takes no gang
+  back runs to its end without the gang and then ends with status 1. With
+  `--restarts 0` it ends when the gang is lost.
+- **A gang is taken back in every slot or not at all.** The publisher sees
+  the caller of its own slot only. When another member of the hub holds no
+  caller of the gang as the window opens, that window is void, and it can
+  take as long as the pass deadline: the members of the gang that were taken
+  may wait for the one that was not. The gang is then expelled, which ends
+  its attempt and costs the job another restart.
+- **Agreements come before the first window.** A gang that asks is held to
+  them in order as it makes its own. One that already waits for a window
+  answers no agreement made later, and is lost to it at the pass deadline.
 - **The publisher is the hub's member in slot 0.** No setting gives the part
   to another member.
 - **A `World` carries one thing between gangs.** The sum of the cotangent

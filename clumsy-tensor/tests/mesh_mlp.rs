@@ -1575,8 +1575,8 @@ fn a_gang_lost_inside_a_window_adds_no_term_to_the_windows_that_follow() {
     let settings = [("dies", "1".to_owned()), ("seen", seen.to_str().unwrap().to_owned())];
     let (job, mut program) = job_of_gangs(Entries::new(settings).unwrap());
     program.stderr(Stdio::null());
-    // The lost gang starts again alone and has no way back into the cohort, so the job ends
-    // for it. Meanwhile the gangs that were left have the time to finish.
+    // The lost gang starts again alone and waits at the hub, which takes no gang back: the
+    // job ends for it once the gangs that were left have finished.
     let job = Job { restarts: 1, ..job };
     let End::Failed(reason) = launch(&job, &mut program).unwrap() else {
         panic!("a job outlived its gang");

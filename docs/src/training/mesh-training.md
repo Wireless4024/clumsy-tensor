@@ -291,9 +291,12 @@ while trainer.step(until, &each).await?.is_some() {}
   have no mark.
 - A process alone that keeps a lineage logs under the epoch it began there,
   while `World::epoch` stays 0.
-- A gang that is lost has no way back into its job yet. A job that loses the
-  gang that opens the windows starts every gang again under the next epoch
-  and a new file, from its last checkpoint or else from the start.
+- A gang that is lost has no way back into its job yet. The launcher starts
+  it again while restarts are left, and it waits at the hub, which goes on
+  without it: the job trains to its end and then ends with status 1 and the
+  gang's name. A job that loses the gang that opens the windows starts every
+  gang again under the next epoch and a new file, from its last checkpoint or
+  else from the start.
 - A window carries one run of one row at each coordinate.
 - Checkpoints have run on the CPU in F64, on one local filesystem and on
   meshes of one stage.

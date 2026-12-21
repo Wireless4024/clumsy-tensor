@@ -733,6 +733,15 @@ async fn pair(
         slots: SLOTS,
         ..identity(number)
     };
+    pair_as(identity, hub, pass_deadline).await
+}
+
+/// Every member of a gang of two that is `identity`, as [`pair`] starts one.
+async fn pair_as(
+    identity: Identity,
+    hub: Option<&[Attempt]>,
+    pass_deadline: Duration,
+) -> (Vec<Attempt>, JoinHandle<io::Result<()>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let bootstrap = |slot: u32| Bootstrap {
         gang: identity.clone(),
@@ -1078,4 +1087,238 @@ fn the_end_of_a_relay_ends_the_hub_and_every_spoke() {
         assert!(cast.hub.open(0, b"").await.is_err());
         assert!(cast.relay.opened().await.is_err());
     });
+}
+
+/// A later incarnation of gang 1.
+const LATER: Member = Member {
+    gang: 1,
+    incarnation: 50,
+};
+
+/// End gang 1 of `cast` and start the gang of two that is its `incarnation`, as a launcher
+/// does once it has seen every member of the earlier one gone.
+async fn again(cast: &Wide, incarnation: u64) -> (Vec<Attempt>, JoinHandle<io::Result<()>>) {
+    for attempt in &cast.attempts[1] {
+        attempt.poison("killed");
+    }
+    let identity = Identity {
+        slots: SLOTS,
+        incarnation,
+        ..identity(1)
+    };
+    pair_as(identity, Some(&cast.attempts[0]), LONG).await
+}
+
+/// Wait until the gangs that ask the publisher are `asking`: it holds a caller once the task
+/// that answers has run.
+async fn asked(hub: &Publisher, asking: &[Member]) {
+    let began = Instant::now();
+    while *hub.asking() != *asking {
+        assert!(began.elapsed() < LONG, "the hub is asked by {:?}", hub.asking());
+        sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[test]
+fn a_gang_that_calls_again_is_taken_back_in_the_order_of_the_gangs() {
+    let host = wide(LONG, async |mut cast| {
+        let mut states = [[State::default(); 2]; 3];
+        let spokes = cast.spokes.iter().flatten().map(|spoke| spoke.agree("plan", b"one"));
+        let hub = both(cast.hub.agree("plan", b"one"), cast.relay.agree("plan", b"one"));
+        let (hub, spokes) = both(hub, try_join_all(spokes)).await;
+        hub.0.unwrap();
+        hub.1.unwrap();
+        spokes.unwrap();
+        round(&cast, &mut states, &[1, 2], None).await;
+
+        // The next incarnation calls before the hub has opened another window: nobody has
+        // expelled its gang yet, and the caller is held all the same, and held to what the
+        // hub agreed before it called.
+        let (members, host) = again(&cast, LATER.incarnation).await;
+        let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
+        let agreed = try_join_all(called.iter().map(|spoke| spoke.agree("plan", b"one")));
+        agreed.await.unwrap();
+        asked(&cast.hub, &[LATER]).await;
+
+        // A gang that asks is no part of a window: the next one is sealed without its gang.
+        let [first, _] = round(&cast, &mut states, &[2], None).await;
+        assert_eq!((first.0.generation, &*first.0.sealed), (1, &[member(0), member(2)][..]));
+        assert_eq!(*cast.hub.asking(), [LATER]);
+
+        // Taken back, it is sealed under a later generation with what the hub holds, and
+        // both slots add in the order of the gangs.
+        assert!(cast.hub.admit(LATER));
+        cast.spokes[0] = called;
+        states[1] = states[0];
+        let [first, second] = round(&cast, &mut states, &[1, 2], None).await;
+        let sealed = [member(0), LATER, member(2)];
+        assert_eq!((first.0.generation, &*first.0.sealed), (2, &sealed[..]));
+        assert_eq!((first.1, second.1), ((6, 3), (36, 3)));
+        assert_eq!(first.2.verdict, Verdict::Commit);
+        assert!(cast.hub.asking().is_empty() && !cast.hub.admit(LATER));
+        assert_eq!(states[1], states[0]);
+        (members, host).1
+    });
+    host.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_gang_taken_back_that_is_not_there_in_a_slot_voids_its_window() {
+    let host = wide(LONG, async |cast| {
+        let mut states = [[State::default(); 2]; 3];
+        // Only the member in slot 0 of the next incarnation calls.
+        let (members, host) = again(&cast, LATER.incarnation).await;
+        let called = Spoke::call(&members[0]).await.unwrap();
+        asked(&cast.hub, &[LATER]).await;
+        round(&cast, &mut states, &[2], None).await;
+
+        // The publisher seals the gang, and the relay holds no session to it: the window is
+        // void for every member, the one that came back among them.
+        assert!(cast.hub.admit(LATER));
+        let mut back = State {
+            version: 1,
+            ..State::default()
+        };
+        let stand = round(&cast, &mut states, &[2], None);
+        let ([first, second], came) = both(stand, follow(&called, 1, &mut back, Finding::Holds)).await;
+        assert_eq!(*first.0.sealed, [member(0), LATER, member(2)]);
+        assert_eq!((first.1, second.1), ((6, 3), (24, 2)));
+        assert_eq!((first.2.verdict, came.unwrap()), (Verdict::Void, first.clone()));
+
+        // The gang is expelled before the next window, in the slot where it was there too,
+        // and the publisher goes on with those that stand.
+        for number in 2..4 {
+            let [first, _] = round(&cast, &mut states, &[2], None).await;
+            assert_eq!(
+                (first.0.number, &*first.0.sealed),
+                (number, &[member(0), member(2)][..])
+            );
+            assert_eq!(first.2.verdict, Verdict::Commit);
+        }
+        let ended = called.opened().await.unwrap_err().to_string();
+        assert!(ended.contains("the hub is gone"), "{ended}");
+        assert!(cast.hub.asking().is_empty());
+        (members, host).1
+    });
+    host.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_caller_that_holds_other_bytes_or_is_gone_when_its_window_opens_is_not_sealed() {
+    let hosts = wide(LONG, async |cast| {
+        let mut states = [[State::default(); 2]; 3];
+        let spokes = cast.spokes.iter().flatten().map(|spoke| spoke.agree("plan", b"one"));
+        let hub = both(cast.hub.agree("plan", b"one"), cast.relay.agree("plan", b"one"));
+        let (hub, spokes) = both(hub, try_join_all(spokes)).await;
+        hub.0.unwrap();
+        hub.1.unwrap();
+        spokes.unwrap();
+
+        // A later incarnation that holds something else than the hub agreed is refused at
+        // its own end, where the refusal of one member ends its gang, and never asks.
+        let (members, first) = again(&cast, LATER.incarnation).await;
+        let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
+        let refused = called[0].agree("plan", b"two").await.unwrap_err();
+        assert!(refusal(&refused).is_some(), "{refused}");
+        assert!(called[1].agree("plan", b"two").await.is_err());
+        let [seen, _] = round(&cast, &mut states, &[2], None).await;
+        assert_eq!((seen.0.generation, &*seen.0.sealed), (1, &[member(0), member(2)][..]));
+        assert!(cast.hub.asking().is_empty());
+
+        // One that asks, is taken back and is gone when the window opens is sealed into
+        // nothing: the window is that of the gangs that stand, under their generation.
+        let last = Member {
+            gang: 1,
+            incarnation: 60,
+        };
+        let (members, second) = again(&cast, last.incarnation).await;
+        let called = try_join_all(members.iter().map(Spoke::call)).await.unwrap();
+        let agreed = try_join_all(called.iter().map(|spoke| spoke.agree("plan", b"one")));
+        agreed.await.unwrap();
+        asked(&cast.hub, &[last]).await;
+        assert!(cast.hub.admit(last));
+        members[0].poison("killed");
+        asked(&cast.hub, &[]).await;
+        let [seen, _] = round(&cast, &mut states, &[2], None).await;
+        assert_eq!((seen.0.generation, &*seen.0.sealed), (1, &[member(0), member(2)][..]));
+        assert_eq!(seen.2.verdict, Verdict::Commit);
+        [first, second]
+    });
+    for host in hosts {
+        host.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn a_caller_is_held_only_as_a_later_incarnation_of_a_gang_and_waits_to_be_taken_back() {
+    let hosts = cohort(LONG, LONG, async |cast| {
+        let mut hosts = Vec::new();
+        let hub = |incarnation: u64| hub_of(&cast.attempts[0], incarnation);
+        let own = member(0).incarnation;
+        let of = |incarnation: u64| Identity {
+            incarnation,
+            ..identity(1)
+        };
+        let mut calls = async |identity: Identity, hub: Counterpart| {
+            let (attempt, host) = seated(identity, Some(hub), LONG).await;
+            hosts.push(host);
+            let called = Spoke::call(&attempt).await;
+            (attempt, called)
+        };
+        // The incarnation that stands, another job's credential and a caller that means
+        // another hub are turned away, and the gang that stands is not disturbed.
+        let stranger = Identity {
+            credential: "or else".into(),
+            ..of(50)
+        };
+        for (identity, hub) in [
+            (of(member(1).incarnation), hub(own)),
+            (stranger, hub(own)),
+            (of(50), hub(own + 1)),
+        ] {
+            assert!(calls(identity, hub).await.1.is_err());
+        }
+        assert!(cast.hub.asking().is_empty());
+        assert_eq!(*cast.hub.standing(), [member(0), member(1), member(2)]);
+
+        // A later incarnation is held, and the one before it is gone from the hub. A still
+        // later one takes its place, and an earlier one is turned away from then on.
+        let (_first, held) = calls(of(50), hub(own)).await;
+        let held = held.unwrap();
+        asked(&cast.hub, &[LATER]).await;
+        assert!(cast.spokes[0].opened().await.is_err());
+        let last = Member {
+            gang: 1,
+            incarnation: 60,
+        };
+        let (_second, waits) = calls(of(60), hub(own)).await;
+        let waits = waits.unwrap();
+        asked(&cast.hub, &[last]).await;
+        assert!(held.opened().await.is_err());
+        assert!(calls(of(55), hub(own)).await.1.is_err());
+
+        // Nobody takes the gang back: the windows go on without it, the hub finishes well,
+        // and the caller it held ends as one that lost its hub.
+        let (mut led, mut followed) = (State::default(), State::default());
+        let window = both(
+            lead(&cast.hub, &mut led),
+            follow(&cast.spokes[1], 2, &mut followed, Finding::Holds),
+        );
+        let (seen, _) = window.await;
+        let seen = seen.unwrap();
+        assert_eq!(
+            (&*seen.0.sealed, seen.2.verdict),
+            (&[member(0), member(2)][..], Verdict::Commit)
+        );
+        assert_eq!(*cast.hub.asking(), [last]);
+        let (hub, spoke) = both(cast.hub.finish(), cast.spokes[1].finish()).await;
+        hub.unwrap();
+        spoke.unwrap();
+        let ended = waits.opened().await.unwrap_err().to_string();
+        assert!(ended.contains("the hub is gone"), "{ended}");
+        hosts
+    });
+    for host in hosts {
+        host.join().unwrap().unwrap();
+    }
 }

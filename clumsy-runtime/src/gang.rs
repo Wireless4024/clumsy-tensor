@@ -26,7 +26,8 @@
 //! with what it found, and the publisher's program is handed the verdict and the
 //! [notes](Reports) before any member hears the decision. Once the cohort has gathered,
 //! losing a spoke gang does not end the hub's attempt: the publisher goes on with the gangs
-//! that stand.
+//! that stand, and its program may [take back](Publisher::admit) a later incarnation of the
+//! gang that calls the hub again.
 //!
 //! Members of one job trust each other. The checks here guard against accidents: a stray
 //! process, a member of an earlier incarnation, a build or a setting that differs.

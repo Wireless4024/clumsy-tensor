@@ -124,10 +124,14 @@ pub enum End {
 /// A gang that failed is started again while the job has [restarts](Job::restarts) left, as a new
 /// incarnation: every member is a new process, and what is left of the old incarnation can neither
 /// join nor reach it. A gang other than the hub starts again alone, two seconds after its members
-/// are gone. When the hub fails, every gang of the job ends and starts again under the next job
-/// epoch, a gang that was starting again alone among them. A gang that fell while the hub was
-/// failing, or within the two seconds before the hub was seen to, goes with the hub and costs no
-/// restart of its own. Each restart is one line on standard error. A job with a gang that was
+/// are gone, and calls the hub that stands, whose program may
+/// [take it back](super::Publisher::admit). A gang that is due to start again when the hub gang
+/// has finished is not started and costs no restart: there is no cohort to come back to, and the
+/// job [fails](End::Failed) over the first such gang once every other gang has ended. When the
+/// hub fails, every gang of the job ends and starts again under the next job epoch, a gang that
+/// was starting again alone among them. A gang that fell while the hub was failing, or within the
+/// two seconds before the hub was seen to, goes with the hub and costs no restart of its own.
+/// Each restart is one line on standard error. A job with a gang that was
 /// [refused](End::Refused) ends there. `program` keeps the bootstrap of the last member in its
 /// environment.
 ///
@@ -231,6 +235,8 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
     // By gang: one other than the hub that failed, why, and until when the hub may turn out
     // to be failing with it.
     let mut fallen: Box<[Option<(Identity, Box<str>, Instant)>]> = gangs.iter().map(|_| None).collect();
+    // The first gang that failed once the hub gang had finished, and why.
+    let mut left: Option<Box<str>> = None;
     let hub = next(0);
     gangs[0] = Some(Running::start(job, hub.clone(), None, program)?);
     // Where the members of the hub listen for the other gangs, by slot, once all have said.
@@ -269,6 +275,13 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
             let Some((gang, reason, _)) = held.filter(|_| !hub_fails) else {
                 continue;
             };
+            // A hub gang that has finished leaves no cohort to come back to, so the gang is
+            // not started again: the job ends with it once every gang that still runs has
+            // ended.
+            if finished[0] {
+                left.get_or_insert_with(|| format!("gang {}: {reason}", gang.gang).into());
+                continue;
+            }
             if let Some(ended) = spend(job, restarts, &gang, &reason) {
                 return clear(&mut gangs).map(|()| Some(ended));
             }
@@ -289,6 +302,10 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
         }
         if finished.iter().all(|finished| *finished) {
             return Ok(Some(End::Finished));
+        }
+        let running = gangs.iter().any(Option::is_some) || fallen.iter().any(Option::is_some);
+        if let Some(reason) = left.take_if(|_| !running) {
+            return Ok(Some(End::Failed(reason)));
         }
         thread::sleep(TICK);
     }

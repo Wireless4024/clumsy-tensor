@@ -798,8 +798,9 @@ fn the_gangs_of_a_job_train_what_a_process_alone_trains() {
 #[test]
 fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
     let logs = scratch("lost-log");
-    // The last member of gang 1 is killed inside window 1. Its gang starts again alone and has
-    // no way back, so the job ends for it once the gangs that stand have finished.
+    // The last member of gang 1 is killed inside window 1. Its gang starts again alone and
+    // waits at the hub, which takes no gang back: the job ends for it once the gangs that
+    // stand have finished.
     let settings = [("log", logs.to_str().unwrap().to_owned()), ("dies", "1:1:1".to_owned())];
     let (ended, seen) = job("lost", &settings, 2);
     let End::Failed(reason) = ended else {

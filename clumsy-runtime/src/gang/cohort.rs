@@ -26,6 +26,19 @@
 //! its own attempt. The publisher and a relay wait for each other the same way, and either
 //! ends its attempt when it loses the other.
 //!
+//! A gang that was lost can come back as a later incarnation. Every member of the hub goes on
+//! answering where it listened, and holds the member in its slot of a later incarnation of a
+//! gang of the job that calls: its session with the earlier incarnation ends there, and the
+//! caller is held to everything the cohort [agreed](Publisher::agree). A gang held this way
+//! [asks](Publisher::asking), and is no part of any window until the publisher's program
+//! [takes it back](Publisher::admit). The next window is then sealed with it under a
+//! generation of its own, and each member of the hub makes the caller it holds a session of
+//! that window. A member that holds none says so, which voids the window and puts the gang
+//! out again. The cohort checks nothing of what a gang that comes back holds: to bring it to
+//! the state the next window opens on is the program's. A gang that asks waits as long as
+//! the hub's end of the cohort stands. A hub that finishes without it closes its session
+//! with no goodbye, and its attempt fails.
+//!
 //! What crosses holds no tensor: counters, a verdict, notes and bytes whose meaning is the
 //! program's.
 
@@ -57,6 +70,7 @@ use super::{
     },
 };
 use crate::{
+    JoinHandle,
     buf::ReadBuffers,
     net::{
         TcpListener,
@@ -129,7 +143,8 @@ pub struct Member {
 /// One round of the cohort, as the hub opened it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Window {
-    /// Changes whenever the membership does.
+    /// Changes whenever the membership does: when gangs are expelled, and when gangs are
+    /// taken back.
     pub generation: u64,
     /// The windows of a hub are numbered in order.
     pub number: u64,
@@ -417,6 +432,10 @@ struct Link {
     expelled: Cell<bool>,
     /// This end has said goodbye.
     left: Cell<bool>,
+    /// How many of its member's agreements a spoke has been held to, and whether a wait is
+    /// holding it to the next.
+    agreed: Cell<usize>,
+    agreeing: Cell<bool>,
 }
 
 impl Link {
@@ -453,6 +472,8 @@ impl Link {
             heard: Cell::new(0),
             expelled: Cell::new(false),
             left: Cell::new(false),
+            agreed: Cell::new(0),
+            agreeing: Cell::new(false),
         })
     }
 
@@ -833,40 +854,227 @@ fn listener(attempt: &Attempt) -> io::Result<TcpListener> {
     })
 }
 
-/// One member of the hub and the spokes in its slot.
-struct Column {
-    own: Rc<Shared>,
-    /// One session per spoke gang, in the order of the gangs' numbers.
-    links: Box<[Link]>,
-    /// How many gangs the job has.
-    gangs: u32,
+/// The spokes a member of the hub holds in its slot.
+struct Seats {
+    /// One session per spoke gang of the cohort, in the order of the gangs' numbers.
+    links: RefCell<Vec<Rc<Link>>>,
+    /// The callers this member holds since its cohort gathered: each a later incarnation of
+    /// a gang of the job, held to every agreement of this member, and no part of any window
+    /// until it is sealed into one.
+    askers: RefCell<Vec<Rc<Link>>>,
+    /// What this member agreed with every gang, in order.
+    agreed: RefCell<Vec<(Box<str>, Box<[u8]>)>>,
+    /// The latest incarnation of each gang that this member has answered, by the gang's
+    /// number.
+    seen: RefCell<Box<[u64]>>,
 }
 
-impl Column {
-    fn new(own: Rc<Shared>, mut links: Vec<Link>, gangs: u32) -> Self {
-        links.sort_by_key(|link| link.end.peer.gang);
-        Self {
-            own,
-            links: links.into(),
-            gangs,
+impl Seats {
+    /// Hold `link` to every agreement of this member that it has not been held to, in their
+    /// order. One wait at a time holds a link, and it goes on to what is agreed meanwhile.
+    async fn catch_up(&self, link: &Link) {
+        /// Ends the hold when the wait ends, whether it ran out or was dropped.
+        struct Holding<'a>(&'a Cell<bool>);
+        impl Drop for Holding<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        if link.agreeing.replace(true) {
+            return;
+        }
+        let _holding = Holding(&link.agreeing);
+        loop {
+            let at = link.agreed.get();
+            let Some((what, ours)) = self.agreed.borrow().get(at).cloned() else {
+                return;
+            };
+            if link.route.agree(&what, &ours).await.is_err() {
+                return;
+            }
+            link.agreed.set(at + 1);
         }
     }
 
-    fn sealed<'a>(&'a self, window: &'a Window) -> impl Iterator<Item = &'a Link> + Clone {
-        self.links.iter().filter(|link| window.sealed.contains(&link.end.peer))
+    /// Whether `link` stands and holds everything this member agreed.
+    fn agrees(&self, link: &Link) -> bool {
+        !link.end.gone() && link.agreed.get() == self.agreed.borrow().len()
+    }
+
+    /// Make the asker `member` a link of the column, in the order of the gangs' numbers and
+    /// in the place of its gang's earlier incarnation. Whether such an asker stood.
+    fn seat(&self, member: Member) -> bool {
+        let mut askers = self.askers.borrow_mut();
+        let Some(at) = askers
+            .iter()
+            .position(|asker| asker.end.peer == member && self.agrees(asker))
+        else {
+            return false;
+        };
+        let asker = askers.remove(at);
+        let mut links = self.links.borrow_mut();
+        links.retain(|link| link.end.peer.gang != member.gang);
+        let before = links.partition_point(|link| link.end.peer.gang < member.gang);
+        links.insert(before, asker);
+        true
+    }
+}
+
+/// Answer the callers of a member of the hub whose cohort has gathered, for as long as its
+/// end of the cohort stands. The callers are answered side by side, so one that says nothing
+/// holds up no other.
+async fn answer_late(own: Rc<Shared>, listener: TcpListener, gangs: u32, seats: Rc<Seats>) {
+    let mut callers = FuturesUnordered::new();
+    // One accept stays in flight across the callers it is raced with: dropping it could lose
+    // a connection that was already taken.
+    let mut accepting = Box::pin(listener.accept());
+    loop {
+        let caller = if callers.is_empty() {
+            Some(accepting.as_mut().await)
+        } else {
+            match select(accepting.as_mut(), callers.next()).await {
+                Either::Left((caller, _)) => Some(caller),
+                Either::Right(_) => None,
+            }
+        };
+        match caller {
+            Some(Ok((session, _))) => {
+                callers.push(hold(&own, session, gangs, &seats));
+                accepting.set(listener.accept());
+            }
+            // A listener that fails answers nobody any more. Those it has taken are still
+            // answered, and the cohort that stands goes on.
+            Some(Err(_)) => {
+                while callers.next().await.is_some() {}
+                return;
+            }
+            None => {}
+        }
+    }
+}
+
+/// Hold one caller of a member of the hub whose cohort has gathered: the member in this slot
+/// of a later incarnation of a gang of the job than any this member has answered. A later
+/// incarnation says that the earlier one is gone, so this member's session with the earlier
+/// one ends here. The caller is answered as one that was gathered is, is held to every
+/// agreement of this member, and is no part of any window until it is sealed into one.
+/// Anyone else is left out, and so is a caller whose session does not stand within the
+/// deadline of a pass.
+async fn hold(own: &Rc<Shared>, session: TcpStream, gangs: u32, seats: &Seats) {
+    let opened = async {
+        session.set_nodelay(true)?;
+        let hub = of(&own.gang);
+        let (caller, slot, meant) = introduced(&session, &own.gang).await?;
+        let known = slot == own.slot && (1..gangs).contains(&caller.gang) && meant == hub;
+        if !known || caller.incarnation <= seats.seen.borrow()[caller.gang as usize] {
+            return Err(io::Error::other(
+                "the caller is no later incarnation of a gang of this cohort",
+            ));
+        }
+        seats.seen.borrow_mut()[caller.gang as usize] = caller.incarnation;
+        let earlier = |held: &RefCell<Vec<Rc<Link>>>| {
+            let held = held.borrow();
+            let of_gang = held.iter().filter(|link| link.end.peer.gang == caller.gang);
+            of_gang.cloned().collect::<Vec<_>>()
+        };
+        for link in earlier(&seats.links).into_iter().chain(earlier(&seats.askers)) {
+            link.end.lose("a later incarnation of its gang called");
+        }
+        seats.askers.borrow_mut().retain(|asker| !asker.end.gone());
+        send_frame(&session, preamble(&own.gang, own.slot, hub)).await?;
+        Link::open(own, session.clone(), caller, slot, Peer::Spoke).await
+    };
+    let Ok(Ok(link)) = timeout(own.pass_deadline, opened).await else {
+        return;
+    };
+    own.adopt(link.end.session.clone());
+    let link = Rc::new(link);
+    seats.askers.borrow_mut().push(link.clone());
+    seats.catch_up(&link).await;
+}
+
+/// One member of the hub and the spokes in its slot.
+struct Column {
+    own: Rc<Shared>,
+    seats: Rc<Seats>,
+    /// How many gangs the job has.
+    gangs: u32,
+    /// Answers the gangs that call once the cohort has gathered.
+    answering: JoinHandle<()>,
+}
+
+impl Drop for Column {
+    fn drop(&mut self) {
+        self.answering.abort();
+    }
+}
+
+impl Column {
+    /// The column of a member that gathered `links`, and that answers on `listener` from
+    /// here on.
+    fn new(own: Rc<Shared>, mut links: Vec<Link>, gangs: u32, listener: TcpListener) -> Self {
+        links.sort_by_key(|link| link.end.peer.gang);
+        let mut seen: Box<[u64]> = (0..gangs).map(|_| 0).collect();
+        for link in &links {
+            seen[link.end.peer.gang as usize] = link.end.peer.incarnation;
+        }
+        let seats = Rc::new(Seats {
+            links: RefCell::new(links.into_iter().map(Rc::new).collect()),
+            askers: RefCell::default(),
+            agreed: RefCell::default(),
+            seen: RefCell::new(seen),
+        });
+        let answering = crate::spawn(answer_late(own.clone(), listener, gangs, seats.clone()));
+        Self {
+            own,
+            seats,
+            gangs,
+            answering,
+        }
+    }
+
+    /// The links of the gangs `window` is sealed with, in the order of the gangs' numbers.
+    fn sealed(&self, window: &Window) -> Vec<Rc<Link>> {
+        let links = self.seats.links.borrow();
+        let sealed = links.iter().filter(|link| window.sealed.contains(&link.end.peer));
+        sealed.cloned().collect()
+    }
+
+    /// Make a session of the column of every caller this member holds that `window` is sealed
+    /// with. The answer names the gangs the window is sealed with that this member holds no
+    /// session to: each was taken back and is not there in this slot.
+    fn join(&self, window: &Window) -> Vec<Member> {
+        let hub = self.own.gang.gang;
+        let held = |member: &Member| self.seats.links.borrow().iter().any(|link| link.end.peer == *member);
+        let others = window.sealed.iter().filter(|member| member.gang != hub);
+        let absent = others.filter(|member| !held(member) && !self.seats.seat(**member));
+        absent.copied().collect()
     }
 
     /// The gangs that are out of the cohort in this slot and not expelled yet: their session
     /// ended, or they said goodbye.
-    fn out(&self) -> impl Iterator<Item = Member> + '_ {
-        let out = self.links.iter().filter(|link| link.end.gone() && !link.expelled.get());
-        out.map(|link| link.end.peer)
+    fn out(&self) -> Vec<Member> {
+        let links = self.seats.links.borrow();
+        let out = links.iter().filter(|link| link.end.gone() && !link.expelled.get());
+        out.map(|link| link.end.peer).collect()
     }
 
     /// Expel `member`: part from its gang in this slot, or close the session with it when it
-    /// has not said goodbye, and tell the gangs that stand.
+    /// has not said goodbye, and tell the gangs that stand. A caller that is held of it is
+    /// held no longer.
     async fn expel(&self, member: Member) {
-        if let Some(link) = self.links.iter().find(|link| link.end.peer == member) {
+        let links = self.seats.links.borrow().clone();
+        for asker in self
+            .seats
+            .askers
+            .borrow()
+            .iter()
+            .filter(|asker| asker.end.peer == member)
+        {
+            asker.end.lose("its gang is expelled from the cohort");
+        }
+        self.seats.askers.borrow_mut().retain(|asker| asker.end.peer != member);
+        if let Some(link) = links.iter().find(|link| link.end.peer == member) {
             link.expelled.set(true);
             if link.end.parted.get() && !link.end.lost() {
                 link.part().await;
@@ -874,13 +1082,14 @@ impl Column {
                 link.end.lose("its gang is expelled from the cohort");
             }
         }
-        let stand = self.links.iter().filter(|link| !link.end.gone());
+        let stand = links.iter().filter(|link| !link.end.gone());
         join_all(stand.map(|link| link.say(expel(member)))).await;
     }
 
     /// Say `said` to every gang of `window`.
     async fn tell(&self, window: &Window, said: &[u8]) {
-        join_all(self.sealed(window).map(|link| link.say(said.to_vec()))).await;
+        let sealed = self.sealed(window);
+        join_all(sealed.iter().map(|link| link.say(said.to_vec()))).await;
     }
 
     async fn reduce(
@@ -892,7 +1101,8 @@ impl Column {
     ) -> io::Result<Vec<u8>> {
         self.own.check()?;
         let asked = label(TO_HUB, window, entry);
-        let taken = self.sealed(window).map(|link| async {
+        let sealed = self.sealed(window);
+        let taken = sealed.iter().map(|link| async {
             let mut landing = HostLanding::new(bytes);
             link.route.receive(&asked, bytes, &mut landing).await.ok()?;
             Some((link.end.peer.gang, landing.into_bytes()))
@@ -904,17 +1114,26 @@ impl Column {
             return Err(self.own.failed(io::Error::other(length)));
         }
         let given = label(FROM_HUB, window, entry);
-        join_all(self.sealed(window).map(|link| link.route.send(&given, &reduced))).await;
+        join_all(sealed.iter().map(|link| link.route.send(&given, &reduced))).await;
         self.own.check()?;
         Ok(reduced)
     }
 
-    /// Check that every gang that stands holds `ours` under the name `what` in this slot. A
-    /// gang that holds other bytes is lost here and [refused](super::Refusal) at its own end.
+    /// Check that every gang that stands holds `ours` under the name `what` in this slot,
+    /// and every caller this member holds. A gang that holds other bytes is lost here and
+    /// [refused](super::Refusal) at its own end. The agreement is kept: a gang that calls
+    /// later is held to it as well.
     async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
         self.own.check()?;
-        let stand = self.links.iter().filter(|link| !link.end.gone());
-        join_all(stand.map(|link| link.route.agree(what, ours))).await;
+        let seats = &self.seats;
+        seats.agreed.borrow_mut().push((what.into(), ours.into()));
+        let held = |held: &RefCell<Vec<Rc<Link>>>| {
+            let held = held.borrow();
+            let stand = held.iter().filter(|link| !link.end.gone());
+            stand.cloned().collect::<Vec<_>>()
+        };
+        let (links, askers) = (held(&seats.links), held(&seats.askers));
+        join_all(links.iter().chain(&askers).map(|link| seats.catch_up(link))).await;
         self.own.check()
     }
 
@@ -923,7 +1142,8 @@ impl Column {
     /// gangs' numbers. Each report is awaited for the deadline of a pass.
     async fn reports(&self, window: &Window) -> (bool, Vec<(u32, Box<[u8]>)>) {
         let longest = report_note_max(self.gangs);
-        let heard = self.sealed(window).map(|link| async move {
+        let sealed = self.sealed(window);
+        let heard = sealed.iter().map(|link| async move {
             let report = link.reported(window.number, longest).await;
             (link.end.peer.gang, report)
         });
@@ -939,9 +1159,16 @@ impl Column {
         (held, notes)
     }
 
-    /// Part from every gang that stands.
+    /// Part from every gang that stands, and answer no caller any more. A caller that is
+    /// still held was never taken back: its session ends without a goodbye, so its gang ends
+    /// as one that lost its hub.
     async fn part(&self) {
-        join_all(self.links.iter().map(Link::part)).await;
+        self.answering.abort();
+        for asker in self.seats.askers.take() {
+            asker.end.lose("the hub finished without its gang");
+        }
+        let links = self.seats.links.borrow().clone();
+        join_all(links.iter().map(|link| link.part())).await;
     }
 }
 
@@ -952,6 +1179,10 @@ pub struct Publisher {
     relays: Box<[Link]>,
     /// The gangs that were found out of the cohort in some slot, until they are expelled.
     out: RefCell<Vec<Member>>,
+    /// The gangs that were expelled.
+    expelled: RefCell<Vec<Member>>,
+    /// The gangs that ask and that the next window is to be sealed with.
+    admitted: RefCell<Vec<Member>>,
     generation: Cell<u64>,
     /// The number of the next window.
     next: Cell<u64>,
@@ -981,9 +1212,11 @@ impl Publisher {
             links.into_iter().partition(|link| link.end.kind == Peer::Own);
         relays.sort_by_key(|link| link.end.slot);
         Ok(Self {
-            column: Column::new(own, spokes, among.gangs),
+            column: Column::new(own, spokes, among.gangs, listener),
             relays: relays.into(),
             out: RefCell::default(),
+            expelled: RefCell::default(),
+            admitted: RefCell::default(),
             generation: Cell::new(0),
             next: Cell::new(0),
         })
@@ -993,17 +1226,47 @@ impl Publisher {
     /// out of the cohort in any slot. The hub's own is among them.
     pub fn standing(&self) -> Box<[Member]> {
         let out = self.out.borrow();
-        let stands = |link: &&Link| !link.end.gone() && !link.expelled.get() && !out.contains(&link.end.peer);
-        let mut standing: Vec<Member> = self
-            .column
-            .links
-            .iter()
-            .filter(stands)
-            .map(|link| link.end.peer)
-            .collect();
+        let links = self.column.seats.links.borrow();
+        let stands = |link: &&Rc<Link>| !link.end.gone() && !link.expelled.get() && !out.contains(&link.end.peer);
+        let mut standing: Vec<Member> = links.iter().filter(stands).map(|link| link.end.peer).collect();
         standing.push(of(&self.column.own.gang));
         standing.sort_by_key(|member| member.gang);
         standing.into()
+    }
+
+    /// The gangs that ask to be taken back, in the order of their numbers: of each, the
+    /// later incarnation whose member in slot 0 has called since the cohort gathered, stands,
+    /// and holds what this member agreed with every gang. A gang that asks is no part of any
+    /// window, and waits for as long as this member's end of the cohort stands.
+    ///
+    /// This is what slot 0 holds. The members of a gang call at the same time, each the
+    /// member of the hub in its own slot, and nothing here says that the others have been
+    /// answered yet.
+    pub fn asking(&self) -> Box<[Member]> {
+        let seats = &self.column.seats;
+        let askers = seats.askers.borrow();
+        let asking = askers.iter().filter(|asker| seats.agrees(asker));
+        let mut asking: Vec<Member> = asking.map(|asker| asker.end.peer).collect();
+        asking.sort_by_key(|member| member.gang);
+        asking.into()
+    }
+
+    /// Take `member`, which [asks](Self::asking), back: the next window is sealed with it if
+    /// its member in slot 0 still stands when the window opens. The answer is whether it
+    /// stands now.
+    ///
+    /// Nothing is checked of what the gang holds. Every member of the hub makes the caller it
+    /// holds of the gang a session of the window, and a member that holds none says so: the
+    /// window is then void, and the gang is expelled before the next one. The members of the
+    /// gang that are sessions of that window may wait in it for the one that is not, and each
+    /// wait of the hub's on them then runs to the deadline of a pass.
+    pub fn admit(&self, member: Member) -> bool {
+        let asks = self.asking().contains(&member);
+        let mut admitted = self.admitted.borrow_mut();
+        if asks && !admitted.contains(&member) {
+            admitted.push(member);
+        }
+        asks
     }
 
     /// Say `said` to every relay. A relay that cannot be told ends this member's attempt.
@@ -1029,25 +1292,26 @@ impl Publisher {
         loop {
             let mut lost = self.out.take();
             lost.extend(self.column.out());
-            let expelled = |member: &Member| {
-                self.column
-                    .links
-                    .iter()
-                    .any(|link| link.end.peer == *member && link.expelled.get())
-            };
-            lost.retain(|member| !expelled(member));
-            lost.sort_by_key(|member| member.gang);
+            lost.retain(|member| !self.expelled.borrow().contains(member));
+            lost.sort_by_key(|member| (member.gang, member.incarnation));
             lost.dedup();
             if lost.is_empty() {
                 break;
             }
             self.generation.set(self.generation.get() + 1);
             for member in lost {
+                self.expelled.borrow_mut().push(member);
                 // A gang that cannot be told is lost as well, and is expelled in the next round.
                 both(self.column.expel(member), self.relay(&expel(member))).await;
             }
         }
         own.check()?;
+        // The gangs that are taken back join under a generation of their own.
+        let seats = &self.column.seats;
+        let joined = self.admitted.take().into_iter().filter(|member| seats.seat(*member));
+        if joined.count() > 0 {
+            self.generation.set(self.generation.get() + 1);
+        }
         let window = Window {
             generation: self.generation.get(),
             number: self.next.get(),
@@ -1085,6 +1349,10 @@ impl Publisher {
     /// Check that the member in slot 0 of every gang that stands holds `ours` under the name
     /// `what`: a digest of a plan, for one. Both ends call it in the same order. A gang that
     /// holds other bytes is lost here and [refused](super::Refusal) at its own end.
+    ///
+    /// A gang that calls later is held to every agreement in the same order, as it makes its
+    /// own. A program agrees before its first window: a gang that already waits for a window
+    /// answers no agreement made from then on, and is lost to it at the deadline of a pass.
     pub async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
         self.column.agree(what, ours).await
     }
@@ -1130,7 +1398,7 @@ impl Publisher {
         me.stage(Stage::Idle);
         let columns = join_all(self.relays.iter().map(|relay| relay.column(window.number))).await;
         me.stage(Stage::Running);
-        let mut out: Vec<Member> = self.column.out().collect();
+        let mut out = self.column.out();
         for (relay, column) in self.relays.iter().zip(columns) {
             let (found, gone, said) = column?;
             held &= found == Finding::Holds;
@@ -1173,6 +1441,8 @@ impl Publisher {
     }
 
     /// Part from every relay, as long as each takes to part, and from every gang that stands.
+    /// A gang that still [asks](Self::asking) gets no goodbye: its session is closed, and its
+    /// attempt fails.
     pub async fn finish(&self) -> io::Result<()> {
         let me = &self.column.own;
         me.check()?;
@@ -1233,6 +1503,8 @@ impl Follower {
 pub struct Relay {
     column: Column,
     publisher: Follower,
+    /// The gangs the open window is sealed with that this member holds no session to.
+    absent: RefCell<Vec<Member>>,
 }
 
 impl Relay {
@@ -1274,13 +1546,16 @@ impl Relay {
                 link,
                 decided: Ledger::default(),
             },
-            column: Column::new(own, links, among.gangs),
+            column: Column::new(own, links, among.gangs, listener),
+            absent: RefCell::default(),
         })
     }
 
     /// Wait for the publisher to open a window, as long as that takes, and pass it on to the
     /// gangs it is sealed with. Nothing once the publisher has said goodbye. A gang the
-    /// publisher expels meanwhile is expelled in this slot too.
+    /// publisher expels meanwhile is expelled in this slot too. A gang the window
+    /// [takes back](Publisher::admit) becomes a session of this slot when this member holds
+    /// its caller, and is [reported](Self::report) out of the cohort here when it does not.
     pub async fn opened(&self) -> io::Result<Option<Window>> {
         loop {
             let Some(word) = self.publisher.next().await? else {
@@ -1288,6 +1563,7 @@ impl Relay {
             };
             match word {
                 Word::Open(window) => {
+                    self.absent.replace(self.column.join(&window));
                     self.column.tell(&window, &open(&window)).await;
                     self.column.own.check()?;
                     return Ok(Some(window));
@@ -1332,7 +1608,8 @@ impl Relay {
         let (held, heard) = self.column.reports(window).await;
         let held = held && state == window.state;
         own.check()?;
-        let out: Vec<Member> = self.column.out().collect();
+        let mut out = self.column.out();
+        out.extend(self.absent.borrow().iter().copied());
         let found = if held { finding } else { Finding::Veto };
         let mut notes = vec![(own.gang.gang, note)];
         notes.extend(heard.iter().map(|(gang, note)| (*gang, &**note)));
@@ -1363,7 +1640,9 @@ impl Relay {
         Ok(decided)
     }
 
-    /// Part from the publisher, as long as that takes, and from every gang that stands.
+    /// Part from the publisher, as long as that takes, and from every gang that stands. A
+    /// caller that is still held and was never taken back gets no goodbye: its session is
+    /// closed.
     pub async fn finish(&self) -> io::Result<()> {
         self.column.own.check()?;
         let publisher = self.publisher.idle(async {
@@ -1387,6 +1666,11 @@ impl Spoke {
     /// Call the hub's member in this slot, where the bootstrap says it listens. A hub that
     /// has not answered within the job's rendezvous deadline, counted from here, ends this
     /// member's attempt. A member that was handed no hub is [refused](super::Refusal).
+    ///
+    /// A hub whose cohort has gathered answers a gang that started again as it answers the
+    /// first incarnation. Such a gang [asks](Publisher::asking) to be taken back: nothing
+    /// tells it apart here, and its first [window](Self::opened) is the first one the
+    /// publisher seals with it.
     pub async fn call(attempt: &Attempt) -> io::Result<Self> {
         let own = attempt.shared().clone();
         own.check()?;
@@ -1440,7 +1724,8 @@ impl Spoke {
 
     /// Wait for the hub to open a window, as long as that takes. Nothing once the hub has
     /// said goodbye. A window sealed without this gang ends its attempt, and so does a word
-    /// of the hub's that does not read.
+    /// of the hub's that does not read. A gang that asks to be taken back hears of no window
+    /// until one is sealed with it, and loses its hub when the hub finishes first.
     pub async fn opened(&self) -> io::Result<Option<Window>> {
         match self.next().await? {
             None => Ok(None),
