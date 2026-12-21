@@ -533,7 +533,7 @@ fn squares(axes: &[usize], slot: Slot<'_>, summed: bool, axis: MeshAxis) -> Resu
         Slot::Shard { tensor_axis, .. } if axes.contains(&tensor_axis) => {
             if summed {
                 let gather = before(0, TransitionKind::AllGather);
-                return Err(illegal(Rule::SpreadsDisagree, 0, axis, gather));
+                return Err(illegal(Rule::UnsupportedCut, 0, axis, gather));
             }
             Ok(AxisRule::unary(partial_of(ReduceKind::SumOfSquares), Out::Like(0)))
         }
@@ -566,7 +566,8 @@ fn weighted(axes: &[usize], slots: [Slot<'_>; 2], summed: bool, axis: MeshAxis) 
                 return Ok(AxisRule::alike());
             }
             if summed {
-                return disagree(0, before(0, TransitionKind::AllGather));
+                let gather = before(0, TransitionKind::AllGather);
+                return Err(illegal(Rule::UnsupportedCut, 0, axis, gather));
             }
             AxisRule {
                 output: partial_of(ReduceKind::WeightedMean),
@@ -592,7 +593,7 @@ fn quotient(slot: Slot<'_>, rank: usize, axis: MeshAxis) -> Result<AxisRule, Cau
         }
         Slot::Shard { tensor_axis, .. } if tensor_axis + 1 == rank => {
             let gather = before(0, TransitionKind::AllGather);
-            Err(illegal(Rule::SpreadsDisagree, 0, axis, gather))
+            Err(illegal(Rule::UnsupportedCut, 0, axis, gather))
         }
         _ => Ok(AxisRule::unary(Out::Like(0), Out::Like(0))),
     }
@@ -774,7 +775,7 @@ fn matmul(
                 return disagree(1, Lowering::Missing(Algorithm::Reshard));
             }
             AxisRule {
-                output: partial(),
+                output: partial_of(ReduceKind::Sum),
                 cotangents: [Out::Like(0), Out::Like(1)],
             }
         }

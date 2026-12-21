@@ -616,7 +616,7 @@ fn a_sum_of_squares_refuses_what_it_cannot_sum() {
     let both = label(layout.across(SLICE, shard(1, &columns)).unwrap(), &[4, 8]);
     assert_eq!(
         refused(&squares(&[0, 1]), &[&both]),
-        illegal(Rule::SpreadsDisagree, 0, before(0, TransitionKind::AllGather)),
+        illegal(Rule::UnsupportedCut, 0, before(0, TransitionKind::AllGather)),
     );
 }
 
@@ -728,6 +728,6 @@ fn a_weighted_mean_refuses_what_it_cannot_weigh() {
     let cut = spread(&[4, 2], shard(1, &halves(2)));
     assert_eq!(
         refused(&OpClass::PairQuotient, &[&cut]),
-        illegal(Rule::SpreadsDisagree, 0, before(0, TransitionKind::AllGather)),
+        illegal(Rule::UnsupportedCut, 0, before(0, TransitionKind::AllGather)),
     );
 }

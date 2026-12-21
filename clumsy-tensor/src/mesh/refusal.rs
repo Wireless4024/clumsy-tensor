@@ -51,7 +51,8 @@ pub enum Cause {
     Operands { expected: u8 },
     /// The operand's global shape does not fit the operation or its piece map.
     Shape { operand: u8 },
-    /// The operand is not dense, or its element type differs from operand 0.
+    /// The operand is not dense, its element type differs from operand 0, or the operation does
+    /// not take that element type.
     Format { operand: u8 },
     /// The operand lives on another mesh than operand 0.
     Mesh { operand: u8 },
@@ -128,6 +129,10 @@ pub enum Rule {
     ProductOfPartials,
     /// The operands are spread differently along the axis.
     SpreadsDisagree,
+    /// The operation does not take an operand cut this way along the axis: a reduction whose
+    /// contracted tensor axes are already cut along another mesh axis, or a quotient whose pair
+    /// is split between coordinates.
+    UnsupportedCut,
     /// The operands live at different indices of the axis.
     SubmeshesDiffer,
     /// The rulebook has no rules for this kind of partial.
