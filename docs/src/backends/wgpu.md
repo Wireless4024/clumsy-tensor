@@ -300,6 +300,21 @@ not a cleared driver cache. Warm samples report the GPU mean separately from
 wall time for a batch of ordinary `run()` calls and the subsequent drain.
 The drain includes outstanding GPU work; don't add it to the GPU mean.
 
+### BF16 RMSNorm tuning
+
+Use [`do_tuning(TuningLevel::Plans, …)`](../kernels/autotune.md) around the
+first forward pass to compare two grids for multirow BF16 RMSNorm on SPIR-V.
+Both run the same admitted `reduce` shader. The ordinary grid launches one
+workgroup per row up to the device cap; the second uses half as many groups,
+rounded up, and strides over the rows. Neither changes the reduction within a
+row. Higher efforts have the same two choices.
+
+Search uses pass timestamps during preparation, not replay. Without timestamps
+or at the default `Heuristic` effort, preparation reuses a compatible winner or
+keeps the ordinary grid without measuring. `without_tuning` skips the cache
+and always keeps the ordinary grid. Single-workgroup launches, WGSL and other
+operations keep their ordinary dispatch.
+
 ## Shader ownership and extension
 
 The packaged shaders are generated from the existing Rust kernel families using the

@@ -46,7 +46,8 @@ already initialized erased owner, without opening another device.
 | Kernel launches | Any embedded family entry through `Operation::Kernel`, with the entry's own packet; `supports` answers from the named module's embedded entry table |
 | Retained dispatch | Pipeline, bind group, and grid retained through the public erased SDK |
 | Numerical behavior | Native shader F32 arithmetic; F16 and BF16 values [converted in software](../docs/src/backends/spirv.md#current-profile-and-numerical-policy), except that an F16 entry runs its [native record](../docs/src/backends/spirv.md#entry-records) in 16-bit floats where the device grants it |
-| Timing | `Prepared::time(n)` uses one compute pass with `TIMESTAMP_QUERY` where available; no tuner is enrolled |
+| Timing | `Prepared::time(n)` uses one compute pass with `TIMESTAMP_QUERY` where available |
+| [Autotuning](../docs/src/backends/wgpu.md#bf16-rmsnorm-tuning) | BF16 RMSNorm on SPIR-V can compare two row grids during preparation. The default never times a launch. |
 
 Semantic binary and matmul operations, a kernel launch that names no module
 or an entry its module lacks, encoded arithmetic, and optional wide arithmetic

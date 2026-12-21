@@ -1,4 +1,5 @@
 //! Packet encoding, resource admission and retained native command submission.
+mod tuning;
 use crate::{
     artifact::{
         self,
@@ -16,15 +17,18 @@ use anyhow::{
     ensure,
 };
 use clumsy_kernels::{
+    TuningPolicy,
     backend::{
         Initialization,
         KernelOperation,
         Operation,
+        PrepareOptions,
         TypedResource,
     },
     profiling::DeviceTiming,
 };
 use std::rc::Rc;
+pub(crate) use tuning::RowGrids;
 use wgpu::util::DeviceExt as _;
 
 /// A view's byte offset plus its accessed span stays below 2^31, the shader
@@ -71,15 +75,14 @@ pub(crate) async unsafe fn prepare(
     operation: &Operation<'_>,
     resources: &[TypedResource<Buffer>],
     module: Option<&Rc<Loaded>>,
+    options: PrepareOptions,
 ) -> Result<Dispatch> {
     device.check_error()?;
     let Operation::Kernel(call) = operation else {
         return Err(crate::unsupported(operation.name()));
     };
-    let pipeline = module
-        .context("a WGPU kernel launch requires its loaded module")?
-        .entry(device, call.entry)
-        .await?;
+    let module = module.context("a WGPU kernel launch requires its loaded module")?;
+    let pipeline = module.entry(device, call.entry).await?;
     let (selected, packet) = kernel(resources, call)?;
     let work_items = call.work_items;
     ensure!(
@@ -109,7 +112,12 @@ pub(crate) async unsafe fn prepare(
         }
     }
     let buffers: Vec<_> = selected.iter().map(|resource| &resource.buffer.raw).collect();
-    Dispatch::new(device, pipeline, &buffers, &packet, work_items).await
+    let mut dispatch = Dispatch::new(device, pipeline, &buffers, &packet, work_items).await?;
+    if let TuningPolicy::Enabled(level) = options.tuning {
+        // SAFETY: the same grants cover every trial; the recipe admits only complete overwrites.
+        unsafe { tuning::select(device, call, module, &mut dispatch, packet, level)? };
+    }
+    Ok(dispatch)
 }
 
 /// The physical byte origin of a view `relative` bytes into `resource` whose
