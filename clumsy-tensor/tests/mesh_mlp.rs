@@ -479,6 +479,18 @@ fn a_member_of_a_gang_of_processes() {
         };
         let at = coord.index(SLICE);
         let device = named.as_ref().unwrap_or(&Device::Cpu);
+        // The member a job names is killed in the first incarnation of its gang, while it
+        // holds an input on its device and its peers wait to hear from it.
+        let dies = world.setting("dies").map(|slot| slot.parse::<u32>().unwrap());
+        if dies == Some(bootstrap.slot) && bootstrap.gang.incarnation == 1 {
+            let _held = on(&wholes[0], device).await?;
+            let kill = Command::new("kill")
+                .args(["-KILL", &std::process::id().to_string()])
+                .status();
+            kill.expect("this host has a `kill`");
+            std::thread::sleep(Duration::from_secs(10));
+            panic!("the member outlived its kill");
+        }
         let seen = slice(&plan, &pieces, &wholes, &seed, at, device, world.exchange()).await?;
         world.finish().await?;
         // What the slice computed and what came back to it are where the launcher said.
@@ -518,12 +530,36 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
             pass_deadline: Duration::from_secs(60),
             settings: Entries::default(),
             members: vec![Entries::default(); members].into(),
+            restarts: 0,
         };
         // Each member is this binary again, and holds its slice against the slices of one
         // thread itself: it leaves well only when they are the same.
         let mut program = Command::new(std::env::current_exe().unwrap());
         program.args(["--exact", MEMBER, "--nocapture"]).stdout(Stdio::null());
         assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
+
+        // A member that is killed part-way ends its gang, and the gang started again as new
+        // processes computes the same.
+        if members == 2 {
+            let settings = Entries::new([("dies", "1")]).unwrap();
+            let (job, mut quiet) = (
+                Job {
+                    settings,
+                    ..job.clone()
+                },
+                Command::new(std::env::current_exe().unwrap()),
+            );
+            quiet
+                .args(["--exact", MEMBER, "--nocapture"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let End::Failed(reason) = launch(&job, &mut quiet).unwrap() else {
+                panic!("a gang outlived its member");
+            };
+            assert!(reason.contains("slot 1 left with signal: 9 (SIGKILL)"), "{reason}");
+            let job = Job { restarts: 1, ..job };
+            assert_eq!(launch(&job, &mut quiet).unwrap(), End::Finished);
+        }
 
         // A program that seats another mesh than the gang was started for is refused.
         if members == 3 {
@@ -551,8 +587,25 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
         pass_deadline: Duration::from_secs(60),
         settings: Entries::default(),
         members: [on("cuda"), on("hip")].into(),
+        restarts: 0,
     };
     let mut program = Command::new(std::env::current_exe().unwrap());
     program.args(["--exact", MEMBER, "--nocapture"]).stdout(Stdio::null());
     assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
+
+    // The member on either card is killed while it holds an input there. The gang ends, and
+    // started again on the same two cards it computes the same.
+    for dies in ["0", "1"] {
+        let settings = Entries::new([("dies", dies)]).unwrap();
+        let job = Job {
+            settings,
+            restarts: 1,
+            ..job.clone()
+        };
+        assert_eq!(
+            launch(&job, &mut program).unwrap(),
+            End::Finished,
+            "slot {dies} was killed"
+        );
+    }
 }

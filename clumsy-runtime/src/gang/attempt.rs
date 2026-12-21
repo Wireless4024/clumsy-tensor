@@ -8,6 +8,10 @@ use super::{
     Route,
     Seat,
     Table,
+    lifeline::{
+        Lifeline,
+        Stage,
+    },
     meeting::{
         FromMeeting,
         ToMeeting,
@@ -77,9 +81,24 @@ pub(super) struct Shared {
     pub pass_deadline: Duration,
     poisoned: OnceCell<Box<str>>,
     sessions: Box<[TcpStream]>,
+    /// The member's lifeline to its launcher, when one stands by.
+    lifeline: Option<Lifeline>,
 }
 
 impl Shared {
+    /// Count something this member has moved, for whoever watches that it is not stuck.
+    pub fn moved(&self) {
+        if let Some(lifeline) = &self.lifeline {
+            lifeline.moved();
+        }
+    }
+
+    fn stage(&self, stage: Stage) {
+        if let Some(lifeline) = &self.lifeline {
+            lifeline.stage(stage);
+        }
+    }
+
     /// End the attempt. The first cause is the one kept and reported, on standard error where
     /// a supervisor reads it: every session closes at once, and a frame that carried the
     /// cause would race that close.
@@ -161,6 +180,8 @@ fn late(slot: u32, what: &str) -> io::Error {
 async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> io::Result<Attempt> {
     let Bootstrap { gang, slot, .. } = bootstrap;
     let slot = *slot;
+    // The launcher hears of this member before the gang does.
+    let lifeline = Lifeline::open(bootstrap)?;
     let meeting = TcpStream::connect(&*bootstrap.rendezvous).await?;
     meeting.set_nodelay(true)?;
     // Peers reach this member the way it reaches the meeting point.
@@ -206,6 +227,7 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         pass_deadline: bootstrap.pass_deadline,
         poisoned: OnceCell::new(),
         sessions: sessions.iter().map(|(_, session)| session.clone()).collect(),
+        lifeline,
     });
     let opened = sessions.into_iter().map(|(peer, session)| async move {
         // The transport is pinned: every member must pick the same one, and a session that
@@ -360,7 +382,7 @@ impl Attempt {
             send_frame(&self.meeting, ToMeeting::Bound.frame()).await?;
             match heard(&self.meeting, "the word to go").await? {
                 // The attempt may have ended while this member waited for the word.
-                FromMeeting::Go => self.shared.check(),
+                FromMeeting::Go => self.shared.check().map(|()| self.shared.stage(Stage::Running)),
                 FromMeeting::Refused(reason) => Err(refuse(format!("the meeting point refused the start: {reason}"))),
                 FromMeeting::Table(_) => Err(malformed("the table came twice")),
             }
@@ -391,6 +413,7 @@ impl Attempt {
         if !self.finished.get() {
             try_join_all(self.routes.iter().flatten().map(Route::farewell)).await?;
             self.finished.set(true);
+            self.shared.stage(Stage::Finished);
         }
         Ok(())
     }
@@ -402,5 +425,41 @@ impl Drop for Attempt {
             self.shared
                 .poison("the member left its attempt before the attempt finished");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A caller that learned of this listener from a table of the incarnation before gets no
+    /// session, and the caller of this incarnation still gets its own.
+    #[test]
+    fn a_caller_of_an_earlier_incarnation_gets_no_session() {
+        let gang = Identity {
+            job: "tests".into(),
+            epoch: 1,
+            gang: 0,
+            incarnation: 2,
+            slots: 2,
+            credential: "word".into(),
+        };
+        let ghost = Identity {
+            incarnation: 1,
+            ..gang.clone()
+        };
+        let met = crate::run(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?.to_string();
+            let calls = async {
+                let unanswered = call(&ghost, 1, 0, &address).await;
+                assert!(unanswered.is_err(), "the ghost was answered");
+                call(&gang, 1, 0, &address).await
+            };
+            let (answered, (called, _)) = try_join(answer_higher(&listener, &gang, 0), calls).await?;
+            let answered: Vec<u32> = answered.into_iter().map(|(peer, _)| peer).collect();
+            io::Result::Ok((answered, called))
+        });
+        assert_eq!(met.unwrap(), ([1].to_vec(), 0));
     }
 }

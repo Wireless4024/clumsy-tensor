@@ -1,11 +1,13 @@
 //! A launcher's side of a gang: it starts every member as a process of this host, hosts their
-//! meeting point and stands by until they have left.
+//! meeting point and stands by until they have left. A gang that fails is ended as a whole,
+//! and started again as a new incarnation as often as its job allows.
 
 use super::{
     Bootstrap,
     EXIT_REFUSED,
     Entries,
     Identity,
+    lifeline::Lifelines,
     meeting::Meeting,
 };
 use std::{
@@ -14,7 +16,10 @@ use std::{
         Hasher,
         RandomState,
     },
-    io,
+    io::{
+        self,
+        Write as _,
+    },
     net::{
         Ipv4Addr,
         TcpListener,
@@ -41,6 +46,9 @@ const TICK: Duration = Duration::from_millis(2);
 const SETTLE: Duration = Duration::from_secs(2);
 /// How long a killed member has to be gone.
 const REAP: Duration = Duration::from_secs(5);
+/// How long a member may send no beat before it is taken for stopped. A member beats ten
+/// times a second from a thread of its own, whatever its owner thread does.
+const SILENCE: Duration = Duration::from_secs(2);
 
 /// One gang to start on this host.
 #[derive(Clone, Debug)]
@@ -55,6 +63,8 @@ pub struct Job {
     pub settings: Entries,
     /// Settings of each member, by slot. There is one member for each.
     pub members: Box<[Entries]>,
+    /// How many times a gang that failed is started again.
+    pub restarts: u32,
 }
 
 /// How a gang ended.
@@ -65,8 +75,9 @@ pub enum End {
     /// A member was [refused](super::Refusal) and left with [`EXIT_REFUSED`]. Starting the
     /// gang again would end the same. The slot is the lowest that left so.
     Refused { slot: u32 },
-    /// The gang did not start, or a member left badly. The reason names every member that
-    /// left badly on its own: which of them was the first is not something a launcher sees.
+    /// The gang did not start, a member left badly, or one stopped showing that it is alive
+    /// and moving. The reason names every member that left badly on its own: which of them
+    /// was the first is not something a launcher sees.
     Failed(Box<str>),
 }
 
@@ -74,32 +85,60 @@ pub enum End {
 /// and stand by until the gang has ended.
 ///
 /// The members inherit standard output and error, and read nothing from standard input. A
-/// member that leaves badly, or before the gang has started, ends the gang, and so does a gang
-/// that does not start within its rendezvous deadline. The members that are left then get a
-/// short while to end on their own and are killed after it. None is left when this returns
-/// a gang's end.
+/// gang fails as a whole. A member ends it that leaves badly or before the gang has started,
+/// that sends no beat for two seconds, or that runs and moves nothing for the pass deadline
+/// and two seconds more; so does a gang that does not start within its rendezvous deadline.
+/// The members that are left then get a short while to end on their own and are killed
+/// after it. None is left when this returns a gang's end.
 ///
-/// The gang runs once: one that failed is not started again. `program` keeps the bootstrap of
-/// the last member in its environment.
+/// A gang that failed is started again while the job has [restarts](Job::restarts) left, as
+/// a new incarnation: every member is a new process, and what is left of the old incarnation
+/// can neither join nor reach it. Each restart is one line on standard error. A gang that was
+/// [refused](End::Refused) is not started again. `program` keeps the bootstrap of the last
+/// member in its environment.
 ///
 /// An error is the launcher's own. It could not listen, start every member, kill one or see
-/// a killed member gone, and says nothing about how the gang would have ended.
+/// a killed member gone, and says nothing about how the gang would have ended. It ends the
+/// job: a launcher that does not know what it left behind starts nothing more.
 pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     let slots = u32::try_from(job.members.len()).ok().filter(|slots| *slots > 0);
     let slots =
         slots.ok_or_else(|| io::Error::other("a gang has at least one member and a count that fits its slots"))?;
+    // One per job: what keeps a member of an earlier incarnation out is the incarnation.
+    let credential = credential();
+    let (mut incarnation, mut restarts) = (1, job.restarts);
+    loop {
+        let gang = Identity {
+            job: job.name.clone(),
+            epoch: 1,
+            gang: 0,
+            incarnation,
+            slots,
+            credential: credential.clone(),
+        };
+        match attempt(job, &gang, program)? {
+            End::Failed(reason) if restarts > 0 => {
+                restarts -= 1;
+                // One write: the members share this standard error.
+                let line = format!("clumsy gang: {gang} failed and starts again: {reason}\n");
+                let _ = io::stderr().write_all(line.as_bytes());
+            }
+            ended => return Ok(ended),
+        }
+        incarnation += 1;
+    }
+}
+
+/// Run one incarnation of the gang of `job` to its end.
+fn attempt(job: &Job, gang: &Identity, program: &mut Command) -> io::Result<End> {
     // The members are processes of this host, so the meeting point listens to it alone.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let rendezvous: Box<str> = listener.local_addr()?.to_string().into();
-    let gang = Identity {
-        job: job.name.clone(),
-        epoch: 1,
-        gang: 0,
-        incarnation: 1,
-        slots,
-        credential: credential(),
-    };
     let mut meeting = Some(Meeting::open(listener, gang.clone(), job.rendezvous_deadline)?);
+    // The lifelines outlast the members: one that lost its lifeline would leave on its own,
+    // and how it left would say nothing about the gang.
+    let mut lifelines = Lifelines::open(gang.clone())?;
+    let lifeline = lifelines.address()?;
 
     let mut members = Members(Vec::with_capacity(job.members.len()));
     for (slot, settings) in (0..).zip(&job.members) {
@@ -109,7 +148,7 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
             rendezvous: rendezvous.clone(),
             rendezvous_deadline: job.rendezvous_deadline,
             pass_deadline: job.pass_deadline,
-            lifeline: None,
+            lifeline: Some(lifeline.clone()),
             job: job.settings.clone(),
             member: settings.clone(),
         };
@@ -142,6 +181,10 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
             None => thread::sleep(TICK),
         }
         members.look()?;
+        for member in members.0.iter().filter(|member| member.left.is_some()) {
+            lifelines.left(member.slot);
+        }
+        lifelines.look()?;
         if members.left_badly().next().is_some() {
             break Some(None);
         }
@@ -151,6 +194,11 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
         }
         if members.0.iter().all(|member| member.left.is_some()) {
             break None;
+        }
+        // A member that waits on a peer ends at the pass deadline by itself. One that is
+        // still there a while after it and has moved nothing is stuck outside a wait.
+        if let Some(stuck) = lifelines.stuck(SILENCE, job.pass_deadline + SILENCE) {
+            break Some(Some(stuck));
         }
     };
     drop(meeting);
@@ -195,8 +243,8 @@ struct Member {
     killed: bool,
 }
 
-/// The members the launcher has started. Whichever way the launcher leaves, none that a kill
-/// can end outlives it.
+/// The members the launcher has started. Whichever way the launcher leaves, it has killed
+/// each of them, and none outlives it that a kill ends within the wait for it.
 struct Members(Vec<Member>);
 
 impl Members {
@@ -227,7 +275,8 @@ impl Members {
     }
 
     /// Kill every member that has not left and see each of them gone. A member that cannot
-    /// be killed does not keep the others alive, and is the error once they are gone.
+    /// be killed does not keep the others alive. One that is still there at the end of the
+    /// wait is the error, and is left as it is: nothing more is tried on it.
     fn clear(&mut self) -> io::Result<()> {
         // The kills that failed.
         let mut kills = Vec::new();
@@ -237,15 +286,6 @@ impl Members {
                 Err(error) => kills.push((member.slot, error)),
             }
         }
-        let unkilled = |slot: Option<u32>| {
-            let (slot, error) = kills
-                .iter()
-                .find(|(failed, _)| slot.is_none_or(|slot| slot == *failed))?;
-            Some(io::Error::new(
-                error.kind(),
-                format!("slot {slot} could not be killed: {error}"),
-            ))
-        };
         let gone = Instant::now() + REAP;
         loop {
             self.look()?;
@@ -257,19 +297,27 @@ impl Members {
                 use std::os::unix::process::ExitStatusExt as _;
                 member.killed = member.left.is_none_or(|status| status.signal() == Some(libc::SIGKILL));
             }
-            let Some(member) = self.0.iter().find(|member| member.left.is_none()) else {
-                // A kill that failed leaves the launcher unsure of what it started, even
-                // when the member has left since.
-                return unkilled(None).map_or(Ok(()), Err);
+            let mut here = self.0.iter().filter(|member| member.left.is_none());
+            // A kill that failed on a member that has left since cost nothing.
+            let Some(lingers) = here.next() else {
+                return Ok(());
             };
             if Instant::now() >= gone {
-                let slot = member.slot;
-                // Nothing more is tried: another wait would not end what this one did not.
+                // A member that could not be killed says more than one that was and lingers.
+                let unkilled = |member: &Member| kills.iter().find(|(slot, _)| *slot == member.slot);
+                let error = match unkilled(lingers).or_else(|| here.find_map(unkilled)) {
+                    Some((slot, error)) => {
+                        io::Error::new(error.kind(), format!("slot {slot} could not be killed: {error}"))
+                    }
+                    None => {
+                        let slot = lingers.slot;
+                        let lingers = format!("slot {slot} was killed and is not gone after {REAP:?}");
+                        io::Error::new(io::ErrorKind::TimedOut, lingers)
+                    }
+                };
+                // Another wait would not end what this one did not.
                 self.0.clear();
-                return Err(unkilled(Some(slot)).unwrap_or_else(|| {
-                    let lingers = format!("slot {slot} was killed and is not gone after {REAP:?}");
-                    io::Error::new(io::ErrorKind::TimedOut, lingers)
-                }));
+                return Err(error);
             }
             thread::sleep(TICK);
         }

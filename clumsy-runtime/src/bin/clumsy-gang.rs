@@ -33,6 +33,8 @@ a member was refused, with 1 when the gang failed in any other way, and with
                                start [60000]
   --pass-deadline-ms MS        how long a member waits on a peer inside a pass
                                [60000]
+  --restarts N                 how many times a gang that failed is started
+                               again [0]
   -h, --help                   print this text
 ";
 
@@ -88,6 +90,7 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
     let mut of_members = Vec::new();
     let mut rendezvous_deadline = 60_000u64;
     let mut pass_deadline = 60_000u64;
+    let mut restarts = 0u32;
     let mut separated = false;
     while let Some(option) = arguments.next() {
         let option = option.into_string().map_err(|_| "an option is not text".to_owned())?;
@@ -113,6 +116,7 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
             }
             "--rendezvous-deadline-ms" => rendezvous_deadline = number(&option, &value)?,
             "--pass-deadline-ms" => pass_deadline = number(&option, &value)?,
+            "--restarts" => restarts = number(&option, &value)?,
             _ => return Err(format!("{option}: no such option")),
         }
     }
@@ -135,6 +139,7 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         pass_deadline: Duration::from_millis(pass_deadline),
         settings: Entries::new(settings).map_err(|error| format!("--setting: {error}"))?,
         members: (0..slots).map(of_member).collect::<Result<_, _>>()?,
+        restarts,
     };
     Ok((job, program))
 }

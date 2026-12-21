@@ -242,6 +242,30 @@ fn the_meeting_point_names_what_it_refuses() {
 }
 
 #[test]
+fn a_member_of_an_earlier_incarnation_is_turned_away() {
+    let gang = identity(2);
+    let (rendezvous, host) = meeting(&gang, LONG);
+    // A member of the incarnation before this one, which knows where this one meets.
+    let ghost = Identity {
+        incarnation: gang.incarnation - 1,
+        ..gang.clone()
+    };
+    clumsy_runtime::run(async {
+        let turned_away = join(&bootstrap(&ghost, 0, &rendezvous), &Entries::default()).await;
+        let told = refused(&turned_away.err().expect("the ghost is no member"));
+        assert!(told.contains("the gang incarnation is not that of job tests"), "{told}");
+        // The slot it asked for is still free, and the gang meets, starts and parts.
+        let member = async |slot| {
+            let attempt = join(&bootstrap(&gang, slot, &rendezvous), &Entries::default()).await?;
+            attempt.start().await?;
+            attempt.finish().await
+        };
+        try_join(member(0), member(1)).await.unwrap();
+    });
+    host.join().unwrap().unwrap();
+}
+
+#[test]
 fn three_members_meet_move_bytes_and_part() {
     let gang = identity(3);
     let (rendezvous, host) = meeting(&gang, LONG);

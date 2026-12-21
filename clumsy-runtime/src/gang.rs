@@ -7,7 +7,8 @@
 //! prepares what it will run. A [`Route`] moves bytes over a session.
 //!
 //! [`launch`] is that launcher for the processes of one host, and the `clumsy-gang` program
-//! is its command line.
+//! is its command line. It watches each member over a lifeline, ends a gang whose member
+//! left badly, stopped or moves nothing, and starts it again as often as its job allows.
 //!
 //! An attempt does not survive a failure. A member that fails, is dropped or waits past its
 //! deadline poisons its attempt, which closes every session, so its peers end as well. A new
@@ -24,6 +25,7 @@ use std::{
 mod attempt;
 mod bootstrap;
 mod launch;
+mod lifeline;
 mod meeting;
 mod route;
 mod wire;

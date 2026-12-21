@@ -183,5 +183,5 @@ value would find there, however the value is cut.
 - **Sums only.** The other reduction kinds can be written in a label, and
   every operation refuses them.
 - **Checked on the CPU**, with F64, F32 and BF16 values. On cards one case is
-  tested: the block above in F32 as a [gang](../runtime/gangs.md#limits), with
-  CUDA at one slot and HIP at the other.
+  tested: a block like the one above in F32 as a
+  [gang](../runtime/gangs.md#limits), with CUDA at slot 0 and HIP at slot 1.

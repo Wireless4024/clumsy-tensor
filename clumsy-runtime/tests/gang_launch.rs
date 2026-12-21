@@ -79,8 +79,19 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
         attempt.route(peer)?.agree("plan", b"one plan").await?;
     }
     attempt.start().await?;
-    if role == "leaves" {
-        exit(3);
+    match role {
+        "leaves" => exit(3),
+        // Killed in the first incarnation of its gang, while its peers wait to hear from it.
+        #[cfg(unix)]
+        "dies-once" if attempt.gang().incarnation == 1 => signal_self(libc::SIGKILL),
+        // Stopped as a whole: no thread of it runs any more.
+        #[cfg(unix)]
+        "stops" => signal_self(libc::SIGSTOP),
+        // An owner thread busy with something that does not end.
+        "spins" => loop {
+            std::thread::sleep(Duration::from_secs(1));
+        },
+        _ => {}
     }
     let own = std::process::id().to_be_bytes();
     let told = try_join_all(peers().map(|peer| {
@@ -102,6 +113,27 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
     };
     try_join(told, heard).await?;
     attempt.finish().await
+}
+
+/// Send this process `signal` and wait for what it does.
+#[cfg(unix)]
+fn signal_self(signal: libc::c_int) {
+    // SAFETY: a signal to this process itself, by a number libc names.
+    unsafe { libc::raise(signal) };
+    std::thread::sleep(Duration::from_secs(1));
+}
+
+/// Whether process `process` still runs. One that has ended and waits to be reaped does not.
+#[cfg(target_os = "linux")]
+fn runs(process: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{process}/stat")) else {
+        return false;
+    };
+    // The state follows the name, which is in the last pair of parentheses.
+    !stat
+        .rsplit(')')
+        .next()
+        .is_some_and(|rest| rest.trim_start().starts_with('Z'))
 }
 
 #[test]
@@ -258,4 +290,129 @@ fn a_command_line_that_does_not_read_starts_nothing() {
     assert!(
         launcher(&["--slots", "0", "--", "true", "--help"]).starts_with("clumsy-gang: --slots is not given or is 0")
     );
+}
+
+/// The failure budget of a gang once its launcher knows of the fault: the members that are
+/// left settle for two seconds at most, and a killed member has five to be gone.
+#[cfg(unix)]
+const SETTLE_AND_REAP: Duration = Duration::from_secs(2 + 5);
+
+#[cfg(unix)]
+#[test]
+fn a_killed_member_ends_its_gang_and_the_gang_starts_again() {
+    let options = [
+        "--slots",
+        "2",
+        "--member",
+        "1:role=dies-once",
+        "--pass-deadline-ms",
+        LONG,
+    ];
+    // Slot 0 waits on the member that is killed, with a pass deadline it does not reach: it
+    // ends because the sessions of the killed member closed, and the launcher sees both go.
+    let (launcher, took) = gang(&options);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert_eq!(launcher.status.code(), Some(1), "{said}{told}");
+    assert!(told.contains("clumsy-gang: "), "{told}");
+    assert!(told.contains("slot 1 left with signal: 9 (SIGKILL)"), "{told}");
+    assert!(took < SETTLE_AND_REAP, "{took:?}");
+    assert_eq!(processes(&launcher).len(), 2);
+
+    // Started again, the gang is two new processes, and nothing is killed in them.
+    let (launcher, _) = gang(&[&options[..], &["--restarts", "1"]].concat());
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    assert_eq!(told.matches(" failed and starts again: ").count(), 1, "{told}");
+    assert!(told.contains("slot 1 left with signal: 9 (SIGKILL)"), "{told}");
+    let mut distinct: Vec<u32> = processes(&launcher).into_iter().map(|(_, process)| process).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 4, "{said}");
+
+    // A gang that fails every time is started again only as often as its job allows.
+    let always = ["--slots", "2", "--member", "1:role=leaves", "--restarts", "2"];
+    let (launcher, _) = gang(&always);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert_eq!(launcher.status.code(), Some(1), "{said}{told}");
+    assert_eq!(told.matches(" failed and starts again: ").count(), 2, "{told}");
+    assert_eq!(processes(&launcher).len(), 6);
+
+    // A refused gang would be refused again, and is not started again.
+    let refused = ["--slots", "2", "--member", "1:role=other-build", "--restarts", "2"];
+    let (launcher, _) = gang(&refused);
+    let told = written(&launcher.stderr);
+    assert_eq!(launcher.status.code(), Some(EXIT_REFUSED.into()), "{told}");
+    assert!(!told.contains(" starts again"), "{told}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_member_that_stops_ends_its_gang() {
+    let (launcher, took) = gang(&["--slots", "2", "--member", "1:role=stops", "--pass-deadline-ms", LONG]);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert_eq!(launcher.status.code(), Some(1), "{said}{told}");
+    assert!(told.contains("clumsy-gang: slot 1 has been silent for 2s"), "{told}");
+    // Its peer waits on it and would for a minute. Two seconds of silence are the detection.
+    assert!(took > Duration::from_secs(2), "{took:?}");
+    assert!(took < Duration::from_secs(2) + SETTLE_AND_REAP, "{took:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn members_that_move_nothing_end_their_gang() {
+    // Neither waits on the other, so no wait of theirs reaches its deadline: only the launcher
+    // sees that they run and move nothing.
+    let spins = ["--member", "0:role=spins", "--member", "1:role=spins"];
+    let (launcher, took) = gang(&[&["--slots", "2", "--pass-deadline-ms", "500"], &spins[..]].concat());
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert_eq!(launcher.status.code(), Some(1), "{said}{told}");
+    assert!(
+        told.contains("clumsy-gang: slot 0 runs and has moved nothing for 2.5s"),
+        "{told}"
+    );
+    assert!(took < Duration::from_millis(2500) + SETTLE_AND_REAP, "{took:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn members_leave_when_their_launcher_is_killed() {
+    use std::io::{
+        BufRead as _,
+        BufReader,
+        Read as _,
+    };
+    use std::process::Stdio;
+
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    launcher.args(["--slots", "2", "--member", "0:role=spins", "--member", "1:role=spins"]);
+    launcher.arg("--").arg(std::env::current_exe().unwrap());
+    launcher.args(["--exact", MEMBER, "--nocapture"]);
+    let mut launcher = launcher.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut said = BufReader::new(launcher.stdout.take().unwrap());
+    let mut members = Vec::new();
+    while members.len() < 2 {
+        let mut line = String::new();
+        assert_ne!(said.read_line(&mut line).unwrap(), 0, "the members said who they are");
+        let process = line
+            .split_once(" is process ")
+            .map(|(_, process)| process.trim().parse::<u32>());
+        members.extend(process.map(Result::unwrap));
+    }
+    // The members have their lifelines once they have met, and they meet before they spin.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(members.iter().all(|member| runs(*member)));
+
+    launcher.kill().unwrap();
+    launcher.wait().unwrap();
+    let gone = Instant::now() + Duration::from_secs(5);
+    while members.iter().any(|member| runs(*member)) && Instant::now() < gone {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !members.iter().any(|member| runs(*member)),
+        "a member outlived its launcher"
+    );
+    let mut told = String::new();
+    launcher.stderr.take().unwrap().read_to_string(&mut told).unwrap();
+    assert_eq!(told.matches(" lost its launcher and leaves").count(), 2, "{told}");
 }

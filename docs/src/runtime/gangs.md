@@ -77,6 +77,32 @@ A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
 | 0 | started, and every member left well | nothing |
 | 78 | had a member that was refused: another mesh, another build, another row, a setting that differs. Another attempt would be refused the same | ends the others and names the lowest refused slot |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
+| 1 | had a member that sent no sign of life for two seconds, or that ran and moved nothing for the pass deadline and two seconds more | ends them all and names the member |
+
+With `--restarts N` a gang that ended with status 1 is started again, up to
+*N* times, and the last attempt gives the status. Each restart is one line on
+standard error that says why the attempt failed. A restarted gang is a new
+*incarnation*: every member is a new process, the launcher has killed and seen
+gone every member of the old one first, and a process of the old incarnation
+that is somehow still there can neither join the new one nor open a session
+with a member of it. A refused gang is not started again.
+
+Each member keeps a *lifeline* to its launcher and sends a sign of life over
+it ten times a second, from a thread of its own, so a member stopped as a whole
+is told apart from one whose owner thread is busy. The sign carries a count of
+what the member has moved over its routes: that is how a member stuck outside
+a hand-off is seen. A member whose launcher is gone leaves at once.
+
+How long a fault takes to end a gang is its *failure budget*: the time to see
+the fault, two seconds for the others to end on their own, and five for a
+killed member to be gone.
+
+| Fault | Seen after |
+| --- | --- |
+| A member is killed, or leaves badly | at once |
+| A member is stopped | two seconds |
+| A member runs and moves nothing | the pass deadline and two seconds |
+| The launcher is killed | a tenth of a second, by each member |
 
 A member that fails closes its sessions, so its peers end at once instead of
 waiting for it, and each writes its cause to standard error as a line that
@@ -84,7 +110,8 @@ starts with `clumsy gang:`. Once one member has failed the launcher gives the
 others up to two seconds to end on their own, because the member that knows
 the reason is not always the first to exit. It kills what is left and waits
 until every member is gone. A member that is still there five seconds after
-it was killed is the launcher's own failure, with status 1.
+it was killed is the launcher's own failure, with status 1: the launcher
+leaves it as it is and starts nothing more.
 
 A member that is refused before it joins has no sessions to close and writes
 no such line. Its cause is what its program writes when it leaves.
@@ -98,7 +125,8 @@ no such line. Its cause is what its program writes when it leaves.
 | `--setting NAME=VALUE` | none | A setting every member is handed alike. Repeatable |
 | `--member SLOT:NAME=VALUE` | none | A setting of one member, published to the others. Repeatable |
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
-| `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass |
+| `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass, and how long a running member may move nothing |
+| `--restarts N` | 0 | How many times a gang that failed is started again |
 | `-h`, `--help` | | Print the usage and start nothing |
 
 A name holds no `=` or comma and a value no comma. A `World` publishes
@@ -118,28 +146,28 @@ and the sessions and routes between members.
 
 - **One host.** The meeting point listens on the loopback address, and the
   members are processes of the host the launcher runs on.
-- **One attempt.** A gang that failed is not started again.
-- **A member that hangs is not seen.** The launcher watches for members that
-  leave, not for ones that stop making progress. A member stuck outside a
-  hand-off keeps its gang alive until a peer's wait on it reaches the pass
-  deadline.
-- **A killed launcher leaves its members running.** They finish or end at
-  their own deadlines.
+- **A pass moves something within the pass deadline.** A member that
+  computes for longer than that between two hand-offs is taken for stuck.
+- **A restart starts from nothing.** The launcher starts the same program
+  again and keeps nothing of the failed attempt.
 - **Every member uses every core.** The launcher gives the members no CPU
   sets of their own.
 - **Host bytes over framed TCP.** A payload is read back from the sender's
   device and crosses the loopback interface, also between two cards: no
   memory is registered with a device or shared between the members.
-- **One gang is tested on cards.** The feed-forward block in F32, with CUDA at
-  slot 0 and HIP at slot 1, agrees with the CPU within the
-  [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references).
-  No other element type and no other seating of cards is tested.
-- **A member opens its device before the gang starts**, inside the rendezvous
-  deadline. Under the development
-  [device lock](../getting-started/environment.md#queue-gpu-jobs-across-checkouts),
-  which admits one process per card, two members cannot share a card.
+- **One gang is tested on cards.** A gated feed-forward block in F32, with
+  CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
+  [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),
+  also after the member on either card was killed and the gang started again.
+  The example above ran on the two cards by hand. No other element type and no
+  other seating of cards is tested.
+- **The example opens its device before the gang starts**, inside the
+  rendezvous deadline. The development
+  [device lock](../getting-started/environment.md#queue-gpu-jobs-across-checkouts)
+  admits one process per card on its default path, so two members cannot
+  share a card under it.
 
-Restarts, a watch on members that hang, and requests are
+Requests served by a gang are
 [still to come](https://github.com/Wireless4024/clumsy-tensor/issues/52).
 Members on other hosts are
 [separate work](https://github.com/Wireless4024/clumsy-tensor/issues/80).

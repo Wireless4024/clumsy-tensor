@@ -350,6 +350,10 @@ impl Route {
         let deadline = self.shared.pass_deadline;
         let mut wait = pin!(wait);
         if let Ok(outcome) = timeout(deadline, wait.as_mut()).await {
+            // A wait on the peer that ends well is a sign that this member is not stuck.
+            if outcome.is_ok() {
+                self.shared.moved();
+            }
             return outcome;
         }
         // The deadline also ran while this thread was busy elsewhere, in a kernel of its own
@@ -357,6 +361,9 @@ impl Route {
         // free the wait gets a short while more.
         let grace = (deadline / 8).min(Duration::from_millis(250));
         if let Ok(outcome) = timeout(grace, wait).await {
+            if outcome.is_ok() {
+                self.shared.moved();
+            }
             return outcome;
         }
         Err(io::Error::new(
