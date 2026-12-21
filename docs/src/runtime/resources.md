@@ -71,6 +71,9 @@ the wait in the final-drop fallback. Cleanup cannot depend on cancelled tasks,
 timers or new Clumsy I/O. It must drive its own native completion and arrange
 wakes while pending. The registry retains an owner if finishing fails or panics,
 instead of releasing resources without a terminal completion proof.
+After a successful drain, `Teardown::take_work_error` can report a failure of
+the work itself. The runtime reports that error but releases its reference:
+the work has finished, even if it failed.
 
 Finishing work does not destroy an application-owned resource returned by the
 root. A resource reused in another invocation must enroll again; outside any

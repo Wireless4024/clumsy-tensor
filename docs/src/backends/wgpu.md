@@ -261,7 +261,9 @@ keeps one pass per submission to avoid slower prefill. A transfer, explicit
 timing, synchronization or teardown submits earlier work first. Use
 `device.synchronize().await` to finish an otherwise short chain; `run()` alone
 does not imply that the GPU has started. Submission errors can surface at that
-later boundary.
+later boundary. If teardown first reports the error, normal Clumsy runtime
+exit panics rather than returning a successful result. Cancellation and
+final release outside the runtime log an unreported failure instead.
 
 Readback and synchronization return owned local futures. They poll WGPU without
 blocking on the execution thread and cooperatively reschedule while pending. Tensor

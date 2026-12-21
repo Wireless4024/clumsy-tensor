@@ -218,7 +218,25 @@ fn takes_spirv(adapter: &wgpu::Adapter) -> bool {
         && vulkan_version(adapter).is_some_and(|version| version >= VULKAN_1_2)
 }
 
-type Fault = Arc<Mutex<Option<String>>>;
+// A fault stays visible to later device operations. Only an unobserved fault
+// should turn a successful runtime drain into an execution error.
+struct Fault {
+    message: Box<str>,
+    reported: bool,
+}
+impl Fault {
+    fn new(message: String) -> Self {
+        Self {
+            message: message.into_boxed_str(),
+            reported: false,
+        }
+    }
+
+    fn report(&mut self) -> io::Error {
+        self.reported = true;
+        io::Error::other(self.message.to_string())
+    }
+}
 
 /// The native APIs the provider opens. An Apple platform has Metal, and
 /// Vulkan too when the Vulkan loader finds MoltenVK there.
@@ -234,7 +252,6 @@ mod trace;
 pub(crate) struct Device {
     pub raw: wgpu::Device,
     pub queue: wgpu::Queue,
-    fault: Fault,
     /// The driver takes SPIR-V modules as they are, without WGPU's translation.
     pub passthrough: bool,
     /// What a passthrough module may declare on this device.
@@ -284,7 +301,7 @@ struct Completion {
     #[cfg(feature = "fastrace")]
     trace: trace::Trace,
     native: Option<Native>,
-    fault: Fault,
+    fault: Arc<Mutex<Option<Fault>>>,
     clean: Cell<bool>,
 }
 impl Completion {
@@ -321,9 +338,10 @@ impl Completion {
                 Ok(clean)
             }
             Err(error) => {
-                let message = error.to_string();
-                *self.fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message.clone());
-                Err(io::Error::other(message))
+                let mut fault = Fault::new(error.to_string());
+                let error = fault.report();
+                *self.fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fault);
+                Err(error)
             }
         }
     }
@@ -351,6 +369,15 @@ impl Teardown for Completion {
         }
         Ok(())
     }
+
+    fn take_work_error(&self) -> Option<io::Error> {
+        self.fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .filter(|fault| !fault.reported)
+            .map(Fault::report)
+    }
 }
 impl Drop for Completion {
     fn drop(&mut self) {
@@ -360,6 +387,9 @@ impl Drop for Completion {
             eprintln!("clumsy-wgpu: retaining native owner after drain failure: {error}");
             std::mem::forget(self.native.take());
             return;
+        }
+        if let Some(error) = self.take_work_error() {
+            eprintln!("clumsy-wgpu: deferred work failed at final release: {error}");
         }
         if let Some(native) = self.native.take() {
             native.raw.destroy();
@@ -494,18 +524,18 @@ impl Device {
             float_controls,
             subgroups,
         };
-        let fault: Fault = Arc::default();
+        let fault = Arc::new(Mutex::new(None));
         raw.on_uncaptured_error(Arc::new({
             let fault = fault.clone();
             move |error| {
-                *fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{error}"));
+                *fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Fault::new(error.to_string()));
             }
         }));
         raw.set_device_lost_callback({
             let fault = fault.clone();
             move |reason, message| {
                 *fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(format!("WGPU device lost ({reason:?}): {message}"));
+                    Some(Fault::new(format!("WGPU device lost ({reason:?}): {message}")));
             }
         });
         let completion = Rc::new(Completion {
@@ -517,7 +547,7 @@ impl Device {
                 raw: raw.clone(),
                 _reservation: reservation,
             }),
-            fault: fault.clone(),
+            fault,
             clean: Cell::new(true),
         });
         register_teardown(completion.clone());
@@ -525,7 +555,6 @@ impl Device {
             raw,
             queue,
             completion,
-            fault,
             passthrough,
             grants,
             passes_per_submission: passes_per_submission(&adapter),
@@ -536,9 +565,13 @@ impl Device {
     }
 
     pub(crate) fn check_error(&self) -> Result<()> {
-        let fault = self.fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(message) = fault.as_ref() {
-            anyhow::bail!("{message}");
+        let mut fault = self
+            .completion
+            .fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fault) = fault.as_mut() {
+            return Err(fault.report().into());
         }
         Ok(())
     }
@@ -1379,6 +1412,30 @@ pub(crate) mod tests {
                 Ok::<_, anyhow::Error>(())
             })?;
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a reserved hardware adapter"]
+    fn native_deferred_submission_fault_is_reported_once_after_drain() -> Result<()> {
+        let mut device = Device::open(&selected("")?)?;
+        // Exercise a partial batch even on a driver that normally submits immediately.
+        device.passes_per_submission = 2;
+        clumsy_runtime::block_on_bare(async {
+            let spec = BufferSpec::new(Format::Dense(DType::U8), 4, 1)?;
+            let input = device.allocate(spec).await?;
+            let output = device.allocate(spec).await?;
+            let dispatch = transfer::byte_copy(&device, &input.raw, &output.raw, 4, 0, 0).await?;
+            dispatch.run(&device)?;
+            // Valid at encode time, invalid only when WGPU tries to submit it.
+            input.raw.destroy();
+            device.check_error()
+        })?;
+        assert!(device.completion.pending.borrow().is_some());
+        device.completion.finish_blocking()?;
+        let error = device.completion.take_work_error().expect("submission must fail");
+        assert!(device.completion.take_work_error().is_none());
+        assert_eq!(device.check_error().unwrap_err().to_string(), error.to_string());
         Ok(())
     }
 

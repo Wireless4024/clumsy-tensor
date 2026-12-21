@@ -32,6 +32,7 @@ struct State {
     owner: ThreadId,
     ready: Cell<bool>,
     finished: Cell<bool>,
+    work_error: Cell<Option<io::Error>>,
     polls: Cell<usize>,
     waits: Cell<usize>,
     drops: Cell<usize>,
@@ -43,6 +44,7 @@ impl State {
             ready: Cell::new(false),
             finished: Cell::new(false),
             polls: Cell::new(0),
+            work_error: Cell::new(None),
             waits: Cell::new(0),
             drops: Cell::new(0),
         })
@@ -82,6 +84,11 @@ impl Teardown for Resource {
             self.state.waits.set(self.state.waits.get() + 1);
         }
         Ok(())
+    }
+
+    fn take_work_error(&self) -> Option<io::Error> {
+        assert!(self.state.finished.get());
+        self.state.work_error.take()
     }
 }
 impl Drop for Resource {
@@ -268,6 +275,28 @@ fn retired_resources_finish_during_a_long_lived_session() {
         assert_eq!(state.drops.get(), 1, "retirement must not wait for root exit");
     });
     assert_eq!(state.waits.get(), 0);
+}
+
+#[test]
+fn failed_work_after_a_proven_drain_reports_the_error_and_releases_the_owner() {
+    for nested in [false, true] {
+        let state = State::new();
+        state.ready.set(true);
+        state.work_error.set(Some(io::Error::other("deferred work failed")));
+        let mut runtime = runtime();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let work = async { assert!(register_teardown(Resource::new(&state))) };
+            if nested {
+                clumsy_runtime::block_on_bare(runtime.nested(work));
+            } else {
+                runtime.block_on(work);
+            }
+        }));
+        let panic = result.unwrap_err();
+        assert!(panic.downcast_ref::<String>().unwrap().contains("deferred work failed"));
+        assert_eq!(state.drops.get(), 1);
+        assert_eq!(runtime.block_on(async { 11 }), 11);
+    }
 }
 
 #[test]
