@@ -24,6 +24,7 @@
 //! Labels and plans are plain data. They name no tensor or device, only a storage format, so
 //! they can be built, compared and sent to another thread without touching a payload.
 
+mod canon;
 mod draw;
 mod error;
 mod exchange;

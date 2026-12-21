@@ -3,6 +3,10 @@
 use core::ops::Range;
 
 use super::MeshError;
+use super::canon::{
+    Canon,
+    Sink,
+};
 
 /// The cut of one tensor axis into logical pieces, with the holder of each piece.
 ///
@@ -207,5 +211,20 @@ impl PieceSet {
         let after = self.pieces.partition_point(|held| held.global.start <= global);
         let held = self.pieces.get(after.checked_sub(1)?)?;
         (global < held.global.end).then(|| held.local + (global - held.global.start))
+    }
+}
+
+impl Canon for PieceMap {
+    fn canon(&self, out: &mut Sink) {
+        let Self {
+            granule,
+            bounds,
+            holders,
+            holder_extent,
+        } = self;
+        out.size(*granule);
+        out.put(&bounds[..]);
+        out.put(&holders[..]);
+        out.u32(*holder_extent);
     }
 }
