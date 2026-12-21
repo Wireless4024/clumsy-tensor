@@ -220,6 +220,9 @@ and the sessions and routes between members.
   runs one pass at a time. `clumsy-inference` does not run as a gang.
 - **Every member uses every core.** The launcher gives the members no CPU
   sets of their own.
+- **A session between every pair.** Each member opens a session with every
+  other one, so a gang of `n` members holds `n(n-1)/2` of them. Nothing routes
+  a payload through a third member.
 - **Host bytes over framed TCP.** A payload is read back from the sender's
   device and crosses the loopback interface, also between two cards: no
   memory is registered with a device or shared between the members.
@@ -241,27 +244,31 @@ Members on other hosts are
 
 ## Non-goals
 
-A gang fails as a whole and starts again as a whole. The following are left
-out on purpose, since each would have a part of a gang outlive the rest.
+A gang fails as a whole and starts again as a whole, and each member holds its
+own tensors. The following are left out on purpose.
 
 - **Transactions around single tensor operations.** Nothing is committed or
   rolled back per operation. A pass ends for every member, or the gang ends.
 - **Recovering a lost shard in place.** A member that is lost takes its
-  tensors with it, and nothing rebuilds its share beside the members that are
-  left.
+  tensors with it. The members that are left do not rebuild its share: the gang
+  ends with it.
 - **Moving ownership while a gang runs.** A coordinate belongs to one slot
   from the start of an incarnation to its end.
 - **Distributed reference counting.** A tensor is owned by the process that
   holds it, and what crosses a route is a copy.
 - **A global autograd graph.** Each member records a tape of its own, and the
-  plan row says where a cotangent crosses between them.
-- **Automatic failover.** No member takes over for one that failed, whatever
-  it was to its gang: the one that accepts the requests, or one that publishes
-  a checkpoint.
-- **A cluster scheduler.** The launcher starts the members of one job and ends
-  them. It does not queue jobs, pick machines or share them between jobs.
-- **Resuming a collective part-way.** A hand-off that did not end is not
-  taken up by the next incarnation.
-- **Moving a request's caches to another member.** An interrupted request is
-  asked again and computed from its start. What a failed member had cached for
-  it, the keys and values of attention for one, is gone with that member.
+  backward entries of the row say where a cotangent crosses between them.
+- **Automatic failover.** No member takes over the part of one that failed,
+  whatever part the program gave it: accepting the requests, or deciding for
+  the other members. The gang ends with it.
+- **A cluster scheduler of its own.** The launcher starts the members of one
+  job and ends them. It does not queue jobs, pick machines or share them
+  between jobs.
+- **Resuming a collective part-way.** A hand-off that fails or is dropped
+  part-way ends the gang. It is not tried again, and the next incarnation takes
+  up nothing of it.
+- **Moving a request's caches to another member.** The runtime keeps nothing
+  of a request. What a program keeps for one in a member, the keys and values
+  of attention in a model that has them, ends with that member, and a client
+  that asks again makes [a new request](#serve-requests) to the next
+  incarnation.
