@@ -18,10 +18,7 @@ use crate::{
         },
     },
 };
-use clumsy_compute::{
-    element::packet::Axes,
-    memory::Global,
-};
+use clumsy_compute::memory::Global;
 use clumsy_kernels::ternary::clamp::{
     ClampArgs,
     ClampKernel,
@@ -69,8 +66,6 @@ async fn clamp_on_owner(value: &Tensor, min: &Tensor, max: &Tensor) -> Result<Te
     crate::capture::reject("tensor clamp capture is not implemented")?;
     let grad = gradient(&inputs, "clamp")?;
     let (layout, axes) = broadcast(&inputs)?;
-    let inline = Axes::<6>::try_prepared::<3>(&axes, layout.rank(), layout.numel());
-    let axes = if inline.is_some() { &[][..] } else { &axes };
     macro_rules! run {
         ($t:ty) => {{
             let bytes = family::output_bytes(layout.numel(), size_of::<$t>())?;
@@ -80,28 +75,18 @@ async fn clamp_on_owner(value: &Tensor, min: &Tensor, max: &Tensor) -> Result<Te
             {
                 return clamp(&moved[0], &moved[1], &moved[2]).boxed_local().await;
             }
-            let allocation = family::launch(
-                family::Family::Ternary,
-                &inputs,
-                bytes,
-                axes,
-                kernel,
-                "clamp",
-                |p, out, meta| ClampArgs {
-                    input: Global::new(p[0] as *const $t),
-                    min: Global::new(p[1] as *const $t),
-                    max: Global::new(p[2] as *const $t),
-                    output: Global::new_mut(out as *mut $t),
-                    axes: if let Some(inline) = inline {
-                        inline
-                    } else if axes.is_empty() {
-                        Axes::flat()
-                    } else {
-                        Axes::external(Global::new(meta as *const u64), layout.rank())
-                    },
-                    len: layout.numel() as u64,
-                },
-            )?;
+            let allocation =
+                family::map_ternary(&inputs, &layout, &axes, bytes, kernel, "clamp", |p, out, len, axes| {
+                    ClampArgs {
+                        input: Global::new(p[0] as *const $t),
+                        min: Global::new(p[1] as *const $t),
+                        max: Global::new(p[2] as *const $t),
+                        output: Global::new_mut(out as *mut $t),
+                        axes,
+                        len: len as u64,
+                    }
+                })
+                .await?;
             // SAFETY: the ternary kernel initializes every element of the fresh dense allocation.
             let storage = unsafe { Storage::initialized(value.dtype(), allocation) };
             Tensor::from_storage(storage, layout, 0)?

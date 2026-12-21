@@ -306,6 +306,10 @@ impl Tensor {
     /// Apply a value operation to one tensor. RHS-bound operations keep their
     /// constant in the operation/launch arguments, never a scalar allocation.
     /// CPU accepts supported UnaryOp tuples; GPUs require a stock unary export.
+    /// On large contiguous CPU inputs, `Copy + Send + Sync` operations can run
+    /// concurrently on Rayon workers in no fixed element order. A worker panic
+    /// returns an error. Leave off `Copy` if the operation relies on thread-local
+    /// state or call order.
     /// The actual owned operation is retained only for tracked inputs. Its
     /// UnaryBackward rule supplies first-order gradients on admitted owners.
     /// F32, F64 and decimal rules with a shared compute recipe also retain

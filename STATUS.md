@@ -179,9 +179,6 @@ for the live list. Examples include:
 - Splitting the transformer kernels, `clumsy-transformer` and
   `clumsy-inference` into their own repository after 1.0, so they can evolve
   independently ([#22](https://github.com/Wireless4024/clumsy-tensor/issues/22)).
-- Sharing unary and ternary CPU work among Rayon workers through the same SIMT
-  kernel traversal, as eligible binary mappings do
-  ([#21](https://github.com/Wireless4024/clumsy-tensor/issues/21)).
 - TMEM, WGMMA, NVFP4 and their relatives for Hopper and Blackwell
   ([#20](https://github.com/Wireless4024/clumsy-tensor/issues/20)).
 - Faster dense GEMM, measured against cuBLASLt and hipBLASLt

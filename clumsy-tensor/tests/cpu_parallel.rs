@@ -1,9 +1,23 @@
-//! CPU arithmetic above the configured element count runs on Rayon while the
-//! local executor stays free; everything else stays on the caller.
-use clumsy_compute::ops::BinaryOp;
+//! Eligible CPU mappings at or above the configured element count run on
+//! Rayon while the local executor stays free; other calls stay inline.
+use clumsy_compute::{
+    execution::{
+        Share,
+        share,
+    },
+    ops::{
+        BinaryOp,
+        Policy,
+        UnaryOp,
+    },
+};
 use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
+};
+use clumsy_tensor::operation::{
+    self,
+    fma::Fma,
 };
 use clumsy_tensor::{
     DynLayout,
@@ -20,6 +34,7 @@ use std::{
         Mutex,
         atomic::{
             AtomicBool,
+            AtomicUsize,
             Ordering,
         },
     },
@@ -166,6 +181,171 @@ fn an_offset_view_forks_from_its_own_start() -> Result<()> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct Count {
+    caller: ThreadId,
+    inline: bool,
+    calls: &'static AtomicUsize,
+}
+impl UnaryOp<u32> for Count {
+    type Output = u64;
+    fn unswitch<R>(&self, run: impl FnOnce(&Self) -> R) -> R {
+        assert_eq!(share(), Share::WHOLE, "configuration inherited a worker share");
+        assert_eq!(thread::current().id() == self.caller, self.inline);
+        run(self)
+    }
+    fn scalar(&self, x: u32) -> u64 {
+        assert_eq!(share(), Share::WHOLE, "arithmetic inherited a worker share");
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        u64::from(x) * 3
+    }
+}
+
+#[test]
+fn unary_counts_each_element_once_and_forks_only_flat_shareable_work() -> Result<()> {
+    if MIN_ELEMENTS > LARGEST_TESTED {
+        return Ok(());
+    }
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let caller = thread::current().id();
+    clumsy_runtime::run(async {
+        for (len, stride) in [
+            (MIN_ELEMENTS - 1, 1),
+            (MIN_ELEMENTS, 1),
+            (MIN_ELEMENTS + 17, 1),
+            (MIN_ELEMENTS, 2),
+        ] {
+            let span = len * stride + 1;
+            let values = Tensor::from_vec((0..span as u32).collect(), &[span])?;
+            let input = values.view(DynLayout::strided(&[len], &[stride])?, 1)?;
+            let output = input
+                .apply(Count {
+                    caller,
+                    inline: len < MIN_ELEMENTS || stride != 1,
+                    calls: &CALLS,
+                })
+                .await?;
+            assert_eq!(CALLS.swap(0, Ordering::Relaxed), len);
+            for (i, &actual) in output.as_slice::<u64>()?.iter().enumerate() {
+                assert_eq!(actual, (1 + i * stride) as u64 * 3);
+            }
+        }
+        let (input, _) = marked(MIN_ELEMENTS)?;
+        input.apply(Local(Cell::new(Some(caller)))).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn flat_ternary_results_match_scalar_arithmetic_across_the_threshold() -> Result<()> {
+    if MIN_ELEMENTS > LARGEST_TESTED {
+        return Ok(());
+    }
+    clumsy_runtime::run(async {
+        for len in [MIN_ELEMENTS - 1, MIN_ELEMENTS, MIN_ELEMENTS + 17] {
+            let x = Tensor::from_vec(ramp(len + 3), &[len + 3])?.narrow(0, 3, len)?;
+            let lo = Tensor::from_vec(vec![17.5f32; len], &[len])?;
+            let hi = Tensor::from_vec(vec![201.25f32; len], &[len])?;
+            let mask = Tensor::from_vec((0..=1u8).cycle().take(len + 1).collect(), &[len + 1])?.narrow(0, 1, len)?;
+            let selected = mask.where_cond(&x, &lo).await?;
+            let clamped = x.clamp(&lo, &hi).await?;
+            let fused = operation::invoke(Fma(Policy::Full), &[x, lo, hi]).await?;
+            let selected = selected.as_slice::<f32>()?;
+            let clamped = clamped.as_slice::<f32>()?;
+            let fused = fused.as_slice::<f32>()?;
+            for i in 0..len {
+                let x = ((i + 3) % 251) as f32;
+                assert_eq!(selected[i], if i % 2 == 0 { x } else { 17.5 });
+                assert_eq!(clamped[i], x.clamp(17.5, 201.25));
+                assert_eq!(fused[i], x.mul_add(17.5, 201.25));
+            }
+        }
+        Ok(())
+    })
+}
+
+// A one-worker domain lets us queue a launch without racing its completion.
+// After shutdown the very same selector rejects forks, but not inline work.
+#[cfg(target_os = "linux")]
+#[test]
+fn ternary_forks_hold_all_grants_and_only_flat_large_calls_need_the_pool() -> Result<()> {
+    use clumsy_runtime::{
+        Backend,
+        PoolSelector,
+        RayonError,
+        Runtime,
+        topology::Topology,
+    };
+
+    if MIN_ELEMENTS > LARGEST_TESTED {
+        return Ok(());
+    }
+    let mut runtime = Runtime::builder()
+        .backend(Backend::Poll)
+        .cpus(Topology::snapshot().allowed.clone())
+        .pool_workers(1)
+        .build()?;
+    let bound = PoolSelector::Bound(runtime.domain().unwrap().clone());
+    let len = MIN_ELEMENTS;
+    let mut x = TensorMut::from_vec(ramp(len), &[len])?;
+    let mut lo = TensorMut::from_vec(vec![1f32; len], &[len])?;
+    let mut hi = TensorMut::from_vec(vec![3f32; len], &[len])?;
+    let inputs = [x.to_tensor(), lo.to_tensor(), hi.to_tensor()];
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicBool = AtomicBool::new(false);
+    let worker = clumsy_runtime::fork_rayon_on(&bound, 1, 1, |_, _| {
+        BUSY.store(true, Ordering::Release);
+        until("queued clamp cancellation", || DONE.load(Ordering::Acquire));
+    });
+    until("the domain worker", || BUSY.load(Ordering::Acquire));
+    runtime.block_on(async {
+        let mut op = Box::pin(inputs[0].clamp(&inputs[1], &inputs[2]));
+        assert!(op.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        for value in [&mut x, &mut lo, &mut hi] {
+            let err = value.fill(4f32).await.expect_err("queued clamp lost a read grant");
+            assert!(matches!(
+                err.downcast_ref::<TensorError>(),
+                Some(TensorError::StorageBorrow)
+            ));
+        }
+        drop(op);
+        DONE.store(true, Ordering::Release);
+        worker.await?;
+        for value in [&mut x, &mut lo, &mut hi] {
+            value.fill(4f32).await?;
+        }
+        Ok::<_, clumsy_tensor::Error>(())
+    })?;
+    drop(runtime);
+
+    clumsy_runtime::run(bound.scope(async {
+        for len in [MIN_ELEMENTS - 1, MIN_ELEMENTS, MIN_ELEMENTS + 17] {
+            let mask = Tensor::from_vec(vec![1u8; len], &[len])?;
+            let value = Tensor::from_vec(ramp(len), &[len])?;
+            let scalar = Tensor::from_slice(&[2f32], &[])?;
+            for third in [&value, &scalar] {
+                let args = [value.clone(), value.clone(), third.clone()];
+                for result in [
+                    mask.where_cond(&value, third).await,
+                    value.clamp(&value, third).await,
+                    operation::invoke(Fma(Policy::Full), &args).await,
+                ] {
+                    if len >= MIN_ELEMENTS && third.numel() == len {
+                        let err = result.expect_err("a flat forward did not submit a fork");
+                        assert!(
+                            matches!(err.downcast_ref::<RayonError>(), Some(RayonError::PoolGone)),
+                            "{err:#}"
+                        );
+                    } else {
+                        result?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }))
+}
+
 /// Records the thread that maps the marked element.
 #[derive(Clone, Copy)]
 struct Where(&'static Mutex<Option<ThreadId>>);
@@ -181,6 +361,15 @@ impl BinaryOp<f32> for Where {
 
 /// The same probe with state of its own, which workers cannot share.
 struct Local(Cell<Option<ThreadId>>);
+impl UnaryOp<f32> for Local {
+    type Output = f32;
+    fn scalar(&self, a: f32) -> f32 {
+        if a == MARK {
+            assert_eq!(self.0.get(), Some(thread::current().id()));
+        }
+        a
+    }
+}
 impl BinaryOp<f32> for Local {
     type Output = f32;
     fn scalar(&self, a: f32, b: f32) -> f32 {
@@ -253,6 +442,12 @@ struct Gate {
     release: &'static AtomicBool,
     left: &'static AtomicBool,
 }
+impl UnaryOp<f32> for Gate {
+    type Output = f32;
+    fn scalar(&self, a: f32) -> f32 {
+        BinaryOp::scalar(self, a, 1.)
+    }
+}
 impl BinaryOp<f32> for Gate {
     type Output = f32;
     fn scalar(&self, a: f32, b: f32) -> f32 {
@@ -319,10 +514,18 @@ fn dropping_a_pending_operation_waits_for_its_worker_and_ends_the_read_grant() -
     if MIN_ELEMENTS > LARGEST_TESTED {
         return Ok(());
     }
+    check_drop(false)?;
+    check_drop(true)
+}
+
+fn check_drop(unary: bool) -> Result<()> {
     static ENTERED: AtomicBool = AtomicBool::new(false);
     static RELEASE: AtomicBool = AtomicBool::new(false);
     static LEFT: AtomicBool = AtomicBool::new(false);
     static DROPPING: AtomicBool = AtomicBool::new(false);
+    for flag in [&ENTERED, &RELEASE, &LEFT, &DROPPING] {
+        flag.store(false, Ordering::SeqCst);
+    }
     let gate = Gate {
         entered: &ENTERED,
         release: &RELEASE,
@@ -335,7 +538,13 @@ fn dropping_a_pending_operation_waits_for_its_worker_and_ends_the_read_grant() -
     let lhs = source.to_tensor();
     let rhs = Tensor::from_vec(vec![1f32; len], &[len])?;
     let pool = TensorPool::new(len * 4);
-    let mut operation = Box::pin(pool.scope(lhs.map_binary(&rhs, &gate)));
+    let mut operation = Box::pin(pool.scope(async {
+        if unary {
+            lhs.apply(gate).await
+        } else {
+            lhs.map_binary(&rhs, &gate).await
+        }
+    }));
     let mut context = Context::from_waker(Waker::noop());
     // The checkpoint before the storage grants may take a poll of its own.
     until("a worker to reach the marked element", || {
@@ -343,6 +552,11 @@ fn dropping_a_pending_operation_waits_for_its_worker_and_ends_the_read_grant() -
         ENTERED.load(Ordering::SeqCst)
     });
     assert_eq!(pool.stats().cached_blocks, 0, "the worker still owns its output");
+    let refused = clumsy_runtime::run(source.fill(9f32)).expect_err("read grant ended before drop");
+    assert!(matches!(
+        refused.downcast_ref::<TensorError>(),
+        Some(TensorError::StorageBorrow)
+    ));
     // The worker is held until well after the drop has begun: a drop that
     // does not wait returns first and fails the assertion below.
     let releaser = thread::spawn(|| {
@@ -375,6 +589,12 @@ fn dropping_a_pending_operation_waits_for_its_worker_and_ends_the_read_grant() -
 /// Fails on the marked element.
 #[derive(Clone, Copy)]
 struct Fail;
+impl UnaryOp<f32> for Fail {
+    type Output = f32;
+    fn scalar(&self, a: f32) -> f32 {
+        BinaryOp::scalar(self, a, 1.)
+    }
+}
 impl BinaryOp<f32> for Fail {
     type Output = f32;
     fn scalar(&self, a: f32, b: f32) -> f32 {
@@ -395,6 +615,13 @@ fn a_failing_worker_reports_an_error_and_leaves_the_operands_usable() -> Result<
             .await
             .expect_err("the marked element panics");
         assert!(format!("{failure:#}").contains("Rayon task panicked"), "{failure:#}");
+        let pool = TensorPool::new(MIN_ELEMENTS * 4);
+        let failure = pool
+            .scope(lhs.apply(Fail))
+            .await
+            .expect_err("the marked element panics");
+        assert!(format!("{failure:#}").contains("Rayon task panicked"), "{failure:#}");
+        assert_eq!(pool.stats().cached_blocks, 1, "failed unary output was not released");
         assert_eq!(lhs.add(&rhs).await?.as_slice::<f32>()?[0], 1.);
         Ok(())
     })

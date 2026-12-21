@@ -131,7 +131,7 @@ async fn select_values(mask: &Tensor, on_true: &Tensor, on_false: &Tensor) -> Re
                     {
                         return select_values(&moved[0], &moved[1], &moved[2]).boxed_local().await;
                     }
-                    select::<$I, $T>(&inputs, &output, &axes)
+                    select::<$I, $T>(&inputs, &output, &axes, bytes).await
                 }
             }
         }};
@@ -231,40 +231,27 @@ async fn select_dynamic<I: TensorElement + WhereKernel<T>, T: TensorElement>(
     let storage = unsafe { Storage::initialized(T::DTYPE, allocation) };
     Tensor::from_storage(storage, layout.clone(), 0).map(Dynamic::Selected)
 }
-fn select<I: TensorElement + WhereKernel<T>, T: TensorElement>(
-    inputs: &[&Tensor],
+async fn select<I: TensorElement + WhereKernel<T>, T: TensorElement>(
+    inputs: &[&Tensor; 3],
     layout: &crate::DynLayout,
     axes: &[u64],
+    bytes: usize,
 ) -> Result<Tensor> {
-    let inline = clumsy_compute::element::packet::Axes::<6>::try_prepared::<3>(axes, layout.rank(), layout.numel());
-    let axes = if inline.is_some() { &[][..] } else { axes };
-    let bind = |args: WhereArgs<I, T>, metadata: *const u64| {
-        if let Some(inline) = inline {
-            args.with_inline(inline)
-        } else {
-            args.with_strides(metadata, if axes.is_empty() { 0 } else { layout.rank() })
-        }
-    };
-    let bytes = family::output_bytes(layout.numel(), size_of::<T>())?;
-    let allocation = family::launch(
-        family::Family::Ternary,
+    let allocation = family::map_ternary(
         inputs,
-        bytes,
+        layout,
         axes,
+        bytes,
         I::KERNEL,
         "where_cond",
-        |p, out, metadata| {
-            let args = WhereArgs::new(
-                p[0] as *const I,
-                p[1] as *const T,
-                p[2] as *const T,
-                out as *mut T,
-                layout.numel(),
-            );
-            bind(args, metadata as *const u64)
+        |p, out, len, axes| {
+            let mut args = WhereArgs::new(p[0] as *const I, p[1] as *const T, p[2] as *const T, out as *mut T, len);
+            args.axes = axes;
+            args
         },
-    )?;
-    // SAFETY: family::launch returns a fresh allocation of numel T values; the where entry writes every
-    // logical output from the selected operand, inline on CPU or enqueued on the inputs' owner stream.
+    )
+    .await?;
+    // SAFETY: where writes every element of the fresh dense allocation, before
+    // returning on CPU or enqueued on the inputs' owner stream.
     Tensor::from_storage(unsafe { Storage::initialized(T::DTYPE, allocation) }, layout.clone(), 0)
 }
