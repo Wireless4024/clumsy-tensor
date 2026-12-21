@@ -104,6 +104,12 @@ families before running the HIP suite.
 
 Use the checkout's [GPU admission rule](../../../AGENTS.md#numerical-parity-and-available-hardware)
 when submitting native checks, including while the GPU is busy.
+For WGPU tests and timings on a card shared with CUDA or HIP, `wait` alone
+locks a different file. [Pair the Vulkan driver and adapter with the native job's
+`CLUMSY_DEVICE_LOCK_PATH`](../../../docs/src/getting-started/environment.md#share-a-vulkan-card-with-cuda-or-hip-tests).
+Verify a new mapping under that lock, compare the reported adapter and PCI
+address with the intended card, and keep the same settings for subsequent runs.
+Do not infer a physical card from an ordinal or wrap a lock-enabled job in `flock`.
 
 Keep these results separate: source/generator checks, host compilation, CPU
 execution, native correctness, numerical reference comparisons, and performance.

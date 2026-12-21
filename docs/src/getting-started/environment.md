@@ -61,11 +61,9 @@ use it for jobs targeting that one GPU. For Linux tools without Clumsy device
 initialization, `flock /tmp/clumsy-cuda-0.lock command args…` participates too.
 Do not wrap a lock-enabled child with `flock` on the same file.
 
-The WGPU provider's default is `/tmp/clumsy-wgpu-N.lock` on Unix. Its adapter
-index can differ from a native backend's ordinal, so use the explicit path
-override when WGPU and CUDA/HIP jobs share a physical card. Third-party providers
-can reuse `clumsy_gpu_driver::DeviceReservation`; the generic Dynamic SDK does
-not impose a reservation or assume a physical device identity.
+Third-party providers can reuse `clumsy_gpu_driver::DeviceReservation`; the
+generic Dynamic SDK does not impose a reservation or assume a physical device
+identity.
 
 CPU execution and explicit device discovery are not queued. Discovery queries
 the driver, so do not run an inventory probe before opening a queued device.
@@ -76,6 +74,45 @@ one card's file lock when it opens: two processes that retain their first owner
 and then open the other's card in opposite order under `wait` can block each
 other. This is a caveat inferred from per-owner lock acquisition; it has not
 been reproduced. There is no atomic reservation of several cards.
+
+### Share a Vulkan card with CUDA or HIP tests
+
+**Give WGPU the native job's lock file.** On Unix, `wait` alone uses
+`/tmp/clumsy-wgpu-N.lock`, not the CUDA or HIP file, even if both indices are
+zero. WGPU reserves before enumerating adapters, so start with a known mapping.
+The file coordinates jobs; it does not select a GPU.
+
+For example, on a Linux host with one card per Vulkan driver, use **one** of
+these pairs in a fresh test shell. Adjust the driver manifest and native ordinal
+for your machine. If the other job uses a custom path, use that exact path instead.
+
+```sh
+# NVIDIA, shared with cuda:0
+export VK_DRIVER_FILES=/etc/vulkan/icd.d/nvidia_icd.json
+export CLUMSY_DEVICE_LOCK_PATH=/tmp/clumsy-cuda-0.lock
+```
+
+```sh
+# AMD, shared with hip:0
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/radeon_icd.json
+export CLUMSY_DEVICE_LOCK_PATH=/tmp/clumsy-hip-0.lock
+```
+
+Keep these settings for the check and the subsequent WGPU tests:
+
+```sh
+export CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_DEVICE_LOCK=wait
+cargo test --locked -p clumsy-wgpu-backend --lib -- \
+  --ignored --exact device::tests::native_shared_device_lock --nocapture
+```
+
+The check waits for the file, opens WGPU, prints `WGPU_DEVICE_LOCK` with
+the path and `clumsy_wgpu_backend::adapter_info`, and checks that a separate
+`flock` process gets a conflict. Compare the Vulkan adapter name and PCI bus ID
+with the native card before timing. A driver can expose several cards; the same
+adapter number under a different driver can name a different card. If the PCI
+address is unavailable and the mapping is ambiguous, resolve it with the other
+job's owner before running. Repeat the check when the mapping changes.
 
 ## Application and model settings
 

@@ -939,6 +939,32 @@ pub(crate) mod tests {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a shared GPU lock path, a Vulkan adapter and flock"]
+    fn native_shared_device_lock() -> Result<()> {
+        ensure!(
+            std::env::var("CLUMSY_DEVICE_LOCK").as_deref() == Ok("wait"),
+            "set CLUMSY_DEVICE_LOCK=wait"
+        );
+        let path = std::env::var_os("CLUMSY_DEVICE_LOCK_PATH").context("set CLUMSY_DEVICE_LOCK_PATH")?;
+        let owner = clumsy_kernels::backend::initialize(KEY.name(), &selected("")?)?.context("WGPU not registered")?;
+        let info = crate::adapter_info(owner.as_ref()).context("not WGPU")?;
+        eprintln!("WGPU_DEVICE_LOCK path={path:?} {info:?}");
+
+        // A second owner here would share the process's reservation, not contend with it.
+        let status = std::process::Command::new("flock")
+            .args(["-n", "-E", "42"])
+            .arg(&path)
+            .arg("true")
+            .status()?;
+        ensure!(
+            status.code() == Some(42),
+            "expected contention on {path:?}, got {status}"
+        );
+        Ok(())
+    }
+
     /// Open a device with `arguments`, compile the named entries and return the
     /// record each named witness runs, with what the device grants. Other
     /// source-discovered entries may require unsupported geometry or features.

@@ -50,9 +50,9 @@ Both forms also support `Device::dynamic("wgpu", "adapter=0")?`. Reuse or clone
 the initialized owner for tensors that share work. A second initialization is a
 different execution owner even when it selects the same adapter.
 
-WGPU adapter indices need not match CUDA/HIP ordinals. Development jobs sharing
-a machine can use the optional [device lock](../getting-started/environment.md#queue-gpu-jobs-across-checkouts),
-with an agreed file for the physical card. Normal workloads leave it off.
+WGPU adapter indices need not match CUDA/HIP ordinals. For development on a
+shared machine, [select the physical card and its lock together](../getting-started/environment.md#share-a-vulkan-card-with-cuda-or-hip-tests).
+Normal workloads leave locking off.
 
 ### Device limits
 
@@ -284,12 +284,13 @@ timing reports unsupported without dispatching. Empty batches and invalid or
 unresolved intervals are errors, not host-clock estimates. If the timestamps
 are equal, try a larger batch.
 
-To measure BF16 matmul, RMSNorm and causal attention on a reserved Vulkan
-adapter, point `CLUMSY_KERNEL_BUNDLE` at a [SPIR-V store](spirv.md) with
-the `nn` and `reduce` families and run:
+To measure BF16 matmul, RMSNorm and causal attention, select the Vulkan adapter
+with `CLUMSY_DEVICE` and keep the [shared card's lock settings](../getting-started/environment.md#share-a-vulkan-card-with-cuda-or-hip-tests)
+in the test shell. Point `CLUMSY_KERNEL_BUNDLE` at a [SPIR-V store](spirv.md)
+with the `nn` and `reduce` families and run:
 
 ```sh
-CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE='wgpu(adapter=0)' \
+CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 \
   cargo test --locked --no-default-features -p clumsy-tensor --features wgpu \
   --test wgpu_backend -- --ignored --exact timing::prepared_bf16_device_timing --nocapture
 ```
