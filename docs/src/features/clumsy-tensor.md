@@ -602,6 +602,11 @@ element type.
 | `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | Yes | F32, BF16; optional F64 |
 | `Rng::dropout`, `DropoutReplay::apply` | F32, F64, F16, BF16 | Yes | F32, F16, BF16; optional F64. Forward only |
 
+On CPU, CUDA and HIP, detached dropout backward replays directly into the
+[gradient destination](clumsy-kernels.md#dropout-gradient-destinations).
+It packs strided seeds outside the kernel's indexing bounds. F16 and BF16
+inputs use F32 gradients. Recorded backward retains the seed's history.
+
 On WGPU, F64 needs the [Data shaders](clumsy-kernels.md#data-shader-entries)
 with native Float64 and their required float controls. A zero-standard-deviation
 normal uses ordinary [fill](#data), not a random shader. Dropout at `p = 0` is

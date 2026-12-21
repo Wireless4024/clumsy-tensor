@@ -431,6 +431,16 @@ Rank-two transposed sources with two tile-sized axes use a shared-memory
 exchange to keep source reads and destination updates coalesced; partial
 edge tiles and padded source columns are supported.
 
+## Dropout gradient destinations
+
+On CPU, CUDA and HIP the data family replays the saved Philox mask into a
+disjoint dense F32 or F64 gradient. A contiguous overwrite uses the forward
+entry. The backward entries also accept strided seeds with up to six normalized
+axes when the element count and maximum relative element offset fit `i32`.
+Strides affect only the seed address, not the random word. Overwrite never
+reads the destination. Accumulation adds the rounded product (positive zero
+for discarded lanes) to the initialized destination in the same precision.
+
 ## Multiplication gradient destinations
 
 The binary family's first-order multiplication entries publish a contribution

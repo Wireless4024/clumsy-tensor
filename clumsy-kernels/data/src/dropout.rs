@@ -26,8 +26,11 @@ use clumsy_compute::{
 };
 use core::ops::Mul;
 
+#[cfg(not(clumsy_spirv))]
+pub mod backward;
+
 #[repr(C)]
-#[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
+#[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct DropoutArgs<T, C> {
     pub source: Global<T>,
     pub output: Global<T, ReadWrite>,
@@ -69,6 +72,17 @@ where
     T: MemoryValue + CastImpl<C>,
     C: IeeeFloat + MemoryValue + Mul<Output = C> + CastImpl<T>,
 {
+    replay(a, |i| i, |_, value| value);
+}
+
+// Only physical seed addressing and publication differ for a direct gradient.
+// Counter position, cutoff and the contribution's rounding stay in logical order.
+#[inline(always)]
+unsafe fn replay<T, C>(a: &impl DropoutArgsView<T, C>, offset: impl Fn(usize) -> usize, publish: impl Fn(usize, T) -> T)
+where
+    T: MemoryValue + CastImpl<C>,
+    C: IeeeFloat + MemoryValue + Mul<Output = C> + CastImpl<T>,
+{
     let Some(count) = rng::groups(a.offset(), a.len(), 4) else {
         return;
     };
@@ -78,6 +92,15 @@ where
     let first = a.offset() / 4;
     let mut job = execution::global_id_x() as u64;
     let step = execution::global_size_x() as u64;
+    let sample = #[inline(always)]
+    |at: usize, word: u32| {
+        let value = if word as u64 >= a.cutoff() {
+            (a.source().get(offset(at)).conv::<C>() * a.scale()).conv::<T>()
+        } else {
+            C::ZERO.conv::<T>()
+        };
+        publish(at, value)
+    };
     let bytes = size_of::<[T; 4]>();
     if matches!(bytes, 8 | 16 | 32)
         && a.offset().is_multiple_of(4)
@@ -93,13 +116,7 @@ where
             };
             // Read retained scalars only; the packet combines already rounded outputs.
             let lane = #[inline(always)]
-            |lane: usize, word: u32| {
-                if word as u64 >= a.cutoff() {
-                    (a.source().get(job as usize * 4 + lane).conv::<C>() * a.scale()).conv::<T>()
-                } else {
-                    C::ZERO.conv::<T>()
-                }
-            };
+            |lane: usize, word: u32| sample(job as usize * 4 + lane, word);
             let values = [lane(0, w0), lane(1, w1), lane(2, w2), lane(3, w3)];
             let source = core::ptr::from_ref(&values).cast::<u8>();
             let destination = a.output().offset_elements(job as usize * 4);
@@ -134,12 +151,7 @@ where
             if let Some(at) = base.checked_add(lane).and_then(|v| v.checked_sub(a.offset()))
                 && at < a.len()
             {
-                let value = if word as u64 >= a.cutoff() {
-                    (a.source().get(at as usize).conv::<C>() * a.scale()).conv::<T>()
-                } else {
-                    C::ZERO.conv::<T>()
-                };
-                a.output().set(at as usize, value);
+                a.output().set(at as usize, sample(at as usize, word));
             }
         };
         lane(0, w0);
