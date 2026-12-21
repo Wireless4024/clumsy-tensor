@@ -61,8 +61,10 @@ pub(super) enum Stage {
     Running = 1,
     /// It has parted from the gang. What it does next is its own.
     Finished = 2,
-    /// It waits for something outside its gang, a request for one, and that may take as long
-    /// as it likes.
+    /// It is at something that may take as long as it likes, and nobody expects it to move
+    /// anything meanwhile: a request to come from outside its gang, a word of its cohort,
+    /// which the publisher and the relays of the hub gang wait for from each other too, or
+    /// whatever else its program [waits out](super::Attempt::idle).
     Idle = 3,
 }
 

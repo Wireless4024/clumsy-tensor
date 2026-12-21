@@ -306,7 +306,8 @@ pub(super) struct Taken {
 }
 
 /// Read what `seats` hold for the checkpoint `identity`: the parts of the coordinates of
-/// replica 0 among them, and the hash of what each coordinate holds.
+/// replica 0 among them, and the hash of what each coordinate holds. Every value is copied
+/// to host memory and hashed on this thread.
 pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Taken> {
     let mut files = Vec::new();
     let mut digests = Vec::with_capacity(seats.len());
@@ -319,7 +320,7 @@ pub(super) async fn take<T>(seats: &[Seat<T>], identity: &Identity) -> Result<Ta
             // A program that holds such a value holds it in every attempt.
             if let Some(info) = (store.info().into_iter()).find(|info| info.encoding.is_some() && info.held.is_some()) {
                 return Err(refused(format!(
-                    "{} at {coord} is encoded and described as a part of a value, and a checkpoint cuts dense \
+                    "{} at {coord} is encoded and described as held of a value, and a checkpoint cuts dense \
                      values only",
                     info.name
                 )));
@@ -501,7 +502,8 @@ pub(super) async fn publish(
     held: &[(MeshCoord, [u8; 32])],
     within: Option<Duration>,
 ) -> Result<Outcome<Box<str>, Box<str>>> {
-    // Set once the publication is given up: a mark must not land after that is said.
+    // Set once the publication is given up, so that a mark nobody has begun to make is not
+    // made. One that is being made when the time runs out may still land.
     let abandoned = Arc::new(AtomicBool::new(false));
     let published = published(identity, mesh, said, held, abandoned.clone());
     match within {

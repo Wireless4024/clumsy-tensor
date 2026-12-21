@@ -100,7 +100,8 @@ impl From<&gang::Base> for Base {
 pub struct Header {
     format: Box<str>,
     version: u32,
-    /// The epoch of the job, 0 for a process alone.
+    /// The epoch of the lineage the log is kept in: the job's, or the one a process alone
+    /// began there.
     pub epoch: u64,
     /// The extents of the mesh along its replica, stage and slice axes.
     pub mesh: [u32; 3],
@@ -291,9 +292,12 @@ impl<T: DeserializeOwned> Log<T> {
     /// the last one left the version and the cursor. A log of another version of the format
     /// is an error too.
     pub fn read(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        // What follows the last line end is a line that was being written.
-        let whole = text.rfind('\n').map_or("", |end| &text[..end]);
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        // What follows the last line end is a line that was being written, and it may end
+        // inside a character: only what is before it is read as text.
+        let whole = bytes.iter().rposition(|byte| *byte == b'\n');
+        let whole = whole.map_or(&[][..], |end| &bytes[..end]);
+        let whole = core::str::from_utf8(whole).with_context(|| format!("{} is not text", path.display()))?;
         let mut lines = whole.split('\n');
         let mut log = Self {
             header: None,
@@ -437,6 +441,12 @@ mod tests {
         // A line that was being written when the process ended is dropped, with whatever it held.
         let whole = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, format!("{whole}{{\"kind\":\"window\",\"window\":3")).unwrap();
+        let read = Log::<f64>::read(&path).unwrap();
+        assert_eq!((&*read.windows, read.heard), (&*written, true));
+        // So is one that ended inside a character.
+        let mut torn = format!("{whole}{{\"kind\":\"checkpoint\",\"kept\":{{\"Err\":\"").into_bytes();
+        torn.push("é".as_bytes()[0]);
+        std::fs::write(&path, torn).unwrap();
         let read = Log::<f64>::read(&path).unwrap();
         assert_eq!((&*read.windows, read.heard), (&*written, true));
         // A window after the line says nothing of whether it was heard.

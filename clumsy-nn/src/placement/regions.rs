@@ -1,6 +1,7 @@
 //! Explicit logical names for contiguous, representation-valid source slices.
 use super::Placement;
 use crate::{
+    Held,
     Result,
     SourceRange,
     StateInfo,
@@ -44,6 +45,10 @@ impl Placement {
             "declared source regions cannot split an HF block FP8 payload and grid"
         );
         ensure!(
+            !source.held.as_ref().is_some_and(Held::is_cut),
+            "declared source regions cannot split a tensor that holds a part of a larger value"
+        );
+        ensure!(
             runtime.names.is_empty(),
             "declare source regions before constructing weights"
         );
@@ -73,6 +78,9 @@ impl Placement {
         let mut info = source.clone();
         info.name = name.into();
         info.shape = shape.to_vec();
+        // A region is a value of its own: of a source that says it is a whole value, each
+        // region says the same of itself.
+        info.held = info.held.map(|_| Held::entire(shape));
         if let Some(policy) = &info.policy {
             policy.validate(shape)?;
         }

@@ -97,8 +97,8 @@ impl Carrier {
 /// the hand-offs it gave out are dropped as well.
 ///
 /// A program that serves requests is [idle](Self::idle) between them. The process that
-/// accepts a request [begins](Self::begin) each pass it takes, and the others wait to be
-/// [announced](Self::announced) one.
+/// accepts a request [begins](Self::begin) each pass it takes, and the others of its gang
+/// wait to be [announced](Self::announced) one.
 ///
 /// A program that changes a state in steps runs each step in a window. One process
 /// [opens](Self::open) a window, the others wait for it to be [opened](Self::opened), every
@@ -502,11 +502,13 @@ impl World {
         }
     }
 
-    /// Announce the pass `pass` to the other processes of this World, with a `note` on it
-    /// whose meaning is the program's: what they must know of a request to run their part.
-    /// The process that accepts a request does this for each pass the request takes, and every
-    /// process follows its row under that pass. A note is no longer than [`gang::NOTE_MAX`]. A
-    /// process alone has nobody to tell, and its notes are held to the same length.
+    /// Announce the pass `pass` to the other processes of this process's gang, with a `note`
+    /// on it whose meaning is the program's: what they must know of a request to run their
+    /// part. The process that accepts a request does this for each pass the request takes, and
+    /// every process follows its row under that pass. A note is no longer than
+    /// [`gang::NOTE_MAX`]. A process alone has nobody to tell, and its notes are held to the
+    /// same length. In a job of several gangs the other gangs hear nothing of the pass: what
+    /// they run together runs in a [window](Self::open).
     pub async fn begin(&self, pass: u64, note: &[u8]) -> Result<()> {
         match self.carrier.gang() {
             None if note.len() > gang::NOTE_MAX => {
@@ -520,9 +522,9 @@ impl World {
         }
     }
 
-    /// Wait for the next pass another process of this World announces, as long as that takes.
-    /// Nothing when the World parts instead, and what is left is to [finish](Self::finish). A
-    /// process alone is announced nothing.
+    /// Wait for the next pass another process of this process's gang announces, as long as
+    /// that takes. Nothing when the World parts instead, and what is left is to
+    /// [finish](Self::finish). A process alone is announced nothing.
     pub async fn announced(&self) -> Result<Option<Announced>> {
         match self.carrier.gang() {
             None => Ok(None),

@@ -121,7 +121,9 @@ the last step is one every process calls.
 1. Each process of replica 0 writes the two stores of its seat, off the
    thread that serves its routes and within `within`. The other replicas hold
    copies of the same values and write nothing: each says a hash of what it
-   holds.
+   holds. A process is idle to its launcher while it reads, hashes and writes
+   its stores, so the size of a model is not held to the
+   [pass deadline](../runtime/gangs.md#options).
 2. The process that decides the window reads what was written, sees that it
    is one state, lists it in `manifest.json`, and marks the window in the
    ledger of the lineage. The token of the mark is the SHA-256 of the
@@ -153,6 +155,8 @@ A directory is a checkpoint once its window has a mark, and not before. A
 window is left without one, with its cause, when:
 
 - a part was not written, or not within `within`;
+- a process holds another version of the state than the window was opened
+  on;
 - a value is not described alike, or not known by the same aliases, by every
   coordinate that holds it, or an alias names two values;
 - two copies of a value differ, or the parts that are held of a described
@@ -285,8 +289,9 @@ window, and a launcher ends the job without starting a gang again:
   [takes its gang back](#take-a-lost-gang-back);
 - a process that asks for a checkpoint when the first window it meets takes a
   step, with the same exception;
-- a checkpoint asked of a driver that keeps no lineage, and a seat with a
-  value that is both encoded and described as a part;
+- a checkpoint, or `admits`, asked of a driver that keeps no lineage, and a
+  seat with a value that is both encoded and described as held of a value,
+  whole or in part;
 - a log file that is already there.
 
 A run whose lineage [another run has gone on in](#take-a-checkpoint) is
@@ -361,7 +366,18 @@ while trainer.step(until, &each).await?.is_some() {}
   with hard links. The coordinates of replica 0 hold the same host metadata
   in their stores, so every one of them trains the same named values.
 - A checkpoint cuts dense values. A value that is both encoded, as a BNB8
-  weight is, and described as a part of a larger one is refused.
+  weight is, and described as held of a value, whole or in part, is refused.
+- Publishing a checkpoint and restoring one list where every element of a
+  described value is in its whole: 8 bytes of host memory for each element
+  of each part, beside the values. Only small models have been through
+  either.
+- What a process says of a window is shorter the more replicas a mesh has: a
+  report holds 4078 bytes divided by the replicas, less 20. The loss of a
+  step takes up to 56 bytes, which 53 replicas always leave room for; with
+  more, a process whose loss takes more than its report holds ends with an
+  error. A checkpoint's report says fewer digits of the hash of what a
+  replica holds, and from 75 replicas on none: the copies above replica 0 are
+  then not compared with what replica 0 wrote.
 - Nobody removes a checkpoint. By hand, the directory of a window with no
   mark may go once a later epoch has begun, and the base of the newest epoch
   never. When a base cannot be loaded, `clumsy-gang --base` names another.

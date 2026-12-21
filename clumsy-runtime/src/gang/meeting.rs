@@ -44,7 +44,7 @@ pub struct Seat {
     /// Settings of this member alone.
     pub member: Entries,
     /// Where a member of the hub gang listens for the members of the other gangs in its
-    /// slot, as `host:port`.
+    /// slot, as `host:port`. At slot 0 the other members of the hub gang call there too.
     pub cohort: Option<Box<str>>,
 }
 

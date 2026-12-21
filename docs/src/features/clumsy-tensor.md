@@ -764,6 +764,7 @@ coordinates.
 | `mesh::uniform`, `mesh::normal` | F32, F64, BF16, as a replica, a shard or a pinned value. Never tracked |
 | Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over framed TCP. Between the gangs of a job: the sum of a region input's cotangent along the replica axis, added by the member of gang 0 in the same slot, and nothing else |
 | Where a program's coordinates run | `World::enter`: every coordinate in a process started on its own, one coordinate in each process [`clumsy-gang`](../runtime/gangs.md) starts on one host, where the gangs of a job of several are the [replicas of the mesh](../tensors/mesh.md#replicas-in-gangs) |
+| Windows of a state that changes in steps | `World::open`, `opened` and `close`, with `asking` and `admit` for a gang that comes back: in a process alone and in a job of several gangs. A `World` of one gang refuses them |
 | Differentiation | First order, through `Run::backward`. The cotangent of a BF16 value is F32 |
 | Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU. No region has run on WGPU |
 

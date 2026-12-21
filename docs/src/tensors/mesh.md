@@ -304,12 +304,14 @@ value would find there, however the value is cut.
 - **Between gangs only the sum of an input's cotangent crosses**, inside a
   window, and a window carries one run. In a `World` of one gang, or of a
   process alone, the replicas hand their shares to each other as its slices
-  do. A process alone has windows of its own. One gang of several processes
-  has none and refuses one: its members have no way to tell each other what
-  they found. A gang that was lost joins again only when the program
-  [takes it back](#replicas-in-gangs), and nothing weighs the samples of
-  the replicas that are left. Replicas in gangs have run on the CPU in F64,
-  as three gangs of two members.
+  do. A process alone has windows of its own. One gang has none, however
+  many processes it has, and refuses one: its members have no way to tell
+  each other what they found. A gang that was lost joins again only when the
+  program [takes it back](#replicas-in-gangs). A `World` weighs nothing:
+  `world.replicas(&window)` says which replicas a window is left with, and
+  the [training driver](../training/mesh-training.md#what-the-driver-settles)
+  weighs their samples. Replicas in gangs have run on the CPU in F64, as
+  three gangs of two members.
 - **A gang carries one run at a time.** A `LocalExchange` keeps several
   passes in flight apart by their keys. Between two members of a gang one
   transfer moves each way at a time, so a second run in flight can ask for

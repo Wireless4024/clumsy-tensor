@@ -108,6 +108,8 @@ struct Asked {
     undescribed: bool,
     /// Whether the record of the epoch is gone from the lineage before the run enters it.
     unrecorded: bool,
+    /// Whether the directory of the lineage is gone before the driver starts its log there.
+    unlogged: bool,
     /// The sample a driver that keeps nothing starts at.
     starts: Option<u64>,
     /// Whether the driver is told of other counts of samples than the row was derived for.
@@ -361,6 +363,9 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
                 let _ = std::fs::remove_file(lineage.join(format!("start-{}", world.epoch())));
             }
             let lineage = Lineage::enter(world, alone)?;
+            if asked.unlogged {
+                std::fs::remove_dir_all(lineage.directory())?;
+            }
             let trainer = Trainer::resume(world, seats, &counted, 0, &lineage).await?;
             // An epoch with a base holds what it restored.
             if lineage.base().is_some() {
@@ -646,6 +651,16 @@ fn what_a_program_gets_wrong_is_refused_and_what_diverges_leaves() {
             },
             78,
             "has taken 1 steps and the run is at version 0",
+        ),
+        // A log that cannot be started for what the disk says, which is not the program's.
+        (
+            Asked {
+                log: Some(scratch("unlogged")),
+                unlogged: true,
+                ..Default::default()
+            },
+            1,
+            "windows-1.jsonl",
         ),
     ];
     for (asked, status, cause) in cases {

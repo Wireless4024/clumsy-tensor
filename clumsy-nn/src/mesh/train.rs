@@ -242,10 +242,11 @@ pub struct Saved {
     pub window: u64,
     /// Where the run stands: a checkpoint moves neither the version nor the cursor.
     pub at: Position,
-    /// The token of the window's mark in the lineage, or why the window has no mark, cut to
-    /// what the note on a window's outcome holds. The log of the epoch has the whole cause.
-    /// A run goes on either way, and an epoch after this one resumes from the last window
-    /// that has a mark.
+    /// The token of the window's mark in the lineage, or why the window was given none, cut
+    /// to what the note on a window's outcome holds. The log of the epoch has the whole
+    /// cause. A run goes on either way, and an epoch after this one resumes from the last
+    /// window that has a mark: the ledger of the lineage says which, and a publication that
+    /// was given up as its mark was being made may have left one there.
     pub kept: Outcome<Box<str>, Box<str>>,
 }
 
@@ -531,7 +532,15 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         axis: usize,
         lineage: &Lineage,
     ) -> Result<Self> {
-        refusing(Self::resumed(world, seats, samples, axis, lineage).await)
+        let mut trainer = refusing(Self::resumed(world, seats, samples, axis, lineage).await)?;
+        // A log that exists is refused where it is created. Whatever else keeps one from
+        // starting is the disk's, and another attempt may not meet it.
+        if let (true, Source::World { writer, .. }) = (world.opens(), &mut trainer.source) {
+            let base = lineage.base().map(Into::into);
+            let header = Header::new(lineage.epoch(), extents(world), trainer.at, &trainer.takes, base);
+            *writer = Some(Writer::create(lineage.directory(), &header)?);
+        }
+        Ok(trainer)
     }
 
     async fn resumed(
@@ -569,11 +578,6 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             stepped: false,
         };
         let mut trainer = Self::seated(world, seats, samples, axis, start, source)?;
-        if let (true, Source::World { writer, .. }) = (world.opens(), &mut trainer.source) {
-            let base = lineage.base().map(Into::into);
-            let header = Header::new(lineage.epoch(), extents(world), start, &trainer.takes, base);
-            *writer = Some(Writer::create(lineage.directory(), &header)?);
-        }
         trainer.kept = Some(Keeps {
             root: lineage.directory().into(),
             epoch: lineage.epoch(),
@@ -730,7 +734,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// is asked of every process.
     ///
     /// Each process of replica 0 writes the two stores of its seat, off the thread that
-    /// serves its routes and within `within` of the process that opened the window. The
+    /// serves its routes and within `within` of the process that opened the window. A
+    /// process is idle to its launcher while it reads, hashes and writes its stores. The
     /// process that decides the window then sees that the parts are one state and that every
     /// other replica holds the same, lists them, and marks the window in the ledger of the
     /// lineage. What it finds wrong leaves the window without a mark and is the cause in
@@ -843,7 +848,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             window: number,
             at: self.at,
         };
-        let mut taken = lineage::take(&self.seats, &identity).await?;
+        // What a process reads and hashes grows with its stores and not with a pass, so it
+        // is idle to its launcher while it does, as it is while it writes.
+        let mut taken = world.idle(lineage::take(&self.seats, &identity)).await??;
         let written = lineage::put(world, &identity, &mut taken, within).await?;
         let longest = gang::report_note_max(world.mesh().extent(REPLICA));
         let note = lineage::Said::note(&taken, &written, longest)?;

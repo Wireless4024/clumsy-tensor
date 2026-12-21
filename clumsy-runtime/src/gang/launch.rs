@@ -99,7 +99,8 @@ pub enum End {
     /// gang again would end the same. The slot is the lowest of its gang that left so.
     Refused { gang: u32, slot: u32 },
     /// A gang did not start, a member left badly, or one stopped showing that it is alive
-    /// and moving, and the job had no restart left. The reason names every member of that
+    /// and moving, and the job had no restart left, or the gang was due to start again when
+    /// the hub gang had finished, which costs none. The reason names every member of that
     /// gang that left badly on its own: which of them was the first is not something a
     /// launcher sees.
     Failed(Box<str>),
@@ -496,7 +497,7 @@ impl Running {
     }
 }
 
-/// Where a member of the hub listens for the other gangs.
+/// Where a member of the hub listens for the members of the other gangs in its slot.
 fn counterpart(seat: &Seat) -> io::Result<Box<str>> {
     let listens = seat.cohort.clone();
     listens.ok_or_else(|| io::Error::other("a member of the hub did not say where it listens for the other gangs"))
