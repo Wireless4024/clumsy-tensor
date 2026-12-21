@@ -144,6 +144,44 @@ async fn cuda_reference() -> Result<()> {
     ensure!(matches!(device, Device::Cuda(_)), "expected CUDA");
     reference(device, "cuda").await
 }
+
+#[cfg(feature = "hip")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires CPU references and current native HIP images"]
+async fn hip_against_cpu_reference() -> Result<()> {
+    let device = Device::from_env()?;
+    ensure!(matches!(device, Device::Hip(_)), "expected HIP");
+    reference(device, "cpu").await
+}
+
+#[clumsy_compute_macros::test]
+async fn recorded_adjoint_uses_the_transposed_rows_for_a_new_tangent() -> Result<()> {
+    fn dot(a: &Tensor, b: &Tensor) -> Result<f64> {
+        let a = a.as_slice::<f64>()?;
+        let b = b.as_slice::<f64>()?;
+        assert_eq!(a.len(), b.len());
+        Ok(a.iter().zip(b.iter()).map(|(a, b)| a * b).sum())
+    }
+
+    // Matching just one endpoint is not enough to share the two axis filters.
+    for (w, ow) in [(3, 2), (3, 5), (5, 2)] {
+        let x = Tensor::from_vec((0..3 * w).map(|i| i as f64 - 4.).collect(), &[1, 1, 3, w])?;
+        let expected = spatial::resize_bicubic2d_aa(&x, [2, ow]).await?;
+        let x = x.with_grad()?;
+        let y = spatial::resize_bicubic2d_aa(&x, [2, ow]).await?;
+        compare(&y, &expected, "recorded forward").await?;
+
+        let seed = creation::full(0f64, &[1, 1, 2, ow], &Device::Cpu).await?.with_grad()?;
+        let adjoint = vjp_graph(&[(&y, &seed)], &[&x], ConstantOutputs::Reject).await?;
+        let tangent = Tensor::from_vec((0..2 * ow).map(|i| 3. - i as f64).collect(), &[1, 1, 2, ow])?;
+        let applied = jvp(&[&adjoint[0]], &[&seed], &[&tangent], ConstantOutputs::Reject).await?;
+        let lhs = dot(&x, &applied[0])?;
+        let rhs = dot(&expected, &tangent)?;
+        assert!((lhs - rhs).abs() < 1e-12, "width {w} -> {ow}: {lhs} != {rhs}");
+    }
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 async fn bounds_empty_and_constant_contract() -> Result<()> {
     let source = Tensor::from_vec(vec![7u8; 3 * 7 * 11], &[1, 3, 7, 11])?;

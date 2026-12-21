@@ -165,7 +165,7 @@ impl BicubicPlan {
         &self.coefficients
     }
     /// Reverse adjacency in O(taps + input extent), without scanning an image grid.
-    pub fn transpose(self) -> Result<Self, BicubicError> {
+    pub fn transpose(&self) -> Result<Self, BicubicError> {
         if matches!(self.coefficients, BicubicCoefficients::U8 { .. }) {
             return Err(BicubicError::IntegerTranspose);
         }
@@ -192,7 +192,7 @@ impl BicubicPlan {
                 indices[destination] = row as u64;
             }
         }
-        let coefficients = match self.coefficients {
+        let coefficients = match &self.coefficients {
             BicubicCoefficients::F32(values) => {
                 let mut sorted = capacity(order.len())?;
                 sorted.extend(order.iter().map(|&i| values[i]));
