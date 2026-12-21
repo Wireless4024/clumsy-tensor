@@ -717,7 +717,7 @@ fn a_weighted_mean_refuses_what_it_cannot_weigh() {
     assert_eq!(pair.layout.spread(MeshAxis::Replica), Some(&mean()));
     assert_eq!(pair.layout.spread(SLICE), Some(&Spread::Replica));
 
-    // Nothing but its reduction takes a mean that has not happened yet.
+    // No arithmetic takes a mean that has not happened yet.
     let pair = spread(&[4, 1, 2], mean());
     let reduce = |operand| {
         illegal(
@@ -806,7 +806,7 @@ fn a_maximum_refuses_what_it_cannot_choose_among() {
     };
     assert_eq!(compose(&candidate, &[&half]).unwrap().format, half.format);
 
-    // A candidate is no part of a maximum: nothing takes it but its collection.
+    // A candidate is no part of a maximum: no arithmetic takes it, and it is not scattered.
     let candidates = spread(&[4, 1, 1], maximum());
     let reduce = |operand| {
         illegal(

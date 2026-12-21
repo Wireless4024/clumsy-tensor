@@ -459,7 +459,8 @@ impl MeshValue {
     /// and each kept with extent one, for F32 and F64. `weights` has the shape of `self` and is
     /// cut into the same pieces, along one of those axes. Each coordinate weighs the pieces it
     /// holds, and a reduction of the [`MeshMean`] adds the shares up and divides. A total
-    /// weight of zero divides by zero, as it does for one owner.
+    /// weight of zero divides by zero, as it does for one owner. It is refused when the result
+    /// is whole.
     pub async fn weighted_mean(&self, weights: &Self, axes: &[usize]) -> Result<MeshMean> {
         let class = OpClass::WeightedSum { axes: axes.into() };
         let pair = async |input: &Tensor, weights: &Tensor| {

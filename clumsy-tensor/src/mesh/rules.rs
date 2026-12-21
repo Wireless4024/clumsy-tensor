@@ -405,7 +405,7 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
                     return Err(Cause::Shape { operand: operand_index });
                 }
                 // The halves of a pair are sums and their quotient is not, and a candidate is
-                // no part of a maximum: nothing but its reduction takes either before it.
+                // no part of a maximum: no arithmetic takes either before its reduction.
                 Slot::Partial(ReduceKind::WeightedMean | ReduceKind::MaxWithIndex)
                     if !matches!(class, OpClass::Transition(_)) =>
                 {
@@ -619,9 +619,10 @@ fn squares(axes: &[usize], slot: Slot<'_>, summed: bool, axis: MeshAxis) -> Resu
 /// [`squares`].
 fn weighted(axes: &[usize], slots: [Slot<'_>; 2], summed: bool, axis: MeshAxis) -> Result<AxisRule, Cause> {
     let disagree = |operand, lowering| Err(illegal(Rule::SpreadsDisagree, operand, axis, lowering));
-    let partial = |operand| {
-        let reduce = before(operand, TransitionKind::AllReduce);
-        Err(illegal(Rule::NonlinearOnPartial, operand, axis, reduce))
+    // The whole operand would be counted once for each coordinate that contributes.
+    let partial = |contribution: usize| {
+        let reduce = before(contribution, TransitionKind::AllReduce);
+        Err(illegal(Rule::BiasOnContribution, 1 - contribution, axis, reduce))
     };
     Ok(match slots {
         [Slot::Replica, Slot::Replica] => AxisRule::alike(),
@@ -659,6 +660,10 @@ fn weighted(axes: &[usize], slots: [Slot<'_>; 2], summed: bool, axis: MeshAxis) 
         }
         [Slot::Shard { .. }, Slot::Replica] => return disagree(1, before(1, TransitionKind::TakeShard)),
         [Slot::Replica, Slot::Shard { .. }] => return disagree(0, before(0, TransitionKind::TakeShard)),
+        [Slot::Partial(_), Slot::Partial(_)] => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            return Err(illegal(Rule::ProductOfPartials, 1, axis, reduce));
+        }
         [Slot::Partial(_), _] => return partial(0),
         [_, Slot::Partial(_)] => return partial(1),
         [Slot::At(_), _] => pinned_with(slots, 0, axis)?,
