@@ -416,9 +416,13 @@ impl IQ2_S {
 
 impl IQ3_XXS {
     #[inline(always)]
+    fn group_scale(d: f32, aux: u32) -> f32 {
+        d * (0.5 + (aux >> 28) as f32) * 0.5
+    }
+    #[inline(always)]
     unsafe fn group_state(s: &impl Memory<u8>, group: usize) -> (f32, u32) {
         let aux = unsafe { dword(s, 66 + 4 * group) };
-        (unsafe { half(s, 0) } * (0.5 + (aux >> 28) as f32) * 0.5, aux)
+        (Self::group_scale(unsafe { half(s, 0) }, aux), aux)
     }
     #[inline(always)]
     unsafe fn load_codes(s: &impl Memory<u8>, first: usize, (scale, aux): (f32, u32)) -> impl Fn(usize) -> f32 {

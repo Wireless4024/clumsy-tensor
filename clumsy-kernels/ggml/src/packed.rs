@@ -466,6 +466,9 @@ impl PackedProduct {
             if matches!(recipe, PackedRecipe::Mmq { .. })
                 && a.m >= 64
                 && Self::supported_tiles(format).contains(&[64, 64])
+                // For IQ weights, pair 32-token tiles only when neither half
+                // is empty. Extra padding can outweigh the savings in weight decoding.
+                && (a.m.div_ceil(32).is_multiple_of(2) || matches!(format, QuantizedFormat::Q5_K | QuantizedFormat::Q6_K))
                 && let Some(g) = gpu
                 && g.backend == clumsy_compute::launch::Backend::Cuda
                 && let Some(large) = Matmul32Bounds::new(64, 64, a.len, a.m, a.n, a.k)
@@ -946,7 +949,7 @@ matrix_products!(
         Q8_0: D4,
         Q4_K: Ds4,
         Q5_K: Ds4[64],
-        IQ4_XS: D4
+        IQ4_XS: D4[64]
     },
     compact {
         IQ1_M: D4,
@@ -955,8 +958,8 @@ matrix_products!(
         IQ2_XXS: D4,
         IQ2_XS: D4,
         IQ2_S: D4,
-        IQ3_XXS: D4,
-        IQ3_S: D4,
+        IQ3_XXS: D4[64],
+        IQ3_S: D4[64],
         Q2_K: D2s6
     }
 );

@@ -61,12 +61,13 @@ impl IQ2_S {
 impl IQ3_XXS {
     #[inline(always)]
     pub(crate) unsafe fn tile_group(block: impl Memory<u16>, group: usize) -> ([[u32; 2]; 4], u32) {
-        let s = &block.cast();
-        let (scale, aux) = unsafe { Self::group_state(s, group) };
+        let d = F16::from_bits(u16::from_le(unsafe { block.get(0) })).to_f32();
+        let aux = unsafe { matrix::load_pair(block, 33 + 2 * group) };
+        let scale = Self::group_scale(d, aux);
         let codes = core::array::from_fn(
             #[inline(always)]
             |pair| {
-                let [lo, hi] = unsafe { word(s, 2 + 8 * group + 2 * pair) }.to_le_bytes();
+                let [lo, hi] = u16::from_le(unsafe { block.get(1 + 4 * group + pair) }).to_le_bytes();
                 let signs = vecdot::even_signs(aux >> (7 * pair));
                 [
                     vecdot::sign4_nonzero(IQ3XXS_GRID[lo as usize], signs),
@@ -80,9 +81,8 @@ impl IQ3_XXS {
 impl IQ3_S {
     #[inline(always)]
     pub(crate) unsafe fn tile_group(block: impl Memory<u16>, group: usize) -> ([[u32; 2]; 4], u32) {
-        let s = &block.cast();
-        let (scale, high) = unsafe { Self::group_state(s, group) };
-        let signs = unsafe { dword(s, 74 + 4 * group) }.to_le_bytes();
+        let (scale, high) = unsafe { Self::group_state(&block.cast(), group) };
+        let signs = unsafe { matrix::load_pair(block, 37 + 2 * group) }.to_le_bytes();
         let codes = core::array::from_fn(
             #[inline(always)]
             |pair| {

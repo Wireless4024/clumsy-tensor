@@ -265,7 +265,11 @@ macro_rules! grouped_superblock {
             ) {
                 const GROUPS: u32 = 256 / $values;
                 let group = local_id % GROUPS;
-                for r in (local_id / GROUPS..src.rows).step_by($values) {
+                // A lane-independent trip count lets the GPU overlap grid loads across rows.
+                // Forcing this unroll on the host makes optimizing the CPU entries expensive.
+                #[cfg_attr(any(clumsy_cuda, clumsy_hip), rustc_unroll(full))]
+                for j in 0..src.rows / $values {
+                    let r = j * $values + local_id / GROUPS;
                     let (codes, scale) = unsafe { Self::tile_group(src.row(r), group as usize) };
                     let row = dst.offset_elements((r * Self::PITCH) as usize);
                     unsafe {

@@ -35,7 +35,8 @@ fn superblock_mmq_matches_stock_decoders_across_tile_edges() {
     let cases = reference::cases(include_bytes!(
         "../../../clumsy-compute/tests/fixtures/ggml-reference.bin"
     ));
-    let (m, n, k) = (129usize, 129usize, 512usize);
+    // Six 32-token tiles pair into three 64-token tiles, with a partial last tile.
+    let (m, n, k) = (161usize, 129usize, 512usize);
     // Exactly representable matrix activations: every 32- and 64-value scale
     // is one, including groups whose scaled sum is not stored in D2S6.
     let x: Vec<f32> = (0..m * k)
@@ -60,6 +61,7 @@ fn superblock_mmq_matches_stock_decoders_across_tile_edges() {
         F::IQ2_S,
         F::IQ3_XXS,
         F::IQ3_S,
+        F::IQ4_XS,
         F::Q2_K,
         F::Q5_K,
         F::Q6_K,
@@ -100,10 +102,9 @@ fn superblock_mmq_matches_stock_decoders_across_tile_edges() {
         )
         .unwrap()
         .unwrap();
-        match format {
-            F::Q5_K => assert_eq!(p.multiply.name(), "clumsy_ggml_mmq64_m64_q5_k"),
-            F::Q6_K => assert_eq!(p.multiply.name(), "clumsy_ggml_mmq64_m64_q6_k"),
-            _ => (),
+        if matches!(format, F::Q5_K | F::Q6_K | F::IQ3_XXS | F::IQ3_S | F::IQ4_XS) {
+            let name = format!("{format:?}").to_ascii_lowercase();
+            assert_eq!(p.multiply.name(), format!("clumsy_ggml_mmq64_m64_{name}"));
         }
         assert!(matches!(
             p.layout,
@@ -1073,6 +1074,29 @@ fn explicit_split_k_preserves_partition_storage_and_grid_caps() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn cuda_iq_tiles_do_not_pad_an_extra_32_tokens() {
+    use QuantizedFormat as F;
+    use clumsy_kernels_ggml::{
+        PackedProduct,
+        PackedRecipe,
+    };
+
+    let a = typed_packet::<f32>(65, 17408, 5120, 1);
+    for (format, rows, tokens) in [
+        (F::IQ3_S, 64, 32),
+        (F::IQ3_XXS, 64, 32),
+        (F::IQ4_XS, 128, 32),
+        (F::Q5_K, 64, 64),
+        (F::Q6_K, 64, 64),
+    ] {
+        let p = PackedProduct::prepare(format, DType::F32, &a, &[1, 65 * 5120, 0], Some(&gpu()), MmqMode::Auto)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.recipe(), PackedRecipe::Mmq { rows, tokens }, "{format:?}");
     }
 }
 
