@@ -437,9 +437,9 @@ and the sessions and routes between members.
   of its own, and both jobs run. The job whose epoch is no longer the newest
   ends where it would mark its next window, which is
   [refused](#keep-a-lineage), or where its launcher would begin its next
-  epoch. What it marked before the other began is what the other resumed
-  from. Two launchers that begin the same epoch at once are told apart at
-  once, and the one that lost ends with an error before it starts a member.
+  epoch. What it marked before the other began stays. Two launchers that
+  begin the same epoch at once are told apart at once, and the one that lost
+  ends with an error before it starts a member.
 - **A lineage is on a filesystem with hard links that every member sees.**
   A record or a mark is a file linked under its name, and a filesystem that
   cannot link fails the launch with the error of the link.

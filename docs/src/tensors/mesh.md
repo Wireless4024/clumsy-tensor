@@ -229,7 +229,8 @@ decision, `write_down` is called there, once, with the verdict and
 program writes down what must outlast the decision, and what it returns is
 the note on the outcome. Every process passes the same closure, and it runs
 in one. When it fails, that process ends its attempt with nothing said, and
-no process applies the window.
+no process applies the window. A closure that fails with a refusal refuses
+the process, which ends the job with status 78 and no restart.
 
 A process alone opens and closes the same windows, following every coordinate
 it runs together inside each, as step 3 says. It decides each window by what

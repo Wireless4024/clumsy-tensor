@@ -684,7 +684,7 @@ fn an_outcome_that_comes_again_or_late_changes_nothing() {
         let mut states = [State::default(); 3];
         let first = committed(&cast, &mut states).await;
         // The outcome of the window comes a second time. The next word that asks something
-        // of a gang is the next window, and each gang applied the first one once.
+        // of a gang is the next window.
         decided_again(&cast, &first).await;
         let second = committed(&cast, &mut states).await;
         assert_eq!((first.number, second.number), (0, 1));
@@ -694,6 +694,7 @@ fn an_outcome_that_comes_again_or_late_changes_nothing() {
         decided_again(&cast, &second).await;
         let third = committed(&cast, &mut states).await;
         assert_eq!((third.number, third.state), (2, 2));
+        // Every gang applied each of the three windows once.
         let thrice = State { version: 3, total: 18 };
         assert_eq!(states, [thrice; 3]);
         part(&cast, &[0, 1]).await;

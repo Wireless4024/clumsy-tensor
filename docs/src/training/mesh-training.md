@@ -129,11 +129,12 @@ the last step is one every process calls.
 3. Every process that asked is told the token, or why the window has no mark,
    in `Saved::kept`. The run goes on either way.
 
-One run at a time goes on in a lineage. When another run has begun an epoch
-in the directory, a second launcher or a process alone that entered it, the
-earlier run takes no more checkpoints: the process that would mark its next
-window is refused, and the run ends with status 78. What it had marked by
-then stays, and is what the run that followed resumed from.
+Only the newest run of a lineage marks windows in it. When another run has
+begun an epoch in the directory, a second launcher or a process alone that
+entered it, the earlier run trains on until its next checkpoint. It writes
+the parts and the manifest of that window, and the process that would mark
+it is [refused](../runtime/gangs.md#keep-a-lineage): the run ends with
+status 78. What it had marked by then stays.
 
 ```text
 runs/mlp/

@@ -261,8 +261,9 @@ impl fmt::Display for Entries {
 }
 
 /// Why a member was turned away for good: a bootstrap, a setting, a build or a plan that does
-/// not fit its gang. Another attempt would be turned away the same, so a member that meets one
-/// leaves with [`EXIT_REFUSED`].
+/// not fit its gang, or a [lineage](Ledger::mark) that has gone on without its epoch. Another
+/// attempt would be turned away the same, so a member that meets one leaves with
+/// [`EXIT_REFUSED`].
 #[derive(Debug)]
 pub struct Refusal(Box<str>);
 

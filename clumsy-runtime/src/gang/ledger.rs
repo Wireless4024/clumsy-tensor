@@ -223,8 +223,8 @@ impl Ledger {
     /// leaves it in place.
     ///
     /// An epoch marks its windows while it is the last one that began. Once another epoch has
-    /// begun, the lineage has gone on from what this one had marked by then, and a mark of
-    /// this one is [refused](super::Refusal): whoever still runs in it completes nothing more.
+    /// begun, the lineage has gone on without this one, and a mark of this one is
+    /// [refused](super::Refusal): whoever still runs in it completes nothing more.
     /// The look at the epochs and the link are two steps, so a mark may still land while the
     /// next epoch begins. It is the mark of a complete window all the same, and nobody
     /// resumes from it unless it is named.

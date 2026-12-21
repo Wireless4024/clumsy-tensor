@@ -733,8 +733,8 @@ fn a_member_of_a_job_that_trains() {
             // The first incarnations of a job of three gangs are 1 to 3. The gang that its
             // launcher started again first is the next, and no other spoils anything.
             spoils: world.setting("spoils").is_some() && bootstrap.gang.incarnation == 4,
-            // Only the last member of that incarnation is slow.
             followed: world.setting("followed").map(|version| numbers(version)[0]),
+            // Only the last member of that incarnation is slow.
             slow: (world.setting("slow").map(|slow| numbers(slow)[0]))
                 .filter(|_| bootstrap.gang.incarnation == 4 && bootstrap.slot == 1),
             unrecorded: world.setting("unrecorded").is_some(),
@@ -1718,7 +1718,8 @@ fn an_epoch_that_another_has_followed_takes_no_more_checkpoints() {
         ("followed", "3".to_owned()),
     ];
     let (ended, seen) = job("followed", &settings, 3);
-    // The process that would mark the window is refused, and no restart is spent on it.
+    // The process that would mark the window is refused, which ends the job though it has
+    // restarts left.
     assert_eq!(ended, End::Refused { gang: 0, slot: 0 });
     let why = said(&seen, 0, 0);
     assert!(
