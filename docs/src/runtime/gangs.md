@@ -210,7 +210,8 @@ outcome. A relay says the notes of every gang in its slot in one word, so a
 report's note is shorter: `report_note_max(gangs)` bytes, 1339 in a job of
 three gangs. A note that is longer ends the attempt of the member that says
 it, as any failure of that member does: its gang's with it, and for a member
-of the hub the job's epoch. It never ends the member that would hear it.
+of the hub the job's epoch. The note is checked where it is said, so no
+member hears it.
 
 `write_down` is the program's record of the decision. It is called once, when
 the verdict stands and before any member hears it, with the verdict and the

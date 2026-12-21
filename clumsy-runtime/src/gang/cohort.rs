@@ -228,7 +228,7 @@ pub const OUTCOME_NOTE_MAX: usize = NOTE_MAX - OUTCOME_FIXED;
 /// A member's own check of a note it says in a job of `gangs` gangs, where `what` holds
 /// `longest` bytes of one. A note that is too long ends the attempt of the member that says
 /// it, as any failure of that member does: its gang's with it, and for a member of the hub
-/// the job's epoch. It never ends the member that would hear it.
+/// the job's epoch. The note is checked where it is said, so no member hears it.
 fn short(own: &Shared, what: &str, gangs: u32, longest: usize, note: &[u8]) -> io::Result<()> {
     if note.len() > longest {
         let long = format!(
@@ -1056,6 +1056,8 @@ impl Publisher {
             note: note.into(),
         };
         let said = open(&window);
+        // The note fits by its bound. The gangs of a job too large to name in one word do not.
+        fits(&said, "a window with its gangs").map_err(|error| own.failed(error))?;
         self.next.set(window.number + 1);
         both(self.column.tell(&window, &said), self.relay(&said)).await;
         own.check()?;
