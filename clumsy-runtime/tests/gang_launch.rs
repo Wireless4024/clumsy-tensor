@@ -120,6 +120,11 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
         "computes" => (0..15).for_each(|_| std::thread::sleep(Duration::from_millis(100))),
         // Busy for longer than a member that waits on peers may go without a wait.
         "ponders" => std::thread::sleep(REQUEST),
+        // The same, once it has waited for something outside its gang.
+        "waits-and-ponders" => {
+            attempt.idle(sleep(Duration::from_millis(50))).await?;
+            std::thread::sleep(REQUEST);
+        }
         _ => {}
     }
     let own = std::process::id().to_be_bytes();
@@ -917,6 +922,24 @@ fn gangs_of_one_that_join_no_cohort_are_not_taken_for_stuck() {
     let told = written(&launcher.stderr);
     assert!(launcher.status.success(), "{told}");
     assert!(took >= REQUEST, "the members did not stay busy: {took:?}");
+}
+
+#[test]
+fn a_gang_of_one_that_waited_outside_itself_is_not_taken_for_stuck() {
+    // A wait outside the gang is no wait on a peer: the member has none, and stays one that
+    // its launcher does not judge by what it moves.
+    let ponders = [
+        "--slots",
+        "1",
+        "--pass-deadline-ms",
+        "100",
+        "--member",
+        "0:role=waits-and-ponders",
+    ];
+    let (launcher, took) = gang(&ponders);
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    assert!(took >= REQUEST, "the member did not stay busy: {took:?}");
 }
 
 #[cfg(unix)]

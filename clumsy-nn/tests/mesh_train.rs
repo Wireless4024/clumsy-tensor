@@ -89,7 +89,7 @@ struct Asked {
     leads: bool,
     /// How many milliseconds a process has for the checkpoint a gang is taken back on, when
     /// the driver takes gangs back. The process that opens the windows then waits, after a
-    /// window that lost a gang, until a gang asks.
+    /// window that comes out void, until as many gangs ask as that window lost.
     admits: Option<u64>,
     /// Whether this process waits, before its first step, for a checkpoint of its lineage to
     /// be marked, and cuts the parts of that checkpoint short.

@@ -537,9 +537,9 @@ impl Attempt {
     /// Wait for `wait`, which is something outside the gang: a request to come, or its
     /// client to take what it is sent. It may take as long as it likes. This member is idle
     /// for as long as the wait takes, and nobody expects it to move anything meanwhile. A
-    /// member that ran before the wait runs again when the wait ends, and is taken for stuck
-    /// like any other when it then begins no wait on a peer for longer than the deadline of
-    /// a pass. An attempt that ends meanwhile ends the wait with its cause.
+    /// member that ran before the wait runs again when the wait ends, and its launcher judges
+    /// it as it judges any member that runs. The wait is no wait on a peer and counts as
+    /// none. An attempt that ends meanwhile ends the wait with its cause.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
         self.shared.check()?;
         let ran = self.shared.idles();
@@ -548,9 +548,6 @@ impl Attempt {
             Either::Left((outcome, _)) => {
                 if ran {
                     self.shared.stage(Stage::Running);
-                    // A wait shorter than a beat shows its launcher no other stage: the count
-                    // is what says that this member came out of it.
-                    self.shared.moved();
                 }
                 Ok(outcome)
             }
