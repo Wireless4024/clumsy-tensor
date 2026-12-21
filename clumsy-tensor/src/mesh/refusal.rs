@@ -6,7 +6,6 @@ use super::{
     MeshAxis,
     MeshError,
     OpKey,
-    ReduceKind,
     TransitionKind,
 };
 
@@ -130,13 +129,11 @@ pub enum Rule {
     /// The operands are spread differently along the axis.
     SpreadsDisagree,
     /// The operation does not take an operand cut this way along the axis: a reduction whose
-    /// contracted tensor axes are already cut along another mesh axis, or a quotient whose pair
-    /// axis is cut.
+    /// contracted tensor axes are already cut along another mesh axis, or a quotient or a
+    /// choice among candidates whose last axis is cut.
     UnsupportedCut,
     /// The operands live at different indices of the axis.
     SubmeshesDiffer,
-    /// The rulebook has no rules for this kind of partial.
-    KindWithoutRules(ReduceKind),
     /// Two partials of different kinds were added: their contributions belong to different
     /// reductions.
     KindsDisagree,
@@ -164,8 +161,6 @@ pub enum Algorithm {
     /// A matrix product whose operands are sharded along axes the product does not contract
     /// together.
     DistributedMatMul,
-    /// The rules of one kind of partial.
-    KindRules(ReduceKind),
     /// A cotangent exchange over more than one mesh axis.
     MultiAxisCotangent,
 }

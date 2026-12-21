@@ -77,7 +77,7 @@ owner's place on them. Along each axis a value is one of these:
 | --- | --- | --- |
 | Replica | A copy of the value | `Spread::Replica` |
 | Shard | Its pieces of one tensor axis, joined in their global order | `Spread::Shard` with a `PieceMap` |
-| Partial | A contribution to a sum that has not happened yet | The result of `linear_partial` or `sum_squares`; it has its own type, `MeshPartial`. A weighted mean before its reduction is a `MeshMean` |
+| Partial | A contribution to a sum that has not happened yet | The result of `linear_partial` or `sum_squares`; it has its own type, `MeshPartial`. A weighted mean and a maximum before their reduction are a `MeshMean` and a `MeshMax` |
 | Pinned | The value, at one index of the axis. The other coordinates hold nothing and pass `None` | `MeshLayout::at` |
 
 A `PieceMap` cuts a tensor axis into pieces and names the holder of each. A
@@ -110,16 +110,22 @@ the types cannot see, the dry run refuses: operands cut differently, a replica
 meeting a shard it does not broadcast over, a value pinned somewhere else. The
 last line of the example's output is such a refusal.
 
-Two reductions go beyond the sum of a product. `sum_squares` gives a
+Three reductions go beyond the sum of a product. `sum_squares` gives a
 `MeshPartial` of a kind of its own, which adds to another sum of squares only.
 `weighted_mean` gives a `MeshMean`: each owner holds its share of `Σ w·x` and
 of `Σ w`, and a reduction adds the shares up in one exchange and divides.
-Both keep the tensor axes they contract with extent one.
+`max_with_index` gives a `MeshMax`: each owner holds the maximum of its pieces
+and where that element sits in the whole axis, and a reduction collects the
+candidates, in one exchange for the values and one for the indices, and
+chooses among them as one owner would: a NaN before a number, then the greater
+value, then the lowest index. Only the selected element gets a cotangent. All
+three keep the tensor axes they contract with extent one.
 
 ```rust,ignore
 // `values` and `weights` have one shape and are cut alike along tensor axis 1.
 let squares = values.sum_squares(&[1]).await?.all_reduce(MeshAxis::Slice).await?;
 let mean = values.weighted_mean(&weights, &[1]).await?.all_reduce(MeshAxis::Slice).await?;
+let (maximum, index) = values.max_with_index(1).await?.all_reduce(MeshAxis::Slice).await?;
 ```
 
 A region takes its steps one at a time and awaits each before the next. The
@@ -188,19 +194,22 @@ value would find there, however the value is cut.
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.
 - **A short list of operations.** `silu`, `add`, `mul`, `linear`,
-  `linear_partial`, `sum_squares`, `weighted_mean`, the five transitions and
-  the two draws. There is no reshape, indexing, normalization or attention on
-  a mesh value.
+  `linear_partial`, `sum_squares`, `weighted_mean`, `max_with_index`, the
+  five transitions and the two draws. There is no reshape, indexing,
+  normalization or attention on a mesh value.
 - **An input is never a partial.** A region takes replicas, shards and pinned
   values, and may hand a partial back.
 - **One transition per cotangent.** A use whose cotangent is spread otherwise
   than its value's along two mesh axes is refused in the dry run.
-- **Three kinds of partial.** A sum and a sum of squares add to their own
-  kind only. A weighted mean takes nothing but `all_reduce` and
-  `reduce_scatter`, and a total weight of zero divides by zero as it does for
-  one owner. `sum_squares` and `weighted_mean` take F32 and F64, and the
-  tensor axes they contract may be cut along one mesh axis. The maximum with
-  its index can be written in a label, and every operation refuses it.
+- **Four kinds of partial.** A sum and a sum of squares add to their own
+  kind only. A weighted mean and a maximum take nothing but `all_reduce` and
+  `reduce_scatter`. A total weight of zero divides by zero as it does for one
+  owner. `sum_squares` and `weighted_mean` take F32 and F64, `max_with_index`
+  also BF16, and the tensor axes they contract may be cut along one mesh axis.
+- **A maximum travels whole.** Every coordinate holds one candidate from each
+  owner while it chooses, and `reduce_scatter` of a maximum sends what
+  `all_reduce` sends before each coordinate keeps its pieces. The maximum runs
+  where the single-owner `max_with_index` does: on the CPU, CUDA and HIP.
 - **Checked on the CPU**, with F64, F32 and BF16 values. On cards one case is
   tested: a block like the one above in F32 as a
   [gang](../runtime/gangs.md#limits), with CUDA at slot 0 and HIP at slot 1.

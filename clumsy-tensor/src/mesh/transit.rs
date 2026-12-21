@@ -2,7 +2,8 @@
 //!
 //! A coordinate takes part in a transition when the result lives there. Everything received is
 //! combined in ascending index order along the axis, so every coordinate adds the same terms
-//! in the same order. The result is never tracked.
+//! in the same order. The candidates of a maximum are not added: they are laid side by side in
+//! that order, for the coordinate to choose among. The result is never tracked.
 
 use anyhow::Context as _;
 use futures_util::future::{
@@ -19,6 +20,7 @@ use super::{
     MeshCoord,
     OpClass,
     PieceSet,
+    ReduceKind,
     Spread,
     Transition,
     ValueLabel,
@@ -104,7 +106,15 @@ pub(super) async fn exchange(
         Transition::BroadcastFrom { root, .. } => lane.receive(*root, &dims).await?,
         Transition::AllReduce { .. } => {
             let mine = present()?;
-            try_join(lane.share(mine), lane.sum(mine, &dims)).await?.1
+            let candidates = matches!(
+                from.layout.spread(lane.axis),
+                Some(Spread::Partial(ReduceKind::MaxWithIndex))
+            );
+            if candidates {
+                try_join(lane.share(mine), lane.collect(mine, from)).await?.1
+            } else {
+                try_join(lane.share(mine), lane.sum(mine, &dims)).await?.1
+            }
         }
         Transition::ReduceScatter {
             tensor_axis, pieces, ..
@@ -221,6 +231,24 @@ impl<'a> Lane<'a> {
             sum = Some(add(sum, term).await?);
         }
         sum.context("a mesh axis has a coordinate")
+    }
+
+    /// What every coordinate along the axis holds of `from`, side by side along the last tensor
+    /// axis in ascending index order, with `mine` as this coordinate's.
+    async fn collect(&self, mine: &Tensor, from: &ValueLabel) -> Result<Tensor> {
+        let own = self.own();
+        let mut held = Vec::with_capacity(self.extent() as usize);
+        for index in 0..self.extent() {
+            held.push(if index == own {
+                mine.clone()
+            } else {
+                let dims = from
+                    .local_dims(self.at(index))
+                    .context("a peer along the axis holds its candidate")?;
+                self.receive(index, &dims).await?
+            });
+        }
+        cat(&held[..], mine.rank() - 1).await
     }
 }
 

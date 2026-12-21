@@ -503,18 +503,6 @@ fn labels_must_fit_together() {
     // The piece map of a label must cut the tensor axis it names.
     let misfit = spread(&dims, shard(0, &halves(8)));
     assert_eq!(refused(&OpClass::Elementwise, &[&misfit]), Cause::Shape { operand: 0 });
-
-    // Only sums have rules.
-    let kind = ReduceKind::MaxWithIndex;
-    let selected = spread(&dims, Spread::Partial(kind));
-    let missing = illegal(
-        Rule::KindWithoutRules(kind),
-        0,
-        Lowering::Missing(Algorithm::KindRules(kind)),
-    );
-    assert_eq!(refused(&OpClass::Add, &[&selected, &selected]), missing);
-    let all_reduce = OpClass::Transition(Transition::AllReduce { axis: SLICE });
-    assert_eq!(refused(&all_reduce, &[&selected]), missing);
 }
 
 #[test]
@@ -752,5 +740,99 @@ fn a_weighted_mean_refuses_what_it_cannot_weigh() {
     assert_eq!(
         refused(&OpClass::PairQuotient, &[&cut]),
         illegal(Rule::UnsupportedCut, 0, before(0, TransitionKind::AllGather)),
+    );
+}
+
+fn maximum() -> Spread {
+    Spread::Partial(ReduceKind::MaxWithIndex)
+}
+
+fn as_index(label: &ValueLabel) -> ValueLabel {
+    ValueLabel {
+        format: StorageFormat::Dense(DType::U32),
+        ..label.clone()
+    }
+}
+
+#[test]
+fn a_maximum_is_a_candidate_until_every_one_is_collected() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    let candidate = compose(&OpClass::MaxCandidate { axis: 1 }, &[&sharded]).unwrap();
+    assert_eq!(candidate, spread(&[4, 1, 1], maximum()));
+    let place = compose(&OpClass::IndexCandidate { axis: 1 }, &[&sharded]).unwrap();
+    assert_eq!(place, as_index(&candidate));
+    // An index has no cotangent.
+    assert_eq!(place.cotangent(), None);
+    // A shard of another axis stays one.
+    let (result, _) = slice_spreads(&OpClass::MaxCandidate { axis: 0 }, &[&sharded]);
+    assert_eq!(result, shard(1, &columns));
+
+    // An all-reduce lays the candidates of both slices side by side, each coordinate keeps the
+    // cotangent of its own, and the choice takes their axis away.
+    let all_reduce = OpClass::Transition(Transition::AllReduce { axis: SLICE });
+    let collected = compose(&all_reduce, &[&candidate]).unwrap();
+    assert_eq!(collected, replica(&[4, 1, 2]));
+    let (_, back) = slice_spreads(&all_reduce, &[&candidate]);
+    assert_eq!(back, [Spread::Replica]);
+    let places = compose(&all_reduce, &[&place]).unwrap();
+    assert_eq!(places, as_index(&collected));
+    let chosen = [&collected, &places];
+    assert_eq!(compose(&OpClass::MaxOfCandidates, &chosen).unwrap(), replica(&[4, 1]));
+    assert_eq!(
+        compose(&OpClass::IndexOfCandidates, &chosen).unwrap(),
+        as_index(&replica(&[4, 1]))
+    );
+}
+
+#[test]
+fn a_maximum_refuses_what_it_cannot_choose_among() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    let candidate = OpClass::MaxCandidate { axis: 1 };
+    // The axis is one of the value's and has an element to select.
+    assert_eq!(
+        refused(&OpClass::MaxCandidate { axis: 2 }, &[&sharded]),
+        Cause::Shape { operand: 0 }
+    );
+    assert_eq!(refused(&candidate, &[&replica(&[4, 0])]), Cause::Shape { operand: 0 });
+    assert_eq!(
+        refused(&candidate, &[&as_index(&sharded)]),
+        Cause::Format { operand: 0 }
+    );
+    let half = ValueLabel {
+        format: StorageFormat::Dense(DType::BF16),
+        ..sharded.clone()
+    };
+    assert_eq!(compose(&candidate, &[&half]).unwrap().format, half.format);
+
+    // A candidate is no part of a maximum: nothing takes it but its collection.
+    let candidates = spread(&[4, 1, 1], maximum());
+    let reduce = |operand| {
+        illegal(
+            Rule::KindPassesNothing,
+            operand,
+            before(operand, TransitionKind::AllReduce),
+        )
+    };
+    assert_eq!(refused(&OpClass::Add, &[&candidates, &candidates]), reduce(0));
+    assert_eq!(refused(&OpClass::Elementwise, &[&candidates]), reduce(0));
+    let scatter = OpClass::Transition(Transition::ReduceScatter {
+        axis: SLICE,
+        tensor_axis: 0,
+        pieces: halves(4),
+    });
+    assert_eq!(refused(&scatter, &[&candidates]), reduce(0));
+
+    // The choice takes candidates and their U32 indices, of one shape.
+    let collected = replica(&[4, 1, 2]);
+    assert_eq!(
+        refused(&OpClass::MaxOfCandidates, &[&collected, &collected]),
+        Cause::Format { operand: 1 }
+    );
+    let short = as_index(&replica(&[4, 1, 1]));
+    assert_eq!(
+        refused(&OpClass::MaxOfCandidates, &[&collected, &short]),
+        Cause::Shape { operand: 1 }
     );
 }

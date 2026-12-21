@@ -729,6 +729,9 @@ one index. The operands of a step have one dense element type.
 | `weighted_mean` | A value and weights of one shape, F32 or F64, cut into the same pieces of a tensor axis it contracts | `MeshMean`: a partial of the kind `WeightedMean` whose last tensor axis holds the pair of `Σ w·x` and `Σ w` |
 | `weighted_mean` | Two replicas, or two shards with the same pieces of a tensor axis it keeps | As the operands |
 | `MeshMean::all_reduce`, `MeshMean::reduce_scatter` | A weighted mean | The transition on the pair in one exchange, then the sum divided by the weight where the result lives |
+| `max_with_index` | A shard of the tensor axis it selects along, F32, F64 or BF16 | `MeshMax`: two partials of the kind `MaxWithIndex`, each coordinate's candidate and the U32 index of that element in the whole axis |
+| `MeshMax::all_reduce` | A maximum | Every candidate collected, in one exchange for the values and one for the indices, then the maximum and its U32 index chosen where they live: a NaN first, then the greater value, then the lowest index |
+| `MeshMax::reduce_scatter` | A maximum | The same collection and choice, then each coordinate's pieces of both results |
 | `MeshPartial::add` | Two partials of one kind | Partial of that kind |
 | `MeshPartial::mul`, `MeshPartial::linear` | A partial and a replica | Partial of the same kind |
 | Any of these | A pinned value with a replica or a value pinned to the same index | Pinned |
@@ -754,7 +757,7 @@ coordinates.
 
 | Capability | Supported |
 | --- | --- |
-| Reduction kind of a partial | `Sum`, `SumOfSquares` and `WeightedMean`. `MaxWithIndex` exists as a label that every operation refuses; the single-owner operations are under [reductions](#reductions-and-normalization) |
+| Reduction kind of a partial | `Sum`, `SumOfSquares`, `WeightedMean` and `MaxWithIndex`. The single-owner operations are under [reductions](#reductions-and-normalization) |
 | `mesh::uniform`, `mesh::normal` | F32, F64, BF16, as a replica, a shard or a pinned value. Never tracked |
 | Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over framed TCP |
 | Where a program's coordinates run | `World::enter`: every coordinate in a process started on its own, one coordinate in each process [`clumsy-gang`](../runtime/gangs.md) starts on one host |

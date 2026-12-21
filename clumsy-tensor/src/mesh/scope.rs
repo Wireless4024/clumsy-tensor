@@ -318,10 +318,11 @@ impl Scope {
                 if label.layout.partial_kind().is_some() != partial {
                     return Err(refuse(wrong_outcome.into()));
                 }
-                // A step is on the tape when recording is on and a cotangent can reach an
-                // operand.
-                let tracked =
-                    crate::recording::enabled() && operands.iter().any(|&operand| plan.value(operand).tracked);
+                // A step is on the tape when recording is on, its result can have a cotangent
+                // and one can reach an operand.
+                let tracked = crate::recording::enabled()
+                    && label.cotangent().is_some()
+                    && operands.iter().any(|&operand| plan.value(operand).tracked);
                 let id = plan.push(Step { op, class, operands }, PlannedValue { label, tracked });
                 Ok(Recorded {
                     handle: Handle { scope: self.id, id },

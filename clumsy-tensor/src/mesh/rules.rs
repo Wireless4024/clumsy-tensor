@@ -113,6 +113,23 @@ pub enum OpClass {
     /// One operand whose last axis is such a pair, reduced: the sum divided by the weight,
     /// without that axis.
     PairQuotient,
+    /// One operand: its maximum along tensor axis `axis`, kept with extent one, as the candidate
+    /// of each coordinate that holds a shard of that axis. Candidates lie along a new last
+    /// axis, of extent one until an all-reduce lays them side by side.
+    MaxCandidate {
+        axis: usize,
+    },
+    /// One operand: where the element that [`Self::MaxCandidate`] selects sits in the whole
+    /// tensor axis `axis`, as U32 and laid out as that candidate.
+    IndexCandidate {
+        axis: usize,
+    },
+    /// Two operands, collected candidates and their indices: the candidate that wins, without
+    /// the candidate axis. A NaN wins over a number, then the greater value, and among equal
+    /// values the lower index.
+    MaxOfCandidates,
+    /// The same two operands: the index of the candidate that wins, as U32.
+    IndexOfCandidates,
     Transition(Transition),
 }
 
@@ -340,9 +357,20 @@ fn before(operand: usize, transition: TransitionKind) -> Lowering {
 fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box<[MeshLayout]>), Cause> {
     let expected = match class {
         OpClass::Draw { .. } => 0,
-        OpClass::Elementwise | OpClass::SumSquares { .. } | OpClass::PairQuotient | OpClass::Transition(_) => 1,
-        OpClass::Add | OpClass::Mul | OpClass::MatMul { .. } | OpClass::WeightedSum { .. } => 2,
+        OpClass::Elementwise
+        | OpClass::SumSquares { .. }
+        | OpClass::PairQuotient
+        | OpClass::MaxCandidate { .. }
+        | OpClass::IndexCandidate { .. }
+        | OpClass::Transition(_) => 1,
+        OpClass::Add
+        | OpClass::Mul
+        | OpClass::MatMul { .. }
+        | OpClass::WeightedSum { .. }
+        | OpClass::MaxOfCandidates
+        | OpClass::IndexOfCandidates => 2,
     };
+    let decides = matches!(class, OpClass::MaxOfCandidates | OpClass::IndexOfCandidates);
     if operands.len() != expected {
         return Err(Cause::Operands {
             expected: expected as u8,
@@ -362,7 +390,13 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         if operand.layout.mesh() != mesh {
             return Err(Cause::Mesh { operand: operand_index });
         }
-        if !matches!(operand.format, StorageFormat::Dense(_)) || operand.format != first.format {
+        // The indices of candidates are U32 beside values of another element type.
+        let format = if decides && index == 1 {
+            StorageFormat::Dense(DType::U32)
+        } else {
+            first.format
+        };
+        if !matches!(operand.format, StorageFormat::Dense(_)) || operand.format != format {
             return Err(Cause::Format { operand: operand_index });
         }
         for axis in MeshAxis::ALL {
@@ -370,13 +404,11 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
                 Slot::Shard { tensor_axis, pieces } if !fits(&operand.dims, tensor_axis, pieces) => {
                     return Err(Cause::Shape { operand: operand_index });
                 }
-                Slot::Partial(kind @ ReduceKind::MaxWithIndex) => {
-                    let missing = Lowering::Missing(Algorithm::KindRules(kind));
-                    return Err(illegal(Rule::KindWithoutRules(kind), index, axis, missing));
-                }
-                // The halves of a pair are sums, and their quotient is not: nothing but its
-                // reduction takes a mean that has not happened yet.
-                Slot::Partial(ReduceKind::WeightedMean) if !matches!(class, OpClass::Transition(_)) => {
+                // The halves of a pair are sums and their quotient is not, and a candidate is
+                // no part of a maximum: nothing but its reduction takes either before it.
+                Slot::Partial(ReduceKind::WeightedMean | ReduceKind::MaxWithIndex)
+                    if !matches!(class, OpClass::Transition(_)) =>
+                {
                     let reduce = before(index, TransitionKind::AllReduce);
                     return Err(illegal(Rule::KindPassesNothing, index, axis, reduce));
                 }
@@ -391,9 +423,42 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
     if reduces && !matches!(first.format, StorageFormat::Dense(DType::F32 | DType::F64)) {
         return Err(Cause::Format { operand: 0 });
     }
+    let selects = decides || matches!(class, OpClass::MaxCandidate { .. } | OpClass::IndexCandidate { .. });
+    if selects
+        && !matches!(
+            first.format,
+            StorageFormat::Dense(DType::F32 | DType::F64 | DType::BF16)
+        )
+    {
+        return Err(Cause::Format { operand: 0 });
+    }
     let dims = match class {
         OpClass::Draw { label, .. } => label.dims.clone(),
-        OpClass::Elementwise | OpClass::Transition(_) => first.dims.clone(),
+        OpClass::Elementwise => first.dims.clone(),
+        OpClass::Transition(transition) => carried(transition, first)?,
+        OpClass::MaxCandidate { axis } | OpClass::IndexCandidate { axis } => {
+            // An index is U32, and an empty axis has no element to select.
+            let fits = first
+                .dims
+                .get(*axis)
+                .is_some_and(|&extent| extent != 0 && u32::try_from(extent).is_ok());
+            if !fits {
+                return Err(Cause::Shape { operand: 0 });
+            }
+            let mut candidate = first.dims.to_vec();
+            candidate[*axis] = 1;
+            candidate.push(1);
+            candidate.into()
+        }
+        OpClass::MaxOfCandidates | OpClass::IndexOfCandidates => {
+            if operands[1].dims != first.dims {
+                return Err(Cause::Shape { operand: 1 });
+            }
+            match first.dims.split_last() {
+                Some((_, reduced)) => reduced.into(),
+                None => return Err(Cause::Shape { operand: 0 }),
+            }
+        }
         OpClass::SumSquares { axes } => contracted(axes, &first.dims)?,
         OpClass::WeightedSum { axes } => {
             if operands[1].dims != first.dims {
@@ -429,6 +494,14 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
                 weighted(axes, slots, summed, axis)?
             }
             OpClass::PairQuotient => quotient(slot(&first.layout, axis), first.dims.len(), axis)?,
+            OpClass::MaxCandidate { axis: selected } | OpClass::IndexCandidate { axis: selected } => {
+                let summed = output.iter().any(|out| matches!(out, Out::Across(Spread::Partial(_))));
+                candidate(*selected, slot(&first.layout, axis), summed, axis)?
+            }
+            OpClass::MaxOfCandidates | OpClass::IndexOfCandidates => {
+                let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
+                decide(slots, first.dims.len(), axis)?
+            }
             OpClass::Add | OpClass::Mul => {
                 let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
                 pointwise(matches!(class, OpClass::Add), slots, operands, dims.len(), axis)?
@@ -450,11 +523,11 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         .take(operands.len())
         .map(|outs| assemble(operands, outs))
         .collect::<Result<_, _>>()?;
-    let label = ValueLabel {
-        layout,
-        dims,
-        format: first.format,
+    let format = match class {
+        OpClass::IndexCandidate { .. } | OpClass::IndexOfCandidates => StorageFormat::Dense(DType::U32),
+        _ => first.format,
     };
+    let label = ValueLabel { layout, dims, format };
     Ok((label, cotangents))
 }
 
@@ -607,6 +680,56 @@ fn quotient(slot: Slot<'_>, rank: usize, axis: MeshAxis) -> Result<AxisRule, Cau
         }
         _ => Ok(AxisRule::unary(Out::Like(0), Out::Like(0))),
     }
+}
+
+/// The shape a transition leaves. An all-reduce of the candidates of a maximum lays one from
+/// every coordinate along their last axis. Every other transition keeps the shape.
+fn carried(transition: &Transition, operand: &ValueLabel) -> Result<Box<[usize]>, Cause> {
+    let Transition::AllReduce { axis } = transition else {
+        return Ok(operand.dims.clone());
+    };
+    if !matches!(slot(&operand.layout, *axis), Slot::Partial(ReduceKind::MaxWithIndex)) {
+        return Ok(operand.dims.clone());
+    }
+    let Some((1, reduced)) = operand.dims.split_last() else {
+        return Err(Cause::Shape { operand: 0 });
+    };
+    let mut collected = reduced.to_vec();
+    collected.push(operand.layout.mesh().extent(*axis) as usize);
+    Ok(collected.into())
+}
+
+/// The candidate each coordinate has for a maximum along tensor axis `selected`, or its index.
+/// A coordinate that holds a shard of that axis knows the maximum of its pieces only. `summed`
+/// is as for [`squares`].
+fn candidate(selected: usize, slot: Slot<'_>, summed: bool, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    match slot {
+        Slot::Partial(_) => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            Err(illegal(Rule::NonlinearOnPartial, 0, axis, reduce))
+        }
+        Slot::Shard { tensor_axis, .. } if tensor_axis == selected => {
+            if summed {
+                let gather = before(0, TransitionKind::AllGather);
+                return Err(illegal(Rule::UnsupportedCut, 0, axis, gather));
+            }
+            Ok(AxisRule::unary(partial_of(ReduceKind::MaxWithIndex), Out::Like(0)))
+        }
+        _ => Ok(AxisRule::unary(Out::Like(0), Out::Like(0))),
+    }
+}
+
+/// The choice among collected candidates, whose axis is the last of `rank`. Candidates and
+/// their indices are cut alike, as a value and its weights are, and a coordinate needs every
+/// candidate, so their axis is not cut.
+fn decide(slots: [Slot<'_>; 2], rank: usize, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    for (operand, slot) in slots.into_iter().enumerate() {
+        if matches!(slot, Slot::Shard { tensor_axis, .. } if tensor_axis + 1 == rank) {
+            let gather = before(operand, TransitionKind::AllGather);
+            return Err(illegal(Rule::UnsupportedCut, operand, axis, gather));
+        }
+    }
+    weighted(&[], slots, false, axis)
 }
 
 fn pointwise(
@@ -837,6 +960,11 @@ fn transit(transition: &Transition, slot: Slot<'_>, operand: &ValueLabel, axis: 
             },
             Slot::Replica,
         ) => {
+            // A maximum is chosen where every candidate is: its reduction comes first.
+            if matches!(slot, Slot::Partial(ReduceKind::MaxWithIndex)) {
+                let reduce = before(0, TransitionKind::AllReduce);
+                return Err(illegal(Rule::KindPassesNothing, 0, axis, reduce));
+            }
             // The pair axis of a weighted mean is not one of the mean's own.
             let pair = matches!(slot, Slot::Partial(ReduceKind::WeightedMean)) && tensor_axis + 1 == operand.dims.len();
             if pair || !fits(&operand.dims, *tensor_axis, pieces) {
@@ -928,6 +1056,16 @@ impl Canon for OpClass {
                 out.put(&axes[..]);
             }
             Self::PairQuotient => out.u8(8),
+            Self::MaxCandidate { axis } => {
+                out.u8(9);
+                out.size(*axis);
+            }
+            Self::IndexCandidate { axis } => {
+                out.u8(10);
+                out.size(*axis);
+            }
+            Self::MaxOfCandidates => out.u8(11),
+            Self::IndexOfCandidates => out.u8(12),
         }
     }
 }

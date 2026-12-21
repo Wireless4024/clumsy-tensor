@@ -1,5 +1,5 @@
 //! The values of a region. A partial is a type of its own with only the linear operations, and
-//! a weighted mean one with only its reductions.
+//! a weighted mean and a maximum are types with only their reductions.
 //!
 //! Every method checks its operands and records its steps before its first suspension point, so
 //! a step the rulebook or the row turns down is refused before any arithmetic. In a dry run
@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use clumsy_compute::ops::{
     Add,
     Mul,
@@ -24,16 +25,21 @@ use super::{
     OpClass,
     OpKey,
     PieceMap,
+    PieceSet,
+    Spread,
     Transition,
     ValueId,
     transit,
 };
+use crate::operation::creation::full;
 use crate::operation::shape::stack;
 use crate::reduce::{
+    max_with_index,
     sum_squares_to_shape,
     weighted_sum_to_shape,
 };
 use crate::{
+    Device,
     Result,
     Tensor,
 };
@@ -55,6 +61,22 @@ const WEIGHTED_SUM: OpKey = OpKey {
 };
 const PAIR_QUOTIENT: OpKey = OpKey {
     key: "clumsy.mesh.pair_quotient",
+    version: 1,
+};
+const MAX_CANDIDATE: OpKey = OpKey {
+    key: "clumsy.mesh.max_candidate",
+    version: 1,
+};
+const INDEX_CANDIDATE: OpKey = OpKey {
+    key: "clumsy.mesh.index_candidate",
+    version: 1,
+};
+const MAX_OF_CANDIDATES: OpKey = OpKey {
+    key: "clumsy.mesh.max_of_candidates",
+    version: 1,
+};
+const INDEX_OF_CANDIDATES: OpKey = OpKey {
+    key: "clumsy.mesh.index_of_candidates",
     version: 1,
 };
 
@@ -128,6 +150,15 @@ pub struct MeshPartial(Held);
 /// a region does not hand it back.
 #[derive(Clone, Debug)]
 pub struct MeshMean(Held);
+
+/// A maximum along a tensor axis that has not happened yet: each coordinate holds the maximum
+/// of its pieces as a candidate, and where that element sits in the whole axis. Its reductions
+/// are its only operations, and a region does not hand it back.
+#[derive(Clone, Debug)]
+pub struct MeshMax {
+    value: Held,
+    index: Held,
+}
 
 /// What a region hands back.
 #[derive(Clone, Debug)]
@@ -307,6 +338,70 @@ async fn mean(transition: Transition, pair: &Held) -> Result<Held> {
     })
 }
 
+/// This coordinate's pieces of tensor axis `tensor_axis` of value `source`, when a mesh axis
+/// cuts that axis.
+fn held_along(seat: &Seat, source: Handle, tensor_axis: usize) -> Option<PieceSet> {
+    let label = &seat.plan.values()[source.id.0 as usize].label;
+    MeshAxis::ALL
+        .into_iter()
+        .find_map(|axis| match label.layout.spread(axis) {
+            Some(Spread::Shard {
+                tensor_axis: cut,
+                pieces,
+            }) if *cut == tensor_axis => Some(pieces.held_by(seat.coord.index(axis))),
+            _ => None,
+        })
+}
+
+/// Where the elements that `selected` names among the pieces `held` sit in the whole axis: U32,
+/// in the shape of `selected` with a last axis of extent one.
+async fn global_index(seat: &Seat, held: &PieceSet, selected: &Tensor) -> Result<Tensor> {
+    let table: Vec<u32> = (0..held.len())
+        .map(|local| held.to_global(local).map(|global| global as u32))
+        .collect::<Option<_>>()
+        .context("a piece set places every local index")?;
+    let table = Tensor::from_slice_on(&table, &[table.len()], &seat.device).await?;
+    let mut shape = selected.shape();
+    let count: usize = shape.iter().product();
+    let global = table.index_select(&selected.reshape(&[count][..])?, 0).await?;
+    shape.push(1);
+    global.reshape(&shape[..])
+}
+
+/// The candidate that wins along the last axis, and its index: a NaN over a number, then the
+/// greater value, then the lower index. That is the element one owner of the whole axis
+/// selects. The value is gathered, so its cotangent goes to that candidate alone.
+async fn winner(candidates: &Tensor, globals: &Tensor, device: &Device) -> Result<(Tensor, Tensor)> {
+    let values = candidates.detach();
+    let shape = values.shape();
+    // The top is a NaN when one is among the candidates, and no candidate equals a NaN.
+    let (top, _) = max_with_index(&values, -1).await?;
+    let unordered = values.ne(&values).await?;
+    let eligible = unordered.bitor(&values.eq(&top).await?).await?;
+    // No index reaches the greatest U32: an axis that long is refused.
+    let never = full(u32::MAX, &shape, device).await?;
+    let listed = eligible.where_cond(globals, &never).await?;
+    // The lowest index listed, one candidate after another: U32 has no reduction of its own.
+    let mut index = listed.narrow(-1, 0, 1)?;
+    for candidate in 1..shape.last().copied().unwrap_or(0) {
+        let next = listed.narrow(-1, candidate, 1)?;
+        index = next.lt(&index).await?.where_cond(&next, &index).await?;
+    }
+    let won = globals.eq(&index).await?;
+    let (one, zero) = (full(1f32, &shape, device).await?, full(0f32, &shape, device).await?);
+    let (_, place) = max_with_index(&won.where_cond(&one, &zero).await?, -1).await?;
+    let value = candidates.gather(&place, -1).await?.squeeze(-1)?;
+    Ok((value, index.squeeze(-1)?))
+}
+
+/// The steps that choose among the candidates of a maximum, recorded together.
+struct Choice {
+    values: Recorded,
+    indices: Recorded,
+    value: Recorded,
+    index: Recorded,
+}
+
 impl MeshValue {
     pub(super) fn input(scope: u64, id: ValueId, local: Option<Tensor>) -> Self {
         Self(Held {
@@ -381,6 +476,42 @@ impl MeshValue {
         ))
     }
 
+    /// The maximum along tensor axis `axis`, kept with extent one, and the U32 index of the
+    /// element it selects in the whole axis, for F32, F64 and BF16. The value is sharded along
+    /// `axis`, so each coordinate has the maximum of its pieces as a candidate, and a reduction
+    /// of the [`MeshMax`] chooses among the candidates. It is refused when the result is whole.
+    pub async fn max_with_index(&self, axis: usize) -> Result<MeshMax> {
+        let operand = [self.0.handle];
+        let value = record(MAX_CANDIDATE, OpClass::MaxCandidate { axis }, &operand, true)?;
+        let index = record(INDEX_CANDIDATE, OpClass::IndexCandidate { axis }, &operand, true)?;
+        let mut held = [None, None];
+        if let (Some((seat, step)), Some((_, index_step))) = (computing(&value), computing(&index)) {
+            let source = seat.operand(step, 0, local(&self.0)?)?;
+            let mut selected = None;
+            let candidate = async {
+                let (value, index) = max_with_index(&source, axis).await?;
+                selected = Some(index);
+                value.unsqueeze(value.rank())
+            };
+            let candidate = seat.compute(step, candidate).await?;
+            let pieces = held_along(seat, self.0.handle, axis).context("a candidate is of a sharded axis")?;
+            let selected = selected.context("a maximum selects an index")?;
+            let global = seat.compute(index_step, global_index(seat, &pieces, &selected)).await?;
+            held = [Some(candidate), Some(global)];
+        }
+        let [value_local, index_local] = held;
+        Ok(MeshMax {
+            value: Held {
+                handle: value.handle,
+                local: value_local,
+            },
+            index: Held {
+                handle: index.handle,
+                local: index_local,
+            },
+        })
+    }
+
     /// Shard to replica along `axis`.
     pub async fn all_gather(&self, axis: MeshAxis) -> Result<Self> {
         Ok(Self(transition(Transition::AllGather { axis }, &self.0).await?))
@@ -448,5 +579,107 @@ impl MeshMean {
             pieces,
         };
         Ok(MeshValue(mean(scatter, &self.0).await?))
+    }
+}
+
+impl MeshMax {
+    /// Along `axis`, every coordinate ends with the maximum and with the U32 index of the
+    /// element it selects in the whole tensor axis. A NaN wins over a number, and among equal
+    /// values the lowest index does, as for one owner.
+    pub async fn all_reduce(&self, axis: MeshAxis) -> Result<(MeshValue, MeshValue)> {
+        let choice = self.choose(axis)?;
+        let [value, index] = self.chosen(&choice).await?;
+        Ok((MeshValue(value), MeshValue(index)))
+    }
+
+    /// The same maximum and index, of which each coordinate ends with its pieces of
+    /// `tensor_axis`. Every coordinate chooses among whole candidates first, so this sends what
+    /// [`Self::all_reduce`] sends.
+    pub async fn reduce_scatter(
+        &self,
+        axis: MeshAxis,
+        tensor_axis: usize,
+        pieces: Arc<PieceMap>,
+    ) -> Result<(MeshValue, MeshValue)> {
+        let choice = self.choose(axis)?;
+        let shard = |source: &Recorded| {
+            let take = Transition::TakeShard {
+                axis,
+                tensor_axis,
+                pieces: pieces.clone(),
+            };
+            let op = OpKey::transition(take.kind());
+            record(op, OpClass::Transition(take), &[source.handle], false)
+        };
+        let (value_shard, index_shard) = (shard(&choice.value)?, shard(&choice.index)?);
+        let [value, index] = self.chosen(&choice).await?;
+        let value = Held {
+            handle: value_shard.handle,
+            local: carry(&value_shard, &value).await?,
+        };
+        let index = Held {
+            handle: index_shard.handle,
+            local: carry(&index_shard, &index).await?,
+        };
+        Ok((MeshValue(value), MeshValue(index)))
+    }
+
+    /// Record the collection of both candidates along `axis` and the choice among them.
+    fn choose(&self, axis: MeshAxis) -> Result<Choice> {
+        let collect = |source: &Held| {
+            let reduce = Transition::AllReduce { axis };
+            let op = OpKey::transition(reduce.kind());
+            record(op, OpClass::Transition(reduce), &[source.handle], false)
+        };
+        let (values, indices) = (collect(&self.value)?, collect(&self.index)?);
+        let operands = [values.handle, indices.handle];
+        let value = record(MAX_OF_CANDIDATES, OpClass::MaxOfCandidates, &operands, false)?;
+        let index = record(INDEX_OF_CANDIDATES, OpClass::IndexOfCandidates, &operands, false)?;
+        Ok(Choice {
+            values,
+            indices,
+            value,
+            index,
+        })
+    }
+
+    /// Carry out a recorded choice: the maximum and its index where they live.
+    async fn chosen(&self, choice: &Choice) -> Result<[Held; 2]> {
+        // Every coordinate waits for the values before their indices.
+        let values = Held {
+            handle: choice.values.handle,
+            local: carry(&choice.values, &self.value).await?,
+        };
+        let indices = Held {
+            handle: choice.indices.handle,
+            local: carry(&choice.indices, &self.index).await?,
+        };
+        let mut chosen = [None, None];
+        if let (Some((seat, step)), Some((_, index_step))) = (computing(&choice.value), computing(&choice.index)) {
+            let candidates = seat.operand(step, 0, local(&values)?)?;
+            let globals = local(&indices)?;
+            let mut selected = None;
+            let value = async {
+                let (value, index) = winner(&candidates, globals, &seat.device).await?;
+                selected = Some(index);
+                Ok(value)
+            };
+            let value = seat.compute(step, value).await?;
+            let index = seat
+                .compute(index_step, async { selected.context("a choice selects an index") })
+                .await?;
+            chosen = [Some(value), Some(index)];
+        }
+        let [value, index] = chosen;
+        Ok([
+            Held {
+                handle: choice.value.handle,
+                local: value,
+            },
+            Held {
+                handle: choice.index.handle,
+                local: index,
+            },
+        ])
     }
 }
