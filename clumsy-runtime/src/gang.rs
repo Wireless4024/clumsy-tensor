@@ -56,6 +56,7 @@ pub use route::{
     HostLanding,
     Landing,
     Mismatch,
+    NOTE_MAX,
     Route,
 };
 

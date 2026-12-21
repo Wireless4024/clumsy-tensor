@@ -9,6 +9,7 @@ use clumsy_runtime::{
         Identity,
         MeetingPoint,
         Mismatch,
+        NOTE_MAX,
         Seat,
         join,
         refusal,
@@ -189,9 +190,15 @@ fn a_member_that_is_idle_learns_that_its_gang_has_ended() {
 
 #[test]
 fn a_note_has_a_longest_length() {
-    let told = pair(LONG, async |first, _second| first.begin(1, &[0; 4097]).await);
+    let longest = [7; NOTE_MAX];
+    let told = pair(LONG, async |first, second| {
+        first.begin(1, &longest).await?;
+        let announced = second.announced().await?.expect("a pass");
+        assert_eq!((announced.pass, &*announced.note), (1, &longest[..]));
+        first.begin(2, &[7; NOTE_MAX + 1]).await
+    });
     let told = told.unwrap_err().to_string();
-    assert!(told.contains("the note of a pass is too long"), "{told}");
+    assert!(told.contains("the note of pass 2 is longer than 4096 bytes"), "{told}");
 }
 
 #[test]

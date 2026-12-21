@@ -283,7 +283,9 @@ impl Lifelines {
     /// has been silent for `silence`, or one that runs and has neither begun nor ended a wait
     /// on a peer for `still`. A member that has not opened its lifeline is not judged here.
     pub fn stuck(&self, silence: Duration, still: Option<Duration>) -> Option<String> {
-        let now = Instant::now();
+        // A member is judged as of the last look, which is where time the launcher was away
+        // is taken off: a launcher stopped since then would count that against its members.
+        let now = self.looked_at;
         (0..).zip(&*self.members).find_map(|(slot, heard): (u32, _)| {
             let heard = heard.as_ref().filter(|heard| heard.stage != Stage::Finished as u8)?;
             if now.duration_since(heard.heard_at) > silence {

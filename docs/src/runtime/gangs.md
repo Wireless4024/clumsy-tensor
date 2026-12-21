@@ -123,9 +123,9 @@ The library holds no server: the listener, what a client and the gang say to
 each other, and the client that asks again are the program's. The
 [block's test](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/mesh_mlp.rs)
 serves the block of the mesh guide this way, two passes and two frames for
-each request. It kills a member with the second pass in flight, once the
-member that accepted and once the other, and the same request is answered
-whole by the next incarnation.
+each request. It kills a member once that member has begun the second pass,
+the member that accepted in one incarnation and the other member in another,
+and the incarnation after them answers the same request whole.
 
 ## What ends a gang
 

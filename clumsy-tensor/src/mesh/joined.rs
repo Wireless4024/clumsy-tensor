@@ -122,8 +122,8 @@ impl GangExchange {
     }
 
     /// Wait for `wait`, which is something outside the gang, as [`Attempt::idle`] does.
-    pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
-        Ok(self.attempt.idle(wait).await?)
+    pub fn idle<'a, T: 'a>(&'a self, wait: impl Future<Output = T> + 'a) -> impl Future<Output = Result<T>> + 'a {
+        self.attempt.idle(wait).err_into()
     }
 
     /// Announce the pass `pass` to every other member, as [`Attempt::begin`] does.

@@ -154,9 +154,16 @@ impl World {
     /// Announce the pass `pass` to the other processes of this World, with a `note` on it
     /// whose meaning is the program's: what they must know of a request to run their part.
     /// The process that accepts a request does this for each pass the request takes, and every
-    /// process follows its row under that pass. A process alone has nobody to tell.
+    /// process follows its row under that pass. A note is no longer than [`gang::NOTE_MAX`]. A
+    /// process alone has nobody to tell, and its notes are held to the same length.
     pub async fn begin(&self, pass: u64, note: &[u8]) -> Result<()> {
         match &self.carrier {
+            Carrier::Alone(_) if note.len() > gang::NOTE_MAX => {
+                let longest = gang::NOTE_MAX;
+                Err(Error::msg(format!(
+                    "the note of pass {pass} is longer than {longest} bytes"
+                )))
+            }
             Carrier::Alone(_) => Ok(()),
             Carrier::Joined(exchange) => exchange.begin(pass, note).await,
         }

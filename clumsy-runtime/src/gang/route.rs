@@ -60,8 +60,8 @@ const AGREE_MAX: usize = 1 << 16;
 const GOODBYE: &[u8] = b"goodbye";
 /// What announces a pass, before its number and its note.
 const BEGIN: &[u8] = b"begin";
-/// The longest note a pass is announced with.
-const NOTE_MAX: usize = 1 << 12;
+/// The longest note a pass is announced with, in bytes.
+pub const NOTE_MAX: usize = 1 << 12;
 
 /// Where one transfer lands. The route asks for the destination of each chunk in order and
 /// hands it back once it holds its bytes, before it asks for the next.
@@ -306,12 +306,10 @@ impl Route {
         self.guarded("agreeing with", compared).await
     }
 
-    /// Tell the peer that the pass `pass` begins, with `note`.
+    /// Tell the peer that the pass `pass` begins, with `note`, which is no longer than
+    /// [`NOTE_MAX`].
     pub(super) async fn announce(&self, pass: u64, note: &[u8]) -> io::Result<()> {
         let told = async {
-            if note.len() > NOTE_MAX {
-                return Err(io::Error::other("the note of a pass is too long"));
-            }
             let mut begin = Vec::with_capacity(BEGIN.len() + 8 + note.len());
             begin.extend(BEGIN);
             begin.extend(pass.to_be_bytes());

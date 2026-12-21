@@ -19,6 +19,7 @@ use super::{
     refuse,
     route::{
         CHUNK,
+        NOTE_MAX,
         TAGS,
     },
     wire::{
@@ -98,8 +99,11 @@ pub(super) struct Shared {
     announced: RefCell<VecDeque<Announced>>,
     /// A peer has said goodbye.
     parting: Cell<bool>,
-    /// Who waits for a peer to say something or for the attempt to end.
-    waiting: RefCell<Vec<Waker>>,
+    /// Who waits for a peer to say something or for the attempt to end, each wait under a
+    /// number of its own.
+    waiting: RefCell<Vec<(u64, Waker)>>,
+    /// The number of the next wait.
+    waits: Cell<u64>,
 }
 
 /// A pass a peer has announced.
@@ -135,7 +139,7 @@ impl Shared {
     }
 
     fn wake(&self) {
-        for waiting in self.waiting.take() {
+        for (_, waiting) in self.waiting.take() {
             waiting.wake();
         }
     }
@@ -143,13 +147,24 @@ impl Shared {
     /// Wait until `ready` gives something. It is asked again whenever a peer announces a pass
     /// or says goodbye, and when the attempt ends.
     async fn until<T>(&self, mut ready: impl FnMut(&Self) -> Option<T>) -> T {
+        /// Takes a wait off the list when it ends, found or dropped.
+        struct Listed<'a>(&'a Shared, u64);
+        impl Drop for Listed<'_> {
+            fn drop(&mut self) {
+                let Self(shared, wait) = *self;
+                shared.waiting.borrow_mut().retain(|(listed, _)| *listed != wait);
+            }
+        }
+        let wait = self.waits.replace(self.waits.get() + 1);
+        let _listed = Listed(self, wait);
         poll_fn(|cx| {
             if let Some(found) = ready(self) {
                 return Poll::Ready(found);
             }
             let mut waiting = self.waiting.borrow_mut();
-            if !waiting.iter().any(|known| known.will_wake(cx.waker())) {
-                waiting.push(cx.waker().clone());
+            match waiting.iter_mut().find(|(listed, _)| *listed == wait) {
+                Some((_, waker)) => waker.clone_from(cx.waker()),
+                None => waiting.push((wait, cx.waker().clone())),
             }
             Poll::Pending
         })
@@ -300,6 +315,7 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         announced: RefCell::default(),
         parting: Cell::new(false),
         waiting: RefCell::default(),
+        waits: Cell::new(0),
     });
     let opened = sessions.into_iter().map(|(peer, session)| async move {
         // The transport is pinned: every member must pick the same one, and a session that
@@ -482,11 +498,18 @@ impl Attempt {
     }
 
     /// Announce the pass `pass` to every peer, with a `note` on it whose meaning is the
-    /// program's: what a peer must know of a request to run its part, for one. The member that
-    /// accepts a request announces each pass the request takes. From here on it runs, and each
-    /// of its waits on a peer has the deadline of a pass.
+    /// program's: what a peer must know of a request to run its part, for one. It is no longer
+    /// than [`NOTE_MAX`](super::NOTE_MAX). The member that accepts a request announces each
+    /// pass the request takes. From here on it runs, and each of its waits on a peer has the
+    /// deadline of a pass.
     pub async fn begin(&self, pass: u64, note: &[u8]) -> io::Result<()> {
+        self.shared.check()?;
         self.shared.stage(Stage::Running);
+        // A gang of one has nobody to tell, and its notes are held to the same length.
+        if note.len() > NOTE_MAX {
+            let long = format!("the note of pass {pass} is longer than {NOTE_MAX} bytes");
+            return Err(self.shared.failed(io::Error::other(long)));
+        }
         let routes = self.routes.iter().flatten();
         try_join_all(routes.map(|route| route.announce(pass, note))).await?;
         Ok(())

@@ -780,9 +780,10 @@ fn a_member_of_a_gang_that_serves_requests() {
     let member = async {
         let world = World::enter(mesh).await?;
         // The test finds the member it kills by the process each says it is.
-        if let Some(seen) = world.setting("processes") {
-            let name = format!("{seen}/{}-{}", bootstrap.gang.incarnation, bootstrap.slot);
-            std::fs::write(name, std::process::id().to_string())?;
+        let own = world.setting("processes");
+        let own = own.map(|seen| format!("{seen}/{}-{}", bootstrap.gang.incarnation, bootstrap.slot));
+        if let Some(own) = &own {
+            std::fs::write(own, std::process::id().to_string())?;
         }
         let named = world.setting("device").map(str::parse::<Device>).transpose()?;
         let dtype = if named.is_some() { DType::F32 } else { dtype };
@@ -802,11 +803,14 @@ fn a_member_of_a_gang_that_serves_requests() {
         };
         world.start().await?;
         // A member that is told so parks in the second pass of one incarnation of its gang,
-        // with the pass in flight around it, and is killed there.
+        // once that pass has begun for it. It says that it has parked and is killed there.
         let parks = world.setting("parks").map(|incarnation| incarnation.parse().unwrap());
         let parks = parks == Some(bootstrap.gang.incarnation);
         let pass = async |(pass, phase): (u64, f64)| {
             if parks && pass == 2 {
+                if let Some(own) = &own {
+                    std::fs::write(format!("{own}-parked"), "")?;
+                }
                 sleep(Duration::from_secs(30)).await;
                 return Err(Error::msg("the member outlived its kill"));
             }
@@ -910,10 +914,16 @@ fn serves(name: &str, members: [Entries; 2], dtype: DType, exact: bool, patience
         members: members.collect(),
         restarts: 2,
     };
+    // What the members write of their own ends is kept: it says why each one ended.
+    let said = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(seen.join("said"));
+    let said = said.unwrap();
     let launcher = std::thread::spawn(move || {
         let mut program = Command::new(std::env::current_exe().unwrap());
-        program.args(["--exact", SERVER, "--nocapture"]).stdout(Stdio::null());
-        launch(&job, &mut program)
+        let quiet = program.args(["--exact", SERVER, "--nocapture"]).stdout(Stdio::null());
+        launch(&job, quiet.stderr(said))
     });
 
     let began = Instant::now();
@@ -934,14 +944,21 @@ fn serves(name: &str, members: [Entries; 2], dtype: DType, exact: bool, patience
             assert_eq!(client.frame().unwrap(), None);
             break second;
         }
-        // The first frame has arrived, and the second pass is in flight around the member
-        // that parks in this incarnation. That member is killed.
-        let parked = format!("{}-{}", ended + 1, 1 - ended);
-        let process = std::fs::read_to_string(seen.join(parked)).unwrap();
+        // The first frame has arrived. The member that parks in this incarnation says so once
+        // the second pass has begun for it, and is killed then.
+        let member = format!("{}-{}", ended + 1, 1 - ended);
+        let (parked, waited) = (seen.join(format!("{member}-parked")), Instant::now());
+        while !parked.exists() {
+            assert!(waited.elapsed() < Duration::from_secs(10), "{member} has not parked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let process = std::fs::read_to_string(seen.join(member)).unwrap();
         let killed = Command::new("kill").args(["-KILL", &process]).status();
         assert!(killed.expect("this host has a `kill`").success());
-        // The request ends there: its stream closes with no frame more and no end. The client
-        // asks again, and that is a new request to a new incarnation of the gang.
+        // The request ends there, long before a wait on the dead member would have run out:
+        // its stream closes with no frame more and no end. The client asks again, and that is
+        // a new request to a new incarnation of the gang.
+        client.0.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let closed = client.frame().expect_err("a request outlived a member of its gang");
         let waited = matches!(closed.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut);
         assert!(!waited, "{closed}");
@@ -969,13 +986,23 @@ fn serves(name: &str, members: [Entries; 2], dtype: DType, exact: bool, patience
     let mut last = Client::ask(&address, PART, 0., patience);
     assert_eq!(last.frame().unwrap(), None);
     assert_eq!(launcher.join().unwrap().unwrap(), End::Finished);
-    // Two incarnations were ended, and the third was the gang to the last request.
-    let mut members: Vec<String> = std::fs::read_dir(&seen)
+    // The member that was left when its peer was killed ended its attempt over that peer.
+    let said = std::fs::read_to_string(seen.join("said")).unwrap();
+    for (incarnation, killed) in [(1, 1), (2, 0)] {
+        let left = format!("incarnation {incarnation} slot {} ends its attempt: ", 1 - killed);
+        let cause = said.lines().find_map(|line| Some(line.split_once(&left)?.1));
+        let named = cause.is_some_and(|cause| cause.contains(&format!("slot {killed}")));
+        assert!(named, "{said}");
+    }
+    // Two incarnations were ended, each with a member parked, and the third was the gang to
+    // the last request.
+    let mut written: Vec<String> = std::fs::read_dir(&seen)
         .unwrap()
-        .map(|member| member.unwrap().file_name().into_string().unwrap())
+        .map(|written| written.unwrap().file_name().into_string().unwrap())
         .collect();
-    members.sort();
-    assert_eq!(members, ["1-0", "1-1", "2-0", "2-1", "3-0", "3-1"]);
+    written.sort();
+    let members = ["1-0", "1-1", "1-1-parked", "2-0", "2-0-parked", "2-1", "3-0", "3-1"];
+    assert_eq!(written, [&members[..], &["said"]].concat());
     std::fs::remove_dir_all(&seen).unwrap();
 }
 
