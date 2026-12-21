@@ -420,8 +420,8 @@ impl World {
     /// It is where a program writes down what must outlast the decision. What it returns is
     /// the note on the outcome, which is no longer than [`gang::OUTCOME_NOTE_MAX`]. When it
     /// fails the process ends its attempt with nothing said, so no process applies a window
-    /// whose record was not made. Every process passes the same `record`, and it is called in
-    /// one.
+    /// whose record was not made. A record that is [refused](gang::Refusal) refuses the
+    /// process. Every process passes the same `record`, and it is called in one.
     ///
     /// A process alone has no attempt to end. One whose record fails, or that says a note a
     /// job could not, has no windows from then on: the window stays undecided, its record is

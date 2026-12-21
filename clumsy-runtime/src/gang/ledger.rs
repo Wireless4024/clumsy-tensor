@@ -7,7 +7,8 @@
 //! - `start-<epoch>` is the record of an epoch. The launcher that began the epoch wrote it before any member of the
 //!   epoch started. It names the base of the epoch, the complete window the epoch resumes from, when it has one.
 //! - `done-<epoch>-<window>` is the mark of a complete window. It holds a token whoever completed the window chose. The
-//!   ledger hands tokens on and never reads what they name.
+//!   ledger hands tokens on and never reads what they name. An epoch marks its windows while it is the last one that
+//!   began.
 //!
 //! A name is linked into place once and never written again, and the ledger removes nothing
 //! but the pending file it linked a name from. A number in a name counts in canonical decimal
@@ -220,6 +221,13 @@ impl Ledger {
     /// names: once the mark is linked, an epoch may be based on the window. A window is marked
     /// once. The mark is durable when this returns, and an error after the mark was linked
     /// leaves it in place.
+    ///
+    /// An epoch marks its windows while it is the last one that began. Once another epoch has
+    /// begun, the lineage has gone on from what this one had marked by then, and a mark of
+    /// this one is [refused](super::Refusal): whoever still runs in it completes nothing more.
+    /// The look at the epochs and the link are two steps, so a mark may still land while the
+    /// next epoch begins. It is the mark of a complete window all the same, and nobody
+    /// resumes from it unless it is named.
     pub fn mark(&self, epoch: u64, window: u64, token: &str) -> io::Result<()> {
         let reads = !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic() && byte != b',');
         if !reads {
@@ -230,6 +238,13 @@ impl Ledger {
         if self.started(epoch)?.is_none() {
             return Err(io::Error::other(format!(
                 "epoch {epoch} did not begin in the lineage at {}",
+                self.root.display()
+            )));
+        }
+        let (starts, _) = self.names()?;
+        if let Some(last) = starts.into_iter().max().filter(|last| *last > epoch) {
+            return Err(refuse(format!(
+                "epoch {last} has begun in the lineage at {}, and epoch {epoch} marks no more windows",
                 self.root.display()
             )));
         }
@@ -470,6 +485,41 @@ mod tests {
     }
 
     #[test]
+    fn an_epoch_that_another_has_followed_marks_no_more_windows() {
+        let root = lineage("followed");
+        let mut ledger = Ledger::open(&root).unwrap();
+        ledger.mint(None).unwrap();
+        ledger.mark(1, 5, "aa").unwrap();
+        // Whoever begins the next epoch: the launcher of this one, or another that was given
+        // the directory.
+        let next = Ledger::open(&root).unwrap().mint(None).unwrap();
+        assert_eq!(
+            next,
+            Started {
+                epoch: 2,
+                base: base(1, 5, "aa")
+            }
+        );
+        let error = ledger.mark(1, 6, "bb").unwrap_err();
+        assert!(refusal(&error).is_some(), "{error}");
+        assert!(error.to_string().contains("epoch 2 has begun"), "{error}");
+        // A window the epoch marked before is refused as well, before its name is looked at.
+        assert!(refusal(&ledger.mark(1, 5, "aa").unwrap_err()).is_some());
+        assert_eq!(ledger.marked(1, 6).unwrap(), None);
+        assert_eq!(ledger.marked(1, 5).unwrap().as_deref(), Some("aa"));
+        // The epoch that followed marks its own windows.
+        ledger.mark(2, 1, "cc").unwrap();
+        assert_eq!(ledger.latest().unwrap(), Some((2, base(2, 1, "cc"))));
+        let mut left: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["done-1-5", "done-2-1", "start-1", "start-2"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn of_two_launchers_on_a_lineage_one_goes_on() {
         let root = lineage("two");
         let mut first = Ledger::open(&root).unwrap();
@@ -556,9 +606,9 @@ mod tests {
         let mut ledger = Ledger::open(&root).unwrap();
         ledger.mint(None).unwrap();
         ledger.mint(None).unwrap();
-        // A window of an epoch that another has followed is complete, and nobody resumes from it
-        // unless it is named.
-        ledger.mark(1, 5, "aa").unwrap();
+        // A mark that landed while the next epoch began is of a complete window, and nobody
+        // resumes from it unless it is named.
+        fs::write(root.join("done-1-5"), "token=aa\n").unwrap();
         let names = || {
             let mut names: Vec<_> = fs::read_dir(&root)
                 .unwrap()

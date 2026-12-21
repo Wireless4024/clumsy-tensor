@@ -738,6 +738,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// the parts do not cover, a value its holders know by other aliases, an alias that
     /// names two values. The run goes on either way.
     ///
+    /// An epoch marks its windows while it is the last one of its lineage. Once another run
+    /// has begun an epoch in the directory, the process that would mark the window is
+    /// [refused](gang::Refusal): the lineage has gone on without this run, which ends there.
+    ///
     /// Nothing is returned by a replay, which writes nothing, and once the process that opens
     /// the windows has parted. A driver that keeps no lineage is [refused](gang::Refusal).
     /// So is a process that waits here and whose first window takes a step: its program

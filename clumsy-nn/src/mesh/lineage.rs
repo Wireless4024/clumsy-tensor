@@ -492,7 +492,8 @@ async fn part(directory: &Path, kind: Kind, at: [u32; 2]) -> Result<(SourceArchi
 /// `held` what this process itself holds at the coordinates it runs. `within` bounds the
 /// publication, for a process that others wait on.
 ///
-/// An error is one after which nobody knows whether the window has its mark.
+/// An error is one after which nobody knows whether the window has its mark, or the
+/// [refusal](gang::Refusal) of an epoch that another has followed, which marks nothing.
 pub(super) async fn publish(
     identity: &Identity,
     mesh: [u32; 3],
@@ -616,6 +617,9 @@ async fn published(
         let ledger = Ledger::open(&root)?;
         match ledger.mark(epoch, window, &marked) {
             Ok(()) => Ok(Ok(())),
+            // An epoch that another has followed marks nothing at any attempt, and the run
+            // of it is over.
+            Err(error) if gang::refusal(&error).is_some() => Err(error),
             // A mark that is not there was not linked, and the window is as it was. Anything
             // else is a mark nobody can vouch for.
             Err(error) => match ledger.marked(epoch, window)? {

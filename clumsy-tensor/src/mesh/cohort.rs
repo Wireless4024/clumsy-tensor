@@ -32,6 +32,7 @@ use super::{
     OpClass,
     SemanticPlan,
     Transition,
+    exit_status,
 };
 use crate::bytes::{
     from_le_bytes,
@@ -226,7 +227,15 @@ impl CohortExchange {
                         notes: notes.collect(),
                     };
                     let recorded = record(&decided).await;
-                    recorded.map_err(|error| io::Error::other(format!("{error:#}")))
+                    // What a record is refused for refuses this member: another attempt would
+                    // be turned away the same.
+                    recorded.map_err(|error| {
+                        let said = format!("{error:#}");
+                        match exit_status(&error) == gang::EXIT_REFUSED {
+                            true => io::Error::new(io::ErrorKind::InvalidInput, gang::Refusal::new(said)),
+                            false => io::Error::other(said),
+                        }
+                    })
                 };
                 hub.decide(window, own, note, record).await?
             }

@@ -129,6 +129,12 @@ the last step is one every process calls.
 3. Every process that asked is told the token, or why the window has no mark,
    in `Saved::kept`. The run goes on either way.
 
+One run at a time goes on in a lineage. When another run has begun an epoch
+in the directory, a second launcher or a process alone that entered it, the
+earlier run takes no more checkpoints: the process that would mark its next
+window is refused, and the run ends with status 78. What it had marked by
+then stays, and is what the run that followed resumed from.
+
 ```text
 runs/mlp/
   start-1  start-2          the record of each epoch
@@ -281,6 +287,10 @@ window, and a launcher ends the job without starting a gang again:
 - a checkpoint asked of a driver that keeps no lineage, and a seat with a
   value that is both encoded and described as a part;
 - a log file that is already there.
+
+A run whose lineage [another run has gone on in](#take-a-checkpoint) is
+refused the same way where it would mark its next checkpoint: no other
+attempt would be let to mark it either.
 
 A process that comes to differ later has diverged and leaves with an ordinary
 error: controls or a version that are no longer the window's.

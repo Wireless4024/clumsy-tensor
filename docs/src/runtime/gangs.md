@@ -286,7 +286,7 @@ A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
 | Status | The gang | What the launcher does about it |
 | --- | --- | --- |
 | 0 | started, and every member left well | nothing |
-| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs. Another attempt would be refused the same | ends the others and names the lowest refused slot, with its gang in a job of several |
+| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs, a mark in an epoch its [lineage](#keep-a-lineage) has gone on from. Another attempt would be refused the same | ends the others and names the lowest refused slot, with its gang in a job of several |
 | 78 | was to resume from a window, named with `--base`, that its [lineage](#keep-a-lineage) holds no mark of | starts no member and says which window |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
 | 1 | had a member that sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
@@ -364,7 +364,10 @@ place once and never written again. `start-<epoch>` is the record of an epoch.
 The launcher writes it before any member of the epoch starts, and the epoch
 takes its number from it, so a job launched again on the directory goes on
 after the epochs it finds there. `done-<epoch>-<window>` is the mark of a
-window that is complete, with a token chosen by whoever completed it.
+window that is complete, with a token chosen by whoever completed it. An
+epoch marks its windows while it is the newest. Once another epoch has begun
+in the directory, `Ledger::mark` refuses a mark of the earlier one, and a
+member that leaves with that refusal ends its job with status 78.
 
 Each epoch resumes from a *base*: the highest marked window of the epoch
 before it, or the base of that epoch when it marked none, so an epoch that
@@ -431,10 +434,12 @@ and the sessions and routes between members.
   reads a base is the
   [driver of a mesh program that trains](../training/mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint).
 - **A second launcher on a lineage is not turned away.** It begins an epoch
-  of its own, and both jobs run until the launcher whose epoch is no longer
-  the newest would begin its next one: it ends its job there. Two launchers
-  that begin the same epoch at once are told apart at once, and the one that
-  lost ends with an error before it starts a member.
+  of its own, and both jobs run. The job whose epoch is no longer the newest
+  ends where it would mark its next window, which is
+  [refused](#keep-a-lineage), or where its launcher would begin its next
+  epoch. What it marked before the other began is what the other resumed
+  from. Two launchers that begin the same epoch at once are told apart at
+  once, and the one that lost ends with an error before it starts a member.
 - **A lineage is on a filesystem with hard links that every member sees.**
   A record or a mark is a file linked under its name, and a filesystem that
   cannot link fails the launch with the error of the link.

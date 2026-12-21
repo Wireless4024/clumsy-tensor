@@ -27,6 +27,7 @@ use clumsy_runtime::gang::{
     End,
     Entries,
     Job,
+    Ledger,
     launch,
 };
 use clumsy_runtime::time::sleep;
@@ -97,6 +98,10 @@ struct Asked {
     /// How long this process waits before its first step, in milliseconds: as long as a
     /// restore that is slow in one slot would keep it from the window that takes it back.
     slow: Option<u64>,
+    /// The version before whose checkpoint the next epoch of the lineage begins, as it does
+    /// when another launcher is given the directory. The process that opens the windows
+    /// begins it.
+    followed: Option<u64>,
     /// What each coordinate holds beside what is trained.
     odd: Option<Odd>,
     /// Whether the stores say nothing of what their values are parts of.
@@ -454,6 +459,10 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
                 if falls(false) {
                     die();
                 }
+                if asked.followed == Some(window.at.version) && world.opens() {
+                    let lineage = world.lineage().or(asked.log.as_deref());
+                    Ledger::open(lineage.expect("a run that keeps a lineage"))?.mint(None)?;
+                }
                 let taken = trainer.checkpoint(Duration::from_secs(30)).await?;
                 if falls(true) {
                     die();
@@ -725,6 +734,7 @@ fn a_member_of_a_job_that_trains() {
             // launcher started again first is the next, and no other spoils anything.
             spoils: world.setting("spoils").is_some() && bootstrap.gang.incarnation == 4,
             // Only the last member of that incarnation is slow.
+            followed: world.setting("followed").map(|version| numbers(version)[0]),
             slow: (world.setting("slow").map(|slow| numbers(slow)[0]))
                 .filter(|_| bootstrap.gang.incarnation == 4 && bootstrap.slot == 1),
             unrecorded: world.setting("unrecorded").is_some(),
@@ -1695,6 +1705,67 @@ fn an_epoch_starts_from_the_last_window_that_was_marked() {
             "gang {gang}"
         );
     }
+}
+
+#[test]
+fn an_epoch_that_another_has_followed_takes_no_more_checkpoints() {
+    // A job that takes a checkpoint at the versions 1 and 3. Before the second, the next
+    // epoch of its lineage begins, as it does when another launcher is given the directory.
+    let kept = scratch("followed-kept");
+    let settings = [
+        ("log", kept.to_str().unwrap().to_owned()),
+        ("checkpoint", "1:3".to_owned()),
+        ("followed", "3".to_owned()),
+    ];
+    let (ended, seen) = job("followed", &settings, 3);
+    // The process that would mark the window is refused, and no restart is spent on it.
+    assert_eq!(ended, End::Refused { gang: 0, slot: 0 });
+    let why = said(&seen, 0, 0);
+    assert!(
+        why.contains("epoch 2 has begun") && why.contains("epoch 1 marks no more windows"),
+        "{why}"
+    );
+    // The lineage holds the one mark the first epoch made while it was the last.
+    let mut marks: Vec<_> = (std::fs::read_dir(&kept).unwrap())
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("done-"))
+        .collect();
+    marks.sort();
+    assert_eq!(marks, ["done-1-1"]);
+    // The epoch that followed resumes from it, and so does whoever looks for the newest.
+    let checkpoint = Checkpoint::latest(&kept).unwrap().expect("the first window was marked");
+    let at = Position { version: 1, cursor: 6 };
+    assert_eq!(
+        (checkpoint.epoch(), checkpoint.window(), checkpoint.position()),
+        (1, 1, at)
+    );
+    let latest = Ledger::open(&kept).unwrap().latest().unwrap();
+    let latest = latest.map(|(epoch, base)| (epoch, base.map(|base| (base.epoch, base.window, base.token))));
+    assert_eq!(latest, Some((2, Some((1, 1, checkpoint.token().into())))));
+    // The log of the first epoch says the one checkpoint that was kept.
+    let log = Log::<f64>::read(&log_path(&kept, 1)).unwrap();
+    let said: Vec<_> = log.checkpoints.iter().map(|taken| taken.kept.as_deref()).collect();
+    assert_eq!(said, [Ok(checkpoint.token())]);
+
+    // A process alone whose lineage another run goes on in is refused the same way.
+    let kept = scratch("followed-alone");
+    let asked = Asked {
+        log: Some(kept.clone()),
+        checkpoints: vec![1, 3],
+        followed: Some(3),
+        ..Default::default()
+    };
+    let Err(error) = alone(asked, UNTIL, Vec::new()) else {
+        panic!("a run outlived its lineage");
+    };
+    assert_eq!(exit_status(&error), 78, "{error:#}");
+    assert!(
+        format!("{error:#}").contains("epoch 1 marks no more windows"),
+        "{error:#}"
+    );
+    let ledger = Ledger::open(&kept).unwrap();
+    assert!(ledger.marked(1, 1).unwrap().is_some());
+    assert_eq!(ledger.marked(1, 4).unwrap(), None);
 }
 
 #[test]

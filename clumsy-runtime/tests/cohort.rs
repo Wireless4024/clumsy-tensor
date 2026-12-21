@@ -647,6 +647,59 @@ fn a_decision_is_recorded_before_any_member_hears_it() {
     });
 }
 
+/// One window that the three gangs commit.
+async fn committed(cast: &Cast, states: &mut [State; 3]) -> Window {
+    let [hub, first, second] = states;
+    let (led, one, two) = join3(
+        lead(&cast.hub, hub),
+        follow(&cast.spokes[0], 1, first, Finding::Holds),
+        follow(&cast.spokes[1], 2, second, Finding::Holds),
+    )
+    .await;
+    let led = led.unwrap();
+    assert_eq!(led.2.verdict, Verdict::Commit);
+    assert_eq!((one.unwrap(), two.unwrap()), (led.clone(), led.clone()));
+    led.0
+}
+
+/// Have the hub decide `window` once more, which is how its outcome is said again over the
+/// sessions that stand. No program does it: each spoke reports on the window again, so that
+/// the hub has what a decision takes.
+async fn decided_again(cast: &Cast, window: &Window) {
+    let reports = (cast.spokes.iter().zip(1..)).map(async |(spoke, gang)| {
+        let note = says(gang, 0);
+        spoke.report(window, window.state, Finding::Holds, &note).await
+    });
+    let own = says(0, 0);
+    let decision = cast.hub.decide(window, Finding::Holds, &own, noted);
+    let (decided, reported) = both(decision, try_join_all(reports)).await;
+    reported.unwrap();
+    let decided = decided.unwrap();
+    assert_eq!((decided.window, decided.verdict), (window.number, Verdict::Commit));
+}
+
+#[test]
+fn an_outcome_that_comes_again_or_late_changes_nothing() {
+    cohort(LONG, LONG, async |cast| {
+        let mut states = [State::default(); 3];
+        let first = committed(&cast, &mut states).await;
+        // The outcome of the window comes a second time. The next word that asks something
+        // of a gang is the next window, and each gang applied the first one once.
+        decided_again(&cast, &first).await;
+        let second = committed(&cast, &mut states).await;
+        assert_eq!((first.number, second.number), (0, 1));
+        // The outcome of a window that was passed comes late, after that of a later one, and
+        // the last one comes again behind it.
+        decided_again(&cast, &first).await;
+        decided_again(&cast, &second).await;
+        let third = committed(&cast, &mut states).await;
+        assert_eq!((third.number, third.state), (2, 2));
+        let thrice = State { version: 3, total: 18 };
+        assert_eq!(states, [thrice; 3]);
+        part(&cast, &[0, 1]).await;
+    });
+}
+
 #[test]
 fn a_caller_that_is_no_spoke_of_the_cohort_is_left_out() {
     let mut hosts = Vec::new();
