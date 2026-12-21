@@ -22,7 +22,9 @@
 //! them, the hub. Each member of another gang holds one session to the hub's member in its
 //! own slot, as a [`Spoke`]. The hub's member in slot 0 is the [`Publisher`], which alone
 //! decides what each window of the cohort comes to, and every other member of the hub is a
-//! [`Relay`] between the publisher and the spokes in its slot. Once the cohort has gathered,
+//! [`Relay`] between the publisher and the spokes in its slot. Every member says a short note
+//! with what it found, and the publisher's program is handed the verdict and the
+//! [notes](Reports) before any member hears the decision. Once the cohort has gathered,
 //! losing a spoke gang does not end the hub's attempt: the publisher goes on with the gangs
 //! that stand.
 //!
@@ -58,9 +60,11 @@ pub use cohort::{
     Outcome,
     Publisher,
     Relay,
+    Reports,
     Spoke,
     Verdict,
     Window,
+    report_note_max,
 };
 pub use launch::{
     End,

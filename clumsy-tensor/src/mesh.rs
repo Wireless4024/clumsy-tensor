@@ -44,6 +44,7 @@ mod transit;
 mod value;
 mod world;
 
+pub use cohort::Decided;
 pub use draw::{
     Distribution,
     DrawKey,

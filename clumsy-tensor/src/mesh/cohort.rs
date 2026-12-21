@@ -15,6 +15,7 @@ use clumsy_runtime::gang::{
     Publisher,
     Relay,
     Spoke,
+    Verdict,
     Window,
 };
 use futures_util::FutureExt as _;
@@ -42,6 +43,28 @@ use crate::{
 };
 
 const REPLICA: MeshAxis = MeshAxis::Replica;
+
+/// What a window came to, as the process that decides it holds it before any other hears:
+/// the verdict, and what each process said with what it found.
+pub struct Decided<'a> {
+    pub(super) verdict: Verdict,
+    pub(super) notes: Vec<(u32, u32, &'a [u8])>,
+}
+
+impl Decided<'_> {
+    /// What the window comes to.
+    pub fn verdict(&self) -> Verdict {
+        self.verdict
+    }
+
+    /// The note of each process that reported, with its gang and its slot, in the order of
+    /// the gangs' numbers and then of the slots. A process alone is gang 0 and slot 0. A gang
+    /// that was lost has none, so the notes of a [void](Verdict::Void) window are not those
+    /// of every gang it was sealed with.
+    pub fn notes(&self) -> impl Iterator<Item = (u32, u32, &[u8])> {
+        self.notes.iter().copied()
+    }
+}
 
 /// A member's end of the cohort of its job.
 enum Part {
@@ -167,20 +190,37 @@ impl CohortExchange {
     }
 
     /// Say what this member found in `window`, which it computed from the state of version
-    /// `state`, and take the decision on it. The member that opened the window decides it,
-    /// with `note` on its decision.
-    pub(super) async fn close(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> Result<Outcome> {
+    /// `state`, with `note` on it, and take the decision on the window. The member that
+    /// opened the window decides it, and `record` is called there alone, before any member
+    /// hears the decision.
+    pub(super) async fn close(
+        &self,
+        window: &Window,
+        state: u64,
+        finding: Finding,
+        note: &[u8],
+        record: impl AsyncFnOnce(&Decided<'_>) -> Result<Vec<u8>>,
+    ) -> Result<Outcome> {
         let decided = match self.part()? {
             Part::Publisher(hub) => {
                 let own = if state == window.state { finding } else { Finding::Veto };
-                hub.decide(window, own, note).await?
+                let record = async |reports: &gang::Reports<'_>| {
+                    let notes = reports.notes().map(|(member, slot, note)| (member.gang, slot, note));
+                    let decided = Decided {
+                        verdict: reports.verdict(),
+                        notes: notes.collect(),
+                    };
+                    let recorded = record(&decided).await;
+                    recorded.map_err(|error| io::Error::other(format!("{error:#}")))
+                };
+                hub.decide(window, own, note, record).await?
             }
             Part::Relay(relay) => {
-                relay.report(window, state, finding).await?;
+                relay.report(window, state, finding, note).await?;
                 relay.outcome(window).await?
             }
             Part::Spoke(spoke) => {
-                spoke.report(window, state, finding).await?;
+                spoke.report(window, state, finding, note).await?;
                 spoke.outcome(window).await?
             }
         };

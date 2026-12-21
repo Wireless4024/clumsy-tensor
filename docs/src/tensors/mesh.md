@@ -209,7 +209,8 @@ loop {
     };
     let run = follow(&plan, coord, window.number, &device, world.exchange(), inputs(), region).await?;
     let cotangents = run.backward([Some(seed())]).await?;
-    let outcome = world.close(&window, version, Finding::Holds, b"").await?;
+    let record = async |decided: &Decided<'_>| write_down(&window, decided).await;
+    let outcome = world.close(&window, version, Finding::Holds, &note, record).await?;
     if outcome.verdict == Verdict::Commit {
         version = apply(cotangents);
     }
@@ -221,6 +222,20 @@ The process that opens the windows ends the loop, here at the version `last`.
 When it finishes, `opened` gives every other process nothing and they finish
 too.
 
+Each process closes the window with a short `note` of its own, and the
+process that opened the window decides it. Before any other process hears the
+decision, `write_down` is called there, once, with the verdict and
+[every note](../runtime/gangs.md#run-several-gangs-as-one-job): it is where a
+program writes down what must outlast the decision, and what it returns is
+the note on the outcome. Every process passes the same closure, and it runs
+in one. When it fails, that process ends with nothing said, and no process
+applies the window.
+
+A process alone runs the same loop. It opens its own windows and decides each
+by what it found: committed, or skipped when it vetoes. `world.replicas(&window)`
+says which replicas a window has terms of: every one alone, and those of the
+gangs that stand in a job.
+
 A window is committed when every process holds its results, computed from the
 window's version, and only a committed window is applied. A gang that is lost
 inside a window makes it void: its sums may be short of that replica's share,
@@ -231,7 +246,9 @@ send nothing back. That is the next window when the process that opens it
 knows of the loss by then, and the one after when another slot found the
 loss only [after it reported on the void
 window](../runtime/gangs.md#run-several-gangs-as-one-job). A mean over the
-samples is the program's to divide by what is left.
+samples is the program's to divide by what is left, which
+`world.replicas(&window)` tells it. The gangs of a window are sealed after its
+note is taken, so the note cannot say which they are.
 
 ## Random values
 
@@ -266,9 +283,11 @@ value would find there, however the value is cut.
   its program chooses, and a launcher's setting
   [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
 - **Between gangs only the sum of an input's cotangent crosses**, inside a
-  window, and a window carries one run. A `World` of one gang, or of a
-  process alone, has no windows: its replicas hand their shares to each
-  other as its slices do. A gang that was lost does not
+  window, and a window carries one run. In a `World` of one gang, or of a
+  process alone, the replicas hand their shares to each other as its slices
+  do. A process alone has windows of its own. One gang of several processes
+  has none and refuses one: its members have no way to tell each other what
+  they found. A gang that was lost does not
   [join again](../runtime/gangs.md#limits), and nothing weighs the samples of
   the replicas that are left. Replicas in gangs have run on the CPU in F64,
   as three gangs of two members.

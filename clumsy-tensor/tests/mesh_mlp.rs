@@ -36,6 +36,7 @@ use clumsy_tensor::autograd::{
     backward,
 };
 use clumsy_tensor::mesh::{
+    Decided,
     Declared,
     Exchange,
     ExchangeEntry,
@@ -502,6 +503,11 @@ fn a_member_of_a_gang_of_processes() {
         };
         let at = coord.index(SLICE);
         let device = named.as_ref().unwrap_or(&Device::Cpu);
+        // One gang of several processes has no windows, and no member of it opens them.
+        assert!(!world.opens());
+        if world.setting("window").is_some() {
+            world.open(0, b"").await?;
+        }
         // The member a job names is killed in the first incarnation of its gang, while it
         // holds an input on its device and its peers wait to hear from it.
         let dies = world.setting("dies").map(|slot| slot.parse::<u32>().unwrap());
@@ -587,8 +593,74 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
             program.stderr(Stdio::null());
             let ended = launch(&job, &mut program).unwrap();
             assert!(matches!(ended, End::Refused { .. }), "{ended:?}");
+        } else {
+            // So is a program that opens a window in one gang: its members have no way to
+            // tell each other what they found, and another attempt would have none either.
+            let settings = Entries::new([("window", "open")]).unwrap();
+            let job = Job {
+                settings,
+                restarts: 1,
+                ..job
+            };
+            program.stderr(Stdio::null());
+            let ended = launch(&job, &mut program).unwrap();
+            assert!(matches!(ended, End::Refused { .. }), "{ended:?}");
         }
     }
+}
+
+/// A process alone opens its own windows and decides them by what it found: it is every
+/// replica of its mesh, and nobody can be lost to it.
+#[test]
+fn a_process_alone_opens_and_decides_its_windows() {
+    if Bootstrap::from_env().unwrap().is_some() {
+        return;
+    }
+    let alone = async {
+        let (mesh, _, _) = replicas();
+        let world = World::enter(mesh).await?;
+        assert!(world.opens());
+        assert_eq!(world.epoch(), 0);
+        let found = [
+            (0, Finding::Holds, Verdict::Commit),
+            (1, Finding::Veto, Verdict::Skip),
+            // A window that was computed from another state than it was opened on is skipped.
+            (7, Finding::Holds, Verdict::Skip),
+        ];
+        for (number, (state, finding, verdict)) in (0..).zip(found) {
+            let window = world.open(1.min(number), b"go").await?;
+            assert_eq!(
+                (window.number, window.generation, &*window.note),
+                (number, 0, &b"go"[..])
+            );
+            assert!(window.sealed.is_empty());
+            assert_eq!(*world.replicas(&window), [0, 1, 2]);
+            // A window is closed before the next is opened, and nobody else opens one.
+            assert!(world.open(0, b"").await.is_err());
+            assert!(world.opened().await.is_err());
+            let record = async |decided: &Decided<'_>| {
+                // The record is handed the verdict and what this process said.
+                assert_eq!(decided.verdict(), verdict);
+                assert_eq!(decided.notes().collect::<Vec<_>>(), [(0, 0, &b"mine"[..])]);
+                Ok(b"written".to_vec())
+            };
+            let outcome = world.close(&window, state, finding, b"mine", record).await?;
+            assert_eq!(
+                (outcome.window, outcome.verdict, &*outcome.note),
+                (number, verdict, &b"written"[..])
+            );
+            // A window is closed once.
+            let again = world.close(&window, state, finding, b"", async |_| Ok(Vec::new()));
+            assert!(again.await.is_err());
+        }
+        // A record that cannot be made leaves the window undecided.
+        let window = world.open(1, b"").await?;
+        let full = async |_: &Decided<'_>| Err(Error::msg("the disk is full"));
+        let told = world.close(&window, 1, Finding::Holds, b"", full).await.unwrap_err();
+        assert!(told.to_string().contains("the disk is full"), "{told}");
+        world.finish().await
+    };
+    clumsy_runtime::run(alone).unwrap();
 }
 
 /// CUDA runs one slice and HIP the other. What one sends leaves its card for host memory and
@@ -1323,7 +1395,23 @@ fn a_member_of_a_job_of_gangs() {
                 die();
             }
             let seen = replica_slice(&plan, &wholes, &seed, coord, window.number, world.exchange()).await?;
-            let outcome = world.close(&window, committed, Finding::Holds, b"").await?;
+            // Every member says where it sits, and the one that decides puts what it was told
+            // on the outcome: one note from each member of each gang that stands.
+            let said = [replica as u8, slice as u8];
+            let record = async |decided: &Decided<'_>| {
+                let notes = decided.notes().flat_map(|(gang, slot, note)| {
+                    assert_eq!(note, [gang as u8, slot as u8]);
+                    note.to_vec()
+                });
+                Ok(notes.collect())
+            };
+            let outcome = world.close(&window, committed, Finding::Holds, &said, record).await?;
+            if outcome.verdict == Verdict::Commit {
+                let stand = world.replicas(&window);
+                assert_eq!(stand.len(), window.sealed.len());
+                let all = stand.iter().flat_map(|gang| [[*gang as u8, 0], [*gang as u8, 1]]);
+                assert_eq!(*outcome.note, *all.flatten().collect::<Vec<u8>>());
+            }
             match (outcome.verdict, window.sealed.len()) {
                 // The same operations on the same bytes in the same order, with the other
                 // replicas in other gangs: the member of gang 0 adds the terms as each

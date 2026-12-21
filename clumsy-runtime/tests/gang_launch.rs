@@ -555,7 +555,7 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
             }
         }
         let sum = spoke.share(&window, 0, &share).await?;
-        spoke.report(&window, window.state, Finding::Holds).await?;
+        spoke.report(&window, window.state, Finding::Holds, b"").await?;
         let outcome = spoke.outcome(&window).await?;
         spoke.finish().await?;
         (sum, outcome)
@@ -584,7 +584,9 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
             _ => {}
         }
         let sum = hub.reduce(&window, 0, share.len(), add).await?;
-        let outcome = hub.decide(&window, Finding::Holds, b"").await?;
+        let outcome = hub
+            .decide(&window, Finding::Holds, b"", async |_| Ok(Vec::new()))
+            .await?;
         hub.finish().await?;
         (sum, outcome)
     } else {
@@ -598,7 +600,7 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
             signal_self(libc::SIGKILL);
         }
         let sum = relay.reduce(&window, 0, share.len(), add).await?;
-        relay.report(&window, window.state, Finding::Holds).await?;
+        relay.report(&window, window.state, Finding::Holds, b"").await?;
         let outcome = relay.outcome(&window).await?;
         relay.finish().await?;
         (sum, outcome)

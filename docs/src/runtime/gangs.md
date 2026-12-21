@@ -156,7 +156,9 @@ opens numbered *windows*, one round of the cohort each. In a window every
 spoke sends a share of each entry to the hub's member in its slot, which
 reduces the shares with its own and sends the result back. Every spoke
 reports what it found, every relay reports on its slot, and the publisher
-decides once for all of them.
+decides once for all of them. Each member says a short note with what it
+found, and before anyone hears the decision the publisher's program is handed
+the verdict and every note.
 
 ```rust,ignore
 let attempt = join(&bootstrap, &entries).await?;
@@ -165,7 +167,7 @@ if attempt.gang().gang != 0 {
     let spoke = Spoke::call(&attempt).await?;
     while let Some(window) = spoke.opened().await? {
         let sum = spoke.share(&window, 0, &share).await?;
-        spoke.report(&window, state, Finding::Holds).await?;
+        spoke.report(&window, state, Finding::Holds, &note).await?;
         let outcome = spoke.outcome(&window).await?;
         state = apply(state, &sum, outcome.verdict);
     }
@@ -175,7 +177,8 @@ if attempt.gang().gang != 0 {
     for _ in 0..rounds {
         let window = hub.open(state, b"").await?;
         let sum = hub.reduce(&window, 0, share.len(), add).await?;
-        let outcome = hub.decide(&window, Finding::Holds, b"").await?;
+        let record = async |reports: &Reports<'_>| write_down(&window, reports).await;
+        let outcome = hub.decide(&window, Finding::Holds, &note, record).await?;
         state = apply(state, &sum, outcome.verdict);
     }
     hub.finish().await?;
@@ -183,7 +186,7 @@ if attempt.gang().gang != 0 {
     let relay = Relay::gather(&attempt).await?;
     while let Some(window) = relay.opened().await? {
         let sum = relay.reduce(&window, 0, share.len(), add).await?;
-        relay.report(&window, state, Finding::Holds).await?;
+        relay.report(&window, state, Finding::Holds, &note).await?;
         let outcome = relay.outcome(&window).await?;
         state = apply(state, &sum, outcome.verdict);
     }
@@ -192,17 +195,28 @@ if attempt.gang().gang != 0 {
 attempt.finish().await?;
 ```
 
-A share is bytes of the program's own, and so is a short note on a window or
-an outcome: the cohort carries no tensor. `add` is the program's too. A
+A share is bytes of the program's own, and so is a short note on a window, a
+report or an outcome: the cohort carries no tensor. `add` is the program's
+too. A
 member of the hub hands it the shares of the other gangs in the order of
 their numbers, it adds the hub's own, and what it gives back is as long as a
 share. Either end can also check that the other holds the same bytes under a
 name with `agree`, as the members of one gang do with a plan: a spoke that
 holds other bytes than its hub is refused. A note is said in one word of at
 most 4096 bytes together with the cohort's own fields, the gangs of a window
-among them, and a longer one ends the publisher's attempt. A window ends in
-one of three ways, the same for every member of every gang it was opened
-with:
+among them, and a longer one ends the publisher's attempt. A relay says the
+notes of every gang in its slot in one word, so a report's note is shorter:
+`report_note_max(gangs)` bytes, 1339 in a job of three gangs. A member whose
+note is longer ends its own attempt and nobody else's.
+
+`write_down` is the program's record of the decision. It is called once, when
+the verdict stands and before any member hears it, with the verdict and the
+note of every member that reported, by gang and then by slot. What it returns
+is the note on the outcome. A record that fails ends the publisher's attempt
+with nothing said, so no member applies a window whose record was not made.
+The publisher runs meanwhile, and a launcher ends a running member that has
+moved nothing for longer than a pass may take. A window ends in one of three
+ways, the same for every member of every gang it was opened with:
 
 | Verdict | When | What a member does |
 | --- | --- | --- |

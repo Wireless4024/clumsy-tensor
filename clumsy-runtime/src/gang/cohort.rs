@@ -10,7 +10,9 @@
 //! In a window each spoke [sends its shares](Spoke::share), the hub's member in its slot
 //! [reduces](Publisher::reduce) them with its own and sends each result back, each spoke
 //! [reports](Spoke::report), each relay [reports on its slot](Relay::report), and the
-//! publisher [decides](Publisher::decide) once for every slot.
+//! publisher [decides](Publisher::decide) once for every slot. A report carries a short note
+//! of its member's, and before anyone hears a decision the publisher's program is handed the
+//! verdict and every note, to write down what it must.
 //!
 //! Once a cohort has gathered, the loss of a spoke is a value at the hub and never the end of
 //! the hub's attempt. A transfer that began runs to its end with the lost gang's term left
@@ -165,6 +167,56 @@ pub enum Finding {
     Holds,
     /// The member would not apply the window.
     Veto,
+}
+
+/// What the publisher holds of a window once it is decided and before any member hears: the
+/// verdict, and the note of every member that reported.
+pub struct Reports<'a> {
+    verdict: Verdict,
+    notes: &'a [(Member, u32, Box<[u8]>)],
+}
+
+impl Reports<'_> {
+    /// What the window comes to. The program reads it and cannot change it.
+    pub fn verdict(&self) -> Verdict {
+        self.verdict
+    }
+
+    /// The note of each member that reported, with its gang and its slot, in the order of the
+    /// gangs' numbers and then of the slots. The publisher's own is among them. A gang that is
+    /// out of the cohort has none, so the notes of a [void](Verdict::Void) window are not
+    /// those of every sealed gang.
+    pub fn notes(&self) -> impl Iterator<Item = (Member, u32, &[u8])> {
+        self.notes.iter().map(|(member, slot, note)| (*member, *slot, &**note))
+    }
+}
+
+// What a relay's word holds beside the notes: its tag, the window, its finding and two counts.
+const COLUMN_FIXED: usize = 1 + 8 + 1 + 4 + 4;
+// What a relay's word holds of each gang beside its note: the gang as one that is out, and
+// the gang and the length of its note.
+const COLUMN_EACH: usize = 12 + 4 + 4;
+
+/// The longest note a report carries in a job of `gangs` gangs. A relay says the notes of
+/// every gang in its slot in one word, which holds [`NOTE_MAX`](super::NOTE_MAX) bytes, so
+/// the more gangs a job has the shorter each note is.
+pub fn report_note_max(gangs: u32) -> usize {
+    let each = (NOTE_MAX - COLUMN_FIXED) / gangs.max(1) as usize;
+    each.saturating_sub(COLUMN_EACH)
+}
+
+/// A member's own check of the note it reports: one that is too long ends its attempt, and
+/// nobody else's.
+fn short(own: &Shared, gangs: u32, note: &[u8]) -> io::Result<()> {
+    let longest = report_note_max(gangs);
+    if note.len() > longest {
+        let long = format!(
+            "the note of a report takes {} bytes, and in a job of {gangs} gangs it holds {longest}",
+            note.len()
+        );
+        return Err(own.failed(io::Error::other(long)));
+    }
+    Ok(())
 }
 
 /// The windows whose outcome a member has taken. An outcome is taken once: one that comes
@@ -407,9 +459,10 @@ impl Link {
         }
     }
 
-    /// The report on `window` from this spoke, which has the deadline of a pass to say it. A
-    /// spoke that says anything else, or nothing in time, is lost.
-    async fn reported(&self, window: u64) -> Option<(u64, Finding)> {
+    /// The report on `window` from this spoke, which has the deadline of a pass to say it:
+    /// the state it computed from, what it found and its note, which is no longer than
+    /// `longest`. A spoke that says anything else, or nothing in time, is lost.
+    async fn reported(&self, window: u64, longest: usize) -> Option<Report> {
         let heard = match self.route.within("for a report", self.hear()).await {
             Ok(heard) => heard,
             Err(late) if late.kind() == io::ErrorKind::TimedOut => {
@@ -423,9 +476,9 @@ impl Link {
             if (from.u8().ok()?, from.u64().ok()?) != (REPORT, window) {
                 return None;
             }
-            let report = (from.u64().ok()?, finding(from.u8().ok()?).ok()?);
-            from.end().ok()?;
-            Some(report)
+            let (state, found) = (from.u64().ok()?, finding(from.u8().ok()?).ok()?);
+            let note: Box<[u8]> = from.0.into();
+            (note.len() <= longest).then_some((state, found, note))
         };
         let report = heard.and_then(|said| read(&said));
         if report.is_none() {
@@ -434,10 +487,10 @@ impl Link {
         report
     }
 
-    /// What this relay says of `window` in its slot: what it found there, and the gangs that
-    /// are out of the cohort there. A relay that says anything else ends this member's
-    /// attempt.
-    async fn column(&self, window: u64) -> io::Result<(Finding, Vec<Member>)> {
+    /// What this relay says of `window` in its slot: what it found there, the gangs that are
+    /// out of the cohort there, and the note of each gang that reported there, its own among
+    /// them. A relay that says anything else ends this member's attempt.
+    async fn column(&self, window: u64) -> io::Result<Said> {
         let read = |said: Option<Box<[u8]>>| {
             let said = said.ok_or_else(|| malformed("a relay parted inside a window"))?;
             let mut from = Reader(&said);
@@ -447,8 +500,13 @@ impl Link {
             let found = finding(from.u8()?)?;
             let out = (0..from.u32()?).map(|_| member(&mut from));
             let out = out.collect::<io::Result<Vec<Member>>>()?;
+            let mut notes = Vec::new();
+            for _ in 0..from.u32()? {
+                let gang = from.u32()?;
+                notes.push((gang, from.bytes()?.into()));
+            }
             from.end()?;
-            Ok((found, out))
+            Ok((found, out, notes))
         };
         read(self.hear().await?).map_err(|error| self.end.failed(error))
     }
@@ -565,15 +623,23 @@ fn of(gang: &Identity) -> Member {
     }
 }
 
-fn report(window: u64, state: u64, finding: Finding) -> Vec<u8> {
+/// What a member says of a window: the state it computed from, what it found, and its note.
+type Report = (u64, Finding, Box<[u8]>);
+
+/// What a relay says of a window in its slot: what it found there, the gangs that are out
+/// there, and the note of each gang that reported there.
+type Said = (Finding, Vec<Member>, Vec<(u32, Box<[u8]>)>);
+
+fn report(window: u64, state: u64, finding: Finding, note: &[u8]) -> Vec<u8> {
     let mut said = vec![REPORT];
     said.extend(window.to_be_bytes());
     said.extend(state.to_be_bytes());
     said.push(finding as u8);
+    said.extend(note);
     said
 }
 
-fn column(window: u64, finding: Finding, out: &[Member]) -> Vec<u8> {
+fn column(window: u64, finding: Finding, out: &[Member], notes: &[(u32, &[u8])]) -> Vec<u8> {
     let mut said = vec![COLUMN];
     said.extend(window.to_be_bytes());
     said.push(finding as u8);
@@ -581,6 +647,12 @@ fn column(window: u64, finding: Finding, out: &[Member]) -> Vec<u8> {
     for member in out {
         said.extend(member.gang.to_be_bytes());
         said.extend(member.incarnation.to_be_bytes());
+    }
+    said.extend((notes.len() as u32).to_be_bytes());
+    for (gang, note) in notes {
+        said.extend(gang.to_be_bytes());
+        said.extend((note.len() as u32).to_be_bytes());
+        said.extend(*note);
     }
     said
 }
@@ -737,14 +809,17 @@ struct Column {
     own: Rc<Shared>,
     /// One session per spoke gang, in the order of the gangs' numbers.
     links: Box<[Link]>,
+    /// How many gangs the job has.
+    gangs: u32,
 }
 
 impl Column {
-    fn new(own: Rc<Shared>, mut links: Vec<Link>) -> Self {
+    fn new(own: Rc<Shared>, mut links: Vec<Link>, gangs: u32) -> Self {
         links.sort_by_key(|link| link.end.peer.gang);
         Self {
             own,
             links: links.into(),
+            gangs,
         }
     }
 
@@ -815,11 +890,24 @@ impl Column {
     }
 
     /// Whether every gang of `window` reports in this slot that the window holds, computed
-    /// from the window's state. Each report is awaited for the deadline of a pass.
-    async fn holds(&self, window: &Window) -> bool {
-        let reports = join_all(self.sealed(window).map(|link| link.reported(window.number))).await;
-        let held = |report: &Option<(u64, Finding)>| *report == Some((window.state, Finding::Holds));
-        reports.iter().all(held)
+    /// from the window's state, and the note of each gang that reported, in the order of the
+    /// gangs' numbers. Each report is awaited for the deadline of a pass.
+    async fn reports(&self, window: &Window) -> (bool, Vec<(u32, Box<[u8]>)>) {
+        let longest = report_note_max(self.gangs);
+        let heard = self.sealed(window).map(|link| async move {
+            let report = link.reported(window.number, longest).await;
+            (link.end.peer.gang, report)
+        });
+        let (mut held, mut notes) = (true, Vec::new());
+        for (gang, report) in join_all(heard).await {
+            let Some((state, found, note)) = report else {
+                held = false;
+                continue;
+            };
+            held &= state == window.state && found == Finding::Holds;
+            notes.push((gang, note));
+        }
+        (held, notes)
     }
 
     /// Part from every gang that stands.
@@ -864,7 +952,7 @@ impl Publisher {
             links.into_iter().partition(|link| link.end.kind == Peer::Own);
         relays.sort_by_key(|link| link.end.slot);
         Ok(Self {
-            column: Column::new(own, spokes),
+            column: Column::new(own, spokes, among.gangs),
             relays: relays.into(),
             out: RefCell::default(),
             generation: Cell::new(0),
@@ -970,49 +1058,82 @@ impl Publisher {
     }
 
     /// Decide `window` and tell every member of every sealed gang that stands, the hub's
-    /// through its relays.
+    /// through its relays. `own` is what this member found and `note` what it says of it, as
+    /// a [report](Spoke::report) says both for any other member.
     ///
     /// Each sealed gang's report in this slot is awaited for the deadline of a pass, and each
     /// relay's on its own slot for as long as the relay takes. The window is
     /// [void](Verdict::Void) when a sealed gang is out of the cohort in any slot,
     /// [skipped](Verdict::Skip) when a member of the hub or a report vetoes it or a member
-    /// computed from another state, and [committed](Verdict::Commit) otherwise. A gang the
-    /// outcome does not reach is lost, and the outcome stands.
+    /// computed from another state, and [committed](Verdict::Commit) otherwise.
     ///
-    /// The outcome is said in one word, its note included. A word holds
-    /// [`NOTE_MAX`](super::NOTE_MAX) bytes, and an outcome that takes more ends this member's
-    /// attempt before anything is decided.
-    pub async fn decide(&self, window: &Window, own: Finding, note: &[u8]) -> io::Result<Outcome> {
+    /// `record` is called once, when the verdict stands and before any member hears it, with
+    /// the verdict and every note. It is where the program writes down what must outlast the
+    /// decision, and what it returns is the note on the outcome. A record that fails ends
+    /// this member's attempt with nothing said, so no member applies a window whose record
+    /// was not made. This member runs meanwhile: a record that moves nothing for longer than
+    /// a launcher waits on a running member is ended by it.
+    ///
+    /// A gang the outcome does not reach is lost, and the outcome stands. The outcome is said
+    /// in one word, its note included. A word holds [`NOTE_MAX`](super::NOTE_MAX) bytes, and an
+    /// outcome that takes more ends this member's attempt after its record was made.
+    pub async fn decide(
+        &self,
+        window: &Window,
+        own: Finding,
+        note: &[u8],
+        record: impl AsyncFnOnce(&Reports<'_>) -> io::Result<Vec<u8>>,
+    ) -> io::Result<Outcome> {
         let me = &self.column.own;
         me.check()?;
-        let mut decided = Outcome {
-            window: window.number,
-            verdict: Verdict::Void,
-            note: note.into(),
-        };
-        fits(&outcome(&decided), "an outcome with its note").map_err(|error| me.failed(error))?;
-        let mut held = self.column.holds(window).await && own == Finding::Holds;
+        short(me, self.column.gangs, note)?;
+        let (held, heard) = self.column.reports(window).await;
+        let mut held = held && own == Finding::Holds;
+        let hub = of(&me.gang);
+        let mut notes: Vec<(u32, u32, Box<[u8]>)> = vec![(hub.gang, 0, note.into())];
+        notes.extend(heard.into_iter().map(|(gang, note)| (gang, 0, note)));
         // A relay hears its spokes first, each for the deadline of a pass. How long that takes
         // is the relay's to answer for, and nobody expects this member to move anything.
         me.stage(Stage::Idle);
         let columns = join_all(self.relays.iter().map(|relay| relay.column(window.number))).await;
         me.stage(Stage::Running);
         let mut out: Vec<Member> = self.column.out().collect();
-        for column in columns {
-            let (found, gone) = column?;
+        for (relay, column) in self.relays.iter().zip(columns) {
+            let (found, gone, said) = column?;
             held &= found == Finding::Holds;
             out.extend(gone);
+            notes.extend(said.into_iter().map(|(gang, note)| (gang, relay.end.slot, note)));
         }
         me.check()?;
-        decided.verdict = if window.sealed.iter().any(|member| out.contains(member)) {
+        let verdict = if window.sealed.iter().any(|member| out.contains(member)) {
             Verdict::Void
         } else if held {
             Verdict::Commit
         } else {
             Verdict::Skip
         };
+        // A note is of a sealed gang that stands: a gang that is out has none.
+        let sealed = |gang: u32| window.sealed.iter().find(|member| member.gang == gang);
+        let mut noted = Vec::with_capacity(notes.len());
+        for (gang, slot, note) in notes {
+            let member =
+                *sealed(gang).ok_or_else(|| me.failed(malformed("a note of a gang the window is not sealed with")))?;
+            if !out.contains(&member) {
+                noted.push((member, slot, note));
+            }
+        }
+        noted.sort_by_key(|(member, slot, _)| (member.gang, *slot));
         self.out.borrow_mut().extend(out);
+        let reports = Reports { verdict, notes: &noted };
+        let note = record(&reports).await.map_err(|error| me.failed(error))?;
+        me.check()?;
+        let decided = Outcome {
+            window: window.number,
+            verdict,
+            note: note.into(),
+        };
         let said = outcome(&decided);
+        fits(&said, "an outcome with its note").map_err(|error| me.failed(error))?;
         both(self.column.tell(window, &said), self.relay(&said)).await;
         me.check()?;
         Ok(decided)
@@ -1120,7 +1241,7 @@ impl Relay {
                 link,
                 decided: Ledger::default(),
             },
-            column: Column::new(own, links),
+            column: Column::new(own, links, among.gangs),
         })
     }
 
@@ -1167,16 +1288,21 @@ impl Relay {
 
     /// Tell the publisher what `window` came to in this slot: whether this member, which
     /// computed it from the state of version `state`, and every sealed gang's report hold it,
-    /// and which gangs are out of the cohort here. Each sealed gang's report is awaited for
-    /// the deadline of a pass.
-    pub async fn report(&self, window: &Window, state: u64, finding: Finding) -> io::Result<()> {
+    /// which gangs are out of the cohort here, and what each member here says of the window,
+    /// this one with `note`. Each sealed gang's report is awaited for the deadline of a pass.
+    /// A note longer than [a report carries](report_note_max) ends this member's attempt.
+    pub async fn report(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
         let own = &self.column.own;
         own.check()?;
-        let held = self.column.holds(window).await && state == window.state;
+        short(own, self.column.gangs, note)?;
+        let (held, heard) = self.column.reports(window).await;
+        let held = held && state == window.state;
         own.check()?;
         let out: Vec<Member> = self.column.out().collect();
         let found = if held { finding } else { Finding::Veto };
-        let said = column(window.number, found, &out);
+        let mut notes = vec![(own.gang.gang, note)];
+        notes.extend(heard.iter().map(|(gang, note)| (*gang, &**note)));
+        let said = column(window.number, found, &out, &notes);
         fits(&said, "a relay's report").map_err(|error| own.failed(error))?;
         self.publisher.link.say(said).await
     }
@@ -1219,6 +1345,8 @@ impl Relay {
 /// A spoke's end of a cohort, at one member of a gang that is not the hub.
 pub struct Spoke {
     hub: Follower,
+    /// How many gangs the job has.
+    gangs: u32,
 }
 
 impl Spoke {
@@ -1254,6 +1382,7 @@ impl Spoke {
                 link,
                 decided: Ledger::default(),
             },
+            gangs: among.gangs,
         })
     }
 
@@ -1310,9 +1439,12 @@ impl Spoke {
     }
 
     /// Report what this member found in `window`, which it computed from the state of
-    /// version `state`.
-    pub async fn report(&self, window: &Window, state: u64, finding: Finding) -> io::Result<()> {
-        self.hub.link.say(report(window.number, state, finding)).await
+    /// version `state`, with a `note` on it whose meaning is the program's. The publisher's
+    /// program is handed every note when the window is decided. A note longer than
+    /// [a report carries](report_note_max) ends this member's attempt.
+    pub async fn report(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> io::Result<()> {
+        short(&self.hub.own, self.gangs, note)?;
+        self.hub.link.say(report(window.number, state, finding, note)).await
     }
 
     /// Wait for the decision on `window`, as long as that takes. A word of the hub's that is
