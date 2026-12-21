@@ -238,3 +238,30 @@ and the sessions and routes between members.
 
 Members on other hosts are
 [separate work](https://github.com/Wireless4024/clumsy-tensor/issues/80).
+
+## Non-goals
+
+A gang fails as a whole and starts again as a whole. The following are left
+out on purpose, since each would have a part of a gang outlive the rest.
+
+- **Transactions around single tensor operations.** Nothing is committed or
+  rolled back per operation. A pass ends for every member, or the gang ends.
+- **Recovering a lost shard in place.** A member that is lost takes its
+  tensors with it, and nothing rebuilds its share beside the members that are
+  left.
+- **Moving ownership while a gang runs.** A coordinate belongs to one slot
+  from the start of an incarnation to its end.
+- **Distributed reference counting.** A tensor is owned by the process that
+  holds it, and what crosses a route is a copy.
+- **A global autograd graph.** Each member records a tape of its own, and the
+  plan row says where a cotangent crosses between them.
+- **Automatic failover.** No member takes over for one that failed, whatever
+  it was to its gang: the one that accepts the requests, or one that publishes
+  a checkpoint.
+- **A cluster scheduler.** The launcher starts the members of one job and ends
+  them. It does not queue jobs, pick machines or share them between jobs.
+- **Resuming a collective part-way.** A hand-off that did not end is not
+  taken up by the next incarnation.
+- **Moving a request's caches to another member.** An interrupted request is
+  asked again and computed from its start. What a failed member had cached for
+  it, the keys and values of attention for one, is gone with that member.
