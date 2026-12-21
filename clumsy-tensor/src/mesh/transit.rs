@@ -194,7 +194,10 @@ impl<'a> Lane<'a> {
     }
 
     /// What `peer` sends here, in the shape `dims`.
-    async fn receive(&self, peer: u32, dims: &[usize]) -> Result<Tensor> {
+    fn receive<'b>(&self, peer: u32, dims: &'b [usize]) -> LocalBoxFuture<'b, Result<Tensor>>
+    where
+        'a: 'b,
+    {
         let seat = self.seat;
         let key = ExchangeKey::new(seat.pass, self.entry, self.at(peer), seat.coord);
         let landing = Landing {
@@ -202,7 +205,7 @@ impl<'a> Lane<'a> {
             dims,
             device: &seat.device,
         };
-        seat.exchange.receive(key, landing).await
+        seat.exchange.receive(key, landing)
     }
 
     /// The sum along the axis in ascending index order, with `mine` as this coordinate's term.

@@ -173,8 +173,8 @@ impl<const I: usize, const O: usize> Run<I, O> {
     /// of the row under the pass number of the run, and a coordinate with nothing to send for
     /// one sends zeros.
     ///
-    /// A pass that is refused, fails or is dropped before it ends poisons the exchange of the
-    /// run, as [`follow`](super::follow) does.
+    /// A pass that has started and is then refused, fails or is dropped before it ends poisons
+    /// the exchange of the run, as [`follow`](super::follow) does.
     pub async fn backward(self, cotangents: [Option<Tensor>; O]) -> Result<[Option<Tensor>; I]> {
         let underway = Underway::new(self.seat.exchange.clone());
         let returned = self.send_back(cotangents).await;

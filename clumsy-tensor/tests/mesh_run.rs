@@ -1,5 +1,6 @@
 //! Runs: a region computed at every coordinate by following its plan row.
 
+use std::future::pending;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -457,7 +458,7 @@ fn pinned() -> Declared {
 /// What a coordinate is told when the hand-off it waits on has ended.
 fn ended(error: &Error) -> String {
     let told = format!("{error:#}");
-    assert!(told.contains("carries nothing any more"), "{told}");
+    assert_eq!(told.matches("carries nothing any more").count(), 1, "{told}");
     told
 }
 
@@ -485,9 +486,12 @@ async fn a_refused_coordinate_ends_the_wait_of_its_peer() -> Result<()> {
     let told = ended(&waited.unwrap_err());
     assert!(told.contains(&format!("{refused:#}")), "{told}");
 
-    // Nothing is carried afterwards either.
-    let late = run(1, [Some(ramp(&[3], 1.))]).await.unwrap_err();
-    ended(&late);
+    // Nothing is carried afterwards either, and the first cause stays the one that is told.
+    for _ in 0..2 {
+        let late = run(1, [Some(ramp(&[3], 1.))]).await.unwrap_err();
+        let told = ended(&late);
+        assert!(told.contains(&format!("{refused:#}")), "{told}");
+    }
     Ok(())
 }
 
@@ -495,21 +499,20 @@ async fn a_refused_coordinate_ends_the_wait_of_its_peer() -> Result<()> {
 async fn a_dropped_run_ends_the_wait_of_its_peer() -> Result<()> {
     let plan = Rc::new(dry_run(two(), [pinned()], handed_over).await?);
     let exchange = Rc::new(LocalExchange::new());
-    let run = |slice, inputs| {
-        follow(
-            &plan,
-            at(slice),
-            PASS,
-            &Device::Cpu,
-            exchange.clone(),
-            inputs,
-            handed_over,
-        )
-    };
+    let waiting = follow(&plan, at(0), PASS, &Device::Cpu, exchange.clone(), [None], handed_over);
 
-    // The first slice starts to wait and is given up on.
-    assert!(run(0, [None]).now_or_never().is_none());
-    let told = ended(&run(1, [Some(ramp(&[3], 1.))]).await.unwrap_err());
+    // The second slice holds the value, stalls before it hands it over and is given up on.
+    let stalled = async |held: [MeshValue; 1]| {
+        pending::<()>().await;
+        handed_over(held).await
+    };
+    let given_up = async {
+        let inputs = [Some(ramp(&[3], 1.))];
+        let run = follow(&plan, at(1), PASS, &Device::Cpu, exchange.clone(), inputs, stalled);
+        assert!(run.now_or_never().is_none());
+    };
+    let (waited, ()) = join(waiting, given_up).await;
+    let told = ended(&waited.unwrap_err());
     assert!(told.contains("dropped its run"), "{told}");
     Ok(())
 }
@@ -543,5 +546,7 @@ async fn a_refused_cotangent_ends_the_wait_of_its_peer() -> Result<()> {
     let (waited, refused) = back.await;
     assert_eq!(refusal(&refused.unwrap_err()).cause, Cause::Cotangent { output: 0 });
     ended(&waited.unwrap_err());
+    // The half the second slice handed over was never taken.
+    assert_eq!(exchange.pending(), 1);
     Ok(())
 }

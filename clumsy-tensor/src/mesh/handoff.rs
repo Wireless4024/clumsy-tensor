@@ -185,11 +185,16 @@ impl Exchange for LocalExchange {
                 return;
             }
             state.poisoned = Some(cause.into());
-            let waiting = state.slots.drain().filter_map(|(_, slot)| match slot {
-                Slot::Waiting(receiver) => Some(receiver),
-                Slot::Ready(_) => None,
+            let mut waiting = Vec::new();
+            // A payload handed over stays counted by `pending`: no receive takes it any more.
+            state.slots.retain(|_, slot| match slot {
+                Slot::Ready(_) => true,
+                Slot::Waiting(receiver) => {
+                    waiting.push(receiver.clone());
+                    false
+                }
             });
-            waiting.collect()
+            waiting
         };
         for receiver in waiting {
             receiver.wake();

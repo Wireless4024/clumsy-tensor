@@ -157,8 +157,11 @@ pub async fn dry_run<const I: usize, const O: usize>(
 /// recording mode around the call is not read, and a step records exactly when its row tracks
 /// its result. [`Run::backward`] is the way back to the inputs.
 ///
-/// A run that is refused, fails or is dropped before it ends poisons `exchange`, so the other
-/// coordinates end with its cause instead of waiting for it.
+/// A run that has started and is then refused, fails or is dropped before it ends poisons
+/// `exchange`, so the other coordinates end with its cause instead of waiting for it. A run
+/// starts at the first poll of this future. The poison is the exchange's and stays: every
+/// other pass in flight on it ends as well and no later one is carried, so trying again takes
+/// a new exchange.
 pub async fn follow<const I: usize, const O: usize>(
     plan: &Rc<SemanticPlan>,
     coord: MeshCoord,

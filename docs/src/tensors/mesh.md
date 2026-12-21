@@ -44,7 +44,9 @@ Every region goes through the same four steps:
    number, and they run together, as under `try_join` in the example: a
    coordinate waits at an exchange until its peer has sent, and nothing times
    out. A coordinate that is refused, fails or is dropped part-way poisons
-   the exchange, so its peers end with that cause instead of waiting.
+   the exchange, so its peers end with that cause instead of waiting. A
+   poisoned exchange carries nothing for any pass, so a retry takes a new
+   one.
 4. **Send cotangents back.** `Run::backward` takes the cotangent of each
    output and returns one per input. Every coordinate that ran the region
    calls it, again together.
