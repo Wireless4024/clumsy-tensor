@@ -1,0 +1,240 @@
+# Running one program as several processes
+
+`clumsy-gang` starts one program several times on one host, as the members of
+a *gang*: processes that start together, meet once and end together. The
+program computes a region over a [mesh](../tensors/mesh.md), and each member
+runs one coordinate of it. Started on its own, the same program runs every
+coordinate in one process and prints the same numbers.
+
+```console
+$ cargo build --locked -p clumsy-runtime --bin clumsy-gang
+$ cargo build --locked -p clumsy-tensor --no-default-features --example mesh_mlp
+$ CLUMSY_DEVICE=cpu target/debug/clumsy-gang --slots 2 -- target/debug/examples/mesh_mlp
+the block exchanges 1 value forward and 1 backward
+the block exchanges 1 value forward and 1 backward
+slice 0 holds an output that sums to 5.279976
+slice 1 holds an output that sums to 5.279976
+slice 1 gets cotangents of the shapes [[2, 8], [2, 8], [2, 8], [8, 2]]
+slice 0 gets cotangents of the shapes [[2, 8], [4, 8], [4, 8], [8, 4]]
+...
+```
+
+Each member writes its own lines, so their order changes from run to run. The
+program is the [example of the mesh guide](../tensors/mesh.md#split-a-feed-forward-block-over-two-slices).
+
+## Write a program for a gang
+
+A program enters a `clumsy_tensor::mesh::World` and never asks which kind it
+is in:
+
+1. **`World::enter(mesh)`** joins the gang when a launcher started the
+   process, and is a World of this process alone otherwise.
+2. **Dry-run the regions and `agree` on each row.** Every member derives its
+   rows itself. `agree` compares a row's digest with every other member, and
+   every member calls it for the same rows in the same order.
+3. **`start`** returns once every member is ready. Load and prepare before it:
+   the passes follow it.
+4. **Follow the rows at `coords()`** over `exchange()`. Alone that is every
+   coordinate, as tasks of one thread. A member has one, that of its slot:
+   slot *k* runs the *k*-th coordinate of `MeshShape::coords`.
+5. **`finish`** parts from the other members.
+6. **Leave through `mesh::leave`**, which turns a refusal into exit status 78.
+
+A gang carries [one run at a time](../tensors/mesh.md#limits).
+
+`World::setting(name)` reads what the launcher told this member: a
+`--member SLOT:NAME=VALUE` of its own, or else a `--setting NAME=VALUE` of the
+whole job. A process on its own was told nothing. The members of one program
+differ only by these settings and by their slots.
+
+A `World` opens no device: the program chooses one. The example reads the
+setting `device` for it, so each member can run on a device of its own. In a
+build with both backends, CUDA runs one slice and HIP the other:
+
+```console
+$ cargo build --locked -p clumsy-tensor --features cuda,hip --example mesh_mlp
+$ target/debug/clumsy-gang --slots 2 --member 0:device=cuda --member 1:device=hip \
+    -- target/debug/examples/mesh_mlp
+the block exchanges 1 value forward and 1 backward
+the block exchanges 1 value forward and 1 backward
+slice 1 holds an output that sums to 5.2799754
+slice 0 holds an output that sums to 5.2799754
+...
+```
+
+What a member sends is read back from its device into host memory, and lands on
+the device of the member that receives it. The sum differs from the CPU's in
+its last digits: each backend rounds in its own order, and
+[normal draws](../tensors/mesh.md#random-values) agree across backends only within
+rounding.
+
+## Serve requests
+
+A gang that serves is idle between its requests, for as long as that takes:
+only a pass has a deadline. One member accepts the requests, and the program
+says which, by a setting of that member for one.
+
+- **`World::idle(wait)`** waits for something outside the gang: a client to
+  come, to ask, or to take what it is sent. The member is idle from there
+  until its next pass, and the launcher expects no hand-off from it. A gang
+  that ends meanwhile ends the wait with its cause.
+- **`World::begin(pass, note)`** announces a pass to the other members. The
+  member that accepted a request calls it for each pass the request takes, and
+  every member then follows its row under that pass. The note is up to 4096
+  bytes of the program's own: what the others must know of the request to run
+  their part.
+- **`World::announced()`** is where the other members wait, idle. It gives the
+  next pass with its note, or nothing once a member has parted with `finish`:
+  then this member finishes too.
+
+```rust,ignore
+if let Some(address) = world.setting("listen") {
+    let listener = TcpListener::bind(address).await?;
+    world.start().await?;
+    let mut pass = 0;
+    while let Some(request) = world.idle(asked(&listener)).await? {
+        for step in 0..request.steps {
+            pass += 1;
+            world.begin(pass, &request.note(step)).await?;
+            let frame = run(pass, &request.note(step)).await?;
+            // A client that has left ends its request and nothing else.
+            if world.idle(request.client.write_all(frame)).await?.0.is_err() {
+                break;
+            }
+        }
+    }
+} else {
+    world.start().await?;
+    while let Some(announced) = world.announced().await? {
+        run(announced.pass, &announced.note).await?;
+    }
+}
+world.finish().await?;
+```
+
+A response sent pass by pass is a stream. A member that dies in the middle of
+one ends its gang [as any failure does](#what-ends-a-gang): the member that
+accepted goes with it, and the client sees its stream close before the
+response has ended. Nothing of the request is kept. With `--restarts` the gang
+starts again and listens at the same address, and the client asks again. That
+is a new request to a new incarnation, whose passes count from the start.
+
+The library holds no server: the listener, what a client and the gang say to
+each other, and the client that asks again are the program's. The
+[block's test](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/tests/mesh_mlp.rs)
+serves the block of the mesh guide this way, two passes and two frames for
+each request. It kills a member once that member has begun the second pass,
+the member that accepted in one incarnation and the other member in another,
+and the incarnation after them answers the same request whole.
+
+## What ends a gang
+
+A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
+
+| Status | The gang | What the launcher does about it |
+| --- | --- | --- |
+| 0 | started, and every member left well | nothing |
+| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs. Another attempt would be refused the same | ends the others and names the lowest refused slot |
+| 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
+| 1 | had a member that sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
+
+With `--restarts N` a gang that ended with status 1 is started again, up to
+*N* times, and the last attempt gives the status. Each restart is one line on
+standard error that says why the attempt failed. A restarted gang is a new
+*incarnation*: every member is a new process, the launcher has killed and seen
+gone every member of the old one first, and a process of the old incarnation
+that is somehow still there can neither join the new one nor open a session
+with a member of it. A refused gang is not started again.
+
+Each member keeps a *lifeline* to its launcher and sends a sign of life over
+it ten times a second, from a thread of its own, so a member stopped as a whole
+is told apart from one whose owner thread is busy. The sign carries a count of
+the waits on a peer the member has begun and ended: that is how a member
+stuck outside a hand-off is seen. A gang of one has no peer and is not judged
+by it, and neither is a member that is [idle](#serve-requests). A launcher
+that was stopped itself, with its whole job by a shell for one, does not hold
+the time it was away against its members. Until it has finished, a member
+whose launcher is gone leaves at once.
+
+How long a fault takes to end a gang is its *failure budget*: the time to see
+the fault, two seconds for the others to end on their own, and five for a
+killed member to be gone.
+
+| Fault | Seen after |
+| --- | --- |
+| A member is killed, or leaves badly | at once |
+| A member is stopped | two seconds |
+| A member runs a pass and neither begins nor ends a wait | the pass deadline and two seconds |
+| The launcher is killed | a tenth of a second, by each member |
+
+A member that fails closes its sessions, so its peers end at once instead of
+waiting for it, and each writes its cause to standard error as a line that
+starts with `clumsy gang:`. Once one member has failed the launcher gives the
+others up to two seconds to end on their own, because the member that knows
+the reason is not always the first to exit. It kills what is left and waits
+until every member is gone. A member that is still there five seconds after
+it was killed is the launcher's own failure, with status 1: the launcher
+leaves it as it is and starts nothing more.
+
+A member that is refused before it joins has no sessions to close and writes
+no such line. Its cause is what its program writes when it leaves.
+
+## Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--slots N` | required | The number of members |
+| `--job NAME` | `gang` | The name the members know the job by |
+| `--setting NAME=VALUE` | none | A setting every member is handed alike. Repeatable |
+| `--member SLOT:NAME=VALUE` | none | A setting of one member, published to the others. Repeatable |
+| `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
+| `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
+| `--restarts N` | 0 | How many times a gang that failed is started again |
+| `-h`, `--help` | | Print the usage and start nothing |
+
+A name holds no `=` or comma and a value no comma. A `World` publishes
+settings of its own under the names `mesh` and `build`, so a job gives neither
+with `--setting`. Everything after `--` is
+the program and its arguments, the same for every member. The members inherit
+the launcher's environment, standard output and standard error, and read
+nothing from standard input.
+
+The launcher is also a function, `clumsy_runtime::gang::launch`, for a
+program that starts its own members. The
+[`gang` module](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/gang.rs)
+holds the rest: the bootstrap variables a member reads, the meeting point,
+and the sessions and routes between members.
+
+## Limits
+
+- **One host.** The meeting point listens on the loopback address, and the
+  members are processes of the host the launcher runs on.
+- **A pass reaches a hand-off within the pass deadline.** A member that
+  computes for two seconds longer than that between two waits on a peer is
+  taken for stuck, and its gang ends.
+- **A restart starts from nothing.** The launcher starts the same program
+  again and keeps nothing of the failed attempt, a request it was answering
+  included.
+- **Serving is the program's.** A gang has its idle time and its announced
+  passes from the library, and no more. One member announces, and the gang
+  runs one pass at a time. `clumsy-inference` does not run as a gang.
+- **Every member uses every core.** The launcher gives the members no CPU
+  sets of their own.
+- **Host bytes over framed TCP.** A payload is read back from the sender's
+  device and crosses the loopback interface, also between two cards: no
+  memory is registered with a device or shared between the members.
+- **One gang is tested on cards.** A gated feed-forward block in F32, with
+  CUDA at slot 0 and HIP at slot 1, agrees with the CPU within the
+  [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references),
+  also after the member on either card was killed and the gang started again,
+  in one run and in the middle of a request it served. The example above ran
+  on the two cards by hand. No other element type and no other seating of
+  cards is tested.
+- **The example opens its device before the gang starts**, inside the
+  rendezvous deadline. The development
+  [device lock](../getting-started/environment.md#queue-gpu-jobs-across-checkouts)
+  admits one process per card on its default path, so two members cannot
+  share a card under it.
+
+Members on other hosts are
+[separate work](https://github.com/Wireless4024/clumsy-tensor/issues/80).

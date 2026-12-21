@@ -14,6 +14,10 @@ use clumsy_compute::rng::{
     join,
 };
 
+use super::canon::{
+    Canon,
+    Sink,
+};
 use super::scope::Seat;
 use super::{
     MeshAxis,
@@ -273,5 +277,17 @@ fn runs(label: &ValueLabel, coord: MeshCoord) -> Vec<(u64, usize)> {
             }
             position[axis] = 0;
         }
+    }
+}
+
+impl Canon for Distribution {
+    fn canon(&self, out: &mut Sink) {
+        let (kind, first, second) = match *self {
+            Self::Uniform { min, max } => (0, min, max),
+            Self::Normal { mean, std } => (1, mean, std),
+        };
+        out.u8(kind);
+        out.u64(first.to_bits());
+        out.u64(second.to_bits());
     }
 }

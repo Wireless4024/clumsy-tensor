@@ -2,6 +2,10 @@
 
 use std::sync::Arc;
 
+use super::canon::{
+    Canon,
+    Sink,
+};
 use super::{
     MeshAxis,
     MeshCoord,
@@ -167,6 +171,59 @@ impl MeshLayout {
         match self.spread(axis)? {
             Spread::Shard { pieces, .. } if self.holds(coord) => Some(pieces.held_by(coord.index(axis))),
             _ => None,
+        }
+    }
+}
+
+impl Canon for ReduceKind {
+    fn canon(&self, out: &mut Sink) {
+        out.u8(match self {
+            Self::Sum => 0,
+            Self::WeightedMean => 1,
+            Self::SumOfSquares => 2,
+            Self::MaxWithIndex => 3,
+        });
+    }
+}
+
+impl Canon for Spread {
+    fn canon(&self, out: &mut Sink) {
+        match self {
+            Self::Shard { tensor_axis, pieces } => {
+                out.u8(0);
+                out.size(*tensor_axis);
+                out.put(&**pieces);
+            }
+            Self::Replica => out.u8(1),
+            Self::Partial(kind) => {
+                out.u8(2);
+                out.put(kind);
+            }
+        }
+    }
+}
+
+impl Canon for Placement {
+    fn canon(&self, out: &mut Sink) {
+        match self {
+            Self::At(index) => {
+                out.u8(0);
+                out.u32(*index);
+            }
+            Self::Across(spread) => {
+                out.u8(1);
+                out.put(spread);
+            }
+        }
+    }
+}
+
+impl Canon for MeshLayout {
+    fn canon(&self, out: &mut Sink) {
+        let Self { mesh, axes } = self;
+        out.put(mesh);
+        for placement in axes {
+            out.put(placement);
         }
     }
 }

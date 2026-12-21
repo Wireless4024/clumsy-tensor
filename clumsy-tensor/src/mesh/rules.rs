@@ -11,6 +11,10 @@
 
 use std::sync::Arc;
 
+use super::canon::{
+    Canon,
+    Sink,
+};
 use super::refusal::{
     Algorithm,
     Cause,
@@ -709,4 +713,81 @@ fn matmul_dims(rhs_transposed: bool, lhs: &[usize], rhs: &[usize]) -> Result<Box
     let mut dims = batch.ok_or(Cause::Shape { operand: 1 })?;
     dims.extend([*rows, *columns]);
     Ok(dims.into())
+}
+
+impl Canon for ValueLabel {
+    fn canon(&self, out: &mut Sink) {
+        let Self { layout, dims, format } = self;
+        out.put(layout);
+        out.put(&dims[..]);
+        out.put(format);
+    }
+}
+
+impl Canon for OpClass {
+    fn canon(&self, out: &mut Sink) {
+        match self {
+            Self::Draw {
+                site,
+                label,
+                distribution,
+            } => {
+                out.u8(0);
+                out.u64(*site);
+                out.put(label);
+                out.put(distribution);
+            }
+            Self::Elementwise => out.u8(1),
+            Self::Add => out.u8(2),
+            Self::Mul => out.u8(3),
+            Self::MatMul { rhs_transposed } => {
+                out.u8(4);
+                out.bool(*rhs_transposed);
+            }
+            Self::Transition(transition) => {
+                out.u8(5);
+                out.put(transition);
+            }
+        }
+    }
+}
+
+impl Canon for Transition {
+    fn canon(&self, out: &mut Sink) {
+        match self {
+            Self::AllReduce { axis } => {
+                out.u8(0);
+                out.put(axis);
+            }
+            Self::AllGather { axis } => {
+                out.u8(1);
+                out.put(axis);
+            }
+            Self::ReduceScatter {
+                axis,
+                tensor_axis,
+                pieces,
+            } => {
+                out.u8(2);
+                out.put(axis);
+                out.size(*tensor_axis);
+                out.put(&**pieces);
+            }
+            Self::TakeShard {
+                axis,
+                tensor_axis,
+                pieces,
+            } => {
+                out.u8(3);
+                out.put(axis);
+                out.size(*tensor_axis);
+                out.put(&**pieces);
+            }
+            Self::BroadcastFrom { axis, root } => {
+                out.u8(4);
+                out.put(axis);
+                out.u32(*root);
+            }
+        }
+    }
 }

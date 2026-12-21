@@ -7,12 +7,15 @@ a *region*, a function over `MeshValue`s. Every owner runs that same function
 on the tensors it holds, and the places where owners must hand data to each
 other are named steps of it.
 
-**Today the owners are tasks of one thread in one process**, handing bytes to
-each other in memory. The module settles what a split computation means and
-computes it, forward and backward. It does not make anything faster:
-`LocalExchange` is the only implementation of the `Exchange` trait, and a
-transport between processes is
-[separate work](https://github.com/Wireless4024/clumsy-tensor/issues/52).
+**Today the owners are tasks of one thread or the processes of one gang on
+one host.** A program enters a `World` and runs the coordinates it finds
+there. Started on its own, it runs every coordinate as a task of one thread,
+and `LocalExchange` hands bytes over in memory. Started by
+[`clumsy-gang`](../runtime/gangs.md), it is one member of a gang and runs one
+coordinate, and `GangExchange` hands bytes over the sessions between the
+members. The module settles what a split computation means and computes it,
+forward and backward. It does not make anything faster yet: a gang's payloads
+cross framed TCP through host memory.
 
 ## Split a feed-forward block over two slices
 
@@ -23,10 +26,15 @@ transport between processes is
 ```console
 $ CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor --no-default-features --example mesh_mlp
 the block exchanges 1 value forward and 1 backward
+slice 0 holds an output that sums to 5.279976
+slice 1 holds an output that sums to 5.279976
 slice 0 gets cotangents of the shapes [[2, 8], [4, 8], [4, 8], [8, 4]]
 slice 1 gets cotangents of the shapes [[2, 8], [2, 8], [2, 8], [8, 2]]
 refused: step 2 (clumsy.mesh.linear) is refused: SpreadsDisagree at operand 0 along the Slice axis; missing step: Before { operand: 0, transition: TakeShard }
 ```
+
+The same program [runs as two processes](../runtime/gangs.md), one slice in
+each, and prints the same sums.
 
 Every region goes through the same four steps:
 
@@ -40,10 +48,22 @@ Every region goes through the same four steps:
 3. **Follow the row at every coordinate.** `follow` runs the region on one
    coordinate's local tensors. Each step is checked against the row first, so
    a coordinate that takes another step is refused instead of answering a
-   different question. All coordinates share one `Exchange` and one pass
-   number, and they run together, as under `try_join` in the example: a
-   coordinate waits at an exchange until its peer has sent, and nothing times
-   out.
+   different question. All coordinates use one pass number and run together,
+   as the tasks of one thread do in the example: a coordinate waits at an exchange
+   until its peer has sent. A coordinate that is refused, fails or is dropped
+   part-way poisons its hand-off, so its peers end instead of waiting. A
+   poisoned hand-off carries nothing for any pass, so a retry takes a new
+   one. How a wait ends depends on the hand-off:
+   - Tasks of one thread share one `LocalExchange`. Nothing times out, and
+     the peers of a poisoned coordinate end with its cause.
+   - Each member of a gang holds its own `GangExchange`. A wait ends at the
+     gang's pass deadline. Poison closes the member's sessions: its peers end
+     with a closed session, and the cause is on the standard error of the
+     member that met it. `GangExchange::agree` compares the digest of a row
+     with every other member, and a program calls it for each row before the
+     gang starts. In a gang that
+     [serves requests](../runtime/gangs.md#serve-requests), the member that
+     accepted one tells the others each pass and they wait for it.
 4. **Send cotangents back.** `Run::backward` takes the cotangent of each
    output and returns one per input. Every coordinate that ran the region
    calls it, again together.
@@ -141,8 +161,17 @@ value would find there, however the value is cut.
 
 ## Limits
 
-- **One process.** `LocalExchange` is the only hand-off. It carries
-  little-endian bytes that the sender reads back from its device.
+- **Host bytes, in memory or over TCP.** `LocalExchange` and `GangExchange`
+  are the hand-offs. Both carry little-endian bytes that the sender reads
+  back from its device, and the receiver lands them on its own. A gang's
+  members are processes of [one host](../runtime/gangs.md#limits). Each opens
+  the device its program chooses, and a launcher's setting
+  [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
+- **A gang carries one run at a time.** A `LocalExchange` keeps several
+  passes in flight apart by their keys. Between two members of a gang one
+  transfer moves each way at a time, so a second run in flight can ask for
+  the first one's payload, and the attempt ends naming both keys. Runs that
+  follow one another are fine.
 - **A split sum is added in another order.** Two owners agree with one owner
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.
@@ -155,5 +184,6 @@ value would find there, however the value is cut.
   than its value's along two mesh axes is refused in the dry run.
 - **Sums only.** The other reduction kinds can be written in a label, and
   every operation refuses them.
-- **Checked on the CPU**, with F64, F32 and BF16 values. No region has run on
-  a GPU.
+- **Checked on the CPU**, with F64, F32 and BF16 values. On cards one case is
+  tested: a block like the one above in F32 as a
+  [gang](../runtime/gangs.md#limits), with CUDA at slot 0 and HIP at slot 1.

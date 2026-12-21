@@ -1,37 +1,105 @@
 //! The hand-off: how the payload of one exchange gets from its sender to its receiver.
 
 use core::cell::RefCell;
-use core::future::{
-    Future,
-    poll_fn,
-};
-use core::pin::Pin;
+use core::future::poll_fn;
 use core::task::{
     Poll,
     Waker,
 };
 use std::collections::HashMap;
+use std::rc::Rc;
+
+use futures_util::FutureExt as _;
+use futures_util::future::LocalBoxFuture;
 
 use super::ExchangeKey;
-use crate::Result;
+use crate::bytes::{
+    from_le_bytes,
+    to_le_bytes,
+};
+use crate::{
+    DType,
+    Device,
+    Result,
+    Tensor,
+};
+
+/// What the receiver of an exchange expects and where it wants it.
+#[derive(Clone, Copy, Debug)]
+pub struct Landing<'a> {
+    /// The element type of the payload.
+    pub dtype: DType,
+    /// The shape of the receiver's local tensor.
+    pub dims: &'a [usize],
+    /// The device the received tensor lives on.
+    pub device: &'a Device,
+}
 
 /// Carries payloads between coordinates under their logical keys.
 ///
-/// A payload is bytes with no header: the plan entry its key names says what they are. The
-/// sender keeps no reference to what it handed over, so nothing it does afterwards reaches the
-/// receiver. A key carries one payload, and one receiver waits for it.
+/// A payload is the logical values of a tensor in row-major order, with no header: the plan
+/// entry its key names says what they are, and the receiver states it as a [`Landing`]. What
+/// arrives is fresh storage that shares nothing with the sender's tensor, so nothing the
+/// sender does afterwards reaches the receiver. A key carries one payload, and one receiver
+/// waits for it.
+///
+/// A carrier may hold a send until its receiver waits, so the sends and the receives of one
+/// exchange are polled together.
 pub trait Exchange {
-    /// Hand `bytes` over to the receiver `key` names.
-    fn send(&self, key: ExchangeKey, bytes: Box<[u8]>) -> Result<()>;
+    /// Hand the values of `payload` over to the receiver `key` names. The future ends when the
+    /// carrier no longer reads `payload`.
+    fn send<'a>(&'a self, key: ExchangeKey, payload: &'a Tensor) -> LocalBoxFuture<'a, Result<()>>;
 
-    /// Wait for the payload `key` names.
-    fn receive(&self, key: ExchangeKey) -> Pin<Box<dyn Future<Output = Result<Box<[u8]>>> + '_>>;
+    /// Wait for the payload `key` names and land it as `landing` says.
+    fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>>;
+
+    /// End every hand-off, waiting or still to come, with `cause`. A run that fails or is
+    /// dropped part-way calls this, so no coordinate waits for what will never be sent.
+    fn poison(&self, cause: &str);
 }
 
-/// A hand-off between coordinates that run as tasks of one thread.
+/// Poisons the exchange of a pass that does not reach its end.
+pub(super) struct Underway {
+    exchange: Rc<dyn Exchange>,
+    ended: bool,
+}
+
+impl Underway {
+    pub(super) fn new(exchange: Rc<dyn Exchange>) -> Self {
+        Self { exchange, ended: false }
+    }
+
+    /// The pass ended as `outcome` says. A failure poisons the exchange with its cause.
+    pub(super) fn end<T>(mut self, outcome: Result<T>) -> Result<T> {
+        self.ended = true;
+        if let Err(error) = &outcome {
+            self.exchange.poison(&format!("{error:#}"));
+        }
+        outcome
+    }
+}
+
+impl Drop for Underway {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.exchange
+                .poison("a coordinate dropped its run before the run ended");
+        }
+    }
+}
+
+/// A hand-off between coordinates that run as tasks of one thread. A payload crosses as
+/// little-endian bytes read back from the sender's device.
 #[derive(Debug, Default)]
 pub struct LocalExchange {
-    slots: RefCell<HashMap<ExchangeKey, Slot>>,
+    state: RefCell<State>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    slots: HashMap<ExchangeKey, Slot>,
+    /// Why nothing is carried any more.
+    poisoned: Option<Box<str>>,
 }
 
 #[derive(Debug)]
@@ -41,6 +109,15 @@ enum Slot {
     Waiting(Waker),
 }
 
+impl State {
+    fn check(&self) -> Result<()> {
+        match &self.poisoned {
+            Some(cause) => anyhow::bail!("the exchange carries nothing any more: {cause}"),
+            None => Ok(()),
+        }
+    }
+}
+
 impl LocalExchange {
     pub fn new() -> Self {
         Self::default()
@@ -48,37 +125,79 @@ impl LocalExchange {
 
     /// The payloads handed over and not yet received.
     pub fn pending(&self) -> usize {
-        let slots = self.slots.borrow();
-        slots.values().filter(|slot| matches!(slot, Slot::Ready(_))).count()
+        let state = self.state.borrow();
+        state
+            .slots
+            .values()
+            .filter(|slot| matches!(slot, Slot::Ready(_)))
+            .count()
     }
 }
 
 impl Exchange for LocalExchange {
-    fn send(&self, key: ExchangeKey, bytes: Box<[u8]>) -> Result<()> {
-        let before = {
-            let mut slots = self.slots.borrow_mut();
-            if matches!(slots.get(&key), Some(Slot::Ready(_))) {
-                anyhow::bail!("{key:?} already carries a payload");
+    fn send<'a>(&'a self, key: ExchangeKey, payload: &'a Tensor) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
+            self.state.borrow().check()?;
+            let bytes = to_le_bytes(payload).await?.into_boxed_slice();
+            let before = {
+                let mut state = self.state.borrow_mut();
+                state.check()?;
+                if matches!(state.slots.get(&key), Some(Slot::Ready(_))) {
+                    anyhow::bail!("{key:?} already carries a payload");
+                }
+                state.slots.insert(key, Slot::Ready(bytes))
+            };
+            // The state is released first: a waker may poll its receiver at once.
+            if let Some(Slot::Waiting(receiver)) = before {
+                receiver.wake();
             }
-            slots.insert(key, Slot::Ready(bytes))
-        };
-        // The slots are released first: a waker may poll its receiver at once.
-        if let Some(Slot::Waiting(receiver)) = before {
-            receiver.wake();
+            Ok(())
         }
-        Ok(())
+        .boxed_local()
     }
 
-    fn receive(&self, key: ExchangeKey) -> Pin<Box<dyn Future<Output = Result<Box<[u8]>>> + '_>> {
-        Box::pin(poll_fn(move |context| {
-            let mut slots = self.slots.borrow_mut();
-            match slots.remove(&key) {
-                Some(Slot::Ready(bytes)) => Poll::Ready(Ok(bytes)),
-                Some(Slot::Waiting(_)) | None => {
-                    slots.insert(key, Slot::Waiting(context.waker().clone()));
-                    Poll::Pending
+    fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
+        async move {
+            let bytes = poll_fn(|context| {
+                let mut state = self.state.borrow_mut();
+                if let Err(poisoned) = state.check() {
+                    return Poll::Ready(Err(poisoned));
                 }
+                match state.slots.remove(&key) {
+                    Some(Slot::Ready(bytes)) => Poll::Ready(Ok(bytes)),
+                    Some(Slot::Waiting(_)) | None => {
+                        state.slots.insert(key, Slot::Waiting(context.waker().clone()));
+                        Poll::Pending
+                    }
+                }
+            })
+            .await?;
+            from_le_bytes(&bytes, landing.dtype, landing.dims, landing.device).await
+        }
+        .boxed_local()
+    }
+
+    fn poison(&self, cause: &str) {
+        let waiting: Vec<Waker> = {
+            let mut state = self.state.borrow_mut();
+            // The first cause is the one that explains the rest.
+            if state.poisoned.is_some() {
+                return;
             }
-        }))
+            state.poisoned = Some(cause.into());
+            let mut waiting = Vec::new();
+            // A payload handed over stays counted by `pending`: no receive takes it any more.
+            state.slots.retain(|_, slot| match slot {
+                Slot::Ready(_) => true,
+                Slot::Waiting(receiver) => {
+                    waiting.push(receiver.clone());
+                    false
+                }
+            });
+            waiting
+        };
+        for receiver in waiting {
+            receiver.wake();
+        }
     }
 }

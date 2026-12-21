@@ -75,7 +75,7 @@ fn invalid(s: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
 const PROTOCOL: &[u8; 5] = b"CTAG\x02";
-async fn read_exact(s: &TcpStream, n: usize) -> io::Result<Vec<u8>> {
+pub(crate) async fn read_exact(s: &TcpStream, n: usize) -> io::Result<Vec<u8>> {
     let r = s.clone();
     let mut out = vec![0; n];
     let mut at = 0;

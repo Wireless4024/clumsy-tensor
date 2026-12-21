@@ -130,6 +130,7 @@
 - [Waiting for GPU work](runtime/completion.md)
 - [Reusable file I/O and uploads](runtime/file-io.md)
 - [File I/O policy](runtime/providers.md)
+- [Running one program as several processes](runtime/gangs.md)
 
 # GPU backends
 

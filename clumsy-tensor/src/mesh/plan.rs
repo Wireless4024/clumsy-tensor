@@ -4,7 +4,15 @@
 //! labels, so two rows can be compared before anything is exchanged.
 
 use clumsy_compute::ops::Operation;
+use sha2::{
+    Digest as _,
+    Sha256,
+};
 
+use super::canon::{
+    Canon,
+    Sink,
+};
 use super::refusal::{
     Algorithm,
     Cause,
@@ -26,6 +34,12 @@ use super::{
     TransitionKind,
     ValueLabel,
 };
+
+/// The version of the canonical bytes of a row. It changes with the layout of the bytes: a
+/// tag, the order of fields, the magic or what is derived beside the row. A rulebook or an
+/// operation that changes moves the digest through the content of the row or of what is
+/// derived from it instead.
+const ENCODING: u32 = 1;
 
 /// The identity of an operation: its key and the version of its numerical contract.
 ///
@@ -173,6 +187,47 @@ impl SemanticPlan {
         let lists =
             |entry: &ExchangeEntry| matches!(entry, ExchangeEntry::Backward { uses, .. } if uses.contains(&used));
         Some(self.entries.iter().position(lists)? as u32)
+    }
+
+    /// A digest of the row and of the cotangent labels the rulebook derives from it.
+    ///
+    /// Coordinates whose digests agree follow the same steps on the same labels, owe the same
+    /// exchanges and expect the same shapes and element types in them, forward and backward.
+    /// The digest is SHA-256 over the canonical bytes of both, so it does not depend on the
+    /// process that computes it.
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.canonical()).into()
+    }
+
+    fn canonical(&self) -> Vec<u8> {
+        let Self {
+            mesh,
+            inputs,
+            values,
+            steps,
+            entries,
+            forward,
+            outputs,
+        } = self;
+        let mut out = Sink::default();
+        out.bytes(b"clumsy.mesh.plan");
+        out.u32(ENCODING);
+        out.put(mesh);
+        out.u32(*inputs);
+        out.put(&values[..]);
+        out.put(&steps[..]);
+        out.put(&entries[..]);
+        out.u32(*forward);
+        out.put(&outputs[..]);
+        // What the rulebook reads out of the row. Two builds that derive another cotangent
+        // from the same row then differ here.
+        for value in 0..values.len() as u32 {
+            out.put(&self.cotangent(ValueId(value)));
+        }
+        for entry in *forward..entries.len() as u32 {
+            out.put(&self.contribution(entry));
+        }
+        out.into_bytes()
     }
 
     /// The label of what each coordinate hands to backward entry `entry`: the cotangent its
@@ -348,5 +403,66 @@ impl PlanBuilder {
                 uses: uses.into(),
             })
             .collect())
+    }
+}
+
+impl Canon for OpKey {
+    fn canon(&self, out: &mut Sink) {
+        let Self { key, version } = self;
+        out.bytes(key.as_bytes());
+        out.u32(*version);
+    }
+}
+
+impl Canon for ValueId {
+    fn canon(&self, out: &mut Sink) {
+        let Self(id) = self;
+        out.u32(*id);
+    }
+}
+
+impl Canon for PlannedValue {
+    fn canon(&self, out: &mut Sink) {
+        let Self { label, tracked } = self;
+        out.put(label);
+        out.bool(*tracked);
+    }
+}
+
+impl Canon for Step {
+    fn canon(&self, out: &mut Sink) {
+        let Self { op, class, operands } = self;
+        out.put(op);
+        out.put(class);
+        out.put(&operands[..]);
+    }
+}
+
+impl Canon for Use {
+    fn canon(&self, out: &mut Sink) {
+        let Self { step, operand } = self;
+        out.u32(*step);
+        out.u8(*operand);
+    }
+}
+
+impl Canon for ExchangeEntry {
+    fn canon(&self, out: &mut Sink) {
+        match self {
+            Self::Forward { step } => {
+                out.u8(0);
+                out.u32(*step);
+            }
+            Self::Backward {
+                value,
+                transition,
+                uses,
+            } => {
+                out.u8(1);
+                out.put(value);
+                out.put(transition);
+                out.put(&uses[..]);
+            }
+        }
     }
 }

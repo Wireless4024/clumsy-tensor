@@ -27,11 +27,11 @@ ones included.
 | `clumsy-gpu-driver`, the bindings | Tracks upstream | The bound CUDA, HIP and hipBLASLt declarations. cuBLASLt bindings are generated at build time from the SDK header. |
 | `clumsy-gpu-driver`, everything above the bindings | Prototype | Resource ownership, transfers, completion and profiling. On Linux, HIP buffers can be exported as DMA-BUFs. |
 | `clumsy-compute-macros`, `clumsy-simd`, `clumsy-rustflags` | Prototype | Kernel attributes and build-time configuration, SIMD text utilities, and the target facts of a device compilation. |
-| `clumsy-tensor` | Prototype | Storage, views, dispatch and autograd. [Values spread over a mesh](docs/src/tensors/mesh.md) are computed inside one process. |
+| `clumsy-tensor` | Prototype | Storage, views, dispatch and autograd. [Values spread over a mesh](docs/src/tensors/mesh.md) are computed by tasks of one thread or by the processes of a gang on one host, in session over TCP. |
 | `clumsy-nn`, `clumsy-nn-macros` | Prototype | Modules, named state, optimizers and checkpoints. |
 | `clumsy-transformer` | Prototype | Model integration and decoder state. |
 | `clumsy-inference` | Prototype | OpenAI-compatible text serving with [optional HTTP bearer auth](docs/src/inference/serving.md#optional-http-bearer-key), sessions, [chat and image generation on separate GPUs](docs/src/inference/serving.md#fifo-model-residency), transcription, speech, embeddings and the command line. |
-| `clumsy-runtime` | Prototype | The local cooperative runtime, owned-buffer I/O, [Linux DMA-BUF reads](docs/src/runtime/file-io.md#linux-dma-buf-reads), [tagged messages](docs/src/runtime/index.md#tagged-host-messages) over libfabric (OFI) or framed TCP, and [CPU domains](docs/src/runtime/index.md#domains-and-pool-selection): on Linux, a Rayon pool pinned to a CPU set, with optional page placement on the domain's memory nodes. |
+| `clumsy-runtime` | Prototype | The local cooperative runtime, owned-buffer I/O, [Linux DMA-BUF reads](docs/src/runtime/file-io.md#linux-dma-buf-reads), [tagged messages](docs/src/runtime/index.md#tagged-host-messages) over libfabric (OFI) or framed TCP, and [CPU domains](docs/src/runtime/index.md#domains-and-pool-selection): on Linux, a Rayon pool pinned to a CPU set, with optional page placement on the domain's memory nodes. The [`gang`](clumsy-runtime/src/gang.rs) module joins the members of a gang of processes: the bootstrap variables, the meeting point, and sessions and routes over framed TCP. [`clumsy-gang`](docs/src/runtime/gangs.md) starts the members of one gang on one host and ends them together. It ends a gang whose member is killed, stops or moves nothing, and starts it again as a new incarnation as often as the job allows. A gang can [serve requests](docs/src/runtime/gangs.md#serve-requests): it is idle between them, and the member that accepts one announces each pass it takes. |
 | `clumsy-wgpu-backend` and the [backend SDK](docs/src/backends/dynamic.md) | Prototype | Registered execution providers, with WGPU as the first one. [Tensor and NN preflight](docs/src/models/resource-preflight.md#allocator-aware-gpu-capacity) accepts provider snapshots or explicit budgets. WGPU leaves free memory unmeasured. |
 | `clumsy-data-loader` | Prototype | Dataset readers. |
 | `clumsy-gymnasium`, `clumsy-reinforcement-learning` | Smoke test | Environments, policies and trainers small enough to learn from. Reinforcement learning may grow later, toward language models for one. |
@@ -162,7 +162,7 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   libfabric](docs/src/runtime/index.md#tagged-device-messages), but neither
   native registration nor hardware RDMA has been verified. A region over
   [values spread over a mesh](docs/src/tensors/mesh.md) runs its owners as
-  tasks of one thread: [no transport carries its exchanges](https://github.com/Wireless4024/clumsy-tensor/issues/52).
+  tasks of one thread or as the processes of a gang over framed TCP, on [one host](docs/src/runtime/gangs.md#limits). On cards, one gang is tested: a gated feed-forward block in F32 with CUDA at slot 0 and HIP at slot 1, staged through host memory.
 - **Everything else that no table lists.** The
   [capability tables](docs/src/features/index.md) cover `clumsy-compute`, the GPU
   intrinsics, the GPU driver, Tensor, the `clumsy-kernels` GEMM routes and selected shader entries, and two kernel families. Anything missing from them is undocumented, which is
@@ -200,7 +200,7 @@ for more work. The following are directions, not assignments.
 - Data parallelism and tensor parallelism across several cards, beyond today's
   [layer placement](docs/src/models/placement.md). The
   [layouts, transitions and adjoints](docs/src/features/clumsy-tensor.md#distributed-values)
-  of such a split exist; no region has run with its owners on separate cards.
+  of such a split exist, and one region has run with its owners on two cards, as [the processes of a gang](docs/src/runtime/gangs.md#limits).
 - Sharding of parameters, gradients, optimizer state and experts.
 - Pipeline parallelism with less waiting. A stage in a plain pipeline idles
   while its neighbours work. A two-way schedule in the style of DualPipe, from

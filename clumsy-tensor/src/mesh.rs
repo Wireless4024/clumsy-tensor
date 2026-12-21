@@ -24,11 +24,13 @@
 //! Labels and plans are plain data. They name no tensor or device, only a storage format, so
 //! they can be built, compared and sent to another thread without touching a payload.
 
+mod canon;
 mod draw;
 mod error;
 mod exchange;
 mod handoff;
 mod identity;
+mod joined;
 mod layout;
 mod pieces;
 mod plan;
@@ -38,6 +40,7 @@ mod scope;
 mod tape;
 mod transit;
 mod value;
+mod world;
 
 pub use draw::{
     Distribution,
@@ -49,12 +52,17 @@ pub use error::MeshError;
 pub use exchange::ExchangeKey;
 pub use handoff::{
     Exchange,
+    Landing,
     LocalExchange,
 };
 pub use identity::{
     MeshAxis,
     MeshCoord,
     MeshShape,
+};
+pub use joined::{
+    GangExchange,
+    Seating,
 };
 pub use layout::{
     MeshLayout,
@@ -103,6 +111,11 @@ pub use value::{
     MeshPartial,
     MeshValue,
     RegionOutput,
+};
+pub use world::{
+    World,
+    exit_status,
+    leave,
 };
 
 // Labels, refusals and plans are plain data that another thread may read.

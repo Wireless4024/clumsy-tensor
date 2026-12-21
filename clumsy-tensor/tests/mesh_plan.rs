@@ -97,6 +97,28 @@ async fn mlp([input, gain, gate, up, down]: [MeshValue; 5]) -> Result<[RegionOut
     Ok([contributions.all_reduce(SLICE).await?.into()])
 }
 
+/// The gated MLP with its two projections, which have one label, taken in either order and
+/// one of them given out beside the result.
+async fn mlp_beside(
+    up_first: bool,
+    up_out: bool,
+    [input, gain, gate, up, down]: [MeshValue; 5],
+) -> Result<[RegionOutput; 2]> {
+    let scaled = input.mul(&gain).await?;
+    let (gate, up) = if up_first {
+        let up = scaled.linear(&up).await?;
+        (scaled.linear(&gate).await?, up)
+    } else {
+        let gate = scaled.linear(&gate).await?;
+        (gate, scaled.linear(&up).await?)
+    };
+    let hidden = gate.silu().await?.mul(&up).await?;
+    let contributions = hidden.linear_partial(&down).await?;
+    let reduced = contributions.all_reduce(SLICE).await?;
+    let beside = if up_out { up } else { gate };
+    Ok([reduced.into(), beside.into()])
+}
+
 fn refusal(error: &Error) -> &Refusal {
     error.downcast_ref().expect("a refusal")
 }
@@ -527,5 +549,62 @@ async fn a_nested_region_keeps_its_own_row() -> Result<()> {
     assert_eq!(inner, Some(alone));
     assert_eq!(outer.steps().len(), 2);
     assert_eq!(outer.outputs(), [ValueId(6)]);
+    Ok(())
+}
+
+fn hex(digest: [u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[clumsy_compute_macros::test]
+async fn a_row_has_one_digest() -> Result<()> {
+    let mesh = slices(2);
+    let plan = dry_run(mesh, mlp_inputs(mesh), mlp).await?;
+    // Derived again, the row is the same and so is its digest.
+    assert_eq!(dry_run(mesh, mlp_inputs(mesh), mlp).await?.digest(), plan.digest());
+    // The bytes under the digest are part of what coordinates agree on. This value moves when
+    // the encoding, the rulebook, a key or version of an operation in the row, or the
+    // serialised form or cotangent type of its element type moves.
+    assert_eq!(
+        hex(plan.digest()),
+        "17659333f9874372a1bd74c6e5ef9c9ce4b20afb0311967b80a7857a0ac29be6"
+    );
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn rows_that_differ_have_different_digests() -> Result<()> {
+    let mesh = slices(2);
+    let mut digests = vec![dry_run(mesh, mlp_inputs(mesh), mlp).await?.digest()];
+    // Recorded with nothing tracked past the inputs.
+    digests.push(no_grad(dry_run(mesh, mlp_inputs(mesh), mlp)).await?.digest());
+    // One input that takes no cotangent.
+    let mut inputs = mlp_inputs(mesh);
+    inputs[1].tracked = false;
+    digests.push(dry_run(mesh, inputs, mlp).await?.digest());
+    // Another mesh, and with it another cut of the inner axis.
+    let wider = slices(3);
+    digests.push(dry_run(wider, mlp_inputs(wider), mlp).await?.digest());
+    // Another element type.
+    let inputs = mlp_inputs(mesh).map(|input| {
+        let format = StorageFormat::Dense(DType::F64);
+        let label = ValueLabel { format, ..input.label };
+        Declared { label, ..input }
+    });
+    digests.push(dry_run(mesh, inputs, mlp).await?.digest());
+    // Rows with the same values: the second gives out another of two like values, and the
+    // third reaches the second's outputs with its steps on other operands.
+    let mut like = Vec::new();
+    for (up_first, up_out) in [(false, false), (false, true), (true, false)] {
+        let region = |inputs| mlp_beside(up_first, up_out, inputs);
+        like.push(dry_run(mesh, mlp_inputs(mesh), region).await?);
+    }
+    assert!(like.iter().all(|plan| plan.values() == like[0].values()));
+    assert!(like[0].steps() == like[1].steps() && like[0].outputs() != like[1].outputs());
+    assert!(like[1].outputs() == like[2].outputs() && like[1].steps() != like[2].steps());
+    digests.extend(like.iter().map(|plan| plan.digest()));
+    for (row, digest) in digests.iter().enumerate() {
+        assert!(!digests[..row].contains(digest), "row {row} repeats a digest");
+    }
     Ok(())
 }

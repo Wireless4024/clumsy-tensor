@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use anyhow::Context as _;
 
+use super::handoff::Underway;
 use super::refusal::{
     Cause,
     Refusal,
@@ -171,7 +172,16 @@ impl<const I: usize, const O: usize> Run<I, O> {
     /// Every coordinate that ran the region calls this. The exchanges are the backward entries
     /// of the row under the pass number of the run, and a coordinate with nothing to send for
     /// one sends zeros.
+    ///
+    /// A pass that has started and is then refused, fails or is dropped before it ends poisons
+    /// the exchange of the run, as [`follow`](super::follow) does.
     pub async fn backward(self, cotangents: [Option<Tensor>; O]) -> Result<[Option<Tensor>; I]> {
+        let underway = Underway::new(self.seat.exchange.clone());
+        let returned = self.send_back(cotangents).await;
+        underway.end(returned)
+    }
+
+    async fn send_back(self, cotangents: [Option<Tensor>; O]) -> Result<[Option<Tensor>; I]> {
         let seat = &self.seat;
         let plan = &seat.plan;
         // The run is over, so its tape no longer changes: these are its handles, and no borrow

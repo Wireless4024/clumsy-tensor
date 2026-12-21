@@ -3,6 +3,10 @@
 use core::fmt;
 
 use super::MeshError;
+use super::canon::{
+    Canon,
+    Sink,
+};
 
 /// A logical axis of the mesh.
 ///
@@ -124,5 +128,24 @@ impl fmt::Display for MeshCoord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let [replica, stage, slice] = self.indices;
         write!(f, "(replica {replica}, stage {stage}, slice {slice})")
+    }
+}
+
+impl Canon for MeshAxis {
+    fn canon(&self, out: &mut Sink) {
+        out.u8(match self {
+            Self::Replica => 0,
+            Self::Stage => 1,
+            Self::Slice => 2,
+        });
+    }
+}
+
+impl Canon for MeshShape {
+    fn canon(&self, out: &mut Sink) {
+        let Self { extents } = self;
+        for extent in extents {
+            out.u32(*extent);
+        }
     }
 }

@@ -5,22 +5,27 @@
 //! in the same order. The result is never tracked.
 
 use anyhow::Context as _;
+use futures_util::future::{
+    LocalBoxFuture,
+    try_join,
+    try_join_all,
+};
 
 use super::scope::Seat;
 use super::{
     ExchangeKey,
+    Landing,
+    MeshAxis,
+    MeshCoord,
     OpClass,
     PieceSet,
     Spread,
     Transition,
     ValueLabel,
 };
-use crate::bytes::{
-    from_le_bytes,
-    to_le_bytes,
-};
 use crate::operation::shape::cat;
 use crate::{
+    DType,
     Result,
     Tensor,
 };
@@ -60,6 +65,10 @@ pub(super) async fn run(seat: &Seat, step: u32, source: Option<&Tensor>) -> Resu
 /// spread as `from` to what is spread as `to`. A forward entry moves a value, a backward entry
 /// a cotangent, and the two labels say which shape and element type each coordinate holds.
 /// `None` means the result does not live at this coordinate.
+///
+/// What a coordinate sends and what it waits for are in flight together: a hand-off may hold a
+/// send until its receiver waits, and every coordinate of the axis sends before it has all it
+/// receives.
 pub(super) async fn exchange(
     seat: &Seat,
     entry: u32,
@@ -71,9 +80,13 @@ pub(super) async fn exchange(
     let Some(dims) = to.local_dims(seat.coord) else {
         return Ok(None);
     };
-    let axis = transition.axis();
-    let own = seat.coord.index(axis);
-    let extent = seat.plan.mesh().extent(axis);
+    let lane = Lane {
+        seat,
+        entry,
+        axis: transition.axis(),
+        dtype: to.format.value_dtype(),
+    };
+    let own = lane.own();
     // The history of the source ends here.
     let source = source.map(Tensor::detach);
     let present = || {
@@ -82,95 +95,133 @@ pub(super) async fn exchange(
             .context("the source of a transition has no local tensor here")
     };
 
-    let peers = || (0..extent).filter(|&peer| peer != own);
-    let send = |peer: u32, bytes: Box<[u8]>| {
-        let key = ExchangeKey::new(seat.pass, entry, seat.coord, seat.coord.with(axis, peer));
-        seat.exchange.send(key, bytes)
-    };
-    // Every peer gets the same tensor. An axis of one coordinate has no peer, and nothing is
-    // read back from the device.
-    let share = async |tensor: &Tensor| {
-        if extent > 1 {
-            let bytes = to_le_bytes(tensor).await?.into_boxed_slice();
-            for peer in peers() {
-                send(peer, bytes.clone())?;
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    let receive = async |peer: u32, dims: &[usize]| {
-        let key = ExchangeKey::new(seat.pass, entry, seat.coord.with(axis, peer), seat.coord);
-        let bytes = seat.exchange.receive(key).await?;
-        from_le_bytes(&bytes, to.format.value_dtype(), dims, &seat.device).await
-    };
-
     let result = match transition {
         Transition::BroadcastFrom { root, .. } if own == *root => {
             let whole = present()?;
-            share(whole).await?;
+            lane.share(whole).await?;
             whole.clone()
         }
-        Transition::BroadcastFrom { root, .. } => receive(*root, &dims).await?,
+        Transition::BroadcastFrom { root, .. } => lane.receive(*root, &dims).await?,
         Transition::AllReduce { .. } => {
             let mine = present()?;
-            share(mine).await?;
-            let mut sum = None;
-            for index in 0..extent {
-                let term = if index == own {
-                    mine.clone()
-                } else {
-                    receive(index, &dims).await?
-                };
-                sum = Some(add(sum, term).await?);
-            }
-            sum.context("a mesh axis has a coordinate")?
+            try_join(lane.share(mine), lane.sum(mine, &dims)).await?.1
         }
         Transition::ReduceScatter {
             tensor_axis, pieces, ..
         } => {
             let mine = present()?;
-            for peer in peers() {
-                let part = take(mine, *tensor_axis, &pieces.held_by(peer)).await?;
-                send(peer, to_le_bytes(&part).await?.into_boxed_slice())?;
+            let mut parts = Vec::new();
+            for peer in lane.peers() {
+                parts.push((peer, take(mine, *tensor_axis, &pieces.held_by(peer)).await?));
             }
             let kept = take(mine, *tensor_axis, &pieces.held_by(own)).await?;
-            let mut sum = None;
-            for index in 0..extent {
-                let term = if index == own {
-                    kept.clone()
-                } else {
-                    receive(index, &dims).await?
-                };
-                sum = Some(add(sum, term).await?);
-            }
-            sum.context("a mesh axis has a coordinate")?
+            let sends = try_join_all(parts.iter().map(|(peer, part)| lane.send(*peer, part)));
+            try_join(sends, lane.sum(&kept, &dims)).await?.1
         }
         Transition::AllGather { .. } => {
-            let Some(Spread::Shard { tensor_axis, pieces }) = from.layout.spread(axis) else {
+            let Some(Spread::Shard { tensor_axis, pieces }) = from.layout.spread(lane.axis) else {
                 anyhow::bail!("entry {entry} gathers what is not sharded along its axis");
             };
             let mine = present()?;
-            share(mine).await?;
-            // Every piece, keyed by where it starts on the logical axis.
-            let mut parts = Vec::new();
-            for holder in 0..extent {
-                let shard = if holder == own {
-                    mine.clone()
-                } else {
-                    let held = from.local_dims(seat.coord.with(axis, holder));
-                    receive(holder, &held.context("a peer along the axis holds its shard")?).await?
-                };
-                for (global, local) in pieces.held_by(holder).ranges() {
-                    parts.push((global.start, shard.narrow(*tensor_axis, local.start, local.len())?));
+            let gather = async {
+                // Every piece, keyed by where it starts on the logical axis.
+                let mut parts = Vec::new();
+                for holder in 0..lane.extent() {
+                    let shard = if holder == own {
+                        mine.clone()
+                    } else {
+                        let held = from.local_dims(lane.at(holder));
+                        lane.receive(holder, &held.context("a peer along the axis holds its shard")?)
+                            .await?
+                    };
+                    for (global, local) in pieces.held_by(holder).ranges() {
+                        parts.push((global.start, shard.narrow(*tensor_axis, local.start, local.len())?));
+                    }
                 }
-            }
-            parts.sort_by_key(|(start, _)| *start);
-            let parts: Vec<Tensor> = parts.into_iter().map(|(_, part)| part).collect();
-            cat(&parts[..], *tensor_axis).await?
+                parts.sort_by_key(|(start, _)| *start);
+                let parts: Vec<Tensor> = parts.into_iter().map(|(_, part)| part).collect();
+                cat(&parts[..], *tensor_axis).await
+            };
+            try_join(lane.share(mine), gather).await?.1
         }
         Transition::TakeShard { .. } => anyhow::bail!("taking a shard exchanges nothing"),
     };
     Ok(Some(result))
+}
+
+/// The hand-offs of one entry as one coordinate takes part in them.
+struct Lane<'a> {
+    seat: &'a Seat,
+    entry: u32,
+    axis: MeshAxis,
+    /// The element type the entry carries.
+    dtype: DType,
+}
+
+impl<'a> Lane<'a> {
+    fn own(&self) -> u32 {
+        self.seat.coord.index(self.axis)
+    }
+
+    fn extent(&self) -> u32 {
+        self.seat.plan.mesh().extent(self.axis)
+    }
+
+    /// The coordinate at `index` along the axis.
+    fn at(&self, index: u32) -> MeshCoord {
+        self.seat.coord.with(self.axis, index)
+    }
+
+    fn peers(&self) -> impl Iterator<Item = u32> + use<> {
+        let own = self.own();
+        (0..self.extent()).filter(move |&peer| peer != own)
+    }
+
+    fn send<'b>(&self, peer: u32, payload: &'b Tensor) -> LocalBoxFuture<'b, Result<()>>
+    where
+        'a: 'b,
+    {
+        let seat = self.seat;
+        let key = ExchangeKey::new(seat.pass, self.entry, seat.coord, self.at(peer));
+        seat.exchange.send(key, payload)
+    }
+
+    /// Hand `payload` to every peer. An axis of one coordinate has no peer, and nothing is read
+    /// back from the device.
+    async fn share(&self, payload: &Tensor) -> Result<()> {
+        try_join_all(self.peers().map(|peer| self.send(peer, payload))).await?;
+        Ok(())
+    }
+
+    /// What `peer` sends here, in the shape `dims`.
+    fn receive<'b>(&self, peer: u32, dims: &'b [usize]) -> LocalBoxFuture<'b, Result<Tensor>>
+    where
+        'a: 'b,
+    {
+        let seat = self.seat;
+        let key = ExchangeKey::new(seat.pass, self.entry, self.at(peer), seat.coord);
+        let landing = Landing {
+            dtype: self.dtype,
+            dims,
+            device: &seat.device,
+        };
+        seat.exchange.receive(key, landing)
+    }
+
+    /// The sum along the axis in ascending index order, with `mine` as this coordinate's term.
+    async fn sum(&self, mine: &Tensor, dims: &[usize]) -> Result<Tensor> {
+        let own = self.own();
+        let mut sum = None;
+        for index in 0..self.extent() {
+            let term = if index == own {
+                mine.clone()
+            } else {
+                self.receive(index, dims).await?
+            };
+            sum = Some(add(sum, term).await?);
+        }
+        sum.context("a mesh axis has a coordinate")
+    }
 }
 
 async fn add(sum: Option<Tensor>, term: Tensor) -> Result<Tensor> {

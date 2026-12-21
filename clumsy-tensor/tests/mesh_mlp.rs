@@ -1,11 +1,34 @@
 //! A gated feed-forward block whose inner axis is shared out over the slices of a mesh, against
 //! one owner computing the same block with plain tensors.
 
-use core::future::Future;
-use core::pin::Pin;
+use std::io::{
+    self,
+    Read as _,
+    Write as _,
+};
+use std::process::{
+    Command,
+    Stdio,
+};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{
+    Duration,
+    Instant,
+};
 
+use clumsy_runtime::gang::{
+    Bootstrap,
+    End,
+    Entries,
+    Job,
+    launch,
+};
+use clumsy_runtime::net::{
+    TcpListener,
+    TcpStream,
+};
+use clumsy_runtime::time::sleep;
 use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
@@ -15,6 +38,8 @@ use clumsy_tensor::mesh::{
     Exchange,
     ExchangeEntry,
     ExchangeKey,
+    GangExchange,
+    Landing,
     LocalExchange,
     MeshAxis,
     MeshCoord,
@@ -26,7 +51,9 @@ use clumsy_tensor::mesh::{
     SemanticPlan,
     Spread,
     ValueLabel,
+    World,
     dry_run,
+    exit_status,
     follow,
 };
 use clumsy_tensor::operation::shape::cat;
@@ -38,7 +65,14 @@ use clumsy_tensor::{
     StorageFormat,
     Tensor,
 };
-use futures_util::future::try_join_all;
+use futures_util::FutureExt as _;
+use futures_util::future::{
+    LocalBoxFuture,
+    try_join_all,
+};
+
+#[path = "common/gang.rs"]
+mod gang;
 
 const SLICE: MeshAxis = MeshAxis::Slice;
 const PASS: u64 = 23;
@@ -113,8 +147,17 @@ async fn wholes(dtype: DType) -> Result<[Tensor; 5]> {
 }
 
 async fn values(tensor: &Tensor) -> Result<Vec<f64>> {
-    let dense = tensor.to_dtype(DType::F64).await?.contiguous().await?;
+    let host = on(tensor, &Device::Cpu).await?;
+    let dense = host.to_dtype(DType::F64).await?.contiguous().await?;
     Ok(dense.as_slice::<f64>()?.to_vec())
+}
+
+/// `tensor` on `device`. A tensor that is there already stays the one it is.
+async fn on(tensor: &Tensor, device: &Device) -> Result<Tensor> {
+    match (tensor.device(), device) {
+        (clumsy_tensor::DeviceRef::Cpu, Device::Cpu) => Ok(tensor.clone()),
+        _ => tensor.to_device(device).await,
+    }
 }
 
 /// How far `actual` is from `expected` where they differ most, in units of the expected
@@ -143,7 +186,13 @@ async fn held(whole: &Tensor, input: usize, pieces: &PieceMap, holder: u32) -> R
 
 /// The row of [`block`] on `mesh`, with every input tracked and the inner axis cut by `pieces`
 /// along the slices.
-async fn row(mesh: MeshShape, pieces: &Arc<PieceMap>, dtype: DType) -> Result<Rc<SemanticPlan>> {
+fn row(mesh: MeshShape, pieces: &Arc<PieceMap>, dtype: DType) -> impl Future<Output = Result<Rc<SemanticPlan>>> {
+    declared(mesh, pieces, dtype, true)
+}
+
+/// The row of [`block`] on `mesh`, with the inner axis cut by `pieces` along the slices. Its
+/// inputs are all `tracked` or none of them is, and then the row has no way back.
+async fn declared(mesh: MeshShape, pieces: &Arc<PieceMap>, dtype: DType, tracked: bool) -> Result<Rc<SemanticPlan>> {
     let inputs = core::array::from_fn(|input| {
         let spread = match CUT[input] {
             Some(tensor_axis) => Spread::Shard {
@@ -158,14 +207,45 @@ async fn row(mesh: MeshShape, pieces: &Arc<PieceMap>, dtype: DType) -> Result<Rc
             dims: DIMS[input].into(),
             format: StorageFormat::Dense(dtype),
         };
-        Declared { label, tracked: true }
+        Declared { label, tracked }
     });
     Ok(Rc::new(dry_run(mesh, inputs, block).await?))
 }
 
-/// Every slice follows `plan` over `exchange`, uses its output as the single owner does and
-/// sends the cotangent back. Gives each slice's output and the cotangents of what it holds of
-/// the inputs.
+/// One slice follows `plan` on `device` over `exchange`, uses its output as the single owner
+/// does and sends the cotangent back. Gives the slice's output and the cotangents of what it
+/// holds of the inputs.
+async fn slice(
+    plan: &Rc<SemanticPlan>,
+    pieces: &PieceMap,
+    wholes: &[Tensor; 5],
+    seed: &Tensor,
+    at: u32,
+    device: &Device,
+    exchange: Rc<dyn Exchange>,
+) -> Result<(Tensor, [Tensor; 5])> {
+    let mut local = Vec::new();
+    for (input, whole) in wholes.iter().enumerate() {
+        let held = held(whole, input, pieces, at).await?;
+        local.push(Some(on(&held, device).await?));
+    }
+    let local = <[Option<Tensor>; 5]>::try_from(local).expect("five inputs");
+    let coord = MeshCoord::new(0, 0, at);
+    let run = follow(plan, coord, PASS, device, exchange, local, block).await?;
+    // The output is where the block's history ends: the caller's gradient stops there.
+    let output = run.outputs()[0].clone().expect("a replica lives at every slice");
+    let seed = &on(seed, device).await?;
+    let read = used_twice(&output, seed).await?;
+    let cotangent = read.get(&output)?.expect("the output is a leaf").clone();
+    assert_eq!(values(&cotangent).await?, values(&seed.add(seed).await?).await?);
+    let returned = run.backward([Some(cotangent)]).await?;
+    Ok((
+        output,
+        returned.map(|cotangent| cotangent.expect("every input is tracked")),
+    ))
+}
+
+/// Every slice of the row runs [`slice`] over the one `exchange`.
 async fn slices(
     plan: &Rc<SemanticPlan>,
     pieces: &PieceMap,
@@ -174,48 +254,36 @@ async fn slices(
     exchange: &Rc<dyn Exchange>,
 ) -> Result<Vec<(Tensor, [Tensor; 5])>> {
     let count = plan.mesh().extent(SLICE);
-    let mut locals = Vec::new();
-    for slice in 0..count {
-        let mut local = Vec::new();
-        for (input, whole) in wholes.iter().enumerate() {
-            local.push(Some(held(whole, input, pieces, slice).await?));
-        }
-        locals.push(<[Option<Tensor>; 5]>::try_from(local).expect("five inputs"));
-    }
-    let at = |slice| MeshCoord::new(0, 0, slice);
-    let run = |(slice, local)| follow(plan, at(slice), PASS, &Device::Cpu, exchange.clone(), local, block);
-    let runs = try_join_all((0..count).zip(locals).map(run)).await?;
+    let slice = |at| slice(plan, pieces, wholes, seed, at, &Device::Cpu, exchange.clone());
+    try_join_all((0..count).map(slice)).await
+}
 
-    let mut outputs = Vec::new();
-    let mut sent = Vec::new();
-    for run in &runs {
-        // The output is where the block's history ends: the caller's gradient stops there.
-        let output = run.outputs()[0].clone().expect("a replica lives at every slice");
-        let read = used_twice(&output, seed).await?;
-        let cotangent = read.get(&output)?.expect("the output is a leaf").clone();
-        assert_eq!(values(&cotangent).await?, values(&seed.add(seed).await?).await?);
-        sent.push(cotangent);
-        outputs.push(output);
+/// The values of what each slice saw: its output, then its five cotangents.
+async fn seen_values(seen: &[(Tensor, [Tensor; 5])]) -> Result<Vec<Vec<Vec<f64>>>> {
+    let mut all = Vec::new();
+    for (output, cotangents) in seen {
+        let mut one = vec![values(output).await?];
+        for cotangent in cotangents {
+            one.push(values(cotangent).await?);
+        }
+        all.push(one);
     }
-    let back = |(run, cotangent): (clumsy_tensor::mesh::Run<5, 1>, Tensor)| run.backward([Some(cotangent)]);
-    let returned = try_join_all(runs.into_iter().zip(sent).map(back)).await?;
-    let returned = returned
-        .into_iter()
-        .map(|cotangents| cotangents.map(|cotangent| cotangent.expect("every input is tracked")));
-    Ok(outputs.into_iter().zip(returned).collect())
+    Ok(all)
 }
 
 /// A hand-off with nobody on the other side: it carries nothing.
 struct Nobody;
 
 impl Exchange for Nobody {
-    fn send(&self, key: ExchangeKey, _: Box<[u8]>) -> Result<()> {
-        Err(Error::msg(format!("{key:?} has no receiver")))
+    fn send<'a>(&'a self, key: ExchangeKey, _: &'a Tensor) -> LocalBoxFuture<'a, Result<()>> {
+        async move { Err(Error::msg(format!("{key:?} has no receiver"))) }.boxed_local()
     }
 
-    fn receive(&self, key: ExchangeKey) -> Pin<Box<dyn Future<Output = Result<Box<[u8]>>> + '_>> {
-        Box::pin(async move { Err(Error::msg(format!("{key:?} has no sender"))) })
+    fn receive<'a>(&'a self, key: ExchangeKey, _: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
+        async move { Err(Error::msg(format!("{key:?} has no sender"))) }.boxed_local()
     }
+
+    fn poison(&self, _: &str) {}
 }
 
 /// The first slice holds the two outer pieces of the inner axis and the second the one between.
@@ -301,14 +369,23 @@ struct Severed {
 }
 
 impl Exchange for Severed {
-    fn send(&self, key: ExchangeKey, bytes: Box<[u8]>) -> Result<()> {
-        let goes_back = key.entry() as usize >= self.forward;
-        let bytes = if goes_back { vec![0; bytes.len()].into() } else { bytes };
-        self.carrier.send(key, bytes)
+    fn send<'a>(&'a self, key: ExchangeKey, payload: &'a Tensor) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
+            if (key.entry() as usize) < self.forward {
+                return self.carrier.send(key, payload).await;
+            }
+            let nothing = payload.sub(payload).await?;
+            self.carrier.send(key, &nothing).await
+        }
+        .boxed_local()
     }
 
-    fn receive(&self, key: ExchangeKey) -> Pin<Box<dyn Future<Output = Result<Box<[u8]>>> + '_>> {
-        self.carrier.receive(key)
+    fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
+        self.carrier.receive(key, landing)
+    }
+
+    fn poison(&self, cause: &str) {
+        self.carrier.poison(cause);
     }
 }
 
@@ -342,4 +419,612 @@ async fn without_the_way_back_only_the_shards_match() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The gangs the block is run by: two members in F64, and three in F32, where every member adds
+/// two contributions to its own.
+fn gang_case(members: u32) -> ((MeshShape, Arc<PieceMap>), DType) {
+    match members {
+        2 => (two_owners(), CASES[0].0),
+        3 => {
+            let pieces = PieceMap::new(INNER, 1, &[1, 3], &[0, 1, 2], 3).unwrap();
+            ((MeshShape::new(1, 1, 3).unwrap(), Arc::new(pieces)), CASES[1].0)
+        }
+        _ => panic!("the block has no pieces for a gang of {members}"),
+    }
+}
+
+/// What each slice of the block sees when the slices are tasks of this thread. The tests above
+/// hold two such slices against a single owner.
+async fn on_one_thread(mesh: MeshShape, pieces: &Arc<PieceMap>, dtype: DType) -> Result<Vec<Vec<Vec<f64>>>> {
+    let (wholes, seed) = (wholes(dtype).await?, wave(DIMS[0], 9., dtype).await?);
+    let plan = row(mesh, pieces, dtype).await?;
+    let exchange: Rc<dyn Exchange> = Rc::new(LocalExchange::new());
+    seen_values(&slices(&plan, pieces, &wholes, &seed, &exchange).await?).await
+}
+
+#[test]
+fn the_members_of_a_gang_compute_what_the_slices_of_one_thread_do() {
+    for members in [2, 3] {
+        let ((mesh, pieces), dtype) = gang_case(members);
+        let alone = clumsy_runtime::run(on_one_thread(mesh, &pieces, dtype)).unwrap();
+
+        // Each member derives the row itself and runs its own slice over its own sessions.
+        let members = gang::gang_of(mesh, async |exchange: Rc<GangExchange>| {
+            let (wholes, seed) = (wholes(dtype).await?, wave(DIMS[0], 9., dtype).await?);
+            let plan = row(mesh, &pieces, dtype).await?;
+            exchange.agree(&plan).await?;
+            exchange.start().await?;
+            let at = exchange.coord().index(SLICE);
+            let seen = slice(&plan, &pieces, &wholes, &seed, at, &Device::Cpu, exchange).await?;
+            seen_values(&[seen]).await
+        });
+        assert_eq!(members.len(), mesh.extent(SLICE) as usize);
+        // The same operations on the same bytes in the same order.
+        for (member, alone) in members.into_iter().zip(alone) {
+            assert_eq!(member.unwrap(), [alone]);
+        }
+    }
+}
+
+/// The test a launcher runs this binary for, once per member of a gang.
+const MEMBER: &str = "a_member_of_a_gang_of_processes";
+
+#[test]
+fn a_member_of_a_gang_of_processes() {
+    // Only a launcher hands this process a bootstrap. In a run of the tests it is alone and
+    // there is nothing to do.
+    let Some(bootstrap) = Bootstrap::from_env().unwrap() else {
+        return;
+    };
+    // The mesh the member seats, which is the gang's size unless the launcher says otherwise.
+    let seats = bootstrap.job.get("seats").map(|seats| seats.parse().unwrap());
+    let ((mesh, pieces), dtype) = gang_case(seats.unwrap_or(bootstrap.gang.slots));
+    let member = async {
+        let world = World::enter(mesh).await?;
+        // A member its launcher named a device runs its slice there. It is held against the
+        // slices of one thread on the CPU, a reference from another backend, and the approved
+        // bound for such a reference is the F32 one.
+        let named = world.setting("device").map(str::parse::<Device>).transpose()?;
+        let dtype = if named.is_some() { DType::F32 } else { dtype };
+        let alone = on_one_thread(mesh, &pieces, dtype).await?;
+
+        let (wholes, seed) = (wholes(dtype).await?, wave(DIMS[0], 9., dtype).await?);
+        let plan = row(mesh, &pieces, dtype).await?;
+        world.agree(&plan).await?;
+        world.start().await?;
+        let [coord] = *world.coords() else {
+            panic!("a member runs one coordinate");
+        };
+        let at = coord.index(SLICE);
+        let device = named.as_ref().unwrap_or(&Device::Cpu);
+        // The member a job names is killed in the first incarnation of its gang, while it
+        // holds an input on its device and its peers wait to hear from it.
+        let dies = world.setting("dies").map(|slot| slot.parse::<u32>().unwrap());
+        if dies == Some(bootstrap.slot) && bootstrap.gang.incarnation == 1 {
+            let _held = on(&wholes[0], device).await?;
+            let kill = Command::new("kill")
+                .args(["-KILL", &std::process::id().to_string()])
+                .status();
+            kill.expect("this host has a `kill`");
+            std::thread::sleep(Duration::from_secs(10));
+            panic!("the member outlived its kill");
+        }
+        let seen = slice(&plan, &pieces, &wholes, &seed, at, device, world.exchange()).await?;
+        world.finish().await?;
+        // What the slice computed and what came back to it are where the launcher said.
+        for tensor in core::iter::once(&seen.0).chain(&seen.1) {
+            let host = matches!(tensor.device(), clumsy_tensor::DeviceRef::Cpu);
+            assert_eq!(host, named.is_none(), "{:?}", tensor.device());
+            assert_eq!(tensor.dtype(), dtype);
+        }
+        let [seen] = <[_; 1]>::try_from(seen_values(&[seen]).await?).expect("one slice");
+        let alone = &alone[at as usize];
+        if named.is_none() {
+            // The same operations on the same bytes in the same order, with the other slices
+            // in other processes.
+            assert_eq!(&seen, alone);
+        } else {
+            // The F32 predicate of a reference comparison, element by element.
+            let near = |(seen, alone): (&f64, &f64)| (seen - alone).abs() <= 3e-5 + 3e-5 * alone.abs();
+            assert_eq!(seen.len(), alone.len());
+            for (seen, alone) in seen.iter().zip(alone) {
+                assert_eq!(seen.len(), alone.len());
+                assert!(seen.iter().zip(alone).all(near), "{seen:?} is not {alone:?}");
+            }
+        }
+        Result::<()>::Ok(())
+    };
+    if let Err(error) = clumsy_runtime::run(member) {
+        std::process::exit(exit_status(&error).into());
+    }
+}
+
+#[test]
+fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
+    for members in [2, 3] {
+        let job = Job {
+            name: "mesh block".into(),
+            rendezvous_deadline: Duration::from_secs(60),
+            pass_deadline: Duration::from_secs(60),
+            settings: Entries::default(),
+            members: vec![Entries::default(); members].into(),
+            restarts: 0,
+        };
+        // Each member is this binary again, and holds its slice against the slices of one
+        // thread itself: it leaves well only when they are the same.
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        program.args(["--exact", MEMBER, "--nocapture"]).stdout(Stdio::null());
+        assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
+
+        // A member that is killed part-way ends its gang, and the gang started again as new
+        // processes computes the same.
+        if members == 2 {
+            let settings = Entries::new([("dies", "1")]).unwrap();
+            let (job, mut quiet) = (
+                Job {
+                    settings,
+                    ..job.clone()
+                },
+                Command::new(std::env::current_exe().unwrap()),
+            );
+            quiet
+                .args(["--exact", MEMBER, "--nocapture"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let End::Failed(reason) = launch(&job, &mut quiet).unwrap() else {
+                panic!("a gang outlived its member");
+            };
+            assert!(reason.contains("slot 1 left with signal: 9 (SIGKILL)"), "{reason}");
+            let job = Job { restarts: 1, ..job };
+            assert_eq!(launch(&job, &mut quiet).unwrap(), End::Finished);
+        }
+
+        // A program that seats another mesh than the gang was started for is refused.
+        if members == 3 {
+            let settings = Entries::new([("seats", "2")]).unwrap();
+            let job = Job { settings, ..job };
+            program.stderr(Stdio::null());
+            let ended = launch(&job, &mut program).unwrap();
+            assert!(matches!(ended, End::Refused { .. }), "{ended:?}");
+        }
+    }
+}
+
+/// CUDA runs one slice and HIP the other. What one sends leaves its card for host memory and
+/// lands on the other's card.
+#[cfg(all(feature = "cuda", feature = "hip"))]
+#[test]
+#[ignore = "requires a CUDA and a HIP owner and matching images"]
+fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
+    let on = |device| Entries::new([("device", device)]).unwrap();
+    // A member opens its card before the gang starts. A card that another job holds is waited
+    // for, and the rendezvous deadline leaves room for that.
+    let job = Job {
+        name: "mesh block on two cards".into(),
+        rendezvous_deadline: Duration::from_secs(300),
+        pass_deadline: Duration::from_secs(60),
+        settings: Entries::default(),
+        members: [on("cuda"), on("hip")].into(),
+        restarts: 0,
+    };
+    let mut program = Command::new(std::env::current_exe().unwrap());
+    program.args(["--exact", MEMBER, "--nocapture"]).stdout(Stdio::null());
+    assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
+
+    // The member on either card is killed while it holds an input there. The gang ends, and
+    // started again on the same two cards it computes the same.
+    for dies in ["0", "1"] {
+        let settings = Entries::new([("dies", dies)]).unwrap();
+        let job = Job {
+            settings,
+            ..job.clone()
+        };
+        let End::Failed(reason) = launch(&job, &mut program).unwrap() else {
+            panic!("a gang outlived its member at slot {dies}");
+        };
+        assert!(
+            reason.contains(&format!("slot {dies} left with signal: 9 (SIGKILL)")),
+            "{reason}"
+        );
+        let job = Job { restarts: 1, ..job };
+        assert_eq!(
+            launch(&job, &mut program).unwrap(),
+            End::Finished,
+            "slot {dies} was killed"
+        );
+    }
+}
+
+/// The test a launcher runs this binary for, once per member of a gang that serves requests.
+const SERVER: &str = "a_member_of_a_gang_that_serves_requests";
+/// The passes a request takes, and the frames of its response: one for each pass.
+const FRAMES: u64 = 2;
+/// What a client asks for: a response about the activations of a phase, or the gang to part.
+const ASK: u8 = b'a';
+const PART: u8 = b'p';
+/// What a frame of a response begins with, and what stands at the end of a whole response.
+const FRAME: u8 = 1;
+const END: u8 = 0;
+/// A request: what is asked for, then the phase.
+const REQUEST: usize = 1 + 8;
+/// The bytes of a frame after its first: the elements of the block's output.
+const ANSWER: usize = 8 * 2 * 3 * WIDTH;
+
+/// What the slice `at` of a row that serves keeps between requests: its part of the scale and
+/// of the three weights, on `device`.
+async fn kept(pieces: &PieceMap, dtype: DType, at: u32, device: &Device) -> Result<Vec<Tensor>> {
+    let wholes = wholes(dtype).await?;
+    let mut kept = Vec::new();
+    for (input, whole) in wholes.iter().enumerate().skip(1) {
+        kept.push(on(&held(whole, input, pieces, at).await?, device).await?);
+    }
+    Ok(kept)
+}
+
+/// One pass of a request at the slice `at`: the block on the activations of `phase`, forward
+/// only. Gives the elements of its output, which every slice holds whole.
+async fn answer(
+    plan: &Rc<SemanticPlan>,
+    kept: &[Tensor],
+    (pass, phase): (u64, f64),
+    at: u32,
+    device: &Device,
+    exchange: Rc<dyn Exchange>,
+) -> Result<Vec<f64>> {
+    let activations = wave(DIMS[0], phase, kept[0].dtype()).await?;
+    let mut local = vec![Some(on(&activations, device).await?)];
+    local.extend(kept.iter().cloned().map(Some));
+    let local = <[Option<Tensor>; 5]>::try_from(local).expect("five inputs");
+    let run = follow(plan, MeshCoord::new(0, 0, at), pass, device, exchange, local, block).await?;
+    let [output] = run.into_outputs();
+    values(&output.expect("a replica lives at every slice")).await
+}
+
+/// The frames of the response to a request about `phase`, as the first of the slices of one
+/// thread computes them.
+async fn answered_on_one_thread(
+    mesh: MeshShape,
+    pieces: &Arc<PieceMap>,
+    dtype: DType,
+    phase: f64,
+) -> Result<Vec<Vec<f64>>> {
+    let plan = declared(mesh, pieces, dtype, false).await?;
+    let exchange: Rc<dyn Exchange> = Rc::new(LocalExchange::new());
+    let mut kepts = Vec::new();
+    for at in 0..mesh.extent(SLICE) {
+        kepts.push(kept(pieces, dtype, at, &Device::Cpu).await?);
+    }
+    let mut frames = Vec::new();
+    for frame in 0..FRAMES {
+        let pass = (frame + 1, phase + frame as f64);
+        let slices = (0..).zip(&kepts);
+        let slices = slices.map(|(at, kept)| answer(&plan, kept, pass, at, &Device::Cpu, exchange.clone()));
+        frames.push(try_join_all(slices).await?.swap_remove(0));
+    }
+    Ok(frames)
+}
+
+/// The request `client` sends. Nothing when it leaves first.
+async fn asked(client: &TcpStream) -> Option<[u8; REQUEST]> {
+    let mut request = Vec::with_capacity(REQUEST);
+    while request.len() < REQUEST {
+        let (read, part) = client.read(Vec::with_capacity(REQUEST - request.len())).await;
+        if !read.is_ok_and(|read| read > 0) {
+            return None;
+        }
+        request.extend(part);
+    }
+    request.try_into().ok()
+}
+
+/// Serve the clients that come to `listener`, one request at a time, until one asks the gang
+/// to part. A request takes [`FRAMES`] passes, which `pass` runs at this member, and each pass
+/// is a frame of the response, sent as soon as the pass is done.
+async fn accept(
+    world: &World,
+    listener: &TcpListener,
+    pass: impl AsyncFn((u64, f64)) -> Result<Vec<f64>>,
+) -> Result<()> {
+    let mut passes = 0;
+    loop {
+        // A client may be long in coming and in asking. One that leaves before it has asked
+        // has asked for nothing.
+        let came = async {
+            loop {
+                let (client, _) = listener.accept().await?;
+                client.set_nodelay(true)?;
+                if let Some(request) = asked(&client).await {
+                    return io::Result::Ok((client, request));
+                }
+            }
+        };
+        let (client, [asked, phase @ ..]) = world.idle(came).await??;
+        if asked == PART {
+            let _ = world.idle(client.write_all(vec![END])).await?;
+            return Ok(());
+        }
+        let phase = f64::from_le_bytes(phase);
+        let mut frames = 0..FRAMES;
+        let left = loop {
+            let Some(frame) = frames.next() else {
+                break false;
+            };
+            passes += 1;
+            // The other members read from the note what the pass is about.
+            let phase = phase + frame as f64;
+            world.begin(passes, &phase.to_le_bytes()).await?;
+            let mut frame = vec![FRAME];
+            let answer = pass((passes, phase)).await?;
+            frame.extend(answer.iter().flat_map(|element| element.to_le_bytes()));
+            // A client is waited for as a request is: it may read as slowly as it likes.
+            if world.idle(client.write_all(frame)).await?.0.is_err() {
+                break true;
+            }
+        };
+        // A client that has left ends its request and nothing else: the gang serves the next.
+        if !left {
+            let _ = world.idle(client.write_all(vec![END])).await?;
+        }
+    }
+}
+
+#[test]
+fn a_member_of_a_gang_that_serves_requests() {
+    // Only a launcher hands this process a bootstrap. In a run of the tests it is alone and
+    // there is nothing to do.
+    let Some(bootstrap) = Bootstrap::from_env().unwrap() else {
+        return;
+    };
+    let ((mesh, pieces), dtype) = gang_case(bootstrap.gang.slots);
+    let member = async {
+        let world = World::enter(mesh).await?;
+        // The test finds the member it kills by the process each says it is.
+        let own = world.setting("processes");
+        let own = own.map(|seen| format!("{seen}/{}-{}", bootstrap.gang.incarnation, bootstrap.slot));
+        if let Some(own) = &own {
+            std::fs::write(own, std::process::id().to_string())?;
+        }
+        let named = world.setting("device").map(str::parse::<Device>).transpose()?;
+        let dtype = if named.is_some() { DType::F32 } else { dtype };
+        let device = named.as_ref().unwrap_or(&Device::Cpu);
+        let plan = declared(mesh, &pieces, dtype, false).await?;
+        world.agree(&plan).await?;
+        let [coord] = *world.coords() else {
+            panic!("a member runs one coordinate");
+        };
+        let at = coord.index(SLICE);
+        let kept = kept(&pieces, dtype, at, device).await?;
+        // The member that is told where to listen accepts the requests. It listens before the
+        // gang starts, so a client it lets in finds a gang that answers.
+        let listener = match world.setting("listen") {
+            Some(address) => Some(TcpListener::bind(address).await?),
+            None => None,
+        };
+        world.start().await?;
+        // A member that is told so parks in the second pass of one incarnation of its gang,
+        // once that pass has begun for it. It says that it has parked and is killed there.
+        let parks = world.setting("parks").map(|incarnation| incarnation.parse().unwrap());
+        let parks = parks == Some(bootstrap.gang.incarnation);
+        let pass = async |(pass, phase): (u64, f64)| {
+            if parks && pass == 2 {
+                if let Some(own) = &own {
+                    std::fs::write(format!("{own}-parked"), "")?;
+                }
+                sleep(Duration::from_secs(30)).await;
+                return Err(Error::msg("the member outlived its kill"));
+            }
+            answer(&plan, &kept, (pass, phase), at, device, world.exchange()).await
+        };
+        match &listener {
+            Some(listener) => accept(&world, listener, &pass).await?,
+            None => {
+                while let Some(announced) = world.announced().await? {
+                    let phase = f64::from_le_bytes(announced.note[..].try_into().expect("a phase"));
+                    pass((announced.pass, phase)).await?;
+                }
+            }
+        }
+        world.finish().await
+    };
+    if let Err(error) = clumsy_runtime::run(member) {
+        let _ = io::stderr().write_all(format!("{error:#}\n").as_bytes());
+        std::process::exit(exit_status(&error).into());
+    }
+}
+
+/// A client of a gang that serves, with one request under way.
+struct Client(std::net::TcpStream);
+
+impl Client {
+    /// Come to the gang at `address`, once one listens there, and ask it for `asked` about
+    /// `phase`.
+    fn ask(address: &str, asked: u8, phase: f64, patience: Duration) -> Self {
+        let began = Instant::now();
+        let mut gang = loop {
+            match std::net::TcpStream::connect(address) {
+                Ok(gang) => break gang,
+                Err(error) => {
+                    assert!(began.elapsed() < patience, "no gang listens at {address}: {error}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        gang.set_read_timeout(Some(patience)).unwrap();
+        let mut request = vec![asked];
+        request.extend(phase.to_le_bytes());
+        // A gang that is gone takes no request, and its client reads that off the stream.
+        let _ = gang.write_all(&request);
+        Self(gang)
+    }
+
+    /// The next frame of the response. Nothing at its end, and an error when the stream ends
+    /// before that.
+    fn frame(&mut self) -> io::Result<Option<Vec<f64>>> {
+        let mut mark = [END];
+        self.0.read_exact(&mut mark)?;
+        if mark[0] == END {
+            return Ok(None);
+        }
+        let mut frame = [0; ANSWER];
+        self.0.read_exact(&mut frame)?;
+        let elements = frame.as_chunks::<8>().0.iter();
+        Ok(Some(elements.map(|element| f64::from_le_bytes(*element)).collect()))
+    }
+}
+
+/// A gang of two serves requests to the block as streams, `members` being what its launcher
+/// tells each besides. A client's request is interrupted twice, by the death of either member
+/// with the second pass in flight, and answered whole the third time it is asked. Then a
+/// client leaves in the middle of its response, and the same gang answers the next.
+///
+/// A frame is held against what the slices of one thread compute on the CPU: it is the same
+/// when the gang is `exact`, and within the bound of an F32 reference otherwise.
+fn serves(name: &str, members: [Entries; 2], dtype: DType, exact: bool, patience: Duration) {
+    let ((mesh, pieces), _) = gang_case(2);
+    let (interrupted, left) = (0.25, 1.5);
+    let expected = clumsy_runtime::run(async {
+        let interrupted = answered_on_one_thread(mesh, &pieces, dtype, interrupted).await?;
+        Result::<_>::Ok([interrupted, answered_on_one_thread(mesh, &pieces, dtype, left).await?])
+    });
+    let expected = expected.unwrap();
+    let near = |(seen, expected): (&f64, &f64)| match exact {
+        true => seen == expected,
+        false => (seen - expected).abs() <= 3e-5 + 3e-5 * expected.abs(),
+    };
+    let same = |seen: &[f64], expected: &[f64]| seen.len() == expected.len() && seen.iter().zip(expected).all(near);
+
+    let address = {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        free.local_addr().unwrap().to_string()
+    };
+    let seen = format!("clumsy-{}-{}", std::process::id(), name.replace(' ', "-"));
+    let seen = std::env::temp_dir().join(seen);
+    std::fs::create_dir_all(&seen).unwrap();
+    // The member that does not accept parks in the first incarnation of the gang, and the one
+    // that accepts in the second.
+    let told = [vec![("listen", &*address), ("parks", "2")], vec![("parks", "1")]];
+    let members = members.into_iter().zip(told);
+    let members = members.map(|(member, told)| member.and(&Entries::new(told).unwrap()).unwrap());
+    let job = Job {
+        name: name.into(),
+        rendezvous_deadline: patience,
+        pass_deadline: Duration::from_secs(60),
+        settings: Entries::new([("processes", seen.to_str().unwrap())]).unwrap(),
+        members: members.collect(),
+        restarts: 2,
+    };
+    // What the members write of their own ends is kept: it says why each one ended.
+    let said = std::fs::File::options()
+        .append(true)
+        .create(true)
+        .open(seen.join("said"));
+    let said = said.unwrap();
+    let launcher = std::thread::spawn(move || {
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        let quiet = program.args(["--exact", SERVER, "--nocapture"]).stdout(Stdio::null());
+        launch(&job, quiet.stderr(said))
+    });
+
+    let began = Instant::now();
+    let mut ended = 0;
+    let answered = loop {
+        let mut client = Client::ask(&address, ASK, interrupted, patience);
+        // A gang that has ended lets a client in until its last member is gone and answers
+        // nothing. The client asks again.
+        let Ok(first) = client.frame() else {
+            assert!(began.elapsed() < 3 * patience, "no gang answers at {address}");
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        };
+        let first = first.expect("a response begins with a frame");
+        assert!(same(&first, &expected[0][0]), "{first:?} is not {:?}", expected[0][0]);
+        if ended == 2 {
+            let second = client.frame().unwrap().expect("a response has two frames");
+            assert_eq!(client.frame().unwrap(), None);
+            break second;
+        }
+        // The first frame has arrived. The member that parks in this incarnation says so once
+        // the second pass has begun for it, and is killed then.
+        let member = format!("{}-{}", ended + 1, 1 - ended);
+        let (parked, waited) = (seen.join(format!("{member}-parked")), Instant::now());
+        while !parked.exists() {
+            assert!(waited.elapsed() < Duration::from_secs(10), "{member} has not parked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let process = std::fs::read_to_string(seen.join(member)).unwrap();
+        let killed = Command::new("kill").args(["-KILL", &process]).status();
+        assert!(killed.expect("this host has a `kill`").success());
+        // The request ends there, long before a wait on the dead member would have run out:
+        // its stream closes with no frame more and no end. The client asks again, and that is
+        // a new request to a new incarnation of the gang.
+        client.0.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let closed = client.frame().expect_err("a request outlived a member of its gang");
+        let waited = matches!(closed.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut);
+        assert!(!waited, "{closed}");
+        ended += 1;
+    };
+    assert!(
+        same(&answered, &expected[0][1]),
+        "{answered:?} is not {:?}",
+        expected[0][1]
+    );
+
+    // A client that leaves after the first frame of its response ends its request and nothing
+    // else: the gang answers the next client whole.
+    let mut leaves = Client::ask(&address, ASK, left, patience);
+    let first = leaves.frame().unwrap().expect("a response begins with a frame");
+    assert!(same(&first, &expected[1][0]), "{first:?} is not {:?}", expected[1][0]);
+    drop(leaves);
+    let mut stays = Client::ask(&address, ASK, left, patience);
+    for expected in &expected[1] {
+        let frame = stays.frame().unwrap().expect("a response has two frames");
+        assert!(same(&frame, expected), "{frame:?} is not {expected:?}");
+    }
+    assert_eq!(stays.frame().unwrap(), None);
+
+    let mut last = Client::ask(&address, PART, 0., patience);
+    assert_eq!(last.frame().unwrap(), None);
+    assert_eq!(launcher.join().unwrap().unwrap(), End::Finished);
+    // The member that was left when its peer was killed ended its attempt over that peer.
+    let said = std::fs::read_to_string(seen.join("said")).unwrap();
+    for (incarnation, killed) in [(1, 1), (2, 0)] {
+        let left = format!("incarnation {incarnation} slot {} ends its attempt: ", 1 - killed);
+        let cause = said.lines().find_map(|line| Some(line.split_once(&left)?.1));
+        let named = cause.is_some_and(|cause| cause.contains(&format!("slot {killed}")));
+        assert!(named, "{said}");
+    }
+    // Two incarnations were ended, each with a member parked, and the third was the gang to
+    // the last request.
+    let mut written: Vec<String> = std::fs::read_dir(&seen)
+        .unwrap()
+        .map(|written| written.unwrap().file_name().into_string().unwrap())
+        .collect();
+    written.sort();
+    let members = ["1-0", "1-1", "1-1-parked", "2-0", "2-0-parked", "2-1", "3-0", "3-1"];
+    assert_eq!(written, [&members[..], &["said"]].concat());
+    std::fs::remove_dir_all(&seen).unwrap();
+}
+
+#[test]
+fn a_request_that_is_interrupted_is_replayed_as_a_new_request() {
+    let members = [Entries::default(), Entries::default()];
+    serves("mesh block served", members, CASES[0].0, true, Duration::from_secs(60));
+}
+
+/// The member that accepts runs on CUDA and its peer on HIP.
+#[cfg(all(feature = "cuda", feature = "hip"))]
+#[test]
+#[ignore = "requires a CUDA and a HIP owner and matching images"]
+fn a_request_to_a_gang_on_two_kinds_of_card_is_replayed_when_it_is_interrupted() {
+    let on = |device| Entries::new([("device", device)]).unwrap();
+    let members = [on("cuda"), on("hip")];
+    // A member opens its card before the gang starts, and waits for one that another job holds.
+    serves(
+        "mesh block served on two cards",
+        members,
+        DType::F32,
+        false,
+        Duration::from_secs(300),
+    );
 }
