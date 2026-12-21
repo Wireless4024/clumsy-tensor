@@ -35,7 +35,9 @@ use super::{
     ValueLabel,
 };
 
-/// The version of the canonical bytes of a row.
+/// The version of the canonical bytes of a row. It changes with the layout of the bytes: a
+/// tag, the order of fields, the magic or what is derived beside the row. A rulebook or an
+/// operation that changes moves the digest through the row's own content instead.
 const ENCODING: u32 = 1;
 
 /// The identity of an operation: its key and the version of its numerical contract.
@@ -190,7 +192,7 @@ impl SemanticPlan {
     ///
     /// Coordinates whose digests agree follow the same steps on the same labels, owe the same
     /// exchanges and expect the same shapes and element types in them, forward and backward.
-    /// The digest is SHA-256 over the row's canonical bytes, so it does not depend on the
+    /// The digest is SHA-256 over the canonical bytes of both, so it does not depend on the
     /// process that computes it.
     pub fn digest(&self) -> [u8; 32] {
         Sha256::digest(self.canonical()).into()

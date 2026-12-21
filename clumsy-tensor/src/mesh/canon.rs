@@ -1,9 +1,11 @@
 //! The canonical bytes of a plan row.
 //!
-//! Coordinates compare their rows by a digest of these bytes, so the bytes are a function of
+//! A digest of these bytes lets coordinates compare their rows, so the bytes are a function of
 //! the row alone. An integer is little-endian in a fixed width, a sequence follows its length,
-//! and a variant follows a number its type assigns. Each type writes itself where it is
-//! defined and names every field, so a field added later cannot be left out unnoticed.
+//! and a variant follows a number its type assigns. Each mesh type writes itself where it is
+//! defined and names every field, so a field added later cannot be left out unnoticed. A
+//! storage format belongs to another module and is written here in the form its owner
+//! serialises it in.
 
 use crate::StorageFormat;
 
@@ -84,11 +86,11 @@ impl<T: Canon> Canon for Option<T> {
     }
 }
 
-/// An element type and an encoding are written as the names their own crate serialises them
-/// under.
+/// An element type and an encoding are written in the form their own crate serialises them
+/// in, parameters included.
 impl Canon for StorageFormat {
     fn canon(&self, out: &mut Sink) {
-        let name = match self {
+        let form = match self {
             Self::Dense(dtype) => {
                 out.u8(0);
                 serde_json::to_vec(dtype)
@@ -98,6 +100,6 @@ impl Canon for StorageFormat {
                 serde_json::to_vec(format)
             }
         };
-        out.bytes(&name.expect("a format name is plain data"));
+        out.bytes(&form.expect("a format serialises as plain data"));
     }
 }

@@ -97,6 +97,28 @@ async fn mlp([input, gain, gate, up, down]: [MeshValue; 5]) -> Result<[RegionOut
     Ok([contributions.all_reduce(SLICE).await?.into()])
 }
 
+/// The gated MLP with its two projections, which have one label, taken in either order and
+/// one of them given out beside the result.
+async fn mlp_beside(
+    up_first: bool,
+    up_out: bool,
+    [input, gain, gate, up, down]: [MeshValue; 5],
+) -> Result<[RegionOutput; 2]> {
+    let scaled = input.mul(&gain).await?;
+    let (gate, up) = if up_first {
+        let up = scaled.linear(&up).await?;
+        (scaled.linear(&gate).await?, up)
+    } else {
+        let gate = scaled.linear(&gate).await?;
+        (gate, scaled.linear(&up).await?)
+    };
+    let hidden = gate.silu().await?.mul(&up).await?;
+    let contributions = hidden.linear_partial(&down).await?;
+    let reduced = contributions.all_reduce(SLICE).await?;
+    let beside = if up_out { up } else { gate };
+    Ok([reduced.into(), beside.into()])
+}
+
 fn refusal(error: &Error) -> &Refusal {
     error.downcast_ref().expect("a refusal")
 }
@@ -541,7 +563,8 @@ async fn a_row_has_one_digest() -> Result<()> {
     // Derived again, the row is the same and so is its digest.
     assert_eq!(dry_run(mesh, mlp_inputs(mesh), mlp).await?.digest(), plan.digest());
     // The bytes under the digest are part of what coordinates agree on. This value moves when
-    // the encoding, the rulebook or a key or version of an operation in the row moves.
+    // the encoding, the rulebook, a key or version of an operation in the row, or the
+    // serialised form or cotangent type of its element type moves.
     assert_eq!(
         hex(plan.digest()),
         "17659333f9874372a1bd74c6e5ef9c9ce4b20afb0311967b80a7857a0ac29be6"
@@ -569,6 +592,17 @@ async fn rows_that_differ_have_different_digests() -> Result<()> {
         Declared { label, ..input }
     });
     digests.push(dry_run(mesh, inputs, mlp).await?.digest());
+    // Rows with the same values: the second gives out another of two like values, and the
+    // third reaches the second's outputs with its steps on other operands.
+    let mut like = Vec::new();
+    for (up_first, up_out) in [(false, false), (false, true), (true, false)] {
+        let region = |inputs| mlp_beside(up_first, up_out, inputs);
+        like.push(dry_run(mesh, mlp_inputs(mesh), region).await?);
+    }
+    assert!(like.iter().all(|plan| plan.values() == like[0].values()));
+    assert!(like[0].steps() == like[1].steps() && like[0].outputs() != like[1].outputs());
+    assert!(like[1].outputs() == like[2].outputs() && like[1].steps() != like[2].steps());
+    digests.extend(like.iter().map(|plan| plan.digest()));
     for (row, digest) in digests.iter().enumerate() {
         assert!(!digests[..row].contains(digest), "row {row} repeats a digest");
     }
