@@ -27,6 +27,7 @@ use super::{
     ValueId,
     transit,
 };
+use crate::reduce::sum_squares_to_shape;
 use crate::{
     Result,
     Tensor,
@@ -39,6 +40,10 @@ const LINEAR: OpKey = OpKey {
     version: 1,
 };
 const LINEAR_CLASS: OpClass = OpClass::MatMul { rhs_transposed: true };
+const SUM_SQUARES: OpKey = OpKey {
+    key: "clumsy.mesh.sum_squares",
+    version: 1,
+};
 
 /// A value of one region.
 #[derive(Clone, Copy, Debug)]
@@ -284,6 +289,22 @@ impl MeshValue {
     /// each coordinate computes one term of the sum. It is refused when the result is whole.
     pub async fn linear_partial(&self, weight: &Self) -> Result<MeshPartial> {
         Ok(MeshPartial(linear(true, [&self.0, &weight.0]).await?))
+    }
+
+    /// The sum of squares over the tensor axes in `axes`, named in ascending order and each
+    /// kept with extent one, for F32 and F64. The value is sharded along one of them, so each
+    /// coordinate computes one term of the sum from the pieces it holds. It is refused when
+    /// the result is whole.
+    pub async fn sum_squares(&self, axes: &[usize]) -> Result<MeshPartial> {
+        let class = OpClass::SumSquares { axes: axes.into() };
+        let squares = async |input: &Tensor| {
+            let mut target = input.shape();
+            for &axis in axes {
+                target[axis] = 1;
+            }
+            sum_squares_to_shape(input, &target[..]).await
+        };
+        Ok(MeshPartial(unary(SUM_SQUARES, class, true, &self.0, squares).await?))
     }
 
     /// Shard to replica along `axis`.

@@ -565,3 +565,74 @@ fn each_mesh_axis_keeps_its_own_spread() {
         Cause::Label(MeshError::TensorAxisCutTwice { tensor_axis: 0 })
     );
 }
+
+fn squares(axes: &[usize]) -> OpClass {
+    OpClass::SumSquares { axes: axes.into() }
+}
+
+fn squared() -> Spread {
+    Spread::Partial(ReduceKind::SumOfSquares)
+}
+
+#[test]
+fn a_sum_of_squares_is_a_partial_where_its_axis_is_sharded() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    assert_eq!(&compose(&squares(&[1]), &[&sharded]).unwrap().dims[..], [4, 1]);
+    // Each coordinate sends twice its own pieces back.
+    let (result, back) = slice_spreads(&squares(&[1]), &[&sharded]);
+    assert_eq!(result, squared());
+    assert_eq!(back, [shard(1, &columns)]);
+    // A shard of an axis the sum keeps stays one.
+    let (result, back) = slice_spreads(&squares(&[0]), &[&sharded]);
+    assert_eq!(result, shard(1, &columns));
+    assert_eq!(back, [shard(1, &columns)]);
+}
+
+#[test]
+fn a_sum_of_squares_refuses_what_it_cannot_sum() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    // Squaring contributions is not linear.
+    assert_eq!(
+        refused(&squares(&[1]), &[&partial(&[4, 8])]),
+        illegal(Rule::NonlinearOnPartial, 0, before(0, TransitionKind::AllReduce)),
+    );
+    // The axes are named once each, in ascending order, inside the rank.
+    for axes in [&[][..], &[1, 0], &[1, 1], &[2]] {
+        assert_eq!(refused(&squares(axes), &[&sharded]), Cause::Shape { operand: 0 });
+    }
+    let half = ValueLabel {
+        format: StorageFormat::Dense(DType::BF16),
+        ..sharded.clone()
+    };
+    assert_eq!(refused(&squares(&[1]), &[&half]), Cause::Format { operand: 0 });
+
+    // One reduction sums along one mesh axis.
+    let mesh = MeshShape::new(2, 1, 2).unwrap();
+    let rows = Arc::new(PieceMap::new(4, 1, &[2], &[0, 1], 2).unwrap());
+    let layout = MeshLayout::at(mesh, MeshCoord::ORIGIN).unwrap();
+    let layout = layout.across(MeshAxis::Replica, shard(0, &rows)).unwrap();
+    let both = label(layout.across(SLICE, shard(1, &columns)).unwrap(), &[4, 8]);
+    assert_eq!(
+        refused(&squares(&[0, 1]), &[&both]),
+        illegal(Rule::SpreadsDisagree, 0, before(0, TransitionKind::AllGather)),
+    );
+}
+
+#[test]
+fn a_partial_keeps_its_kind_and_adds_to_its_own() {
+    let squares = spread(&[4, 8], squared());
+    let (result, _) = slice_spreads(&OpClass::Add, &[&squares, &squares]);
+    assert_eq!(result, squared());
+    let (result, _) = slice_spreads(&OpClass::Mul, &[&squares, &replica(&[4, 8])]);
+    assert_eq!(result, squared());
+    // The shares of a cotangent add up, whatever the kind of the result.
+    let (result, back) = slice_spreads(&LINEAR, &[&squares, &replica(&[2, 8])]);
+    assert_eq!(result, squared());
+    assert_eq!(back, [Spread::Replica, sum()]);
+    assert_eq!(
+        refused(&OpClass::Add, &[&partial(&[4, 8]), &squares]),
+        illegal(Rule::KindsDisagree, 1, before(0, TransitionKind::AllReduce)),
+    );
+}

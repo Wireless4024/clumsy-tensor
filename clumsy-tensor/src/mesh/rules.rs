@@ -98,6 +98,12 @@ pub enum OpClass {
     MatMul {
         rhs_transposed: bool,
     },
+    /// One operand: the sum of its squares over the tensor axes in `axes`, in ascending order,
+    /// each kept with extent one. A coordinate that holds a shard of one of them computes one
+    /// term of the sum.
+    SumSquares {
+        axes: Box<[usize]>,
+    },
     Transition(Transition),
 }
 
@@ -290,8 +296,13 @@ fn replica() -> Out {
     Out::Across(Spread::Replica)
 }
 
+/// A partial cotangent. Whatever the kind of a result, the shares of a cotangent add up.
 fn partial() -> Out {
-    Out::Across(Spread::Partial(ReduceKind::Sum))
+    partial_of(ReduceKind::Sum)
+}
+
+fn partial_of(kind: ReduceKind) -> Out {
+    Out::Across(Spread::Partial(kind))
 }
 
 fn shard(tensor_axis: usize, pieces: &Arc<PieceMap>) -> Out {
@@ -320,7 +331,7 @@ fn before(operand: usize, transition: TransitionKind) -> Lowering {
 fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box<[MeshLayout]>), Cause> {
     let expected = match class {
         OpClass::Draw { .. } => 0,
-        OpClass::Elementwise | OpClass::Transition(_) => 1,
+        OpClass::Elementwise | OpClass::SumSquares { .. } | OpClass::Transition(_) => 1,
         OpClass::Add | OpClass::Mul | OpClass::MatMul { .. } => 2,
     };
     if operands.len() != expected {
@@ -350,7 +361,7 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
                 Slot::Shard { tensor_axis, pieces } if !fits(&operand.dims, tensor_axis, pieces) => {
                     return Err(Cause::Shape { operand: operand_index });
                 }
-                Slot::Partial(kind) if kind != ReduceKind::Sum => {
+                Slot::Partial(kind @ (ReduceKind::WeightedMean | ReduceKind::MaxWithIndex)) => {
                     let missing = Lowering::Missing(Algorithm::KindRules(kind));
                     return Err(illegal(Rule::KindWithoutRules(kind), index, axis, missing));
                 }
@@ -358,9 +369,15 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
             }
         }
     }
+    if matches!(class, OpClass::SumSquares { .. })
+        && !matches!(first.format, StorageFormat::Dense(DType::F32 | DType::F64))
+    {
+        return Err(Cause::Format { operand: 0 });
+    }
     let dims = match class {
         OpClass::Draw { label, .. } => label.dims.clone(),
         OpClass::Elementwise | OpClass::Transition(_) => first.dims.clone(),
+        OpClass::SumSquares { axes } => contracted(axes, &first.dims)?,
         OpClass::Add | OpClass::Mul => broadcast(&first.dims, &operands[1].dims)
             .ok_or(Cause::Shape { operand: 1 })?
             .into(),
@@ -373,6 +390,10 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         let rule = match class {
             OpClass::Draw { .. } => return Err(Cause::Operands { expected: 0 }),
             OpClass::Elementwise => elementwise(slot(&first.layout, axis), axis)?,
+            OpClass::SumSquares { axes } => {
+                let summed = output.iter().any(|out| matches!(out, Out::Across(Spread::Partial(_))));
+                squares(axes, slot(&first.layout, axis), summed, axis)?
+            }
             OpClass::Add | OpClass::Mul => {
                 let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
                 pointwise(matches!(class, OpClass::Add), slots, operands, dims.len(), axis)?
@@ -452,6 +473,39 @@ fn elementwise(slot: Slot<'_>, axis: MeshAxis) -> Result<AxisRule, Cause> {
     }
 }
 
+/// The operand's shape with each of `axes` at extent one.
+fn contracted(axes: &[usize], dims: &[usize]) -> Result<Box<[usize]>, Cause> {
+    let ascending = axes.windows(2).all(|pair| pair[0] < pair[1]);
+    if !ascending || axes.last().is_none_or(|&axis| axis >= dims.len()) {
+        return Err(Cause::Shape { operand: 0 });
+    }
+    let mut dims: Box<[usize]> = dims.into();
+    for &axis in axes {
+        dims[axis] = 1;
+    }
+    Ok(dims)
+}
+
+/// A sum of squares over `axes`. A shard of a contracted axis leaves one term of the sum at
+/// each coordinate, and `summed` says an earlier mesh axis already did: one reduction sums
+/// along one mesh axis.
+fn squares(axes: &[usize], slot: Slot<'_>, summed: bool, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    match slot {
+        Slot::Partial(_) => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            Err(illegal(Rule::NonlinearOnPartial, 0, axis, reduce))
+        }
+        Slot::Shard { tensor_axis, .. } if axes.contains(&tensor_axis) => {
+            if summed {
+                let gather = before(0, TransitionKind::AllGather);
+                return Err(illegal(Rule::SpreadsDisagree, 0, axis, gather));
+            }
+            Ok(AxisRule::unary(partial_of(ReduceKind::SumOfSquares), Out::Like(0)))
+        }
+        _ => Ok(AxisRule::unary(Out::Like(0), Out::Like(0))),
+    }
+}
+
 fn pointwise(
     add: bool,
     slots: [Slot<'_>; 2],
@@ -488,16 +542,22 @@ fn pointwise(
         [Slot::Replica, Slot::Shard { tensor_axis, pieces }] => {
             shard_with_replica(1, tensor_axis, pieces, operands, rank, axis)?
         }
-        [Slot::Partial(_), Slot::Partial(_)] if add => AxisRule {
-            output: partial(),
-            cotangents: [replica(), replica()],
-        },
+        [Slot::Partial(lhs), Slot::Partial(rhs)] if add => {
+            if lhs != rhs {
+                let reduce = before(0, TransitionKind::AllReduce);
+                return Err(illegal(Rule::KindsDisagree, 1, axis, reduce));
+            }
+            AxisRule {
+                output: partial_of(lhs),
+                cotangents: [replica(), replica()],
+            }
+        }
         [Slot::Partial(_), Slot::Partial(_)] => {
             let reduce = before(0, TransitionKind::AllReduce);
             return Err(illegal(Rule::ProductOfPartials, 1, axis, reduce));
         }
-        [Slot::Partial(_), Slot::Replica | Slot::Shard { .. }] => partial_with_whole(add, 0, slots[1], axis)?,
-        [Slot::Replica | Slot::Shard { .. }, Slot::Partial(_)] => partial_with_whole(add, 1, slots[0], axis)?,
+        [Slot::Partial(kind), Slot::Replica | Slot::Shard { .. }] => partial_with_whole(add, 0, kind, slots[1], axis)?,
+        [Slot::Replica | Slot::Shard { .. }, Slot::Partial(kind)] => partial_with_whole(add, 1, kind, slots[0], axis)?,
         [Slot::At(_), _] => pinned_with(slots, 0, axis)?,
         [_, Slot::At(_)] => pinned_with(slots, 1, axis)?,
     })
@@ -529,7 +589,13 @@ fn shard_with_replica(
 }
 
 /// A partial meets a replica or a shard.
-fn partial_with_whole(add: bool, contribution: usize, whole: Slot<'_>, axis: MeshAxis) -> Result<AxisRule, Cause> {
+fn partial_with_whole(
+    add: bool,
+    contribution: usize,
+    kind: ReduceKind,
+    whole: Slot<'_>,
+    axis: MeshAxis,
+) -> Result<AxisRule, Cause> {
     let other = 1 - contribution;
     if add {
         let reduce = before(contribution, TransitionKind::AllReduce);
@@ -542,7 +608,7 @@ fn partial_with_whole(add: bool, contribution: usize, whole: Slot<'_>, axis: Mes
     let mut cotangents = [partial(), partial()];
     cotangents[contribution] = replica();
     Ok(AxisRule {
-        output: partial(),
+        output: partial_of(kind),
         cotangents,
     })
 }
@@ -626,12 +692,12 @@ fn matmul(
             let reduce = before(0, TransitionKind::AllReduce);
             return Err(illegal(Rule::ProductOfPartials, 1, axis, reduce));
         }
-        [Slot::Partial(_), Slot::Replica] => AxisRule {
-            output: partial(),
+        [Slot::Partial(kind), Slot::Replica] => AxisRule {
+            output: partial_of(kind),
             cotangents: [replica(), partial()],
         },
-        [Slot::Replica, Slot::Partial(_)] => AxisRule {
-            output: partial(),
+        [Slot::Replica, Slot::Partial(kind)] => AxisRule {
+            output: partial_of(kind),
             cotangents: [partial(), replica()],
         },
         [Slot::Partial(_), Slot::Shard { .. }] => return disagree(1, before(0, TransitionKind::AllReduce)),
@@ -747,6 +813,10 @@ impl Canon for OpClass {
             Self::Transition(transition) => {
                 out.u8(5);
                 out.put(transition);
+            }
+            Self::SumSquares { axes } => {
+                out.u8(6);
+                out.put(&axes[..]);
             }
         }
     }

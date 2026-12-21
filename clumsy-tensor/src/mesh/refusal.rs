@@ -132,6 +132,9 @@ pub enum Rule {
     SubmeshesDiffer,
     /// The rulebook has no rules for this kind of partial.
     KindWithoutRules(ReduceKind),
+    /// Two partials of different kinds were added: their contributions belong to different
+    /// reductions.
+    KindsDisagree,
     /// One use sends back a cotangent that is spread differently from the value's own along
     /// more than one axis, or in a way no single transition repairs.
     CotangentSpreads,

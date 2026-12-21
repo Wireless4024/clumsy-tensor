@@ -724,8 +724,10 @@ one index. The operands of a step have one dense element type.
 | `linear` | Replica input and a weight cut by output row | Shard of the last tensor axis |
 | `linear` | Input cut along its second to last tensor axis and replica weight | Shard of that axis |
 | `linear_partial` | Input cut along its last tensor axis and weight cut by input column, with the same pieces | Partial |
-| `MeshPartial::add` | Two partials | Partial |
-| `MeshPartial::mul`, `MeshPartial::linear` | A partial and a replica | Partial |
+| `sum_squares` | A shard of a tensor axis it contracts, F32 or F64 | Partial of the kind `SumOfSquares`, the contracted axes kept with extent one |
+| `sum_squares` | Replica, pinned, or a shard of a tensor axis it keeps | As the operand |
+| `MeshPartial::add` | Two partials of one kind | Partial of that kind |
+| `MeshPartial::mul`, `MeshPartial::linear` | A partial and a replica | Partial of the same kind |
 | Any of these | A pinned value with a replica or a value pinned to the same index | Pinned |
 
 Every other pairing is refused in the dry run, and the refusal names the
@@ -749,7 +751,7 @@ coordinates.
 
 | Capability | Supported |
 | --- | --- |
-| Reduction kind of a partial | Sum. `WeightedMean`, `SumOfSquares` and `MaxWithIndex` exist as labels that every operation refuses; their single-owner operations are under [reductions](#reductions-and-normalization) |
+| Reduction kind of a partial | `Sum` and `SumOfSquares`. `WeightedMean` and `MaxWithIndex` exist as labels that every operation refuses; their single-owner operations are under [reductions](#reductions-and-normalization) |
 | `mesh::uniform`, `mesh::normal` | F32, F64, BF16, as a replica, a shard or a pinned value. Never tracked |
 | Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over framed TCP |
 | Where a program's coordinates run | `World::enter`: every coordinate in a process started on its own, one coordinate in each process [`clumsy-gang`](../runtime/gangs.md) starts on one host |

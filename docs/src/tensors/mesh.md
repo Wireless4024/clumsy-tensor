@@ -77,7 +77,7 @@ owner's place on them. Along each axis a value is one of these:
 | --- | --- | --- |
 | Replica | A copy of the value | `Spread::Replica` |
 | Shard | Its pieces of one tensor axis, joined in their global order | `Spread::Shard` with a `PieceMap` |
-| Partial | A contribution to a sum that has not happened yet | The result of `linear_partial`; it has its own type, `MeshPartial` |
+| Partial | A contribution to a sum that has not happened yet | The result of `linear_partial` or `sum_squares`; it has its own type, `MeshPartial` |
 | Pinned | The value, at one index of the axis. The other coordinates hold nothing and pass `None` | `MeshLayout::at` |
 
 A `PieceMap` cuts a tensor axis into pieces and names the holder of each. A
@@ -176,14 +176,17 @@ value would find there, however the value is cut.
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.
 - **A short list of operations.** `silu`, `add`, `mul`, `linear`,
-  `linear_partial`, the five transitions and the two draws. There is no
-  reshape, indexing, normalization or attention on a mesh value.
+  `linear_partial`, `sum_squares`, the five transitions and the two draws.
+  There is no reshape, indexing, normalization or attention on a mesh value.
 - **An input is never a partial.** A region takes replicas, shards and pinned
   values, and may hand a partial back.
 - **One transition per cotangent.** A use whose cotangent is spread otherwise
   than its value's along two mesh axes is refused in the dry run.
-- **Sums only.** The other reduction kinds can be written in a label, and
-  every operation refuses them.
+- **Two kinds of partial.** A partial is a sum or a sum of squares, and the
+  two do not add to one another. `sum_squares` takes F32 and F64, and the
+  tensor axes it contracts may be cut along one mesh axis. The weighted mean
+  and the maximum with its index can be written in a label, and every
+  operation refuses them.
 - **Checked on the CPU**, with F64, F32 and BF16 values. On cards one case is
   tested: a block like the one above in F32 as a
   [gang](../runtime/gangs.md#limits), with CUDA at slot 0 and HIP at slot 1.
