@@ -561,7 +561,8 @@ fn text_fixture(
             [
                 ("<turn|>", 3),
                 ("<eos>", 1),
-                ("<bos>", 3),
+                // The BOS spelling is data, even if it looks like a processor placeholder.
+                ("$A", 3),
                 ("<unk>", 3),
                 ("<|channel>", 4),
                 ("▁", 1),
@@ -901,6 +902,9 @@ async fn gguf_tokenization_uses_family_rules_without_sidecars() -> Result<()> {
             assert_eq!(ids(" ", false), [5]);
             assert_eq!(ids(" a", false), [7]);
             assert_eq!(ids(" a", true), [2, 7]);
+            let pair = text.encode((" a", "a"), true).unwrap();
+            assert_eq!(pair.get_ids(), [2, 7, 6]);
+            assert_eq!(pair.get_tokens()[0], "$A");
             assert_eq!(text.decode(&ids("<eos><|channel>a", false), true).unwrap(), "a");
             let chat = source.load_chat_tokenizer().await?;
             let prompt = chat.render(
@@ -911,7 +915,7 @@ async fn gguf_tokenization_uses_family_rules_without_sidecars() -> Result<()> {
                 false,
                 "21 December 2026".parse()?,
             )?;
-            assert_eq!(prompt, "<bos> a<turn|>");
+            assert_eq!(prompt, "$A a<turn|>");
             assert_eq!(
                 chat.encode(&prompt)?.iter().map(|id| id.get()).collect::<Vec<_>>(),
                 [2, 7, 0]

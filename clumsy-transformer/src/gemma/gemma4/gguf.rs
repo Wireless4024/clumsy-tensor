@@ -29,7 +29,10 @@ pub(super) fn tokenizer(archive: &GgufArchive<'_>, vocab_size: usize) -> Result<
         models::bpe::BPE,
         normalizers::replace::Replace,
         pre_tokenizers::split::Split,
-        processors::template::TemplateProcessing,
+        processors::template::{
+            SpecialToken,
+            TemplateProcessing,
+        },
     };
 
     let bpe = crate::chat::gguf::Bpe::read(archive, "gemma4", None)?;
@@ -87,12 +90,14 @@ pub(super) fn tokenizer(archive: &GgufArchive<'_>, vocab_size: usize) -> Result<
             (id as usize) < vocab_size,
             "GGUF automatic BOS ID {id} is outside the model vocabulary ({vocab_size} rows)"
         );
+        // The vocabulary spelling can itself be template syntax, such as `$A`.
+        let bos = SpecialToken::new("BOS".into(), vec![id], vec![bos.into()]).map_err(Error::msg)?;
         let processor = TemplateProcessing::builder()
-            .try_single(vec![bos, "$A"])
+            .try_single("BOS $A")
             .map_err(Error::msg)?
-            .try_pair(vec![bos, "$A", "$B:1"])
+            .try_pair("BOS $A $B:1")
             .map_err(Error::msg)?
-            .special_tokens(vec![(bos, id)])
+            .special_tokens(vec![bos])
             .build()
             .map_err(Error::msg)?;
         tokenizer.with_post_processor(Some(processor));
