@@ -91,7 +91,8 @@ pub const SHADER_PASSTHROUGH: wgpu::Features = wgpu::Features::PASSTHROUGH_SHADE
 /// it has no such record.
 pub const OPTIONAL_SHADER_FEATURES: wgpu::Features = artifact::OPTIONAL_SHADER_FEATURES;
 
-/// Optional pass timestamps for explicit timing, not a shader requirement.
+/// Optional pass timestamps for explicit timing and measured BF16 RMSNorm
+/// grid selection on SPIR-V. Not a shader requirement.
 pub const TIMESTAMP_QUERY: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY;
 
 /// Features enabled by this owner: at most [`SHADER_PASSTHROUGH`],
@@ -180,10 +181,10 @@ unsafe impl Backend for Wgpu {
         operation: &Operation<'_>,
         resources: &[TypedResource<Self::Buffer>],
         module: Option<&Rc<Self::Module>>,
-        _: PrepareOptions,
+        options: PrepareOptions,
     ) -> Result<Self::Dispatch> {
         // SAFETY: the caller retains grants through preparation and each replay.
-        unsafe { dispatch::prepare(device, operation, resources, module).await }
+        unsafe { dispatch::prepare(device, operation, resources, module, options).await }
     }
     unsafe fn run(device: &Rc<Self::Device>, dispatch: &mut Self::Dispatch) -> Result<()> {
         dispatch.run(device)

@@ -11,9 +11,10 @@ readme = "README.md"
 [dependencies]
 anyhow.workspace = true
 clumsy-compute = { workspace = true, features = ["std"] }
-clumsy-kernels = { workspace = true, features = ["backend", "spirv"] }
+clumsy-kernels = { workspace = true, features = ["autotune", "backend", "spirv"] }
 clumsy-gpu-driver.workspace = true
 clumsy-runtime.workspace = true
+serde.workspace = true
 wgpu = { workspace = true, features = ["std", "vulkan", "metal", "wgsl"] }
 # WGPU keeps neither the float-controls nor the subgroup properties of a
 # Vulkan device; a record that declares such an execution mode or operation

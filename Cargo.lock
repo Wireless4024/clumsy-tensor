@@ -1050,6 +1050,7 @@ dependencies = [
  "clumsy-kernels",
  "clumsy-runtime",
  "futures-channel",
+ "serde",
  "tar",
  "tokio",
  "wgpu",

@@ -613,7 +613,7 @@ fn check_scopes(health: Result<()>, errors: [Option<wgpu::Error>; 3]) -> Result<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         KEY,
@@ -740,7 +740,7 @@ mod tests {
     }
 
     /// This device's loaded form of a registered module.
-    async fn load(device: &Rc<Device>, descriptor: &Module) -> Result<Loaded> {
+    pub(crate) async fn load(device: &Rc<Device>, descriptor: &Module) -> Result<Loaded> {
         catalogue::with_variant(descriptor, KEY, |_, variant| {
             let variant = variant.ok_or_else(|| crate::artifact::missing(descriptor.name()))?;
             Ok::<_, anyhow::Error>(Loaded::load(device.clone(), descriptor.name(), variant))
@@ -916,7 +916,7 @@ mod tests {
     /// it is unset, then `features` when the test asks for a feature set. A
     /// test chooses its own features, so the selector's are checked and not
     /// used.
-    fn selected(features: &str) -> Result<String> {
+    pub(crate) fn selected(features: &str) -> Result<String> {
         let adapter = match std::env::var("CLUMSY_DEVICE") {
             Ok(selector) => {
                 let arguments = selector

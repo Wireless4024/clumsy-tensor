@@ -843,6 +843,7 @@ There is no nested `vmap` and no `vmap` over an arbitrary closure.
 | Binary maps | Not tuned | Tuned | Not tuned |
 | F32 matmul, without batch axes | Not tuned | Tuned | Not tuned |
 | Packed GGML matmul, with `ggml` | Not tuned | Tuned | Not tuned |
+| BF16 RMSNorm | Not tuned | Not tuned | [Multirow SPIR-V with pass timestamps](../backends/wgpu.md#bf16-rmsnorm-tuning) |
 | Everything else | Not tuned | Not tuned | Not tuned |
 
 The default effort is the heuristic: nothing is measured unless a `do_tuning`

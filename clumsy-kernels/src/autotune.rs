@@ -283,6 +283,41 @@ impl<I: AutotunableImpl> TuningCache<I> {
         self.disk_misses = HashMap::new();
     }
 
+    /// Bind the winner for later dispatch. A search runs the same complete trials
+    /// as [`Self::execute`], but does not enqueue the final invocation. A cache
+    /// hit or heuristic therefore needs no launch at all.
+    ///
+    /// # Safety
+    /// The contracts of [`Self::execute`] apply during preparation. Keep the
+    /// execution owner and renew the invocation's grants for each subsequent run.
+    pub unsafe fn prepare<M: Measurement<I>>(
+        &mut self,
+        runtime: &mut I::Runtime<'_>,
+        args: &I::Args,
+        mut options: TuningOptions<'_, I>,
+        measurement: &mut M,
+    ) -> Result<(I, I::Prepared)> {
+        if options.level != TuningLevel::Heuristic && !measurement.is_available()? {
+            options.level = TuningLevel::Heuristic;
+        }
+        // SAFETY: the caller grants the same complete trials as for execute.
+        let (execution, prepared) = unsafe {
+            self.select_with(
+                runtime,
+                args,
+                options,
+                None,
+                false,
+                |runtime, candidate, prepared, repeats| {
+                    crate::profiling::tuning_measured();
+                    measurement.measure(runtime, candidate, prepared, repeats)
+                },
+                |_, _, prepared| Ok(prepared),
+            )?
+        };
+        Ok((execution.outcome.parameters, prepared))
+    }
+
     /// Rebind a winner from an equal or higher level without timing. On upgrade
     /// compare the incumbent with the requested candidates, replacing its record
     /// only after successful execution. Level 0 and singleton lists never time.
@@ -371,8 +406,34 @@ impl<I: AutotunableImpl> TuningCache<I> {
         options: TuningOptions<'_, I>,
         predictions: Option<&[profile::Prediction<I>]>,
         observe: bool,
-        mut measure: impl FnMut(&mut I::Runtime<'_>, &I, &mut I::Prepared, usize) -> Result<f32>,
+        measure: impl FnMut(&mut I::Runtime<'_>, &I, &mut I::Prepared, usize) -> Result<f32>,
     ) -> Result<profile::Execution<I>> {
+        let (execution, ()) = unsafe {
+            self.select_with(
+                runtime,
+                args,
+                options,
+                predictions,
+                observe,
+                measure,
+                |runtime, choice, mut prepared| choice.run(runtime, &mut prepared),
+            )?
+        };
+        Ok(execution)
+    }
+
+    // Finish the selected invocation before publishing its record. Executing
+    // callers must still see a failed launch instead of caching a broken winner.
+    unsafe fn select_with<R>(
+        &mut self,
+        runtime: &mut I::Runtime<'_>,
+        args: &I::Args,
+        options: TuningOptions<'_, I>,
+        predictions: Option<&[profile::Prediction<I>]>,
+        observe: bool,
+        mut measure: impl FnMut(&mut I::Runtime<'_>, &I, &mut I::Prepared, usize) -> Result<f32>,
+        finish: impl FnOnce(&mut I::Runtime<'_>, &I, I::Prepared) -> Result<R>,
+    ) -> Result<(profile::Execution<I>, R)> {
         use profile::{
             CandidateObservation,
             Execution,
@@ -420,10 +481,8 @@ impl<I: AutotunableImpl> TuningCache<I> {
             && (record.searched_level > TuningLevel::Heuristic || predictions.is_none_or(<[_]>::is_empty))
         {
             let choice = &record.parameters;
-            if let Some(mut prepared) = choice.prepare(runtime, args)? {
-                unsafe {
-                    choice.run(runtime, &mut prepared)?;
-                }
+            if let Some(prepared) = choice.prepare(runtime, args)? {
+                let result = finish(runtime, choice, prepared)?;
                 let provenance = if record.searched_level > TuningLevel::Heuristic {
                     ProfileProvenance::ExactCache {
                         searched_level: record.searched_level,
@@ -431,7 +490,7 @@ impl<I: AutotunableImpl> TuningCache<I> {
                 } else {
                     ProfileProvenance::Heuristic
                 };
-                return Ok(Execution::unmeasured(choice.clone(), provenance));
+                return Ok((Execution::unmeasured(choice.clone(), provenance), result));
             }
             // For example, a workspace-dependent winner may no longer fit.
             self.winners.remove(&key);
@@ -444,14 +503,15 @@ impl<I: AutotunableImpl> TuningCache<I> {
             // is absent from this shape's ordinary heuristic menu. Its actual
             // invocation is prepared again; no launch plan crosses shapes.
             for prediction in predictions {
-                if let Some(mut prepared) = prediction.parameters.prepare(runtime, args)? {
-                    unsafe { prediction.parameters.run(runtime, &mut prepared)? };
-                    return Ok(Execution::unmeasured(
+                if let Some(prepared) = prediction.parameters.prepare(runtime, args)? {
+                    let result = finish(runtime, &prediction.parameters, prepared)?;
+                    let execution = Execution::unmeasured(
                         prediction.parameters.clone(),
                         ProfileProvenance::Prediction {
                             measured_at: prediction.measured_at,
                         },
-                    ));
+                    );
+                    return Ok((execution, result));
                 }
             }
         }
@@ -586,10 +646,8 @@ impl<I: AutotunableImpl> TuningCache<I> {
         }
         // Rebind in preference (or measured) order in case the winner's workspace no longer fits.
         for choice in candidates {
-            if let Some(mut prepared) = choice.prepare(runtime, args)? {
-                unsafe {
-                    choice.run(runtime, &mut prepared)?;
-                }
+            if let Some(prepared) = choice.prepare(runtime, args)? {
+                let result = finish(runtime, &choice, prepared)?;
                 if !timings.is_empty() {
                     log::debug!(
                         "{} key={key:?} level={level:?} median per run:{timings}; selected={choice:?}",
@@ -615,7 +673,7 @@ impl<I: AutotunableImpl> TuningCache<I> {
                     }
                     self.retain_record(key, record, singleton);
                 }
-                return Ok(Execution {
+                let execution = Execution {
                     outcome: profile::ProfileOutcome {
                         parameters: choice,
                         provenance: if measured {
@@ -625,7 +683,8 @@ impl<I: AutotunableImpl> TuningCache<I> {
                         },
                     },
                     observations,
-                });
+                };
+                return Ok((execution, result));
             }
         }
         Err(NoApplicableCandidate.into())
@@ -692,6 +751,42 @@ mod tests {
             runtime.runs.push((self.0, *address));
             Ok(())
         }
+    }
+    #[test]
+    fn deferred_selection_only_launches_trials_and_rebinds_the_winner() -> Result<()> {
+        struct Timer;
+        impl Measurement<Choice> for Timer {
+            fn is_available(&mut self) -> Result<bool> {
+                Ok(true)
+            }
+            unsafe fn measure(&mut self, _: &mut Runtime, choice: &Choice, _: &mut u64, _: usize) -> Result<f32> {
+                Ok(choice.0 as f32)
+            }
+        }
+        let mut cache = TuningCache::<Choice>::default();
+        let mut runtime = Runtime::default();
+        let mut args = Args { shape: 8, address: 1 };
+        let plans = TuningOptions::new(Plans);
+        // SAFETY: this fixture records integer identifiers; no address is dereferenced.
+        unsafe {
+            assert_eq!(
+                cache.prepare(&mut runtime, &args, plans, &mut NoMeasurement)?,
+                (Choice(3), 1)
+            );
+            assert_eq!(cache.get(&8).unwrap().searched_level, Heuristic);
+            assert!(runtime.runs.is_empty());
+            assert_eq!(
+                cache.prepare(&mut runtime, &args, TuningOptions::new(Plans), &mut Timer)?,
+                (Choice(1), 1)
+            );
+            assert_eq!(runtime.runs.len(), 4); // Warmups only. The timer doesn't call run.
+            args.address = 2;
+            let (winner, mut bound) = cache.prepare(&mut runtime, &args, TuningOptions::new(Heuristic), &mut Timer)?;
+            assert_eq!(runtime.runs.len(), 4);
+            winner.run(&mut runtime, &mut bound)?;
+            assert_eq!(runtime.runs[4], (1, 2));
+        }
+        Ok(())
     }
     #[test]
     fn record_pressure_preserves_effort_and_execution_with_fresh_arguments() {

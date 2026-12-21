@@ -31,8 +31,8 @@ policy. Tensor capture reduces enabled effort to Heuristic and preserves bypass;
 native resource recording and command capture independently disable measurement.
 Only enrolled operations participate. Tensor's native binary maps, custom
 nonbatched F32 GEMM and eligible native [packed GGML products](packed-ggml.md)
-are enrolled. Vendor routes retain their own selection behavior. Unary,
-reduction and DATA operations still use their existing direct policies.
+and [WGPU BF16 RMSNorm on SPIR-V](../backends/wgpu.md#bf16-rmsnorm-tuning)
+are enrolled. Vendor routes retain their own selection behavior.
 
 `CLUMSY_KERNEL_AUTOTUNE_EFFORT=0` retains cache reuse. It does not request bypass.
 `TuningLevel::from_env()` reads effort but does not install a Tensor scope.
@@ -105,6 +105,11 @@ incumbent wins a tie. The selected operation runs last. Preparation and scratch
 allocation remain outside timed batches; only one candidate's scratch is live
 at a time. Cache entries contain configurations and searched effort, never
 invocation pointers, prepared handles or scratch.
+
+For a retained dispatch, `TuningCache<I>::prepare` performs the same selection
+but returns the choice and its current bindings instead of running it last.
+A cache hit or heuristic selection does not dispatch. A measured search still
+runs complete trials under the caller's grants.
 
 The backend implements `Measurement<I>`. `is_available` reports whether the
 current execution owner supports timing now; the scheduler asks only for effort

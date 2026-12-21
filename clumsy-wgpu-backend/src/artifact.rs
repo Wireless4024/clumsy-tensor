@@ -39,6 +39,7 @@ pub(crate) struct Pipeline {
     pub raw: wgpu::ComputePipeline,
     pub workgroup: u32,
     pub writable: Box<[bool]>,
+    pub row_grids: OnceCell<Option<crate::dispatch::RowGrids>>,
 }
 
 /// Refuse static entry requirements before selecting a record or probing its
@@ -143,6 +144,7 @@ impl Pipeline {
             raw,
             workgroup,
             writable: writable.into(),
+            row_grids: OnceCell::new(),
         })
     }
 }
@@ -564,9 +566,13 @@ pub(crate) fn eligible(
 #[derive(Clone)]
 pub(crate) struct Loaded {
     name: &'static str,
-    entries: &'static [ShaderEntry],
+    shaders: &'static Shaders,
     sources: Rc<BTreeMap<Box<str>, Box<[u8]>>>,
-    pipelines: Rc<[OnceCell<Rc<Pipeline>>]>,
+    pipelines: Rc<[OnceCell<Compiled>]>,
+}
+struct Compiled {
+    record: usize,
+    pipeline: Rc<Pipeline>,
 }
 impl Loaded {
     pub(crate) fn load(
@@ -587,7 +593,7 @@ impl Loaded {
         .with_context(|| format!("extract the shaders of {name}"))?;
         Ok(Self {
             name,
-            entries: shaders.entries,
+            shaders,
             sources: Rc::new(sources),
             pipelines: shaders.entries.iter().map(|_| OnceCell::new()).collect(),
         })
@@ -595,20 +601,36 @@ impl Loaded {
     /// Only the requested entry may probe subgroup ordering or reach the
     /// driver. The SDK has checked that `device` owns this module.
     pub(crate) async fn entry(&self, device: &Rc<Device>, name: &'static str) -> Result<Rc<Pipeline>> {
-        let Ok(at) = self.entries.binary_search_by_key(&name, |entry| entry.name) else {
+        let Ok(at) = self.shaders.entries.binary_search_by_key(&name, |entry| entry.name) else {
             return Err(crate::unsupported(name).context(format!("WGPU module has no entry {name}")));
         };
         let slot = &self.pipelines[at];
-        if let Some(pipeline) = slot.get() {
-            return Ok(pipeline.clone());
+        if let Some(compiled) = slot.get() {
+            return Ok(compiled.pipeline.clone());
         }
-        let entry = &self.entries[at];
+        let entry = &self.shaders.entries[at];
         let record = selected(device, entry).await?.map_err(|reason| {
             crate::unsupported(name).context(format!("WGPU entry {name} cannot run on this device: {reason}"))
         })?;
         let pipeline = self.compile(device, entry, record).await?;
         // A concurrent preparation may have finished while this one yielded.
-        Ok(slot.get_or_init(|| Rc::new(pipeline)).clone())
+        let compiled = slot.get_or_init(|| Compiled {
+            record,
+            pipeline: Rc::new(pipeline),
+        });
+        Ok(compiled.pipeline.clone())
+    }
+
+    /// Identity for a built-in recipe: a direct archive can use the same module
+    /// and entry names without promising the same grid or replay semantics.
+    pub(crate) fn registered_source(&self, module: &clumsy_kernels::Module, entry: &'static str) -> Option<&[u8]> {
+        let shaders = catalogue::with_variant(module, KEY, |_, variant| variant.and_then(Variant::shaders))?;
+        if !std::ptr::eq(shaders, self.shaders) {
+            return None;
+        }
+        let at = shaders.entries.binary_search_by_key(&entry, |item| item.name).ok()?;
+        let compiled = self.pipelines[at].get()?;
+        self.sources.get(&*member(entry, compiled.record)).map(AsRef::as_ref)
     }
 
     async fn compile(&self, device: &Rc<Device>, entry: &ShaderEntry, record: usize) -> Result<Pipeline> {
@@ -631,10 +653,10 @@ impl Loaded {
     // Verification must not install a fallback into the normal first-granted pipeline slot.
     #[cfg(any(test, feature = "verify-pipelines"))]
     async fn verify_records(&self, device: &Rc<Device>) -> Result<usize> {
-        ensure!(!self.entries.is_empty(), "{} contains no entries", self.name);
+        ensure!(!self.shaders.entries.is_empty(), "{} contains no entries", self.name);
         let mut compiled = 0;
         let mut excluded = 0;
-        for entry in self.entries {
+        for entry in self.shaders.entries {
             ensure!(
                 !entry.records.is_empty(),
                 "{}::{} has no records",
