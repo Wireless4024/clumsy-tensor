@@ -8,14 +8,20 @@ uses it the same way in a process alone and in a
 gang runs one replica.
 
 ```rust
-use clumsy_nn::mesh::{At, Position, Seat, Trainer};
+use clumsy_nn::mesh::{At, Decision, Lineage, Position, Seat, Trainer};
 
-// One seat for each coordinate this process runs: the optimizer of what the
-// coordinate holds of the parameters.
-let seats = optimizers.into_iter().map(|(coord, adam)| Seat::new(coord, adam)).collect();
+// One seat for each coordinate this process runs: the store of what the
+// coordinate holds, the store its optimizer keeps its state in, and the
+// optimizer.
+let seats: Vec<_> = held
+    .into_iter()
+    .map(|(coord, model, state, adam)| Seat::new(coord, model, state, adam))
+    .collect::<Result<_>>()?;
+// The lineage of the job, or the directory a process alone keeps one in.
+let lineage = Lineage::enter(&world, directory.as_deref())?;
 // `samples` is the label of the row's input of samples, counted along axis 0.
-let mut trainer = Trainer::new(&world, seats, &samples, 0, Position::default())?;
-trainer.record_in(&directory)?;
+let mut trainer = Trainer::resume(&world, seats, &samples, 0, &lineage).await?;
+world.start().await?;
 
 let until = Position { version: 1000, cursor: data_len };
 let each = async |at: &At<'_, f32>| {
@@ -27,6 +33,9 @@ let each = async |at: &At<'_, f32>| {
 };
 while let Some(settled) = trainer.step(until, &each).await? {
     println!("window {} {:?} at {:?}", settled.window, settled.verdict, settled.at);
+    if settled.verdict == Decision::Commit && settled.at.version % 100 == 0 {
+        trainer.checkpoint(Duration::from_secs(120)).await?;
+    }
 }
 world.finish().await?;
 ```
@@ -36,6 +45,10 @@ the process runs, all of them together, because a coordinate waits for its
 peers inside the row. Inside it the program follows its row under `at.pass()`
 on the samples of `at.samples()`, and hands the run and its seeds to
 `at.backward` with the name of the parameter each input is.
+
+A run that keeps nothing is built with
+`Trainer::new(&world, seats, &samples, 0, Position::default())` and enters no
+lineage: it has no log and takes no checkpoint.
 
 ## What the driver settles
 
@@ -67,6 +80,103 @@ cursor may end past the bound.
 window's loss is the sum over every coordinate that says one, so a loss that
 every slice of a replica holds is said at one of them.
 
+## Keep a lineage and go on from a checkpoint
+
+A run that is to go on after it ended keeps a
+[lineage](../runtime/gangs.md#keep-a-lineage): a directory that holds its
+epochs, the log of each and its checkpoints.
+
+| The run | Its lineage | Its epoch |
+| --- | --- | --- |
+| A job | the directory its launcher was given with `--lineage`, entered with `Lineage::enter(&world, None)` | the launcher records each epoch before it starts a member |
+| A process alone | the directory handed to `Lineage::enter(&world, Some(directory))` | entering begins the next epoch of the directory, as a launcher does |
+
+`Trainer::resume` builds the driver of one epoch. Every process builds it
+before `World::start`, so what it reads is read while the processes still
+have the time they are given to meet.
+
+- An epoch with a *base* resumes from that checkpoint. Every value of both
+  stores of every seat is restored, whatever part of it the seat holds, with
+  the record of its optimizer, and the run stands at the checkpoint's version
+  and cursor.
+- An epoch without one starts at sample 0, at the version its optimizers have
+  counted to.
+
+The base of an epoch is the newest marked window when the epoch begins, as
+[the ledger counts it](../runtime/gangs.md#keep-a-lineage), or the one that
+`clumsy-gang --base` names. So a job that loses the gang that opens its
+windows starts every gang again from its last checkpoint, and a run launched
+again on the directory goes on from there too.
+
+### Take a checkpoint
+
+`trainer.checkpoint(within)` takes a checkpoint in a window of its own, which
+moves neither the version nor the cursor. Every process calls it at the same
+place between two steps. A process that is waiting in `step` when the window
+opens serves it there and waits on, so a program may also leave the call to
+the process that opens the windows.
+
+1. Each process of replica 0 writes the two stores of its seat, off the
+   thread that serves its routes and within `within`. The other replicas hold
+   copies of the same values and write nothing: each says a hash of what it
+   holds.
+2. The process that decides the window reads what was written, sees that it
+   is one state, lists it in `manifest.json`, and marks the window in the
+   ledger of the lineage. The token of the mark is the SHA-256 of the
+   manifest.
+3. Every process that asked is told the token, or why the window has no mark,
+   in `Saved::kept`. The run goes on either way.
+
+```text
+runs/mlp/
+  start-1  start-2          the record of each epoch
+  done-1-7                  the mark of window 7 of epoch 1
+  windows-1.jsonl           the log of epoch 1
+  checkpoint-1-7/
+    model-0-0.safetensors   what replica 0 holds at stage 0, slice 0
+    state-0-0.safetensors   what its optimizer keeps there
+    model-0-1.safetensors
+    state-0-1.safetensors
+    manifest.json
+```
+
+A directory is a checkpoint once its window has a mark, and not before. A
+window is left without one, with its cause, when:
+
+- a part was not written, or not within `within`;
+- a value is not described alike by every coordinate that holds it;
+- two copies of a value differ, or the parts that are held of a described
+  value overlap or do not cover it;
+- another replica holds another state than replica 0 wrote;
+- the stores of two coordinates hold other host metadata, such as optimizer
+  records that differ;
+- in a job, the publication took longer than the
+  [pass deadline](../runtime/gangs.md#options).
+
+### What restores, and into what
+
+A checkpoint restores into seats that hold the same values as it does:
+the same names, element types and roles, each described as held of a whole of
+the same dims. What part of a value a seat holds is free, so the checkpoint of
+one mesh loads on another that cuts the values differently. A mesh of one
+coordinate holds every value whole, and says so with `Held::entire`. A value
+nobody describes is restored whole into a tensor of its shape. Every value
+that is read is checked against its hash in the manifest.
+
+Seats that hold other values than the checkpoint are refused, and nothing is
+written: a value under another name or description, a value the checkpoint
+lacks, an optimizer whose options are not those of the saved record, and, in
+a process that runs every coordinate, a value of the checkpoint that no seat
+holds. A manifest that is not the one its mark names, a part that is not what
+the manifest lists and a value that is not what its hash says are errors.
+
+`Checkpoint::latest(directory)` is the checkpoint an epoch that began now
+would resume from, and `Checkpoint::open(directory, epoch, window)` the one of
+a marked window. They read only: the position, the mesh, the token and the
+digest. The digest is one hash over the parts, so it is the same for two runs
+on the same mesh that hold the same state, and differs between two cuts of
+the same values.
+
 ## What ends a process
 
 What the program itself gets wrong would go wrong again in another attempt,
@@ -76,14 +186,23 @@ window, and a launcher ends the job without starting a gang again:
 - what the driver is built from: a coordinate with no seat or a seat with no
   coordinate, an optimizer that updates nothing or has taken another number of
   steps than the start has versions, samples the replicas do not cut;
+- a seat whose optimizer updates a tensor its model store does not hold under
+  the parameter's name, or keeps a moment outside its state store;
+- a lineage the run cannot enter: a job that was launched without one, an
+  epoch the lineage has no record of, a process alone that was given no
+  directory;
+- seats that hold other values than the checkpoint they resume from;
 - a coordinate whose closure never calls `at.backward`, or calls it twice;
 - an input named as a parameter the optimizer does not hold, and two inputs
   named as one parameter;
 - a parameter the optimizer updates that no cotangent comes back for, or one
-  of other dims or another element type than its parameter declares;
+  of other dims or another element type than its parameter declares, or one
+  that is not an F32, an F64 or a BF16 tensor;
 - a seed that is not an F32 or an F64 tensor;
 - a process whose samples, controls or version are not those of the first
   window it meets;
+- a checkpoint asked of a driver that keeps no lineage, and a seat with a
+  value that is both encoded and described as a part;
 - a log file that is already there.
 
 A process that comes to differ later has diverged and leaves with an ordinary
@@ -91,21 +210,26 @@ error: controls or a version that are no longer the window's.
 
 ## The log of the windows
 
-`record_in(directory)` keeps a log, written by the process that opens the
-windows: `windows-<epoch>.jsonl`, one JSON object a line. A window's line is
-on disk before any process hears what the window came to, so every window a
-process applied is in the file.
+A driver that keeps a lineage keeps a log there, written by the process that
+opens the windows: `windows-<epoch>.jsonl`, one JSON object a line. A window's
+line is on disk before any process hears what the window came to, so every
+window a process applied is in the file.
 
 ```json
-{"format":"clumsy.train.windows","version":1,"epoch":1,"mesh":[3,1,2],"start":{"version":0,"cursor":0},"takes":[1,2,3]}
-{"kind":"window","window":0,"generation":0,"state":0,"cursor":0,"sealed":[[0,1],[1,2],[2,3]],"cut":[[0,1],[1,2],[2,3]],"controls":{"learning_rate":0.01,"weight_decay":0.01},"verdict":"commit","loss":[1.25,6]}
+{"format":"clumsy.train.windows","version":2,"epoch":2,"mesh":[3,1,2],"start":{"version":2,"cursor":12},"takes":[1,2,3],"base":{"epoch":1,"window":2,"token":"4c80…"}}
+{"kind":"window","window":0,"generation":0,"state":2,"cursor":12,"sealed":[[0,5],[1,6],[2,7]],"cut":[[0,1],[1,2],[2,3]],"controls":{"learning_rate":0.01,"weight_decay":0.01},"verdict":"commit","loss":[1.25,6]}
 {"kind":"heard"}
+{"kind":"checkpoint","window":1,"generation":0,"state":3,"cursor":18,"kept":{"Ok":"9d1e…"}}
 ```
 
-`state` and `cursor` are where the window started, `sealed` the gangs it ran
-with and their incarnations, and `cut` the samples each replica took. A
-process alone writes no `sealed`. The `heard` line is written when the run
-reaches its bound, and says that every window above it was heard.
+The header says the checkpoint the epoch resumed from as its `base`, and has
+none when the epoch started where the program does. `state` and `cursor` are
+where a window started, `sealed` the gangs it ran with and their
+incarnations, and `cut` the samples each replica took. A process alone writes
+no `sealed`. A `checkpoint` line has the token of the window's mark, or why
+it has none. The `heard` line says that every window above it was heard: it
+is written before a checkpoint window opens and when the run reaches its
+bound.
 
 `Log::read` reads a file back. A file that ends before its header is an epoch
 that decided nothing. A last line without its end was being written and is
@@ -119,16 +243,48 @@ or void, runs each committed window again under its own number, and applies
 it. A replica the window ran without has no samples in it: its coordinates run
 the row on anything of the right shape and send no seed back. What a replay is
 left with equals what the job's processes hold, bit for bit where no replica
-was absent.
+was absent. It writes nothing, and a checkpoint asked of it is not taken.
+
+A run of several epochs is replayed one log after the other. The windows of
+an epoch that count are those below the checkpoint the next epoch resumed
+from, which `Log::below(window)` keeps, and `Trainer::into_seats` hands the
+seats on to the driver of the next log:
+
+```rust
+let first = Log::<f32>::read(&log_path(&directory, 1))?;
+let second = Log::<f32>::read(&log_path(&directory, 2))?;
+let base = second.header.as_ref().and_then(|header| header.base.clone()).expect("epoch 2 resumed");
+
+let mut trainer = Trainer::replay(&world, seats, &samples, 0, first.below(base.window))?;
+while trainer.step(until, &each).await?.is_some() {}
+let mut trainer = Trainer::replay(&world, trainer.into_seats().into_vec(), &samples, 0, second)?;
+while trainer.step(until, &each).await?.is_some() {}
+```
 
 ## Limits
 
 - The driver trains with AdamW. `Sgd` and `Muon` train a mesh by hand.
 - A World of one gang has no windows, so a mesh in one gang of several
   processes trains by hand.
-- One directory holds the windows of one launch: a launcher counts its epochs
-  from 1 again every time.
-- A gang that is lost has no way back into its job yet, and a job that loses
-  the gang that opens the windows starts every gang again from the start under
-  the next epoch and a new file.
+- A checkpoint holds the two stores of each seat, the version and the cursor.
+  What a program keeps elsewhere, such as a random stream or its place in a
+  shuffled order, is the program's to restore.
+- Every process of a run sees the directory of its lineage, on a filesystem
+  with hard links. The coordinates of replica 0 hold the same host metadata
+  in their stores, so every one of them trains the same named values.
+- A checkpoint cuts dense values. A value that is both encoded, as a BNB8
+  weight is, and described as a part of a larger one is refused.
+- Nobody removes a checkpoint. By hand, the directory of a window with no
+  mark may go once a later epoch has begun, and the base of the newest epoch
+  never. When a base cannot be loaded, `clumsy-gang --base` names another.
+- A mark that lands just after the publication was given up still counts:
+  the ledger is what an epoch resumes from, and such a window was said to
+  have no mark.
+- A process alone that keeps a lineage logs under the epoch it began there,
+  while `World::epoch` stays 0.
+- A gang that is lost has no way back into its job yet. A job that loses the
+  gang that opens the windows starts every gang again under the next epoch
+  and a new file, from its last checkpoint or else from the start.
 - A window carries one run of one row at each coordinate.
+- Checkpoints have run on the CPU in F64, on one local filesystem and on
+  meshes of one stage.

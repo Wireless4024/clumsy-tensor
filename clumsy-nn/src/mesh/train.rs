@@ -6,7 +6,10 @@
 
 use core::cell::RefCell;
 use core::ops::Range;
+use core::result::Result as Outcome;
+use core::time::Duration;
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::{
     Context,
@@ -34,7 +37,14 @@ use serde::{
     Serialize,
 };
 
+use super::lineage::{
+    self,
+    Checkpoint,
+    Identity,
+    Lineage,
+};
 use super::log::{
+    Checkpointed,
     Decision,
     Header,
     Line,
@@ -51,6 +61,7 @@ use crate::{
     Result,
     StepControls,
     Tensor,
+    VarStore,
 };
 
 const REPLICA: MeshAxis = MeshAxis::Replica;
@@ -70,10 +81,12 @@ fn refusing<T>(made: Result<T>) -> Result<T> {
     })
 }
 
-/// What one coordinate of a mesh program trains with: the optimizer of the parameters it
-/// holds.
+/// What one coordinate of a mesh program trains: the values it holds, and the optimizer of
+/// the parameters among them.
 pub struct Seat<T> {
     coord: MeshCoord,
+    model: VarStore,
+    state: VarStore,
     optimizer: AdamW<T>,
     kept: RefCell<Kept>,
 }
@@ -90,19 +103,57 @@ struct Kept {
     veto: bool,
 }
 
-impl<T> Seat<T> {
-    /// The seat of `coord`, where `optimizer` updates what the coordinate holds of the
-    /// parameters.
-    pub fn new(coord: MeshCoord, optimizer: AdamW<T>) -> Self {
-        Self {
+impl<T: OptimizerElement + Serialize + DeserializeOwned> Seat<T> {
+    /// The seat of `coord`. `model` holds what the coordinate holds of the program's values,
+    /// and `optimizer` updates the parameters among them and keeps its moments and its record
+    /// in `state`. The two stores are what a checkpoint writes of the seat and restores into
+    /// it.
+    ///
+    /// An optimizer that updates a tensor `model` does not hold under the parameter's name,
+    /// or that keeps a moment outside `state`, is [refused](gang::Refusal): a checkpoint of
+    /// the two stores would not be the state the optimizer steps.
+    pub fn new(coord: MeshCoord, model: VarStore, state: VarStore, optimizer: AdamW<T>) -> Result<Self> {
+        let kept = state.entries();
+        let keeps = |moment: &Tensor| kept.iter().any(|(_, entry)| entry.tensor().shares_storage(moment));
+        for parameter in optimizer.parameters().iter() {
+            let name = parameter.name();
+            let trained = parameter.variable().tensor();
+            let held = model.contains(name)? && model.get(name)?.shares_storage(trained);
+            if !held {
+                return Err(refused(format!(
+                    "the optimizer at {coord} updates {name}, which the model of the seat does not hold"
+                )));
+            }
+            let (first, second) = refusing(optimizer.moments(name))?;
+            if !keeps(first) || !keeps(second) {
+                return Err(refused(format!(
+                    "the optimizer at {coord} keeps the moments of {name} outside the state of the seat"
+                )));
+            }
+        }
+        Ok(Self {
             coord,
+            model,
+            state,
             optimizer,
             kept: RefCell::default(),
-        }
+        })
     }
+}
 
+impl<T> Seat<T> {
     pub fn coord(&self) -> MeshCoord {
         self.coord
+    }
+
+    /// The store of the values the coordinate holds.
+    pub fn model(&self) -> &VarStore {
+        &self.model
+    }
+
+    /// The store of what the optimizer keeps.
+    pub fn state(&self) -> &VarStore {
+        &self.state
     }
 
     pub fn optimizer(&self) -> &AdamW<T> {
@@ -127,6 +178,7 @@ pub struct Settled {
 /// its step and how many samples each replica takes.
 #[derive(Serialize)]
 struct Open<'a, T> {
+    kind: &'static str,
     cursor: u64,
     controls: &'a StepControls<T>,
     takes: &'a [u64],
@@ -136,7 +188,45 @@ struct Open<'a, T> {
 /// it would have said itself.
 #[derive(Deserialize)]
 struct Opened {
+    kind: Box<str>,
     cursor: u64,
+    /// How long a process has to write its parts, in a window that takes a checkpoint.
+    #[serde(default)]
+    within: Option<u64>,
+}
+
+/// The kind of a window that takes a step.
+const STEP: &str = "step";
+/// The kind of a window that takes a checkpoint.
+const CHECKPOINT: &str = "checkpoint";
+
+/// What the process that opens a window says of one that takes a checkpoint: where the run
+/// stands, and how many milliseconds a process has to write its parts.
+#[derive(Serialize)]
+struct Checkpointing {
+    kind: &'static str,
+    cursor: u64,
+    within: u64,
+}
+
+/// What a checkpoint window came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    /// The number of the window.
+    pub window: u64,
+    /// Where the run stands: a checkpoint moves neither the version nor the cursor.
+    pub at: Position,
+    /// The token of the window's mark in the lineage, or why the window has no mark, cut to
+    /// what the note on a window's outcome holds. The log of the epoch has the whole cause.
+    /// A run goes on either way, and an epoch after this one resumes from the last window
+    /// that has a mark.
+    pub kept: Outcome<Box<str>, Box<str>>,
+}
+
+/// The lineage a driver keeps its log and its checkpoints in.
+struct Keeps {
+    root: Box<Path>,
+    epoch: u64,
 }
 
 /// The loss a process says with what it found, and the loss of a window on its outcome.
@@ -193,6 +283,8 @@ pub struct Trainer<'w, T> {
     takes: Box<[u64]>,
     at: Position,
     source: Source<T>,
+    /// Where the run keeps its log and its checkpoints, when it keeps any.
+    kept: Option<Keeps>,
 }
 
 /// The extents of the World's mesh in the order of its axes.
@@ -367,28 +459,246 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             takes,
             at: from,
             source,
+            kept: None,
         };
         trainer.in_step()?;
         Ok(trainer)
     }
 
-    /// Keep a log of the windows in `directory`: [`log_path`](super::log_path) names the
-    /// file. The process that opens the windows writes it, and the call does nothing in any
-    /// other, so every process of a program makes it alike.
+    /// A driver that keeps its windows and its checkpoints in `lineage`, and starts where the
+    /// epoch of the lineage does. Every process of a program builds it alike, before the
+    /// World starts, so that what it reads is read within the time the processes have to
+    /// meet.
     ///
-    /// Each window is on disk before any process hears what it came to. A file that is there
-    /// already is another launch's: it is [refused](gang::Refusal), so one directory holds
-    /// the windows of one launch.
-    pub fn record_in(&mut self, directory: &Path) -> Result<()> {
-        let Source::World { writer, .. } = &mut self.source else {
-            bail!("a replay keeps no log of its own");
+    /// An epoch with a [base](Lineage::base) resumes from that checkpoint: every value of
+    /// both stores of every seat is restored from it, whatever part of the value the seat
+    /// holds, with the record of its optimizer, and the run stands where the checkpoint does.
+    /// The seats hold the same values as the checkpoint, described the same way but for what
+    /// each holds of them, or the driver is [refused](gang::Refusal) and nothing is written. A
+    /// process that runs every coordinate also holds every value the checkpoint does. An epoch
+    /// without a base starts at sample 0 and at the version its optimizers have counted to.
+    ///
+    /// The process that opens the windows keeps the log of the epoch in the directory of the
+    /// lineage, where [`log_path`](super::log_path) names it. Each window is on disk before
+    /// any process hears what it came to.
+    pub async fn resume(
+        world: &'w World,
+        seats: Vec<Seat<T>>,
+        samples: &ValueLabel,
+        axis: usize,
+        lineage: &Lineage,
+    ) -> Result<Self> {
+        refusing(Self::resumed(world, seats, samples, axis, lineage).await)
+    }
+
+    async fn resumed(
+        world: &'w World,
+        seats: Vec<Seat<T>>,
+        samples: &ValueLabel,
+        axis: usize,
+        lineage: &Lineage,
+    ) -> Result<Self> {
+        let start = match lineage.base() {
+            Some(base) => {
+                let checkpoint = Checkpoint::open(lineage.directory(), base.epoch, base.window)?;
+                ensure!(
+                    *checkpoint.token() == *base.token,
+                    "window {} of epoch {} is not marked as it was when epoch {} began",
+                    base.window,
+                    base.epoch,
+                    lineage.epoch()
+                );
+                checkpoint.restore(&seats, world.epoch() == 0).await?;
+                checkpoint.position()
+            }
+            None => {
+                let first = seats.first().context("this process was given no seat")?;
+                Position {
+                    version: first.optimizer.step_count()?,
+                    cursor: 0,
+                }
+            }
         };
-        ensure!(writer.is_none(), "the windows of this run are recorded already");
-        if self.world.opens() {
-            let header = Header::new(self.world.epoch(), extents(self.world), self.at, &self.takes);
-            *writer = Some(Writer::create(directory, &header)?);
+        let source = Source::World {
+            writer: None,
+            unheard: false,
+            met: false,
+        };
+        let mut trainer = Self::seated(world, seats, samples, axis, start, source)?;
+        if let (true, Source::World { writer, .. }) = (world.opens(), &mut trainer.source) {
+            let base = lineage.base().map(Into::into);
+            let header = Header::new(lineage.epoch(), extents(world), start, &trainer.takes, base);
+            *writer = Some(Writer::create(lineage.directory(), &header)?);
         }
-        Ok(())
+        trainer.kept = Some(Keeps {
+            root: lineage.directory().into(),
+            epoch: lineage.epoch(),
+        });
+        Ok(trainer)
+    }
+
+    /// The seats, for the driver that goes on from where this one stands.
+    pub fn into_seats(self) -> Box<[Seat<T>]> {
+        self.seats
+    }
+
+    /// Take a checkpoint of what every seat holds, in a window of its own, and say what it
+    /// came to. The version and the cursor stay where they are.
+    ///
+    /// The process that opens the windows opens this one, and any other waits for it, so
+    /// every process of a program calls this at the same place. A process that is in a
+    /// [step](Self::step) when the window opens serves it there, and waits on. Each process
+    /// of replica 0 writes the two stores of its seat, off the thread that serves its routes
+    /// and within `within` of the process that opened the window. The process that decides
+    /// the window then sees that the parts are one state and that every other replica holds
+    /// the same, lists them, and marks the window in the ledger of the lineage. What it finds
+    /// wrong leaves the window without a mark and is the cause in [`Saved::kept`]: a part that
+    /// was not written, a value whose copies differ, a value the parts do not cover. The run
+    /// goes on either way.
+    ///
+    /// Nothing is returned by a replay, which writes nothing, and once the process that opens
+    /// the windows has parted. A driver that keeps no lineage is [refused](gang::Refusal).
+    pub async fn checkpoint(&mut self, within: Duration) -> Result<Option<Saved>> {
+        if matches!(self.source, Source::Log(_)) {
+            return Ok(None);
+        }
+        if self.kept.is_none() {
+            return Err(refused(
+                "a checkpoint is kept in a lineage, and this driver was built without one".into(),
+            ));
+        }
+        self.in_step()?;
+        let world = self.world;
+        if !world.opens() {
+            let Some(window) = world.opened().await? else {
+                return Ok(None);
+            };
+            let number = window.number;
+            let within = self.handed(&window)?;
+            let within = within.with_context(|| {
+                format!("window {number} takes a step, and this process waits for one that takes a checkpoint")
+            })?;
+            return self.served(window, within).await.map(Some);
+        }
+        // The last window was closed, so every process that stands has heard of it.
+        if let Source::World {
+            writer: Some(writer),
+            unheard: unheard @ true,
+            ..
+        } = &mut self.source
+        {
+            writer.append(&Line::<T>::Heard).await?;
+            *unheard = false;
+        }
+        let note = Checkpointing {
+            kind: CHECKPOINT,
+            cursor: self.at.cursor,
+            within: u64::try_from(within.as_millis()).unwrap_or(u64::MAX),
+        };
+        let window = world.open(self.at.version, &serde_json::to_vec(&note)?).await?;
+        self.served(window, within).await.map(Some)
+    }
+
+    /// How long this process has to write its parts when `window`, which another process
+    /// opened, takes a checkpoint. Nothing for a window that takes a step.
+    ///
+    /// A checkpoint is of one position. A process that stands elsewhere than the window was
+    /// started for another run when the window is the first it meets, and is
+    /// [refused](gang::Refusal). Later it has diverged.
+    fn handed(&mut self, window: &gang::Window) -> Result<Option<Duration>> {
+        let Ok(Opened { kind, cursor, within }) = serde_json::from_slice(&window.note) else {
+            return Ok(None);
+        };
+        if &*kind != CHECKPOINT {
+            return Ok(None);
+        }
+        let Source::World { met, .. } = &mut self.source else {
+            unreachable!("a replay takes no window from its World");
+        };
+        let (number, own) = (window.number, self.at);
+        if window.state != own.version || cursor != own.cursor {
+            let reason = format!(
+                "window {number} takes a checkpoint of version {} at sample {cursor}, and this process holds version \
+                 {} at sample {}",
+                window.state, own.version, own.cursor
+            );
+            return Err(if *met { Error::msg(reason) } else { refused(reason) });
+        }
+        *met = true;
+        Ok(Some(Duration::from_millis(within.unwrap_or(0))))
+    }
+
+    /// Serve `window`, which takes a checkpoint: write what this process writes of it, say
+    /// so, and take what the window came to.
+    async fn served(&mut self, window: Rc<gang::Window>, within: Duration) -> Result<Saved> {
+        let world = self.world;
+        let number = window.number;
+        let keeps = self.kept.as_ref().ok_or_else(|| {
+            refused(format!(
+                "window {number} takes a checkpoint, and this driver was built without a lineage to keep one in"
+            ))
+        })?;
+        let identity = Identity {
+            root: keeps.root.clone(),
+            epoch: keeps.epoch,
+            window: number,
+            at: self.at,
+        };
+        let mut taken = lineage::take(&self.seats, &identity).await?;
+        let written = lineage::put(world, &identity, &mut taken, within).await?;
+        let longest = gang::report_note_max(world.mesh().extent(REPLICA));
+        let note = lineage::Said::note(&taken, &written, longest)?;
+        let Source::World { writer, .. } = &mut self.source else {
+            unreachable!("a replay takes no window from its World");
+        };
+        let line = Checkpointed {
+            window: number,
+            generation: window.generation,
+            state: self.at.version,
+            cursor: self.at.cursor,
+            kept: Err("".into()),
+        };
+        let mesh = extents(world);
+        // A process of one coordinate says what it holds in its note. One that runs more
+        // compares them here.
+        let own: &[_] = if taken.digests.len() == 1 { &[] } else { &taken.digests };
+        let record = async |decided: &Decided<'_>| {
+            let read = |(gang, slot, note): (u32, u32, &[u8])| {
+                let said = serde_json::from_slice::<lineage::Said>(note);
+                said.map(|said| (gang, slot, said))
+                    .map_err(|_| -> Box<str> { format!("the note of gang {gang}, slot {slot} does not read").into() })
+            };
+            let kept = match decided.notes().map(read).collect::<Outcome<Vec<_>, _>>() {
+                // A process that holds another version holds another state than the parts.
+                _ if decided.verdict() == gang::Verdict::Skip => {
+                    Err("a process holds another version of the state than the window was opened on".into())
+                }
+                Ok(said) => lineage::publish(&identity, mesh, &said, own, world.pass_deadline()).await?,
+                Err(cause) => Err(cause),
+            };
+            // The log says the whole cause, and the outcome what a note holds of it.
+            let said = |cause: &str| serde_json::to_vec(&Err::<Box<str>, Box<str>>(cause.into()));
+            let outcome = match &kept {
+                Ok(_) => serde_json::to_vec(&kept)?,
+                Err(cause) => lineage::fitted(cause, gang::OUTCOME_NOTE_MAX, said)?,
+            };
+            if let Some(writer) = writer {
+                writer
+                    .append(&Line::<T>::Checkpoint(Checkpointed { kept, ..line }))
+                    .await?;
+            }
+            Ok(outcome)
+        };
+        let outcome = world
+            .close(&window, self.at.version, Finding::Holds, &note, record)
+            .await?;
+        let kept = serde_json::from_slice(&outcome.note);
+        let kept = kept.with_context(|| format!("the note on the outcome of window {number}"))?;
+        Ok(Saved {
+            window: number,
+            at: self.at,
+            kept,
+        })
     }
 
     /// Where the run stands.
@@ -436,9 +746,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// anything of the window, since another attempt would get it wrong again: a coordinate
     /// that sends nothing back, a parameter the optimizer updates that no cotangent comes
     /// back for, a cotangent of other dims or another element type than its parameter
-    /// declares, and a process whose samples, controls or version are not those of the first
-    /// window it meets. A process that comes to differ later has diverged, and leaves with an
-    /// error.
+    /// declares or that is not an F32, an F64 or a BF16 tensor, and a process whose samples,
+    /// controls or version are not those of the first window it meets. A process that comes
+    /// to differ later has diverged, and leaves with an error.
     pub async fn step(
         &mut self,
         until: Position,
@@ -463,6 +773,18 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
 
     async fn windowed(&mut self, each: &impl AsyncFn(&At<'_, T>) -> Result<()>) -> Result<Option<Settled>> {
         let world = self.world;
+        // A window that takes a checkpoint is served where it is met, and the wait goes on
+        // for one that takes a step.
+        let mut handed = None;
+        while !world.opens() && handed.is_none() {
+            let Some(window) = world.opened().await? else {
+                return Ok(None);
+            };
+            match self.handed(&window)? {
+                Some(within) => drop(self.served(window, within).await?),
+                None => handed = Some(window),
+            }
+        }
         let Source::World { writer, unheard, met } = &mut self.source else {
             unreachable!("a replay takes no window from its World");
         };
@@ -473,15 +795,14 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         let (controls, _) = controls(&self.seats).await?.map_err(&differs)?;
         let window = if world.opens() {
             let note = Open {
+                kind: STEP,
                 cursor: self.at.cursor,
                 controls: &controls,
                 takes: &self.takes,
             };
             world.open(self.at.version, &serde_json::to_vec(&note)?).await?
         } else {
-            let Some(window) = world.opened().await? else {
-                return Ok(None);
-            };
+            let window = handed.take().expect("a process that opens no window was handed one");
             let (number, version) = (window.number, self.at.version);
             if window.state != version {
                 let state = window.state;
@@ -492,7 +813,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             // The window's samples start where its note says. A process says the same of
             // the window as the one that opened it, or it is not computing the same step.
             let theirs = String::from_utf8_lossy(&window.note);
-            let Ok(Opened { cursor }) = serde_json::from_slice(&window.note) else {
+            let Ok(Opened { cursor, .. }) = serde_json::from_slice(&window.note) else {
                 return Err(differs(format!(
                     "window {number} is opened with {theirs}, which does not read"
                 )));
@@ -504,6 +825,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 )));
             }
             let note = Open {
+                kind: STEP,
                 cursor,
                 controls: &controls,
                 takes: &self.takes,

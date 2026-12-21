@@ -343,7 +343,9 @@ A member finds the directory, as an absolute path, in `Bootstrap::lineage`
 (the variable `CLUMSY_LINEAGE`), and the record of its own epoch with
 `Ledger::started`. The runtime keeps the ledger and nothing else. What a mark
 stands for is written, made durable and read by the program, which calls
-`Ledger::mark` once all of it is durable. The
+`Ledger::mark` once all of it is durable. A mesh program that trains leaves
+that to [its driver](../training/mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint),
+which marks the window of each checkpoint and resumes from the base. The
 [`ledger` module](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/gang/ledger.rs)
 has the rules for names and for what counts as newest.
 
@@ -388,8 +390,10 @@ and the sessions and routes between members.
   failed attempt, a request it was answering included. With
   [`--lineage`](#keep-a-lineage) it records each epoch and the window the
   epoch resumes from. Writing and reading what a mark stands for is the
-  program's, through `clumsy_runtime::gang::Ledger`: nothing else in Clumsy
-  marks a window or reads a base.
+  program's, through `clumsy_runtime::gang::Ledger`. The launcher never
+  opens a checkpoint, and the one program in Clumsy that marks a window and
+  reads a base is the
+  [driver of a mesh program that trains](../training/mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint).
 - **A second launcher on a lineage is not turned away.** It begins an epoch
   of its own, and both jobs run until the launcher whose epoch is no longer
   the newest would begin its next one: it ends its job there. Two launchers

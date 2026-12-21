@@ -615,7 +615,7 @@ impl VarBuilder {
             ..self.clone()
         })
     }
-    fn path(&self, name: &str) -> String {
+    pub(crate) fn path(&self, name: &str) -> String {
         if self.prefix.is_empty() {
             name.into()
         } else if name.is_empty() {

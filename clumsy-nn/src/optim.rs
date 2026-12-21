@@ -521,6 +521,22 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         record.validate(&self.bindings, &self.aliases)?;
         Ok(record)
     }
+    /// Whether `saved`, the host metadata a store of this optimizer's state was saved with,
+    /// holds a record this optimizer goes on from: of the same parameters, with the same
+    /// storage options. The answer is the number of steps the record has taken.
+    pub(crate) fn accepts(&self, saved: &std::collections::BTreeMap<String, std::rc::Rc<str>>) -> Result<u64> {
+        let key = self.variables.path(STATE);
+        let text = saved
+            .get(&key)
+            .with_context(|| format!("no AdamW host metadata under {key}"))?;
+        let record: Record<T> = serde_json::from_str(text).with_context(|| format!("metadata {key}"))?;
+        ensure!(
+            record.options == self.options,
+            "AdamW storage options differ from retained state owners"
+        );
+        record.validate(&self.bindings, &self.aliases)?;
+        Ok(record.step)
+    }
     pub fn config(&self) -> Result<AdamWConfig<T>> {
         Ok(self.record()?.config)
     }

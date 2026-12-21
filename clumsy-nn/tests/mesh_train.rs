@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use clumsy_nn::mesh::{
     At,
+    Base,
+    Checkpoint,
     Decision,
+    Lineage,
     Log,
     Position,
     Seat,
@@ -42,6 +45,10 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use sha2::{
+    Digest as _,
+    Sha256,
+};
 
 #[path = "common/mesh_block.rs"]
 mod mesh_block;
@@ -68,11 +75,41 @@ struct Asked {
     rates: Option<[f64; 2]>,
     /// Whether the optimizer at the last coordinate has taken a step before the run.
     ahead: bool,
-    /// The epoch, the replica and the window in which the last slice of the replica is killed.
-    dies: Option<(u64, u32, u64)>,
-    /// Where the windows are recorded.
+    /// The epoch, the replica and the window of each kill of the last slice of a replica.
+    dies: Vec<(u64, u32, u64)>,
+    /// The epoch, the replica and the slice of the process that is killed where it would take
+    /// the checkpoint of a version, or else once it has taken it.
+    falls: Option<(u64, u32, u32, u64, bool)>,
+    /// The directory of the lineage a run keeps its windows and its checkpoints in.
     log: Option<PathBuf>,
+    /// The versions at which every process takes a checkpoint, once a step has reached each.
+    checkpoints: Vec<u64>,
+    /// Whether only the process that opens the windows asks for the checkpoints.
+    leads: bool,
+    /// What each coordinate holds beside what is trained.
+    odd: Option<Odd>,
+    /// Whether the stores say nothing of what their values are parts of.
+    undescribed: bool,
+    /// Whether the record of the epoch is gone from the lineage before the run enters it.
+    unrecorded: bool,
+    /// The sample a driver that keeps nothing starts at.
+    starts: Option<u64>,
+    /// Whether the driver is told of other counts of samples than the row was derived for.
+    miscounts: bool,
     shows: Shows,
+}
+
+/// One more value in the model store of every coordinate, which no optimizer updates.
+#[derive(Clone, Copy, PartialEq)]
+enum Odd {
+    /// A value nobody describes, held alike everywhere.
+    Same,
+    /// A value nobody describes, of which each slice holds another.
+    Slices,
+    /// A value nobody describes, of which each replica holds another.
+    Replicas,
+    /// A value every coordinate describes as the same part of a longer one.
+    Short,
 }
 
 /// What a run leaves of each parameter at each coordinate.
@@ -93,12 +130,63 @@ fn bits(value: &Tensor) -> Result<Vec<u64>> {
     Ok(read::<f64>(value)?.iter().map(|value| value.to_bits()).collect())
 }
 
+/// What one coordinate holds of one value: the store and the name of the value, the places in
+/// the whole value of the elements its tensor lists, and their bits.
+type Value = (String, String, Vec<usize>, Vec<u64>);
+
 /// What a run leaves: the number, verdict, position and loss of each window, and the bits of
 /// what it [shows](Shows) of each parameter at each coordinate the process runs.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Left {
     settled: Vec<(u64, Decision, Position, Option<(u64, u64)>)>,
     parameters: Vec<Vec<u64>>,
+    /// The window and the position of each checkpoint, with its token or why it has none.
+    saved: Vec<(u64, Position, core::result::Result<String, String>)>,
+    /// Every value of both stores at each coordinate the process runs: once an epoch has
+    /// restored its base, and after each checkpoint.
+    held: Vec<Vec<Vec<Value>>>,
+}
+
+/// The places in a whole value of the elements `held` lists, in the order its tensor does.
+fn places(held: &Held) -> Vec<usize> {
+    let count: usize = held.whole().iter().product();
+    let all: Vec<f64> = (0..count).map(|at| at as f64).collect();
+    part(&all, held).into_iter().map(|at| at as usize).collect()
+}
+
+/// Every value of both stores of each seat of `trainer`, in the order of the stores.
+fn holds(trainer: &Trainer<'_, f64>) -> Result<Vec<Vec<Value>>> {
+    let seat = |seat: &Seat<f64>| -> Result<Vec<Value>> {
+        let mut values = Vec::new();
+        for (store, kept) in [("model", seat.model()), ("state", seat.state())] {
+            for info in kept.info() {
+                let bits = bits(&kept.get(&info.name)?)?;
+                let places = info.held.as_ref().map_or_else(|| (0..bits.len()).collect(), places);
+                values.push((store.to_owned(), info.name.to_string(), places, bits));
+            }
+        }
+        Ok(values)
+    };
+    trainer.seats().iter().map(seat).collect()
+}
+
+/// The hash a checkpoint says of itself, from what the coordinates of replica 0 hold: `parts`
+/// in the order of their stages and slices.
+fn digest(parts: &[&Vec<Value>]) -> String {
+    let hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let mut all = Sha256::new();
+    for part in parts {
+        let mut one = Sha256::new();
+        for (store, name, _, bits) in part.iter() {
+            let bytes: Vec<u8> = bits.iter().flat_map(|bits| bits.to_le_bytes()).collect();
+            for text in [store, name, &hex(&Sha256::digest(&bytes))] {
+                one.update(text.as_bytes());
+                one.update([0]);
+            }
+        }
+        all.update(one.finalize());
+    }
+    hex(&all.finalize())
 }
 
 /// Leave as a process that is killed does.
@@ -112,18 +200,26 @@ fn die() -> ! {
 }
 
 /// Train [`block`] in `world` up to `until`, on samples that are a function of their place in
-/// the data, or run the windows of `replay` again.
-async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log<f64>>) -> Result<Left> {
+/// the data, or run the windows of each log of `replay` again, one log after the other.
+async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f64>>) -> Result<Left> {
     let mesh = world.mesh();
     let holders = |extent: u32| (0..extent).collect::<Vec<_>>();
     let (replicas, slices) = (mesh.extent(REPLICA), mesh.extent(SLICE));
-    let samples = Arc::new(PieceMap::new(SAMPLES, 1, &[1, 3], &holders(replicas), replicas)?);
-    let inner = Arc::new(PieceMap::new(INNER, 1, &[2], &holders(slices), slices)?);
+    // An axis of one holder is left whole.
+    let cut = |extent: u32, cuts: &'static [usize]| if extent == 1 { &[][..] } else { cuts };
+    let pieces = |cuts| PieceMap::new(SAMPLES, 1, cut(replicas, cuts), &holders(replicas), replicas);
+    let samples = Arc::new(pieces(&[1, 3])?);
+    let inner = Arc::new(PieceMap::new(INNER, 1, cut(slices, &[2]), &holders(slices), slices)?);
+    // What the driver is told the replicas take, which a program may get wrong.
+    let counted = match asked.miscounts {
+        true => Some(labels(mesh, &Arc::new(pieces(&[2, 3])?), &inner, DType::F64)[0].clone()),
+        false => None,
+    };
     let labels = labels(mesh, &samples, &inner, DType::F64);
+    let counted = counted.unwrap_or_else(|| labels[0].clone());
     let declared = labels.clone().map(|label| Declared { label, tracked: true });
     let plan: Rc<SemanticPlan> = Rc::new(dry_run(mesh, declared, block).await?);
     world.agree(&plan).await?;
-    world.start().await?;
 
     let coords = world.coords();
     let (mut models, mut seats) = (Vec::new(), Vec::new());
@@ -134,7 +230,30 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log
                 (NAMES[input], wave(DIMS[input], 0.4 + input as f64), held)
             })
             .collect();
-        let model = holder::<f64>(&wholes)?;
+        let model = match asked.undescribed {
+            false => holder::<f64>(&wholes)?,
+            true => {
+                let store = VarStore::new();
+                for (name, values, held) in &wholes {
+                    store.insert_parameter(name, TensorMut::from_slice(&part(values, held), &held.dims())?)?;
+                }
+                store
+            }
+        };
+        if let Some(odd) = asked.odd {
+            let short = clumsy_nn::mesh::held(&labels[2], MeshCoord::new(coord.index(REPLICA), 0, 0))?;
+            let (dims, phase) = match odd {
+                Odd::Same => (vec![3], 0),
+                Odd::Slices => (vec![3], coord.index(SLICE)),
+                Odd::Replicas => (vec![3], coord.index(REPLICA)),
+                Odd::Short => (short.dims(), 0),
+            };
+            let values = wave(&dims, 0.2 + f64::from(phase));
+            model.insert_buffer("odd", TensorMut::from_slice(&values, &dims)?)?;
+            if odd == Odd::Short {
+                model.declare_held("odd", short)?;
+            }
+        }
         let odd = Some(coord) == coords.last();
         let mut schedules = StepSchedules::default();
         if let Some([start, end]) = asked.rates.filter(|_| odd) {
@@ -145,7 +264,8 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log
                 transition_steps: 1,
             });
         }
-        let state = builder::<f64>(&VarStore::new());
+        let kept = VarStore::new();
+        let state = builder::<f64>(&kept);
         let mut adam = AdamW::<f64>::new_scheduled(model.parameters(), config(), schedules, state).await?;
         if asked.ahead && odd {
             let nothing = async |parameter: &NamedVar| {
@@ -154,7 +274,7 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log
             };
             adam.step_with(nothing).await?;
         }
-        seats.push(Seat::new(*coord, adam));
+        seats.push(Seat::new(*coord, model.clone(), kept, adam)?);
         models.push((*coord, model));
     }
     // The inputs of the row at a coordinate whose replica takes the samples `taken`. A replica a
@@ -181,6 +301,7 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log
         Ok(<[Option<Tensor>; 5]>::try_from(inputs).expect("five inputs"))
     };
     if let Shows::ByHand(taken) = asked.shows {
+        world.start().await?;
         let over: u64 = taken.iter().flatten().map(|[from, to]| to - from).sum();
         let hand = async |coord: &MeshCoord| -> Result<Vec<Vec<u64>>> {
             let takes = taken[coord.index(REPLICA) as usize];
@@ -203,20 +324,45 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log
         return Ok(Left {
             settled: Vec::new(),
             parameters: parameters.into_iter().flatten().collect(),
+            saved: Vec::new(),
+            held: Vec::new(),
         });
     }
-    let mut trainer = match replay {
-        Some(log) => Trainer::replay(world, seats, &labels[0], 0, log)?,
-        None => Trainer::new(world, seats, &labels[0], 0, Position::default())?,
+    let mut replay = replay.into_iter();
+    let (mut held, mut saved) = (Vec::new(), Vec::new());
+    let mut trainer = match (replay.next(), &asked.log) {
+        (Some(log), _) => Trainer::replay(world, seats, &counted, 0, log)?,
+        // A member of a job is in the lineage of its job. A process alone keeps one in the
+        // directory it is given.
+        (None, Some(directory)) => {
+            let alone = (world.epoch() == 0).then_some(&**directory);
+            if let (true, Some(lineage)) = (asked.unrecorded, world.lineage()) {
+                let _ = std::fs::remove_file(lineage.join(format!("start-{}", world.epoch())));
+            }
+            let lineage = Lineage::enter(world, alone)?;
+            let trainer = Trainer::resume(world, seats, &counted, 0, &lineage).await?;
+            // An epoch with a base holds what it restored.
+            if lineage.base().is_some() {
+                held.push(holds(&trainer)?);
+            }
+            trainer
+        }
+        (None, None) => {
+            let from = Position {
+                version: 0,
+                cursor: asked.starts.unwrap_or(0),
+            };
+            Trainer::new(world, seats, &counted, 0, from)?
+        }
     };
-    if let Some(directory) = &asked.log {
-        trainer.record_in(directory)?;
-    }
+    // What a driver reads of its lineage is read by here, before the processes wait on each
+    // other.
+    world.start().await?;
 
     let each = async |at: &At<'_, f64>| -> Result<()> {
         let coord = at.coord();
         let (replica, slice, taken) = (coord.index(REPLICA), coord.index(SLICE), at.samples());
-        if asked.dies == Some((world.epoch(), replica, at.pass())) && slice + 1 == slices {
+        if asked.dies.contains(&(world.epoch(), replica, at.pass())) && slice + 1 == slices {
             die();
         }
         let fed = inputs(coord, taken.clone())?;
@@ -237,9 +383,38 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log
         at.backward(run, [Some(output)], parameters).await
     };
     let mut settled = Vec::new();
-    while let Some(window) = trainer.step(until, &each).await? {
-        let loss = window.loss.map(|(sum, count)| (sum.to_bits(), count));
-        settled.push((window.window, window.verdict, window.at, loss));
+    loop {
+        while let Some(window) = trainer.step(until, &each).await? {
+            let loss = window.loss.map(|(sum, count)| (sum.to_bits(), count));
+            settled.push((window.window, window.verdict, window.at, loss));
+            let asks = !asked.leads || world.opens();
+            if asks && asked.checkpoints.contains(&window.at.version) && window.verdict == Decision::Commit {
+                let falls = |after: bool| {
+                    let fell = |coord: &MeshCoord| {
+                        let (replica, slice) = (coord.index(REPLICA), coord.index(SLICE));
+                        asked.falls == Some((world.epoch(), replica, slice, window.at.version, after))
+                    };
+                    coords.iter().any(fell)
+                };
+                if falls(false) {
+                    die();
+                }
+                let taken = trainer.checkpoint(Duration::from_secs(30)).await?;
+                if falls(true) {
+                    die();
+                }
+                if let Some(taken) = taken {
+                    let kept = taken.kept.map(String::from).map_err(String::from);
+                    saved.push((taken.window, taken.at, kept));
+                    held.push(holds(&trainer)?);
+                }
+            }
+        }
+        // The driver of the next log goes on from where this one stands.
+        let Some(log) = replay.next() else {
+            break;
+        };
+        trainer = Trainer::replay(world, trainer.into_seats().into_vec(), &labels[0], 0, log)?;
     }
     world.finish().await?;
     let mut parameters = Vec::new();
@@ -252,13 +427,28 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log
             parameters.push(bits(&shown)?);
         }
     }
-    Ok(Left { settled, parameters })
+    Ok(Left {
+        settled,
+        parameters,
+        saved,
+        held,
+    })
 }
 
 /// A run of the mesh of three replicas and two slices in this process alone.
-fn alone(asked: Asked, until: Position, replay: Option<Log<f64>>) -> Result<Left> {
+fn alone(asked: Asked, until: Position, replay: Vec<Log<f64>>) -> Result<Left> {
+    alone_on([3, 1, 2], asked, until, replay)
+}
+
+/// A run of the mesh of `extents` in this process alone.
+fn alone_on(
+    [replicas, stages, slices]: [u32; 3],
+    asked: Asked,
+    until: Position,
+    replay: Vec<Log<f64>>,
+) -> Result<Left> {
     clumsy_runtime::run(async {
-        let world = World::enter(MeshShape::new(3, 1, 2)?).await?;
+        let world = World::enter(MeshShape::new(replicas, stages, slices)?).await?;
         train(&world, &asked, until, replay).await
     })
 }
@@ -290,7 +480,7 @@ fn a_process_alone_trains_in_windows_that_its_log_replays() {
         log: Some(logs.clone()),
         ..Default::default()
     };
-    let left = alone(asked, UNTIL, None).unwrap();
+    let left = alone(asked, UNTIL, Vec::new()).unwrap();
     // Every process skips the window: the version stays and the cursor moves on.
     assert_eq!(verdicts(&left), [Commit, Skip, Commit, Commit, Commit]);
     let stands: Vec<_> = left
@@ -299,11 +489,11 @@ fn a_process_alone_trains_in_windows_that_its_log_replays() {
         .map(|window| (window.2.version, window.2.cursor))
         .collect();
     assert_eq!(stands, [(1, 6), (1, 12), (2, 18), (3, 24), (4, 30)]);
-    let log = Log::<f64>::read(&log_path(&logs, 0)).unwrap();
+    let log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
     let header = log.header.clone().unwrap();
     assert_eq!(
         (header.epoch, header.mesh, header.start),
-        (0, [3, 1, 2], Position::default())
+        (1, [3, 1, 2], Position::default())
     );
     assert_eq!(
         (&*header.takes, log.heard, log.windows.len()),
@@ -325,7 +515,7 @@ fn a_process_alone_trains_in_windows_that_its_log_replays() {
     }
     // A replay passes over the skipped window, on samples that hold no poison, and comes to
     // the same parameters bit for bit.
-    assert_eq!(alone(Asked::default(), UNTIL, Some(log)).unwrap(), left);
+    assert_eq!(alone(Asked::default(), UNTIL, vec![log]).unwrap(), left);
 
     // A loss that is not a number beside cotangents that are finite is a veto, and every line
     // of the log reads back.
@@ -336,8 +526,8 @@ fn a_process_alone_trains_in_windows_that_its_log_replays() {
         ..Default::default()
     };
     let one = Position { version: 1, ..UNTIL };
-    assert_eq!(verdicts(&alone(asked, one, None).unwrap()), [Skip, Commit]);
-    let log = Log::<f64>::read(&log_path(&logs, 0)).unwrap();
+    assert_eq!(verdicts(&alone(asked, one, Vec::new()).unwrap()), [Skip, Commit]);
+    let log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
     assert_eq!((log.windows.len(), log.windows[0].loss, log.heard), (2, None, true));
 
     // A run whose every window is skipped ends at the bound of its cursor.
@@ -346,7 +536,7 @@ fn a_process_alone_trains_in_windows_that_its_log_replays() {
         ..Default::default()
     };
     let bound = Position { version: 9, cursor: 18 };
-    let left = alone(asked, bound, None).unwrap();
+    let left = alone(asked, bound, Vec::new()).unwrap();
     assert_eq!(verdicts(&left), [Skip, Skip, Skip]);
     assert_eq!(left.settled[2].2, Position { version: 0, cursor: 18 });
 }
@@ -354,7 +544,7 @@ fn a_process_alone_trains_in_windows_that_its_log_replays() {
 #[test]
 fn what_a_program_gets_wrong_is_refused_and_what_diverges_leaves() {
     let ended = |asked: Asked| {
-        let error = alone(asked, UNTIL, None).unwrap_err();
+        let error = alone(asked, UNTIL, Vec::new()).unwrap_err();
         (exit_status(&error), format!("{error:#}"))
     };
     let cases = [
@@ -399,15 +589,22 @@ fn what_a_program_gets_wrong_is_refused_and_what_diverges_leaves() {
         assert!(told.contains(cause), "{told}");
         assert_eq!(left, status, "{told}");
     }
-    // A log that is there is another launch's.
+    // A run started again in the directory of a lineage is its next epoch, with a log of its
+    // own. Nothing was marked, so it starts where the program does.
     let logs = scratch("twice");
     let asked = Asked {
-        log: Some(logs),
+        log: Some(logs.clone()),
         ..Default::default()
     };
-    alone(asked.clone(), UNTIL, None).unwrap();
-    let (left, told) = ended(asked);
-    assert!(told.contains("exists") && left == 78, "{left}: {told}");
+    alone(asked.clone(), UNTIL, Vec::new()).unwrap();
+    alone(asked, UNTIL, Vec::new()).unwrap();
+    for epoch in [1, 2] {
+        let header = Log::<f64>::read(&log_path(&logs, epoch)).unwrap().header.unwrap();
+        assert_eq!(
+            (header.epoch, header.base, header.start),
+            (epoch, None, Position::default())
+        );
+    }
 }
 
 /// The test a launcher runs this binary for, once per member of each gang of a job.
@@ -426,9 +623,30 @@ fn a_member_of_a_job_that_trains() {
     };
     let member = async {
         let world = World::enter(MeshShape::new(3, 1, 2)?).await?;
-        let dies = world.setting("dies").map(|dies| {
-            let mut dies = dies.split(':').map(|part| part.parse::<u64>().unwrap());
-            (dies.next().unwrap(), dies.next().unwrap() as u32, dies.next().unwrap())
+        let numbers = |text: &str| -> Vec<u64> { text.split(':').map(|part| part.parse().unwrap()).collect() };
+        // Each kill as an epoch, a replica and a window, with a `+` between two.
+        let dies = world.setting("dies").map_or_else(Vec::new, |dies| {
+            let kill = |kill: &str| (numbers(kill)[0], numbers(kill)[1] as u32, numbers(kill)[2]);
+            dies.split('+').map(kill).collect()
+        });
+        // An epoch, a replica, a slice and a version, and whether the checkpoint is taken first.
+        let falls = world.setting("falls").map(|falls| {
+            let (falls, when) = falls.rsplit_once(':').unwrap();
+            let falls = numbers(falls);
+            (falls[0], falls[1] as u32, falls[2] as u32, falls[3], when == "after")
+        });
+        let gang = u64::from(bootstrap.gang.gang);
+        // The sample the drivers of one gang start at, after its number.
+        let starts = world.setting("from").map(numbers);
+        let starts = starts.and_then(|from| (from[0] == gang).then_some(from[1]));
+        let poison = world
+            .setting("poison")
+            .map_or(0..0, |poison| numbers(poison)[0]..numbers(poison)[1]);
+        let odd = world.setting("odd").map(|odd| match odd {
+            "same" => Odd::Same,
+            "slices" => Odd::Slices,
+            "replicas" => Odd::Replicas,
+            _ => Odd::Short,
         });
         // The rates of one gang's optimizers, as its number, the first rate and the later one.
         let rates = world.setting("rates").and_then(|rates| {
@@ -440,11 +658,19 @@ fn a_member_of_a_job_that_trains() {
         let asked = Asked {
             forgets: world.setting("forgets").is_some(),
             log: world.setting("log").map(PathBuf::from),
+            checkpoints: world.setting("checkpoint").map_or_else(Vec::new, numbers),
+            leads: world.setting("leads").is_some(),
+            unrecorded: world.setting("unrecorded").is_some(),
+            miscounts: world.setting("counts").is_some_and(|counts| numbers(counts)[0] == gang),
+            poison,
             dies,
+            falls,
+            odd,
+            starts,
             rates,
             ..Default::default()
         };
-        train(&world, &asked, UNTIL, None).await
+        train(&world, &asked, UNTIL, Vec::new()).await
     };
     match clumsy_runtime::run(member) {
         Ok(left) => say(serde_json::to_string(&left).unwrap()),
@@ -469,7 +695,11 @@ fn job(name: &str, settings: &[(&str, String)], restarts: u32) -> (End, PathBuf)
         members: vec![Entries::default(); 2].into(),
         gangs: 3,
         restarts,
-        lineage: None,
+        // A job that keeps a log keeps it in its lineage, unless it is launched without one.
+        lineage: (settings.iter())
+            .find(|(name, _)| *name == "log")
+            .filter(|_| settings.iter().all(|(name, _)| *name != "unkept"))
+            .map(|(_, path)| std::path::Path::new(path).into()),
         base: None,
     };
     let mut program = Command::new(std::env::current_exe().unwrap());
@@ -485,19 +715,29 @@ fn said(seen: &std::path::Path, gang: u32, slot: u32) -> String {
     std::fs::read_to_string(seen.join(format!("gang-{gang}-slot-{slot}"))).unwrap()
 }
 
+/// What the member in `slot` of `gang` was left with.
+fn member(seen: &std::path::Path, gang: u32, slot: u32) -> Left {
+    serde_json::from_str(&said(seen, gang, slot)).unwrap()
+}
+
+/// The numbers of the bits `bits`.
+fn numbers(bits: &[Vec<u64>]) -> Vec<Vec<f64>> {
+    let values = |bits: &Vec<u64>| bits.iter().map(|bits| f64::from_bits(*bits)).collect();
+    bits.iter().map(values).collect()
+}
+
 /// Whether the members of `gangs` were left with what `alone` is at their coordinates: the
-/// same windows, and the same parameters bit for bit, or else by value.
+/// same windows, and the same parameters and the same values at each checkpoint bit for bit, or
+/// else the same parameters by value.
 fn agree(seen: &std::path::Path, gangs: &[u32], alone: &Left, bits: bool) {
     for (gang, slot) in gangs.iter().flat_map(|gang| [(*gang, 0), (*gang, 1)]) {
-        let left: Left = serde_json::from_str(&said(seen, gang, slot)).unwrap();
+        let left = member(seen, gang, slot);
         let at = (gang * 2 + slot) as usize * 4;
-        let numbers = |bits: &[Vec<u64>]| -> Vec<Vec<f64>> {
-            let values = |bits: &Vec<u64>| bits.iter().map(|bits| f64::from_bits(*bits)).collect();
-            bits.iter().map(values).collect()
-        };
         if bits {
             assert_eq!(left.settled, alone.settled, "gang {gang} slot {slot}");
             assert_eq!(left.parameters, alone.parameters[at..][..4], "gang {gang} slot {slot}");
+            let held: Vec<_> = alone.held.iter().map(|all| vec![all[at / 4].clone()]).collect();
+            assert_eq!(left.held, held, "gang {gang} slot {slot}");
         } else {
             let stands = |left: &Left| {
                 left.settled
@@ -524,16 +764,17 @@ fn the_gangs_of_a_job_train_what_a_process_alone_trains() {
         log: Some(own.clone()),
         ..Default::default()
     };
-    let alone = alone(asked, UNTIL, None).unwrap();
+    let alone = alone(asked, UNTIL, Vec::new()).unwrap();
     assert_eq!(verdicts(&alone), [Commit; 4]);
     agree(&seen, &[0, 1, 2], &alone, true);
-    // The two logs are one but for the epoch and the gangs a window is sealed with.
+    // The two logs are one but for the gangs a window is sealed with: each is of the first
+    // epoch of its own lineage.
     let mut theirs = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
-    let ours = Log::<f64>::read(&log_path(&own, 0)).unwrap();
+    let ours = Log::<f64>::read(&log_path(&own, 1)).unwrap();
     let (their_header, our_header) = (theirs.header.unwrap(), ours.header.unwrap());
     assert_eq!(
         (their_header.epoch, our_header.epoch, theirs.heard, ours.heard),
-        (1, 0, true, true)
+        (1, 1, true, true)
     );
     assert_eq!(
         (their_header.mesh, their_header.start),
@@ -572,7 +813,7 @@ fn the_gangs_that_stand_train_on_without_a_gang_that_is_lost() {
     assert_eq!(log.windows[4].after(), Position { version: 4, cursor: 18 });
     // A process alone that runs the windows of the log again, each under its own number, is
     // left with what the gangs that stand hold.
-    let replayed = alone(Asked::default(), UNTIL, Some(log)).unwrap();
+    let replayed = alone(Asked::default(), UNTIL, vec![log]).unwrap();
     assert_eq!(verdicts(&replayed), [Commit, Void, Commit, Commit, Commit]);
     agree(&seen, &[0, 2], &replayed, false);
 }
@@ -586,7 +827,7 @@ fn a_job_that_loses_its_hub_starts_again_under_a_new_log() {
     assert_eq!(ended, End::Finished);
     // Every gang started again from the start under the next epoch: the run is that of a
     // process alone, and it is in a new file.
-    let alone = alone(Asked::default(), UNTIL, None).unwrap();
+    let alone = alone(Asked::default(), UNTIL, Vec::new()).unwrap();
     agree(&seen, &[0, 1, 2], &alone, true);
     let again = Log::<f64>::read(&log_path(&logs, 2)).unwrap();
     assert_eq!(
@@ -628,6 +869,22 @@ fn a_job_ends_for_what_its_program_gets_wrong() {
     };
     let told = said(&seen, 1, slot);
     assert!(both(&told, 0), "{told}");
+    // So is a member whose driver starts at another sample than its first window does, or
+    // counts other samples to the replicas.
+    let (ended, seen) = job("cursor", &[("from", "1:6".to_owned())], 2);
+    let End::Refused { gang: 1, slot } = ended else {
+        panic!("{ended:?}");
+    };
+    let told = said(&seen, 1, slot);
+    let cause = "window 0 starts at sample 0 and this process starts at sample 6";
+    assert!(told.contains(cause), "{told}");
+    let (ended, seen) = job("counts", &[("counts", "1".to_owned())], 2);
+    let End::Refused { gang: 1, slot } = ended else {
+        panic!("{ended:?}");
+    };
+    let told = said(&seen, 1, slot);
+    let takes = ["window 0 is opened with", "\"takes\":[1,2,3]", "\"takes\":[2,1,3]"];
+    assert!(takes.iter().all(|part| told.contains(part)), "{told}");
     // One whose controls come to differ has diverged: it leaves, and its gang is lost to a job
     // that has no restart to spend.
     let (ended, seen) = job("rates-later", &[("rates", "1:0.01:0.02".to_owned())], 0);
@@ -645,7 +902,7 @@ fn the_seeds_of_a_window_are_weighed_by_the_samples_of_its_cut() {
         log: Some(logs.clone()),
         ..Default::default()
     };
-    alone(asked, UNTIL, None).unwrap();
+    alone(asked, UNTIL, Vec::new()).unwrap();
     let one = Position { version: 1, ..UNTIL };
     let shown = |shows| Asked {
         shows,
@@ -660,10 +917,10 @@ fn the_seeds_of_a_window_are_weighed_by_the_samples_of_its_cut() {
     ];
     for (cut, taken) in cuts {
         // The driver runs the window of a log that says the cut.
-        let mut log = Log::<f64>::read(&log_path(&logs, 0)).unwrap();
+        let mut log = Log::<f64>::read(&log_path(&logs, 1)).unwrap();
         log.windows[0].cut = cut.into();
-        let driven = alone(shown(Shows::Moments), one, Some(log)).unwrap();
-        let by_hand = alone(shown(Shows::ByHand(taken)), one, None).unwrap();
+        let driven = alone(shown(Shows::Moments), one, vec![log]).unwrap();
+        let by_hand = alone(shown(Shows::ByHand(taken)), one, Vec::new()).unwrap();
         // After one step from nothing, a first moment is the gradient times one less its decay.
         let fresh = 1. - config::<f64>().beta1;
         assert_eq!(driven.parameters.len(), by_hand.parameters.len());
@@ -685,4 +942,530 @@ fn the_seeds_of_a_window_are_weighed_by_the_samples_of_its_cut() {
             }
         }
     }
+}
+
+#[test]
+fn a_process_alone_goes_on_from_the_checkpoint_of_its_lineage() {
+    let kept = scratch("kept");
+    let asked = Asked {
+        log: Some(kept.clone()),
+        checkpoints: vec![2],
+        ..Default::default()
+    };
+    // The run takes a checkpoint in window 2, once two windows have brought it to version 2,
+    // and trains on.
+    let whole = alone(asked, UNTIL, Vec::new()).unwrap();
+    let windows: Vec<u64> = whole.settled.iter().map(|window| window.0).collect();
+    assert_eq!((windows, verdicts(&whole)), (vec![0, 1, 3, 4], vec![Commit; 4]));
+    let at = Position { version: 2, cursor: 12 };
+    let checkpoint = Checkpoint::latest(&kept)
+        .unwrap()
+        .expect("the lineage holds a checkpoint");
+    assert_eq!(
+        (
+            checkpoint.epoch(),
+            checkpoint.window(),
+            checkpoint.position(),
+            checkpoint.mesh()
+        ),
+        (1, 2, at, [3, 1, 2])
+    );
+    let first = Log::<f64>::read(&log_path(&kept, 1)).unwrap();
+    let [taken] = &*first.checkpoints else {
+        panic!("{:?}", first.checkpoints);
+    };
+    assert_eq!((taken.window, taken.state, taken.cursor), (2, 2, 12));
+    assert_eq!(taken.kept.as_deref(), Ok(checkpoint.token()));
+    assert_eq!((first.windows.len(), first.heard), (4, true));
+
+    // A run in the same directory is the next epoch. It starts from the checkpoint, and is
+    // left with what the run that went on was left with.
+    let asked = Asked {
+        log: Some(kept.clone()),
+        ..Default::default()
+    };
+    let rest = alone(asked, UNTIL, Vec::new()).unwrap();
+    let stands: Vec<_> = rest.settled.iter().map(|window| (window.1, window.2)).collect();
+    let (three, four) = (Position { version: 3, cursor: 18 }, Position { version: 4, cursor: 24 });
+    assert_eq!(stands, [(Commit, three), (Commit, four)]);
+    assert_eq!(rest.parameters, whole.parameters);
+    let second = Log::<f64>::read(&log_path(&kept, 2)).unwrap();
+    let header = second.header.clone().unwrap();
+    let base = Base {
+        epoch: 1,
+        window: 2,
+        token: checkpoint.token().into(),
+    };
+    assert_eq!((header.epoch, header.start, header.base), (2, at, Some(base)));
+
+    // So is a process alone that runs the windows of the first log below the checkpoint
+    // again, and then those of the second. A replay takes no checkpoint it is asked for.
+    let asked = Asked {
+        checkpoints: vec![2],
+        ..Default::default()
+    };
+    let replayed = alone(asked, UNTIL, vec![first.below(2), second]).unwrap();
+    assert_eq!((&replayed.parameters, replayed.saved.len()), (&whole.parameters, 0));
+}
+
+#[test]
+fn a_checkpoint_that_was_changed_is_not_loaded() {
+    let saved = |name: &str| {
+        let kept = scratch(name);
+        let asked = Asked {
+            log: Some(kept.clone()),
+            checkpoints: vec![2],
+            ..Default::default()
+        };
+        alone(asked, UNTIL, Vec::new()).unwrap();
+        kept
+    };
+    let loads = |kept: &PathBuf| {
+        let asked = Asked {
+            log: Some(kept.clone()),
+            ..Default::default()
+        };
+        alone(asked, UNTIL, Vec::new()).map_err(|error| format!("{error:#}"))
+    };
+    // The last byte of a part is of one of its values, which is read against its hash.
+    let kept = saved("changed-part");
+    let part = kept.join("checkpoint-1-2/model-0-1.safetensors");
+    let mut bytes = std::fs::read(&part).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&part, bytes).unwrap();
+    let told = loads(&kept).unwrap_err();
+    assert!(told.contains("is not the value its manifest lists"), "{told}");
+    // The mark of a window names the bytes of its manifest.
+    let kept = saved("changed-manifest");
+    let manifest = kept.join("checkpoint-1-2/manifest.json");
+    let mut bytes = std::fs::read(&manifest).unwrap();
+    bytes.push(b' ');
+    std::fs::write(&manifest, bytes).unwrap();
+    let told = format!(
+        "{:#}",
+        Checkpoint::latest(&kept).err().expect("the manifest was changed")
+    );
+    assert!(
+        told.contains("is not the manifest the mark of its window names"),
+        "{told}"
+    );
+    assert!(loads(&kept).unwrap_err().contains("is not the manifest the mark"));
+    // A part that is gone is found out too.
+    let kept = saved("lost-part");
+    std::fs::remove_file(kept.join("checkpoint-1-2/state-0-0.safetensors")).unwrap();
+    let told = loads(&kept).unwrap_err();
+    assert!(told.contains("state-0-0.safetensors"), "{told}");
+}
+
+#[test]
+fn the_gangs_of_a_job_take_the_checkpoint_a_process_alone_takes() {
+    let (kept, own) = (scratch("job-kept"), scratch("own-kept"));
+    let settings = [
+        ("log", kept.to_str().unwrap().to_owned()),
+        ("checkpoint", "2".to_owned()),
+    ];
+    let (ended, seen) = job("kept", &settings, 0);
+    assert_eq!(ended, End::Finished);
+    let asked = |directory: &PathBuf, version| Asked {
+        log: Some(directory.clone()),
+        checkpoints: vec![version],
+        ..Default::default()
+    };
+    let whole = alone(asked(&own, 2), UNTIL, Vec::new()).unwrap();
+    agree(&seen, &[0, 1, 2], &whole, true);
+    // The two checkpoints are of one position and of one state.
+    let theirs = Checkpoint::latest(&kept).unwrap().expect("the job took a checkpoint");
+    let ours = Checkpoint::latest(&own)
+        .unwrap()
+        .expect("the process took a checkpoint");
+    let at = Position { version: 2, cursor: 12 };
+    for checkpoint in [&theirs, &ours] {
+        let of = (checkpoint.epoch(), checkpoint.window(), checkpoint.mesh());
+        assert_eq!((of, checkpoint.position()), ((1, 2, [3, 1, 2]), at));
+    }
+    assert_eq!(theirs.digest(), ours.digest());
+    // The hash is of what the processes of replica 0 hold, and every process heard the token.
+    let hub = [member(&seen, 0, 0), member(&seen, 0, 1)];
+    assert_eq!(*theirs.digest(), *digest(&[&hub[0].held[0][0], &hub[1].held[0][0]]));
+    assert_eq!(*ours.digest(), *digest(&[&whole.held[0][0], &whole.held[0][1]]));
+    for (gang, slot) in (0..3).flat_map(|gang| [(gang, 0), (gang, 1)]) {
+        let saved = [(2, at, Ok(theirs.token().to_owned()))];
+        assert_eq!(member(&seen, gang, slot).saved, saved, "gang {gang} slot {slot}");
+    }
+    assert_eq!(whole.saved, [(2, at, Ok(ours.token().to_owned()))]);
+    // A process that is in a step when the window of a checkpoint opens serves it there. Here
+    // only the process that opens the windows asks, and it alone is told what came of it.
+    let led = scratch("led-kept");
+    let settings = [
+        ("log", led.to_str().unwrap().to_owned()),
+        ("checkpoint", "2".to_owned()),
+        ("leads", "yes".to_owned()),
+    ];
+    let (ended, seen) = job("led", &settings, 0);
+    assert_eq!(ended, End::Finished);
+    let led = Checkpoint::latest(&led).unwrap().expect("the job took a checkpoint");
+    assert_eq!((led.window(), led.position(), led.digest()), (2, at, theirs.digest()));
+    for (gang, slot) in (0..3).flat_map(|gang| [(gang, 0), (gang, 1)]) {
+        let left = member(&seen, gang, slot);
+        let heard = ((gang, slot) == (0, 0)).then(|| (2, at, Ok(led.token().to_owned())));
+        assert_eq!(left.saved, Vec::from_iter(heard), "gang {gang} slot {slot}");
+        let at = (gang * 2 + slot) as usize * 4;
+        assert_eq!(left.settled, whole.settled, "gang {gang} slot {slot}");
+        assert_eq!(left.parameters, whole.parameters[at..][..4], "gang {gang} slot {slot}");
+    }
+    // A checkpoint of another version is of another state.
+    let later = scratch("later-kept");
+    alone(asked(&later, 3), UNTIL, Vec::new()).unwrap();
+    let later = Checkpoint::latest(&later)
+        .unwrap()
+        .expect("the process took a checkpoint");
+    let three = Position { version: 3, cursor: 18 };
+    assert_eq!((later.window(), later.position()), (3, three));
+    assert_ne!(later.digest(), ours.digest());
+
+    // The checkpoint of the job loads into a mesh of one coordinate, which holds every value
+    // whole: each is the parts the processes of replica 0 hold of it, put together.
+    let asked = Asked {
+        log: Some(kept.clone()),
+        ..Default::default()
+    };
+    let one = alone_on([1, 1, 1], asked, Position { version: 3, ..UNTIL }, Vec::new()).unwrap();
+    let [restored] = &*one.held[0] else {
+        panic!("a mesh of one coordinate has {} seats", one.held[0].len());
+    };
+    assert_eq!(restored.len(), hub[0].held[0][0].len());
+    for (store, name, places, bits) in restored {
+        assert_eq!(*places, (0..bits.len()).collect::<Vec<_>>(), "{store} {name}");
+        let mut whole = vec![None; bits.len()];
+        for part in hub.iter().map(|left| &left.held[0][0]) {
+            let part = part.iter().find(|value| (&value.0, &value.1) == (store, name));
+            let (_, _, places, bits) = part.unwrap_or_else(|| panic!("replica 0 holds no {store} {name}"));
+            for (place, bits) in places.iter().zip(bits) {
+                assert!(whole[*place].is_none_or(|known| known == *bits), "{store} {name}");
+                whole[*place] = Some(*bits);
+            }
+        }
+        let bits: Vec<_> = bits.iter().copied().map(Some).collect();
+        assert_eq!(whole, bits, "{store} {name}");
+    }
+    // It stands where the checkpoint does, and its next window is the third step.
+    let stands: Vec<_> = one.settled.iter().map(|window| (window.1, window.2)).collect();
+    assert_eq!(stands, [(Commit, three)]);
+}
+
+#[test]
+fn a_job_that_loses_its_hub_goes_on_from_its_checkpoint() {
+    // A job whose hub is lost after the checkpoint in window `base`, where the run stands at
+    // `at`: its second epoch starts there, and its members end with what a process alone
+    // holds that runs the windows of the first log below the checkpoint again and then those
+    // of the second, bit for bit or else by value.
+    let resumed = |name: &str, settings: &[(&str, &str)], base: u64, at: Position, bits: bool| {
+        let kept = scratch(&format!("{name}-kept"));
+        let mut all = vec![("log", kept.to_str().unwrap().to_owned())];
+        all.extend(settings.iter().map(|(name, value)| (*name, (*value).to_owned())));
+        let (ended, seen) = job(name, &all, 3);
+        assert_eq!(ended, End::Finished, "{name}");
+        let first = Log::<f64>::read(&log_path(&kept, 1)).unwrap();
+        let second = Log::<f64>::read(&log_path(&kept, 2)).unwrap();
+        let taken = first.checkpoints.iter().find(|taken| taken.window == base);
+        let token = taken.and_then(|taken| taken.kept.clone().ok());
+        let token = token.unwrap_or_else(|| panic!("{name}: {:?}", first.checkpoints));
+        let header = second.header.clone().unwrap();
+        let base = Base {
+            epoch: 1,
+            window: base,
+            token,
+        };
+        assert_eq!((header.epoch, header.start), (2, at), "{name}");
+        assert_eq!(header.base, Some(base.clone()), "{name}");
+        let after = second.windows.len();
+        let replayed = alone(Asked::default(), UNTIL, vec![first.below(base.window), second]).unwrap();
+        let from = replayed.settled.len() - after;
+        for (gang, slot) in (0..3).flat_map(|gang| [(gang, 0), (gang, 1)]) {
+            let left = member(&seen, gang, slot);
+            let at = (gang * 2 + slot) as usize * 4;
+            assert_eq!(
+                left.settled,
+                replayed.settled[from..],
+                "{name}: gang {gang} slot {slot}"
+            );
+            let (theirs, ours) = (&left.parameters, &replayed.parameters[at..][..4]);
+            match bits {
+                true => assert_eq!(theirs, ours, "{name}: gang {gang} slot {slot}"),
+                false => assert_eq!(numbers(theirs), numbers(ours), "{name}: gang {gang} slot {slot}"),
+            }
+        }
+        replayed
+    };
+    // The last member of gang 0 is killed in the window after the checkpoint.
+    let settings = [("checkpoint", "2"), ("dies", "1:0:3")];
+    let at = Position { version: 2, cursor: 12 };
+    let replayed = resumed("after", &settings, 2, at, true);
+    // The run is that of a process alone that never stopped.
+    let plain = alone(Asked::default(), UNTIL, Vec::new()).unwrap();
+    assert_eq!(replayed.parameters, plain.parameters);
+
+    // Window 1 is skipped for sample 7, and window 2 is void: the last member of gang 1 is
+    // killed in it. The checkpoint is taken after window 3, which the gangs that stand took
+    // four samples in, and then the hub is lost.
+    let settings = [("checkpoint", "2"), ("poison", "7:8"), ("dies", "1:1:2+1:0:5")];
+    let at = Position { version: 2, cursor: 16 };
+    let replayed = resumed("around", &settings, 4, at, false);
+    assert_eq!(verdicts(&replayed), [Commit, Skip, Void, Commit, Commit, Commit]);
+}
+
+#[test]
+fn an_epoch_starts_from_the_last_window_that_was_marked() {
+    let plain = alone(Asked::default(), UNTIL, Vec::new()).unwrap();
+    let run = |name: &str, checkpoints: &str, falls: &str| {
+        let kept = scratch(&format!("{name}-kept"));
+        let settings = [
+            ("log", kept.to_str().unwrap().to_owned()),
+            ("checkpoint", checkpoints.to_owned()),
+            ("falls", falls.to_owned()),
+        ];
+        let (ended, seen) = job(name, &settings, 2);
+        (ended, seen, kept)
+    };
+    // What the second epoch of a job says it starts from, when every member ends with what a
+    // process alone that never stopped holds.
+    let started = |name: &str, checkpoints: &str, falls: &str| {
+        let (ended, seen, kept) = run(name, checkpoints, falls);
+        assert_eq!(ended, End::Finished, "{name}");
+        for (gang, slot) in (0..3).flat_map(|gang| [(gang, 0), (gang, 1)]) {
+            let at = (gang * 2 + slot) as usize * 4;
+            let left = member(&seen, gang, slot);
+            assert_eq!(
+                left.parameters,
+                plain.parameters[at..][..4],
+                "{name}: gang {gang} slot {slot}"
+            );
+        }
+        let header = Log::<f64>::read(&log_path(&kept, 2)).unwrap().header.unwrap();
+        (header.base.map(|base| (base.epoch, base.window)), header.start)
+    };
+    // The process that opens the windows is killed where it would take the checkpoint of
+    // version 2. No window is marked, and the next epoch starts where the program does.
+    let from = started("unmarked", "2", "1:0:0:2:before");
+    assert_eq!(from, (None, Position::default()));
+    // With the checkpoint of version 1 marked before it, the next epoch starts from that one.
+    let from = started("marked-before", "1:2", "1:0:0:2:before");
+    assert_eq!(from, (Some((1, 1)), Position { version: 1, cursor: 6 }));
+    // Killed once it has taken the checkpoint, it leaves a mark the next epoch starts from.
+    let from = started("marked", "2", "1:0:0:2:after");
+    let at = Position { version: 2, cursor: 12 };
+    assert_eq!(from, (Some((1, 2)), at));
+
+    // A member of another gang is killed where it would take the checkpoint. The window loses
+    // its gang, and has its mark all the same: the state is what replica 0 wrote.
+    let (ended, seen, kept) = run("spoke", "2", "1:1:1:2:before");
+    let End::Failed(reason) = ended else {
+        panic!("a job outlived its gang: {ended:?}");
+    };
+    assert!(reason.starts_with("gang 1: "), "{reason}");
+    let checkpoint = Checkpoint::latest(&kept).unwrap().expect("the window was marked");
+    assert_eq!(
+        (checkpoint.epoch(), checkpoint.window(), checkpoint.position()),
+        (1, 2, at)
+    );
+    let log = Log::<f64>::read(&log_path(&kept, 1)).unwrap();
+    let kept: Vec<_> = log.checkpoints.iter().map(|taken| taken.kept.as_deref()).collect();
+    assert_eq!(kept, [Ok(checkpoint.token())]);
+    // The gangs that stand train on, and heard of the mark.
+    for gang in [0, 2] {
+        let left = member(&seen, gang, 0);
+        assert_eq!(left.saved, [(2, at, Ok(checkpoint.token().to_owned()))], "gang {gang}");
+        assert_eq!(
+            left.settled.last().map(|window| window.2.version),
+            Some(4),
+            "gang {gang}"
+        );
+    }
+}
+
+#[test]
+fn a_checkpoint_that_is_not_one_state_has_no_mark_and_the_run_goes_on() {
+    let plain = alone(Asked::default(), UNTIL, Vec::new()).unwrap();
+    let at = Position { version: 2, cursor: 12 };
+    // The name of a part is taken in the directory of the checkpoint of window 2.
+    let taken = |kept: &std::path::Path, part: &str| {
+        let directory = kept.join("checkpoint-1-2");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join(part), "").unwrap();
+    };
+    let cases = [
+        (None, "slot 0: a part was not written"),
+        (Some(Odd::Slices), "the copies of odd of the model stores differ"),
+        (
+            Some(Odd::Replicas),
+            "(replica 1, stage 0, slice 0) holds another state than replica 0 wrote",
+        ),
+        (Some(Odd::Short), "the parts of odd of the model stores do not cover it"),
+    ];
+    for (case, (odd, cause)) in cases.into_iter().enumerate() {
+        let kept = scratch(&format!("unmarked-{case}"));
+        if odd.is_none() {
+            taken(&kept, "state-0-1.safetensors");
+        }
+        let asked = Asked {
+            log: Some(kept.clone()),
+            checkpoints: vec![2],
+            odd,
+            ..Default::default()
+        };
+        let left = alone(asked, UNTIL, Vec::new()).unwrap();
+        let [(2, stood, Err(told))] = &*left.saved else {
+            panic!("{cause}: {:?}", left.saved);
+        };
+        assert!(told.contains(cause), "{told}");
+        assert_eq!(*stood, at, "{cause}");
+        assert!(Checkpoint::latest(&kept).unwrap().is_none(), "{cause}");
+        let log = Log::<f64>::read(&log_path(&kept, 1)).unwrap();
+        let said: Vec<_> = log.checkpoints.iter().map(|taken| taken.kept.clone()).collect();
+        assert_eq!(said, [Err(told.as_str().into())], "{cause}");
+        // The run went on, and ends where one that takes no checkpoint does.
+        assert_eq!(
+            (verdicts(&left), &left.parameters),
+            (vec![Commit; 4], &plain.parameters),
+            "{cause}"
+        );
+    }
+
+    // In a job every process hears why the window has no mark: a part the other member of the
+    // hub could not write, and a state another gang holds differently.
+    let cases = [
+        ("taken", None, "slot 1: a part was not written"),
+        (
+            "apart",
+            Some("replicas"),
+            "gang 1, slot 0 holds another state at stage 0, slice 0 than replica 0 wrote",
+        ),
+    ];
+    for (name, odd, cause) in cases {
+        let kept = scratch(&format!("{name}-kept"));
+        let mut settings = vec![
+            ("log", kept.to_str().unwrap().to_owned()),
+            ("checkpoint", "2".to_owned()),
+        ];
+        match odd {
+            Some(odd) => settings.push(("odd", odd.to_owned())),
+            None => taken(&kept, "state-0-1.safetensors"),
+        }
+        let (ended, seen) = job(name, &settings, 0);
+        assert_eq!(ended, End::Finished, "{name}");
+        assert!(Checkpoint::latest(&kept).unwrap().is_none(), "{name}");
+        for (gang, slot) in (0..3).flat_map(|gang| [(gang, 0), (gang, 1)]) {
+            let left = member(&seen, gang, slot);
+            let [(2, stood, Err(told))] = &*left.saved else {
+                panic!("{name}: {:?}", left.saved);
+            };
+            assert!(told.contains(cause) && *stood == at, "{name}: {told}");
+            let at = (gang * 2 + slot) as usize * 4;
+            assert_eq!(
+                left.parameters,
+                plain.parameters[at..][..4],
+                "{name}: gang {gang} slot {slot}"
+            );
+        }
+    }
+}
+
+#[test]
+fn what_a_lineage_cannot_give_a_run_is_refused() {
+    // A member whose epoch has no record in the lineage of its job, and a job that was
+    // launched without a lineage.
+    let kept = scratch("refused-kept");
+    let cases = [
+        ("unrecorded", "epoch 1 has no record in the lineage at"),
+        ("unkept", "this job keeps no lineage"),
+    ];
+    for (name, cause) in cases {
+        let settings = [("log", kept.to_str().unwrap().to_owned()), (name, "yes".to_owned())];
+        let (ended, seen) = job(name, &settings, 2);
+        let End::Refused { gang, slot } = ended else {
+            panic!("{name}: {ended:?}");
+        };
+        let told = said(&seen, gang, slot);
+        assert!(told.contains(cause), "{name}: {told}");
+    }
+
+    let refused = |mesh: [u32; 3], asked: Asked, cause: &str| {
+        let error = alone_on(mesh, asked, UNTIL, Vec::new()).unwrap_err();
+        let told = format!("{error:#}");
+        assert!(told.contains(cause), "{told}");
+        assert_eq!(exit_status(&error), 78, "{told}");
+    };
+    // A checkpoint asked of a driver that keeps nothing.
+    let asked = Asked {
+        checkpoints: vec![1],
+        ..Default::default()
+    };
+    refused([3, 1, 2], asked, "a checkpoint is kept in a lineage");
+
+    // Two lineages with a checkpoint each: one of the program's values, and one of a value
+    // more.
+    let (kept, more) = (scratch("plain-kept"), scratch("more-kept"));
+    let saves = |directory: &PathBuf, odd| Asked {
+        log: Some(directory.clone()),
+        checkpoints: vec![2],
+        odd,
+        ..Default::default()
+    };
+    alone(saves(&kept, None), UNTIL, Vec::new()).unwrap();
+    alone(saves(&more, Some(Odd::Same)), UNTIL, Vec::new()).unwrap();
+    let loads = |directory: &PathBuf, odd, undescribed| Asked {
+        log: Some(directory.clone()),
+        odd,
+        undescribed,
+        ..Default::default()
+    };
+    // A checkpoint holds a value the program lacks, and a program a value its checkpoint lacks.
+    let cause = "the checkpoint holds odd in its model stores, and no seat of this process does";
+    refused([3, 1, 2], loads(&more, None, false), cause);
+    let cause = "holds odd in its model store, and the checkpoint does not";
+    refused([3, 1, 2], loads(&kept, Some(Odd::Same), false), cause);
+    // A mesh of one coordinate that does not say its tensors are whole values.
+    let cause = "is not the value the checkpoint holds";
+    refused([1, 1, 1], loads(&kept, None, true), cause);
+    // What was refused wrote nothing, and the lineage still loads.
+    let left = alone(loads(&more, Some(Odd::Same), false), UNTIL, Vec::new()).unwrap();
+    assert_eq!(left.settled.last().map(|window| window.2.version), Some(4));
+}
+
+#[test]
+fn a_seat_holds_what_its_optimizer_steps() {
+    let made: Result<Vec<(u8, String)>> = clumsy_runtime::run(async {
+        let coord = MeshCoord::new(0, 0, 0);
+        let store = |phase: f64| -> Result<VarStore> {
+            let store = VarStore::new();
+            store.insert_parameter("scale", TensorMut::from_slice(&wave(&[4], phase), &[4])?)?;
+            Ok(store)
+        };
+        let told = |seat: Result<Seat<f64>>| {
+            let error = seat.err().expect("the seat is refused");
+            (exit_status(&error), format!("{error:#}"))
+        };
+        let mut all = Vec::new();
+        // The seat of the stores its optimizer was made of, one whose model holds another
+        // tensor under the parameter's name, and one whose state is another store.
+        for case in 0..3 {
+            let (model, kept) = (store(0.1)?, VarStore::new());
+            let state = builder::<f64>(&kept);
+            let adam = AdamW::<f64>::new_scheduled(model.parameters(), config(), Default::default(), state).await?;
+            all.push(match case {
+                0 => Seat::new(coord, model, kept, adam).map(|_| (0, String::new()))?,
+                1 => told(Seat::new(coord, store(0.1)?, kept, adam)),
+                _ => told(Seat::new(coord, model, VarStore::new(), adam)),
+            });
+        }
+        Ok(all)
+    });
+    let [held, model, state] = &*made.unwrap() else {
+        panic!("three seats");
+    };
+    assert_eq!(held.0, 0);
+    let cause = "updates scale, which the model of the seat does not hold";
+    assert!(model.0 == 78 && model.1.contains(cause), "{model:?}");
+    let cause = "keeps the moments of scale outside the state of the seat";
+    assert!(state.0 == 78 && state.1.contains(cause), "{state:?}");
 }

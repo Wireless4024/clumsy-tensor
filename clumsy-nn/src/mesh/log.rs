@@ -37,7 +37,7 @@ use crate::{
 };
 
 const FORMAT: &str = "clumsy.train.windows";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Where a run of windows stands: how many windows were applied to the state, and how many
 /// samples the windows that were decided have passed.
@@ -72,6 +72,28 @@ impl From<gang::Verdict> for Decision {
     }
 }
 
+/// The complete window of a lineage that an epoch resumed from.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Base {
+    /// The epoch the window is of.
+    pub epoch: u64,
+    /// The number of the window in its epoch.
+    pub window: u64,
+    /// The token of the window's mark in the lineage.
+    pub token: Box<str>,
+}
+
+impl From<&gang::Base> for Base {
+    fn from(base: &gang::Base) -> Self {
+        Self {
+            epoch: base.epoch,
+            window: base.window,
+            token: base.token.clone(),
+        }
+    }
+}
+
 /// The first line of a log: what every window of the file starts from.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,10 +108,14 @@ pub struct Header {
     pub start: Position,
     /// How many samples each replica takes in a window it has a term of.
     pub takes: Box<[u64]>,
+    /// The checkpoint the epoch resumed from, which `start` is the position of. Without
+    /// one the epoch started where the program did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<Base>,
 }
 
 impl Header {
-    pub(super) fn new(epoch: u64, mesh: [u32; 3], start: Position, takes: &[u64]) -> Self {
+    pub(super) fn new(epoch: u64, mesh: [u32; 3], start: Position, takes: &[u64], base: Option<Base>) -> Self {
         Self {
             format: FORMAT.into(),
             version: VERSION,
@@ -97,6 +123,7 @@ impl Header {
             mesh,
             start,
             takes: takes.into(),
+            base,
         }
     }
 }
@@ -147,11 +174,30 @@ impl<T> Record<T> {
     }
 }
 
+/// One window that a checkpoint was taken in, as it ended. It leaves the version and the
+/// cursor where they were.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpointed {
+    /// The number of the window, in the one sequence of the epoch's windows.
+    pub window: u64,
+    pub generation: u64,
+    /// The version of the state the checkpoint is of.
+    pub state: u64,
+    /// The sample the checkpoint stands at.
+    pub cursor: u64,
+    /// The token of the window's mark in the lineage, or why the window has no mark.
+    pub kept: core::result::Result<Box<str>, Box<str>>,
+}
+
 /// A line after the header.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Line<T> {
     Window(Record<T>),
+    /// A window that changed nothing. That it was opened says the window before it was
+    /// heard, which the line before this one records when no other did.
+    Checkpoint(Checkpointed),
     /// Every window above this line was heard by the processes that stood.
     Heard,
 }
@@ -223,8 +269,11 @@ pub struct Log<T> {
     /// The header, or nothing for a file that ends before its header does: the log of an
     /// epoch that decided no window.
     pub header: Option<Header>,
-    /// The windows, in the order they were decided.
+    /// The windows that a step was taken in, in the order they were decided.
     pub windows: Box<[Record<T>]>,
+    /// The windows that a checkpoint was taken in, in the order they ended. Their numbers
+    /// are in one sequence with those of `windows`.
+    pub checkpoints: Box<[Checkpointed]>,
     /// Whether the process that wrote the log said that its last window was heard. Without
     /// that, the last window may be one that nobody applied.
     pub heard: bool,
@@ -236,7 +285,8 @@ impl<T: DeserializeOwned> Log<T> {
     /// A last line without its end was never whole on disk, so its window was never heard,
     /// and it is dropped. Any other line that does not read is an error, and so is a window
     /// out of its sequence: each has the number after the last one's, and starts from where
-    /// the last one left the version and the cursor.
+    /// the last one left the version and the cursor. A log of another version of the format
+    /// is an error too.
     pub fn read(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         // What follows the last line end is a line that was being written.
@@ -245,6 +295,7 @@ impl<T: DeserializeOwned> Log<T> {
         let mut log = Self {
             header: None,
             windows: Box::default(),
+            checkpoints: Box::default(),
             heard: false,
         };
         let Some(first) = lines.next().filter(|first| !first.is_empty()) else {
@@ -259,31 +310,67 @@ impl<T: DeserializeOwned> Log<T> {
         let mut at = header.start;
         let mut next = None;
         let mut windows = Vec::new();
+        let mut checkpoints = Vec::new();
         for (number, line) in lines.enumerate() {
             let line: Line<T> =
                 serde_json::from_str(line).with_context(|| format!("line {} of {}", number + 2, path.display()))?;
-            let Line::Window(window) = line else {
-                log.heard = true;
-                continue;
+            let (window, state, cursor) = match &line {
+                Line::Window(window) => (window.window, window.state, window.cursor),
+                Line::Checkpoint(kept) => (kept.window, kept.state, kept.cursor),
+                Line::Heard => {
+                    log.heard = true;
+                    continue;
+                }
             };
-            let follows = next.is_none_or(|next| window.window == next);
-            if !follows || window.state != at.version || window.cursor != at.cursor {
+            let follows = next.is_none_or(|next| window == next);
+            if !follows || state != at.version || cursor != at.cursor {
                 bail!(
-                    "line {} of {} is window {} from version {} and sample {}, out of its sequence",
+                    "line {} of {} is window {window} from version {state} and sample {cursor}, out of its sequence",
                     number + 2,
                     path.display(),
-                    window.window,
-                    window.state,
-                    window.cursor
                 );
             }
-            (at, next) = (window.after(), Some(window.window + 1));
-            log.heard = false;
-            windows.push(window);
+            next = Some(window + 1);
+            match line {
+                Line::Window(window) => {
+                    at = window.after();
+                    log.heard = false;
+                    windows.push(window);
+                }
+                Line::Checkpoint(kept) => checkpoints.push(kept),
+                Line::Heard => {}
+            }
         }
         log.header = Some(header);
         log.windows = windows.into();
+        log.checkpoints = checkpoints.into();
         Ok(log)
+    }
+}
+
+impl<T> Log<T> {
+    /// The log up to `window`, a window of its epoch that was opened: the windows with a
+    /// lower number, each of which was heard before `window` could open.
+    ///
+    /// This is what an epoch that resumed from `window` was built on. Replayed, it ends at
+    /// the position the checkpoint of `window` holds.
+    pub fn below(self, window: u64) -> Self {
+        let windows: Vec<_> = self
+            .windows
+            .into_iter()
+            .filter(|record| record.window < window)
+            .collect();
+        let checkpoints: Vec<_> = self
+            .checkpoints
+            .into_iter()
+            .filter(|kept| kept.window < window)
+            .collect();
+        Self {
+            header: self.header,
+            windows: windows.into(),
+            checkpoints: checkpoints.into(),
+            heard: true,
+        }
     }
 }
 
@@ -314,7 +401,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let start = Position { version: 4, cursor: 40 };
-        let header = Header::new(1, [2, 1, 2], start, &[2, 3]);
+        let base = Base {
+            epoch: 0,
+            window: 9,
+            token: "token".into(),
+        };
+        let header = Header::new(1, [2, 1, 2], start, &[2, 3], Some(base));
         let mut writer = Writer::create(&directory, &header).unwrap();
         let path = path(&directory, 1);
         // A header alone is an epoch that decided nothing.
@@ -360,8 +452,52 @@ mod tests {
         // So is a line that does not read and is not the last, and a field nobody knows.
         std::fs::write(&path, format!("{whole}{{\"kind\":\"window\"\n{next}\n")).unwrap();
         assert!(Log::<f64>::read(&path).is_err());
-        std::fs::write(&path, whole.replace("\"epoch\":1", "\"epoch\":1,\"base\":null")).unwrap();
+        std::fs::write(&path, whole.replace("\"epoch\":1", "\"epoch\":1,\"more\":null")).unwrap();
         assert!(Log::<f64>::read(&path).is_err());
+        // A log of another version of the format is not read as this one.
+        assert!(whole.contains("\"version\":2"), "{whole}");
+        std::fs::write(&path, whole.replace("\"version\":2", "\"version\":1")).unwrap();
+        let told = Log::<f64>::read(&path).unwrap_err().to_string();
+        assert!(told.contains("not a log of windows this build reads"), "{told}");
+
+        // A checkpoint takes a number in the sequence and leaves the position and what was
+        // heard as they were. A window after it clears what was heard as any does.
+        let kept = |number: u64, at: Position, kept: core::result::Result<&str, &str>| Checkpointed {
+            window: number,
+            generation: 0,
+            state: at.version,
+            cursor: at.cursor,
+            kept: kept.map(Into::into).map_err(Into::into),
+        };
+        let line = |line: &Line<f64>| serde_json::to_string(line).unwrap();
+        let (third, fourth) = (kept(3, at, Ok("mark")), kept(4, at, Err("a part was not written")));
+        let after = window(5, at, Decision::Commit);
+        let checkpointed = format!(
+            "{whole}{}\n{}\n",
+            line(&Line::Checkpoint(third.clone())),
+            line(&Line::Checkpoint(fourth.clone()))
+        );
+        std::fs::write(&path, &checkpointed).unwrap();
+        let read = Log::<f64>::read(&path).unwrap();
+        assert_eq!((&*read.windows, read.heard), (&*written, true));
+        assert_eq!(*read.checkpoints, [third.clone(), fourth.clone()]);
+        std::fs::write(&path, format!("{checkpointed}{}\n", line(&Line::Window(after.clone())))).unwrap();
+        let read = Log::<f64>::read(&path).unwrap();
+        assert_eq!((read.windows.len(), read.checkpoints.len(), read.heard), (4, 2, false));
+        // What is below a window is what was decided before it opened, all of it heard.
+        let below = read.clone().below(4);
+        assert_eq!(
+            (&*below.windows, &*below.checkpoints, below.heard),
+            (&*written, &[third][..], true)
+        );
+        assert_eq!(read.clone().below(9).windows.len(), 4);
+        assert_eq!(read.below(0).windows.len(), 0);
+        // A checkpoint out of its sequence is an error as a window is.
+        for stray in [kept(4, at, Ok("mark")), kept(3, start, Ok("mark"))] {
+            std::fs::write(&path, format!("{whole}{}\n", line(&Line::Checkpoint(stray)))).unwrap();
+            let told = Log::<f64>::read(&path).unwrap_err().to_string();
+            assert!(told.contains("out of its sequence"), "{told}");
+        }
 
         // A file that ends inside its header, or holds nothing, is an epoch of no windows.
         for torn in ["", "{\"format\":\"clumsy.train"] {

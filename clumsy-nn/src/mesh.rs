@@ -16,10 +16,17 @@ use clumsy_tensor::mesh::{
     ValueLabel,
 };
 
+mod lineage;
 mod log;
 mod train;
 
+pub use lineage::{
+    Checkpoint,
+    Lineage,
+};
 pub use log::{
+    Base,
+    Checkpointed,
     Decision,
     Header,
     Log,
@@ -29,6 +36,7 @@ pub use log::{
 };
 pub use train::{
     At,
+    Saved,
     Seat,
     Settled,
     Trainer,

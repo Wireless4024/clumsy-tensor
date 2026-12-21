@@ -128,6 +128,22 @@ impl Held {
         dims
     }
 
+    /// Where each element of the tensor is in the whole value, counted in row-major order, in
+    /// the order the tensor lists its elements. The places ascend, so what two parts both hold
+    /// is found in one walk over both.
+    pub(crate) fn places(&self) -> Box<[usize]> {
+        let mut places = vec![0];
+        for (axis, extent) in self.whole.iter().enumerate() {
+            let held: Box<[usize]> = match self.cuts.iter().find(|cut| cut.axis == axis) {
+                Some(cut) => cut.ranges().flatten().collect(),
+                None => (0..*extent).collect(),
+            };
+            let along = |place: usize| held.iter().map(move |index| place * extent + index);
+            places = places.into_iter().flat_map(along).collect();
+        }
+        places.into()
+    }
+
     /// Check a description that was read from a file, or built here, against itself. There is
     /// one way to write the ranges that are held, so that equal ranges compare equal.
     fn validate(&self) -> Result<()> {
@@ -182,6 +198,19 @@ impl Held {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_lists_its_places_in_the_whole_in_ascending_order() {
+        let whole = [3, 2, 4];
+        assert_eq!(*Held::entire(&whole).places(), (0..24).collect::<Vec<_>>());
+        // Rows 0 and 2, and the last two columns of each.
+        let part = Held::new(&whole, [(0, 0..1), (0, 2..3), (2, 2..4)]).unwrap();
+        assert_eq!(*part.places(), [2, 3, 6, 7, 18, 19, 22, 23]);
+        assert_eq!(part.places().len(), part.dims().iter().product::<usize>());
+        assert!(Held::new(&whole, [(1, 0..0)]).unwrap().places().is_empty());
+        // A value without axes has one element.
+        assert_eq!(*Held::entire(&[]).places(), [0]);
+    }
 
     #[test]
     fn equal_parts_are_written_one_way() {

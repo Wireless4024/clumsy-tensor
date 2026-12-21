@@ -10,8 +10,10 @@ use std::io::{
     Read as _,
     Write as _,
 };
+use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::Duration;
 
 use clumsy_runtime::gang::{
     self,
@@ -112,6 +114,10 @@ pub struct World {
     told: [Entries; 2],
     /// The epoch of the job this process was started into.
     epoch: u64,
+    /// The directory of the job's lineage, when the launcher was given one.
+    lineage: Option<Box<Path>>,
+    /// How long a member waits on a peer inside a pass.
+    pass_deadline: Option<Duration>,
     /// The number of the next window a process alone opens, and the window that is open.
     windows: Cell<(u64, Option<u64>)>,
     /// Why a process alone has no more windows: a note it could not have said in a job, or a
@@ -146,6 +152,8 @@ impl World {
                 carrier: Carrier::Alone(Rc::new(LocalExchange::new())),
                 told: Default::default(),
                 epoch: 0,
+                lineage: None,
+                pass_deadline: None,
                 windows: Cell::default(),
                 ended: OnceCell::new(),
             });
@@ -182,16 +190,34 @@ impl World {
             mesh,
             carrier,
             epoch: bootstrap.gang.epoch,
+            lineage: bootstrap.lineage.map(|path| Path::new(&*path).into()),
+            pass_deadline: Some(bootstrap.pass_deadline),
             told: [bootstrap.member, bootstrap.job],
             windows: Cell::default(),
             ended: OnceCell::new(),
         })
     }
 
-    /// The epoch of the job this process was started into, which a launcher counts from 1
-    /// and moves on when it starts every gang again. A process alone is in epoch 0.
+    /// The epoch of the job this process was started into. A launcher counts epochs from 1,
+    /// or goes on after the ones in the ledger of the job's [lineage](Self::lineage), and
+    /// moves on when it starts every gang again. A process alone is in epoch 0.
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// The directory of the lineage the job keeps what it resumes from in, as an absolute
+    /// path, when its launcher was given one. The [ledger](gang::Ledger) there has the record
+    /// of this [epoch](Self::epoch). A process alone was handed none.
+    pub fn lineage(&self) -> Option<&Path> {
+        self.lineage.as_deref()
+    }
+
+    /// How long a member of a job waits on a peer inside a pass. A member that runs and
+    /// reaches no such wait for two seconds longer is taken for stuck, so this is the time
+    /// a member has for what it does alone between two of them. A process alone has no
+    /// deadline.
+    pub fn pass_deadline(&self) -> Option<Duration> {
+        self.pass_deadline
     }
 
     pub fn mesh(&self) -> MeshShape {
