@@ -230,8 +230,8 @@ impl World {
     ///
     /// The window is sealed with the gangs this process knows to stand. A gang it knows to be
     /// lost is left out, and the sums of the window have no term of its replica. A loss that
-    /// another slot of gang 0 found after it closed the last window is not known here yet: the
-    /// window is still sealed with that gang, and is void as well.
+    /// another slot of gang 0 found after it reported on the last window is not known here
+    /// yet: the window is still sealed with that gang, and is void as well.
     pub async fn open(&self, state: u64, note: &[u8]) -> Result<Rc<Window>> {
         self.carrier.cohort()?.open(state, note).await
     }

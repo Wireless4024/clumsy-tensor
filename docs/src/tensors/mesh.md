@@ -223,8 +223,9 @@ and the program computes the window again under the next number. A window
 that is opened without the lost gang has the sums of the replicas that are
 left: what an owner of everything computes when the lost replica's samples
 send nothing back. That is the next window when the process that opens it
-knows of the loss, and the one after when [another slot found
-it](../runtime/gangs.md#run-several-gangs-as-one-job). A mean over the
+knows of the loss by then, and the one after when another slot found the
+loss only [after it reported on the void
+window](../runtime/gangs.md#run-several-gangs-as-one-job). A mean over the
 samples is the program's to divide by what is left.
 
 ## Random values
