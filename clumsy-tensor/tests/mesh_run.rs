@@ -33,10 +33,14 @@ use clumsy_tensor::{
     Tensor,
     TensorMut,
 };
-use futures_util::TryFutureExt;
 use futures_util::future::{
+    join,
     try_join,
     try_join4,
+};
+use futures_util::{
+    FutureExt,
+    TryFutureExt,
 };
 
 const SLICE: MeshAxis = MeshAxis::Slice;
@@ -438,5 +442,106 @@ async fn an_exchange_stays_inside_its_line_of_the_axis() -> Result<()> {
         assert_eq!(values(&sum.unwrap()).await?, values(&expected).await?);
     }
     assert_eq!(exchange.pending(), 0);
+    Ok(())
+}
+
+/// A value pinned at the second slice, handed to the first.
+async fn handed_over([value]: [MeshValue; 1]) -> Result<[RegionOutput; 1]> {
+    Ok([RegionOutput::from(value.broadcast_from(SLICE, 1).await?)])
+}
+
+fn pinned() -> Declared {
+    declared(MeshLayout::at(two(), at(1)).unwrap(), &[3])
+}
+
+/// What a coordinate is told when the hand-off it waits on has ended.
+fn ended(error: &Error) -> String {
+    let told = format!("{error:#}");
+    assert!(told.contains("carries nothing any more"), "{told}");
+    told
+}
+
+#[clumsy_compute_macros::test]
+async fn a_refused_coordinate_ends_the_wait_of_its_peer() -> Result<()> {
+    let plan = Rc::new(dry_run(two(), [pinned()], handed_over).await?);
+    let exchange = Rc::new(LocalExchange::new());
+    let run = |slice, inputs| {
+        follow(
+            &plan,
+            at(slice),
+            PASS,
+            &Device::Cpu,
+            exchange.clone(),
+            inputs,
+            handed_over,
+        )
+    };
+
+    // The first slice waits for the value. The second, which holds it, comes without it.
+    let (waited, refused) = join(run(0, [None]), run(1, [None])).await;
+    let refused = refused.unwrap_err();
+    let fault = InputFault::Payload;
+    assert_eq!(refusal(&refused).cause, Cause::Input { input: 0, fault });
+    let told = ended(&waited.unwrap_err());
+    assert!(told.contains(&format!("{refused:#}")), "{told}");
+
+    // Nothing is carried afterwards either.
+    let late = run(1, [Some(ramp(&[3], 1.))]).await.unwrap_err();
+    ended(&late);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn a_dropped_run_ends_the_wait_of_its_peer() -> Result<()> {
+    let plan = Rc::new(dry_run(two(), [pinned()], handed_over).await?);
+    let exchange = Rc::new(LocalExchange::new());
+    let run = |slice, inputs| {
+        follow(
+            &plan,
+            at(slice),
+            PASS,
+            &Device::Cpu,
+            exchange.clone(),
+            inputs,
+            handed_over,
+        )
+    };
+
+    // The first slice starts to wait and is given up on.
+    assert!(run(0, [None]).now_or_never().is_none());
+    let told = ended(&run(1, [Some(ramp(&[3], 1.))]).await.unwrap_err());
+    assert!(told.contains("dropped its run"), "{told}");
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn a_refused_cotangent_ends_the_wait_of_its_peer() -> Result<()> {
+    let pieces = Arc::new(PieceMap::new(6, 1, &[3], &[0, 1], 2).unwrap());
+    // Each slice computes on its half of a replica, so the halves' cotangents are gathered back.
+    let region = async |[value]: [MeshValue; 1]| {
+        let shard = value.take_shard(SLICE, 1, pieces.clone()).await?;
+        Ok([RegionOutput::from(shard)])
+    };
+    let tracked = Declared {
+        tracked: true,
+        ..across(&[2, 6], Spread::Replica)
+    };
+    let plan = Rc::new(dry_run(two(), [tracked], region).await?);
+    assert_eq!(plan.backward_entries().len(), 1);
+    let exchange = Rc::new(LocalExchange::new());
+    let run = |slice| {
+        let inputs = [Some(ramp(&[2, 6], 1.))];
+        follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region)
+    };
+    let (first, second) = try_join(run(0), run(1)).await?;
+
+    // The second slice waits for the first one's half; the first comes with a whole.
+    let back = join(
+        second.backward([Some(ramp(&[2, 3], 1.))]),
+        first.backward([Some(ramp(&[2, 6], 1.))]),
+    );
+    let (waited, refused) = back.await;
+    assert_eq!(refusal(&refused.unwrap_err()).cause, Cause::Cotangent { output: 0 });
+    ended(&waited.unwrap_err());
     Ok(())
 }

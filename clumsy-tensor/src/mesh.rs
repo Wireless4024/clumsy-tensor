@@ -49,6 +49,7 @@ pub use error::MeshError;
 pub use exchange::ExchangeKey;
 pub use handoff::{
     Exchange,
+    Landing,
     LocalExchange,
 };
 pub use identity::{

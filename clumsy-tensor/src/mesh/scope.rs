@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use anyhow::Context as _;
 
+use super::handoff::Underway;
 use super::plan::PlanBuilder;
 use super::refusal::{
     Cause,
@@ -155,7 +156,24 @@ pub async fn dry_run<const I: usize, const O: usize>(
 /// What is tracked is the row's to say. The history of every input ends at the run, the
 /// recording mode around the call is not read, and a step records exactly when its row tracks
 /// its result. [`Run::backward`] is the way back to the inputs.
+///
+/// A run that is refused, fails or is dropped before it ends poisons `exchange`, so the other
+/// coordinates end with its cause instead of waiting for it.
 pub async fn follow<const I: usize, const O: usize>(
+    plan: &Rc<SemanticPlan>,
+    coord: MeshCoord,
+    pass: u64,
+    device: &Device,
+    exchange: Rc<dyn Exchange>,
+    inputs: [Option<Tensor>; I],
+    region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
+) -> crate::Result<Run<I, O>> {
+    let underway = Underway::new(exchange.clone());
+    let run = seat_and_run(plan, coord, pass, device, exchange, inputs, region).await;
+    underway.end(run)
+}
+
+async fn seat_and_run<const I: usize, const O: usize>(
     plan: &Rc<SemanticPlan>,
     coord: MeshCoord,
     pass: u64,

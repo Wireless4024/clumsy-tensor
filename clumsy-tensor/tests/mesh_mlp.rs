@@ -1,8 +1,6 @@
 //! A gated feed-forward block whose inner axis is shared out over the slices of a mesh, against
 //! one owner computing the same block with plain tensors.
 
-use core::future::Future;
-use core::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -15,6 +13,7 @@ use clumsy_tensor::mesh::{
     Exchange,
     ExchangeEntry,
     ExchangeKey,
+    Landing,
     LocalExchange,
     MeshAxis,
     MeshCoord,
@@ -38,7 +37,11 @@ use clumsy_tensor::{
     StorageFormat,
     Tensor,
 };
-use futures_util::future::try_join_all;
+use futures_util::FutureExt as _;
+use futures_util::future::{
+    LocalBoxFuture,
+    try_join_all,
+};
 
 const SLICE: MeshAxis = MeshAxis::Slice;
 const PASS: u64 = 23;
@@ -209,13 +212,15 @@ async fn slices(
 struct Nobody;
 
 impl Exchange for Nobody {
-    fn send(&self, key: ExchangeKey, _: Box<[u8]>) -> Result<()> {
-        Err(Error::msg(format!("{key:?} has no receiver")))
+    fn send<'a>(&'a self, key: ExchangeKey, _: &'a Tensor) -> LocalBoxFuture<'a, Result<()>> {
+        async move { Err(Error::msg(format!("{key:?} has no receiver"))) }.boxed_local()
     }
 
-    fn receive(&self, key: ExchangeKey) -> Pin<Box<dyn Future<Output = Result<Box<[u8]>>> + '_>> {
-        Box::pin(async move { Err(Error::msg(format!("{key:?} has no sender"))) })
+    fn receive<'a>(&'a self, key: ExchangeKey, _: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
+        async move { Err(Error::msg(format!("{key:?} has no sender"))) }.boxed_local()
     }
+
+    fn poison(&self, _: &str) {}
 }
 
 /// The first slice holds the two outer pieces of the inner axis and the second the one between.
@@ -301,14 +306,23 @@ struct Severed {
 }
 
 impl Exchange for Severed {
-    fn send(&self, key: ExchangeKey, bytes: Box<[u8]>) -> Result<()> {
-        let goes_back = key.entry() as usize >= self.forward;
-        let bytes = if goes_back { vec![0; bytes.len()].into() } else { bytes };
-        self.carrier.send(key, bytes)
+    fn send<'a>(&'a self, key: ExchangeKey, payload: &'a Tensor) -> LocalBoxFuture<'a, Result<()>> {
+        async move {
+            if (key.entry() as usize) < self.forward {
+                return self.carrier.send(key, payload).await;
+            }
+            let nothing = payload.sub(payload).await?;
+            self.carrier.send(key, &nothing).await
+        }
+        .boxed_local()
     }
 
-    fn receive(&self, key: ExchangeKey) -> Pin<Box<dyn Future<Output = Result<Box<[u8]>>> + '_>> {
-        self.carrier.receive(key)
+    fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
+        self.carrier.receive(key, landing)
+    }
+
+    fn poison(&self, cause: &str) {
+        self.carrier.poison(cause);
     }
 }
 
