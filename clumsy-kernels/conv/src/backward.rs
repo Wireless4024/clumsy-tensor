@@ -1,5 +1,8 @@
 //! Dense logical adjoints of ordinary and transposed convolutions. One worker
 //! owns one input/weight gradient; no scatter, atomics or im2col workspace.
+#[cfg(not(clumsy_spirv))]
+mod weight_tile;
+
 use crate::arguments::ConvValue;
 #[cfg(not(any(clumsy_cuda, clumsy_hip, clumsy_spirv)))]
 use clumsy_compute::launch::{
@@ -118,8 +121,20 @@ pub fn weight_admit<T, G, O>(args: &ConvBackwardArgs<T, G, O>) -> Result<u64, La
     Ok(args.len)
 }
 #[clumsy_compute::kernel(plan)]
-pub fn weight_plan<T, G, O>(args: &ConvBackwardArgs<T, G, O>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
-    LaunchPlan::elementwise(weight_admit(args)?, context)
+pub fn weight_plan<T: ConvValue + clumsy_compute::Scalar, G, O>(
+    args: &ConvBackwardArgs<T, G, O>,
+    _: &(),
+    context: &LaunchContext<'_>,
+) -> PlanResult {
+    let len = weight_admit(args)?;
+    if !weight_tile::eligible(args) {
+        return LaunchPlan::elementwise(len, context);
+    }
+    let width = weight_tile::WORK_ITEMS as u32;
+    let tiles = len / u64::from(width);
+    let groups = tiles.min(u64::from(context.gpu.max_grid(0, width))) as u32;
+    let bytes = weight_tile::SHARED * size_of::<T::Accumulator>();
+    LaunchPlan::fixed_workgroup(len, groups, width, bytes, context)
 }
 
 /// Validate metadata before invoking the CPU entry; empty work is skipped.
@@ -164,10 +179,11 @@ where
 /// Retain allocations/native owners through completion and access guards through
 /// submission. GPU Y/Z axes are one. Empty gradient domains touch no pointer;
 /// nonempty gradients with no contributing forward terms initialize positive zero.
+/// Native weight launches must use `weight_plan`'s workgroup and shared storage.
 #[inline(always)]
 pub unsafe fn map<T, G, O, const INPUT: bool>(args: &impl ConvBackwardArgsView<T, G, O>)
 where
-    T: ConvValue + CastImpl<T::Accumulator>,
+    T: ConvValue + clumsy_compute::Scalar + CastImpl<T::Accumulator>,
     G: clumsy_compute::memory::MemoryValue + CastImpl<T::Accumulator>,
     O: clumsy_compute::memory::MemoryValue,
     T::Accumulator: ConvValue<Accumulator = T::Accumulator> + CastImpl<O>,
@@ -182,6 +198,14 @@ where
         || args.output_size().contains(&0)
     {
         RawTensor::new(args.output(), Contiguous::new(args.len() as usize)).fill(T::zero().conv::<O>());
+        return;
+    }
+    #[cfg(not(clumsy_spirv))]
+    if !INPUT
+        && weight_tile::eligible(args)
+        && (cfg!(clumsy_host) || clumsy_compute::execution::workgroup_size_x() == weight_tile::WORK_ITEMS as u32)
+    {
+        weight_tile::map(args);
         return;
     }
     if args.transposed() == 0 {
