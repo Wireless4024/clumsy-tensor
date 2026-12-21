@@ -106,6 +106,14 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
         "spins" => loop {
             std::thread::sleep(Duration::from_secs(1));
         },
+        // An owner thread that waits for something outside its gang, and is then busy with
+        // something that does not end.
+        "waits-and-spins" => {
+            attempt.idle(sleep(Duration::from_millis(50))).await?;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
         "serves" => return serves(&attempt).await,
         // An owner thread busy for a while that it spends running: time it is stopped for
         // does not count.
@@ -283,6 +291,24 @@ fn a_gang_that_is_idle_between_its_passes_is_not_taken_for_stuck() {
     // The same members would be ended for moving nothing if they ran while they waited.
     assert!(launcher.status.success(), "{told}");
     assert!(took >= 2 * REQUEST, "{took:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn members_that_move_nothing_after_a_wait_outside_their_gang_end_it() {
+    // A member is idle for as long as its wait takes and runs again after it, so the launcher
+    // sees that these move nothing as it sees it of members that never waited.
+    let spins = [
+        "--member",
+        "0:role=waits-and-spins",
+        "--member",
+        "1:role=waits-and-spins",
+    ];
+    let (launcher, took) = gang(&[&["--slots", "2", "--pass-deadline-ms", "500"], &spins[..]].concat());
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert_eq!(launcher.status.code(), Some(1), "{said}{told}");
+    assert!(told.contains(" runs and has moved nothing for 2.5s"), "{told}");
+    assert!(took < Duration::from_millis(2600) + SETTLE_AND_REAP, "{took:?}");
 }
 
 /// A shell stops a job as a whole, the launcher with its members. None of them moves anything
@@ -674,9 +700,8 @@ async fn windows(bootstrap: &Bootstrap, takes: bool) -> io::Result<()> {
                 while hub.asking().is_empty() {
                     attempt.idle(sleep(Duration::from_millis(20))).await?;
                 }
-                // The members of a gang call at the same moment, each the hub member in its
-                // own slot, so the other members of the hub hold their callers by now.
-                attempt.idle(sleep(Duration::from_millis(500))).await?;
+                // The publisher holds the caller of its own slot, and a relay waits for the
+                // one of its own when the window opens before that one has called.
                 if takes {
                     assert!(hub.asking().iter().all(|member| hub.admit(*member)));
                 }

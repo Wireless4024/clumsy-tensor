@@ -109,6 +109,11 @@ impl Lifeline {
         self.0.stage.store(stage as u8, Relaxed);
     }
 
+    /// Say that this member is idle. Whether it ran until now.
+    pub fn idles(&self) -> bool {
+        self.0.stage.swap(Stage::Idle as u8, Relaxed) == Stage::Running as u8
+    }
+
     /// Count a wait on a peer that begins or ends well: a sign that this member is not stuck.
     pub fn moved(&self) {
         self.0.moved.fetch_add(1, Relaxed);

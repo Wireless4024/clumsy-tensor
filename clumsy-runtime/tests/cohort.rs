@@ -1164,7 +1164,8 @@ fn a_gang_that_calls_again_is_taken_back_in_the_order_of_the_gangs() {
 
 #[test]
 fn a_gang_taken_back_that_is_not_there_in_a_slot_voids_its_window() {
-    let host = wide(LONG, async |cast| {
+    let deadline = Duration::from_secs(2);
+    let host = wide(deadline, async |cast| {
         let mut states = [[State::default(); 2]; 3];
         // Only the member in slot 0 of the next incarnation calls.
         let (members, host) = again(&cast, LATER.incarnation).await;
@@ -1172,15 +1173,18 @@ fn a_gang_taken_back_that_is_not_there_in_a_slot_voids_its_window() {
         asked(&cast.hub, &[LATER]).await;
         round(&cast, &mut states, &[2], None).await;
 
-        // The publisher seals the gang, and the relay holds no session to it: the window is
-        // void for every member, the one that came back among them.
+        // The publisher seals the gang, and the relay holds no session to it. It waits half
+        // the deadline of a pass for a caller that does not come, and the window is void for
+        // every member, the one that came back among them.
         assert!(cast.hub.admit(LATER));
         let mut back = State {
             version: 1,
             ..State::default()
         };
+        let began = Instant::now();
         let stand = round(&cast, &mut states, &[2], None);
         let ([first, second], came) = both(stand, follow(&called, 1, &mut back, Finding::Holds)).await;
+        assert!(began.elapsed() >= deadline / 2, "{:?}", began.elapsed());
         assert_eq!(*first.0.sealed, [member(0), LATER, member(2)]);
         assert_eq!((first.1, second.1), ((6, 3), (24, 2)));
         assert_eq!((first.2.verdict, came.unwrap()), (Verdict::Void, first.clone()));
@@ -1198,6 +1202,53 @@ fn a_gang_taken_back_that_is_not_there_in_a_slot_voids_its_window() {
         let ended = called.opened().await.unwrap_err().to_string();
         assert!(ended.contains("the hub is gone"), "{ended}");
         assert!(cast.hub.asking().is_empty());
+        (members, host).1
+    });
+    host.join().unwrap().unwrap();
+}
+
+/// A spoke's part of `window` once it was told of it, as the member in `slot` of `gang`.
+async fn told(spoke: &Spoke, window: &Window, gang: u32, slot: u32, state: &mut State) -> io::Result<Seen> {
+    let sum = read(&spoke.share(window, 0, &part_of(gang, slot)).await?);
+    spoke
+        .report(window, state.version, Finding::Holds, &says(gang, slot))
+        .await?;
+    let outcome = spoke.outcome(window).await?;
+    state.apply(&outcome, sum);
+    Ok((window.clone(), sum, outcome))
+}
+
+#[test]
+fn a_relay_waits_for_a_gang_taken_back_that_has_yet_to_call_in_its_slot() {
+    let host = wide(LONG, async |cast| {
+        let mut states = [[State::default(); 2]; 3];
+        // Only the member in slot 0 of the next incarnation has called when the publisher
+        // takes its gang back.
+        let (members, host) = again(&cast, LATER.incarnation).await;
+        let first = Spoke::call(&members[0]).await.unwrap();
+        asked(&cast.hub, &[LATER]).await;
+        round(&cast, &mut states, &[2], None).await;
+        assert!(cast.hub.admit(LATER));
+
+        // The member in slot 1 calls once the window is open. The relay waits for it, and
+        // the window is whole in both slots.
+        let [mut zero, mut one] = states[0];
+        let came = async {
+            let window = first.opened().await?.expect("the hub parted");
+            let second = Spoke::call(&members[1]).await?;
+            let other = async {
+                let window = second.opened().await?.expect("the hub parted");
+                told(&second, &window, 1, 1, &mut one).await
+            };
+            try_join(told(&first, &window, 1, 0, &mut zero), other).await
+        };
+        let (stand, came) = both(round(&cast, &mut states, &[2], None), came).await;
+        assert_eq!(*stand[0].0.sealed, [member(0), LATER, member(2)]);
+        assert_eq!((stand[0].1, stand[1].1), ((6, 3), (36, 3)));
+        assert_eq!(stand[0].2.verdict, Verdict::Commit);
+        let (first, second) = came.unwrap();
+        assert_eq!([first, second], stand);
+        assert_eq!([zero, one], states[0]);
         (members, host).1
     });
     host.join().unwrap().unwrap();

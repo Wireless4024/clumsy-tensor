@@ -152,15 +152,16 @@ impl Shared {
         self.wake();
     }
 
-    fn wake(&self) {
+    /// Ask every [wait](Self::until) again.
+    pub fn wake(&self) {
         for (_, waiting) in self.waiting.take() {
             waiting.wake();
         }
     }
 
     /// Wait until `ready` gives something. It is asked again whenever a peer announces a pass
-    /// or says goodbye, and when the attempt ends.
-    async fn until<T>(&self, mut ready: impl FnMut(&Self) -> Option<T>) -> T {
+    /// or says goodbye, when the attempt ends, and when it is [woken](Self::wake).
+    pub async fn until<T>(&self, mut ready: impl FnMut(&Self) -> Option<T>) -> T {
         /// Takes a wait off the list when it ends, found or dropped.
         struct Listed<'a>(&'a Shared, u64);
         impl Drop for Listed<'_> {
@@ -189,6 +190,11 @@ impl Shared {
         if let Some(lifeline) = &self.lifeline {
             lifeline.stage(stage);
         }
+    }
+
+    /// This member is idle from here. Whether it ran until now.
+    fn idles(&self) -> bool {
+        self.lifeline.as_ref().is_some_and(Lifeline::idles)
     }
 
     /// End the attempt. The first cause is the one kept and reported, on standard error where
@@ -530,15 +536,21 @@ impl Attempt {
 
     /// Wait for `wait`, which is something outside the gang: a request to come, or its
     /// client to take what it is sent. It may take as long as it likes. This member is idle
-    /// from here until it [begins](Self::begin) a pass or is [announced](Self::announced) one,
-    /// and nobody expects it to move anything. An attempt that ends meanwhile ends the wait
-    /// with its cause.
+    /// for as long as the wait takes, and nobody expects it to move anything meanwhile. A
+    /// member that ran before the wait runs again when the wait ends, and is taken for stuck
+    /// like any other when it then begins no wait on a peer for longer than the deadline of
+    /// a pass. An attempt that ends meanwhile ends the wait with its cause.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
         self.shared.check()?;
-        self.shared.stage(Stage::Idle);
+        let ran = self.shared.idles();
         let ended = self.shared.until(|shared| shared.check().err());
         match select(pin!(wait), pin!(ended)).await {
-            Either::Left((outcome, _)) => Ok(outcome),
+            Either::Left((outcome, _)) => {
+                if ran {
+                    self.shared.stage(Stage::Running);
+                }
+                Ok(outcome)
+            }
             Either::Right((ended, _)) => Err(ended),
         }
     }

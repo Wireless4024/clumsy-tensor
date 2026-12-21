@@ -324,9 +324,11 @@ impl World {
     /// whose state the gang can come by, and the note of that window is where it says how:
     /// its first window is all a gang that comes back is told.
     ///
-    /// A gang is taken back in every slot or not at all. When another member of gang 0 holds
-    /// no member of the gang as the window opens, the window is void, it can take as long as
-    /// the [deadline of a pass](Self::pass_deadline), and the gang is lost again.
+    /// A gang is taken back in every slot or not at all, and only when its process that
+    /// asked still stands as the window opens. Another member of gang 0 that holds no member
+    /// of the gang then waits for one, for half the [deadline of a pass](Self::pass_deadline).
+    /// When none comes the window is void, it can take as long as that deadline, and the gang
+    /// is lost again.
     pub fn admit(&self, member: gang::Member) -> bool {
         match &self.carrier {
             Carrier::Among(exchange) => exchange.admit(member),
@@ -387,7 +389,9 @@ impl World {
 
     /// Wait for the next window to be opened, as long as that takes. Nothing when the World
     /// parts instead, and what is left is to [finish](Self::finish). The process that opens
-    /// the windows has nobody to wait for.
+    /// the windows has nobody to wait for. A process of a gang that [asks](Self::asking)
+    /// waits here to be taken back, and leaves with an error when the World parts without
+    /// it.
     pub async fn opened(&self) -> Result<Option<Rc<Window>>> {
         match self.carrier.cohort()? {
             Some(cohort) => cohort.opened().await,
@@ -488,9 +492,8 @@ impl World {
 
     /// Wait for `wait`, which is something outside this World: a request to come, or its
     /// client to take what it is sent. It may take as long as it likes: a member of a gang is
-    /// idle from here until it [begins](Self::begin) a pass or is [announced](Self::announced)
-    /// one, and only a pass has a deadline. A gang that ends meanwhile ends the wait with its
-    /// cause.
+    /// idle for as long as the wait takes, and runs again when it ends. A gang that ends
+    /// meanwhile ends the wait with its cause.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
         match self.carrier.gang() {
             None => Ok(wait.await),

@@ -77,9 +77,10 @@ only a pass has a deadline. One member accepts the requests, and the program
 says which, by a setting of that member for one.
 
 - **`World::idle(wait)`** waits for something outside the gang: a client to
-  come, to ask, or to take what it is sent. The member is idle from there
-  until its next pass, and the launcher expects no hand-off from it. A gang
-  that ends meanwhile ends the wait with its cause.
+  come, to ask, or to take what it is sent. The member is idle for as long as
+  that wait takes, and the launcher expects no hand-off from it meanwhile.
+  When the wait ends the member runs again. A gang that ends meanwhile ends
+  the wait with its cause.
 - **`World::begin(pass, note)`** announces a pass to the other members. The
   member that accepted a request calls it for each pass the request takes, and
   every member then follows its row under that pass. The note is up to 4096
@@ -261,10 +262,12 @@ let window = hub.open(state, note).await?;
 `Publisher::asking` names the gangs that ask, in the order of their numbers,
 and `Publisher::admit` has the next window sealed with one of them. Each
 member of the hub then makes the caller it holds a session of that window. A
-member that holds no caller of the gang says so: the window is void, and the
-gang is out again before the next one. The cohort checks nothing of what the
-gang holds, so a program takes a gang back only once the gang holds the state
-the window opens on. A program that never calls `admit` leaves the gang
+member whose caller has yet to come waits for it, for half the pass deadline,
+and then says that it holds none: the window is void, and the gang is out
+again before the next one. The cohort checks nothing of what the gang holds,
+so a program takes a gang back only into a window whose state the gang can
+come by, and says how in the note of that window. A program that never calls
+`admit` leaves the gang
 waiting: the job goes on without it, and when the hub finishes the gang's
 sessions are closed and the job ends with status 1 and the gang's name.
 
@@ -447,14 +450,17 @@ and the sessions and routes between members.
   back runs to its end without the gang and then ends with status 1. With
   `--restarts 0` it ends when the gang is lost.
 - **A gang is taken back in every slot or not at all.** The publisher sees
-  the caller of its own slot only. When another member of the hub holds no
-  caller of the gang as the window opens, that window is void, and it can
-  take as long as the pass deadline: the members of the gang that were taken
-  may wait for the one that was not. The gang is then expelled, which ends
-  its attempt and costs the job another restart.
+  the caller of its own slot only. Another member of the hub that holds no
+  caller of the gang as the window opens waits for one, for half the pass
+  deadline, and every member in its slot is told of the window that much
+  later. When none comes that window is void, and it can take as long as the
+  pass deadline: the members of the gang that were taken may wait for the
+  one that was not. The gang is then expelled, which ends its attempt and
+  costs the job another restart.
 - **Agreements come before the first window.** A gang that asks is held to
   them in order as it makes its own. One that already waits for a window
-  answers no agreement made later, and is lost to it at the pass deadline.
+  answers no agreement made later, and is lost to it at the pass deadline,
+  which is how long that agreement takes the hub.
 - **The publisher is the hub's member in slot 0.** No setting gives the part
   to another member.
 - **A `World` carries one thing between gangs.** The sum of the cotangent

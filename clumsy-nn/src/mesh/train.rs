@@ -598,13 +598,14 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// its driver meets, and takes the step with every other process. What it loaded when it
     /// was built is replaced.
     ///
-    /// A checkpoint that gets no mark takes nobody back, and neither does a window that comes
-    /// out void, as it does when the gang is lost again or was not there in every slot. The
-    /// next try then waits for as many steps as the tries before it failed in a row, doubled
-    /// each time. Every process stands still for the checkpoint, and for the restore: a
-    /// process that is taken back restores and computes its part of the step within the
-    /// [deadline of a pass](World::pass_deadline) of the others, or the window is void and
-    /// its gang is lost again, which costs the job a restart.
+    /// A checkpoint that gets no mark takes nobody back. A window that takes a gang back and
+    /// comes out void may not have either, as when the gang is lost again or was not there
+    /// in every slot: a gang that stands after such a window stays, whatever voided it.
+    /// Either way the next try waits one step, and twice as many after each further try in a
+    /// row that ends this way. Every process stands still for the checkpoint, and for the
+    /// restore: a process that is taken back restores and computes its part of the step
+    /// within the [deadline of a pass](World::pass_deadline) of the others, or the window is
+    /// void and its gang is lost again, which costs the job a restart.
     ///
     /// For a process that is taken back, what goes wrong at its first window is an ordinary
     /// error, which its launcher answers by starting the gang again: a checkpoint that does
@@ -990,6 +991,13 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             Some(window) => self.restored(window).await?,
             None => false,
         };
+        // What differs at the first step a process meets is how the program was started, and
+        // another attempt would start it so again. A process that is taken back was started
+        // in the middle of the run: what differs there may not differ in the next attempt.
+        let first = matches!(&self.source, Source::World { stepped: false, .. }) && !back;
+        let differs = |reason: String| if first { refused(reason) } else { Error::msg(reason) };
+        // Read before any gang is taken back: a step that fails here has promised nothing.
+        let (controls, _) = controls(&self.seats).await?.map_err(&differs)?;
         let joined = if world.opens() { self.taken_back().await? } else { None };
         let taking = joined.is_some();
         let Source::World {
@@ -1001,12 +1009,6 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         else {
             unreachable!("a replay takes no window from its World");
         };
-        // What differs at the first step a process meets is how the program was started, and
-        // another attempt would start it so again. A process that is taken back was started
-        // in the middle of the run: what differs there may not differ in the next attempt.
-        let first = !*stepped && !back;
-        let differs = |reason: String| if first { refused(reason) } else { Error::msg(reason) };
-        let (controls, _) = controls(&self.seats).await?.map_err(&differs)?;
         let window = if world.opens() {
             let note = Open {
                 kind: STEP,
@@ -1124,7 +1126,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             Decision::Skip => self.at.cursor += samples,
             Decision::Void => {}
         }
-        // A window that names gangs to take back and comes out void took nobody back.
+        // A window that names gangs to take back and comes out void may have taken nobody
+        // back. The gangs it did take stand in the next window all the same.
         if taking && verdict == Decision::Void {
             self.gave_up();
         } else if let (true, Some(admits)) = (taking, &mut self.admits) {

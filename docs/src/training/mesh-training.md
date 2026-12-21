@@ -215,12 +215,15 @@ What it costs, and where it stops:
   deadline is also every wait inside a gang and the time after which a member
   is taken for stuck, so raising it for a long restore slows the detection of
   every lost member.
-- A checkpoint without a mark takes nobody back, and neither does a window
-  that comes out void: the gang was lost again, or was not there in every
-  slot. The next try waits as many steps as the tries before it failed in a
-  row, doubled each time. A gang whose restore fails leaves with an error,
-  which costs a restart. A job whose restore never fits the pass deadline
-  spends its restarts this way, and is better off without `admits`.
+- A checkpoint without a mark takes nobody back. A window that takes a gang
+  back and comes out void may not have either: the gang was lost again, or
+  one of its processes had not called the hub half a pass deadline after the
+  window opened. A gang that stands after such a window stays, whatever
+  voided it. Either way the next try waits one step, and twice as many after
+  each further try in a row that ends this way. A gang whose restore fails
+  leaves with an error, which costs a restart. A job whose restore never
+  fits the pass deadline spends its restarts this way, and is better off
+  without `admits`.
 - A process that is taken back is not refused for what differs at its first
   window. It is refused where every driver is: for seats that do not hold
   what the checkpoint does, and for what it cannot read of the epoch's base
@@ -230,7 +233,17 @@ What it costs, and where it stops:
   epoch. A gang lost so late that the run ends before it asks is left out,
   and the job ends with status 1.
 - A program that runs one driver after another is not taken back reliably:
-  the process comes back into the driver its program builds first.
+  the process comes back into the driver its program builds first. The first
+  thing a process asks of that driver is a step, since the window that takes
+  it back is one: a process that asks for a checkpoint first leaves with an
+  error at every try, and each costs a restart. A program also sets how far
+  it steps, and when it asks for a checkpoint, from where its driver is after
+  a step. Before its first step a process that comes back is where the epoch
+  began, not where the others are.
+- A gang that starts again runs the executable the job was started with. A
+  program file that was replaced while the job ran is another build, which
+  the hub [refuses](../runtime/gangs.md#what-ends-a-gang), and a refusal ends
+  the job.
 - Taking a gang back has run on the CPU in F64, on one host and one local
   filesystem, as three gangs of two members.
 
@@ -258,9 +271,10 @@ window, and a launcher ends the job without starting a gang again:
 - a seed that is not an F32 or an F64 tensor;
 - a process whose samples or version are not those of the first window it
   meets, or whose controls are not those of the first window it meets that
-  takes a step;
+  takes a step, unless that window
+  [takes its gang back](#take-a-lost-gang-back);
 - a process that asks for a checkpoint when the first window it meets takes a
-  step, unless that window [takes its gang back](#take-a-lost-gang-back);
+  step, with the same exception;
 - a checkpoint asked of a driver that keeps no lineage, and a seat with a
   value that is both encoded and described as a part;
 - a log file that is already there.
