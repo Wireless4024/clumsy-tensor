@@ -107,15 +107,15 @@ pub enum End {
 /// where it listens for them. Each member of another gang is handed the address of the hub's
 /// member in its slot.
 ///
-/// A gang that failed is started again while the job has [restarts](Job::restarts) left, as
-/// a new incarnation: every member is a new process, and what is left of the old incarnation
-/// can neither join nor reach it. A gang other than the hub starts again alone, two seconds
-/// after it failed. When the hub fails, every gang of the job ends and starts again under the
-/// next job epoch, a gang that was starting again alone among them. A gang that fell while
-/// the hub was failing, or within the two seconds before the hub was seen to, goes with the
-/// hub and costs no restart of its own. Each restart is one line on standard error. A job with a gang
-/// that was [refused](End::Refused) ends there. `program` keeps the bootstrap of the last
-/// member in its environment.
+/// A gang that failed is started again while the job has [restarts](Job::restarts) left, as a new
+/// incarnation: every member is a new process, and what is left of the old incarnation can neither
+/// join nor reach it. A gang other than the hub starts again alone, two seconds after its members
+/// are gone. When the hub fails, every gang of the job ends and starts again under the next job
+/// epoch, a gang that was starting again alone among them. A gang that fell while the hub was
+/// failing, or within the two seconds before the hub was seen to, goes with the hub and costs no
+/// restart of its own. Each restart is one line on standard error. A job with a gang that was
+/// [refused](End::Refused) ends there. `program` keeps the bootstrap of the last member in its
+/// environment.
 ///
 /// An error is the launcher's own. It could not listen, start every member, kill one or see
 /// a killed member gone, and says nothing about how the job would have ended. It ends the

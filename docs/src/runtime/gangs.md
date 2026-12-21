@@ -201,18 +201,22 @@ with:
 | --- | --- | --- |
 | `Commit` | every member reported that the window holds, computed from the state it was opened on | applies the results |
 | `Skip` | a member vetoed the window, or computed it from another state | applies nothing |
-| `Void` | a gang of the window was lost inside it, in any slot | applies nothing |
+| `Void` | a gang the window was opened with was lost, in any slot | applies nothing |
 
 The hub times a spoke: each of its waits on one has the pass deadline. Once
 the cohort has gathered, a spoke that is late or gone is lost to the cohort,
 and the hub's attempt goes on. A transfer that began runs to its end with the
 lost gang's share left out, and the window is void in every slot, also where
 the gang's share was reduced. A gang that is lost in one slot is out in all:
-before the next window every member of the hub closes its session with it,
-and the window is opened without it. A spoke waits for its hub as long as the
-hub lives, idle to the launcher as a member
+before the publisher opens a window, every member of the hub closes its
+session with each gang the publisher knows to be lost, and the window is
+opened without them. A loss a relay finds after it reported on a window
+reaches the publisher with the relay's next report, so the next window is
+still opened with that gang and is void as well. A spoke waits for its hub as
+long as the hub lives, idle to the launcher as a member
 [between requests](#serve-requests) is, and ends its own attempt when the hub
-is gone. The publisher and a relay wait for each other the same way.
+is gone. The publisher and a relay wait for each other the same way, at the
+end of the job too.
 
 A `World` joins no cohort. A mesh program started with `--gangs` runs as
 gangs side by side that say nothing to each other.
@@ -239,12 +243,13 @@ with a member of it. A refused gang is not started again.
 A job of several gangs has one count of restarts for all of them. It ends as
 soon as one of its gangs is refused, or fails with no restart left: every
 other gang is ended with it, and the status and the cause are that gang's. A
-gang other than the hub starts again alone, two seconds after it failed, and
-the other gangs go on. When the hub fails every gang of the job ends, and all
-of them start again under the next *epoch* of the job, for one restart. A
-gang that fell because the hub was failing is seen to within those two
-seconds: it goes with the hub and costs no restart of its own. No process of
-an earlier epoch can join a gang of the new one or call its hub.
+gang other than the hub starts again alone, two seconds after its members are
+gone, and the other gangs go on. When the hub fails every gang of the job
+ends, and all of them start again under the next *epoch* of the job, for one
+restart. A gang that falls while the hub is failing, or in the two seconds
+before the launcher sees the hub fail, goes with the hub and costs no restart
+of its own. No process of an earlier epoch can join a gang of the new one or
+call its hub.
 
 Each member keeps a *lifeline* to its launcher and sends a sign of life over
 it ten times a second, from a thread of its own, so a member stopped as a whole

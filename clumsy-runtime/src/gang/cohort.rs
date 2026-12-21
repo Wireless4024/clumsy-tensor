@@ -15,12 +15,14 @@
 //! Once a cohort has gathered, the loss of a spoke is a value at the hub and never the end of
 //! the hub's attempt. A transfer that began runs to its end with the lost gang's term left
 //! out, and the window is void for every member once it is decided, whichever slot the gang
-//! was lost in. A gang that is out in one slot is out in all: before the next window every
-//! member of the hub closes its session with it, and the window opens without it under the
-//! next generation. The hub times a spoke: each of its waits on one has the deadline of a
-//! pass. A spoke waits for the hub as long as the session stands, and a spoke that loses its
-//! hub ends its own attempt. The publisher and a relay wait for each other the same way, and
-//! either ends its attempt when it loses the other.
+//! was lost in. A gang that is out in one slot is out in all: before the publisher opens a
+//! window, every member of the hub closes its session with each gang the publisher knows to
+//! be out, and the window opens without them under the next generation. A gang that a relay
+//! finds out after it reported on a window is still sealed into the next one, which is void
+//! for it. The hub times a spoke: each of its waits on one has the deadline of a pass. A
+//! spoke waits for the hub as long as the session stands, and a spoke that loses its hub ends
+//! its own attempt. The publisher and a relay wait for each other the same way, and either
+//! ends its attempt when it loses the other.
 //!
 //! What crosses holds no tensor: counters, a verdict, notes and bytes whose meaning is the
 //! program's.
@@ -337,7 +339,8 @@ struct Link {
     /// hold the same order.
     told: Cell<u64>,
     heard: Cell<u64>,
-    /// The gang is expelled: the member here has closed its session with it.
+    /// The gang is expelled: the member here has closed its session with it, or parted from
+    /// it when it had said goodbye.
     expelled: Cell<bool>,
     /// This end has said goodbye.
     left: Cell<bool>,
@@ -1001,11 +1004,16 @@ impl Publisher {
         Ok(decided)
     }
 
-    /// Part from every relay and from every gang that stands.
+    /// Part from every relay, as long as each takes to part, and from every gang that stands.
     pub async fn finish(&self) -> io::Result<()> {
-        self.column.own.check()?;
+        let me = &self.column.own;
+        me.check()?;
+        // A relay parts once it has taken the goodbye. How long that takes is the relay's to
+        // answer for, and nobody expects this member to move anything.
+        me.stage(Stage::Idle);
         both(self.column.part(), join_all(self.relays.iter().map(Link::part))).await;
-        self.column.own.check()
+        me.stage(Stage::Running);
+        me.check()
     }
 }
 

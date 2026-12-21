@@ -168,7 +168,12 @@ fn signal_self(signal: libc::c_int) {
 /// Stop this process as a whole, and have another process continue it a moment later.
 #[cfg(unix)]
 fn stop_briefly() {
-    let wake = format!("sleep 0.3; kill -CONT {}", std::process::id());
+    // Where the host shows the state of a process, the moment is counted from when this one
+    // is seen to have stopped.
+    let process = std::process::id();
+    let stat = format!("/proc/{process}/stat");
+    let stopped = format!("while [ -r {stat} ] && ! grep -q ') T' {stat}; do sleep 0.01; done");
+    let wake = format!("{stopped}; sleep 0.3; kill -CONT {process}");
     let mut waker = std::process::Command::new("sh").args(["-c", &wake]).spawn().unwrap();
     // SAFETY: a signal to this process itself, by a number libc names.
     unsafe { libc::raise(libc::SIGSTOP) };
@@ -522,8 +527,9 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
     let gang = attempt.gang().clone();
     // The gangs of a job's first epoch are its first incarnations.
     let first = gang.epoch == 1 && gang.incarnation <= u64::from(bootstrap.gangs);
-    // What goes wrong in a gang goes wrong at its member in the last slot. In the hub of a
-    // job of several slots that is a relay.
+    // What goes wrong at a spoke or at a relay goes wrong at the member in the last slot of
+    // its gang, which in the hub of a job of several slots is a relay. What goes wrong at
+    // the publisher goes wrong in slot 0.
     let last = attempt.slot() + 1 == gang.slots;
     let share = (u64::from(gang.gang) + 1).to_be_bytes();
     let add = |shares: &[(u32, Vec<u8>)]| {
