@@ -137,66 +137,82 @@ for them.
 
 The gangs of a job join into a *cohort*, slot by slot. Each member of another
 gang, a *spoke*, holds one session with the hub's member in its own slot, and
-nothing else joins two gangs. A program that joins its gang through
-`clumsy_runtime::gang::join` takes its end of the cohort after `start`:
+nothing else joins two gangs. The hub's member in slot 0 is the *publisher*:
+it alone opens the rounds of the cohort and decides what each comes to. Every
+other member of the hub is a *relay*, with one session to the publisher. A
+program that joins its gang through `clumsy_runtime::gang::join` takes its
+end of the cohort after `start`:
 
-- **`Hub::gather(&attempt)`**, at a member of gang 0, takes one session from
-  the member in its slot of every other gang.
-- **`Spoke::call(&attempt)`**, at a member of any other gang, calls the hub's
-  member in its slot, at the address the launcher handed it.
+| Member | Its end | What it does |
+| --- | --- | --- |
+| Slot 0 of gang 0 | `Publisher::gather(&attempt)` | takes one session from every relay and from the member in slot 0 of every other gang, opens and decides |
+| Another slot of gang 0 | `Relay::gather(&attempt)` | calls the publisher, takes one session from the member in its slot of every other gang, and passes on what the publisher says |
+| A member of another gang | `Spoke::call(&attempt)` | calls the hub's member in its slot, at the address the launcher handed it |
 
-Each has the rendezvous deadline, counted from the call. The hub then opens
-numbered *windows*, one round of the cohort each. In a window every gang
-sends a share of each entry, the hub reduces the shares with its own and
-sends the result back, every spoke reports what it found, and the hub alone
-decides what the window comes to.
+Each has the rendezvous deadline, counted from the call. The publisher then
+opens numbered *windows*, one round of the cohort each. In a window every
+spoke sends a share of each entry to the hub's member in its slot, which
+reduces the shares with its own and sends the result back. Every spoke
+reports what it found, every relay reports on its slot, and the publisher
+decides once for all of them.
 
 ```rust,ignore
 let attempt = join(&bootstrap, &entries).await?;
 attempt.start().await?;
-if attempt.gang().gang == 0 {
-    let hub = Hub::gather(&attempt).await?;
-    for state in 0..rounds {
-        let window = hub.open(state, b"").await?;
-        let sum = hub.reduce(&window, 0, &share, add).await?;
-        let outcome = hub.decide(&window, Finding::Holds, b"").await?;
-        apply(&sum, outcome.verdict);
-    }
-    hub.finish().await?;
-} else {
+if attempt.gang().gang != 0 {
     let spoke = Spoke::call(&attempt).await?;
     while let Some(window) = spoke.opened().await? {
         let sum = spoke.share(&window, 0, &share).await?;
-        spoke.report(window.number, window.state, Finding::Holds, b"").await?;
-        let outcome = spoke.outcome(window.number).await?;
-        apply(&sum, outcome.verdict);
+        spoke.report(&window, state, Finding::Holds).await?;
+        let outcome = spoke.outcome(&window).await?;
+        state = apply(state, &sum, outcome.verdict);
     }
     spoke.finish().await?;
+} else if attempt.slot() == 0 {
+    let hub = Publisher::gather(&attempt).await?;
+    for _ in 0..rounds {
+        let window = hub.open(state, b"").await?;
+        let sum = hub.reduce(&window, 0, &share, add).await?;
+        let outcome = hub.decide(&window, Finding::Holds, b"").await?;
+        state = apply(state, &sum, outcome.verdict);
+    }
+    hub.finish().await?;
+} else {
+    let relay = Relay::gather(&attempt).await?;
+    while let Some(window) = relay.opened().await? {
+        let sum = relay.reduce(&window, 0, &share, add).await?;
+        relay.report(&window, state, Finding::Holds).await?;
+        let outcome = relay.outcome(&window).await?;
+        state = apply(state, &sum, outcome.verdict);
+    }
+    relay.finish().await?;
 }
 attempt.finish().await?;
 ```
 
-A share is bytes of the program's own, and so is a short note on a window, a
-report or an outcome: the cohort carries no tensor. A note is said in one word
-of at most 4096 bytes together with the cohort's own fields, the gangs of a
-window among them, and a longer one ends the attempt of the member that says
-it. A window
-ends in one of three ways, the same for every gang it was opened with:
+A share is bytes of the program's own, and so is a short note on a window or
+an outcome: the cohort carries no tensor. A note is said in one word of at
+most 4096 bytes together with the cohort's own fields, the gangs of a window
+among them, and a longer one ends the publisher's attempt. A window ends in
+one of three ways, the same for every member of every gang it was opened
+with:
 
 | Verdict | When | What a member does |
 | --- | --- | --- |
-| `Commit` | every gang reported that the window holds, computed from the same state | applies the results |
-| `Skip` | the hub or a report vetoed the window, or a gang computed from another state | applies nothing |
-| `Void` | a gang of the window was lost inside it | applies nothing |
+| `Commit` | every member reported that the window holds, computed from the state it was opened on | applies the results |
+| `Skip` | a member vetoed the window, or computed it from another state | applies nothing |
+| `Void` | a gang of the window was lost inside it, in any slot | applies nothing |
 
 The hub times a spoke: each of its waits on one has the pass deadline. Once
 the cohort has gathered, a spoke that is late or gone is lost to the cohort,
-and the hub's attempt goes on. A
-transfer that began runs to its end with the lost gang's share left out, the
-window is void, and the next one is opened without that gang. A spoke waits
-for its hub as long as the hub lives, idle to the launcher as a member
+and the hub's attempt goes on. A transfer that began runs to its end with the
+lost gang's share left out, and the window is void in every slot, also where
+the gang's share was reduced. A gang that is lost in one slot is out in all:
+before the next window every member of the hub closes its session with it,
+and the window is opened without it. A spoke waits for its hub as long as the
+hub lives, idle to the launcher as a member
 [between requests](#serve-requests) is, and ends its own attempt when the hub
-is gone.
+is gone. The publisher and a relay wait for each other the same way.
 
 A `World` joins no cohort. A mesh program started with `--gangs` runs as
 gangs side by side that say nothing to each other.
@@ -301,14 +317,13 @@ and the sessions and routes between members.
 - **A restart starts from nothing.** The launcher starts the same program
   again and keeps nothing of the failed attempt, a request it was answering
   included.
-- **A gang that starts again alone does not join its cohort again.** A hub
-  gathers once, so the gang's call is not answered, and it fails again and
+- **A gang that starts again alone does not join its cohort again.** A
+  member of the hub gathers once, so the gang's call is not answered, and it fails again and
   again until the restarts are spent and the job ends with status 1, unless
   the hub fails first and every gang starts again. A window a
   gang was lost in stays void for the gangs that are left.
-- **The hub answers its callers one at a time.** A caller that connects and
-  says nothing holds the others back until the rendezvous deadline, which
-  ends the hub's attempt.
+- **The publisher is the hub's member in slot 0.** No setting gives the part
+  to another member.
 - **A cohort is for a program that joins by itself.** A `World` takes no end
   of one, and no tensor crosses between gangs.
 - **Serving is the program's.** A gang has its idle time and its announced

@@ -159,8 +159,10 @@ fn named(label: &[u8]) -> io::Result<()> {
 /// What a route answers to: who ends when an exchange fails, and how long a wait on the peer
 /// may take.
 pub(super) trait Scope {
-    /// The slot at this end, for what is reported.
-    fn slot(&self) -> u32;
+    /// This end, as a cause names it.
+    fn here(&self) -> String;
+    /// The other end, which is in the slot `slot`, as a cause names it.
+    fn there(&self, slot: u32) -> String;
     /// Whether the scope still carries anything.
     fn check(&self) -> io::Result<()>;
     /// End the scope for `cause`.
@@ -178,8 +180,12 @@ pub(super) trait Scope {
 }
 
 impl Scope for Shared {
-    fn slot(&self) -> u32 {
-        self.slot
+    fn here(&self) -> String {
+        format!("slot {}", self.slot)
+    }
+
+    fn there(&self, slot: u32) -> String {
+        format!("slot {slot}")
     }
 
     fn check(&self) -> io::Result<()> {
@@ -350,11 +356,8 @@ impl Route {
             said?;
             heard?;
             if *theirs != *ours {
-                let slot = self.scope.slot();
-                return Err(refuse(format!(
-                    "slot {} holds another {what} than slot {slot}",
-                    self.peer
-                )));
+                let (here, there) = (self.scope.here(), self.scope.there(self.peer));
+                return Err(refuse(format!("{there} holds another {what} than {here}")));
             }
             Ok(())
         };
@@ -396,10 +399,8 @@ impl Route {
             fn drop(&mut self) {
                 let Self(route, doing, ended) = self;
                 if !*ended {
-                    let slot = route.scope.slot();
-                    route
-                        .scope
-                        .poison(&format!("slot {slot} gave up {doing} slot {}", route.peer));
+                    let (here, there) = (route.scope.here(), route.scope.there(route.peer));
+                    route.scope.poison(&format!("{here} gave up {doing} {there}"));
                 }
             }
         }
@@ -414,15 +415,15 @@ impl Route {
             let error = if typed {
                 error
             } else {
-                let slot = self.scope.slot();
-                io::Error::new(error.kind(), format!("slot {slot} {doing} slot {}: {error}", self.peer))
+                let (here, there) = (self.scope.here(), self.scope.there(self.peer));
+                io::Error::new(error.kind(), format!("{here} {doing} {there}: {error}"))
             };
             self.scope.failed(error)
         })
     }
 
     /// Bound a wait on the peer by the deadline of what the route answers to, when it has one.
-    async fn within<T>(&self, what: &str, wait: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    pub(super) async fn within<T>(&self, what: &str, wait: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let started = Instant::now();
         let Some(deadline) = self.scope.deadline() else {
             self.scope.moved();
@@ -473,7 +474,8 @@ async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, he
         let space = Vec::with_capacity(BEGIN.len() + 8 + NOTE_MAX);
         let (read, said) = endpoint.recv_tagged(CONTROL, space).await;
         if let Err(error) = read {
-            break format!("the session with slot {peer} ended before its goodbye: {error}");
+            let there = scope.there(peer);
+            break format!("the session with {there} ended before its goodbye: {error}");
         }
         if said == GOODBYE {
             scope.part();
@@ -483,7 +485,7 @@ async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, he
         }
         let begun = said.strip_prefix(BEGIN).and_then(|begun| begun.split_first_chunk());
         let Some((pass, note)) = begun else {
-            break format!("slot {peer} said something no route knows");
+            break format!("{} said something no route knows", scope.there(peer));
         };
         scope.announce(Announced {
             pass: u64::from_be_bytes(*pass),

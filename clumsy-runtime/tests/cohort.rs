@@ -1,4 +1,4 @@
-//! Gangs of one member each, as tasks of one thread, joined into a cohort over loopback TCP.
+//! Gangs of one member or two, as tasks of one thread, joined into a cohort over loopback TCP.
 use clumsy_runtime::{
     gang::{
         Attempt,
@@ -6,11 +6,12 @@ use clumsy_runtime::{
         Counterpart,
         Entries,
         Finding,
-        Hub,
         Identity,
         Member,
         NOTE_MAX,
         Outcome,
+        Publisher,
+        Relay,
         Spoke,
         Verdict,
         Window,
@@ -22,9 +23,11 @@ use clumsy_runtime::{
 };
 use futures_util::future::{
     join as both,
+    join_all,
     join3,
     try_join,
     try_join_all,
+    try_join3,
 };
 use std::{
     io,
@@ -57,10 +60,10 @@ fn identity(gang: u32) -> Identity {
     }
 }
 
-/// Where the one member of the hub listens for the other gangs, as a launcher hands it to
-/// them, with the incarnation of the hub they are to mean.
+/// Where a member of the hub listens for the other gangs, as a launcher hands it to the
+/// members in its slot, with the incarnation of the hub they are to mean.
 fn hub_of(hub: &Attempt, incarnation: u64) -> Counterpart {
-    let listens = hub.table().seats()[0].cohort.clone();
+    let listens = hub.table().seats()[hub.slot() as usize].cohort.clone();
     Counterpart {
         incarnation,
         address: listens.expect("a member of the hub says where it listens"),
@@ -95,7 +98,7 @@ async fn seated(
 
 /// A cohort of three gangs. Gang 0 is the hub, and `spokes[at]` is gang `at + 1`.
 struct Cast {
-    hub: Hub,
+    hub: Publisher,
     spokes: Vec<Spoke>,
     attempts: Vec<Attempt>,
 }
@@ -115,7 +118,7 @@ fn cohort<T>(hub_deadline: Duration, spoke_deadline: Duration, windows: impl Asy
             hosts.push(host);
         }
         let calls = try_join_all(attempts[1..].iter().map(Spoke::call));
-        let (hub, spokes) = try_join(Hub::gather(&attempts[0]), calls).await.unwrap();
+        let (hub, spokes) = try_join(Publisher::gather(&attempts[0]), calls).await.unwrap();
         windows(Cast { hub, spokes, attempts }).await
     });
     for host in hosts {
@@ -166,7 +169,7 @@ fn add(shares: &[(u32, Vec<u8>)]) -> io::Result<Vec<u8>> {
 type Seen = (Window, (u64, u64), Outcome);
 
 /// The hub's part of one window.
-async fn lead(hub: &Hub, state: &mut State) -> io::Result<Seen> {
+async fn lead(hub: &Publisher, state: &mut State) -> io::Result<Seen> {
     let window = hub.open(state.version, b"go").await?;
     let sum = read(&hub.reduce(&window, 0, &share(0), add).await?);
     let outcome = hub.decide(&window, Finding::Holds, b"").await?;
@@ -178,8 +181,8 @@ async fn lead(hub: &Hub, state: &mut State) -> io::Result<Seen> {
 async fn follow(spoke: &Spoke, gang: u32, state: &mut State, finding: Finding) -> io::Result<Seen> {
     let window = spoke.opened().await?.expect("the hub parted");
     let sum = read(&spoke.share(&window, 0, &share(gang)).await?);
-    spoke.report(window.number, state.version, finding, b"").await?;
-    let outcome = spoke.outcome(window.number).await?;
+    spoke.report(&window, state.version, finding).await?;
+    let outcome = spoke.outcome(&window).await?;
     state.apply(&outcome, sum);
     Ok((window, sum, outcome))
 }
@@ -194,7 +197,7 @@ async fn two_stand(cast: &Cast, hub: &mut State, spoke: &mut State) -> Seen {
 
 /// Wait until the hub counts `standing` gangs: it hears of a session that ended when its
 /// watcher next runs.
-async fn noticed(hub: &Hub, standing: usize) {
+async fn noticed(hub: &Publisher, standing: usize) {
     let began = Instant::now();
     while hub.standing().len() != standing {
         assert!(began.elapsed() < LONG, "the hub still counts {:?}", hub.standing());
@@ -402,7 +405,7 @@ fn the_hub_times_a_spoke_and_a_spoke_waits_for_the_hub() {
         let silent = async {
             let window = cast.spokes[1].opened().await?.expect("the hub parted");
             cast.spokes[1].share(&window, 0, &share(2)).await?;
-            cast.spokes[1].outcome(window.number).await
+            cast.spokes[1].outcome(&window).await
         };
         let (led, followed, silent) = join3(led, follow(&cast.spokes[0], 1, &mut first, Finding::Holds), silent).await;
         let (window, sum, outcome) = led.unwrap();
@@ -425,7 +428,7 @@ fn the_hub_times_a_spoke_inside_a_transfer() {
         // This gang never sends the share the hub asks it for.
         let silent = async {
             let window = cast.spokes[1].opened().await?.expect("the hub parted");
-            cast.spokes[1].outcome(window.number).await
+            cast.spokes[1].outcome(&window).await
         };
         let (led, followed, silent) = join3(
             lead(&cast.hub, &mut hub),
@@ -483,46 +486,41 @@ fn a_spoke_whose_own_attempt_ends_stops_waiting_and_the_hub_goes_on() {
 }
 
 #[test]
-fn a_word_too_long_to_say_ends_the_attempt_of_who_says_it() {
+fn a_word_too_long_to_say_ends_the_attempt_of_the_hub() {
+    let long = [0; NOTE_MAX];
+    // A window that is too long to say is not opened.
     cohort(LONG, LONG, async |cast| {
-        let long = [0; NOTE_MAX];
-        let [mut hub, mut first] = [State::default(); 2];
-        let wordy = async {
-            let window = cast.spokes[1].opened().await?.expect("the hub parted");
-            cast.spokes[1].share(&window, 0, &share(2)).await?;
-            let state = window.state;
-            cast.spokes[1].report(window.number, state, Finding::Holds, &long).await
-        };
-        let (led, followed, wordy) = join3(
-            lead(&cast.hub, &mut hub),
-            follow(&cast.spokes[0], 1, &mut first, Finding::Holds),
-            wordy,
-        )
-        .await;
-        let told = wordy.unwrap_err().to_string();
+        let told = cast.hub.open(0, &long).await.unwrap_err().to_string();
         assert!(told.contains("bytes to say"), "{told}");
-        assert!(cast.attempts[2].check().is_err());
-        // The hub heard no report from that gang and lost it.
-        let (window, sum, outcome) = led.unwrap();
-        assert_eq!(outcome.verdict, Verdict::Void);
-        assert_eq!(followed.unwrap(), (window, sum, outcome));
-
-        // A hub whose outcome is too long to say decides nothing, and the gang that waits for
-        // it hears that it is gone.
+        assert!(cast.spokes[0].opened().await.is_err());
+        let ended = cast.attempts[1].check().unwrap_err().to_string();
+        assert!(ended.contains("the hub is gone"), "{ended}");
+    });
+    // A hub whose outcome is too long to say decides nothing, and the gangs that wait for it
+    // hear that it is gone.
+    cohort(LONG, LONG, async |cast| {
+        let [hub, mut first, mut second] = [State::default(); 3];
         let wordy = async {
             let window = cast.hub.open(hub.version, b"go").await?;
             cast.hub.reduce(&window, 0, &share(0), add).await?;
             cast.hub.decide(&window, Finding::Holds, &long).await
         };
-        let (decided, followed) = both(wordy, follow(&cast.spokes[0], 1, &mut first, Finding::Holds)).await;
+        let (decided, one, two) = join3(
+            wordy,
+            follow(&cast.spokes[0], 1, &mut first, Finding::Holds),
+            follow(&cast.spokes[1], 2, &mut second, Finding::Holds),
+        )
+        .await;
         let told = decided.unwrap_err().to_string();
         assert!(told.contains("bytes to say"), "{told}");
-        // What the gang's own wait says depends on what it was doing when the hub went. What
+        // What a gang's own wait says depends on what it was doing when the hub went. What
         // ended its attempt does not.
-        followed.unwrap_err();
-        let ended = cast.attempts[1].check().unwrap_err().to_string();
-        assert!(ended.contains("the hub is gone"), "{ended}");
-        assert_eq!([hub, first], [State::default(); 2]);
+        for (followed, attempt) in [one, two].into_iter().zip(&cast.attempts[1..]) {
+            followed.unwrap_err();
+            let ended = attempt.check().unwrap_err().to_string();
+            assert!(ended.contains("the hub is gone"), "{ended}");
+        }
+        assert_eq!([first, second], [State::default(); 2]);
     });
 }
 
@@ -572,10 +570,14 @@ fn a_caller_that_is_no_spoke_of_the_cohort_is_left_out() {
             let second = Spoke::call(&second).await?;
             io::Result::Ok((first, second))
         };
-        let (gathered, (one, two)) = try_join(Hub::gather(&hub), calls).await.unwrap();
+        let (gathered, (one, two)) = try_join(Publisher::gather(&hub), calls).await.unwrap();
         assert_eq!(*gathered.standing(), [member(0), member(1), member(2)]);
         // A hub gathers once, and a member that was handed no hub has none to call.
-        assert!(Hub::gather(&hub).await.is_err_and(|error| refusal(&error).is_some()));
+        assert!(
+            Publisher::gather(&hub)
+                .await
+                .is_err_and(|error| refusal(&error).is_some())
+        );
         assert!(Spoke::call(&hub).await.is_err_and(|error| refusal(&error).is_some()));
 
         let [mut led, mut first, mut second] = [State::default(); 3];
@@ -592,4 +594,290 @@ fn a_caller_that_is_no_spoke_of_the_cohort_is_left_out() {
     for host in hosts {
         host.join().unwrap().unwrap();
     }
+}
+
+const SLOTS: u32 = 2;
+
+/// Every member of the gang `number`, which has two, started, and the thread that hosts its
+/// meeting point. The members of another gang than the hub are handed where those of `hub`
+/// listen.
+async fn pair(
+    number: u32,
+    hub: Option<&[Attempt]>,
+    pass_deadline: Duration,
+) -> (Vec<Attempt>, JoinHandle<io::Result<()>>) {
+    let identity = Identity {
+        slots: SLOTS,
+        ..identity(number)
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bootstrap = |slot: u32| Bootstrap {
+        gang: identity.clone(),
+        slot,
+        gangs: GANGS,
+        hub: hub.map(|hub| hub_of(&hub[slot as usize], member(0).incarnation)),
+        rendezvous: listener.local_addr().unwrap().to_string().into(),
+        rendezvous_deadline: LONG,
+        pass_deadline,
+        lifeline: None,
+        job: Entries::default(),
+        member: Entries::default(),
+    };
+    let bootstraps: Vec<Bootstrap> = (0..SLOTS).map(bootstrap).collect();
+    let host = std::thread::spawn(move || serve(listener, identity, LONG));
+    let published = Entries::default();
+    let joins = bootstraps.iter().map(|bootstrap| join(bootstrap, &published));
+    let attempts = try_join_all(joins).await.unwrap();
+    try_join_all(attempts.iter().map(Attempt::start)).await.unwrap();
+    (attempts, host)
+}
+
+/// A cohort of three gangs of two members. The publisher is the hub's member in slot 0 and
+/// the relay its member in slot 1. `spokes[at][slot]` is a member of gang `at + 1`, and
+/// `attempts[gang][slot]` one of any gang.
+struct Wide {
+    hub: Publisher,
+    relay: Relay,
+    spokes: Vec<Vec<Spoke>>,
+    attempts: Vec<Vec<Attempt>>,
+}
+
+/// Run `windows` on a cohort of gangs of two that is in session, with a deadline on the waits
+/// of the hub gang.
+fn wide<T>(hub_deadline: Duration, windows: impl AsyncFnOnce(Wide) -> T) -> T {
+    let mut hosts = Vec::new();
+    let done = clumsy_runtime::run(async {
+        let mut attempts: Vec<Vec<Attempt>> = Vec::new();
+        for number in 0..GANGS {
+            let deadline = if number == 0 { hub_deadline } else { LONG };
+            let (members, host) = pair(number, attempts.first().map(Vec::as_slice), deadline).await;
+            attempts.push(members);
+            hosts.push(host);
+        }
+        // Either member of the hub has one part, and the other is not its to take.
+        let [publisher, relay] = &attempts[0][..] else {
+            unreachable!("the hub has two members");
+        };
+        assert!(
+            Publisher::gather(relay)
+                .await
+                .is_err_and(|error| refusal(&error).is_some())
+        );
+        assert!(
+            Relay::gather(publisher)
+                .await
+                .is_err_and(|error| refusal(&error).is_some())
+        );
+        // A caller that says nothing holds up nobody.
+        let listens = publisher.table().seats()[0].cohort.clone().unwrap();
+        let silent = std::net::TcpStream::connect(&*listens).unwrap();
+
+        let calls = attempts[1..]
+            .iter()
+            .map(|gang| try_join_all(gang.iter().map(Spoke::call)));
+        let gathered = try_join3(Publisher::gather(publisher), Relay::gather(relay), try_join_all(calls));
+        let (hub, relay, spokes) = gathered.await.unwrap();
+        drop(silent);
+        windows(Wide {
+            hub,
+            relay,
+            spokes,
+            attempts,
+        })
+        .await
+    });
+    for host in hosts {
+        host.join().unwrap().unwrap();
+    }
+    done
+}
+
+/// What the member in `slot` of `gang` adds to a window: the slots reduce numbers of their
+/// own, so a sum tells which slot it was reduced in.
+fn part_of(gang: u32, slot: u32) -> Vec<u8> {
+    share(gang + 10 * slot)
+}
+
+/// The relay's part of one window, which it reports on with `finding`.
+async fn pass_on(relay: &Relay, state: &mut State, finding: Finding) -> io::Result<Seen> {
+    let window = relay.opened().await?.expect("the publisher parted");
+    let sum = read(&relay.reduce(&window, 0, &part_of(0, 1), add).await?);
+    relay.report(&window, state.version, finding).await?;
+    let outcome = relay.outcome(&window).await?;
+    state.apply(&outcome, sum);
+    Ok((window, sum, outcome))
+}
+
+/// One window of the gangs `stand` besides the hub, in which the member `vetoes` reports a
+/// veto, if any does. The answer is what the two slots saw, each the same at every member.
+async fn round(cast: &Wide, states: &mut [[State; 2]], stand: &[u32], vetoes: Option<(u32, u32)>) -> [Seen; 2] {
+    let finding = |gang: u32, slot: u32| match vetoes {
+        Some(member) if member == (gang, slot) => Finding::Veto,
+        _ => Finding::Holds,
+    };
+    let (hub, others) = states.split_first_mut().unwrap();
+    let [publisher, relay] = hub;
+    let follows = others.iter_mut().zip(1..).filter(|(_, gang)| stand.contains(gang));
+    let follows =
+        follows.flat_map(|(state, gang)| state.iter_mut().zip(0..).map(move |(state, slot)| (state, gang, slot)));
+    let follows = follows.map(|(state, gang, slot)| async move {
+        let spoke = &cast.spokes[gang as usize - 1][slot as usize];
+        let window = spoke.opened().await?.expect("the hub parted");
+        let sum = read(&spoke.share(&window, 0, &part_of(gang, slot)).await?);
+        spoke.report(&window, state.version, finding(gang, slot)).await?;
+        let outcome = spoke.outcome(&window).await?;
+        state.apply(&outcome, sum);
+        io::Result::Ok((slot, (window, sum, outcome)))
+    });
+    let (led, passed, followed) = join3(
+        lead(&cast.hub, publisher),
+        pass_on(&cast.relay, relay, finding(0, 1)),
+        join_all(follows),
+    )
+    .await;
+    let seen = [led.unwrap(), passed.unwrap()];
+    for followed in followed {
+        let (slot, followed) = followed.unwrap();
+        assert_eq!(followed, seen[slot as usize]);
+    }
+    // One window and one outcome for both slots, and a sum for each.
+    assert_eq!((&seen[0].0, &seen[0].2), (&seen[1].0, &seen[1].2));
+    seen
+}
+
+#[test]
+fn every_slot_commits_what_the_publisher_decides() {
+    wide(LONG, async |cast| {
+        let mut states = [[State::default(); 2]; 3];
+        for number in 0..2 {
+            let [first, second] = round(&cast, &mut states, &[1, 2], None).await;
+            let sealed: Box<[Member]> = (0..GANGS).map(member).collect();
+            assert_eq!(
+                (first.0.generation, first.0.number, first.0.sealed),
+                (0, number, sealed)
+            );
+            assert_eq!((first.1, second.1), ((6, 3), (36, 3)));
+            assert_eq!(first.2.verdict, Verdict::Commit);
+        }
+        let twice = |total: u64| State { version: 2, total };
+        assert_eq!(states, [[twice(12), twice(72)]; 3]);
+
+        let spokes = cast.spokes.iter().flatten().map(Spoke::finish);
+        let (hub, relay, spokes) = join3(cast.hub.finish(), cast.relay.finish(), join_all(spokes)).await;
+        hub.unwrap();
+        relay.unwrap();
+        spokes.into_iter().for_each(|parted| parted.unwrap());
+        // The members of a gang part from each other at once.
+        let parts = cast.attempts.iter().flatten().map(Attempt::finish);
+        try_join_all(parts).await.unwrap();
+    });
+}
+
+#[test]
+fn a_veto_in_any_slot_skips_the_window_in_every_slot() {
+    wide(LONG, async |cast| {
+        let mut states = [[State::default(); 2]; 3];
+        // A spoke in the relay's slot, and the relay itself.
+        for vetoes in [(2, 1), (0, 1)] {
+            let [first, second] = round(&cast, &mut states, &[1, 2], Some(vetoes)).await;
+            assert_eq!((first.1, second.1), ((6, 3), (36, 3)));
+            assert_eq!(first.2.verdict, Verdict::Skip);
+        }
+        // A member of the relay's slot that computed from another state.
+        states[1][1].version = 7;
+        let [first, _] = round(&cast, &mut states, &[1, 2], None).await;
+        assert_eq!(first.2.verdict, Verdict::Skip);
+        states[1][1].version = 0;
+        states[0][1].version = 7;
+        let [first, _] = round(&cast, &mut states, &[1, 2], None).await;
+        assert_eq!(first.2.verdict, Verdict::Skip);
+        states[0][1].version = 0;
+        assert_eq!(states, [[State::default(); 2]; 3]);
+
+        // Nobody was lost, so the membership and its generation stand.
+        let [first, _] = round(&cast, &mut states, &[1, 2], None).await;
+        assert_eq!(
+            (first.0.generation, first.0.number, first.2.verdict),
+            (0, 4, Verdict::Commit)
+        );
+        let once = |total: u64| State { version: 1, total };
+        assert_eq!(states, [[once(6), once(36)]; 3]);
+    });
+}
+
+#[test]
+fn a_gang_lost_in_one_slot_is_void_and_expelled_in_every_slot() {
+    wide(Duration::from_millis(300), async |cast| {
+        let mut states = [[State::default(); 2]; 3];
+        let (hub, others) = states.split_first_mut().unwrap();
+        let [publisher, relay] = hub;
+        let [first, _] = others else {
+            unreachable!("there are two spoke gangs");
+        };
+        let [upper, lower] = first;
+        let follow = async |slot: u32, state: &mut State| {
+            let spoke = &cast.spokes[0][slot as usize];
+            let window = spoke.opened().await?.expect("the hub parted");
+            let sum = read(&spoke.share(&window, 0, &part_of(1, slot)).await?);
+            spoke.report(&window, state.version, Finding::Holds).await?;
+            let outcome = spoke.outcome(&window).await?;
+            state.apply(&outcome, sum);
+            io::Result::Ok((window, sum, outcome))
+        };
+        // Gang 2 does its whole part in slot 0. In slot 1 it sends its share and never
+        // reports, so the relay loses it at the deadline of a pass.
+        let whole = async {
+            let spoke = &cast.spokes[1][0];
+            let window = spoke.opened().await?.expect("the hub parted");
+            spoke.share(&window, 0, &part_of(2, 0)).await?;
+            spoke.report(&window, 0, Finding::Holds).await?;
+            spoke.outcome(&window).await
+        };
+        let silent = async {
+            let spoke = &cast.spokes[1][1];
+            let window = spoke.opened().await?.expect("the hub parted");
+            spoke.share(&window, 0, &part_of(2, 1)).await?;
+            spoke.outcome(&window).await
+        };
+        let hub = both(lead(&cast.hub, publisher), pass_on(&cast.relay, relay, Finding::Holds));
+        let gang = both(follow(0, upper), follow(1, lower));
+        let ((led, passed), (one, two), (_, silent)) = join3(hub, gang, both(whole, silent)).await;
+        // Every share was reduced in both slots, and the window is void in both.
+        let (led, passed) = (led.unwrap(), passed.unwrap());
+        assert_eq!((led.1, passed.1), ((6, 3), (36, 3)));
+        assert_eq!((led.2.verdict, &passed.2), (Verdict::Void, &led.2));
+        assert_eq!((one.unwrap(), two.unwrap()), (led, passed));
+        let ended = silent.unwrap_err().to_string();
+        assert!(ended.contains("the hub is gone"), "{ended}");
+        assert_eq!(states, [[State::default(); 2]; 3]);
+
+        // The next window is sealed without the gang in both slots, and its member that did
+        // nothing wrong was parted from as well.
+        let [first, second] = round(&cast, &mut states, &[1], None).await;
+        assert_eq!((first.0.generation, first.0.number), (1, 1));
+        assert_eq!(*first.0.sealed, [member(0), member(1)]);
+        assert_eq!((first.1, second.1), ((3, 2), (23, 2)));
+        assert_eq!(first.2.verdict, Verdict::Commit);
+        assert!(cast.attempts[2].iter().all(|attempt| attempt.check().is_err()));
+        assert!(cast.spokes[1][0].opened().await.is_err());
+    });
+}
+
+#[test]
+fn the_end_of_a_relay_ends_the_hub_and_every_spoke() {
+    wide(LONG, async |cast| {
+        let ends = async {
+            sleep(Duration::from_millis(20)).await;
+            cast.attempts[0][1].poison("killed");
+        };
+        let waits = join_all(cast.spokes.iter().flatten().map(Spoke::opened));
+        let (waited, ()) = both(waits, ends).await;
+        for (waited, attempt) in waited.into_iter().zip(cast.attempts[1..].iter().flatten()) {
+            waited.unwrap_err();
+            let ended = attempt.check().unwrap_err().to_string();
+            assert!(ended.contains("the hub is gone"), "{ended}");
+        }
+        assert!(cast.hub.open(0, b"").await.is_err());
+        assert!(cast.relay.opened().await.is_err());
+    });
 }
