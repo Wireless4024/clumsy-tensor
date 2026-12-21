@@ -2,7 +2,7 @@
 //! scalar specialization, grouped role and exact backward entries.
 //!
 //! Native coverage is deliberately asymmetric: Log1p has F32 forward/backward,
-//! Log10 has F32 forward only, and F16 has forward entries only. Host decimal
+//! Log10 has F32 forward only, and F16 and raw FP8 take F32 gradients. Host decimal
 //! rows have separate contracts. Selectors filter these declarations.
 use crate::backward::BackwardArgs;
 use crate::backward_exports::backward_entries;
@@ -126,10 +126,10 @@ unary_table! {
     clumsy_sqr_i64: (Sqr, i64, ()), () => Sqr, self => (); unswitch, none, forward_only;
     clumsy_sqr_f32: (Sqr, f32, ()), () => Sqr, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_sqr_f64: (Sqr, f64, ()), () => Sqr, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_sqr_f16: (Sqr, F16, ()), () => Sqr, self => (); unswitch, none, forward_only;
+    clumsy_sqr_f16: (Sqr, F16, ()), () => Sqr, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_sqr_bf16: (Sqr, BF16, ()), () => Sqr, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
-    clumsy_sqr_f8e4m3fn: (Sqr, F8E4M3FN, ()), () => Sqr, self => (); unswitch, none, forward_only;
-    clumsy_sqr_f8e5m2: (Sqr, F8E5M2, ()), () => Sqr, self => (); unswitch, none, forward_only;
+    clumsy_sqr_f8e4m3fn: (Sqr, F8E4M3FN, ()), () => Sqr, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
+    clumsy_sqr_f8e5m2: (Sqr, F8E5M2, ()), () => Sqr, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
 
     clumsy_cube_u8: (Cube, u8, ()), () => Cube, self => (); unswitch, none, forward_only;
     clumsy_cube_i8: (Cube, i8, ()), () => Cube, self => (); unswitch, none, forward_only;
@@ -141,10 +141,10 @@ unary_table! {
     clumsy_cube_i64: (Cube, i64, ()), () => Cube, self => (); unswitch, none, forward_only;
     clumsy_cube_f32: (Cube, f32, ()), () => Cube, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_cube_f64: (Cube, f64, ()), () => Cube, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_cube_f16: (Cube, F16, ()), () => Cube, self => (); unswitch, none, forward_only;
+    clumsy_cube_f16: (Cube, F16, ()), () => Cube, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_cube_bf16: (Cube, BF16, ()), () => Cube, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
-    clumsy_cube_f8e4m3fn: (Cube, F8E4M3FN, ()), () => Cube, self => (); unswitch, none, forward_only;
-    clumsy_cube_f8e5m2: (Cube, F8E5M2, ()), () => Cube, self => (); unswitch, none, forward_only;
+    clumsy_cube_f8e4m3fn: (Cube, F8E4M3FN, ()), () => Cube, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
+    clumsy_cube_f8e5m2: (Cube, F8E5M2, ()), () => Cube, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
 
     clumsy_identity_u8: (Identity, u8, ()), () => Identity, self => (); unswitch, none, forward_only;
     clumsy_identity_i8: (Identity, i8, ()), () => Identity, self => (); unswitch, none, forward_only;
@@ -156,7 +156,7 @@ unary_table! {
     clumsy_identity_i64: (Identity, i64, ()), () => Identity, self => (); unswitch, none, forward_only;
     clumsy_identity_f32: (Identity, f32, ()), () => Identity, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_identity_f64: (Identity, f64, ()), () => Identity, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_identity_f16: (Identity, F16, ()), () => Identity, self => (); unswitch, none, forward_only;
+    clumsy_identity_f16: (Identity, F16, ()), () => Identity, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_identity_bf16: (Identity, BF16, ()), () => Identity, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_neg_u8: (Neg, u8, ()), () => Neg, self => (); unswitch, none, forward_only;
@@ -169,7 +169,7 @@ unary_table! {
     clumsy_neg_i64: (Neg, i64, ()), () => Neg, self => (); unswitch, none, forward_only;
     clumsy_neg_f32: (Neg, f32, ()), () => Neg, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_neg_f64: (Neg, f64, ()), () => Neg, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_neg_f16: (Neg, F16, ()), () => Neg, self => (); unswitch, none, forward_only;
+    clumsy_neg_f16: (Neg, F16, ()), () => Neg, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_neg_bf16: (Neg, BF16, ()), () => Neg, self => (); unswitch, none, backward ["_bf16" => BF16 => map_bf16, "_f32" => f32 => map_bf16];
 
     clumsy_abs_u8: (Abs, u8, ()), () => Abs, self => (); unswitch, none, forward_only;
@@ -182,7 +182,7 @@ unary_table! {
     clumsy_abs_i64: (Abs, i64, ()), () => Abs, self => (); unswitch, none, forward_only;
     clumsy_abs_f32: (Abs, f32, ()), () => Abs, self => (); unswitch, contiguous_grouped, backward ["" => f32 => map];
     clumsy_abs_f64: (Abs, f64, ()), () => Abs, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_abs_f16: (Abs, F16, ()), () => Abs, self => (); unswitch, none, forward_only;
+    clumsy_abs_f16: (Abs, F16, ()), () => Abs, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_abs_bf16: (Abs, BF16, ()), () => Abs, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_relu_u8: (Relu, u8, ()), () => Relu, self => (); unswitch, none, forward_only;
@@ -195,7 +195,7 @@ unary_table! {
     clumsy_relu_i64: (Relu, i64, ()), () => Relu, self => (); unswitch, none, forward_only;
     clumsy_relu_f32: (Relu, f32, ()), () => Relu, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_relu_f64: (Relu, f64, ()), () => Relu, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_relu_f16: (Relu, F16, ()), () => Relu, self => (); unswitch, none, forward_only;
+    clumsy_relu_f16: (Relu, F16, ()), () => Relu, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_relu_bf16: (Relu, BF16, ()), () => Relu, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_sign_u8: (Sign, u8, ()), () => Sign, self => (); unswitch, none, forward_only;
@@ -208,7 +208,7 @@ unary_table! {
     clumsy_sign_i64: (Sign, i64, ()), () => Sign, self => (); unswitch, none, forward_only;
     clumsy_sign_f32: (Sign, f32, ()), () => Sign, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_sign_f64: (Sign, f64, ()), () => Sign, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_sign_f16: (Sign, F16, ()), () => Sign, self => (); unswitch, none, forward_only;
+    clumsy_sign_f16: (Sign, F16, ()), () => Sign, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_sign_bf16: (Sign, BF16, ()), () => Sign, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_ceil_u8: (Ceil, u8, ()), () => Ceil, self => (); unswitch, none, forward_only;
@@ -221,7 +221,7 @@ unary_table! {
     clumsy_ceil_i64: (Ceil, i64, ()), () => Ceil, self => (); unswitch, none, forward_only;
     clumsy_ceil_f32: (Ceil, f32, ()), () => Ceil, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_ceil_f64: (Ceil, f64, ()), () => Ceil, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_ceil_f16: (Ceil, F16, ()), () => Ceil, self => (); unswitch, none, forward_only;
+    clumsy_ceil_f16: (Ceil, F16, ()), () => Ceil, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_ceil_bf16: (Ceil, BF16, ()), () => Ceil, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_floor_u8: (Floor, u8, ()), () => Floor, self => (); unswitch, none, forward_only;
@@ -234,17 +234,17 @@ unary_table! {
     clumsy_floor_i64: (Floor, i64, ()), () => Floor, self => (); unswitch, none, forward_only;
     clumsy_floor_f32: (Floor, f32, ()), () => Floor, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_floor_f64: (Floor, f64, ()), () => Floor, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_floor_f16: (Floor, F16, ()), () => Floor, self => (); unswitch, none, forward_only;
+    clumsy_floor_f16: (Floor, F16, ()), () => Floor, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_floor_bf16: (Floor, BF16, ()), () => Floor, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_exp_f32: (Exp, f32, ()), () => Exp, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_exp_f64: (Exp, f64, ()), () => Exp, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_exp_f16: (Exp, F16, ()), () => Exp, self => (); unswitch, none, forward_only;
+    clumsy_exp_f16: (Exp, F16, ()), () => Exp, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_exp_bf16: (Exp, BF16, ()), () => Exp, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_log_f32: (Log, f32, ()), () => Log, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_log_f64: (Log, f64, ()), () => Log, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_log_f16: (Log, F16, ()), () => Log, self => (); unswitch, none, forward_only;
+    clumsy_log_f16: (Log, F16, ()), () => Log, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_log_bf16: (Log, BF16, ()), () => Log, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_sin_f32: (Sin, f32, ()), () => Sin, self => (); unswitch, grouped, backward ["" => f32 => map];
@@ -267,42 +267,42 @@ unary_table! {
     clumsy_round_i64: (Round, i64, Round), value => value, self => *self; unswitch, none, forward_only;
     clumsy_round_f32: (Round, f32, Round), value => value, self => *self; unswitch, grouped, backward ["" => f32 => map];
     clumsy_round_f64: (Round, f64, Round), value => value, self => *self; unswitch, none, backward ["" => f64 => map];
-    clumsy_round_f16: (Round, F16, Round), value => value, self => *self; unswitch, none, forward_only;
+    clumsy_round_f16: (Round, F16, Round), value => value, self => *self; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_round_bf16: (Round, BF16, Round), value => value, self => *self; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_sqrt_f32: (Sqrt, f32, Sqrt), value => value, self => *self; unswitch, grouped, backward ["" => f32 => map];
     clumsy_sqrt_f64: (Sqrt, f64, Sqrt), value => value, self => *self; unswitch, none, backward ["" => f64 => map];
-    clumsy_sqrt_f16: (Sqrt, F16, Sqrt), value => value, self => *self; unswitch, none, forward_only;
+    clumsy_sqrt_f16: (Sqrt, F16, Sqrt), value => value, self => *self; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_sqrt_bf16: (Sqrt, BF16, Sqrt), value => value, self => *self; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_rsqrt_f32: (Rsqrt, f32, Rsqrt), value => value, self => *self; unswitch, grouped, backward ["" => f32 => map];
     clumsy_rsqrt_f64: (Rsqrt, f64, Rsqrt), value => value, self => *self; unswitch, none, backward ["" => f64 => map];
-    clumsy_rsqrt_f16: (Rsqrt, F16, Rsqrt), value => value, self => *self; unswitch, none, forward_only;
+    clumsy_rsqrt_f16: (Rsqrt, F16, Rsqrt), value => value, self => *self; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_rsqrt_bf16: (Rsqrt, BF16, Rsqrt), value => value, self => *self; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_recip_f32: (Recip, f32, Recip), value => value, self => *self; unswitch, grouped, backward ["" => f32 => map];
     clumsy_recip_f64: (Recip, f64, Recip), value => value, self => *self; unswitch, none, backward ["" => f64 => map];
-    clumsy_recip_f16: (Recip, F16, Recip), value => value, self => *self; unswitch, none, forward_only;
+    clumsy_recip_f16: (Recip, F16, Recip), value => value, self => *self; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_recip_bf16: (Recip, BF16, Recip), value => value, self => *self; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_gelu_f32: (Gelu, f32, Gelu), value => value, self => *self; unswitch, grouped, backward ["" => f32 => map];
     clumsy_gelu_f64: (Gelu, f64, Gelu), value => value, self => *self; unswitch, none, backward ["" => f64 => map];
-    clumsy_gelu_f16: (Gelu, F16, Gelu), value => value, self => *self; unswitch, none, forward_only;
+    clumsy_gelu_f16: (Gelu, F16, Gelu), value => value, self => *self; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_gelu_bf16: (Gelu, BF16, Gelu), value => value, self => *self; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_sigmoid_f32: (Sigmoid, f32, Sigmoid), value => value, self => *self; unswitch, grouped, backward ["" => f32 => map];
     clumsy_sigmoid_f64: (Sigmoid, f64, Sigmoid), value => value, self => *self; unswitch, none, backward ["" => f64 => map];
-    clumsy_sigmoid_f16: (Sigmoid, F16, Sigmoid), value => value, self => *self; unswitch, none, forward_only;
+    clumsy_sigmoid_f16: (Sigmoid, F16, Sigmoid), value => value, self => *self; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_sigmoid_bf16: (Sigmoid, BF16, Sigmoid), value => value, self => *self; unswitch, none, backward ["_bf16" => BF16 => map_bf16, "_f32" => f32 => map_bf16];
 
     clumsy_silu_f32: (Silu, f32, Silu), value => value, self => *self; unswitch, grouped, backward ["" => f32 => map];
     clumsy_silu_f64: (Silu, f64, Silu), value => value, self => *self; unswitch, none, backward ["" => f64 => map];
-    clumsy_silu_f16: (Silu, F16, Silu), value => value, self => *self; unswitch, none, forward_only;
+    clumsy_silu_f16: (Silu, F16, Silu), value => value, self => *self; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_silu_bf16: (Silu, BF16, Silu), value => value, self => *self; unswitch, none, backward ["_bf16" => BF16 => map_bf16, "_f32" => f32 => map_bf16];
 
     clumsy_tanh_f32: (Tanh, f32, Tanh), value => value, self => *self; unswitch, hip_contiguous_grouped, backward ["" => f32 => map];
     clumsy_tanh_f64: (Tanh, f64, Tanh), value => value, self => *self; unswitch, none, backward ["" => f64 => map];
-    clumsy_tanh_f16: (Tanh, F16, Tanh), value => value, self => *self; unswitch, none, forward_only;
+    clumsy_tanh_f16: (Tanh, F16, Tanh), value => value, self => *self; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_tanh_bf16: (Tanh, BF16, Tanh), value => value, self => *self; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_derivative_exp_f32: (DerivativeExp, f32, DerivativeExp), value => value, self => *self; unswitch, none, backward ["" => f32 => map];
@@ -313,36 +313,36 @@ unary_table! {
 
     clumsy_powf_f32: (UPowf<f32>, f32, f32), value => UPowf(value), self => self.0; unswitch, grouped, backward ["" => f32 => map];
     clumsy_powf_f64: (UPowf<f64>, f64, f64), value => UPowf(value), self => self.0; unswitch, none, backward ["" => f64 => map];
-    clumsy_powf_f16: (UPowf<f32>, F16, f32), value => UPowf(value), self => self.0; unswitch, none, forward_only;
+    clumsy_powf_f16: (UPowf<f32>, F16, f32), value => UPowf(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_powf_bf16: (UPowf<f32>, BF16, f32), value => UPowf(value), self => self.0; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
-    clumsy_powf_f8e4m3fn: (UPowf<f32>, F8E4M3FN, f32), value => UPowf(value), self => self.0; unswitch, none, forward_only;
-    clumsy_powf_f8e5m2: (UPowf<f32>, F8E5M2, f32), value => UPowf(value), self => self.0; unswitch, none, forward_only;
+    clumsy_powf_f8e4m3fn: (UPowf<f32>, F8E4M3FN, f32), value => UPowf(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
+    clumsy_powf_f8e5m2: (UPowf<f32>, F8E5M2, f32), value => UPowf(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
 
     clumsy_powi_f32: (UPowi, f32, u32), value => UPowi(value), self => self.0; unswitch, grouped, backward ["" => f32 => map];
     clumsy_powi_f64: (UPowi, f64, u32), value => UPowi(value), self => self.0; unswitch, none, backward ["" => f64 => map];
-    clumsy_powi_f16: (UPowi, F16, u32), value => UPowi(value), self => self.0; unswitch, none, forward_only;
+    clumsy_powi_f16: (UPowi, F16, u32), value => UPowi(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_powi_bf16: (UPowi, BF16, u32), value => UPowi(value), self => self.0; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
-    clumsy_powi_f8e4m3fn: (UPowi, F8E4M3FN, u32), value => UPowi(value), self => self.0; unswitch, none, forward_only;
-    clumsy_powi_f8e5m2: (UPowi, F8E5M2, u32), value => UPowi(value), self => self.0; unswitch, none, forward_only;
+    clumsy_powi_f8e4m3fn: (UPowi, F8E4M3FN, u32), value => UPowi(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
+    clumsy_powi_f8e5m2: (UPowi, F8E5M2, u32), value => UPowi(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
 
     clumsy_erf_f32: (Erf, f32, ()), () => Erf, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_erf_f64: (Erf, f64, ()), () => Erf, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_erf_f16: (Erf, F16, ()), () => Erf, self => (); unswitch, none, forward_only;
+    clumsy_erf_f16: (Erf, F16, ()), () => Erf, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_erf_bf16: (Erf, BF16, ()), () => Erf, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_normcdf_f32: (NormCdf, f32, ()), () => NormCdf, self => (); unswitch, grouped, backward ["" => f32 => map];
     clumsy_normcdf_f64: (NormCdf, f64, ()), () => NormCdf, self => (); unswitch, none, backward ["" => f64 => map];
-    clumsy_normcdf_f16: (NormCdf, F16, ()), () => NormCdf, self => (); unswitch, none, forward_only;
+    clumsy_normcdf_f16: (NormCdf, F16, ()), () => NormCdf, self => (); unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_normcdf_bf16: (NormCdf, BF16, ()), () => NormCdf, self => (); unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_elu_f32: (Elu<f32>, f32, f32), value => Elu(value), self => self.0; unswitch, grouped, backward ["" => f32 => map];
     clumsy_elu_f64: (Elu<f64>, f64, f64), value => Elu(value), self => self.0; unswitch, none, backward ["" => f64 => map];
-    clumsy_elu_f16: (Elu<f32>, F16, f32), value => Elu(value), self => self.0; unswitch, none, forward_only;
+    clumsy_elu_f16: (Elu<f32>, F16, f32), value => Elu(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_elu_bf16: (Elu<f32>, BF16, f32), value => Elu(value), self => self.0; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_affine_f32: (Affine<f32>, f32, Affine<f32>), value => value, self => *self; unswitch, grouped, backward ["" => f32 => map];
     clumsy_affine_f64: (Affine<f64>, f64, Affine<f64>), value => value, self => *self; unswitch, none, backward ["" => f64 => map];
-    clumsy_affine_f16: (Affine<F16>, F16, Affine<F16>), value => value, self => *self; unswitch, none, forward_only;
+    clumsy_affine_f16: (Affine<F16>, F16, Affine<F16>), value => value, self => *self; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_affine_bf16: (Affine<BF16>, BF16, Affine<BF16>), value => value, self => *self; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
     clumsy_affine_u8: (Affine<u8>, u8, Affine<u8>), value => value, self => *self; unswitch, none, forward_only;
     clumsy_affine_u16: (Affine<u16>, u16, Affine<u16>), value => value, self => *self; unswitch, none, forward_only;
@@ -351,27 +351,27 @@ unary_table! {
 
     clumsy_clamp_f32: (Clamp<f32>, f32, Clamp<f32>), value => value, self => *self; unswitch, grouped, backward ["" => f32 => map];
     clumsy_clamp_f64: (Clamp<f64>, f64, Clamp<f64>), value => value, self => *self; unswitch, none, backward ["" => f64 => map];
-    clumsy_clamp_f16: (Clamp<F16>, F16, Clamp<F16>), value => value, self => *self; unswitch, none, forward_only;
+    clumsy_clamp_f16: (Clamp<F16>, F16, Clamp<F16>), value => value, self => *self; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_clamp_bf16: (Clamp<BF16>, BF16, Clamp<BF16>), value => value, self => *self; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_uadd_f32: (UAdd<f32>, f32, f32), value => UAdd(value), self => self.0; unswitch, grouped, backward ["" => f32 => map];
     clumsy_uadd_f64: (UAdd<f64>, f64, f64), value => UAdd(value), self => self.0; unswitch, none, backward ["" => f64 => map];
-    clumsy_uadd_f16: (UAdd<F16>, F16, F16), value => UAdd(value), self => self.0; unswitch, none, forward_only;
+    clumsy_uadd_f16: (UAdd<F16>, F16, F16), value => UAdd(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_uadd_bf16: (UAdd<BF16>, BF16, BF16), value => UAdd(value), self => self.0; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_usub_f32: (USub<f32>, f32, f32), value => USub(value), self => self.0; unswitch, grouped, backward ["" => f32 => map];
     clumsy_usub_f64: (USub<f64>, f64, f64), value => USub(value), self => self.0; unswitch, none, backward ["" => f64 => map];
-    clumsy_usub_f16: (USub<F16>, F16, F16), value => USub(value), self => self.0; unswitch, none, forward_only;
+    clumsy_usub_f16: (USub<F16>, F16, F16), value => USub(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_usub_bf16: (USub<BF16>, BF16, BF16), value => USub(value), self => self.0; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_umul_f32: (UMul<f32>, f32, f32), value => UMul(value), self => self.0; unswitch, grouped, backward ["" => f32 => map];
     clumsy_umul_f64: (UMul<f64>, f64, f64), value => UMul(value), self => self.0; unswitch, none, backward ["" => f64 => map];
-    clumsy_umul_f16: (UMul<F16>, F16, F16), value => UMul(value), self => self.0; unswitch, none, forward_only;
+    clumsy_umul_f16: (UMul<F16>, F16, F16), value => UMul(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_umul_bf16: (UMul<BF16>, BF16, BF16), value => UMul(value), self => self.0; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 
     clumsy_udiv_f32: (UDiv<f32>, f32, f32), value => UDiv(value), self => self.0; unswitch, grouped, backward ["" => f32 => map];
     clumsy_udiv_f64: (UDiv<f64>, f64, f64), value => UDiv(value), self => self.0; unswitch, none, backward ["" => f64 => map];
-    clumsy_udiv_f16: (UDiv<F16>, F16, F16), value => UDiv(value), self => self.0; unswitch, none, forward_only;
+    clumsy_udiv_f16: (UDiv<F16>, F16, F16), value => UDiv(value), self => self.0; unswitch, none, backward ["_f32" => f32 => map_narrow];
     clumsy_udiv_bf16: (UDiv<BF16>, BF16, BF16), value => UDiv(value), self => self.0; unswitch, none, backward ["_bf16" => BF16 => map_narrow, "_f32" => f32 => map_narrow];
 }
 

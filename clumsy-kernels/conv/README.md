@@ -22,9 +22,10 @@ The shared [convolution adjoints](src/backward.rs) use their declared `(T, G, O)
 triples across ordinary and transposed geometry. `T` stores source/weights, `G`
 stores the incoming gradient, and `O` stores the resulting gradient.
 
-F16 convolution adjoints are absent. [Pooling adjoints](src/pool_backward.rs)
-and [nearest/bilinear resize adjoints](src/resize_backward.rs) have no F16 or BF16
-entries; max-pooling tangents also use F32/F64. [Bicubic-axis](src/bicubic.rs)
+F16 convolution and [max-pool adjoints](src/pool_backward.rs) take F32 gradients.
+BF16 max pooling takes BF16 or F32 gradients. Average pooling adjoints, max-pool
+tangents and [nearest/bilinear resize adjoints](src/resize_backward.rs) use
+F32/F64 only. [Bicubic-axis](src/bicubic.rs)
 and [image-column](src/columns.rs) exports are separate interfaces.
 
 ## Shape preparation and ABI
@@ -90,7 +91,7 @@ zero. Empty output accesses no pointer and requires no numerical launch.
 
 The direct path has no shared memory, atomics, implicit packing, im2col scratch,
 matmul call or bias epilogue.
-Tensor supports F32/F64 first-order convolution gradients, rejects capture, and keeps ordinary bias addition separate.
+Tensor rejects capture and keeps ordinary bias addition separate.
 
 With `clumsy.numerical.policy=Fast`, eligible pointwise Conv1D/Conv2D contractions
 use the shared [pointwise worker](src/pointwise.rs). Compact physical channel
@@ -183,8 +184,9 @@ output to positive zero, while empty output touches no pointers.
 
 Strided operands are read directly without zero-insertion/col2im buffers or
 external metadata. Raw callers retain the checked-shape and pointer/lifetime
-obligations in `transpose1d.rs`. The safe Tensor API supports F32/F64 first-order
-gradients and rejects unsupported owners, capture and encoded storage.
+obligations in `transpose1d.rs`. The safe Tensor API uses the same
+[adjoints](#convolution-adjoints) as ordinary convolution and rejects
+unsupported owners, capture and encoded storage.
 Input-scatter oracles, adjoint dot identities and finite differences qualify the
 reference forward/backward behavior; they do not establish performance tuning.
 
@@ -211,7 +213,7 @@ or wrapping integer sums followed by truncating division. Maximum keeps first
 ties and propagates the last NaN in a window.
 Padding, dilation and ceil mode are not implemented.
 
-For F32/F64 windows of at most 256 elements, `clumsy_max_pool2d_with_winners_*`
+For floating windows of at most 256 elements, `clumsy_max_pool2d_with_winners_*`
 also writes a dense U8 offset per output (row-major within the window). Bind
 `Pool2dArgs::winners` to a separate writable allocation for this entry.
 `clumsy_max_pool2d_saved_backward_*` reads those offsets instead of rescanning
@@ -282,7 +284,8 @@ Tensor usage: [Convolution](../../docs/src/tensors/convolution.md).
 
 `backward::ConvBackwardArgs` normalizes 1D geometry to a singleton height and
 retains original input/weight/cotangent strides. Input and weight gradient entries
-cover F32, F64 and BF16 primals. A BF16 primal takes a BF16 cotangent into a BF16
+cover F32, F64, F16 and BF16 primals. F16 uses F32 for both gradient buffers.
+A BF16 primal takes a BF16 cotangent into a BF16
 gradient, or an F32 cotangent into an F32 or BF16 gradient; the `exports!` list in
 `src/backward.rs` names each entry. The packet
 selects ordinary versus transposed geometry. Each output owns one ordered

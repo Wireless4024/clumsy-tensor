@@ -182,15 +182,15 @@ impl SingleRule<2> for Adjoint {
     }
 }
 pub(super) fn record(output: Tensor, input: &Tensor, weight: &Tensor, kind: Kind) -> Result<Tensor> {
-    if input.dtype() == DType::BF16 {
-        let gradient = family::bf16_gradient(&[input, weight], kind.key())?;
+    if matches!(input.dtype(), DType::F16 | DType::BF16) {
+        let gradient = super::narrow_gradient(&[input, weight], kind.key())?;
         return record_single(output, [input.clone(), weight.clone()], Narrow(kind), gradient);
     }
     let gradient = family::float_gradient(output.dtype(), kind.key())?;
     record_single(output, [input.clone(), weight.clone()], kind, gradient)
 }
 
-/// BF16 adjoints widen loads and accumulate in F32, rounding once per contribution.
+/// Narrow adjoints widen loads and accumulate in F32, rounding once per contribution.
 /// This adapter is first-order only; the floating rule retains graph VJP/JVP.
 #[derive(Debug)]
 struct Narrow(Kind);
@@ -223,8 +223,8 @@ impl SingleRule<2> for Narrow {
 pub(super) fn tracked(source: &Tensor, weight: &Tensor) -> Result<bool> {
     let tracked = crate::autograd::recording() && (source.requires_grad() || weight.requires_grad());
     if tracked {
-        if source.dtype() == DType::BF16 {
-            family::bf16_gradient(&[source, weight], "convolution")?;
+        if matches!(source.dtype(), DType::F16 | DType::BF16) {
+            super::narrow_gradient(&[source, weight], "convolution")?;
         } else {
             family::check_same_dtype(source, "convolution")?;
             family::check_same_dtype(weight, "convolution")?;
@@ -233,10 +233,10 @@ pub(super) fn tracked(source: &Tensor, weight: &Tensor) -> Result<bool> {
     Ok(tracked)
 }
 fn adjoint(source: &Tensor, weight: &Tensor, grad: &Tensor, kind: Kind, input: bool) -> Result<Tensor> {
-    let gradient_dtype = if source.dtype() == DType::BF16 && grad.dtype() == DType::F32 {
-        DType::F32
-    } else {
-        source.dtype()
+    let gradient_dtype = match source.dtype() {
+        DType::F16 => DType::F32,
+        DType::BF16 if grad.dtype() == DType::F32 => DType::F32,
+        dtype => dtype,
     };
     for (value, expected) in [
         (source, source.dtype()),
@@ -303,10 +303,10 @@ fn adjoint(source: &Tensor, weight: &Tensor, grad: &Tensor, kind: Kind, input: b
         return Err(TensorError::ShapeMismatch.into());
     }
     let target = if input { source } else { weight };
-    let dtype = if source.dtype() == DType::BF16 {
+    let dtype = if matches!(source.dtype(), DType::F16 | DType::BF16) {
         target
             .gradient_spec()
-            .expect("requested BF16 convolution gradient")
+            .expect("requested narrow convolution gradient")
             .dtype()
     } else {
         source.dtype()
@@ -354,6 +354,7 @@ fn adjoint(source: &Tensor, weight: &Tensor, grad: &Tensor, kind: Kind, input: b
         }};
     }
     let allocation = match (source.dtype(), gradient_dtype, dtype) {
+        (DType::F16, DType::F32, DType::F32) => launch!(crate::F16, f32, f32),
         (DType::F32, DType::F32, DType::F32) => launch!(f32, f32, f32),
         (DType::F64, DType::F64, DType::F64) => launch!(f64, f64, f64),
         (DType::BF16, DType::BF16, DType::BF16) => launch!(crate::BF16, crate::BF16, crate::BF16),

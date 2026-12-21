@@ -352,6 +352,7 @@ macro_rules! exports {($($name:ident=>($ty:ty,$grad:ty,$out:ty)),+) => {paste::p
     }
 }};}
 exports!(f32=>(f32,f32,f32),f64=>(f64,f64,f64),
+    f16_f32=>(clumsy_compute::F16,f32,f32),
     bf16=>(clumsy_compute::BF16,clumsy_compute::BF16,clumsy_compute::BF16),
     bf16_f32=>(clumsy_compute::BF16,f32,f32),
     bf16_f32_bf16=>(clumsy_compute::BF16,f32,clumsy_compute::BF16));

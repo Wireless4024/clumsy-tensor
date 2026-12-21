@@ -7,6 +7,8 @@ use clumsy_compute::launch::{
     PlanResult,
 };
 use clumsy_compute::{
+    Cast,
+    CastImpl,
     Contiguous,
     RawTensor,
     element::{
@@ -59,7 +61,7 @@ pub fn admit<T, S>(a: &PoolBackwardArgs<T, S>) -> Result<u64, LaunchError> {
     Ok(a.len)
 }
 #[clumsy_compute::kernel(plan)]
-pub fn plan<T>(a: &PoolBackwardArgs<T>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+pub fn plan<T, S>(a: &PoolBackwardArgs<T, S>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     LaunchPlan::elementwise(admit(a)?, context)
 }
 pub fn saved_admit<T>(a: &PoolBackwardArgs<T, u8>) -> Result<u64, LaunchError> {
@@ -168,11 +170,15 @@ pub unsafe fn tangent<T: PoolValue<Sum = T>>(a: &impl PoolBackwardArgsView<T, T>
 /// input with no output windows gets zeros. Max replays first equal maxima and
 /// the last NaN in a window, using PoolValue::better.
 #[inline(always)]
-pub unsafe fn map<T: PoolValue<Sum = T>, const MAXIMUM: bool>(a: &impl PoolBackwardArgsView<T, T>) {
+pub unsafe fn map<T: PoolValue + CastImpl<T::Sum>, S: PoolValue, const MAXIMUM: bool>(
+    a: &impl PoolBackwardArgsView<T, S>,
+) where
+    T::Sum: CastImpl<T>,
+{
     let k = a.kernel().map(|n| n as usize);
     let s = a.stride().map(|n| n as usize);
     let ss = Strides4::new(a.source_strides().map(|n| n as usize));
-    gather::<T, T, MAXIMUM>(
+    gather::<T, S, MAXIMUM>(
         a,
         #[inline(always)]
         |[b, c, y, x], [ky, kx]| {
@@ -185,7 +191,10 @@ pub unsafe fn map<T: PoolValue<Sum = T>, const MAXIMUM: bool>(a: &impl PoolBackw
 }
 
 #[inline(always)]
-unsafe fn saved<T: PoolValue<Sum = T>>(a: &impl PoolBackwardArgsView<T, u8>) {
+unsafe fn saved<T: PoolValue + CastImpl<T::Sum>>(a: &impl PoolBackwardArgsView<T, u8>)
+where
+    T::Sum: CastImpl<T>,
+{
     let ss = Strides4::new(a.source_strides().map(|n| n as usize));
     let width = a.kernel()[1] as usize;
     gather::<T, u8, true>(
@@ -213,16 +222,18 @@ fn windows(i: usize, kernel: usize, stride: usize, size: usize) -> (usize, usize
 }
 
 #[inline(always)]
-unsafe fn gather<T: PoolValue<Sum = T>, S: clumsy_compute::memory::MemoryValue, const MAXIMUM: bool>(
+unsafe fn gather<T: PoolValue + CastImpl<T::Sum>, S: clumsy_compute::memory::MemoryValue, const MAXIMUM: bool>(
     a: &impl PoolBackwardArgsView<T, S>,
     selected: impl Fn([usize; 4], [usize; 2]) -> bool,
-) {
+) where
+    T::Sum: CastImpl<T>,
+{
     if a.len() == 0 {
         return;
     }
     let out = RawTensor::new(a.output(), Contiguous::new(a.len() as usize));
     if a.output_size().contains(&0) {
-        out.fill(T::zero());
+        out.fill(T::zero().conv());
         return;
     }
     let input = a.input_size().map(|n| n as usize);
@@ -248,42 +259,61 @@ unsafe fn gather<T: PoolValue<Sum = T>, S: clumsy_compute::memory::MemoryValue, 
                         continue;
                     }
                     let value = a.gradient().get(gs.offset(window));
-                    sum = T::add(sum, if MAXIMUM { value } else { T::average(value, count) });
+                    sum = T::add(
+                        sum,
+                        if MAXIMUM {
+                            value
+                        } else {
+                            T::average(value.conv(), count)
+                        },
+                    );
                 }
             }
-            sum
+            // In particular, round a BF16 cotangent only after the ordered window sum.
+            sum.conv()
         },
     );
 }
-macro_rules! exports {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
+macro_rules! exports {(
+    full: $($name:ident=>$ty:ty),+;
+    replay: $($replay:ident=>($grad:ty,$src:ty)),+;
+    saved: $($saved:ident=>$cotangent:ty),+;
+) => {paste::paste! {$(
     #[clumsy_compute::kernel(launch=plan, admit=admit, entry = crate::pool::Average)]
     /// # Safety
     /// pool_backward::map's original-window, address and completion contract.
-    pub unsafe fn [<clumsy_avg_pool2d_backward_ $name>](args:PoolBackwardArgs<$ty>) {map::<$ty,false>(&args);}
-    #[clumsy_compute::kernel(launch=plan, admit=admit, entry = crate::pool::Maximum)]
-    /// # Safety
-    /// pool_backward::map's original-window, address and completion contract.
-    pub unsafe fn [<clumsy_max_pool2d_backward_ $name>](args:PoolBackwardArgs<$ty>) {map::<$ty,true>(&args);}
-    #[clumsy_compute::kernel(launch=saved_plan, admit=saved_admit, entry = crate::pool::Maximum)]
-    /// # Safety
-    /// As for `map`, except source is an output-shaped U8 winner map from
-    /// the same full windows (area ≤256), addressed with source_strides.
-    pub unsafe fn [<clumsy_max_pool2d_saved_backward_ $name>](args:PoolBackwardArgs<$ty,u8>) {saved::<$ty>(&args);}
+    pub unsafe fn [<clumsy_avg_pool2d_backward_ $name>](args:PoolBackwardArgs<$ty>) {map::<$ty,$ty,false>(&args);}
     #[clumsy_compute::kernel(launch=tangent_plan, admit=tangent_admit, entry = Tangent)]
     /// # Safety
     /// pool_backward::tangent's original-window, address and completion contract.
     pub unsafe fn [<clumsy_max_pool2d_tangent_ $name>](args:PoolBackwardArgs<$ty>) {tangent::<$ty>(&args);}
-
-
+)+$(
+    #[clumsy_compute::kernel(launch=plan, admit=admit, entry = crate::pool::Maximum)]
+    /// # Safety
+    /// pool_backward::map's original-window, address and completion contract.
+    pub unsafe fn [<clumsy_max_pool2d_backward_ $replay>](args:PoolBackwardArgs<$grad,$src>) {map::<$grad,$src,true>(&args);}
+)+$(
+    #[clumsy_compute::kernel(launch=saved_plan, admit=saved_admit, entry = crate::pool::Maximum)]
+    /// # Safety
+    /// As for `map`, except source is an output-shaped U8 winner map from
+    /// the same full windows (area ≤256), addressed with source_strides.
+    pub unsafe fn [<clumsy_max_pool2d_saved_backward_ $saved>](args:PoolBackwardArgs<$cotangent,u8>) {saved::<$cotangent>(&args);}
 )+
     #[cfg(test)]
     pub(crate) fn capabilities(rows: &mut std::vec::Vec<crate::capabilities::Row>) {
         $(
         rows.push(crate::capabilities::entry([<clumsy_avg_pool2d_backward_ $name>]::TYPED));
-        rows.push(crate::capabilities::entry([<clumsy_max_pool2d_backward_ $name>]::TYPED));
-        rows.push(crate::capabilities::entry([<clumsy_max_pool2d_saved_backward_ $name>]::TYPED));
         rows.push(crate::capabilities::entry([<clumsy_max_pool2d_tangent_ $name>]::TYPED));
+        )+$(
+        rows.push(crate::capabilities::entry([<clumsy_max_pool2d_backward_ $replay>]::TYPED));
+        )+$(
+        rows.push(crate::capabilities::entry([<clumsy_max_pool2d_saved_backward_ $saved>]::TYPED));
         )+
     }
 }};}
-exports!(f32=>f32,f64=>f64);
+exports! {
+    full: f32=>f32, f64=>f64;
+    replay: f32=>(f32,f32), f64=>(f64,f64), f16_f32=>(f32,clumsy_compute::F16),
+        bf16_f32=>(f32,clumsy_compute::BF16), bf16=>(clumsy_compute::BF16,clumsy_compute::BF16);
+    saved: f32=>f32, f64=>f64, bf16=>clumsy_compute::BF16;
+}

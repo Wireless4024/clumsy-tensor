@@ -646,26 +646,10 @@ async fn domains(device: &Device) -> Result<()> {
             if matches!(dtype, DType::F8E4M3FN | DType::F8E5M2) && matches!(rule, Rule::Erf | Rule::Elu(_)) {
                 continue;
             }
-            if matches!(device, Device::Cpu) {
-                let y = rule.apply(&x).await?;
-                assert_eq!(
-                    backward(&y, None, BackwardMode::Detached)
-                        .await?
-                        .get(&x)?
-                        .unwrap()
-                        .dtype(),
-                    DType::F32
-                );
-                assert!(backward(&y, None, BackwardMode::Recorded).await.is_err());
-            } else {
-                assert!(matches!(
-                    rule.apply(&x)
-                        .await
-                        .unwrap_err()
-                        .downcast_ref::<clumsy_tensor::TensorError>(),
-                    Some(clumsy_tensor::TensorError::BackwardNotSupported { .. })
-                ));
-            }
+            let y = rule.apply(&x).await?;
+            let gradients = backward(&y, None, BackwardMode::Detached).await?;
+            assert_eq!(gradients.get(&x)?.unwrap().dtype(), DType::F32);
+            assert!(backward(&y, None, BackwardMode::Recorded).await.is_err());
         }
     }
     Ok(())

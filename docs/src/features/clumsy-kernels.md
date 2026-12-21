@@ -60,6 +60,7 @@ does not qualify Tensor admission.
 | Entry group | Values and operations | Exports | Workgroup X |
 | --- | --- | --- | --- |
 | Flat unary backward | Selected rules with F32 values/gradients, or BF16 values with BF16/F32 gradients | 94 | 64 |
+| [Flat unary backward](../kernels/unary-backward.md) with F32 gradients | 30 F16 operations; `sqr`, `cube`, `powf` and `powi` on raw E4M3FN and E5M2 | 38 | 64 |
 | Grouped unary | Selected F32 operations, including grouped contiguous `abs` | 35 | 64 |
 | Full affine | F16, contiguous and strided; native Float64 intermediates required | 2 | 64 |
 | Binary `packet128` | F32/F16/BF16 arithmetic and extrema; U8/U16/U32 extrema; U8 comparisons and bitwise AND/OR | 32 | 64 |
@@ -143,8 +144,9 @@ pointwise matrix schedule. For Tensor dispatch see the
 | Entry | Stored values and constraints |
 | --- | --- |
 | 1D and 2D convolution, transposed convolution, im2col, col2im, average and max pool, nearest resize | U8, U16, U32, I64, F16, BF16, F32, F64. Use OI weights for convolution and IO for transpose. Fold sums overlapping contributions. |
-| Convolution input and weight gradients | F32, F64, BF16. BF16 also accepts F32 seeds with BF16 or F32 output. Represent 1D as a singleton height. |
-| Pool and resize gradients, max pool tangent | F32, F64. Max pooling keeps the first equal maximum and the last NaN. Paired max-pool forward/backward entries can save and reuse U8 offsets for windows of at most 256 elements. |
+| Convolution input and weight gradients | F32, F64, BF16. F16 requires F32 seeds and output. BF16 also accepts F32 seeds with BF16 or F32 output. Represent 1D as a singleton height. |
+| Max pool gradients | F32, F64; F16 with F32 gradients; BF16 with F32 or BF16 gradients. Keep the first equal maximum and the last NaN. Paired entries can save and reuse U8 offsets for windows of at most 256 elements. |
+| Average pool and resize gradients, max pool tangent | F32, F64. |
 | Bilinear resize | F16, BF16, F32, F64, U8, U32. Supply both scale precisions. Integer interpolation requires Float64. A full spatial identity copies the source. |
 | Bicubic axis | F32 or F64 coefficients matching the values, or U8 with signed I16 coefficients. Bind U64 row offsets and indices for the selected spatial axis. |
 

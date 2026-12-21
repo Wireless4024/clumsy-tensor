@@ -274,8 +274,9 @@ metadata travel in its argument record. General spatial and transposed
 convolutions still use the direct schedule.
 
 All four convolutions support F32/F64 gradients, graph VJP and both direct JVP
-modes with matching primal/cotangent dtypes, and first-order BF16 gradients
-with BF16 or F32 cotangents. The higher-order fixture, `jvp_convolution`, runs
+modes with matching primal/cotangent dtypes. First-order backward also accepts
+F16 values with F32 cotangents and BF16 values with BF16 or F32 cotangents.
+The higher-order fixture, `jvp_convolution`, runs
 on the CPU; CUDA/HIP share the rules. Capture and
 encoded tensors remain unsupported. Mixed CPU/CUDA/HIP operands can use the
 existing automatic-transfer permission; execution follows the input owner and
@@ -314,10 +315,9 @@ semantics. A nonempty gradient with no contributing forward terms is initialized
 to positive zero. Structural padding contributes nothing; real zero cotangents
 still participate in multiplication.
 
-Do not mutate saved input/weight values between forward and derivative reuse. No
-new snapshot or mutation-version machinery is introduced. BF16 primals take
-first-order BF16 or F32 cotangents only; other narrow, encoded or mixed
-cotangent signatures and captured backward remain unsupported. The
+Do not mutate saved input/weight values between forward and derivative reuse.
+There is no snapshot. Encoded operands, other mixed cotangent signatures and
+captured backward remain unsupported. The
 finite-difference and lifetime/accumulation consumer is
 `clumsy-tensor/tests/conv_backward.rs`.
 

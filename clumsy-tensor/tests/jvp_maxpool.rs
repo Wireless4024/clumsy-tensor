@@ -651,7 +651,11 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
     }
     let x = make(DType::F32, &[1.; 6], &[1, 1, 2, 3], device).await?;
     let half = x.to_dtype(DType::F16).await?.with_grad()?;
-    assert!(spatial::max_pool2d(&half, pool()).await.is_err());
+    let y = spatial::max_pool2d(&half, pool()).await?;
+    assert_eq!(y.gradient_spec().unwrap().dtype(), DType::F32);
+    assert!(jvp(&[&y], &[&half], &[&x], REJECT).await.is_err());
+    let seed = make(DType::F32, &[1.; 2], &[1, 1, 1, 2], device).await?;
+    assert!(backward(&y, Some(&seed), BackwardMode::Recorded).await.is_err());
     assert!(
         clumsy_tensor::no_grad(async { spatial::max_pool2d(&half, pool()).await })
             .await

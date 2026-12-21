@@ -146,13 +146,13 @@ pub unsafe fn map_bf16<G, P: Copy>(
         },
     );
 }
-/// Use the BF16 operation's configured derivative and adapt only the gradient storage.
+/// Use the narrow operation's configured derivative and adapt only the gradient storage.
 /// # Safety
 /// Same layout and lifetime contract as `map_bf16`.
 #[inline(always)]
-pub unsafe fn map_narrow<G, P: Copy>(
-    op: &impl UnaryBackward<BF16, Output = BF16, InputGrad = f32, OutputGrad = f32>,
-    args: &impl BackwardArgsView<BF16, P, G>,
+pub unsafe fn map_narrow<T: MemoryValue, G, P: Copy>(
+    op: &impl UnaryBackward<T, Output = T, InputGrad = f32, OutputGrad = f32>,
+    args: &impl BackwardArgsView<T, P, G>,
 ) where
     G: MemoryValue + core::ops::Add<Output = G> + CastImpl<f32>,
     f32: CastImpl<G>,

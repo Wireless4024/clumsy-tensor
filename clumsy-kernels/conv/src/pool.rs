@@ -231,8 +231,13 @@ macro_rules! tracked {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
     /// # Safety
     /// `map`'s full-window, memory and saved byte contracts hold.
     pub unsafe fn [<clumsy_max_pool2d_with_winners_ $name>](args:Pool2dArgs<$ty>) {map::<$ty,true,true>(&args);}
-)+}};}
-tracked!(f32=>f32,f64=>f64);
+)+
+    #[cfg(test)]
+    fn tracked_capabilities(rows: &mut std::vec::Vec<crate::capabilities::Row>) {
+        $(rows.push(crate::capabilities::entry([<clumsy_max_pool2d_with_winners_ $name>]::TYPED));)+
+    }
+}};}
+tracked!(f32=>f32,f64=>f64,f16=>clumsy_compute::F16,bf16=>clumsy_compute::BF16);
 macro_rules! exports {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
     #[clumsy_compute::kernel(launch=plan, admit=admit, entry = crate::pool::Average)]
     /// # Safety
@@ -246,8 +251,7 @@ macro_rules! exports {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
 )+
     #[cfg(test)]
     pub(crate) fn capabilities(rows: &mut std::vec::Vec<crate::capabilities::Row>) {
-        rows.push(crate::capabilities::entry(clumsy_max_pool2d_with_winners_f32::TYPED));
-        rows.push(crate::capabilities::entry(clumsy_max_pool2d_with_winners_f64::TYPED));
+        tracked_capabilities(rows);
         $(
         rows.push(crate::capabilities::entry([<clumsy_avg_pool2d_ $name>]::TYPED));
         rows.push(crate::capabilities::entry([<clumsy_max_pool2d_ $name>]::TYPED));

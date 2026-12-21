@@ -1,4 +1,4 @@
-//! BF16 unary rules use the same configured F32 derivative on every execution owner.
+//! Narrow unary rules use the same configured F32 derivative on CPU, CUDA and HIP.
 use super::*;
 use crate::operation::{
     GradientSink,
@@ -22,34 +22,63 @@ impl<T, Op> Capability<T> for Op {
         Ok(None)
     }
 }
-#[derive(Debug)]
-struct Backward<Op>(Op);
+macro_rules! f32_cotangent {
+    ($($ty:ty),+) => {$(
+        impl<Op: BackwardKernel<$ty, f32> + Copy + fmt::Debug + 'static> Capability<$ty> for Op {
+            fn factory(input: &Tensor) -> Result<Option<Factory<Self>>> {
+                factory::<$ty, f32, Op>(input)
+            }
+        }
+    )+};
+}
+f32_cotangent!(crate::F16, crate::F8E4M3FN, crate::F8E5M2);
+
 impl<Op> Capability<crate::BF16> for Op
 where
     Op: BackwardKernel<crate::BF16, crate::BF16> + BackwardKernel<crate::BF16, f32> + Copy + std::fmt::Debug + 'static,
 {
     fn factory(input: &Tensor) -> Result<Option<Factory<Self>>> {
-        // The backward entries have no Dynamic admission, so a dynamic device
-        // declines a tracked input when the value is asked for and not when
-        // its gradient is.
-        #[cfg(feature = "dynamic")]
-        if let crate::DeviceRef::Dynamic(device) = input.device() {
-            return Err(crate::execution::dynamic::unsupported(device, "native unary backward"));
-        }
         let gradient = crate::execution::family::bf16_gradient(&[input], core::any::type_name::<Op>())?;
-        Ok(Some(Factory {
-            record: |op, input, output| {
-                let gradient = crate::execution::family::bf16_gradient(&[input], core::any::type_name::<Op>())?;
-                record_single(output, [input.clone()], Backward(op), gradient)
-            },
-            input: gradient,
-            output: gradient,
-        }))
+        if gradient.dtype == DType::BF16 {
+            factory::<crate::BF16, crate::BF16, Op>(input)
+        } else {
+            factory::<crate::BF16, f32, Op>(input)
+        }
     }
 }
-impl<Op> SingleRule<1> for Backward<Op>
+
+fn factory<T, G, Op>(_input: &Tensor) -> Result<Option<Factory<Op>>>
 where
-    Op: BackwardKernel<crate::BF16, crate::BF16> + BackwardKernel<crate::BF16, f32> + Copy + std::fmt::Debug + 'static,
+    T: TensorElement + fmt::Debug,
+    G: TensorElement + ArithmeticIdentity + fmt::Debug,
+    Op: BackwardKernel<T, G> + Copy + fmt::Debug + 'static,
+{
+    // Decline a tracked dynamic input at forward admission, not during backward.
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = _input.device() {
+        return Err(crate::execution::dynamic::unsupported(device, "native unary backward"));
+    }
+    Ok(Some(Factory {
+        record: |op, input, output| {
+            record_single(
+                output,
+                [input.clone()],
+                Backward::<T, G, Op>(op, PhantomData),
+                services::<G>(),
+            )
+        },
+        input: services::<G>(),
+        output: services::<G>(),
+    }))
+}
+
+#[derive(Debug)]
+struct Backward<T, G, Op>(Op, PhantomData<(T, G)>);
+impl<T, G, Op> SingleRule<1> for Backward<T, G, Op>
+where
+    T: TensorElement + fmt::Debug,
+    G: TensorElement + fmt::Debug,
+    Op: BackwardKernel<T, G> + Copy + fmt::Debug + 'static,
 {
     fn key(&self) -> &'static str {
         core::any::type_name::<Op>()
@@ -64,16 +93,14 @@ where
         grad: &Tensor,
         sink: &mut GradientSink<'_>,
     ) -> Result<()> {
-        sink.write(0, async |target, mode| match grad.dtype() {
-            DType::BF16 => backward::<crate::BF16, _>(self.0, input, output, grad, target, mode).await,
-            DType::F32 => backward::<f32, _>(self.0, input, output, grad, target, mode).await,
-            _ => unreachable!("BF16 unary cotangent admission"),
+        sink.write(0, async |target, mode| {
+            backward::<T, G, _>(self.0, input, output, grad, target, mode).await
         })
         .await
     }
 }
 
-async fn backward<G: TensorElement, Op: BackwardKernel<crate::BF16, G>>(
+async fn backward<T: TensorElement, G: TensorElement, Op: BackwardKernel<T, G>>(
     op: Op,
     input: &Tensor,
     output: &Tensor,
@@ -100,8 +127,8 @@ async fn backward<G: TensorElement, Op: BackwardKernel<crate::BF16, G>>(
                 |inputs, outputs, _| {
                     Ok(prepared
                         .bind(
-                            inputs[0].dense::<crate::BF16>()?,
-                            inputs[1].dense::<crate::BF16>()?,
+                            inputs[0].dense::<T>()?,
+                            inputs[1].dense::<T>()?,
                             inputs[2].dense::<G>()?,
                             outputs[0].dense::<G>()?,
                             op.parameter(),

@@ -61,13 +61,17 @@ output without a numerical launch. CPU/CUDA/HIP need no image for empty work.
 Invalid dimensions/configuration and byte-size overflow still fail before
 allocation, including on empty requests.
 
-Each nonempty forward runs one kernel. A tracked F32/F64 maximum over 2–256
+Each nonempty forward runs one kernel. A tracked maximum over 2–256
 elements saves one byte per output for backward: the winner's offset within
 its window. Other forwards allocate only the result. No indices are returned.
-F32/F64 first-order backward is available on CPU/CUDA/HIP. Capture and encoded
-tensors remain unsupported.
+Capture and encoded tensors remain unsupported.
 
 ## Gradients
+
+On CPU, CUDA and HIP, both operations accept matching F32 or F64 gradients.
+Max pooling also supports first-order F16 with F32 gradients and BF16 with
+F32 or explicit BF16 gradients. Both narrow cases sum overlaps in F32 and
+convert once per input element.
 
 Average pooling divides each output cotangent by the window area and sums its
 overlapping contributions to each input. Maximum pooling follows the forward's
@@ -101,4 +105,4 @@ repeated and mixed derivatives, numerical-zero history and empty/no-window
 domains. Winner decisions are fixed for differentiation, including at ties and
 all-NaN windows; this is the declared winner convention, not a claim of
 classical differentiability there. Detachment shares the original values.
-Narrow/mixed gradients remain unsupported. See [backward coverage](backward-coverage.md).
+See [backward coverage](backward-coverage.md).

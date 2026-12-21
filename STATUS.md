@@ -149,7 +149,8 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   shared-parameter gradients are not supplied.
 - **Every derivative for every operation.** Some operations have no derivative rule, some only first-order rules and some no Taylor rules; support also depends on the element type.
   The [Tensor capability page](docs/src/features/clumsy-tensor.md#differentiation)
-  has the table. See also [backward coverage](docs/src/tensors/backward-coverage.md),
+  includes first-order F16 and raw FP8 unary gradients, plus F16 convolution
+  and F16/BF16 max pooling on CPU, CUDA and HIP. See also [backward coverage](docs/src/tensors/backward-coverage.md),
   [derivative support](docs/src/tensors/derivative-transforms.md) and
   [precision contracts](docs/src/tensors/precision-contracts.md).
 - **Every model feature on every architecture.** The

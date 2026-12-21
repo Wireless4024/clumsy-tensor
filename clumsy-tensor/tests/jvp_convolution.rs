@@ -863,7 +863,10 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
     let w = make(DType::F32, &[3.], &[1, 1, 1], device).await?;
     let half = x.to_dtype(DType::F16).await?.with_grad()?;
     let wh = w.to_dtype(DType::F16).await?;
-    assert!(spatial::conv1d(&half, &wh, Default::default()).await.is_err());
+    let y = spatial::conv1d(&half, &wh, Default::default()).await?;
+    assert_eq!(y.gradient_spec().unwrap().dtype(), DType::F32);
+    assert!(jvp(&[&y], &[&half], &[&x], REJECT).await.is_err());
+    assert!(backward(&y, Some(&x), BackwardMode::Recorded).await.is_err());
     assert!(
         clumsy_tensor::no_grad(async { spatial::conv1d(&half, &wh, Default::default()).await })
             .await

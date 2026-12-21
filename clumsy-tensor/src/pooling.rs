@@ -35,6 +35,8 @@ pub async fn avg_pool2d(source: &Tensor, config: Pool2dConfig) -> Result<Tensor>
 /// non-NaNs and the last NaN in a window is selected. No index output.
 /// Input strides/origin are read directly; output is independent and dense.
 /// Matching F32/F64 support graph VJP/JVP with fixed forward-winner decisions.
+/// F16 takes F32 cotangents; BF16 takes BF16 or F32. Both support first-order
+/// backward only and sum overlapping windows in F32 before the final conversion.
 /// Tracked windows of 2–256 elements retain one winner byte per pooled value for backward.
 pub async fn max_pool2d(source: &Tensor, config: Pool2dConfig) -> Result<Tensor> {
     let attempt = pool(source, config, true);
@@ -44,15 +46,23 @@ pub async fn max_pool2d(source: &Tensor, config: Pool2dConfig) -> Result<Tensor>
 fn pool(source: &Tensor, config: Pool2dConfig, maximum: bool) -> Result<Tensor> {
     let operation = if maximum { "max_pool2d" } else { "avg_pool2d" };
     source.storage().require_dense(operation)?;
-    let tracked = crate::autograd::recording() && source.requires_grad();
-    if tracked {
-        family::check_same_dtype(source, operation)?;
-    }
+    let narrow = maximum && matches!(source.dtype(), DType::F16 | DType::BF16);
+    let gradient = if crate::autograd::recording() && source.requires_grad() {
+        Some(if narrow {
+            crate::conv::narrow_gradient(&[source], operation)?
+        } else {
+            family::check_same_dtype(source, operation)?;
+            family::float_gradient(source.dtype(), operation)?
+        })
+    } else {
+        None
+    };
     crate::capture::reject("pooling capture is not implemented")?;
     let prepared = PreparedPool2d::new(source.layout(), config)?;
     // A singleton has no selection to remember. Larger offsets that don't fit
     // in a byte use the same replay path as higher derivatives.
-    let save = tracked && maximum && config.kernel != [1, 1] && byte_winners(config.kernel.map(|n| n as u64));
+    let save =
+        gradient.is_some() && maximum && config.kernel != [1, 1] && byte_winners(config.kernel.map(|n| n as u64));
     macro_rules! run {
         ($ty:ty, $saved:expr) => {
             typed::<$ty>(source, prepared, maximum, operation, $saved)
@@ -61,22 +71,28 @@ fn pool(source: &Tensor, config: Pool2dConfig, maximum: bool) -> Result<Tensor> 
     let (result, winners) = match source.dtype() {
         DType::F32 => run!(f32, save.then_some(<Pool2dArgs<f32> as Entry<WithWinners>>::KERNEL)),
         DType::F64 => run!(f64, save.then_some(<Pool2dArgs<f64> as Entry<WithWinners>>::KERNEL)),
-        DType::F16 => run!(crate::F16, None),
-        DType::BF16 => run!(crate::BF16, None),
+        DType::F16 => run!(
+            crate::F16,
+            save.then_some(<Pool2dArgs<crate::F16> as Entry<WithWinners>>::KERNEL)
+        ),
+        DType::BF16 => run!(
+            crate::BF16,
+            save.then_some(<Pool2dArgs<crate::BF16> as Entry<WithWinners>>::KERNEL)
+        ),
         DType::U8 => run!(u8, None),
         DType::U16 => run!(u16, None),
         DType::U32 => run!(u32, None),
         DType::I64 => run!(i64, None),
         dtype => Err(TensorError::UnsupportedOperation { operation, dtype }.into()),
     }?;
-    let result = if tracked {
-        let gradient = family::float_gradient(result.dtype(), operation)?;
+    let result = if let Some(gradient) = gradient {
         crate::operation::record::record_single(
             result,
             [source.clone()],
             backward::Pool {
                 config,
                 maximum,
+                narrow,
                 winners,
             },
             gradient,
@@ -102,13 +118,6 @@ fn gradients(
     }
     if let Some(input) = source {
         input.storage().require_dense("pooling backward")?;
-        if input.dtype() != grad.dtype() {
-            return Err(TensorError::DType {
-                expected: input.dtype(),
-                actual: grad.dtype(),
-            }
-            .into());
-        }
         if !input.device().same_device(&grad.device()) {
             return Err(TensorError::BackendMismatch.into());
         }
@@ -159,14 +168,26 @@ fn gradients(
             )?
         }};
     }
-    let allocation = match grad.dtype() {
-        DType::F32 if winners.is_some() => run!(f32, u8, Maximum),
-        DType::F64 if winners.is_some() => run!(f64, u8, Maximum),
-        DType::F32 if maximum => run!(f32, f32, Maximum),
-        DType::F64 if maximum => run!(f64, f64, Maximum),
-        DType::F32 => run!(f32, f32, Average),
-        DType::F64 => run!(f64, f64, Average),
-        _ => unreachable!("tracked floating pool"),
+    // Saved offsets need only the cotangent type; replay must read winners
+    // in the original value type. Match the buffer actually bound as source.
+    let allocation = match (maximum, input.dtype(), grad.dtype()) {
+        (true, DType::U8, DType::F32) => run!(f32, u8, Maximum),
+        (true, DType::U8, DType::F64) => run!(f64, u8, Maximum),
+        (true, DType::U8, DType::BF16) => run!(crate::BF16, u8, Maximum),
+        (true, DType::F16, DType::F32) => run!(f32, crate::F16, Maximum),
+        (true, DType::BF16, DType::F32) => run!(f32, crate::BF16, Maximum),
+        (true, DType::BF16, DType::BF16) => run!(crate::BF16, crate::BF16, Maximum),
+        (true, DType::F32, DType::F32) => run!(f32, f32, Maximum),
+        (true, DType::F64, DType::F64) => run!(f64, f64, Maximum),
+        (false, _, DType::F32) => run!(f32, f32, Average),
+        (false, _, DType::F64) => run!(f64, f64, Average),
+        _ => {
+            return Err(TensorError::DType {
+                expected: input.dtype(),
+                actual: grad.dtype(),
+            }
+            .into());
+        }
     };
     // SAFETY: execution::conv::launch returns a fresh allocation of target numel values; the max/average
     // pooling backward entry writes all len outputs (zero when the window grid is empty) inline on CPU
@@ -297,6 +318,7 @@ mod backward {
         pub config: Pool2dConfig,
         pub maximum: bool,
         pub winners: Option<Tensor>,
+        pub narrow: bool,
     }
     impl SingleRule<1> for Pool {
         fn saved_values<'a>(&'a self, visit: &mut dyn FnMut(&'a Tensor)) {
@@ -311,10 +333,10 @@ mod backward {
             &["input"]
         }
         fn graph(&self) -> bool {
-            true
+            !self.narrow
         }
         fn supports_jvp(&self, _: bool) -> bool {
-            true
+            self.graph()
         }
         async fn tangent(
             &self,

@@ -63,7 +63,7 @@ Unary and binary dispatch match those 18 and nothing else.
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
 | F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Unary operations without `log1p` and `log10`, arithmetic, comparisons, `max`, `min`, `where` values, `Fma`, casts, indexing, [random fills and dropout](#random-numbers). An entry that computes in F64 needs a device that grants 64-bit floats |
 | BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, indexing, `argmin`, `argmax`, matmul, RMS norm, `conv1d`, [random fills and dropout](#random-numbers), and as a decode target |
-| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic and comparisons. Forward only | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, indexing, [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
+| F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations with F32 gradients; forward arithmetic and comparisons | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, indexing, [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
 | F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | `sqr`, `cube`, `powf`, `powi`, `Fma`, casts and [dense matmul with F32 accumulation](#matmul-routes) |
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | Casts only |
 | U8, U16, U32, I64 | Yes | Yes | Yes | Yes | Every operation | Comparisons, `max`, `min`, `where`, sort, indexing, the convolution family, a unary subset. U8 also has `BitAnd` and `BitOr`. No `add`, `sub`, `mul` or `div` | Comparisons, `max`, `min`, `where` masks and values, casts, indexing and the integer unary subset. U8 also has `BitAnd` and `BitOr` |
@@ -174,8 +174,8 @@ matching indexing images on native devices. See [value gradients](../tensors/ind
 
 | Operation | Forward | Backward |
 | --- | --- | --- |
-| `conv`, `conv_transpose`, columns | F32, F64, F16, BF16, U8, U16, U32, I64 | F32, F64, and the BF16 mixes |
-| Average and max pooling | The same eight | F32, F64 |
+| `conv`, `conv_transpose`, max pooling | F32, F64, F16, BF16, U8, U16, U32, I64 | F32, F64; F16 with F32 gradients; BF16 with BF16 or F32 gradients |
+| Columns, average pooling | The same eight | F32, F64 |
 | Nearest resize | The same eight | see differentiation |
 | Linear resize | F32, F64, F16, BF16, U8, U32 | see differentiation |
 | Bicubic resize | F32, F64, U8 | see differentiation |
@@ -224,7 +224,7 @@ transforms it can serve. The tables below are those decisions.
 | R | F32, F64 | The value type | Every transform the rule has |
 | D | DECIMAL128, DECIMAL512 | The value type | Every transform the rule has, on the CPU |
 | BF16 | BF16 | BF16 or F32 | First order |
-| Narrow | F16, BF16, F8E4M3FN, F8E5M2 | F32 | First order, on the CPU. On CUDA and HIP the F16 and FP8 unary entries are forward only |
+| Narrow | F16, BF16, F8E4M3FN, F8E5M2 | F32 | First order. On CUDA and HIP raw FP8 unary support is limited to `sqr`, `cube`, `powf` and `powi` |
 
 Graph, JVP and Taylor exist only for R and D with a cotangent of the value's
 own type. Every narrow, mixed or encoded path is first order. The functional
@@ -410,8 +410,8 @@ patches. Fourier transforms live in `clumsy_tensor::spectral`.
 
 | Operation | First order | Graph and JVP | Taylor | vmap | Capture |
 | --- | --- | --- | --- | --- | --- |
-| `conv1d`, `conv2d`, `conv_transpose1d`, `conv_transpose2d` | R, BF16 | R | No | No | Rejects |
-| `avg_pool2d`, `max_pool2d` | R | R | No | No | Rejects |
+| `conv1d`, `conv2d`, `conv_transpose1d`, `conv_transpose2d`, `max_pool2d` | R, F16 with F32 cotangents, BF16 | R | No | No | Rejects |
+| `avg_pool2d` | R | R | No | No | Rejects |
 | `upsample_nearest2d`, `upsample_bilinear2d`, `resize_bicubic2d_aa` | R | R | No | No | Rejects |
 | `unfold1d`, `unfold2d` (im2col), `fold1d`, `fold2d` (col2im) | R | R | No | No | Rejects |
 | `rfft`, `stft`, `magnitude`, `power` | No. Forward only, F32 | | | No | Rejects |
@@ -446,13 +446,14 @@ caught by the aliased-mutation guard.
 | --- | --- | --- | --- |
 | R unary | Yes | Yes, through native backward entries | F32 `neg`, `div_scalar` (`UDiv`) and `rsqrt` |
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | No |
-| F16 and FP8 unary | Yes, with F32 cotangents | No. The entries are forward only | No |
+| F16 and raw FP8 unary | Yes, with F32 cotangents | F32 cotangents for all 30 F16 and four raw FP8 operations per format | No |
 | Decimals | Yes | No | No |
 | Tracked `matmul` | Yes | Yes | [Dense products with F32 or BF16 gradients](#matmul-routes) |
-| Convolution, pooling, resize, columns | R, and BF16 convolution | The same | No |
+| Convolution, pooling, resize, columns | R, plus F16 and BF16 for convolution and max pooling | The same | No |
 
-BF16 unary first-order rules use direct destinations for BF16 and F32 cotangents
-on CPU, CUDA and HIP; see [gradient storage](../tensors/autograd.md#graph-and-backward-apis).
+Narrow unary entries write F32 gradients directly on CPU, CUDA and HIP.
+BF16 values also support direct BF16 gradients; see
+[gradient storage](../tensors/autograd.md#graph-and-backward-apis).
 Equal-shape multiplication also writes first-order F32/F64 and BF16/F32
 cotangents directly into gradient destinations on those backends. Each requested
 parent receives a separately rounded contribution, including repeated inputs;
