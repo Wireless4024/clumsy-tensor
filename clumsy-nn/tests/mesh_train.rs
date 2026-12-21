@@ -684,7 +684,7 @@ fn a_member_of_a_job_that_trains() {
 /// Launch a job of three gangs of two members, each of which is this binary again, and say how
 /// it ended and where its members said what they were left with.
 fn job(name: &str, settings: &[(&str, String)], restarts: u32) -> (End, PathBuf) {
-    let seen = scratch(name);
+    let seen = scratch(&format!("seen-{name}"));
     let mut all = vec![("seen", seen.to_str().unwrap().to_owned())];
     all.extend(settings.iter().cloned());
     let job = Job {
@@ -1447,23 +1447,31 @@ fn a_seat_holds_what_its_optimizer_steps() {
         };
         let mut all = Vec::new();
         // The seat of the stores its optimizer was made of, one whose model holds another
-        // tensor under the parameter's name, and one whose state is another store.
-        for case in 0..3 {
+        // tensor under the parameter's name, one whose state is another store, and the seat
+        // of an optimizer that leaves a parameter of its model out of its updates.
+        for case in 0..4 {
             let (model, kept) = (store(0.1)?, VarStore::new());
+            if case == 3 {
+                model.insert_parameter("still", TensorMut::from_slice(&wave(&[4], 0.2), &[4])?)?;
+            }
+            let mut parameters = model.parameters();
+            if case == 3 {
+                parameters.exclude_names(&["still"])?;
+            }
             let state = builder::<f64>(&kept);
-            let adam = AdamW::<f64>::new_scheduled(model.parameters(), config(), Default::default(), state).await?;
+            let adam = AdamW::<f64>::new_scheduled(parameters, config(), Default::default(), state).await?;
             all.push(match case {
-                0 => Seat::new(coord, model, kept, adam).map(|_| (0, String::new()))?,
+                0 | 3 => Seat::new(coord, model, kept, adam).map(|_| (0, String::new()))?,
                 1 => told(Seat::new(coord, store(0.1)?, kept, adam)),
                 _ => told(Seat::new(coord, model, VarStore::new(), adam)),
             });
         }
         Ok(all)
     });
-    let [held, model, state] = &*made.unwrap() else {
-        panic!("three seats");
+    let [held, model, state, still] = &*made.unwrap() else {
+        panic!("four seats");
     };
-    assert_eq!(held.0, 0);
+    assert_eq!((held.0, still.0), (0, 0));
     let cause = "updates scale, which the model of the seat does not hold";
     assert!(model.0 == 78 && model.1.contains(cause), "{model:?}");
     let cause = "keeps the moments of scale outside the state of the seat";

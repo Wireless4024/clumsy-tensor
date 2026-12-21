@@ -109,9 +109,11 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Seat<T> {
     /// in `state`. The two stores are what a checkpoint writes of the seat and restores into
     /// it.
     ///
-    /// An optimizer that updates a tensor `model` does not hold under the parameter's name,
-    /// or that keeps a moment outside `state`, is [refused](gang::Refusal): a checkpoint of
-    /// the two stores would not be the state the optimizer steps.
+    /// An optimizer whose parameter `model` does not hold under the parameter's name, or
+    /// that keeps a moment outside `state`, is [refused](gang::Refusal): a checkpoint of the
+    /// two stores would not be the state the optimizer steps. A parameter the optimizer
+    /// leaves out of its updates has no moments to keep, and encoded moments are kept as
+    /// their codes and scales.
     pub fn new(coord: MeshCoord, model: VarStore, state: VarStore, optimizer: AdamW<T>) -> Result<Self> {
         let kept = state.entries();
         let keeps = |moment: &Tensor| kept.iter().any(|(_, entry)| entry.tensor().shares_storage(moment));
@@ -124,8 +126,17 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Seat<T> {
                     "the optimizer at {coord} updates {name}, which the model of the seat does not hold"
                 )));
             }
-            let (first, second) = refusing(optimizer.moments(name))?;
-            if !keeps(first) || !keeps(second) {
+            if !parameter.options().enabled {
+                continue;
+            }
+            let inside = match optimizer.moments(name) {
+                Ok((first, second)) => keeps(first) && keeps(second),
+                Err(_) => refusing(optimizer.encoded_moments(name))?
+                    .components()
+                    .into_iter()
+                    .all(&keeps),
+            };
+            if !inside {
                 return Err(refused(format!(
                     "the optimizer at {coord} keeps the moments of {name} outside the state of the seat"
                 )));
@@ -255,9 +266,12 @@ enum Source<T> {
         writer: Option<Writer>,
         /// Whether the log's last line is a window, which nothing yet says was heard.
         unheard: bool,
-        /// Whether this process has met a window. What differs at the first one would differ
-        /// in every attempt.
+        /// Whether this process has met a window. A position that differs at the first one
+        /// would differ in every attempt.
         met: bool,
+        /// Whether this process has met a window that takes a step. Controls and takes that
+        /// differ at the first one would differ in every attempt.
+        stepped: bool,
     },
     /// From a log, in its order.
     Log(std::vec::IntoIter<Record<T>>),
@@ -373,6 +387,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             writer: None,
             unheard: false,
             met: false,
+            stepped: false,
         };
         refusing(Self::seated(world, seats, samples, axis, from, source))
     }
@@ -523,6 +538,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             writer: None,
             unheard: false,
             met: false,
+            stepped: false,
         };
         let mut trainer = Self::seated(world, seats, samples, axis, start, source)?;
         if let (true, Source::World { writer, .. }) = (world.opens(), &mut trainer.source) {
@@ -547,14 +563,17 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     ///
     /// The process that opens the windows opens this one, and any other waits for it, so
     /// every process of a program calls this at the same place. A process that is in a
-    /// [step](Self::step) when the window opens serves it there, and waits on. Each process
-    /// of replica 0 writes the two stores of its seat, off the thread that serves its routes
-    /// and within `within` of the process that opened the window. The process that decides
-    /// the window then sees that the parts are one state and that every other replica holds
-    /// the same, lists them, and marks the window in the ledger of the lineage. What it finds
-    /// wrong leaves the window without a mark and is the cause in [`Saved::kept`]: a part that
-    /// was not written, a value whose copies differ, a value the parts do not cover. The run
-    /// goes on either way.
+    /// [step](Self::step) when the window opens serves it there, and waits on; one whose
+    /// last step reached its bound waits for no window, so a checkpoint after the last step
+    /// is asked of every process.
+    ///
+    /// Each process of replica 0 writes the two stores of its seat, off the thread that
+    /// serves its routes and within `within` of the process that opened the window. The
+    /// process that decides the window then sees that the parts are one state and that every
+    /// other replica holds the same, lists them, and marks the window in the ledger of the
+    /// lineage. What it finds wrong leaves the window without a mark and is the cause in
+    /// [`Saved::kept`]: a part that was not written, a value whose copies differ, a value
+    /// the parts do not cover. The run goes on either way.
     ///
     /// Nothing is returned by a replay, which writes nothing, and once the process that opens
     /// the windows has parted. A driver that keeps no lineage is [refused](gang::Refusal).
@@ -574,10 +593,14 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 return Ok(None);
             };
             let number = window.number;
-            let within = self.handed(&window)?;
-            let within = within.with_context(|| {
-                format!("window {number} takes a step, and this process waits for one that takes a checkpoint")
-            })?;
+            let Some(within) = self.handed(&window)? else {
+                // A process whose first window is one its program did not ask for calls
+                // something else than the process that opens the windows, in every attempt.
+                let reason =
+                    format!("window {number} takes a step, and this process waits for one that takes a checkpoint");
+                let met = matches!(self.source, Source::World { met: true, .. });
+                return Err(if met { Error::msg(reason) } else { refused(reason) });
+            };
             return self.served(window, within).await.map(Some);
         }
         // The last window was closed, so every process that stands has heard of it.
@@ -785,12 +808,18 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 None => handed = Some(window),
             }
         }
-        let Source::World { writer, unheard, met } = &mut self.source else {
+        let Source::World {
+            writer,
+            unheard,
+            met,
+            stepped,
+        } = &mut self.source
+        else {
             unreachable!("a replay takes no window from its World");
         };
-        // What differs at the first window a process meets is how the program was started,
-        // and another attempt would start it so again.
-        let first = !*met;
+        // What differs at the first step a process meets is how the program was started, and
+        // another attempt would start it so again.
+        let first = !*stepped;
         let differs = |reason: String| if first { refused(reason) } else { Error::msg(reason) };
         let (controls, _) = controls(&self.seats).await?.map_err(&differs)?;
         let window = if world.opens() {
@@ -840,6 +869,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             window
         };
         *met = true;
+        *stepped = true;
 
         // The cut is derived from the gangs the window is sealed with, never sent: the note
         // was taken before they were sealed.

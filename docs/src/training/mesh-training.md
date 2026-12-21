@@ -113,8 +113,10 @@ again on the directory goes on from there too.
 `trainer.checkpoint(within)` takes a checkpoint in a window of its own, which
 moves neither the version nor the cursor. Every process calls it at the same
 place between two steps. A process that is waiting in `step` when the window
-opens serves it there and waits on, so a program may also leave the call to
-the process that opens the windows.
+opens serves it there and waits on, so between two steps a program may also
+leave the call to the process that opens the windows. A process that has
+reached the bound of its last `step` waits for no window: a checkpoint after
+the last step is one every process calls.
 
 1. Each process of replica 0 writes the two stores of its seat, off the
    thread that serves its routes and within `within`. The other replicas hold
@@ -168,7 +170,10 @@ written: a value under another name or description, a value the checkpoint
 lacks, an optimizer whose options are not those of the saved record, and, in
 a process that runs every coordinate, a value of the checkpoint that no seat
 holds. A manifest that is not the one its mark names, a part that is not what
-the manifest lists and a value that is not what its hash says are errors.
+the manifest lists, a value that is not what its hash says and a part that
+cannot be read are refused the same way: another attempt would be given the
+same base, so the job ends with the cause, and `clumsy-gang --base` names
+another one.
 
 `Checkpoint::latest(directory)` is the checkpoint an epoch that began now
 would resume from, and `Checkpoint::open(directory, epoch, window)` the one of

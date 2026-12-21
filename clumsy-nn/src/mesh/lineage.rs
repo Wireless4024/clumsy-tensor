@@ -874,6 +874,16 @@ impl Checkpoint {
                         )));
                     }
                 }
+                // An alias of a value this seat holds is part of the value's store.
+                let own: Vec<_> = live.aliases().into_iter().collect();
+                for (alias, name) in &aliases {
+                    let here = live.info().into_iter().any(|info| *info.name == **name);
+                    if here && !own.iter().any(|(a, n)| a == alias && n == name) {
+                        return Err(refused(format!(
+                            "the checkpoint knows {name} of the {store} store as {alias}, and {coord} does not"
+                        )));
+                    }
+                }
             }
             if let Some(lacking) = known.keys().find(|name| every && !held.contains(**name)) {
                 return Err(refused(format!(

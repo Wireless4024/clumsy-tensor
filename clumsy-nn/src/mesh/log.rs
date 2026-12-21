@@ -216,15 +216,18 @@ pub(super) struct Writer {
 }
 
 impl Writer {
-    /// Start the log of the header's epoch in `directory`. A log that exists is another run's
-    /// and is [refused](gang::Refusal): starting again would meet it again.
+    /// Start the log of the header's epoch in `directory`. An epoch has one log, so a log that
+    /// exists is another run's and is [refused](gang::Refusal): nothing is written into it.
     pub(super) fn create(directory: &Path, header: &Header) -> Result<Self> {
         let path = path(directory, header.epoch);
         let created = OpenOptions::new().append(true).create_new(true).open(&path);
         let file = match created {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let reason = format!("{} exists: a directory holds the windows of one launch", path.display());
+                let reason = format!(
+                    "{} exists: an epoch has one log, and this one is another run's",
+                    path.display()
+                );
                 return Err(gang::Refusal::new(reason).into());
             }
             Err(error) => return Err(error).with_context(|| format!("create {}", path.display())),
