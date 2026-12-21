@@ -112,6 +112,27 @@ filter omissions, and every lowering failure. Any selected failure prevents
 module publication, even when sibling entries compiled. Optional WGSL
 translation failure still permits a validated SPIR-V record.
 
+### Verify the published SPIR-V
+
+Add `--verify` to check the artifacts after publication, without a GPU:
+
+```sh
+cargo xtask spirv --locked --family optim --verify  # one family
+cargo xtask spirv --locked --verify                 # all built-in families
+```
+
+Look for `SPIRV_VERIFY_PASS` with the entry and record counts for each module.
+The check reopens the archive and receipt, verifies the archive and member
+hashes, and checks the ordered entries, bindings and requirements against the
+build results. It runs `spirv-val --target-env vulkan1.2` on the matching loose
+files, including cached and fallback records. With an explicit manifest and no
+`--name`, it checks just the loose files and their receipts.
+An empty selection, mismatch or validation error fails the command.
+
+This does not qualify WGSL translations, driver compilation or numerical results.
+The [release checks](../development/testing.md#pre-release-checks-and-manual-tagging)
+separate artifact validation from Vulkan pipeline creation.
+
 ### Incremental builds
 
 Reuse `--target-dir` for Cargo and the compiled LLVM plugin, and `--out-dir`

@@ -476,8 +476,14 @@ pub(crate) fn granted(entry: &ShaderEntry, grants: &Grants, ordered: bool) -> Re
     Err(refusals.join("; "))
 }
 
-/// Probe lane order only for hardware records that fit the storage grant.
+/// Check the entry's geometry before looking at records or probing lane order.
 pub(crate) async fn selected(device: &Rc<Device>, entry: &ShaderEntry) -> Result<Result<usize, String>> {
+    if let Some(reason) = geometry_refusal(entry.workgroup, entry.writable.len(), &device.raw.limits()) {
+        return Ok(Err(reason.into()));
+    }
+    if !device.passthrough {
+        return translated(entry, &device.grants);
+    }
     let ordered = entry
         .records
         .iter()
@@ -597,18 +603,16 @@ impl Loaded {
             return Ok(pipeline.clone());
         }
         let entry = &self.entries[at];
-        let refused = |reason: &str| {
+        let record = selected(device, entry).await?.map_err(|reason| {
             crate::unsupported(name).context(format!("WGPU entry {name} cannot run on this device: {reason}"))
-        };
-        if let Some(reason) = geometry_refusal(entry.workgroup, entry.writable.len(), &device.raw.limits()) {
-            return Err(refused(&reason));
-        }
-        let record = if device.passthrough {
-            selected(device, entry).await?
-        } else {
-            translated(entry, &device.grants)?
-        }
-        .map_err(|reason| refused(&reason))?;
+        })?;
+        let pipeline = self.compile(device, entry, record).await?;
+        // A concurrent preparation may have finished while this one yielded.
+        Ok(slot.get_or_init(|| Rc::new(pipeline)).clone())
+    }
+
+    async fn compile(&self, device: &Rc<Device>, entry: &ShaderEntry, record: usize) -> Result<Pipeline> {
+        let name = entry.name;
         let member = member(name, record);
         let bytes = self
             .sources
@@ -619,12 +623,76 @@ impl Loaded {
         } else {
             Source::Wgsl(std::str::from_utf8(bytes).with_context(|| format!("{name} is not UTF-8"))?)
         };
-        let pipeline = Pipeline::create(device, name, source, entry.workgroup, entry.writable)
+        Pipeline::create(device, name, source, entry.workgroup, entry.writable)
             .await
-            .with_context(|| format!("{}::{name}", self.name))?;
-        // A concurrent preparation may have finished while this one yielded.
-        Ok(slot.get_or_init(|| Rc::new(pipeline)).clone())
+            .with_context(|| format!("{}::{name} record {record}", self.name))
     }
+
+    // Verification must not install a fallback into the normal first-granted pipeline slot.
+    #[cfg(any(test, feature = "verify-pipelines"))]
+    async fn verify_records(&self, device: &Rc<Device>) -> Result<usize> {
+        ensure!(!self.entries.is_empty(), "{} contains no entries", self.name);
+        let mut compiled = 0;
+        let mut excluded = 0;
+        for entry in self.entries {
+            ensure!(
+                !entry.records.is_empty(),
+                "{}::{} has no records",
+                self.name,
+                entry.name
+            );
+            for (index, record) in entry.records.iter().enumerate() {
+                // Use ordinary feature and subgroup admission, but ask about this record alone.
+                let single = ShaderEntry {
+                    records: std::slice::from_ref(record),
+                    ..*entry
+                };
+                let admission = selected(device, &single)
+                    .await
+                    .with_context(|| format!("check admission for {}::{} record {index}", self.name, entry.name))?;
+                if let Err(reason) = admission {
+                    eprintln!(
+                        "WGPU_PIPELINE_EXCLUDED {}::{} record {index}: {reason}",
+                        self.name, entry.name
+                    );
+                    excluded += 1;
+                    continue;
+                }
+                self.compile(device, entry, index).await?;
+                compiled += 1;
+            }
+        }
+        eprintln!("WGPU_PIPELINES {} compiled={compiled} excluded={excluded}", self.name);
+        Ok(compiled)
+    }
+}
+
+/// Compile each admitted record of the built-in modules, without dispatching the kernels.
+/// Returns false only when the selected hardware cannot take SPIR-V.
+#[cfg(feature = "verify-pipelines")]
+pub fn verify_pipelines() -> Result<bool> {
+    let Some(device) = Device::try_open("", true)? else {
+        return Ok(false);
+    };
+    clumsy_runtime::block_on_bare(verify_modules(&Rc::new(device), clumsy_kernels::MODULES))?;
+    Ok(true)
+}
+
+#[cfg(any(test, feature = "verify-pipelines"))]
+pub(crate) async fn verify_modules(device: &Rc<Device>, modules: &[&clumsy_kernels::Module]) -> Result<usize> {
+    eprintln!("WGPU_PIPELINE_ADAPTER {:?}", device.raw.adapter_info());
+    ensure!(device.passthrough, "SPIR-V verification requires shader passthrough");
+    let mut compiled = 0;
+    for module in modules {
+        let shaders = catalogue::with_variant(module, KEY, |_, variant| variant.and_then(Variant::shaders))
+            .ok_or_else(|| missing(module.name()))?;
+        // Keep only the current family's uncompressed archive resident.
+        let loaded = Loaded::extract(true, module.name(), shaders)?;
+        compiled += loaded.verify_records(device).await?;
+    }
+    device.check_error()?;
+    ensure!(compiled != 0, "no compatible SPIR-V pipelines were compiled");
+    Ok(compiled)
 }
 
 #[cfg(test)]

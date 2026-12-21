@@ -34,6 +34,12 @@ wgpu = { workspace = true, features = ["vulkan-portability"] }
 # SPIR-V directly. Apple targets embed it without this feature, since Metal
 # takes no SPIR-V; Vulkan 1.2 adapters keep using the SPIR-V.
 spirv-wgsl = ["clumsy-kernels/spirv-wgsl"]
+# Expose the release probe only to its runner, not to ordinary consumers.
+verify-pipelines = []
+
+[[example]]
+name = "verify-pipelines"
+required-features = ["verify-pipelines"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "time"] }

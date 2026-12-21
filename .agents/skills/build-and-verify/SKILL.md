@@ -76,6 +76,10 @@ pre-release qualification or manual tag handoff.
   actual `gfx` target and required wave size with `xtask amdgpu`.
   Rebuild a changed device image before building or running a host consumer
   that embeds it.
+- **WGPU:** `cargo xtask spirv --locked --family <family> --verify` checks
+  [published SPIR-V](../../../docs/src/backends/spirv.md#verify-the-published-spir-v),
+  including cached records, without a GPU. Build the host consumer against that
+  store for native checks. Static validation is not driver or numerical evidence.
 
 The current pointwise families are `unary`, `binary` and `ternary`.
 Operation/dtype selection and whole-family selectors are documented in

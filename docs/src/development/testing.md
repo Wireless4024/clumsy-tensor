@@ -74,7 +74,7 @@ behavior. No tag or clean worktree is needed to diagnose a release failure.
 
 ```sh
 cargo xtask test --list
-cargo xtask test                    # all ten cases, serially; stops at the first failure
+cargo xtask test                    # all cases, serially; stops at the first failure
 cargo xtask test --case cpu-default # one case on its runner, or a focused rerun
 ```
 
@@ -82,7 +82,7 @@ The two `cpu-ggml-trace` targets share one Cargo invocation so Cargo can compile
 them in parallel. Cargo still runs the two test binaries in sequence, and
 each must pass its one exact test.
 
-A device case asks the driver for its backend's devices, takes the first one
+A CUDA or HIP case asks the driver for its backend's devices, takes the first one
 that is not integrated with the host processor, and shows only that card to
 the tests, which open device zero. A device its driver reports as integrated
 is never chosen; only HIP reports that. When a backend has no such card, the
@@ -90,7 +90,7 @@ case prints `RELEASE_TEST_UNVERIFIED` instead of failing, with the reason: the
 driver could not list devices (and its error), it listed only integrated
 ones, or it listed none. The suite then ends with `RELEASE_SUITE_UNVERIFIED`,
 naming the cases; that is not a suite pass.
-`RELEASE_TEST_DEVICE` names the card each device case ran on.
+`RELEASE_TEST_DEVICE` names the card each CUDA or HIP device case ran on.
 On a CUDA card from `sm_80` to `sm_88`, `cuda-math` runs without the tests that
 need `sm_89` and is reported unverified when the rest pass: an image for an
 older processor
@@ -119,7 +119,17 @@ processor with
 The HIP cases embed from that store, run those kernels and ignore
 `CLUMSY_AMDGPU_<FAMILY>` selectors.
 
-If CUDA and HIP live on different machines, run the named cases separately
+`spirv-artifacts` builds every family with `cargo xtask spirv --locked --verify --store <store>`.
+`wgpu-pipelines` embeds that same verified store, building and verifying it first
+when run alone. It chooses the first hardware Vulkan adapter with SPIR-V
+passthrough (integrated or discrete). Without one the case is unverified.
+`WGPU_PIPELINE_EXCLUDED` identifies records outside the adapter's grants;
+`WGPU_PIPELINES` counts compiled and excluded records per family. A driver
+error, missing family or zero pipelines compiled overall fails the case.
+Subgroup admission can run a lane-order probe. The case does not dispatch the
+published kernels, compare numerical results or qualify WGSL.
+
+If the backends live on different machines, run the named cases separately
 on the appropriate runners. Missing prerequisites are not passes. Fix failures
 and commit the fixes, then run the final checks on clean checkouts of the same
 candidate commit. Keep the case results with its SHA (`git rev-parse HEAD`) and
@@ -131,6 +141,8 @@ create, move or push tags.
 | --- | --- |
 | `cpu-default` | Default Transformer → NN → Tensor model loading and forward on CPU. Prepare the small model fixtures with `cargo xtask fixture` first. |
 | `cpu-ggml-trace` | CPU GGML decode/matmul against the tracked reference and `fastrace` span assertions. No model fixture setup required. |
+| `spirv-artifacts` | [Post-build validation](../backends/spirv.md#verify-the-published-spir-v) of all published SPIR-V records. Requires the [shader toolchain](../backends/spirv.md#prerequisites), not a GPU. |
+| `wgpu-pipelines` | Create a [WGPU](../backends/wgpu.md) pipeline for every compatible SPIR-V record, including fallbacks. Requires the same toolchain and a Vulkan 1.2 or newer hardware adapter with passthrough. |
 | `cuda-cublaslt` | Native Tensor vendor GEMM and custom fallback on the CUDA card. Requires cuBLASLt with its `cublasLt.h` and libclang for the generated bindings, and `ptxas` for the cubin directory the run builds. |
 | `cuda-families` | [Native family qualification](#native-family-qualification) on the CUDA card. |
 | `cuda-math` | The `cuda_` device tests of the Tensor math targets: pointwise, reductions, indexing, normalization, spatial, packed, attention, GEMM and AdamW, plus the CUDA-only `division`, `jvp_extrema` and `unary_shortcuts` targets. |
@@ -158,8 +170,7 @@ not override offline settings or grant download permission. With a warm cache,
 omit the flag and license variable to run only the offline check; keep the same
 target, cache and ROCm architecture or manifest.
 
-The release command builds the kernel images its device cases load, the HIP
-code objects and the CUDA cubin directory, fresh on each run. It does not prepare model fixtures or clean other build artifacts. It runs explicit Cargo
+The release command does not prepare model fixtures or clean other build artifacts. It runs explicit Cargo
 commands; run other focused checks directly when the release changes an
 optional path outside these cases.
 

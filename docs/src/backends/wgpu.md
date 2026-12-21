@@ -25,6 +25,12 @@ CLUMSY_DEVICE='wgpu(adapter=0)' cargo run --release --locked \
   -p clumsy-tensor --no-default-features --features wgpu --example device
 ```
 
+Add [`--verify`](spirv.md#verify-the-published-spir-v) to the shader build to
+validate every published SPIR-V record without a device. The separate
+[`wgpu-pipelines` release case](../development/testing.md#pre-release-checks-and-manual-tagging)
+also asks a Vulkan driver to compile every record the adapter supports, including
+fallbacks. Normal applications still compile only the selected record on demand.
+
 An application can instead enable only Tensor's `dynamic` feature, add
 `clumsy-wgpu-backend` separately and retain it with:
 

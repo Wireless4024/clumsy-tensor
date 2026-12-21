@@ -110,12 +110,13 @@ pub fn build_requests(root: &Path, options: &Options, mut requests: Vec<Request>
         .build
         .jobs
         .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
-        .unwrap_or(1)
-        .div_ceil(requests.len());
+        .unwrap_or(1);
+    let per_family = jobs.div_ceil(requests.len());
     for request in &mut requests {
-        request.build.jobs = Some(jobs);
+        request.build.jobs = Some(per_family);
         // Publication belongs to this batch, after every donor succeeds.
         request.build.name = None;
+        request.build.verify = false;
     }
     let built = std::thread::scope(|scope| {
         let builds: Vec<_> = requests
@@ -155,9 +156,13 @@ pub fn build_requests(root: &Path, options: &Options, mut requests: Vec<Request>
             if store.withdraw_shaders(&request.name, SHADER_PROFILE)? {
                 eprintln!("SPIRV_STORE_WITHDRAWN {}", request.name);
             }
+            ensure!(!options.build.verify, "{}: no SPIR-V entries to verify", request.name);
             continue;
         }
         let stored = store.publish_shaders(&request.name, SHADER_PROFILE, entries, compression)?;
+        if options.build.verify {
+            spirv::verify::published(&stored, entries, jobs)?;
+        }
         eprintln!("SPIRV_STORE_PASS {} ({} entries)", stored.path.display(), entries.len());
     }
     Ok(())

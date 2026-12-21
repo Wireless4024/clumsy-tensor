@@ -4,6 +4,7 @@
 //! disappeared. Resource roots, memory legalization and representation checks
 //! use LLVM APIs in the embedded pass, never the spelling of printed Rust IR.
 mod discovery;
+pub(crate) mod verify;
 
 use crate::toolchain::{
     capture,
@@ -135,6 +136,9 @@ pub struct BuildSpirv {
     /// WGSL archives with their receipt, the form `ModuleBuilder::shaders` embeds.
     #[arg(long)]
     pub name: Option<String>,
+    /// Verify the published SPIR-V bytes and receipts, including reused records.
+    #[arg(long)]
+    pub verify: bool,
 }
 
 /// One export's own workgroup dimensions: a kernel whose workers each own a
@@ -168,6 +172,14 @@ pub struct BuiltSpirv {
     /// Every storage binding the shader declares: its views, then the packet.
     /// Each record declares the same ones.
     pub bindings: Vec<ShaderBinding>,
+}
+
+/// Loose files and archive members use the same preference order.
+pub(crate) fn member(entry: &str, index: usize) -> String {
+    match index {
+        0 => format!("{entry}.spv"),
+        later => format!("{entry}.{later}.spv"),
+    }
 }
 
 /// One SPIR-V module of an entry. A shader that asks nothing optional of a
@@ -1409,18 +1421,26 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
             .with_context(|| format!("build shader {}", entry.entry))
     });
     let built = plan.finish(results, &inventory)?;
-    if let Some(name) = &options.name {
-        if built.is_empty() {
+    if built.is_empty() {
+        if let Some(name) = &options.name {
             crate::ImageStore::new(&out).withdraw_shaders(name, crate::SHADER_PROFILE)?;
-            return Ok(built);
         }
+        ensure!(!options.verify, "no SPIR-V entries to verify");
+        return Ok(built);
+    }
+    if let Some(name) = &options.name {
         let stored = crate::ImageStore::new(&out).publish_shaders(
             name,
             crate::SHADER_PROFILE,
             &built,
             crate::archive::Compression::Development,
         )?;
+        if options.verify {
+            verify::published(&stored, &built, jobs)?;
+        }
         eprintln!("SPIRV_MODULE_PASS {}", stored.path.display());
+    } else if options.verify {
+        verify::loose(&built, jobs)?;
     }
     Ok(built)
 }
@@ -1453,12 +1473,7 @@ impl Family<'_> {
         let stage = self.directory.join(entry);
         fs::create_dir_all(&stage)?;
         let glue = glue(entry, self.layout, dimensions);
-        let spirv_path = |record: usize| {
-            self.out.join(match record {
-                0 => format!("{entry}.spv"),
-                later => format!("{entry}.{later}.spv"),
-            })
-        };
+        let spirv_path = |index| self.out.join(member(entry, index));
         let wgsl_path = self.out.join(format!("{entry}.wgsl"));
         let receipt = self.out.join(format!("{entry}.json"));
         let key = |module: &str| entry_inputs(&self.inputs, module, entry, &glue, self.int64);
@@ -1753,13 +1768,7 @@ impl Family<'_> {
         )?;
         let bytes = without_unused_int8(&fs::read(&clean)?)?;
         fs::write(&clean, &bytes)?;
-        capture(
-            Command::new(tool("SPIRV_VAL", "spirv-val"))
-                .args(["--target-env", "vulkan1.2"])
-                .arg(&clean),
-            stage,
-            "spirv-val",
-        )?;
+        capture(verify::validator().arg(&clean), stage, "spirv-val")?;
         Ok(bytes)
     }
 }

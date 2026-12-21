@@ -277,13 +277,11 @@ impl ImageStore {
             Ok(tar.into_inner()?.finish()?)
         };
         let spirv = entries.iter().flat_map(|entry| {
-            entry.records.iter().enumerate().map(|(index, record)| {
-                let name = match index {
-                    0 => format!("{}.spv", entry.entry),
-                    later => format!("{}.{later}.spv", entry.entry),
-                };
-                (name, record.spirv.as_path())
-            })
+            entry
+                .records
+                .iter()
+                .enumerate()
+                .map(|(index, record)| (crate::spirv::member(&entry.entry, index), record.spirv.as_path()))
         });
         let wgsl = entries.iter().filter_map(|entry| {
             let path = entry.wgsl.as_deref()?;
@@ -467,13 +465,14 @@ mod tests {
                 })
                 .collect();
             let table: Vec<_> = records.iter().zip(&profiles).map(|(record, profile)| {
-                serde_json::json!({"spirv":record.spirv,"lowering":profile,"requirements":record.requirements})
+                serde_json::json!({"spirv":record.spirv,"lowering":profile,"requirements":record.requirements,
+                    "spirv_sha256":crate::spirv::sha256(b"publication fixture")})
             }).collect();
             let receipt = directory.join(format!("{entry}.json"));
             fs::write(
                 &receipt,
                 serde_json::to_vec(&serde_json::json!({
-                    "int64":"software", "entry":entry,"workgroup_size":[64,1,1],
+                    "int64":"software", "profile":SHADER_PROFILE, "entry":entry,"workgroup_size":[64,1,1],
                     "bindings":[],"family_inputs_sha256":entry,"inputs_sha256":"fixture","records":table,"wgsl":null,"wgsl_sha256":null,
                 }))
                 .unwrap(),
@@ -521,6 +520,24 @@ mod tests {
             assert_eq!(actual, profiles);
         }
         assert_eq!(rows.len(), 3);
+        crate::spirv::verify::archive(&stored, &entries).unwrap();
+        let mut stale = receipt;
+        stale["entries"][1]["records"][1]["spirv_sha256"] = "bad".into();
+        fs::write(stored.receipt(), serde_json::to_vec(&stale).unwrap()).unwrap();
+        let error = crate::spirv::verify::archive(&stored, &entries).unwrap_err();
+        assert!(error.to_string().contains("m_both.1.spv"), "{error:#}");
+        // A changed loose file and matching receipt must not vouch for stale archive bytes.
+        fs::write(&entries[2].records[1].spirv, b"new fallback").unwrap();
+        stale["entries"][1]["records"][1]["spirv_sha256"] = crate::spirv::sha256(b"new fallback").into();
+        fs::write(stored.receipt(), serde_json::to_vec(&stale).unwrap()).unwrap();
+        let error = crate::spirv::verify::archive(&stored, &entries).unwrap_err();
+        assert!(
+            error.to_string().contains("archive mismatch for m_both.1.spv"),
+            "{error:#}"
+        );
+        fs::write(&stored.path, b"damaged").unwrap();
+        let error = crate::spirv::verify::archive(&stored, &entries).unwrap_err();
+        assert!(error.to_string().contains("archive hash"), "{error:#}");
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -371,6 +371,11 @@ pub(crate) fn storage_size(bytes: usize, limits: &wgpu::Limits) -> Result<u64> {
 
 impl Device {
     pub(crate) fn open(arguments: &str) -> Result<Self> {
+        Self::try_open(arguments, false)?.context("WGPU hardware adapter is unavailable")
+    }
+
+    /// Device absence is not a driver failure during release qualification.
+    pub(crate) fn try_open(arguments: &str, require_spirv: bool) -> Result<Option<Self>> {
         let Arguments {
             adapter: ordinal,
             optional,
@@ -393,15 +398,16 @@ impl Device {
         // Where none does, another API's adapters replace Vulkan ones that
         // would only run the WGSL translation.
         let vulkan = |adapter: &wgpu::Adapter| adapter.get_info().backend == wgpu::Backend::Vulkan;
-        if adapters.iter().any(takes_spirv) {
+        if require_spirv {
+            adapters.retain(takes_spirv);
+        } else if adapters.iter().any(takes_spirv) {
             adapters.retain(vulkan);
         } else if !adapters.iter().all(vulkan) {
             adapters.retain(|adapter| !vulkan(adapter));
         }
-        let adapter = adapters
-            .into_iter()
-            .nth(ordinal)
-            .context("WGPU hardware adapter is unavailable")?;
+        let Some(adapter) = adapters.into_iter().nth(ordinal) else {
+            return Ok(None);
+        };
         let passthrough = takes_spirv(&adapter);
         // A passthrough module reaches the driver unchecked, so every optional
         // shader feature the adapter offers is enabled here, unless the
@@ -460,7 +466,7 @@ impl Device {
             clean: Cell::new(true),
         });
         register_teardown(completion.clone());
-        Ok(Self {
+        Ok(Some(Self {
             raw,
             queue,
             completion,
@@ -470,7 +476,7 @@ impl Device {
             modules: RefCell::new(Vec::new()),
             subgroup_order: RefCell::new(Vec::new()),
             copy: OnceCell::new(),
-        })
+        }))
     }
 
     pub(crate) fn check_error(&self) -> Result<()> {
@@ -1120,6 +1126,28 @@ mod tests {
                 "without optional features the device cannot use hardware subgroup operations"
             );
             device.check_error()
+        })
+    }
+
+    #[test]
+    #[ignore = "requires a reserved Vulkan adapter and the optim shader store"]
+    fn native_pipeline_verification_includes_admitted_fallbacks() -> Result<()> {
+        clumsy_runtime::block_on_bare(async {
+            let device = Rc::new(Device::open(&selected("")?)?);
+            let module = &clumsy_kernels::OPTIM;
+            let compiled = crate::artifact::verify_modules(&device, &[module]).await?;
+            let shaders = catalogue::with_variant(module, KEY, |_, variant| variant.and_then(|v| v.shaders()))
+                .context("missing optim shaders")?;
+            // Each optim entry has a portable last record. If the preferred
+            // record is admitted too, the probe must compile both of them.
+            let mut expected = 0;
+            for entry in shaders.entries {
+                if let Ok(first) = crate::artifact::selected(&device, entry).await? {
+                    expected += entry.records.len() - first;
+                }
+            }
+            assert_eq!(compiled, expected);
+            Ok(())
         })
     }
 

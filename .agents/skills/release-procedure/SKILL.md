@@ -20,13 +20,13 @@ description: >
    Use the [testing guide](../../../docs/src/development/testing.md#pre-release-checks-and-manual-tagging)
    for each case's fixtures, hardware and SDK prerequisites, including how to
    use `--prefetch-vendor` when a managed SDK is not cached.
-2. Run `cargo xtask test` on a runner with all prerequisites. If CUDA and HIP
+2. Run `cargo xtask test` on a runner with all prerequisites. If the backends
    need different runners, use `cargo xtask test --case <case>` on the matching
-   machines. A single case passing is not a suite pass. A device case on a
-   runner without a discrete card of its backend prints
-   `RELEASE_TEST_UNVERIFIED`, and the run ends with `RELEASE_SUITE_UNVERIFIED`
-   instead of `RELEASE_SUITE_PASS`: run the named cases on a runner that has
-   the card.
+   machines. A single case passing is not a suite pass. `spirv-artifacts` needs
+   the shader toolchain but no GPU. `wgpu-pipelines` needs that toolchain and a
+   hardware Vulkan adapter with SPIR-V passthrough; CUDA and HIP device cases
+   need discrete cards. Missing hardware gives `RELEASE_TEST_UNVERIFIED` and
+   `RELEASE_SUITE_UNVERIFIED`, not a pass. Run those cases on a suitable runner.
 3. Fix failures before tagging. Use the failing case to verify the repair;
    a dirty worktree is fine for this step. If a required runner or SDK is
    unavailable, report the case as blocked, not passed.
