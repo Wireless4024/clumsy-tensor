@@ -895,6 +895,12 @@ of 2^31 bytes or more. The first BF16 record declares `SignedZeroInfNanPreserve`
 32-bit floats and the second is portable; both convert BF16 through the
 shared codec, with its integer representation lowered by the compiler.
 
+Under `Fast`, Tensor can instead bind that packet to `clumsy_gemv_bf16_f32_inline`
+for a single activation row against transposed weights. This entry shares the
+[cooperative BF16 GEMV](../kernels/alu-gemm.md#cooperative-bf16-gemv) reduction,
+so F32 additions need not follow K order. If either view fails its alignment
+check or the provider lacks the entry, the ordinary inline product still applies.
+
 For an [encoded right operand](../features/clumsy-tensor.md#matmul-routes),
 Tensor first reconstructs the weight with a GGML or scaled FP8 decoder.
 When the reconstruction and activation dtypes differ, the product widens

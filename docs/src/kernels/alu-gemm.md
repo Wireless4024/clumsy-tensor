@@ -455,9 +455,11 @@ image, ABI and invalid-work errors propagate.
 
 ### Cooperative BF16 GEMV
 
-Under `Fast`, an unbatched BF16 projection with **1–7 input rows** can use
+Under `Fast`, an unbatched BF16 projection can use
 [cooperative GEMV](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/nn/gemm/alu/gemv.rs)
-when native MMA declines. The input `[M,K]` and weights `[N,K]` must have
+for **1–7 input rows** when native MMA declines, or **one input row** on the
+[inline shader route](../backends/spirv.md#work-items-and-workgroup-values).
+The input `[M,K]` and weights `[N,K]` must have
 contiguous rows and 8-byte-aligned origins. K must be at least 1024 and
 divisible by four. Each of the M × N outputs gets a 256-thread reduction
 across K, with workgroups reused if the grid is capped. The reduction changes

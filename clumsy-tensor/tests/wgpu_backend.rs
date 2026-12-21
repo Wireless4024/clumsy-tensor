@@ -3656,6 +3656,7 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
         (70, 131, 37),
         (3, 5, 7),
         (129, 257, 64),
+        (1, 9, 1028),
         (4, 6, 0),
     ] {
         let a: Vec<BF16> = (0..m * k).map(|at| value(at * 3 + 1)).collect();
@@ -3684,10 +3685,9 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
         if k == 0 {
             continue;
         }
-        // A right operand stored as [n, k] takes the tile under an output of
-        // at least one tile and the reference worker under a smaller one. A
-        // left operand whose rows are pitched inside a larger buffer takes
-        // the reference worker.
+        // The transposed tile needs a full output tile. A single aligned
+        // row with a long contraction can instead use Fast BF16 GEMV. The
+        // dyadic products here sum exactly in either order.
         let transposed: Vec<BF16> = (0..n * k).map(|at| b[at % k * n + at / k]).collect();
         let stored = Tensor::from_slice_on(&transposed, &[n, k], &owner).await?;
         let product = lhs.matmul(&stored.permute(&[1, 0])?, None).await?;
@@ -3701,6 +3701,12 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
         let view = buffer.view(DynLayout::strided(&[m, k], &[pitch, 1])?, 5)?;
         let product = view.matmul(&rhs, None).await?;
         assert_eq!(bits(&product).await?, expected, "pitched {m}x{n}x{k}");
+        if m == 1 {
+            // The five-element offset rules out packed loads, even on a
+            // naturally aligned allocation. Keep the general dot available.
+            let product = view.matmul(&stored.permute(&[1, 0])?, None).await?;
+            assert_eq!(bits(&product).await?, expected, "unaligned transposed");
+        }
         assert_eq!(
             bits(&lhs).await?,
             a.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
