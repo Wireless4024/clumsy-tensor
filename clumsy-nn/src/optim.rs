@@ -68,6 +68,8 @@ const ALGORITHM: &str = "clumsy.optim.adamw";
 #[serde(deny_unknown_fields)]
 struct Binding {
     name: Rc<str>,
+    /// The dims of the whole value, which are those of the tensor unless it
+    /// [holds a part](crate::Held) of a larger one. Every holder of a value writes one record.
     shape: Vec<usize>,
     dtype: DType,
     gradient_dtype: Option<DType>,
@@ -287,7 +289,21 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             let bnb8_supported = value
                 .format()
                 .supports_optimizer_state(T::DTYPE, clumsy_tensor::OptimizerStateFormat::Bnb8);
-            let moment_format = options.moments.resolve(value.numel(), bnb8_supported);
+            // A value that is held in parts keeps state that is cut as the value is, and the
+            // codes and scales of BNB8 are blocks over one tensor's own order. So such a
+            // parameter has dense moments wherever it is held, also where that is all of it:
+            // its record is then the same on every holder.
+            let moment_format = match p.variable().held() {
+                None => options.moments.resolve(value.numel(), bnb8_supported),
+                Some(_) => {
+                    ensure!(
+                        !policy.enabled || !matches!(options.moments, MomentPolicy::Bnb8 { .. }),
+                        "AdamW parameter {} is described as held and keeps dense moments, not BNB8",
+                        p.name()
+                    );
+                    MomentFormat::Dense
+                }
+            };
             let encoded = matches!(moment_format, MomentFormat::Bnb8 { .. });
             if policy.enabled && encoded {
                 ensure!(
@@ -302,7 +318,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             };
             bindings.push(Binding {
                 name: p.variable().shared_name(),
-                shape: value.layout().dims().collect(),
+                shape: p.variable().whole_dims(),
                 dtype: value.dtype(),
                 gradient_dtype: p.resolved_gradient_dtype()?,
                 policy: policy.clone(),
@@ -386,15 +402,24 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         variables.set_metadata(STATE, &record)?;
         let mut slots = Vec::with_capacity(parameters.active_len());
         for (record_index, p) in selected.iter().enumerate().filter(|(_, p)| p.options().enabled) {
-            let shape = &bindings[record_index].shape;
+            // State has the dims of the tensor that is held, and holds of its own value what
+            // the parameter holds of its.
+            let shape: Vec<usize> = p.variable().tensor().layout().dims().collect();
+            let (shape, held) = (shape.as_slice(), p.variable().held());
+            let dense = async |suffix: &str| {
+                let name = moment(p.name(), suffix);
+                let buffer = variables
+                    .request_buffer_mut(shape, &name, fresh.then_some(Init::Zeros))
+                    .await?;
+                if let Some(held) = held {
+                    variables.declare_held(&name, held)?;
+                }
+                anyhow::Ok(buffer)
+            };
             let moments = match &bindings[record_index].moment_format {
                 MomentFormat::Dense => Moments::Dense {
-                    first: variables
-                        .request_buffer_mut(shape, &moment(p.name(), "first_moment"), fresh.then_some(Init::Zeros))
-                        .await?,
-                    second: variables
-                        .request_buffer_mut(shape, &moment(p.name(), "second_moment"), fresh.then_some(Init::Zeros))
-                        .await?,
+                    first: dense("first_moment").await?,
+                    second: dense("second_moment").await?,
                 },
                 MomentFormat::Bnb8 { .. } => {
                     let numel = p.variable().tensor().numel();
@@ -436,9 +461,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 }
             };
             let master = if bindings[record_index].master.is_some() {
-                let mut value = variables
-                    .request_buffer_mut(shape, &moment(p.name(), "master"), fresh.then_some(Init::Zeros))
-                    .await?;
+                let mut value = dense("master").await?;
                 if fresh {
                     clumsy_tensor::no_grad(async {
                         value
@@ -651,11 +674,12 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                         .is_none_or(|dtype| dtype == value.dtype()),
                     "AdamW input gradient dtype differs from its declared policy"
                 );
+                let held: Vec<usize> = slot.variable.tensor().layout().dims().collect();
                 crate::store::validate(
                     value,
                     &crate::Request {
                         name: slot.variable.name(),
-                        shape: &self.bindings[slot.record_index].shape,
+                        shape: &held,
                         dtype: value.dtype(),
                         device: self.variables.device(),
                         role: crate::Role::Buffer,

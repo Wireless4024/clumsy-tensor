@@ -124,6 +124,7 @@ impl<'a> SourceArchive<'a> {
                     shape: tensor.shape.clone(),
                     policy: None,
                     gradient_dtype: None,
+                    held: None,
                 });
             }
             Some(immutable_schema(

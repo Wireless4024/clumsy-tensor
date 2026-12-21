@@ -184,6 +184,12 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Muon<T> {
         let mut bindings = Vec::with_capacity(selected.len());
         for p in &selected {
             let value = p.variable().tensor();
+            // The update is a function of the whole matrix: that of a part is another update.
+            ensure!(
+                !p.variable().held().is_some_and(crate::Held::is_cut),
+                "Muon parameter {} holds a part of a larger value, and Muon updates a whole matrix",
+                p.name()
+            );
             let policy = p.resolved_policy();
             if policy.enabled {
                 ensure!(

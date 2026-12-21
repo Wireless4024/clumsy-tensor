@@ -531,6 +531,7 @@ impl Placement {
                         encoding: None,
                         policy: None,
                         gradient_dtype: None,
+                        held: None,
                     }
                 };
                 (info, ValueSource::Contiguous(runtime.source.range(name)?))
@@ -1390,6 +1391,7 @@ async fn hf_values(
         encoding: None,
         policy: None,
         gradient_dtype: None,
+        held: None,
     };
     for (name, tensor) in physical {
         let range = source.range(&name)?;

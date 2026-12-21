@@ -163,6 +163,7 @@ impl<'a> GgufArchive<'a> {
                 shape: t.shape.into_vec(),
                 policy: None,
                 gradient_dtype: None,
+                held: None,
             });
         }
         let schema = crate::checkpoint::immutable_schema(&state, &BTreeMap::new(), &BTreeMap::new())?;

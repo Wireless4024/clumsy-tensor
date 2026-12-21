@@ -162,6 +162,11 @@ carries those shares. A
 coordinate with nothing to send for an entry sends zeros, because silence
 would leave its peers waiting.
 
+The cotangents a coordinate gets back are those of the parts it holds, which
+is what an optimizer of its process takes: a store that is told what its
+tensors hold trains [values held in parts](../training/optimizers.md#values-held-in-parts)
+with AdamW as one owner would train the whole.
+
 ## Replicas in gangs
 
 With `clumsy-gang --gangs N` the gangs of a job are the replicas of the mesh.

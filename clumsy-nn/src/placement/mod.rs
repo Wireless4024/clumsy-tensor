@@ -932,6 +932,7 @@ impl Backend for Placement {
                 encoding: hf_fp8.as_ref().map(|weight| weight.format),
                 policy: None,
                 gradient_dtype: None,
+                held: None,
             }
         };
         info.validate_gradient()?;
