@@ -735,11 +735,13 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     ///
     /// Each process of replica 0 writes the two stores of its seat, off the thread that
     /// serves its routes and within `within` of the process that opened the window. A
-    /// process is idle to its launcher while it reads, hashes and writes its stores, so one
-    /// that stalls there is found only by a process that waits on it within a deadline. The
-    /// process that decides the window then sees that the parts are one state and that every
-    /// other replica holds the same, lists them, and marks the window in the ledger of the
-    /// lineage. What it finds wrong leaves the window without a mark and is the cause in
+    /// process is idle to its launcher while it reads, hashes and writes its stores: a write
+    /// ends at `within`, and a process that stalls while it reads or hashes is found only by
+    /// a process that waits on it within a deadline.
+    ///
+    /// The process that decides the window then sees that the parts are one state and that
+    /// every other replica holds the same, lists them, and marks the window in the ledger of
+    /// the lineage. What it finds wrong leaves the window without a mark and is the cause in
     /// [`Saved::kept`]: a part that was not written, a value whose copies differ, a value
     /// the parts do not cover, a value its holders know by other aliases, an alias that
     /// names two values. The run goes on either way.

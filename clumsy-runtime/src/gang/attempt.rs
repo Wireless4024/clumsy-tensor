@@ -538,11 +538,11 @@ impl Attempt {
     /// the gang, its client to take what it is sent, or work of this member's own that no
     /// pass bounds, such as reading or writing a checkpoint. This member is idle for as long
     /// as the wait takes, and nobody expects it to move anything meanwhile. Its launcher does
-    /// not judge a member that is idle, so one that stalls in the wait is found only by a
-    /// peer that waits on it within a deadline. A member that ran before the wait runs again
-    /// when the wait ends, and its launcher judges it as it judges any member that runs. The
-    /// wait is no wait on a peer and counts as none. An attempt that ends meanwhile ends the
-    /// wait with its cause.
+    /// not take a member that is idle for stuck, so one that stalls in the wait is found only
+    /// by a peer that waits on it within a deadline. A member that ran before the wait runs
+    /// again when the wait ends, and its launcher judges it as it judges any member that
+    /// runs. The wait is no wait on a peer and counts as none. An attempt that ends meanwhile
+    /// ends the wait with its cause.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
         self.shared.check()?;
         let ran = self.shared.idles();

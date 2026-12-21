@@ -122,9 +122,10 @@ the last step is one every process calls.
    thread that serves its routes and within `within`. The other replicas hold
    copies of the same values and write nothing: each says a hash of what it
    holds. A process is idle to its launcher while it reads, hashes and writes
-   its stores, so this step is not held to the
-   [pass deadline](../runtime/gangs.md#options). The publication of the next
-   step is.
+   its stores, so its launcher does not hold this step to the
+   [pass deadline](../runtime/gangs.md#options). A replica above 0 has that
+   deadline to say its hash once the process of replica 0 in its slot has
+   written its part, and the publication of the next step is held to it too.
 2. The process that decides the window reads what was written, sees that it
    is one state, lists it in `manifest.json`, and marks the window in the
    ledger of the lineage. The token of the mark is the SHA-256 of the
@@ -378,7 +379,8 @@ while trainer.step(until, &each).await?.is_some() {}
   more, a process whose loss takes more than its report holds ends with an
   error. A member of a job says fewer digits of the hash of what it holds
   in a checkpoint's report, and from 75 replicas on none, or from a few
-  replicas fewer where a stage or a slice has a number of two digits: the
+  replicas fewer where a stage or a slice has a number of two digits or
+  more: the
   copies above replica 0 are then not compared with what replica 0 wrote. A
   process alone compares every copy itself.
 - A process that stalls while it reads its stores for a checkpoint is idle
