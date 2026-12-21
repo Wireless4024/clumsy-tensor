@@ -110,6 +110,48 @@ fn input() -> Result<Tensor> {
     Tensor::from_slice(&[10f32, 20.], &[1, 2])
 }
 
+#[cfg(feature = "wgpu")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires a WGPU adapter and the NN and binary shaders"]
+async fn wgpu_cancelled_eager_groups_release_their_leases() -> Result<()> {
+    use futures_util::future::{
+        AbortHandle,
+        Abortable,
+    };
+
+    let device = Device::from_env()?;
+    let files = Files::new("eager-wgpu", &["a", "b"])?;
+    let placement = Placement::new(
+        SourceArchive::open(&files.0).await?,
+        vec![PlacementOwner::new("first", device.clone(), 48)],
+    )?;
+    let vb = placement.builder(DType::F32)?;
+    let a = linear(2, 2, vb.pp("a")).await?;
+    let b = linear(2, 2, vb.pp("b")).await?;
+    placement.resolve(Some(&profile(Residency::Resident)))?;
+    placement.materialize_resident().await?;
+    let x = input()?.to_device(&device).await?;
+
+    // Cancel after the nested forward has queued work but before the shared wait.
+    let (cancel, registration) = AbortHandle::new_pair();
+    let run = placement.execute_eager(&device, async {
+        let _output = a.forward_single(&x).await?;
+        assert_eq!(placement.stats()?.active_leases, 2);
+        cancel.abort();
+        std::future::pending::<Result<()>>().await
+    });
+    let result = Abortable::new(run, registration).await;
+    assert!(result.is_err(), "{result:?}");
+    let stats = placement.stats()?;
+    assert_eq!(stats.active_leases, 0);
+    assert!(stats.failure.is_none());
+
+    let output = placement.execute_eager(&device, b.forward_single(&x)).await?;
+    assert_eq!(output.to_device(&Device::Cpu).await?.as_slice::<f32>()?, [55., 116.]);
+    assert_eq!(placement.stats()?.active_leases, 0);
+    Ok(())
+}
+
 #[clumsy_compute_macros::test]
 async fn prepared_execution_holds_nested_groups_until_completion_or_drop() -> Result<()> {
     let files = Files::new("prepared-execution", &["a", "b"])?;

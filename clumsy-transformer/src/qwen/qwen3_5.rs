@@ -1469,19 +1469,23 @@ impl Model {
         } else {
             Vec::new()
         };
-        let output = self
-            .forward_layers(
-                lanes,
-                cache,
-                hidden,
-                &rotary,
-                &batches,
-                (logits == crate::Logits::Last).then_some(last.as_slice()),
-                observe,
-                None,
-                speculation,
-            )
-            .await?;
+        let eager = cache.is_some() && !self.is_rolling();
+        let layers = self.forward_layers(
+            lanes,
+            cache,
+            hidden,
+            &rotary,
+            &batches,
+            (logits == crate::Logits::Last).then_some(last.as_slice()),
+            observe,
+            None,
+            speculation,
+        );
+        let output = if eager {
+            self.placement.execute_eager(&self.device, layers).await?
+        } else {
+            layers.await?
+        };
         debug_assert!(output.next.is_empty(), "eager forward stages recurrence directly");
         Ok(output.logits)
     }
