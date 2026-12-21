@@ -6,6 +6,9 @@
 //! to go once all are bound. In between, each member opens one session with every other and
 //! prepares what it will run. A [`Route`] moves bytes over a session.
 //!
+//! [`launch`] is that launcher for the processes of one host, and the `clumsy-gang` program
+//! is its command line.
+//!
 //! An attempt does not survive a failure. A member that fails, is dropped or waits past its
 //! deadline poisons its attempt, which closes every session, so its peers end as well. A new
 //! attempt is a new incarnation with new sessions, and nothing from the old one can reach it.
@@ -20,6 +23,7 @@ use std::{
 
 mod attempt;
 mod bootstrap;
+mod launch;
 mod meeting;
 mod route;
 mod wire;
@@ -29,6 +33,11 @@ pub use attempt::{
     join,
 };
 pub use bootstrap::Bootstrap;
+pub use launch::{
+    End,
+    Job,
+    launch,
+};
 pub use meeting::{
     Hello,
     MeetingPoint,
@@ -213,6 +222,13 @@ impl fmt::Display for Entries {
 /// leaves with [`EXIT_REFUSED`].
 #[derive(Debug)]
 pub struct Refusal(Box<str>);
+
+impl Refusal {
+    /// A refusal for `reason`, which names what does not fit.
+    pub fn new(reason: impl Into<Box<str>>) -> Self {
+        Self(reason.into())
+    }
+}
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

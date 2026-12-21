@@ -40,6 +40,7 @@ mod scope;
 mod tape;
 mod transit;
 mod value;
+mod world;
 
 pub use draw::{
     Distribution,
@@ -110,6 +111,11 @@ pub use value::{
     MeshPartial,
     MeshValue,
     RegionOutput,
+};
+pub use world::{
+    World,
+    exit_status,
+    leave,
 };
 
 // Labels, refusals and plans are plain data that another thread may read.

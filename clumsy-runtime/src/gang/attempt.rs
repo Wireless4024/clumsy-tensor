@@ -54,7 +54,10 @@ use std::{
         Cell,
         OnceCell,
     },
-    io,
+    io::{
+        self,
+        Write as _,
+    },
     net::Shutdown,
     rc::Rc,
     time::{
@@ -84,10 +87,13 @@ impl Shared {
         if self.poisoned.set(cause.into()).is_err() {
             return;
         }
-        eprintln!(
-            "clumsy gang: {} slot {} ends its attempt: {cause}",
+        // One write: the members of a gang share a standard error, and their lines would
+        // run into each other piece by piece.
+        let line = format!(
+            "clumsy gang: {} slot {} ends its attempt: {cause}\n",
             self.gang, self.slot
         );
+        let _ = io::stderr().write_all(line.as_bytes());
         for session in &self.sessions {
             let _ = session.shutdown(Shutdown::Both);
         }

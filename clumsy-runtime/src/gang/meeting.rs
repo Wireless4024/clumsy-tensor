@@ -22,6 +22,7 @@ use std::{
         TcpStream,
     },
     sync::mpsc::{
+        Receiver,
         RecvTimeoutError,
         Sender,
         channel,
@@ -224,56 +225,93 @@ impl MeetingPoint {
     }
 }
 
-/// How often the host looks for a new connection while it waits for its members.
+/// How often a host that does nothing else looks at its meeting point.
 const TICK: Duration = Duration::from_millis(1);
 
 /// What a caller said, by the order of its arrival. An error is its stream ending.
 type Said = (usize, io::Result<ToMeeting>);
 
+/// The meeting point of one gang on its listener. The thread that hosts it drives it a
+/// [step](Self::step) at a time, between whatever else it watches, and each caller is read on
+/// a plain thread of its own, so no event loop is needed. Dropping it turns every caller away.
+pub(super) struct Meeting {
+    listener: TcpListener,
+    host: Host,
+    events: Sender<Said>,
+    inbox: Receiver<Said>,
+    until: Instant,
+}
+
+impl Meeting {
+    /// The meeting point of `gang` on `listener`, which has `deadline` from now to see every
+    /// member told to go.
+    pub fn open(listener: TcpListener, gang: Identity, deadline: Duration) -> io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        let (events, inbox) = channel();
+        Ok(Self {
+            listener,
+            host: Host {
+                point: MeetingPoint::new(gang),
+                callers: HashMap::new(),
+                seated: HashMap::new(),
+            },
+            events,
+            inbox,
+            until: Instant::now() + deadline,
+        })
+    }
+
+    /// Admit who has come and take in what the callers said, waiting at most `wait` for the
+    /// first of it. The answer is whether every member was told to go.
+    ///
+    /// An error ends the gathering: the gang is not complete and bound at the deadline, or a
+    /// seated member left before the word to go. A caller that is not a member is turned away
+    /// and the gathering goes on.
+    pub fn step(&mut self, wait: Duration) -> io::Result<bool> {
+        loop {
+            match self.listener.accept() {
+                Ok((caller, _)) => self.host.admit(caller, &self.events)?,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) => return Err(error),
+            }
+        }
+        let mut said = match self.inbox.recv_timeout(wait) {
+            Ok(said) => Some(said),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => unreachable!("the meeting holds a sender"),
+        };
+        while let Some((caller, words)) = said {
+            if self.host.hear(caller, words)? {
+                return Ok(true);
+            }
+            said = self.inbox.try_recv().ok();
+        }
+        if Instant::now() >= self.until {
+            return Err(self.host.late());
+        }
+        Ok(false)
+    }
+}
+
+impl Drop for Meeting {
+    fn drop(&mut self) {
+        // Every reader thread ends with its stream.
+        for caller in self.host.callers.values() {
+            let _ = caller.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 /// Host the meeting point of `gang` on `listener` until every member has been told to go.
 ///
-/// It runs on the calling thread and on plain threads of its own, so a supervisor can host it
-/// without an event loop. It fails when the gang is not complete and bound within `deadline`,
-/// or when a seated member leaves before the word to go. A caller that is not a member is
-/// turned away and the gathering goes on.
+/// It runs on the calling thread and on plain threads of its own, so it needs no event loop.
+/// It fails when the gang is not complete and bound within `deadline`, or when a seated member
+/// leaves before the word to go. A caller that is not a member is turned away and the
+/// gathering goes on.
 pub fn serve(listener: TcpListener, gang: Identity, deadline: Duration) -> io::Result<()> {
-    let until = Instant::now() + deadline;
-    listener.set_nonblocking(true)?;
-    let mut host = Host {
-        point: MeetingPoint::new(gang),
-        callers: HashMap::new(),
-        seated: HashMap::new(),
-    };
-    let (events, inbox) = channel();
-    let outcome = loop {
-        match listener.accept() {
-            Ok((caller, _)) => {
-                if let Err(error) = host.admit(caller, &events) {
-                    break Err(error);
-                }
-                continue;
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-            Err(error) => break Err(error),
-        }
-        match inbox.recv_timeout(TICK) {
-            Ok((caller, said)) => match host.hear(caller, said) {
-                Ok(true) => break Ok(()),
-                Ok(false) => {}
-                Err(error) => break Err(error),
-            },
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => unreachable!("the host holds a sender"),
-        }
-        if Instant::now() >= until {
-            break Err(host.late());
-        }
-    };
-    // Every reader thread ends with its stream.
-    for caller in host.callers.values() {
-        let _ = caller.shutdown(Shutdown::Both);
-    }
-    outcome
+    let mut meeting = Meeting::open(listener, gang, deadline)?;
+    while !meeting.step(TICK)? {}
+    Ok(())
 }
 
 struct Host {

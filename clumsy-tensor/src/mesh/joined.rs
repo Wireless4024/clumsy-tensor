@@ -6,6 +6,7 @@ use clumsy_runtime::gang::{
     Attempt,
     HostLanding,
     Mismatch,
+    Refusal,
     Route,
 };
 use futures_util::future::{
@@ -81,11 +82,14 @@ pub struct GangExchange {
 }
 
 impl GangExchange {
-    /// The hand-off of `attempt` under `seating`, which must fill exactly the gang's slots.
+    /// The hand-off of `attempt` under `seating`, which must fill exactly the gang's slots. A
+    /// seating that does not is [refused](Refusal): the gang was started for another mesh.
     pub fn new(attempt: Rc<Attempt>, seating: Seating) -> Result<Self> {
         let slots = attempt.gang().slots;
         if seating.slots() != slots {
-            anyhow::bail!("the seating fills {} slots and the gang has {slots}", seating.slots());
+            let filled = seating.slots();
+            let refusal = Refusal::new(format!("the seating fills {filled} slots and the gang has {slots}"));
+            return Err(refusal.into());
         }
         Ok(Self { attempt, seating })
     }
@@ -114,6 +118,11 @@ impl GangExchange {
     /// Report this member ready and wait until every member is. The passes follow.
     pub fn start(&self) -> impl Future<Output = Result<()>> + '_ {
         self.attempt.start().err_into()
+    }
+
+    /// Part from every other member, once every pass is done.
+    pub fn finish(&self) -> impl Future<Output = Result<()>> + '_ {
+        self.attempt.finish().err_into()
     }
 
     fn route(&self, peer: MeshCoord) -> Result<&Route> {

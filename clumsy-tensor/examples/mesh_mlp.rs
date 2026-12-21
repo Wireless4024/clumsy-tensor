@@ -1,13 +1,14 @@
 //! A gated feed-forward block whose inner axis is shared out over the two slices of a mesh.
 //! Run with: CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor --no-default-features --example mesh_mlp
+//! As two processes, once it and `clumsy-gang` are built:
+//! CLUMSY_DEVICE=cpu target/debug/clumsy-gang --slots 2 -- target/debug/examples/mesh_mlp
+use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use clumsy_tensor::mesh::{
     Declared,
     DrawKey,
-    Exchange,
-    LocalExchange,
     MeshAxis,
     MeshCoord,
     MeshLayout,
@@ -15,11 +16,12 @@ use clumsy_tensor::mesh::{
     MeshValue,
     PieceMap,
     RegionOutput,
-    Run,
     Spread,
     ValueLabel,
+    World,
     dry_run,
     follow,
+    leave,
     normal,
 };
 use clumsy_tensor::operation::creation;
@@ -31,7 +33,7 @@ use clumsy_tensor::{
     StorageFormat,
     Tensor,
 };
-use futures_util::future::try_join;
+use futures_util::future::try_join_all;
 
 const SLICE: MeshAxis = MeshAxis::Slice;
 /// The width of the activations.
@@ -88,20 +90,21 @@ async fn block([x, gate, up, down]: [MeshValue; 4]) -> Result<[RegionOutput; 1]>
     Ok([contribution.all_reduce(SLICE).await?.into()])
 }
 
-#[clumsy_tensor::main]
-async fn main() -> Result<()> {
+fn main() -> ExitCode {
+    // A refusal leaves with a status of its own, so a launcher does not start the gang again.
+    leave(clumsy_tensor::block_on(program()))
+}
+
+async fn program() -> Result<()> {
     let device = Device::from_env()?;
-    let at = |slice| MeshCoord::new(0, 0, slice);
-    // The two slices are tasks of this thread and hand bytes to each other in memory.
-    let exchange: Rc<dyn Exchange> = Rc::new(LocalExchange::new());
+    // Started on its own, this process runs both slices as tasks of one thread, which hand
+    // bytes to each other in memory. Started by `clumsy-gang --slots 2`, it is one member of a
+    // gang and runs the slice of its slot, in session with the other member.
+    let world = World::enter(mesh()).await?;
 
     // A dry run computes nothing: it checks the region on labels and gives the row that every
     // slice follows.
     let drawn = Rc::new(dry_run(mesh(), [], weights).await?);
-    let draw = |slice| follow(&drawn, at(slice), 0, &device, exchange.clone(), [], weights);
-    let (first, second) = try_join(draw(0), draw(1)).await?;
-    let [first, second] = [first, second].map(Run::into_outputs);
-
     let declared = |dims: &[usize], cut| Declared {
         label: label(dims, cut),
         tracked: true,
@@ -116,26 +119,37 @@ async fn main() -> Result<()> {
     let (forward, backward) = (plan.forward_entries().len(), plan.backward_entries().len());
     println!("the block exchanges {forward} value forward and {backward} backward");
 
-    // The activations are whole at both slices. Each slice passes its own pieces of the weights.
-    let x = Rng::new(3).normal(&[2, WIDTH], DType::F32, &device, 0., 1.).await?;
-    let x = x.into_tensor();
-    let run = |slice, [gate, up, down]: [Option<Tensor>; 3]| {
-        let local = [Some(x.clone()), gate, up, down];
-        follow(&plan, at(slice), 1, &device, exchange.clone(), local, block)
-    };
-    let (first, second) = try_join(run(0, first), run(1, second)).await?;
-    let output = first.outputs()[0].clone().expect("a replica lives at every slice");
-    assert_eq!(output.shape(), [2, WIDTH]);
+    // Every member derived the rows itself. They start only once they hold the same rows.
+    world.agree(&drawn).await?;
+    world.agree(&plan).await?;
+    world.start().await?;
 
-    // Each slice sends the cotangent of its output back: here that of the sum of its elements.
-    // The activations get their whole cotangent at both slices, once each slice has sent the
-    // other its share, and a weight gets the cotangent of the pieces its slice holds.
-    let ones = creation::full(1f32, &[2, WIDTH], &device).await?;
-    let back = try_join(first.backward([Some(ones.clone())]), second.backward([Some(ones)])).await?;
-    for (slice, cotangents) in [back.0, back.1].iter().enumerate() {
+    let slice = async |coord: MeshCoord| -> Result<()> {
+        let at = coord.index(SLICE);
+        // Each slice draws its own pieces of the weights. The activations are whole at both.
+        let weights = follow(&drawn, coord, 0, &device, world.exchange(), [], weights).await?;
+        let [gate, up, down] = weights.into_outputs();
+        let x = Rng::new(3).normal(&[2, WIDTH], DType::F32, &device, 0., 1.).await?;
+        let local = [Some(x.into_tensor()), gate, up, down];
+        let run = follow(&plan, coord, 1, &device, world.exchange(), local, block).await?;
+        let output = run.outputs()[0].clone().expect("a replica lives at every slice");
+        assert_eq!(output.shape(), [2, WIDTH]);
+        let host = output.to_device(&Device::Cpu).await?;
+        let sum: f32 = host.as_slice::<f32>()?.iter().sum();
+        println!("slice {at} holds an output that sums to {sum}");
+
+        // Each slice sends the cotangent of its output back: here that of the sum of its
+        // elements. The activations get their whole cotangent at both slices, once each slice
+        // has sent the other its share, and a weight gets the cotangent of the pieces its
+        // slice holds.
+        let ones = creation::full(1f32, &[2, WIDTH], &device).await?;
+        let cotangents = run.backward([Some(ones)]).await?;
         let shapes: Vec<_> = cotangents.iter().flatten().map(Tensor::shape).collect();
-        println!("slice {slice} gets cotangents of the shapes {shapes:?}");
-    }
+        println!("slice {at} gets cotangents of the shapes {shapes:?}");
+        Ok(())
+    };
+    try_join_all(world.coords().iter().map(|coord| slice(*coord))).await?;
+    world.finish().await?;
 
     // The dry run is also where a region that does not fit is refused, before any tensor
     // exists. Here the down weight is cut along the axis its product contracts, and the

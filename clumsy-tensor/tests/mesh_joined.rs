@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use clumsy_runtime::gang::EXIT_REFUSED;
 use clumsy_tensor::mesh::{
     Declared,
     GangExchange,
@@ -12,7 +13,9 @@ use clumsy_tensor::mesh::{
     MeshValue,
     RegionOutput,
     ValueLabel,
+    World,
     dry_run,
+    exit_status,
     follow,
 };
 use clumsy_tensor::operation::shape::cat;
@@ -23,6 +26,7 @@ use clumsy_tensor::{
     StorageFormat,
     Tensor,
 };
+use futures_util::future::try_join_all;
 
 #[path = "common/gang.rs"]
 mod gang;
@@ -118,5 +122,36 @@ fn another_plan_is_refused_before_the_gang_starts() {
             told,
             format!("slot {} holds another plan digest than slot {slot}", 1 - slot)
         );
+        assert_eq!(exit_status(&ended), EXIT_REFUSED);
     }
+}
+
+#[clumsy_compute_macros::test]
+async fn a_process_alone_is_a_world_of_its_own() -> Result<()> {
+    // No launcher handed the tests a bootstrap.
+    let world = World::enter(two()).await?;
+    assert_eq!(world.coords().len(), 2);
+    let plan = Rc::new(dry_run(two(), [pinned()], handed_over).await?);
+    world.agree(&plan).await?;
+    world.start().await?;
+    let value = Tensor::from_slice(&[0.5f64, 8., -1.], &[3])?;
+    let slices = world.coords().into_iter().map(|coord| {
+        let inputs = [(coord.index(SLICE) == 1).then(|| value.clone())];
+        follow(&plan, coord, 3, &Device::Cpu, world.exchange(), inputs, handed_over)
+    });
+    for run in try_join_all(slices).await? {
+        let [handed] = run.into_outputs();
+        assert_eq!(
+            values(&handed.expect("the value lives at both slices")).await?,
+            [0.5, 8., -1.]
+        );
+    }
+    world.finish().await?;
+
+    // A region the dry run refuses is refused in every attempt, and any other failure is not.
+    let from_nowhere = async |[value]: [MeshValue; 1]| Ok([RegionOutput::from(value.broadcast_from(SLICE, 0).await?)]);
+    let refused = dry_run(two(), [pinned()], from_nowhere).await.unwrap_err();
+    assert_eq!(exit_status(&refused), EXIT_REFUSED);
+    assert_eq!(exit_status(&anyhow::anyhow!("the disk is full")), 1);
+    Ok(())
 }

@@ -7,6 +7,7 @@ use super::{
 };
 use std::{
     io,
+    process::Command,
     time::Duration,
 };
 
@@ -138,5 +139,14 @@ impl Bootstrap {
         ];
         variables.extend(lifeline.iter().map(|lifeline| (LIFELINE, lifeline.to_string())));
         variables
+    }
+
+    /// Hand this bootstrap to `program` in its environment. Nothing stays there of a bootstrap
+    /// the launcher was handed itself.
+    pub fn hand_to(&self, program: &mut Command) {
+        for name in REQUIRED.iter().chain(&OPTIONAL) {
+            program.env_remove(name);
+        }
+        program.envs(self.variables());
     }
 }

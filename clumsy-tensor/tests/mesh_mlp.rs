@@ -1,9 +1,21 @@
 //! A gated feed-forward block whose inner axis is shared out over the slices of a mesh, against
 //! one owner computing the same block with plain tensors.
 
+use std::process::{
+    Command,
+    Stdio,
+};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
+use clumsy_runtime::gang::{
+    Bootstrap,
+    End,
+    Entries,
+    Job,
+    launch,
+};
 use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
@@ -26,7 +38,9 @@ use clumsy_tensor::mesh::{
     SemanticPlan,
     Spread,
     ValueLabel,
+    World,
     dry_run,
+    exit_status,
     follow,
 };
 use clumsy_tensor::operation::shape::cat;
@@ -375,21 +389,33 @@ async fn without_the_way_back_only_the_shards_match() -> Result<()> {
     Ok(())
 }
 
+/// The gangs the block is run by: two members in F64, and three in F32, where every member adds
+/// two contributions to its own.
+fn gang_case(members: u32) -> ((MeshShape, Arc<PieceMap>), DType) {
+    match members {
+        2 => (two_owners(), CASES[0].0),
+        3 => {
+            let pieces = PieceMap::new(INNER, 1, &[1, 3], &[0, 1, 2], 3).unwrap();
+            ((MeshShape::new(1, 1, 3).unwrap(), Arc::new(pieces)), CASES[1].0)
+        }
+        _ => panic!("the block has no pieces for a gang of {members}"),
+    }
+}
+
+/// What each slice of the block sees when the slices are tasks of this thread. The tests above
+/// hold two such slices against a single owner.
+async fn on_one_thread(mesh: MeshShape, pieces: &Arc<PieceMap>, dtype: DType) -> Result<Vec<Vec<Vec<f64>>>> {
+    let (wholes, seed) = (wholes(dtype).await?, wave(DIMS[0], 9., dtype).await?);
+    let plan = row(mesh, pieces, dtype).await?;
+    let exchange: Rc<dyn Exchange> = Rc::new(LocalExchange::new());
+    seen_values(&slices(&plan, pieces, &wholes, &seed, &exchange).await?).await
+}
+
 #[test]
 fn the_members_of_a_gang_compute_what_the_slices_of_one_thread_do() {
-    // Two members in F64, then three in F32: every member of the three adds two contributions
-    // to its own. The gang is held against the same slices on one thread, which the tests above
-    // hold against a single owner for two slices.
-    let three = PieceMap::new(INNER, 1, &[1, 3], &[0, 1, 2], 3).unwrap();
-    let three = (MeshShape::new(1, 1, 3).unwrap(), Arc::new(three));
-    for ((mesh, pieces), (dtype, _)) in [two_owners(), three].into_iter().zip(CASES) {
-        let on_one_thread = clumsy_runtime::run(async {
-            let (wholes, seed) = (wholes(dtype).await?, wave(DIMS[0], 9., dtype).await?);
-            let plan = row(mesh, &pieces, dtype).await?;
-            let exchange: Rc<dyn Exchange> = Rc::new(LocalExchange::new());
-            seen_values(&slices(&plan, &pieces, &wholes, &seed, &exchange).await?).await
-        });
-        let on_one_thread = on_one_thread.unwrap();
+    for members in [2, 3] {
+        let ((mesh, pieces), dtype) = gang_case(members);
+        let alone = clumsy_runtime::run(on_one_thread(mesh, &pieces, dtype)).unwrap();
 
         // Each member derives the row itself and runs its own slice over its own sessions.
         let members = gang::gang_of(mesh, async |exchange: Rc<GangExchange>| {
@@ -403,8 +429,71 @@ fn the_members_of_a_gang_compute_what_the_slices_of_one_thread_do() {
         });
         assert_eq!(members.len(), mesh.extent(SLICE) as usize);
         // The same operations on the same bytes in the same order.
-        for (member, alone) in members.into_iter().zip(on_one_thread) {
+        for (member, alone) in members.into_iter().zip(alone) {
             assert_eq!(member.unwrap(), [alone]);
+        }
+    }
+}
+
+/// The test a launcher runs this binary for, once per member of a gang.
+const MEMBER: &str = "a_member_of_a_gang_of_processes";
+
+#[test]
+fn a_member_of_a_gang_of_processes() {
+    // Only a launcher hands this process a bootstrap. In a run of the tests it is alone and
+    // there is nothing to do.
+    let Some(bootstrap) = Bootstrap::from_env().unwrap() else {
+        return;
+    };
+    // The mesh the member seats, which is the gang's size unless the launcher says otherwise.
+    let seats = bootstrap.job.get("seats").map(|seats| seats.parse().unwrap());
+    let ((mesh, pieces), dtype) = gang_case(seats.unwrap_or(bootstrap.gang.slots));
+    let member = async {
+        let alone = on_one_thread(mesh, &pieces, dtype).await?;
+
+        let (wholes, seed) = (wholes(dtype).await?, wave(DIMS[0], 9., dtype).await?);
+        let plan = row(mesh, &pieces, dtype).await?;
+        let world = World::enter(mesh).await?;
+        world.agree(&plan).await?;
+        world.start().await?;
+        let [coord] = *world.coords() else {
+            panic!("a member runs one coordinate");
+        };
+        let at = coord.index(SLICE);
+        let seen = slice(&plan, &pieces, &wholes, &seed, at, world.exchange()).await?;
+        world.finish().await?;
+        // The same operations on the same bytes in the same order, with the other slices in
+        // other processes.
+        assert_eq!(seen_values(&[seen]).await?, [alone[at as usize].clone()]);
+        Result::<()>::Ok(())
+    };
+    if let Err(error) = clumsy_runtime::run(member) {
+        std::process::exit(exit_status(&error).into());
+    }
+}
+
+#[test]
+fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
+    for members in [2, 3] {
+        let job = Job {
+            name: "mesh block".into(),
+            rendezvous_deadline: Duration::from_secs(60),
+            pass_deadline: Duration::from_secs(60),
+            settings: Entries::default(),
+            members: vec![Entries::default(); members].into(),
+        };
+        // Each member is this binary again, and holds its slice against the slices of one
+        // thread itself: it leaves well only when they are the same.
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        program.args(["--exact", MEMBER, "--nocapture"]).stdout(Stdio::null());
+        assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
+
+        // A program that seats another mesh than the gang was started for is refused.
+        if members == 3 {
+            let settings = Entries::new([("seats", "2")]).unwrap();
+            let job = Job { settings, ..job };
+            program.stderr(Stdio::null());
+            assert_eq!(launch(&job, &mut program).unwrap(), End::Refused { slot: 0 });
         }
     }
 }

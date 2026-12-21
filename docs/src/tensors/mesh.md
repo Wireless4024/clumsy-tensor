@@ -7,16 +7,15 @@ a *region*, a function over `MeshValue`s. Every owner runs that same function
 on the tensors it holds, and the places where owners must hand data to each
 other are named steps of it.
 
-**Today the owners are tasks of one thread or the members of one gang.**
-`LocalExchange` hands bytes over in memory between tasks of one thread.
-`GangExchange` hands them over the sessions of a `clumsy_runtime::gang`
-attempt, where each member runs one coordinate. Its `agree` compares the
-digest of a row with every other member, and a program calls it before the
-gang starts. The module settles what a split
-computation means and computes it, forward and backward. It does not make
-anything faster yet: a gang's payloads cross framed TCP through host memory,
-and starting the members as processes is
-[separate work](https://github.com/Wireless4024/clumsy-tensor/issues/52).
+**Today the owners are tasks of one thread or the processes of one gang on
+one host.** A program enters a `World` and runs the coordinates it finds
+there. Started on its own, it runs every coordinate as a task of one thread,
+and `LocalExchange` hands bytes over in memory. Started by
+[`clumsy-gang`](../runtime/gangs.md), it is one member of a gang and runs one
+coordinate, and `GangExchange` hands bytes over the sessions between the
+members. The module settles what a split computation means and computes it,
+forward and backward. It does not make anything faster yet: a gang's payloads
+cross framed TCP through host memory.
 
 ## Split a feed-forward block over two slices
 
@@ -27,10 +26,15 @@ and starting the members as processes is
 ```console
 $ CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor --no-default-features --example mesh_mlp
 the block exchanges 1 value forward and 1 backward
+slice 0 holds an output that sums to 5.279976
+slice 1 holds an output that sums to 5.279976
 slice 0 gets cotangents of the shapes [[2, 8], [4, 8], [4, 8], [8, 4]]
 slice 1 gets cotangents of the shapes [[2, 8], [2, 8], [2, 8], [8, 2]]
 refused: step 2 (clumsy.mesh.linear) is refused: SpreadsDisagree at operand 0 along the Slice axis; missing step: Before { operand: 0, transition: TakeShard }
 ```
+
+The same program [runs as two processes](../runtime/gangs.md), one slice in
+each, and prints the same sums.
 
 Every region goes through the same four steps:
 
@@ -55,7 +59,9 @@ Every region goes through the same four steps:
    - Each member of a gang holds its own `GangExchange`. A wait ends at the
      gang's pass deadline. Poison closes the member's sessions: its peers end
      with a closed session, and the cause is on the standard error of the
-     member that met it.
+     member that met it. `GangExchange::agree` compares the digest of a row
+     with every other member, and a program calls it for each row before the
+     gang starts.
 4. **Send cotangents back.** `Run::backward` takes the cotangent of each
    output and returns one per input. Every coordinate that ran the region
    calls it, again together.
@@ -155,8 +161,8 @@ value would find there, however the value is cut.
 
 - **Host bytes, in memory or over TCP.** `LocalExchange` and `GangExchange`
   are the hand-offs. Both carry little-endian bytes that the sender reads
-  back from its device. Nothing starts the members of a gang as processes
-  yet.
+  back from its device. A gang's members are processes of
+  [one host](../runtime/gangs.md#limits).
 - **A gang carries one run at a time.** A `LocalExchange` keeps several
   passes in flight apart by their keys. Between two members of a gang one
   transfer moves each way at a time, so a second run in flight can ask for
