@@ -134,8 +134,17 @@ async fn wholes(dtype: DType) -> Result<[Tensor; 5]> {
 }
 
 async fn values(tensor: &Tensor) -> Result<Vec<f64>> {
-    let dense = tensor.to_dtype(DType::F64).await?.contiguous().await?;
+    let host = on(tensor, &Device::Cpu).await?;
+    let dense = host.to_dtype(DType::F64).await?.contiguous().await?;
     Ok(dense.as_slice::<f64>()?.to_vec())
+}
+
+/// `tensor` on `device`. A tensor that is there already stays the one it is.
+async fn on(tensor: &Tensor, device: &Device) -> Result<Tensor> {
+    match (tensor.device(), device) {
+        (clumsy_tensor::DeviceRef::Cpu, Device::Cpu) => Ok(tensor.clone()),
+        _ => tensor.to_device(device).await,
+    }
 }
 
 /// How far `actual` is from `expected` where they differ most, in units of the expected
@@ -184,26 +193,29 @@ async fn row(mesh: MeshShape, pieces: &Arc<PieceMap>, dtype: DType) -> Result<Rc
     Ok(Rc::new(dry_run(mesh, inputs, block).await?))
 }
 
-/// One slice follows `plan` over `exchange`, uses its output as the single owner does and sends
-/// the cotangent back. Gives the slice's output and the cotangents of what it holds of the
-/// inputs.
+/// One slice follows `plan` on `device` over `exchange`, uses its output as the single owner
+/// does and sends the cotangent back. Gives the slice's output and the cotangents of what it
+/// holds of the inputs.
 async fn slice(
     plan: &Rc<SemanticPlan>,
     pieces: &PieceMap,
     wholes: &[Tensor; 5],
     seed: &Tensor,
     at: u32,
+    device: &Device,
     exchange: Rc<dyn Exchange>,
 ) -> Result<(Tensor, [Tensor; 5])> {
     let mut local = Vec::new();
     for (input, whole) in wholes.iter().enumerate() {
-        local.push(Some(held(whole, input, pieces, at).await?));
+        let held = held(whole, input, pieces, at).await?;
+        local.push(Some(on(&held, device).await?));
     }
     let local = <[Option<Tensor>; 5]>::try_from(local).expect("five inputs");
     let coord = MeshCoord::new(0, 0, at);
-    let run = follow(plan, coord, PASS, &Device::Cpu, exchange, local, block).await?;
+    let run = follow(plan, coord, PASS, device, exchange, local, block).await?;
     // The output is where the block's history ends: the caller's gradient stops there.
     let output = run.outputs()[0].clone().expect("a replica lives at every slice");
+    let seed = &on(seed, device).await?;
     let read = used_twice(&output, seed).await?;
     let cotangent = read.get(&output)?.expect("the output is a leaf").clone();
     assert_eq!(values(&cotangent).await?, values(&seed.add(seed).await?).await?);
@@ -223,7 +235,8 @@ async fn slices(
     exchange: &Rc<dyn Exchange>,
 ) -> Result<Vec<(Tensor, [Tensor; 5])>> {
     let count = plan.mesh().extent(SLICE);
-    try_join_all((0..count).map(|at| slice(plan, pieces, wholes, seed, at, exchange.clone()))).await
+    let slice = |at| slice(plan, pieces, wholes, seed, at, &Device::Cpu, exchange.clone());
+    try_join_all((0..count).map(slice)).await
 }
 
 /// The values of what each slice saw: its output, then its five cotangents.
@@ -424,7 +437,7 @@ fn the_members_of_a_gang_compute_what_the_slices_of_one_thread_do() {
             exchange.agree(&plan).await?;
             exchange.start().await?;
             let at = exchange.coord().index(SLICE);
-            let seen = slice(&plan, &pieces, &wholes, &seed, at, exchange).await?;
+            let seen = slice(&plan, &pieces, &wholes, &seed, at, &Device::Cpu, exchange).await?;
             seen_values(&[seen]).await
         });
         assert_eq!(members.len(), mesh.extent(SLICE) as usize);
@@ -449,22 +462,45 @@ fn a_member_of_a_gang_of_processes() {
     let seats = bootstrap.job.get("seats").map(|seats| seats.parse().unwrap());
     let ((mesh, pieces), dtype) = gang_case(seats.unwrap_or(bootstrap.gang.slots));
     let member = async {
+        let world = World::enter(mesh).await?;
+        // A member its launcher named a device runs its slice there. It is held against the
+        // slices of one thread on the CPU, a reference from another backend, and the approved
+        // bound for such a reference is the F32 one.
+        let named = world.setting("device").map(str::parse::<Device>).transpose()?;
+        let dtype = if named.is_some() { DType::F32 } else { dtype };
         let alone = on_one_thread(mesh, &pieces, dtype).await?;
 
         let (wholes, seed) = (wholes(dtype).await?, wave(DIMS[0], 9., dtype).await?);
         let plan = row(mesh, &pieces, dtype).await?;
-        let world = World::enter(mesh).await?;
         world.agree(&plan).await?;
         world.start().await?;
         let [coord] = *world.coords() else {
             panic!("a member runs one coordinate");
         };
         let at = coord.index(SLICE);
-        let seen = slice(&plan, &pieces, &wholes, &seed, at, world.exchange()).await?;
+        let device = named.as_ref().unwrap_or(&Device::Cpu);
+        let seen = slice(&plan, &pieces, &wholes, &seed, at, device, world.exchange()).await?;
         world.finish().await?;
-        // The same operations on the same bytes in the same order, with the other slices in
-        // other processes.
-        assert_eq!(seen_values(&[seen]).await?, [alone[at as usize].clone()]);
+        // What the slice computed and what came back to it are where the launcher said.
+        for tensor in core::iter::once(&seen.0).chain(&seen.1) {
+            let host = matches!(tensor.device(), clumsy_tensor::DeviceRef::Cpu);
+            assert_eq!(host, named.is_none(), "{:?}", tensor.device());
+        }
+        let [seen] = <[_; 1]>::try_from(seen_values(&[seen]).await?).expect("one slice");
+        let alone = &alone[at as usize];
+        if named.is_none() {
+            // The same operations on the same bytes in the same order, with the other slices
+            // in other processes.
+            assert_eq!(&seen, alone);
+        } else {
+            // The F32 predicate of a reference comparison, element by element.
+            let near = |(seen, alone): (&f64, &f64)| (seen - alone).abs() <= 3e-5 + 3e-5 * alone.abs();
+            assert_eq!(seen.len(), alone.len());
+            for (seen, alone) in seen.iter().zip(alone) {
+                assert_eq!(seen.len(), alone.len());
+                assert!(seen.iter().zip(alone).all(near), "{seen:?} is not {alone:?}");
+            }
+        }
         Result::<()>::Ok(())
     };
     if let Err(error) = clumsy_runtime::run(member) {
@@ -497,4 +533,24 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
             assert!(matches!(ended, End::Refused { .. }), "{ended:?}");
         }
     }
+}
+
+/// CUDA runs one slice and HIP the other. What one sends leaves its card for host memory and
+/// lands on the other's card.
+#[cfg(all(feature = "cuda", feature = "hip"))]
+#[test]
+#[ignore = "requires a CUDA and a HIP owner and matching images"]
+fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
+    let on = |device| Entries::new([("device", device)]).unwrap();
+    // A card that another job holds is waited for, and the deadlines leave room for that.
+    let job = Job {
+        name: "mesh block on two cards".into(),
+        rendezvous_deadline: Duration::from_secs(300),
+        pass_deadline: Duration::from_secs(300),
+        settings: Entries::default(),
+        members: [on("cuda"), on("hip")].into(),
+    };
+    let mut program = Command::new(std::env::current_exe().unwrap());
+    program.args(["--exact", MEMBER, "--nocapture"]).stdout(Stdio::null());
+    assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
 }

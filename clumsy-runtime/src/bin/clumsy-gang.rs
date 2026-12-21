@@ -33,16 +33,16 @@ a member was refused, with 1 when the gang failed in any other way, and with
                                start [60000]
   --pass-deadline-ms MS        how long a member waits on a peer inside a pass
                                [60000]
+  -h, --help                   print this text
 ";
 
 /// The exit status of a command line that does not read.
 const EXIT_USAGE: u8 = 2;
 
 fn main() -> ExitCode {
-    if env::args_os()
-        .nth(1)
-        .is_some_and(|first| first == "--help" || first == "-h")
-    {
+    // What follows `--` is the program's own.
+    let mut options = env::args_os().skip(1).take_while(|argument| argument != "--");
+    if options.any(|option| option == "--help" || option == "-h") {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }

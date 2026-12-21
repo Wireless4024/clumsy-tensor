@@ -54,6 +54,8 @@ enum Carrier {
 pub struct World {
     mesh: MeshShape,
     carrier: Carrier,
+    /// What the launcher told this member alone, then what it told every member.
+    told: [Entries; 2],
 }
 
 impl World {
@@ -68,7 +70,8 @@ impl World {
     pub async fn enter(mesh: MeshShape) -> Result<Self> {
         let Some(bootstrap) = Bootstrap::from_env()? else {
             let carrier = Carrier::Alone(Rc::new(LocalExchange::new()));
-            return Ok(Self { mesh, carrier });
+            let told = Default::default();
+            return Ok(Self { mesh, carrier, told });
         };
         // A gang started for another mesh is refused before this member takes a seat in it.
         let seating = Seating::in_order(mesh);
@@ -82,11 +85,19 @@ impl World {
         let attempt = Rc::new(gang::join(&bootstrap, &published).await?);
         let exchange = GangExchange::new(attempt, seating)?;
         let carrier = Carrier::Joined(Rc::new(exchange));
-        Ok(Self { mesh, carrier })
+        let told = [bootstrap.member, bootstrap.job];
+        Ok(Self { mesh, carrier, told })
     }
 
     pub fn mesh(&self) -> MeshShape {
         self.mesh
+    }
+
+    /// What the launcher told this member under `name`: a setting of its own, or else one of
+    /// the whole job. This is how the members of one program come to differ, for one in the
+    /// device each runs on. A process alone was told nothing.
+    pub fn setting(&self, name: &str) -> Option<&str> {
+        self.told.iter().find_map(|entries| entries.get(name))
     }
 
     /// The coordinates this process runs: every one when it is alone, its own as a member.

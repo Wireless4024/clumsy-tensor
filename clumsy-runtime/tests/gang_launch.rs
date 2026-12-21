@@ -248,4 +248,14 @@ fn a_command_line_that_does_not_read_starts_nothing() {
         launcher(&["--slots", "two", "--", "true"]).starts_with("clumsy-gang: --slots two: not a number it can hold")
     );
     assert!(launcher(&["--gang", "2", "--", "true"]).starts_with("clumsy-gang: --gang: no such option"));
+
+    // Asked for its usage anywhere among its options, the launcher prints it and starts
+    // nothing. After `--` the word is the program's own.
+    let mut asked = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    let output = asked.args(["--slots", "2", "--help", "--", "true"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(written(&output.stdout).starts_with("usage: clumsy-gang --slots N"));
+    assert!(
+        launcher(&["--slots", "0", "--", "true", "--help"]).starts_with("clumsy-gang: --slots is not given or is 0")
+    );
 }

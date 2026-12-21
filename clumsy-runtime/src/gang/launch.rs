@@ -238,15 +238,19 @@ impl Members {
         let gone = Instant::now() + REAP;
         loop {
             self.look()?;
-            // A status with an exit code is that of a member that left on its own, just
-            // before the kill reached it.
-            for member in self.0.iter_mut().filter(|member| cfg!(unix) && member.killed) {
-                member.killed = member.left.is_none_or(|status| status.code().is_none());
+            // Only the kill itself ends a member that way. One that left just before it
+            // reached it, with a status or by a signal of its own, left on its own.
+            #[cfg(unix)]
+            for member in self.0.iter_mut().filter(|member| member.killed) {
+                use std::os::unix::process::ExitStatusExt as _;
+                member.killed = member.left.is_none_or(|status| status.signal() == Some(libc::SIGKILL));
             }
             let Some(member) = self.0.iter().find(|member| member.left.is_none()) else {
                 return unkilled;
             };
             if Instant::now() >= gone {
+                // A member that could not be killed is still here for that reason.
+                unkilled?;
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("slot {} was killed and is not gone after {REAP:?}", member.slot),

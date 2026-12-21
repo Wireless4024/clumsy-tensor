@@ -162,7 +162,7 @@ one CPU fallback, for a dynamic-provider device such as WGPU, is off until you
   libfabric](docs/src/runtime/index.md#tagged-device-messages), but neither
   native registration nor hardware RDMA has been verified. A region over
   [values spread over a mesh](docs/src/tensors/mesh.md) runs its owners as
-  tasks of one thread or as the processes of a gang over framed TCP, on [one host and with no restart yet](docs/src/runtime/gangs.md#limits). No gang has run on CUDA or HIP.
+  tasks of one thread or as the processes of a gang over framed TCP, on [one host and with no restart yet](docs/src/runtime/gangs.md#limits). On cards, one gang has run: the feed-forward block in F32 with CUDA at one slot and HIP at the other, staged through host memory.
 - **Everything else that no table lists.** The
   [capability tables](docs/src/features/index.md) cover `clumsy-compute`, the GPU
   intrinsics, the GPU driver, Tensor, the `clumsy-kernels` GEMM routes and selected shader entries, and two kernel families. Anything missing from them is undocumented, which is

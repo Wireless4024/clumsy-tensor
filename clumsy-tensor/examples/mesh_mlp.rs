@@ -2,6 +2,8 @@
 //! Run with: CLUMSY_DEVICE=cpu cargo run --locked -p clumsy-tensor --no-default-features --example mesh_mlp
 //! As two processes, once it and `clumsy-gang` are built:
 //! CLUMSY_DEVICE=cpu target/debug/clumsy-gang --slots 2 -- target/debug/examples/mesh_mlp
+//! With a device for each process, in a build that has both:
+//! target/debug/clumsy-gang --slots 2 --member 0:device=cuda --member 1:device=hip -- target/debug/examples/mesh_mlp
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -96,11 +98,16 @@ fn main() -> ExitCode {
 }
 
 async fn program() -> Result<()> {
-    let device = Device::from_env()?;
     // Started on its own, this process runs both slices as tasks of one thread, which hand
     // bytes to each other in memory. Started by `clumsy-gang --slots 2`, it is one member of a
     // gang and runs the slice of its slot, in session with the other member.
     let world = World::enter(mesh()).await?;
+    // A launcher can name a device for each member. What one member sends leaves its device
+    // for host memory, and lands on the device of the member that receives it.
+    let device = match world.setting("device") {
+        Some(device) => device.parse()?,
+        None => Device::from_env()?,
+    };
 
     // A dry run computes nothing: it checks the region on labels and gives the row that every
     // slice follows.

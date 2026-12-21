@@ -38,6 +38,29 @@ is in:
    coordinate, as tasks of one thread. A member has one, that of its slot:
    slot *k* runs the *k*-th coordinate of `MeshShape::coords`.
 5. **`finish`** parts from the other members.
+
+`World::setting(name)` reads what the launcher told this member: a
+`--member SLOT:NAME=VALUE` of its own, or else a `--setting NAME=VALUE` of the
+whole job. A process on its own was told nothing. The members of one program
+differ only by these settings and by their slots.
+
+The example reads the setting `device`, so each member can run on a device of
+its own. In a build with both backends, CUDA runs one slice and HIP the other:
+
+```console
+$ cargo build --locked -p clumsy-tensor --features cuda,hip --example mesh_mlp
+$ target/debug/clumsy-gang --slots 2 --member 0:device=cuda --member 1:device=hip \
+    -- target/debug/examples/mesh_mlp
+the block exchanges 1 value forward and 1 backward
+the block exchanges 1 value forward and 1 backward
+slice 1 holds an output that sums to 5.2799754
+slice 0 holds an output that sums to 5.2799754
+...
+```
+
+What a member sends is read back from its device into host memory, and lands on
+the device of the member that receives it. The sum differs from the CPU's in
+its last digits because each backend rounds in its own order.
 6. **Leave through `mesh::leave`**, which turns a refusal into exit status 78.
 
 A gang carries [one run at a time](../tensors/mesh.md#limits).
@@ -60,6 +83,9 @@ the reason is not always the first to exit. It kills what is left and waits
 until every member is gone. A member that is still there five seconds after
 it was killed is the launcher's own failure, with status 1.
 
+A member that is refused before it joins has no sessions to close and writes
+no such line. Its cause is what its program writes when it leaves.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -70,6 +96,7 @@ it was killed is the launcher's own failure, with status 1.
 | `--member SLOT:NAME=VALUE` | none | A setting of one member, published to the others. Repeatable |
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
 | `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass |
+| `-h`, `--help` | | Print the usage and start nothing |
 
 A name holds no `=` or comma and a value no comma. A `World` publishes
 settings of its own under the names `mesh` and `build`, so a job gives neither
@@ -98,7 +125,12 @@ and the sessions and routes between members.
 - **Every member uses every core.** The launcher gives the members no CPU
   sets of their own.
 - **Host bytes over framed TCP.** A payload is read back from the sender's
-  device and crosses the loopback interface. No gang has run on CUDA or HIP.
+  device and crosses the loopback interface, also between two cards: no
+  memory is registered with a device or shared between the members.
+- **One gang has run on cards.** The feed-forward block in F32, with CUDA at
+  one slot and HIP at the other, agrees with the CPU within the
+  [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references).
+  No other element type and no other region has run in a gang on a card.
 
 Restarts, a watch on members that hang, and requests are
 [still to come](https://github.com/Wireless4024/clumsy-tensor/issues/52).
