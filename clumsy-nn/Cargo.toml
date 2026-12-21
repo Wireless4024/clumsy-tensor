@@ -14,6 +14,7 @@ clumsy-nn-macros.workspace = true
 clumsy-tensor.workspace = true
 clumsy-runtime.workspace = true
 clumsy-compute = { workspace = true, features = ["serde"] }
+clumsy-compute-macros.workspace = true
 clumsy-kernels-optim = { workspace = true, features = ["serde"] }
 anyhow.workspace = true
 log.workspace = true
@@ -26,7 +27,6 @@ sha2.workspace = true
 futures-util = { workspace = true, features = ["std", "async-await"] }
 
 [dev-dependencies]
-clumsy-compute-macros.workspace = true
 clumsy-kernels.workspace = true
 clumsy-gpu-driver.workspace = true
 libc.workspace = true

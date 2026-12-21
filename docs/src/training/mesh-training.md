@@ -387,7 +387,11 @@ while trainer.step(until, &each).await?.is_some() {}
   to its launcher, which does not end it. The processes of the gang that
   opens the windows wait within the pass deadline for what another gang says,
   and lose a gang that stalls so. Nobody waits that way on one of them, so a
-  job stands still when one of them stalls.
+  job stands still when one of them stalls. A build with
+  [`clumsy.mesh.checkpoint.read=Running`](../kernels/build-configuration.md#how-a-checkpoint-is-read)
+  has the launcher judge the read instead: it ends the gang of a process that
+  stalls, and of one whose stores take longer to read than the pass deadline
+  and two seconds.
 - Nobody removes a checkpoint. By hand, the directory of a window with no
   mark may go once a later epoch has begun, and the base of the newest epoch
   never. When a base cannot be loaded, `clumsy-gang --base` names another.

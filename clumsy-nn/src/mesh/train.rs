@@ -250,6 +250,25 @@ pub struct Saved {
     pub kept: Outcome<Box<str>, Box<str>>,
 }
 
+/// How a process counts to its launcher while it reads and hashes its stores for a
+/// checkpoint. `clumsy.mesh.checkpoint.read` selects it when this crate is built.
+///
+/// What a process reads and hashes grows with its stores and not with a pass. Writing them
+/// is bounded by the checkpoint's own time and is idle under either choice.
+#[clumsy_compute_macros::clumsy_config("clumsy.mesh.checkpoint.read")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum CheckpointRead {
+    /// It is idle, as it is while it writes: the read takes as long as the stores need. A
+    /// process that stalls in it is found only by a process that waits on it within a
+    /// deadline, which nobody does on a process of the gang that opens the windows.
+    #[default]
+    Idle,
+    /// It runs: its launcher takes it for stuck, and ends its gang, when the read goes on
+    /// for the deadline of a pass and two seconds more, whether it stalls or its stores are
+    /// that large.
+    Running,
+}
+
 /// The lineage a driver keeps its log and its checkpoints in.
 struct Keeps {
     root: Box<Path>,
@@ -737,7 +756,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// serves its routes and within `within` of the process that opened the window. A
     /// process is idle to its launcher while it reads, hashes and writes its stores: a write
     /// ends at `within`, and a process that stalls while it reads or hashes is found only by
-    /// a process that waits on it within a deadline.
+    /// a process that waits on it within a deadline. A build with
+    /// `clumsy.mesh.checkpoint.read` set to `Running` has the launcher judge the read as it
+    /// judges a pass.
     ///
     /// The process that decides the window then sees that the parts are one state and that
     /// every other replica holds the same, lists them, and marks the window in the ledger of
@@ -851,9 +872,11 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             window: number,
             at: self.at,
         };
-        // What a process reads and hashes grows with its stores and not with a pass, so it
-        // is idle to its launcher while it does, as it is while it writes.
-        let mut taken = world.idle(lineage::take(&self.seats, &identity)).await??;
+        let take = lineage::take(&self.seats, &identity);
+        let mut taken = match CheckpointRead::default() {
+            CheckpointRead::Idle => world.idle(take).await??,
+            CheckpointRead::Running => take.await?,
+        };
         let written = lineage::put(world, &identity, &mut taken, within).await?;
         let longest = gang::report_note_max(world.mesh().extent(REPLICA));
         let note = lineage::Said::note(&taken, &written, longest)?;
@@ -1451,5 +1474,25 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
         kept.cotangents = cotangents.into();
         kept.veto |= veto;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CheckpointRead;
+
+    #[test]
+    fn the_build_says_how_a_checkpoint_is_read() {
+        let set = std::env::var("CLUMSY_CONFIG_SET").unwrap_or_default();
+        let asked = (set.split(',').filter_map(|setting| setting.trim().split_once('=')))
+            .find(|(key, _)| key.trim() == "clumsy.mesh.checkpoint.read")
+            .map(|(_, choice)| choice.trim().to_owned());
+        let built = format!("{:?}", CheckpointRead::default());
+        match asked {
+            Some(asked) => assert_eq!(built, asked, "CLUMSY_CONFIG_SET must rebuild how a checkpoint is read"),
+            // A file may choose as well. Without one the source says.
+            None if std::env::var_os("CLUMSY_CONFIG").is_none() => assert_eq!(built, "Idle"),
+            None => {}
+        }
     }
 }

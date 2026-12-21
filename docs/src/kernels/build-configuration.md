@@ -194,6 +194,20 @@ one-byte elements from a higher one. A value no tensor reaches keeps every
 mapping inline. Each share of a forked mapping stands for at least half the
 threshold; [the owner][cpu-fork] defines both.
 
+## How a checkpoint is read
+
+`clumsy.mesh.checkpoint.read` selects how a process of a
+[mesh program that trains](../training/mesh-training.md#take-a-checkpoint)
+counts to its launcher while it reads and hashes its stores for a checkpoint:
+
+| Value | Selection |
+| --- | --- |
+| `Idle` (default) | The read takes as long as the stores need. A process of the gang that opens the windows that stalls in it stops the job |
+| `Running` | The launcher ends the gang of a process whose read goes on for the pass deadline and two seconds more, whether it stalls or its stores are that large |
+
+The driver in `clumsy-nn` owns the choice. Writing the stores is idle and
+bounded by the checkpoint's own time under either value.
+
 ## Resolution and scopes
 
 A consumer declares its own ordered fallback paths. The first present,
