@@ -532,10 +532,10 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
     // the publisher goes wrong in slot 0.
     let last = attempt.slot() + 1 == gang.slots;
     let share = (u64::from(gang.gang) + 1).to_be_bytes();
-    let add = |shares: &[(u32, Vec<u8>)]| {
-        let numbers = shares
-            .iter()
-            .map(|(_, share)| u64::from_be_bytes(share[..].try_into().unwrap()));
+    // The hub's own share and those of the other gangs.
+    let add = async |shares: Vec<(u32, Vec<u8>)>| {
+        let shares = core::iter::once(&share[..]).chain(shares.iter().map(|(_, share)| &share[..]));
+        let numbers = shares.map(|share| u64::from_be_bytes(share.try_into().unwrap()));
         Ok(numbers.sum::<u64>().to_be_bytes().to_vec())
     };
     let (sum, outcome) = if gang.gang != 0 {
@@ -583,7 +583,7 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
             "hub-stops-briefly" => stop_briefly(),
             _ => {}
         }
-        let sum = hub.reduce(&window, 0, &share, add).await?;
+        let sum = hub.reduce(&window, 0, share.len(), add).await?;
         let outcome = hub.decide(&window, Finding::Holds, b"").await?;
         hub.finish().await?;
         (sum, outcome)
@@ -597,7 +597,7 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
         if part == "relay-dies-once" && last && first {
             signal_self(libc::SIGKILL);
         }
-        let sum = relay.reduce(&window, 0, &share, add).await?;
+        let sum = relay.reduce(&window, 0, share.len(), add).await?;
         relay.report(&window, window.state, Finding::Holds).await?;
         let outcome = relay.outcome(&window).await?;
         relay.finish().await?;

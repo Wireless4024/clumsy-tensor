@@ -36,7 +36,9 @@ is in:
    the passes follow it.
 4. **Follow the rows at `coords()`** over `exchange()`. Alone that is every
    coordinate, as tasks of one thread. A member has one, that of its slot:
-   slot *k* runs the *k*-th coordinate of `MeshShape::coords`.
+   slot *k* runs the *k*-th coordinate of `MeshShape::coords`, or the *k*-th
+   of its gang's replica in a
+   [job of several gangs](#run-several-gangs-as-one-job).
 5. **`finish`** parts from the other members.
 6. **Leave through `mesh::leave`**, which turns a refusal into exit status 78.
 
@@ -172,7 +174,7 @@ if attempt.gang().gang != 0 {
     let hub = Publisher::gather(&attempt).await?;
     for _ in 0..rounds {
         let window = hub.open(state, b"").await?;
-        let sum = hub.reduce(&window, 0, &share, add).await?;
+        let sum = hub.reduce(&window, 0, share.len(), add).await?;
         let outcome = hub.decide(&window, Finding::Holds, b"").await?;
         state = apply(state, &sum, outcome.verdict);
     }
@@ -180,7 +182,7 @@ if attempt.gang().gang != 0 {
 } else {
     let relay = Relay::gather(&attempt).await?;
     while let Some(window) = relay.opened().await? {
-        let sum = relay.reduce(&window, 0, &share, add).await?;
+        let sum = relay.reduce(&window, 0, share.len(), add).await?;
         relay.report(&window, state, Finding::Holds).await?;
         let outcome = relay.outcome(&window).await?;
         state = apply(state, &sum, outcome.verdict);
@@ -191,7 +193,12 @@ attempt.finish().await?;
 ```
 
 A share is bytes of the program's own, and so is a short note on a window or
-an outcome: the cohort carries no tensor. A note is said in one word of at
+an outcome: the cohort carries no tensor. `add` is the program's too. A
+member of the hub hands it the shares of the other gangs in the order of
+their numbers, it adds the hub's own, and what it gives back is as long as a
+share. Either end can also check that the other holds the same bytes under a
+name with `agree`, as the members of one gang do with a plan: a spoke that
+holds other bytes than its hub is refused. A note is said in one word of at
 most 4096 bytes together with the cohort's own fields, the gangs of a window
 among them, and a longer one ends the publisher's attempt. A window ends in
 one of three ways, the same for every member of every gang it was opened
@@ -218,8 +225,10 @@ long as the hub lives, idle to the launcher as a member
 is gone. The publisher and a relay wait for each other the same way, at the
 end of the job too.
 
-A `World` joins no cohort. A mesh program started with `--gangs` runs as
-gangs side by side that say nothing to each other.
+A mesh program takes its end of the cohort through its `World`. Started with
+`--gangs N` each gang runs one replica of the mesh, and the sum that brings a
+cotangent to every replica is added by the hub's member in each slot. The
+mesh guide shows [replicas in gangs](../tensors/mesh.md#replicas-in-gangs).
 
 ## What ends a gang
 
@@ -329,8 +338,10 @@ and the sessions and routes between members.
   gang was lost in stays void for the gangs that are left.
 - **The publisher is the hub's member in slot 0.** No setting gives the part
   to another member.
-- **A cohort is for a program that joins by itself.** A `World` takes no end
-  of one, and no tensor crosses between gangs.
+- **A `World` carries one thing between gangs.** The sum of the cotangent
+  of a region's input along the replica axis, in a window. A row that moves
+  anything else along that axis is refused, and a `World` of one gang has no
+  windows. The cohort itself carries bytes and no tensor.
 - **Serving is the program's.** A gang has its idle time and its announced
   passes from the library, and no more. One member announces, and the gang
   runs one pass at a time. `clumsy-inference` does not run as a gang.

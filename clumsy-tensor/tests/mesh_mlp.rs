@@ -21,7 +21,9 @@ use clumsy_runtime::gang::{
     Bootstrap,
     End,
     Entries,
+    Finding,
     Job,
+    Verdict,
     launch,
 };
 use clumsy_runtime::net::{
@@ -46,10 +48,12 @@ use clumsy_tensor::mesh::{
     MeshLayout,
     MeshShape,
     MeshValue,
+    OpClass,
     PieceMap,
     RegionOutput,
     SemanticPlan,
     Spread,
+    Transition,
     ValueLabel,
     World,
     dry_run,
@@ -503,12 +507,7 @@ fn a_member_of_a_gang_of_processes() {
         let dies = world.setting("dies").map(|slot| slot.parse::<u32>().unwrap());
         if dies == Some(bootstrap.slot) && bootstrap.gang.incarnation == 1 {
             let _held = on(&wholes[0], device).await?;
-            let kill = Command::new("kill")
-                .args(["-KILL", &std::process::id().to_string()])
-                .status();
-            kill.expect("this host has a `kill`");
-            std::thread::sleep(Duration::from_secs(10));
-            panic!("the member outlived its kill");
+            die();
         }
         let seen = slice(&plan, &pieces, &wholes, &seed, at, device, world.exchange()).await?;
         world.finish().await?;
@@ -1029,4 +1028,393 @@ fn a_request_to_a_gang_on_two_kinds_of_card_is_replayed_when_it_is_interrupted()
         false,
         Duration::from_secs(300),
     );
+}
+
+const REPLICA: MeshAxis = MeshAxis::Replica;
+/// How many samples the replicas share out.
+const SAMPLES: usize = 6;
+
+/// Three replicas of two slices each. The replicas hold one, two and three of the samples, and
+/// the slices cut the inner axis in two and three.
+fn replicas() -> (MeshShape, Arc<PieceMap>, Arc<PieceMap>) {
+    let samples = PieceMap::new(SAMPLES, 1, &[1, 3], &[0, 1, 2], 3).unwrap();
+    let inner = PieceMap::new(INNER, 1, &[2], &[0, 1], 2).unwrap();
+    (MeshShape::new(3, 1, 2).unwrap(), Arc::new(samples), Arc::new(inner))
+}
+
+/// The dimensions of the block's inputs when its activations are [`SAMPLES`] samples and have
+/// `rank` axes.
+fn sampled(rank: usize) -> [&'static [usize]; 5] {
+    let activations: &[usize] = match rank {
+        2 => &[SAMPLES, WIDTH],
+        3 => &[SAMPLES, 3, WIDTH],
+        _ => panic!("the block has no activations of rank {rank}"),
+    };
+    [activations, DIMS[1], DIMS[2], DIMS[3], DIMS[4]]
+}
+
+/// The whole inputs of the block on [`sampled`] activations, and the cotangent of its output.
+async fn sampled_wholes(rank: usize, dtype: DType) -> Result<([Tensor; 5], Tensor)> {
+    let dims = sampled(rank);
+    let mut wholes = Vec::new();
+    for (input, dims) in dims.into_iter().enumerate() {
+        wholes.push(wave(dims, 0.4 + input as f64, dtype).await?);
+    }
+    let seed = wave(dims[0], 2.5, dtype).await?;
+    Ok((wholes.try_into().expect("five inputs"), seed))
+}
+
+/// The label of [`sampled`] activations: every replica holds its samples, whole at each slice.
+fn samples_of(rank: usize, dtype: DType) -> ValueLabel {
+    let (mesh, samples, _) = replicas();
+    let shard = Spread::Shard {
+        tensor_axis: 0,
+        pieces: samples,
+    };
+    let layout = MeshLayout::at(mesh, MeshCoord::ORIGIN).unwrap();
+    let layout = layout.across(SLICE, Spread::Replica).unwrap();
+    ValueLabel {
+        layout: layout.across(REPLICA, shard).unwrap(),
+        dims: sampled(rank)[0].into(),
+        format: StorageFormat::Dense(dtype),
+    }
+}
+
+/// The row of [`block`] on the mesh of [`replicas`], with every input tracked: the activations
+/// are cut by sample along the replicas, and everything else is whole at each replica and cut
+/// along the slices as before.
+async fn replicated_row(rank: usize, dtype: DType) -> Result<Rc<SemanticPlan>> {
+    let (mesh, _, inner) = replicas();
+    let dims = sampled(rank);
+    let inputs = core::array::from_fn(|input| {
+        if input == 0 {
+            let label = samples_of(rank, dtype);
+            return Declared { label, tracked: true };
+        }
+        let along_slice = match CUT[input] {
+            Some(tensor_axis) => Spread::Shard {
+                tensor_axis,
+                pieces: inner.clone(),
+            },
+            None => Spread::Replica,
+        };
+        let layout = MeshLayout::at(mesh, MeshCoord::ORIGIN).unwrap();
+        let layout = layout.across(SLICE, along_slice).unwrap();
+        let label = ValueLabel {
+            layout: layout.across(REPLICA, Spread::Replica).unwrap(),
+            dims: dims[input].into(),
+            format: StorageFormat::Dense(dtype),
+        };
+        Declared { label, tracked: true }
+    });
+    Ok(Rc::new(dry_run(mesh, inputs, block).await?))
+}
+
+/// The samples of `whole` the replica `replica` holds.
+async fn of_samples(whole: &Tensor, samples: &PieceMap, replica: u32) -> Result<Tensor> {
+    let parts = samples
+        .held_by(replica)
+        .ranges()
+        .map(|(global, _)| whole.narrow(0, global.start, global.len()))
+        .collect::<Result<Vec<_>>>()?;
+    cat(&parts[..], 0).await
+}
+
+/// The coordinate `coord` of the [`replicas`] follows `plan` under `pass` over `exchange` and
+/// sends the cotangent of its samples back, twice `seed`. Gives its output and the cotangents
+/// of what it holds of the inputs.
+async fn replica_slice(
+    plan: &Rc<SemanticPlan>,
+    wholes: &[Tensor; 5],
+    seed: &Tensor,
+    coord: MeshCoord,
+    pass: u64,
+    exchange: Rc<dyn Exchange>,
+) -> Result<(Tensor, [Tensor; 5])> {
+    let (_, samples, inner) = replicas();
+    let (replica, slice) = (coord.index(REPLICA), coord.index(SLICE));
+    let mut local = Vec::new();
+    for (input, whole) in wholes.iter().enumerate() {
+        local.push(Some(if input == 0 {
+            of_samples(whole, &samples, replica).await?
+        } else {
+            held(whole, input, &inner, slice).await?
+        }));
+    }
+    let local = <[Option<Tensor>; 5]>::try_from(local).expect("five inputs");
+    let run = follow(plan, coord, pass, &Device::Cpu, exchange, local, block).await?;
+    let output = run.outputs()[0].clone().expect("every coordinate has its samples");
+    let seed = of_samples(seed, &samples, replica).await?;
+    let returned = run.backward([Some(seed.add(&seed).await?)]).await?;
+    Ok((
+        output,
+        returned.map(|cotangent| cotangent.expect("every input is tracked")),
+    ))
+}
+
+/// What each coordinate of the [`replicas`] sees when they are all tasks of this thread, in the
+/// order of the mesh's coordinates.
+async fn replicas_on_one_thread(rank: usize, dtype: DType) -> Result<Vec<(Tensor, [Tensor; 5])>> {
+    let (mesh, ..) = replicas();
+    let (wholes, seed) = sampled_wholes(rank, dtype).await?;
+    let plan = replicated_row(rank, dtype).await?;
+    let exchange: Rc<dyn Exchange> = Rc::new(LocalExchange::new());
+    let one = |coord| replica_slice(&plan, &wholes, &seed, coord, PASS, exchange.clone());
+    try_join_all(mesh.coords().map(one)).await
+}
+
+#[clumsy_compute_macros::test]
+async fn the_replicas_of_one_thread_match_one_owner() -> Result<()> {
+    let (dtype, split) = CASES[0];
+    let (mesh, samples, inner) = replicas();
+    for rank in [2, 3] {
+        let (wholes, seed) = sampled_wholes(rank, dtype).await?;
+        let (output, cotangents) = single_owner(&wholes, &seed).await?;
+
+        // Nothing crosses between replicas on the way forward. On the way back the cotangent
+        // of each input that every replica holds is added along the replicas.
+        let plan = replicated_row(rank, dtype).await?;
+        let along = |entry: &ExchangeEntry| match entry {
+            ExchangeEntry::Forward { step } => match &plan.steps()[*step as usize].class {
+                OpClass::Transition(transition) => transition.axis(),
+                class => panic!("{class:?} exchanges nothing"),
+            },
+            ExchangeEntry::Backward { transition, .. } => transition.axis(),
+        };
+        assert!(plan.forward_entries().iter().all(|entry| along(entry) == SLICE));
+        let summed: Vec<u32> = (plan.backward_entries().iter())
+            .filter(|entry| along(entry) == REPLICA)
+            .map(|entry| match entry {
+                ExchangeEntry::Backward {
+                    value,
+                    transition: Transition::AllReduce { .. },
+                    ..
+                } => value.0,
+                entry => panic!("{entry:?} is no sum"),
+            })
+            .collect();
+        assert_eq!(summed.len(), 4, "{summed:?}");
+        assert!(summed.iter().all(|value| (1..5).contains(value)), "{summed:?}");
+
+        let seen = replicas_on_one_thread(rank, dtype).await?;
+        for (coord, (distributed, returned)) in mesh.coords().zip(&seen) {
+            let (replica, slice) = (coord.index(REPLICA), coord.index(SLICE));
+            let expected = of_samples(&output, &samples, replica).await?;
+            assert!(distance(distributed, &expected).await? <= split);
+            for (input, (returned, whole)) in returned.iter().zip(&cotangents).enumerate() {
+                let expected = if input == 0 {
+                    of_samples(whole, &samples, replica).await?
+                } else {
+                    held(whole, input, &inner, slice).await?
+                };
+                let apart = distance(returned, &expected).await?;
+                assert!(apart <= split, "input {input} at {coord:?} is {apart} away");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The squares of the samples, added along the replicas on the way forward.
+async fn reduced([samples]: [MeshValue; 1]) -> Result<[RegionOutput; 1]> {
+    let squares = samples.sum_squares(&[0]).await?;
+    Ok([squares.all_reduce(REPLICA).await?.into()])
+}
+
+/// What one owner of everything computes when the samples of the replica `absent` send no
+/// cotangent back: its output, and the cotangent of each whole input.
+async fn owner_without(rank: usize, dtype: DType, absent: u32) -> Result<(Tensor, [Tensor; 5])> {
+    let (mesh, samples, _) = replicas();
+    let (wholes, seed) = sampled_wholes(rank, dtype).await?;
+    let mut sent = Vec::new();
+    for replica in 0..mesh.extent(REPLICA) {
+        let part = of_samples(&seed, &samples, replica).await?;
+        sent.push(if replica == absent {
+            part.sub(&part).await?
+        } else {
+            part
+        });
+    }
+    single_owner(&wholes, &cat(&sent[..], 0).await?).await
+}
+
+/// Leave as a process that is killed does, with whatever it holds.
+fn die() -> ! {
+    let kill = Command::new("kill")
+        .args(["-KILL", &std::process::id().to_string()])
+        .status();
+    kill.expect("this host has a `kill`");
+    std::thread::sleep(Duration::from_secs(10));
+    panic!("the member outlived its kill");
+}
+
+/// The test a launcher runs this binary for, once per member of each gang of a job.
+const REPLICA_MEMBER: &str = "a_member_of_a_job_of_gangs";
+/// The activations the gangs of a job compute.
+const RANK: usize = 3;
+/// How many windows a job commits.
+const WINDOWS: u64 = 2;
+
+#[test]
+fn a_member_of_a_job_of_gangs() {
+    // Only a launcher hands this process a bootstrap. In a run of the tests it is alone and
+    // there is nothing to do.
+    let Some(bootstrap) = Bootstrap::from_env().unwrap() else {
+        return;
+    };
+    let (dtype, split) = CASES[0];
+    let member = async {
+        let (mesh, _, inner) = replicas();
+        // A job may seat another number of replicas than it has gangs.
+        let seats = bootstrap.job.get("replicas").map(|seats| seats.parse().unwrap());
+        let mesh = seats.map_or(mesh, |seats| MeshShape::new(seats, 1, 2).unwrap());
+        let world = World::enter(mesh).await?;
+        let plan = match bootstrap.job.get("row") {
+            Some("reduced") => {
+                let label = samples_of(2, dtype);
+                Rc::new(dry_run(mesh, [Declared { label, tracked: false }], reduced).await?)
+            }
+            _ => replicated_row(RANK, dtype).await?,
+        };
+        world.agree(&plan).await?;
+        world.start().await?;
+        let [coord] = *world.coords() else {
+            panic!("a member runs one coordinate");
+        };
+        let (replica, slice) = (coord.index(REPLICA), coord.index(SLICE));
+        assert_eq!(replica, bootstrap.gang.gang);
+        let at = mesh.coords().position(|seated| seated == coord).unwrap();
+        let alone = seen_values(&replicas_on_one_thread(RANK, dtype).await?[at..=at]).await?;
+        // The gang a job names loses its last member inside the first window.
+        let lost = bootstrap.job.get("dies").map(|gang| gang.parse::<u32>().unwrap());
+        let dies = lost == Some(replica) && bootstrap.slot + 1 == bootstrap.gang.slots;
+
+        let (wholes, seed) = sampled_wholes(RANK, dtype).await?;
+        let (mut voided, mut committed) = (0, 0);
+        loop {
+            // The version of the state is the number of windows that were applied to it.
+            let window = match world.opens() {
+                true if committed == WINDOWS => break,
+                true => world.open(committed, b"").await?,
+                false => match world.opened().await? {
+                    Some(window) => window,
+                    None => break,
+                },
+            };
+            assert_eq!(window.state, committed);
+            if dies {
+                die();
+            }
+            let seen = replica_slice(&plan, &wholes, &seed, coord, window.number, world.exchange()).await?;
+            let outcome = world.close(&window, committed, Finding::Holds, b"").await?;
+            match (outcome.verdict, window.sealed.len()) {
+                // The same operations on the same bytes in the same order, with the other
+                // replicas in other gangs: the member of gang 0 adds the terms as each
+                // coordinate would.
+                (Verdict::Commit, 3) => assert_eq!(seen_values(&[seen]).await?, alone),
+                // The sums of a window that is sealed without a gang have no term of its
+                // replica: they are those of an owner whose samples of that replica send
+                // nothing back.
+                (Verdict::Commit, 2) => {
+                    let (output, cotangents) = owner_without(RANK, dtype, lost.unwrap()).await?;
+                    let (_, samples, _) = replicas();
+                    let mut expected = vec![of_samples(&output, &samples, replica).await?];
+                    for (input, whole) in cotangents.iter().enumerate() {
+                        expected.push(if input == 0 {
+                            of_samples(whole, &samples, replica).await?
+                        } else {
+                            held(whole, input, &inner, slice).await?
+                        });
+                    }
+                    let seen = core::iter::once(&seen.0).chain(&seen.1);
+                    for (at, (seen, expected)) in seen.zip(&expected).enumerate() {
+                        let apart = distance(seen, expected).await?;
+                        assert!(apart <= split, "tensor {at} at {coord:?} is {apart} away");
+                    }
+                }
+                // A window that lost a gang is nobody's to apply, and is computed again.
+                (Verdict::Void, _) => {
+                    assert!(lost.is_some(), "window {} is void", window.number);
+                    voided += 1;
+                    continue;
+                }
+                other => panic!("window {} came to {other:?}", window.number),
+            }
+            committed += 1;
+        }
+        world.finish().await?;
+        // A member of a job that loses a gang says what it saw where its launcher looks.
+        if let Some(seen) = bootstrap.job.get("seen") {
+            let said = format!("{voided} void and {committed} committed");
+            std::fs::write(format!("{seen}/gang-{replica}-slot-{}", bootstrap.slot), said)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = clumsy_runtime::run(member) {
+        let _ = io::stderr().write_all(format!("{error:#}\n").as_bytes());
+        std::process::exit(exit_status(&error).into());
+    }
+}
+
+/// A job of three gangs of two members, each of which is this binary again.
+fn job_of_gangs(settings: Entries) -> (Job, Command) {
+    let job = Job {
+        name: "mesh replicas".into(),
+        rendezvous_deadline: Duration::from_secs(60),
+        pass_deadline: Duration::from_secs(60),
+        settings,
+        members: vec![Entries::default(); 2].into(),
+        gangs: 3,
+        restarts: 0,
+    };
+    let mut program = Command::new(std::env::current_exe().unwrap());
+    program
+        .args(["--exact", REPLICA_MEMBER, "--nocapture"])
+        .stdout(Stdio::null());
+    (job, program)
+}
+
+#[test]
+fn the_gangs_of_a_job_compute_what_the_replicas_of_one_thread_do() {
+    // Each member holds what its coordinate sees against the same coordinate of one thread
+    // itself: it leaves well only when they are the same.
+    let (job, mut program) = job_of_gangs(Entries::default());
+    assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
+
+    // A mesh of another number of replicas than the job has gangs is refused, and so is a row
+    // that adds anything along the replicas on the way forward.
+    for (name, value) in [("replicas", "2"), ("row", "reduced")] {
+        let (job, mut program) = job_of_gangs(Entries::new([(name, value)]).unwrap());
+        program.stderr(Stdio::null());
+        let ended = launch(&job, &mut program).unwrap();
+        assert!(matches!(ended, End::Refused { .. }), "{name}: {ended:?}");
+    }
+}
+
+#[test]
+fn a_gang_lost_inside_a_window_adds_no_term_to_the_windows_that_follow() {
+    let seen = std::env::temp_dir().join(format!("clumsy-mesh-replicas-{}", std::process::id()));
+    std::fs::create_dir_all(&seen).unwrap();
+    let settings = [("dies", "1".to_owned()), ("seen", seen.to_str().unwrap().to_owned())];
+    let (job, mut program) = job_of_gangs(Entries::new(settings).unwrap());
+    program.stderr(Stdio::null());
+    // The lost gang starts again alone and has no way back into the cohort, so the job ends
+    // for it. Meanwhile the gangs that were left have the time to finish.
+    let job = Job { restarts: 1, ..job };
+    let End::Failed(reason) = launch(&job, &mut program).unwrap() else {
+        panic!("a job outlived its gang");
+    };
+    assert!(reason.starts_with("gang 1: "), "{reason}");
+    // Every member of the gangs that were left saw the window void, computed it again without
+    // the lost replica and applied what the job commits.
+    for (gang, slot) in [(0, 0), (0, 1), (2, 0), (2, 1)] {
+        let said = std::fs::read_to_string(seen.join(format!("gang-{gang}-slot-{slot}")));
+        let said = said.unwrap_or_else(|error| panic!("gang {gang} slot {slot} said nothing: {error}"));
+        assert_eq!(
+            said,
+            format!("1 void and {WINDOWS} committed"),
+            "gang {gang} slot {slot}"
+        );
+    }
+    std::fs::remove_dir_all(&seen).unwrap();
 }

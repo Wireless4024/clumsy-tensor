@@ -15,12 +15,16 @@ use clumsy_runtime::gang::{
     Bootstrap,
     EXIT_REFUSED,
     Entries,
+    Finding,
+    Outcome,
+    Window,
 };
 use sha2::{
     Digest,
     Sha256,
 };
 
+use super::cohort::CohortExchange;
 use super::{
     Exchange,
     GangExchange,
@@ -42,6 +46,27 @@ enum Carrier {
     Alone(Rc<LocalExchange>),
     /// This process is one member of a gang and runs one coordinate.
     Joined(Rc<GangExchange>),
+    /// This process is one member of one of the gangs of a job, each of which runs a replica.
+    Among(Rc<CohortExchange>),
+}
+
+impl Carrier {
+    /// The gang this process is a member of.
+    fn gang(&self) -> Option<&GangExchange> {
+        match self {
+            Self::Alone(_) => None,
+            Self::Joined(exchange) => Some(exchange),
+            Self::Among(exchange) => Some(exchange.gang()),
+        }
+    }
+
+    /// The cohort a window runs in: there is one in a job of several gangs.
+    fn cohort(&self) -> Result<&CohortExchange> {
+        match self {
+            Self::Among(exchange) => Ok(exchange),
+            _ => Err(Error::msg("a World has windows when it is a job of several gangs")),
+        }
+    }
 }
 
 /// The World a program runs in, which one program enters the same way alone and as a member
@@ -56,6 +81,12 @@ enum Carrier {
 /// A program that serves requests is [idle](Self::idle) between them. The process that
 /// accepts a request [begins](Self::begin) each pass it takes, and the others wait to be
 /// [announced](Self::announced) one.
+///
+/// In a job of several gangs each gang runs one replica of the mesh, and the replicas meet in
+/// windows. One process [opens](Self::open) a window, the others wait for it to be
+/// [opened](Self::opened), every process follows its row under the window's number as the
+/// pass, and each [closes](Self::close) the window with what it found, to learn whether the
+/// window's results are to be applied.
 pub struct World {
     mesh: MeshShape,
     carrier: Carrier,
@@ -72,24 +103,47 @@ impl World {
     /// member started for another mesh or from another build is refused. They are published
     /// as `mesh` and `build`, names a launcher's own settings cannot use. Any other process is
     /// alone and runs every coordinate as a task of this thread.
+    ///
+    /// In a job of several gangs the gangs are the replicas of the mesh: gang `g` runs replica
+    /// `g`, and its slots run the coordinates of that replica in the order of
+    /// [`Seating::column`]. A mesh with another number of replicas than the job has gangs is
+    /// refused. The gangs join each other when the World [starts](Self::start), and a gang
+    /// that holds another mesh or another build than gang 0 is refused there.
     pub async fn enter(mesh: MeshShape) -> Result<Self> {
         let Some(bootstrap) = Bootstrap::from_env()? else {
             let carrier = Carrier::Alone(Rc::new(LocalExchange::new()));
             let told = Default::default();
             return Ok(Self { mesh, carrier, told });
         };
+        let several = bootstrap.gangs > 1;
+        let replicas = mesh.extent(MeshAxis::Replica);
+        if several && replicas != bootstrap.gangs {
+            let gangs = bootstrap.gangs;
+            let reason = format!("the mesh has {replicas} replicas and the job has {gangs} gangs");
+            return Err(gang::Refusal::new(reason).into());
+        }
         // A gang started for another mesh is refused before this member takes a seat in it.
-        let seating = Seating::in_order(mesh);
+        let seating = if several {
+            Seating::column(mesh, bootstrap.gang.gang)
+        } else {
+            Seating::in_order(mesh)
+        };
         let (filled, slots) = (seating.slots(), bootstrap.gang.slots);
         if filled != slots {
             let reason = format!("the seating fills {filled} slots and the gang has {slots}");
             return Err(gang::Refusal::new(reason).into());
         }
         let extents = MeshAxis::ALL.map(|axis| mesh.extent(axis).to_string());
-        let published = Entries::new([("mesh", extents.join("x")), ("build", build()?)])?;
+        let settings = [("mesh", extents.join("x")), ("build", build()?)];
+        let alike: [u8; 32] = Sha256::digest(format!("{settings:?}")).into();
+        let published = Entries::new(settings)?;
         let attempt = Rc::new(gang::join(&bootstrap, &published).await?);
         let exchange = GangExchange::new(attempt, seating)?;
-        let carrier = Carrier::Joined(Rc::new(exchange));
+        let carrier = if several {
+            Carrier::Among(Rc::new(CohortExchange::new(exchange, alike)))
+        } else {
+            Carrier::Joined(Rc::new(exchange))
+        };
         let told = [bootstrap.member, bootstrap.job];
         Ok(Self { mesh, carrier, told })
     }
@@ -107,9 +161,9 @@ impl World {
 
     /// The coordinates this process runs: every one when it is alone, its own as a member.
     pub fn coords(&self) -> Box<[MeshCoord]> {
-        match &self.carrier {
-            Carrier::Alone(_) => self.mesh.coords().collect(),
-            Carrier::Joined(exchange) => [exchange.coord()].into(),
+        match self.carrier.gang() {
+            None => self.mesh.coords().collect(),
+            Some(gang) => [gang.coord()].into(),
         }
     }
 
@@ -118,25 +172,70 @@ impl World {
         match &self.carrier {
             Carrier::Alone(exchange) => exchange.clone(),
             Carrier::Joined(exchange) => exchange.clone(),
+            Carrier::Among(exchange) => exchange.clone(),
         }
     }
 
     /// Check that every process of this World follows `plan`. A member that derived another
     /// row is refused, and with it the gang. Every member checks its rows in the same order,
     /// before the World [starts](Self::start). A process alone has one row.
+    ///
+    /// The gangs of a job compare their rows when the World starts, and a gang that holds
+    /// another row than gang 0 is refused there. Between gangs one thing crosses: the sum
+    /// that brings the cotangent of a region's input to every replica. A row that moves
+    /// anything else along the replica axis is refused here, in every gang.
     pub async fn agree(&self, plan: &SemanticPlan) -> Result<()> {
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
             Carrier::Joined(exchange) => exchange.agree(plan).await,
+            Carrier::Among(exchange) => exchange.agree(plan).await,
         }
     }
 
-    /// Wait until every process of this World is ready. The passes follow.
+    /// Wait until every process of this World is ready. The passes follow. The gangs of a job
+    /// join each other here, each once its own members are ready.
     pub async fn start(&self) -> Result<()> {
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
             Carrier::Joined(exchange) => exchange.start().await,
+            Carrier::Among(exchange) => exchange.start().await,
         }
+    }
+
+    /// Whether this process opens the windows of its World and decides them: the member in
+    /// slot 0 of gang 0, in a job of several gangs. A World of one gang, or of a process
+    /// alone, has no windows.
+    pub fn opens(&self) -> bool {
+        matches!(&self.carrier, Carrier::Among(exchange) if exchange.opens())
+    }
+
+    /// Open the next window on the state of version `state`, with a `note` on it whose
+    /// meaning is the program's. The process that [opens the windows](Self::opens) does this,
+    /// and every process then follows its row under the window's number as the pass. A window
+    /// carries one run.
+    ///
+    /// The window is sealed with the gangs that stand. A gang that was lost since the last
+    /// window is left out of this one, and the sums of the window have no term of its
+    /// replica.
+    pub async fn open(&self, state: u64, note: &[u8]) -> Result<Rc<Window>> {
+        self.carrier.cohort()?.open(state, note).await
+    }
+
+    /// Wait for the next window to be opened, as long as that takes. Nothing when the World
+    /// parts instead, and what is left is to [finish](Self::finish).
+    pub async fn opened(&self) -> Result<Option<Rc<Window>>> {
+        self.carrier.cohort()?.opened().await
+    }
+
+    /// Close `window`: say what this process found in its results, which it computed from the
+    /// state of version `state`, and take the decision on the window. The process that opened
+    /// the window decides it once every process has said what it found, with `note` on the
+    /// decision. A window is [committed](gang::Verdict::Commit) when every process holds its
+    /// results, computed from the window's state. Its results are to be applied then, and
+    /// only then: a gang lost inside the window makes it [void](gang::Verdict::Void), and its
+    /// sums are short of that replica's term.
+    pub async fn close(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> Result<Outcome> {
+        self.carrier.cohort()?.close(window, state, finding, note).await
     }
 
     /// Wait for `wait`, which is something outside this World: a request to come, or its
@@ -145,9 +244,9 @@ impl World {
     /// one, and only a pass has a deadline. A gang that ends meanwhile ends the wait with its
     /// cause.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
-        match &self.carrier {
-            Carrier::Alone(_) => Ok(wait.await),
-            Carrier::Joined(exchange) => exchange.idle(wait).await,
+        match self.carrier.gang() {
+            None => Ok(wait.await),
+            Some(gang) => gang.idle(wait).await,
         }
     }
 
@@ -157,15 +256,15 @@ impl World {
     /// process follows its row under that pass. A note is no longer than [`gang::NOTE_MAX`]. A
     /// process alone has nobody to tell, and its notes are held to the same length.
     pub async fn begin(&self, pass: u64, note: &[u8]) -> Result<()> {
-        match &self.carrier {
-            Carrier::Alone(_) if note.len() > gang::NOTE_MAX => {
+        match self.carrier.gang() {
+            None if note.len() > gang::NOTE_MAX => {
                 let longest = gang::NOTE_MAX;
                 Err(Error::msg(format!(
                     "the note of pass {pass} is longer than {longest} bytes"
                 )))
             }
-            Carrier::Alone(_) => Ok(()),
-            Carrier::Joined(exchange) => exchange.begin(pass, note).await,
+            None => Ok(()),
+            Some(gang) => gang.begin(pass, note).await,
         }
     }
 
@@ -173,9 +272,9 @@ impl World {
     /// Nothing when the World parts instead, and what is left is to [finish](Self::finish). A
     /// process alone is announced nothing.
     pub async fn announced(&self) -> Result<Option<Announced>> {
-        match &self.carrier {
-            Carrier::Alone(_) => Ok(None),
-            Carrier::Joined(exchange) => exchange.announced().await,
+        match self.carrier.gang() {
+            None => Ok(None),
+            Some(gang) => gang.announced().await,
         }
     }
 
@@ -184,6 +283,7 @@ impl World {
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
             Carrier::Joined(exchange) => exchange.finish().await,
+            Carrier::Among(exchange) => exchange.finish().await,
         }
     }
 }

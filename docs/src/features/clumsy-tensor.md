@@ -725,7 +725,7 @@ and `linear` take element types that have a cotangent, so not an index.
 | `add`, `mul` | A shard and a replica that broadcasts over the cut tensor axis | Shard |
 | `linear` | Replica input and replica weight | Replica |
 | `linear` | Replica input and a weight cut by output row | Shard of the last tensor axis |
-| `linear` | Input cut along its second to last tensor axis and replica weight | Shard of that axis |
+| `linear` | Input cut along a tensor axis other than its last, and a replica weight with no entries along that axis | Shard of that axis |
 | `linear_partial` | Input cut along its last tensor axis and weight cut by input column, with the same pieces | Partial |
 | `sum_squares` | A shard of a tensor axis it contracts, F32 or F64 | Partial of the kind `SumOfSquares`, the contracted axes kept with extent one |
 | `sum_squares` | Replica, pinned, or a shard of a tensor axis it keeps | As the operand |

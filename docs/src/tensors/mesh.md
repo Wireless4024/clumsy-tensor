@@ -7,15 +7,16 @@ a *region*, a function over `MeshValue`s. Every owner runs that same function
 on the tensors it holds, and the places where owners must hand data to each
 other are named steps of it.
 
-**Today the owners are tasks of one thread or the processes of one gang on
-one host.** A program enters a `World` and runs the coordinates it finds
-there. Started on its own, it runs every coordinate as a task of one thread,
-and `LocalExchange` hands bytes over in memory. Started by
+**Today the owners are tasks of one thread, the processes of one gang, or the
+gangs of one job, all on one host.** A program enters a `World` and runs the
+coordinates it finds there. Started on its own, it runs every coordinate as a
+task of one thread, and `LocalExchange` hands bytes over in memory. Started by
 [`clumsy-gang`](../runtime/gangs.md), it is one member of a gang and runs one
 coordinate, and `GangExchange` hands bytes over the sessions between the
-members. The module settles what a split computation means and computes it,
-forward and backward. It does not make anything faster yet: a gang's payloads
-cross framed TCP through host memory.
+members. Started as one of several gangs, its gang runs
+[one replica](#replicas-in-gangs). The module settles what a split
+computation means and computes it, forward and backward. It does not make
+anything faster yet: a gang's payloads cross framed TCP through host memory.
 
 ## Split a feed-forward block over two slices
 
@@ -154,6 +155,60 @@ carries those shares. A
 coordinate with nothing to send for an entry sends zeros, because silence
 would leave its peers waiting.
 
+## Replicas in gangs
+
+With `clumsy-gang --gangs N` the gangs of a job are the replicas of the mesh.
+The mesh has *N* replicas, gang *g* runs replica *g*, and each gang has one
+member for every stage and slice. `World::enter` refuses a mesh with another
+number of replicas than the job has gangs.
+
+Between gangs one thing crosses: the sum that brings the cotangent of a
+region's input to every replica. Cut the sample axis of a batch along the
+replica axis and leave what is trained a replica there. Each replica then
+computes its own samples, nothing crosses on the way forward, and on the way
+back the cotangent of each trained input is one share per replica. The member
+of gang 0 in the same slot adds the shares, its own first and then each other
+gang's in the order of their numbers, and sends every gang the sum. That is
+the order a coordinate adds in, so a job of gangs computes bit for bit what
+the same replicas compute as tasks of one thread. A row that moves anything
+else along the replica axis is refused by `World::agree` in every gang: a
+reduction on the way forward, a gather, or a sum at a value inside the region.
+
+The replicas meet in *windows*, the [rounds of the cohort](../runtime/gangs.md#run-several-gangs-as-one-job)
+their gangs join into when the `World` starts. One process opens a window on
+a version of the state, every process follows its row with the window's
+number as the pass, and each closes the window with what it found:
+
+```rust,ignore
+let world = World::enter(mesh).await?;
+world.agree(&plan).await?;
+world.start().await?;
+loop {
+    let window = if world.opens() {
+        world.open(version, b"").await?
+    } else {
+        let Some(window) = world.opened().await? else { break };
+        window
+    };
+    let run = follow(&plan, coord, window.number, &device, world.exchange(), inputs(), region).await?;
+    let cotangents = run.backward([Some(seed())]).await?;
+    let outcome = world.close(&window, version, Finding::Holds, b"").await?;
+    if outcome.verdict == Verdict::Commit {
+        version = apply(cotangents);
+    }
+}
+world.finish().await?;
+```
+
+A window is committed when every process holds its results, computed from the
+window's version, and only a committed window is applied. A gang that is lost
+inside a window makes it void: its sums are short of that replica's share,
+and the program computes the window again under the next number. That window
+is opened without the lost gang, and its sums are those of the replicas that
+are left: what an owner of everything computes when the lost replica's
+samples send nothing back. A mean over the samples is the program's to
+divide by what is left.
+
 ## Random values
 
 `mesh::uniform` and `mesh::normal` draw a value inside a region. Each element
@@ -180,11 +235,19 @@ value would find there, however the value is cut.
 ## Limits
 
 - **Host bytes, in memory or over TCP.** `LocalExchange` and `GangExchange`
-  are the hand-offs. Both carry little-endian bytes that the sender reads
-  back from its device, and the receiver lands them on its own. A gang's
-  members are processes of [one host](../runtime/gangs.md#limits). Each opens
-  the device its program chooses, and a launcher's setting
+  are the hand-offs, and between the gangs of a job the sessions of their
+  cohort. All carry little-endian bytes that the sender reads back from its
+  device, and the receiver lands them on its own. A gang's members are
+  processes of [one host](../runtime/gangs.md#limits). Each opens the device
+  its program chooses, and a launcher's setting
   [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
+- **Between gangs only the sum of an input's cotangent crosses**, inside a
+  window, and a window carries one run. A `World` of one gang, or of a
+  process alone, has no windows: its replicas hand their shares to each
+  other as its slices do. A gang that was lost does not
+  [join again](../runtime/gangs.md#limits), and nothing weighs the samples of
+  the replicas that are left. Replicas in gangs have run on the CPU in F64,
+  as three gangs of two members.
 - **A gang carries one run at a time.** A `LocalExchange` keeps several
   passes in flight apart by their keys. Between two members of a gang one
   transfer moves each way at a time, so a second run in flight can ask for

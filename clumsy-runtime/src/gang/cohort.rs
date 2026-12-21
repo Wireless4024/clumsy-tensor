@@ -783,21 +783,18 @@ impl Column {
         &self,
         window: &Window,
         entry: u32,
-        own: &[u8],
-        fold: impl FnOnce(&[(u32, Vec<u8>)]) -> io::Result<Vec<u8>>,
+        bytes: usize,
+        fold: impl AsyncFnOnce(Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<u8>> {
         self.own.check()?;
-        let bytes = own.len();
         let asked = label(TO_HUB, window, entry);
         let taken = self.sealed(window).map(|link| async {
             let mut landing = HostLanding::new(bytes);
             link.route.receive(&asked, bytes, &mut landing).await.ok()?;
             Some((link.end.peer.gang, landing.into_bytes()))
         });
-        let mut shares: Vec<(u32, Vec<u8>)> = join_all(taken).await.into_iter().flatten().collect();
-        shares.push((self.own.gang.gang, own.to_vec()));
-        shares.sort_by_key(|(gang, _)| *gang);
-        let reduced = fold(&shares).map_err(|error| self.own.failed(error))?;
+        let shares: Vec<(u32, Vec<u8>)> = join_all(taken).await.into_iter().flatten().collect();
+        let reduced = fold(shares).await.map_err(|error| self.own.failed(error))?;
         if reduced.len() != bytes {
             let length = format!("the reduction of entry {entry} is not as long as a share");
             return Err(self.own.failed(io::Error::other(length)));
@@ -806,6 +803,15 @@ impl Column {
         join_all(self.sealed(window).map(|link| link.route.send(&given, &reduced))).await;
         self.own.check()?;
         Ok(reduced)
+    }
+
+    /// Check that every gang that stands holds `ours` under the name `what` in this slot. A
+    /// gang that holds other bytes is lost here and [refused](super::Refusal) at its own end.
+    async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
+        self.own.check()?;
+        let stand = self.links.iter().filter(|link| !link.end.gone());
+        join_all(stand.map(|link| link.route.agree(what, ours))).await;
+        self.own.check()
     }
 
     /// Whether every gang of `window` reports in this slot that the window holds, computed
@@ -938,10 +944,11 @@ impl Publisher {
         Ok(window)
     }
 
-    /// Reduce the entry `entry` of `window` in this member's slot: take a share as long as
-    /// `own` from every sealed gang, hand `fold` the shares by gang in the order of the gangs'
-    /// numbers, the hub's own among them, and send what it gives, which is as long as a share,
-    /// back to every sealed gang.
+    /// Reduce the entry `entry` of `window` in this member's slot: take a share of `bytes`
+    /// bytes from every other sealed gang, hand `fold` the shares by gang in the order of the
+    /// gangs' numbers, and send what it gives, which is as long as a share, back to each of
+    /// those gangs. The hub's own share is the fold's to add: its gang is the first in that
+    /// order.
     ///
     /// The share of a lost gang is left out, and the transfer still runs to its end for the
     /// others. Both ends reduce the entries of a window in the same order.
@@ -949,10 +956,17 @@ impl Publisher {
         &self,
         window: &Window,
         entry: u32,
-        own: &[u8],
-        fold: impl FnOnce(&[(u32, Vec<u8>)]) -> io::Result<Vec<u8>>,
+        bytes: usize,
+        fold: impl AsyncFnOnce(Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<u8>> {
-        self.column.reduce(window, entry, own, fold).await
+        self.column.reduce(window, entry, bytes, fold).await
+    }
+
+    /// Check that the member in slot 0 of every gang that stands holds `ours` under the name
+    /// `what`: a digest of a plan, for one. Both ends call it in the same order. A gang that
+    /// holds other bytes is lost here and [refused](super::Refusal) at its own end.
+    pub async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
+        self.column.agree(what, ours).await
     }
 
     /// Decide `window` and tell every member of every sealed gang that stands, the hub's
@@ -1139,10 +1153,16 @@ impl Relay {
         &self,
         window: &Window,
         entry: u32,
-        own: &[u8],
-        fold: impl FnOnce(&[(u32, Vec<u8>)]) -> io::Result<Vec<u8>>,
+        bytes: usize,
+        fold: impl AsyncFnOnce(Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>>,
     ) -> io::Result<Vec<u8>> {
-        self.column.reduce(window, entry, own, fold).await
+        self.column.reduce(window, entry, bytes, fold).await
+    }
+
+    /// Check that the member in this slot of every gang that stands holds `ours` under the
+    /// name `what`, as [the publisher does in its own](Publisher::agree).
+    pub async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
+        self.column.agree(what, ours).await
     }
 
     /// Tell the publisher what `window` came to in this slot: whether this member, which
@@ -1280,6 +1300,13 @@ impl Spoke {
         let taken = route.receive(&given, share.len(), &mut landing);
         self.hub.idle(try_join(sent, taken)).await?;
         Ok(landing.into_bytes())
+    }
+
+    /// Check that the hub's member in this slot holds `ours` under the name `what`, as long
+    /// as the hub takes to say what it holds. Both ends call it in the same order. A hub that
+    /// holds other bytes [refuses](super::Refusal) this member.
+    pub async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
+        self.hub.idle(self.hub.link.route.agree(what, ours)).await
     }
 
     /// Report what this member found in `window`, which it computed from the state of

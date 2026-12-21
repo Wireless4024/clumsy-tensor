@@ -285,15 +285,43 @@ fn a_matrix_product_follows_its_shards() {
             Lowering::Missing(Algorithm::DistributedMatMul)
         )
     );
+
+    // Shards along a batch axis pass through an operand with no entries along it: each
+    // coordinate computes its own batch entries.
     let batch = spread(&[6, 3, 4], shard(0, &inner));
+    for weight in [replica(&[5, 4]), replica(&[1, 5, 4])] {
+        let result = compose(&LINEAR, &[&batch, &weight]).unwrap();
+        assert_eq!(result, spread(&[6, 3, 5], shard(0, &inner)));
+        assert_eq!(slice_spreads(&LINEAR, &[&batch, &weight]).1, [shard(0, &inner), sum()]);
+    }
+    let stacked = spread(&[2, 6, 3, 4], shard(1, &inner));
+    let result = compose(&PRODUCT, &[&stacked, &replica(&[2, 1, 4, 5])]).unwrap();
+    assert_eq!(result, spread(&[2, 6, 3, 5], shard(1, &inner)));
+    let result = compose(&PRODUCT, &[&replica(&[3, 4]), &spread(&[6, 4, 5], shard(0, &inner))]).unwrap();
+    assert_eq!(result, spread(&[6, 3, 5], shard(0, &inner)));
     assert_eq!(
-        refused(&LINEAR, &[&batch, &replica(&[5, 4])]),
-        illegal(
-            Rule::SpreadsDisagree,
-            0,
-            Lowering::Missing(Algorithm::DistributedMatMul)
-        )
+        slice_spreads(&PRODUCT, &[&replica(&[3, 4]), &spread(&[6, 4, 5], shard(0, &inner))]).1,
+        [sum(), shard(0, &inner)]
     );
+    // An operand that holds every batch entry beside a shard of them does not.
+    for class in [
+        (&LINEAR, [&batch, &replica(&[6, 5, 4])], 0),
+        (
+            &PRODUCT,
+            [&replica(&[6, 3, 4]), &spread(&[6, 4, 5], shard(0, &inner))],
+            1,
+        ),
+    ] {
+        let (class, operands, operand) = class;
+        assert_eq!(
+            refused(class, &operands),
+            illegal(
+                Rule::SpreadsDisagree,
+                operand,
+                Lowering::Missing(Algorithm::DistributedMatMul)
+            )
+        );
+    }
     assert_eq!(
         refused(&LINEAR, &[&partial(&[3, 6]), &down]),
         illegal(Rule::SpreadsDisagree, 1, before(0, TransitionKind::AllReduce))

@@ -26,6 +26,7 @@
 //! they can be built, compared and sent to another thread without touching a payload.
 
 mod canon;
+mod cohort;
 mod draw;
 mod error;
 mod exchange;

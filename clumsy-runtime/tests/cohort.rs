@@ -143,6 +143,9 @@ impl State {
     }
 }
 
+/// How many bytes a share is.
+const SHARE: usize = 16;
+
 /// A gang's share of a window: its number and one more, and a count of one.
 fn share(gang: u32) -> Vec<u8> {
     [(u64::from(gang) + 1).to_be_bytes(), 1u64.to_be_bytes()].concat()
@@ -153,17 +156,21 @@ fn read(sum: &[u8]) -> (u64, u64) {
     (half(0), half(8))
 }
 
-fn add(shares: &[(u32, Vec<u8>)]) -> io::Result<Vec<u8>> {
-    assert!(
-        shares.is_sorted_by_key(|(gang, _)| *gang),
-        "the shares are out of order"
-    );
-    let (numbers, counts): (Vec<u64>, Vec<u64>) = shares.iter().map(|(_, share)| read(share)).unzip();
-    Ok([
-        numbers.iter().sum::<u64>().to_be_bytes(),
-        counts.iter().sum::<u64>().to_be_bytes(),
-    ]
-    .concat())
+/// A fold that adds the shares of the other gangs to `own`, the hub's.
+fn add(own: Vec<u8>) -> impl AsyncFnOnce(Vec<(u32, Vec<u8>)>) -> io::Result<Vec<u8>> {
+    async move |shares| {
+        assert!(
+            shares.is_sorted_by_key(|(gang, _)| *gang) && shares.iter().all(|(gang, _)| *gang != 0),
+            "the shares are not those of the other gangs in their order"
+        );
+        let shares = core::iter::once(&own).chain(shares.iter().map(|(_, share)| share));
+        let (numbers, counts): (Vec<u64>, Vec<u64>) = shares.map(|share| read(share)).unzip();
+        Ok([
+            numbers.iter().sum::<u64>().to_be_bytes(),
+            counts.iter().sum::<u64>().to_be_bytes(),
+        ]
+        .concat())
+    }
 }
 
 type Seen = (Window, (u64, u64), Outcome);
@@ -171,7 +178,7 @@ type Seen = (Window, (u64, u64), Outcome);
 /// The hub's part of one window.
 async fn lead(hub: &Publisher, state: &mut State) -> io::Result<Seen> {
     let window = hub.open(state.version, b"go").await?;
-    let sum = read(&hub.reduce(&window, 0, &share(0), add).await?);
+    let sum = read(&hub.reduce(&window, 0, SHARE, add(share(0))).await?);
     let outcome = hub.decide(&window, Finding::Holds, b"").await?;
     state.apply(&outcome, sum);
     Ok((window, sum, outcome))
@@ -245,6 +252,45 @@ fn a_cohort_reduces_a_window_and_commits_it() {
         let twice = State { version: 2, total: 12 };
         assert_eq!([hub, first, second], [twice; 3]);
         part(&cast, &[0, 1]).await;
+    });
+}
+
+#[test]
+fn a_gang_that_holds_other_bytes_is_refused_and_the_hub_goes_on() {
+    cohort(LONG, LONG, async |cast| {
+        let [mut hub, mut first] = [State::default(); 2];
+        // What every gang holds alike is no news to anybody.
+        let alike = try_join_all(cast.spokes.iter().map(|spoke| spoke.agree("plan digest", b"one")));
+        let (hub_agreed, spokes) = both(cast.hub.agree("plan digest", b"one"), alike).await;
+        hub_agreed.unwrap();
+        spokes.unwrap();
+
+        // A gang that holds something else is refused at its own end. At the hub it is lost.
+        let (hub_agreed, same, other) = join3(
+            cast.hub.agree("plan digest", b"two"),
+            cast.spokes[0].agree("plan digest", b"two"),
+            cast.spokes[1].agree("plan digest", b"three"),
+        )
+        .await;
+        hub_agreed.unwrap();
+        same.unwrap();
+        let refused = other.unwrap_err();
+        let reason = refusal(&refused).expect("a refusal").to_string();
+        assert!(
+            reason.contains("gang 0 slot 0 holds another plan digest than gang 2 slot 0"),
+            "{reason}"
+        );
+        assert!(cast.attempts[2].check().is_err());
+        noticed(&cast.hub, 2).await;
+        assert_eq!(cast.hub.standing()[..], [member(0), member(1)]);
+
+        let (window, sum, outcome) = two_stand(&cast, &mut hub, &mut first).await;
+        assert_eq!(
+            (window.generation, &window.sealed[..]),
+            (1, &[member(0), member(1)][..])
+        );
+        assert_eq!((sum, outcome.verdict), ((3, 2), Verdict::Commit));
+        part(&cast, &[0]).await;
     });
 }
 
@@ -367,7 +413,7 @@ fn a_veto_or_another_state_skips_the_window() {
         // So does a window the hub itself would not apply.
         let vetoes = async {
             let window = cast.hub.open(hub.version, b"go").await?;
-            cast.hub.reduce(&window, 0, &share(0), add).await?;
+            cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?;
             cast.hub.decide(&window, Finding::Veto, b"").await
         };
         let (decided, one, two) = join3(
@@ -398,7 +444,7 @@ fn the_hub_times_a_spoke_and_a_spoke_waits_for_the_hub() {
             // The spokes wait for their shares to be asked for, past the deadline of their own
             // gangs.
             sleep(Duration::from_millis(160)).await;
-            let sum = read(&cast.hub.reduce(&window, 0, &share(0), add).await?);
+            let sum = read(&cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?);
             let outcome = cast.hub.decide(&window, Finding::Holds, b"").await?;
             io::Result::Ok((window, sum, outcome))
         };
@@ -502,7 +548,7 @@ fn a_word_too_long_to_say_ends_the_attempt_of_the_hub() {
         let [hub, mut first, mut second] = [State::default(); 3];
         let wordy = async {
             let window = cast.hub.open(hub.version, b"go").await?;
-            cast.hub.reduce(&window, 0, &share(0), add).await?;
+            cast.hub.reduce(&window, 0, SHARE, add(share(0))).await?;
             cast.hub.decide(&window, Finding::Holds, &long).await
         };
         let (decided, one, two) = join3(
@@ -701,7 +747,7 @@ fn part_of(gang: u32, slot: u32) -> Vec<u8> {
 /// The relay's part of one window, which it reports on with `finding`.
 async fn pass_on(relay: &Relay, state: &mut State, finding: Finding) -> io::Result<Seen> {
     let window = relay.opened().await?.expect("the publisher parted");
-    let sum = read(&relay.reduce(&window, 0, &part_of(0, 1), add).await?);
+    let sum = read(&relay.reduce(&window, 0, SHARE, add(part_of(0, 1))).await?);
     relay.report(&window, state.version, finding).await?;
     let outcome = relay.outcome(&window).await?;
     state.apply(&outcome, sum);
