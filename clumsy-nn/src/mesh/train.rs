@@ -735,7 +735,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     ///
     /// Each process of replica 0 writes the two stores of its seat, off the thread that
     /// serves its routes and within `within` of the process that opened the window. A
-    /// process is idle to its launcher while it reads, hashes and writes its stores. The
+    /// process is idle to its launcher while it reads, hashes and writes its stores, so one
+    /// that stalls there is found only by a process that waits on it within a deadline. The
     /// process that decides the window then sees that the parts are one state and that every
     /// other replica holds the same, lists them, and marks the window in the ledger of the
     /// lineage. What it finds wrong leaves the window without a mark and is the cause in

@@ -491,10 +491,11 @@ impl World {
         Ok(())
     }
 
-    /// Wait for `wait`, which is something outside this World: a request to come, or its
-    /// client to take what it is sent. It may take as long as it likes: a member of a gang is
-    /// idle for as long as the wait takes, and runs again when it ends. A gang that ends
-    /// meanwhile ends the wait with its cause.
+    /// Wait for `wait`, which may take as long as it likes: a request to come, its client to
+    /// take what it is sent, or work of this process's own that no pass bounds. A member of a
+    /// gang is [idle](gang::Attempt::idle) for as long as the wait takes, when its launcher
+    /// does not judge it, and runs again when it ends. A gang that ends meanwhile ends the
+    /// wait with its cause.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
         match self.carrier.gang() {
             None => Ok(wait.await),

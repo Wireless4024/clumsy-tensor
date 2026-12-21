@@ -76,11 +76,12 @@ A gang that serves is idle between its requests, for as long as that takes:
 only a pass has a deadline. One member accepts the requests, and the program
 says which, by a setting of that member for one.
 
-- **`World::idle(wait)`** waits for something outside the gang: a client to
-  come, to ask, or to take what it is sent. The member is idle for as long as
-  that wait takes, and the launcher expects no hand-off from it meanwhile.
-  When the wait ends the member runs again. A gang that ends meanwhile ends
-  the wait with its cause.
+- **`World::idle(wait)`** waits for something that may take as long as it
+  likes: a client to come, to ask, or to take what it is sent, or work of the
+  member's own that no pass bounds. The member is idle for as long as that
+  wait takes, and the launcher expects no hand-off from it meanwhile, so it
+  does not end a member that stalls there. When the wait ends the member runs
+  again. A gang that ends meanwhile ends the wait with its cause.
 - **`World::begin(pass, note)`** announces a pass to the other members. The
   member that accepted a request calls it for each pass the request takes, and
   every member then follows its row under that pass. The note is up to 4096

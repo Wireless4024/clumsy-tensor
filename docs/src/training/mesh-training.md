@@ -122,8 +122,9 @@ the last step is one every process calls.
    thread that serves its routes and within `within`. The other replicas hold
    copies of the same values and write nothing: each says a hash of what it
    holds. A process is idle to its launcher while it reads, hashes and writes
-   its stores, so the size of a model is not held to the
-   [pass deadline](../runtime/gangs.md#options).
+   its stores, so this step is not held to the
+   [pass deadline](../runtime/gangs.md#options). The publication of the next
+   step is.
 2. The process that decides the window reads what was written, sees that it
    is one state, lists it in `manifest.json`, and marks the window in the
    ledger of the lineage. The token of the mark is the SHA-256 of the
@@ -289,9 +290,9 @@ window, and a launcher ends the job without starting a gang again:
   [takes its gang back](#take-a-lost-gang-back);
 - a process that asks for a checkpoint when the first window it meets takes a
   step, with the same exception;
-- a checkpoint, or `admits`, asked of a driver that keeps no lineage, and a
-  seat with a value that is both encoded and described as held of a value,
-  whole or in part;
+- a checkpoint, or `admits`, asked of a driver that keeps no lineage and is
+  no replay, and a seat with a value that is both encoded and described as
+  held of a value, whole or in part;
 - a log file that is already there.
 
 A run whose lineage [another run has gone on in](#take-a-checkpoint) is
@@ -375,9 +376,16 @@ while trainer.step(until, &each).await?.is_some() {}
   report holds 4078 bytes divided by the replicas, less 20. The loss of a
   step takes up to 56 bytes, which 53 replicas always leave room for; with
   more, a process whose loss takes more than its report holds ends with an
-  error. A checkpoint's report says fewer digits of the hash of what a
-  replica holds, and from 75 replicas on none: the copies above replica 0 are
-  then not compared with what replica 0 wrote.
+  error. A member of a job says fewer digits of the hash of what it holds
+  in a checkpoint's report, and from 75 replicas on none, or from a few
+  replicas fewer where a stage or a slice has a number of two digits: the
+  copies above replica 0 are then not compared with what replica 0 wrote. A
+  process alone compares every copy itself.
+- A process that stalls while it reads its stores for a checkpoint is idle
+  to its launcher, which does not end it. The processes of the gang that
+  opens the windows wait within the pass deadline for what another gang says,
+  and lose a gang that stalls so. Nobody waits that way on one of them, so a
+  job stands still when one of them stalls.
 - Nobody removes a checkpoint. By hand, the directory of a window with no
   mark may go once a later epoch has begun, and the base of the newest epoch
   never. When a base cannot be loaded, `clumsy-gang --base` names another.

@@ -136,7 +136,7 @@ impl GangExchange {
         self.attempt.start().err_into()
     }
 
-    /// Wait for `wait`, which is something outside the gang, as [`Attempt::idle`] does.
+    /// Wait for `wait`, which may take as long as it likes, as [`Attempt::idle`] does.
     pub fn idle<'a, T: 'a>(&'a self, wait: impl Future<Output = T> + 'a) -> impl Future<Output = Result<T>> + 'a {
         self.attempt.idle(wait).err_into()
     }

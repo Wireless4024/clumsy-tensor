@@ -247,7 +247,9 @@ evictable cache into an unbudgeted training store.
 
 `Placement::declare_leading_region` binds a contiguous leading-axis slice to a
 logical name before construction. It validates shape, physical extent, and encoded
-block boundaries. Only that selected range is loaded. Strided or interleaved
+block boundaries, and rejects a source that holds a
+[part of a larger value](../training/optimizers.md#values-held-in-parts).
+Only that selected range is loaded. Strided or interleaved
 formats need an explicit packing/decoding path; a logical slice is not always one
 file interval.
 

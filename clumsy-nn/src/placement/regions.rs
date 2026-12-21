@@ -25,6 +25,10 @@ impl Placement {
     /// logical value, for example one expert with its leading singleton removed.
     /// Names become ordinary canonical builder targets. Duplicate/overlapping
     /// regions require aliases instead; mixing a parent and its slices is rejected.
+    ///
+    /// A region is a value of its own. Of a source that is [described](crate::Held) as a
+    /// whole value, each region is described as a whole value of its own shape. A source
+    /// that holds a part of a larger value is rejected.
     pub fn declare_leading_region(
         &self,
         name: &str,
