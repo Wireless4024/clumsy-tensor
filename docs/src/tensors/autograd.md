@@ -99,8 +99,9 @@ In-place mutations are never an implicit differentiable optimizer step.
 valid absence, or an invalid-window error. `len()` and `is_empty()` are also
 fallible. `check_valid()` verifies logical validity without waiting for a GPU.
 
-First-order BF16 unary rules write directly into the store's destination with
-the declared BF16 or F32 cotangent type. Each contribution is rounded to that
+First-order [narrow unary entries](../kernels/unary-backward.md) write directly
+into the store's destination with F32 cotangents, or BF16 cotangents for an
+explicit BF16 gradient on a BF16 value. Each contribution is rounded to that
 type before accumulation. A fresh destination is initialized; after `reset()`,
 the next contribution overwrites the retained buffer. This avoids a separate
 unary contribution tensor. Other operations and graph metadata can still allocate.

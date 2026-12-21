@@ -74,6 +74,37 @@ const FUNCTION: KernelResources = KernelResources {
 };
 
 #[test]
+fn weight_tile_plan_requires_complete_channel_groups_and_strips() {
+    let device = gpu();
+    let context = LaunchContext {
+        gpu: &device,
+        function: &FUNCTION,
+    };
+    let mut args = ConvBackwardArgs {
+        input_channels: 16,
+        output_channels: 16,
+        groups: 2,
+        len: 16 * 8,
+        input_size: [1, 32],
+        output_size: [1, 32],
+        ..backward(Pointers::NULL)
+    };
+    let plan = |a: &ConvBackwardArgs<f32>| conv::backward::weight_plan(a, &(), &context);
+    assert_eq!(
+        plan(&args),
+        LaunchPlan::fixed_workgroup(128, 2, 64, 2 * 8 * 33 * 4, &context)
+    );
+    args.input_size[1] = 31;
+    args.output_size[1] = 31;
+    assert_eq!(plan(&args), LaunchPlan::elementwise(args.len, &context));
+    args.input_size[1] = 32;
+    args.output_size[1] = 32;
+    args.groups = 4;
+    args.len = 16 * 4;
+    assert_eq!(plan(&args), LaunchPlan::elementwise(args.len, &context));
+}
+
+#[test]
 fn pointwise_plans_match_full_subgroups_and_shared_tile_extents() {
     use clumsy_compute::{
         BF16,

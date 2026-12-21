@@ -516,19 +516,58 @@ async fn dropout_contract(device: Device) -> Result<()> {
     assert!(token.is_empty());
     assert_eq!(empty.numel(), 0);
     assert_eq!(rng.position(), 2);
+    let pairs = Tensor::from_slice_on(
+        &[f32::NAN, 3., -3., 5., -5., 7., -7., 9., -9., 11., -11.],
+        &[11],
+        &device,
+    )
+    .await?;
+    let seed = pairs.view(DynLayout::strided(&[5], &[2])?, 1)?;
+    let opposite = pairs.view(DynLayout::strided(&[5], &[2])?, 2)?;
     for dtype in [DType::F16, DType::BF16] {
         let input = Tensor::from_slice_on(&[0.2f32, 0.4, 0.6, 0.8, 1.], &[5], &device)
             .await?
             .to_dtype(dtype)
-            .await?;
-        let (actual, token) = Rng::new(31).dropout(&input, 0.3).await?;
+            .await?
+            .with_grad()?;
+        let narrow_rng = Rng::new(31);
+        let (actual, token) = narrow_rng.dropout(&input, 0.3).await?;
         let expected = token
-            .apply(&input.to_dtype(DType::F32).await?)
+            .apply(&input.detach().to_dtype(DType::F32).await?)
             .await?
             .to_dtype(dtype)
             .await?;
         assert_eq!(to_le_bytes(&actual).await?, to_le_bytes(&expected).await?);
+
+        let expected = to_le_bytes(&token.apply(&seed).await?).await?;
+        let mut store = GradStore::new();
+        store.accumulate(&actual, Some(&opposite)).await?;
+        let held = store.get(&input)?.unwrap().clone();
+        assert_eq!(held.dtype(), DType::F32);
+        assert_eq!(
+            to_le_bytes(&held).await?,
+            to_le_bytes(&token.apply(&opposite).await?).await?
+        );
+        assert_ne!(expected, [0; 20]);
+        store.reset();
+        store.accumulate(&actual, Some(&seed)).await?;
+        assert!(held.shares_storage(store.get(&input)?.unwrap()));
+        assert_eq!(to_le_bytes(&held).await?, expected);
+        // Only separately rounded products cancel exactly; a fused add leaves a residual.
+        store.accumulate(&actual, Some(&opposite)).await?;
+        assert_eq!(to_le_bytes(&held).await?, [0; 20]);
+        assert_eq!(narrow_rng.position(), 1);
     }
+    // Seven unmergeable axes exceed the inline packet: pack before replay.
+    let wide = Tensor::from_slice_on(&(1..=128).map(f64::from).collect::<Vec<_>>(), &[2; 7], &device).await?;
+    let seed = wide.permute(&[6, 5, 4, 3, 2, 1, 0])?;
+    let wide = wide.with_grad()?;
+    let (out, token) = Rng::new(31).dropout(&wide, 0.3).await?;
+    let grads = backward(&out, Some(&seed), BackwardMode::Detached).await?;
+    assert_eq!(
+        to_le_bytes(grads.get(&wide)?.unwrap()).await?,
+        to_le_bytes(&token.apply(&seed).await?).await?
+    );
     assert!(
         clumsy_tensor::capture::with_capture(async { rng.dropout(&x, 0.3).await.map(|(y, _)| y) })
             .await
@@ -544,15 +583,15 @@ async fn cpu_dropout_replay_and_gradients() -> Result<()> {
 }
 #[cfg(feature = "cuda")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires rebuilt CUDA data images"]
+#[ignore = "requires rebuilt CUDA data image in CLUMSY_KERNEL_IMAGES"]
 async fn cuda_dropout_replay_and_gradients() -> Result<()> {
-    dropout_contract(Device::cuda(0)?).await
+    dropout_contract(DeviceSelector::Cuda(0).open_with_env_images()?).await
 }
 #[cfg(feature = "hip")]
 #[clumsy_compute_macros::test]
-#[ignore = "requires rebuilt HIP data images"]
+#[ignore = "requires rebuilt HIP data image in CLUMSY_KERNEL_IMAGES"]
 async fn hip_dropout_replay_and_gradients() -> Result<()> {
-    dropout_contract(Device::hip(0)?).await
+    dropout_contract(DeviceSelector::Hip(0).open_with_env_images()?).await
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]

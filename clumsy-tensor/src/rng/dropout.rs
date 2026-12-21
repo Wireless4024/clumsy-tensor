@@ -1,6 +1,12 @@
 //! Explicit replay descriptor, not a stored mask or a global random stream.
 use super::Rng;
 use crate::execution::family;
+use crate::operation::{
+    Contribution,
+    GradientSink,
+    WriteMode,
+    kernel::Kernel,
+};
 use crate::{
     Cast,
     CastImpl,
@@ -10,12 +16,24 @@ use crate::{
     Storage,
     Tensor,
     TensorElement,
+    TensorMut,
 };
 use anyhow::ensure;
-use clumsy_compute::memory::Global;
+use clumsy_compute::{
+    element::packet::{
+        Axes,
+        Dividers,
+    },
+    memory::Global,
+    prepared_axes::PreparedAxes,
+};
 use clumsy_kernels::data::dropout::{
     DropoutArgs,
     DropoutKernel,
+    backward::{
+        BackwardArgs,
+        BackwardKernel,
+    },
 };
 use std::cell::Cell;
 
@@ -64,6 +82,61 @@ impl DropoutReplay {
     pub async fn apply(&self, input: &Tensor) -> Result<Tensor> {
         self.apply_with(input, None).await.map(|(value, _)| value)
     }
+    fn packet<T: DropoutKernel>(&self, source: *const T, output: *mut T, stream: u64) -> DropoutArgs<T, T::Compute>
+    where
+        f64: CastImpl<T::Compute>,
+    {
+        let scale = if self.probability == 1. {
+            0.
+        } else {
+            1. / (1. - self.probability)
+        };
+        DropoutArgs {
+            source: Global::new(source),
+            output: Global::new_mut(output),
+            len: self.len as u64,
+            seed: self.seed,
+            stream,
+            offset: 0,
+            cutoff: (self.probability * 4_294_967_296.).ceil() as u64,
+            scale: scale.conv::<T::Compute>(),
+        }
+    }
+    async fn write<T: TensorElement + BackwardKernel>(
+        &self,
+        grad: &Tensor,
+        axes: Axes<4>,
+        target: &mut TensorMut,
+        mode: WriteMode,
+    ) -> Result<()>
+    where
+        f64: CastImpl<T>,
+    {
+        let owner = grad.device().to_owned();
+        // SAFETY: the validated seed and sink have the recorded element count.
+        // The prepared strides project logical indices into the seed view, or
+        // the seed is flat (or unread). The binding applies its origin and
+        // checks that the initialized dense destination is disjoint.
+        unsafe {
+            if axes.is_contiguous() && mode == WriteMode::Overwrite {
+                // The forward packet already does exactly this job.
+                return Kernel::new(&owner, &clumsy_kernels::DATA, &T::KERNEL)
+                    .write_into(&[grad], &mut [target], &[], &(), |i, o, _| {
+                        Ok(self.packet(i[0].dense::<T>()?, o[0].dense()?, self.stream))
+                    })
+                    .await;
+            }
+            Kernel::new(&owner, &clumsy_kernels::DATA, &T::BACKWARD)
+                .write_into(&[grad], &mut [target], &[], &(), |i, o, _| {
+                    Ok(BackwardArgs {
+                        replay: self.packet(i[0].dense::<T>()?, o[0].dense()?, self.stream),
+                        axes,
+                        add: u32::from(mode == WriteMode::Add),
+                    })
+                })
+                .await
+        }
+    }
     async fn apply_with(&self, input: &Tensor, rng: Option<&Rng>) -> Result<(Tensor, Self)> {
         input.storage().require_dense("dropout")?;
         ensure!(input.numel() == self.len, "dropout replay element count differs");
@@ -102,22 +175,15 @@ impl DropoutReplay {
             None
         };
         let source = if self.probability == 1. {
+            // The kernel writes +0 without reading even a strided source.
             input.clone()
         } else {
             input.contiguous().await?
-        };
-        let cutoff = (self.probability * 4_294_967_296.).ceil() as u64;
-        let scale = if self.probability == 1. {
-            0.
-        } else {
-            1. / (1. - self.probability)
         };
         let rng = rng.filter(|_| self.len != 0 && self.probability < 1.);
         async fn run<T: TensorElement + DropoutKernel>(
             input: &Tensor,
             replay: &DropoutReplay,
-            cutoff: u64,
-            scale: f64,
             rng: Option<&Rng>,
         ) -> Result<(Tensor, DropoutReplay)>
         where
@@ -131,16 +197,6 @@ impl DropoutReplay {
                 }
                 Ok(used.get())
             };
-            let packet = |source, output, stream| DropoutArgs::<T, _> {
-                source: Global::new(source),
-                output: Global::new_mut(output),
-                len: input.numel() as u64,
-                seed: replay.seed,
-                stream,
-                offset: 0,
-                cutoff,
-                scale: scale.conv::<T::Compute>(),
-            };
             let layout = DynLayout::contiguous(input.layout())?;
             let a = match input.device() {
                 #[cfg(feature = "dynamic")]
@@ -153,7 +209,7 @@ impl DropoutReplay {
                         owner: input.device().to_owned(),
                     };
                     let entry = T::KERNEL;
-                    let kernel = crate::operation::kernel::Kernel::new(&output.owner, &clumsy_kernels::DATA, &entry);
+                    let kernel = Kernel::new(&output.owner, &clumsy_kernels::DATA, &entry);
                     // SAFETY: source is contiguous unless cutoff is 2^32,
                     // when no source lane is read. Every output is written.
                     unsafe {
@@ -164,7 +220,7 @@ impl DropoutReplay {
                             &output,
                             position,
                             reserve,
-                            |i, o, stream| Ok(packet(i[0].dense()?, o.dense()?, stream)),
+                            |i, o, stream| Ok(replay.packet::<T>(i[0].dense()?, o.dense()?, stream)),
                         )
                         .await?
                     }
@@ -176,7 +232,7 @@ impl DropoutReplay {
                     &[],
                     T::KERNEL,
                     "dropout",
-                    |p, out, _| Ok(packet(p[0] as *const T, out as *mut T, reserve()?)),
+                    |p, out, _| Ok(replay.packet(p[0] as *const T, out as *mut T, reserve()?)),
                 )?,
             };
             let result = Tensor::from_storage(
@@ -195,10 +251,10 @@ impl DropoutReplay {
             ))
         }
         let (result, replay) = match input.dtype() {
-            DType::F32 => run::<f32>(&source, self, cutoff, scale, rng).await,
-            DType::F64 => run::<f64>(&source, self, cutoff, scale, rng).await,
-            DType::F16 => run::<crate::F16>(&source, self, cutoff, scale, rng).await,
-            DType::BF16 => run::<crate::BF16>(&source, self, cutoff, scale, rng).await,
+            DType::F32 => run::<f32>(&source, self, rng).await,
+            DType::F64 => run::<f64>(&source, self, rng).await,
+            DType::F16 => run::<crate::F16>(&source, self, rng).await,
+            DType::BF16 => run::<crate::BF16>(&source, self, rng).await,
             _ => unreachable!(),
         }?;
         let result = if let Some(gradient) = gradient {
@@ -237,17 +293,32 @@ impl crate::operation::record::SingleRule<1> for DropoutBackward {
             None => Ok(None),
         }
     }
-    async fn backward(
-        &self,
-        _: &[Tensor; 1],
-        _: &Tensor,
-        grad: &Tensor,
-        sink: &mut crate::operation::GradientSink<'_>,
-    ) -> Result<()> {
-        // Keep the seed's history and the kernel's discarded-lane +0 branch.
-        // Replay holds no Rng handle, so every reverse order uses the saved stream.
-        sink.contribute(0, crate::operation::Contribution::Value(self.replay.apply(grad).await?))
-            .await
+    async fn backward(&self, _: &[Tensor; 1], _: &Tensor, grad: &Tensor, sink: &mut GradientSink<'_>) -> Result<()> {
+        if crate::autograd::recording() {
+            // Recorded replay must retain the seed's history.
+            return sink
+                .contribute(0, Contribution::Value(self.replay.apply(grad).await?))
+                .await;
+        }
+        let layout = grad.layout();
+        let (grad, axes) = if self.replay.probability == 1. || layout.is_contiguous() {
+            (grad.clone(), Axes::flat())
+        } else {
+            match PreparedAxes::normalized::<{ Axes::<4>::CAPACITY }>(
+                layout,
+                |i| [layout.stride(i)],
+                |dims, strides| Axes::inline(dims, strides, Dividers::CountAndSpans),
+            )? {
+                PreparedAxes::Inline(axes) if axes.has_narrow_dividers() => (grad.clone(), axes),
+                _ => (grad.contiguous().await?, Axes::flat()),
+            }
+        };
+        sink.write(0, async |target, mode| match grad.dtype() {
+            DType::F32 => self.replay.write::<f32>(&grad, axes, target, mode).await,
+            DType::F64 => self.replay.write::<f64>(&grad, axes, target, mode).await,
+            _ => unreachable!("validated dropout cotangent"),
+        })
+        .await
     }
 }
 impl Rng {

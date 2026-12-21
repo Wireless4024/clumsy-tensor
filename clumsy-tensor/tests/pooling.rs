@@ -223,13 +223,13 @@ async fn cpu_pooling() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires CUDA pooling exports"]
 async fn cuda_pooling() -> Result<()> {
-    contract(&Device::cuda(0)?).await
+    contract(&clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?).await
 }
 #[cfg(feature = "hip")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt HIP pooling exports"]
 async fn hip_pooling() -> Result<()> {
-    contract(&Device::hip(0)?).await
+    contract(&clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?).await
 }
 #[clumsy_compute_macros::test]
 async fn invalid_pooling() -> Result<()> {

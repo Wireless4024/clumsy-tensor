@@ -292,10 +292,38 @@ async fn cpu_maxpool_winner_and_order() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires CUDA pooling exports"]
 async fn cuda_maxpool_winner_and_order() -> Result<()> {
-    edges(&Device::cuda(0)?, &[DType::F32, DType::F64]).await
+    edges(
+        &clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?,
+        &[DType::F32, DType::F64],
+    )
+    .await
+}
+#[cfg(feature = "hip")]
+#[clumsy_compute_macros::test]
+#[ignore = "requires HIP pooling exports"]
+async fn hip_maxpool_winner_and_order() -> Result<()> {
+    edges(
+        &clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?,
+        &[DType::F32, DType::F64],
+    )
+    .await
 }
 async fn edges(device: &Device, dtypes: &[DType]) -> Result<()> {
     for &dtype in dtypes {
+        // The last offset fits in one byte at 16×16 but not at 1×257.
+        for [h, w] in [[1, 1], [16, 16], [1, 257]] {
+            let mut data = vec![0.; h * w];
+            data[h * w - 1] = 7.;
+            let x = make(dtype, &data, &[1, 1, h, w], device).await?.with_grad()?;
+            let y = spatial::max_pool2d(&x, Pool2dConfig::new([h, w])).await?;
+            close(&values(&y).await?, &[7.], 0.);
+            let seed = make(dtype, &[7.], &[1, 1, 1, 1], device).await?;
+            close(
+                &values(&vjp(&[(&y, &seed)], &[&x], REJECT).await?.remove(0)).await?,
+                &data,
+                0.,
+            );
+        }
         for (data, winner) in [
             ([2., 2., 1., 2.], 0),
             ([-0., 0., -1., -2.], 0),
@@ -623,7 +651,11 @@ async fn boundaries(device: &Device, dtypes: &[DType]) -> Result<()> {
     }
     let x = make(DType::F32, &[1.; 6], &[1, 1, 2, 3], device).await?;
     let half = x.to_dtype(DType::F16).await?.with_grad()?;
-    assert!(spatial::max_pool2d(&half, pool()).await.is_err());
+    let y = spatial::max_pool2d(&half, pool()).await?;
+    assert_eq!(y.gradient_spec().unwrap().dtype(), DType::F32);
+    assert!(jvp(&[&y], &[&half], &[&x], REJECT).await.is_err());
+    let seed = make(DType::F32, &[1.; 2], &[1, 1, 1, 2], device).await?;
+    assert!(backward(&y, Some(&seed), BackwardMode::Recorded).await.is_err());
     assert!(
         clumsy_tensor::no_grad(async { spatial::max_pool2d(&half, pool()).await })
             .await

@@ -31,7 +31,8 @@ These forward/backward differences are the supported native contract:
 | --- | --- | --- | --- |
 | `Log1p` | F32 only | F32 only | DECIMAL128/512 forward and backward |
 | `Log10` | F32 only | None | DECIMAL128/512 forward and backward |
-| F16 storage | Declared forward operations | None | Separate decimal signatures |
+| F16 storage | Declared forward operations | F32 gradients | Separate decimal signatures |
+| Raw E4M3FN and E5M2 | `Sqr`, `Cube`, `UPowf`, `UPowi` | F32 gradients | Separate decimal signatures |
 
 A selection feature only filters declared entries; it does not create a missing
 signature. Forward support does not imply backward support for the same dtype.

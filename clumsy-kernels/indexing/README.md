@@ -108,14 +108,21 @@ invocation. When a vector's full source list exceeds the loaded original entry's
 shared capacity, Tensor can use bounded membership bitmaps for at least 32
 off-axis feature rows and source/output extents at most I32_MAX. Smaller feature
 groups, larger extents and nonvector resource-limited selections retain the scalar
-map; other adjoint modes keep their direct mapping.
+map. Additive scatter source gradients still use a direct lookup.
+
+Overwrite scatter adjoints can reuse the same groups without successor links.
+One workgroup owns a row and keeps the highest one-based source position for
+each destination. A source reads a cotangent only if it won; a base reads one
+only where the head is zero. The source needs the entire destination row in
+shared memory, while the base can process it in tiles. Short scans (fewer than
+256 IDs), oversized work and insufficient shared memory retain the scalar map.
 
 The flat selection worker assigns 256 work-items to eight destinations by 32 feature
 rows. Each ascending 256-source chunk builds eight bitmaps in exactly 256 shared
 bytes. Complete subgroup ballots write one U32 word for 32 lanes or both halves of
 a wave64 ballot on HIP. Barriers publish the masks and protect their reuse.
-Each output visits ascending words and set bits, loading two valid cotangents
-before adding them sequentially; an odd tail performs one load/add. The accumulator
+Each output visits ascending words and set bits. Within a word it loads up to
+four valid cotangents before adding them in source order. The accumulator
 continues across chunks, with a single final conversion. This exposes independent
 loads for repeated destinations without changing floating-point fold order,
 adding atomics or allocating global scratch. CPU follows the same stages through

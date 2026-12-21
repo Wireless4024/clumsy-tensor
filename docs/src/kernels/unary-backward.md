@@ -10,17 +10,17 @@ Custom rules and higher-order limitations are described below.
 |---|---|
 | Compute value VJPs | F32/F64; F16, BF16, E4M3FN and E5M2 return F32 gradients where their forward operation exists |
 | Tensor CPU tape | Operation-owned typed unary rules with independent result and cotangent types; detached `backward` / `GradStore::accumulate` |
-| Tensor GPU unary tape | Plain and configured F32/F64 unary operations on CUDA/HIP, subject to selected images and dtype |
-| Narrow signatures | Differentiable BF16 unary exports have native BF16 and F32 cotangent partners, selected with the forward entry. Other narrow types retain their compatible CPU unary rules. |
+| Tensor GPU unary tape | Plain and configured F32/F64 and narrow unary operations on CUDA/HIP, subject to selected images and dtype |
+| Narrow signatures | F32 cotangents for every native F16 and BF16 unary operation and for raw FP8 `sqr`, `cube`, `powf`, `powi`. BF16 also accepts BF16 cotangents. CPU rules without native forward entries stay available on CPU. |
 | Higher-order unary tape | Same-domain F32/F64 operation-owned scalar/graph recipes, including Clamp; see the [admitted rules](../tensors/autograd.md) |
 | Integer, bitwise, scale and quantized encoders | No fabricated real gradients or straight-through estimator |
 
-Primal storage and gradient precision are independent. BF16 first-order kernels
+Primal storage and gradient precision are independent. Narrow first-order kernels
 load the saved values in their native storage, evaluate the configured derivative
-with F32 working precision and write the declared BF16 or F32 gradient without
-casting a whole tensor. The operation determines whether to use its saved output
-(as for Sigmoid) or recompute terms from its input. F32/F64 kernels retain their
-same-dtype ABI; autocast and higher-order BF16 rules are separate capabilities.
+with F32 working precision and write the declared gradient without casting a
+whole tensor. The rule decides whether to use a saved output (Native Sigmoid)
+or recompute terms from its input (narrow Exp). F32/F64 kernels retain their
+same-dtype ABI. Narrow gradients do not enable higher derivatives.
 
 ## Named methods
 
@@ -75,8 +75,8 @@ CUDA and HIP images each method's operation, powers included, has a
 `_contiguous` and a `_strided` forward entry per dtype. F32 adds `_grouped`;
 F32 Abs, and F32 Tanh on HIP, also add `_contiguous_grouped`. There is no
 export per variant or domain. Each differentiable F32/F64 signature has one
-`_backward` entry more, and each BF16 one has `_backward_bf16` and
-`_backward_f32`.
+`_backward` entry. Narrow signatures add `_backward_f32` and, for BF16,
+`_backward_bf16`. Each partner is selected with the forward entry.
 
 ### Scalar clamp bounds
 
@@ -95,8 +95,8 @@ point. Bounds are fixed configuration and receive no gradients.
 
 F32/F64 first-order kernels and retained VJP/JVP share the same recipe. Retained
 derivatives freeze interval decisions while preserving incoming seed history.
-BF16 first-order backward accepts BF16 or F32 cotangents on CPU and native GPUs.
-F16 first-order backward accepts F32 cotangents on CPU only. Automatic Taylor
+On CPU, CUDA and HIP, BF16 first-order backward accepts BF16 or F32 cotangents
+and F16 first-order backward accepts F32 cotangents. Automatic Taylor
 propagation is not supported. This explicit endpoint convention
 differs from composing tensor `maximum` and `minimum`, which split gradients at ties.
 

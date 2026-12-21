@@ -1385,8 +1385,9 @@ fn spatial_packets_preserve_strides_window_order_and_guards() {
     );
     run(
         "clumsy_max_pool2d_u8",
-        &[&input, &[0xa5; 8]],
-        &[251, 1, 3, 1, 3, 1, 1, 9, 1, 3, 15, 15, 15, 1],
+        // Value-only pooling leaves the final winner binding untouched.
+        &[&input, &[0xa5; 8], &[0xa5; 4]],
+        &[251, 1, 3, 1, 3, 1, 1, 9, 1, 3, 15, 15, 15, 1, 0],
         1,
         &[0xa5, 255, 255, 9, 0xa5, 0xa5, 0xa5, 0xa5],
     );

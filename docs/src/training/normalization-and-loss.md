@@ -175,13 +175,14 @@ async fn run() -> Result<()> {
 The descriptor retains the seed, stream, element count and probability, not a mask
 Tensor or device pointer. `replay.apply(&tensor)` accepts the same element count
 in any shape and consumes no random stream. Backward applies that exact mask and
-scale to its cotangent using the same kernel. It does not advance the RNG either.
+scale to its cotangent without advancing the RNG. Detached backward can write
+directly into [gradient storage](../features/clumsy-tensor.md#random-numbers).
 Application-managed recomputation can keep the descriptor and replay it directly.
 
 Matching F32/F64 dropout supports graph-building backward. The saved mask and
 scale are fixed decisions; the actual cotangent retains its history for seed
-derivatives and later chain-rule terms. Each reverse order uses this same replay
-kernel, so discarded NaN/infinite cotangents still become positive zero and no
+derivatives and later chain-rule terms. Each reverse order replays the mask,
+so discarded NaN/infinite cotangents still contribute positive zero and no
 new random stream is reserved. An isolated replay has a constant derivative;
 use the explicit constant-output policy to continue its zero higher derivatives.
 Nonlinear compositions support nonzero Hessians, including joint training-loss

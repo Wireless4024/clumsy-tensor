@@ -61,23 +61,28 @@ output without a numerical launch. CPU/CUDA/HIP need no image for empty work.
 Invalid dimensions/configuration and byte-size overflow still fail before
 allocation, including on empty requests.
 
-Each nonempty operation uses one numerical kernel and its final output allocation,
-with inline metadata and no pooling workspace or atomics. These are serial
-per-window correctness references, not optimized parallel reductions.
-F32/F64 first-order backward is available on CPU/CUDA/HIP. Capture and encoded
-tensors remain unsupported.
+Each nonempty forward runs one kernel. A tracked maximum over 2–256
+elements saves one byte per output for backward: the winner's offset within
+its window. Other forwards allocate only the result. No indices are returned.
+Capture and encoded tensors remain unsupported.
 
 ## Gradients
 
+On CPU, CUDA and HIP, both operations accept matching F32 or F64 gradients.
+Max pooling also supports first-order F16 with F32 gradients and BF16 with
+F32 or explicit BF16 gradients. Both narrow cases sum overlaps in F32 and
+convert once per input element.
+
 Average pooling divides each output cotangent by the window area and sums its
-overlapping contributions to each input. Maximum pooling replays the forward's
+overlapping contributions to each input. Maximum pooling follows the forward's
 selection: first equal maximum, including signed-zero ties, or the last NaN in
 the window. It does not split ties like an extreme-value reduction.
 
-Each dense logical input gradient owns its ordered gather; no atomic scatter or
-saved index tensor is required. Keep the original values unchanged until all
-derivative evaluations finish because max selection is recomputed. No-window forwards yield zero
-gradients for nonempty inputs.
+Each input gradient gathers contributions in output-row then output-column
+order, without atomics. It reads the saved winner when available. Other max
+windows, JVP and further derivatives can reselect from the original values,
+so keep those values unchanged until all derivative evaluations finish.
+No-window forwards yield zero gradients for nonempty inputs.
 
 Average pooling supports graph VJP and both direct JVP modes for matching F32/F64
 cotangents. Its JVP pools the actual direction; its recorded adjoint retains only
@@ -91,7 +96,7 @@ Maximum pooling also supports graph VJP and both direct JVP modes for matching
 F32/F64 cotangents. Its JVP copies the actual direction at each primal window's
 selected winner. Losing direction values are not read, so their NaNs/infinities do
 not contaminate the result; selected negative zero is copied unchanged. The
-adjoint retains the existing increasing output-row/output-column sum order.
+adjoint uses the same ordered gather as first-order backward.
 
 Both selected maps retain the actual seed/direction history and the original
 source as detached decision data. Reverse differentiation swaps selection and
@@ -99,6 +104,5 @@ its adjoint; JVP reapplies the same map to the incoming direction. This supports
 repeated and mixed derivatives, numerical-zero history and empty/no-window
 domains. Winner decisions are fixed for differentiation, including at ties and
 all-NaN windows; this is the declared winner convention, not a claim of
-classical differentiability there. Detachment shares the original values and
-does not save an immutable winner snapshot. Narrow/mixed gradients remain
-unsupported. See [backward coverage](backward-coverage.md).
+classical differentiability there. Detachment shares the original values.
+See [backward coverage](backward-coverage.md).

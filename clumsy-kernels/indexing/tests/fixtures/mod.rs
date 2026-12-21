@@ -154,6 +154,42 @@ pub fn modes(mode: u32) -> Case<i64, f32, f32> {
     }
 }
 
+pub fn overwrite_columns() -> impl Iterator<Item = Case<i64, f32, f32>> {
+    // Independent strided ID lists disagree on the last writer. One extra
+    // destination forces source fallback and a second base tile.
+    let count = 256;
+    [512, 513].into_iter().flat_map(move |bound| {
+        let mut indices = vec![i64::MAX; 2 * count];
+        let last = (bound - 1) as i64;
+        indices[..4].copy_from_slice(&[last, 0, 0, last]);
+        indices[2 * count - 2..].copy_from_slice(&[last, 0]);
+        let mut gradient: Vec<_> = (0..2 * bound).map(|i| i as f32).collect();
+        gradient[..2].copy_from_slice(&[-0., 4.]);
+        gradient[2 * bound - 2..].copy_from_slice(&[5., f32::NAN]);
+        let mut source = vec![0.; 2 * count];
+        source[2..4].copy_from_slice(&[-0., f32::NAN]);
+        source[2 * count - 2..].copy_from_slice(&[5., 4.]);
+        let mut base = gradient.clone();
+        base[..2].fill(0.);
+        base[2 * bound - 2..].fill(0.);
+        [(2, count, source), (3, bound, base)].map(|(mode, n, expected)| Case {
+            name: "overwrite_columns",
+            indices: indices.clone(),
+            gradient: gradient.clone(),
+            index_offset: 0,
+            gradient_offset: 0,
+            target: [n, 2],
+            axes: [n as u64, 2, bound as u64, 2, 2, 1, 2, 1],
+            axis: 0,
+            count,
+            mode,
+            vector: false,
+            guard: -7.,
+            expected,
+        })
+    })
+}
+
 pub fn oversized_selection() -> Case<i64, f32, f32> {
     let count = 16_385;
     let indices: Vec<_> = (0..count)

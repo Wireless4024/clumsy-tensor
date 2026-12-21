@@ -348,7 +348,62 @@ pub fn convolutions<R: Runner>(r: &mut R) -> Result<(), R::Error> {
             }
         }
     }
-    Ok(())
+    tiled_weight_gradient(r)
+}
+
+// Two full channel groups, clipped dilated taps and a short final strip. The
+// unit between the large terms is lost before cancellation, even across strips.
+fn tiled_weight_gradient<R: Runner>(r: &mut R) -> Result<(), R::Error> {
+    let mut x = vec![0f32; 16 * 70];
+    let mut g = vec![0f32; 16 * 105];
+    let mut dw = vec![0f32; 16 * 8 * 3];
+    for c in 0..16 {
+        x[c * 70 + 60] = 268_435_456.;
+        x[c * 70 + 62] = 1.;
+        x[c * 70 + 64] = -268_435_456.;
+        x[c * 70 + 66] = (c + 1) as f32;
+        for i in 0..35 {
+            g[c * 105 + 3 * i] = (c + 1) as f32;
+        }
+    }
+    for co in 0..16 {
+        for local in 0..8 {
+            let ci = co / 8 * 8 + local;
+            // Only the middle and right taps reach the survivor at x=33.
+            let survivor = ((ci + 1) * (co + 1)) as f32;
+            let start = (co * 8 + local) * 3;
+            dw[start..start + 3].copy_from_slice(&[0., survivor, survivor]);
+        }
+    }
+    submit(
+        r,
+        "conv/ordered_weight_tile",
+        <ConvBackwardArgs<f32> as clumsy_compute::Entry<Weight>>::KERNEL,
+        vec![wrap(&x), wrap(&vec![f32::NAN; dw.len()]), wrap(&g)],
+        &dw,
+        |p| ConvBackwardArgs {
+            source: source(p, 0),
+            weight: source(p, 1),
+            gradient: source(p, 2),
+            output: output(p),
+            len: dw.len() as u64,
+            batch: 1,
+            input_channels: 16,
+            output_channels: 16,
+            groups: 2,
+            input_size: [1, 35],
+            output_size: [1, 35],
+            kernel_size: [1, 3],
+            stride: [1, 1],
+            dilation: [1, 2],
+            padding_before: [0, 2],
+            source_strides: [1120, 70, 0, 2],
+            weight_strides: [24, 3, 0, 1],
+            gradient_strides: [1680, 105, 0, 3],
+            transposed: 0,
+            reserved: 0,
+        },
+    )
 }
 
 pub fn columns<R: Runner>(r: &mut R) -> Result<(), R::Error> {

@@ -109,6 +109,13 @@ fn adjoint_write_modes_preserve_values_and_guards() {
 }
 
 #[test]
+fn overwrite_keeps_independent_rows_and_last_writers_across_the_tile_boundary() {
+    for case in fixtures::overwrite_columns() {
+        check(case);
+    }
+}
+
+#[test]
 fn flat_admission_preserves_original_capacity_and_feature_controls() {
     for bytes in [49152, 65536] {
         let capacity = bytes / 4 - 256;

@@ -7,6 +7,8 @@ use clumsy_compute::launch::{
     PlanResult,
 };
 use clumsy_compute::{
+    Cast,
+    CastImpl,
     Contiguous,
     RawTensor,
     element::{
@@ -23,8 +25,9 @@ use clumsy_compute::{
 
 #[repr(C)]
 #[derive(clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
-pub struct PoolBackwardArgs<T> {
-    pub source: Global<T>,
+pub struct PoolBackwardArgs<T, S = T> {
+    /// Original input for replay, or one U8 window-relative offset per pooled value.
+    pub source: Global<S>,
     pub gradient: Global<T>,
     pub output: Global<T, ReadWrite>,
     pub len: u64,
@@ -40,7 +43,7 @@ pub struct PoolBackwardArgs<T> {
 /// Select the maximum-pooling tangent entry.
 pub struct Tangent;
 /// Validate scalar metadata and return the logical work count.
-pub fn admit<T>(a: &PoolBackwardArgs<T>) -> Result<u64, LaunchError> {
+pub fn admit<T, S>(a: &PoolBackwardArgs<T, S>) -> Result<u64, LaunchError> {
     if !crate::admission::valid_window(a.kernel, a.stride, [1; 2]) {
         return Err(LaunchError::InvalidWork(
             "pooling adjoint needs positive kernel and stride",
@@ -58,8 +61,19 @@ pub fn admit<T>(a: &PoolBackwardArgs<T>) -> Result<u64, LaunchError> {
     Ok(a.len)
 }
 #[clumsy_compute::kernel(plan)]
-pub fn plan<T>(a: &PoolBackwardArgs<T>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+pub fn plan<T, S>(a: &PoolBackwardArgs<T, S>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     LaunchPlan::elementwise(admit(a)?, context)
+}
+pub fn saved_admit<T>(a: &PoolBackwardArgs<T, u8>) -> Result<u64, LaunchError> {
+    let len = admit(a)?;
+    if !crate::pool::byte_winners(a.kernel) {
+        return Err(LaunchError::InvalidWork("pooling winner exceeds byte range"));
+    }
+    Ok(len)
+}
+#[clumsy_compute::kernel(plan)]
+pub fn saved_plan<T>(a: &PoolBackwardArgs<T, u8>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    LaunchPlan::elementwise(saved_admit(a)?, context)
 }
 /// Validate scalar metadata and return the logical work count.
 pub fn tangent_admit<T>(a: &PoolBackwardArgs<T>) -> Result<u64, LaunchError> {
@@ -120,7 +134,7 @@ where
 /// GPU Y/Z axes are one. Empty output touches no pointers. Decisions use only
 /// source; exactly one selected direction is read, including for NaN windows.
 #[inline(always)]
-pub unsafe fn tangent<T: PoolValue<Sum = T>>(a: &impl PoolBackwardArgsView<T>) {
+pub unsafe fn tangent<T: PoolValue<Sum = T>>(a: &impl PoolBackwardArgsView<T, T>) {
     if a.len() == 0 {
         return;
     }
@@ -139,17 +153,7 @@ pub unsafe fn tangent<T: PoolValue<Sum = T>>(a: &impl PoolBackwardArgsView<T>) {
         |index| {
             let [batch, channel, oy, ox] = dense.unravel(index);
             let base = ss.offset([batch, channel, oy * s[0], ox * s[1]]);
-            let mut best = a.source().get(base);
-            let mut winner = [0, 0];
-            for ky in 0..k[0] {
-                for kx in 0..k[1] {
-                    let value = a.source().get(base + ss.offset([0, 0, ky, kx]));
-                    if value.better(best) {
-                        best = value;
-                        winner = [ky, kx];
-                    }
-                }
-            }
+            let (_, winner) = crate::pool::winner(a.source(), base, ss, k);
             a.gradient()
                 .get(gs.offset([batch, channel, oy * s[0] + winner[0], ox * s[1] + winner[1]]))
         },
@@ -166,13 +170,70 @@ pub unsafe fn tangent<T: PoolValue<Sum = T>>(a: &impl PoolBackwardArgsView<T>) {
 /// input with no output windows gets zeros. Max replays first equal maxima and
 /// the last NaN in a window, using PoolValue::better.
 #[inline(always)]
-pub unsafe fn map<T: PoolValue<Sum = T>, const MAXIMUM: bool>(a: &impl PoolBackwardArgsView<T>) {
+pub unsafe fn map<T: PoolValue + CastImpl<T::Sum>, S: PoolValue, const MAXIMUM: bool>(
+    a: &impl PoolBackwardArgsView<T, S>,
+) where
+    T::Sum: CastImpl<T>,
+{
+    let k = a.kernel().map(|n| n as usize);
+    let s = a.stride().map(|n| n as usize);
+    let ss = Strides4::new(a.source_strides().map(|n| n as usize));
+    gather::<T, S, MAXIMUM>(
+        a,
+        #[inline(always)]
+        |[b, c, y, x], [ky, kx]| {
+            let base = ss.offset([b, c, y * s[0], x * s[1]]);
+            // Array equality can pack the two shader coordinates into a live i64.
+            let (_, [wy, wx]) = crate::pool::winner(a.source(), base, ss, k);
+            wy == ky && wx == kx
+        },
+    );
+}
+
+#[inline(always)]
+unsafe fn saved<T: PoolValue + CastImpl<T::Sum>>(a: &impl PoolBackwardArgsView<T, u8>)
+where
+    T::Sum: CastImpl<T>,
+{
+    let ss = Strides4::new(a.source_strides().map(|n| n as usize));
+    let width = a.kernel()[1] as usize;
+    gather::<T, u8, true>(
+        a,
+        #[inline(always)]
+        |window, [ky, kx]| a.source().get(ss.offset(window)) as usize == ky * width + kx,
+    );
+}
+
+/// First and last full windows containing `i`. A gap gives first > last.
+#[inline(always)]
+fn windows(i: usize, kernel: usize, stride: usize, size: usize) -> (usize, usize) {
+    // The first possible window starts strictly after i - kernel. Common
+    // power-of-two strides need no wide integer divisions for either bound.
+    if stride.is_power_of_two() {
+        let shift = stride.trailing_zeros();
+        let first = if i < kernel { 0 } else { ((i - kernel) >> shift) + 1 };
+        (first, (i >> shift).min(size - 1))
+    } else {
+        (
+            i.saturating_sub(kernel - 1).div_ceil(stride),
+            (i / stride).min(size - 1),
+        )
+    }
+}
+
+#[inline(always)]
+unsafe fn gather<T: PoolValue + CastImpl<T::Sum>, S: clumsy_compute::memory::MemoryValue, const MAXIMUM: bool>(
+    a: &impl PoolBackwardArgsView<T, S>,
+    selected: impl Fn([usize; 4], [usize; 2]) -> bool,
+) where
+    T::Sum: CastImpl<T>,
+{
     if a.len() == 0 {
         return;
     }
     let out = RawTensor::new(a.output(), Contiguous::new(a.len() as usize));
     if a.output_size().contains(&0) {
-        out.fill(T::zero());
+        out.fill(T::zero().conv());
         return;
     }
     let input = a.input_size().map(|n| n as usize);
@@ -182,7 +243,6 @@ pub unsafe fn map<T: PoolValue<Sum = T>, const MAXIMUM: bool>(a: &impl PoolBackw
     let s = a
         .stride()
         .map(|n| core::num::NonZeroUsize::new_unchecked(n as usize).get());
-    let ss = Strides4::new(a.source_strides().map(|s| s as usize));
     let gs = Strides4::new(a.gradient_strides().map(|s| s as usize));
     let count = a.kernel()[0] * a.kernel()[1];
     out.generate(
@@ -190,60 +250,70 @@ pub unsafe fn map<T: PoolValue<Sum = T>, const MAXIMUM: bool>(a: &impl PoolBackw
         |index| {
             let [batch, channel, iy, ix] = dense.unravel(index);
             let mut sum = T::zero();
-            let ys = iy.saturating_sub(k[0] - 1).div_ceil(s[0]);
-            let ye = (iy / s[0]).min(size[0] - 1);
-            let xs = ix.saturating_sub(k[1] - 1).div_ceil(s[1]);
-            let xe = (ix / s[1]).min(size[1] - 1);
+            let (ys, ye) = windows(iy, k[0], s[0], size[0]);
+            let (xs, xe) = windows(ix, k[1], s[1], size[1]);
             for oy in ys..=ye {
                 for ox in xs..=xe {
-                    if MAXIMUM {
-                        let base = ss.offset([batch, channel, oy * s[0], ox * s[1]]);
-                        let mut best = a.source().get(base);
-                        let mut winner = [0, 0];
-                        for ky in 0..k[0] {
-                            for kx in 0..k[1] {
-                                let value = a.source().get(base + ss.offset([0, 0, ky, kx]));
-                                if value.better(best) {
-                                    best = value;
-                                    winner = [ky, kx];
-                                }
-                            }
-                        }
-                        if oy * s[0] + winner[0] != iy || ox * s[1] + winner[1] != ix {
-                            continue;
-                        }
+                    let window = [batch, channel, oy, ox];
+                    if MAXIMUM && !selected(window, [iy - oy * s[0], ix - ox * s[1]]) {
+                        continue;
                     }
-                    let value = a.gradient().get(gs.offset([batch, channel, oy, ox]));
-                    sum = T::add(sum, if MAXIMUM { value } else { T::average(value, count) });
+                    let value = a.gradient().get(gs.offset(window));
+                    sum = T::add(
+                        sum,
+                        if MAXIMUM {
+                            value
+                        } else {
+                            T::average(value.conv(), count)
+                        },
+                    );
                 }
             }
-            sum
+            // In particular, round a BF16 cotangent only after the ordered window sum.
+            sum.conv()
         },
     );
 }
-macro_rules! exports {($($name:ident=>$ty:ty),+) => {paste::paste! {$(
+macro_rules! exports {(
+    full: $($name:ident=>$ty:ty),+;
+    replay: $($replay:ident=>($grad:ty,$src:ty)),+;
+    saved: $($saved:ident=>$cotangent:ty),+;
+) => {paste::paste! {$(
     #[clumsy_compute::kernel(launch=plan, admit=admit, entry = crate::pool::Average)]
     /// # Safety
     /// pool_backward::map's original-window, address and completion contract.
-    pub unsafe fn [<clumsy_avg_pool2d_backward_ $name>](args:PoolBackwardArgs<$ty>) {map::<$ty,false>(&args);}
-    #[clumsy_compute::kernel(launch=plan, admit=admit, entry = crate::pool::Maximum)]
-    /// # Safety
-    /// pool_backward::map's original-window, address and completion contract.
-    pub unsafe fn [<clumsy_max_pool2d_backward_ $name>](args:PoolBackwardArgs<$ty>) {map::<$ty,true>(&args);}
+    pub unsafe fn [<clumsy_avg_pool2d_backward_ $name>](args:PoolBackwardArgs<$ty>) {map::<$ty,$ty,false>(&args);}
     #[clumsy_compute::kernel(launch=tangent_plan, admit=tangent_admit, entry = Tangent)]
     /// # Safety
     /// pool_backward::tangent's original-window, address and completion contract.
     pub unsafe fn [<clumsy_max_pool2d_tangent_ $name>](args:PoolBackwardArgs<$ty>) {tangent::<$ty>(&args);}
-
-
+)+$(
+    #[clumsy_compute::kernel(launch=plan, admit=admit, entry = crate::pool::Maximum)]
+    /// # Safety
+    /// pool_backward::map's original-window, address and completion contract.
+    pub unsafe fn [<clumsy_max_pool2d_backward_ $replay>](args:PoolBackwardArgs<$grad,$src>) {map::<$grad,$src,true>(&args);}
+)+$(
+    #[clumsy_compute::kernel(launch=saved_plan, admit=saved_admit, entry = crate::pool::Maximum)]
+    /// # Safety
+    /// As for `map`, except source is an output-shaped U8 winner map from
+    /// the same full windows (area ≤256), addressed with source_strides.
+    pub unsafe fn [<clumsy_max_pool2d_saved_backward_ $saved>](args:PoolBackwardArgs<$cotangent,u8>) {saved::<$cotangent>(&args);}
 )+
     #[cfg(test)]
     pub(crate) fn capabilities(rows: &mut std::vec::Vec<crate::capabilities::Row>) {
         $(
         rows.push(crate::capabilities::entry([<clumsy_avg_pool2d_backward_ $name>]::TYPED));
-        rows.push(crate::capabilities::entry([<clumsy_max_pool2d_backward_ $name>]::TYPED));
         rows.push(crate::capabilities::entry([<clumsy_max_pool2d_tangent_ $name>]::TYPED));
+        )+$(
+        rows.push(crate::capabilities::entry([<clumsy_max_pool2d_backward_ $replay>]::TYPED));
+        )+$(
+        rows.push(crate::capabilities::entry([<clumsy_max_pool2d_saved_backward_ $saved>]::TYPED));
         )+
     }
 }};}
-exports!(f32=>f32,f64=>f64);
+exports! {
+    full: f32=>f32, f64=>f64;
+    replay: f32=>(f32,f32), f64=>(f64,f64), f16_f32=>(f32,clumsy_compute::F16),
+        bf16_f32=>(f32,clumsy_compute::BF16), bf16=>(clumsy_compute::BF16,clumsy_compute::BF16);
+    saved: f32=>f32, f64=>f64, bf16=>clumsy_compute::BF16;
+}

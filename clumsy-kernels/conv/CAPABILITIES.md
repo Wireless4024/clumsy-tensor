@@ -15,19 +15,20 @@ of operations and dtypes, and a forward entry does not imply an adjoint. These
 are raw entry signatures: Tensor endpoints, packet admission and installed
 device images can impose further restrictions.
 
-For single-parameter packets, `T` is the value storage type throughout the
-packet. In `PoolBackwardArgs<T>` this includes the incoming gradient or tangent;
-in `ResizeBackwardArgs<T>` it means incoming and outgoing gradients. In
+`T` is the value storage type for single-parameter packets. The tracked maximum
+also writes a U8 winner per window. In `PoolBackwardArgs<T, S>`, `T` stores the
+gradient or tangent and `S` stores the input values or saved U8 offsets.
+In `ResizeBackwardArgs<T>` `T` stores incoming and outgoing gradients. In
 `ConvBackwardArgs<T, G, O>`, `T` stores source/weights, `G` the incoming gradient,
 and `O` the resulting gradient. In `BicubicArgs<T, C>`, `T` stores source/output
 and `C` stores coefficients. Dtype parameters below follow that order.
 
-Declared entries: 101.
+Declared entries: 113.
 
 | Entry | Packet | Dtype parameters |
 | --- | --- | --- |
-| `clumsy_avg_pool2d_backward_f32` | `PoolBackwardArgs<T>` | F32 |
-| `clumsy_avg_pool2d_backward_f64` | `PoolBackwardArgs<T>` | F64 |
+| `clumsy_avg_pool2d_backward_f32` | `PoolBackwardArgs<T, S>` | F32, F32 |
+| `clumsy_avg_pool2d_backward_f64` | `PoolBackwardArgs<T, S>` | F64, F64 |
 | `clumsy_avg_pool2d_bf16` | `Pool2dArgs<T>` | BF16 |
 | `clumsy_avg_pool2d_f16` | `Pool2dArgs<T>` | F16 |
 | `clumsy_avg_pool2d_f32` | `Pool2dArgs<T>` | F32 |
@@ -65,6 +66,7 @@ Declared entries: 101.
 | `clumsy_conv_input_backward_bf16` | `ConvBackwardArgs<T, G, O>` | BF16, BF16, BF16 |
 | `clumsy_conv_input_backward_bf16_f32` | `ConvBackwardArgs<T, G, O>` | BF16, F32, F32 |
 | `clumsy_conv_input_backward_bf16_f32_bf16` | `ConvBackwardArgs<T, G, O>` | BF16, F32, BF16 |
+| `clumsy_conv_input_backward_f16_f32` | `ConvBackwardArgs<T, G, O>` | F16, F32, F32 |
 | `clumsy_conv_input_backward_f32` | `ConvBackwardArgs<T, G, O>` | F32, F32, F32 |
 | `clumsy_conv_input_backward_f64` | `ConvBackwardArgs<T, G, O>` | F64, F64, F64 |
 | `clumsy_conv_transpose1d_bf16` | `ConvTranspose1dArgs<T>` | BF16 |
@@ -86,6 +88,7 @@ Declared entries: 101.
 | `clumsy_conv_weight_backward_bf16` | `ConvBackwardArgs<T, G, O>` | BF16, BF16, BF16 |
 | `clumsy_conv_weight_backward_bf16_f32` | `ConvBackwardArgs<T, G, O>` | BF16, F32, F32 |
 | `clumsy_conv_weight_backward_bf16_f32_bf16` | `ConvBackwardArgs<T, G, O>` | BF16, F32, BF16 |
+| `clumsy_conv_weight_backward_f16_f32` | `ConvBackwardArgs<T, G, O>` | F16, F32, F32 |
 | `clumsy_conv_weight_backward_f32` | `ConvBackwardArgs<T, G, O>` | F32, F32, F32 |
 | `clumsy_conv_weight_backward_f64` | `ConvBackwardArgs<T, G, O>` | F64, F64, F64 |
 | `clumsy_im2col_bf16` | `ColumnsArgs<T>` | BF16 |
@@ -96,18 +99,28 @@ Declared entries: 101.
 | `clumsy_im2col_u16` | `ColumnsArgs<T>` | U16 |
 | `clumsy_im2col_u32` | `ColumnsArgs<T>` | U32 |
 | `clumsy_im2col_u8` | `ColumnsArgs<T>` | U8 |
-| `clumsy_max_pool2d_backward_f32` | `PoolBackwardArgs<T>` | F32 |
-| `clumsy_max_pool2d_backward_f64` | `PoolBackwardArgs<T>` | F64 |
+| `clumsy_max_pool2d_backward_bf16` | `PoolBackwardArgs<T, S>` | BF16, BF16 |
+| `clumsy_max_pool2d_backward_bf16_f32` | `PoolBackwardArgs<T, S>` | F32, BF16 |
+| `clumsy_max_pool2d_backward_f16_f32` | `PoolBackwardArgs<T, S>` | F32, F16 |
+| `clumsy_max_pool2d_backward_f32` | `PoolBackwardArgs<T, S>` | F32, F32 |
+| `clumsy_max_pool2d_backward_f64` | `PoolBackwardArgs<T, S>` | F64, F64 |
 | `clumsy_max_pool2d_bf16` | `Pool2dArgs<T>` | BF16 |
 | `clumsy_max_pool2d_f16` | `Pool2dArgs<T>` | F16 |
 | `clumsy_max_pool2d_f32` | `Pool2dArgs<T>` | F32 |
 | `clumsy_max_pool2d_f64` | `Pool2dArgs<T>` | F64 |
 | `clumsy_max_pool2d_i64` | `Pool2dArgs<T>` | I64 |
-| `clumsy_max_pool2d_tangent_f32` | `PoolBackwardArgs<T>` | F32 |
-| `clumsy_max_pool2d_tangent_f64` | `PoolBackwardArgs<T>` | F64 |
+| `clumsy_max_pool2d_saved_backward_bf16` | `PoolBackwardArgs<T, S>` | BF16, U8 |
+| `clumsy_max_pool2d_saved_backward_f32` | `PoolBackwardArgs<T, S>` | F32, U8 |
+| `clumsy_max_pool2d_saved_backward_f64` | `PoolBackwardArgs<T, S>` | F64, U8 |
+| `clumsy_max_pool2d_tangent_f32` | `PoolBackwardArgs<T, S>` | F32, F32 |
+| `clumsy_max_pool2d_tangent_f64` | `PoolBackwardArgs<T, S>` | F64, F64 |
 | `clumsy_max_pool2d_u16` | `Pool2dArgs<T>` | U16 |
 | `clumsy_max_pool2d_u32` | `Pool2dArgs<T>` | U32 |
 | `clumsy_max_pool2d_u8` | `Pool2dArgs<T>` | U8 |
+| `clumsy_max_pool2d_with_winners_bf16` | `Pool2dArgs<T>` | BF16 |
+| `clumsy_max_pool2d_with_winners_f16` | `Pool2dArgs<T>` | F16 |
+| `clumsy_max_pool2d_with_winners_f32` | `Pool2dArgs<T>` | F32 |
+| `clumsy_max_pool2d_with_winners_f64` | `Pool2dArgs<T>` | F64 |
 | `clumsy_nearest2d_backward_f32` | `ResizeBackwardArgs<T>` | F32 |
 | `clumsy_nearest2d_backward_f64` | `ResizeBackwardArgs<T>` | F64 |
 | `clumsy_resize_bicubic_axis_f32` | `BicubicArgs<T, C>` | F32, F32 |

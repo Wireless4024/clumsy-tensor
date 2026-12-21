@@ -157,6 +157,54 @@ fn dropout_packets_preserve_masks_rounding_guards_and_partitions() {
 }
 
 #[test]
+fn backward_projects_only_source_addresses_and_adds_discarded_zero() {
+    use clumsy_compute::element::packet::{
+        Axes,
+        Dividers,
+    };
+    use clumsy_kernels_data::dropout::backward::{
+        BackwardArgs,
+        BackwardKernel,
+    };
+
+    let source = [3., f64::NAN, 5., f64::NAN, 7., f64::NAN, 9.];
+    let axes = Axes::inline(&[3, 4], [&[0, 2]], Dividers::CountAndSpans);
+    for (offset, cutoff) in [(4, 1 << 31), (7, 1 << 31), (0, 1 << 32)] {
+        let mut output = Aligned([37f64; 1040]);
+        output.0[4..16].fill(-0.);
+        let replay = DropoutArgs {
+            source: Global::new(if cutoff == 1 << 32 {
+                core::ptr::null()
+            } else {
+                source.as_ptr()
+            }),
+            output: Global::new_mut(output.0[4..].as_mut_ptr()),
+            len: 12,
+            seed: 73,
+            stream: 11,
+            offset,
+            cutoff,
+            scale: 2.,
+        };
+        // SAFETY: three broadcast rows address the same four source cells, or
+        // none for drop-all. The disjoint destination is initialized throughout.
+        unsafe { f64::BACKWARD.dispatch(BackwardArgs { replay, axes, add: 1 }) };
+        for i in 0..12 {
+            let logical = offset + i as u64;
+            let word = rng::block(73, 11, logical / 4)[(logical % 4) as usize];
+            let expected = if word as u64 >= cutoff {
+                source[2 * (i % 4)] * 2.
+            } else {
+                0.
+            };
+            assert_eq!(output.0[i + 4].to_bits(), expected.to_bits());
+        }
+        assert_eq!(output.0[3], 37.);
+        assert_eq!(output.0[16], 37.);
+    }
+}
+
+#[test]
 fn empty_and_overflowing_ranges_do_not_access_pointers() {
     for (offset, len) in [(u64::MAX, 0), (u64::MAX, 2)] {
         unsafe {

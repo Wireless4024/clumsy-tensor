@@ -29,10 +29,34 @@ use clumsy_kernels::conv::{
 mod backward;
 use backward::Kind;
 
+/// Convolution and max pooling share the same narrow first-order boundary.
+pub(crate) fn narrow_gradient(
+    inputs: &[&Tensor],
+    operation: &'static str,
+) -> Result<&'static crate::spec::GradientServices> {
+    if inputs[0].dtype() == DType::BF16 {
+        return family::bf16_gradient(inputs, operation);
+    }
+    for input in inputs {
+        if let Some(node) = input.backprop()
+            && node.gradient.dtype != DType::F32
+        {
+            return Err(TensorError::UnsupportedGradient {
+                operation,
+                expected: DType::F32,
+                actual: node.gradient.dtype,
+            }
+            .into());
+        }
+    }
+    Ok(crate::spec::services::<f32>())
+}
+
 /// Transposed NCHW cross-correlation with IOHW weights. Padding crops
 /// `[[top,bottom],[left,right]]`; output padding extends bottom/right.
 /// Spatial stride/dilation/output-padding are independent. F32/F64 graph VJP/JVP,
 /// direct strided reads, no scatter atomics, zero insertion or scratch.
+/// F16 and BF16 support first-order gradients only, as in [`conv1d`].
 pub async fn conv_transpose2d(source: &Tensor, weight: &Tensor, config: ConvTranspose2dConfig) -> Result<Tensor> {
     let attempt = conv_transpose2d_on_owner(source, weight, config).await;
     crate::execution::or_last_resort(source, attempt, [source, weight], async |[input, weight]| {
@@ -77,6 +101,7 @@ async fn conv_transpose2d_on_owner(source: &Tensor, weight: &Tensor, config: Con
 /// F32/F64 in their own type, and integers wrap. No valid window gives an
 /// empty output; empty contractions initialize nonempty outputs to +0.
 /// Matching F32/F64 graph VJP/JVP; mixed owners require auto-transfer permission.
+/// First-order F16 gradients require F32 cotangents; BF16 accepts BF16 or F32.
 /// Execution follows the input owner; no encoded tensors or capture.
 /// Dynamic providers can run untracked BF16 with both operands on that owner
 /// and a padded input length and packet geometry that fit 32 bits.
@@ -157,9 +182,9 @@ async fn conv1d_on_owner(source: &Tensor, weight: &Tensor, config: Conv1dConfig)
 /// Per-axis strides/dilations and `[[top,bottom],[left,right]]` zero padding;
 /// groups and all extents are checked before output allocation. Arbitrary
 /// supported input strides/origins are read directly. Dot order is kernel
-/// height, kernel width, input channel; arithmetic and empty-work rules match
-/// conv1d. Matching F32/F64 graph VJP/JVP. Mixed CPU/CUDA/HIP weights require
-/// auto-transfer permission and execute on the input owner.
+/// height, kernel width, input channel. Arithmetic, empty work and gradient
+/// support match [`conv1d`]. Mixed CPU/CUDA/HIP weights require auto-transfer
+/// permission and execute on the input owner.
 pub async fn conv2d(source: &Tensor, weight: &Tensor, config: Conv2dConfig) -> Result<Tensor> {
     let attempt = conv2d_on_owner(source, weight, config).await;
     crate::execution::or_last_resort(source, attempt, [source, weight], async |[input, weight]| {
@@ -201,8 +226,8 @@ async fn conv2d_on_owner(source: &Tensor, weight: &Tensor, config: Conv2dConfig)
 /// is input channels, the second output channels per group. Padding crops
 /// `[left,right]`; output_padding selects a longer right boundary rather
 /// than forcing extra values to zero. Empty spatial input or full cropping
-/// yields zero length. Dot order and arithmetic follow conv1d; input and
-/// weight strides/origins are read directly; matching F32/F64 graph VJP/JVP.
+/// yields zero length. Dot order, arithmetic and gradient support match
+/// [`conv1d`]. Input and weight strides/origins are read directly.
 pub async fn conv_transpose1d(source: &Tensor, weight: &Tensor, config: ConvTranspose1dConfig) -> Result<Tensor> {
     let attempt = conv_transpose1d_on_owner(source, weight, config).await;
     crate::execution::or_last_resort(source, attempt, [source, weight], async |[input, weight]| {

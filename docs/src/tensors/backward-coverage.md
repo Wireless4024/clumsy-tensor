@@ -167,9 +167,9 @@ snapshots and must remain unchanged throughout derivative reuse.
 All four convolutions also support matching F32/F64 graph VJP and both JVP modes.
 Their input/weight adjoints form a closed bilinear family with the original
 configuration. Actual opposite-operand and seed histories preserve mixed Hessian
-terms; target geometry alone introduces no graph edge. Existing forward and
-adjoint kernels retain their summation order and require no new kernel entries.
-BF16 convolutions stay first order; encoded/QAT/STE and captured backward
+terms; target geometry alone introduces no graph edge.
+Convolution and max pooling also support first-order F16 with F32 cotangents
+and BF16 with BF16 or F32 cotangents. Encoded/QAT/STE and captured backward
 remain separate.
 
 CPU F32/F64 derivative compositions are covered by `jvp_spatial`, `jvp_maxpool`

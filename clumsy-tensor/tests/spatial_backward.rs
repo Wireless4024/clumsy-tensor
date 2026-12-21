@@ -390,13 +390,13 @@ async fn cpu_spatial_gradients() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires CUDA spatial forward/backward entries"]
 async fn cuda_spatial_gradients() -> Result<()> {
-    contract(&Device::cuda(0)?).await
+    contract(&clumsy_tensor::DeviceSelector::Cuda(0).open_with_env_images()?).await
 }
 #[cfg(feature = "hip")]
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt HIP spatial forward/backward entries"]
 async fn hip_spatial_gradients() -> Result<()> {
-    contract(&Device::hip(0)?).await
+    contract(&clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?).await
 }
 #[cfg(all(feature = "cuda", feature = "hip"))]
 #[clumsy_compute_macros::test]

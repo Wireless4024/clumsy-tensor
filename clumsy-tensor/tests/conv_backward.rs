@@ -330,7 +330,7 @@ async fn cuda_convolution_gradients() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires rebuilt HIP convolution forward/backward entries"]
 async fn hip_convolution_gradients() -> Result<()> {
-    contract(&Device::hip(0)?).await
+    contract(&clumsy_tensor::DeviceSelector::Hip(0).open_with_env_images()?).await
 }
 
 #[cfg(all(feature = "cuda", feature = "hip"))]

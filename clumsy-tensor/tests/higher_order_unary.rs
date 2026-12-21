@@ -326,8 +326,7 @@ async fn domains(device: &Device) -> Result<()> {
             continue;
         }
         if !matches!(device, Device::Cpu) {
-            // The existing native unary ABI is homogeneous F32/F64. The mixed
-            // narrow-primal/F32-gradient first-order adapter is CPU-only.
+            // None of these rules has a raw FP8 native forward entry.
             let error = rule.apply(&x).await.unwrap_err();
             assert!(matches!(
                 error.downcast_ref::<clumsy_tensor::TensorError>(),

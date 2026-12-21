@@ -3,7 +3,7 @@
 The convolution family exports eight entries each for Conv1D, Conv2D, ConvTranspose1D and ConvTranspose2D,
 one per operation and F32/F64/F16/BF16/U8/U16/U32/I64 dtype. CPU, CUDA and HIP
 share `reference::conv1d`, `conv2d::map`, `transpose1d::map` and `transpose2d::map`, using the same `ConvValue` arithmetic.
-Sixteen average/max-pooling entries share this family, with their own window arithmetic below.
+Average and max pooling share this family, with their own window arithmetic below.
 
 Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
 names the tested toolchain.
@@ -22,9 +22,10 @@ The shared [convolution adjoints](src/backward.rs) use their declared `(T, G, O)
 triples across ordinary and transposed geometry. `T` stores source/weights, `G`
 stores the incoming gradient, and `O` stores the resulting gradient.
 
-F16 convolution adjoints are absent. [Pooling adjoints](src/pool_backward.rs)
-and [nearest/bilinear resize adjoints](src/resize_backward.rs) have no F16 or BF16
-entries; max-pooling tangents also use F32/F64. [Bicubic-axis](src/bicubic.rs)
+F16 convolution and [max-pool adjoints](src/pool_backward.rs) take F32 gradients.
+BF16 max pooling takes BF16 or F32 gradients. Average pooling adjoints, max-pool
+tangents and [nearest/bilinear resize adjoints](src/resize_backward.rs) use
+F32/F64 only. [Bicubic-axis](src/bicubic.rs)
 and [image-column](src/columns.rs) exports are separate interfaces.
 
 ## Shape preparation and ABI
@@ -90,7 +91,7 @@ zero. Empty output accesses no pointer and requires no numerical launch.
 
 The direct path has no shared memory, atomics, implicit packing, im2col scratch,
 matmul call or bias epilogue.
-Tensor supports F32/F64 first-order convolution gradients, rejects capture, and keeps ordinary bias addition separate.
+Tensor rejects capture and keeps ordinary bias addition separate.
 
 With `clumsy.numerical.policy=Fast`, eligible pointwise Conv1D/Conv2D contractions
 use the shared [pointwise worker](src/pointwise.rs). Compact physical channel
@@ -145,8 +146,9 @@ planner. Host callers can use the corresponding unsafe checked dispatch, such
 as `reference::dispatch_checked`, `backward::input_dispatch_checked` or
 `resize::bilinear_dispatch_checked`. These call the same admission as the GPU
 planner, refuse invalid metadata before entering the CPU kernel, and skip empty
-work without reading pointers. Pooling and resize-adjoint checked dispatch use
-the same const boolean operation choice as their bodies.
+work without reading pointers. The ordinary pooling and resize-adjoint helpers
+use a const boolean operation choice. For saved max-pool winners, use the
+corresponding export's `dispatch_checked`.
 
 Admission checks scalar domains and returns the operation's work count;
 bilinear forward counts output spatial positions, while its kernel visits all
@@ -182,8 +184,9 @@ output to positive zero, while empty output touches no pointers.
 
 Strided operands are read directly without zero-insertion/col2im buffers or
 external metadata. Raw callers retain the checked-shape and pointer/lifetime
-obligations in `transpose1d.rs`. The safe Tensor API supports F32/F64 first-order
-gradients and rejects unsupported owners, capture and encoded storage.
+obligations in `transpose1d.rs`. The safe Tensor API uses the same
+[adjoints](#convolution-adjoints) as ordinary convolution and rejects
+unsupported owners, capture and encoded storage.
 Input-scatter oracles, adjoint dot identities and finite differences qualify the
 reference forward/backward behavior; they do not establish performance tuning.
 
@@ -200,16 +203,21 @@ address, scalar, alias, alignment and lifetime obligations in `transpose2d.rs`.
 
 ## Pooling
 
-Sixteen `clumsy_avg_pool2d_*` / `clumsy_max_pool2d_*` exports cover the same eight
-value types. `PreparedPool2d` checks rank-four NCHW full-window geometry, positive
+The average and maximum value-only exports cover the same eight value types.
+`PreparedPool2d` checks rank-four NCHW full-window geometry, positive
 rectangular kernel/stride and kernel-area/output-size overflow. `Pool2dArgs`
-holds source/output handles and inline metadata. The output-owned serial window
-traversal uses no atomics or extra scratch; the raw alignment/lifetime contract
-is in `pool.rs`. Average uses stored floating precision (F32 for narrow types),
+holds the handles and inline metadata. Each output scans one window serially;
+the raw alignment/lifetime contract is in `pool.rs`.
+Average uses stored floating precision (F32 for narrow types),
 or wrapping integer sums followed by truncating division. Maximum keeps first
 ties and propagates the last NaN in a window.
-Padding/dilation/ceil/argmax outputs are not implemented. F32/F64 input adjoints
-use `pool_backward`, preserving forward-winner max selection and ordered overlap sums.
+Padding, dilation and ceil mode are not implemented.
+
+For floating windows of at most 256 elements, `clumsy_max_pool2d_with_winners_*`
+also writes a dense U8 offset per output (row-major within the window). Bind
+`Pool2dArgs::winners` to a separate writable allocation for this entry.
+`clumsy_max_pool2d_saved_backward_*` reads those offsets instead of rescanning
+the input. Both adjoints gather in output-row then output-column order, without atomics.
 See [pooling images](../../docs/src/tensors/pooling.md) for the complete user contract.
 
 ## Resizing
@@ -276,7 +284,8 @@ Tensor usage: [Convolution](../../docs/src/tensors/convolution.md).
 
 `backward::ConvBackwardArgs` normalizes 1D geometry to a singleton height and
 retains original input/weight/cotangent strides. Input and weight gradient entries
-cover F32, F64 and BF16 primals. A BF16 primal takes a BF16 cotangent into a BF16
+cover F32, F64, F16 and BF16 primals. F16 uses F32 for both gradient buffers.
+A BF16 primal takes a BF16 cotangent into a BF16
 gradient, or an F32 cotangent into an F32 or BF16 gradient; the `exports!` list in
 `src/backward.rs` names each entry. The packet
 selects ordinary versus transposed geometry. Each output owns one ordered
