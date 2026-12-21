@@ -92,8 +92,8 @@ Shared integer index groups avoid repeating the search for each output. Gather's
 smaller non-axis domains leave the unselected source region with zero gradient.
 Large vector selections whose complete source list exceeds the loaded shared
 capacity use bounded membership bitmaps when at least 32 off-axis values share
-each index and the source/output extents fit I32. Paired cotangent loads retain
-the same ordered additions, BF16 working precision and single final conversion.
+each index and the source/output extents fit I32. Loading several cotangents
+together preserves ordered additions, BF16 working precision and a single final conversion.
 This CPU/CUDA/HIP route needs the matching indexing image and adds no global
 scratch allocation. Other cases retain the existing grouped or scalar adjoint.
 Saved indices are validated again before backward; this adds the same native

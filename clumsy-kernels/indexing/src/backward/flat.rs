@@ -236,24 +236,29 @@ where
                             let first = local_id as usize / FEATURES * WORDS;
                             for word in 0..WORDS {
                                 let mut bits = state.get(first + word);
-                                while bits != 0 {
+                                let take = |bits: &mut u32| -> A {
                                     let source = chunk as usize + word * 32 + bits.trailing_zeros() as usize;
-                                    bits &= bits - 1;
+                                    *bits &= *bits - 1;
+                                    a.gradient.get(worker.gradient + source * gradient_step).conv()
+                                };
+                                // Overlap independent loads, never the ordered additions.
+                                while bits != 0 {
+                                    let first = take(&mut bits);
                                     if bits == 0 {
-                                        worker.value = A::add(
-                                            worker.value,
-                                            a.gradient.get(worker.gradient + source * gradient_step).conv(),
-                                        );
+                                        worker.value = A::add(worker.value, first);
                                         break;
                                     }
-                                    let next_source = chunk as usize + word * 32 + bits.trailing_zeros() as usize;
-                                    // Keep both valid loads available to the scheduler, then
-                                    // fold them individually in ascending source order.
-                                    let current: A = a.gradient.get(worker.gradient + source * gradient_step).conv();
-                                    let next: A = a.gradient.get(worker.gradient + next_source * gradient_step).conv();
-                                    bits &= bits - 1;
-                                    worker.value = A::add(worker.value, current);
-                                    worker.value = A::add(worker.value, next);
+                                    let second = take(&mut bits);
+                                    let third = (bits != 0).then(|| take(&mut bits));
+                                    let fourth = (bits != 0).then(|| take(&mut bits));
+                                    worker.value = A::add(worker.value, first);
+                                    worker.value = A::add(worker.value, second);
+                                    if let Some(third) = third {
+                                        worker.value = A::add(worker.value, third);
+                                    }
+                                    if let Some(fourth) = fourth {
+                                        worker.value = A::add(worker.value, fourth);
+                                    }
                                 }
                             }
                         }

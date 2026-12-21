@@ -121,8 +121,8 @@ The flat selection worker assigns 256 work-items to eight destinations by 32 fea
 rows. Each ascending 256-source chunk builds eight bitmaps in exactly 256 shared
 bytes. Complete subgroup ballots write one U32 word for 32 lanes or both halves of
 a wave64 ballot on HIP. Barriers publish the masks and protect their reuse.
-Each output visits ascending words and set bits, loading two valid cotangents
-before adding them sequentially; an odd tail performs one load/add. The accumulator
+Each output visits ascending words and set bits. Within a word it loads up to
+four valid cotangents before adding them in source order. The accumulator
 continues across chunks, with a single final conversion. This exposes independent
 loads for repeated destinations without changing floating-point fold order,
 adding atomics or allocating global scratch. CPU follows the same stages through

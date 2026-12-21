@@ -508,7 +508,7 @@ CPU/CUDA/HIP indexing backward retains ordered F32/F64 accumulation and BF16
 accumulation in F32 with one final output conversion. A vector selection whose
 full source list exceeds the original entry's loaded shared capacity can use
 256-byte membership bitmaps when at least 32 off-axis feature rows share each
-index and source/output extents fit I32. The flat entry loads two valid
+index and source/output extents fit I32. The flat entry stages up to four
 cotangents before their sequential additions, preserving source order without
 global scratch or floating atomics. Smaller selections keep shared lists;
 nonvector resource-limited cases and other excluded shapes keep the scalar map.
