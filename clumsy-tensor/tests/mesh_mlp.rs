@@ -44,7 +44,7 @@ use futures_util::future::{
     try_join_all,
 };
 
-#[path = "support/gang.rs"]
+#[path = "common/gang.rs"]
 mod gang;
 
 const SLICE: MeshAxis = MeshAxis::Slice;
@@ -178,15 +178,15 @@ async fn slice(
     pieces: &PieceMap,
     wholes: &[Tensor; 5],
     seed: &Tensor,
-    slice: u32,
+    at: u32,
     exchange: Rc<dyn Exchange>,
 ) -> Result<(Tensor, [Tensor; 5])> {
     let mut local = Vec::new();
     for (input, whole) in wholes.iter().enumerate() {
-        local.push(Some(held(whole, input, pieces, slice).await?));
+        local.push(Some(held(whole, input, pieces, at).await?));
     }
     let local = <[Option<Tensor>; 5]>::try_from(local).expect("five inputs");
-    let coord = MeshCoord::new(0, 0, slice);
+    let coord = MeshCoord::new(0, 0, at);
     let run = follow(plan, coord, PASS, &Device::Cpu, exchange, local, block).await?;
     // The output is where the block's history ends: the caller's gradient stops there.
     let output = run.outputs()[0].clone().expect("a replica lives at every slice");
@@ -377,7 +377,9 @@ async fn without_the_way_back_only_the_shards_match() -> Result<()> {
 
 #[test]
 fn the_members_of_a_gang_compute_what_the_slices_of_one_thread_do() {
-    // Two members, then three: every member of the three adds two contributions to its own.
+    // Two members in F64, then three in F32: every member of the three adds two contributions
+    // to its own. The gang is held against the same slices on one thread, which the tests above
+    // hold against a single owner for two slices.
     let three = PieceMap::new(INNER, 1, &[1, 3], &[0, 1, 2], 3).unwrap();
     let three = (MeshShape::new(1, 1, 3).unwrap(), Arc::new(three));
     for ((mesh, pieces), (dtype, _)) in [two_owners(), three].into_iter().zip(CASES) {

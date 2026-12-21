@@ -24,7 +24,7 @@ use clumsy_tensor::{
     Tensor,
 };
 
-#[path = "support/gang.rs"]
+#[path = "common/gang.rs"]
 mod gang;
 
 const SLICE: MeshAxis = MeshAxis::Slice;
@@ -88,7 +88,11 @@ fn another_pass_is_refused_naming_both_keys() {
             .await
             .map(drop)
     });
-    let sent = format!("{:#}", ended.pop().unwrap().unwrap_err());
+    let sent = ended.pop().unwrap().unwrap_err();
+    // The route's own error stays under the retelling.
+    let route = sent.downcast_ref::<std::io::Error>().and_then(std::io::Error::get_ref);
+    assert!(route.is_some_and(|inner| inner.is::<clumsy_runtime::gang::Mismatch>()));
+    let sent = sent.to_string();
     assert!(sent.contains("slot 0 waits for ExchangeKey { pass: 7,"), "{sent}");
     assert!(sent.contains("and is sent ExchangeKey { pass: 8,"), "{sent}");
     ended.pop().unwrap().unwrap_err();

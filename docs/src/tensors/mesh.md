@@ -10,8 +10,9 @@ other are named steps of it.
 **Today the owners are tasks of one thread or the members of one gang.**
 `LocalExchange` hands bytes over in memory between tasks of one thread.
 `GangExchange` hands them over the sessions of a `clumsy_runtime::gang`
-attempt, where each member runs one coordinate and the members compare the
-digest of their rows before the gang starts. The module settles what a split
+attempt, where each member runs one coordinate. Its `agree` compares the
+digest of a row with every other member, and a program calls it before the
+gang starts. The module settles what a split
 computation means and computes it, forward and backward. It does not make
 anything faster yet: a gang's payloads cross framed TCP through host memory,
 and starting the members as processes is
@@ -43,13 +44,18 @@ Every region goes through the same four steps:
 3. **Follow the row at every coordinate.** `follow` runs the region on one
    coordinate's local tensors. Each step is checked against the row first, so
    a coordinate that takes another step is refused instead of answering a
-   different question. All coordinates share one `Exchange` and one pass
-   number, and they run together, as under `try_join` in the example: a
-   coordinate waits at an exchange until its peer has sent, and nothing times
-   out. A coordinate that is refused, fails or is dropped part-way poisons
-   the exchange, so its peers end with that cause instead of waiting. A
-   poisoned exchange carries nothing for any pass, so a retry takes a new
-   one.
+   different question. All coordinates use one pass number and run together,
+   as under `try_join` in the example: a coordinate waits at an exchange
+   until its peer has sent. A coordinate that is refused, fails or is dropped
+   part-way poisons its hand-off, so its peers end instead of waiting. A
+   poisoned hand-off carries nothing for any pass, so a retry takes a new
+   one. How a wait ends depends on the hand-off:
+   - Tasks of one thread share one `LocalExchange`. Nothing times out, and
+     the peers of a poisoned coordinate end with its cause.
+   - Each member of a gang holds its own `GangExchange`. A wait ends at the
+     gang's pass deadline. Poison closes the member's sessions: its peers end
+     with a closed session, and the cause is on the standard error of the
+     member that met it.
 4. **Send cotangents back.** `Run::backward` takes the cotangent of each
    output and returns one per input. Every coordinate that ran the region
    calls it, again together.
@@ -151,6 +157,11 @@ value would find there, however the value is cut.
   are the hand-offs. Both carry little-endian bytes that the sender reads
   back from its device. Nothing starts the members of a gang as processes
   yet.
+- **A gang carries one run at a time.** A `LocalExchange` keeps several
+  passes in flight apart by their keys. Between two members of a gang one
+  transfer moves each way at a time, so a second run in flight can ask for
+  the first one's payload, and the attempt ends naming both keys. Runs that
+  follow one another are fine.
 - **A split sum is added in another order.** Two owners agree with one owner
   within rounding, not bit for bit. The forward pass of a World of one,
   `MeshShape::ONE`, is the plain arithmetic bit for bit.

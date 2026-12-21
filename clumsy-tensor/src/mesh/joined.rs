@@ -8,10 +8,13 @@ use clumsy_runtime::gang::{
     Mismatch,
     Route,
 };
-use futures_util::FutureExt as _;
 use futures_util::future::{
     LocalBoxFuture,
     try_join_all,
+};
+use futures_util::{
+    FutureExt as _,
+    TryFutureExt as _,
 };
 
 use super::{
@@ -66,7 +69,12 @@ impl Seating {
 
 /// A hand-off between coordinates seated at the slots of a gang. A payload crosses as
 /// little-endian bytes over the route between the two members, named by its whole key: a
-/// receiver that waits under another key, another pass for one, is told before a byte moves.
+/// sender whose receiver waits under another key, another pass for one, is told both keys
+/// before a byte moves, and the attempt ends for both.
+///
+/// A gang carries one run at a time. A route moves one transfer each way, so two runs in
+/// flight between the same members can ask for each other's payloads, which ends the attempt.
+/// Runs that follow one another are kept apart by their keys.
 pub struct GangExchange {
     attempt: Rc<Attempt>,
     seating: Seating,
@@ -104,8 +112,8 @@ impl GangExchange {
     }
 
     /// Report this member ready and wait until every member is. The passes follow.
-    pub async fn start(&self) -> Result<()> {
-        Ok(self.attempt.start().await?)
+    pub fn start(&self) -> impl Future<Output = Result<()>> + '_ {
+        self.attempt.start().err_into()
     }
 
     fn route(&self, peer: MeshCoord) -> Result<&Route> {
@@ -139,18 +147,20 @@ fn key(label: &[u8]) -> Option<ExchangeKey> {
 }
 
 /// A route's failure in the words of the mesh: a transfer the two ends name differently is
-/// told by both keys.
+/// told by both keys, above the route's own error.
 fn told(error: std::io::Error) -> anyhow::Error {
     let named = error.get_ref().and_then(|inner| inner.downcast_ref::<Mismatch>());
     let keys = named.and_then(|mismatch| Some((key(&mismatch.asked.0)?, key(&mismatch.sent.0)?, mismatch)));
-    match keys {
-        Some((asked, sent, mismatch)) => anyhow::anyhow!(
+    let retold = keys.map(|(asked, sent, mismatch)| {
+        format!(
             "slot {} waits for {asked:?} of {} bytes and is sent {sent:?} of {} bytes",
-            mismatch.receiver,
-            mismatch.asked.1,
-            mismatch.sent.1,
-        ),
-        None => error.into(),
+            mismatch.receiver, mismatch.asked.1, mismatch.sent.1,
+        )
+    });
+    let error = anyhow::Error::from(error);
+    match retold {
+        Some(retold) => error.context(retold),
+        None => error,
     }
 }
 
@@ -167,7 +177,12 @@ impl Exchange for GangExchange {
     fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
         async move {
             let route = self.route(key.sender())?;
-            let bytes = landing.dims.iter().product::<usize>() * landing.dtype.size_in_bytes();
+            let elements = landing
+                .dims
+                .iter()
+                .try_fold(1usize, |count, dim| count.checked_mul(*dim));
+            let bytes = elements.and_then(|elements| landing.dtype.storage_bytes(elements));
+            let bytes = bytes.ok_or_else(|| anyhow::anyhow!("the landing of {key:?} is larger than memory"))?;
             let mut host = HostLanding::new(bytes);
             route.receive(&label(key), bytes, &mut host).await.map_err(told)?;
             from_le_bytes(&host.into_bytes(), landing.dtype, landing.dims, landing.device).await

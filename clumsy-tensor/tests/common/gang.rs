@@ -21,8 +21,8 @@ use futures_util::future::join_all;
 const LONG: Duration = Duration::from_secs(20);
 
 /// Run `member` at every coordinate of `mesh`, each at its own slot of a gang that is in
-/// session and with the hand-off of its own attempt. The member starts the gang itself. The outcomes come back by slot
-/// once the members have parted.
+/// session and with the hand-off of its own attempt. The member starts the gang itself. The
+/// outcomes come back by slot once the members have parted.
 pub fn gang_of<T>(mesh: MeshShape, member: impl AsyncFn(Rc<GangExchange>) -> T) -> Vec<T> {
     let seating = Seating::in_order(mesh);
     let gang = Identity {
@@ -57,13 +57,8 @@ pub fn gang_of<T>(mesh: MeshShape, member: impl AsyncFn(Rc<GangExchange>) -> T) 
     let outcomes = clumsy_runtime::run(async {
         let members = join_all((0..gang.slots).map(&seated)).await;
         let (outcomes, attempts): (Vec<T>, Vec<Rc<Attempt>>) = members.into_iter().unzip();
-        // Nothing else holds an attempt once its hand-off is gone.
-        let part = async |attempt: Rc<Attempt>| match Rc::try_unwrap(attempt) {
-            Ok(attempt) => attempt.finish().await,
-            Err(_) => panic!("a hand-off outlived its member"),
-        };
         // A member whose pass failed has ended its attempt, and its goodbye fails with it.
-        let _ = join_all(attempts.into_iter().map(part)).await;
+        let _ = join_all(attempts.iter().map(|attempt| attempt.finish())).await;
         outcomes
     });
     let _ = host.join().unwrap();
