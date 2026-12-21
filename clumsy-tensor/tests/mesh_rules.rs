@@ -503,18 +503,6 @@ fn labels_must_fit_together() {
     // The piece map of a label must cut the tensor axis it names.
     let misfit = spread(&dims, shard(0, &halves(8)));
     assert_eq!(refused(&OpClass::Elementwise, &[&misfit]), Cause::Shape { operand: 0 });
-
-    // Only sums have rules.
-    let kind = ReduceKind::MaxWithIndex;
-    let selected = spread(&dims, Spread::Partial(kind));
-    let missing = illegal(
-        Rule::KindWithoutRules(kind),
-        0,
-        Lowering::Missing(Algorithm::KindRules(kind)),
-    );
-    assert_eq!(refused(&OpClass::Add, &[&selected, &selected]), missing);
-    let all_reduce = OpClass::Transition(Transition::AllReduce { axis: SLICE });
-    assert_eq!(refused(&all_reduce, &[&selected]), missing);
 }
 
 #[test]
@@ -564,4 +552,335 @@ fn each_mesh_axis_keeps_its_own_spread() {
         refused(&scatter(0, &rows), &[&sharded]),
         Cause::Label(MeshError::TensorAxisCutTwice { tensor_axis: 0 })
     );
+}
+
+fn squares(axes: &[usize]) -> OpClass {
+    OpClass::SumSquares { axes: axes.into() }
+}
+
+fn squared() -> Spread {
+    Spread::Partial(ReduceKind::SumOfSquares)
+}
+
+#[test]
+fn a_sum_of_squares_is_a_partial_where_its_axis_is_sharded() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    assert_eq!(&compose(&squares(&[1]), &[&sharded]).unwrap().dims[..], [4, 1]);
+    // Each coordinate sends twice its own pieces back.
+    let (result, back) = slice_spreads(&squares(&[1]), &[&sharded]);
+    assert_eq!(result, squared());
+    assert_eq!(back, [shard(1, &columns)]);
+    // A shard of an axis the sum keeps stays one.
+    let (result, back) = slice_spreads(&squares(&[0]), &[&sharded]);
+    assert_eq!(result, shard(1, &columns));
+    assert_eq!(back, [shard(1, &columns)]);
+}
+
+#[test]
+fn a_sum_of_squares_refuses_what_it_cannot_sum() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    // Squaring contributions is not linear.
+    assert_eq!(
+        refused(&squares(&[1]), &[&partial(&[4, 8])]),
+        illegal(Rule::NonlinearOnPartial, 0, before(0, TransitionKind::AllReduce)),
+    );
+    // The axes are named once each, in ascending order, inside the rank.
+    for axes in [&[][..], &[1, 0], &[1, 1], &[2]] {
+        assert_eq!(refused(&squares(axes), &[&sharded]), Cause::Shape { operand: 0 });
+    }
+    let half = ValueLabel {
+        format: StorageFormat::Dense(DType::BF16),
+        ..sharded.clone()
+    };
+    assert_eq!(refused(&squares(&[1]), &[&half]), Cause::Format { operand: 0 });
+
+    // One reduction sums along one mesh axis.
+    let mesh = MeshShape::new(2, 1, 2).unwrap();
+    let rows = Arc::new(PieceMap::new(4, 1, &[2], &[0, 1], 2).unwrap());
+    let layout = MeshLayout::at(mesh, MeshCoord::ORIGIN).unwrap();
+    let layout = layout.across(MeshAxis::Replica, shard(0, &rows)).unwrap();
+    let both = label(layout.across(SLICE, shard(1, &columns)).unwrap(), &[4, 8]);
+    assert_eq!(
+        refused(&squares(&[0, 1]), &[&both]),
+        illegal(Rule::UnsupportedCut, 0, before(0, TransitionKind::AllGather)),
+    );
+}
+
+#[test]
+fn a_partial_keeps_its_kind_and_adds_to_its_own() {
+    let squares = spread(&[4, 8], squared());
+    let (result, _) = slice_spreads(&OpClass::Add, &[&squares, &squares]);
+    assert_eq!(result, squared());
+    let (result, _) = slice_spreads(&OpClass::Mul, &[&squares, &replica(&[4, 8])]);
+    assert_eq!(result, squared());
+    // The shares of a cotangent add up, whatever the kind of the result.
+    let (result, back) = slice_spreads(&LINEAR, &[&squares, &replica(&[2, 8])]);
+    assert_eq!(result, squared());
+    assert_eq!(back, [Spread::Replica, sum()]);
+    assert_eq!(
+        refused(&OpClass::Add, &[&partial(&[4, 8]), &squares]),
+        illegal(Rule::KindsDisagree, 1, before(0, TransitionKind::AllReduce)),
+    );
+}
+
+fn weighted(axes: &[usize]) -> OpClass {
+    OpClass::WeightedSum { axes: axes.into() }
+}
+
+fn mean() -> Spread {
+    Spread::Partial(ReduceKind::WeightedMean)
+}
+
+#[test]
+fn a_weighted_mean_is_a_pair_until_its_reduction_divides() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    let pair = compose(&weighted(&[1]), &[&sharded, &sharded]).unwrap();
+    assert_eq!(&pair.dims[..], [4, 1, 2]);
+    let (result, back) = slice_spreads(&weighted(&[1]), &[&sharded, &sharded]);
+    assert_eq!(result, mean());
+    assert_eq!(back, [shard(1, &columns), shard(1, &columns)]);
+    // A shard of an axis the mean keeps stays one.
+    let (result, _) = slice_spreads(&weighted(&[0]), &[&sharded, &sharded]);
+    assert_eq!(result, shard(1, &columns));
+
+    // The reduction keeps the pair, and the quotient takes its axis away.
+    let all_reduce = OpClass::Transition(Transition::AllReduce { axis: SLICE });
+    let reduced = compose(&all_reduce, &[&pair]).unwrap();
+    assert_eq!(reduced, replica(&[4, 1, 2]));
+    assert_eq!(compose(&OpClass::PairQuotient, &[&reduced]).unwrap(), replica(&[4, 1]));
+    let rows = halves(4);
+    let scatter = |tensor_axis| {
+        OpClass::Transition(Transition::ReduceScatter {
+            axis: SLICE,
+            tensor_axis,
+            pieces: if tensor_axis == 0 { rows.clone() } else { halves(2) },
+        })
+    };
+    let scattered = compose(&scatter(0), &[&pair]).unwrap();
+    assert_eq!(scattered, spread(&[4, 1, 2], shard(0, &rows)));
+    assert_eq!(
+        compose(&OpClass::PairQuotient, &[&scattered]).unwrap(),
+        spread(&[4, 1], shard(0, &rows))
+    );
+    // The pair axis is not one of the mean's own.
+    assert_eq!(refused(&scatter(2), &[&pair]), Cause::Shape { operand: 0 });
+}
+
+#[test]
+fn a_weighted_mean_refuses_what_it_cannot_weigh() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    let whole = replica(&[4, 8]);
+    // A coordinate weighs the pieces it holds, so the weights are cut like the value.
+    assert_eq!(
+        refused(&weighted(&[1]), &[&sharded, &whole]),
+        illegal(Rule::SpreadsDisagree, 1, before(1, TransitionKind::TakeShard)),
+    );
+    assert_eq!(
+        refused(&weighted(&[1]), &[&whole, &sharded]),
+        illegal(Rule::SpreadsDisagree, 0, before(0, TransitionKind::TakeShard)),
+    );
+    let narrow = spread(&[4, 1], Spread::Replica);
+    assert_eq!(
+        refused(&weighted(&[1]), &[&sharded, &narrow]),
+        Cause::Shape { operand: 1 }
+    );
+    let half = ValueLabel {
+        format: StorageFormat::Dense(DType::BF16),
+        ..sharded.clone()
+    };
+    assert_eq!(refused(&weighted(&[1]), &[&half, &half]), Cause::Format { operand: 0 });
+
+    // One reduction sums along one mesh axis. Gathering the value and then its weights along
+    // the second leaves the mean to the first.
+    let mesh = MeshShape::new(2, 1, 2).unwrap();
+    let rows = Arc::new(PieceMap::new(4, 1, &[2], &[0, 1], 2).unwrap());
+    let on = |slice: Spread| {
+        let layout = MeshLayout::at(mesh, MeshCoord::ORIGIN).unwrap();
+        let layout = layout.across(MeshAxis::Replica, shard(0, &rows)).unwrap();
+        label(layout.across(SLICE, slice).unwrap(), &[4, 8])
+    };
+    let (both, gathered) = (on(shard(1, &columns)), on(Spread::Replica));
+    let gather = |operand| {
+        illegal(
+            Rule::UnsupportedCut,
+            operand,
+            before(operand, TransitionKind::AllGather),
+        )
+    };
+    assert_eq!(refused(&weighted(&[0, 1]), &[&both, &both]), gather(0));
+    assert_eq!(refused(&weighted(&[0, 1]), &[&gathered, &both]), gather(1));
+    let pair = compose(&weighted(&[0, 1]), &[&gathered, &gathered]).unwrap();
+    assert_eq!(pair.layout.spread(MeshAxis::Replica), Some(&mean()));
+    assert_eq!(pair.layout.spread(SLICE), Some(&Spread::Replica));
+
+    // Contributions are reduced before they are weighed or weigh anything. Whole weights
+    // beside them would be counted once for each coordinate.
+    let shares = partial(&[4, 8]);
+    let reduce = |rule, operand, contribution| illegal(rule, operand, before(contribution, TransitionKind::AllReduce));
+    assert_eq!(
+        refused(&weighted(&[1]), &[&shares, &whole]),
+        reduce(Rule::BiasOnContribution, 1, 0),
+    );
+    assert_eq!(
+        refused(&weighted(&[1]), &[&whole, &shares]),
+        reduce(Rule::SpreadsDisagree, 1, 1),
+    );
+    assert_eq!(
+        refused(&weighted(&[1]), &[&shares, &sharded]),
+        reduce(Rule::SpreadsDisagree, 0, 0),
+    );
+    assert_eq!(
+        refused(&weighted(&[1]), &[&shares, &shares]),
+        reduce(Rule::ProductOfPartials, 1, 0),
+    );
+
+    // No arithmetic takes a mean that has not happened yet.
+    let pair = spread(&[4, 1, 2], mean());
+    let reduce = |operand| {
+        illegal(
+            Rule::KindPassesNothing,
+            operand,
+            before(operand, TransitionKind::AllReduce),
+        )
+    };
+    assert_eq!(refused(&OpClass::Add, &[&pair, &pair]), reduce(0));
+    assert_eq!(refused(&OpClass::Mul, &[&replica(&[4, 1, 2]), &pair]), reduce(1));
+    assert_eq!(refused(&LINEAR, &[&pair, &replica(&[3, 2])]), reduce(0));
+    assert_eq!(refused(&OpClass::PairQuotient, &[&pair]), reduce(0));
+
+    // A quotient needs both halves of a pair where it divides.
+    assert_eq!(
+        refused(&OpClass::PairQuotient, &[&replica(&[4, 3])]),
+        Cause::Shape { operand: 0 }
+    );
+    let cut = spread(&[4, 2], shard(1, &halves(2)));
+    assert_eq!(
+        refused(&OpClass::PairQuotient, &[&cut]),
+        illegal(Rule::UnsupportedCut, 0, before(0, TransitionKind::AllGather)),
+    );
+}
+
+fn maximum() -> Spread {
+    Spread::Partial(ReduceKind::MaxWithIndex)
+}
+
+fn as_index(label: &ValueLabel) -> ValueLabel {
+    ValueLabel {
+        format: StorageFormat::Dense(DType::U32),
+        ..label.clone()
+    }
+}
+
+#[test]
+fn a_maximum_is_a_candidate_until_every_one_is_collected() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    let candidate = compose(&OpClass::MaxCandidate { axis: 1 }, &[&sharded]).unwrap();
+    assert_eq!(candidate, spread(&[4, 1, 1], maximum()));
+    let place = compose(&OpClass::IndexCandidate { axis: 1 }, &[&sharded]).unwrap();
+    assert_eq!(place, as_index(&candidate));
+    // An index has no cotangent.
+    assert_eq!(place.cotangent(), None);
+    // A shard of another axis stays one.
+    let (result, _) = slice_spreads(&OpClass::MaxCandidate { axis: 0 }, &[&sharded]);
+    assert_eq!(result, shard(1, &columns));
+
+    // An all-reduce lays the candidates of both slices side by side, each coordinate keeps the
+    // cotangent of its own, and the choice takes their axis away.
+    let all_reduce = OpClass::Transition(Transition::AllReduce { axis: SLICE });
+    let collected = compose(&all_reduce, &[&candidate]).unwrap();
+    assert_eq!(collected, replica(&[4, 1, 2]));
+    let (_, back) = slice_spreads(&all_reduce, &[&candidate]);
+    assert_eq!(back, [Spread::Replica]);
+    let places = compose(&all_reduce, &[&place]).unwrap();
+    assert_eq!(places, as_index(&collected));
+    let chosen = [&collected, &places];
+    assert_eq!(compose(&OpClass::MaxOfCandidates, &chosen).unwrap(), replica(&[4, 1]));
+    assert_eq!(
+        compose(&OpClass::IndexOfCandidates, &chosen).unwrap(),
+        as_index(&replica(&[4, 1]))
+    );
+}
+
+#[test]
+fn a_maximum_refuses_what_it_cannot_choose_among() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    let candidate = OpClass::MaxCandidate { axis: 1 };
+    // The axis is one of the value's and has an element to select.
+    assert_eq!(
+        refused(&OpClass::MaxCandidate { axis: 2 }, &[&sharded]),
+        Cause::Shape { operand: 0 }
+    );
+    assert_eq!(refused(&candidate, &[&replica(&[4, 0])]), Cause::Shape { operand: 0 });
+    assert_eq!(
+        refused(&candidate, &[&as_index(&sharded)]),
+        Cause::Format { operand: 0 }
+    );
+    let half = ValueLabel {
+        format: StorageFormat::Dense(DType::BF16),
+        ..sharded.clone()
+    };
+    assert_eq!(compose(&candidate, &[&half]).unwrap().format, half.format);
+
+    // A candidate is no part of a maximum: no arithmetic takes it, and it is not scattered.
+    let candidates = spread(&[4, 1, 1], maximum());
+    let reduce = |operand| {
+        illegal(
+            Rule::KindPassesNothing,
+            operand,
+            before(operand, TransitionKind::AllReduce),
+        )
+    };
+    assert_eq!(refused(&OpClass::Add, &[&candidates, &candidates]), reduce(0));
+    assert_eq!(refused(&OpClass::Elementwise, &[&candidates]), reduce(0));
+    let scatter = OpClass::Transition(Transition::ReduceScatter {
+        axis: SLICE,
+        tensor_axis: 0,
+        pieces: halves(4),
+    });
+    assert_eq!(refused(&scatter, &[&candidates]), reduce(0));
+
+    // The choice takes candidates and their U32 indices, of one shape.
+    let collected = replica(&[4, 1, 2]);
+    assert_eq!(
+        refused(&OpClass::MaxOfCandidates, &[&collected, &collected]),
+        Cause::Format { operand: 1 }
+    );
+    let short = as_index(&replica(&[4, 1, 1]));
+    assert_eq!(
+        refused(&OpClass::MaxOfCandidates, &[&collected, &short]),
+        Cause::Shape { operand: 1 }
+    );
+
+    // Each coordinate brings one candidate to the collection.
+    let all_reduce = OpClass::Transition(Transition::AllReduce { axis: SLICE });
+    assert_eq!(
+        refused(&all_reduce, &[&spread(&[4, 1, 2], maximum())]),
+        Cause::Shape { operand: 0 }
+    );
+    // A coordinate needs every candidate to choose, and a choice is not linear in them.
+    let cut = spread(&[4, 1, 2], shard(2, &halves(2)));
+    assert_eq!(
+        refused(&OpClass::MaxOfCandidates, &[&cut, &as_index(&cut)]),
+        illegal(Rule::UnsupportedCut, 0, before(0, TransitionKind::AllGather)),
+    );
+    let shares = partial(&[4, 1, 2]);
+    assert_eq!(
+        refused(&OpClass::IndexOfCandidates, &[&shares, &as_index(&collected)]),
+        illegal(Rule::NonlinearOnPartial, 0, before(0, TransitionKind::AllReduce)),
+    );
+
+    // An index is handed on as it is: arithmetic takes element types that have a cotangent.
+    let index = as_index(&replica(&[4, 1]));
+    assert_eq!(refused(&OpClass::Elementwise, &[&index]), Cause::Format { operand: 0 });
+    assert_eq!(refused(&OpClass::Add, &[&index, &index]), Cause::Format { operand: 0 });
+    assert_eq!(refused(&OpClass::Mul, &[&index, &index]), Cause::Format { operand: 0 });
+    let gather = OpClass::Transition(Transition::AllGather { axis: SLICE });
+    let cut = as_index(&spread(&[4, 8], shard(1, &columns)));
+    assert_eq!(compose(&gather, &[&cut]).unwrap(), as_index(&replica(&[4, 8])));
 }

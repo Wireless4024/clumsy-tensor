@@ -1,13 +1,15 @@
 //! The rulebook: which operations a layout allows, what they produce and what flows back.
 //!
 //! Every rule reads one mesh axis at a time. Along an axis a value is a replica, a shard, a
-//! partial sum, or pinned to one index. A value pinned to the only index of an extent-one axis
-//! reads as a replica there, so a World of one follows the rules of a larger one.
+//! partial (a contribution to a reduction that has not happened yet), or pinned to one index. A
+//! value pinned to the only index of an extent-one axis reads as a replica there, so a World of
+//! one follows the rules of a larger one.
 //!
 //! A cotangent is spread like its value, except that the cotangent of a partial is a replica:
-//! every contribution to a sum receives the cotangent of the sum. [`adjoint`] says how the
-//! cotangent each operand gets back from one use is spread. Where that differs from the
-//! operand's own cotangent, the backward pass owes an exchange.
+//! every contribution to a sum receives the cotangent of the sum. The candidates of a maximum
+//! differ, as [`declared_cotangent`] says. [`adjoint`] says how the cotangent each operand gets
+//! back from one use is spread. Where that differs from the operand's own cotangent, the
+//! backward pass owes an exchange.
 
 use std::sync::Arc;
 
@@ -98,13 +100,49 @@ pub enum OpClass {
     MatMul {
         rhs_transposed: bool,
     },
+    /// One operand: the sum of its squares over the tensor axes in `axes`, in ascending order,
+    /// each kept with extent one. A coordinate that holds a shard of one of them computes one
+    /// term of the sum.
+    SumSquares {
+        axes: Box<[usize]>,
+    },
+    /// Two operands of one shape, a value and its weights: the pair of `Σ w·x` and `Σ w` over
+    /// the tensor axes in `axes`, in ascending order and each kept with extent one. The pair
+    /// lies along a new last axis of extent two, so its halves are reduced together.
+    WeightedSum {
+        axes: Box<[usize]>,
+    },
+    /// One operand whose last axis is such a pair, reduced: the sum divided by the weight,
+    /// without that axis.
+    PairQuotient,
+    /// One operand: its maximum along tensor axis `axis`, kept with extent one, as the candidate
+    /// of each coordinate that holds a shard of that axis. Candidates lie along a new last
+    /// axis, of extent one until an all-reduce lays them side by side.
+    MaxCandidate {
+        axis: usize,
+    },
+    /// One operand: where the element that [`Self::MaxCandidate`] selects sits in the whole
+    /// tensor axis `axis`, as U32 and laid out as that candidate.
+    IndexCandidate {
+        axis: usize,
+    },
+    /// Two operands, collected candidates and their indices: the candidate that wins, without
+    /// the candidate axis. A NaN wins over a number, then the greater value, and among equal
+    /// values the lower index.
+    MaxOfCandidates,
+    /// The same two operands: the index of the candidate that wins, as U32.
+    IndexOfCandidates,
     Transition(Transition),
 }
 
-/// A change of layout along one mesh axis. The logical value stays the same.
+/// A change of layout along one mesh axis. The logical value stays the same, except for the
+/// candidates of a maximum: their all-reduce collects them, and the choice that follows makes
+/// the value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transition {
-    /// Partial to replica: every coordinate ends with the reduced value.
+    /// Partial to replica: every coordinate ends with the reduced value. Of the candidates of
+    /// a maximum it ends with every one, side by side along the last tensor axis in index
+    /// order.
     AllReduce { axis: MeshAxis },
     /// Shard to replica: every coordinate ends with every piece.
     AllGather { axis: MeshAxis },
@@ -173,6 +211,10 @@ pub fn adjoint(class: &OpClass, operands: &[&ValueLabel]) -> Result<Box<[MeshLay
 
 /// How the cotangent of a value is spread once every use has contributed: like the value, with
 /// a replica where the value is partial.
+///
+/// A candidate of a maximum is labelled the same way, but a coordinate holds the cotangent of
+/// its own candidate, not a copy of one tensor. That cotangent stays where it is: no rule owes
+/// an exchange on a candidate, and a region hands none out.
 pub fn declared_cotangent(layout: &MeshLayout) -> Result<MeshLayout, MeshError> {
     MeshAxis::ALL
         .into_iter()
@@ -290,8 +332,13 @@ fn replica() -> Out {
     Out::Across(Spread::Replica)
 }
 
+/// A partial cotangent. Whatever the kind of a result, the shares of a cotangent add up.
 fn partial() -> Out {
-    Out::Across(Spread::Partial(ReduceKind::Sum))
+    partial_of(ReduceKind::Sum)
+}
+
+fn partial_of(kind: ReduceKind) -> Out {
+    Out::Across(Spread::Partial(kind))
 }
 
 fn shard(tensor_axis: usize, pieces: &Arc<PieceMap>) -> Out {
@@ -320,9 +367,20 @@ fn before(operand: usize, transition: TransitionKind) -> Lowering {
 fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box<[MeshLayout]>), Cause> {
     let expected = match class {
         OpClass::Draw { .. } => 0,
-        OpClass::Elementwise | OpClass::Transition(_) => 1,
-        OpClass::Add | OpClass::Mul | OpClass::MatMul { .. } => 2,
+        OpClass::Elementwise
+        | OpClass::SumSquares { .. }
+        | OpClass::PairQuotient
+        | OpClass::MaxCandidate { .. }
+        | OpClass::IndexCandidate { .. }
+        | OpClass::Transition(_) => 1,
+        OpClass::Add
+        | OpClass::Mul
+        | OpClass::MatMul { .. }
+        | OpClass::WeightedSum { .. }
+        | OpClass::MaxOfCandidates
+        | OpClass::IndexOfCandidates => 2,
     };
+    let decides = matches!(class, OpClass::MaxOfCandidates | OpClass::IndexOfCandidates);
     if operands.len() != expected {
         return Err(Cause::Operands {
             expected: expected as u8,
@@ -342,7 +400,13 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         if operand.layout.mesh() != mesh {
             return Err(Cause::Mesh { operand: operand_index });
         }
-        if !matches!(operand.format, StorageFormat::Dense(_)) || operand.format != first.format {
+        // The indices of candidates are U32 beside values of another element type.
+        let format = if decides && index == 1 {
+            StorageFormat::Dense(DType::U32)
+        } else {
+            first.format
+        };
+        if !matches!(operand.format, StorageFormat::Dense(_)) || operand.format != format {
             return Err(Cause::Format { operand: operand_index });
         }
         for axis in MeshAxis::ALL {
@@ -350,17 +414,82 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
                 Slot::Shard { tensor_axis, pieces } if !fits(&operand.dims, tensor_axis, pieces) => {
                     return Err(Cause::Shape { operand: operand_index });
                 }
-                Slot::Partial(kind) if kind != ReduceKind::Sum => {
-                    let missing = Lowering::Missing(Algorithm::KindRules(kind));
-                    return Err(illegal(Rule::KindWithoutRules(kind), index, axis, missing));
+                // The halves of a pair are sums and their quotient is not, and a candidate is
+                // no part of a maximum: no arithmetic takes either before its reduction.
+                Slot::Partial(ReduceKind::WeightedMean | ReduceKind::MaxWithIndex)
+                    if !matches!(class, OpClass::Transition(_)) =>
+                {
+                    let reduce = before(index, TransitionKind::AllReduce);
+                    return Err(illegal(Rule::KindPassesNothing, index, axis, reduce));
                 }
                 _ => {}
             }
         }
     }
+    let reduces = matches!(
+        class,
+        OpClass::SumSquares { .. } | OpClass::WeightedSum { .. } | OpClass::PairQuotient
+    );
+    if reduces && !matches!(first.format, StorageFormat::Dense(DType::F32 | DType::F64)) {
+        return Err(Cause::Format { operand: 0 });
+    }
+    let selects = decides || matches!(class, OpClass::MaxCandidate { .. } | OpClass::IndexCandidate { .. });
+    if selects
+        && !matches!(
+            first.format,
+            StorageFormat::Dense(DType::F32 | DType::F64 | DType::BF16)
+        )
+    {
+        return Err(Cause::Format { operand: 0 });
+    }
+    // Arithmetic is for element types that have a cotangent. An index is only handed on.
+    let computes = matches!(
+        class,
+        OpClass::Elementwise | OpClass::Add | OpClass::Mul | OpClass::MatMul { .. }
+    );
+    if computes && first.format.default_gradient_dtype().is_none() {
+        return Err(Cause::Format { operand: 0 });
+    }
     let dims = match class {
         OpClass::Draw { label, .. } => label.dims.clone(),
-        OpClass::Elementwise | OpClass::Transition(_) => first.dims.clone(),
+        OpClass::Elementwise => first.dims.clone(),
+        OpClass::Transition(transition) => carried(transition, first)?,
+        OpClass::MaxCandidate { axis } | OpClass::IndexCandidate { axis } => {
+            // An index is U32, and an empty axis has no element to select.
+            let fits = first
+                .dims
+                .get(*axis)
+                .is_some_and(|&extent| extent != 0 && u32::try_from(extent).is_ok());
+            if !fits {
+                return Err(Cause::Shape { operand: 0 });
+            }
+            let mut candidate = first.dims.to_vec();
+            candidate[*axis] = 1;
+            candidate.push(1);
+            candidate.into()
+        }
+        OpClass::MaxOfCandidates | OpClass::IndexOfCandidates => {
+            if operands[1].dims != first.dims {
+                return Err(Cause::Shape { operand: 1 });
+            }
+            match first.dims.split_last() {
+                Some((_, reduced)) => reduced.into(),
+                None => return Err(Cause::Shape { operand: 0 }),
+            }
+        }
+        OpClass::SumSquares { axes } => contracted(axes, &first.dims)?,
+        OpClass::WeightedSum { axes } => {
+            if operands[1].dims != first.dims {
+                return Err(Cause::Shape { operand: 1 });
+            }
+            let mut pair = contracted(axes, &first.dims)?.into_vec();
+            pair.push(2);
+            pair.into()
+        }
+        OpClass::PairQuotient => match first.dims.split_last() {
+            Some((2, reduced)) => reduced.into(),
+            _ => return Err(Cause::Shape { operand: 0 }),
+        },
         OpClass::Add | OpClass::Mul => broadcast(&first.dims, &operands[1].dims)
             .ok_or(Cause::Shape { operand: 1 })?
             .into(),
@@ -373,6 +502,24 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         let rule = match class {
             OpClass::Draw { .. } => return Err(Cause::Operands { expected: 0 }),
             OpClass::Elementwise => elementwise(slot(&first.layout, axis), axis)?,
+            OpClass::SumSquares { axes } => {
+                let summed = output.iter().any(|out| matches!(out, Out::Across(Spread::Partial(_))));
+                squares(axes, slot(&first.layout, axis), summed, axis)?
+            }
+            OpClass::WeightedSum { axes } => {
+                let summed = output.iter().any(|out| matches!(out, Out::Across(Spread::Partial(_))));
+                let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
+                weighted(axes, slots, summed, axis)?
+            }
+            OpClass::PairQuotient => quotient(slot(&first.layout, axis), first.dims.len(), axis)?,
+            OpClass::MaxCandidate { axis: selected } | OpClass::IndexCandidate { axis: selected } => {
+                let summed = output.iter().any(|out| matches!(out, Out::Across(Spread::Partial(_))));
+                candidate(*selected, slot(&first.layout, axis), summed, axis)?
+            }
+            OpClass::MaxOfCandidates | OpClass::IndexOfCandidates => {
+                let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
+                decide(slots, first.dims.len(), axis)?
+            }
             OpClass::Add | OpClass::Mul => {
                 let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
                 pointwise(matches!(class, OpClass::Add), slots, operands, dims.len(), axis)?
@@ -394,11 +541,11 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
         .take(operands.len())
         .map(|outs| assemble(operands, outs))
         .collect::<Result<_, _>>()?;
-    let label = ValueLabel {
-        layout,
-        dims,
-        format: first.format,
+    let format = match class {
+        OpClass::IndexCandidate { .. } | OpClass::IndexOfCandidates => StorageFormat::Dense(DType::U32),
+        _ => first.format,
     };
+    let label = ValueLabel { layout, dims, format };
     Ok((label, cotangents))
 }
 
@@ -452,6 +599,169 @@ fn elementwise(slot: Slot<'_>, axis: MeshAxis) -> Result<AxisRule, Cause> {
     }
 }
 
+/// The operand's shape with each of `axes` at extent one.
+fn contracted(axes: &[usize], dims: &[usize]) -> Result<Box<[usize]>, Cause> {
+    let ascending = axes.windows(2).all(|pair| pair[0] < pair[1]);
+    if !ascending || axes.last().is_none_or(|&axis| axis >= dims.len()) {
+        return Err(Cause::Shape { operand: 0 });
+    }
+    let mut dims: Box<[usize]> = dims.into();
+    for &axis in axes {
+        dims[axis] = 1;
+    }
+    Ok(dims)
+}
+
+/// A sum of squares over `axes`. A shard of a contracted axis leaves one term of the sum at
+/// each coordinate, and `summed` says an earlier mesh axis already did: one reduction sums
+/// along one mesh axis.
+fn squares(axes: &[usize], slot: Slot<'_>, summed: bool, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    match slot {
+        Slot::Partial(_) => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            Err(illegal(Rule::NonlinearOnPartial, 0, axis, reduce))
+        }
+        Slot::Shard { tensor_axis, .. } if axes.contains(&tensor_axis) => {
+            if summed {
+                let gather = before(0, TransitionKind::AllGather);
+                return Err(illegal(Rule::UnsupportedCut, 0, axis, gather));
+            }
+            Ok(AxisRule::unary(partial_of(ReduceKind::SumOfSquares), Out::Like(0)))
+        }
+        _ => Ok(AxisRule::unary(Out::Like(0), Out::Like(0))),
+    }
+}
+
+/// The pair of a weighted sum and its total weight over `axes`. Value and weights are cut
+/// alike, so a coordinate weighs the pieces it holds and no others. `summed` is as for
+/// [`squares`].
+fn weighted(axes: &[usize], slots: [Slot<'_>; 2], summed: bool, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    let disagree = |operand, lowering| Err(illegal(Rule::SpreadsDisagree, operand, axis, lowering));
+    Ok(match slots {
+        [Slot::Replica, Slot::Replica] => AxisRule::alike(),
+        [
+            Slot::Shard { tensor_axis, pieces },
+            Slot::Shard {
+                tensor_axis: weight_axis,
+                pieces: weight,
+            },
+        ] => {
+            if tensor_axis != weight_axis || !pieces.same_pieces(weight) {
+                return disagree(1, Lowering::Missing(Algorithm::Reshard));
+            }
+            if !axes.contains(&tensor_axis) {
+                return Ok(AxisRule::alike());
+            }
+            if summed {
+                let gather = before(0, TransitionKind::AllGather);
+                return Err(illegal(Rule::UnsupportedCut, 0, axis, gather));
+            }
+            AxisRule {
+                output: partial_of(ReduceKind::WeightedMean),
+                cotangents: [Out::Like(0), Out::Like(1)],
+            }
+        }
+        // Where the sum already happens along another mesh axis, the operand cut here is gathered:
+        // a shard of the whole one would lead back to the refusal of two cut operands.
+        [Slot::Shard { tensor_axis, .. }, Slot::Replica] if summed && axes.contains(&tensor_axis) => {
+            let gather = before(0, TransitionKind::AllGather);
+            return Err(illegal(Rule::UnsupportedCut, 0, axis, gather));
+        }
+        [Slot::Replica, Slot::Shard { tensor_axis, .. }] if summed && axes.contains(&tensor_axis) => {
+            let gather = before(1, TransitionKind::AllGather);
+            return Err(illegal(Rule::UnsupportedCut, 1, axis, gather));
+        }
+        [Slot::Shard { .. }, Slot::Replica] => return disagree(1, before(1, TransitionKind::TakeShard)),
+        [Slot::Replica, Slot::Shard { .. }] => return disagree(0, before(0, TransitionKind::TakeShard)),
+        [Slot::Partial(_), Slot::Partial(_)] => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            return Err(illegal(Rule::ProductOfPartials, 1, axis, reduce));
+        }
+        // Every contribution would bring the whole total of the weights with it.
+        [Slot::Partial(_), Slot::Replica] => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            return Err(illegal(Rule::BiasOnContribution, 1, axis, reduce));
+        }
+        [Slot::Partial(_), _] => return disagree(0, before(0, TransitionKind::AllReduce)),
+        [_, Slot::Partial(_)] => return disagree(1, before(1, TransitionKind::AllReduce)),
+        [Slot::At(_), _] => pinned_with(slots, 0, axis)?,
+        [_, Slot::At(_)] => pinned_with(slots, 1, axis)?,
+    })
+}
+
+/// The quotient of a reduced pair, whose axis is the last of `rank`. A coordinate needs both
+/// halves, so the pair axis is not cut.
+fn quotient(slot: Slot<'_>, rank: usize, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    match slot {
+        Slot::Partial(_) => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            Err(illegal(Rule::NonlinearOnPartial, 0, axis, reduce))
+        }
+        Slot::Shard { tensor_axis, .. } if tensor_axis + 1 == rank => {
+            let gather = before(0, TransitionKind::AllGather);
+            Err(illegal(Rule::UnsupportedCut, 0, axis, gather))
+        }
+        _ => Ok(AxisRule::unary(Out::Like(0), Out::Like(0))),
+    }
+}
+
+/// The shape a transition leaves. An all-reduce of the candidates of a maximum lays one from
+/// every coordinate along their last axis. Every other transition keeps the shape.
+fn carried(transition: &Transition, operand: &ValueLabel) -> Result<Box<[usize]>, Cause> {
+    let Transition::AllReduce { axis } = transition else {
+        return Ok(operand.dims.clone());
+    };
+    if !matches!(slot(&operand.layout, *axis), Slot::Partial(ReduceKind::MaxWithIndex)) {
+        return Ok(operand.dims.clone());
+    }
+    let Some((1, reduced)) = operand.dims.split_last() else {
+        return Err(Cause::Shape { operand: 0 });
+    };
+    let mut collected = reduced.to_vec();
+    collected.push(operand.layout.mesh().extent(*axis) as usize);
+    Ok(collected.into())
+}
+
+/// The candidate each coordinate has for a maximum along tensor axis `selected`, or its index.
+/// A coordinate that holds a shard of that axis knows the maximum of its pieces only. `summed`
+/// is as for [`squares`].
+fn candidate(selected: usize, slot: Slot<'_>, summed: bool, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    match slot {
+        Slot::Partial(_) => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            Err(illegal(Rule::NonlinearOnPartial, 0, axis, reduce))
+        }
+        Slot::Shard { tensor_axis, .. } if tensor_axis == selected => {
+            if summed {
+                let gather = before(0, TransitionKind::AllGather);
+                return Err(illegal(Rule::UnsupportedCut, 0, axis, gather));
+            }
+            Ok(AxisRule::unary(partial_of(ReduceKind::MaxWithIndex), Out::Like(0)))
+        }
+        _ => Ok(AxisRule::unary(Out::Like(0), Out::Like(0))),
+    }
+}
+
+/// The choice among collected candidates, whose axis is the last of `rank`. Candidates and
+/// their indices are cut alike, as a value and its weights are, and a coordinate needs every
+/// candidate, so their axis is not cut. A choice is not linear in what it chooses among.
+fn decide(slots: [Slot<'_>; 2], rank: usize, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    for (operand, slot) in slots.into_iter().enumerate() {
+        match slot {
+            Slot::Shard { tensor_axis, .. } if tensor_axis + 1 == rank => {
+                let gather = before(operand, TransitionKind::AllGather);
+                return Err(illegal(Rule::UnsupportedCut, operand, axis, gather));
+            }
+            Slot::Partial(_) => {
+                let reduce = before(operand, TransitionKind::AllReduce);
+                return Err(illegal(Rule::NonlinearOnPartial, operand, axis, reduce));
+            }
+            _ => {}
+        }
+    }
+    weighted(&[], slots, false, axis)
+}
+
 fn pointwise(
     add: bool,
     slots: [Slot<'_>; 2],
@@ -488,16 +798,22 @@ fn pointwise(
         [Slot::Replica, Slot::Shard { tensor_axis, pieces }] => {
             shard_with_replica(1, tensor_axis, pieces, operands, rank, axis)?
         }
-        [Slot::Partial(_), Slot::Partial(_)] if add => AxisRule {
-            output: partial(),
-            cotangents: [replica(), replica()],
-        },
+        [Slot::Partial(lhs), Slot::Partial(rhs)] if add => {
+            if lhs != rhs {
+                let reduce = before(0, TransitionKind::AllReduce);
+                return Err(illegal(Rule::KindsDisagree, 1, axis, reduce));
+            }
+            AxisRule {
+                output: partial_of(lhs),
+                cotangents: [replica(), replica()],
+            }
+        }
         [Slot::Partial(_), Slot::Partial(_)] => {
             let reduce = before(0, TransitionKind::AllReduce);
             return Err(illegal(Rule::ProductOfPartials, 1, axis, reduce));
         }
-        [Slot::Partial(_), Slot::Replica | Slot::Shard { .. }] => partial_with_whole(add, 0, slots[1], axis)?,
-        [Slot::Replica | Slot::Shard { .. }, Slot::Partial(_)] => partial_with_whole(add, 1, slots[0], axis)?,
+        [Slot::Partial(kind), Slot::Replica | Slot::Shard { .. }] => partial_with_whole(add, 0, kind, slots[1], axis)?,
+        [Slot::Replica | Slot::Shard { .. }, Slot::Partial(kind)] => partial_with_whole(add, 1, kind, slots[0], axis)?,
         [Slot::At(_), _] => pinned_with(slots, 0, axis)?,
         [_, Slot::At(_)] => pinned_with(slots, 1, axis)?,
     })
@@ -529,7 +845,13 @@ fn shard_with_replica(
 }
 
 /// A partial meets a replica or a shard.
-fn partial_with_whole(add: bool, contribution: usize, whole: Slot<'_>, axis: MeshAxis) -> Result<AxisRule, Cause> {
+fn partial_with_whole(
+    add: bool,
+    contribution: usize,
+    kind: ReduceKind,
+    whole: Slot<'_>,
+    axis: MeshAxis,
+) -> Result<AxisRule, Cause> {
     let other = 1 - contribution;
     if add {
         let reduce = before(contribution, TransitionKind::AllReduce);
@@ -542,7 +864,7 @@ fn partial_with_whole(add: bool, contribution: usize, whole: Slot<'_>, axis: Mes
     let mut cotangents = [partial(), partial()];
     cotangents[contribution] = replica();
     Ok(AxisRule {
-        output: partial(),
+        output: partial_of(kind),
         cotangents,
     })
 }
@@ -616,7 +938,7 @@ fn matmul(
                 return disagree(1, Lowering::Missing(Algorithm::Reshard));
             }
             AxisRule {
-                output: partial(),
+                output: partial_of(ReduceKind::Sum),
                 cotangents: [Out::Like(0), Out::Like(1)],
             }
         }
@@ -626,12 +948,12 @@ fn matmul(
             let reduce = before(0, TransitionKind::AllReduce);
             return Err(illegal(Rule::ProductOfPartials, 1, axis, reduce));
         }
-        [Slot::Partial(_), Slot::Replica] => AxisRule {
-            output: partial(),
+        [Slot::Partial(kind), Slot::Replica] => AxisRule {
+            output: partial_of(kind),
             cotangents: [replica(), partial()],
         },
-        [Slot::Replica, Slot::Partial(_)] => AxisRule {
-            output: partial(),
+        [Slot::Replica, Slot::Partial(kind)] => AxisRule {
+            output: partial_of(kind),
             cotangents: [partial(), replica()],
         },
         [Slot::Partial(_), Slot::Shard { .. }] => return disagree(1, before(0, TransitionKind::AllReduce)),
@@ -668,7 +990,14 @@ fn transit(transition: &Transition, slot: Slot<'_>, operand: &ValueLabel, axis: 
             },
             Slot::Replica,
         ) => {
-            if !fits(&operand.dims, *tensor_axis, pieces) {
+            // A maximum is chosen where every candidate is: its reduction comes first.
+            if matches!(slot, Slot::Partial(ReduceKind::MaxWithIndex)) {
+                let reduce = before(0, TransitionKind::AllReduce);
+                return Err(illegal(Rule::KindPassesNothing, 0, axis, reduce));
+            }
+            // The pair axis of a weighted mean is not one of the mean's own.
+            let pair = matches!(slot, Slot::Partial(ReduceKind::WeightedMean)) && tensor_axis + 1 == operand.dims.len();
+            if pair || !fits(&operand.dims, *tensor_axis, pieces) {
                 return Err(Cause::Shape { operand: 0 });
             }
             AxisRule::unary(shard(*tensor_axis, pieces), shard(*tensor_axis, pieces))
@@ -748,6 +1077,25 @@ impl Canon for OpClass {
                 out.u8(5);
                 out.put(transition);
             }
+            Self::SumSquares { axes } => {
+                out.u8(6);
+                out.put(&axes[..]);
+            }
+            Self::WeightedSum { axes } => {
+                out.u8(7);
+                out.put(&axes[..]);
+            }
+            Self::PairQuotient => out.u8(8),
+            Self::MaxCandidate { axis } => {
+                out.u8(9);
+                out.size(*axis);
+            }
+            Self::IndexCandidate { axis } => {
+                out.u8(10);
+                out.size(*axis);
+            }
+            Self::MaxOfCandidates => out.u8(11),
+            Self::IndexOfCandidates => out.u8(12),
         }
     }
 }

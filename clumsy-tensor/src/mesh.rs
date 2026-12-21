@@ -11,9 +11,10 @@
 //!
 //! The rulebook works on labels alone. [`compose`] gives the label of an operation's result or
 //! the [`Refusal`] that names the missing step, and [`adjoint`] says how the cotangents it
-//! sends back are spread. A region is one member function over [`MeshValue`] and
-//! [`MeshPartial`]. [`dry_run`] records it as a [`SemanticPlan`]: its steps, the exchanges its
-//! transitions perform, and the exchanges its backward pass owes. [`follow`] then runs the same
+//! sends back are spread. A region is one member function over [`MeshValue`],
+//! [`MeshPartial`], [`MeshMean`] and [`MeshMax`]. [`dry_run`] records it as a
+//! [`SemanticPlan`]: its steps, the exchanges its transitions perform, and the exchanges its
+//! backward pass owes. [`follow`] then runs the same
 //! region at one coordinate on its local tensors: every step is checked against the row, and a
 //! transition hands its payloads to the other coordinates through an [`Exchange`]. The [`Run`]
 //! it returns takes cotangents of the outputs back to the inputs, through the backward
@@ -108,6 +109,8 @@ pub use scope::{
 };
 pub use tape::Run;
 pub use value::{
+    MeshMax,
+    MeshMean,
     MeshPartial,
     MeshValue,
     RegionOutput,

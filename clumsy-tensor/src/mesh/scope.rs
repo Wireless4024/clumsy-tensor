@@ -97,8 +97,9 @@ pub struct Declared {
 ///
 /// The row depends on no coordinate. Every coordinate of the mesh derives the same one, also
 /// for a value it does not hold, so the sender and the receiver of an exchange agree on its
-/// entry. A step is tracked when recording is on and one of its operands is tracked, so a
-/// region under [`no_grad`](crate::no_grad) owes no backward exchange.
+/// entry. A step is tracked when recording is on, one of its operands is tracked and its
+/// result has a cotangent, so a region under [`no_grad`](crate::no_grad) owes no backward
+/// exchange and an index is never tracked.
 ///
 /// A region takes its steps one at a time: it awaits each before it starts the next. The row
 /// lists them in that order, and a run that starts two at once may meet them in another one and
@@ -318,10 +319,11 @@ impl Scope {
                 if label.layout.partial_kind().is_some() != partial {
                     return Err(refuse(wrong_outcome.into()));
                 }
-                // A step is on the tape when recording is on and a cotangent can reach an
-                // operand.
-                let tracked =
-                    crate::recording::enabled() && operands.iter().any(|&operand| plan.value(operand).tracked);
+                // A step is on the tape when recording is on, its result can have a cotangent
+                // and one can reach an operand.
+                let tracked = crate::recording::enabled()
+                    && label.cotangent().is_some()
+                    && operands.iter().any(|&operand| plan.value(operand).tracked);
                 let id = plan.push(Step { op, class, operands }, PlannedValue { label, tracked });
                 Ok(Recorded {
                     handle: Handle { scope: self.id, id },

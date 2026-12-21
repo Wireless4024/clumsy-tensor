@@ -711,8 +711,11 @@ before widening it for an F32 cotangent request.
 
 `clumsy_tensor::mesh` computes [values spread over a mesh](../tensors/mesh.md):
 a region runs once per coordinate on local tensors. Along one mesh axis a
-value is a replica, a shard of one tensor axis, a partial sum, or pinned to
-one index. The operands of a step have one dense element type.
+value is a replica, a shard of one tensor axis, a partial (a contribution to a
+reduction that has not happened yet), or pinned to one index. The operands of
+a step have one dense element type, except that the choice of a maximum takes
+the U32 indices of its candidates beside their values. `silu`, `add`, `mul`
+and `linear` take element types that have a cotangent, so not an index.
 
 | Operation | Operands along a mesh axis | Result there |
 | --- | --- | --- |
@@ -724,8 +727,16 @@ one index. The operands of a step have one dense element type.
 | `linear` | Replica input and a weight cut by output row | Shard of the last tensor axis |
 | `linear` | Input cut along its second to last tensor axis and replica weight | Shard of that axis |
 | `linear_partial` | Input cut along its last tensor axis and weight cut by input column, with the same pieces | Partial |
-| `MeshPartial::add` | Two partials | Partial |
-| `MeshPartial::mul`, `MeshPartial::linear` | A partial and a replica | Partial |
+| `sum_squares` | A shard of a tensor axis it contracts, F32 or F64 | Partial of the kind `SumOfSquares`, the contracted axes kept with extent one |
+| `sum_squares` | Replica, pinned, or a shard of a tensor axis it keeps | As the operand |
+| `weighted_mean` | A value and weights of one shape, F32 or F64, cut into the same pieces of a tensor axis it contracts | `MeshMean`: a partial of the kind `WeightedMean` whose last tensor axis holds the pair of `Σ w·x` and `Σ w` |
+| `weighted_mean` | Two replicas, or two shards with the same pieces of a tensor axis it keeps | As the operands |
+| `MeshMean::all_reduce`, `MeshMean::reduce_scatter` | A weighted mean | The transition on the pair in one exchange, then the sum divided by the weight where the result lives |
+| `max_with_index` | A shard of the tensor axis it selects along, F32, F64 or BF16 | `MeshMax`: two partials of the kind `MaxWithIndex`, each coordinate's candidate and the U32 index of that element in the whole axis |
+| `MeshMax::all_reduce` | A maximum | Every candidate collected, in one exchange for the values and one for the indices, then the maximum and its U32 index chosen where they live: a NaN first, then the greater value, then the lowest index |
+| `MeshMax::reduce_scatter` | A maximum | The same collection and choice, then each coordinate's pieces of both results |
+| `MeshPartial::add` | Two partials of one kind | Partial of that kind |
+| `MeshPartial::mul`, `MeshPartial::linear` | A partial and a replica | Partial of the same kind |
 | Any of these | A pinned value with a replica or a value pinned to the same index | Pinned |
 
 Every other pairing is refused in the dry run, and the refusal names the
@@ -749,7 +760,7 @@ coordinates.
 
 | Capability | Supported |
 | --- | --- |
-| Reduction kind of a partial | Sum. `WeightedMean`, `SumOfSquares` and `MaxWithIndex` exist as labels that every operation refuses; their single-owner operations are under [reductions](#reductions-and-normalization) |
+| Reduction kind of a partial | `Sum`, `SumOfSquares`, `WeightedMean` and `MaxWithIndex`. The single-owner operations are under [reductions](#reductions-and-normalization) |
 | `mesh::uniform`, `mesh::normal` | F32, F64, BF16, as a replica, a shard or a pinned value. Never tracked |
 | Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over framed TCP |
 | Where a program's coordinates run | `World::enter`: every coordinate in a process started on its own, one coordinate in each process [`clumsy-gang`](../runtime/gangs.md) starts on one host |

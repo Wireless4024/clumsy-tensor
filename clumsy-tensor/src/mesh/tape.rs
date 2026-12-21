@@ -22,6 +22,7 @@ use super::scope::Seat;
 use super::{
     ExchangeEntry,
     OpClass,
+    ReduceKind,
     SemanticPlan,
     Spread,
     Transition,
@@ -293,7 +294,17 @@ impl<const I: usize, const O: usize> Run<I, O> {
             let axis = transition.axis();
             let index = seat.coord.index(axis);
             match transition {
-                Transition::AllReduce { .. } => store.accumulate(local(source)?, Some(&cotangent)).await?,
+                Transition::AllReduce { .. } => {
+                    let from = &plan.values()[source.0 as usize].label;
+                    // Collected candidates lie along the last axis in index order, and each
+                    // coordinate is owed the cotangent of its own. It differs by coordinate under
+                    // a replica's label, which holds because it is never exchanged or handed out.
+                    let cotangent = match from.layout.spread(axis) {
+                        Some(Spread::Partial(ReduceKind::MaxWithIndex)) => cotangent.narrow(-1, index as usize, 1)?,
+                        _ => cotangent,
+                    };
+                    store.accumulate(local(source)?, Some(&cotangent)).await?;
+                }
                 Transition::BroadcastFrom { root, .. } => {
                     if index == *root {
                         store.accumulate(local(source)?, Some(&cotangent)).await?;
