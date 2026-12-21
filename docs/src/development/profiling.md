@@ -559,7 +559,7 @@ and point `CLUMSY_KERNEL_BUNDLE` at a [SPIR-V store](../backends/spirv.md) with
 `unary` and `binary`. Use a fresh filename:
 
 ```sh
-CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 \
+CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 \
   CLUMSY_TRACE_FILE=./wgpu.jsonl cargo run --locked -p clumsy-tensor \
   --no-default-features --features wgpu,fastrace --example trace_probe
 ```
