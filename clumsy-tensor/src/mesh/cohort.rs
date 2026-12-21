@@ -207,8 +207,21 @@ impl CohortExchange {
     }
 
     /// The sum of `term` and every other gang's term of entry `entry`, as this member's end of
-    /// the cohort comes by it.
-    async fn across(&self, pass: u64, entry: u32, term: &Tensor, landing: Landing<'_>) -> Result<Tensor> {
+    /// the cohort comes by it. The term is the one of `at`, which is this member's coordinate:
+    /// the hub adds what a gang sends as the term of that gang's replica.
+    async fn across(
+        &self,
+        pass: u64,
+        entry: u32,
+        at: MeshCoord,
+        term: &Tensor,
+        landing: Landing<'_>,
+    ) -> Result<Tensor> {
+        let own = self.gang.coord();
+        anyhow::ensure!(
+            at == own,
+            "the member at {own} cannot add a term of {at} across gangs: a gang sends the term of its own replica"
+        );
         let window = self.window_of(pass)?;
         let bytes = landing.bytes().context("a cotangent is larger than memory")?;
         let mut sum = None;
@@ -312,12 +325,12 @@ impl Exchange for CohortExchange {
         &'a self,
         pass: u64,
         entry: u32,
-        _: MeshCoord,
+        at: MeshCoord,
         axis: MeshAxis,
         term: &'a Tensor,
         landing: Landing<'a>,
     ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
-        (axis == REPLICA).then(|| self.across(pass, entry, term, landing).boxed_local())
+        (axis == REPLICA).then(|| self.across(pass, entry, at, term, landing).boxed_local())
     }
 
     fn poison(&self, cause: &str) {

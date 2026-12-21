@@ -94,6 +94,11 @@ pub struct World {
     told: [Entries; 2],
 }
 
+/// The extents of `mesh` in the order of its axes, as the members of a job publish them.
+fn extents(mesh: MeshShape) -> String {
+    MeshAxis::ALL.map(|axis| mesh.extent(axis).to_string()).join("x")
+}
+
 impl World {
     /// Enter the World of `mesh` this process was started into.
     ///
@@ -133,8 +138,7 @@ impl World {
             let reason = format!("the seating fills {filled} slots and the gang has {slots}");
             return Err(gang::Refusal::new(reason).into());
         }
-        let extents = MeshAxis::ALL.map(|axis| mesh.extent(axis).to_string());
-        let settings = [("mesh", extents.join("x")), ("build", build()?)];
+        let settings = [("mesh", extents(mesh)), ("build", build()?)];
         let alike: [u8; 32] = Sha256::digest(format!("{settings:?}")).into();
         let published = Entries::new(settings)?;
         let attempt = Rc::new(gang::join(&bootstrap, &published).await?);
@@ -180,11 +184,21 @@ impl World {
     /// row is refused, and with it the gang. Every member checks its rows in the same order,
     /// before the World [starts](Self::start). A process alone has one row.
     ///
+    /// A row is a row of one mesh, and that mesh is this World's: a row derived for another
+    /// mesh is refused in every process, since its sums would wait for coordinates nobody runs,
+    /// or miss the terms of replicas no gang runs.
+    ///
     /// The gangs of a job compare their rows when the World starts, and a gang that holds
     /// another row than gang 0 is refused there. Between gangs one thing crosses: the sum
     /// that brings the cotangent of a region's input to every replica. A row that moves
     /// anything else along the replica axis is refused here, in every gang.
     pub async fn agree(&self, plan: &SemanticPlan) -> Result<()> {
+        let (row, world) = (plan.mesh(), self.mesh);
+        if row != world {
+            let (row, world) = (extents(row), extents(world));
+            let reason = format!("the row is of a mesh of {row} and the World is of a mesh of {world}");
+            return Err(gang::Refusal::new(reason).into());
+        }
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
             Carrier::Joined(exchange) => exchange.agree(plan).await,
@@ -214,9 +228,10 @@ impl World {
     /// and every process then follows its row under the window's number as the pass. A window
     /// carries one run.
     ///
-    /// The window is sealed with the gangs that stand. A gang that was lost since the last
-    /// window is left out of this one, and the sums of the window have no term of its
-    /// replica.
+    /// The window is sealed with the gangs this process knows to stand. A gang it knows to be
+    /// lost is left out, and the sums of the window have no term of its replica. A loss that
+    /// another slot of gang 0 found after it closed the last window is not known here yet: the
+    /// window is still sealed with that gang, and is void as well.
     pub async fn open(&self, state: u64, note: &[u8]) -> Result<Rc<Window>> {
         self.carrier.cohort()?.open(state, note).await
     }
@@ -233,7 +248,7 @@ impl World {
     /// decision. A window is [committed](gang::Verdict::Commit) when every process holds its
     /// results, computed from the window's state. Its results are to be applied then, and
     /// only then: a gang lost inside the window makes it [void](gang::Verdict::Void), and its
-    /// sums are short of that replica's term.
+    /// sums may be short of that replica's term.
     pub async fn close(&self, window: &Window, state: u64, finding: Finding, note: &[u8]) -> Result<Outcome> {
         self.carrier.cohort()?.close(window, state, finding, note).await
     }

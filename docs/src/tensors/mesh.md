@@ -65,6 +65,13 @@ Every region goes through the same four steps:
      gang starts. In a gang that
      [serves requests](../runtime/gangs.md#serve-requests), the member that
      accepted one tells the others each pass and they wait for it.
+   - In a job of several gangs each member holds a hand-off that keeps the
+     exchanges of its own gang as above and carries the one sum that crosses
+     between [replicas in gangs](#replicas-in-gangs). The member of gang 0 in
+     a slot times the other gangs: its wait for a share ends at the pass
+     deadline, and a gang that is late is
+     [lost to the cohort](../runtime/gangs.md#run-several-gangs-as-one-job).
+     A member of another gang waits for the sum as long as gang 0 lives.
 4. **Send cotangents back.** `Run::backward` takes the cotangent of each
    output and returns one per input. Every coordinate that ran the region
    calls it, again together.
@@ -160,7 +167,8 @@ would leave its peers waiting.
 With `clumsy-gang --gangs N` the gangs of a job are the replicas of the mesh.
 The mesh has *N* replicas, gang *g* runs replica *g*, and each gang has one
 member for every stage and slice. `World::enter` refuses a mesh with another
-number of replicas than the job has gangs.
+number of replicas than the job has gangs, and `World::agree` refuses a row
+that was derived for another mesh than the `World`'s.
 
 Between gangs one thing crosses: the sum that brings the cotangent of a
 region's input to every replica. Cut the sample axis of a batch along the
@@ -170,7 +178,8 @@ back the cotangent of each trained input is one share per replica. The member
 of gang 0 in the same slot adds the shares, its own first and then each other
 gang's in the order of their numbers, and sends every gang the sum. That is
 the order a coordinate adds in, so a job of gangs computes bit for bit what
-the same replicas compute as tasks of one thread. A row that moves anything
+the same replicas compute as tasks of one thread, where the device of that
+member adds as the device of each coordinate does. A row that moves anything
 else along the replica axis is refused by `World::agree` in every gang: a
 reduction on the way forward, a gather, or a sum at a value inside the region.
 
@@ -185,6 +194,9 @@ world.agree(&plan).await?;
 world.start().await?;
 loop {
     let window = if world.opens() {
+        if version == last {
+            break;
+        }
         world.open(version, b"").await?
     } else {
         let Some(window) = world.opened().await? else { break };
@@ -200,14 +212,20 @@ loop {
 world.finish().await?;
 ```
 
+The process that opens the windows ends the loop, here at the version `last`.
+When it finishes, `opened` gives every other process nothing and they finish
+too.
+
 A window is committed when every process holds its results, computed from the
 window's version, and only a committed window is applied. A gang that is lost
-inside a window makes it void: its sums are short of that replica's share,
-and the program computes the window again under the next number. That window
-is opened without the lost gang, and its sums are those of the replicas that
-are left: what an owner of everything computes when the lost replica's
-samples send nothing back. A mean over the samples is the program's to
-divide by what is left.
+inside a window makes it void: its sums may be short of that replica's share,
+and the program computes the window again under the next number. A window
+that is opened without the lost gang has the sums of the replicas that are
+left: what an owner of everything computes when the lost replica's samples
+send nothing back. That is the next window when the process that opens it
+knows of the loss, and the one after when [another slot found
+it](../runtime/gangs.md#run-several-gangs-as-one-job). A mean over the
+samples is the program's to divide by what is left.
 
 ## Random values
 

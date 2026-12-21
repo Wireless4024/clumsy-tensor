@@ -1221,6 +1221,11 @@ async fn reduced([samples]: [MeshValue; 1]) -> Result<[RegionOutput; 1]> {
     Ok([squares.all_reduce(REPLICA).await?.into()])
 }
 
+/// An activation of a value every coordinate holds whole: nothing is handed off.
+async fn activated([value]: [MeshValue; 1]) -> Result<[RegionOutput; 1]> {
+    Ok([value.silu().await?.into()])
+}
+
 /// What one owner of everything computes when the samples of the replica `absent` send no
 /// cotangent back: its output, and the cotangent of each whole input.
 async fn owner_without(rank: usize, dtype: DType, absent: u32) -> Result<(Tensor, [Tensor; 5])> {
@@ -1273,6 +1278,18 @@ fn a_member_of_a_job_of_gangs() {
             Some("reduced") => {
                 let label = samples_of(2, dtype);
                 Rc::new(dry_run(mesh, [Declared { label, tracked: false }], reduced).await?)
+            }
+            // The row of a mesh with one replica more than the job has gangs.
+            Some("wide") => {
+                let wide = MeshShape::new(4, 1, 2).unwrap();
+                let layout = MeshLayout::at(wide, MeshCoord::ORIGIN).unwrap();
+                let layout = layout.across(SLICE, Spread::Replica).unwrap();
+                let label = ValueLabel {
+                    layout: layout.across(REPLICA, Spread::Replica).unwrap(),
+                    dims: sampled(2)[0].into(),
+                    format: StorageFormat::Dense(dtype),
+                };
+                Rc::new(dry_run(wide, [Declared { label, tracked: false }], activated).await?)
             }
             _ => replicated_row(RANK, dtype).await?,
         };
@@ -1351,7 +1368,13 @@ fn a_member_of_a_job_of_gangs() {
         Ok(())
     };
     if let Err(error) = clumsy_runtime::run(member) {
-        let _ = io::stderr().write_all(format!("{error:#}\n").as_bytes());
+        let said = format!("{error:#}");
+        // A member that leaves with an error says it where its launcher looks, too.
+        if let Some(seen) = bootstrap.job.get("seen") {
+            let (gang, slot) = (bootstrap.gang.gang, bootstrap.slot);
+            let _ = std::fs::write(format!("{seen}/gang-{gang}-slot-{slot}"), &said);
+        }
+        let _ = io::stderr().write_all(format!("{said}\n").as_bytes());
         std::process::exit(exit_status(&error).into());
     }
 }
@@ -1381,13 +1404,31 @@ fn the_gangs_of_a_job_compute_what_the_replicas_of_one_thread_do() {
     let (job, mut program) = job_of_gangs(Entries::default());
     assert_eq!(launch(&job, &mut program).unwrap(), End::Finished);
 
-    // A mesh of another number of replicas than the job has gangs is refused, and so is a row
-    // that adds anything along the replicas on the way forward.
-    for (name, value) in [("replicas", "2"), ("row", "reduced")] {
-        let (job, mut program) = job_of_gangs(Entries::new([(name, value)]).unwrap());
+    // A mesh of more replicas than the job has gangs is refused, and so are a row of such a
+    // mesh and a row that adds anything along the replicas on the way forward. The member the
+    // job ends for says which of them it was refused for.
+    let refused = [
+        ("replicas", "4", "the mesh has 4 replicas and the job has 3 gangs"),
+        (
+            "row",
+            "wide",
+            "the row is of a mesh of 4x1x2 and the World is of a mesh of 3x1x2",
+        ),
+        ("row", "reduced", "along the replica axis on the way forward"),
+    ];
+    for (name, value, cause) in refused {
+        let seen = std::env::temp_dir().join(format!("clumsy-mesh-refused-{value}-{}", std::process::id()));
+        std::fs::create_dir_all(&seen).unwrap();
+        let settings = [(name, value.to_owned()), ("seen", seen.to_str().unwrap().to_owned())];
+        let (job, mut program) = job_of_gangs(Entries::new(settings).unwrap());
         program.stderr(Stdio::null());
         let ended = launch(&job, &mut program).unwrap();
-        assert!(matches!(ended, End::Refused { .. }), "{name}: {ended:?}");
+        let End::Refused { gang, slot } = ended else {
+            panic!("{name} {value}: {ended:?}");
+        };
+        let said = std::fs::read_to_string(seen.join(format!("gang-{gang}-slot-{slot}"))).unwrap();
+        assert!(said.contains(cause), "{name} {value}: {said}");
+        std::fs::remove_dir_all(&seen).unwrap();
     }
 }
 
