@@ -439,14 +439,14 @@ cargo test --locked -p clumsy-tensor --no-default-features \
 Use Cargo's default profile and one backend at a time; a run on a card is a correctness check, not release qualification. Match the target to the attached
 [CUDA](../backends/cuda.md) or [HIP](../backends/hip.md) device and ensure the
 runner loads the matching kernel images. For example, run the Tensor and NN
-checks that exercise configured activations and model execution on CUDA:
+checks that exercise configured activations, model execution and training replay on CUDA:
 
 ```sh
 CLUMSY_DEVICE='cuda(0)' cargo test --locked -p clumsy-tensor \
   --features cuda --test activation_unswitch \
   -- --ignored --exact cuda_configured_activations_and_views --test-threads=1
 CLUMSY_DEVICE='cuda(0)' cargo test --locked -p clumsy-nn \
-  --features cuda --test cuda -- --ignored --test-threads=1
+  --features cuda --test cuda --test native_training_replay -- --ignored --test-threads=1
 ```
 
 Use the owner's named targets for shared dispatch, completion, and other backend
