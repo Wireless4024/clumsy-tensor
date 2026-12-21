@@ -2,8 +2,10 @@
 //!
 //! A coordinate takes part in a transition when the result lives there. Everything received is
 //! combined in ascending index order along the axis, so every coordinate adds the same terms
-//! in the same order. The candidates of a maximum are not added: they are laid side by side in
-//! that order, for the coordinate to choose among. The result is never tracked.
+//! in the same order. A carrier that adds the terms of a sum in one place adds them in that
+//! order too, and hands each coordinate the result. The candidates of a maximum are not added:
+//! they are laid side by side in that order, for the coordinate to choose among. The result is
+//! never tracked.
 
 use anyhow::Context as _;
 use futures_util::future::{
@@ -112,6 +114,8 @@ pub(super) async fn exchange(
             );
             if candidates {
                 try_join(lane.share(mine), lane.collect(mine, from)).await?.1
+            } else if let Some(sum) = lane.summed(mine, &dims) {
+                sum.await?
             } else {
                 try_join(lane.share(mine), lane.sum(mine, &dims)).await?.1
             }
@@ -216,6 +220,22 @@ impl<'a> Lane<'a> {
             device: &seat.device,
         };
         seat.exchange.receive(key, landing)
+    }
+
+    /// The sum along the axis as the carrier adds it, with `mine` as this coordinate's term, or
+    /// `None` when the carrier leaves the adding to the coordinates.
+    fn summed<'b>(&self, mine: &'b Tensor, dims: &'b [usize]) -> Option<LocalBoxFuture<'b, Result<Tensor>>>
+    where
+        'a: 'b,
+    {
+        let seat = self.seat;
+        let landing = Landing {
+            dtype: self.dtype,
+            dims,
+            device: &seat.device,
+        };
+        seat.exchange
+            .sum(seat.pass, self.entry, seat.coord, self.axis, mine, landing)
     }
 
     /// The sum along the axis in ascending index order, with `mine` as this coordinate's term.

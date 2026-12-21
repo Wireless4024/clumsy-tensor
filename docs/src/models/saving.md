@@ -13,7 +13,8 @@ The reserved keys are `clumsy.model.v1` and `clumsy.state.v1`; the model record'
 Version 1 recipes are rejected rather than reinterpreted.
 
 State includes canonical names, roles, logical shapes/dtypes, aliases, supported
-encodings, parameter policies, and application metadata. Values use little-endian
+encodings, parameter policies, application metadata, and what a tensor holds of a
+[value held in parts](../training/optimizers.md#values-held-in-parts). Values use little-endian
 logical order. Padded one-byte Tensor FP4 is not mislabeled as packed safetensors F4.
 Runtime groups, selected owners, and placement budgets are not saved in headers.
 

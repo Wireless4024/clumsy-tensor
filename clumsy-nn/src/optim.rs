@@ -56,6 +56,7 @@ pub use policy::{
     MomentPolicy,
 };
 mod gradients;
+pub(crate) use gradients::all_finite;
 pub use gradients::{
     ClippedGradients,
     clip_grad_norm,
@@ -68,6 +69,8 @@ const ALGORITHM: &str = "clumsy.optim.adamw";
 #[serde(deny_unknown_fields)]
 struct Binding {
     name: Rc<str>,
+    /// The dims of the whole value, which are those of the tensor unless it
+    /// [holds a part](crate::Held) of a larger one. Every holder of a value writes one record.
     shape: Vec<usize>,
     dtype: DType,
     gradient_dtype: Option<DType>,
@@ -208,6 +211,8 @@ pub struct AdamW<T = f32> {
 impl AdamW<f32> {
     /// F32 working precision with BNB8 moments for native F32/BF16 parameters,
     /// dense moments otherwise, and no separate master weights for fresh state.
+    /// A parameter that its store [describes as held](crate::VarStore::declare_held)
+    /// has dense moments.
     pub async fn new(parameters: Parameters, config: AdamWConfig, variables: VarBuilder) -> Result<Self> {
         Self::new_typed(parameters, config, variables).await
     }
@@ -287,7 +292,21 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             let bnb8_supported = value
                 .format()
                 .supports_optimizer_state(T::DTYPE, clumsy_tensor::OptimizerStateFormat::Bnb8);
-            let moment_format = options.moments.resolve(value.numel(), bnb8_supported);
+            // A value that is held in parts keeps state that is cut as the value is, and the
+            // codes and scales of BNB8 are blocks over one tensor's own order. So such a
+            // parameter has dense moments wherever it is held, also where that is all of it:
+            // its record is then the same on every holder.
+            let moment_format = match p.variable().held() {
+                None => options.moments.resolve(value.numel(), bnb8_supported),
+                Some(_) => {
+                    ensure!(
+                        !policy.enabled || !matches!(options.moments, MomentPolicy::Bnb8 { .. }),
+                        "AdamW parameter {} is described as held and keeps dense moments, not BNB8",
+                        p.name()
+                    );
+                    MomentFormat::Dense
+                }
+            };
             let encoded = matches!(moment_format, MomentFormat::Bnb8 { .. });
             if policy.enabled && encoded {
                 ensure!(
@@ -302,7 +321,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
             };
             bindings.push(Binding {
                 name: p.variable().shared_name(),
-                shape: value.layout().dims().collect(),
+                shape: p.variable().whole_dims(),
                 dtype: value.dtype(),
                 gradient_dtype: p.resolved_gradient_dtype()?,
                 policy: policy.clone(),
@@ -386,15 +405,24 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         variables.set_metadata(STATE, &record)?;
         let mut slots = Vec::with_capacity(parameters.active_len());
         for (record_index, p) in selected.iter().enumerate().filter(|(_, p)| p.options().enabled) {
-            let shape = &bindings[record_index].shape;
+            // State has the dims of the tensor that is held, and holds of its own value what
+            // the parameter holds of its.
+            let shape: Vec<usize> = p.variable().tensor().layout().dims().collect();
+            let (shape, held) = (shape.as_slice(), p.variable().held());
+            let dense = async |suffix: &str| {
+                let name = moment(p.name(), suffix);
+                let buffer = variables
+                    .request_buffer_mut(shape, &name, fresh.then_some(Init::Zeros))
+                    .await?;
+                if let Some(held) = held {
+                    variables.declare_held(&name, held)?;
+                }
+                anyhow::Ok(buffer)
+            };
             let moments = match &bindings[record_index].moment_format {
                 MomentFormat::Dense => Moments::Dense {
-                    first: variables
-                        .request_buffer_mut(shape, &moment(p.name(), "first_moment"), fresh.then_some(Init::Zeros))
-                        .await?,
-                    second: variables
-                        .request_buffer_mut(shape, &moment(p.name(), "second_moment"), fresh.then_some(Init::Zeros))
-                        .await?,
+                    first: dense("first_moment").await?,
+                    second: dense("second_moment").await?,
                 },
                 MomentFormat::Bnb8 { .. } => {
                     let numel = p.variable().tensor().numel();
@@ -436,9 +464,7 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                 }
             };
             let master = if bindings[record_index].master.is_some() {
-                let mut value = variables
-                    .request_buffer_mut(shape, &moment(p.name(), "master"), fresh.then_some(Init::Zeros))
-                    .await?;
+                let mut value = dense("master").await?;
                 if fresh {
                     clumsy_tensor::no_grad(async {
                         value
@@ -494,6 +520,22 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
         );
         record.validate(&self.bindings, &self.aliases)?;
         Ok(record)
+    }
+    /// Whether `saved`, the host metadata a store of this optimizer's state was saved with,
+    /// holds a record this optimizer goes on from: of the same parameters, with the same
+    /// storage options. The answer is the number of steps the record has taken.
+    pub(crate) fn accepts(&self, saved: &std::collections::BTreeMap<String, std::rc::Rc<str>>) -> Result<u64> {
+        let key = self.variables.path(STATE);
+        let text = saved
+            .get(&key)
+            .with_context(|| format!("no AdamW host metadata under {key}"))?;
+        let record: Record<T> = serde_json::from_str(text).with_context(|| format!("metadata {key}"))?;
+        ensure!(
+            record.options == self.options,
+            "AdamW storage options differ from retained state owners"
+        );
+        record.validate(&self.bindings, &self.aliases)?;
+        Ok(record.step)
     }
     pub fn config(&self) -> Result<AdamWConfig<T>> {
         Ok(self.record()?.config)
@@ -651,11 +693,12 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> AdamW<T> {
                         .is_none_or(|dtype| dtype == value.dtype()),
                     "AdamW input gradient dtype differs from its declared policy"
                 );
+                let held: Vec<usize> = slot.variable.tensor().layout().dims().collect();
                 crate::store::validate(
                     value,
                     &crate::Request {
                         name: slot.variable.name(),
-                        shape: &self.bindings[slot.record_index].shape,
+                        shape: &held,
                         dtype: value.dtype(),
                         device: self.variables.device(),
                         role: crate::Role::Buffer,

@@ -366,6 +366,7 @@ mod tests {
             encoding: None,
             policy: None,
             gradient_dtype: None,
+            held: None,
         }
     }
     fn fixture_policy(format: EncodingFormat, layers: Option<Box<[usize]>>) -> ProjectionEncoding {

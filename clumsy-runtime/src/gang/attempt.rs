@@ -2,6 +2,7 @@
 
 use super::{
     Bootstrap,
+    Counterpart,
     Entries,
     Hello,
     Identity,
@@ -83,7 +84,7 @@ use std::{
 };
 
 /// How many chunks may wait between their sources and the sessions at once.
-const STAGING_SLOTS: usize = 2;
+pub(super) const STAGING_SLOTS: usize = 2;
 const PREAMBLE: &str = "clumsy gang session 1";
 
 /// What the routes of one attempt share: its deadline and its end.
@@ -92,7 +93,8 @@ pub(super) struct Shared {
     pub slot: u32,
     pub pass_deadline: Duration,
     poisoned: OnceCell<Box<str>>,
-    sessions: Box<[TcpStream]>,
+    /// Every session that ends with the attempt.
+    sessions: RefCell<Vec<TcpStream>>,
     /// The member's lifeline to its launcher, when one stands by.
     lifeline: Option<Lifeline>,
     /// The passes peers have announced and this member has not taken.
@@ -104,6 +106,18 @@ pub(super) struct Shared {
     waiting: RefCell<Vec<(u64, Waker)>>,
     /// The number of the next wait.
     waits: Cell<u64>,
+}
+
+/// A member's place among the gangs of its job.
+pub(super) struct Among {
+    /// How many gangs the job has.
+    pub gangs: u32,
+    /// The hub's member in this slot, for a member of another gang.
+    pub hub: Option<Counterpart>,
+    /// Where a member of the hub listens for the other gangs, until its hub takes it.
+    pub listener: Cell<Option<TcpListener>>,
+    /// How long the gangs of the job have to join each other.
+    pub deadline: Duration,
 }
 
 /// A pass a peer has announced.
@@ -138,15 +152,16 @@ impl Shared {
         self.wake();
     }
 
-    fn wake(&self) {
+    /// Ask every [wait](Self::until) again.
+    pub fn wake(&self) {
         for (_, waiting) in self.waiting.take() {
             waiting.wake();
         }
     }
 
     /// Wait until `ready` gives something. It is asked again whenever a peer announces a pass
-    /// or says goodbye, and when the attempt ends.
-    async fn until<T>(&self, mut ready: impl FnMut(&Self) -> Option<T>) -> T {
+    /// or says goodbye, when the attempt ends, and when it is [woken](Self::wake).
+    pub async fn until<T>(&self, mut ready: impl FnMut(&Self) -> Option<T>) -> T {
         /// Takes a wait off the list when it ends, found or dropped.
         struct Listed<'a>(&'a Shared, u64);
         impl Drop for Listed<'_> {
@@ -171,10 +186,15 @@ impl Shared {
         .await
     }
 
-    fn stage(&self, stage: Stage) {
+    pub fn stage(&self, stage: Stage) {
         if let Some(lifeline) = &self.lifeline {
             lifeline.stage(stage);
         }
+    }
+
+    /// This member is idle from here. Whether it ran until now.
+    fn idles(&self) -> bool {
+        self.lifeline.as_ref().is_some_and(Lifeline::idles)
     }
 
     /// End the attempt. The first cause is the one kept and reported, on standard error where
@@ -191,10 +211,19 @@ impl Shared {
             self.gang, self.slot
         );
         let _ = io::stderr().write_all(line.as_bytes());
-        for session in &self.sessions {
+        for session in &*self.sessions.borrow() {
             let _ = session.shutdown(Shutdown::Both);
         }
         self.wake();
+    }
+
+    /// `session` ends with the attempt from here on. One that comes after the attempt ended
+    /// is closed at once.
+    pub fn adopt(&self, session: TcpStream) {
+        if self.poisoned.get().is_some() {
+            let _ = session.shutdown(Shutdown::Both);
+        }
+        self.sessions.borrow_mut().push(session);
     }
 
     pub fn check(&self) -> io::Result<()> {
@@ -232,6 +261,7 @@ pub struct Attempt {
     shared: Rc<Shared>,
     table: Table,
     routes: Box<[Option<Route>]>,
+    among: Among,
     meeting: TcpStream,
     until: Instant,
     /// One parting at a time: a goodbye is said once on each session.
@@ -270,6 +300,13 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
     meeting.set_nodelay(true)?;
     // Peers reach this member the way it reaches the meeting point.
     let listener = TcpListener::bind((meeting.local_addr()?.ip(), 0)).await?;
+    // A member of the hub listens for the other gangs from before it meets its own: they are
+    // started once every member of the hub has said where.
+    let cohort = match (gang.gang, bootstrap.gangs) {
+        (0, 2..) => Some(TcpListener::bind((meeting.local_addr()?.ip(), 0)).await?),
+        _ => None,
+    };
+    let listens = cohort.as_ref().map(TcpListener::local_addr).transpose()?;
     let job = bootstrap.job.and(published)?;
     let hello = Hello {
         gang: gang.clone(),
@@ -278,6 +315,7 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
             session: listener.local_addr()?.to_string().into(),
             job: job.clone(),
             member: bootstrap.member.clone(),
+            cohort: listens.map(|listens| listens.to_string().into()),
         },
     };
     send_frame(&meeting, ToMeeting::Hello(hello).frame()).await?;
@@ -310,7 +348,7 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         slot,
         pass_deadline: bootstrap.pass_deadline,
         poisoned: OnceCell::new(),
-        sessions: sessions.iter().map(|(_, session)| session.clone()).collect(),
+        sessions: RefCell::new(sessions.iter().map(|(_, session)| session.clone()).collect()),
         lifeline,
         announced: RefCell::default(),
         parting: Cell::new(false),
@@ -340,6 +378,12 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         shared,
         table,
         routes: routes.into(),
+        among: Among {
+            gangs: bootstrap.gangs,
+            hub: bootstrap.hub.clone(),
+            listener: Cell::new(cohort),
+            deadline: bootstrap.rendezvous_deadline,
+        },
         meeting,
         until,
         parting: LocalSemaphore::new(1),
@@ -451,6 +495,14 @@ impl Attempt {
         self.shared.slot
     }
 
+    pub(super) fn shared(&self) -> &Rc<Shared> {
+        &self.shared
+    }
+
+    pub(super) fn among(&self) -> &Among {
+        &self.among
+    }
+
     /// What every member published, by slot.
     pub fn table(&self) -> &Table {
         &self.table
@@ -482,17 +534,26 @@ impl Attempt {
         told.map_err(|error| self.shared.failed(error))
     }
 
-    /// Wait for `wait`, which is something outside the gang: a request to come, or its
-    /// client to take what it is sent. It may take as long as it likes. This member is idle
-    /// from here until it [begins](Self::begin) a pass or is [announced](Self::announced) one,
-    /// and nobody expects it to move anything. An attempt that ends meanwhile ends the wait
-    /// with its cause.
+    /// Wait for `wait`, which may take as long as it likes: a request to come from outside
+    /// the gang, its client to take what it is sent, or work of this member's own that no
+    /// pass bounds, such as reading or writing a checkpoint. This member is idle for as long
+    /// as the wait takes, and nobody expects it to move anything meanwhile. Its launcher does
+    /// not take a member that is idle for stuck, so one that stalls in the wait is found only
+    /// by a peer that waits on it within a deadline. A member that ran before the wait runs
+    /// again when the wait ends, and its launcher judges it as it judges any member that
+    /// runs. The wait is no wait on a peer and counts as none. An attempt that ends meanwhile
+    /// ends the wait with its cause.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
         self.shared.check()?;
-        self.shared.stage(Stage::Idle);
+        let ran = self.shared.idles();
         let ended = self.shared.until(|shared| shared.check().err());
         match select(pin!(wait), pin!(ended)).await {
-            Either::Left((outcome, _)) => Ok(outcome),
+            Either::Left((outcome, _)) => {
+                if ran {
+                    self.shared.stage(Stage::Running);
+                }
+                Ok(outcome)
+            }
             Either::Right((ended, _)) => Err(ended),
         }
     }

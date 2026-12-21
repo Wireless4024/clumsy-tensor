@@ -2,6 +2,7 @@
 use crate::{
     DType,
     DTypeCapabilities,
+    Held,
     Result,
     Tensor,
     TensorMut,
@@ -99,14 +100,22 @@ pub struct NamedVar {
     value: TensorMut,
     policy: ParameterPolicy,
     gradient_dtype: Option<DType>,
+    held: Option<Held>,
 }
 impl NamedVar {
-    pub(crate) fn new(name: Rc<str>, value: TensorMut, policy: ParameterPolicy, gradient_dtype: Option<DType>) -> Self {
+    pub(crate) fn new(
+        name: Rc<str>,
+        value: TensorMut,
+        policy: ParameterPolicy,
+        gradient_dtype: Option<DType>,
+        held: Option<Held>,
+    ) -> Self {
         Self {
             name,
             value,
             policy,
             gradient_dtype,
+            held,
         }
     }
     pub fn name(&self) -> &str {
@@ -123,6 +132,17 @@ impl NamedVar {
     }
     pub fn gradient_dtype(&self) -> Option<DType> {
         self.gradient_dtype
+    }
+    /// What the tensor holds of its value, when its store [was told](crate::VarStore::declare_held).
+    pub fn held(&self) -> Option<&Held> {
+        self.held.as_ref()
+    }
+    /// The dims of the whole value: those of the tensor unless it holds a part of a larger one.
+    pub fn whole_dims(&self) -> Vec<usize> {
+        match &self.held {
+            Some(held) => held.whole().to_vec(),
+            None => self.value.as_tensor().layout().dims().collect(),
+        }
     }
     /// Explicit shared writable handle; replacing the returned handle does not
     /// replace this named association or the module's canonical parameter.

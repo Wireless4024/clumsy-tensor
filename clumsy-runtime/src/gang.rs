@@ -18,6 +18,17 @@
 //! deadline poisons its attempt, which closes every session, so its peers end as well. A new
 //! attempt is a new incarnation with new sessions, and nothing from the old one can reach it.
 //!
+//! The gangs of one job that compute the same thing side by side form a cohort around one of
+//! them, the hub. Each member of another gang holds one session to the hub's member in its
+//! own slot, as a [`Spoke`]. The hub's member in slot 0 is the [`Publisher`], which alone
+//! decides what each window of the cohort comes to, and every other member of the hub is a
+//! [`Relay`] between the publisher and the spokes in its slot. Every member says a short note
+//! with what it found, and the publisher's program is handed the verdict and the
+//! [notes](Reports) before any member hears the decision. Once the cohort has gathered,
+//! losing a spoke gang does not end the hub's attempt: the publisher goes on with the gangs
+//! that stand, and its program may [take back](Publisher::admit) a later incarnation of the
+//! gang that calls the hub again.
+//!
 //! Members of one job trust each other. The checks here guard against accidents: a stray
 //! process, a member of an earlier incarnation, a build or a setting that differs.
 
@@ -28,7 +39,9 @@ use std::{
 
 mod attempt;
 mod bootstrap;
+mod cohort;
 mod launch;
+mod ledger;
 mod lifeline;
 mod meeting;
 mod route;
@@ -39,11 +52,33 @@ pub use attempt::{
     Attempt,
     join,
 };
-pub use bootstrap::Bootstrap;
+pub use bootstrap::{
+    Bootstrap,
+    Counterpart,
+};
+pub use cohort::{
+    Finding,
+    Member,
+    OUTCOME_NOTE_MAX,
+    Outcome,
+    Publisher,
+    Relay,
+    Reports,
+    Spoke,
+    Verdict,
+    Window,
+    report_note_max,
+    window_note_max,
+};
 pub use launch::{
     End,
     Job,
     launch,
+};
+pub use ledger::{
+    Base,
+    Ledger,
+    Started,
 };
 pub use meeting::{
     Hello,
@@ -226,8 +261,9 @@ impl fmt::Display for Entries {
 }
 
 /// Why a member was turned away for good: a bootstrap, a setting, a build or a plan that does
-/// not fit its gang. Another attempt would be turned away the same, so a member that meets one
-/// leaves with [`EXIT_REFUSED`].
+/// not fit its gang, or a [lineage](Ledger::mark) that has gone on without its epoch. Another
+/// attempt would be turned away the same, so a member that meets one leaves with
+/// [`EXIT_REFUSED`].
 #[derive(Debug)]
 pub struct Refusal(Box<str>);
 

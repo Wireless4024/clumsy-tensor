@@ -27,8 +27,10 @@ mod checkpoint;
 mod embedding;
 mod graph;
 mod groups;
+mod held;
 mod linear;
 mod lora;
+pub mod mesh;
 mod model;
 mod module;
 mod moe;
@@ -146,6 +148,10 @@ pub use clumsy_tensor::{
 pub use groups::{
     ResidencyGroup,
     ResidencyGroups,
+};
+pub use held::{
+    Held,
+    HeldAxis,
 };
 pub use parameters::{
     ExactDecayMultiplier,

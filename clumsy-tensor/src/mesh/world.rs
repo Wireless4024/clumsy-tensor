@@ -1,13 +1,19 @@
 //! Where the coordinates of a mesh run: all in this process, or one in each member of a gang.
 
+use core::cell::{
+    Cell,
+    OnceCell,
+};
 use std::fs::File;
 use std::io::{
     self,
     Read as _,
     Write as _,
 };
+use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::time::Duration;
 
 use clumsy_runtime::gang::{
     self,
@@ -15,12 +21,20 @@ use clumsy_runtime::gang::{
     Bootstrap,
     EXIT_REFUSED,
     Entries,
+    Finding,
+    Outcome,
+    Verdict,
+    Window,
 };
 use sha2::{
     Digest,
     Sha256,
 };
 
+use super::cohort::{
+    CohortExchange,
+    Decided,
+};
 use super::{
     Exchange,
     GangExchange,
@@ -42,6 +56,35 @@ enum Carrier {
     Alone(Rc<LocalExchange>),
     /// This process is one member of a gang and runs one coordinate.
     Joined(Rc<GangExchange>),
+    /// This process is one member of one of the gangs of a job, each of which runs a replica.
+    Among(Rc<CohortExchange>),
+}
+
+impl Carrier {
+    /// The gang this process is a member of.
+    fn gang(&self) -> Option<&GangExchange> {
+        match self {
+            Self::Alone(_) => None,
+            Self::Joined(exchange) => Some(exchange),
+            Self::Among(exchange) => Some(exchange.gang()),
+        }
+    }
+
+    /// The cohort a window runs in, in a job of several gangs. Nothing for a process alone,
+    /// which decides its windows itself. One gang has no windows, however many processes it
+    /// has: its members have no way to tell each other what they found, which another attempt
+    /// would not change.
+    fn cohort(&self) -> Result<Option<&CohortExchange>> {
+        match self {
+            Self::Alone(_) => Ok(None),
+            Self::Among(exchange) => Ok(Some(exchange)),
+            Self::Joined(_) => {
+                let reason = "a World of one gang has no windows: a job of several gangs, with one replica in \
+                              each, has them, and so has a process alone";
+                Err(gang::Refusal::new(reason).into())
+            }
+        }
+    }
 }
 
 /// The World a program runs in, which one program enters the same way alone and as a member
@@ -54,13 +97,37 @@ enum Carrier {
 /// the hand-offs it gave out are dropped as well.
 ///
 /// A program that serves requests is [idle](Self::idle) between them. The process that
-/// accepts a request [begins](Self::begin) each pass it takes, and the others wait to be
-/// [announced](Self::announced) one.
+/// accepts a request [begins](Self::begin) each pass it takes, and the others of its gang
+/// wait to be [announced](Self::announced) one.
+///
+/// A program that changes a state in steps runs each step in a window. One process
+/// [opens](Self::open) a window, the others wait for it to be [opened](Self::opened), every
+/// process follows its row under the window's number as the pass, and each
+/// [closes](Self::close) the window with what it found, to learn whether the window's
+/// results are to be applied. In a job of several gangs each gang runs one replica of the
+/// mesh, and the replicas meet in the window. A process alone opens and decides its own. A
+/// World of one gang has no windows, and [refuses](gang::Refusal) to open, await or close one.
 pub struct World {
     mesh: MeshShape,
     carrier: Carrier,
     /// What the launcher told this member alone, then what it told every member.
     told: [Entries; 2],
+    /// The epoch of the job this process was started into.
+    epoch: u64,
+    /// The directory of the job's lineage, when the launcher was given one.
+    lineage: Option<Box<Path>>,
+    /// How long a member waits on a peer inside a pass.
+    pass_deadline: Option<Duration>,
+    /// The number of the next window a process alone opens, and the window that is open.
+    windows: Cell<(u64, Option<u64>)>,
+    /// Why a process alone has no more windows: a note it could not have said in a job, or a
+    /// record that failed. A member of a job ends its attempt for either.
+    ended: OnceCell<Box<str>>,
+}
+
+/// The extents of `mesh` in the order of its axes, as the members of a job publish them.
+fn extents(mesh: MeshShape) -> String {
+    MeshAxis::ALL.map(|axis| mesh.extent(axis).to_string()).join("x")
 }
 
 impl World {
@@ -72,26 +139,85 @@ impl World {
     /// member started for another mesh or from another build is refused. They are published
     /// as `mesh` and `build`, names a launcher's own settings cannot use. Any other process is
     /// alone and runs every coordinate as a task of this thread.
+    ///
+    /// In a job of several gangs the gangs are the replicas of the mesh: gang `g` runs replica
+    /// `g`, and its slots run the coordinates of that replica in the order of
+    /// [`Seating::column`]. A mesh with another number of replicas than the job has gangs is
+    /// refused. The gangs join each other when the World [starts](Self::start), and a gang
+    /// that holds another mesh or another build than gang 0 is refused there.
     pub async fn enter(mesh: MeshShape) -> Result<Self> {
         let Some(bootstrap) = Bootstrap::from_env()? else {
-            let carrier = Carrier::Alone(Rc::new(LocalExchange::new()));
-            let told = Default::default();
-            return Ok(Self { mesh, carrier, told });
+            return Ok(Self {
+                mesh,
+                carrier: Carrier::Alone(Rc::new(LocalExchange::new())),
+                told: Default::default(),
+                epoch: 0,
+                lineage: None,
+                pass_deadline: None,
+                windows: Cell::default(),
+                ended: OnceCell::new(),
+            });
         };
+        let several = bootstrap.gangs > 1;
+        let replicas = mesh.extent(MeshAxis::Replica);
+        if several && replicas != bootstrap.gangs {
+            let gangs = bootstrap.gangs;
+            let reason = format!("the mesh has {replicas} replicas and the job has {gangs} gangs");
+            return Err(gang::Refusal::new(reason).into());
+        }
         // A gang started for another mesh is refused before this member takes a seat in it.
-        let seating = Seating::in_order(mesh);
+        let seating = if several {
+            Seating::column(mesh, bootstrap.gang.gang)
+        } else {
+            Seating::in_order(mesh)
+        };
         let (filled, slots) = (seating.slots(), bootstrap.gang.slots);
         if filled != slots {
             let reason = format!("the seating fills {filled} slots and the gang has {slots}");
             return Err(gang::Refusal::new(reason).into());
         }
-        let extents = MeshAxis::ALL.map(|axis| mesh.extent(axis).to_string());
-        let published = Entries::new([("mesh", extents.join("x")), ("build", build()?)])?;
+        let settings = [("mesh", extents(mesh)), ("build", build()?)];
+        let alike: [u8; 32] = Sha256::digest(format!("{settings:?}")).into();
+        let published = Entries::new(settings)?;
         let attempt = Rc::new(gang::join(&bootstrap, &published).await?);
         let exchange = GangExchange::new(attempt, seating)?;
-        let carrier = Carrier::Joined(Rc::new(exchange));
-        let told = [bootstrap.member, bootstrap.job];
-        Ok(Self { mesh, carrier, told })
+        let carrier = if several {
+            Carrier::Among(Rc::new(CohortExchange::new(exchange, alike)))
+        } else {
+            Carrier::Joined(Rc::new(exchange))
+        };
+        Ok(Self {
+            mesh,
+            carrier,
+            epoch: bootstrap.gang.epoch,
+            lineage: bootstrap.lineage.map(|path| Path::new(&*path).into()),
+            pass_deadline: Some(bootstrap.pass_deadline),
+            told: [bootstrap.member, bootstrap.job],
+            windows: Cell::default(),
+            ended: OnceCell::new(),
+        })
+    }
+
+    /// The epoch of the job this process was started into. A launcher counts epochs from 1,
+    /// or goes on after the ones in the ledger of the job's [lineage](Self::lineage), and
+    /// moves on when it starts every gang again. A process alone is in epoch 0.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// The directory of the lineage the job keeps what it resumes from in, as an absolute
+    /// path, when its launcher was given one. The [ledger](gang::Ledger) there has the record
+    /// of this [epoch](Self::epoch). A process alone was handed none.
+    pub fn lineage(&self) -> Option<&Path> {
+        self.lineage.as_deref()
+    }
+
+    /// How long a member of a job waits on a peer inside a pass. A member that runs and
+    /// reaches no such wait for two seconds longer is taken for stuck, so this is the time
+    /// a member has for what it does alone between two of them. A process alone has no
+    /// deadline.
+    pub fn pass_deadline(&self) -> Option<Duration> {
+        self.pass_deadline
     }
 
     pub fn mesh(&self) -> MeshShape {
@@ -107,9 +233,9 @@ impl World {
 
     /// The coordinates this process runs: every one when it is alone, its own as a member.
     pub fn coords(&self) -> Box<[MeshCoord]> {
-        match &self.carrier {
-            Carrier::Alone(_) => self.mesh.coords().collect(),
-            Carrier::Joined(exchange) => [exchange.coord()].into(),
+        match self.carrier.gang() {
+            None => self.mesh.coords().collect(),
+            Some(gang) => [gang.coord()].into(),
         }
     }
 
@@ -118,64 +244,292 @@ impl World {
         match &self.carrier {
             Carrier::Alone(exchange) => exchange.clone(),
             Carrier::Joined(exchange) => exchange.clone(),
+            Carrier::Among(exchange) => exchange.clone(),
         }
     }
 
     /// Check that every process of this World follows `plan`. A member that derived another
     /// row is refused, and with it the gang. Every member checks its rows in the same order,
     /// before the World [starts](Self::start). A process alone has one row.
+    ///
+    /// A row is a row of one mesh, and that mesh is this World's: a row derived for another
+    /// mesh is refused in every process, since its sums would wait for coordinates nobody runs,
+    /// or miss the terms of replicas no gang runs.
+    ///
+    /// The gangs of a job compare their rows when the World starts, and a gang that holds
+    /// another row than gang 0 is refused there. Between gangs one thing crosses: the sum
+    /// that brings the cotangent of a region's input to every replica. A row that moves
+    /// anything else along the replica axis is refused here, in every gang.
+    ///
+    /// A gang that [asks to be taken back](Self::asking) is held to the same rows in the same
+    /// order when its own World starts. A row that is checked after the start is not said to
+    /// a gang that already waits for a window, and that gang is lost over it.
     pub async fn agree(&self, plan: &SemanticPlan) -> Result<()> {
+        let (row, world) = (plan.mesh(), self.mesh);
+        if row != world {
+            let (row, world) = (extents(row), extents(world));
+            let reason = format!("the row is of a mesh of {row} and the World is of a mesh of {world}");
+            return Err(gang::Refusal::new(reason).into());
+        }
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
             Carrier::Joined(exchange) => exchange.agree(plan).await,
+            Carrier::Among(exchange) => exchange.agree(plan).await,
         }
     }
 
-    /// Wait until every process of this World is ready. The passes follow.
+    /// Wait until every process of this World is ready. The passes follow. The gangs of a job
+    /// join each other here, each once its own members are ready.
     pub async fn start(&self) -> Result<()> {
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
             Carrier::Joined(exchange) => exchange.start().await,
+            Carrier::Among(exchange) => exchange.start().await,
         }
     }
 
-    /// Wait for `wait`, which is something outside this World: a request to come, or its
-    /// client to take what it is sent. It may take as long as it likes: a member of a gang is
-    /// idle from here until it [begins](Self::begin) a pass or is [announced](Self::announced)
-    /// one, and only a pass has a deadline. A gang that ends meanwhile ends the wait with its
+    /// Whether this process opens the windows of its World and decides them: the member in
+    /// slot 0 of gang 0 in a job of several gangs, and a process alone. A World of one gang
+    /// has no windows.
+    pub fn opens(&self) -> bool {
+        match &self.carrier {
+            Carrier::Alone(_) => true,
+            Carrier::Joined(_) => false,
+            Carrier::Among(exchange) => exchange.opens(),
+        }
+    }
+
+    /// The gangs of the job that ask to be taken back into this World, in the order of their
+    /// numbers. A gang that was lost and that its launcher started again calls gang 0 when
+    /// its World [starts](Self::start), as the gang before it did. It holds the rows this
+    /// World agreed on and waits for a window, and it is part of none until the process that
+    /// [opens the windows](Self::opens) [takes it back](Self::admit).
+    ///
+    /// This is what that process holds of each gang: the member in its own slot. Nothing in
+    /// any other process, for a process alone and in a World of one gang.
+    pub fn asking(&self) -> Box<[gang::Member]> {
+        match &self.carrier {
+            Carrier::Among(exchange) => exchange.asking(),
+            _ => [].into(),
+        }
+    }
+
+    /// Take `member`, which [asks](Self::asking), back: the next window this process
+    /// [opens](Self::open) is sealed with its gang, and the sums of that window have a term
+    /// of its replica again. The answer is whether the gang asks, which it does of the
+    /// process that opens the windows alone.
+    ///
+    /// Nothing is carried over to the gang and nothing is checked of what it holds, which is
+    /// what its program loaded when it started. The program takes it back only into a window
+    /// whose state the gang can come by, and the note of that window is where it says how:
+    /// its first window is all a gang that comes back is told.
+    ///
+    /// A gang is taken back in every slot or not at all, and only when its process that
+    /// asked still stands as the window opens. Another member of gang 0 that holds no member
+    /// of the gang then waits for one, up to half the
+    /// [deadline of a pass](Self::pass_deadline).
+    /// When none comes the window is void, it can take as long as that deadline, and the gang
+    /// is lost again.
+    pub fn admit(&self, member: gang::Member) -> bool {
+        match &self.carrier {
+            Carrier::Among(exchange) => exchange.admit(member),
+            _ => false,
+        }
+    }
+
+    /// The replicas `window` has terms of, ascending: those of the gangs it is sealed with in
+    /// a job of several gangs, where gang `g` runs replica `g`, and every replica of the mesh
+    /// otherwise.
+    pub fn replicas(&self, window: &Window) -> Box<[u32]> {
+        match &self.carrier {
+            Carrier::Among(_) => window.sealed.iter().map(|member| member.gang).collect(),
+            _ => (0..self.mesh.extent(MeshAxis::Replica)).collect(),
+        }
+    }
+
+    /// Open the next window on the state of version `state`, with a `note` on it whose
+    /// meaning is the program's. The process that [opens the windows](Self::opens) does this,
+    /// and every process then follows its row under the window's number as the pass. A window
+    /// carries one run, and is [closed](Self::close) before the next is opened.
+    ///
+    /// In a job the window is sealed with the gangs this process knows to stand and those it
+    /// [took back](Self::admit) since the last one. A gang it knows to be lost is left out,
+    /// and the sums of the window have no term of its replica: [`replicas`](Self::replicas)
+    /// says which it has. A loss that another slot of gang 0 found after it reported on the
+    /// last window is not known here yet: the window is still sealed with that gang, and is
+    /// void as well. The gangs are sealed after the note is taken, so a note cannot say which
+    /// they are. It can name the gangs the process took back, of which one that has gone
+    /// since is not sealed.
+    ///
+    /// A note is no longer than [`gang::window_note_max`] allows the job, and a longer one
+    /// ends this member's attempt.
+    ///
+    /// The window of a process alone is sealed with no gang and has a term of every replica.
+    /// Every note of its windows is held to the length it has in a job of one gang for each
+    /// replica of the mesh, so a program that runs alone says nothing a job could not. A note
+    /// that is longer [ends its windows](Self::close), as a member's attempt ends.
+    pub async fn open(&self, state: u64, note: &[u8]) -> Result<Rc<Window>> {
+        if let Some(cohort) = self.carrier.cohort()? {
+            return cohort.open(state, note).await;
+        }
+        self.standing()?;
+        let (number, open) = self.windows.get();
+        if let Some(open) = open {
+            return Err(Error::msg(format!("window {open} is open and was not closed")));
+        }
+        self.short("a window", gang::window_note_max(self.gangs()), note)?;
+        self.windows.set((number + 1, Some(number)));
+        Ok(Rc::new(Window {
+            generation: 0,
+            number,
+            sealed: [].into(),
+            state,
+            note: note.into(),
+        }))
+    }
+
+    /// Wait for the next window to be opened, as long as that takes. Nothing when the World
+    /// parts instead, and what is left is to [finish](Self::finish). The process that opens
+    /// the windows has nobody to wait for. A process of a gang that [asks](Self::asking)
+    /// waits here to be taken back, and leaves with an error when the World parts without
+    /// it.
+    pub async fn opened(&self) -> Result<Option<Rc<Window>>> {
+        match self.carrier.cohort()? {
+            Some(cohort) => cohort.opened().await,
+            None => {
+                self.standing()?;
+                Err(Error::msg("a process alone opens its windows itself"))
+            }
+        }
+    }
+
+    /// Close `window`: say what this process found in its results, which it computed from the
+    /// state of version `state`, with a `note` on it whose meaning is the program's, and take
+    /// the decision on the window. A note is no longer than
+    /// [`gang::report_note_max`] allows the job.
+    ///
+    /// The process that opened the window decides it once every process has said what it
+    /// found. A window is [committed](gang::Verdict::Commit) when every process holds its
+    /// results, computed from the window's state. Its results are to be applied then, and
+    /// only then: a veto or another state [skips](gang::Verdict::Skip) it, and a gang lost
+    /// inside the window makes it [void](gang::Verdict::Void), with sums that may be short of
+    /// that replica's term.
+    ///
+    /// `record` is called in the process that decides, once, when the verdict stands and
+    /// before any other process hears it, with the verdict and [the notes](Decided::notes).
+    /// It is where a program writes down what must outlast the decision. What it returns is
+    /// the note on the outcome, which is no longer than [`gang::OUTCOME_NOTE_MAX`]. When it
+    /// fails the process ends its attempt with nothing said, so no process applies a window
+    /// whose record was not made. A record that is [refused](gang::Refusal) refuses the
+    /// process. Every process passes the same `record`, and it is called in one.
+    ///
+    /// A process alone has no attempt to end. One whose record fails, or that says a note a
+    /// job could not, has no windows from then on: the window stays undecided, its record is
+    /// not asked for again, and every later call to open, await or close one returns the
     /// cause.
-    pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
-        match &self.carrier {
-            Carrier::Alone(_) => Ok(wait.await),
-            Carrier::Joined(exchange) => exchange.idle(wait).await,
+    pub async fn close(
+        &self,
+        window: &Window,
+        state: u64,
+        finding: Finding,
+        note: &[u8],
+        record: impl AsyncFnOnce(&Decided<'_>) -> Result<Vec<u8>>,
+    ) -> Result<Outcome> {
+        if let Some(cohort) = self.carrier.cohort()? {
+            return cohort.close(window, state, finding, note, record).await;
+        }
+        self.standing()?;
+        let (next, open) = self.windows.get();
+        if open != Some(window.number) {
+            let number = window.number;
+            return Err(Error::msg(format!("window {number} is not the window that is open")));
+        }
+        self.short("a report", gang::report_note_max(self.gangs()), note)?;
+        let held = state == window.state && finding == Finding::Holds;
+        let decided = Decided {
+            verdict: if held { Verdict::Commit } else { Verdict::Skip },
+            notes: [(0, 0, note)].into(),
+        };
+        let note = record(&decided).await.map_err(|error| self.end(error))?;
+        self.short("an outcome", gang::OUTCOME_NOTE_MAX, &note)?;
+        self.windows.set((next, None));
+        Ok(Outcome {
+            window: window.number,
+            verdict: decided.verdict,
+            note: note.into(),
+        })
+    }
+
+    /// The gangs of the job a process alone holds its notes to: one for each replica.
+    fn gangs(&self) -> u32 {
+        self.mesh.extent(MeshAxis::Replica)
+    }
+
+    /// Whether a process alone still has windows.
+    fn standing(&self) -> Result<()> {
+        match self.ended.get() {
+            Some(cause) => Err(Error::msg(format!("the windows of this process ended: {cause}"))),
+            None => Ok(()),
         }
     }
 
-    /// Announce the pass `pass` to the other processes of this World, with a `note` on it
-    /// whose meaning is the program's: what they must know of a request to run their part.
-    /// The process that accepts a request does this for each pass the request takes, and every
-    /// process follows its row under that pass. A note is no longer than [`gang::NOTE_MAX`]. A
-    /// process alone has nobody to tell, and its notes are held to the same length.
+    /// End the windows of a process alone for `cause`, which is returned.
+    fn end(&self, cause: Error) -> Error {
+        let _ = self.ended.set(format!("{cause:#}").into());
+        cause
+    }
+
+    /// A process alone's check of a note it says, which `what` holds `longest` bytes of in a
+    /// job of one gang for each replica. A note that is too long ends its windows.
+    fn short(&self, what: &str, longest: usize, note: &[u8]) -> Result<()> {
+        if note.len() > longest {
+            let (long, replicas) = (note.len(), self.gangs());
+            return Err(self.end(Error::msg(format!(
+                "the note of {what} takes {long} bytes, and with {replicas} replicas it holds {longest}"
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Wait for `wait`, which may take as long as it likes: a request to come, its client to
+    /// take what it is sent, or work of this process's own that no pass bounds. A member of a
+    /// gang is [idle](gang::Attempt::idle) for as long as the wait takes, when its launcher
+    /// does not take it for stuck, and runs again when it ends. A gang that ends meanwhile
+    /// ends the wait with its cause.
+    pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
+        match self.carrier.gang() {
+            None => Ok(wait.await),
+            Some(gang) => gang.idle(wait).await,
+        }
+    }
+
+    /// Announce the pass `pass` to the other processes of this process's gang, with a `note`
+    /// on it whose meaning is the program's: what they must know of a request to run their
+    /// part. The process that accepts a request does this for each pass the request takes, and
+    /// every process follows its row under that pass. A note is no longer than
+    /// [`gang::NOTE_MAX`]. A process alone has nobody to tell, and its notes are held to the
+    /// same length. In a job of several gangs the other gangs hear nothing of the pass: what
+    /// they run together runs in a [window](Self::open).
     pub async fn begin(&self, pass: u64, note: &[u8]) -> Result<()> {
-        match &self.carrier {
-            Carrier::Alone(_) if note.len() > gang::NOTE_MAX => {
+        match self.carrier.gang() {
+            None if note.len() > gang::NOTE_MAX => {
                 let longest = gang::NOTE_MAX;
                 Err(Error::msg(format!(
                     "the note of pass {pass} is longer than {longest} bytes"
                 )))
             }
-            Carrier::Alone(_) => Ok(()),
-            Carrier::Joined(exchange) => exchange.begin(pass, note).await,
+            None => Ok(()),
+            Some(gang) => gang.begin(pass, note).await,
         }
     }
 
-    /// Wait for the next pass another process of this World announces, as long as that takes.
-    /// Nothing when the World parts instead, and what is left is to [finish](Self::finish). A
-    /// process alone is announced nothing.
+    /// Wait for the next pass another process of this process's gang announces, as long as
+    /// that takes. Nothing when the World parts instead, and what is left is to
+    /// [finish](Self::finish). A process alone is announced nothing.
     pub async fn announced(&self) -> Result<Option<Announced>> {
-        match &self.carrier {
-            Carrier::Alone(_) => Ok(None),
-            Carrier::Joined(exchange) => exchange.announced().await,
+        match self.carrier.gang() {
+            None => Ok(None),
+            Some(gang) => gang.announced().await,
         }
     }
 
@@ -184,6 +538,7 @@ impl World {
         match &self.carrier {
             Carrier::Alone(_) => Ok(()),
             Carrier::Joined(exchange) => exchange.finish().await,
+            Carrier::Among(exchange) => exchange.finish().await,
         }
     }
 }

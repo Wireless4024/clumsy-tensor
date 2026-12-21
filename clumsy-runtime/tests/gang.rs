@@ -3,6 +3,7 @@ use clumsy_runtime::{
     gang::{
         Attempt,
         Bootstrap,
+        Counterpart,
         Entries,
         Hello,
         HostLanding,
@@ -58,10 +59,16 @@ fn bootstrap(gang: &Identity, slot: u32, rendezvous: &str) -> Bootstrap {
     Bootstrap {
         gang: gang.clone(),
         slot,
+        gangs: 2,
+        hub: Some(Counterpart {
+            incarnation: 4,
+            address: "127.0.0.1:5".into(),
+        }),
         rendezvous: rendezvous.into(),
         rendezvous_deadline: LONG,
         pass_deadline: LONG,
         lifeline: None,
+        lineage: None,
         job: Entries::parse("mesh=1x1x2").unwrap(),
         member: Entries::new([("device", format!("card{slot}"))]).unwrap(),
     }
@@ -105,6 +112,7 @@ fn a_bootstrap_is_whole_or_absent() {
     assert!(Bootstrap::read(|_| None).unwrap().is_none());
     let whole = Bootstrap {
         lifeline: Some("127.0.0.1:9".into()),
+        lineage: Some("/runs/of a job".into()),
         ..bootstrap(&identity(4), 2, "127.0.0.1:7")
     };
     let variables = whole.variables();
@@ -128,6 +136,16 @@ fn a_bootstrap_is_whole_or_absent() {
     assert!(told.starts_with("CLUMSY_JOB_EPOCH=`soon`"), "{told}");
     let told = refused(&read("", Some(("CLUMSY_SLOT", "4"))).unwrap_err());
     assert!(told.starts_with("CLUMSY_SLOT=4 is no slot"), "{told}");
+
+    // A gang is one of its job's, and every gang but the hub is told where the hub listens.
+    let told = refused(&read("", Some(("CLUMSY_GANG", "2"))).unwrap_err());
+    assert_eq!(told, "CLUMSY_GANG=2 is no gang of a job of CLUMSY_GANGS=2");
+    let told = refused(&read("", Some(("CLUMSY_GANG", "0"))).unwrap_err());
+    assert_eq!(told, "CLUMSY_GANG=0 the hub itself is handed CLUMSY_HUB");
+    let told = refused(&read("CLUMSY_HUB_INCARNATION", None).unwrap_err());
+    assert!(told.ends_with("in part: CLUMSY_HUB_INCARNATION not set"), "{told}");
+    let told = refused(&read("CLUMSY_HUB", None).unwrap_err());
+    assert!(told.ends_with("in part: CLUMSY_HUB not set"), "{told}");
     let told = refused(&read("", Some(("CLUMSY_JOB_SETTINGS", "mesh"))).unwrap_err());
     assert!(told.starts_with("CLUMSY_JOB_SETTINGS does not read"), "{told}");
 }
@@ -229,6 +247,7 @@ fn the_meeting_point_names_what_it_refuses() {
             session: format!("127.0.0.1:{slot}").into(),
             job: Entries::default(),
             member: Entries::default(),
+            cohort: None,
         },
     };
     let mut point = MeetingPoint::new(gang.clone());

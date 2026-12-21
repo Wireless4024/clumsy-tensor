@@ -26,6 +26,7 @@
 //! they can be built, compared and sent to another thread without touching a payload.
 
 mod canon;
+mod cohort;
 mod draw;
 mod error;
 mod exchange;
@@ -43,6 +44,7 @@ mod transit;
 mod value;
 mod world;
 
+pub use cohort::Decided;
 pub use draw::{
     Distribution,
     DrawKey,

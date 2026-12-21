@@ -12,7 +12,11 @@ use std::rc::Rc;
 use futures_util::FutureExt as _;
 use futures_util::future::LocalBoxFuture;
 
-use super::ExchangeKey;
+use super::{
+    ExchangeKey,
+    MeshAxis,
+    MeshCoord,
+};
 use crate::bytes::{
     from_le_bytes,
     to_le_bytes,
@@ -35,6 +39,14 @@ pub struct Landing<'a> {
     pub device: &'a Device,
 }
 
+impl Landing<'_> {
+    /// How many bytes a payload of this landing is, or `None` when it is larger than memory.
+    pub(super) fn bytes(&self) -> Option<usize> {
+        let elements = self.dims.iter().try_fold(1usize, |count, dim| count.checked_mul(*dim));
+        self.dtype.storage_bytes(elements?)
+    }
+}
+
 /// Carries payloads between coordinates under their logical keys.
 ///
 /// A payload is the logical values of a tensor in row-major order, with no header: the plan
@@ -52,6 +64,26 @@ pub trait Exchange {
 
     /// Wait for the payload `key` names and land it as `landing` says.
     fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>>;
+
+    /// The sum of the terms the coordinates along `axis` hold of entry `entry` of pass `pass`,
+    /// when this carrier adds such terms in one place and hands every coordinate the result:
+    /// `term` is the one of the coordinate `at`, and the sum lands as `landing` says. `None`
+    /// when the coordinates hand their terms to each other and each adds them itself, which
+    /// is what a carrier does unless it says otherwise.
+    ///
+    /// Either way the terms are added in ascending index order along the axis.
+    fn sum<'a>(
+        &'a self,
+        pass: u64,
+        entry: u32,
+        at: MeshCoord,
+        axis: MeshAxis,
+        term: &'a Tensor,
+        landing: Landing<'a>,
+    ) -> Option<LocalBoxFuture<'a, Result<Tensor>>> {
+        let _ = (pass, entry, at, axis, term, landing);
+        None
+    }
 
     /// End every hand-off, waiting or still to come, with `cause`. A run that fails or is
     /// dropped part-way calls this, so no coordinate waits for what will never be sent.

@@ -229,6 +229,7 @@ async fn compact_source_budget_includes_declared_leading_regions() -> Result<()>
         encoding: None,
         policy: None,
         gradient_dtype: None,
+        held: None,
     };
     for i in 0..4 {
         p.declare_leading_region(&format!("part.{i}.weight"), &full, i..i + 1, &[1, 1])?;

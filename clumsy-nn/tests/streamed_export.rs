@@ -150,7 +150,7 @@ async fn bf16_preparation_rejects_non_dense_or_non_float_state_before_publicatio
     }
     Ok(())
 }
-async fn regions_and_export(device: Device, label: &str) -> Result<()> {
+async fn regions_and_export(device: Device, label: &str, described: bool) -> Result<()> {
     let dir = std::env::temp_dir().join(format!("clumsy-streamed-export-{}-{label}", std::process::id()));
     fs::create_dir(&dir)?;
     let f = Fixture(dir);
@@ -169,6 +169,9 @@ async fn regions_and_export(device: Device, label: &str) -> Result<()> {
             .with_dequant_dtype(DType::BF16)?,
     )?;
     let parent_bytes = clumsy_tensor::quantized::encoded_bytes(&store.get("packed")?).await?;
+    if described {
+        store.declare_held("packed", Held::entire(&[3, 2, 32]))?;
+    }
     let source = f.0.join("packed.safetensors");
     store.save(&source).await?;
     let full = store.info()[0].clone();
@@ -183,6 +186,13 @@ async fn regions_and_export(device: Device, label: &str) -> Result<()> {
     }
     assert!(p.declare_leading_region("overlap", &full, 0..1, &[2, 32]).is_err());
     assert!(p.declare_leading_region("wrong", &full, 2..3, &[2, 31]).is_err());
+    // A tensor that holds a part of a larger value has no regions to give.
+    let part = StateInfo {
+        held: Some(Held::new(&[6, 2, 32], [(0, 0..3)])?),
+        ..full.clone()
+    };
+    let told = p.declare_leading_region("part", &part, 0..1, &[2, 32]).unwrap_err();
+    assert!(told.to_string().contains("a part of a larger value"), "{told:#}");
     let vb = p.builder(DType::BF16)?;
     let mut layers = Vec::with_capacity(3);
     for i in 0..3 {
@@ -245,6 +255,10 @@ async fn regions_and_export(device: Device, label: &str) -> Result<()> {
     assert!(report.directory_sync_error.is_none());
     assert_eq!(p.stats()?.source.payload_bytes, 7 * 68);
     let loaded = VarStore::load(&output, Device::Cpu, LoadMode::Inference).await?;
+    // A region is a value of its own, and says it is whole where its source said so.
+    for info in loaded.info() {
+        assert_eq!(info.held, described.then(|| Held::entire(&[2, 32])), "{}", info.name);
+    }
     for i in 0..3 {
         let value = loaded.get(&format!("experts.{i}.weight"))?;
         assert_eq!(value.dtype(), DType::BF16);
@@ -318,7 +332,8 @@ async fn regions_and_export(device: Device, label: &str) -> Result<()> {
 }
 #[clumsy_compute_macros::test]
 async fn cpu_regions_and_bounded_export() -> Result<()> {
-    regions_and_export(Device::Cpu, "cpu").await
+    regions_and_export(Device::Cpu, "cpu", false).await?;
+    regions_and_export(Device::Cpu, "cpu-described", true).await
 }
 #[clumsy_compute_macros::test]
 async fn mixed_native_block_alignments_survive_streamed_export() -> Result<()> {
@@ -425,8 +440,8 @@ async fn mixed_native_block_alignments_survive_streamed_export() -> Result<()> {
 #[clumsy_compute_macros::test]
 #[ignore = "requires CUDA/HIP Q8 images"]
 async fn native_regions_and_bounded_export() -> Result<()> {
-    regions_and_export(Device::cuda(0)?, "cuda").await?;
-    regions_and_export(Device::hip(0)?, "hip").await
+    regions_and_export(Device::cuda(0)?, "cuda", false).await?;
+    regions_and_export(Device::hip(0)?, "hip", false).await
 }
 
 #[clumsy_compute_macros::test]

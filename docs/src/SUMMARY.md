@@ -120,6 +120,7 @@
 - [Training resident models across devices](training/resident-models.md)
 - [Normalization, class loss, and dropout](training/normalization-and-loss.md)
 - [Optimizers and parameter selection](training/optimizers.md)
+- [Training a mesh program in windows](training/mesh-training.md)
 - [LoRA training and dense export](training/lora.md)
 
 # Execution and I/O

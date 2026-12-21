@@ -118,6 +118,12 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> Sgd<T> {
         let mut bindings = Vec::with_capacity(selected.len());
         for p in &selected {
             let value = p.variable().tensor();
+            // The record keeps the dims of the tensor, which is the whole value everywhere else.
+            ensure!(
+                !p.variable().held().is_some_and(crate::Held::is_cut),
+                "SGD parameter {} holds a part of a larger value, which SGD is not offered for",
+                p.name()
+            );
             let policy = p.resolved_policy();
             if policy.enabled {
                 ensure!(

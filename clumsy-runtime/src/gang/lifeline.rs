@@ -61,8 +61,10 @@ pub(super) enum Stage {
     Running = 1,
     /// It has parted from the gang. What it does next is its own.
     Finished = 2,
-    /// It waits for something outside its gang, a request for one, and that may take as long
-    /// as it likes.
+    /// It is at something that may take as long as it likes, and nobody expects it to move
+    /// anything meanwhile: a request to come from outside its gang, a word of its cohort,
+    /// which the publisher and the relays of the hub gang wait for from each other too, or
+    /// whatever else its program [waits out](super::Attempt::idle).
     Idle = 3,
 }
 
@@ -107,6 +109,11 @@ impl Lifeline {
 
     pub fn stage(&self, stage: Stage) {
         self.0.stage.store(stage as u8, Relaxed);
+    }
+
+    /// Say that this member is idle. Whether it ran until now.
+    pub fn idles(&self) -> bool {
+        self.0.stage.swap(Stage::Idle as u8, Relaxed) == Stage::Running as u8
     }
 
     /// Count a wait on a peer that begins or ends well: a sign that this member is not stuck.
@@ -281,8 +288,10 @@ impl Lifelines {
 
     /// The first member that does not show it is alive and moving, and in what way: one that
     /// has been silent for `silence`, or one that runs and has neither begun nor ended a wait
-    /// on a peer for `still`. A member that has not opened its lifeline is not judged here.
-    pub fn stuck(&self, silence: Duration, still: Option<Duration>) -> Option<String> {
+    /// on a peer for `still`. The one member of a gang of one has no peer in its gang: it is
+    /// judged by its waits from the first one it begins, on a member of another gang. A
+    /// member that has not opened its lifeline is not judged here.
+    pub fn stuck(&self, silence: Duration, still: Duration) -> Option<String> {
         // A member is judged as of the last look, which is where time the launcher was away
         // is taken off: a launcher stopped since then would count that against its members.
         let now = self.looked_at;
@@ -291,8 +300,8 @@ impl Lifelines {
             if now.duration_since(heard.heard_at) > silence {
                 return Some(format!("slot {slot} has been silent for {silence:?}"));
             }
-            let still = still.filter(|_| heard.stage == Stage::Running as u8)?;
-            (now.duration_since(heard.moved_at) > still)
+            let judged = heard.stage == Stage::Running as u8 && (self.members.len() > 1 || heard.moved > 0);
+            (judged && now.duration_since(heard.moved_at) > still)
                 .then(|| format!("slot {slot} runs and has moved nothing for {still:?}"))
         })
     }

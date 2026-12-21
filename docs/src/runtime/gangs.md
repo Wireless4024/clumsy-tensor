@@ -36,7 +36,9 @@ is in:
    the passes follow it.
 4. **Follow the rows at `coords()`** over `exchange()`. Alone that is every
    coordinate, as tasks of one thread. A member has one, that of its slot:
-   slot *k* runs the *k*-th coordinate of `MeshShape::coords`.
+   slot *k* runs the *k*-th coordinate of `MeshShape::coords`, or the *k*-th
+   of its gang's replica in a
+   [job of several gangs](#run-several-gangs-as-one-job).
 5. **`finish`** parts from the other members.
 6. **Leave through `mesh::leave`**, which turns a refusal into exit status 78.
 
@@ -74,10 +76,12 @@ A gang that serves is idle between its requests, for as long as that takes:
 only a pass has a deadline. One member accepts the requests, and the program
 says which, by a setting of that member for one.
 
-- **`World::idle(wait)`** waits for something outside the gang: a client to
-  come, to ask, or to take what it is sent. The member is idle from there
-  until its next pass, and the launcher expects no hand-off from it. A gang
-  that ends meanwhile ends the wait with its cause.
+- **`World::idle(wait)`** waits for something that may take as long as it
+  likes: a client to come, to ask, or to take what it is sent, or work of the
+  member's own that no pass bounds. The member is idle for as long as that
+  wait takes, and the launcher expects no hand-off from it meanwhile, so it
+  does not end a member that stalls there. When the wait ends the member runs
+  again. A gang that ends meanwhile ends the wait with its cause.
 - **`World::begin(pass, note)`** announces a pass to the other members. The
   member that accepted a request calls it for each pass the request takes, and
   every member then follows its row under that pass. The note is up to 4096
@@ -127,6 +131,155 @@ each request. It kills a member once that member has begun the second pass,
 the member that accepted in one incarnation and the other member in another,
 and the incarnation after them answers the same request whole.
 
+## Run several gangs as one job
+
+With `--gangs N` the launcher starts *N* gangs as one job, each with the same
+slots and the same program. Each is a gang of its own: it meets, agrees,
+starts and fails as one. Gang 0 is the *hub*. The launcher starts it first,
+and the other gangs once every member of the hub has said where it listens
+for them.
+
+The gangs of a job join into a *cohort*, slot by slot. Each member of another
+gang, a *spoke*, holds one session with the hub's member in its own slot, and
+nothing else joins two gangs. The hub's member in slot 0 is the *publisher*:
+it alone opens the rounds of the cohort and decides what each comes to. Every
+other member of the hub is a *relay*, with one session to the publisher. A
+program that joins its gang through `clumsy_runtime::gang::join` takes its
+end of the cohort after `start`:
+
+| Member | Its end | What it does |
+| --- | --- | --- |
+| Slot 0 of gang 0 | `Publisher::gather(&attempt)` | takes one session from every relay and from the member in slot 0 of every other gang, opens and decides |
+| Another slot of gang 0 | `Relay::gather(&attempt)` | calls the publisher, takes one session from the member in its slot of every other gang, and passes on what the publisher says |
+| A member of another gang | `Spoke::call(&attempt)` | calls the hub's member in its slot, at the address the launcher handed it |
+
+Each has the rendezvous deadline, counted from the call. The publisher then
+opens numbered *windows*, one round of the cohort each. In a window every
+spoke sends a share of each entry to the hub's member in its slot, which
+reduces the shares with its own and sends the result back. Every spoke
+reports what it found, every relay reports on its slot, and the publisher
+decides once for all of them. Each member says a short note with what it
+found, and before anyone hears the decision the publisher's program is handed
+the verdict and every note.
+
+```rust,ignore
+let attempt = join(&bootstrap, &entries).await?;
+attempt.start().await?;
+if attempt.gang().gang != 0 {
+    let spoke = Spoke::call(&attempt).await?;
+    while let Some(window) = spoke.opened().await? {
+        let sum = spoke.share(&window, 0, &share).await?;
+        spoke.report(&window, state, Finding::Holds, &note).await?;
+        let outcome = spoke.outcome(&window).await?;
+        state = apply(state, &sum, outcome.verdict);
+    }
+    spoke.finish().await?;
+} else if attempt.slot() == 0 {
+    let hub = Publisher::gather(&attempt).await?;
+    for _ in 0..rounds {
+        let window = hub.open(state, b"").await?;
+        let sum = hub.reduce(&window, 0, share.len(), add).await?;
+        let record = async |reports: &Reports<'_>| write_down(&window, reports).await;
+        let outcome = hub.decide(&window, Finding::Holds, &note, record).await?;
+        state = apply(state, &sum, outcome.verdict);
+    }
+    hub.finish().await?;
+} else {
+    let relay = Relay::gather(&attempt).await?;
+    while let Some(window) = relay.opened().await? {
+        let sum = relay.reduce(&window, 0, share.len(), add).await?;
+        relay.report(&window, state, Finding::Holds, &note).await?;
+        let outcome = relay.outcome(&window).await?;
+        state = apply(state, &sum, outcome.verdict);
+    }
+    relay.finish().await?;
+}
+attempt.finish().await?;
+```
+
+A share is bytes of the program's own, and so is a short note on a window, a
+report or an outcome: the cohort carries no tensor. `add` is the program's
+too. A member of the hub hands it the shares of the other gangs in the order
+of their numbers, it adds the hub's own, and what it gives back is as long as
+a share. Either end can also check that the other holds the same bytes under
+a name with `agree`, as the members of one gang do with a plan: a spoke that
+holds other bytes than its hub is refused.
+
+A note is said in one word of at most 4096 bytes together with the cohort's
+own fields, so each kind has its bound: `window_note_max(gangs)` bytes for a
+window, which names its gangs in the same word, and `OUTCOME_NOTE_MAX` for an
+outcome. A relay says the notes of every gang in its slot in one word, so a
+report's note is shorter: `report_note_max(gangs)` bytes, 1339 in a job of
+three gangs. A note that is longer ends the attempt of the member that says
+it, as any failure of that member does: its gang's with it, and for a member
+of the hub the job's epoch. The note is checked where it is said, so no
+member hears it.
+
+`write_down` is the program's record of the decision. It is called once, when
+the verdict stands and before any member hears it, with the verdict and the
+note of every member of a sealed gang that stands, by gang and then by slot.
+What it returns is the note on the outcome. A record that fails ends the publisher's attempt
+with nothing said, so no member applies a window whose record was not made.
+The publisher runs meanwhile, and a launcher ends a running member that has
+moved nothing for longer than a pass may take. A window ends in one of three
+ways, the same for every member of every gang it was opened with:
+
+| Verdict | When | What a member does |
+| --- | --- | --- |
+| `Commit` | every member reported that the window holds, computed from the state it was opened on | applies the results |
+| `Skip` | a member vetoed the window, or computed it from another state | applies nothing |
+| `Void` | a gang the window was opened with was lost, in any slot | applies nothing |
+
+The hub times a spoke: each of its waits on one has the pass deadline. Once
+the cohort has gathered, a spoke that is late or gone is lost to the cohort,
+and the hub's attempt goes on. A transfer that began runs to its end with the
+lost gang's share left out, and the window is void in every slot, also where
+the gang's share was reduced. A gang that is lost in one slot is out in all:
+before the publisher opens a window, every member of the hub closes its
+session with each gang the publisher knows to be lost, and the window is
+opened without them. A loss a relay finds after it reported on a window
+reaches the publisher with the relay's next report, so the next window is
+still opened with that gang and is void as well. A spoke waits for its hub as
+long as the hub lives, idle to the launcher as a member
+[between requests](#serve-requests) is, and ends its own attempt when the hub
+is gone. The publisher and a relay wait for each other the same way, at the
+end of the job too.
+
+A gang that was lost and [started again](#what-ends-a-gang) calls
+the hub as the first incarnation did, and every member of the hub that still
+stands answers the member in its slot. The hub's session with the earlier
+incarnation ends there, and the caller is held to what the cohort agreed
+before. From then on the gang *asks*: it is part of no window, and waits as a
+spoke waits for its hub. Taking it back is the publisher's program's call:
+
+```rust,ignore
+for member in hub.asking() {
+    // Bring the gang to the state the next window opens on, then:
+    hub.admit(member);
+}
+let window = hub.open(state, note).await?;
+```
+
+`Publisher::asking` names the gangs that ask, in the order of their numbers,
+and `Publisher::admit` has the next window sealed with one of them. Each
+member of the hub then makes the caller it holds a session of that window. A
+member whose caller has yet to come waits for it, up to half the pass
+deadline, and then says that it holds none: the window is void, and the gang
+is out again before the next one. The cohort checks nothing of what the gang
+holds, so a program takes a gang back only into a window whose state the gang
+can come by, and says how in the note of that window. A program that never
+calls `admit` leaves the gang waiting: the job goes on without it, and when
+the hub finishes the gang's sessions are closed and the job ends with status
+1 and the gang's name.
+
+A mesh program takes its end of the cohort through its `World`. Started with
+`--gangs N` each gang runs one replica of the mesh, and the sum that brings a
+cotangent to every replica is added by the hub's member in each slot. The
+`World` hands `asking` and `admit` on to the program, and the driver of a
+mesh program that trains takes a gang back
+[on a checkpoint](../training/mesh-training.md#take-a-lost-gang-back). The
+mesh guide shows [replicas in gangs](../tensors/mesh.md#replicas-in-gangs).
+
 ## What ends a gang
 
 A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
@@ -134,7 +287,8 @@ A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
 | Status | The gang | What the launcher does about it |
 | --- | --- | --- |
 | 0 | started, and every member left well | nothing |
-| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs. Another attempt would be refused the same | ends the others and names the lowest refused slot |
+| 78 | had a member that was refused: another mesh, another build, another row, a setting that differs, a mark in an epoch its [lineage](#keep-a-lineage) has gone on from. Another attempt would be refused the same | ends the others and names the lowest refused slot, with its gang in a job of several |
+| 78 | was to resume from a window, named with `--base`, that its [lineage](#keep-a-lineage) holds no mark of | starts no member and says which window |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
 | 1 | had a member that sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
 
@@ -146,12 +300,29 @@ gone every member of the old one first, and a process of the old incarnation
 that is somehow still there can neither join the new one nor open a session
 with a member of it. A refused gang is not started again.
 
+A job of several gangs has one count of restarts for all of them. It ends as
+soon as one of its gangs is refused, or fails with no restart left: every
+other gang is ended with it, and the status and the cause are that gang's. A
+gang other than the hub starts again alone, two seconds after its members are
+gone, and the other gangs go on. It calls the hub that stands, and waits
+there until the hub's program
+[takes it back](#run-several-gangs-as-one-job). Once the hub gang has
+finished there is no cohort to come back to: a gang that is due to start
+again then is not started and costs no restart, and the job ends with status
+1 and that gang's cause when every other gang has ended. When the hub fails
+every gang of the job ends, and all of them start again under the next
+*epoch* of the job, for one restart. A gang that falls while the hub is
+failing, or in the two seconds before the launcher sees the hub fail, goes
+with the hub and costs no restart of its own. No process of an earlier epoch
+can join a gang of the new one or call its hub.
+
 Each member keeps a *lifeline* to its launcher and sends a sign of life over
 it ten times a second, from a thread of its own, so a member stopped as a whole
 is told apart from one whose owner thread is busy. The sign carries a count of
 the waits on a peer the member has begun and ended: that is how a member
-stuck outside a hand-off is seen. A gang of one has no peer and is not judged
-by it, and neither is a member that is [idle](#serve-requests). A launcher
+stuck outside a hand-off is seen. The member of a gang of one has no peer
+until it waits on a member of another gang and is not judged by it before
+that, and neither is a member that is [idle](#serve-requests). A launcher
 that was stopped itself, with its whole job by a shell for one, does not hold
 the time it was away against its members. Until it has finished, a member
 whose launcher is gone leaves at once.
@@ -179,17 +350,59 @@ leaves it as it is and starts nothing more.
 A member that is refused before it joins has no sessions to close and writes
 no such line. Its cause is what its program writes when it leaves.
 
+## Keep a lineage
+
+A job that is to go on after it ended keeps a *lineage*: a directory the
+launcher is given with `--lineage` and makes when it is not there.
+
+```console
+$ clumsy-gang --slots 2 --gangs 2 --restarts 3 --lineage runs/mlp -- ./train
+clumsy gang: epoch 1 of job gang starts from nothing in the lineage at /home/me/runs/mlp
+```
+
+The root of the directory holds a *ledger* of small files, each linked into
+place once and never written again. `start-<epoch>` is the record of an epoch.
+The launcher writes it before any member of the epoch starts, and the epoch
+takes its number from it, so a job launched again on the directory goes on
+after the epochs it finds there. `done-<epoch>-<window>` is the mark of a
+window that is complete, with a token chosen by whoever completed it. An
+epoch marks its windows while it is the newest. Once another epoch has begun
+in the directory, `Ledger::mark` refuses a mark of the earlier one, and a
+member that leaves with that refusal ends its job with status 78.
+
+Each epoch resumes from a *base*: the highest marked window of the epoch
+before it, or the base of that epoch when it marked none, so an epoch that
+fell before its first complete window loses nothing that was kept. The
+launcher says the base of each epoch in one line on standard error and
+records it in `start-<epoch>`. `--base EPOCH-WINDOW` names another marked
+window for the first epoch of a launch, which is the way back from a window
+that is complete and unwanted. A window without a mark is refused with
+status 78, and no member starts.
+
+A member finds the directory, as an absolute path, in `Bootstrap::lineage`
+(the variable `CLUMSY_LINEAGE`), and the record of its own epoch with
+`Ledger::started`. The runtime keeps the ledger and nothing else. What a mark
+stands for is written, made durable and read by the program, which calls
+`Ledger::mark` once all of it is durable. A mesh program that trains leaves
+that to [its driver](../training/mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint),
+which marks the window of each checkpoint and resumes from the base. The
+[`ledger` module](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/gang/ledger.rs)
+has the rules for names and for what counts as newest.
+
 ## Options
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--slots N` | required | The number of members |
+| `--slots N` | required | The number of members of a gang |
+| `--gangs N` | 1 | The number of gangs, each with the same members. Gang 0 is the [hub](#run-several-gangs-as-one-job) the others join |
 | `--job NAME` | `gang` | The name the members know the job by |
 | `--setting NAME=VALUE` | none | A setting every member is handed alike. Repeatable |
 | `--member SLOT:NAME=VALUE` | none | A setting of one member, published to the others. Repeatable |
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
 | `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
-| `--restarts N` | 0 | How many times a gang that failed is started again |
+| `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang. Another gang starts again alone and [waits at the hub](#limits) until the program takes it back |
+| `--lineage DIRECTORY` | none | Where the job keeps what it [resumes from](#keep-a-lineage), made when it is not there. Without one a job numbers its epochs from 1 and keeps nothing |
+| `--base EPOCH-WINDOW` | the last epoch's last mark, or else its base | The marked window of the lineage that the first epoch of this launch resumes from |
 | `-h`, `--help` | | Print the usage and start nothing |
 
 A name holds no `=` or comma and a value no comma. A `World` publishes
@@ -212,9 +425,54 @@ and the sessions and routes between members.
 - **A pass reaches a hand-off within the pass deadline.** A member that
   computes for two seconds longer than that between two waits on a peer is
   taken for stuck, and its gang ends.
-- **A restart starts from nothing.** The launcher starts the same program
-  again and keeps nothing of the failed attempt, a request it was answering
-  included.
+- **A restart keeps what the program marked in its lineage, and nothing
+  else.** The launcher starts the same program again and keeps nothing of the
+  failed attempt, a request it was answering included. With
+  [`--lineage`](#keep-a-lineage) it records each epoch and the window the
+  epoch resumes from. Writing and reading what a mark stands for is the
+  program's, through `clumsy_runtime::gang::Ledger`. The launcher never
+  opens a checkpoint, and the one program in Clumsy that marks a window and
+  reads a base is the
+  [driver of a mesh program that trains](../training/mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint).
+- **A second launcher on a lineage is not turned away.** It begins an epoch
+  of its own, and both jobs run. The job whose epoch is no longer the newest
+  ends where it would mark its next window, which is
+  [refused](#keep-a-lineage), or where its launcher would begin its next
+  epoch. What it marked before the other began stays. Two launchers that
+  begin the same epoch at once are told apart at once, and the one that lost
+  ends with an error before it starts a member.
+- **A lineage is on a filesystem with hard links that every member sees.**
+  A record or a mark is a file linked under its name, and a filesystem that
+  cannot link fails the launch with the error of the link.
+- **Nothing is removed from a lineage.** Records, marks and what the program
+  wrote stay until someone deletes the directory.
+- **A gang that starts again alone is taken back only by the hub's
+  program.** The hub answers it and holds it, and nothing of its state is
+  carried over or checked by the cohort. A window a gang was lost in stays
+  void for the gangs that are left.
+- **A gang that is not taken back waits for the rest of the job.** Its
+  processes stay, idle, with whatever they loaded, and cost no further
+  restart. So with `--restarts` above 0 a job whose program takes no gang
+  back runs to its end without the gang and then ends with status 1. With
+  `--restarts 0` it ends when the gang is lost.
+- **A gang is taken back in every slot or not at all.** The publisher sees
+  the caller of its own slot only. Another member of the hub that holds no
+  caller of the gang as the window opens waits for one, up to half the pass
+  deadline, and every member in its slot is told of the window that much
+  later. When none comes that window is void, and it can take as long as the
+  pass deadline: the members of the gang that were taken may wait for the
+  one that was not. The gang is then expelled, which ends its attempt and
+  costs the job another restart.
+- **Agreements come before the first window.** A gang that asks is held to
+  them in order as it makes its own. One that already waits for a window
+  answers no agreement made later, and is lost to it at the pass deadline,
+  which is how long that agreement takes the hub.
+- **The publisher is the hub's member in slot 0.** No setting gives the part
+  to another member.
+- **A `World` carries one thing between gangs.** The sum of the cotangent
+  of a region's input along the replica axis, in a window. A row that moves
+  anything else along that axis is refused, and a `World` of one gang has no
+  windows. The cohort itself carries bytes and no tensor.
 - **Serving is the program's.** A gang has its idle time and its announced
   passes from the library, and no more. One member announces, and the gang
   runs one pass at a time. `clumsy-inference` does not run as a gang.

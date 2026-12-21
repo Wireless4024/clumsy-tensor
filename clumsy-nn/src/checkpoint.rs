@@ -31,6 +31,7 @@ use serde::{
     Deserialize,
     Serialize,
 };
+use sha2::Digest as _;
 use std::{
     collections::{
         BTreeMap,
@@ -124,6 +125,7 @@ impl<'a> SourceArchive<'a> {
                     shape: tensor.shape.clone(),
                     policy: None,
                     gradient_dtype: None,
+                    held: None,
                 });
             }
             Some(immutable_schema(
@@ -175,7 +177,57 @@ impl crate::Placement {
         }
     }
 }
+/// The state an archive was saved from: its values in their order, its aliases, and its
+/// host metadata.
+pub(crate) struct SavedState {
+    pub(crate) state: Vec<StateInfo>,
+    pub(crate) aliases: crate::StateAliases,
+    pub(crate) metadata: BTreeMap<String, Rc<str>>,
+}
+/// The state `archive` says it was saved from, checked against what the archive holds.
+pub(crate) fn saved_state(archive: &SourceArchive<'_>) -> Result<SavedState> {
+    let Manifest {
+        state,
+        aliases,
+        metadata,
+        ..
+    } = Manifest::read(archive)?;
+    Ok(SavedState {
+        state,
+        aliases,
+        metadata,
+    })
+}
+/// The values of a store, read once: what [`VarStore::to_safetensors`] writes, before it is
+/// written.
+pub(crate) struct Snapshot {
+    header: std::collections::HashMap<String, String>,
+    data: Vec<NamedBytes>,
+}
+impl Snapshot {
+    /// The SHA-256 of the bytes of each value, by its name, in the order of the store.
+    pub(crate) fn hashes(&self) -> Vec<(Rc<str>, [u8; 32])> {
+        let hash = |value: &NamedBytes| (value.name.clone(), sha2::Sha256::digest(&value.bytes).into());
+        self.data.iter().map(hash).collect()
+    }
+    /// Put one more entry in the header of the file.
+    pub(crate) fn describe(&mut self, key: &str, value: String) {
+        self.header.insert(key.to_owned(), value);
+    }
+    /// The bytes of the file.
+    pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
+        Ok(safetensors::serialize(views(&self.data)?, Some(self.header.clone()))?)
+    }
+}
 impl VarStore {
+    /// Read every value once, with the header [`to_safetensors`](Self::to_safetensors)
+    /// writes.
+    pub(crate) async fn snapshot(&self) -> Result<Snapshot> {
+        Ok(Snapshot {
+            header: self.safetensors_metadata(STATE_METADATA_KEY, &Manifest::snapshot(self))?,
+            data: snapshot_values(self).await?,
+        })
+    }
     pub(crate) fn safetensors_metadata(
         &self,
         key: &str,
@@ -337,6 +389,14 @@ pub(crate) async fn restore(
     metadata: BTreeMap<String, Rc<str>>,
     mut tensors: SourceArchive<'_>,
 ) -> Result<()> {
+    same_state(store, state, aliases)?;
+    write_values(store, &mut tensors).await?;
+    store.restore_metadata(metadata, tensors.metadata())
+}
+/// Whether `state` and `aliases`, as they were saved, are those of `store`: the same values
+/// in the same order, each with the same role, element type, policy and gradient
+/// declaration, what it holds of its value, and the same aliases.
+fn same_state(store: &VarStore, state: &[StateInfo], aliases: &crate::StateAliases) -> Result<()> {
     let mut current = store.info();
     // Older archives leave policies undeclared. Retain declarations supplied by
     // current constructors; explicit saved declarations still have to match.
@@ -347,6 +407,20 @@ pub(crate) async fn restore(
     }
     ensure!(state == current, "restore state schema mismatch");
     ensure!(*aliases == store.aliases(), "restore parameter alias mismatch");
+    Ok(())
+}
+/// Where the bytes of saved values come from, by name, in the layout of the store's tensors.
+pub(crate) trait SavedValues {
+    async fn saved(&mut self, name: &str) -> Result<&[u8]>;
+}
+impl SavedValues for SourceArchive<'_> {
+    async fn saved(&mut self, name: &str) -> Result<&[u8]> {
+        self.bytes(name).await
+    }
+}
+/// Replace every value `store` may write with its saved bytes, once every value it may not
+/// write is seen to equal them. Backend failures may leave partial values.
+pub(crate) async fn write_values(store: &VarStore, tensors: &mut impl SavedValues) -> Result<()> {
     store.check_writable()?;
     let entries = store.entries();
     for (name, entry) in &entries {
@@ -355,7 +429,7 @@ pub(crate) async fn restore(
             || entry.tensor().storage().is_read_only()
         {
             ensure!(
-                state_bytes(entry.tensor()).await? == tensors.bytes(name).await?,
+                state_bytes(entry.tensor()).await? == tensors.saved(name).await?,
                 "restore would replace immutable state {name}"
             );
         }
@@ -369,7 +443,7 @@ pub(crate) async fn restore(
         }
         let shape: Vec<_> = entry.tensor().layout().dims().collect();
         let value = from_le_bytes(
-            tensors.bytes(&name).await?,
+            tensors.saved(&name).await?,
             entry.tensor().dtype(),
             &shape,
             &entry.tensor().device().to_owned(),
@@ -377,7 +451,7 @@ pub(crate) async fn restore(
         .await?;
         store.set(&name, &value).await?;
     }
-    store.restore_metadata(metadata, tensors.metadata())
+    Ok(())
 }
 pub(crate) async fn snapshot_values(store: &VarStore) -> Result<Vec<NamedBytes>> {
     let entries = store.entries();

@@ -78,6 +78,12 @@ impl Reader<'_> {
         Ok(text.into())
     }
 
+    /// Bytes that come after their own length.
+    pub fn bytes(&mut self) -> io::Result<&[u8]> {
+        let length = self.u32()? as usize;
+        self.take(length)
+    }
+
     /// The frame holds nothing past its last field.
     pub fn end(self) -> io::Result<()> {
         if self.0.is_empty() {

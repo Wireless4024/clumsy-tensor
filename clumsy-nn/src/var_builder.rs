@@ -95,6 +95,11 @@ pub trait Backend {
     fn set_metadata(&self, _: &str, _: String) -> Result<()> {
         bail!("backend does not support metadata writes")
     }
+    /// Say what the value under `name` holds of a larger one, as
+    /// [`VarStore::declare_held`](crate::VarStore::declare_held) does.
+    fn declare_held(&self, _: &str, _: &crate::Held) -> Result<()> {
+        bail!("backend does not describe values that are held in part")
+    }
 }
 impl Backend for BTreeMap<Rc<str>, Tensor> {
     fn group_member(&self, name: &str) -> Result<Option<Rc<str>>> {
@@ -150,6 +155,7 @@ trait ErasedBackend {
     fn contains(&self, name: &str) -> Result<bool>;
     fn get_metadata(&self, name: &str) -> Result<Option<Rc<str>>>;
     fn set_metadata(&self, name: &str, value: String) -> Result<()>;
+    fn declare_held(&self, name: &str, held: &crate::Held) -> Result<()>;
 }
 impl<B: Backend> ErasedBackend for B {
     fn get_weight<'a>(
@@ -200,6 +206,9 @@ impl<B: Backend> ErasedBackend for B {
     }
     fn set_metadata(&self, name: &str, value: String) -> Result<()> {
         Backend::set_metadata(self, name, value)
+    }
+    fn declare_held(&self, name: &str, held: &crate::Held) -> Result<()> {
+        Backend::declare_held(self, name, held)
     }
 }
 
@@ -606,7 +615,7 @@ impl VarBuilder {
             ..self.clone()
         })
     }
-    fn path(&self, name: &str) -> String {
+    pub(crate) fn path(&self, name: &str) -> String {
         if self.prefix.is_empty() {
             name.into()
         } else if name.is_empty() {
@@ -702,6 +711,10 @@ impl VarBuilder {
             Ok(value)
         })
         .await
+    }
+    /// Describe the buffer under `name` as holding what a parameter holds of its value.
+    pub(crate) fn declare_held(&self, name: &str, held: &crate::Held) -> Result<()> {
+        self.backend.declare_held(&self.resolve(name)?, held)
     }
     pub fn contains(&self, name: &str) -> Result<bool> {
         let resolved = self.resolve(name)?;

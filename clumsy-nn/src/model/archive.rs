@@ -1079,6 +1079,10 @@ pub(crate) fn validate_state(
             );
             policy.validate(&info.shape)?;
         }
+        if let Some(held) = &info.held {
+            held.check(&info.shape)
+                .with_context(|| format!("state {}", info.name))?;
+        }
         let (name, view) = archive
             .tensors
             .get_key_value(info.name.as_ref())

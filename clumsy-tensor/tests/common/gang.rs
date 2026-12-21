@@ -43,10 +43,13 @@ pub fn gang_of<T>(mesh: MeshShape, member: impl AsyncFn(Rc<GangExchange>) -> T) 
         let bootstrap = Bootstrap {
             gang: gang.clone(),
             slot,
+            gangs: 1,
+            hub: None,
             rendezvous: rendezvous.as_str().into(),
             rendezvous_deadline: LONG,
             pass_deadline: LONG,
             lifeline: None,
+            lineage: None,
             job: Entries::default(),
             member: Entries::default(),
         };

@@ -20,6 +20,10 @@ pub enum MomentPolicy {
     /// F32/BF16 parameters and F32 working precision; even a supported scalar
     /// selects BNB8. This capability choice does not guarantee that a particular
     /// backend provides every kernel needed for the optimizer step.
+    ///
+    /// A parameter that its store [describes as held](crate::VarStore::declare_held)
+    /// keeps dense moments instead: its state is cut as the value is, and BNB8
+    /// blocks follow one tensor's own order.
     #[default]
     Auto,
     /// Keep two ordinary moment buffers in the optimizer's working dtype.
@@ -34,6 +38,8 @@ pub enum MomentPolicy {
     /// Smaller parameters keep dense working-dtype moments. Unlike [`Self::Auto`],
     /// an enabled parameter meeting the threshold must support BNB8 or optimizer
     /// construction returns an error. There is no implicit threshold default.
+    /// An enabled parameter that its store describes as held is refused at any
+    /// size, since it keeps dense moments.
     Bnb8 {
         /// Inclusive minimum number of elements in each parameter tensor.
         min_elements: u64,

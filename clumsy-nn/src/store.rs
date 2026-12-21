@@ -2,6 +2,7 @@
 use crate::{
     DType,
     DTypeCapabilities,
+    Held,
     Initialization,
     NamedVar,
     ParameterPolicy,
@@ -51,6 +52,9 @@ pub struct StateInfo {
     pub policy: Option<ParameterPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gradient_dtype: Option<DType>,
+    /// What `shape` holds of a larger value. `shape` is always that of the tensor in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Held>,
 }
 impl StateInfo {
     pub(crate) fn validate_gradient(&self) -> Result<()> {
@@ -113,6 +117,7 @@ struct State {
     entries: BTreeMap<Rc<str>, Entry>,
     policies: BTreeMap<Rc<str>, ParameterPolicy>,
     gradients: BTreeMap<Rc<str>, DType>,
+    held: BTreeMap<Rc<str>, Held>,
     aliases: StateAliases,
     metadata: BTreeMap<String, Rc<str>>,
     archive_metadata: crate::ArchiveMetadata,
@@ -232,7 +237,7 @@ impl VarStore {
     }
     fn insert(&self, name: Rc<str>, value: Entry) -> Result<Tensor> {
         let gradient = value.tensor().gradient_spec().map(|spec| spec.dtype());
-        self.insert_declared(name, value, gradient, None)
+        self.insert_declared(name, value, gradient, None, None)
     }
     /// Reconstruct the declaration independently of tracking. A saved None must
     /// stay None even when training creates a default-gradient leaf.
@@ -249,6 +254,10 @@ impl VarStore {
         if let Some(policy) = &info.policy {
             ensure!(info.role == Role::Parameter, "only parameters have policies");
             policy.validate(&info.shape)?;
+        }
+        if let Some(held) = &info.held {
+            held.check(&info.shape)
+                .with_context(|| format!("state {}", info.name))?;
         }
         ensure!(
             !tracked || (self.track_gradients && info.role == Role::Parameter),
@@ -273,7 +282,8 @@ impl VarStore {
             tracked || !value.tensor().requires_grad(),
             "untracked reconstruction cannot retain a tracked value"
         );
-        self.insert_declared(info.name.clone(), value, info.gradient_dtype, info.policy.clone())
+        let (policy, held) = (info.policy.clone(), info.held.clone());
+        self.insert_declared(info.name.clone(), value, info.gradient_dtype, policy, held)
     }
     fn insert_declared(
         &self,
@@ -281,6 +291,7 @@ impl VarStore {
         value: Entry,
         gradient: Option<DType>,
         policy: Option<ParameterPolicy>,
+        held: Option<Held>,
     ) -> Result<Tensor> {
         valid_name(&name)?;
         let mut state = self.state.try_borrow_mut().context("named state is borrowed")?;
@@ -303,6 +314,9 @@ impl VarStore {
         }
         if let Some(policy) = policy {
             state.policies.insert(name.clone(), policy);
+        }
+        if let Some(held) = held {
+            state.held.insert(name.clone(), held);
         }
         state.entries.insert(name, value);
         Ok(result)
@@ -356,6 +370,7 @@ impl VarStore {
                     value.clone(),
                     state.policies.get(name).cloned().unwrap_or_default(),
                     state.gradients.get(name).copied(),
+                    state.held.get(name).cloned(),
                 )),
                 _ => None,
             })
@@ -377,6 +392,7 @@ impl VarStore {
             value.clone(),
             state.policies.get(name).cloned().unwrap_or_default(),
             state.gradients.get(name).copied(),
+            state.held.get(name).cloned(),
         ))
     }
     /// A raw parameter may acquire a declaration once; conflicting declarations
@@ -398,6 +414,31 @@ impl VarStore {
         state.policies.insert(name, policy);
         Ok(())
     }
+    /// Say what the tensor under `name` holds of its value: a part of a larger one, or all of
+    /// a value that other holders have a part of. The tensor must have the dims the
+    /// description gives its part. A value is described once; saying the same again is not an
+    /// error, and saying something else is.
+    ///
+    /// A described value is saved with its description, and a checkpoint is restored only
+    /// into a store that holds the same part of every value. An optimizer keeps the dims of
+    /// the whole value in its record and dense state for it.
+    pub fn declare_held(&self, name: &str, held: Held) -> Result<()> {
+        let mut state = self.state.try_borrow_mut().context("named state is borrowed")?;
+        let canonical = state.aliases.get(name).map_or(name, AsRef::as_ref);
+        let (name, entry) = state
+            .entries
+            .get_key_value(canonical)
+            .with_context(|| format!("unknown state {name}"))?;
+        let dims: Vec<_> = entry.tensor().layout().dims().collect();
+        held.check(&dims).with_context(|| format!("state {name}"))?;
+        ensure!(
+            state.held.get(name).is_none_or(|old| *old == held),
+            "state {name} is already described as holding something else"
+        );
+        let name = name.clone();
+        state.held.insert(name, held);
+        Ok(())
+    }
     pub fn info(&self) -> Vec<StateInfo> {
         let state = self.state.borrow();
         state
@@ -411,6 +452,7 @@ impl VarStore {
                 shape: value.tensor().layout().dims().collect(),
                 policy: state.policies.get(name).cloned(),
                 gradient_dtype: state.gradients.get(name).copied(),
+                held: state.held.get(name).cloned(),
             })
             .collect()
     }
@@ -607,6 +649,9 @@ impl crate::Backend for VarStore {
     }
     fn set_metadata(&self, key: &str, value: String) -> Result<()> {
         self.put_metadata(key, value)
+    }
+    fn declare_held(&self, name: &str, held: &Held) -> Result<()> {
+        self.declare_held(name, held.clone())
     }
 }
 

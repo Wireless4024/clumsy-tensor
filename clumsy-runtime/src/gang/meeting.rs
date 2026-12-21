@@ -43,6 +43,9 @@ pub struct Seat {
     pub job: Entries,
     /// Settings of this member alone.
     pub member: Entries,
+    /// Where a member of the hub gang listens for the members of the other gangs in its
+    /// slot, as `host:port`. At slot 0 the other members of the hub gang call there too.
+    pub cohort: Option<Box<str>>,
 }
 
 impl Seat {
@@ -50,6 +53,8 @@ impl Seat {
         out.text(&self.session);
         self.job.write(out);
         self.member.write(out);
+        // No address is empty.
+        out.text(self.cohort.as_deref().unwrap_or_default());
     }
 
     fn read(from: &mut Reader<'_>) -> io::Result<Self> {
@@ -57,6 +62,7 @@ impl Seat {
             session: from.text()?,
             job: Entries::read(from)?,
             member: Entries::read(from)?,
+            cohort: Some(from.text()?).filter(|listens| !listens.is_empty()),
         })
     }
 }
@@ -190,7 +196,7 @@ impl MeetingPoint {
             return Err(Refusal(format!("slot {slot} is taken").into()));
         }
         *place = Some(seat);
-        Ok(self.seats.iter().cloned().collect::<Option<_>>().map(Table))
+        Ok(self.table())
     }
 
     /// Mark a seated member bound. The answer is whether every slot is, which is the word to
@@ -210,6 +216,11 @@ impl MeetingPoint {
             return Err(Refusal(format!("slot {slot} is bound twice").into()));
         }
         Ok(self.bound.iter().all(|bound| *bound))
+    }
+
+    /// What every member published, once every slot is seated.
+    pub fn table(&self) -> Option<Table> {
+        self.seats.iter().cloned().collect::<Option<_>>().map(Table)
     }
 
     /// The slots that have not arrived.
@@ -259,6 +270,11 @@ impl Meeting {
             inbox,
             until: Instant::now() + deadline,
         })
+    }
+
+    /// What every member published, once every one of them has arrived.
+    pub fn table(&self) -> Option<Table> {
+        self.host.point.table()
     }
 
     /// Admit who has come and take in what the callers said, waiting at most `wait` for the

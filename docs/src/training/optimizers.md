@@ -100,6 +100,8 @@ define the admitted combinations.
 retained representation independently of the update coefficients.
 
 - `MomentPolicy::Auto` uses BNB8 whenever supported, with **no size threshold**.
+  A value that is [described as held](#values-held-in-parts) keeps dense
+  moments instead.
 - `Dense` keeps both moments in the working dtype.
 - `Bnb8 { min_elements }` explicitly keeps smaller tensors dense; parameters
   meeting the threshold must support BNB8.
@@ -191,6 +193,57 @@ Dense updates do not generally scan tensor values for finiteness. A backend
 failure after mutation can leave partial state; the incomplete-update marker
 blocks continuation until a complete checkpoint is restored. Device recovery
 still follows the backend's own error contract.
+
+## Values held in parts
+
+A process of a [mesh program](../tensors/mesh.md) may hold a part of a value,
+some rows of a weight say, beside values it holds whole. Tell the store what
+each of its tensors holds, and AdamW trains the part as one owner would train
+those elements of the whole:
+
+```rust,ignore
+use clumsy_nn::{AdamW, VarStore};
+
+let model = VarStore::new();
+model.insert_parameter("gate", rows)?;
+// What this coordinate holds of the value the label describes: here rows 2..5 of 5.
+model.declare_held("gate", clumsy_nn::mesh::held(&label, coord)?)?;
+
+let mut adam = AdamW::new(model.parameters(), config, state.pp("optimizer")).await?;
+let run = follow(&plan, coord, pass, &device, exchange, inputs, region).await?;
+let cotangents = run.backward([Some(seed)]).await?;
+adam.step_with(async |parameter| Ok(cotangents[input_of(parameter.name())].clone())).await?;
+```
+
+[`Held`][held] is the dims of the whole value and the ranges of it that the
+tensor lists along each axis it is cut on. It names no mesh, so a store on
+another mesh that holds the same ranges describes the value alike.
+[`clumsy_nn::mesh::held`][nn-mesh] derives it from a value's label and a
+coordinate, and `Held::new` and `Held::entire` build one by hand. Describe a
+value that is held whole too when other holders have parts of its neighbours:
+it is the description that makes the rules below apply. The steps of such
+optimizers are settled together by the driver in
+[Training a mesh program in windows](mesh-training.md).
+
+| What | For a described value |
+| --- | --- |
+| Optimizer record | Keeps the dims of the whole value. Every holder writes the same record, and a record written over one cut is taken up over another |
+| Moments and master weights | Dense, of the dims of the tensor held, and described as the parameter is. `MomentPolicy::Auto` means dense, and `Bnb8 { .. }` is refused for a parameter the optimizer updates: BNB8 blocks follow one tensor's own order. Dense F32 moments take 8 bytes an element where BNB8 takes about 2 |
+| Checkpoint | The [state manifest][checkpoint] says what each tensor holds. A store's own file is restored only into a store that holds the same part of every value, so a file of another holder with tensors of the same shape is refused. The [checkpoint of a mesh program](mesh-training.md#keep-a-lineage-and-go-on-from-a-checkpoint) is the files of every holder, and restores a value into whatever part of it a store holds |
+| `Sgd`, `Muon` | Refuse a parameter that holds a part. Muon's update is a function of the whole matrix. Both train a value that is described as whole |
+
+An update is one element at a time, so nothing crosses between the holders for
+it: a holder of a part ends with the bits one owner of the whole has at those
+elements, given the same cotangents. Hand on what `Run::backward` returns as it
+is, zeros included, since a cotangent that is left out skips the step for that
+value in one process only. Every process must take the same steps.
+
+Three things are not offered. `clip_grad_norm` reads a `GradStore` and would
+see one process's part of the norm of a value that is cut.
+`clumsy_nn::mesh::held` describes no value that lives at one index of a mesh
+axis longer than one: its holders and the processes without it would write
+different records. And BNB8 moments do not follow a value from one cut to
+another, so no described value has them.
 
 ## Named state and strict resume
 
@@ -297,3 +350,6 @@ optimizer composition; final PDE solution accuracy requires its own assessment.
 [muon]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/optim/muon.rs
 [parameters]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/parameters.rs
 [nn-notices]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/THIRD_PARTY_NOTICES.md
+[held]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/held.rs
+[nn-mesh]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/mesh.rs
+[checkpoint]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-nn/src/checkpoint.rs

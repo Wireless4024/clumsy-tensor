@@ -922,6 +922,24 @@ fn matmul(
         [Slot::Shard { tensor_axis, .. }, Slot::Replica] if tensor_axis == lhs_inner => {
             return disagree(1, before(1, TransitionKind::TakeShard));
         }
+        // The shards lie along a batch axis the replicated operand has no entries along: each
+        // coordinate computes its own batch entries, and its share of the replica's cotangent.
+        [Slot::Shard { tensor_axis, pieces }, Slot::Replica]
+            if tensor_axis + 2 < lhs_rank && spans_once(operands[1], lhs_rank - tensor_axis) =>
+        {
+            AxisRule {
+                output: shard(rank - (lhs_rank - tensor_axis), pieces),
+                cotangents: [Out::Like(0), partial()],
+            }
+        }
+        [Slot::Replica, Slot::Shard { tensor_axis, pieces }]
+            if tensor_axis + 2 < rhs_rank && spans_once(operands[0], rhs_rank - tensor_axis) =>
+        {
+            AxisRule {
+                output: shard(rank - (rhs_rank - tensor_axis), pieces),
+                cotangents: [partial(), Out::Like(1)],
+            }
+        }
         // Both operands hold the same pieces of the contracted axis: each coordinate has one
         // term of the sum.
         [
@@ -961,6 +979,13 @@ fn matmul(
         [Slot::At(_), _] => pinned_with(slots, 0, axis)?,
         [_, Slot::At(_)] => pinned_with(slots, 1, axis)?,
     })
+}
+
+/// Whether `operand` has one entry along the tensor axis that is `from_end` axes from its last:
+/// it does not reach that far, or its extent there is one.
+fn spans_once(operand: &ValueLabel, from_end: usize) -> bool {
+    let rank = operand.dims.len();
+    rank < from_end || operand.dims[rank - from_end] == 1
 }
 
 fn transit(transition: &Transition, slot: Slot<'_>, operand: &ValueLabel, axis: MeshAxis) -> Result<AxisRule, Cause> {

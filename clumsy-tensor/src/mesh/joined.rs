@@ -52,6 +52,16 @@ impl Seating {
         }
     }
 
+    /// One coordinate per slot: those of replica `replica`, in the order
+    /// [`MeshShape::coords`] gives them. This seats one gang of a job whose gangs are the
+    /// replicas of `mesh`.
+    pub fn column(mesh: MeshShape, replica: u32) -> Self {
+        let of_replica = |coord: &MeshCoord| coord.index(MeshAxis::Replica) == replica;
+        Self {
+            coords: mesh.coords().filter(of_replica).collect(),
+        }
+    }
+
     /// The number of slots the seating fills.
     pub fn slots(&self) -> u32 {
         self.coords.len() as u32
@@ -95,6 +105,11 @@ impl GangExchange {
         Ok(Self { attempt, seating })
     }
 
+    /// The attempt this hand-off runs in.
+    pub(super) fn attempt(&self) -> &Attempt {
+        &self.attempt
+    }
+
     /// The coordinate this member runs.
     pub fn coord(&self) -> MeshCoord {
         let seated = self.seating.coord(self.attempt.slot());
@@ -121,7 +136,7 @@ impl GangExchange {
         self.attempt.start().err_into()
     }
 
-    /// Wait for `wait`, which is something outside the gang, as [`Attempt::idle`] does.
+    /// Wait for `wait`, which may take as long as it likes, as [`Attempt::idle`] does.
     pub fn idle<'a, T: 'a>(&'a self, wait: impl Future<Output = T> + 'a) -> impl Future<Output = Result<T>> + 'a {
         self.attempt.idle(wait).err_into()
     }
@@ -202,11 +217,7 @@ impl Exchange for GangExchange {
     fn receive<'a>(&'a self, key: ExchangeKey, landing: Landing<'a>) -> LocalBoxFuture<'a, Result<Tensor>> {
         async move {
             let route = self.route(key.sender())?;
-            let elements = landing
-                .dims
-                .iter()
-                .try_fold(1usize, |count, dim| count.checked_mul(*dim));
-            let bytes = elements.and_then(|elements| landing.dtype.storage_bytes(elements));
+            let bytes = landing.bytes();
             let bytes = bytes.ok_or_else(|| anyhow::anyhow!("the landing of {key:?} is larger than memory"))?;
             let mut host = HostLanding::new(bytes);
             route.receive(&label(key), bytes, &mut host).await.map_err(told)?;
