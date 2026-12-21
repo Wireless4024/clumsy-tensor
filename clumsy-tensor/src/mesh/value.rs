@@ -354,7 +354,8 @@ fn held_along(seat: &Seat, source: Handle, tensor_axis: usize) -> Option<PieceSe
 }
 
 /// Where the elements that `selected` names among the pieces `held` sit in the whole axis: U32,
-/// in the shape of `selected` with a last axis of extent one.
+/// in the shape of `selected` with a last axis of extent one. A holder's pieces lie in ascending
+/// global order, so the lowest local index among equal elements is the lowest global one too.
 async fn global_index(seat: &Seat, held: &PieceSet, selected: &Tensor) -> Result<Tensor> {
     let table: Vec<u32> = (0..held.len())
         .map(|local| held.to_global(local).map(|global| global as u32))

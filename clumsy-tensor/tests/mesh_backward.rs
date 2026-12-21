@@ -655,6 +655,50 @@ async fn weights_that_are_not_tracked_get_nothing_back() -> Result<()> {
     Ok(())
 }
 
+#[clumsy_compute_macros::test]
+async fn the_reductions_keep_a_narrower_format() -> Result<()> {
+    let pieces = Arc::new(PieceMap::new(4, 1, &[1], &[0, 1], 2).unwrap());
+    let shard = || Spread::Shard {
+        tensor_axis: 0,
+        pieces: pieces.clone(),
+    };
+    // Multiples of a half weighed by counts that add up to eight: every result is exact in F32.
+    let input = ramp(&[4, 2], 0.5).to_dtype(DType::F32).await?;
+    let counts = Tensor::from_slice(&[1f32, 1., 3., 3., 2., 2., 2., 2.], &[4, 2])?;
+    let squares = sum_squares_to_shape(&input, &[1, 2]).await?;
+    let mean = weighted_mean_to_shape(&input, &counts, &[1, 2]).await?;
+
+    let region = async |[input, counts]: [MeshValue; 2]| {
+        let squares = input.sum_squares(&[0]).await?.all_reduce(SLICE).await?;
+        let mean = input.weighted_mean(&counts, &[0]).await?.all_reduce(SLICE).await?;
+        Ok([RegionOutput::from(squares), mean.into()])
+    };
+    let narrow = || {
+        let mut declared = declared(over(shard()), &[4, 2], false);
+        declared.label.format = StorageFormat::Dense(DType::F32);
+        declared
+    };
+    let plan = Rc::new(dry_run(two(), [narrow(), narrow()], region).await?);
+    let exchange = Rc::new(LocalExchange::new());
+    let local = async |slice| {
+        let input = held(&input, 0, &pieces, slice).await?;
+        let counts = held(&counts, 0, &pieces, slice).await?;
+        Ok::<_, Error>([Some(input), Some(counts)])
+    };
+    let run = |slice, inputs| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region);
+    let (first, second) = try_join(run(0, local(0).await?), run(1, local(1).await?)).await?;
+    let single =
+        async |tensor: &Tensor| Ok::<_, Error>(cat(&[tensor.clone()][..], 0).await?.as_slice::<f32>()?.to_vec());
+    for run in [&first, &second] {
+        let [summed, divided] = run.outputs();
+        let (summed, divided) = (summed.as_ref().unwrap(), divided.as_ref().unwrap());
+        assert_eq!(single(summed).await?, single(&squares).await?);
+        assert_eq!(single(divided).await?, single(&mean).await?);
+    }
+    assert_eq!(exchange.pending(), 0);
+    Ok(())
+}
+
 /// Seven columns of which the second slice holds the first and the last three, so the lower
 /// of two columns is not always at the lower slice.
 fn crossed() -> Arc<PieceMap> {
@@ -737,38 +781,105 @@ async fn a_maximum_is_chosen_among_what_its_owners_hold() -> Result<()> {
 #[clumsy_compute_macros::test]
 async fn a_maximum_takes_a_nan_and_the_lowest_index_as_one_owner_does() -> Result<()> {
     let pieces = crossed();
-    let shard = Spread::Shard {
-        tensor_axis: 1,
-        pieces: pieces.clone(),
-    };
     let (nan, low) = (f64::NAN, f64::NEG_INFINITY);
     // A NaN at both slices, a NaN at one slice beside a greater number at the other, and a row
     // where every element is the least there is.
     #[rustfmt::skip]
-    let input = Tensor::from_slice(&[
+    let exact = Tensor::from_slice(&[
         1., nan, 9., 2., nan, 0., 3.,
-        9., 1., 2., 3., nan, 0., 0.,
+        1., 9., 2., 3., nan, 0., 0.,
         low, low, low, low, low, low, low,
     ], &[3, 7])?;
-    let (reference, selected) = max_with_index(&input, 1).await?;
-    assert_eq!(indices(&selected).await?, [1, 4, 0]);
+    let region = async |[input]: [MeshValue; 1]| {
+        let (maximum, index) = input.max_with_index(1).await?.all_reduce(SLICE).await?;
+        Ok([RegionOutput::from(maximum), index.into()])
+    };
+    let bits = async |tensor: &Tensor| {
+        let wide = tensor.to_dtype(DType::F64).await?;
+        Ok::<_, Error>(values(&wide).await?.into_iter().map(f64::to_bits).collect::<Vec<_>>())
+    };
+    // Every element is exact in each format the maximum takes.
+    for dtype in [DType::F64, DType::F32, DType::BF16] {
+        let input = exact.to_dtype(dtype).await?;
+        let (reference, selected) = max_with_index(&input, 1).await?;
+        assert_eq!(indices(&selected).await?, [1, 4, 0]);
+
+        let shard = Spread::Shard {
+            tensor_axis: 1,
+            pieces: pieces.clone(),
+        };
+        let mut declared = declared(over(shard), &[3, 7], false);
+        declared.label.format = StorageFormat::Dense(dtype);
+        let plan = Rc::new(dry_run(two(), [declared], region).await?);
+        let exchange = Rc::new(LocalExchange::new());
+        let local = async |slice| Ok::<_, Error>([Some(held(&input, 1, &pieces, slice).await?)]);
+        let run = |slice, inputs| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region);
+        let (first, second) = try_join(run(0, local(0).await?), run(1, local(1).await?)).await?;
+        for run in [&first, &second] {
+            let [maximum, index] = run.outputs();
+            let maximum = maximum.as_ref().unwrap();
+            assert_eq!(maximum.dtype(), dtype);
+            assert_eq!(bits(maximum).await?, bits(&reference).await?);
+            assert_eq!(indices(index.as_ref().unwrap()).await?, indices(&selected).await?);
+        }
+        assert_eq!(exchange.pending(), 0);
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn a_half_precision_maximum_sends_its_cotangent_to_the_winner() -> Result<()> {
+    let pieces = crossed();
+    let shard = Spread::Shard {
+        tensor_axis: 1,
+        pieces: pieces.clone(),
+    };
+    // Equal maxima at different slices, as in double precision: every element is exact in BF16.
+    #[rustfmt::skip]
+    let exact = Tensor::from_slice(&[
+        5., 1., 5., 2., 0., 3., 4.,
+        1., 2., 0., 7., 3., 7., 6.,
+        0., 1., 2., 3., 4., 5., 9.,
+    ], &[3, 7])?;
+    let input = exact.to_dtype(DType::BF16).await?;
+    let seed = ramp(&[3, 1], 1.).to_dtype(DType::F32).await?;
+
+    let leaf = input.with_grad()?;
+    let (reference, selected) = max_with_index(&leaf, 1).await?;
+    assert_eq!(indices(&selected).await?, [0, 3, 6]);
+    let grads = backward(&reference, Some(&seed), BackwardMode::Detached).await?;
+    let cotangent = grads.get(&leaf)?.expect("an input cotangent").clone();
+    let floats = async |tensor: &Tensor| {
+        let single = tensor.to_dtype(DType::F32).await?;
+        Ok::<_, Error>(cat(&[single][..], 0).await?.as_slice::<f32>()?.to_vec())
+    };
 
     let region = async |[input]: [MeshValue; 1]| {
         let (maximum, index) = input.max_with_index(1).await?.all_reduce(SLICE).await?;
         Ok([RegionOutput::from(maximum), index.into()])
     };
-    let inputs = [declared(over(shard), &[3, 7], false)];
-    let plan = Rc::new(dry_run(two(), inputs, region).await?);
+    let mut declared = tracked(&[3, 7], shard);
+    declared.label.format = StorageFormat::Dense(DType::BF16);
+    let plan = Rc::new(dry_run(two(), [declared], region).await?);
     let exchange = Rc::new(LocalExchange::new());
     let local = async |slice| Ok::<_, Error>([Some(held(&input, 1, &pieces, slice).await?)]);
     let run = |slice, inputs| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region);
     let (first, second) = try_join(run(0, local(0).await?), run(1, local(1).await?)).await?;
-    let bits =
-        async |tensor: &Tensor| Ok::<_, Error>(values(tensor).await?.into_iter().map(f64::to_bits).collect::<Vec<_>>());
     for run in [&first, &second] {
         let [maximum, index] = run.outputs();
-        assert_eq!(bits(maximum.as_ref().unwrap()).await?, bits(&reference).await?);
+        let maximum = maximum.as_ref().unwrap();
+        assert_eq!(maximum.dtype(), DType::BF16);
+        assert_eq!(floats(maximum).await?, floats(&reference).await?);
         assert_eq!(indices(index.as_ref().unwrap()).await?, indices(&selected).await?);
+    }
+    let seeds = || [Some(seed.clone()), None];
+    let cotangents = try_join(first.backward(seeds()), second.backward(seeds())).await?;
+    // The cotangent is single precision and reaches the selected element only.
+    for (slice, [share]) in [(0, cotangents.0), (1, cotangents.1)] {
+        let share = share.unwrap();
+        assert_eq!(share.dtype(), DType::F32);
+        let expected = held(&cotangent, 1, &pieces, slice).await?;
+        assert_eq!(floats(&share).await?, floats(&expected).await?);
     }
     assert_eq!(exchange.pending(), 0);
     Ok(())

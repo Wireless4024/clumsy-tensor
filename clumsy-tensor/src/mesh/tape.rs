@@ -297,7 +297,8 @@ impl<const I: usize, const O: usize> Run<I, O> {
                 Transition::AllReduce { .. } => {
                     let from = &plan.values()[source.0 as usize].label;
                     // Collected candidates lie along the last axis in index order, and each
-                    // coordinate is owed the cotangent of its own.
+                    // coordinate is owed the cotangent of its own. It differs by coordinate under
+                    // a replica's label, which holds because it is never exchanged or handed out.
                     let cotangent = match from.layout.spread(axis) {
                         Some(Spread::Partial(ReduceKind::MaxWithIndex)) => cotangent.narrow(-1, index as usize, 1)?,
                         _ => cotangent,

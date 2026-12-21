@@ -1,13 +1,15 @@
 //! The rulebook: which operations a layout allows, what they produce and what flows back.
 //!
 //! Every rule reads one mesh axis at a time. Along an axis a value is a replica, a shard, a
-//! partial sum, or pinned to one index. A value pinned to the only index of an extent-one axis
-//! reads as a replica there, so a World of one follows the rules of a larger one.
+//! partial (a contribution to a reduction that has not happened yet), or pinned to one index. A
+//! value pinned to the only index of an extent-one axis reads as a replica there, so a World of
+//! one follows the rules of a larger one.
 //!
 //! A cotangent is spread like its value, except that the cotangent of a partial is a replica:
-//! every contribution to a sum receives the cotangent of the sum. [`adjoint`] says how the
-//! cotangent each operand gets back from one use is spread. Where that differs from the
-//! operand's own cotangent, the backward pass owes an exchange.
+//! every contribution to a sum receives the cotangent of the sum. The candidates of a maximum
+//! differ, as [`declared_cotangent`] says. [`adjoint`] says how the cotangent each operand gets
+//! back from one use is spread. Where that differs from the operand's own cotangent, the
+//! backward pass owes an exchange.
 
 use std::sync::Arc;
 
@@ -133,10 +135,14 @@ pub enum OpClass {
     Transition(Transition),
 }
 
-/// A change of layout along one mesh axis. The logical value stays the same.
+/// A change of layout along one mesh axis. The logical value stays the same, except for the
+/// candidates of a maximum: their all-reduce collects them, and the choice that follows makes
+/// the value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Transition {
-    /// Partial to replica: every coordinate ends with the reduced value.
+    /// Partial to replica: every coordinate ends with the reduced value. Of the candidates of
+    /// a maximum it ends with every one, side by side along the last tensor axis in index
+    /// order.
     AllReduce { axis: MeshAxis },
     /// Shard to replica: every coordinate ends with every piece.
     AllGather { axis: MeshAxis },
@@ -205,6 +211,10 @@ pub fn adjoint(class: &OpClass, operands: &[&ValueLabel]) -> Result<Box<[MeshLay
 
 /// How the cotangent of a value is spread once every use has contributed: like the value, with
 /// a replica where the value is partial.
+///
+/// A candidate of a maximum is labelled the same way, but a coordinate holds the cotangent of
+/// its own candidate, not a copy of one tensor. That cotangent stays where it is: no rule owes
+/// an exchange on a candidate, and a region hands none out.
 pub fn declared_cotangent(layout: &MeshLayout) -> Result<MeshLayout, MeshError> {
     MeshAxis::ALL
         .into_iter()
@@ -432,6 +442,14 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
     {
         return Err(Cause::Format { operand: 0 });
     }
+    // Arithmetic is for element types that have a cotangent. An index is only handed on.
+    let computes = matches!(
+        class,
+        OpClass::Elementwise | OpClass::Add | OpClass::Mul | OpClass::MatMul { .. }
+    );
+    if computes && first.format.default_gradient_dtype().is_none() {
+        return Err(Cause::Format { operand: 0 });
+    }
     let dims = match class {
         OpClass::Draw { label, .. } => label.dims.clone(),
         OpClass::Elementwise => first.dims.clone(),
@@ -619,11 +637,6 @@ fn squares(axes: &[usize], slot: Slot<'_>, summed: bool, axis: MeshAxis) -> Resu
 /// [`squares`].
 fn weighted(axes: &[usize], slots: [Slot<'_>; 2], summed: bool, axis: MeshAxis) -> Result<AxisRule, Cause> {
     let disagree = |operand, lowering| Err(illegal(Rule::SpreadsDisagree, operand, axis, lowering));
-    // The whole operand would be counted once for each coordinate that contributes.
-    let partial = |contribution: usize| {
-        let reduce = before(contribution, TransitionKind::AllReduce);
-        Err(illegal(Rule::BiasOnContribution, 1 - contribution, axis, reduce))
-    };
     Ok(match slots {
         [Slot::Replica, Slot::Replica] => AxisRule::alike(),
         [
@@ -648,8 +661,8 @@ fn weighted(axes: &[usize], slots: [Slot<'_>; 2], summed: bool, axis: MeshAxis) 
                 cotangents: [Out::Like(0), Out::Like(1)],
             }
         }
-        // Where the sum already happens along another mesh axis, the operand still cut here is
-        // gathered as the other one was: cutting that one again would only come back to this.
+        // Where the sum already happens along another mesh axis, the operand cut here is gathered:
+        // a shard of the whole one would lead back to the refusal of two cut operands.
         [Slot::Shard { tensor_axis, .. }, Slot::Replica] if summed && axes.contains(&tensor_axis) => {
             let gather = before(0, TransitionKind::AllGather);
             return Err(illegal(Rule::UnsupportedCut, 0, axis, gather));
@@ -664,8 +677,13 @@ fn weighted(axes: &[usize], slots: [Slot<'_>; 2], summed: bool, axis: MeshAxis) 
             let reduce = before(0, TransitionKind::AllReduce);
             return Err(illegal(Rule::ProductOfPartials, 1, axis, reduce));
         }
-        [Slot::Partial(_), _] => return partial(0),
-        [_, Slot::Partial(_)] => return partial(1),
+        // Every contribution would bring the whole total of the weights with it.
+        [Slot::Partial(_), Slot::Replica] => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            return Err(illegal(Rule::BiasOnContribution, 1, axis, reduce));
+        }
+        [Slot::Partial(_), _] => return disagree(0, before(0, TransitionKind::AllReduce)),
+        [_, Slot::Partial(_)] => return disagree(1, before(1, TransitionKind::AllReduce)),
         [Slot::At(_), _] => pinned_with(slots, 0, axis)?,
         [_, Slot::At(_)] => pinned_with(slots, 1, axis)?,
     })
@@ -726,12 +744,19 @@ fn candidate(selected: usize, slot: Slot<'_>, summed: bool, axis: MeshAxis) -> R
 
 /// The choice among collected candidates, whose axis is the last of `rank`. Candidates and
 /// their indices are cut alike, as a value and its weights are, and a coordinate needs every
-/// candidate, so their axis is not cut.
+/// candidate, so their axis is not cut. A choice is not linear in what it chooses among.
 fn decide(slots: [Slot<'_>; 2], rank: usize, axis: MeshAxis) -> Result<AxisRule, Cause> {
     for (operand, slot) in slots.into_iter().enumerate() {
-        if matches!(slot, Slot::Shard { tensor_axis, .. } if tensor_axis + 1 == rank) {
-            let gather = before(operand, TransitionKind::AllGather);
-            return Err(illegal(Rule::UnsupportedCut, operand, axis, gather));
+        match slot {
+            Slot::Shard { tensor_axis, .. } if tensor_axis + 1 == rank => {
+                let gather = before(operand, TransitionKind::AllGather);
+                return Err(illegal(Rule::UnsupportedCut, operand, axis, gather));
+            }
+            Slot::Partial(_) => {
+                let reduce = before(operand, TransitionKind::AllReduce);
+                return Err(illegal(Rule::NonlinearOnPartial, operand, axis, reduce));
+            }
+            _ => {}
         }
     }
     weighted(&[], slots, false, axis)

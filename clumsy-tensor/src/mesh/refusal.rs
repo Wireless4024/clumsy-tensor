@@ -121,8 +121,9 @@ pub enum DrawFault {
 pub enum Rule {
     /// An operation that is not linear was applied to contributions before their reduction.
     NonlinearOnPartial,
-    /// A whole value was added to every contribution, or weighed with it, so the reduction
-    /// would count it once for each coordinate.
+    /// A whole value was added to every contribution, or whole weights were summed beside the
+    /// contributions they weigh, so the reduction would count the whole operand once for each
+    /// coordinate.
     BiasOnContribution,
     /// Two partials were multiplied: the product of sums is not the sum of the products.
     ProductOfPartials,
@@ -137,8 +138,9 @@ pub enum Rule {
     /// Two partials of different kinds were added: their contributions belong to different
     /// reductions.
     KindsDisagree,
-    /// An operation was applied to a partial whose kind passes through no arithmetic: only
-    /// transitions take it.
+    /// A partial was given to an operation its kind does not pass through. A weighted mean and
+    /// a maximum take no arithmetic before their reduction, and the candidates of a maximum are
+    /// collected before any piece of the result is taken.
     KindPassesNothing,
     /// One use sends back a cotangent that is spread differently from the value's own along
     /// more than one axis, or in a way no single transition repairs.

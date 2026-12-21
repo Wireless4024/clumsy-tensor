@@ -711,8 +711,11 @@ before widening it for an F32 cotangent request.
 
 `clumsy_tensor::mesh` computes [values spread over a mesh](../tensors/mesh.md):
 a region runs once per coordinate on local tensors. Along one mesh axis a
-value is a replica, a shard of one tensor axis, a partial sum, or pinned to
-one index. The operands of a step have one dense element type.
+value is a replica, a shard of one tensor axis, a partial (a contribution to a
+reduction that has not happened yet), or pinned to one index. The operands of
+a step have one dense element type, except that the choice of a maximum takes
+the U32 indices of its candidates beside their values. `silu`, `add`, `mul`
+and `linear` take element types that have a cotangent, so not an index.
 
 | Operation | Operands along a mesh axis | Result there |
 | --- | --- | --- |

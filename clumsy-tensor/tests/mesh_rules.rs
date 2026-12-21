@@ -717,6 +717,27 @@ fn a_weighted_mean_refuses_what_it_cannot_weigh() {
     assert_eq!(pair.layout.spread(MeshAxis::Replica), Some(&mean()));
     assert_eq!(pair.layout.spread(SLICE), Some(&Spread::Replica));
 
+    // Contributions are reduced before they are weighed or weigh anything. Whole weights
+    // beside them would be counted once for each coordinate.
+    let shares = partial(&[4, 8]);
+    let reduce = |rule, operand, contribution| illegal(rule, operand, before(contribution, TransitionKind::AllReduce));
+    assert_eq!(
+        refused(&weighted(&[1]), &[&shares, &whole]),
+        reduce(Rule::BiasOnContribution, 1, 0),
+    );
+    assert_eq!(
+        refused(&weighted(&[1]), &[&whole, &shares]),
+        reduce(Rule::SpreadsDisagree, 1, 1),
+    );
+    assert_eq!(
+        refused(&weighted(&[1]), &[&shares, &sharded]),
+        reduce(Rule::SpreadsDisagree, 0, 0),
+    );
+    assert_eq!(
+        refused(&weighted(&[1]), &[&shares, &shares]),
+        reduce(Rule::ProductOfPartials, 1, 0),
+    );
+
     // No arithmetic takes a mean that has not happened yet.
     let pair = spread(&[4, 1, 2], mean());
     let reduce = |operand| {
@@ -835,4 +856,31 @@ fn a_maximum_refuses_what_it_cannot_choose_among() {
         refused(&OpClass::MaxOfCandidates, &[&collected, &short]),
         Cause::Shape { operand: 1 }
     );
+
+    // Each coordinate brings one candidate to the collection.
+    let all_reduce = OpClass::Transition(Transition::AllReduce { axis: SLICE });
+    assert_eq!(
+        refused(&all_reduce, &[&spread(&[4, 1, 2], maximum())]),
+        Cause::Shape { operand: 0 }
+    );
+    // A coordinate needs every candidate to choose, and a choice is not linear in them.
+    let cut = spread(&[4, 1, 2], shard(2, &halves(2)));
+    assert_eq!(
+        refused(&OpClass::MaxOfCandidates, &[&cut, &as_index(&cut)]),
+        illegal(Rule::UnsupportedCut, 0, before(0, TransitionKind::AllGather)),
+    );
+    let shares = partial(&[4, 1, 2]);
+    assert_eq!(
+        refused(&OpClass::IndexOfCandidates, &[&shares, &as_index(&collected)]),
+        illegal(Rule::NonlinearOnPartial, 0, before(0, TransitionKind::AllReduce)),
+    );
+
+    // An index is handed on as it is: arithmetic takes element types that have a cotangent.
+    let index = as_index(&replica(&[4, 1]));
+    assert_eq!(refused(&OpClass::Elementwise, &[&index]), Cause::Format { operand: 0 });
+    assert_eq!(refused(&OpClass::Add, &[&index, &index]), Cause::Format { operand: 0 });
+    assert_eq!(refused(&OpClass::Mul, &[&index, &index]), Cause::Format { operand: 0 });
+    let gather = OpClass::Transition(Transition::AllGather { axis: SLICE });
+    let cut = as_index(&spread(&[4, 8], shard(1, &columns)));
+    assert_eq!(compose(&gather, &[&cut]).unwrap(), as_index(&replica(&[4, 8])));
 }

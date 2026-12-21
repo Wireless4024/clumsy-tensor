@@ -77,7 +77,7 @@ owner's place on them. Along each axis a value is one of these:
 | --- | --- | --- |
 | Replica | A copy of the value | `Spread::Replica` |
 | Shard | Its pieces of one tensor axis, joined in their global order | `Spread::Shard` with a `PieceMap` |
-| Partial | A contribution to a sum that has not happened yet | The result of `linear_partial` or `sum_squares`; it has its own type, `MeshPartial`. A weighted mean and a maximum before their reduction are a `MeshMean` and a `MeshMax` |
+| Partial | A contribution to a reduction that has not happened yet | The result of `linear_partial` or `sum_squares`; it has its own type, `MeshPartial`. A weighted mean and a maximum before their reduction are a `MeshMean` and a `MeshMax` |
 | Pinned | The value, at one index of the axis. The other coordinates hold nothing and pass `None` | `MeshLayout::at` |
 
 A `PieceMap` cuts a tensor axis into pieces and names the holder of each. A
@@ -198,7 +198,8 @@ value would find there, however the value is cut.
   five transitions and the two draws. There is no reshape, indexing,
   normalization or attention on a mesh value.
 - **An input is never a partial.** A region takes replicas, shards and pinned
-  values, and may hand a partial back.
+  values, and may hand back a `MeshPartial`. A `MeshMean` and a `MeshMax` are
+  reduced inside the region.
 - **One transition per cotangent.** A use whose cotangent is spread otherwise
   than its value's along two mesh axes is refused in the dry run.
 - **Four kinds of partial.** A sum and a sum of squares add to their own
@@ -208,8 +209,8 @@ value would find there, however the value is cut.
   also BF16, and the tensor axes they contract may be cut along one mesh axis.
 - **A maximum travels whole.** Every coordinate holds one candidate from each
   owner while it chooses, and `reduce_scatter` of a maximum sends what
-  `all_reduce` sends before each coordinate keeps its pieces. The maximum runs
-  where the single-owner `max_with_index` does: on the CPU, CUDA and HIP.
+  `all_reduce` sends before each coordinate keeps its pieces. The maximum uses
+  only operations the CPU, CUDA and HIP have, and has run on the CPU.
 - **Checked on the CPU**, with F64, F32 and BF16 values. On cards one case is
   tested: a block like the one above in F32 as a
   [gang](../runtime/gangs.md#limits), with CUDA at slot 0 and HIP at slot 1.
