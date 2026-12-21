@@ -16,11 +16,14 @@ use clumsy_runtime::{
     },
     time::sleep,
 };
-use futures_util::future::{
-    join as both,
-    join3,
-    try_join,
-    try_join_all,
+use futures_util::{
+    FutureExt as _,
+    future::{
+        join as both,
+        join3,
+        try_join,
+        try_join_all,
+    },
 };
 use std::{
     io,
@@ -129,6 +132,24 @@ fn a_bootstrap_is_whole_or_absent() {
 }
 
 #[test]
+fn settings_read_back_from_their_text() {
+    let settings = Entries::new([("mesh", "1x1x2"), ("build", "a=b"), ("empty", "")]).unwrap();
+    assert_eq!(settings.to_string(), "build=a=b,empty=,mesh=1x1x2");
+    assert_eq!(Entries::parse(&settings.to_string()).unwrap(), settings);
+
+    // What would read back as other settings is no setting.
+    for name in ["", "a=b", "a,b"] {
+        let told = refused(&Entries::new([(name, "1")]).unwrap_err());
+        assert_eq!(told, format!("`{name}` is no name for a setting"));
+    }
+    let told = refused(&Entries::new([("cpus", "0,1")]).unwrap_err());
+    assert_eq!(told, "the setting `cpus` has a comma in its value");
+    assert!(refusal(&Entries::parse("=1").unwrap_err()).is_some());
+    let told = refused(&Entries::new([("mesh", "1"), ("mesh", "2")]).unwrap_err());
+    assert_eq!(told, "the setting `mesh` is given twice");
+}
+
+#[test]
 fn the_meeting_point_names_what_it_refuses() {
     let gang = identity(2);
     let hello = |gang: &Identity, slot| Hello {
@@ -210,6 +231,7 @@ fn the_meeting_point_names_what_it_refuses() {
             .to_string()
             .ends_with("before the gang is complete")
     );
+    assert_eq!(point.bind(2).unwrap_err().to_string(), "a gang of 2 has no slot 2");
 
     let table = point.arrive(hello(&gang, 0)).unwrap().expect("every slot has arrived");
     assert_eq!(&*table.seats()[1].session, "127.0.0.1:1");
@@ -391,6 +413,43 @@ fn another_transfer_is_named_and_ends_the_attempt() {
             ended.contains("the session with slot 0 ended before its goodbye"),
             "{ended}"
         );
+    });
+}
+
+#[test]
+fn an_attempt_that_ended_does_not_start() {
+    let gang = identity(2);
+    let (rendezvous, host) = meeting(&gang, LONG);
+    let joined = async |slot| join(&bootstrap(&gang, slot, &rendezvous), &Entries::default()).await;
+    let told = clumsy_runtime::run(async {
+        let (first, second) = try_join(joined(0), joined(1)).await.unwrap();
+        // The first member's attempt ends while it waits for the word to go, which still comes.
+        let ending = async { first.poison("stop") };
+        let (started, (), _) = join3(first.start(), ending, second.start()).await;
+        started.unwrap_err().to_string()
+    });
+    host.join().unwrap().unwrap();
+    assert!(told.ends_with("stop"), "{told}");
+}
+
+#[test]
+fn an_exchange_given_up_part_way_ends_the_attempt() {
+    pair(LONG, async |first, second| {
+        let mut landing = HostLanding::new(8);
+        // Polled once, the receive has asked for its chunk. Then it is dropped.
+        let given_up = first.route(1).unwrap().receive(b"half", 8, &mut landing).now_or_never();
+        assert!(given_up.is_none());
+        let told = first.check().unwrap_err().to_string();
+        assert!(told.ends_with("slot 0 gave up receiving from slot 1"), "{told}");
+        // The peer's side of the transfer ends with it.
+        second.route(0).unwrap().send(b"half", b"12345678").await.unwrap_err();
+    });
+
+    // A name too long for a credit ends the attempt as any other failure does.
+    pair(LONG, async |first, _second| {
+        let told = received(&first, 1, &[0; 257], 0).await.unwrap_err().to_string();
+        assert!(told.ends_with("a transfer label is too long"), "{told}");
+        first.check().unwrap_err();
     });
 }
 

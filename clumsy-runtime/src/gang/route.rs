@@ -22,7 +22,11 @@ use crate::{
     },
 };
 use futures_channel::oneshot;
-use futures_util::future::join;
+use futures_util::{
+    FutureExt as _,
+    TryFutureExt as _,
+    future::join,
+};
 use std::{
     cell::Cell,
     fmt,
@@ -137,6 +141,14 @@ impl fmt::Display for Label<'_> {
     }
 }
 
+/// A label both ends can name in a credit.
+fn named(label: &[u8]) -> io::Result<()> {
+    if label.len() > LABEL_MAX {
+        return Err(io::Error::other("a transfer label is too long"));
+    }
+    Ok(())
+}
+
 /// The way to one peer of the gang.
 pub struct Route {
     shared: Rc<Shared>,
@@ -185,6 +197,7 @@ impl Route {
         let _turn = self.sending.acquire().await;
         let total = source.byte_len();
         let chunks = async {
+            named(label)?;
             let mut report = TransferReport {
                 requested_bytes: total,
                 ..Default::default()
@@ -231,11 +244,9 @@ impl Route {
     /// flight that has nowhere to land. Every failure, a wait past the deadline and a receive
     /// dropped part-way end the attempt.
     pub async fn receive(&self, label: &[u8], bytes: usize, landing: &mut impl Landing) -> io::Result<()> {
-        if label.len() > LABEL_MAX {
-            return Err(io::Error::other("a transfer label is too long"));
-        }
         let _turn = self.receiving.acquire().await;
         let chunks = async {
+            named(label)?;
             let mut offset = 0;
             loop {
                 let length = self.chunk.min(bytes - offset);
@@ -248,7 +259,7 @@ impl Route {
                 let posted = self.endpoint.recv_into(DATA, length, destination);
                 let asked = self.endpoint.send_tagged(CREDIT, credit);
                 let (landed, asked) = self
-                    .within("for a chunk it asked for", async { Ok(join(posted, asked).await) })
+                    .within("for a chunk it asked for", join(posted, asked).map(Ok))
                     .await?;
                 asked.0?;
                 landed.result?;
@@ -266,15 +277,14 @@ impl Route {
     /// for one. Both ends call it in the same order. A peer that holds other bytes is
     /// [refused](super::Refusal), and the attempt ends.
     pub async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
-        if ours.len() > AGREE_MAX {
-            return Err(io::Error::other("what the peers agree on is too long"));
-        }
         let _turn = self.agreeing.acquire().await;
         let compared = async {
+            if ours.len() > AGREE_MAX {
+                return Err(io::Error::other(format!("the {what} is too long to agree on")));
+            }
             let said = self.endpoint.send_tagged(AGREE, ours.to_vec());
             let heard = self.endpoint.recv_tagged(AGREE, Vec::with_capacity(AGREE_MAX));
-            let exchanged = async { Ok(join(said, heard).await) };
-            let ((said, _), (heard, theirs)) = self.within("to agree", exchanged).await?;
+            let ((said, _), (heard, theirs)) = self.within("to agree", join(said, heard).map(Ok)).await?;
             said?;
             heard?;
             if *theirs != *ours {
@@ -296,8 +306,7 @@ impl Route {
             let goodbye = goodbye.ok_or_else(|| io::Error::other("goodbye was said before"))?;
             self.endpoint.send_tagged(CONTROL, GOODBYE.to_vec()).await.0?;
             let early = |_| io::Error::other("the session ended before its goodbye");
-            self.within("for its goodbye", async { goodbye.await.map_err(early) })
-                .await
+            self.within("for its goodbye", goodbye.map_err(early)).await
         };
         self.guarded("parting from", parted).await
     }

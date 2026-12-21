@@ -51,7 +51,7 @@ use futures_util::{
 use std::{
     cell::{
         Cell,
-        RefCell,
+        OnceCell,
     },
     io,
     net::Shutdown,
@@ -71,8 +71,8 @@ pub(super) struct Shared {
     pub gang: Identity,
     pub slot: u32,
     pub pass_deadline: Duration,
-    poisoned: RefCell<Option<Rc<str>>>,
-    sessions: RefCell<Vec<TcpStream>>,
+    poisoned: OnceCell<Box<str>>,
+    sessions: Box<[TcpStream]>,
 }
 
 impl Shared {
@@ -80,21 +80,20 @@ impl Shared {
     /// a supervisor reads it: every session closes at once, and a frame that carried the
     /// cause would race that close.
     pub fn poison(&self, cause: &str) {
-        if self.poisoned.borrow().is_some() {
+        if self.poisoned.set(cause.into()).is_err() {
             return;
         }
-        *self.poisoned.borrow_mut() = Some(cause.into());
         eprintln!(
             "clumsy gang: {} slot {} ends its attempt: {cause}",
             self.gang, self.slot
         );
-        for session in self.sessions.borrow().iter() {
+        for session in &self.sessions {
             let _ = session.shutdown(Shutdown::Both);
         }
     }
 
     pub fn check(&self) -> io::Result<()> {
-        match &*self.poisoned.borrow() {
+        match self.poisoned.get() {
             Some(cause) => Err(io::Error::other(format!(
                 "the attempt carries nothing any more: {cause}"
             ))),
@@ -196,8 +195,8 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         gang: gang.clone(),
         slot,
         pass_deadline: bootstrap.pass_deadline,
-        poisoned: RefCell::new(None),
-        sessions: RefCell::new(sessions.iter().map(|(_, session)| session.clone()).collect()),
+        poisoned: OnceCell::new(),
+        sessions: sessions.iter().map(|(_, session)| session.clone()).collect(),
     });
     let opened = sessions.into_iter().map(|(peer, session)| async move {
         // The transport is pinned: every member must pick the same one, and a session that
@@ -350,7 +349,8 @@ impl Attempt {
         let told = async {
             send_frame(&self.meeting, ToMeeting::Bound.frame()).await?;
             match heard(&self.meeting, "the word to go").await? {
-                FromMeeting::Go => Ok(()),
+                // The attempt may have ended while this member waited for the word.
+                FromMeeting::Go => self.shared.check(),
                 FromMeeting::Refused(reason) => Err(refuse(format!("the meeting point refused the start: {reason}"))),
                 FromMeeting::Table(_) => Err(malformed("the table came twice")),
             }
@@ -374,10 +374,12 @@ impl Attempt {
 
     /// Part from every peer: say goodbye on each session and wait for the peer's. A session
     /// that ends without one is a failure, so a member that leaves early is told apart from
-    /// one that is done.
-    pub async fn finish(self) -> io::Result<()> {
-        try_join_all(self.routes.iter().flatten().map(Route::farewell)).await?;
-        self.finished.set(true);
+    /// one that is done. An attempt that has finished has nothing left to part from.
+    pub async fn finish(&self) -> io::Result<()> {
+        if !self.finished.get() {
+            try_join_all(self.routes.iter().flatten().map(Route::farewell)).await?;
+            self.finished.set(true);
+        }
         Ok(())
     }
 }

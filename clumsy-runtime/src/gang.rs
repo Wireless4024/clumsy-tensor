@@ -120,6 +120,9 @@ impl fmt::Display for Identity {
 }
 
 /// Named settings, in the order of their names. No name appears twice.
+///
+/// A name is not empty and holds no `=` or comma, and a value holds no comma, so settings read
+/// back from the [text](Self::parse) they are written as.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Entries(Box<[(Box<str>, Box<str>)]>);
 
@@ -129,6 +132,14 @@ impl Entries {
             .into_iter()
             .map(|(name, value)| (name.into(), value.into()))
             .collect();
+        for (name, value) in &entries {
+            if name.is_empty() || name.contains(['=', ',']) {
+                return Err(refuse(format!("`{name}` is no name for a setting")));
+            }
+            if value.contains(',') {
+                return Err(refuse(format!("the setting `{name}` has a comma in its value")));
+            }
+        }
         entries.sort();
         if let Some(twice) = entries.windows(2).find(|pair| pair[0].0 == pair[1].0) {
             return Err(refuse(format!("the setting `{}` is given twice", twice[0].0)));
@@ -136,13 +147,12 @@ impl Entries {
         Ok(Self(entries.into()))
     }
 
-    /// Comma-separated `name=value` assignments. A value holds no comma.
+    /// Comma-separated `name=value` assignments, as [`Display`](fmt::Display) writes them.
     pub fn parse(text: &str) -> io::Result<Self> {
         let assignments = text.split(',').filter(|assignment| !assignment.is_empty());
         let entries = assignments.map(|assignment| {
             assignment
                 .split_once('=')
-                .filter(|(name, _)| !name.is_empty())
                 .ok_or_else(|| refuse(format!("`{assignment}` is not a `name=value` setting")))
         });
         Self::new(entries.collect::<io::Result<Vec<_>>>()?)

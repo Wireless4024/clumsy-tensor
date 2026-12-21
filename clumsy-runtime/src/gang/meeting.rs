@@ -195,12 +195,17 @@ impl MeetingPoint {
     /// Mark a seated member bound. The answer is whether every slot is, which is the word to
     /// go.
     pub fn bind(&mut self, slot: u32) -> Result<bool, Refusal> {
-        if self.absent().next().is_some() {
+        let Some(bound) = self.bound.get_mut(slot as usize) else {
+            return Err(Refusal(
+                format!("a gang of {} has no slot {slot}", self.gang.slots).into(),
+            ));
+        };
+        if self.seats.iter().any(Option::is_none) {
             return Err(Refusal(
                 format!("slot {slot} is bound before the gang is complete").into(),
             ));
         }
-        if std::mem::replace(&mut self.bound[slot as usize], true) {
+        if std::mem::replace(bound, true) {
             return Err(Refusal(format!("slot {slot} is bound twice").into()));
         }
         Ok(self.bound.iter().all(|bound| *bound))
