@@ -264,6 +264,9 @@ async fn raw_contracts(device: &Device) -> Result<()> {
     for mode in 0..4 {
         raw(device, fixtures::modes(mode)).await?;
     }
+    for case in fixtures::overwrite_columns() {
+        raw(device, case).await?;
+    }
     for hot in [false, true] {
         raw(
             device,

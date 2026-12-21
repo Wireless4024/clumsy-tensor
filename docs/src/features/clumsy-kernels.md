@@ -500,6 +500,10 @@ index and source/output extents fit I32. The flat entry loads two valid
 cotangents before their sequential additions, preserving source order without
 global scratch or floating atomics. Smaller selections keep shared lists;
 nonvector resource-limited cases and other excluded shapes keep the scalar map.
+
+For overwrite scatter, CPU/CUDA/HIP can group long index rows in workgroup
+memory. Only the last source write receives the corresponding gradient, and
+overwritten base cells receive zero. Scalar searches cover excluded shapes.
 The low-level entry and packet contract are described in the
 [indexing family](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/indexing/README.md).
 

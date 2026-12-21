@@ -63,7 +63,7 @@ pub fn admit<I, T, O>(args: &IndexBackwardArgs<I, T, O>) -> Result<u64, LaunchEr
 #[clumsy_compute::kernel(plan)]
 pub fn plan<I, T, O>(args: &IndexBackwardArgs<I, T, O>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
     let mut decision = LaunchPlan::linear(admit(args)?, 256, 4, context)?;
-    if args.mode != 0 || args.len > i32::MAX as u64 {
+    if args.mode == 1 || args.len > i32::MAX as u64 {
         return Ok(decision);
     }
     if let LaunchDecision::Run(plan) = &mut decision {
@@ -71,6 +71,7 @@ pub fn plan<I, T, O>(args: &IndexBackwardArgs<I, T, O>, _: &(), context: &Launch
         let workgroup_size = 1u32 << plan.config.workgroup_size[0].ilog2();
         let bytes = shared_bytes(context);
         let lanes = grouped_lanes(
+            args.mode,
             args.index_count,
             args.vector_indices != 0,
             (workgroup_size as usize / 2).min(gpu.max_workgroup_size[1] as usize / 2),
@@ -107,9 +108,16 @@ const GROUP_TILE: u32 = 256;
 
 #[cfg(clumsy_host)]
 #[inline(always)]
-fn grouped_lanes(source: u64, vector: bool, limit: usize, bytes: usize) -> usize {
+fn grouped_lanes(mode: u32, source: u64, vector: bool, limit: usize, bytes: usize) -> usize {
     if source > i32::MAX as u64 {
         return 0;
+    }
+    if mode >= 2 {
+        // Give a whole workgroup to a row. Short scans don't have even one
+        // ID per worker to amortize clearing and building the heads.
+        return usize::from(
+            limit != 0 && source >= GROUP_TILE as u64 && GROUP_TILE as usize + source as usize <= bytes / 4,
+        );
     }
     crate::update_execution::lanes(
         GROUP_TILE as usize + source as usize,
@@ -140,23 +148,24 @@ where
     use clumsy_compute::workgroup;
     let vector = args.vector_indices() != 0;
     #[cfg(any(clumsy_cuda, clumsy_hip))]
-    let (mut job, step, workgroup_size, lanes) = {
-        if execution::workgroup_size_y() == 1 {
-            return false;
-        }
-        (
-            execution::workgroup_id_x() as usize,
-            execution::num_workgroups_x() as usize,
-            execution::workgroup_size_x() * execution::workgroup_size_y(),
-            execution::workgroup_size_y() / 2,
-        )
-    };
+    let (mut job, step, workgroup_size, lanes) = (
+        execution::workgroup_id_x() as usize,
+        execution::num_workgroups_x() as usize,
+        execution::workgroup_size_x() * execution::workgroup_size_y(),
+        execution::workgroup_size_y() / 2,
+    );
     #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
     let (mut job, step, workgroup_size, lanes) = {
         if args.len() > i32::MAX as u64 {
             return false;
         }
-        let lanes = grouped_lanes(args.index_count(), vector, 128, crate::operations::SCATTER_SHARED_BYTES);
+        let lanes = grouped_lanes(
+            args.mode(),
+            args.index_count(),
+            vector,
+            128,
+            crate::operations::SCATTER_SHARED_BYTES,
+        );
         if lanes == 0 {
             return false;
         }
@@ -167,6 +176,16 @@ where
     let axis = args.axis() as usize;
     let count = axes.get(axis) as u32;
     let source_count = args.index_count() as u32;
+    let mode = args.mode();
+    let bound = axes.get(rank + axis);
+    // Overwrite needs only heads, not successor links. Spend the same shared
+    // budget on a wider destination tile. Source gradients look up arbitrary
+    // IDs, so the entire destination row must fit one such tile.
+    let tile = if mode == 0 {
+        GROUP_TILE
+    } else {
+        GROUP_TILE + source_count
+    };
     let gradient_step = axes.get(2 * rank + axis) as usize;
     let index_step = axes.get(3 * rank + axis) as usize;
     let mut right = 1usize;
@@ -174,7 +193,7 @@ where
         right *= axes.get(a) as usize;
     }
     let rows = args.len() as usize / count as usize;
-    let tiles = count.div_ceil(GROUP_TILE) as usize;
+    let tiles = count.div_ceil(tile) as usize;
     let jobs = tiles * rows.div_ceil(lanes as usize);
     let state_lanes = if vector { 1 } else { lanes };
     let words = (GROUP_TILE + source_count) * state_lanes;
@@ -214,18 +233,18 @@ where
     clumsy_compute::memory::LaunchShared::<u32>::first(words as usize)
         .with_scratch::<{ crate::operations::SCATTER_SHARED_BYTES / 4 }>(|state| {
             while job < jobs {
-                let start = (job % tiles) as u32 * GROUP_TILE;
+                let start = (job % tiles) as u32 * tile;
                 let group = job / tiles * lanes as usize;
-                let end = (start + GROUP_TILE).min(count);
+                let end = (start + tile).min(count);
                 let groups = crate::grouping::Groups {
                     state,
                     start,
-                    end,
-                    tile: GROUP_TILE,
+                    end: if mode == 2 { bound as u32 } else { end },
+                    tile,
                     source: source_count,
                     lanes: state_lanes,
                     last_axis: right == 1,
-                    additive: true,
+                    additive: mode == 0,
                 };
                 workers.phase_linear(
                     #[inline(always)]
@@ -285,7 +304,7 @@ where
                             let mut destination = start + worker.first;
                             while destination < end {
                                 let mut value = A::zero();
-                                if worker.in_gradient {
+                                if worker.in_gradient && mode == 0 {
                                     let mut position = groups.head(worker.lane, destination);
                                     while position != 0 {
                                         value = A::add(
@@ -299,6 +318,24 @@ where
                                         );
                                         position = groups.successor(worker.lane, position);
                                     }
+                                } else if worker.in_gradient && mode == 2 {
+                                    // Only the final source position for this ID may read the seed.
+                                    let id = args.indices().get(worker.index + destination as usize * index_step);
+                                    if !id.masked()
+                                        && id.valid(bound)
+                                        && groups.head(worker.lane, id.position() as u32) == destination + 1
+                                    {
+                                        value = args
+                                            .gradient()
+                                            .get(worker.gradient + id.position() * gradient_step)
+                                            .conv();
+                                    }
+                                } else if worker.in_gradient && groups.head(worker.lane, destination) == 0 {
+                                    // An untouched base reads its own coordinate, never a source ID.
+                                    value = args
+                                        .gradient()
+                                        .get(worker.gradient + destination as usize * gradient_step)
+                                        .conv();
                                 }
                                 args.output().set(out + destination as usize * right, value.conv::<O>());
                                 destination += workers_per_lane;
@@ -327,7 +364,7 @@ where
 /// normalized non-axis index strides and a readable index_count-element strided
 /// vector, independently of which output rows intersect the cotangent. Native
 /// geometry comes from plan: Y/2
-/// encodes cooperative selection lanes, and Z is one. Empty work touches no
+/// encodes cooperative grouping lanes, and Z is one. Empty work touches no
 /// pointer; an absent contributor writes positive zero rather than reading grad.
 #[inline(always)]
 pub unsafe fn map<I, T, O, A>(args: &impl IndexBackwardArgsView<I, T, O>)
@@ -340,10 +377,6 @@ where
     if args.len() == 0 {
         return;
     }
-    #[cfg(not(clumsy_spirv))]
-    if args.mode() == 0 && grouped::<I, T, O, A>(args) {
-        return;
-    }
     let rank = args.axes().rank();
     let axes = args.axes().external_handle();
     let axis = args.axis() as usize;
@@ -352,6 +385,24 @@ where
     let gs = axes.get(2 * rank + axis) as usize;
     let is = axes.get(3 * rank + axis) as usize;
     let bound = axes.get(rank + axis) as usize;
+    #[cfg(not(clumsy_spirv))]
+    {
+        #[cfg(any(clumsy_cuda, clumsy_hip))]
+        let cooperative = clumsy_compute::execution::workgroup_size_y() > 1;
+        #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+        let cooperative = mode != 1;
+        if cooperative {
+            // Only the device sees the cotangent shape. When a full head
+            // table won't fit, only Y=0 runs the X-only scalar traversal.
+            if mode == 2 && bound > count.saturating_add(GROUP_TILE as usize) {
+                if clumsy_compute::execution::local_id_y() != 0 {
+                    return;
+                }
+            } else if grouped::<I, T, O, A>(args) {
+                return;
+            }
+        }
+    }
     RawTensor::new(args.output(), Contiguous::new(args.len() as usize)).generate(
         #[inline(always)]
         |index| {
