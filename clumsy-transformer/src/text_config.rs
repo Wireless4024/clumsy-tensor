@@ -2,12 +2,10 @@
 //! JSON numbers, including the family-specific precision of the RMS epsilon.
 use anyhow::ensure;
 use clumsy_nn::{
-    Embedding,
     Linear,
     Result,
     U24,
     VarBuilder,
-    embedding,
     linear_b,
 };
 use serde::{
@@ -37,10 +35,6 @@ pub(crate) fn checked_vocab_size(vocab_size: usize) -> Result<usize> {
 }
 
 impl TokenConfig {
-    pub(crate) async fn embedding(&self, v: VarBuilder) -> Result<Embedding> {
-        embedding(checked_vocab_size(self.vocab_size)?, self.hidden_size, v).await
-    }
-
     pub(crate) async fn table(&self, packed: bool, v: VarBuilder) -> Result<crate::weights::TokenTable> {
         crate::weights::TokenTable::load(checked_vocab_size(self.vocab_size)?, self.hidden_size, packed, v).await
     }
@@ -87,8 +81,8 @@ mod tests {
             }))?;
             let variables = || VarBuilder::from_store(VarStore::new(), DType::BF16, Device::Cpu);
             let errors = [
-                tokens.embedding(variables()).await.err(),
                 tokens.table(false, variables()).await.err(),
+                tokens.table(true, variables()).await.err(),
                 tokens.head(variables()).await.err(),
             ];
             for error in errors {

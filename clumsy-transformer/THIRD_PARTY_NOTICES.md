@@ -619,10 +619,12 @@ inputs, merged embeddings, positions, Gemma PLE, logits and caches in
 methods, including the full Qwen position planner before split-image chunks;
 it does not copy the Python implementation or distribute pretrained weights.
 
-The GGUF chat importer (`src/chat/gguf.rs`) uses the Qwen3.5
+The GGUF importer in `src/qwen/qwen3_5/gguf.rs` uses the Qwen3.5
 [tokenizer.json](https://huggingface.co/Qwen/Qwen3.5-9B/blob/main/tokenizer.json)
-split expression (Apache-2.0; see [LICENSE-APACHE](LICENSE-APACHE)).
-Its byte-level BPE configuration and token IDs are reconstructed from the
+split expression. `src/smollm/smollm3/gguf.rs` uses the split expression from
+[HuggingFaceTB/SmolLM3-3B tokenizer.json](https://huggingface.co/HuggingFaceTB/SmolLM3-3B/blob/fcdab600285a1a9288ed2b08a38e2499bb9cca79/tokenizer.json).
+Both expressions are embedded as Rust string literals (Apache-2.0; see
+[LICENSE-APACHE](LICENSE-APACHE)). The importer reconstructs BPE from the
 user's GGUF. No vocabulary, merges, weights or chat template are bundled.
 The independent reference for GGUF tokenization and stop IDs in
 `tests/qwen_gguf.rs` is llama.cpp `ab76459b0`, vocab-only.

@@ -163,7 +163,9 @@ can prepare fresh pixels without saved image features.
 
 For an **original GGUF**, leave `weight_qat_format` unset: each selected tensor keeps its own source encoding. A split GGUF qualifies; a view with native replacements already applied can reload for inference, but cannot start a new QAT run. A Q8 projection in an ordinary native checkpoint can be a frozen LoRA base, but is neither a dense QAT target nor an original GGUF. Invalid selections fail rather than falling back to ordinary dense training.
 
-The `weight_qat` Parquet example below uses a Qwen3.5 GGUF with a supported text tokenizer. For SmolLM3 and Gemma 4, pass token IDs to the model API. The SmolLM3 round-trip check selects `model.layers.0.self_attn.q_proj` in a tied, unscaled GGUF with Q8_0 query and key weights; the key stays frozen.
+The `weight_qat` Parquet example below uses a Qwen3.5 GGUF with a
+[supported embedded text tokenizer](transformers.md#embedded-gguf-tokenizers).
+For a checkpoint without one, pass token IDs to the model API. The SmolLM3 round-trip check selects `model.layers.0.self_attn.q_proj` in a tied, unscaled GGUF with Q8_0 query and key weights; the key stays frozen.
 
 ```sh
 CLUMSY_DEVICE='cuda(0)' CLUMSY_KERNEL_IMAGES=/path/to/sm89 \

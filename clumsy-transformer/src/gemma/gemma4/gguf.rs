@@ -13,6 +13,98 @@ use clumsy_nn::{
     MetadataSizes,
 };
 
+pub(super) fn tokenizer(archive: &GgufArchive<'_>, vocab_size: usize) -> Result<tokenizers::Tokenizer> {
+    use anyhow::{
+        Error,
+        bail,
+    };
+    use tokenizers::{
+        AddedToken,
+        SplitDelimiterBehavior,
+        decoders::{
+            byte_fallback::ByteFallback,
+            fuse::Fuse,
+            sequence::Sequence,
+        },
+        models::bpe::BPE,
+        normalizers::replace::Replace,
+        pre_tokenizers::split::Split,
+        processors::template::{
+            SpecialToken,
+            TemplateProcessing,
+        },
+    };
+
+    let bpe = crate::chat::gguf::Bpe::read(archive, "gemma4", None)?;
+    let unknown = bpe
+        .unknown
+        .context("missing GGUF tokenizer.ggml.unknown_token_id for gemma4")?;
+    let builder = BPE::builder()
+        .unk_token(unknown.into())
+        .fuse_unk(true)
+        .byte_fallback(true);
+    let mut bytes = 0;
+    let mut has_space = false;
+    let mut tokenizer = bpe.build(builder, |token, kind| match kind {
+        // The chat stop is <turn|>. The original <eos> remains special even though
+        // the conversion marks it NORMAL. Tool and channel markers are special too.
+        1 if token != "<eos>" => {
+            has_space |= token == "▁";
+            Ok(None)
+        }
+        1 | 3 | 4 => Ok(Some(AddedToken::from(token, true))),
+        6 => {
+            let hex = |c: &u8| c.is_ascii_hexdigit() && !c.is_ascii_lowercase();
+            ensure!(
+                matches!(token.as_bytes(), [b'<', b'0', b'x', a, b, b'>'] if hex(a) && hex(b)),
+                "invalid gemma4 byte token {token:?}"
+            );
+            bytes += 1;
+            Ok(None)
+        }
+        _ => bail!("unsupported gemma4 token type {kind}"),
+    })?;
+    ensure!(
+        bytes == 256,
+        "incomplete GGUF gemma4 byte fallback table: {bytes} entries"
+    );
+    // The decoder replaces the space marker before it reassembles fallback bytes.
+    ensure!(
+        has_space,
+        "missing normal gemma4 space token '▁' in tokenizer.ggml.tokens"
+    );
+    tokenizer.with_normalizer(Some(Replace::new(" ", "▁").map_err(Error::msg)?));
+    tokenizer.with_pre_tokenizer(Some(
+        Split::new(" ", SplitDelimiterBehavior::MergedWithPrevious, false).map_err(Error::msg)?,
+    ));
+    tokenizer.with_decoder(Some(Sequence::new(vec![
+        Replace::new("▁", " ").map_err(Error::msg)?.into(),
+        ByteFallback::default().into(),
+        Fuse::new().into(),
+    ])));
+    if bpe.add_bos {
+        let (bos, id) = bpe
+            .bos
+            .context("GGUF add_bos_token requires tokenizer.ggml.bos_token_id")?;
+        ensure!(
+            (id as usize) < vocab_size,
+            "GGUF automatic BOS ID {id} is outside the model vocabulary ({vocab_size} rows)"
+        );
+        // The vocabulary spelling can itself be template syntax, such as `$A`.
+        let bos = SpecialToken::new("BOS".into(), vec![id], vec![bos.into()]).map_err(Error::msg)?;
+        let processor = TemplateProcessing::builder()
+            .try_single("BOS $A")
+            .map_err(Error::msg)?
+            .try_pair("BOS $A $B:1")
+            .map_err(Error::msg)?
+            .special_tokens(vec![bos])
+            .build()
+            .map_err(Error::msg)?;
+        tokenizer.with_post_processor(Some(processor));
+    }
+    Ok(tokenizer)
+}
+
 pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
     use crate::model::gguf::{
         Eos,

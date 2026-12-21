@@ -7,6 +7,12 @@ use anyhow::{
 };
 use clumsy_nn::GgufArchive;
 
+pub(super) fn tokenizer(archive: &GgufArchive<'_>, _vocab_size: usize) -> Result<tokenizers::Tokenizer> {
+    // SmolLM3 tokenizer.json groups up to three digits and prefers exact vocabulary hits.
+    const SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    crate::chat::gguf::byte_level(archive, "smaug-bpe", SPLIT, true)
+}
+
 pub(super) fn config(a: &GgufArchive<'_>) -> Result<Config> {
     #[derive(serde::Deserialize)]
     struct Geometry {

@@ -121,7 +121,13 @@ pub(crate) trait ModelConfig: Debug {
     ) -> ModelLoadFuture<'a>;
 }
 #[cfg(feature = "ggml")]
-type GgufParser = fn(&clumsy_nn::GgufArchive<'_>) -> Result<TransformerConfig>;
+pub(crate) struct GgufRegistration {
+    pub architecture: &'static str,
+    pub config: fn(&clumsy_nn::GgufArchive<'_>) -> Result<TransformerConfig>,
+    pub tokenizer: fn(&clumsy_nn::GgufArchive<'_>, usize) -> Result<tokenizers::Tokenizer>,
+    /// Conventional generation stops in addition to the file's explicit IDs.
+    pub extra_stops: &'static [&'static str],
+}
 
 /// Read a configuration from borrowed archive headers, without consuming
 /// weights. Implementing this trait does not register a runtime model.
@@ -166,7 +172,7 @@ pub(crate) struct Architecture {
     pub capabilities: ModelCapabilities,
     pub parse: fn(serde_json::Value) -> Result<TransformerConfig>,
     #[cfg(feature = "ggml")]
-    pub gguf: Option<(&'static str, GgufParser)>,
+    pub gguf: Option<GgufRegistration>,
 }
 impl Architecture {
     pub(crate) fn read_config<C: ModelConfig>(
@@ -181,7 +187,11 @@ impl Architecture {
     }
     #[cfg(feature = "ggml")]
     pub(crate) fn check_gguf(&self, source: &clumsy_nn::GgufArchive<'_>) -> Result<()> {
-        let (expected, _) = self.gguf.context("architecture has no GGUF importer")?;
+        let expected = self
+            .gguf
+            .as_ref()
+            .context("architecture has no GGUF importer")?
+            .architecture;
         let found = source
             .deserialize_metadata::<super::gguf::Architecture>("general")?
             .architecture;
@@ -231,16 +241,21 @@ impl ArchiveConfig for TransformerConfig {
         let name = archive
             .deserialize_metadata::<super::gguf::Architecture>("general")?
             .architecture;
-        let (_, parse) = ARCHITECTURES
-            .iter()
-            .flat_map(|family| family.iter())
-            .filter_map(|registration| registration.gguf)
-            .find(|(key, _)| *key == name)
+        let registration = registered_architectures()
+            .filter_map(|registration| registration.gguf.as_ref())
+            .find(|gguf| gguf.architecture == name)
             .with_context(|| format!("unsupported GGUF architecture: {name}"))?;
-        parse(archive)
+        (registration.config)(archive)
     }
 }
 impl TransformerConfig {
+    #[cfg(feature = "ggml")]
+    pub(crate) fn gguf(&self) -> Result<&GgufRegistration> {
+        self.registration
+            .gguf
+            .as_ref()
+            .context("architecture has no GGUF importer")
+    }
     pub(crate) fn new(config: impl ModelConfig + 'static, registration: &'static Architecture) -> Self {
         Self {
             inner: Rc::new(config),

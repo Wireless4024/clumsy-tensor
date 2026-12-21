@@ -164,7 +164,12 @@ impl<M: Module> Model<M> {
         let head = self.head.as_ref().context("no SmolLM3 head")?;
         let input = HostInput::new(self, step, proposals)?;
         let hidden = match proposals {
-            Some(ids) => ids.embed(&self.embedding, input.tokens[0]).await?,
+            Some(ids) => {
+                let TokenTable::Dense(table) = &self.embedding else {
+                    anyhow::bail!("device proposals require a dense token table")
+                };
+                ids.embed(table, input.tokens[0]).await?
+            }
             None => self.lookup_rows(&input).await?,
         };
         let inputs = head.inputs();
@@ -252,7 +257,7 @@ impl<M: Module> Model<M> {
     ) -> Result<Option<Proposals>> {
         cache.staged = None;
         let [lane] = step.lanes else { return Ok(None) };
-        let [anchor] = lane.tokens else { return Ok(None) };
+        let [_] = lane.tokens else { return Ok(None) };
         if count == 0 {
             return Ok(Some(Proposals::Host(Vec::new())));
         }
@@ -262,10 +267,9 @@ impl<M: Module> Model<M> {
                 let Some(rows) = cache.state.recurrent(id, lane.lane as usize)? else {
                     return Ok(None);
                 };
-                let ids = Tensor::from_slice_on(&[anchor.get()], &[1], &self.device).await?;
                 let embedded = self
                     .embedding
-                    .forward_single(&ids)
+                    .lookup(lane.tokens, &self.device)
                     .await?
                     .to_device(&self.device)
                     .await?;
@@ -279,7 +283,13 @@ impl<M: Module> Model<M> {
                     id,
                     step,
                     count,
-                    async |_, id| self.embedding.forward_single(id).await?.to_device(&self.device).await,
+                    async |token, id| {
+                        self.embedding
+                            .lookup_ids(&[U24::new(token)], id, None)
+                            .await?
+                            .to_device(&self.device)
+                            .await
+                    },
                     #[cfg(any(feature = "cuda", feature = "hip"))]
                     None,
                 )
@@ -287,9 +297,7 @@ impl<M: Module> Model<M> {
             }
             _ => return Ok(None),
         };
-        Ok(Some(Proposals::Device(DeviceProposals::from_head(
-            choices,
-            self.config.embedding.vocab_size,
-        )?)))
+        let ids = Proposals::Device(DeviceProposals::from_head(choices, self.config.embedding.vocab_size)?);
+        Ok(Some(ids.for_table(&self.embedding).await?))
     }
 }

@@ -543,10 +543,11 @@ if the directory also contains `model.safetensors`.
 
 The direct `Model::load` methods for Gemma 4, Qwen3.5 and SmolLM3 use the
 same typed opener, as does Qwen3.5 `Model::load_rolling`. All three accept
-text GGUF with `ggml`. For SmolLM3, use token IDs, unscaled full-context RoPE,
-a tied dense BF16 token table and F32 norm weights. The GGUF loader preserves
-the layer RoPE/NoPE pattern and the converter's Q/K channel order. This does
-not import a SmolLM3 GGUF tokenizer.
+text GGUF with `ggml`. For SmolLM3, use unscaled full-context RoPE,
+a tied token table (dense BF16 or packed, including Q8_0) and F32 norm weights.
+Packed tables decode only the input rows requested and serve as the logits
+projection without a second dense copy. The GGUF loader preserves the layer
+RoPE/NoPE pattern and the converter's Q/K channel order.
 
 For a SmolLM3 **HF checkpoint**, `rope_parameters` (or `rope_scaling`) can select
 `rope_type: "yarn"`. It changes both the frequencies and the scale of the rotary
@@ -770,16 +771,12 @@ Gemma decoder. Its token and per-layer embedding tables stay packed when
 encoded, and its global attention uses the file's rotary frequency divisors.
 Gemma GGUF accepts token IDs for eager text generation,
 [resident text LoRA](../training/lora.md#resident-adapters-through-auto-or-placement)
-on a frozen base and [full-rank QAT on selected projections](quantized-models.md#training-and-export). Embedded Gemma chat tokenization, vision and native
-graph replay are not supported on this path.
+on a frozen base and [full-rank QAT on selected projections](quantized-models.md#training-and-export).
+Vision and native graph replay are not supported on this path.
 
 A `qwen35` file uses the Qwen3.5 decoder. Its importer validates the
-full-attention interval against the layer inventory. For the `gpt2/qwen35`
-tokenizer, `load_chat_tokenizer()` uses the embedded vocabulary, merges and
-chat template rather than HF sidecars. Chat encoding does not normalize to NFC
-or automatically insert BOS/EOS. `load_generation_eos()` uses the file's stop
-IDs; Qwen35 also recognizes its conventional control-token stops for token-ID
-generation, even when the embedded tokenizer cannot be loaded.
+full-attention interval against the layer inventory. [Embedded tokenizers](#embedded-gguf-tokenizers)
+are checked separately from weights.
 
 Qwen3.5 and Gemma4 use the [shared archive lookup](../tensors/quantization.md#ggml-blocks-and-gguf-imports)
 for their standard text weights, including the attention projections and norms.
@@ -858,6 +855,34 @@ configuration or native checkpoint headers without reading tensor payloads;
 The requested load mode and capabilities are checked before weight acquisition,
 including for Hub sources. An unsupported training request is not an unknown
 architecture or a missing-backend error.
+
+### Embedded GGUF tokenizers
+
+Call `source.load_text_tokenizer().await?` on a resolved `PretrainedSource` to
+encode text without a chat template or external files. The registered family
+checks `tokenizer.ggml.model` and `tokenizer.ggml.pre` before reading the BPE
+vocabulary, token types and merges. Array indices are token IDs.
+
+| `general.architecture` | `model` | `pre` | Text rules |
+| --- | --- | --- | --- |
+| `qwen35` | `gpt2` | `qwen35` | Byte-level, single digits, no NFC normalization |
+| `smollm3` | `gpt2` | `smaug-bpe` | Byte-level, groups of up to three digits, exact vocabulary matches first |
+| `gemma4` | `gemma4` | absent | Spaces become `▁`; requires `▁` as a normal token, an unknown token and all 256 byte fallback pieces |
+
+Use `encode(text, false)` for raw IDs. With `true`, Gemma prepends the declared
+BOS when `add_bos_token` is set. That ID must fit both the tokenizer table
+and the model's embedding table. Neither byte-level tokenizer adds BOS, and
+none appends EOS. `load_chat_tokenizer()` also needs an embedded
+`tokenizer.chat_template` and EOS. Chat encodes the rendered prompt as-is so a
+template's BOS is not duplicated.
+
+For a different tokenizer, incomplete tables or unsupported normalization,
+provide a matching tokenizer explicitly where supported (for example,
+`--tokenizer /path/to/tokenizer.json` for perplexity), or pass token IDs.
+Match the vocabulary **and** merge order, not just the model name. GGUF loading
+does not fetch sidecars. `load_generation_eos()` uses the file's stop IDs
+independently of tokenizer construction; Qwen35 also recognizes conventional
+control-token stops.
 
 ### Prepare files without constructing a model
 

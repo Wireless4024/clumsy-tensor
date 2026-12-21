@@ -779,10 +779,12 @@ impl PretrainedSource {
     }
     /// Load a text tokenizer without requiring a chat template or applying
     /// saved padding and truncation. The caller controls sequence lengths.
+    /// GGUF uses the registered family and embedded tokenizer metadata only.
+    /// Pass `true` to `encode` to request the file's automatic special tokens.
     pub async fn load_text_tokenizer(&self) -> Result<tokenizers::Tokenizer> {
         #[cfg(feature = "ggml")]
         if let Location::Gguf { archive, .. } = &self.location {
-            return crate::chat::text_tokenizer(ChatAssets::gguf_tokenizer_json(archive)?.as_bytes());
+            return (self.config.gguf()?.tokenizer)(archive, self.config.vocab_size());
         }
         if let Location::Native { archive, .. } = &self.location
             && let Some(assets) = ChatAssets::from_archive(archive)?
@@ -801,7 +803,7 @@ impl PretrainedSource {
     pub async fn load_chat_assets(&self) -> Result<ChatAssets> {
         #[cfg(feature = "ggml")]
         if let Location::Gguf { archive, .. } = &self.location {
-            return ChatAssets::from_gguf(archive);
+            return ChatAssets::from_gguf(archive, self.load_text_tokenizer().await?);
         }
         if let Location::Native { archive, .. } = &self.location
             && let Some(assets) = ChatAssets::from_archive(archive)?
@@ -873,7 +875,7 @@ impl PretrainedSource {
                     );
                     None
                 } else {
-                    Some(crate::chat::gguf::generation_eos(&archive, self.config.vocab_size())?)
+                    Some(crate::chat::gguf::generation_eos(&archive, &self.config)?)
                 };
                 (
                     archive.into_inference_weight_source()?,
@@ -932,10 +934,7 @@ impl PretrainedSource {
             Location::Native { generation, .. } => return Ok(generation.eos.clone()),
             #[cfg(feature = "ggml")]
             Location::Gguf { archive, .. } => {
-                return Ok(Some(crate::chat::gguf::generation_eos(
-                    archive,
-                    self.config.vocab_size(),
-                )?));
+                return Ok(Some(crate::chat::gguf::generation_eos(archive, &self.config)?));
             }
             _ => (),
         }
