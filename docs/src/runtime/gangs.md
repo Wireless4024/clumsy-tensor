@@ -256,6 +256,7 @@ A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
 | --- | --- | --- |
 | 0 | started, and every member left well | nothing |
 | 78 | had a member that was refused: another mesh, another build, another row, a setting that differs. Another attempt would be refused the same | ends the others and names the lowest refused slot, with its gang in a job of several |
+| 78 | was to resume from a window, named with `--base`, that its [lineage](#keep-a-lineage) holds no mark of | starts no member and says which window |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
 | 1 | had a member that sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
 
@@ -312,6 +313,40 @@ leaves it as it is and starts nothing more.
 A member that is refused before it joins has no sessions to close and writes
 no such line. Its cause is what its program writes when it leaves.
 
+## Keep a lineage
+
+A job that is to go on after it ended keeps a *lineage*: a directory the
+launcher is given with `--lineage` and makes when it is not there.
+
+```console
+$ clumsy-gang --slots 2 --gangs 2 --restarts 3 --lineage runs/mlp -- ./train
+clumsy gang: epoch 1 of job gang starts from nothing in the lineage at /home/me/runs/mlp
+```
+
+The root of the directory holds a *ledger* of small files, each linked into
+place once and never written again. `start-<epoch>` is the record of an epoch.
+The launcher writes it before any member of the epoch starts, and the epoch
+takes its number from it, so a job launched again on the directory goes on
+after the epochs it finds there. `done-<epoch>-<window>` is the mark of a
+window that is complete, with a token chosen by whoever completed it.
+
+Each epoch resumes from a *base*: the highest marked window of the epoch
+before it, or the base of that epoch when it marked none, so an epoch that
+fell before its first complete window loses nothing that was kept. The
+launcher says the base of each epoch in one line on standard error and
+records it in `start-<epoch>`. `--base EPOCH-WINDOW` names another marked
+window for the first epoch of a launch, which is the way back from a window
+that is complete and unwanted. A window without a mark is refused with
+status 78, and no member starts.
+
+A member finds the directory, as an absolute path, in `Bootstrap::lineage`
+(the variable `CLUMSY_LINEAGE`), and the record of its own epoch with
+`Ledger::started`. The runtime keeps the ledger and nothing else. What a mark
+stands for is written, made durable and read by the program, which calls
+`Ledger::mark` once all of it is durable. The
+[`ledger` module](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/src/gang/ledger.rs)
+has the rules for names and for what counts as newest.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -324,6 +359,8 @@ no such line. Its cause is what its program writes when it leaves.
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
 | `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
 | `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang |
+| `--lineage DIRECTORY` | none | Where the job keeps what it [resumes from](#keep-a-lineage), made when it is not there. Without one a job numbers its epochs from 1 and keeps nothing |
+| `--base EPOCH-WINDOW` | the newest | The marked window of the lineage that the first epoch of this launch resumes from |
 | `-h`, `--help` | | Print the usage and start nothing |
 
 A name holds no `=` or comma and a value no comma. A `World` publishes
@@ -346,9 +383,18 @@ and the sessions and routes between members.
 - **A pass reaches a hand-off within the pass deadline.** A member that
   computes for two seconds longer than that between two waits on a peer is
   taken for stuck, and its gang ends.
-- **A restart starts from nothing.** The launcher starts the same program
-  again and keeps nothing of the failed attempt, a request it was answering
-  included.
+- **A restart keeps what the program marked in its lineage, and nothing
+  else.** The launcher starts the same program again and keeps nothing of the
+  failed attempt, a request it was answering included. With
+  [`--lineage`](#keep-a-lineage) it records each epoch and the window the
+  epoch resumes from. Writing and reading what a mark stands for is the
+  program's, through `clumsy_runtime::gang::Ledger`: nothing else in Clumsy
+  marks a window or reads a base.
+- **Two launchers on one lineage are not kept apart when they start.** Each
+  begins an epoch. The one whose epoch is no longer the newest ends its job
+  when it would begin its next one, and until then both jobs run.
+- **Nothing is removed from a lineage.** Records, marks and what the program
+  wrote stay until someone deletes the directory.
 - **A gang that starts again alone does not join its cohort again.** A
   member of the hub gathers once, so the gang's call is not answered, and it fails again and
   again until the restarts are spent and the job ends with status 1, unless

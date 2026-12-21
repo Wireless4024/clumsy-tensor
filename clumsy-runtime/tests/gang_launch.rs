@@ -2,14 +2,17 @@
 use clumsy_runtime::{
     gang::{
         Attempt,
+        Base,
         Bootstrap,
         EXIT_REFUSED,
         Entries,
         Finding,
         HostLanding,
+        Ledger,
         Publisher,
         Relay,
         Spoke,
+        Started,
         join,
         refusal,
     },
@@ -202,6 +205,9 @@ fn a_member_the_launcher_started() {
     };
     let role = bootstrap.member.get("role").unwrap_or("member");
     println!("slot {} is process {}", bootstrap.slot, std::process::id());
+    if let Some(lineage) = &bootstrap.lineage {
+        println!("epoch {} is handed the lineage at {lineage}", bootstrap.gang.epoch);
+    }
     match role {
         // A program that takes no notice of its gang.
         "alone" => exit(0),
@@ -825,4 +831,86 @@ fn a_spoke_gang_that_dies_starts_again_alone_and_its_window_is_void() {
     // job ends with that gang once the restarts are spent.
     assert_eq!(launcher.status.code(), Some(1), "{told}");
     assert!(told.contains("clumsy-gang: gang 1: "), "{told}");
+}
+
+/// A job with a lineage takes the number of each epoch from the ledger of the lineage, hands
+/// every member the directory, and resumes from what the ledger holds complete.
+#[cfg(unix)]
+#[test]
+fn a_job_with_a_lineage_takes_its_epochs_from_the_ledger() {
+    let root = std::env::temp_dir().join(format!("clumsy-gang-lineage-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    let lineage = root.join("made/by/the/launcher");
+    let path = lineage.to_str().unwrap();
+    let handed =
+        |launcher: &Output, epoch: u64| holders(launcher, &format!("epoch {epoch} is handed the lineage at {path}"));
+
+    // The hub dies in the first epoch, so the first launch takes two.
+    let (launcher, _) = gang(&job("cohort=hub-dies-once", &["--restarts", "1", "--lineage", path]));
+    started_again(&launcher);
+    let told = written(&launcher.stderr);
+    for epoch in [1, 2] {
+        let line = format!("clumsy gang: epoch {epoch} of job gang starts from nothing in the lineage at {path}\n");
+        assert!(told.contains(&line), "{told}");
+        assert_eq!(handed(&launcher, epoch), 6, "{}", written(&launcher.stdout));
+    }
+    let ledger = Ledger::open(&lineage).unwrap();
+    assert_eq!(ledger.latest().unwrap(), Some((2, None)));
+
+    // A job launched again on the directory goes on after the epochs it finds, from the
+    // newest window that is complete.
+    ledger.mark(2, 4, "first").unwrap();
+    ledger.mark(2, 9, "second").unwrap();
+    let (launcher, _) = gang(&job("cohort=window", &["--lineage", path]));
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    assert!(
+        told.contains("epoch 3 of job gang resumes from window 9 of epoch 2 in the lineage at "),
+        "{told}"
+    );
+    assert_eq!(
+        holders(&launcher, "of epoch 3 holds 6 as Commit"),
+        6,
+        "{}",
+        written(&launcher.stdout)
+    );
+    assert_eq!(handed(&launcher, 3), 6);
+    let newest = Some(Base {
+        epoch: 2,
+        window: 9,
+        token: "second".into(),
+    });
+    assert_eq!(ledger.started(3).unwrap(), Some(Started { epoch: 3, base: newest }));
+
+    // A named window is resumed from in place of the newest.
+    let (launcher, _) = gang(&job("cohort=window", &["--lineage", path, "--base", "2-4"]));
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    assert!(
+        told.contains("epoch 4 of job gang resumes from window 4 of epoch 2 in the lineage at "),
+        "{told}"
+    );
+    let named = Some(Base {
+        epoch: 2,
+        window: 4,
+        token: "first".into(),
+    });
+    assert_eq!(ledger.latest().unwrap(), Some((4, named)));
+
+    // A named window that is not complete is refused, and starts nothing.
+    let (launcher, _) = gang(&job("cohort=window", &["--lineage", path, "--base", "2-5"]));
+    let told = written(&launcher.stderr);
+    assert_eq!(launcher.status.code(), Some(i32::from(EXIT_REFUSED)), "{told}");
+    assert!(
+        told.contains("window 5 of epoch 2 is not complete in the lineage at "),
+        "{told}"
+    );
+    assert!(launcher.stdout.is_empty(), "{}", written(&launcher.stdout));
+    assert_eq!(ledger.started(5).unwrap(), None);
+
+    // So is a window named to a job that keeps no lineage, by the command line.
+    let (launcher, _) = gang(&job("cohort=window", &["--base", "2-4"]));
+    assert_eq!(launcher.status.code(), Some(2), "{}", written(&launcher.stderr));
+    assert!(launcher.stdout.is_empty(), "{}", written(&launcher.stdout));
+    std::fs::remove_dir_all(&root).unwrap();
 }

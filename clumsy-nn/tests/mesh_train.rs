@@ -469,6 +469,8 @@ fn job(name: &str, settings: &[(&str, String)], restarts: u32) -> (End, PathBuf)
         members: vec![Entries::default(); 2].into(),
         gangs: 3,
         restarts,
+        lineage: None,
+        base: None,
     };
     let mut program = Command::new(std::env::current_exe().unwrap());
     program

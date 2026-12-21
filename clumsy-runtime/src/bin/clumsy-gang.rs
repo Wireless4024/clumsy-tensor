@@ -7,10 +7,12 @@ use clumsy_runtime::gang::{
     Entries,
     Job,
     launch,
+    refusal,
 };
 use std::{
     env,
     ffi::OsString,
+    path::PathBuf,
     process::{
         Command,
         ExitCode,
@@ -23,8 +25,8 @@ usage: clumsy-gang --slots N [OPTION]... -- PROGRAM [ARGUMENT]...
 
 Starts PROGRAM once per slot of each gang on this host, each as one member of
 its gang. Leaves with 0 when every gang started and every member left well,
-with 78 when a member was refused, with 1 when the job failed in any other
-way, and with 2 when this command line does not read.
+with 78 when a member or the job itself was refused, with 1 when the job
+failed in any other way, and with 2 when this command line does not read.
 
   --slots N                    the number of members of a gang
   --gangs N                    the number of gangs, each with the same
@@ -39,6 +41,11 @@ way, and with 2 when this command line does not read.
   --restarts N                 how many times a gang that failed is started
                                again, over all gangs. The hub starts again
                                with every other gang [0]
+  --lineage DIRECTORY          where the job keeps what it resumes from, made
+                               when it is not there. A job started again on
+                               it goes on from its newest complete window
+  --base EPOCH-WINDOW          the complete window of the lineage to resume
+                               from in place of the newest
   -h, --help                   print this text
 ";
 
@@ -76,7 +83,10 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             eprintln!("clumsy-gang: {error}");
-            ExitCode::FAILURE
+            match refusal(&error) {
+                Some(_) => ExitCode::from(EXIT_REFUSED),
+                None => ExitCode::FAILURE,
+            }
         }
     }
 }
@@ -101,6 +111,8 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
     let mut rendezvous_deadline = 60_000u64;
     let mut pass_deadline = 60_000u64;
     let mut restarts = 0u32;
+    let mut lineage: Option<PathBuf> = None;
+    let mut base: Option<(u64, u64)> = None;
     let mut separated = false;
     while let Some(option) = arguments.next() {
         let option = option.into_string().map_err(|_| "an option is not text".to_owned())?;
@@ -128,12 +140,22 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
             "--rendezvous-deadline-ms" => rendezvous_deadline = number(&option, &value)?,
             "--pass-deadline-ms" => pass_deadline = number(&option, &value)?,
             "--restarts" => restarts = number(&option, &value)?,
+            "--lineage" => lineage = Some(value.into()),
+            "--base" => {
+                let (epoch, window) = value
+                    .split_once('-')
+                    .ok_or_else(|| format!("{option} {value}: not an EPOCH-WINDOW"))?;
+                base = Some((number(&option, epoch)?, number(&option, window)?));
+            }
             _ => return Err(format!("{option}: no such option")),
         }
     }
     let slots = slots.filter(|slots| *slots > 0).ok_or("--slots is not given or is 0")?;
     if gangs == 0 {
         return Err("--gangs 0: a job has at least one gang".to_owned());
+    }
+    if base.is_some() && lineage.is_none() {
+        return Err("--base: a job resumes from a window of its --lineage, and none is given".to_owned());
     }
     let program = arguments.next().filter(|_| separated).ok_or("no program after `--`")?;
     let mut program = Command::new(program);
@@ -155,6 +177,8 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         members: (0..slots).map(of_member).collect::<Result<_, _>>()?,
         gangs,
         restarts,
+        lineage: lineage.map(Into::into),
+        base,
     };
     Ok((job, program))
 }

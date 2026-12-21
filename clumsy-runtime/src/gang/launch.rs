@@ -8,14 +8,17 @@ use super::{
     EXIT_REFUSED,
     Entries,
     Identity,
+    Ledger,
     lifeline::Lifelines,
     meeting::{
         Meeting,
         Seat,
         Table,
     },
+    refuse,
 };
 use std::{
+    fs,
     hash::{
         BuildHasher,
         Hasher,
@@ -29,6 +32,7 @@ use std::{
         Ipv4Addr,
         TcpListener,
     },
+    path::Path,
     process::{
         Child,
         Command,
@@ -74,6 +78,15 @@ pub struct Job {
     pub gangs: u32,
     /// How many times a gang that failed is started again, over all the gangs of the job.
     pub restarts: u32,
+    /// The directory of the lineage the job keeps what it resumes from in, made when it is
+    /// not there. Every epoch of the job is recorded in its [ledger](Ledger) before a member
+    /// of the epoch starts and takes its number from there, so a job launched again on the
+    /// directory goes on after the epochs it finds. Without one a job numbers its epochs from
+    /// 1 and keeps nothing.
+    pub lineage: Option<Box<Path>>,
+    /// The epoch and the window of the lineage that the first epoch of this launch resumes
+    /// from, in place of the newest complete window. A later epoch resumes from the newest.
+    pub base: Option<(u64, u64)>,
 }
 
 /// How a job ended.
@@ -117,6 +130,11 @@ pub enum End {
 /// [refused](End::Refused) ends there. `program` keeps the bootstrap of the last member in its
 /// environment.
 ///
+/// A job with a [lineage](Job::lineage) has each of its epochs recorded in the [ledger](Ledger)
+/// of the lineage before a member of the epoch starts. The record names the complete window
+/// the epoch resumes from, which is also one line on standard error. A [base](Job::base) with
+/// no mark in the lineage is [refused](super::Refusal) before anything starts.
+///
 /// An error is the launcher's own. It could not listen, start every member, kill one or see
 /// a killed member gone, and says nothing about how the job would have ended. It ends the
 /// job: a launcher that does not know what it left behind starts nothing more.
@@ -127,9 +145,34 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     if job.gangs == 0 {
         return Err(io::Error::other("a job has at least one gang"));
     }
+    let mut ledger = None;
+    let mut placed = job.clone();
+    match &job.lineage {
+        Some(path) => {
+            // The members are handed the path as text, and need not start where the launcher did.
+            let path = std::path::absolute(path)?;
+            if path.to_str().is_none() {
+                return Err(refuse(format!(
+                    "the path of the lineage {} is not UTF-8",
+                    path.display()
+                )));
+            }
+            fs::create_dir_all(&path)?;
+            ledger = Some(Ledger::open(&path)?);
+            placed.lineage = Some(path.into());
+        }
+        None if job.base.is_some() => {
+            return Err(refuse(
+                "a job resumes from a window of its lineage, and this job has none",
+            ));
+        }
+        None => {}
+    }
+    let job = &placed;
+    let mut base = job.base;
     let mut first = Identity {
         job: job.name.clone(),
-        epoch: 1,
+        epoch: 0,
         gang: 0,
         incarnation: 0,
         slots,
@@ -138,11 +181,32 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     };
     let mut restarts = job.restarts;
     loop {
+        first.epoch = match &mut ledger {
+            Some(ledger) => begin(job, ledger, base.take())?,
+            None => first.epoch + 1,
+        };
         if let Some(ended) = epoch(job, &mut first, &mut restarts, program)? {
             return Ok(ended);
         }
-        first.epoch += 1;
     }
+}
+
+/// Record the next epoch of `job` in the ledger of its lineage, and say on standard error what
+/// the epoch resumes from. The answer is the number of the epoch.
+fn begin(job: &Job, ledger: &mut Ledger, base: Option<(u64, u64)>) -> io::Result<u64> {
+    let started = ledger.mint(base)?;
+    let from = match &started.base {
+        Some(base) => format!("resumes from window {} of epoch {}", base.window, base.epoch),
+        None => "starts from nothing".into(),
+    };
+    let root = ledger.root().display();
+    // One write: the members share this standard error.
+    let line = format!(
+        "clumsy gang: epoch {} of job {} {from} in the lineage at {root}\n",
+        started.epoch, job.name
+    );
+    let _ = io::stderr().write_all(line.as_bytes());
+    Ok(started.epoch)
 }
 
 /// Run one epoch of `job` to its end. Nothing when its hub failed and the job has started
@@ -299,6 +363,8 @@ impl Running {
                 rendezvous_deadline: job.rendezvous_deadline,
                 pass_deadline: job.pass_deadline,
                 lifeline: Some(lifeline.clone()),
+                // A launch hands on a path it has seen to be text.
+                lineage: job.lineage.as_deref().and_then(Path::to_str).map(Into::into),
                 job: job.settings.clone(),
                 member: settings.clone(),
             };

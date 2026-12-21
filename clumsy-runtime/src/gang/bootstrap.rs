@@ -23,6 +23,7 @@ const CREDENTIAL: &str = "CLUMSY_CREDENTIAL";
 const RENDEZVOUS_DEADLINE: &str = "CLUMSY_RENDEZVOUS_DEADLINE_MS";
 const PASS_DEADLINE: &str = "CLUMSY_PASS_DEADLINE_MS";
 const LIFELINE: &str = "CLUMSY_LIFELINE";
+const LINEAGE: &str = "CLUMSY_LINEAGE";
 const HUB: &str = "CLUMSY_HUB";
 const HUB_INCARNATION: &str = "CLUMSY_HUB_INCARNATION";
 const JOB_SETTINGS: &str = "CLUMSY_JOB_SETTINGS";
@@ -41,7 +42,7 @@ const REQUIRED: [&str; 11] = [
     RENDEZVOUS_DEADLINE,
     PASS_DEADLINE,
 ];
-const OPTIONAL: [&str; 5] = [LIFELINE, HUB, HUB_INCARNATION, JOB_SETTINGS, MEMBER_SETTINGS];
+const OPTIONAL: [&str; 6] = [LIFELINE, LINEAGE, HUB, HUB_INCARNATION, JOB_SETTINGS, MEMBER_SETTINGS];
 
 /// Where a member of another gang than the hub finds the hub.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -71,6 +72,9 @@ pub struct Bootstrap {
     pub pass_deadline: Duration,
     /// Where the supervisor listens for this member, when there is one.
     pub lifeline: Option<Box<str>>,
+    /// The directory of the lineage the job keeps what it resumes from in, as an absolute
+    /// path, when it keeps one. Its [ledger](super::Ledger) has the record of this epoch.
+    pub lineage: Option<Box<str>>,
     /// Settings every member of the job must hold alike.
     pub job: Entries,
     /// Settings of this member, published to the others and not compared.
@@ -129,6 +133,7 @@ impl Bootstrap {
             rendezvous_deadline: Duration::from_millis(number(RENDEZVOUS_DEADLINE, text(RENDEZVOUS_DEADLINE))?),
             pass_deadline: Duration::from_millis(number(PASS_DEADLINE, text(PASS_DEADLINE))?),
             lifeline: variable(LIFELINE).map(Into::into),
+            lineage: variable(LINEAGE).map(Into::into),
             job: settings(JOB_SETTINGS)?,
             member: settings(MEMBER_SETTINGS)?,
         };
@@ -168,6 +173,7 @@ impl Bootstrap {
             rendezvous_deadline,
             pass_deadline,
             lifeline,
+            lineage,
             job,
             member,
         } = self;
@@ -187,6 +193,7 @@ impl Bootstrap {
             (MEMBER_SETTINGS, member.to_string()),
         ];
         variables.extend(lifeline.iter().map(|lifeline| (LIFELINE, lifeline.to_string())));
+        variables.extend(lineage.iter().map(|lineage| (LINEAGE, lineage.to_string())));
         if let Some(Counterpart { incarnation, address }) = hub {
             variables.extend([(HUB, address.to_string()), (HUB_INCARNATION, incarnation.to_string())]);
         }

@@ -90,6 +90,7 @@ async fn seated(
         rendezvous_deadline: LONG,
         pass_deadline,
         lifeline: None,
+        lineage: None,
         job: Entries::default(),
         member: Entries::default(),
     };
@@ -742,6 +743,7 @@ async fn pair(
         rendezvous_deadline: LONG,
         pass_deadline,
         lifeline: None,
+        lineage: None,
         job: Entries::default(),
         member: Entries::default(),
     };

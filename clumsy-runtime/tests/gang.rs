@@ -68,6 +68,7 @@ fn bootstrap(gang: &Identity, slot: u32, rendezvous: &str) -> Bootstrap {
         rendezvous_deadline: LONG,
         pass_deadline: LONG,
         lifeline: None,
+        lineage: None,
         job: Entries::parse("mesh=1x1x2").unwrap(),
         member: Entries::new([("device", format!("card{slot}"))]).unwrap(),
     }
@@ -111,6 +112,7 @@ fn a_bootstrap_is_whole_or_absent() {
     assert!(Bootstrap::read(|_| None).unwrap().is_none());
     let whole = Bootstrap {
         lifeline: Some("127.0.0.1:9".into()),
+        lineage: Some("/runs/of a job".into()),
         ..bootstrap(&identity(4), 2, "127.0.0.1:7")
     };
     let variables = whole.variables();

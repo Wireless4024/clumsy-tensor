@@ -556,6 +556,8 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
             members: vec![Entries::default(); members].into(),
             gangs: 1,
             restarts: 0,
+            lineage: None,
+            base: None,
         };
         // Each member is this binary again, and holds its slice against the slices of one
         // thread itself: it leaves well only when they are the same.
@@ -600,6 +602,8 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
             let job = Job {
                 settings,
                 restarts: 1,
+                lineage: None,
+                base: None,
                 ..job
             };
             program.stderr(Stdio::null());
@@ -717,6 +721,8 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
         settings: Entries::default(),
         members: [on("cuda"), on("hip")].into(),
         restarts: 0,
+        lineage: None,
+        base: None,
     };
     let mut program = Command::new(std::env::current_exe().unwrap());
     program.args(["--exact", MEMBER, "--nocapture"]).stdout(Stdio::null());
@@ -1024,6 +1030,8 @@ fn serves(name: &str, members: [Entries; 2], dtype: DType, exact: bool, patience
         members: members.collect(),
         gangs: 1,
         restarts: 2,
+        lineage: None,
+        base: None,
     };
     // What the members write of their own ends is kept: it says why each one ended.
     let said = std::fs::File::options()
@@ -1515,6 +1523,8 @@ fn job_of_gangs(settings: Entries) -> (Job, Command) {
         members: vec![Entries::default(); 2].into(),
         gangs: 3,
         restarts: 0,
+        lineage: None,
+        base: None,
     };
     let mut program = Command::new(std::env::current_exe().unwrap());
     program
