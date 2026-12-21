@@ -41,6 +41,13 @@ pub trait Teardown: 'static {
 
     /// Finish accepted work synchronously, including after partial polling.
     fn finish_blocking(&self) -> io::Result<()>;
+
+    /// After a successful finish, report an execution failure not already
+    /// returned to the caller. Unlike a failed drain, this does not prevent
+    /// release: the native work is known to be terminal.
+    fn take_work_error(&self) -> Option<io::Error> {
+        None
+    }
 }
 
 /// Retain a resource in the current runtime invocation's cleanup registry.
@@ -89,24 +96,16 @@ impl Registry {
             };
             let result = catch_unwind(AssertUnwindSafe(|| resource.poll_finish(cx)))
                 .unwrap_or_else(|_| Poll::Ready(Err(io::Error::other("resource teardown panicked"))));
+            drop(resource); // The registry still holds the original reference.
             match result {
                 Poll::Pending => index += 1,
                 Poll::Ready(result) => {
                     retired = true;
                     let removed = self.entries.borrow_mut().swap_remove(index);
-                    if let Err(failure) = result {
-                        // Never release an owner without a completion proof.
-                        std::mem::forget(removed);
+                    if let Err(failure) = retire(removed, result) {
                         error.get_or_insert(failure);
-                    } else {
-                        drop(removed);
                     }
                 }
-            }
-            // A final destructor may enqueue another resource. No registry
-            // borrow is held here, including when cleanup failed or panicked.
-            if let Err(failure) = release(resource) {
-                error.get_or_insert(failure);
             }
         }
         if index < self.entries.borrow().len() || (retired && !self.is_empty()) {
@@ -124,25 +123,26 @@ impl Registry {
             let Some(resource) = resource else { break };
             let result = catch_unwind(AssertUnwindSafe(|| resource.finish_blocking()))
                 .unwrap_or_else(|_| Err(io::Error::other("resource teardown panicked")));
-            if let Err(failure) = result {
-                std::mem::forget(resource);
+            if let Err(failure) = retire(resource, result) {
                 error.get_or_insert(failure);
-            } else {
-                if let Err(failure) = release(resource) {
-                    error.get_or_insert(failure);
-                }
             }
         }
         error.map_or(Ok(()), Err)
     }
 }
 
-fn release(resource: Rc<dyn Teardown>) -> io::Result<()> {
-    // Pending or failed cleanup retains another reference. Only a proved
-    // completion can reach final destruction here. Contain that destructor so it
-    // cannot replace the root panic or prevent the remaining cleanup owners
-    // from finishing, including when Nested::drop is itself unwinding.
-    catch_unwind(AssertUnwindSafe(|| drop(resource))).map_err(|_| io::Error::other("resource destructor panicked"))
+fn retire(resource: Rc<dyn Teardown>, completion: io::Result<()>) -> io::Result<()> {
+    if let Err(error) = completion {
+        // Never release an owner without a completion proof.
+        std::mem::forget(resource);
+        return Err(error);
+    }
+    // A final destructor may register more work. Run both callbacks outside
+    // registry borrows and contain their panics separately, even during unwind.
+    let failure = catch_unwind(AssertUnwindSafe(|| resource.take_work_error()))
+        .unwrap_or_else(|_| Some(io::Error::other("resource error reporting panicked")));
+    catch_unwind(AssertUnwindSafe(|| drop(resource))).map_err(|_| io::Error::other("resource destructor panicked"))?;
+    failure.map_or(Ok(()), Err)
 }
 
 impl Drop for Registry {

@@ -2,13 +2,13 @@
 //!
 //! CPU: cargo run -p clumsy-tensor --example trace_probe --no-default-features \
 //!        --features fastrace,fast-cpu-compile
-//! CUDA/HIP: enable the backend and its kernel images, then set CLUMSY_DEVICE.
+//! CUDA/HIP/WGPU: enable the backend and its kernel images, then set CLUMSY_DEVICE.
 //! See docs/src/development/profiling.md for the native setup commands.
 //! Set CLUMSY_TRACE_FILE=./trace.jsonl to also stream full records to a new file.
 //!
 //! A library's fastrace feature only adds instrumentation. This example's dev
 //! dependency enables collection; downstream applications enable fastrace/enable.
-//! Native durations come from GPU events, not from the host lifetime of a span.
+//! Device durations come from GPU events or pass timestamps, not host spans.
 use clumsy_tensor::{
     Device,
     Result,
@@ -31,7 +31,7 @@ fn main() -> Result<()> {
     let (result, native) = clumsy_tensor::block_on(async {
         let result = workload(&device).await;
         // The entrypoint supplies the trace scope and flushes after teardown.
-        // Explicitly drain here because this example wants every GPU interval.
+        // The final readback collects WGPU passes. Drain CUDA/HIP events too.
         let native = profiling::drain_gpu().await;
         (result, native)
     });
@@ -50,9 +50,9 @@ fn main() -> Result<()> {
             row.name,
         );
     }
-    println!("GPU event time (native intervals; overlapping streams are not wall time):");
+    println!("GPU time (native intervals; overlapping streams are not wall time):");
     if snapshot.gpu.is_empty() {
-        println!("  No completed GPU event samples. CPU has host spans only.");
+        println!("  No completed GPU samples. CPU and WGPU without timestamps have host spans only.");
     }
     for row in &snapshot.gpu {
         println!(
@@ -69,7 +69,7 @@ fn main() -> Result<()> {
             row.max_ns as f64 / 1e6,
         );
     }
-    println!("Native event accounting: {native:?}");
+    println!("CUDA/HIP event accounting: {native:?}");
     println!("Reporter accounting: {:?}", snapshot.stats);
     if let Some(file) = probe.file_status() {
         println!("Raw trace file: {file:?}");

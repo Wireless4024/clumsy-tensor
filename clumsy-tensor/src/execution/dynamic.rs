@@ -31,6 +31,7 @@ use clumsy_compute::{
         self,
         Binary,
         BinaryOp,
+        NumericalPolicy,
     },
 };
 use clumsy_kernels::{
@@ -53,6 +54,7 @@ use clumsy_kernels::{
         matmul::alu::{
             InlineMatmulKernel,
             admit_inline,
+            clumsy_gemv_bf16_f32_inline,
         },
     },
 };
@@ -959,50 +961,69 @@ pub(crate) fn matmul_preflight(
 }
 
 /// The product through the nn family's entry, into a fresh allocation.
-#[allow(clippy::await_holding_refcell_ref)]
 async fn matmul_by_entry<T: TensorElement>(
     device: &DynamicDevice,
     lhs: &Tensor,
     rhs: &Tensor,
     prepared: &PreparedMatmul,
     route: InlineEntry<T>,
+    cooperative: Option<InlineEntry<T>>,
 ) -> Result<Allocation> {
-    let owner = crate::Device::Dynamic(device.clone());
-    // The result has the activation's dtype.
-    let destination = crate::ValueSpec {
-        layout: prepared.output_layout().clone(),
-        offset: 0,
-        format: StorageFormat::Dense(T::DTYPE),
-        dtype: T::DTYPE,
-        owner: owner.clone(),
+    use super::family::{
+        Family,
+        launch_dynamic,
+        output_bytes,
     };
-    let left = lhs.storage().read()?;
-    let right = rhs.storage().read()?;
-    // SAFETY: the read grants are held here and the output is fresh. The
-    // packet is the admitted one, bound to the operands' logical origins, and
-    // its entry writes every element of the output.
-    let mut output = unsafe {
-        Kernel::new(&owner, &NN, &route)
-            .built_in_fresh(
-                device,
-                &[lhs, rhs],
-                &[&left, &right],
-                &[destination],
-                |inputs, outputs, _| {
-                    prepared
-                        .bind_inline(
-                            inputs[0].dense::<T>()?,
-                            inputs[1].dense::<T>()?,
-                            outputs[0].dense::<T>()?,
-                        )
-                        .ok_or_else(|| anyhow::anyhow!("the admitted product has an inline packet"))
-                },
-            )
-            .await?
+    // SAFETY: both entries read just the two admitted operands, write the
+    // entire fresh product and need no scratch allocation.
+    let ([output], _) = unsafe {
+        launch_dynamic(
+            Family::Nn,
+            device,
+            &[lhs, rhs],
+            [(T::DTYPE, prepared.output_layout())],
+            (T::DTYPE, &[]),
+            |inputs, outputs, _| {
+                let args = prepared
+                    .bind_inline(
+                        inputs[0].dense::<T>()?,
+                        inputs[1].dense::<T>()?,
+                        outputs[0].dense::<T>()?,
+                    )
+                    .ok_or_else(|| anyhow::anyhow!("the admitted product has an inline packet"))?;
+                // Only binding knows the actual alignment, including the
+                // storage region's origin as well as the Tensor's offset.
+                let mut entry = route;
+                if let Some(candidate) = cooperative
+                    && let Some(admit) = candidate.admission()
+                    && let Ok(work) = admit(&args)
+                {
+                    // Provider queries take offsets relative to their resources,
+                    // not the stand-in addresses used to check alignment.
+                    use clumsy_compute::memory::Global;
+                    let relative =
+                        |i: usize| Global::new(core::ptr::null::<T>().wrapping_add(inputs[i].logical_offset()));
+                    let packet = InlineMatmulArgs {
+                        lhs: relative(0),
+                        rhs: relative(1),
+                        output: Global::new_mut(core::ptr::null_mut()),
+                        ..args
+                    };
+                    let packet = KernelPacket::new(&packet, &[0, 1, 2])?;
+                    let bytes = output_bytes(prepared.output_layout().numel(), size_of::<T>())?;
+                    if device
+                        .erased()
+                        .supports(&packet.requirement(&NN, candidate.name(), work, bytes))?
+                    {
+                        entry = candidate;
+                    }
+                }
+                Ok(clumsy_compute::Passes::new((entry, args), None))
+            },
+        )
+        .await?
     };
-    output
-        .pop()
-        .ok_or_else(|| anyhow::anyhow!("a matmul launch returns its one output"))
+    Ok(output)
 }
 
 // Input grants exclude aliased writes through allocation, tuning and submission;
@@ -1022,11 +1043,16 @@ pub(crate) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul
             (lhs, rhs, prepared)
         };
         return match route {
-            FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
-            FamilyMatmul::BF16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
-            FamilyMatmul::F16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
-            FamilyMatmul::F8E4M3FN(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
-            FamilyMatmul::F8E5M2(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry).await,
+            FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
+            FamilyMatmul::BF16(entry) => {
+                // Cooperative reduction changes the order of the F32 additions.
+                let gemv = matches!(NumericalPolicy::default(), NumericalPolicy::Fast)
+                    .then_some(clumsy_gemv_bf16_f32_inline::TYPED);
+                matmul_by_entry(device, lhs, rhs, prepared, entry, gemv).await
+            }
+            FamilyMatmul::F16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
+            FamilyMatmul::F8E4M3FN(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
+            FamilyMatmul::F8E5M2(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
         };
     }
     let left = lhs.storage().read_encoded()?;

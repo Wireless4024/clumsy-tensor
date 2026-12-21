@@ -174,7 +174,7 @@ where
     Rsqrt: UnaryOp<A, Output = A>,
 {
     if rms::rms_workgroup::<A>(args.cols()) {
-        rms::rmsnorm(
+        rms::rmsnorm::<_, _, false>(
             args.source(),
             args.weight(),
             args.output(),

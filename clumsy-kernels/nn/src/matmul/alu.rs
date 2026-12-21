@@ -168,19 +168,20 @@ fn plan_with_launch<T, const ALLOW_BT: bool>(
 
 // Below one small tile of rows, distribute K instead. A full packet per
 // worker amortizes the cross-subgroup reduction. Check the bound origins.
-fn gemv_layout<T>(args: &WideMatmulArgs<T>) -> bool {
+fn gemv_layout<T>(args: &impl clumsy_compute::nn::gemm::Dense<T, Dim = u64>) -> bool {
     use clumsy_compute::memory::MemoryInfo;
-    args.batch_rank == 0
-        && (1..alu::small::BM as u64).contains(&args.m)
-        && args.n > 0
-        && args.m.checked_mul(args.n) == Some(args.len)
-        && args.lhs_strides[1] == 1
-        && (args.m == 1 || args.lhs_strides[0] == args.k)
-        && args.rhs_strides == [1, args.k]
-        && args.k >= (4 * alu::WORKGROUP_SIZE) as u64
-        && args.k.is_multiple_of(4)
-        && args.lhs.is_aligned_by(8)
-        && args.rhs.is_aligned_by(8)
+    let (m, n, k) = (args.m(), args.n(), args.k());
+    args.batch_rank() == 0
+        && (1..alu::small::BM as u64).contains(&m)
+        && n > 0
+        && m.checked_mul(n) == Some(args.len())
+        && args.lhs_strides()[1] == 1
+        && (m == 1 || args.lhs_strides()[0] == k)
+        && args.rhs_strides() == [1, k]
+        && k >= (4 * alu::WORKGROUP_SIZE) as u64
+        && k.is_multiple_of(4)
+        && args.lhs().is_aligned_by(8)
+        && args.rhs().is_aligned_by(8)
 }
 
 #[clumsy_compute::kernel(plan)]
@@ -339,6 +340,32 @@ pub fn admit_inline<T>(args: &InlineMatmulArgs<T>) -> Result<u64, clumsy_compute
     } else {
         elements
     })
+}
+
+/// The single-row shader shares the native worker but not its wide packet.
+/// Count a whole workgroup per output, after checking the bound byte origins.
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[clumsy_compute::kernel(plan)]
+pub fn admit_gemv_inline(args: &InlineMatmulArgs<BF16>) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    admit_inline(args)?;
+    if args.batches != 1 || args.m != 1 || !gemv_layout(args) {
+        return Err(clumsy_compute::launch::LaunchError::InvalidWork(
+            "inline BF16 GEMV requires one aligned dense row and transposed weights",
+        ));
+    }
+    Ok(u64::from(args.n) * alu::WORKGROUP_SIZE as u64)
+}
+
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[clumsy_compute::kernel(admit = admit_gemv_inline, shader_workgroup = [alu::WORKGROUP_SIZE as u32, 1, 1])]
+/// # Safety
+/// The packet passes [`admit_gemv_inline`], both inputs are readable, the
+/// output is disjoint and writable, and every workgroup participates in full.
+pub unsafe fn clumsy_gemv_bf16_f32_inline(args: InlineMatmulArgs<BF16>) {
+    clumsy_compute::with_workgroup_scratch!(|scratch: [f32; alu::gemv::PARTIALS]| {
+        // SAFETY: admission checks the dense rows, packed loads and reduction domain.
+        unsafe { alu::gemv::run(&args, scratch) };
+    });
 }
 
 /// Storage whose product has an entry that takes [`InlineMatmulArgs`].

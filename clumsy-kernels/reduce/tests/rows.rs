@@ -425,6 +425,41 @@ fn rmsnorm_workgroup_entry_is_the_row_entry_over_workgroup_rows() {
 }
 
 #[test]
+fn rmsnorm_unit_offset_keeps_the_product_in_f32() {
+    use clumsy_compute::{
+        BF16,
+        memory::Global,
+    };
+    use clumsy_kernels_reduce::{
+        arguments::RmsNormArgs,
+        exports::clumsy_rmsnorm_unit_offset_bf16_workgroup,
+    };
+    const COLS: usize = 131;
+    // Exact square sum: 130 ones and a four. Neither the normalized value
+    // nor the unit-offset weight should be rounded to BF16 before scaling.
+    let mut source = [BF16::from_f32(1.); COLS];
+    source[0] = BF16::from_f32(-2.);
+    let weight = core::array::from_fn::<_, COLS, _>(|i| BF16::from_f32(i as f32 / 257. - 0.25));
+    let mut output = [BF16::NAN; COLS];
+    // SAFETY: one full workgroup row and a disjoint output of the same length.
+    unsafe {
+        clumsy_rmsnorm_unit_offset_bf16_workgroup::TYPED.dispatch(RmsNormArgs {
+            source: Global::new(source.as_ptr()),
+            weight: Global::new(weight.as_ptr()),
+            output: Global::new_mut(output.as_mut_ptr()),
+            rows: 1,
+            cols: COLS as u64,
+            eps: 1e-6,
+        });
+    }
+    let inverse = (134. / COLS as f32 + 1e-6).sqrt().recip();
+    for i in 0..COLS {
+        let expected = BF16::from_f32(source[i].to_f32() * inverse * (weight[i].to_f32() + 1.));
+        assert_eq!(output[i].to_bits(), expected.to_bits(), "column {i}");
+    }
+}
+
+#[test]
 fn native_workgroup_rows_share_admission_on_cuda_and_hip() {
     use clumsy_compute::{
         launch::{

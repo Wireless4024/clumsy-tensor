@@ -1480,19 +1480,23 @@ impl Model {
         } else {
             Vec::new()
         };
-        let output = self
-            .forward_layers(
-                lanes,
-                cache,
-                hidden,
-                &rotary,
-                &batches,
-                (logits == crate::Logits::Last).then_some(last.as_slice()),
-                observe,
-                None,
-                speculation,
-            )
-            .await?;
+        let eager = cache.is_some() && !self.is_rolling();
+        let layers = self.forward_layers(
+            lanes,
+            cache,
+            hidden,
+            &rotary,
+            &batches,
+            (logits == crate::Logits::Last).then_some(last.as_slice()),
+            observe,
+            None,
+            speculation,
+        );
+        let output = if eager {
+            self.placement.execute_eager(&self.device, layers).await?
+        } else {
+            layers.await?
+        };
         debug_assert!(output.next.is_empty(), "eager forward stages recurrence directly");
         Ok(output.logits)
     }
@@ -1775,17 +1779,16 @@ impl Norm {
     }
     async fn forward(&self, input: &Tensor) -> Result<Tensor> {
         let weight = self.weight.acquire().await?;
-        let affine = weight.to_dtype(DType::F32).await?;
-        let affine = if self.add_unit {
-            affine.add_scalar(1f32).await?
+        let eps = f64::from(self.epsilon);
+        let output = if self.add_unit {
+            clumsy_nn::normalization::rms_norm_unit_offset(input, &weight, eps).await
         } else {
-            affine
-        };
-        let output =
-            clumsy_nn::normalization::rms_norm(&input.to_dtype(DType::F32).await?, &affine, f64::from(self.epsilon))
+            let affine = weight.to_dtype(DType::F32).await?;
+            clumsy_nn::normalization::rms_norm(&input.to_dtype(DType::F32).await?, &affine, eps)
                 .await?
                 .to_dtype(input.dtype())
-                .await;
+                .await
+        };
         weight.finish().await?;
         output
     }

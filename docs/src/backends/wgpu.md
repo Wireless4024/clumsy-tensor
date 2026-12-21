@@ -50,9 +50,9 @@ Both forms also support `Device::dynamic("wgpu", "adapter=0")?`. Reuse or clone
 the initialized owner for tensors that share work. A second initialization is a
 different execution owner even when it selects the same adapter.
 
-WGPU adapter indices need not match CUDA/HIP ordinals. Development jobs sharing
-a machine can use the optional [device lock](../getting-started/environment.md#queue-gpu-jobs-across-checkouts),
-with an agreed file for the physical card. Normal workloads leave it off.
+WGPU adapter indices need not match CUDA/HIP ordinals. For development on a
+shared machine, [select the physical card and its lock together](../getting-started/environment.md#share-a-vulkan-card-with-cuda-or-hip-tests).
+Normal workloads leave locking off.
 
 ### Device limits
 
@@ -125,6 +125,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor softmax | `softmax(axis)` on F32 values, fewer than 2^31 in all. Use `-1` for the last axis. Tensor moves the selected axis last, packs the rows on the device within the copy limits below, and restores the axis order. Backward uses the stored probabilities, F32 pointwise operations and row sums. Widths through 2,048 need 128 invocations per workgroup; wider rows need 1,024. Empty outputs need no softmax launch. The selected entry must have a record the device can run. Dynamic declines BF16, F64, DECIMAL128 and DECIMAL512 softmax. Tensor rejects other unsupported dtypes such as F16 and U32 before asking the provider; enabling implicit transfers cannot turn those signature errors into CPU execution. |
 | Tensor LayerNorm | `layer_norm(input, weight, bias, eps)` normalizes the last dimension of an F32 input with matching F32 weight and bias vectors on the same device. Non-contiguous operands are packed within the copy limits below. For widths divisible by four and 16-byte aligned origins, a 128-invocation workgroup computes a row and its statistics together. Other rows need 512 invocations for moments and 256 for affine. The selected [entries](../features/clumsy-kernels.md#reduction-shader-builds) must be available. Backward supports all three inputs and uses the forward mean and reciprocal standard deviation, subject to the device's copy, reduction and arithmetic limits. Empty results need no normalization launch. Dynamic declines BF16, F64 and inputs of 2^31 or more values. |
 | Tensor RMSNorm | `rms_norm` of BF16 or F32 values under a weight of the same type, through the reduce family's [workgroup entries](spirv.md#work-items-and-workgroup-values): rows of at least 128 values and fewer than 2^31 values in all. A workgroup of 256 invocations normalizes one row, and a launch of fewer workgroups than rows strides over them. A source or weight that is not dense is first copied dense on the device, within the copies' limits. The squares are summed in F32 in the entry's order, which matches the CPU partition at the same packet offset and worker width, and a BF16 normalized value rounds to BF16 before the weight multiply, as on every owner. A device's F32 working values can still differ from the CPU's in their last places, which now and then rounds a normalized value to the neighbouring BF16 value, whose product with the weight then rounds at most two BF16 values from the CPU's. On the adapters above, as opened and without the optional features, every tested BF16 shape gave the CPU's bits but for 4 of 5,760 values in one, one BF16 value away, and at most 42 of 8,960,000 in another, at most two away. An F32 result has no coarser rounding to absorb that. A row's scale, the reciprocal root of its mean square, comes from a sum whose order and contraction, and a mean, square root and reciprocal whose accuracy, are the device's, and a scale some F32 values from the CPU's moves that row's results at most four times as many through the two multiplies, each rounded once in the entry's order. On the adapters above, in both records, a row's scale lay at most two F32 values from the CPU's and its results at most four, and every row whose scale matched gave the CPU's bits. F32 backward computes input and weight gradients on the same device using reductions, `rsqrt` and binary operations, within their shader limits. RMSNorm declines F64 values, shorter rows, empty inputs and tracked BF16 operands. The entries' WGSL translations are published and have not run on any adapter. |
+| Tensor unit-offset RMSNorm | `rms_norm_unit_offset` applies `weight + 1` in F32 and rounds only the product to the input dtype. Contiguous BF16 operands on one device can use one [workgroup pass](spirv.md#work-items-and-workgroup-values) under the same row limits. Tracked operands, capture and other layouts use the ordinary casts, scalar add and F32 `rms_norm`. |
 | Tensor matmul | `matmul` and `linalg::gemm` on matching dense F32, BF16, F16, F8E4M3FN or F8E5M2 operands. The [NN shaders](spirv.md#work-items-and-workgroup-values) accumulate in F32 even when TF32 is permitted. They decline F16 accumulation. The device may [round a multiply-add once or twice](spirv.md#current-profile-and-numerical-policy). An empty contraction gives zeros; an empty output launches nothing. The entries accept nonzero origins, 32-bit dimensions and strides, at most four batch axes after simplification and output and operand extents below 2^31 bytes. Pitched and transposed views that fit run directly. If strides prevent batch axes from merging, a dense product can pack the noncontiguous operands on the device. It does not expand broadcasts. For [F32 and BF16 gradients](../features/clumsy-tensor.md#matmul-routes), budget for packing strided narrow views, casting saved operands to F32, transposed products and broadcast reductions. Encoded products are forward only; budget for the decoded weight and any casts. Check the [WGSL limits](spirv.md#entry-records) for each entry. These products are not runtime-qualified on WGSL. |
 | Tensor FP8 | [Scaled FP8 encoding, import and decode](../features/clumsy-tensor.md#quantized-storage) keep the codes on the device. Scale fitting and reconstruction use F32 even on adapters with native F16. Encoding packs non-contiguous inputs on the device and requires input and encoded sizes below 2^31 bytes. Decode accepts contiguous or inline views. The grid encoders and the maximum reduction for `Fp8Scale::AbsMax` require SPIR-V. |
 | Tensor GGML dequantize | With the `ggml` feature and the [GGML archive](../features/clumsy-kernels.md#ggml-shader-entries), `quantized::dequantize` has entries for F32, F16 and BF16 in all thirteen formats. The IQ codebooks are [shader constants](spirv.md#constant-tables). Non-contiguous views can carry up to six axes with 32-bit dimensions and strides. Value indices must stay below 2^31. BF16 reconstruction matched the CPU bit for bit in all thirteen formats on the adapters above. That comparison does not qualify every F32 or F16 entry, or their WGSL translations. |
@@ -134,7 +135,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor indexing | [Selection, gather and updates](../features/clumsy-tensor.md#sorting-indexing-and-loss), including dense `clumsy-nn` embedding lookup with its `wgpu` feature. Use same-owner inputs with fewer than 2^31 logical elements per tensor and per axis. Bounds checking reads back one U64 status per 1,024 IDs, not the table or the IDs. Updates preserve source order. |
 | Rotary and attention | The cached [`rotary_split_half`](../features/clumsy-tensor.md#split-half-rotary) kernel supports BF16 forward and F32 input gradients with frozen factors. [Dense and paged attention](../features/clumsy-tensor.md#paged-attention) supports forward execution with grouped heads and KV append; BF16 streaming needs SPIR-V. |
 | Kernel entries | An embedded family entry with a shader form and an `admit` predicate, through `Operation::Kernel`, with the packet Tensor's `Kernel` binding callback builds. Tensor refuses an entry without them before binding its packet. Each device extracts the module's archive once and compiles only the entries it uses. Later launches reuse the pipelines. |
-| Prepared kernel work | Retained typed pipeline, bindings and resources; replay submits without provider, module or resource rediscovery. |
+| Prepared kernel work | Retained typed pipeline, bindings and resources; replay enqueues without provider, module or resource rediscovery. |
 | Unsupported operations | Capability errors for semantic operations, of which the provider implements none, a binary operation without a published entry for its dtypes, a selection, FMA or cast without a published entry for its dtypes, a dequantize of another format or reconstruction than the listed ones or of a view past six axes, 32-bit extents and strides or a value index of 2^31 or more in its storage, a unary operation without a published entry, fills and copies without a matching data entry, packing or copying outside shader addressing limits, a sum outside the index limits above, softmax of an otherwise valid Tensor dtype declined above or of 2^31 or more F32 values, a LayerNorm or RMSNorm declined above, a matrix product outside the [matmul routes](../features/clumsy-tensor.md#matmul-routes) and packet limits above, and tracked `sdpa` attention. A declined operation without a tracked input is the CPU's to compute when [implicit transfers are permitted](../runtime/transfers.md#automatic-input-transfers), which lists the operations that take that last resort and those that keep the refusal. An F64 sum is refused by Tensor as an unsupported backend, which is not a capability error, and a decimal one as a capability error; the other dtypes have no sum on any owner. Other reduction shaders may be published without a corresponding Tensor route. The provider answers a kernel launch from its module's embedded entry table, without loading or compiling the module, so Tensor refuses an entry the module does not publish where it [asks the provider](dynamic.md#semantic-operations-and-kernel-entries). Ordinary launches report incompatible entries at preparation. Tracked matmul checks the required backward entries against device limits before recording, including the 512-invocation workgroup required for a full sum. |
 
 Check each [shader record](spirv.md#entry-records) against the device's
@@ -247,7 +248,7 @@ the entry can rebuild the packet. A kernel's accesses inside its resources are
 the caller's contract.
 
 Device opening remains synchronous. Allocation, loading and preparation are
-awaited through the SDK; prepared replay still submits synchronously.
+awaited through the SDK; prepared replay enqueues synchronously.
 Opening uses `clumsy_runtime::block_on_bare`, which preserves enclosing runtime
 context without setting up another scheduler or I/O driver.
 Native adapter creation and pipeline compilation remain synchronous WGPU calls
@@ -255,11 +256,21 @@ on the execution thread, and shared GPU
 admission in `wait` mode uses a blocking file lock. An async signature does not
 preempt these cold operations.
 
+Ordinary kernels each get a compute pass. The device submits up to four passes
+together, preserving order across prepared dispatches. On Vulkan 1.2+ RADV it
+keeps one pass per submission to avoid slower prefill. A transfer, explicit
+timing, synchronization or teardown submits earlier work first. Use
+`device.synchronize().await` to finish an otherwise short chain; `run()` alone
+does not imply that the GPU has started. Submission errors can surface at that
+later boundary. If teardown first reports the error, normal Clumsy runtime
+exit panics rather than returning a successful result. Cancellation and
+final release outside the runtime log an unreported failure instead.
+
 Readback and synchronization return owned local futures. They poll WGPU without
 blocking on the execution thread and cooperatively reschedule while pending. Tensor
 continues to hold its normal Storage guards while awaiting transfers; prepared
-kernel work retains input read and output write guards until dropped. A submitted
-dispatch retains its device resources through native queue completion.
+kernel work retains input read and output write guards until dropped. Encoded
+work retains its device resources through native queue completion.
 
 The runtime [teardown registry](../runtime/resources.md#runtime-owned-teardown)
 retains native completion ownership independently of cancelled futures. Normal
@@ -276,7 +287,9 @@ Warm up a prepared kernel with `run()` before calling `time(n)`. This synchronou
 call returns a `DeviceTiming` for `n` dispatches in **one compute pass**;
 `mean_us()` divides that interval by `n`. The GPU timestamps include pass
 overhead and ordering between dispatches, not host submission, query resolution
-or readback. Ordinary `run()` submits once without queries.
+or readback. Ordinary `run()` needs no timestamp queries unless sampled by
+[`fastrace`](../development/profiling.md#wgpu-passes), which defers collection
+until a queue completion boundary instead of waiting after every pass.
 
 With the default `features=all`, the provider requests `TIMESTAMP_QUERY` if
 offered, independently of shader support. Without it, including `features=none`,
@@ -284,12 +297,13 @@ timing reports unsupported without dispatching. Empty batches and invalid or
 unresolved intervals are errors, not host-clock estimates. If the timestamps
 are equal, try a larger batch.
 
-To measure BF16 matmul, RMSNorm and causal attention on a reserved Vulkan
-adapter, point `CLUMSY_KERNEL_BUNDLE` at a [SPIR-V store](spirv.md) with
-the `nn` and `reduce` families and run:
+To measure BF16 matmul, RMSNorm and causal attention, select the Vulkan adapter
+with `CLUMSY_DEVICE` and keep the [shared card's lock settings](../getting-started/environment.md#share-a-vulkan-card-with-cuda-or-hip-tests)
+in the test shell. Point `CLUMSY_KERNEL_BUNDLE` at a [SPIR-V store](spirv.md)
+with the `nn` and `reduce` families and run:
 
 ```sh
-CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 CLUMSY_DEVICE='wgpu(adapter=0)' \
+CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 \
   cargo test --locked --no-default-features -p clumsy-tensor --features wgpu \
   --test wgpu_backend -- --ignored --exact timing::prepared_bf16_device_timing --nocapture
 ```

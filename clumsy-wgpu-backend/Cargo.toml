@@ -31,6 +31,7 @@ tar.workspace = true
 wgpu = { workspace = true, features = ["vulkan-portability"] }
 
 [features]
+fastrace = ["clumsy-kernels/fastrace"]
 # Also embed the entries' WGSL translations, for adapters that cannot load
 # SPIR-V directly. Apple targets embed it without this feature, since Metal
 # takes no SPIR-V; Vulkan 1.2 adapters keep using the SPIR-V.

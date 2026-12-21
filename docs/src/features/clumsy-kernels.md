@@ -175,7 +175,7 @@ For the subset exposed through Tensor, see
 | Class validation; cross entropy and backward | U8/U16/U24/U32/I64 labels. Validate the U64 status even for empty input. F32/F64 loss per row or gradient per logit. | 1; 32 |
 | Softmax | Dense F32, F64. Select a subgroup or register entry covering the entire row, or the streaming entry. | 128; 1,024; 1,024 |
 | Inclusive cumulative sum | F32 rows, forward and reverse. Partitioned scans use at most 512 totals, one per contiguous partition in scan order. | 512 |
-| RMSNorm and RMS statistics | BF16 with F32 accumulation, F32, F64. The separate BF16/F32 workgroup entries use the wide-row packet. | 32; 256 |
+| RMSNorm and RMS statistics | BF16 with F32 accumulation, F32, F64. The wide-row entries cover BF16, F32 and BF16 with unit-offset scaling in F32. | 32; 256 |
 | LayerNorm moments and affine | F32, F64. Moments writes separate mean and reciprocal standard deviation arrays; affine reads both. WGPU needs a distinct buffer for each array and the output. | 512; 256 |
 | Softmax, RMSNorm and LayerNorm gradients | F32, F64. Normalization input and weight gradients read interleaved `[rows, 2]` statistics, not the two affine inputs above. | 32 |
 | BF16 backward reductions | Softmax uses stored BF16 probabilities and seeds with at least 128 columns. RMSNorm weight sum accepts BF16 or F32 seeds and produces F32 columns. | 128; 512 |
@@ -288,6 +288,7 @@ decoding a shader packet does not replace the host algorithm's validation.
 | LayerNorm vector | F32, groups of four columns with 16-byte aligned input, weight, bias and output origins. Writes the output and both statistics; otherwise use [moments and affine](#reduction-shader-builds). | 128 |
 | Ordinary ALU matrix product | F32, including declared external batch metadata | 256 |
 | Inline ALU matrix product | F32, BF16, F16, E4M3FN or E5M2 storage and F32 accumulation, up to four simplified batch axes | 256 |
+| Inline cooperative GEMV | BF16 storage, F32 reduction, one input row and dense transposed weights under the [GEMV conditions](../kernels/alu-gemm.md#cooperative-bf16-gemv) | 256 |
 | F64 ALU matrix product | F64 with native Float64; shader K8 panels, edges and both B orientations | 256 |
 | Direct-A ALU matrix product | F32; row-major or physically transposed B; full 64×128×16 tiles | 256 |
 | Two-stage overlap matrix product | F32; full 64×128×16 tiles, staged in shader K8 panels | 256 |
@@ -549,7 +550,7 @@ B[K,N] backed by dense B[N,K], with strides [1,K].
 | Other native dense packets with batch axes remaining | Reference | Qualify cooperative traversal for each remaining product/layout; manually bound packets retain their supplied metadata |
 | Padded or transposed A, or B outside supported dense orientations | Reference | Add stride-aware staging or explicit packing |
 | Q2_K with F32 activation and M5–7 under a cold heuristic | Can decode to dense even though packed recipes exist | Select an eligible existing packed recipe |
-| Dynamic/WGPU inline BT below M64 or N128 after simplification, or with distinct batches remaining | Reference | Extend shader staged coverage |
+| Dynamic/WGPU inline BT below M64 or N128 after simplification, or with distinct batches remaining | [Cooperative GEMV](../kernels/alu-gemm.md#cooperative-bf16-gemv) for an eligible single BF16 row under `Fast` if offered; otherwise reference | Extend shader staged coverage |
 
 FP64 BT has the same M64/N128 staged-ALU threshold; capture retains its
 reference route. Empty output skips, while K0 requires only zero publication.

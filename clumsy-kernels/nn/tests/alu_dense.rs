@@ -21,7 +21,9 @@ use clumsy_kernels_nn::{
     matmul::alu::{
         AluMatmulKernel,
         InlineMatmulKernel,
+        admit_gemv_inline,
         admit_inline,
+        clumsy_gemv_bf16_f32_inline,
     },
 };
 
@@ -199,6 +201,56 @@ fn inline<T>(m: u32, n: u32, k: u32, lhs: [u32; 2], rhs: [u32; 2]) -> InlineMatm
         batches: 1,
         batch_axes: BatchAxes::flat(),
     }
+}
+
+#[test]
+fn inline_bf16_gemv_requires_one_aligned_row_and_covers_the_packet_tail() {
+    const K: usize = 1028;
+    const N: usize = 3;
+    let k = K as u32;
+    let n = N as u32;
+    let packet = inline::<BF16>(1, n, k, [k, 1], [1, k]);
+    for other in [
+        inline(2, n, k, [k, 1], [1, k]),
+        inline(1, n, 1020, [1020, 1], [1, 1020]),
+        inline(1, n, 1027, [1027, 1], [1, 1027]),
+        inline(1, n, k, [k, 1], [n, 1]),
+        InlineMatmulArgs { batches: 2, ..packet },
+    ] {
+        assert!(admit_gemv_inline(&other).is_err());
+    }
+
+    // One extra packet after a full workgroup. Every partial is exact.
+    let x: Box<[_]> = (0..K + 4)
+        .map(|i| BF16::from_f32((i % 13) as f32 / 8. - 0.75))
+        .collect();
+    let w: Box<[_]> = (0..N * K + 4)
+        .map(|i| BF16::from_f32((i % 17) as f32 / 8. - 1.))
+        .collect();
+    let x = &x[x.as_ptr().align_offset(8)..];
+    let w = &w[w.as_ptr().align_offset(8)..];
+    let guard = BF16::from_f32(-999.);
+    let mut y = [guard; N + 2];
+    let mut args = InlineMatmulArgs {
+        lhs: Global::new(x.as_ptr()),
+        rhs: Global::new(w.as_ptr()),
+        output: Global::new_mut(y.as_mut_ptr().wrapping_add(1)),
+        ..packet
+    };
+    assert_eq!(admit_gemv_inline(&args), Ok(N as u64 * 256));
+    // SAFETY: both aligned inputs cover every packet, and the output has N
+    // disjoint writable elements between the guards.
+    unsafe { clumsy_gemv_bf16_f32_inline::TYPED.dispatch(args) };
+    assert_eq!((y[0], y[N + 1]), (guard, guard));
+    for (col, weights) in w[..N * K].as_chunks::<K>().0.iter().enumerate() {
+        let sum = x.iter().zip(weights).map(|(a, b)| a.to_f32() * b.to_f32()).sum();
+        assert_eq!(y[col + 1], BF16::from_f32(sum));
+    }
+    args.lhs = Global::new(x[1..].as_ptr());
+    assert!(admit_gemv_inline(&args).is_err());
+    args.lhs = Global::new(x.as_ptr());
+    args.rhs = Global::new(w[1..].as_ptr());
+    assert!(admit_gemv_inline(&args).is_err());
 }
 
 #[test]

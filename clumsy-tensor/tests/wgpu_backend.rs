@@ -3048,7 +3048,10 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
     // environment's; a fold that lost one worker's sum would move the scale
     // thousands of values.
     const SCALE_ULPS: u32 = 4;
-    use clumsy_tensor::operation::normalization::rms_norm;
+    use clumsy_tensor::operation::normalization::{
+        rms_norm,
+        rms_norm_unit_offset,
+    };
     let owner = device()?;
     let narrow = async |values: Vec<f32>, dims: &[usize]| -> Result<Tensor> {
         Tensor::from_slice(&values, dims)?.to_dtype(DType::BF16).await
@@ -3133,6 +3136,19 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
         .max();
     eprintln!("WGPU_RMS_NORM origin max_ulp={distance:?}");
     assert!(distance.is_some_and(|distance| distance <= 2), "{distance:?}");
+    // Unit-offset scaling must match the same device's F32 composition exactly,
+    // both for fused rows at a nonzero origin and for the strided fallback.
+    let weight = scale.to_device(&owner).await?;
+    let affine = weight.to_dtype(DType::F32).await?.add_scalar(1f32).await?;
+    for source in [later(&host.to_device(&owner).await?)?, turned] {
+        let expected = rms_norm(&source.to_dtype(DType::F32).await?, &affine, 1e-6)
+            .await?
+            .to_dtype(DType::BF16)
+            .await?;
+        let result = rms_norm_unit_offset(&source, &weight, 1e-6).await?;
+        assert!(result.device().same_device(&owner.as_ref()));
+        assert_eq!(narrow_words(&result).await?, narrow_words(&expected).await?);
+    }
     // F32 rows use the same workgroup algorithm in their own entry. Nothing rounds an
     // F32 result to a coarser type, so a scale that differs in its last place
     // shows in most values of its row.
@@ -3209,8 +3225,25 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
         .await?
         .with_grad()?;
     let weight = narrow(vec![1.; 128], &[128]).await?.to_device(&owner).await?;
+    // The unit-offset operation keeps the original F32 graph in both modes.
+    assert!(rms_norm_unit_offset(&tracked, &weight, 1e-6).await?.requires_grad());
+    let detached = tracked.detach();
+    let captured = clumsy_tensor::capture::with_capture(async {
+        clumsy_tensor::capture::input("source", &detached)?;
+        clumsy_tensor::capture::input("weight", &weight)?;
+        rms_norm_unit_offset(&detached, &weight, 1e-6).await
+    })
+    .await?;
+    assert!(
+        captured
+            .trace
+            .nodes
+            .iter()
+            .any(|n| n.operation.kind == "clumsy.function.rms_norm")
+    );
     for refusal in [
         rms_norm(&moved[0], &moved[1], 1e-6).await.unwrap_err(),
+        rms_norm_unit_offset(&moved[0], &moved[1], 1e-6).await.unwrap_err(),
         rms_norm(&moved[2], &moved[3], 1e-6).await.unwrap_err(),
         rms_norm(&tracked, &weight, 1e-6).await.unwrap_err(),
     ] {
@@ -3656,6 +3689,7 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
         (70, 131, 37),
         (3, 5, 7),
         (129, 257, 64),
+        (1, 9, 1028),
         (4, 6, 0),
     ] {
         let a: Vec<BF16> = (0..m * k).map(|at| value(at * 3 + 1)).collect();
@@ -3684,10 +3718,9 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
         if k == 0 {
             continue;
         }
-        // A right operand stored as [n, k] takes the tile under an output of
-        // at least one tile and the reference worker under a smaller one. A
-        // left operand whose rows are pitched inside a larger buffer takes
-        // the reference worker.
+        // The transposed tile needs a full output tile. A single aligned
+        // row with a long contraction can instead use Fast BF16 GEMV. The
+        // dyadic products here sum exactly in either order.
         let transposed: Vec<BF16> = (0..n * k).map(|at| b[at % k * n + at / k]).collect();
         let stored = Tensor::from_slice_on(&transposed, &[n, k], &owner).await?;
         let product = lhs.matmul(&stored.permute(&[1, 0])?, None).await?;
@@ -3701,6 +3734,12 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
         let view = buffer.view(DynLayout::strided(&[m, k], &[pitch, 1])?, 5)?;
         let product = view.matmul(&rhs, None).await?;
         assert_eq!(bits(&product).await?, expected, "pitched {m}x{n}x{k}");
+        if m == 1 {
+            // The five-element offset rules out packed loads, even on a
+            // naturally aligned allocation. Keep the general dot available.
+            let product = view.matmul(&stored.permute(&[1, 0])?, None).await?;
+            assert_eq!(bits(&product).await?, expected, "unaligned transposed");
+        }
         assert_eq!(
             bits(&lhs).await?,
             a.iter().map(|value| value.to_bits()).collect::<Vec<_>>()

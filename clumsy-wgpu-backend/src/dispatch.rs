@@ -228,41 +228,42 @@ impl Dispatch {
 
     fn encode(
         &self,
-        device: &Device,
+        encoder: &mut wgpu::CommandEncoder,
         repetitions: usize,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
-    ) -> wgpu::CommandEncoder {
+    ) {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(self.pipeline.entry),
+            timestamp_writes,
+        });
+        pass.set_pipeline(&self.pipeline.raw);
+        pass.set_bind_group(0, &self.group, &[]);
+        for _ in 0..repetitions {
+            pass.dispatch_workgroups(self.workgroups, 1, 1);
+        }
+    }
+
+    /// Untimed warmups and staged uploads submit immediately.
+    pub(crate) fn enqueue(&self, device: &Device) -> Result<()> {
+        device.check_error()?;
+        ensure!(self.workgroups != 0, "empty WGPU dispatch");
         let mut encoder = device.raw.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some(self.pipeline.entry),
         });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(self.pipeline.entry),
-                timestamp_writes,
-            });
-            pass.set_pipeline(&self.pipeline.raw);
-            pass.set_bind_group(0, &self.group, &[]);
-            for _ in 0..repetitions {
-                pass.dispatch_workgroups(self.workgroups, 1, 1);
-            }
-        }
-        encoder
+        self.encode(&mut encoder, 1, None);
+        device.submit([encoder.finish()]);
+        device.check_error()
     }
 
-    /// Replay reuses the pipeline, bindings and packet. WGPU still needs a new command buffer.
-    pub(crate) fn enqueue(&self, device: &Device) -> Result<Option<wgpu::SubmissionIndex>> {
+    /// Replay reuses the pipeline, bindings and packet. Only ordinary runs
+    /// participate in sampled device timing, never tuning or staged uploads.
+    pub(crate) fn run(&self, device: &Device) -> Result<()> {
         device.check_error()?;
         if self.workgroups == 0 {
-            return Ok(None);
+            return Ok(());
         }
-        let encoder = self.encode(device, 1, None);
-        let submitted = device.submit([encoder.finish()]);
-        device.check_error()?;
-        Ok(Some(submitted))
-    }
-
-    pub(crate) fn run(&self, device: &Device) -> Result<()> {
-        self.enqueue(device).map(|_| ())
+        device.encode(self.pipeline.entry, |encoder, writes| self.encode(encoder, 1, writes));
+        device.check_error()
     }
 
     pub(crate) async fn time(&self, device: &Device, repetitions: usize) -> Result<Option<DeviceTiming>> {
@@ -296,26 +297,30 @@ impl Dispatch {
             beginning_of_pass_write_index: Some(0),
             end_of_pass_write_index: Some(1),
         };
-        let mut encoder = self.encode(device, repetitions, Some(writes));
+        let mut encoder = device.raw.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(self.pipeline.entry),
+        });
+        self.encode(&mut encoder, repetitions, Some(writes));
         encoder.resolve_query_set(&queries, 0..2, &resolved, 0);
         let bytes = crate::transfer::readback(device, encoder, &resolved, 0..BYTES).await?;
         let start = u64::from_le_bytes(bytes[..8].try_into()?);
         let end = u64::from_le_bytes(bytes[8..].try_into()?);
         Ok(Some(DeviceTiming {
-            elapsed_ms: elapsed_ms(start, end, period)?,
+            elapsed_ms: elapsed_ns(start, end, period)? / 1_000_000.,
             repetitions,
             method: "wgpu_pass_timestamps",
         }))
     }
 }
 
-fn elapsed_ms(start: u64, end: u64, period_ns: f32) -> Result<f64> {
+pub(crate) fn elapsed_ns(start: u64, end: u64, period_ns: f32) -> clumsy_gpu_driver::Result<f64> {
     // Subtract before converting: even a short interval can start beyond f64's exact integer range.
-    ensure!(
-        end > start,
-        "WGPU timestamp interval wrapped or was below the timer resolution"
-    );
-    Ok((end - start) as f64 * f64::from(period_ns) / 1_000_000.)
+    if end <= start || !period_ns.is_finite() || period_ns <= 0. {
+        return Err(clumsy_gpu_driver::Error::Invalid(
+            "invalid WGPU timestamp interval or period",
+        ));
+    }
+    Ok((end - start) as f64 * f64::from(period_ns))
 }
 
 #[cfg(test)]
@@ -325,9 +330,10 @@ mod tests {
     #[test]
     fn timestamp_interval_uses_device_ticks_before_scaling() -> Result<()> {
         let start = 1 << 60;
-        assert_eq!(elapsed_ms(start, start + 125, 2.5)?, 0.0003125);
-        assert!(elapsed_ms(start, start, 1.).is_err());
-        assert!(elapsed_ms(u64::MAX, 1, 1.).is_err());
+        assert_eq!(elapsed_ns(start, start + 125, 2.5)?, 312.5);
+        assert!(elapsed_ns(start, start, 1.).is_err());
+        assert!(elapsed_ns(u64::MAX, 1, 1.).is_err());
+        assert!(elapsed_ns(1, 2, f32::NAN).is_err());
         Ok(())
     }
 

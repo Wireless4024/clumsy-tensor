@@ -112,6 +112,8 @@ mod tile {
     };
 
     /// The workgroup form over the handles it reads and writes.
+    /// `UNIT_OFFSET` fuses widening BF16 inputs, F32 RMSNorm with `weight + 1`,
+    /// and narrowing the final product. Ordinary RMSNorm rounds before scaling.
     ///
     /// # Safety
     /// `source` and `output` each cover `rows` dense rows of `cols` values
@@ -120,7 +122,7 @@ mod tile {
     /// `rms_plan`. A shader's workgroup holds whole subgroups along X only;
     /// the dedicated wide-row entry also requires `admit`.
     #[inline(always)]
-    pub(crate) unsafe fn rmsnorm<T, A>(
+    pub(crate) unsafe fn rmsnorm<T, A, const UNIT_OFFSET: bool>(
         source: impl Memory<T>,
         weight: impl Memory<T>,
         output: impl Memory<T, Access: Writable>,
@@ -141,7 +143,8 @@ mod tile {
         #[cfg(clumsy_spirv)]
         let width = width.min(clumsy_compute::execution::workgroup_size_x() as usize);
         let (rows, cols) = (rows as usize, cols as usize);
-        let packet = size_of::<T>() == 4
+        let packet = !UNIT_OFFSET
+            && size_of::<T>() == 4
             && cols.is_multiple_of(4)
             && source.packet_offset(16) == Some(0)
             && weight.packet_offset(16) == Some(0)
@@ -159,7 +162,13 @@ mod tile {
                         if work_item >= width {
                             return;
                         }
-                        let shift = source.packet_offset(4 * size_of::<T>()).unwrap() / size_of::<T>();
+                        // The unfused cast produces a fresh, zero-origin F32 tensor.
+                        // Use its packet phase, not the BF16 view's, for the same sum tree.
+                        let shift = if UNIT_OFFSET {
+                            (row * cols) % 4
+                        } else {
+                            source.packet_offset(4 * size_of::<T>()).unwrap() / size_of::<T>()
+                        };
                         let head = if shift == 0 { 0 } else { 4 - shift };
                         let end = cols - head;
                         let mut sums = [A::ZERO; 4];
@@ -169,7 +178,7 @@ mod tile {
                         }
                         let mut index = work_item;
                         while index < end / 4 {
-                            if Simd128::<T>::VALUES > 4 {
+                            if UNIT_OFFSET || Simd128::<T>::VALUES > 4 {
                                 for slot in 0..4 {
                                     let value = source.get(head + index * 4 + slot).conv::<A>();
                                     sums[slot] = sums[slot] + value * value;
@@ -231,8 +240,13 @@ mod tile {
                         } else {
                             let mut col = work_item;
                             while col < cols {
-                                let normalized = (source.get(col).conv::<A>() * inverse).conv::<T>();
-                                let value = normalized.conv::<A>() * weight.get(col).conv::<A>();
+                                let normalized = source.get(col).conv::<A>() * inverse;
+                                let scale = weight.get(col).conv::<A>();
+                                let value = if UNIT_OFFSET {
+                                    normalized * (scale + A::ONE)
+                                } else {
+                                    normalized.conv::<T>().conv::<A>() * scale
+                                };
                                 output.set(row * cols + col, value.conv::<T>());
                                 col += width;
                             }

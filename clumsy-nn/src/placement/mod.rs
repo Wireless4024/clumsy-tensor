@@ -655,6 +655,18 @@ impl Placement {
             group.residency == Residency::Resident && self.inner.owners[group.owner].device.same_device(owner)
         }))
     }
+    /// Run eager groups with one completion boundary when all their weights
+    /// are resident on the same WGPU queue. Other placements keep per-group
+    /// completion so a different owner or an eviction can safely follow.
+    pub async fn execute_eager<T>(&self, owner: &Device, run: impl Future<Output = Result<T>>) -> Result<T> {
+        if !is_wgpu(owner) || !self.is_resident_on(owner)? {
+            return run.await;
+        }
+        let execution = self.prepare_execution(owner).await?;
+        let result = run.await;
+        execution.finish().await?;
+        result
+    }
     /// Prepare and hold this placement's groups on one execution owner. Loading
     /// happens here, before numerical execution or native stream capture. Nested
     /// group calls share these leases; finish the scope outside native capture.
@@ -1236,8 +1248,17 @@ impl Drop for GroupLease {
     }
 }
 
+fn is_wgpu(device: &Device) -> bool {
+    match device {
+        #[cfg(feature = "wgpu")]
+        Device::Dynamic(owner) => owner.erased().backend().name() == "wgpu",
+        _ => false,
+    }
+}
+
 // Cancellation and atomic cache admission cannot suspend with a partially
-// released reservation. Retain their native blocking drain, without an executor.
+// released reservation. WGPU polls its own queue and wakes the calling waker;
+// unlike an arbitrary provider it needs no progress from the outer executor.
 fn drain_owner(device: &Device) -> Result<()> {
     match device {
         Device::Cpu => Ok(()),
@@ -1245,6 +1266,7 @@ fn drain_owner(device: &Device) -> Result<()> {
         Device::Cuda(device) => Ok(device.stream().synchronize()?),
         #[cfg(feature = "hip")]
         Device::Hip(device) => Ok(device.stream().synchronize()?),
+        _ if is_wgpu(device) => clumsy_runtime::block_on_bare(device.synchronize()),
         other => bail!("cannot drain placement on unsupported device {other}"),
     }
 }

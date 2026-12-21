@@ -237,6 +237,47 @@ fn hip_report_covers_async_dispatches() {
     prepared_timing_suppresses_gpu_events(device);
 }
 
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "requires CLUMSY_DEVICE=wgpu and unary shaders"]
+fn wgpu_passes_reach_the_probe_at_readback_and_teardown() -> clumsy_tensor::Result<()> {
+    let _session = SESSION.lock().unwrap();
+    let probe = profiling::TraceProbe::new(128);
+    fastrace::set_reporter(probe.clone(), Config::default());
+    let device = Device::from_env()?;
+    let Device::Dynamic(owner) = &device else {
+        panic!("select the WGPU provider")
+    };
+    let timed = clumsy_wgpu_backend::device_features(owner.erased())
+        .unwrap()
+        .contains(clumsy_wgpu_backend::TIMESTAMP_QUERY);
+    clumsy_tensor::block_on(async {
+        let input = Tensor::from_slice_on(&[1f32; 4096], &[4096], &device).await?;
+        let output = input.neg().await?.neg().await?;
+        assert_eq!(output.to_device(&Device::Cpu).await?.as_slice::<f32>()?, &[1.; 4096]);
+        // No waiter for the last pass. The owner itself outlives the runtime.
+        drop(output.neg().await?);
+        anyhow::Ok(())
+    })?;
+    let snapshot = probe.snapshot();
+    assert!(
+        snapshot
+            .host
+            .iter()
+            .any(|row| row.name == "wgpu.encode" && row.count == 3)
+    );
+    assert!(snapshot.host.iter().any(|row| row.name == "wgpu.submit"));
+    assert_eq!(snapshot.stats.gpu_errors, 0);
+    assert_eq!(snapshot.stats.gpu_missing_elapsed, 0);
+    assert_eq!(snapshot.stats.gpu_samples, if timed { 3 } else { 0 });
+    for row in snapshot.gpu {
+        assert_eq!(row.backend.as_deref(), Some("wgpu"));
+        assert_eq!(row.kind.as_deref(), Some("kernel"));
+        assert!(row.owner.is_some() && row.stream.is_some() && row.total_ns > 0);
+    }
+    Ok(())
+}
+
 #[cfg(any(feature = "cuda", feature = "hip"))]
 fn prepared_timing_suppresses_gpu_events(device: Device) {
     use clumsy_tensor::{

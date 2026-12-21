@@ -218,7 +218,25 @@ fn takes_spirv(adapter: &wgpu::Adapter) -> bool {
         && vulkan_version(adapter).is_some_and(|version| version >= VULKAN_1_2)
 }
 
-type Fault = Arc<Mutex<Option<String>>>;
+// A fault stays visible to later device operations. Only an unobserved fault
+// should turn a successful runtime drain into an execution error.
+struct Fault {
+    message: Box<str>,
+    reported: bool,
+}
+impl Fault {
+    fn new(message: String) -> Self {
+        Self {
+            message: message.into_boxed_str(),
+            reported: false,
+        }
+    }
+
+    fn report(&mut self) -> io::Error {
+        self.reported = true;
+        io::Error::other(self.message.to_string())
+    }
+}
 
 /// The native APIs the provider opens. An Apple platform has Metal, and
 /// Vulkan too when the Vulkan loader finds MoltenVK there.
@@ -228,14 +246,17 @@ const BACKENDS: wgpu::Backends = if cfg!(target_vendor = "apple") {
     wgpu::Backends::VULKAN
 };
 
+#[cfg(feature = "fastrace")]
+mod trace;
+
 pub(crate) struct Device {
     pub raw: wgpu::Device,
     pub queue: wgpu::Queue,
-    fault: Fault,
     /// The driver takes SPIR-V modules as they are, without WGPU's translation.
     pub passthrough: bool,
     /// What a passthrough module may declare on this device.
     pub grants: Grants,
+    passes_per_submission: usize,
     /// One extracted archive and lazy pipeline table per shader table.
     modules: RefCell<Vec<(&'static Shaders, Loaded)>>,
     /// Whether this device runs whole logical subgroups in invocation order, for each
@@ -250,36 +271,84 @@ pub(crate) struct Device {
 struct Native {
     // Queue::drop waits for idle. Keep it until the cooperative drain proves
     // completion; Device::poll also needs a live queue to report QueueEmpty.
-    _queue: wgpu::Queue,
+    queue: wgpu::Queue,
     raw: wgpu::Device,
     // Release admission only after native device destruction.
     _reservation: Option<DeviceReservation>,
 }
 
+// Amortize queue submission over short chains without holding an unbounded
+// number of resources or waiting for the end of a long chain to start work.
+fn passes_per_submission(adapter: &wgpu::Adapter) -> usize {
+    use ash::vk;
+    // On RADV even short batches increased device time for compute-heavy
+    // passes enough to outweigh the host savings. Keep its immediate cadence.
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    if properties(adapter, VULKAN_1_2, &mut driver) && driver.driver_id == vk::DriverId::MESA_RADV {
+        1
+    } else {
+        4
+    }
+}
+
+struct Pending {
+    encoder: wgpu::CommandEncoder,
+    passes: usize,
+}
+
 struct Completion {
+    pending: RefCell<Option<Pending>>,
+    #[cfg(feature = "fastrace")]
+    trace: trace::Trace,
     native: Option<Native>,
-    fault: Fault,
+    fault: Arc<Mutex<Option<Fault>>>,
     clean: Cell<bool>,
 }
 impl Completion {
+    /// Any direct commands (notably readback and explicit timing) follow all
+    /// previously encoded passes in the same native submission.
+    fn submit(&self, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) {
+        #[cfg(feature = "fastrace")]
+        let _span = clumsy_kernels::profiling::fastrace::local::LocalSpan::enter_with_local_parent("wgpu.submit");
+        let pending = self.pending.take().map(|batch| batch.encoder.finish());
+        self.clean.set(false);
+        self.native
+            .as_ref()
+            .unwrap()
+            .queue
+            .submit(pending.into_iter().chain(commands));
+    }
+
+    fn flush(&self) {
+        if self.pending.borrow().is_some() {
+            self.submit([]);
+        }
+        #[cfg(feature = "fastrace")]
+        self.resolve_trace();
+    }
+
     fn poll(&self) -> io::Result<bool> {
         let result = self.native.as_ref().unwrap().raw.poll(wgpu::PollType::Poll);
         match result {
             Ok(status) => {
-                let clean = status.is_queue_empty();
+                // A waiter for an older submission may poll while newer passes
+                // have been encoded but haven't reached the native queue yet.
+                let clean = status.is_queue_empty() && self.pending.borrow().is_none();
                 self.clean.set(clean);
                 Ok(clean)
             }
             Err(error) => {
-                let message = error.to_string();
-                *self.fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message.clone());
-                Err(io::Error::other(message))
+                let mut fault = Fault::new(error.to_string());
+                let error = fault.report();
+                *self.fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fault);
+                Err(error)
             }
         }
     }
 }
 impl Teardown for Completion {
     fn poll_finish(&self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        self.flush();
         if self.clean.get() || self.poll()? {
             return Poll::Ready(Ok(()));
         }
@@ -288,6 +357,7 @@ impl Teardown for Completion {
     }
 
     fn finish_blocking(&self) -> io::Result<()> {
+        self.flush();
         if !self.clean.get() {
             self.native
                 .as_ref()
@@ -299,6 +369,15 @@ impl Teardown for Completion {
         }
         Ok(())
     }
+
+    fn take_work_error(&self) -> Option<io::Error> {
+        self.fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .filter(|fault| !fault.reported)
+            .map(Fault::report)
+    }
 }
 impl Drop for Completion {
     fn drop(&mut self) {
@@ -308,6 +387,9 @@ impl Drop for Completion {
             eprintln!("clumsy-wgpu: retaining native owner after drain failure: {error}");
             std::mem::forget(self.native.take());
             return;
+        }
+        if let Some(error) = self.take_work_error() {
+            eprintln!("clumsy-wgpu: deferred work failed at final release: {error}");
         }
         if let Some(native) = self.native.take() {
             native.raw.destroy();
@@ -442,27 +524,30 @@ impl Device {
             float_controls,
             subgroups,
         };
-        let fault: Fault = Arc::default();
+        let fault = Arc::new(Mutex::new(None));
         raw.on_uncaptured_error(Arc::new({
             let fault = fault.clone();
             move |error| {
-                *fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("{error}"));
+                *fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Fault::new(error.to_string()));
             }
         }));
         raw.set_device_lost_callback({
             let fault = fault.clone();
             move |reason, message| {
                 *fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(format!("WGPU device lost ({reason:?}): {message}"));
+                    Some(Fault::new(format!("WGPU device lost ({reason:?}): {message}")));
             }
         });
         let completion = Rc::new(Completion {
+            pending: RefCell::new(None),
+            #[cfg(feature = "fastrace")]
+            trace: trace::Trace::new(ordinal),
             native: Some(Native {
-                _queue: queue.clone(),
+                queue: queue.clone(),
                 raw: raw.clone(),
                 _reservation: reservation,
             }),
-            fault: fault.clone(),
+            fault,
             clean: Cell::new(true),
         });
         register_teardown(completion.clone());
@@ -470,9 +555,9 @@ impl Device {
             raw,
             queue,
             completion,
-            fault,
             passthrough,
             grants,
+            passes_per_submission: passes_per_submission(&adapter),
             modules: RefCell::new(Vec::new()),
             subgroup_order: RefCell::new(Vec::new()),
             copy: OnceCell::new(),
@@ -480,25 +565,69 @@ impl Device {
     }
 
     pub(crate) fn check_error(&self) -> Result<()> {
-        let fault = self.fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(message) = fault.as_ref() {
-            anyhow::bail!("{message}");
+        let mut fault = self
+            .completion
+            .fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(fault) = fault.as_mut() {
+            return Err(fault.report().into());
         }
         Ok(())
     }
 
-    pub(crate) fn submit(&self, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) -> wgpu::SubmissionIndex {
+    /// A finished pass retains its bindings in the encoder. Keep that encoder
+    /// with the teardown owner, not the dispatch or a cancellable future.
+    pub(crate) fn encode(
+        &self,
+        entry: &'static str,
+        encode: impl FnOnce(&mut wgpu::CommandEncoder, Option<wgpu::ComputePassTimestampWrites<'_>>),
+    ) {
         // A resource returned by an earlier invocation enrolls in the current
         // one on reuse. Repeated replay coalesces the same local registry entry.
         register_teardown(self.completion.clone());
         self.completion.clean.set(false);
-        self.queue.submit(commands)
+        let full = {
+            #[cfg(feature = "fastrace")]
+            let _span = clumsy_kernels::profiling::fastrace::local::LocalSpan::enter_with_local_parent("wgpu.encode");
+            let mut pending = self.completion.pending.borrow_mut();
+            let batch = pending.get_or_insert_with(|| Pending {
+                encoder: self
+                    .raw
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(entry) }),
+                passes: 0,
+            });
+            #[cfg(feature = "fastrace")]
+            self.trace_pass(entry, |writes| encode(&mut batch.encoder, writes));
+            #[cfg(not(feature = "fastrace"))]
+            encode(&mut batch.encoder, None);
+            batch.passes += 1;
+            batch.passes == self.passes_per_submission
+        };
+        if full {
+            self.completion.submit([]);
+        }
+    }
+
+    pub(crate) fn submit(&self, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) {
+        register_teardown(self.completion.clone());
+        self.completion.submit(commands);
+    }
+
+    pub(crate) fn write_buffer(&self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) -> Result<()> {
+        // WGPU places queue writes *before* the next submission's commands.
+        // Submit older readers and writers before staging a newer upload.
+        self.completion.flush();
+        self.check_error()?;
+        self.queue.write_buffer(buffer, offset, bytes);
+        Ok(())
     }
 
     /// Capture the current queue boundary now, even if the returned future is
     /// polled later. Subsequent submissions cannot extend this wait. WGPU calls
     /// the marker after this boundary's mapping callbacks; polling stays local.
     pub(crate) fn complete(&self) -> impl Future<Output = Result<()>> + '_ {
+        self.completion.flush();
         let done = Arc::new(AtomicBool::new(false));
         self.queue.on_submitted_work_done({
             let done = done.clone();
@@ -939,6 +1068,32 @@ pub(crate) mod tests {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a shared GPU lock path, a Vulkan adapter and flock"]
+    fn native_shared_device_lock() -> Result<()> {
+        ensure!(
+            std::env::var("CLUMSY_DEVICE_LOCK").as_deref() == Ok("wait"),
+            "set CLUMSY_DEVICE_LOCK=wait"
+        );
+        let path = std::env::var_os("CLUMSY_DEVICE_LOCK_PATH").context("set CLUMSY_DEVICE_LOCK_PATH")?;
+        let owner = clumsy_kernels::backend::initialize(KEY.name(), &selected("")?)?.context("WGPU not registered")?;
+        let info = crate::adapter_info(owner.as_ref()).context("not WGPU")?;
+        eprintln!("WGPU_DEVICE_LOCK path={path:?} {info:?}");
+
+        // A second owner here would share the process's reservation, not contend with it.
+        let status = std::process::Command::new("flock")
+            .args(["-n", "-E", "42"])
+            .arg(&path)
+            .arg("true")
+            .status()?;
+        ensure!(
+            status.code() == Some(42),
+            "expected contention on {path:?}, got {status}"
+        );
+        Ok(())
+    }
+
     /// Open a device with `arguments`, compile the named entries and return the
     /// record each named witness runs, with what the device grants. Other
     /// source-discovered entries may require unsupported geometry or features.
@@ -1217,6 +1372,23 @@ pub(crate) mod tests {
                 unsafe { transfer::write(device.clone(), buffer.clone(), 0, vec![0; 4096]).await? };
                 let dispatch =
                     crate::dispatch::Dispatch::new(&device, Rc::new(pipeline), &[&buffer.raw], &[0; 4], 1024).await?;
+                let limit = device.passes_per_submission;
+                for _ in 0..limit {
+                    dispatch.run(&device)?;
+                }
+                assert!(device.completion.pending.borrow().is_none());
+                dispatch.run(&device)?;
+                dispatch.run(&device)?;
+                assert_eq!(
+                    device.completion.pending.borrow().as_ref().map_or(0, |b| b.passes),
+                    2 % limit
+                );
+                // An aligned upload must overwrite both pending increments, not
+                // jump the queue and leave the first counter two ticks ahead.
+                // SAFETY: the counters are still private to this queue.
+                unsafe { transfer::write(device.clone(), buffer.clone(), 0, vec![0; 4]).await? };
+                assert!(device.completion.pending.borrow().is_none());
+                dispatch.run(&device)?;
                 let enabled = device.raw.features().contains(crate::TIMESTAMP_QUERY);
                 if features == "features=none" {
                     assert!(!enabled);
@@ -1233,11 +1405,37 @@ pub(crate) mod tests {
                 dispatch.run(&device)?;
                 // SAFETY: the read follows all writes to this private allocation.
                 let bytes = unsafe { transfer::read(device, buffer, 0..4096).await? };
-                let expected: u32 = if enabled { 9 } else { 1 };
-                assert_eq!(bytes, expected.to_le_bytes().repeat(1024));
+                let after_write: u32 = if enabled { 10 } else { 2 };
+                let total = after_write + limit as u32 + 2;
+                assert_eq!(&bytes[..4], &after_write.to_le_bytes());
+                assert_eq!(&bytes[4..], total.to_le_bytes().repeat(1023));
                 Ok::<_, anyhow::Error>(())
             })?;
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a reserved hardware adapter"]
+    fn native_deferred_submission_fault_is_reported_once_after_drain() -> Result<()> {
+        let mut device = Device::open(&selected("")?)?;
+        // Exercise a partial batch even on a driver that normally submits immediately.
+        device.passes_per_submission = 2;
+        clumsy_runtime::block_on_bare(async {
+            let spec = BufferSpec::new(Format::Dense(DType::U8), 4, 1)?;
+            let input = device.allocate(spec).await?;
+            let output = device.allocate(spec).await?;
+            let dispatch = transfer::byte_copy(&device, &input.raw, &output.raw, 4, 0, 0).await?;
+            dispatch.run(&device)?;
+            // Valid at encode time, invalid only when WGPU tries to submit it.
+            input.raw.destroy();
+            device.check_error()
+        })?;
+        assert!(device.completion.pending.borrow().is_some());
+        device.completion.finish_blocking()?;
+        let error = device.completion.take_work_error().expect("submission must fail");
+        assert!(device.completion.take_work_error().is_none());
+        assert_eq!(device.check_error().unwrap_err().to_string(), error.to_string());
         Ok(())
     }
 
