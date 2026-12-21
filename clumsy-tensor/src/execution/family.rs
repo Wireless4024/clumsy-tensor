@@ -766,6 +766,68 @@ mod tests {
         LaunchDecision,
         LaunchPlan,
     };
+    use clumsy_kernels::ternary::fma::{
+        self,
+        FmaArgs,
+    };
+    use std::sync::atomic::{
+        AtomicUsize,
+        Ordering::Relaxed,
+    };
+
+    static ENTRIES: AtomicUsize = AtomicUsize::new(0);
+    static ELEMENTS: AtomicUsize = AtomicUsize::new(0);
+
+    #[clumsy_compute::kernel]
+    /// # Safety
+    /// The packet must satisfy the flat CPU contract of `fma::map`.
+    unsafe fn count_ternary(args: FmaArgs<f32>) {
+        ENTRIES.fetch_add(1, Relaxed);
+        let count = |a: f32, b: f32, c: f32| {
+            ELEMENTS.fetch_add(1, Relaxed);
+            a.mul_add(b, c)
+        };
+        // SAFETY: the caller supplies three dense spans and a fresh output.
+        unsafe { fma::map(&count, &args) };
+    }
+
+    #[clumsy_compute_macros::test]
+    async fn ternary_threshold_changes_entry_count_not_element_count() -> crate::Result<()> {
+        let min = super::super::parallel::MIN_ELEMENTS;
+        if min > 1 << 24 {
+            return Ok(());
+        }
+        for len in [min - 1, min, min + 17] {
+            let x = crate::Tensor::from_vec(vec![2f32; len], &[len])?;
+            super::map_ternary(
+                &[&x; 3],
+                x.layout(),
+                &[],
+                len * size_of::<f32>(),
+                count_ternary::TYPED,
+                "count_ternary",
+                |p, out, len, _| {
+                    FmaArgs::new(
+                        p[0] as *const f32,
+                        p[1] as *const f32,
+                        p[2] as *const f32,
+                        out as *mut f32,
+                        len,
+                        Default::default(),
+                    )
+                },
+            )
+            .await?;
+            assert_eq!(ELEMENTS.swap(0, Relaxed), len);
+            let entries = ENTRIES.swap(0, Relaxed);
+            if len < min {
+                assert_eq!(entries, 1);
+            } else {
+                assert!(entries > 1, "{len} elements ran in a single entry");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn nonempty_output_requires_each_bound_pass() {
