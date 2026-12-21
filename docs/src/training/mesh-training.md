@@ -73,16 +73,21 @@ What the program itself gets wrong would go wrong again in another attempt,
 so it is refused with exit status 78 before the process says anything of the
 window, and a launcher ends the job without starting a gang again:
 
+- what the driver is built from: a coordinate with no seat or a seat with no
+  coordinate, an optimizer that updates nothing or has taken another number of
+  steps than the start has versions, samples the replicas do not cut;
 - a coordinate whose closure never calls `at.backward`, or calls it twice;
+- an input named as a parameter the optimizer does not hold, and two inputs
+  named as one parameter;
 - a parameter the optimizer updates that no cotangent comes back for, or one
-  of other dims than its parameter;
+  of other dims or another element type than its parameter declares;
+- a seed that is not an F32 or an F64 tensor;
 - a process whose samples, controls or version are not those of the first
   window it meets;
 - a log file that is already there.
 
 A process that comes to differ later has diverged and leaves with an ordinary
-error: controls that are no longer the window's, or an optimizer that has
-taken another number of steps than the run has versions.
+error: controls or a version that are no longer the window's.
 
 ## The log of the windows
 

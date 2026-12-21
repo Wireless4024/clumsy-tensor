@@ -28,6 +28,7 @@ use clumsy_runtime::gang::{
 };
 use clumsy_tensor::mesh::{
     Declared,
+    MeshCoord,
     MeshShape,
     PieceMap,
     SemanticPlan,
@@ -36,6 +37,7 @@ use clumsy_tensor::mesh::{
     exit_status,
     follow,
 };
+use futures_util::future::try_join_all;
 use serde::{
     Deserialize,
     Serialize,
@@ -45,10 +47,11 @@ use serde::{
 mod mesh_block;
 use mesh_block::*;
 
-/// Four committed windows, however many samples they take.
+/// Four committed windows. No run here comes near the cursor: it ends a run that would never
+/// commit again.
 const UNTIL: Position = Position {
     version: 4,
-    cursor: u64::MAX,
+    cursor: 600,
 };
 
 /// What a run is asked for beside training.
@@ -69,10 +72,29 @@ struct Asked {
     dies: Option<(u64, u32, u64)>,
     /// Where the windows are recorded.
     log: Option<PathBuf>,
+    shows: Shows,
+}
+
+/// What a run leaves of each parameter at each coordinate.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Shows {
+    /// Its values after the run.
+    #[default]
+    Parameters,
+    /// Its first moment after the run.
+    Moments,
+    /// Its cotangent in the first window, followed with no driver: each replica takes the
+    /// samples from its first number to its second, or none, and the seeds are the mean over
+    /// all that are taken.
+    ByHand(&'static [Option<[u64; 2]>]),
+}
+
+fn bits(value: &Tensor) -> Result<Vec<u64>> {
+    Ok(read::<f64>(value)?.iter().map(|value| value.to_bits()).collect())
 }
 
 /// What a run leaves: the number, verdict, position and loss of each window, and the bits of
-/// each parameter at each coordinate the process runs.
+/// what it [shows](Shows) of each parameter at each coordinate the process runs.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Left {
     settled: Vec<(u64, Decision, Position, Option<(u64, u64)>)>,
@@ -135,24 +157,12 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log
         seats.push(Seat::new(*coord, adam));
         models.push((*coord, model));
     }
-    let mut trainer = match replay {
-        Some(log) => Trainer::replay(world, seats, &labels[0], 0, log)?,
-        None => Trainer::new(world, seats, &labels[0], 0, Position::default())?,
-    };
-    if let Some(directory) = &asked.log {
-        trainer.record_in(directory)?;
-    }
-
-    let each = async |at: &At<'_, f64>| -> Result<()> {
-        let coord = at.coord();
-        let (replica, slice, taken) = (coord.index(REPLICA), coord.index(SLICE), at.samples());
-        if asked.dies == Some((world.epoch(), replica, at.pass())) && slice + 1 == slices {
-            die();
-        }
-        // A replica the window runs without is fed zeros of the shape it holds.
-        let count = samples.held_by(replica).len();
+    // The inputs of the row at a coordinate whose replica takes the samples `taken`. A replica a
+    // window runs without takes none, and is fed zeros of the shape it holds.
+    let inputs = |coord: MeshCoord, taken: Range<u64>| -> Result<[Option<Tensor>; 5]> {
+        let count = samples.held_by(coord.index(REPLICA)).len();
         let mut values = vec![0.; count * WIDTH];
-        for (row, index) in taken.clone().enumerate() {
+        for (row, index) in taken.enumerate() {
             for (column, value) in values[row * WIDTH..][..WIDTH].iter_mut().enumerate() {
                 let place = (index * WIDTH as u64 + column as u64) as f64;
                 let poisoned = asked.poison.contains(&index);
@@ -168,12 +178,56 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log
         for name in &NAMES[1..] {
             inputs.push(Some(model.get(name)?));
         }
-        let inputs = <[Option<Tensor>; 5]>::try_from(inputs).expect("five inputs");
-        let run = follow(&plan, coord, at.pass(), &Device::Cpu, world.exchange(), inputs, block).await?;
+        Ok(<[Option<Tensor>; 5]>::try_from(inputs).expect("five inputs"))
+    };
+    if let Shows::ByHand(taken) = asked.shows {
+        let over: u64 = taken.iter().flatten().map(|[from, to]| to - from).sum();
+        let hand = async |coord: &MeshCoord| -> Result<Vec<Vec<u64>>> {
+            let takes = taken[coord.index(REPLICA) as usize];
+            let fed = inputs(*coord, takes.map_or(0..0, |[from, to]| from..to))?;
+            let run = follow(&plan, *coord, 0, &Device::Cpu, world.exchange(), fed, block).await?;
+            // The loss is half the square of the output, so the seed of its mean is the output
+            // over the samples of the window. A replica that takes none sends none.
+            let output = run.outputs()[0].clone().expect("every coordinate has its samples");
+            let dims: Vec<usize> = output.layout().dims().collect();
+            let mean: Vec<f64> = read::<f64>(&output)?.iter().map(|value| value / over as f64).collect();
+            let seed = takes.map(|_| tensor::<f64>(&mean, &dims)).transpose()?;
+            let back = run.backward([seed]).await?;
+            let back = back[1..]
+                .iter()
+                .map(|cotangent| bits(cotangent.as_ref().expect("a tracked input")));
+            back.collect()
+        };
+        let parameters = try_join_all(coords.iter().map(hand)).await?;
+        world.finish().await?;
+        return Ok(Left {
+            settled: Vec::new(),
+            parameters: parameters.into_iter().flatten().collect(),
+        });
+    }
+    let mut trainer = match replay {
+        Some(log) => Trainer::replay(world, seats, &labels[0], 0, log)?,
+        None => Trainer::new(world, seats, &labels[0], 0, Position::default())?,
+    };
+    if let Some(directory) = &asked.log {
+        trainer.record_in(directory)?;
+    }
+
+    let each = async |at: &At<'_, f64>| -> Result<()> {
+        let coord = at.coord();
+        let (replica, slice, taken) = (coord.index(REPLICA), coord.index(SLICE), at.samples());
+        if asked.dies == Some((world.epoch(), replica, at.pass())) && slice + 1 == slices {
+            die();
+        }
+        let fed = inputs(coord, taken.clone())?;
+        let run = follow(&plan, coord, at.pass(), &Device::Cpu, world.exchange(), fed, block).await?;
         // The loss is half the square of the output, so its cotangent is the output. Every
         // slice of a replica holds the output, and one of them says the loss.
         let output = run.outputs()[0].clone().expect("every coordinate has its samples");
-        if slice == 0 {
+        // Samples that are not numbers leave no loss to say: what vetoes their window is the
+        // cotangent that comes back.
+        let poisoned = taken.clone().any(|index| asked.poison.contains(&index));
+        if slice == 0 && !poisoned {
             let half: f64 = read::<f64>(&output)?.iter().map(|value| value * value / 2.).sum();
             let lost = asked.lossless == Some(at.pass());
             at.loss(if lost { f64::NAN } else { half }, taken.count() as u64);
@@ -189,10 +243,13 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Option<Log
     }
     world.finish().await?;
     let mut parameters = Vec::new();
-    for (_, model) in &models {
+    for ((_, model), seat) in models.iter().zip(trainer.seats()) {
         for name in &NAMES[1..] {
-            let values = read::<f64>(&model.get(name)?)?;
-            parameters.push(values.iter().map(|value| value.to_bits()).collect());
+            let shown = match asked.shows {
+                Shows::Moments => seat.optimizer().moments(name)?.0.clone(),
+                _ => model.get(name)?,
+            };
+            parameters.push(bits(&shown)?);
         }
     }
     Ok(Left { settled, parameters })
@@ -327,13 +384,13 @@ fn what_a_program_gets_wrong_is_refused_and_what_diverges_leaves() {
             1,
             "\"learning_rate\":0.02",
         ),
-        // An optimizer that has taken a step the run knows nothing of.
+        // An optimizer that has taken a step the start of the run knows nothing of.
         (
             Asked {
                 ahead: true,
                 ..Default::default()
             },
-            1,
+            78,
             "has taken 1 steps and the run is at version 0",
         ),
     ];
@@ -373,10 +430,18 @@ fn a_member_of_a_job_that_trains() {
             let mut dies = dies.split(':').map(|part| part.parse::<u64>().unwrap());
             (dies.next().unwrap(), dies.next().unwrap() as u32, dies.next().unwrap())
         });
+        // The rates of one gang's optimizers, as its number, the first rate and the later one.
+        let rates = world.setting("rates").and_then(|rates| {
+            let mut rates = rates.split(':');
+            let gang: u32 = rates.next().unwrap().parse().unwrap();
+            let mut rate = || rates.next().unwrap().parse::<f64>().unwrap();
+            (gang == bootstrap.gang.gang).then(|| [rate(), rate()])
+        });
         let asked = Asked {
             forgets: world.setting("forgets").is_some(),
             log: world.setting("log").map(PathBuf::from),
             dies,
+            rates,
             ..Default::default()
         };
         train(&world, &asked, UNTIL, None).await
@@ -547,5 +612,75 @@ fn a_job_ends_for_what_its_program_gets_wrong() {
         };
         let told = said(&seen, gang, slot);
         assert!(told.contains(cause), "{name}: {told}");
+    }
+
+    // A member that holds other controls than its first window is opened with is refused too,
+    // and names both.
+    let both = |told: &str, window: u64| {
+        let rates = ["\"learning_rate\":0.01", "\"learning_rate\":0.02"];
+        told.contains(&format!("window {window} is opened with")) && rates.iter().all(|rate| told.contains(rate))
+    };
+    let (ended, seen) = job("rates", &[("rates", "1:0.02:0.02".to_owned())], 2);
+    let End::Refused { gang: 1, slot } = ended else {
+        panic!("{ended:?}");
+    };
+    let told = said(&seen, 1, slot);
+    assert!(both(&told, 0), "{told}");
+    // One whose controls come to differ has diverged: it leaves, and its gang is lost to a job
+    // that has no restart to spend.
+    let (ended, seen) = job("rates-later", &[("rates", "1:0.01:0.02".to_owned())], 0);
+    assert!(matches!(ended, End::Failed(_)), "{ended:?}");
+    let told: String = (0..2)
+        .map(|slot| std::fs::read_to_string(seen.join(format!("gang-1-slot-{slot}"))).unwrap_or_default())
+        .collect();
+    assert!(both(&told, 1), "{told}");
+}
+
+#[test]
+fn the_seeds_of_a_window_are_weighed_by_the_samples_of_its_cut() {
+    let logs = scratch("weighed");
+    let asked = Asked {
+        log: Some(logs.clone()),
+        ..Default::default()
+    };
+    alone(asked, UNTIL, None).unwrap();
+    let one = Position { version: 1, ..UNTIL };
+    let shown = |shows| Asked {
+        shows,
+        ..Default::default()
+    };
+    // The cut of the first window and the samples each replica takes of it: with every
+    // replica, and without replica 1.
+    type Taken = &'static [Option<[u64; 2]>];
+    let cuts: [(&[[u64; 2]], Taken); 2] = [
+        (&[[0, 1], [1, 2], [2, 3]], &[Some([0, 1]), Some([1, 3]), Some([3, 6])]),
+        (&[[0, 1], [2, 3]], &[Some([0, 1]), None, Some([1, 4])]),
+    ];
+    for (cut, taken) in cuts {
+        // The driver runs the window of a log that says the cut.
+        let mut log = Log::<f64>::read(&log_path(&logs, 0)).unwrap();
+        log.windows[0].cut = cut.into();
+        let driven = alone(shown(Shows::Moments), one, Some(log)).unwrap();
+        let by_hand = alone(shown(Shows::ByHand(taken)), one, None).unwrap();
+        // After one step from nothing, a first moment is the gradient times one less its decay.
+        let fresh = 1. - config::<f64>().beta1;
+        assert_eq!(driven.parameters.len(), by_hand.parameters.len());
+        for (moments, gradients) in driven.parameters.iter().zip(&by_hand.parameters) {
+            let gradients: Vec<f64> = gradients.iter().map(|bits| fresh * f64::from_bits(*bits)).collect();
+            let largest = gradients
+                .iter()
+                .fold(0f64, |largest, gradient| largest.max(gradient.abs()));
+            assert!(
+                largest > 1e-6 && moments.len() == gradients.len(),
+                "{cut:?}: {gradients:?}"
+            );
+            for (moment, gradient) in moments.iter().zip(&gradients) {
+                let moment = f64::from_bits(*moment);
+                assert!(
+                    (moment - gradient).abs() <= 1e-9 * largest,
+                    "{cut:?}: {moment} {gradient}"
+                );
+            }
+        }
     }
 }

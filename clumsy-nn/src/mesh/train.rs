@@ -61,6 +61,15 @@ fn refused(reason: String) -> Error {
     gang::Refusal::new(reason).into()
 }
 
+/// `made`, with an error of it [refused](gang::Refusal): what is wrong with what a program
+/// hands its driver is wrong the same way in every attempt.
+fn refusing<T>(made: Result<T>) -> Result<T> {
+    made.map_err(|error| match error.is::<gang::Refusal>() {
+        true => error,
+        false => refused(format!("{error:#}")),
+    })
+}
+
 /// What one coordinate of a mesh program trains with: the optimizer of the parameters it
 /// holds.
 pub struct Seat<T> {
@@ -258,7 +267,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// value, so the label the row was derived from is also what cuts the data. A mesh of one
     /// replica takes the whole axis.
     ///
-    /// Every optimizer has taken as many steps as `from` has versions.
+    /// Every optimizer has taken as many steps as `from` has versions. What is wrong with the
+    /// seats, the samples or the start is [refused](gang::Refusal): another attempt would be
+    /// handed the same.
     pub fn new(
         world: &'w World,
         seats: Vec<Seat<T>>,
@@ -271,7 +282,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             unheard: false,
             met: false,
         };
-        Self::seated(world, seats, samples, axis, from, source)
+        refusing(Self::seated(world, seats, samples, axis, from, source))
     }
 
     /// A driver that takes its windows from `log` instead of opening them: the run of a
@@ -297,6 +308,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         axis: usize,
         log: Log<T>,
     ) -> Result<Self> {
+        refusing(Self::logged(world, seats, samples, axis, log))
+    }
+
+    fn logged(world: &'w World, seats: Vec<Seat<T>>, samples: &ValueLabel, axis: usize, log: Log<T>) -> Result<Self> {
         ensure!(
             world.epoch() == 0,
             "a log is replayed by a process alone, and this one is a member of a job"
@@ -387,7 +402,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     }
 
     /// The version is this run's own count. The step count of every optimizer goes with it,
-    /// and one that does not has taken a step this run knows nothing of.
+    /// and one that does not has taken a step this run knows nothing of. Where a driver is
+    /// built that is the program's start, and refused. Later the process has diverged.
     fn in_step(&self) -> Result<()> {
         for seat in &self.seats {
             let steps = seat.optimizer.step_count()?;
@@ -419,9 +435,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// the program itself gets wrong is [refused](gang::Refusal) before the process says
     /// anything of the window, since another attempt would get it wrong again: a coordinate
     /// that sends nothing back, a parameter the optimizer updates that no cotangent comes
-    /// back for, a cotangent of other dims than its parameter, and a process whose samples,
-    /// controls or version are not those of the first window it meets. A process that comes
-    /// to differ later has diverged, and leaves with an error.
+    /// back for, a cotangent of other dims or another element type than its parameter
+    /// declares, and a process whose samples, controls or version are not those of the first
+    /// window it meets. A process that comes to differ later has diverged, and leaves with an
+    /// error.
     pub async fn step(
         &mut self,
         until: Position,
@@ -846,12 +863,18 @@ impl<T: OptimizerElement + Serialize + DeserializeOwned> At<'_, T> {
                     "the cotangent of the parameter {name} at {coord} has dims {came:?} and the parameter {holds:?}"
                 )));
             }
-            let declared = parameter.resolved_gradient_dtype()?;
-            if declared.is_some_and(|dtype| dtype != cotangent.dtype()) {
-                let came = cotangent.dtype();
+            let came = cotangent.dtype();
+            let declared = refusing(parameter.resolved_gradient_dtype())?;
+            if declared.is_some_and(|dtype| dtype != came) {
                 return Err(refused(format!(
                     "the cotangent of the parameter {name} at {coord} is {came:?} and its gradient is declared \
                      {declared:?}"
+                )));
+            }
+            if !matches!(came, DType::F32 | DType::F64 | DType::BF16) {
+                return Err(refused(format!(
+                    "the cotangent of the parameter {name} at {coord} is {came:?}, and a cotangent is an F32, an \
+                     F64 or a BF16 tensor"
                 )));
             }
             // What a replica the window has no term of receives is the sum of the others'

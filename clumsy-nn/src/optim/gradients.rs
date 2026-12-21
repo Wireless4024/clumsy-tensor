@@ -245,3 +245,32 @@ async fn accumulate_norm(gradient: &Tensor, name: &str, squared_norm: &mut f64, 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[clumsy_compute_macros::test]
+    async fn a_value_is_finite_when_every_element_is() {
+        let strays = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for stray in strays {
+            let single = Tensor::from_vec(vec![1f32, stray, -2.], &[3]).unwrap();
+            assert!(!all_finite(&single).await.unwrap(), "F32 {stray}");
+            let double = Tensor::from_vec(vec![1f64, f64::from(stray), -2.], &[3]).unwrap();
+            assert!(!all_finite(&double).await.unwrap(), "F64 {stray}");
+            let brain = [BF16::ONE, BF16::from_f32(stray), BF16::from_f32(-2.)];
+            let brain = Tensor::from_vec(brain.to_vec(), &[3]).unwrap();
+            assert!(!all_finite(&brain).await.unwrap(), "BF16 {stray}");
+        }
+        let single = Tensor::from_vec(vec![1f32, f32::MAX, -2.], &[3]).unwrap();
+        let double = Tensor::from_vec(vec![1f64, f64::MAX, f64::MIN], &[3]).unwrap();
+        let brain = Tensor::from_vec(vec![BF16::ONE, BF16::from_f32(-2.)], &[2]).unwrap();
+        let nothing = Tensor::from_vec(Vec::<f32>::new(), &[0]).unwrap();
+        for finite in [single, double, brain, nothing] {
+            assert!(all_finite(&finite).await.unwrap(), "{:?}", finite.dtype());
+        }
+        // An element type with no finite check is an error, not a value taken for finite.
+        let whole = Tensor::from_vec(vec![1i32, 2], &[2]).unwrap();
+        assert!(all_finite(&whole).await.is_err());
+    }
+}

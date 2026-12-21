@@ -1,4 +1,5 @@
-//! What the processes of a mesh program tell their stores.
+//! What the processes of a mesh program tell their stores, and how they train: the driver of
+//! their steps and the log of its windows.
 use crate::{
     Held,
     Result,

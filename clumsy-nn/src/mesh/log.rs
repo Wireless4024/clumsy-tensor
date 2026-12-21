@@ -311,6 +311,7 @@ mod tests {
     #[clumsy_compute_macros::test]
     async fn a_log_reads_back_what_was_written_and_says_what_was_heard() {
         let directory = std::env::temp_dir().join(format!("clumsy-windows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let start = Position { version: 4, cursor: 40 };
         let header = Header::new(1, [2, 1, 2], start, &[2, 3]);
