@@ -156,9 +156,64 @@ fn named(label: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// The way to one peer of the gang.
+/// What a route answers to: who ends when an exchange fails, and how long a wait on the peer
+/// may take.
+pub(super) trait Scope {
+    /// The slot at this end, for what is reported.
+    fn slot(&self) -> u32;
+    /// Whether the scope still carries anything.
+    fn check(&self) -> io::Result<()>;
+    /// End the scope for `cause`.
+    fn poison(&self, cause: &str);
+    /// End the scope over `error`, and give the error to report.
+    fn failed(&self, error: io::Error) -> io::Error;
+    /// How long a wait on the peer may take. `None` waits for as long as the session stands.
+    fn deadline(&self) -> Option<Duration>;
+    /// A wait on the peer began or ended well.
+    fn moved(&self);
+    /// The peer has announced a pass.
+    fn announce(&self, pass: Announced);
+    /// The peer has said goodbye.
+    fn part(&self);
+}
+
+impl Scope for Shared {
+    fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    fn check(&self) -> io::Result<()> {
+        Shared::check(self)
+    }
+
+    fn poison(&self, cause: &str) {
+        Shared::poison(self, cause);
+    }
+
+    fn failed(&self, error: io::Error) -> io::Error {
+        Shared::failed(self, error)
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        Some(self.pass_deadline)
+    }
+
+    fn moved(&self) {
+        Shared::moved(self);
+    }
+
+    fn announce(&self, pass: Announced) {
+        Shared::announce(self, pass);
+    }
+
+    fn part(&self) {
+        Shared::part(self);
+    }
+}
+
+/// The way to one peer: another slot of the gang, or the same slot of another gang.
 pub struct Route {
-    shared: Rc<Shared>,
+    scope: Rc<dyn Scope>,
     peer: u32,
     endpoint: Rc<TaggedEndpoint>,
     chunk: usize,
@@ -172,13 +227,13 @@ pub struct Route {
 }
 
 impl Route {
-    pub(super) fn open(shared: Rc<Shared>, peer: u32, endpoint: TaggedEndpoint, staging: ReadBuffers) -> Self {
+    pub(super) fn open(scope: Rc<dyn Scope>, peer: u32, endpoint: TaggedEndpoint, staging: ReadBuffers) -> Self {
         let endpoint = Rc::new(endpoint);
         let (heard, goodbye) = oneshot::channel();
-        let watcher = crate::spawn(watch(endpoint.clone(), shared.clone(), peer, heard));
+        let watcher = crate::spawn(watch(endpoint.clone(), scope.clone(), peer, heard));
         Self {
             chunk: CHUNK.min(endpoint.max_message()).min(staging.slot_bytes()),
-            shared,
+            scope,
             peer,
             endpoint,
             staging,
@@ -295,7 +350,7 @@ impl Route {
             said?;
             heard?;
             if *theirs != *ours {
-                let Shared { slot, .. } = &*self.shared;
+                let slot = self.scope.slot();
                 return Err(refuse(format!(
                     "slot {} holds another {what} than slot {slot}",
                     self.peer
@@ -340,14 +395,14 @@ impl Route {
             fn drop(&mut self) {
                 let Self(route, doing, ended) = self;
                 if !*ended {
-                    let Shared { slot, .. } = &*route.shared;
+                    let slot = route.scope.slot();
                     route
-                        .shared
+                        .scope
                         .poison(&format!("slot {slot} gave up {doing} slot {}", route.peer));
                 }
             }
         }
-        self.shared.check()?;
+        self.scope.check()?;
         let mut underway = Underway(self, doing, false);
         let outcome = exchange.await;
         underway.2 = true;
@@ -358,25 +413,32 @@ impl Route {
             let error = if typed {
                 error
             } else {
-                let Shared { slot, .. } = &*self.shared;
+                let slot = self.scope.slot();
                 io::Error::new(error.kind(), format!("slot {slot} {doing} slot {}: {error}", self.peer))
             };
-            self.shared.failed(error)
+            self.scope.failed(error)
         })
     }
 
     /// Bound a wait on the peer by the deadline of a pass.
     async fn within<T>(&self, what: &str, wait: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let started = Instant::now();
-        let deadline = self.shared.pass_deadline;
+        let Some(deadline) = self.scope.deadline() else {
+            self.scope.moved();
+            let outcome = wait.await;
+            if outcome.is_ok() {
+                self.scope.moved();
+            }
+            return outcome;
+        };
         // A member that begins a wait has come out of what it computed before it, so the wait
         // is counted apart from that: each has the deadline of its own.
-        self.shared.moved();
+        self.scope.moved();
         let mut wait = pin!(wait);
         if let Ok(outcome) = timeout(deadline, wait.as_mut()).await {
             // A wait on the peer that ends well is a sign that this member is not stuck.
             if outcome.is_ok() {
-                self.shared.moved();
+                self.scope.moved();
             }
             return outcome;
         }
@@ -386,7 +448,7 @@ impl Route {
         let grace = (deadline / 8).min(Duration::from_millis(250));
         if let Ok(outcome) = timeout(grace, wait).await {
             if outcome.is_ok() {
-                self.shared.moved();
+                self.scope.moved();
             }
             return outcome;
         }
@@ -405,7 +467,7 @@ impl Drop for Route {
 
 /// Take the passes the peer announces until its goodbye. A session that ends without one ends
 /// the attempt, whether or not anything waits on it at the time.
-async fn watch(endpoint: Rc<TaggedEndpoint>, shared: Rc<Shared>, peer: u32, heard: oneshot::Sender<()>) {
+async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, heard: oneshot::Sender<()>) {
     let cause = loop {
         let space = Vec::with_capacity(BEGIN.len() + 8 + NOTE_MAX);
         let (read, said) = endpoint.recv_tagged(CONTROL, space).await;
@@ -413,7 +475,7 @@ async fn watch(endpoint: Rc<TaggedEndpoint>, shared: Rc<Shared>, peer: u32, hear
             break format!("the session with slot {peer} ended before its goodbye: {error}");
         }
         if said == GOODBYE {
-            shared.part();
+            scope.part();
             // Nobody waits for it yet when this member has more to do.
             let _ = heard.send(());
             return;
@@ -422,11 +484,11 @@ async fn watch(endpoint: Rc<TaggedEndpoint>, shared: Rc<Shared>, peer: u32, hear
         let Some((pass, note)) = begun else {
             break format!("slot {peer} said something no route knows");
         };
-        shared.announce(Announced {
+        scope.announce(Announced {
             pass: u64::from_be_bytes(*pass),
             from: peer,
             note: note.into(),
         });
     };
-    shared.poison(&cause);
+    scope.poison(&cause);
 }

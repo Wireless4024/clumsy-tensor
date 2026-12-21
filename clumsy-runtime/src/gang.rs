@@ -18,6 +18,11 @@
 //! deadline poisons its attempt, which closes every session, so its peers end as well. A new
 //! attempt is a new incarnation with new sessions, and nothing from the old one can reach it.
 //!
+//! The gangs of one job that compute the same thing side by side form a cohort around one of
+//! them. Each member of another gang holds one session to the member of that [`Hub`] gang in
+//! its own slot, as a [`Spoke`]. Losing a spoke gang does not end the hub's attempt: the hub
+//! decides what each of its windows comes to and goes on with the gangs that stand.
+//!
 //! Members of one job trust each other. The checks here guard against accidents: a stray
 //! process, a member of an earlier incarnation, a build or a setting that differs.
 
@@ -28,6 +33,7 @@ use std::{
 
 mod attempt;
 mod bootstrap;
+mod cohort;
 mod launch;
 mod lifeline;
 mod meeting;
@@ -40,6 +46,15 @@ pub use attempt::{
     join,
 };
 pub use bootstrap::Bootstrap;
+pub use cohort::{
+    Finding,
+    Hub,
+    Member,
+    Outcome,
+    Spoke,
+    Verdict,
+    Window,
+};
 pub use launch::{
     End,
     Job,

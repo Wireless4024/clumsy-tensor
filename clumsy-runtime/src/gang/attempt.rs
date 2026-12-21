@@ -83,7 +83,7 @@ use std::{
 };
 
 /// How many chunks may wait between their sources and the sessions at once.
-const STAGING_SLOTS: usize = 2;
+pub(super) const STAGING_SLOTS: usize = 2;
 const PREAMBLE: &str = "clumsy gang session 1";
 
 /// What the routes of one attempt share: its deadline and its end.
@@ -92,7 +92,8 @@ pub(super) struct Shared {
     pub slot: u32,
     pub pass_deadline: Duration,
     poisoned: OnceCell<Box<str>>,
-    sessions: Box<[TcpStream]>,
+    /// Every session that ends with the attempt.
+    sessions: RefCell<Vec<TcpStream>>,
     /// The member's lifeline to its launcher, when one stands by.
     lifeline: Option<Lifeline>,
     /// The passes peers have announced and this member has not taken.
@@ -191,10 +192,19 @@ impl Shared {
             self.gang, self.slot
         );
         let _ = io::stderr().write_all(line.as_bytes());
-        for session in &self.sessions {
+        for session in &*self.sessions.borrow() {
             let _ = session.shutdown(Shutdown::Both);
         }
         self.wake();
+    }
+
+    /// `session` ends with the attempt from here on. One that comes after the attempt ended
+    /// is closed at once.
+    pub fn adopt(&self, session: TcpStream) {
+        if self.poisoned.get().is_some() {
+            let _ = session.shutdown(Shutdown::Both);
+        }
+        self.sessions.borrow_mut().push(session);
     }
 
     pub fn check(&self) -> io::Result<()> {
@@ -310,7 +320,7 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         slot,
         pass_deadline: bootstrap.pass_deadline,
         poisoned: OnceCell::new(),
-        sessions: sessions.iter().map(|(_, session)| session.clone()).collect(),
+        sessions: RefCell::new(sessions.iter().map(|(_, session)| session.clone()).collect()),
         lifeline,
         announced: RefCell::default(),
         parting: Cell::new(false),
@@ -449,6 +459,10 @@ impl Attempt {
 
     pub fn slot(&self) -> u32 {
         self.shared.slot
+    }
+
+    pub(super) fn shared(&self) -> &Rc<Shared> {
+        &self.shared
     }
 
     /// What every member published, by slot.
