@@ -30,6 +30,7 @@ use clumsy_tensor::operation::creation;
 use clumsy_tensor::{
     DType,
     Device,
+    DeviceSelector,
     Result,
     Rng,
     StorageFormat,
@@ -105,7 +106,8 @@ async fn program() -> Result<()> {
     // A launcher can name a device for each member. What one member sends leaves its device
     // for host memory, and lands on the device of the member that receives it.
     let device = match world.setting("device") {
-        Some(device) => device.parse()?,
+        // Opened as the environment's device is, with the kernel images it names.
+        Some(device) => device.parse::<DeviceSelector>()?.open_with_env_images()?,
         None => Device::from_env()?,
     };
 

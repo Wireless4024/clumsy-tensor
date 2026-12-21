@@ -748,7 +748,7 @@ coordinates.
 | Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory. `GangExchange`: the members of a `clumsy_runtime::gang` attempt, one coordinate per slot and one run at a time, little-endian host bytes over framed TCP |
 | Where a program's coordinates run | `World::enter`: every coordinate in a process started on its own, one coordinate in each process [`clumsy-gang`](../runtime/gangs.md) starts on one host |
 | Differentiation | First order, through `Run::backward`. The cotangent of a BF16 value is F32 |
-| Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at one slot and HIP at the other, within the F32 reference bound of the CPU. No region has run on WGPU |
+| Element types run | F64, F32 and BF16 on the CPU. F32 in a gang with CUDA at slot 0 and HIP at slot 1, within the F32 reference bound of the CPU. No region has run on WGPU |
 
 ## Runtime
 

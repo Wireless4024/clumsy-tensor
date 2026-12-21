@@ -38,14 +38,18 @@ is in:
    coordinate, as tasks of one thread. A member has one, that of its slot:
    slot *k* runs the *k*-th coordinate of `MeshShape::coords`.
 5. **`finish`** parts from the other members.
+6. **Leave through `mesh::leave`**, which turns a refusal into exit status 78.
+
+A gang carries [one run at a time](../tensors/mesh.md#limits).
 
 `World::setting(name)` reads what the launcher told this member: a
 `--member SLOT:NAME=VALUE` of its own, or else a `--setting NAME=VALUE` of the
 whole job. A process on its own was told nothing. The members of one program
 differ only by these settings and by their slots.
 
-The example reads the setting `device`, so each member can run on a device of
-its own. In a build with both backends, CUDA runs one slice and HIP the other:
+A `World` opens no device: the program chooses one. The example reads the
+setting `device` for it, so each member can run on a device of its own. In a
+build with both backends, CUDA runs one slice and HIP the other:
 
 ```console
 $ cargo build --locked -p clumsy-tensor --features cuda,hip --example mesh_mlp
@@ -60,10 +64,9 @@ slice 0 holds an output that sums to 5.2799754
 
 What a member sends is read back from its device into host memory, and lands on
 the device of the member that receives it. The sum differs from the CPU's in
-its last digits because each backend rounds in its own order.
-6. **Leave through `mesh::leave`**, which turns a refusal into exit status 78.
-
-A gang carries [one run at a time](../tensors/mesh.md#limits).
+its last digits: each backend rounds in its own order, and
+[normal draws](../tensors/mesh.md#random-values) agree across backends only within
+rounding.
 
 ## What ends a gang
 
@@ -127,10 +130,14 @@ and the sessions and routes between members.
 - **Host bytes over framed TCP.** A payload is read back from the sender's
   device and crosses the loopback interface, also between two cards: no
   memory is registered with a device or shared between the members.
-- **One gang has run on cards.** The feed-forward block in F32, with CUDA at
-  one slot and HIP at the other, agrees with the CPU within the
+- **One gang is tested on cards.** The feed-forward block in F32, with CUDA at
+  slot 0 and HIP at slot 1, agrees with the CPU within the
   [F32 reference bound](../development/testing.md#non-text-bf16-and-f32-references).
-  No other element type and no other region has run in a gang on a card.
+  No other element type and no other seating of cards is tested.
+- **A member opens its device before the gang starts**, inside the rendezvous
+  deadline. Under the development
+  [device lock](../getting-started/environment.md#queue-gpu-jobs-across-checkouts),
+  which admits one process per card, two members cannot share a card.
 
 Restarts, a watch on members that hang, and requests are
 [still to come](https://github.com/Wireless4024/clumsy-tensor/issues/52).

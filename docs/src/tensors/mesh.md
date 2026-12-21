@@ -162,8 +162,9 @@ value would find there, however the value is cut.
 - **Host bytes, in memory or over TCP.** `LocalExchange` and `GangExchange`
   are the hand-offs. Both carry little-endian bytes that the sender reads
   back from its device, and the receiver lands them on its own. A gang's
-  members are processes of [one host](../runtime/gangs.md#limits), each on
-  the device its launcher [names for it](../runtime/gangs.md#write-a-program-for-a-gang).
+  members are processes of [one host](../runtime/gangs.md#limits). Each opens
+  the device its program chooses, and a launcher's setting
+  [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
 - **A gang carries one run at a time.** A `LocalExchange` keeps several
   passes in flight apart by their keys. Between two members of a gang one
   transfer moves each way at a time, so a second run in flight can ask for
@@ -181,5 +182,6 @@ value would find there, however the value is cut.
   than its value's along two mesh axes is refused in the dry run.
 - **Sums only.** The other reduction kinds can be written in a label, and
   every operation refuses them.
-- **Checked on the CPU**, with F64, F32 and BF16 values. No region has run on
-  a GPU.
+- **Checked on the CPU**, with F64, F32 and BF16 values. On cards one case is
+  tested: the block above in F32 as a [gang](../runtime/gangs.md#limits), with
+  CUDA at one slot and HIP at the other.

@@ -82,8 +82,8 @@ pub enum End {
 /// The gang runs once: one that failed is not started again. `program` keeps the bootstrap of
 /// the last member in its environment.
 ///
-/// An error is the launcher's own. It could not listen, start every member or see a killed
-/// member gone, and says nothing about how the gang would have ended.
+/// An error is the launcher's own. It could not listen, start every member, kill one or see
+/// a killed member gone, and says nothing about how the gang would have ended.
 pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     let slots = u32::try_from(job.members.len()).ok().filter(|slots| *slots > 0);
     let slots =
@@ -195,7 +195,8 @@ struct Member {
     killed: bool,
 }
 
-/// The members the launcher has started. Whichever way the launcher leaves, none outlives it.
+/// The members the launcher has started. Whichever way the launcher leaves, none that a kill
+/// can end outlives it.
 struct Members(Vec<Member>);
 
 impl Members {
@@ -226,35 +227,49 @@ impl Members {
     }
 
     /// Kill every member that has not left and see each of them gone. A member that cannot
-    /// be killed does not keep the others alive.
+    /// be killed does not keep the others alive, and is the error once they are gone.
     fn clear(&mut self) -> io::Result<()> {
-        let mut unkilled = Ok(());
+        // The kills that failed.
+        let mut kills = Vec::new();
         for member in self.0.iter_mut().filter(|member| member.left.is_none()) {
             match member.child.kill() {
                 Ok(()) => member.killed = true,
-                Err(error) => unkilled = unkilled.and(Err(error)),
+                Err(error) => kills.push((member.slot, error)),
             }
         }
+        let unkilled = |slot: Option<u32>| {
+            let (slot, error) = kills
+                .iter()
+                .find(|(failed, _)| slot.is_none_or(|slot| slot == *failed))?;
+            Some(io::Error::new(
+                error.kind(),
+                format!("slot {slot} could not be killed: {error}"),
+            ))
+        };
         let gone = Instant::now() + REAP;
         loop {
             self.look()?;
-            // Only the kill itself ends a member that way. One that left just before it
-            // reached it, with a status or by a signal of its own, left on its own.
+            // A member that left just before the kill reached it, with a status or by a signal
+            // of its own, left on its own. One that a kill ended is taken for ended by this
+            // launcher: whose kill it was does not show.
             #[cfg(unix)]
             for member in self.0.iter_mut().filter(|member| member.killed) {
                 use std::os::unix::process::ExitStatusExt as _;
                 member.killed = member.left.is_none_or(|status| status.signal() == Some(libc::SIGKILL));
             }
             let Some(member) = self.0.iter().find(|member| member.left.is_none()) else {
-                return unkilled;
+                // A kill that failed leaves the launcher unsure of what it started, even
+                // when the member has left since.
+                return unkilled(None).map_or(Ok(()), Err);
             };
             if Instant::now() >= gone {
-                // A member that could not be killed is still here for that reason.
-                unkilled?;
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("slot {} was killed and is not gone after {REAP:?}", member.slot),
-                ));
+                let slot = member.slot;
+                // Nothing more is tried: another wait would not end what this one did not.
+                self.0.clear();
+                return Err(unkilled(Some(slot)).unwrap_or_else(|| {
+                    let lingers = format!("slot {slot} was killed and is not gone after {REAP:?}");
+                    io::Error::new(io::ErrorKind::TimedOut, lingers)
+                }));
             }
             thread::sleep(TICK);
         }

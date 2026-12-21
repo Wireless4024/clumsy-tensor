@@ -485,6 +485,7 @@ fn a_member_of_a_gang_of_processes() {
         for tensor in core::iter::once(&seen.0).chain(&seen.1) {
             let host = matches!(tensor.device(), clumsy_tensor::DeviceRef::Cpu);
             assert_eq!(host, named.is_none(), "{:?}", tensor.device());
+            assert_eq!(tensor.dtype(), dtype);
         }
         let [seen] = <[_; 1]>::try_from(seen_values(&[seen]).await?).expect("one slice");
         let alone = &alone[at as usize];
@@ -542,11 +543,12 @@ fn the_processes_of_a_gang_compute_what_the_slices_of_one_thread_do() {
 #[ignore = "requires a CUDA and a HIP owner and matching images"]
 fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
     let on = |device| Entries::new([("device", device)]).unwrap();
-    // A card that another job holds is waited for, and the deadlines leave room for that.
+    // A member opens its card before the gang starts. A card that another job holds is waited
+    // for, and the rendezvous deadline leaves room for that.
     let job = Job {
         name: "mesh block on two cards".into(),
         rendezvous_deadline: Duration::from_secs(300),
-        pass_deadline: Duration::from_secs(300),
+        pass_deadline: Duration::from_secs(60),
         settings: Entries::default(),
         members: [on("cuda"), on("hip")].into(),
     };
