@@ -144,7 +144,7 @@ pointwise matrix schedule. For Tensor dispatch see the
 | --- | --- |
 | 1D and 2D convolution, transposed convolution, im2col, col2im, average and max pool, nearest resize | U8, U16, U32, I64, F16, BF16, F32, F64. Use OI weights for convolution and IO for transpose. Fold sums overlapping contributions. |
 | Convolution input and weight gradients | F32, F64, BF16. BF16 also accepts F32 seeds with BF16 or F32 output. Represent 1D as a singleton height. |
-| Pool and resize gradients, max pool tangent | F32, F64. Max pooling keeps the first equal maximum and the last NaN. |
+| Pool and resize gradients, max pool tangent | F32, F64. Max pooling keeps the first equal maximum and the last NaN. Paired max-pool forward/backward entries can save and reuse U8 offsets for windows of at most 256 elements. |
 | Bilinear resize | F16, BF16, F32, F64, U8, U32. Supply both scale precisions. Integer interpolation requires Float64. A full spatial identity copies the source. |
 | Bicubic axis | F32 or F64 coefficients matching the values, or U8 with signed I16 coefficients. Bind U64 row offsets and indices for the selected spatial axis. |
 

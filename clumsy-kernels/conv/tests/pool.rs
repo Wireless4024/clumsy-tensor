@@ -7,6 +7,7 @@ use clumsy_kernels_conv::{
         Average,
         Maximum,
         Pool2dArgs,
+        WithWinners,
     },
 };
 #[test]
@@ -54,4 +55,13 @@ fn full_window_preparation_and_empty_pointer_contract() {
             .dispatch(p.bind(source.as_ptr(), out.as_mut_ptr().add(1)));
     }
     assert_eq!(out, [97., -2.5, 97.]);
+    let mut winners = [99u8; 3];
+    let mut args = p.bind(source.as_ptr(), &mut out[1]);
+    args.winners = clumsy_compute::memory::Global::new_mut(&mut winners[1]);
+    // SAFETY: one full window; both guarded outputs have one writable slot.
+    unsafe {
+        <Pool2dArgs<f32> as clumsy_compute::Entry<WithWinners>>::KERNEL.dispatch(args);
+    }
+    assert_eq!(out, [97., -1., 97.]);
+    assert_eq!(winners, [99, 3, 99]);
 }

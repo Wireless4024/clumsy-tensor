@@ -9,6 +9,7 @@ use crate::{
     TensorElement,
     TensorError,
 };
+use clumsy_compute::Entry;
 use clumsy_kernels::conv::{
     PreparedPool2d,
     pool::{
@@ -16,6 +17,8 @@ use clumsy_kernels::conv::{
         Maximum,
         Pool2dArgs,
         PoolValue,
+        WithWinners,
+        byte_winners,
     },
 };
 
@@ -32,6 +35,7 @@ pub async fn avg_pool2d(source: &Tensor, config: Pool2dConfig) -> Result<Tensor>
 /// non-NaNs and the last NaN in a window is selected. No index output.
 /// Input strides/origin are read directly; output is independent and dense.
 /// Matching F32/F64 support graph VJP/JVP with fixed forward-winner decisions.
+/// Tracked windows of 2–256 elements retain one winner byte per pooled value for backward.
 pub async fn max_pool2d(source: &Tensor, config: Pool2dConfig) -> Result<Tensor> {
     let attempt = pool(source, config, true);
     crate::execution::or_last_resort(source, attempt, [source], async |[input]| pool(&input, config, true)).await
@@ -46,14 +50,37 @@ fn pool(source: &Tensor, config: Pool2dConfig, maximum: bool) -> Result<Tensor> 
     }
     crate::capture::reject("pooling capture is not implemented")?;
     let prepared = PreparedPool2d::new(source.layout(), config)?;
-    macro_rules! types {($($variant:ident=>$ty:ty),+) => {match source.dtype() {
-        $(DType::$variant=>typed::<$ty>(source,prepared,maximum,operation),)+
-        dtype=>Err(TensorError::UnsupportedOperation {operation,dtype}.into()),
-    }};}
-    let result = types!(F32=>f32,F64=>f64,F16=>crate::F16,BF16=>crate::BF16,U8=>u8,U16=>u16,U32=>u32,I64=>i64)?;
+    // A singleton has no selection to remember. Larger offsets that don't fit
+    // in a byte use the same replay path as higher derivatives.
+    let save = tracked && maximum && config.kernel != [1, 1] && byte_winners(config.kernel.map(|n| n as u64));
+    macro_rules! run {
+        ($ty:ty, $saved:expr) => {
+            typed::<$ty>(source, prepared, maximum, operation, $saved)
+        };
+    }
+    let (result, winners) = match source.dtype() {
+        DType::F32 => run!(f32, save.then_some(<Pool2dArgs<f32> as Entry<WithWinners>>::KERNEL)),
+        DType::F64 => run!(f64, save.then_some(<Pool2dArgs<f64> as Entry<WithWinners>>::KERNEL)),
+        DType::F16 => run!(crate::F16, None),
+        DType::BF16 => run!(crate::BF16, None),
+        DType::U8 => run!(u8, None),
+        DType::U16 => run!(u16, None),
+        DType::U32 => run!(u32, None),
+        DType::I64 => run!(i64, None),
+        dtype => Err(TensorError::UnsupportedOperation { operation, dtype }.into()),
+    }?;
     let result = if tracked {
         let gradient = family::float_gradient(result.dtype(), operation)?;
-        crate::operation::record::record_single(result, [source.clone()], backward::Pool { config, maximum }, gradient)?
+        crate::operation::record::record_single(
+            result,
+            [source.clone()],
+            backward::Pool {
+                config,
+                maximum,
+                winners,
+            },
+            gradient,
+        )?
     } else {
         result
     };
@@ -62,6 +89,7 @@ fn pool(source: &Tensor, config: Pool2dConfig, maximum: bool) -> Result<Tensor> 
 
 fn gradients(
     source: Option<&Tensor>,
+    winners: Option<&Tensor>,
     target: &crate::DynLayout,
     grad: &Tensor,
     config: Pool2dConfig,
@@ -95,20 +123,16 @@ fn gradients(
     let layout = crate::DynLayout::contiguous(target)?;
     // Average's kernel never reads source. Supply an existing owner binding;
     // retain only geometry and the actual seed in its differentiable adjoint.
-    let input = source.unwrap_or(grad);
+    let input = winners.or(source).unwrap_or(grad);
     macro_rules! run {
-        ($ty:ty) => {{
+        ($ty:ty,$src:ty,$role:ty) => {{
             crate::execution::conv::launch(
                 &[input, grad],
                 family::output_bytes(layout.numel(), size_of::<$ty>())?,
-                if maximum {
-                    <PoolBackwardArgs<$ty> as clumsy_compute::Entry<Maximum>>::KERNEL
-                } else {
-                    <PoolBackwardArgs<$ty> as clumsy_compute::Entry<Average>>::KERNEL
-                },
+                <PoolBackwardArgs<$ty, $src> as Entry<$role>>::KERNEL,
                 "pooling backward",
                 |a, out| PoolBackwardArgs {
-                    source: Global::new(a[0] as *const $ty),
+                    source: Global::new(a[0] as *const $src),
                     gradient: Global::new(a[1] as *const $ty),
                     output: Global::new_mut(out as *mut $ty),
                     len: layout.numel() as u64,
@@ -136,8 +160,12 @@ fn gradients(
         }};
     }
     let allocation = match grad.dtype() {
-        DType::F32 => run!(f32),
-        DType::F64 => run!(f64),
+        DType::F32 if winners.is_some() => run!(f32, u8, Maximum),
+        DType::F64 if winners.is_some() => run!(f64, u8, Maximum),
+        DType::F32 if maximum => run!(f32, f32, Maximum),
+        DType::F64 if maximum => run!(f64, f64, Maximum),
+        DType::F32 => run!(f32, f32, Average),
+        DType::F64 => run!(f64, f64, Average),
         _ => unreachable!("tracked floating pool"),
     };
     // SAFETY: execution::conv::launch returns a fresh allocation of target numel values; the max/average
@@ -200,7 +228,7 @@ fn maximum_tangent(source: &Tensor, value: &Tensor, config: Pool2dConfig) -> Res
             crate::execution::conv::launch(
                 &[source, value],
                 family::output_bytes(layout.numel(), size_of::<$ty>())?,
-                <PoolBackwardArgs<$ty> as clumsy_compute::Entry<Tangent>>::KERNEL,
+                <PoolBackwardArgs<$ty> as Entry<Tangent>>::KERNEL,
                 operation,
                 |a, out| PoolBackwardArgs {
                     source: Global::new(a[0] as *const $ty),
@@ -268,8 +296,14 @@ mod backward {
     pub(super) struct Pool {
         pub config: Pool2dConfig,
         pub maximum: bool,
+        pub winners: Option<Tensor>,
     }
     impl SingleRule<1> for Pool {
+        fn saved_values<'a>(&'a self, visit: &mut dyn FnMut(&'a Tensor)) {
+            if let Some(winners) = &self.winners {
+                visit(winners);
+            }
+        }
         fn key(&self) -> &'static str {
             if self.maximum { "max_pool2d" } else { "avg_pool2d" }
         }
@@ -308,6 +342,7 @@ mod backward {
                 0,
                 Contribution::Value(gradients(
                     self.maximum.then_some(input),
+                    self.winners.as_ref(),
                     input.layout(),
                     grad,
                     self.config,
@@ -349,7 +384,7 @@ mod backward {
             tangent
                 .map(|value| {
                     if self.transpose {
-                        gradients(Some(source), source.layout(), value, self.config)
+                        gradients(Some(source), None, source.layout(), value, self.config)
                     } else {
                         maximum_tangent(source, value, self.config)
                     }
@@ -366,7 +401,7 @@ mod backward {
             let value = if self.transpose {
                 maximum_tangent(source, grad, self.config)
             } else {
-                gradients(Some(source), source.layout(), grad, self.config)
+                gradients(Some(source), None, source.layout(), grad, self.config)
             }?;
             sink.contribute(0, Contribution::Value(value)).await?;
             sink.contribute(1, Contribution::Unrequested).await
@@ -396,7 +431,7 @@ mod backward {
             [tangent]: &[Option<&Tensor>; 1],
         ) -> Result<Option<Tensor>> {
             tangent
-                .map(|value| gradients(None, output.layout(), value, self.config))
+                .map(|value| gradients(None, None, output.layout(), value, self.config))
                 .transpose()
         }
         async fn backward(
@@ -419,25 +454,45 @@ fn typed<T: TensorElement + PoolValue>(
     prepared: PreparedPool2d,
     maximum: bool,
     operation: &'static str,
-) -> Result<Tensor>
+    saved: Option<clumsy_compute::TypedKernel<Pool2dArgs<T>>>,
+) -> Result<(Tensor, Option<Tensor>)>
 where
-    Pool2dArgs<T>: clumsy_compute::Entry<Average> + clumsy_compute::Entry<Maximum>,
+    Pool2dArgs<T>: Entry<Average> + Entry<Maximum>,
 {
     let bytes = family::output_bytes(prepared.output_layout().numel(), size_of::<T>())?;
-    let kernel = if maximum {
-        <Pool2dArgs<T> as clumsy_compute::Entry<Maximum>>::KERNEL
+    let count = if saved.is_some() {
+        prepared.output_layout().numel()
     } else {
-        <Pool2dArgs<T> as clumsy_compute::Entry<Average>>::KERNEL
+        0
     };
-    let allocation = crate::execution::conv::launch(&[source], bytes, kernel, operation, |p, out| {
-        prepared.bind(p[0] as *const T, out as *mut T)
-    })?;
-    Tensor::from_storage(
-        // SAFETY: execution::conv::launch returns a fresh allocation sized to the pooled output; the max and
-        // average entries generate all len = output numel values inline on CPU or enqueued on the source
-        // owner's stream.
-        unsafe { Storage::initialized(T::DTYPE, allocation) },
-        prepared.into_output_layout(),
-        0,
-    )
+    let kernel = if let Some(kernel) = saved {
+        kernel
+    } else if maximum {
+        <Pool2dArgs<T> as Entry<Maximum>>::KERNEL
+    } else {
+        <Pool2dArgs<T> as Entry<Average>>::KERNEL
+    };
+    let (allocation, indices) = family::launch_dispatches_retained(
+        family::Family::Conv,
+        &[source],
+        bytes,
+        &[],
+        count,
+        operation,
+        |p, out, _, scratch| {
+            let mut args = prepared.bind(p[0] as *const T, out as *mut T);
+            args.winners = clumsy_compute::memory::Global::new_mut(scratch as *mut u8);
+            Ok([(kernel, args)])
+        },
+    )?;
+    let layout = prepared.into_output_layout();
+    let winners = indices
+        .map(|a| {
+            // SAFETY: Only the paired maximum requests storage; every output writes one byte.
+            Tensor::from_storage(unsafe { Storage::initialized(DType::U8, a) }, layout.clone(), 0)
+        })
+        .transpose()?;
+    // SAFETY: Every selected entry writes all pooled values into the fresh allocation.
+    let result = Tensor::from_storage(unsafe { Storage::initialized(T::DTYPE, allocation) }, layout, 0)?;
+    Ok((result, winners))
 }

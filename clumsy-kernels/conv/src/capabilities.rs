@@ -44,11 +44,14 @@ homogeneous!(
     ConvTranspose1dArgs,
     ConvTranspose2dArgs,
     Pool2dArgs,
-    PoolBackwardArgs,
     Resize2dArgs,
     ResizeBackwardArgs,
     ColumnsArgs,
 );
+impl<T: Scalar, S: Scalar> PacketDtypes for PoolBackwardArgs<T, S> {
+    const PACKET: &'static str = "PoolBackwardArgs<T, S>";
+    const DTYPES: &'static [DType] = &[T::DTYPE, S::DTYPE];
+}
 impl<T: Scalar, G: Scalar, O: Scalar> PacketDtypes for ConvBackwardArgs<T, G, O> {
     const PACKET: &'static str = "ConvBackwardArgs<T, G, O>";
     const DTYPES: &'static [DType] = &[T::DTYPE, G::DTYPE, O::DTYPE];
@@ -97,9 +100,10 @@ The declared ragged matrix is the supported rule. There is no implied product\n\
 of operations and dtypes, and a forward entry does not imply an adjoint. These\n\
 are raw entry signatures: Tensor endpoints, packet admission and installed\n\
 device images can impose further restrictions.\n\n\
-For single-parameter packets, `T` is the value storage type throughout the\n\
-packet. In `PoolBackwardArgs<T>` this includes the incoming gradient or tangent;\n\
-in `ResizeBackwardArgs<T>` it means incoming and outgoing gradients. In\n\
+`T` is the value storage type for single-parameter packets. The tracked maximum\n\
+also writes a U8 winner per window. In `PoolBackwardArgs<T, S>`, `T` stores the\n\
+gradient or tangent and `S` stores the input values or saved U8 offsets.\n\
+In `ResizeBackwardArgs<T>` `T` stores incoming and outgoing gradients. In\n\
 `ConvBackwardArgs<T, G, O>`, `T` stores source/weights, `G` the incoming gradient,\n\
 and `O` the resulting gradient. In `BicubicArgs<T, C>`, `T` stores source/output\n\
 and `C` stores coefficients. Dtype parameters below follow that order.\n\n",

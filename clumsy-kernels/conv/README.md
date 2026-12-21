@@ -3,7 +3,7 @@
 The convolution family exports eight entries each for Conv1D, Conv2D, ConvTranspose1D and ConvTranspose2D,
 one per operation and F32/F64/F16/BF16/U8/U16/U32/I64 dtype. CPU, CUDA and HIP
 share `reference::conv1d`, `conv2d::map`, `transpose1d::map` and `transpose2d::map`, using the same `ConvValue` arithmetic.
-Sixteen average/max-pooling entries share this family, with their own window arithmetic below.
+Average and max pooling share this family, with their own window arithmetic below.
 
 Building this crate needs nightly Rust; the [installation guide](../../docs/src/getting-started/installation.md#rust-toolchain)
 names the tested toolchain.
@@ -145,8 +145,9 @@ planner. Host callers can use the corresponding unsafe checked dispatch, such
 as `reference::dispatch_checked`, `backward::input_dispatch_checked` or
 `resize::bilinear_dispatch_checked`. These call the same admission as the GPU
 planner, refuse invalid metadata before entering the CPU kernel, and skip empty
-work without reading pointers. Pooling and resize-adjoint checked dispatch use
-the same const boolean operation choice as their bodies.
+work without reading pointers. The ordinary pooling and resize-adjoint helpers
+use a const boolean operation choice. For saved max-pool winners, use the
+corresponding export's `dispatch_checked`.
 
 Admission checks scalar domains and returns the operation's work count;
 bilinear forward counts output spatial positions, while its kernel visits all
@@ -200,16 +201,21 @@ address, scalar, alias, alignment and lifetime obligations in `transpose2d.rs`.
 
 ## Pooling
 
-Sixteen `clumsy_avg_pool2d_*` / `clumsy_max_pool2d_*` exports cover the same eight
-value types. `PreparedPool2d` checks rank-four NCHW full-window geometry, positive
+The average and maximum value-only exports cover the same eight value types.
+`PreparedPool2d` checks rank-four NCHW full-window geometry, positive
 rectangular kernel/stride and kernel-area/output-size overflow. `Pool2dArgs`
-holds source/output handles and inline metadata. The output-owned serial window
-traversal uses no atomics or extra scratch; the raw alignment/lifetime contract
-is in `pool.rs`. Average uses stored floating precision (F32 for narrow types),
+holds the handles and inline metadata. Each output scans one window serially;
+the raw alignment/lifetime contract is in `pool.rs`.
+Average uses stored floating precision (F32 for narrow types),
 or wrapping integer sums followed by truncating division. Maximum keeps first
 ties and propagates the last NaN in a window.
-Padding/dilation/ceil/argmax outputs are not implemented. F32/F64 input adjoints
-use `pool_backward`, preserving forward-winner max selection and ordered overlap sums.
+Padding, dilation and ceil mode are not implemented.
+
+For F32/F64 windows of at most 256 elements, `clumsy_max_pool2d_with_winners_*`
+also writes a dense U8 offset per output (row-major within the window). Bind
+`Pool2dArgs::winners` to a separate writable allocation for this entry.
+`clumsy_max_pool2d_saved_backward_*` reads those offsets instead of rescanning
+the input. Both adjoints gather in output-row then output-column order, without atomics.
 See [pooling images](../../docs/src/tensors/pooling.md) for the complete user contract.
 
 ## Resizing

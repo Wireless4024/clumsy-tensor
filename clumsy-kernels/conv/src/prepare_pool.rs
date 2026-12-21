@@ -62,6 +62,7 @@ impl PreparedPool2d {
         Pool2dArgs {
             source: Global::new(source),
             output: Global::new_mut(output),
+            winners: Global::dangling(),
             len: self.output.numel() as u64,
             output_size: [self.output.dim(2) as u64, self.output.dim(3) as u64],
             channels: self.output.dim(1) as u64,
