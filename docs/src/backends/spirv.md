@@ -935,6 +935,11 @@ record declares the hardware subgroup operations used for the logical fold and
 `SignedZeroInfNanPreserve` for 32-bit floats, and its second is portable;
 both records of the BF16 entry convert BF16 through the shared codec.
 
+`clumsy_rmsnorm_unit_offset_bf16_workgroup` uses the same packet and row limits.
+It reads BF16 but partitions the sum as if the input had been cast to a fresh
+F32 tensor: the first row starts at offset zero even for a view. It keeps the
+normalized value and `weight + 1` in F32 and rounds only their product to BF16.
+
 ## Atomics
 
 `Memory::atomic_load`, `atomic_store` and `atomic_rmw` act on the U32 words of

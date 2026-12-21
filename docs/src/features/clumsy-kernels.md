@@ -175,7 +175,7 @@ For the subset exposed through Tensor, see
 | Class validation; cross entropy and backward | U8/U16/U24/U32/I64 labels. Validate the U64 status even for empty input. F32/F64 loss per row or gradient per logit. | 1; 32 |
 | Softmax | Dense F32, F64. Select a subgroup or register entry covering the entire row, or the streaming entry. | 128; 1,024; 1,024 |
 | Inclusive cumulative sum | F32 rows, forward and reverse. Partitioned scans use at most 512 totals, one per contiguous partition in scan order. | 512 |
-| RMSNorm and RMS statistics | BF16 with F32 accumulation, F32, F64. The separate BF16/F32 workgroup entries use the wide-row packet. | 32; 256 |
+| RMSNorm and RMS statistics | BF16 with F32 accumulation, F32, F64. The wide-row entries cover BF16, F32 and BF16 with unit-offset scaling in F32. | 32; 256 |
 | LayerNorm moments and affine | F32, F64. Moments writes separate mean and reciprocal standard deviation arrays; affine reads both. WGPU needs a distinct buffer for each array and the output. | 512; 256 |
 | Softmax, RMSNorm and LayerNorm gradients | F32, F64. Normalization input and weight gradients read interleaved `[rows, 2]` statistics, not the two affine inputs above. | 32 |
 | BF16 backward reductions | Softmax uses stored BF16 probabilities and seeds with at least 128 columns. RMSNorm weight sum accepts BF16 or F32 seeds and produces F32 columns. | 128; 512 |

@@ -79,6 +79,39 @@ pub async fn rms_norm(input: &Tensor, weight: &Tensor, eps: f64) -> Result<Tenso
     .await
 }
 
+/// RMS normalization with a unit-offset scale. Widen both operands to F32,
+/// normalize and multiply by `weight + 1` in F32, then cast to the input dtype.
+/// Unlike ordinary BF16 [`rms_norm`], there is no rounding before the multiply.
+/// Tracked inputs and capture use the differentiable composition.
+pub async fn rms_norm_unit_offset(input: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    #[cfg(feature = "dynamic")]
+    if let crate::DeviceRef::Dynamic(device) = input.device()
+        && input.device().same_device(&weight.device())
+        && !crate::capture::is_recording_session()
+        && [input, weight].iter().all(|t| {
+            t.format() == StorageFormat::Dense(DType::BF16) && t.layout().is_contiguous() && !t.requires_grad()
+        })
+    {
+        validate(&[input, weight].map(ValueSpec::of))?;
+        let (rows, cols) = rows_and_cols(input);
+        let layout = crate::DynLayout::contiguous(input.layout())?;
+        match rms_norm_dynamic_unit_offset_bf16(device, input, weight, &layout, rows, cols, eps as f32).await {
+            Ok(allocation) => {
+                // SAFETY: the admitted workgroup writes every element of this fresh dense output.
+                let storage = unsafe { Storage::initialized(DType::BF16, allocation) };
+                return Tensor::from_storage(storage, layout, 0);
+            }
+            Err(error) if error.is::<clumsy_kernels::backend::UnsupportedOperation>() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let scale = weight.to_dtype(DType::F32).await?.add_scalar(1f32).await?;
+    rms_norm(&input.to_dtype(DType::F32).await?, &scale, eps)
+        .await?
+        .to_dtype(input.dtype())
+        .await
+}
+
 fn validate<const N: usize>(inputs: &[ValueSpec; N]) -> Result<()> {
     let input = &inputs[0];
     if !matches!(input.dtype, DType::BF16 | DType::F32 | DType::F64) {

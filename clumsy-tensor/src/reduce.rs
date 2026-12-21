@@ -1223,6 +1223,13 @@ rms_norm_dynamic!(
     DType::BF16,
     clumsy_rmsnorm_bf16_workgroup
 );
+rms_norm_dynamic!(
+    rms_norm_dynamic_unit_offset_bf16,
+    clumsy_compute::BF16,
+    f32,
+    DType::BF16,
+    clumsy_rmsnorm_unit_offset_bf16_workgroup
+);
 rms_norm_dynamic!(rms_norm_dynamic_f32, f32, f32, DType::F32, clumsy_rmsnorm_f32_workgroup);
 trait NormElement: TensorElement {}
 impl NormElement for f32 {}

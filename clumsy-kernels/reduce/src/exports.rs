@@ -104,7 +104,16 @@ pub unsafe fn clumsy_rmsnorm_bf16(args: NormArgs<clumsy_compute::BF16, f32>) {
 /// and rows::rms::admit takes them: this entry holds the workgroup form alone,
 /// which the native rule selects for rows of at least that width.
 pub unsafe fn clumsy_rmsnorm_bf16_workgroup(args: RmsNormArgs<clumsy_compute::BF16, f32>) {
-    rows::rms::rmsnorm(args.source, args.weight, args.output, args.rows, args.cols, args.eps);
+    rows::rms::rmsnorm::<_, _, false>(args.source, args.weight, args.output, args.rows, args.cols, args.eps);
+}
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[clumsy_compute::kernel(admit = rows::rms::admit, shader_workgroup = [rows::rms::SHADER_ROW_INVOCATIONS as u32, 1, 1])]
+/// BF16 storage, F32 normalization and unit-offset scaling, one final rounding.
+/// # Safety
+/// The dense, disjoint row and weight extents must satisfy `rows::rms::rmsnorm`
+/// and the workgroup admission predicate.
+pub unsafe fn clumsy_rmsnorm_unit_offset_bf16_workgroup(args: RmsNormArgs<clumsy_compute::BF16, f32>) {
+    rows::rms::rmsnorm::<_, _, true>(args.source, args.weight, args.output, args.rows, args.cols, args.eps);
 }
 // A native device runs the workgroup form through its `clumsy_rmsnorm_f32` entry, so its image has no use for this one.
 #[cfg(not(any(clumsy_cuda, clumsy_hip)))]
@@ -114,7 +123,7 @@ pub unsafe fn clumsy_rmsnorm_bf16_workgroup(args: RmsNormArgs<clumsy_compute::BF
 /// and rows::rms::admit takes them: this entry holds the workgroup form alone,
 /// which the native rule selects for rows of at least that width.
 pub unsafe fn clumsy_rmsnorm_f32_workgroup(args: RmsNormArgs<f32>) {
-    rows::rms::rmsnorm(args.source, args.weight, args.output, args.rows, args.cols, args.eps);
+    rows::rms::rmsnorm::<_, _, false>(args.source, args.weight, args.output, args.rows, args.cols, args.eps);
 }
 macro_rules! extreme_entries {
     ($symbol:ident,$ty:ty,$($vector:literal),+) => {paste::paste! { $(

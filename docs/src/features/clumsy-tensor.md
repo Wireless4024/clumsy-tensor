@@ -146,6 +146,7 @@ Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
 | `argmin`, `argmax`, `extreme_index_on_owner` | F32, F64, BF16 | F32 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, including backward. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `layer_norm`, `rms_norm` | BF16, F32, F64 | F32 including backward for both; BF16 RMSNorm forward only. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
+| `rms_norm_unit_offset` | Cast both operands to F32, apply `rms_norm` with `weight + 1`, then cast to the input dtype | Same composition. Contiguous, untracked BF16 operands can [fuse into one pass](../backends/wgpu.md#supported-execution) outside capture |
 | `cumsum` | F32 | F32 forward only; 512 invocations per workgroup |
 
 ### Sorting, indexing and loss
@@ -306,6 +307,7 @@ a gradient.
 | `softmax` | R, D, BF16 | R, D | R, D | No | Records |
 | `cumsum` | F32 | No | No | No | Rejects |
 | `layer_norm`, `rms_norm` | R, BF16 | R | No | No | Records |
+| `rms_norm_unit_offset` | As the casts, scalar add and F32 `rms_norm` | As the composition | No | No | Records the composition |
 | Cross-entropy, all reductions | R | R | No | No | Rejects |
 | `Rng::dropout` | R. F16 and BF16 with F32 cotangents | R | No | No | Rejects |
 
