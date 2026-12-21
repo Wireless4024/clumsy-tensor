@@ -270,8 +270,10 @@ sessions are closed and the job ends with status 1 and the gang's name.
 
 A mesh program takes its end of the cohort through its `World`. Started with
 `--gangs N` each gang runs one replica of the mesh, and the sum that brings a
-cotangent to every replica is added by the hub's member in each slot. A
-`World` takes no gang back: a replica that was lost stays out of its job. The
+cotangent to every replica is added by the hub's member in each slot. The
+`World` hands `asking` and `admit` on to the program, and the driver of a
+mesh program that trains takes a gang back
+[on a checkpoint](../training/mesh-training.md#take-a-lost-gang-back). The
 mesh guide shows [replicas in gangs](../tensors/mesh.md#replicas-in-gangs).
 
 ## What ends a gang

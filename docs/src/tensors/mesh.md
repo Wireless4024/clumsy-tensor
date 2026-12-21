@@ -258,6 +258,16 @@ leaves all of this to the driver in
 [Training a mesh program in windows](../training/mesh-training.md), which
 opens and closes the windows, weighs the samples and applies the steps.
 
+A gang that was lost and that its launcher started again enters its World as
+the gang before it did, and waits for a window. In the process that opens the
+windows `world.asking()` names such gangs, and `world.admit(member)` has the
+next window sealed with one, so that its replica has a term in the sums again.
+The World carries nothing over to the gang and checks nothing of what it
+holds. A program takes a gang back only into a window whose state the gang
+can come by, and says where in that window's note, which is all the gang is
+told. The driver does it with a checkpoint when the program
+[says so](../training/mesh-training.md#take-a-lost-gang-back).
+
 ## Random values
 
 `mesh::uniform` and `mesh::normal` draw a value inside a region. Each element
@@ -295,8 +305,8 @@ value would find there, however the value is cut.
   process alone, the replicas hand their shares to each other as its slices
   do. A process alone has windows of its own. One gang of several processes
   has none and refuses one: its members have no way to tell each other what
-  they found. A gang that was lost does not
-  [join again](../runtime/gangs.md#limits), and nothing weighs the samples of
+  they found. A gang that was lost joins again only when the program
+  [takes it back](#replicas-in-gangs), and nothing weighs the samples of
   the replicas that are left. Replicas in gangs have run on the CPU in F64,
   as three gangs of two members.
 - **A gang carries one run at a time.** A `LocalExchange` keeps several

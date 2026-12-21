@@ -167,6 +167,21 @@ impl CohortExchange {
         Ok(())
     }
 
+    /// The gangs that ask to be taken back, as [`Publisher::asking`] names them. Nothing at a
+    /// member that does not open the windows, and nothing before the gangs have joined.
+    pub(super) fn asking(&self) -> Box<[gang::Member]> {
+        match self.part.get() {
+            Some(Part::Publisher(hub)) => hub.asking(),
+            _ => [].into(),
+        }
+    }
+
+    /// Take `member` back into the next window, as [`Publisher::admit`] does. Whether it
+    /// asks, which it does of the member that opens the windows alone.
+    pub(super) fn admit(&self, member: gang::Member) -> bool {
+        matches!(self.part.get(), Some(Part::Publisher(hub)) if hub.admit(member))
+    }
+
     /// Open the next window on the state of version `state`, as [`Publisher::open`] does.
     pub(super) async fn open(&self, state: u64, note: &[u8]) -> Result<Rc<Window>> {
         let Part::Publisher(hub) = self.part()? else {

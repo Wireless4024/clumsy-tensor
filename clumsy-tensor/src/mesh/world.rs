@@ -260,6 +260,10 @@ impl World {
     /// another row than gang 0 is refused there. Between gangs one thing crosses: the sum
     /// that brings the cotangent of a region's input to every replica. A row that moves
     /// anything else along the replica axis is refused here, in every gang.
+    ///
+    /// A gang that [asks to be taken back](Self::asking) is held to the same rows in the same
+    /// order when its own World starts. A row that is checked after the start is not said to
+    /// a gang that already waits for a window, and that gang is lost over it.
     pub async fn agree(&self, plan: &SemanticPlan) -> Result<()> {
         let (row, world) = (plan.mesh(), self.mesh);
         if row != world {
@@ -295,6 +299,41 @@ impl World {
         }
     }
 
+    /// The gangs of the job that ask to be taken back into this World, in the order of their
+    /// numbers. A gang that was lost and that its launcher started again calls gang 0 when
+    /// its World [starts](Self::start), as the gang before it did. It holds the rows this
+    /// World agreed on and waits for a window, and it is part of none until the process that
+    /// [opens the windows](Self::opens) [takes it back](Self::admit).
+    ///
+    /// This is what that process holds of each gang: the member in its own slot. Nothing in
+    /// any other process, for a process alone and in a World of one gang.
+    pub fn asking(&self) -> Box<[gang::Member]> {
+        match &self.carrier {
+            Carrier::Among(exchange) => exchange.asking(),
+            _ => [].into(),
+        }
+    }
+
+    /// Take `member`, which [asks](Self::asking), back: the next window this process
+    /// [opens](Self::open) is sealed with its gang, and the sums of that window have a term
+    /// of its replica again. The answer is whether the gang asks, which it does of the
+    /// process that opens the windows alone.
+    ///
+    /// Nothing is carried over to the gang and nothing is checked of what it holds, which is
+    /// what its program loaded when it started. The program takes it back only into a window
+    /// whose state the gang can come by, and the note of that window is where it says how:
+    /// its first window is all a gang that comes back is told.
+    ///
+    /// A gang is taken back in every slot or not at all. When another member of gang 0 holds
+    /// no member of the gang as the window opens, the window is void, it can take as long as
+    /// the [deadline of a pass](Self::pass_deadline), and the gang is lost again.
+    pub fn admit(&self, member: gang::Member) -> bool {
+        match &self.carrier {
+            Carrier::Among(exchange) => exchange.admit(member),
+            _ => false,
+        }
+    }
+
     /// The replicas `window` has terms of, ascending: those of the gangs it is sealed with in
     /// a job of several gangs, where gang `g` runs replica `g`, and every replica of the mesh
     /// otherwise.
@@ -310,12 +349,14 @@ impl World {
     /// and every process then follows its row under the window's number as the pass. A window
     /// carries one run, and is [closed](Self::close) before the next is opened.
     ///
-    /// In a job the window is sealed with the gangs this process knows to stand. A gang it
-    /// knows to be lost is left out, and the sums of the window have no term of its replica:
-    /// [`replicas`](Self::replicas) says which it has. A loss that another slot of gang 0
-    /// found after it reported on the last window is not known here yet: the window is still
-    /// sealed with that gang, and is void as well. The gangs are sealed after the note is
-    /// taken, so a note cannot say which they are.
+    /// In a job the window is sealed with the gangs this process knows to stand and those it
+    /// [took back](Self::admit) since the last one. A gang it knows to be lost is left out,
+    /// and the sums of the window have no term of its replica: [`replicas`](Self::replicas)
+    /// says which it has. A loss that another slot of gang 0 found after it reported on the
+    /// last window is not known here yet: the window is still sealed with that gang, and is
+    /// void as well. The gangs are sealed after the note is taken, so a note cannot say which
+    /// they are. It can name the gangs the process took back, of which one that has gone
+    /// since is not sealed.
     ///
     /// A note is no longer than [`gang::window_note_max`] allows the job, and a longer one
     /// ends this member's attempt.

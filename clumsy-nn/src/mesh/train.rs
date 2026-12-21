@@ -186,13 +186,24 @@ pub struct Settled {
 }
 
 /// What the process that opens a window says of it: where its samples start, the controls of
-/// its step and how many samples each replica takes.
+/// its step, how many samples each replica takes, and the gangs it takes back, if any.
 #[derive(Serialize)]
 struct Open<'a, T> {
     kind: &'static str,
     cursor: u64,
     controls: &'a StepControls<T>,
     takes: &'a [u64],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    joined: Option<&'a Joined>,
+}
+
+/// The gangs a window that takes a step takes back, and the window of the epoch whose
+/// checkpoint is the state it is opened on. A gang that is named and has gone since is not
+/// sealed with the window.
+#[derive(Serialize, Deserialize)]
+struct Joined {
+    base: u64,
+    gangs: Box<[u32]>,
 }
 
 /// What a process takes from the note of a window. The rest it compares, as text, with what
@@ -204,6 +215,10 @@ struct Opened {
     /// How long a process has to write its parts, in a window that takes a checkpoint.
     #[serde(default)]
     within: Option<u64>,
+    /// The gangs a window that takes a step takes back. Only the process that opens the
+    /// window knows them, so every other one says them as it was told.
+    #[serde(default)]
+    joined: Option<Joined>,
 }
 
 /// The kind of a window that takes a step.
@@ -238,6 +253,16 @@ pub struct Saved {
 struct Keeps {
     root: Box<Path>,
     epoch: u64,
+}
+
+/// How the process that opens the windows takes back the gangs that ask.
+struct Admits {
+    /// How long a process has to write its parts of the checkpoint a gang is taken back on.
+    within: Duration,
+    /// How many windows that take a step pass before the next try.
+    wait: u64,
+    /// How many pass after a try that took nobody back. It doubles with each.
+    gap: u64,
 }
 
 /// The loss a process says with what it found, and the loss of a window on its outcome.
@@ -299,6 +324,8 @@ pub struct Trainer<'w, T> {
     source: Source<T>,
     /// Where the run keeps its log and its checkpoints, when it keeps any.
     kept: Option<Keeps>,
+    /// Set when the program has the driver take back the gangs that ask.
+    admits: Option<Admits>,
 }
 
 /// The extents of the World's mesh in the order of its axes.
@@ -475,6 +502,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             at: from,
             source,
             kept: None,
+            admits: None,
         };
         trainer.in_step()?;
         Ok(trainer)
@@ -558,6 +586,139 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
         self.seats
     }
 
+    /// Have the driver take back a gang of the job that was lost and that its launcher
+    /// started again. Every process of a program says so alike, with the same `within`.
+    ///
+    /// Such a gang [asks](World::asking) once its processes have built their drivers and
+    /// started their World, and waits. When a gang asks as a [step](Self::step) is about to
+    /// open its window, the process that opens the windows first takes a
+    /// [checkpoint](Self::checkpoint) with `within`, and when that window is marked the step's
+    /// window takes the gangs that ask back: its note names them and the checkpoint. A
+    /// process of such a gang restores that checkpoint where it meets the window, the first
+    /// its driver meets, and takes the step with every other process. What it loaded when it
+    /// was built is replaced.
+    ///
+    /// A checkpoint that gets no mark takes nobody back, and neither does a window that comes
+    /// out void, as it does when the gang is lost again or was not there in every slot. The
+    /// next try then waits for as many steps as the tries before it failed in a row, doubled
+    /// each time. Every process stands still for the checkpoint, and for the restore: a
+    /// process that is taken back restores and computes its part of the step within the
+    /// [deadline of a pass](World::pass_deadline) of the others, or the window is void and
+    /// its gang is lost again, which costs the job a restart.
+    ///
+    /// For a process that is taken back, what goes wrong at its first window is an ordinary
+    /// error, which its launcher answers by starting the gang again: a checkpoint that does
+    /// not read, a position other than the window's, controls other than the note's. A seat
+    /// that does not hold what the checkpoint does is [refused](gang::Refusal), as it is
+    /// where a driver is [built](Self::resume).
+    ///
+    /// A driver that keeps no lineage is [refused](gang::Refusal), and a replay takes no
+    /// notice.
+    pub fn admits(&mut self, within: Duration) -> Result<()> {
+        if matches!(self.source, Source::Log(_)) {
+            return Ok(());
+        }
+        if self.kept.is_none() {
+            return Err(refused(
+                "a gang is taken back on a checkpoint of a lineage, and this driver was built without one".into(),
+            ));
+        }
+        self.admits = Some(Admits {
+            within,
+            wait: 0,
+            gap: 1,
+        });
+        Ok(())
+    }
+
+    /// What `window` says of the gang of this process, when its note says that it takes the
+    /// gang back.
+    fn joins(&self, window: &gang::Window) -> Option<Joined> {
+        let opened = serde_json::from_slice::<Opened>(&window.note).ok()?;
+        // In a job each gang runs the replica of its number.
+        let gang = self.seats.first()?.coord.index(REPLICA);
+        opened.joined.filter(|joined| joined.gangs.contains(&gang))
+    }
+
+    /// Whether `window`, which another process opened for a step, takes the gang of this
+    /// process back. The process then restores the checkpoint the window's note names and
+    /// stands where the checkpoint does, idle to its launcher while it reads.
+    async fn restored(&mut self, window: &gang::Window) -> Result<bool> {
+        let Some(Joined { base, .. }) = self.joins(window) else {
+            return Ok(false);
+        };
+        let number = window.number;
+        ensure!(
+            matches!(self.source, Source::World { met: false, .. }),
+            "window {number} takes the gang of this process back, and the process has met a window before"
+        );
+        let keeps = self.kept.as_ref().with_context(|| {
+            format!("window {number} takes the gang of this process back, and its driver was built without a lineage")
+        })?;
+        let seats = &self.seats;
+        let read = async {
+            let checkpoint = Checkpoint::open(&keeps.root, keeps.epoch, base)?;
+            checkpoint.restore(seats, false).await?;
+            Ok::<_, Error>(checkpoint.position())
+        };
+        let at = self.world.idle(read).await??;
+        let cursor = serde_json::from_slice::<Opened>(&window.note).map(|opened| opened.cursor)?;
+        ensure!(
+            (at.version, at.cursor) == (window.state, cursor),
+            "window {number} is opened on version {} at sample {cursor}, and the checkpoint of window {base} it takes \
+             this gang back on is of version {} at sample {}",
+            window.state,
+            at.version,
+            at.cursor
+        );
+        self.at = at;
+        self.in_step()?;
+        Ok(true)
+    }
+
+    /// Take a checkpoint for the gangs that ask and take them back on it, in the process
+    /// that opens the windows and just before it opens one for a step. The answer is what
+    /// the note of that window says of them. Nothing when the program did not say so, when
+    /// nobody asks, while a try that failed is waited out, and when the checkpoint got no
+    /// mark.
+    async fn taken_back(&mut self) -> Result<Option<Joined>> {
+        let world = self.world;
+        let Some(admits) = &mut self.admits else {
+            return Ok(None);
+        };
+        if admits.wait > 0 {
+            admits.wait -= 1;
+            return Ok(None);
+        }
+        if world.asking().is_empty() {
+            return Ok(None);
+        }
+        let within = admits.within;
+        let Some(saved) = self.checkpoint(within).await? else {
+            return Ok(None);
+        };
+        if saved.kept.is_err() {
+            self.gave_up();
+            return Ok(None);
+        }
+        // Whoever asks by now finds the checkpoint in the lineage.
+        let asking = world.asking();
+        let taken = asking.iter().filter(|member| world.admit(**member));
+        let gangs: Box<[u32]> = taken.map(|member| member.gang).collect();
+        Ok((!gangs.is_empty()).then_some(Joined {
+            base: saved.window,
+            gangs,
+        }))
+    }
+
+    /// A try to take gangs back took none: the next waits twice as long as this one did.
+    fn gave_up(&mut self) {
+        if let Some(admits) = &mut self.admits {
+            admits.wait = admits.gap;
+            admits.gap = admits.gap.saturating_mul(2);
+        }
+    }
+
     /// Take a checkpoint of what every seat holds, in a window of its own, and say what it
     /// came to. The version and the cursor stay where they are.
     ///
@@ -573,11 +734,15 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// other replica holds the same, lists them, and marks the window in the ledger of the
     /// lineage. What it finds wrong leaves the window without a mark and is the cause in
     /// [`Saved::kept`]: a part that was not written, a value whose copies differ, a value
-    /// the parts do not cover, a value its holders know by other aliases. The run goes on
-    /// either way.
+    /// the parts do not cover, a value its holders know by other aliases, an alias that
+    /// names two values. The run goes on either way.
     ///
     /// Nothing is returned by a replay, which writes nothing, and once the process that opens
     /// the windows has parted. A driver that keeps no lineage is [refused](gang::Refusal).
+    /// So is a process that waits here and whose first window takes a step: its program
+    /// calls something else than the process that opens the windows. One that has met a
+    /// window before, or whose gang that window [takes back](Self::admits), leaves with an
+    /// error.
     pub async fn checkpoint(&mut self, within: Duration) -> Result<Option<Saved>> {
         if matches!(self.source, Source::Log(_)) {
             return Ok(None);
@@ -599,8 +764,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 // something else than the process that opens the windows, in every attempt.
                 let reason =
                     format!("window {number} takes a step, and this process waits for one that takes a checkpoint");
-                let met = matches!(self.source, Source::World { met: true, .. });
-                return Err(if met { Error::msg(reason) } else { refused(reason) });
+                // A process that is taken back was started by its launcher in the middle of
+                // the run, and another attempt finds another window.
+                let late = matches!(self.source, Source::World { met: true, .. }) || self.joins(&window).is_some();
+                return Err(if late { Error::msg(reason) } else { refused(reason) });
             };
             return self.served(window, within).await.map(Some);
         }
@@ -630,7 +797,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// started for another run when the window is the first it meets, and is
     /// [refused](gang::Refusal). Later it has diverged.
     fn handed(&mut self, window: &gang::Window) -> Result<Option<Duration>> {
-        let Ok(Opened { kind, cursor, within }) = serde_json::from_slice(&window.note) else {
+        let Ok(Opened {
+            kind, cursor, within, ..
+        }) = serde_json::from_slice(&window.note)
+        else {
             return Ok(None);
         };
         if &*kind != CHECKPOINT {
@@ -765,6 +935,10 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// windows has parted. A window that is opened takes all of its samples, so the cursor may
     /// end past the bound.
     ///
+    /// Where the program [has gangs taken back](Self::admits), the process that opens the
+    /// windows takes a checkpoint here first when a gang asks, and a process of a gang the
+    /// window takes back restores that checkpoint before it runs the step.
+    ///
     /// A process that finds a cotangent or a loss that is not finite vetoes the window. What
     /// the program itself gets wrong is [refused](gang::Refusal) before the process says
     /// anything of the window, since another attempt would get it wrong again: a coordinate
@@ -773,7 +947,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// declares or that is not an F32, an F64 or a BF16 tensor, a process whose samples or
     /// version are not those of the first window it meets, and one whose controls are not
     /// those of the first window it meets that takes a step. A process that comes to differ
-    /// later has diverged, and leaves with an error.
+    /// later has diverged, and leaves with an error. So does one that differs in the window
+    /// that takes its gang back, which another attempt may meet otherwise.
     pub async fn step(
         &mut self,
         until: Position,
@@ -810,6 +985,13 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 None => handed = Some(window),
             }
         }
+        // A process of a gang that the window takes back comes by the window's state first.
+        let back = match &handed {
+            Some(window) => self.restored(window).await?,
+            None => false,
+        };
+        let joined = if world.opens() { self.taken_back().await? } else { None };
+        let taking = joined.is_some();
         let Source::World {
             writer,
             unheard,
@@ -820,8 +1002,9 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             unreachable!("a replay takes no window from its World");
         };
         // What differs at the first step a process meets is how the program was started, and
-        // another attempt would start it so again.
-        let first = !*stepped;
+        // another attempt would start it so again. A process that is taken back was started
+        // in the middle of the run: what differs there may not differ in the next attempt.
+        let first = !*stepped && !back;
         let differs = |reason: String| if first { refused(reason) } else { Error::msg(reason) };
         let (controls, _) = controls(&self.seats).await?.map_err(&differs)?;
         let window = if world.opens() {
@@ -830,6 +1013,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 cursor: self.at.cursor,
                 controls: &controls,
                 takes: &self.takes,
+                joined: joined.as_ref(),
             };
             world.open(self.at.version, &serde_json::to_vec(&note)?).await?
         } else {
@@ -844,7 +1028,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             // The window's samples start where its note says. A process says the same of
             // the window as the one that opened it, or it is not computing the same step.
             let theirs = String::from_utf8_lossy(&window.note);
-            let Ok(Opened { cursor, .. }) = serde_json::from_slice(&window.note) else {
+            let Ok(Opened { cursor, joined, .. }) = serde_json::from_slice(&window.note) else {
                 return Err(differs(format!(
                     "window {number} is opened with {theirs}, which does not read"
                 )));
@@ -860,6 +1044,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 cursor,
                 controls: &controls,
                 takes: &self.takes,
+                joined: joined.as_ref(),
             };
             let ours = serde_json::to_string(&note)?;
             if ours.as_bytes() != &*window.note {
@@ -938,6 +1123,12 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
             }
             Decision::Skip => self.at.cursor += samples,
             Decision::Void => {}
+        }
+        // A window that names gangs to take back and comes out void took nobody back.
+        if taking && verdict == Decision::Void {
+            self.gave_up();
+        } else if let (true, Some(admits)) = (taking, &mut self.admits) {
+            admits.gap = 1;
         }
         Ok(Some(Settled {
             window: number,

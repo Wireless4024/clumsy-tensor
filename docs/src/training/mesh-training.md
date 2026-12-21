@@ -147,10 +147,12 @@ window is left without one, with its cause, when:
 
 - a part was not written, or not within `within`;
 - a value is not described alike, or not known by the same aliases, by every
-  coordinate that holds it;
+  coordinate that holds it, or an alias names two values;
 - two copies of a value differ, or the parts that are held of a described
   value overlap or do not cover it;
-- another replica holds another state than replica 0 wrote;
+- another replica holds another state than replica 0 wrote. A replica above 0
+  is compared by the hashes of its values, and not by the aliases it knows
+  them by;
 - the stores of two coordinates hold other host metadata, such as optimizer
   records that differ;
 - in a job, the publication took longer than the
@@ -183,6 +185,55 @@ digest. The digest is one hash over the parts, so it is the same for two runs
 on the same mesh that hold the same state, and differs between two cuts of
 the same values.
 
+### Take a lost gang back
+
+A gang of a job that is lost is started again by its launcher while
+[restarts](../runtime/gangs.md#options) are left. Its processes build their
+drivers and start their World as the first ones did, and then wait. The
+driver takes such a gang back when every process of the program says so, in a
+job that keeps a lineage:
+
+```rust,ignore
+let mut trainer = Trainer::resume(&world, seats, &samples, 0, &lineage).await?;
+trainer.admits(Duration::from_secs(30))?;
+```
+
+When a gang asks as a step is about to open its window, the process that
+opens the windows first takes a checkpoint, with the time `admits` was given.
+When that window is marked, the window of the step takes the gang back: its
+note names the gang and the checkpoint. Each process of the gang restores
+that checkpoint where it meets the window, in place of what it loaded when it
+was built, and takes the step with every other process. From then on the
+windows are cut for its replica again. The log shows a checkpoint followed by
+a window that is sealed with a later incarnation of the gang.
+
+What it costs, and where it stops:
+
+- Every replica stands still for the checkpoint, and then for the restore. A
+  process that is taken back restores and computes its part of the step
+  within the [pass deadline](../runtime/gangs.md#options) of the others. That
+  deadline is also every wait inside a gang and the time after which a member
+  is taken for stuck, so raising it for a long restore slows the detection of
+  every lost member.
+- A checkpoint without a mark takes nobody back, and neither does a window
+  that comes out void: the gang was lost again, or was not there in every
+  slot. The next try waits as many steps as the tries before it failed in a
+  row, doubled each time. A gang whose restore fails leaves with an error,
+  which costs a restart. A job whose restore never fits the pass deadline
+  spends its restarts this way, and is better off without `admits`.
+- A process that is taken back is not refused for what differs at its first
+  window. It is refused where every driver is: for seats that do not hold
+  what the checkpoint does, and for what it cannot read of the epoch's base
+  when it is built, which it loads and then replaces.
+- Each time a gang is taken back a checkpoint stays in the lineage.
+- The gang that opens the windows does not come back: its loss is the next
+  epoch. A gang lost so late that the run ends before it asks is left out,
+  and the job ends with status 1.
+- A program that runs one driver after another is not taken back reliably:
+  the process comes back into the driver its program builds first.
+- Taking a gang back has run on the CPU in F64, on one host and one local
+  filesystem, as three gangs of two members.
+
 ## What ends a process
 
 What the program itself gets wrong would go wrong again in another attempt,
@@ -209,7 +260,7 @@ window, and a launcher ends the job without starting a gang again:
   meets, or whose controls are not those of the first window it meets that
   takes a step;
 - a process that asks for a checkpoint when the first window it meets takes a
-  step;
+  step, unless that window [takes its gang back](#take-a-lost-gang-back);
 - a checkpoint asked of a driver that keeps no lineage, and a seat with a
   value that is both encoded and described as a part;
 - a log file that is already there.
@@ -291,8 +342,9 @@ while trainer.step(until, &each).await?.is_some() {}
   have no mark.
 - A process alone that keeps a lineage logs under the epoch it began there,
   while `World::epoch` stays 0.
-- A gang that is lost has no way back into its job yet. The launcher starts
-  it again while restarts are left, and it waits at the hub, which goes on
+- A gang that is lost comes back only where the program
+  [has it taken back](#take-a-lost-gang-back). Otherwise the launcher starts
+  it again while restarts are left, and it waits while the job goes on
   without it: the job trains to its end and then ends with status 1 and the
   gang's name. A job that loses the gang that opens the windows starts every
   gang again under the next epoch and a new file, from its last checkpoint or
