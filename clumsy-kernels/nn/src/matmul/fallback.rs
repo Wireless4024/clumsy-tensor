@@ -17,9 +17,6 @@ pub fn eligible(args: &WideMatmulArgs<f32>) -> bool {
         && args.k >= 32
         && args.lhs_strides == [args.k, 1]
         && (args.rhs_strides == [args.n, 1] || args.rhs_strides == [1, args.k])
-        // Batched admission covers the row-major product; the existing
-        // nonbatched tuner retains its transposed-B heuristic.
-        && (args.batch_rank == 0 || args.rhs_strides == [args.n, 1])
         && args.m <= isize::MAX as u64
         && args.n <= isize::MAX as u64
         && args.k <= isize::MAX as u64

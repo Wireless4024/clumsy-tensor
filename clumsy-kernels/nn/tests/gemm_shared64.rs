@@ -32,8 +32,10 @@ fn shared_worker_covers_distinct_broadcast_and_gapped_batches() {
     let (m, n, k) = (65, 97, 35);
     for (left_batches, right_batches, gap, rank_two, transposed) in [
         ([2, 1], [2, 1], 0, false, false),
+        ([2, 1], [2, 1], 0, false, true),
         ([2, 1], [1, 1], 7, false, false),
         ([2, 1], [1, 3], 5, false, false),
+        ([2, 1], [1, 3], 5, false, true),
         ([1, 1], [1, 1], 0, false, false),
         ([1, 1], [1, 1], 0, true, false),
         ([1, 1], [1, 1], 0, true, true),
@@ -168,6 +170,8 @@ fn planner_counts_batches_and_preserves_resource_and_layout_rejection() {
     assert!(!eligible(&args));
     args.lhs_strides[0] -= 1;
     args.rhs_strides = [1, args.k];
+    assert_eq!(plan(&args, &resources), Ok(LaunchDecision::Run(selected)));
+    args.rhs_strides = [1, args.k + 1];
     assert!(!eligible(&args));
     args.rhs_strides = [args.n, 1];
     args.len += 1;

@@ -381,8 +381,8 @@ autocast. Scale coordinates remain tied to encoded physical storage. Partial
 contraction panels, batched products and smaller work retain the established
 encoded-entry or decoded fallback and final cotangent conversion.
 
-F32 contractions whose individual batch matrices already have dense row-major
-layouts can use the native [batched Shared64 route](clumsy-kernels.md#batched-f32-policy),
+F32 contractions with dense row-major A and dense row-major or transposed B
+can use the native [batched Shared64 route](clumsy-kernels.md#batched-f32-policy),
 including eligible activation adjoints. Their existing batch metadata supplies
 distinct or broadcast operand origins and preserves the logical batch shape.
 
