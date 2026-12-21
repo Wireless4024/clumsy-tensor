@@ -195,12 +195,10 @@ fn f16_full_small_keeps_ordered_f32_until_final_storage() {
     }
 }
 
-#[test]
-fn automatic_small_tiles_require_packed_panels_and_useful_parallel_work() {
-    use clumsy_compute::BF16;
-    let make = |m, n, k| WideMatmulArgs::<BF16> {
-        lhs: Global::new(0x1000 as *const BF16),
-        rhs: Global::new(0x2000 as *const BF16),
+fn packed<T>(m: u64, n: u64, k: u64) -> WideMatmulArgs<T> {
+    WideMatmulArgs {
+        lhs: Global::new(0x1000 as *const T),
+        rhs: Global::new(0x2000 as *const T),
         output: Global::new_mut(core::ptr::null_mut()),
         len: m * n,
         m,
@@ -210,11 +208,23 @@ fn automatic_small_tiles_require_packed_panels_and_useful_parallel_work() {
         rhs_strides: [1, k],
         axes: Global::new(core::ptr::null()),
         batch_rank: 0,
-    };
-    assert!(alu::small_parallel_work(&make(8, 4864, 64), 76));
-    assert!(!alu::small_parallel_work(&make(8, 4863, 64), 76));
-    assert!(alu::small_parallel_work(&make(8, 4096, 64), 64));
-    assert!(!alu::small_parallel_work(&make(8, 4096, 64), 76));
+    }
+}
+
+#[test]
+fn automatic_small_tiles_require_packed_panels_and_useful_parallel_work() {
+    use clumsy_compute::BF16;
+    let make = packed::<BF16>;
+    assert!(alu::small_parallel_work(&make(8, 2432, 64), 76));
+    assert!(!alu::small_parallel_work(&make(8, 2431, 64), 76));
+    assert!(alu::small_parallel_work(&make(8, 2048, 64), 64));
+    assert!(!alu::small_parallel_work(&make(8, 2048, 64), 76));
+    assert!(alu::small_parallel_work(&make(640, 32, 64), 76));
+    assert!(!alu::small_parallel_work(&make(640, 31, 64), 76));
+    assert!(alu::small_parallel_work(&make(8, 4864, 68), 76));
+    assert!(!alu::small_parallel_work(&make(8, 4863, 68), 76));
+    assert!(alu::small_parallel_work(&packed::<F16>(8, 4864, 64), 76));
+    assert!(!alu::small_parallel_work(&packed::<F16>(8, 4863, 64), 76));
     for args in [
         make(7, 8192, 64),
         make(4096, 15, 64),

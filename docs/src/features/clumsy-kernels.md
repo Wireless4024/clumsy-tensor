@@ -542,10 +542,10 @@ B[K,N] backed by dense B[N,K], with strides [1,K].
 | F16/F16 BT after MMA rejection | Separate `_bt` under the [packed wide policy](#packed-wide-f16f16-policy), or `_bt_small` under the [packed small-tile policy](#packed-small-bt-policy), retaining F16 accumulation | Underfilled wide outputs, tiny outputs, short K and scalar-copy panels retain reference |
 | Dense FP8 BT after MMA rejection | Dedicated staged ALU `_bt`, or `_bt_small` under the [packed small-tile policy](#packed-small-bt-policy), retaining the selected F32/F16 accumulation | Tiny outputs, short K and scalar-copy small tiles retain reference |
 | Explicit TF32 BT when MMA is unavailable or N/K does not fit | Full-F32 reference through the NN-only export | Route through an existing full-F32 BT worker |
-| Ordinary F32 BT below M64 under the heuristic | Reference; broader tuning can consider Shared64 | Qualify small-output choices before widening the heuristic |
+| Ordinary nonbatched F32 BT below M64 under the heuristic | Reference; broader tuning can consider Shared64 | Qualify small-output choices before widening the heuristic |
 | Ordinary F32 N<32 or K<32 | Reference under the shared shortlist | Qualify existing workers excluded by that performance gate |
 | Prepared native product whose batch axes are all singleton | Existing single-matrix routes after execution-axis normalization; logical output shape is retained | Covered under the same layout, numerical-mode, image and resource gates |
-| Ordinary native F32 product with real batches and dense row-major matrices | Shared64 under the [batched F32 policy](#batched-f32-policy) | Small work and other matrix layouts retain reference |
+| Ordinary native F32 product with real batches, dense row-major A and dense row-major or transposed B | Shared64 under the [batched F32 policy](#batched-f32-policy) | Small work and other matrix layouts retain reference |
 | Other native dense packets with batch axes remaining | Reference | Qualify cooperative traversal for each remaining product/layout; manually bound packets retain their supplied metadata |
 | Padded or transposed A, or B outside supported dense orientations | Reference | Add stride-aware staging or explicit packing |
 | Q2_K with F32 activation and M5–7 under a cold heuristic | Can decode to dense even though packed recipes exist | Select an eligible existing packed recipe |
@@ -565,7 +565,8 @@ the original names retain their NN and reference behavior in newer images.
 ### Batched F32 policy
 
 Tensor's ordinary CUDA/HIP F32 matmul can offer Shared64 for genuine batches
-when each A matrix has strides `[K,1]` and each B matrix has strides `[N,1]`.
+when each A matrix has strides `[K,1]` and each B matrix has strides `[N,1]`
+or `[1,K]` (transposed). Neither orientation needs a packing pass.
 Automatic selection requires M, N and K at least 32 and total useful output
 `batches * M * N >= 2048 * physical compute units`. This keeps at least half
 of the 64-row tile useful and provides a minimum amount of parallel output
@@ -580,10 +581,10 @@ packet; missing optional entries and resource rejection retain the reference
 route. See the [planner and entry](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-kernels/nn/src/matmul/fallback.rs)
 and [Tensor admission](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/nn.rs).
 
-The existing F32 autotuner still handles only nonbatched packets. The batched
-route has CPU shared-worker coverage and native eager execution coverage on
-SM89 and gfx1201 wave32; capture/replay and other native architectures have
-not been qualified for this route.
+The F32 autotuner still handles only nonbatched packets. Both B layouts have
+CPU shared-worker and native SM89 coverage for batched products. On gfx1201
+wave32, only row-major B has been checked. Tensor capture/replay and other
+native architectures have not been qualified for this route.
 
 ### Packed wide F16/F16 policy
 
@@ -610,8 +611,9 @@ with 32 work-items. Automatic selection requires all of the following:
   existing M64/N128 wide-tile boundary.
 - M>=8, N>=16 and K>=64, with K divisible by four and both input views aligned
   for four storage elements (eight bytes for BF16/F16, four for FP8).
-- M×N >= 512×physical compute units: at least four useful 8x16 tile equivalents
-  per distribution unit. The unit count comes from the device, not a model list.
+- At least four useful 8x16 tile equivalents per physical compute unit (M×N >= 512×units).
+  BF16 with N>=32 and K divisible by 16 needs only two (M×N >= 256×units).
+  Count actual output elements, not rounded-up tiles.
 - The entry exists in the selected executable and its exact workgroup and scratch plan
   fits the loaded function's resources.
 
@@ -622,6 +624,7 @@ default, bounded by the device grid limit. An explicit smaller grid retains
 grid-stride traversal. Scratch is 1,024 bytes for BF16/F16 or 640 bytes for FP8.
 The same worker executes on CPU. It uses workgroup barriers without a native subgroup
 width requirement; execution has been qualified on SM89 and gfx1201 wave32.
+The lower BF16 work threshold has been measured on SM89 only.
 
 Missing optional entries retain the ordinary ALU route. Empty K, distinct
 batches, other storage modes and dynamic/WGPU dispatch keep their existing
