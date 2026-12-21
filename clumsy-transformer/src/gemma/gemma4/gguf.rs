@@ -41,10 +41,14 @@ pub(super) fn tokenizer(archive: &GgufArchive<'_>, vocab_size: usize) -> Result<
         .fuse_unk(true)
         .byte_fallback(true);
     let mut bytes = 0;
+    let mut has_space = false;
     let mut tokenizer = bpe.build(builder, |token, kind| match kind {
         // The chat stop is <turn|>. The original <eos> remains special even though
         // the conversion marks it NORMAL. Tool and channel markers are special too.
-        1 if token != "<eos>" => Ok(None),
+        1 if token != "<eos>" => {
+            has_space |= token == "▁";
+            Ok(None)
+        }
         1 | 3 | 4 => Ok(Some(AddedToken::from(token, true))),
         6 => {
             let hex = |c: &u8| c.is_ascii_hexdigit() && !c.is_ascii_lowercase();
@@ -60,6 +64,11 @@ pub(super) fn tokenizer(archive: &GgufArchive<'_>, vocab_size: usize) -> Result<
     ensure!(
         bytes == 256,
         "incomplete GGUF gemma4 byte fallback table: {bytes} entries"
+    );
+    // The decoder replaces the space marker before it reassembles fallback bytes.
+    ensure!(
+        has_space,
+        "missing normal gemma4 space token '▁' in tokenizer.ggml.tokens"
     );
     tokenizer.with_normalizer(Some(Replace::new(" ", "▁").map_err(Error::msg)?));
     tokenizer.with_pre_tokenizer(Some(

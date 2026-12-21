@@ -898,6 +898,7 @@ async fn gguf_tokenization_uses_family_rules_without_sidecars() -> Result<()> {
         let input = " a\t\n猫!";
         assert_eq!(text.decode(&ids(input, false), false).unwrap(), input);
         if family == "gemma4" {
+            assert_eq!(ids(" ", false), [5]);
             assert_eq!(ids(" a", false), [7]);
             assert_eq!(ids(" a", true), [2, 7]);
             assert_eq!(text.decode(&ids("<eos><|channel>a", false), true).unwrap(), "a");
@@ -939,13 +940,16 @@ async fn malformed_gguf_tokenizers_do_not_block_token_ids() -> Result<()> {
         ("smollm3", "<think>", "<|eos|>", "duplicate GGUF token"),
         ("smollm3", "1 2", "1 3", "invalid GGUF BPE tables"),
         ("gemma4", "<0x80>", "<0xZZ>", "invalid gemma4 byte token"),
+        ("gemma4", "▁", "▂", "missing normal gemma4 space token"),
     ] {
         let mut header = text_fixture(family, 2, 0, UNSCALED, None, None);
-        let offset = header
-            .windows(field.len())
-            .position(|bytes| bytes == field.as_bytes())
-            .unwrap();
-        header[offset..offset + field.len()].copy_from_slice(replacement.as_bytes());
+        // Keep the vocabulary and merges consistent when replacing the space marker.
+        for offset in 0..=header.len() - field.len() {
+            let bytes = &mut header[offset..offset + field.len()];
+            if bytes == field.as_bytes() {
+                bytes.copy_from_slice(replacement.as_bytes());
+            }
+        }
         fs::write(&path, header)?;
         let source = clumsy_transformer::PretrainedSource::resolve(path.to_str().unwrap(), Default::default()).await?;
         assert_eq!(source.load_generation_eos().await?.unwrap()[0].get(), 0);

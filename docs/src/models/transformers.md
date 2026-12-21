@@ -867,7 +867,7 @@ vocabulary, token types and merges. Array indices are token IDs.
 | --- | --- | --- | --- |
 | `qwen35` | `gpt2` | `qwen35` | Byte-level, single digits, no NFC normalization |
 | `smollm3` | `gpt2` | `smaug-bpe` | Byte-level, groups of up to three digits, exact vocabulary matches first |
-| `gemma4` | `gemma4` | absent | Spaces become `▁`; requires an unknown token and all 256 byte fallback pieces |
+| `gemma4` | `gemma4` | absent | Spaces become `▁`; requires `▁` as a normal token, an unknown token and all 256 byte fallback pieces |
 
 Use `encode(text, false)` for raw IDs. With `true`, Gemma prepends the declared
 BOS when `add_bos_token` is set. That ID must fit both the tokenizer table
