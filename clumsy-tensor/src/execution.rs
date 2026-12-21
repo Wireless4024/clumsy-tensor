@@ -269,7 +269,7 @@ where
                 let output = if len >= parallel::MIN_ELEMENTS {
                     // SAFETY: the contract of the inline mapping below; map_binary's read guards stay
                     // held across the await of the returned future, so no writer reaches either input.
-                    match unsafe { parallel::fork(self, &args, output, [lhs, rhs]) } {
+                    match unsafe { parallel::fork_binary(self, &args, output, [lhs, rhs]) } {
                         Ok(forked) => {
                             return Ok(Some(Either::Right(
                                 async move { finish(forked.join().await?, prepared) }.boxed_local(),

@@ -7,9 +7,14 @@ use crate::{
 };
 use anyhow::Context;
 use clumsy_compute::{
+    Contiguous,
+    RawTensor,
     execution::with_share,
     memory::MemoryValue,
-    ops::BinaryOp,
+    ops::{
+        BinaryOp,
+        UnaryOp,
+    },
 };
 use clumsy_kernels::binary::{
     self,
@@ -35,7 +40,7 @@ struct Launch<T, U, R>(BoundBinaryArgs<T, U, R>);
 // SAFETY: the packet is three addresses, a length and axes it stores itself:
 // plain bits with no owner and no thread affinity, like the copy a GPU launch receives.
 // Workers read and write through it only between the fork's submission and
-// its barrier, which `fork`'s caller contract covers.
+// its barrier, which `fork_binary`'s caller contract covers.
 unsafe impl<T: MemoryValue, U: MemoryValue, R: MemoryValue> Send for Launch<T, U, R> {}
 // SAFETY: as above; the shares of one launch map disjoint parts of the packet.
 unsafe impl<T: MemoryValue, U: MemoryValue, R: MemoryValue> Sync for Launch<T, U, R> {}
@@ -49,48 +54,36 @@ impl<T: MemoryValue, U: MemoryValue, R: MemoryValue> Launch<T, U, R> {
 // call a bitwise copy of it concurrently. A `Copy` value has no interior state
 // of its own, so the copy computes what the original would. Operation types
 // are 'static, so no erased borrowed lifetime takes part in the selection.
-trait Ride<T: TensorElement, R: TensorElement>: BinaryOp<T, R>
-where
-    Self::Output: TensorElement,
-{
-    /// # Safety
-    /// [`fork`]'s contract.
-    unsafe fn ride(&self, launch: Launch<T, Self::Output, R>, len: usize) -> Option<RayonFork>;
+trait Ride<const N: usize>: Sized {
+    fn ride(
+        &self,
+        len: usize,
+        operands: [&Tensor; N],
+        output: PooledAllocation,
+        run: impl Fn(&Self, u32, u32) + Send + Sync + 'static,
+    ) -> core::result::Result<Forked<N>, PooledAllocation>;
 }
-impl<T: TensorElement, R: TensorElement, Op: BinaryOp<T, R>> Ride<T, R> for Op
-where
-    Op::Output: TensorElement,
-{
-    default unsafe fn ride(&self, _: Launch<T, Self::Output, R>, _: usize) -> Option<RayonFork> {
-        None
+impl<const N: usize, Op: 'static> Ride<N> for Op {
+    default fn ride(
+        &self,
+        _: usize,
+        _: [&Tensor; N],
+        output: PooledAllocation,
+        _: impl Fn(&Self, u32, u32) + Send + Sync + 'static,
+    ) -> core::result::Result<Forked<N>, PooledAllocation> {
+        Err(output)
     }
 }
-impl<T: TensorElement, R: TensorElement, Op> Ride<T, R> for Op
-where
-    Op: BinaryOp<T, R> + Copy + Send + Sync + 'static,
-    Op::Output: TensorElement,
-{
-    unsafe fn ride(&self, launch: Launch<T, Self::Output, R>, len: usize) -> Option<RayonFork> {
+impl<const N: usize, Op: Copy + Send + Sync + 'static> Ride<N> for Op {
+    fn ride(
+        &self,
+        len: usize,
+        operands: [&Tensor; N],
+        output: PooledAllocation,
+        run: impl Fn(&Self, u32, u32) + Send + Sync + 'static,
+    ) -> core::result::Result<Forked<N>, PooledAllocation> {
         let op = *self;
-        Some(clumsy_runtime::fork_rayon(
-            len,
-            MIN_ELEMENTS / 2,
-            move |share, shares| {
-                let packet = launch.packet();
-                // SAFETY: the packet is contiguous or inline-strided, so its entry is
-                // the flat mapping or the prepared schedule, and each divides the
-                // elements by share; the fork calls every share
-                // and its barrier comes before the output is read. `fork`'s caller
-                // keeps the operands readable and the output writable until then,
-                // and workers call a bitwise copy of a `Sync` operation. Only the
-                // entry runs under the share: its traversal takes the share, so the
-                // operation's own code sees the whole domain.
-                op.unswitch(
-                    #[inline(always)]
-                    |op| unsafe { with_share(share, shares, || binary::map_selected(op, packet)) },
-                );
-            },
-        ))
+        Ok(fork(len, operands, output, move |i, n| run(&op, i, n)))
     }
 }
 
@@ -98,17 +91,61 @@ where
 /// use. The fork is declared first: its barrier runs before an owner is
 /// released, whether this value completes, is dropped or unwinds, and a leaked
 /// value keeps the owners alive.
-pub(super) struct Forked {
+pub(super) struct Forked<const N: usize, O = PooledAllocation> {
     fork: RayonFork,
-    output: PooledAllocation,
-    _operands: [Tensor; 2],
+    output: O,
+    _operands: [Tensor; N],
 }
-impl Forked {
+impl<const N: usize, O> Forked<N, O> {
     /// The initialized output once every share has been mapped.
-    pub(super) async fn join(mut self) -> Result<PooledAllocation> {
+    pub(super) async fn join(mut self) -> Result<O> {
         (&mut self.fork).await.context("CPU arithmetic on Rayon")?;
         Ok(self.output)
     }
+}
+
+pub(super) fn fork<const N: usize, O>(
+    len: usize,
+    operands: [&Tensor; N],
+    output: O,
+    run: impl Fn(u32, u32) + Send + Sync + 'static,
+) -> Forked<N, O> {
+    // Clone the handles first: a submitted fork must never outlive an owner.
+    let operands = operands.map(Tensor::clone);
+    Forked {
+        fork: clumsy_runtime::fork_rayon(len, MIN_ELEMENTS / 2, run),
+        output,
+        _operands: operands,
+    }
+}
+
+/// Map a contiguous input on Rayon, or return the allocation for inline use.
+/// # Safety
+/// `source` points to `input.numel()` initialized values in `input` that stay
+/// unwritten until the fork ends. `destination` points to as many writable
+/// output values in the fresh, disjoint `output`. Both are scalar-aligned.
+pub(super) unsafe fn fork_unary<T: TensorElement, Op: UnaryOp<T> + 'static>(
+    op: &Op,
+    input: &Tensor,
+    source: *const T,
+    destination: *mut Op::Output,
+    output: PooledAllocation,
+) -> core::result::Result<Forked<1>, PooledAllocation>
+where
+    Op::Output: TensorElement,
+{
+    let len = input.numel();
+    let (source, destination) = (source as usize, destination as usize);
+    op.ride(len, [input], output, move |op, share, shares| {
+        let input = RawTensor::from_raw_parts(source as *const T, Contiguous::new(len));
+        let out = RawTensor::from_raw_parts_mut(destination as *mut Op::Output, Contiguous::new(len));
+        // SAFETY: the guarded spans above outlive every share. Only the traversal
+        // sees the share: unswitch and the arithmetic may themselves map tensors.
+        op.unswitch(
+            #[inline(always)]
+            |op| unsafe { with_share(share, shares, || input.map_selected(&out, op)) },
+        );
+    })
 }
 
 /// Map a contiguous or prepared inline-strided packet of at least
@@ -122,27 +159,26 @@ impl Forked {
 /// stay unwritten while the returned value exists, and whose output is
 /// `output`, fresh, disjoint from the inputs and holding `args.len` values.
 /// `binary::map`'s arithmetic and alignment contract applies.
-pub(super) unsafe fn fork<T: TensorElement, R: TensorElement, Op: BinaryOp<T, R> + 'static>(
+pub(super) unsafe fn fork_binary<T: TensorElement, R: TensorElement, Op: BinaryOp<T, R> + 'static>(
     op: &Op,
     args: &BoundBinaryArgs<T, Op::Output, R>,
     output: PooledAllocation,
     operands: [&Tensor; 2],
-) -> core::result::Result<Forked, PooledAllocation>
+) -> core::result::Result<Forked<2>, PooledAllocation>
 where
     Op::Output: TensorElement,
 {
     if !(args.is_contiguous() || args.is_inline_strided()) {
         return Err(output);
     }
-    // Clone the handles first: a submitted fork must never outlive an owner.
-    let operands = operands.map(Tensor::clone);
-    // SAFETY: forwarded; `Forked` holds the owners behind the fork.
-    match unsafe { Ride::ride(op, Launch(*args), args.len as usize) } {
-        Some(fork) => Ok(Forked {
-            fork,
-            output,
-            _operands: operands,
-        }),
-        None => Err(output),
-    }
+    let launch = Launch(*args);
+    op.ride(args.len as usize, operands, output, move |op, share, shares| {
+        let packet = launch.packet();
+        // SAFETY: flat and inline-strided traversals divide the guarded spans
+        // by share. As for unary, set the share only inside unswitch.
+        op.unswitch(
+            #[inline(always)]
+            |op| unsafe { with_share(share, shares, || binary::map_selected(op, packet)) },
+        );
+    })
 }

@@ -256,7 +256,8 @@ pub(crate) unsafe fn generate_into<
 /// count, which fits usize. Nonempty shapes have nonzero dimensions. Output is
 /// dense, disjoint from inputs and metadata, and covers len valid T values.
 /// Non-flat inline packets carry prepared count and input-span proofs; otherwise
-/// non-flat metadata is external. Native GPU execution uses the entry's typed plan; CPU invokes once.
+/// non-flat metadata is external. Native GPU execution uses the entry's typed plan;
+/// CPU invokes once for the whole domain or once per share of a flat mapping.
 #[inline(always)]
 pub unsafe fn map<I: WhereMask, T: MemoryValue>(args: &impl WhereArgsView<I, T>) {
     if args.axes().has_narrow_dividers() {

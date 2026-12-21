@@ -11,6 +11,9 @@ use anyhow::Context;
 use clumsy_compute::{
     Passes,
     TypedKernel,
+    element::packet::Axes,
+    execution::with_share,
+    memory::Global,
 };
 
 /// The built-in family whose image holds the entry on a GPU backend.
@@ -306,6 +309,69 @@ pub(crate) async unsafe fn launch_dense<T: crate::TensorElement, A>(
     launch(family, &[source], bytes, metadata, entry, operation, |p, out, axes| {
         bind(p[0] as *const T, out as *mut T, axes as *const u64)
     })
+}
+
+/// Single-output where, tensor clamp and FMA forwards. Their flat entries divide
+/// work by CPU share; the family tag alone says nothing about that property.
+/// `axes` is the unpacked broadcast plan: only an empty plan is flat. An inline
+/// strided packet also needs no upload, but must stay on the caller.
+// Hold all three read grants across the fork's barrier, including on drop.
+#[allow(clippy::await_holding_refcell_ref)]
+pub(crate) async fn map_ternary<A: 'static>(
+    inputs: &[&Tensor; 3],
+    layout: &crate::DynLayout,
+    axes: &[u64],
+    bytes: usize,
+    kernel: TypedKernel<A>,
+    operation: &'static str,
+    bind: impl Fn(&[usize], usize, usize, Axes<6>) -> A + Send + Sync + 'static,
+) -> Result<Allocation> {
+    let len = layout.numel();
+    if len >= super::parallel::MIN_ELEMENTS
+        && axes.is_empty()
+        && inputs
+            .iter()
+            .all(|input| matches!(input.device(), crate::DeviceRef::Cpu))
+    {
+        let [a, b, c] = inputs.map(|input| input.storage().read());
+        let reads = [a?, b?, c?];
+        let mut addresses = [0; 3];
+        for (i, read) in reads.iter().enumerate() {
+            let offset = inputs[i].start_offset() * inputs[i].dtype().size_in_bytes();
+            addresses[i] = read.cpu(operation)?.as_ptr() as usize + offset;
+        }
+        let mut output = crate::CpuAllocation::new(bytes, 64)?;
+        let destination = output.as_mut_ptr() as usize;
+        let forked = super::parallel::fork(len, *inputs, output, move |share, shares| {
+            let args = bind(&addresses, destination, len, Axes::flat());
+            // SAFETY: where (select or generate), clamp (generate) and FMA (map3)
+            // divide these flat, equally sized spans by share. The output is
+            // fresh and the guards and owners outlive every dispatch.
+            unsafe { with_share(share, shares, || kernel.dispatch(args)) };
+        });
+        return Ok(Allocation::Cpu(forked.join().await?));
+    }
+
+    let inline = Axes::<6>::try_prepared::<3>(axes, layout.rank(), len);
+    let metadata = if inline.is_some() { &[][..] } else { axes };
+    launch(
+        Family::Ternary,
+        inputs,
+        bytes,
+        metadata,
+        kernel,
+        operation,
+        |p, out, meta| {
+            let packet = inline.unwrap_or_else(|| {
+                if axes.is_empty() {
+                    Axes::flat()
+                } else {
+                    Axes::external(Global::new(meta as *const u64), layout.rank())
+                }
+            });
+            bind(p, out, len, packet)
+        },
+    )
 }
 
 /// `bind` receives the inputs' element addresses (start offsets applied), the

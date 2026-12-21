@@ -158,40 +158,30 @@ async fn execute<T: TensorElement + FmaKernel>(
         // SAFETY: the launch above initialized all `len` values of its fresh output.
         return Tensor::from_storage(unsafe { Storage::initialized(T::DTYPE, allocation) }, layout, 0);
     }
-    let inline = clumsy_compute::element::packet::Axes::<6>::try_prepared::<3>(axes, layout.rank(), layout.numel());
-    let axes = if inline.is_some() { &[][..] } else { axes };
-    let bind = |args: FmaArgs<T>, metadata: *const u64| {
-        if let Some(inline) = inline {
-            args.with_inline(inline)
-        } else {
-            args.with_strides(metadata, if axes.is_empty() { 0 } else { layout.rank() })
-        }
-    };
     let bytes = family::output_bytes(layout.numel(), size_of::<T>())?;
-    let input_refs = inputs.each_ref();
-    let allocation = family::launch(
-        family::Family::Ternary,
-        &input_refs,
-        bytes,
+    let allocation = family::map_ternary(
+        &inputs.each_ref(),
+        &layout,
         axes,
+        bytes,
         T::KERNEL,
         "FMA",
-        |p, out, metadata| {
-            bind(
-                FmaArgs::new(
-                    p[0] as *const T,
-                    p[1] as *const T,
-                    p[2] as *const T,
-                    out as *mut T,
-                    layout.numel(),
-                    parameter,
-                ),
-                metadata as *const u64,
-            )
+        move |p, out, len, axes| {
+            let mut args = FmaArgs::new(
+                p[0] as *const T,
+                p[1] as *const T,
+                p[2] as *const T,
+                out as *mut T,
+                len,
+                parameter,
+            );
+            args.axes = axes;
+            args
         },
-    )?;
-    // SAFETY: family::launch allocated exactly layout.numel() values and ran (CPU) or enqueued (GPU) the
-    // FMA entry bound with len layout.numel(), whose linear plan covers and writes every output value.
+    )
+    .await?;
+    // SAFETY: the FMA entry writes all layout.numel() values of the fresh allocation
+    // before returning on CPU or on the owner stream on GPU.
     Tensor::from_storage(unsafe { Storage::initialized(T::DTYPE, allocation) }, layout, 0)
 }
 impl Vjp<3, 1> for Backward {

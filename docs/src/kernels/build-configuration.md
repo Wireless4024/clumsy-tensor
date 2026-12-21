@@ -185,7 +185,7 @@ export format or change scaled FP8 or GGML `Q8_0` encoding.
 ## CPU fork threshold
 
 `clumsy.cpu.parallel.min_elements` is the output element count from which
-CPU binary arithmetic is
+eligible unary, binary and ternary CPU arithmetic is
 [forked across Rayon](../design/async-execution.md#forked-cpu-arithmetic)
 instead of mapped inline. Smaller work never pays for a submission or a wake.
 The default is 262144. The count ignores both the width and the cost of one

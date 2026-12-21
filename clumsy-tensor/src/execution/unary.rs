@@ -14,15 +14,13 @@ use clumsy_compute::{
     ops::UnaryOp,
 };
 use clumsy_kernels::unary;
-#[cfg(feature = "dynamic")]
 use futures_util::FutureExt;
 use futures_util::future::{
     Either,
     LocalBoxFuture,
 };
 
-// Native and inline CPU execution return directly; a dynamic device's
-// allocation, preparation and launch need an erased future.
+// Only forked CPU work and dynamic launches need an erased future.
 type UnaryOutput<'a> = Either<Tensor, LocalBoxFuture<'a, Result<Tensor>>>;
 
 pub(crate) async fn map_unary<Op: 'static>(op: Op, input: &Tensor) -> Result<Tensor> {
@@ -38,9 +36,8 @@ pub(crate) async fn map_unary<Op: 'static>(op: Op, input: &Tensor) -> Result<Ten
 // context, which belong to the call that started it: the CPU's run of an
 // operation a dynamic device declined comes back through here.
 //
-// The input grant excludes aliased writes while a dynamic device allocates,
-// prepares and submits. Only shared borrows of this storage cell happen
-// meanwhile.
+// The input grant excludes aliased writes through the CPU fork's barrier or
+// while a dynamic device allocates, prepares and submits.
 #[allow(clippy::await_holding_refcell_ref)]
 async fn apply_unary<Op: 'static>(op: Op, input: &Tensor) -> Result<Tensor> {
     let allocation = input.storage().read()?;
@@ -108,19 +105,27 @@ where
         let allocation = match allocation {
             Allocation::Cpu(source) => {
                 let mut output = crate::pool::allocate(bytes, crate::DeviceRef::Cpu)?;
-                let a = RawTensor::from_raw_parts(
-                    source
-                        .pointer
-                        .as_ptr()
-                        .cast::<T>()
-                        .wrapping_add(input.start_offset())
-                        .cast_const(),
-                    input.layout(),
-                );
-                let out = RawTensor::from_raw_parts_mut(
-                    output.cpu_mut()?.as_mut_ptr().cast::<Op::Output>(),
-                    Contiguous::new(len),
-                );
+                let source = source
+                    .pointer
+                    .as_ptr()
+                    .cast::<T>()
+                    .wrapping_add(input.start_offset())
+                    .cast_const();
+                let destination = output.cpu_mut()?.as_mut_ptr().cast::<Op::Output>();
+                if len >= super::parallel::MIN_ELEMENTS && input.layout().is_contiguous() {
+                    // SAFETY: the inline spans below are flat here. apply_unary holds
+                    // the read grant until the fork joins, including on cancellation.
+                    match unsafe { super::parallel::fork_unary(&self, input, source, destination, output) } {
+                        Ok(forked) => {
+                            return Ok(Either::Right(
+                                async move { finish(self, forked.join().await?, prepared) }.boxed_local(),
+                            ));
+                        }
+                        Err(inline) => output = inline,
+                    }
+                }
+                let a = RawTensor::from_raw_parts(source, input.layout());
+                let out = RawTensor::from_raw_parts_mut(destination, Contiguous::new(len));
                 // Storage guards span execution. Every address/count is validated;
                 // output is disjoint and freed without publishing if the op panics.
                 // SAFETY: `a` spans input.layout() from its Tensor-validated start offset in storage held

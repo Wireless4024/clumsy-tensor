@@ -278,7 +278,7 @@ exactly once.
 every share before the outputs are read, and calls only entries whose work goes
 through the traversals above: a loop written on `global_id_x` and
 `global_size_x` still maps its whole domain on every call. Tensor
-launches [large binary arithmetic](../design/async-execution.md#forked-cpu-arithmetic)
+launches [eligible large mappings](../design/async-execution.md#forked-cpu-arithmetic)
 this way.
 
 [share]: https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-compute/src/execution.rs

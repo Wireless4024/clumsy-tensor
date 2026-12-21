@@ -2,6 +2,7 @@
 use clumsy_compute::{
     TypedKernel,
     element::packet::Axes,
+    execution::with_share,
     memory::Global,
     ops::{
         Fma,
@@ -20,6 +21,54 @@ use clumsy_kernels_ternary::{
         FmaKernel,
     },
 };
+
+#[test]
+fn flat_forwards_write_each_output_in_exactly_one_share() {
+    const LEN: usize = 4099; // Above where's packet cutoff, with a scalar tail.
+    #[repr(align(64))]
+    struct Output([f32; LEN + 1]);
+    // Separate, equally aligned destinations make overlapping writes observable
+    // even if the workers would have written identical bits.
+    let check = |dispatch: &dyn Fn(*mut f32)| {
+        let mut outputs = [const { Output([f32::NAN; LEN + 1]) }; 5];
+        for (i, output) in outputs.iter_mut().enumerate() {
+            // SAFETY: all five shares run before inspection; the flat packets
+            // below use initialized LEN-element inputs and disjoint outputs.
+            unsafe { with_share(i as u32, 5, || dispatch(output.0.as_mut_ptr())) };
+        }
+        for i in 0..LEN {
+            assert_eq!(
+                outputs.iter().filter(|out| !out.0[i].is_nan()).count(),
+                1,
+                "element {i}"
+            );
+        }
+        assert!(outputs.iter().all(|out| out.0[LEN].is_nan()));
+    };
+    let mask = [1i64; LEN];
+    let values = [2f32; LEN];
+    let p = values.as_ptr();
+    // SAFETY: check supplies the fresh output. All three flat inputs cover LEN
+    // elements, including the repeated read-only value operand.
+    unsafe {
+        check(&|out| {
+            <i64 as WhereKernel<f32>>::KERNEL.dispatch(WhereArgs::new(mask.as_ptr(), p, p, out, LEN));
+        });
+        check(&|out| {
+            <f32 as FmaKernel>::KERNEL.dispatch(FmaArgs::new(p, p, p, out, LEN, Fma(Policy::Full)));
+        });
+        check(&|out| {
+            <f32 as ClampKernel>::KERNEL.dispatch(ClampArgs {
+                input: Global::new(p),
+                min: Global::new(p),
+                max: Global::new(p),
+                output: Global::new_mut(out),
+                axes: Axes::flat(),
+                len: LEN as u64,
+            });
+        });
+    }
+}
 
 /// The entry that takes any packet, then the one that takes only this layout:
 /// external axes have no entry of their own.

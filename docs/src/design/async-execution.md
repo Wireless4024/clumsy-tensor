@@ -62,7 +62,7 @@ Tensor handle and does not wait for prior work.
 | GPU-to-CPU `to_device` | Readback is complete and the resulting CPU values can be read. |
 | CUDA/HIP `Tensor::from_slice_on` | Borrowed values have been copied through owned staging and the upload is complete, following the owner's completion policy. |
 | Owned upload through `HostBuffer::upload` | DMA has finished using the host lease; the slot can be reused. |
-| CPU binary arithmetic [forked across Rayon](#forked-cpu-arithmetic) | Every output value has been written; the executor could run other tasks meanwhile. |
+| CPU arithmetic [forked across Rayon](#forked-cpu-arithmetic) | Every output value has been written; the executor could run other tasks meanwhile. |
 | `device.cooperate().await` | A CPU scheduling checkpoint has completed; GPU owners complete immediately without waiting for submitted work. |
 | `device.synchronize().await` | Work up to the recorded stream point has completed. |
 
@@ -137,18 +137,25 @@ releasing storage guards.
 
 ## Forked CPU arithmetic
 
-One CPU mapping leaves the calling thread. A binary operation whose output
-has at least
+Tensor forks eligible CPU mappings with at least
 [`clumsy.cpu.parallel.min_elements`](../kernels/build-configuration.md#cpu-fork-threshold)
-elements, 262,144 by default, is launched as shares through
-[`fork_rayon`](../runtime/index.md#cpu-preparation-on-rayon). Every Rayon
-worker calls the same kernel entry with the same argument packet, as every
-work-item of a GPU launch does, and the
-[worker's share](../kernels/raw-tensors.md#cpu-launches) selects one
-consecutive block of the output elements. Contiguous operands and views with
-steps, transposed axes or broadcast axes fork alike. The await suspends until
-every share has been written, so completion still means the values exist, and
-the executor serves other tasks meanwhile.
+output elements (262,144 by default):
+
+- Unary operations on contiguous inputs.
+- Binary operations on contiguous inputs or views whose strides and broadcast
+  axes fit the inline packet. After dropping singleton axes and merging adjacent
+  axes, a strided packet needs at most six axes, 32-bit sizes and strides, and
+  no more than 2,147,483,647 output elements.
+- `where_cond`, tensor `clamp` and `Fma` forwards with three contiguous inputs
+  of the same shape. Broadcast and strided calls stay inline.
+
+Unary and binary operations must be `Copy + Send + Sync + 'static` so workers
+can share them. Smaller or ineligible mappings run inline.
+
+[`fork_rayon`](../runtime/index.md#cpu-preparation-on-rayon) runs the same
+traversal for every [worker share](../kernels/raw-tensors.md#cpu-launches).
+Each share takes disjoint ranges of the work, including any scalar tail.
+The executor can serve other tasks until every share has finished.
 
 Which worker maps which block follows the machine's caches. The fork hands the
 shares out [by cache domain](../runtime/index.md#cpu-preparation-on-rayon), and
@@ -164,28 +171,22 @@ returns pages another launch placed, or a launch of few shares that different
 workers pick up breaks the match; the result is still correct and only loses
 the locality.
 
-Everything else runs inline on the caller: a smaller output, operands whose
-layouts still need more than six axes, or sizes and strides beyond 32 bits,
-once singleton axes are dropped and adjacent axes merged, a strided output of
-more than 2,147,483,647 elements, unary and ternary mappings, and an operation
-that is not
-`Copy + Send + Sync + 'static`, which workers could not share. A call made on a
-Rayon worker forks in place and returns complete.
+The fork uses the selected Rayon pool, by default the runtime domain's pool
+or the global pool when there is no domain. A call made on a worker of that
+pool forks in place and returns complete.
 
 The suspension has consequences that inline arithmetic does not have:
 
-- Both operands stay read-granted across the await. A task that writes one of
+- All operands stay read-granted across the await. A task that writes one of
   them meanwhile gets `TensorError::StorageBorrow`; reads are unaffected.
 - Dropping the pending operation skips the shares that have not started and
   blocks the dropping thread until the running ones return: up to the rest of
   each running share, and longer when a waiting worker runs other Rayon jobs
   first. The operands and the output are released after that.
-- A panic in the operation on a worker becomes an error from the await instead
-  of unwinding through the caller.
+- A panic in a unary or binary operation on a worker becomes an error from the
+  await. The built-in ternary entries use the C ABI, where panics abort.
 
-Workers come from the global Rayon pool, which the first forked mapping starts
-if nothing has and the data loader's CPU stages also use. The threshold counts
-elements and ignores what one element costs, so an expensive operation below
+The threshold ignores what one element costs, so an expensive operation below
 it still blocks the executor for its whole mapping.
 [The fork owner](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/execution/parallel.rs)
 holds the storage owners behind the fork's completion barrier.

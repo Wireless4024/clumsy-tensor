@@ -593,6 +593,24 @@ mapping_methods! {
     work: map_work => "mapping output count differs";
     inputs: []; packets: [map_packets]
 }
+#[cfg(not(any(clumsy_cuda, clumsy_hip, clumsy_spirv)))]
+impl<T: MemoryValue, M: Memory<T>> RawTensor<T, Contiguous, M> {
+    /// The contiguous CPU traversal of [`Self::map`] after `UnaryOp::unswitch`.
+    /// A parallel launcher can set the worker share around just this traversal,
+    /// without exposing a partial domain to the operation's configuration code.
+    /// # Safety
+    /// [`Self::map`]'s requirements apply. `op` is the selected operation.
+    #[inline(always)]
+    pub unsafe fn map_selected<U: MemoryValue>(
+        &self,
+        output: &RawTensor<U, Contiguous, impl Memory<U, Access: Writable>>,
+        op: &impl crate::ops::UnaryOp<T, Output = U>,
+    ) {
+        crate::device_assume!(self.numel() == output.numel(), "RawTensor::map_count");
+        // SAFETY: the same layout and memory contract as map, with unit stride.
+        unsafe { mapping::map1::<T, U, false>(op, &self.memory, &output.memory, &self.layout, |_| [1]) }
+    }
+}
 mapping_methods! {
     2, BinaryOp => map2;
     map: map2, scalar: map2_scalar [], into: map2_into,
