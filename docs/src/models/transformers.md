@@ -544,8 +544,10 @@ if the directory also contains `model.safetensors`.
 The direct `Model::load` methods for Gemma 4, Qwen3.5 and SmolLM3 use the
 same typed opener, as does Qwen3.5 `Model::load_rolling`. All three accept
 text GGUF with `ggml`. For SmolLM3, use unscaled full-context RoPE,
-a tied dense BF16 token table and F32 norm weights. The GGUF loader preserves
-the layer RoPE/NoPE pattern and the converter's Q/K channel order.
+a tied token table (dense BF16 or packed, including Q8_0) and F32 norm weights.
+Packed tables decode only the input rows requested and serve as the logits
+projection without a second dense copy. The GGUF loader preserves the layer
+RoPE/NoPE pattern and the converter's Q/K channel order.
 
 For a SmolLM3 **HF checkpoint**, `rope_parameters` (or `rope_scaling`) can select
 `rope_type: "yarn"`. It changes both the frequencies and the scale of the rotary

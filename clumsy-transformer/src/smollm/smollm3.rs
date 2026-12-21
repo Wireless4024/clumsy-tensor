@@ -37,7 +37,10 @@ use crate::model::{
     TransformerConfig,
     graph_capture_enabled,
 };
-use crate::weights::Bf16RmsNorm;
+use crate::weights::{
+    Bf16RmsNorm,
+    TokenTable,
+};
 use anyhow::{
     Context,
     ensure,
@@ -46,7 +49,6 @@ use clumsy_nn::{
     DType,
     Device,
     DynModule,
-    Embedding,
     Linear,
     LoadMode,
     Module,
@@ -392,6 +394,7 @@ impl ModelConfig for Config {
 
 /// Resident or explicitly streamed model weights. The embedding also serves as the LM head;
 /// no separate copy or `lm_head.weight` checkpoint entry is required.
+/// Packed GGUF tables decode just the requested input rows and stay packed for logits.
 /// Ordinary loading uses concrete MLPs; imported recipes use `Model<DynModule>`.
 /// Activations remain BF16, with F32 internal accumulation. KV uses
 /// `KvFormat::default()`; BF16 and FP8 support full-sequence first-order training.
@@ -399,7 +402,7 @@ impl ModelConfig for Config {
 pub struct Model<M = Mlp> {
     config: Config,
     device: Device,
-    embedding: Embedding,
+    embedding: TokenTable,
     lm_head: Linear,
     layers: Box<[DraftLayer<Layer<M>>]>,
     norm: Bf16RmsNorm,
@@ -442,7 +445,7 @@ impl Model<Mlp> {
     /// This low-level constructor stays eager; inference archive/Auto loaders
     /// select native replay without changing training-owned parameter semantics.
     pub async fn from_variables(config: Config, variables: VarBuilder) -> Result<Self> {
-        Self::from_variables_with_head(config, variables, None, WeightLayout::Hf).await
+        Self::from_variables_with_head(config, variables, None, WeightLayout::default()).await
     }
     async fn from_variables_with_head(
         config: Config,
@@ -529,7 +532,7 @@ impl<M: Module> Model<M> {
             .pp("model.embed_tokens")
             .with_group("tied_embedding", async |variables| {
                 Ok((
-                    config.embedding.embedding(variables.clone()).await?,
+                    config.embedding.table(layout.packed_tokens, variables.clone()).await?,
                     config.embedding.head(variables).await?,
                 ))
             })
@@ -585,7 +588,7 @@ impl<M: Module> Model<M> {
         &self.device
     }
     pub fn dtype(&self) -> DType {
-        self.embedding.weight().dtype()
+        self.lm_head.weight().dtype()
     }
     pub fn kv_format(&self) -> KvFormat {
         self.kv_format
@@ -648,7 +651,7 @@ impl<M: Module> Model<M> {
         );
         ensure!(
             self.placement.is_some()
-                || (!self.embedding.weight().is_logical() && self.layers.iter().all(|layer| layer.group.is_none())),
+                || (!self.lm_head.weight().is_logical() && self.layers.iter().all(|layer| layer.group.is_none())),
             "SmolLM3 logical weights require placement preparation for native replay"
         );
         ensure!(
@@ -788,7 +791,10 @@ impl<M: Module> TokenModel for Model<M> {
 }
 impl<M: Module> Model<M> {
     async fn lookup_rows(&self, input: &HostInput<'_>) -> Result<Tensor> {
-        let embedding = self.embedding.weight().acquire().await?;
+        let TokenTable::Dense(table) = &self.embedding else {
+            return self.embedding.lookup(&input.tokens, &self.device).await;
+        };
+        let embedding = table.weight().acquire().await?;
         let indices =
             Tensor::from_slice_on(&input.tokens, &[input.tokens.len()], &embedding.device().to_owned()).await?;
         // HostInput validated every row before lookup.
@@ -1065,28 +1071,29 @@ struct Rotary {
     sin: Tensor,
 }
 
-#[derive(Clone, Copy)]
-enum WeightLayout {
-    Hf,
-    Gguf,
+#[derive(Clone, Copy, Default)]
+struct WeightLayout {
+    converted: bool,
+    packed_tokens: bool,
 }
 impl WeightLayout {
     fn from_archive(source: &SourceArchive<'_>) -> Result<Self> {
         if !source.uses_gguf_layout()? {
-            return Ok(Self::Hf);
+            return Ok(Self::default());
         }
+        let state = source.inspect_state()?;
+        let info = |name: &str| {
+            state.state_info(if source.is_gguf() {
+                source.weight_name(name)?
+            } else {
+                name
+            })
+        };
         // A GGUF container can hold model-order rows. The converter binds the
         // query to a physical GGUF key; native QAT exports retain that alias.
-        const QUERY: &str = "model.layers.0.self_attn.q_proj.weight";
-        let query = if source.is_gguf() {
-            source.weight_name(QUERY)?.clone()
-        } else {
-            source.inspect_state()?.state_info(QUERY)?.name.clone()
-        };
-        Ok(if query.as_ref() == "blk.0.attn_q.weight" {
-            Self::Gguf
-        } else {
-            Self::Hf
+        Ok(Self {
+            converted: info("model.layers.0.self_attn.q_proj.weight")?.name.as_ref() == "blk.0.attn_q.weight",
+            packed_tokens: info("model.embed_tokens.weight")?.encoding.is_some(),
         })
     }
     fn peft_target(self, module: &str, head_dim: usize) -> Result<String> {
@@ -1097,22 +1104,19 @@ impl WeightLayout {
             .and_then(|layer| layer.split_once('.'))
             .is_some_and(|(_, role)| matches!(role, "self_attn.q_proj" | "self_attn.k_proj"));
         ensure!(
-            !(matches!(self, Self::Gguf) && head_dim > 2 && decoder_qk),
+            !(self.converted && head_dim > 2 && decoder_qk),
             "unsupported HF PEFT target {module}: SmolLM3 GGUF uses a different Q/K channel order"
         );
         Ok(module.to_owned())
     }
     async fn norm(self, c: &RmsConfig<f64>, variables: VarBuilder) -> Result<Bf16RmsNorm> {
-        let dtype = match self {
-            Self::Hf => variables.dtype(),
-            Self::Gguf => DType::F32,
-        };
+        let dtype = if self.converted { DType::F32 } else { variables.dtype() };
         Bf16RmsNorm::load(c.hidden_size, c.rms_norm_eps, variables.with_dtype(dtype)).await
     }
     /// GGUF stores the two halves of each Q/K head as adjacent pairs, even on
     /// NoPE layers. Restore the activation order without unpacking weight rows.
     async fn rotary_channels(self, x: Tensor) -> Result<Tensor> {
-        if matches!(self, Self::Hf) {
+        if !self.converted {
             return Ok(x);
         }
         let [tokens, heads, dim] = [0, 1, 2].map(|i| x.layout().dim(i));

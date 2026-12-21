@@ -1,3 +1,6 @@
+#[cfg(feature = "ggml")]
+#[path = "../examples/support/fixture_gguf.rs"]
+mod fixture_gguf;
 mod fixtures;
 #[path = "support/peft.rs"]
 mod peft;
@@ -214,12 +217,12 @@ async fn turboquant_heads_match_ordinary_greedy_after_rejection() -> Result<()> 
 
 #[clumsy_tensor::test]
 async fn only_dspark_requires_valid_dspark_metadata() -> Result<()> {
+    let (config, target) = tiny_target().await?;
     for drafter in [Drafter::None, Drafter::Dspark] {
-        let config = TransformerConfig::from_json(fixtures::json("smollm3/config.json")?)?;
-        let mut source = fixtures::archive("smollm3/model.safetensors")?;
+        let mut source = SourceArchive::from_bytes(&target)?;
         source.set_index_metadata("clumsy.dspark.config", serde_json::Value::Null);
         let result = AutoTransformerModel::from_archive(
-            config,
+            config.clone(),
             source,
             Device::Cpu,
             ModelLoadOptions {
@@ -374,15 +377,59 @@ async fn tiny_target() -> Result<(TransformerConfig, Vec<u8>)> {
     Ok((TransformerConfig::from_json(value)?, store.to_safetensors().await?))
 }
 
+#[cfg(feature = "ggml")]
+#[clumsy_tensor::test]
+async fn packed_tied_table_serves_input_logits_and_draft_verification() -> Result<()> {
+    let (config, target) = tiny_target().await?;
+    // A Q8_0 identity table and zero residual branches leave exactly one positive
+    // logit per position, at the input token. Each row is one unit-scale block.
+    let mut entries = Vec::new();
+    for (name, tensor) in safetensors::SafeTensors::deserialize(&target)?.tensors() {
+        let (kind, bytes) = if name == "model.embed_tokens.weight" {
+            let mut table = Vec::new();
+            for row in 0..TINY_WIDTH {
+                table.extend(clumsy_compute::F16::from_f32(1.).to_bits().to_le_bytes());
+                table.extend((0..TINY_WIDTH).map(|column| u8::from(row == column)));
+            }
+            (8, table)
+        } else if tensor.shape().len() == 1 {
+            (30, tensor.data().to_vec())
+        } else {
+            (30, vec![0; tensor.data().len()])
+        };
+        entries.push((name, tensor.shape().to_vec(), kind, bytes));
+    }
+    let bytes = fixture_gguf::gguf(&entries);
+    let source = clumsy_nn::GgufArchive::from_bytes(&bytes)?.into_inference_weight_source()?;
+    let model = with_stored_head(&config, source, &[], Drafter::Mtp).await?;
+    let tokens = [29, 0, 7, 29].map(U24::new);
+    let logits = model.forward(&tokens, clumsy_transformer::Logits::All).await?;
+    let values = logits.to_dtype(DType::F32).await?;
+    let values = values.as_slice::<f32>()?;
+    let (rows, tail) = values.as_chunks::<TINY_WIDTH>();
+    assert!(tail.is_empty());
+    assert_eq!(rows.len(), tokens.len());
+    for (row, token) in rows.iter().zip(tokens) {
+        for (column, &value) in row.iter().enumerate() {
+            if column == token.get() as usize {
+                assert!(value > 0.);
+            } else {
+                assert_eq!(value, 0.);
+            }
+        }
+    }
+    assert!(drafts(model).await?);
+    Ok(())
+}
+
 /// Load `tiny_target` with `drafter`, its weights holding `one_step_head` with
 /// `extra` under `mtp.`, as a checkpoint with a head of its own does.
 async fn with_stored_head(
     config: &TransformerConfig,
-    target: &[u8],
+    mut source: SourceArchive<'_>,
     extra: &[&str],
     drafter: Drafter,
 ) -> Result<AutoTransformerModel> {
-    let mut source = SourceArchive::from_bytes(target)?.into_owned();
     source.adopt(
         SourceArchive::from_bytes(&one_step_head(TINY_WIDTH, extra)?)?.into_owned(),
         |name| Some(format!("mtp.{name}").into()),
@@ -397,14 +444,15 @@ async fn with_stored_head(
 #[clumsy_tensor::test]
 async fn foreign_mtp_tensors_leave_the_head_out() -> Result<()> {
     let (config, target) = tiny_target().await?;
+    let source = || SourceArchive::from_bytes(&target);
     for drafter in [Drafter::Auto, Drafter::Mtp] {
         ensure!(
-            drafts(with_stored_head(&config, &target, &[], drafter).await?).await?,
+            drafts(with_stored_head(&config, source()?, &[], drafter).await?).await?,
             "a stored one-step head should draft with {drafter:?}"
         );
     }
     ensure!(
-        !drafts(with_stored_head(&config, &target, &["fc.bias"], Drafter::None).await?).await?,
+        !drafts(with_stored_head(&config, source()?, &["fc.bias"], Drafter::None).await?).await?,
         "Drafter::None loaded the head"
     );
     for extra in [
@@ -414,10 +462,10 @@ async fn foreign_mtp_tensors_leave_the_head_out() -> Result<()> {
     ] {
         let name = format!("mtp.{extra}");
         ensure!(
-            !drafts(with_stored_head(&config, &target, &[extra], Drafter::Auto).await?).await?,
+            !drafts(with_stored_head(&config, source()?, &[extra], Drafter::Auto).await?).await?,
             "{name}: the default drafter loaded the head"
         );
-        let error = with_stored_head(&config, &target, &[extra], Drafter::Mtp)
+        let error = with_stored_head(&config, source()?, &[extra], Drafter::Mtp)
             .await
             .err()
             .with_context(|| format!("{name}: an explicit MTP request loaded the head"))?;
