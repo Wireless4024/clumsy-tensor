@@ -10,7 +10,7 @@ use serde::{
 /// The part of a whole value that one tensor holds: the dims of the whole and, along each
 /// tensor axis the value is cut on, the ranges of the whole that the tensor lists.
 ///
-/// The description names no mesh and no holder. Two tensors with the same elements of the
+/// The description names no mesh and no holder. Two tensors that list the same ranges of the
 /// same value have equal descriptions, however many pieces each was put together from, and a
 /// value held whole is described with no cut. A [`VarStore`](crate::VarStore) keeps it beside
 /// the value and writes it into the [`StateInfo`](crate::StateInfo) of a checkpoint, so the
@@ -45,7 +45,10 @@ impl HeldAxis {
     }
 
     fn extent(&self) -> usize {
-        self.ranges.iter().map(|[start, end]| end - start).sum()
+        // A description that was read and not checked yet may say anything.
+        (self.ranges.iter())
+            .map(|[start, end]| end.saturating_sub(*start))
+            .sum()
     }
 }
 
@@ -61,8 +64,8 @@ impl Held {
     /// A value of dims `whole` of which a part is held: each of `cuts` is a tensor axis and a
     /// range of the whole along it, and the ranges of one axis come in the order the tensor
     /// lists them. Ranges that touch are one range, and an axis that is held from end to end
-    /// is not cut. An empty range adds nothing to what is held along its axis, which is
-    /// nothing at all when it is the only one.
+    /// is not cut, which an axis without elements always is. An empty range adds nothing to
+    /// what is held along its axis, which is nothing at all when it is the only one.
     pub fn new(whole: &[usize], cuts: impl IntoIterator<Item = (usize, Range<usize>)>) -> Result<Self> {
         let mut kept: Vec<(usize, Vec<[usize; 2]>)> = Vec::new();
         for (axis, range) in cuts {
@@ -81,7 +84,9 @@ impl Held {
             }
         }
         kept.retain(|(axis, joined)| {
-            let entire = whole.get(*axis).is_some_and(|extent| *joined == [[0, *extent]]);
+            let entire = whole
+                .get(*axis)
+                .is_some_and(|extent| *extent == 0 || *joined == [[0, *extent]]);
             !entire
         });
         kept.sort_by_key(|(axis, _)| *axis);
@@ -124,7 +129,7 @@ impl Held {
     }
 
     /// Check a description that was read from a file, or built here, against itself. There is
-    /// one way to write what is held, so that equal parts compare equal.
+    /// one way to write the ranges that are held, so that equal ranges compare equal.
     fn validate(&self) -> Result<()> {
         let mut after = 0;
         for cut in &self.cuts {
@@ -154,7 +159,7 @@ impl Held {
                 from = end;
             }
             ensure!(
-                *cut.ranges != [[0, whole]],
+                whole != 0 && *cut.ranges != [[0, whole]],
                 "axis {axis} is held from end to end and is written as a cut"
             );
         }
@@ -200,6 +205,8 @@ mod tests {
         let none = Held::new(&whole, [(0, 0..0)]).unwrap();
         assert!(none.is_cut());
         assert_eq!(none.dims(), [0, 4]);
+        // An axis without elements is held from end to end by whoever holds the value.
+        assert_eq!(Held::new(&[0, 4], [(0, 0..0)]).unwrap(), Held::entire(&[0, 4]));
     }
 
     #[test]
@@ -223,5 +230,13 @@ mod tests {
         let twice = r#"{"whole":[6,4],"cuts":[{"axis":0,"ranges":[[0,2]]},{"axis":0,"ranges":[[4,6]]}]}"#;
         let read: Held = serde_json::from_str(twice).unwrap();
         assert!(read.check(&[4, 4]).is_err());
+        // A range that runs backward has no extent, and is refused as any other is.
+        let backward = r#"{"whole":[6,4],"cuts":[{"axis":0,"ranges":[[4,2]]}]}"#;
+        let read: Held = serde_json::from_str(backward).unwrap();
+        assert_eq!(read.dims(), [0, 4]);
+        assert!(read.check(&[0, 4]).is_err());
+        let empty = r#"{"whole":[0,4],"cuts":[{"axis":0,"ranges":[]}]}"#;
+        let read: Held = serde_json::from_str(empty).unwrap();
+        assert!(read.check(&[0, 4]).is_err());
     }
 }

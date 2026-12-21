@@ -210,6 +210,8 @@ pub struct AdamW<T = f32> {
 impl AdamW<f32> {
     /// F32 working precision with BNB8 moments for native F32/BF16 parameters,
     /// dense moments otherwise, and no separate master weights for fresh state.
+    /// A parameter that its store [describes as held](crate::VarStore::declare_held)
+    /// has dense moments.
     pub async fn new(parameters: Parameters, config: AdamWConfig, variables: VarBuilder) -> Result<Self> {
         Self::new_typed(parameters, config, variables).await
     }

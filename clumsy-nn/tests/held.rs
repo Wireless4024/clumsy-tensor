@@ -429,7 +429,11 @@ async fn the_coordinates_of_a_mesh_train_what_a_world_of_one_trains() -> Result<
             let seen = read::<f64>(&seat.model.get(NAMES[input])?)?;
             assert_eq!(seen.len(), expected.len());
             for (seen, expected) in seen.iter().zip(&expected) {
-                apart = apart.max((seen - expected).abs() / expected.abs().max(1.));
+                // A distance that is not a number stays one: `f64::max` would drop it.
+                let further = (seen - expected).abs() / expected.abs().max(1.);
+                if further.is_nan() || further > apart {
+                    apart = further;
+                }
             }
         }
         // One record, whichever part of the values a coordinate holds.
@@ -442,8 +446,9 @@ async fn the_coordinates_of_a_mesh_train_what_a_world_of_one_trains() -> Result<
     let began = wave(DIMS[2], 2.4);
     assert_ne!(read::<f64>(&alone.model.get(NAMES[2])?)?, began);
 
-    // In F32 the default moments of a plain value are compressed, and a described value has
-    // dense ones wherever it is held: the records of the two worlds are still one.
+    // In F32 moments that were dense only where a value is cut would give the World of one,
+    // which holds every value whole, another record than the mesh. A described value has dense
+    // ones wherever it is held, so the records of the two worlds are one.
     let one = trained::<f32>(MeshShape::new(1, 1, 1)?, &[], &[]).await?;
     let six = trained::<f32>(MeshShape::new(3, 1, 2)?, &[1, 3], &[2]).await?;
     for seat in &six {

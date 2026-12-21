@@ -202,7 +202,7 @@ other values. Tell the store what each of its tensors holds, and AdamW trains
 the part as one owner would train those elements of the whole:
 
 ```rust,ignore
-use clumsy_nn::{AdamW, Held, VarStore};
+use clumsy_nn::{AdamW, VarStore};
 
 let model = VarStore::new();
 model.insert_parameter("gate", rows)?;
@@ -226,7 +226,7 @@ it is the description that makes the rules below apply.
 | What | For a described value |
 | --- | --- |
 | Optimizer record | Keeps the dims of the whole value. Every holder writes the same record, and a record written over one cut is taken up over another |
-| Moments and master weights | Dense, of the dims of the tensor held, and described as the parameter is. `MomentPolicy::Auto` means dense, and `Bnb8 { .. }` is refused: BNB8 blocks follow one tensor's own order. Dense F32 moments take 8 bytes an element where BNB8 takes about 2 |
+| Moments and master weights | Dense, of the dims of the tensor held, and described as the parameter is. `MomentPolicy::Auto` means dense, and `Bnb8 { .. }` is refused for a parameter the optimizer updates: BNB8 blocks follow one tensor's own order. Dense F32 moments take 8 bytes an element where BNB8 takes about 2 |
 | Checkpoint | The [state manifest][checkpoint] says what each tensor holds. It is restored only into a store that holds the same part of every value, so a file of another holder with tensors of the same shape is refused |
 | `Sgd`, `Muon` | Refuse a parameter that holds a part. Muon's update is a function of the whole matrix. Both train a value that is described as whole |
 
