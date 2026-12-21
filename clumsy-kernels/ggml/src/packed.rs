@@ -955,9 +955,9 @@ matrix_products!(
         IQ1_M: D4,
         Q6_K: D4[64],
         IQ1_S: Ds4,
-        IQ2_XXS: D4,
-        IQ2_XS: D4,
-        IQ2_S: D4,
+        IQ2_XXS: D4[64],
+        IQ2_XS: D4[64],
+        IQ2_S: D4[64],
         IQ3_XXS: D4[64],
         IQ3_S: D4[64],
         Q2_K: D2s6

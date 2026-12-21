@@ -102,7 +102,10 @@ fn superblock_mmq_matches_stock_decoders_across_tile_edges() {
         )
         .unwrap()
         .unwrap();
-        if matches!(format, F::Q5_K | F::Q6_K | F::IQ3_XXS | F::IQ3_S | F::IQ4_XS) {
+        if matches!(
+            format,
+            F::Q5_K | F::Q6_K | F::IQ2_XXS | F::IQ2_XS | F::IQ2_S | F::IQ3_XXS | F::IQ3_S | F::IQ4_XS
+        ) {
             let name = format!("{format:?}").to_ascii_lowercase();
             assert_eq!(p.multiply.name(), format!("clumsy_ggml_mmq64_m64_{name}"));
         }
@@ -1087,6 +1090,9 @@ fn cuda_iq_tiles_do_not_pad_an_extra_32_tokens() {
 
     let a = typed_packet::<f32>(65, 17408, 5120, 1);
     for (format, rows, tokens) in [
+        (F::IQ2_S, 64, 32),
+        (F::IQ2_XS, 64, 32),
+        (F::IQ2_XXS, 64, 32),
         (F::IQ3_S, 64, 32),
         (F::IQ3_XXS, 64, 32),
         (F::IQ4_XS, 128, 32),
@@ -1181,7 +1187,7 @@ fn explicit_recipes_separate_legality_from_default_preferences() {
                 let product =
                     PackedProduct::prepare_recipe(format, DType::F32, &a, &axes, Some(&facts), recipe).unwrap();
                 if tokens == 64 && !matches!(recipe, PackedRecipe::Mmq { .. }) {
-                    // The wide-prompt Q5/Q6 specialization is a whole-K entry.
+                    // The 64-token entries only support whole-K products.
                     assert!(product.is_none());
                     continue;
                 }

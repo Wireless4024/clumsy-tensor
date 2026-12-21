@@ -38,7 +38,7 @@ tiles:
 
 | Native image | Compiled matrix tiles |
 | --- | --- |
-| CUDA | 64×16 and 64×32 for all thirteen formats; 128×32 for Q8_0, Q4_K, Q5_K and IQ4_XS; and 64×64 for Q5_K, Q6_K, IQ3_S, IQ3_XXS and IQ4_XS (whole-K only) |
+| CUDA | 64×16 and 64×32 for all thirteen formats; 128×32 for Q8_0, Q4_K, Q5_K and IQ4_XS; and 64×64 for Q5_K, Q6_K, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS and IQ4_XS (whole-K only) |
 | HIP wave32 | 64×32 for all thirteen formats |
 
 The HIP worker uses 256 work-items per workgroup. Its matrix fragments require at least 32 activation
