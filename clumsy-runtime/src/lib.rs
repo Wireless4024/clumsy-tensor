@@ -50,6 +50,7 @@ mod driver;
 mod driver_wait;
 mod embedded;
 pub mod fs;
+pub mod gang;
 pub mod io;
 pub mod net;
 pub mod pages;

@@ -1,0 +1,392 @@
+//! A member's side of one attempt: it joins its gang, starts with it and ends with it.
+
+use super::{
+    Bootstrap,
+    Entries,
+    Hello,
+    Identity,
+    Route,
+    Seat,
+    Table,
+    meeting::{
+        FromMeeting,
+        ToMeeting,
+    },
+    refuse,
+    route::{
+        CHUNK,
+        TAGS,
+    },
+    wire::{
+        Reader,
+        Writer,
+        malformed,
+        receive_frame,
+        send_frame,
+    },
+};
+use crate::{
+    buf::ReadBuffers,
+    net::{
+        TcpListener,
+        TcpStream,
+    },
+    tagged::{
+        Policy,
+        TaggedEndpoint,
+        Transport,
+    },
+    time::timeout_at,
+};
+use futures_util::{
+    StreamExt,
+    future::{
+        Either,
+        select,
+        try_join,
+        try_join_all,
+    },
+    stream::FuturesUnordered,
+};
+use std::{
+    cell::{
+        Cell,
+        RefCell,
+    },
+    io,
+    net::Shutdown,
+    rc::Rc,
+    time::{
+        Duration,
+        Instant,
+    },
+};
+
+/// How many chunks may wait between their sources and the sessions at once.
+const STAGING_SLOTS: usize = 2;
+const PREAMBLE: &str = "clumsy gang session 1";
+
+/// What the routes of one attempt share: its deadline and its end.
+pub(super) struct Shared {
+    pub gang: Identity,
+    pub slot: u32,
+    pub pass_deadline: Duration,
+    poisoned: RefCell<Option<Rc<str>>>,
+    sessions: RefCell<Vec<TcpStream>>,
+}
+
+impl Shared {
+    /// End the attempt. The first cause is the one kept and reported, on standard error where
+    /// a supervisor reads it: every session closes at once, and a frame that carried the
+    /// cause would race that close.
+    pub fn poison(&self, cause: &str) {
+        if self.poisoned.borrow().is_some() {
+            return;
+        }
+        *self.poisoned.borrow_mut() = Some(cause.into());
+        eprintln!(
+            "clumsy gang: {} slot {} ends its attempt: {cause}",
+            self.gang, self.slot
+        );
+        for session in self.sessions.borrow().iter() {
+            let _ = session.shutdown(Shutdown::Both);
+        }
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        match &*self.poisoned.borrow() {
+            Some(cause) => Err(io::Error::other(format!(
+                "the attempt carries nothing any more: {cause}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// End the attempt over `error`. The error comes back unless the attempt had ended
+    /// before: then `error` is what the closed sessions look like, and the first cause is the
+    /// answer.
+    pub fn failed(&self, error: io::Error) -> io::Error {
+        if let Err(ended) = self.check() {
+            return ended;
+        }
+        self.poison(&error.to_string());
+        error
+    }
+}
+
+/// One member's part in one attempt of its gang.
+///
+/// A member [joins](join), prepares what it will run, [starts](Self::start) with the others,
+/// moves bytes over its [routes](Self::route) and [finishes](Self::finish). An attempt that
+/// is dropped before it finished ends for every member.
+pub struct Attempt {
+    shared: Rc<Shared>,
+    table: Table,
+    routes: Box<[Option<Route>]>,
+    meeting: TcpStream,
+    until: Instant,
+    finished: Cell<bool>,
+}
+
+/// Join the gang `bootstrap` names: arrive at its meeting point, take the table and open one
+/// session with every other member.
+///
+/// `published` adds to the job-wide settings what only the running program knows, the
+/// identity of its build for one. A member whose job-wide settings are not those of every
+/// other member is [refused](super::Refusal). The whole rendezvous, up to the word to go, has
+/// the bootstrap's deadline.
+pub async fn join(bootstrap: &Bootstrap, published: &Entries) -> io::Result<Attempt> {
+    let until = Instant::now() + bootstrap.rendezvous_deadline;
+    match timeout_at(until, gather(bootstrap, published, until)).await {
+        Ok(joined) => joined,
+        Err(_) => Err(late(bootstrap.slot, "the gang was not complete and in session")),
+    }
+}
+
+fn late(slot: u32, what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("slot {slot} reached its rendezvous deadline: {what}"),
+    )
+}
+
+async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> io::Result<Attempt> {
+    let Bootstrap { gang, slot, .. } = bootstrap;
+    let slot = *slot;
+    let meeting = TcpStream::connect(&*bootstrap.rendezvous).await?;
+    meeting.set_nodelay(true)?;
+    // Peers reach this member the way it reaches the meeting point.
+    let listener = TcpListener::bind((meeting.local_addr()?.ip(), 0)).await?;
+    let job = bootstrap.job.and(published)?;
+    let hello = Hello {
+        gang: gang.clone(),
+        slot,
+        seat: Seat {
+            session: listener.local_addr()?.to_string().into(),
+            job: job.clone(),
+            member: bootstrap.member.clone(),
+        },
+    };
+    send_frame(&meeting, ToMeeting::Hello(hello).frame()).await?;
+    let table = match heard(&meeting, "the table").await? {
+        FromMeeting::Table(table) => table,
+        FromMeeting::Refused(reason) => {
+            return Err(refuse(format!("the meeting point turned slot {slot} away: {reason}")));
+        }
+        FromMeeting::Go => return Err(malformed("the word to go came before the table")),
+    };
+    if table.seats().len() != gang.slots as usize {
+        return Err(malformed("the table does not seat every slot"));
+    }
+    for (peer, seat) in table.seats().iter().enumerate() {
+        if let Some(setting) = seat.job.differs(&job) {
+            return Err(refuse(format!(
+                "slot {peer} and slot {slot} differ in the job-wide setting `{setting}`"
+            )));
+        }
+    }
+
+    // The higher slot of a pair calls the lower.
+    let calls = (0..slot).map(|peer| call(gang, slot, peer, &table.seats()[peer as usize].session));
+    let (called, answered) = try_join(try_join_all(calls), answer_higher(&listener, gang, slot)).await?;
+    let mut sessions: Vec<(u32, TcpStream)> = called.into_iter().chain(answered).collect();
+    sessions.sort_by_key(|(peer, _)| *peer);
+
+    let shared = Rc::new(Shared {
+        gang: gang.clone(),
+        slot,
+        pass_deadline: bootstrap.pass_deadline,
+        poisoned: RefCell::new(None),
+        sessions: RefCell::new(sessions.iter().map(|(_, session)| session.clone()).collect()),
+    });
+    let opened = sessions.into_iter().map(|(peer, session)| async move {
+        // The transport is pinned: every member must pick the same one, and a session that
+        // could match traffic from anywhere would let an earlier incarnation in.
+        let endpoint = TaggedEndpoint::open(session, Policy::TcpOnly).await?;
+        if endpoint.transport() != Transport::Tcp {
+            return Err(io::Error::other("a session did not open over framed TCP"));
+        }
+        if endpoint.max_tag() < TAGS {
+            return Err(refuse(format!(
+                "the session with slot {peer} has too few tags for a route"
+            )));
+        }
+        Ok((peer, endpoint))
+    });
+    let staging = ReadBuffers::new(CHUNK, STAGING_SLOTS)?;
+    let mut routes: Vec<Option<Route>> = (0..gang.slots).map(|_| None).collect();
+    for (peer, endpoint) in try_join_all(opened).await? {
+        routes[peer as usize] = Some(Route::open(shared.clone(), peer, endpoint, staging.clone()));
+    }
+    Ok(Attempt {
+        shared,
+        table,
+        routes: routes.into(),
+        meeting,
+        until,
+        finished: Cell::new(false),
+    })
+}
+
+/// What the meeting point says next. A meeting point that closes instead has given up on the
+/// gang, at its own deadline or because a member left.
+async fn heard(meeting: &TcpStream, awaited: &str) -> io::Result<FromMeeting> {
+    let fields = receive_frame(meeting).await.map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("the meeting point closed before {awaited} came: {error}"),
+        )
+    })?;
+    FromMeeting::read(&fields)
+}
+
+fn preamble(gang: &Identity, from: u32, to: u32) -> Vec<u8> {
+    let mut out = Writer::default();
+    out.text(PREAMBLE);
+    gang.write(&mut out);
+    out.u32(from);
+    out.u32(to);
+    out.frame()
+}
+
+/// The slots a caller or an answerer names, once it has shown this gang's identity. It is
+/// compared on the raw stream, before the session can carry anything.
+async fn introduced(session: &TcpStream, gang: &Identity) -> io::Result<(u32, u32)> {
+    let fields = receive_frame(session).await?;
+    let mut from = Reader(&fields);
+    if &*from.text()? != PREAMBLE {
+        return Err(malformed("the other end does not open a gang session"));
+    }
+    let theirs = Identity::read(&mut from)?;
+    let slots = (from.u32()?, from.u32()?);
+    from.end()?;
+    match gang.differs(&theirs) {
+        Some(field) => Err(io::Error::other(format!(
+            "the other end's {field} is not that of {gang}"
+        ))),
+        None => Ok(slots),
+    }
+}
+
+async fn call(gang: &Identity, slot: u32, peer: u32, address: &str) -> io::Result<(u32, TcpStream)> {
+    let session = TcpStream::connect(address).await?;
+    // A frame is two writes, and the second must not wait for the first to be acknowledged.
+    session.set_nodelay(true)?;
+    send_frame(&session, preamble(gang, slot, peer)).await?;
+    if introduced(&session, gang).await? != (peer, slot) {
+        return Err(io::Error::other(format!(
+            "the listener of slot {peer} answered as another slot"
+        )));
+    }
+    Ok((peer, session))
+}
+
+async fn answer(gang: &Identity, slot: u32, session: TcpStream) -> io::Result<(u32, TcpStream)> {
+    session.set_nodelay(true)?;
+    let (peer, called) = introduced(&session, gang).await?;
+    if called != slot || peer <= slot || peer >= gang.slots {
+        return Err(io::Error::other("the caller is no higher slot of this gang"));
+    }
+    send_frame(&session, preamble(gang, slot, peer)).await?;
+    Ok((peer, session))
+}
+
+/// Take one session from every higher slot. A caller that is not one, a member of an earlier
+/// incarnation for one, is left out and the others are still awaited.
+async fn answer_higher(listener: &TcpListener, gang: &Identity, slot: u32) -> io::Result<Vec<(u32, TcpStream)>> {
+    let expected = (gang.slots - 1 - slot) as usize;
+    let mut sessions: Vec<(u32, TcpStream)> = Vec::with_capacity(expected);
+    let mut callers = FuturesUnordered::new();
+    // One accept stays in flight across the callers it is raced with: dropping it could lose
+    // a connection that was already taken.
+    let mut accepting = Box::pin(listener.accept());
+    while sessions.len() < expected {
+        let next = if callers.is_empty() {
+            Either::Left(accepting.as_mut().await)
+        } else {
+            match select(accepting.as_mut(), callers.next()).await {
+                Either::Left((caller, _)) => Either::Left(caller),
+                Either::Right((answered, _)) => Either::Right(answered),
+            }
+        };
+        match next {
+            Either::Left(caller) => {
+                callers.push(answer(gang, slot, caller?.0));
+                accepting.set(listener.accept());
+            }
+            Either::Right(Some(Ok((peer, session)))) if sessions.iter().all(|(known, _)| *known != peer) => {
+                sessions.push((peer, session));
+            }
+            Either::Right(_) => {}
+        }
+    }
+    Ok(sessions)
+}
+
+impl Attempt {
+    pub fn gang(&self) -> &Identity {
+        &self.shared.gang
+    }
+
+    pub fn slot(&self) -> u32 {
+        self.shared.slot
+    }
+
+    /// What every member published, by slot.
+    pub fn table(&self) -> &Table {
+        &self.table
+    }
+
+    /// The route to `peer`, which is another slot of the gang.
+    pub fn route(&self, peer: u32) -> io::Result<&Route> {
+        let route = self.routes.get(peer as usize).and_then(Option::as_ref);
+        route.ok_or_else(|| io::Error::other(format!("slot {} has no route to slot {peer}", self.slot())))
+    }
+
+    /// Report this member bound and wait until every member is. What must hold before
+    /// anything runs is settled before this is called: nothing follows it but the passes.
+    pub async fn start(&self) -> io::Result<()> {
+        self.shared.check()?;
+        let told = async {
+            send_frame(&self.meeting, ToMeeting::Bound.frame()).await?;
+            match heard(&self.meeting, "the word to go").await? {
+                FromMeeting::Go => Ok(()),
+                FromMeeting::Refused(reason) => Err(refuse(format!("the meeting point refused the start: {reason}"))),
+                FromMeeting::Table(_) => Err(malformed("the table came twice")),
+            }
+        };
+        let told = match timeout_at(self.until, told).await {
+            Ok(told) => told,
+            Err(_) => Err(late(self.slot(), "not every member was bound")),
+        };
+        told.map_err(|error| self.shared.failed(error))
+    }
+
+    /// End the attempt for every member, with `cause`.
+    pub fn poison(&self, cause: &str) {
+        self.shared.poison(cause);
+    }
+
+    /// The attempt has not ended.
+    pub fn check(&self) -> io::Result<()> {
+        self.shared.check()
+    }
+
+    /// Part from every peer: say goodbye on each session and wait for the peer's. A session
+    /// that ends without one is a failure, so a member that leaves early is told apart from
+    /// one that is done.
+    pub async fn finish(self) -> io::Result<()> {
+        try_join_all(self.routes.iter().flatten().map(Route::farewell)).await?;
+        self.finished.set(true);
+        Ok(())
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if !self.finished.get() {
+            self.shared
+                .poison("the member left its attempt before the attempt finished");
+        }
+    }
+}

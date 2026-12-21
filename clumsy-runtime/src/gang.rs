@@ -1,0 +1,222 @@
+//! One attempt of a gang: members that start together, meet once and end together.
+//!
+//! A launcher starts every member of a gang and hands each the same [`Identity`] and its own
+//! slot, as a [`Bootstrap`]. The members gather at one [`MeetingPoint`], which holds no
+//! decision: it hands every member the same table once all slots have arrived, and tells them
+//! to go once all are bound. In between, each member opens one session with every other and
+//! prepares what it will run. A [`Route`] moves bytes over a session.
+//!
+//! An attempt does not survive a failure. A member that fails, is dropped or waits past its
+//! deadline poisons its attempt, which closes every session, so its peers end as well. A new
+//! attempt is a new incarnation with new sessions, and nothing from the old one can reach it.
+//!
+//! Members of one job trust each other. The checks here guard against accidents: a stray
+//! process, a member of an earlier incarnation, a build or a setting that differs.
+
+use std::{
+    fmt,
+    io,
+};
+
+mod attempt;
+mod bootstrap;
+mod meeting;
+mod route;
+mod wire;
+
+pub use attempt::{
+    Attempt,
+    join,
+};
+pub use bootstrap::Bootstrap;
+pub use meeting::{
+    Hello,
+    MeetingPoint,
+    Seat,
+    Table,
+    serve,
+};
+pub use route::{
+    HostLanding,
+    Landing,
+    Mismatch,
+    Route,
+};
+
+/// The exit status of a member that was [refused](Refusal). A launcher that sees it ends the
+/// job instead of starting the gang again.
+pub const EXIT_REFUSED: u8 = 78;
+
+/// What every member of one gang incarnation was handed, alike.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Identity {
+    pub job: Box<str>,
+    /// Changes whenever every gang of the job starts again.
+    pub epoch: u64,
+    pub gang: u32,
+    /// Changes whenever this gang starts again.
+    pub incarnation: u64,
+    /// The membership is the slots `0..slots`.
+    pub slots: u32,
+    /// One per job. It keeps a stray process out and is no secret between members.
+    pub credential: Box<str>,
+}
+
+impl Identity {
+    /// The first field in which `other` is another identity.
+    pub fn differs(&self, other: &Self) -> Option<&'static str> {
+        let Self {
+            job,
+            epoch,
+            gang,
+            incarnation,
+            slots,
+            credential,
+        } = self;
+        [
+            ("job", *job != other.job),
+            ("job epoch", *epoch != other.epoch),
+            ("gang", *gang != other.gang),
+            ("gang incarnation", *incarnation != other.incarnation),
+            ("slot count", *slots != other.slots),
+            ("credential", *credential != other.credential),
+        ]
+        .into_iter()
+        .find_map(|(field, differs)| differs.then_some(field))
+    }
+
+    fn write(&self, out: &mut wire::Writer) {
+        out.text(&self.job);
+        out.u64(self.epoch);
+        out.u32(self.gang);
+        out.u64(self.incarnation);
+        out.u32(self.slots);
+        out.text(&self.credential);
+    }
+
+    fn read(from: &mut wire::Reader<'_>) -> io::Result<Self> {
+        Ok(Self {
+            job: from.text()?,
+            epoch: from.u64()?,
+            gang: from.u32()?,
+            incarnation: from.u64()?,
+            slots: from.u32()?,
+            credential: from.text()?,
+        })
+    }
+}
+
+impl fmt::Display for Identity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            job,
+            epoch,
+            gang,
+            incarnation,
+            ..
+        } = self;
+        write!(f, "job {job} epoch {epoch} gang {gang} incarnation {incarnation}")
+    }
+}
+
+/// Named settings, in the order of their names. No name appears twice.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Entries(Box<[(Box<str>, Box<str>)]>);
+
+impl Entries {
+    pub fn new<N: Into<Box<str>>, V: Into<Box<str>>>(entries: impl IntoIterator<Item = (N, V)>) -> io::Result<Self> {
+        let mut entries: Vec<(Box<str>, Box<str>)> = entries
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect();
+        entries.sort();
+        if let Some(twice) = entries.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(refuse(format!("the setting `{}` is given twice", twice[0].0)));
+        }
+        Ok(Self(entries.into()))
+    }
+
+    /// Comma-separated `name=value` assignments. A value holds no comma.
+    pub fn parse(text: &str) -> io::Result<Self> {
+        let assignments = text.split(',').filter(|assignment| !assignment.is_empty());
+        let entries = assignments.map(|assignment| {
+            assignment
+                .split_once('=')
+                .filter(|(name, _)| !name.is_empty())
+                .ok_or_else(|| refuse(format!("`{assignment}` is not a `name=value` setting")))
+        });
+        Self::new(entries.collect::<io::Result<Vec<_>>>()?)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        let at = self.0.binary_search_by(|(known, _)| (**known).cmp(name)).ok()?;
+        Some(&self.0[at].1)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(name, value)| (&**name, &**value))
+    }
+
+    /// These settings and `more`. A name in both is refused.
+    pub fn and(&self, more: &Self) -> io::Result<Self> {
+        Self::new(self.0.iter().chain(more.0.iter()).cloned())
+    }
+
+    /// The first name that only one side has, or that has another value in `other`. Nothing
+    /// is filled in for a side that lacks a name.
+    pub fn differs<'a>(&'a self, other: &'a Self) -> Option<&'a str> {
+        let unmatched = |here: &'a Self, there: &Self| {
+            here.iter()
+                .find(|(name, value)| there.get(name) != Some(value))
+                .map(|(name, _)| name)
+        };
+        unmatched(self, other).or_else(|| unmatched(other, self))
+    }
+
+    fn write(&self, out: &mut wire::Writer) {
+        out.u32(self.0.len() as u32);
+        for (name, value) in &self.0 {
+            out.text(name);
+            out.text(value);
+        }
+    }
+
+    fn read(from: &mut wire::Reader<'_>) -> io::Result<Self> {
+        let count = from.u32()?;
+        let entries = (0..count).map(|_| Ok((from.text()?, from.text()?)));
+        Self::new(entries.collect::<io::Result<Vec<_>>>()?)
+    }
+}
+
+impl fmt::Display for Entries {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (at, (name, value)) in self.iter().enumerate() {
+            let comma = if at == 0 { "" } else { "," };
+            write!(f, "{comma}{name}={value}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Why a member was turned away for good: a bootstrap, a setting, a build or a plan that does
+/// not fit its gang. Another attempt would be turned away the same, so a member that meets one
+/// leaves with [`EXIT_REFUSED`].
+#[derive(Debug)]
+pub struct Refusal(Box<str>);
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The refusal `error` carries, if it is one.
+pub fn refusal(error: &io::Error) -> Option<&Refusal> {
+    error.get_ref()?.downcast_ref()
+}
+
+fn refuse(reason: impl Into<Box<str>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, Refusal(reason.into()))
+}

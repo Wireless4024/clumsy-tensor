@@ -1,0 +1,430 @@
+//! Gangs whose members are tasks of one thread, in session over loopback TCP.
+use clumsy_runtime::{
+    gang::{
+        Attempt,
+        Bootstrap,
+        Entries,
+        Hello,
+        HostLanding,
+        Identity,
+        MeetingPoint,
+        Mismatch,
+        Seat,
+        join,
+        refusal,
+        serve,
+    },
+    time::sleep,
+};
+use futures_util::future::{
+    join as both,
+    join3,
+    try_join,
+    try_join_all,
+};
+use std::{
+    io,
+    net::TcpListener,
+    thread::JoinHandle,
+    time::Duration,
+};
+
+const LONG: Duration = Duration::from_secs(20);
+
+fn identity(slots: u32) -> Identity {
+    Identity {
+        job: "tests".into(),
+        epoch: 3,
+        gang: 1,
+        incarnation: 7,
+        slots,
+        credential: "let me in".into(),
+    }
+}
+
+/// A meeting point on a thread of its own, as a launcher hosts it.
+fn meeting(gang: &Identity, deadline: Duration) -> (Box<str>, JoinHandle<io::Result<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string().into();
+    let gang = gang.clone();
+    (address, std::thread::spawn(move || serve(listener, gang, deadline)))
+}
+
+fn bootstrap(gang: &Identity, slot: u32, rendezvous: &str) -> Bootstrap {
+    Bootstrap {
+        gang: gang.clone(),
+        slot,
+        rendezvous: rendezvous.into(),
+        rendezvous_deadline: LONG,
+        pass_deadline: LONG,
+        lifeline: None,
+        job: Entries::parse("mesh=1x1x2").unwrap(),
+        member: Entries::new([("device", format!("card{slot}"))]).unwrap(),
+    }
+}
+
+/// Run `passes` on a gang of two that has started, with `pass_deadline` on its waits.
+fn pair<T>(pass_deadline: Duration, passes: impl AsyncFnOnce(Attempt, Attempt) -> T) -> T {
+    let gang = identity(2);
+    let (rendezvous, host) = meeting(&gang, LONG);
+    let member = async |slot| {
+        let bootstrap = Bootstrap {
+            pass_deadline,
+            ..bootstrap(&gang, slot, &rendezvous)
+        };
+        let attempt = join(&bootstrap, &Entries::default()).await?;
+        attempt.start().await?;
+        io::Result::Ok(attempt)
+    };
+    let done = clumsy_runtime::run(async {
+        let (first, second) = try_join(member(0), member(1)).await.unwrap();
+        passes(first, second).await
+    });
+    host.join().unwrap().unwrap();
+    done
+}
+
+fn refused(error: &io::Error) -> String {
+    refusal(error)
+        .unwrap_or_else(|| panic!("no refusal: {error}"))
+        .to_string()
+}
+
+async fn received(attempt: &Attempt, peer: u32, label: &[u8], bytes: usize) -> io::Result<Vec<u8>> {
+    let mut landing = HostLanding::new(bytes);
+    attempt.route(peer)?.receive(label, bytes, &mut landing).await?;
+    Ok(landing.into_bytes())
+}
+
+#[test]
+fn a_bootstrap_is_whole_or_absent() {
+    assert!(Bootstrap::read(|_| None).unwrap().is_none());
+    let whole = Bootstrap {
+        lifeline: Some("127.0.0.1:9".into()),
+        ..bootstrap(&identity(4), 2, "127.0.0.1:7")
+    };
+    let variables = whole.variables();
+    let read = |hidden: &str, changed: Option<(&str, &str)>| {
+        Bootstrap::read(|name| {
+            let given = variables.iter().find(|(known, _)| *known == name && name != hidden);
+            let changed = changed.filter(|(known, _)| *known == name);
+            changed
+                .map(|(_, value)| value.to_owned())
+                .or(given.map(|(_, value)| value.clone()))
+        })
+    };
+    assert_eq!(read("", None).unwrap(), Some(whole.clone()));
+
+    // One variable alone is a bootstrap in part, not a process alone.
+    let alone = Bootstrap::read(|name| (name == "CLUMSY_SLOT").then(|| "0".to_owned())).unwrap_err();
+    assert!(refused(&alone).contains("CLUMSY_JOB, CLUMSY_JOB_EPOCH"), "{alone}");
+    let told = refused(&read("CLUMSY_CREDENTIAL", None).unwrap_err());
+    assert!(told.ends_with("in part: CLUMSY_CREDENTIAL not set"), "{told}");
+    let told = refused(&read("", Some(("CLUMSY_JOB_EPOCH", "soon"))).unwrap_err());
+    assert!(told.starts_with("CLUMSY_JOB_EPOCH=`soon`"), "{told}");
+    let told = refused(&read("", Some(("CLUMSY_SLOT", "4"))).unwrap_err());
+    assert!(told.starts_with("CLUMSY_SLOT=4 is no slot"), "{told}");
+    let told = refused(&read("", Some(("CLUMSY_JOB_SETTINGS", "mesh"))).unwrap_err());
+    assert!(told.starts_with("CLUMSY_JOB_SETTINGS does not read"), "{told}");
+}
+
+#[test]
+fn the_meeting_point_names_what_it_refuses() {
+    let gang = identity(2);
+    let hello = |gang: &Identity, slot| Hello {
+        gang: gang.clone(),
+        slot,
+        seat: Seat {
+            session: format!("127.0.0.1:{slot}").into(),
+            job: Entries::default(),
+            member: Entries::default(),
+        },
+    };
+    let mut point = MeetingPoint::new(gang.clone());
+    let strangers = [
+        (
+            "job",
+            Identity {
+                job: "other".into(),
+                ..gang.clone()
+            },
+        ),
+        (
+            "job epoch",
+            Identity {
+                epoch: 2,
+                ..gang.clone()
+            },
+        ),
+        (
+            "gang",
+            Identity {
+                gang: 0,
+                ..gang.clone()
+            },
+        ),
+        // A member the launcher started for the attempt before this one.
+        (
+            "gang incarnation",
+            Identity {
+                incarnation: 6,
+                ..gang.clone()
+            },
+        ),
+        (
+            "slot count",
+            Identity {
+                slots: 3,
+                ..gang.clone()
+            },
+        ),
+        (
+            "credential",
+            Identity {
+                credential: "guess".into(),
+                ..gang.clone()
+            },
+        ),
+    ];
+    for (field, stranger) in strangers {
+        let told = point.arrive(hello(&stranger, 0)).unwrap_err().to_string();
+        assert!(
+            told.starts_with(&format!("the {field} is not that of job tests")),
+            "{told}"
+        );
+    }
+    assert_eq!(
+        point.arrive(hello(&gang, 2)).unwrap_err().to_string(),
+        "a gang of 2 has no slot 2"
+    );
+    assert_eq!(point.arrive(hello(&gang, 1)).unwrap(), None);
+    assert_eq!(
+        point.arrive(hello(&gang, 1)).unwrap_err().to_string(),
+        "slot 1 is taken"
+    );
+    assert_eq!(point.absent().collect::<Vec<_>>(), [0]);
+    assert!(
+        point
+            .bind(1)
+            .unwrap_err()
+            .to_string()
+            .ends_with("before the gang is complete")
+    );
+
+    let table = point.arrive(hello(&gang, 0)).unwrap().expect("every slot has arrived");
+    assert_eq!(&*table.seats()[1].session, "127.0.0.1:1");
+    assert!(!point.bind(1).unwrap());
+    assert_eq!(point.bind(1).unwrap_err().to_string(), "slot 1 is bound twice");
+    assert_eq!(point.unbound().collect::<Vec<_>>(), [0]);
+    assert!(point.bind(0).unwrap());
+}
+
+#[test]
+fn three_members_meet_move_bytes_and_part() {
+    let gang = identity(3);
+    let (rendezvous, host) = meeting(&gang, LONG);
+    let member = async |slot: u32| {
+        let build = Entries::new([("build", "abc")])?;
+        let attempt = join(&bootstrap(&gang, slot, &rendezvous), &build).await?;
+        assert_eq!(attempt.table().seats().len(), 3);
+        let peers = || (0..3).filter(|peer| *peer != slot);
+        for peer in peers() {
+            let seat = &attempt.table().seats()[peer as usize];
+            assert_eq!(seat.member.get("device"), Some(&*format!("card{peer}")));
+            assert_eq!(seat.job.get("build"), Some("abc"));
+            attempt.route(peer)?.agree("plan digest", b"one plan").await?;
+        }
+        assert!(attempt.route(slot).is_err());
+        attempt.start().await?;
+
+        // Every member sends to every other while it receives from them in turn.
+        let payload = [slot as u8; 5];
+        let sends = try_join_all(peers().map(|peer| {
+            let attempt = &attempt;
+            async move { attempt.route(peer)?.send(&[slot as u8, peer as u8], &payload).await }
+        }));
+        let receives = async {
+            for peer in peers() {
+                let label = [peer as u8, slot as u8];
+                assert_eq!(received(&attempt, peer, &label, 5).await?, [peer as u8; 5]);
+            }
+            Ok(())
+        };
+        try_join(sends, receives).await?;
+        // A transfer of nothing still meets its receiver.
+        let next = (slot + 1) % 3;
+        let before = (slot + 2) % 3;
+        let nothing = attempt.route(next)?.send(b"nothing", b"");
+        let (_, landed) = try_join(nothing, received(&attempt, before, b"nothing", 0)).await?;
+        assert!(landed.is_empty());
+        attempt.finish().await
+    };
+    let (first, second, third) = clumsy_runtime::run(join3(member(0), member(1), member(2)));
+    for done in [first, second, third] {
+        done.unwrap();
+    }
+    host.join().unwrap().unwrap();
+}
+
+#[test]
+fn more_than_an_inbox_crosses_both_ways_to_a_late_receiver() {
+    // More than a session buffers for a receiver that does not read.
+    const BYTES: usize = 36 << 20;
+    let pattern = |slot: u8| -> Vec<u8> { (0..BYTES).map(|at| (at % 251) as u8 ^ slot).collect() };
+    pair(LONG, async |first, second| {
+        let crossing = async |attempt: &Attempt, slot: u8, peer: u32| {
+            let payload = pattern(slot);
+            let sent = attempt.route(peer)?.send(b"big", &payload);
+            let landed = async {
+                sleep(Duration::from_millis(50)).await;
+                received(attempt, peer, b"big", BYTES).await
+            };
+            let ((), landed) = try_join(sent, landed).await?;
+            assert!(landed == pattern(peer as u8), "slot {slot} holds other bytes");
+            io::Result::Ok(())
+        };
+        try_join(crossing(&first, 0, 1), crossing(&second, 1, 0)).await.unwrap();
+        try_join(first.finish(), second.finish()).await.unwrap();
+    });
+}
+
+#[test]
+fn a_setting_or_a_plan_that_differs_is_refused_by_name() {
+    let gang = identity(2);
+    let (rendezvous, host) = meeting(&gang, LONG);
+    let member = async |slot: u32| {
+        let build = Entries::new([("build", format!("build{slot}"))])?;
+        join(&bootstrap(&gang, slot, &rendezvous), &build).await.map(drop)
+    };
+    let (first, second) = clumsy_runtime::run(both(member(0), member(1)));
+    for refusal in [first.unwrap_err(), second.unwrap_err()] {
+        let told = refused(&refusal);
+        assert!(told.ends_with("differ in the job-wide setting `build`"), "{told}");
+    }
+    // Both left before the word to go.
+    assert!(host.join().unwrap().is_err());
+
+    let (rendezvous, host) = meeting(&gang, LONG);
+    let member = async |slot: u32| {
+        let attempt = join(&bootstrap(&gang, slot, &rendezvous), &Entries::default()).await?;
+        attempt.route(1 - slot)?.agree("plan digest", &[slot as u8]).await
+    };
+    let (first, second) = clumsy_runtime::run(both(member(0), member(1)));
+    assert_eq!(
+        refused(&first.unwrap_err()),
+        "slot 1 holds another plan digest than slot 0"
+    );
+    assert_eq!(
+        refused(&second.unwrap_err()),
+        "slot 0 holds another plan digest than slot 1"
+    );
+    assert!(host.join().unwrap().is_err());
+}
+
+#[test]
+fn a_gang_that_is_not_complete_ends_at_its_deadline() {
+    let gang = identity(2);
+    let short = Duration::from_millis(300);
+    let arrive = async |rendezvous: &str, rendezvous_deadline| {
+        let bootstrap = Bootstrap {
+            rendezvous_deadline,
+            ..bootstrap(&gang, 0, rendezvous)
+        };
+        join(&bootstrap, &Entries::default()).await.map(drop)
+    };
+
+    // The meeting point gives up first. Two members came for one slot and nobody for the other;
+    // which of the two it seats is the order their hellos reach it.
+    let (rendezvous, host) = meeting(&gang, short);
+    let (first, second) = clumsy_runtime::run(both(arrive(&rendezvous, LONG), arrive(&rendezvous, LONG)));
+    let (first, second) = (first.unwrap_err(), second.unwrap_err());
+    let (seated, late) = if refusal(&first).is_some() {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let seated = seated.to_string();
+    assert!(
+        seated.starts_with("the meeting point closed before the table came"),
+        "{seated}"
+    );
+    assert_eq!(refused(&late), "the meeting point turned slot 0 away: slot 0 is taken");
+    let host = host.join().unwrap().unwrap_err();
+    assert_eq!(host.kind(), io::ErrorKind::TimedOut);
+    assert!(host.to_string().ends_with("not arrived: slot 1"), "{host}");
+
+    // The member gives up first, and the meeting point sees it leave.
+    let (rendezvous, host) = meeting(&gang, LONG);
+    let alone = clumsy_runtime::run(arrive(&rendezvous, short)).unwrap_err();
+    assert_eq!(alone.kind(), io::ErrorKind::TimedOut, "{alone}");
+    assert!(
+        alone.to_string().starts_with("slot 0 reached its rendezvous deadline"),
+        "{alone}"
+    );
+    let host = host.join().unwrap().unwrap_err().to_string();
+    assert!(
+        host.starts_with("slot 0 left the meeting point before the word to go"),
+        "{host}"
+    );
+}
+
+#[test]
+fn another_transfer_is_named_and_ends_the_attempt() {
+    pair(LONG, async |first, second| {
+        let sent = async { first.route(1)?.send(b"pass 1", b"12345678").await };
+        let (sent, landed) = both(sent, received(&second, 0, b"pass 2", 8)).await;
+        let sent = sent.unwrap_err();
+        let mismatch: &Mismatch = sent.get_ref().unwrap().downcast_ref().expect("a mismatch");
+        assert_eq!(mismatch.receiver, 1);
+        assert_eq!(
+            (&*mismatch.sent.0, &*mismatch.asked.0),
+            (&b"pass 1"[..], &b"pass 2"[..])
+        );
+        let told = "slot 1 waits for transfer 706173732032 of 8 bytes at byte 0, and is sent transfer 706173732031 of 8 \
+                    bytes";
+        assert_eq!(sent.to_string(), told);
+        // Nothing landed under the other name, and neither member carries on.
+        landed.unwrap_err();
+        assert!(first.check().unwrap_err().to_string().ends_with(told));
+        let ended = second.check().unwrap_err().to_string();
+        assert!(
+            ended.contains("the session with slot 0 ended before its goodbye"),
+            "{ended}"
+        );
+    });
+}
+
+#[test]
+fn a_wait_past_its_deadline_ends_the_attempt() {
+    pair(Duration::from_millis(100), async |first, second| {
+        let waited = received(&first, 1, b"never sent", 8).await.unwrap_err();
+        assert_eq!(waited.kind(), io::ErrorKind::TimedOut);
+        let told = waited.to_string();
+        assert!(told.starts_with("slot 0 receiving from slot 1: it waited "), "{told}");
+        assert!(told.ends_with(" for a chunk it asked for"), "{told}");
+        // The member that was waited for learns of it with nothing in flight.
+        sleep(Duration::from_millis(50)).await;
+        let ended = second.check().unwrap_err().to_string();
+        assert!(
+            ended.contains("the session with slot 0 ended before its goodbye"),
+            "{ended}"
+        );
+        assert!(second.finish().await.is_err());
+    });
+}
+
+#[test]
+fn a_member_that_leaves_ends_the_wait_of_its_peer() {
+    pair(LONG, async |first, second| {
+        let leaving = async {
+            sleep(Duration::from_millis(20)).await;
+            drop(second);
+        };
+        let (waited, ()) = both(received(&first, 1, b"left behind", 8), leaving).await;
+        let told = waited.unwrap_err().to_string();
+        assert!(
+            told.contains("the session with slot 1 ended before its goodbye"),
+            "{told}"
+        );
+    });
+}

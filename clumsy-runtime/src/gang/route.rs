@@ -1,0 +1,380 @@
+//! A route moves the bytes of a transfer over one session: one transfer each way at a time,
+//! chunk by chunk, and never a chunk the receiver has not asked for.
+
+use super::{
+    attempt::Shared,
+    refuse,
+};
+use crate::{
+    IoBufMut,
+    JoinHandle,
+    Slice,
+    buf::ReadBuffers,
+    sync::LocalSemaphore,
+    tagged::{
+        MessageDestination,
+        TaggedEndpoint,
+    },
+    time::timeout,
+    transfer::{
+        ByteSource,
+        TransferReport,
+    },
+};
+use futures_channel::oneshot;
+use futures_util::future::join;
+use std::{
+    cell::Cell,
+    fmt,
+    future::Future,
+    io,
+    ops::Range,
+    pin::pin,
+    rc::Rc,
+    time::{
+        Duration,
+        Instant,
+    },
+};
+
+// The tags of a session, in each direction. One transfer at a time each way keeps them few.
+const CONTROL: u64 = 0;
+const AGREE: u64 = 1;
+const CREDIT: u64 = 2;
+const DATA: u64 = 3;
+/// The largest tag a route uses.
+pub(super) const TAGS: u64 = DATA;
+
+/// The most bytes that cross in one chunk, and so the most that are in flight to a receiver
+/// that does not read: a session's inbox holds several chunks.
+pub(super) const CHUNK: usize = 4 << 20;
+const LABEL_MAX: usize = 256;
+const AGREE_MAX: usize = 1 << 16;
+const GOODBYE: &[u8] = b"goodbye";
+
+/// Where one transfer lands. The route asks for the destination of each chunk in order and
+/// hands it back once it holds its bytes, before it asks for the next.
+pub trait Landing {
+    type Chunk: MessageDestination;
+
+    /// The destination of the bytes `range` of the transfer.
+    fn chunk(&mut self, range: Range<usize>) -> io::Result<Self::Chunk>;
+
+    /// `chunk` holds its bytes.
+    fn landed(&mut self, chunk: Self::Chunk) -> io::Result<()>;
+}
+
+/// Lands a transfer in one host buffer.
+pub struct HostLanding(Option<Vec<u8>>);
+
+impl HostLanding {
+    pub fn new(bytes: usize) -> Self {
+        Self(Some(Vec::with_capacity(bytes)))
+    }
+
+    /// The bytes that have landed.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.0.unwrap_or_default()
+    }
+}
+
+impl Landing for HostLanding {
+    type Chunk = Slice<Vec<u8>>;
+
+    fn chunk(&mut self, range: Range<usize>) -> io::Result<Self::Chunk> {
+        let mut buffer = self
+            .0
+            .take()
+            .ok_or_else(|| io::Error::other("a chunk of the buffer is still out"))?;
+        if range.start != buffer.len() || range.end > buffer.bytes_total() {
+            return Err(io::Error::other("a chunk does not follow the bytes that have landed"));
+        }
+        Ok(buffer.slice_mut(range))
+    }
+
+    fn landed(&mut self, chunk: Self::Chunk) -> io::Result<()> {
+        self.0 = Some(chunk.into_inner());
+        Ok(())
+    }
+}
+
+/// The two ends of a route did not mean the same transfer. The receiver names what it waits
+/// for before a byte moves, so nothing has landed under the wrong name.
+#[derive(Debug)]
+pub struct Mismatch {
+    /// The slot that waits for `asked`.
+    pub receiver: u32,
+    /// The label and length this member sends.
+    pub sent: (Box<[u8]>, u64),
+    /// The label and length the receiver waits for, and the offset it is at.
+    pub asked: (Box<[u8]>, u64, u64),
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            receiver,
+            sent: (sent, sent_bytes),
+            asked: (asked, asked_bytes, offset),
+        } = self;
+        write!(
+            f,
+            "slot {receiver} waits for transfer {} of {asked_bytes} bytes at byte {offset}, and is sent transfer {} of \
+             {sent_bytes} bytes",
+            Label(asked),
+            Label(sent),
+        )
+    }
+}
+
+impl std::error::Error for Mismatch {}
+
+struct Label<'a>(&'a [u8]);
+
+impl fmt::Display for Label<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+/// The way to one peer of the gang.
+pub struct Route {
+    shared: Rc<Shared>,
+    peer: u32,
+    endpoint: Rc<TaggedEndpoint>,
+    chunk: usize,
+    /// Where a chunk waits between its source and the session.
+    staging: ReadBuffers,
+    sending: LocalSemaphore,
+    receiving: LocalSemaphore,
+    agreeing: LocalSemaphore,
+    watcher: JoinHandle<()>,
+    goodbye: Cell<Option<oneshot::Receiver<()>>>,
+}
+
+impl Route {
+    pub(super) fn open(shared: Rc<Shared>, peer: u32, endpoint: TaggedEndpoint, staging: ReadBuffers) -> Self {
+        let endpoint = Rc::new(endpoint);
+        let (heard, goodbye) = oneshot::channel();
+        let watcher = crate::spawn(watch(endpoint.clone(), shared.clone(), peer, heard));
+        Self {
+            chunk: CHUNK.min(endpoint.max_message()).min(staging.slot_bytes()),
+            shared,
+            peer,
+            endpoint,
+            staging,
+            sending: LocalSemaphore::new(1),
+            receiving: LocalSemaphore::new(1),
+            agreeing: LocalSemaphore::new(1),
+            watcher,
+            goodbye: Cell::new(Some(goodbye)),
+        }
+    }
+
+    /// The slot at the other end.
+    pub fn peer(&self) -> u32 {
+        self.peer
+    }
+
+    /// Send the whole of `source` as the transfer `label`.
+    ///
+    /// The peer names the transfer it waits for before each chunk. A peer that waits for
+    /// another label or length ends the attempt with a [`Mismatch`], and so does every other
+    /// failure, a wait past the deadline and a send dropped part-way.
+    pub async fn send(&self, label: &[u8], source: &impl ByteSource) -> io::Result<()> {
+        let _turn = self.sending.acquire().await;
+        let total = source.byte_len();
+        let chunks = async {
+            let mut report = TransferReport {
+                requested_bytes: total,
+                ..Default::default()
+            };
+            loop {
+                let offset = report.completed_bytes;
+                let asked = async {
+                    let space = Vec::with_capacity(16 + LABEL_MAX);
+                    let (read, credit) = self.endpoint.recv_tagged(CREDIT, space).await;
+                    read.map(|_| credit)
+                };
+                let asked = self.within("to be asked for a chunk", asked).await?;
+                let Some((lengths, asked_label)) = asked.split_at_checked(16) else {
+                    return Err(io::Error::other("a credit is too short"));
+                };
+                let asked_total = u64::from_be_bytes(lengths[..8].try_into().unwrap());
+                let asked_offset = u64::from_be_bytes(lengths[8..].try_into().unwrap());
+                if (asked_label, asked_total, asked_offset) != (label, total as u64, offset as u64) {
+                    return Err(io::Error::other(Mismatch {
+                        receiver: self.peer,
+                        sent: (label.into(), total as u64),
+                        asked: (asked_label.into(), asked_total, asked_offset),
+                    }));
+                }
+                let length = self.chunk.min(total - offset);
+                let chunk = async {
+                    let slot = self.staging.acquire_async(length).await?;
+                    let slot = report.stage(source, slot).await?;
+                    self.endpoint.send_tagged(DATA, slot).await.0
+                };
+                self.within("to hand over a chunk", chunk).await?;
+                report.completed_bytes += length;
+                if report.completed_bytes >= total {
+                    return Ok(());
+                }
+            }
+        };
+        self.guarded("sending to", chunks).await
+    }
+
+    /// Receive the transfer `label` of exactly `bytes` into `landing`.
+    ///
+    /// Each chunk is asked for only once its destination waits for it, so nothing is in
+    /// flight that has nowhere to land. Every failure, a wait past the deadline and a receive
+    /// dropped part-way end the attempt.
+    pub async fn receive(&self, label: &[u8], bytes: usize, landing: &mut impl Landing) -> io::Result<()> {
+        if label.len() > LABEL_MAX {
+            return Err(io::Error::other("a transfer label is too long"));
+        }
+        let _turn = self.receiving.acquire().await;
+        let chunks = async {
+            let mut offset = 0;
+            loop {
+                let length = self.chunk.min(bytes - offset);
+                let destination = landing.chunk(offset..offset + length)?;
+                let mut credit = Vec::with_capacity(16 + label.len());
+                credit.extend((bytes as u64).to_be_bytes());
+                credit.extend((offset as u64).to_be_bytes());
+                credit.extend(label);
+                // The receive is polled first, so it waits before the credit leaves.
+                let posted = self.endpoint.recv_into(DATA, length, destination);
+                let asked = self.endpoint.send_tagged(CREDIT, credit);
+                let (landed, asked) = self
+                    .within("for a chunk it asked for", async { Ok(join(posted, asked).await) })
+                    .await?;
+                asked.0?;
+                landed.result?;
+                landing.landed(landed.destination)?;
+                offset += length;
+                if offset >= bytes {
+                    return Ok(());
+                }
+            }
+        };
+        self.guarded("receiving from", chunks).await
+    }
+
+    /// Check that the peer holds the same bytes under the name `what`: a digest of a plan,
+    /// for one. Both ends call it in the same order. A peer that holds other bytes is
+    /// [refused](super::Refusal), and the attempt ends.
+    pub async fn agree(&self, what: &str, ours: &[u8]) -> io::Result<()> {
+        if ours.len() > AGREE_MAX {
+            return Err(io::Error::other("what the peers agree on is too long"));
+        }
+        let _turn = self.agreeing.acquire().await;
+        let compared = async {
+            let said = self.endpoint.send_tagged(AGREE, ours.to_vec());
+            let heard = self.endpoint.recv_tagged(AGREE, Vec::with_capacity(AGREE_MAX));
+            let exchanged = async { Ok(join(said, heard).await) };
+            let ((said, _), (heard, theirs)) = self.within("to agree", exchanged).await?;
+            said?;
+            heard?;
+            if *theirs != *ours {
+                let Shared { slot, .. } = &*self.shared;
+                return Err(refuse(format!(
+                    "slot {} holds another {what} than slot {slot}",
+                    self.peer
+                )));
+            }
+            Ok(())
+        };
+        self.guarded("agreeing with", compared).await
+    }
+
+    /// Say goodbye and wait for the peer's.
+    pub(super) async fn farewell(&self) -> io::Result<()> {
+        let goodbye = self.goodbye.take();
+        let parted = async {
+            let goodbye = goodbye.ok_or_else(|| io::Error::other("goodbye was said before"))?;
+            self.endpoint.send_tagged(CONTROL, GOODBYE.to_vec()).await.0?;
+            let early = |_| io::Error::other("the session ended before its goodbye");
+            self.within("for its goodbye", async { goodbye.await.map_err(early) })
+                .await
+        };
+        self.guarded("parting from", parted).await
+    }
+
+    /// Run one exchange with the peer. Its failure, or its future dropped before it ends,
+    /// ends the attempt: the session is then part-way through and carries nothing more.
+    async fn guarded<T>(&self, doing: &'static str, exchange: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        struct Underway<'a>(&'a Route, &'static str, bool);
+        impl Drop for Underway<'_> {
+            fn drop(&mut self) {
+                let Self(route, doing, ended) = self;
+                if !*ended {
+                    let Shared { slot, .. } = &*route.shared;
+                    route
+                        .shared
+                        .poison(&format!("slot {slot} gave up {doing} slot {}", route.peer));
+                }
+            }
+        }
+        self.shared.check()?;
+        let mut underway = Underway(self, doing, false);
+        let outcome = exchange.await;
+        underway.2 = true;
+        outcome.map_err(|error| {
+            let typed = error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<Mismatch>() || inner.is::<super::Refusal>());
+            let error = if typed {
+                error
+            } else {
+                let Shared { slot, .. } = &*self.shared;
+                io::Error::new(error.kind(), format!("slot {slot} {doing} slot {}: {error}", self.peer))
+            };
+            self.shared.failed(error)
+        })
+    }
+
+    /// Bound a wait on the peer by the deadline of a pass.
+    async fn within<T>(&self, what: &str, wait: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        let started = Instant::now();
+        let deadline = self.shared.pass_deadline;
+        let mut wait = pin!(wait);
+        if let Ok(outcome) = timeout(deadline, wait.as_mut()).await {
+            return outcome;
+        }
+        // The deadline also ran while this thread was busy elsewhere, in a kernel of its own
+        // for one. What it waits for may sit unread in the socket, so now that the thread is
+        // free the wait gets a short while more.
+        let grace = (deadline / 8).min(Duration::from_millis(250));
+        if let Ok(outcome) = timeout(grace, wait).await {
+            return outcome;
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("it waited {:?} {what}", started.elapsed()),
+        ))
+    }
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+/// Wait for the peer's goodbye. A session that ends without one ends the attempt, whether or
+/// not anything waits on it at the time.
+async fn watch(endpoint: Rc<TaggedEndpoint>, shared: Rc<Shared>, peer: u32, heard: oneshot::Sender<()>) {
+    let (read, said) = endpoint.recv_tagged(CONTROL, Vec::with_capacity(GOODBYE.len())).await;
+    match read {
+        Ok(_) if said == GOODBYE => {
+            // Nobody waits for it yet when this member has more to do.
+            let _ = heard.send(());
+        }
+        Ok(_) => shared.poison(&format!("slot {peer} said something no route knows")),
+        Err(error) => shared.poison(&format!(
+            "the session with slot {peer} ended before its goodbye: {error}"
+        )),
+    }
+}
