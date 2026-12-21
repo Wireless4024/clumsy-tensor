@@ -16,7 +16,7 @@ use clumsy_nn::{
     MetadataValue,
 };
 
-pub(super) fn tokenizer(archive: &GgufArchive<'_>) -> Result<tokenizers::Tokenizer> {
+pub(super) fn tokenizer(archive: &GgufArchive<'_>, _vocab_size: usize) -> Result<tokenizers::Tokenizer> {
     // Qwen3.5 tokenizer.json split; unlike the HF sidecar, GGUF does not normalize to NFC.
     const SPLIT: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
     crate::chat::gguf::byte_level(archive, "qwen35", SPLIT, false)

@@ -784,7 +784,7 @@ impl PretrainedSource {
     pub async fn load_text_tokenizer(&self) -> Result<tokenizers::Tokenizer> {
         #[cfg(feature = "ggml")]
         if let Location::Gguf { archive, .. } = &self.location {
-            return (self.config.gguf()?.tokenizer)(archive);
+            return (self.config.gguf()?.tokenizer)(archive, self.config.vocab_size());
         }
         if let Location::Native { archive, .. } = &self.location
             && let Some(assets) = ChatAssets::from_archive(archive)?
@@ -803,7 +803,7 @@ impl PretrainedSource {
     pub async fn load_chat_assets(&self) -> Result<ChatAssets> {
         #[cfg(feature = "ggml")]
         if let Location::Gguf { archive, .. } = &self.location {
-            return ChatAssets::from_gguf(archive, (self.config.gguf()?.tokenizer)(archive)?);
+            return ChatAssets::from_gguf(archive, self.load_text_tokenizer().await?);
         }
         if let Location::Native { archive, .. } = &self.location
             && let Some(assets) = ChatAssets::from_archive(archive)?

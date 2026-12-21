@@ -124,7 +124,7 @@ pub(crate) trait ModelConfig: Debug {
 pub(crate) struct GgufRegistration {
     pub architecture: &'static str,
     pub config: fn(&clumsy_nn::GgufArchive<'_>) -> Result<TransformerConfig>,
-    pub tokenizer: fn(&clumsy_nn::GgufArchive<'_>) -> Result<tokenizers::Tokenizer>,
+    pub tokenizer: fn(&clumsy_nn::GgufArchive<'_>, usize) -> Result<tokenizers::Tokenizer>,
     /// Conventional generation stops in addition to the file's explicit IDs.
     pub extra_stops: &'static [&'static str],
 }

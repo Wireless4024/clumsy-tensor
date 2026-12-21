@@ -851,6 +851,38 @@ async fn gemma_stops_must_fit_the_model_even_if_the_tokenizer_is_larger() -> Res
 }
 
 #[clumsy_compute_macros::test]
+async fn gemma_automatic_bos_must_fit_the_model() -> Result<()> {
+    let dir = fixture_directory()?;
+    let path = dir.0.join("gemma.gguf");
+    // BOS is ID 2. The token table can be larger than the model in both cases.
+    for rows in [2, 8] {
+        fs::write(&path, text_fixture("gemma4", 2, 0, UNSCALED, None, Some(rows)))?;
+        let source = clumsy_transformer::PretrainedSource::resolve(path.to_str().unwrap(), Default::default()).await?;
+        let text = source.load_text_tokenizer().await;
+        let chat = source.load_chat_tokenizer().await;
+        if rows == 2 {
+            for error in [text.err(), chat.err()] {
+                let error = error.context("accepted unreachable automatic BOS")?;
+                assert!(
+                    error.to_string().contains("BOS ID 2 is outside the model vocabulary"),
+                    "{error:#}"
+                );
+            }
+        } else {
+            assert_eq!(text?.encode(" a", true).unwrap().get_ids(), [2, 7]);
+            chat?;
+        }
+        source
+            .model_load_plan(clumsy_transformer::ModelLoadOptions {
+                lanes: Some(Default::default()),
+                ..Default::default()
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
 async fn gguf_tokenization_uses_family_rules_without_sidecars() -> Result<()> {
     use clumsy_transformer::chat::{
         Message,

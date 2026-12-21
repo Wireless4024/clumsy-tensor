@@ -868,7 +868,8 @@ vocabulary, token types and merges. Array indices are token IDs.
 | `gemma4` | `gemma4` | absent | Spaces become `▁`; requires an unknown token and all 256 byte fallback pieces |
 
 Use `encode(text, false)` for raw IDs. With `true`, Gemma prepends the declared
-BOS when `add_bos_token` is set. Neither byte-level tokenizer adds BOS, and
+BOS when `add_bos_token` is set. That ID must fit both the tokenizer table
+and the model's embedding table. Neither byte-level tokenizer adds BOS, and
 none appends EOS. `load_chat_tokenizer()` also needs an embedded
 `tokenizer.chat_template` and EOS. Chat encodes the rendered prompt as-is so a
 template's BOS is not duplicated.

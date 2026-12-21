@@ -13,7 +13,7 @@ use clumsy_nn::{
     MetadataSizes,
 };
 
-pub(super) fn tokenizer(archive: &GgufArchive<'_>) -> Result<tokenizers::Tokenizer> {
+pub(super) fn tokenizer(archive: &GgufArchive<'_>, vocab_size: usize) -> Result<tokenizers::Tokenizer> {
     use anyhow::{
         Error,
         bail,
@@ -74,6 +74,10 @@ pub(super) fn tokenizer(archive: &GgufArchive<'_>) -> Result<tokenizers::Tokeniz
         let (bos, id) = bpe
             .bos
             .context("GGUF add_bos_token requires tokenizer.ggml.bos_token_id")?;
+        ensure!(
+            (id as usize) < vocab_size,
+            "GGUF automatic BOS ID {id} is outside the model vocabulary ({vocab_size} rows)"
+        );
         let processor = TemplateProcessing::builder()
             .try_single(vec![bos, "$A"])
             .map_err(Error::msg)?
