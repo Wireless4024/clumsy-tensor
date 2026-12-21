@@ -39,13 +39,21 @@ pub const fn small_scratch<T>() -> clumsy_compute::memory::LaunchShared<T> {
 }
 
 /// Whether packed staging has enough useful work for the small BT tile.
-/// Four tiles per compute unit provide independent work for the short workgroups;
-/// four complete K panels amortize launch and tile setup. Packed copies limit
-/// the recurring staging cost, which is paid again for every panel.
-/// Smaller jobs and scalar-copy panels retain the ordinary ALU route.
-pub fn small_parallel_work<T>(args: &WideMatmulArgs<T>, compute_units: u32) -> bool {
+/// Short workgroups normally need four useful output tiles per compute unit.
+/// BF16 can use two when neighboring column tiles can reuse the same A panel
+/// and no partial K panel needs masked staging. Count useful elements, not
+/// rounded-up blocks: mostly empty tiles don't pay for the staging work.
+pub fn small_parallel_work<T: clumsy_compute::Scalar>(args: &WideMatmulArgs<T>, compute_units: u32) -> bool {
     use clumsy_compute::memory::MemoryInfo;
     let alignment = (4 * size_of::<T>()).min(16);
+    let tiles_per_unit = if T::DTYPE == clumsy_compute::DType::BF16
+        && args.n >= (2 * alu::small::BN) as u64
+        && args.k.is_multiple_of(alu::small::BK as u64)
+    {
+        2
+    } else {
+        4
+    };
     compute_units != 0
         && alu::small::tiled(args)
         && args.m >= alu::small::BM as u64
@@ -55,7 +63,7 @@ pub fn small_parallel_work<T>(args: &WideMatmulArgs<T>, compute_units: u32) -> b
         && args.lhs.is_aligned_by(alignment)
         && args.rhs.is_aligned_by(alignment)
         && u128::from(args.m) * u128::from(args.n)
-            >= u128::from(compute_units) * (4 * alu::small::BM * alu::small::BN) as u128
+            >= u128::from(compute_units) * (tiles_per_unit * alu::small::BM * alu::small::BN) as u128
 }
 
 /// Whether packed wide staging has enough independent work for F16 accumulation.

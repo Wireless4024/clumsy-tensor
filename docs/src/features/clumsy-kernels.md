@@ -611,8 +611,9 @@ with 32 work-items. Automatic selection requires all of the following:
   existing M64/N128 wide-tile boundary.
 - M>=8, N>=16 and K>=64, with K divisible by four and both input views aligned
   for four storage elements (eight bytes for BF16/F16, four for FP8).
-- M×N >= 512×physical compute units: at least four useful 8x16 tile equivalents
-  per distribution unit. The unit count comes from the device, not a model list.
+- At least four useful 8x16 tile equivalents per physical compute unit (M×N >= 512×units).
+  BF16 with N>=32 and K divisible by 16 needs only two (M×N >= 256×units).
+  Count actual output elements, not rounded-up tiles.
 - The entry exists in the selected executable and its exact workgroup and scratch plan
   fits the loaded function's resources.
 
@@ -623,6 +624,7 @@ default, bounded by the device grid limit. An explicit smaller grid retains
 grid-stride traversal. Scratch is 1,024 bytes for BF16/F16 or 640 bytes for FP8.
 The same worker executes on CPU. It uses workgroup barriers without a native subgroup
 width requirement; execution has been qualified on SM89 and gfx1201 wave32.
+The lower BF16 work threshold has been measured on SM89 only.
 
 Missing optional entries retain the ordinary ALU route. Empty K, distinct
 batches, other storage modes and dynamic/WGPU dispatch keep their existing
