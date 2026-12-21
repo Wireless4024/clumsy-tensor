@@ -1,0 +1,712 @@
+//! The rulebook: which operations a layout allows, what they produce and what flows back.
+//!
+//! Every rule reads one mesh axis at a time. Along an axis a value is a replica, a shard, a
+//! partial sum, or pinned to one index. A value pinned to the only index of an extent-one axis
+//! reads as a replica there, so a World of one follows the rules of a larger one.
+//!
+//! A cotangent is spread like its value, except that the cotangent of a partial is a replica:
+//! every contribution to a sum receives the cotangent of the sum. [`adjoint`] says how the
+//! cotangent each operand gets back from one use is spread. Where that differs from the
+//! operand's own cotangent, the backward pass owes an exchange.
+
+use std::sync::Arc;
+
+use super::refusal::{
+    Algorithm,
+    Cause,
+    DrawFault,
+    Lowering,
+    Refusal,
+    Rule,
+};
+use super::{
+    Distribution,
+    MeshAxis,
+    MeshCoord,
+    MeshError,
+    MeshLayout,
+    PieceMap,
+    ReduceKind,
+    Spread,
+};
+use crate::{
+    DType,
+    DTypeCapabilities,
+    StorageFormat,
+};
+
+/// What the rulebook knows about one value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValueLabel {
+    pub layout: MeshLayout,
+    /// The shape of the logical value, not of one coordinate's local tensor.
+    pub dims: Box<[usize]>,
+    pub format: StorageFormat,
+}
+
+impl ValueLabel {
+    /// The shape of the local tensor at `coord`, or `None` when the value does not live there.
+    /// A sharded tensor axis is as long as the pieces the coordinate holds.
+    pub fn local_dims(&self, coord: MeshCoord) -> Option<Box<[usize]>> {
+        if !self.layout.holds(coord) {
+            return None;
+        }
+        let mut dims = self.dims.clone();
+        for axis in MeshAxis::ALL {
+            if let Some(Spread::Shard { tensor_axis, pieces }) = self.layout.spread(axis) {
+                *dims.get_mut(*tensor_axis)? = pieces.held_by(coord.index(axis)).len();
+            }
+        }
+        Some(dims)
+    }
+
+    /// The label of this value's cotangent: spread as [`declared_cotangent`] says, of the same
+    /// shape, and of the element type a leaf of this format takes by convention, whichever
+    /// operation sends it back. `None` when the format has no cotangent.
+    pub fn cotangent(&self) -> Option<Self> {
+        let dtype = self.format.default_gradient_dtype()?;
+        Some(Self {
+            layout: declared_cotangent(&self.layout).ok()?,
+            dims: self.dims.clone(),
+            format: StorageFormat::Dense(dtype),
+        })
+    }
+}
+
+/// How an operation treats the layouts of its operands, or what it makes when it has none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpClass {
+    /// No operand: a random value spread as `label` says. `site` names the logical operation
+    /// that draws, see [`DrawKey`](super::DrawKey).
+    Draw {
+        site: u64,
+        label: ValueLabel,
+        distribution: Distribution,
+    },
+    /// One operand, element by element, not linear.
+    Elementwise,
+    /// A broadcasting sum of two operands.
+    Add,
+    /// A broadcasting product of two operands.
+    Mul,
+    /// A matrix product. The last axis of the left operand contracts with the second to last
+    /// axis of the right operand, or with its last axis when `rhs_transposed`.
+    MatMul {
+        rhs_transposed: bool,
+    },
+    Transition(Transition),
+}
+
+/// A change of layout along one mesh axis. The logical value stays the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Transition {
+    /// Partial to replica: every coordinate ends with the reduced value.
+    AllReduce { axis: MeshAxis },
+    /// Shard to replica: every coordinate ends with every piece.
+    AllGather { axis: MeshAxis },
+    /// Partial to shard: each coordinate ends with its pieces of the reduced value.
+    ReduceScatter {
+        axis: MeshAxis,
+        tensor_axis: usize,
+        pieces: Arc<PieceMap>,
+    },
+    /// Replica to shard: each coordinate keeps its pieces. Nothing is exchanged.
+    TakeShard {
+        axis: MeshAxis,
+        tensor_axis: usize,
+        pieces: Arc<PieceMap>,
+    },
+    /// A value at index `root` to a replica.
+    BroadcastFrom { axis: MeshAxis, root: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionKind {
+    AllReduce,
+    AllGather,
+    ReduceScatter,
+    TakeShard,
+    BroadcastFrom,
+}
+
+impl Transition {
+    pub fn axis(&self) -> MeshAxis {
+        match self {
+            Self::AllReduce { axis }
+            | Self::AllGather { axis }
+            | Self::ReduceScatter { axis, .. }
+            | Self::TakeShard { axis, .. }
+            | Self::BroadcastFrom { axis, .. } => *axis,
+        }
+    }
+
+    pub fn kind(&self) -> TransitionKind {
+        match self {
+            Self::AllReduce { .. } => TransitionKind::AllReduce,
+            Self::AllGather { .. } => TransitionKind::AllGather,
+            Self::ReduceScatter { .. } => TransitionKind::ReduceScatter,
+            Self::TakeShard { .. } => TransitionKind::TakeShard,
+            Self::BroadcastFrom { .. } => TransitionKind::BroadcastFrom,
+        }
+    }
+
+    /// Whether coordinates hand data to each other. Taking a shard of a replica does not.
+    pub fn exchanges(&self) -> bool {
+        !matches!(self, Self::TakeShard { .. })
+    }
+}
+
+/// The label of the result, or the refusal. Nothing is computed.
+pub fn compose(class: &OpClass, operands: &[&ValueLabel]) -> Result<ValueLabel, Refusal> {
+    Ok(resolve(class, operands)?.0)
+}
+
+/// How the cotangent each operand gets back from this use is spread, given that the result's
+/// cotangent is spread as [`declared_cotangent`] says.
+pub fn adjoint(class: &OpClass, operands: &[&ValueLabel]) -> Result<Box<[MeshLayout]>, Refusal> {
+    Ok(resolve(class, operands)?.1)
+}
+
+/// How the cotangent of a value is spread once every use has contributed: like the value, with
+/// a replica where the value is partial.
+pub fn declared_cotangent(layout: &MeshLayout) -> Result<MeshLayout, MeshError> {
+    MeshAxis::ALL
+        .into_iter()
+        .try_fold(layout.clone(), |cotangent, axis| match layout.spread(axis) {
+            Some(Spread::Partial(_)) => cotangent.across(axis, Spread::Replica),
+            _ => Ok(cotangent),
+        })
+}
+
+/// The transition that turns the cotangent one use contributes into the one the value declares.
+/// `None` means they are spread alike, so the contribution is added where it is. The error is
+/// the axis no single transition repairs.
+pub(super) fn cotangent_exchange(
+    contributed: &MeshLayout,
+    declared: &MeshLayout,
+) -> Result<Option<Transition>, MeshAxis> {
+    let mut exchange = None;
+    for axis in MeshAxis::ALL {
+        let transition = match (slot(contributed, axis), slot(declared, axis)) {
+            (Slot::Replica, Slot::Replica) => continue,
+            (Slot::At(from), Slot::At(to)) if from == to => continue,
+            (
+                Slot::Shard {
+                    tensor_axis: from,
+                    pieces: held,
+                },
+                Slot::Shard {
+                    tensor_axis: to,
+                    pieces,
+                },
+            ) if from == to && held.same_pieces(pieces) => continue,
+            (Slot::Partial(ReduceKind::Sum), Slot::Replica) => Transition::AllReduce { axis },
+            (Slot::Shard { .. }, Slot::Replica) => Transition::AllGather { axis },
+            (Slot::Partial(ReduceKind::Sum), Slot::Shard { tensor_axis, pieces }) => Transition::ReduceScatter {
+                axis,
+                tensor_axis,
+                pieces: pieces.clone(),
+            },
+            (Slot::At(root), Slot::Replica) => Transition::BroadcastFrom { axis, root },
+            _ => return Err(axis),
+        };
+        if exchange.replace(transition).is_some() {
+            return Err(axis);
+        }
+    }
+    Ok(exchange)
+}
+
+/// Whether `pieces` cuts tensor axis `tensor_axis` of a value with these global dims.
+fn fits(dims: &[usize], tensor_axis: usize, pieces: &PieceMap) -> bool {
+    dims.get(tensor_axis) == Some(&pieces.extent())
+}
+
+/// How a value sits on one mesh axis, as the rules read it.
+#[derive(Clone, Copy)]
+enum Slot<'a> {
+    Replica,
+    Shard {
+        tensor_axis: usize,
+        pieces: &'a Arc<PieceMap>,
+    },
+    Partial(ReduceKind),
+    At(u32),
+}
+
+fn slot(layout: &MeshLayout, axis: MeshAxis) -> Slot<'_> {
+    match layout.spread(axis) {
+        Some(Spread::Replica) => Slot::Replica,
+        Some(Spread::Shard { tensor_axis, pieces }) => Slot::Shard {
+            tensor_axis: *tensor_axis,
+            pieces,
+        },
+        Some(Spread::Partial(kind)) => Slot::Partial(*kind),
+        None => match layout.pinned(axis) {
+            Some(index) if index > 0 || layout.mesh().extent(axis) > 1 => Slot::At(index),
+            // The only index of an extent-one axis.
+            _ => Slot::Replica,
+        },
+    }
+}
+
+/// Where a result or a cotangent sits on one mesh axis.
+#[derive(Clone)]
+enum Out {
+    /// Exactly as this operand sits there.
+    Like(usize),
+    Across(Spread),
+}
+
+/// What one mesh axis decides: the result, and the cotangent each operand gets back. A class
+/// with one operand leaves the second cotangent unread.
+struct AxisRule {
+    output: Out,
+    cotangents: [Out; 2],
+}
+
+impl AxisRule {
+    fn unary(output: Out, cotangent: Out) -> Self {
+        Self {
+            output,
+            cotangents: [cotangent, Out::Like(0)],
+        }
+    }
+
+    /// Both operands and the result sit alike.
+    fn alike() -> Self {
+        Self {
+            output: Out::Like(0),
+            cotangents: [Out::Like(0), Out::Like(1)],
+        }
+    }
+}
+
+fn replica() -> Out {
+    Out::Across(Spread::Replica)
+}
+
+fn partial() -> Out {
+    Out::Across(Spread::Partial(ReduceKind::Sum))
+}
+
+fn shard(tensor_axis: usize, pieces: &Arc<PieceMap>) -> Out {
+    Out::Across(Spread::Shard {
+        tensor_axis,
+        pieces: pieces.clone(),
+    })
+}
+
+fn illegal(rule: Rule, operand: usize, axis: MeshAxis, lowering: Lowering) -> Cause {
+    Cause::Illegal {
+        rule,
+        operand: operand as u8,
+        axis,
+        lowering,
+    }
+}
+
+fn before(operand: usize, transition: TransitionKind) -> Lowering {
+    Lowering::Before {
+        operand: operand as u8,
+        transition,
+    }
+}
+
+fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box<[MeshLayout]>), Cause> {
+    let expected = match class {
+        OpClass::Draw { .. } => 0,
+        OpClass::Elementwise | OpClass::Transition(_) => 1,
+        OpClass::Add | OpClass::Mul | OpClass::MatMul { .. } => 2,
+    };
+    if operands.len() != expected {
+        return Err(Cause::Operands {
+            expected: expected as u8,
+        });
+    }
+    if let OpClass::Draw {
+        label, distribution, ..
+    } = class
+    {
+        drawn(label, *distribution).map_err(Cause::Draw)?;
+        return Ok((label.clone(), Box::default()));
+    }
+    let first = operands[0];
+    let mesh = first.layout.mesh();
+    for (index, operand) in operands.iter().enumerate() {
+        let operand_index = index as u8;
+        if operand.layout.mesh() != mesh {
+            return Err(Cause::Mesh { operand: operand_index });
+        }
+        if !matches!(operand.format, StorageFormat::Dense(_)) || operand.format != first.format {
+            return Err(Cause::Format { operand: operand_index });
+        }
+        for axis in MeshAxis::ALL {
+            match slot(&operand.layout, axis) {
+                Slot::Shard { tensor_axis, pieces } if !fits(&operand.dims, tensor_axis, pieces) => {
+                    return Err(Cause::Shape { operand: operand_index });
+                }
+                Slot::Partial(kind) if kind != ReduceKind::Sum => {
+                    let missing = Lowering::Missing(Algorithm::KindRules(kind));
+                    return Err(illegal(Rule::KindWithoutRules(kind), index, axis, missing));
+                }
+                _ => {}
+            }
+        }
+    }
+    let dims = match class {
+        OpClass::Draw { label, .. } => label.dims.clone(),
+        OpClass::Elementwise | OpClass::Transition(_) => first.dims.clone(),
+        OpClass::Add | OpClass::Mul => broadcast(&first.dims, &operands[1].dims)
+            .ok_or(Cause::Shape { operand: 1 })?
+            .into(),
+        OpClass::MatMul { rhs_transposed } => matmul_dims(*rhs_transposed, &first.dims, &operands[1].dims)?,
+    };
+
+    let mut output = Vec::with_capacity(MeshAxis::COUNT);
+    let mut back = [Vec::with_capacity(MeshAxis::COUNT), Vec::with_capacity(MeshAxis::COUNT)];
+    for axis in MeshAxis::ALL {
+        let rule = match class {
+            OpClass::Draw { .. } => return Err(Cause::Operands { expected: 0 }),
+            OpClass::Elementwise => elementwise(slot(&first.layout, axis), axis)?,
+            OpClass::Add | OpClass::Mul => {
+                let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
+                pointwise(matches!(class, OpClass::Add), slots, operands, dims.len(), axis)?
+            }
+            OpClass::MatMul { rhs_transposed } => {
+                let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
+                matmul(*rhs_transposed, slots, operands, dims.len(), axis)?
+            }
+            OpClass::Transition(transition) => transit(transition, slot(&first.layout, axis), first, axis)?,
+        };
+        output.push(rule.output);
+        let [lhs, rhs] = rule.cotangents;
+        back[0].push(lhs);
+        back[1].push(rhs);
+    }
+    let layout = assemble(operands, output)?;
+    let cotangents = back
+        .into_iter()
+        .take(operands.len())
+        .map(|outs| assemble(operands, outs))
+        .collect::<Result<_, _>>()?;
+    let label = ValueLabel {
+        layout,
+        dims,
+        format: first.format,
+    };
+    Ok((label, cotangents))
+}
+
+/// Whether every shard of the label cuts a tensor axis its shape has, with pieces that cover
+/// it.
+pub(super) fn shards_fit(label: &ValueLabel) -> bool {
+    MeshAxis::ALL.into_iter().all(|axis| match label.layout.spread(axis) {
+        Some(Spread::Shard { tensor_axis, pieces }) => fits(&label.dims, *tensor_axis, pieces),
+        _ => true,
+    })
+}
+
+/// What stops a draw from making a value with this label, if anything.
+fn drawn(label: &ValueLabel, distribution: Distribution) -> Result<(), DrawFault> {
+    if !shards_fit(label) {
+        return Err(DrawFault::Shape);
+    }
+    if label.layout.partial_kind().is_some() {
+        return Err(DrawFault::Partial);
+    }
+    let StorageFormat::Dense(dtype @ (DType::F32 | DType::F64 | DType::BF16)) = label.format else {
+        return Err(DrawFault::Format);
+    };
+    distribution.sampler(dtype).map_err(|_| DrawFault::Parameters)?;
+    // An element is addressed by its index in the global shape.
+    let count = label
+        .dims
+        .iter()
+        .try_fold(1u64, |count, &extent| count.checked_mul(extent as u64));
+    count.map(|_| ()).ok_or(DrawFault::Extent)
+}
+
+fn assemble(operands: &[&ValueLabel], outs: Vec<Out>) -> Result<MeshLayout, MeshError> {
+    let mut layout = MeshLayout::at(operands[0].layout.mesh(), MeshCoord::ORIGIN)?;
+    for (axis, out) in MeshAxis::ALL.into_iter().zip(outs) {
+        layout = match out {
+            Out::Like(operand) => layout.placed_like(axis, &operands[operand].layout)?,
+            Out::Across(spread) => layout.across(axis, spread)?,
+        };
+    }
+    Ok(layout)
+}
+
+fn elementwise(slot: Slot<'_>, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    match slot {
+        Slot::Partial(_) => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            Err(illegal(Rule::NonlinearOnPartial, 0, axis, reduce))
+        }
+        _ => Ok(AxisRule::unary(Out::Like(0), Out::Like(0))),
+    }
+}
+
+fn pointwise(
+    add: bool,
+    slots: [Slot<'_>; 2],
+    operands: &[&ValueLabel],
+    rank: usize,
+    axis: MeshAxis,
+) -> Result<AxisRule, Cause> {
+    Ok(match slots {
+        [Slot::Replica, Slot::Replica] => AxisRule::alike(),
+        [
+            Slot::Shard {
+                tensor_axis: lhs_axis,
+                pieces: lhs,
+            },
+            Slot::Shard {
+                tensor_axis: rhs_axis,
+                pieces: rhs,
+            },
+        ] => {
+            // Broadcasting aligns tensor axes from the end.
+            let from_end = operands[0].dims.len() - lhs_axis;
+            if from_end != operands[1].dims.len() - rhs_axis || !lhs.same_pieces(rhs) {
+                let reshard = Lowering::Missing(Algorithm::Reshard);
+                return Err(illegal(Rule::SpreadsDisagree, 1, axis, reshard));
+            }
+            AxisRule {
+                output: shard(rank - from_end, lhs),
+                cotangents: [Out::Like(0), Out::Like(1)],
+            }
+        }
+        [Slot::Shard { tensor_axis, pieces }, Slot::Replica] => {
+            shard_with_replica(0, tensor_axis, pieces, operands, rank, axis)?
+        }
+        [Slot::Replica, Slot::Shard { tensor_axis, pieces }] => {
+            shard_with_replica(1, tensor_axis, pieces, operands, rank, axis)?
+        }
+        [Slot::Partial(_), Slot::Partial(_)] if add => AxisRule {
+            output: partial(),
+            cotangents: [replica(), replica()],
+        },
+        [Slot::Partial(_), Slot::Partial(_)] => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            return Err(illegal(Rule::ProductOfPartials, 1, axis, reduce));
+        }
+        [Slot::Partial(_), Slot::Replica | Slot::Shard { .. }] => partial_with_whole(add, 0, slots[1], axis)?,
+        [Slot::Replica | Slot::Shard { .. }, Slot::Partial(_)] => partial_with_whole(add, 1, slots[0], axis)?,
+        [Slot::At(_), _] => pinned_with(slots, 0, axis)?,
+        [_, Slot::At(_)] => pinned_with(slots, 1, axis)?,
+    })
+}
+
+/// A shard meets a replica: legal when the replica broadcasts over the sharded tensor axis.
+fn shard_with_replica(
+    sharded: usize,
+    tensor_axis: usize,
+    pieces: &Arc<PieceMap>,
+    operands: &[&ValueLabel],
+    rank: usize,
+    axis: MeshAxis,
+) -> Result<AxisRule, Cause> {
+    let whole = 1 - sharded;
+    let from_end = operands[sharded].dims.len() - tensor_axis;
+    let dims = &operands[whole].dims;
+    if dims.len() >= from_end && dims[dims.len() - from_end] != 1 {
+        let take = before(whole, TransitionKind::TakeShard);
+        return Err(illegal(Rule::SpreadsDisagree, whole, axis, take));
+    }
+    // Each coordinate sums its own pieces into the broadcast operand's cotangent.
+    let mut cotangents = [Out::Like(0), Out::Like(1)];
+    cotangents[whole] = partial();
+    Ok(AxisRule {
+        output: shard(rank - from_end, pieces),
+        cotangents,
+    })
+}
+
+/// A partial meets a replica or a shard.
+fn partial_with_whole(add: bool, contribution: usize, whole: Slot<'_>, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    let other = 1 - contribution;
+    if add {
+        let reduce = before(contribution, TransitionKind::AllReduce);
+        return Err(illegal(Rule::BiasOnContribution, other, axis, reduce));
+    }
+    if matches!(whole, Slot::Shard { .. }) {
+        let scatter = before(contribution, TransitionKind::ReduceScatter);
+        return Err(illegal(Rule::SpreadsDisagree, other, axis, scatter));
+    }
+    let mut cotangents = [partial(), partial()];
+    cotangents[contribution] = replica();
+    Ok(AxisRule {
+        output: partial(),
+        cotangents,
+    })
+}
+
+/// A value pinned to one index of the axis meets the other operand.
+fn pinned_with(slots: [Slot<'_>; 2], pinned: usize, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    let other = 1 - pinned;
+    let transition = match (slots[pinned], slots[other]) {
+        (Slot::At(index), Slot::At(met)) if index != met => TransitionKind::BroadcastFrom,
+        // The pair exists at the pinned index only, and so does the cotangent of a replica.
+        (_, Slot::At(_) | Slot::Replica) => {
+            return Ok(AxisRule {
+                output: Out::Like(pinned),
+                cotangents: [Out::Like(pinned), Out::Like(pinned)],
+            });
+        }
+        (_, Slot::Shard { .. }) => TransitionKind::AllGather,
+        (_, Slot::Partial(_)) => TransitionKind::AllReduce,
+    };
+    Err(illegal(Rule::SubmeshesDiffer, other, axis, before(other, transition)))
+}
+
+fn matmul(
+    rhs_transposed: bool,
+    slots: [Slot<'_>; 2],
+    operands: &[&ValueLabel],
+    rank: usize,
+    axis: MeshAxis,
+) -> Result<AxisRule, Cause> {
+    let [lhs_rank, rhs_rank] = [operands[0].dims.len(), operands[1].dims.len()];
+    // The tensor axes the product contracts, and the right operand's axis that survives.
+    let lhs_inner = lhs_rank - 1;
+    let (rhs_inner, rhs_outer) = if rhs_transposed {
+        (rhs_rank - 1, rhs_rank - 2)
+    } else {
+        (rhs_rank - 2, rhs_rank - 1)
+    };
+    let disagree = |operand, lowering| Err(illegal(Rule::SpreadsDisagree, operand, axis, lowering));
+    let distributed = Lowering::Missing(Algorithm::DistributedMatMul);
+    Ok(match slots {
+        [Slot::Replica, Slot::Replica] => AxisRule::alike(),
+        // Each coordinate computes its pieces of the output columns and a partial cotangent
+        // of the replicated left operand.
+        [Slot::Replica, Slot::Shard { tensor_axis, pieces }] if tensor_axis == rhs_outer => AxisRule {
+            output: shard(rank - 1, pieces),
+            cotangents: [partial(), Out::Like(1)],
+        },
+        [Slot::Replica, Slot::Shard { tensor_axis, .. }] if tensor_axis == rhs_inner => {
+            return disagree(0, before(0, TransitionKind::TakeShard));
+        }
+        [Slot::Shard { tensor_axis, pieces }, Slot::Replica] if tensor_axis + 2 == lhs_rank => AxisRule {
+            output: shard(rank - 2, pieces),
+            cotangents: [Out::Like(0), partial()],
+        },
+        [Slot::Shard { tensor_axis, .. }, Slot::Replica] if tensor_axis == lhs_inner => {
+            return disagree(1, before(1, TransitionKind::TakeShard));
+        }
+        // Both operands hold the same pieces of the contracted axis: each coordinate has one
+        // term of the sum.
+        [
+            Slot::Shard {
+                tensor_axis: lhs_axis,
+                pieces: lhs,
+            },
+            Slot::Shard {
+                tensor_axis: rhs_axis,
+                pieces: rhs,
+            },
+        ] if lhs_axis == lhs_inner && rhs_axis == rhs_inner => {
+            if !lhs.same_pieces(rhs) {
+                return disagree(1, Lowering::Missing(Algorithm::Reshard));
+            }
+            AxisRule {
+                output: partial(),
+                cotangents: [Out::Like(0), Out::Like(1)],
+            }
+        }
+        [Slot::Shard { .. }, Slot::Replica] => return disagree(0, distributed),
+        [Slot::Replica | Slot::Shard { .. }, Slot::Shard { .. }] => return disagree(1, distributed),
+        [Slot::Partial(_), Slot::Partial(_)] => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            return Err(illegal(Rule::ProductOfPartials, 1, axis, reduce));
+        }
+        [Slot::Partial(_), Slot::Replica] => AxisRule {
+            output: partial(),
+            cotangents: [replica(), partial()],
+        },
+        [Slot::Replica, Slot::Partial(_)] => AxisRule {
+            output: partial(),
+            cotangents: [partial(), replica()],
+        },
+        [Slot::Partial(_), Slot::Shard { .. }] => return disagree(1, before(0, TransitionKind::AllReduce)),
+        [Slot::Shard { .. }, Slot::Partial(_)] => return disagree(0, before(1, TransitionKind::AllReduce)),
+        [Slot::At(_), _] => pinned_with(slots, 0, axis)?,
+        [_, Slot::At(_)] => pinned_with(slots, 1, axis)?,
+    })
+}
+
+fn transit(transition: &Transition, slot: Slot<'_>, operand: &ValueLabel, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    if transition.axis() != axis {
+        // The other axes pass through. A partial there gets the cotangent of its sum back.
+        let back = if matches!(slot, Slot::Partial(_)) {
+            replica()
+        } else {
+            Out::Like(0)
+        };
+        return Ok(AxisRule::unary(Out::Like(0), back));
+    }
+    Ok(match (transition, slot) {
+        (Transition::AllReduce { .. }, Slot::Partial(_)) => AxisRule::unary(replica(), replica()),
+        // Each coordinate takes its own pieces of the gathered cotangent.
+        (Transition::AllGather { .. }, Slot::Shard { .. }) => AxisRule::unary(replica(), Out::Like(0)),
+        // Each coordinate has the cotangent of its pieces only, so the source's is a shard.
+        (
+            Transition::ReduceScatter {
+                tensor_axis, pieces, ..
+            },
+            Slot::Partial(_),
+        )
+        | (
+            Transition::TakeShard {
+                tensor_axis, pieces, ..
+            },
+            Slot::Replica,
+        ) => {
+            if !fits(&operand.dims, *tensor_axis, pieces) {
+                return Err(Cause::Shape { operand: 0 });
+            }
+            AxisRule::unary(shard(*tensor_axis, pieces), shard(*tensor_axis, pieces))
+        }
+        (Transition::BroadcastFrom { root, .. }, _) if operand.layout.pinned(axis) == Some(*root) => {
+            AxisRule::unary(replica(), Out::Like(0))
+        }
+        _ => {
+            return Err(Cause::WrongSource {
+                transition: transition.kind(),
+                axis,
+            });
+        }
+    })
+}
+
+fn broadcast(lhs: &[usize], rhs: &[usize]) -> Option<Vec<usize>> {
+    let rank = lhs.len().max(rhs.len());
+    let dim = |dims: &[usize], axis: usize| (axis + dims.len()).checked_sub(rank).map_or(1, |own| dims[own]);
+    (0..rank)
+        .map(|axis| match (dim(lhs, axis), dim(rhs, axis)) {
+            (lhs, rhs) if lhs == rhs => Some(lhs),
+            (1, other) | (other, 1) => Some(other),
+            _ => None,
+        })
+        .collect()
+}
+
+fn matmul_dims(rhs_transposed: bool, lhs: &[usize], rhs: &[usize]) -> Result<Box<[usize]>, Cause> {
+    let [lhs_batch @ .., rows, inner] = lhs else {
+        return Err(Cause::Shape { operand: 0 });
+    };
+    let [rhs_batch @ .., first, second] = rhs else {
+        return Err(Cause::Shape { operand: 1 });
+    };
+    let (rhs_inner, columns) = if rhs_transposed {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    let batch = broadcast(lhs_batch, rhs_batch).filter(|_| inner == rhs_inner);
+    let mut dims = batch.ok_or(Cause::Shape { operand: 1 })?;
+    dims.extend([*rows, *columns]);
+    Ok(dims.into())
+}

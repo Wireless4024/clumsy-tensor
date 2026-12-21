@@ -131,13 +131,17 @@ On WGPU an entry runs where the device grants one of its [records](../backends/s
 ### Reductions and normalization
 
 Use `..` for all axes and `keepdim` to retain selected axes at size one.
-Target-shape reductions, `sum_squares_f64`, `extreme_index` and `extreme_index_on_owner` live in
+Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
+`extreme_index_on_owner` and `max_with_index` live in
 [`operation::reduction`](../tensors/operations.md#reductions-and-row-access).
 
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
 | --- | --- | --- |
 | `sum`, `mean`, `sum_to_shape`, `mean_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions, including backward and reduction of broadcast gradients |
 | `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
+| `sum_squares_to_shape` | Those of `sqr` followed by `sum_to_shape`, in the input's type | The forward, as the composition. Its derivative rule has not run there |
+| `weighted_sum_to_shape`, `weighted_mean_to_shape` | Those of `mul`, `sum_to_shape` and `div`. The weights have the input's shape | As the composition |
+| `max_with_index` | F32, F64, BF16. The value is gathered at the strict index | No: it uses `extreme_index` |
 | `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64 | F32, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
 | `argmin`, `argmax`, `extreme_index_on_owner` | F32, F64, BF16 | F32 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, including backward. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
@@ -267,7 +271,8 @@ backward and accumulation.
 
 The piecewise operations use a zero gradient where they are flat, not a
 straight-through estimate. `maximum`, `minimum` and the `min` and `max`
-reductions split a tie equally. The float special functions stop at order 16
+reductions split a tie equally; `max_with_index` gives it to the lowest index.
+The float special functions stop at order 16
 and `polygamma` at orders 0 to 15; the decimal ones go to 128, and decimal
 `polygamma` to order 127. `exp2`, `cbrt`,
 `expm1` and `log2` exist for decimals only. `log10` also runs on F32, without
@@ -293,6 +298,9 @@ a gradient.
 | --- | --- | --- | --- | --- | --- |
 | `sum` and `mean`, every form | Yes | Yes | Yes | `BatchedTensor` full and target-shape forms | Records |
 | `sum_squares_f64` | As `to_dtype(F64).sqr().sum(.., false)` | As the composition | As the composition | As the composition | Records cast, square and sum |
+| `sum_squares_to_shape` | R, one rule that keeps the input and no squared copy | R | No | No | Records square and sum, which replay with their own rules |
+| `weighted_sum_to_shape`, `weighted_mean_to_shape` | As `mul`, `sum_to_shape` and `div`, for the input and the weights | As the composition | As the composition | No | As the composition |
+| `max_with_index` | As `gather` at the selected index. The index is constant | As `gather` | No | No | Rejects, as `gather` does |
 | `min` and `max`, every form | R | R | No | No | Records |
 | `argmin`, `argmax`, `argsort` | Constant: the index result is never recorded | | | | |
 | `softmax` | R, D, BF16 | R, D | R, D | No | Records |
@@ -692,6 +700,54 @@ output has more than one element; a group of one also uses this pass and
 performs no reduction. Larger groups and the native single-output reduction
 keep their existing composition. Both routes round the grouped result to BF16
 before widening it for an F32 cotangent request.
+
+### Distributed values
+
+`clumsy_tensor::mesh` computes [values spread over a mesh](../tensors/mesh.md):
+a region runs once per coordinate on local tensors. Along one mesh axis a
+value is a replica, a shard of one tensor axis, a partial sum, or pinned to
+one index. The operands of a step have one dense element type.
+
+| Operation | Operands along a mesh axis | Result there |
+| --- | --- | --- |
+| `silu` | Replica, shard or pinned | As the operand |
+| `add`, `mul` | Two replicas | Replica |
+| `add`, `mul` | Two shards with the same pieces of the tensor axes that broadcasting aligns | Shard |
+| `add`, `mul` | A shard and a replica that broadcasts over the cut tensor axis | Shard |
+| `linear` | Replica input and replica weight | Replica |
+| `linear` | Replica input and a weight cut by output row | Shard of the last tensor axis |
+| `linear` | Input cut along its second to last tensor axis and replica weight | Shard of that axis |
+| `linear_partial` | Input cut along its last tensor axis and weight cut by input column, with the same pieces | Partial |
+| `MeshPartial::add` | Two partials | Partial |
+| `MeshPartial::mul`, `MeshPartial::linear` | A partial and a replica | Partial |
+| Any of these | A pinned value with a replica or a value pinned to the same index | Pinned |
+
+Every other pairing is refused in the dry run, and the refusal names the
+transition that repairs it when one does. `MeshPartial` has no activation,
+its `add` takes another partial only and its `mul` a whole value only, so an
+activation on a partial, a partial plus a whole value and a product of two
+partials do not compile.
+
+| Transition | Changes | Each coordinate sends | Its cotangent |
+| --- | --- | --- | --- |
+| `all_reduce` | Partial to replica | Its contribution, to every peer along the axis | Stays where it is |
+| `reduce_scatter` | Partial to shard | To each peer, that peer's pieces of its contribution | Is gathered from every peer |
+| `all_gather` | Shard to replica | Its pieces, to every peer | Each coordinate keeps its own pieces |
+| `take_shard` | Replica to shard | Nothing | Is gathered from every peer |
+| `broadcast_from` | Pinned to replica | The root sends the value to every peer | The root keeps what it holds |
+
+A value whose uses send back cotangents spread otherwise than its own gets
+them through a backward exchange, which is an all-reduce, an all-gather or a
+broadcast: a replica read together with shards is owed a sum over the
+coordinates.
+
+| Capability | Supported |
+| --- | --- |
+| Reduction kind of a partial | Sum. `WeightedMean`, `SumOfSquares` and `MaxWithIndex` exist as labels that every operation refuses; their single-owner operations are under [reductions](#reductions-and-normalization) |
+| `mesh::uniform`, `mesh::normal` | F32, F64, BF16, as a replica, a shard or a pinned value. Never tracked |
+| Hand-off between coordinates | `LocalExchange`: tasks of one thread, bytes copied through host memory |
+| Differentiation | First order, through `Run::backward`. The cotangent of a BF16 value is F32 |
+| Element types run | F64, F32 and BF16 on the CPU. No region has run on CUDA, HIP or WGPU |
 
 ## Runtime
 

@@ -1,0 +1,337 @@
+//! The backward pass of a run: local tapes cut where the row says, and joined by its entries.
+//!
+//! What is tracked is the row's to say, never the caller's tensors or the recording mode around
+//! the run. A tracked input, a tracked transition result and the operand slots of a backward
+//! entry each compute on a leaf of their own, so every local tape between two of them ends
+//! there. The pass then walks the values of the row from the last to the first: at each it
+//! runs the value's backward entries, then the adjoint of the transition that made it, and
+//! every coordinate meets the entries in the same order.
+
+use core::cell::RefCell;
+use std::rc::Rc;
+
+use anyhow::Context as _;
+
+use super::refusal::{
+    Cause,
+    Refusal,
+    RefusedAt,
+};
+use super::scope::Seat;
+use super::{
+    ExchangeEntry,
+    OpClass,
+    SemanticPlan,
+    Spread,
+    Transition,
+    Use,
+    ValueId,
+    ValueLabel,
+    transit,
+};
+use crate::bytes::from_le_bytes;
+use crate::{
+    GradStore,
+    Result,
+    StorageFormat,
+    Tensor,
+};
+
+/// What one coordinate keeps of a run for its backward pass.
+pub(super) struct Tape {
+    /// By value: the local tensor of a tracked value that lives here. A cotangent of the value
+    /// is pushed into it.
+    locals: Box<[Option<Tensor>]>,
+    /// By backward entry: the leaf the entry's operand slots computed on.
+    ports: Box<[Option<Tensor>]>,
+}
+
+impl Tape {
+    pub(super) fn new(plan: &SemanticPlan) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self {
+            locals: vec![None; plan.values().len()].into(),
+            ports: vec![None; plan.backward_entries().len()].into(),
+        }))
+    }
+}
+
+/// A fresh leaf over the values of `local`, whose cotangent has the element type `cotangent`
+/// names.
+fn leaf(local: &Tensor, cotangent: &ValueLabel) -> Result<Tensor> {
+    local.detach().with_grad_dtype(cotangent.format.value_dtype())
+}
+
+impl Seat {
+    fn tracked(&self, id: ValueId) -> Result<ValueLabel> {
+        self.plan
+            .cotangent(id)
+            .context("a tracked value of a row has a cotangent")
+    }
+
+    /// The local tensor of output `id` as the caller gets it: a leaf of its own when the row
+    /// tracks it, so a gradient taken from it stops there and can be read there.
+    pub(super) fn hand_out(&self, id: ValueId, local: &Tensor) -> Result<Tensor> {
+        match self.plan.cotangent(id) {
+            Some(cotangent) => leaf(local, &cotangent),
+            None => Ok(local.detach()),
+        }
+    }
+
+    /// The local tensor of value `id` as the run computes on it: without the history `local`
+    /// came with, and a leaf of a new one when the row tracks the value.
+    pub(super) fn cut(&self, id: ValueId, local: &Tensor) -> Result<Tensor> {
+        if !self.plan.values()[id.0 as usize].tracked {
+            return Ok(local.detach());
+        }
+        let cut = leaf(local, &self.tracked(id)?)?;
+        self.tape.borrow_mut().locals[id.0 as usize] = Some(cut.clone());
+        Ok(cut)
+    }
+
+    /// The tensor operand slot `operand` of step `step` computes on. A slot a backward entry
+    /// lists computes on the entry's port, so what the slots of one entry send back piles up
+    /// there and nowhere else.
+    pub(super) fn operand(&self, step: u32, operand: u8, local: &Tensor) -> Result<Tensor> {
+        let Some(entry) = self.plan.backward_entry(Use { step, operand }) else {
+            return Ok(local.clone());
+        };
+        let port = entry as usize - self.plan.forward_entries().len();
+        if let Some(port) = &self.tape.borrow().ports[port] {
+            return Ok(port.clone());
+        }
+        let value = self.plan.steps()[step as usize].operands[operand as usize];
+        let made = leaf(local, &self.tracked(value)?)?;
+        self.tape.borrow_mut().ports[port] = Some(made.clone());
+        Ok(made)
+    }
+
+    /// Run the arithmetic of local step `step` recorded or not as its row says, and refuse a
+    /// result that is not tracked that way.
+    pub(super) async fn compute(&self, step: u32, work: impl Future<Output = Result<Tensor>>) -> Result<Tensor> {
+        let id = ValueId(self.plan.inputs() as u32 + step);
+        let planned = &self.plan.values()[id.0 as usize];
+        let result = crate::recording::in_mode(planned.tracked, work).await?;
+        let expected = self.plan.cotangent(id).map(|cotangent| cotangent.format.value_dtype());
+        let taped = result.gradient_spec().map(|spec| spec.dtype());
+        if result.format() != planned.label.format || taped != expected {
+            let op = self.plan.steps()[step as usize].op;
+            let at = Some(RefusedAt { step, op });
+            return Err(Refusal { at, cause: Cause::Tape }.into());
+        }
+        if planned.tracked {
+            self.tape.borrow_mut().locals[id.0 as usize] = Some(result.clone());
+        }
+        Ok(result)
+    }
+
+    /// The result of transition `step` as the run computes on it.
+    pub(super) fn arrived(&self, step: u32, result: &Tensor) -> Result<Tensor> {
+        self.cut(ValueId(self.plan.inputs() as u32 + step), result)
+    }
+}
+
+/// A region run at one coordinate: its local outputs, and what its backward pass needs.
+pub struct Run<const I: usize, const O: usize> {
+    pub(super) seat: Seat,
+    pub(super) outputs: [Option<Tensor>; O],
+}
+
+impl<const I: usize, const O: usize> core::fmt::Debug for Run<I, O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Run")
+            .field("coord", &self.seat.coord)
+            .field("pass", &self.seat.pass)
+            .field("outputs", &self.outputs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<const I: usize, const O: usize> Run<I, O> {
+    /// This coordinate's local tensors of the outputs: a replica whole, a shard as the held
+    /// pieces, `None` for a value that does not live here. An output the row tracks is a leaf,
+    /// so a caller that computes on it and takes a gradient reads the output's cotangent
+    /// there.
+    pub fn outputs(&self) -> &[Option<Tensor>; O] {
+        &self.outputs
+    }
+
+    /// The outputs of [`Self::outputs`], for a caller that runs no backward pass.
+    pub fn into_outputs(self) -> [Option<Tensor>; O] {
+        self.outputs
+    }
+
+    /// Take `cotangents`, one per output, back to the inputs.
+    ///
+    /// A cotangent is a local tensor spread as [`SemanticPlan::cotangent`] says for its value:
+    /// of a replica or a partial it is the whole cotangent, the same at every coordinate; of a
+    /// shard it is the cotangent of the held pieces. `None` adds nothing. The result has one
+    /// cotangent per input in the same sense, zeros included, and `None` for an input that is
+    /// not tracked or does not live here.
+    ///
+    /// Every coordinate that ran the region calls this. The exchanges are the backward entries
+    /// of the row under the pass number of the run, and a coordinate with nothing to send for
+    /// one sends zeros.
+    pub async fn backward(self, cotangents: [Option<Tensor>; O]) -> Result<[Option<Tensor>; I]> {
+        let seat = &self.seat;
+        let plan = &seat.plan;
+        // The run is over, so its tape no longer changes: these are its handles, and no borrow
+        // of it is held while the exchanges wait.
+        let (locals, ports) = {
+            let tape = seat.tape.borrow();
+            (tape.locals.clone(), tape.ports.clone())
+        };
+        let own = |label: &ValueLabel| {
+            label
+                .local_dims(seat.coord)
+                .map(|dims| (dims, label.format.value_dtype()))
+        };
+
+        // Every cotangent is checked before anything is sent.
+        for (output, cotangent) in cotangents.iter().enumerate() {
+            let Some(cotangent) = cotangent else { continue };
+            let label = plan.cotangent(plan.outputs()[output]);
+            let fits = label.as_ref().and_then(own).is_some_and(|(dims, dtype)| {
+                cotangent.device() == seat.device.as_ref()
+                    && *cotangent.shape() == *dims
+                    && cotangent.format() == StorageFormat::Dense(dtype)
+            });
+            if !fits {
+                let output = output as u32;
+                return Err(Refusal::from(Cause::Cotangent { output }).into());
+            }
+        }
+
+        // Nor does a pass start that an entry would stop halfway.
+        for entry in plan.backward_entries() {
+            if let ExchangeEntry::Backward {
+                transition: transition @ (Transition::ReduceScatter { .. } | Transition::TakeShard { .. }),
+                ..
+            } = entry
+            {
+                anyhow::bail!("no rule sends a cotangent back through {:?}", transition.kind());
+            }
+        }
+
+        let mut store = GradStore::new();
+        let local = |value: ValueId| {
+            locals[value.0 as usize]
+                .as_ref()
+                .context("a tracked value that lives here has a local tensor")
+        };
+        for (output, cotangent) in cotangents.iter().enumerate() {
+            if let Some(cotangent) = cotangent {
+                store
+                    .accumulate(local(plan.outputs()[output])?, Some(cotangent))
+                    .await?;
+            }
+        }
+
+        let forward = plan.forward_entries().len();
+        // By backward entry: what the transitions among its uses send back.
+        let mut sent_back: Box<[Option<Tensor>]> = vec![None; plan.backward_entries().len()].into();
+        for value in (0..plan.values().len()).rev() {
+            let id = ValueId(value as u32);
+            let Some(declared) = plan.cotangent(id) else { continue };
+
+            for (port, entry) in plan.backward_entries().iter().enumerate() {
+                let ExchangeEntry::Backward {
+                    value: at, transition, ..
+                } = entry
+                else {
+                    continue;
+                };
+                if *at != id {
+                    continue;
+                }
+                let entry = (forward + port) as u32;
+                let contributed = plan
+                    .contribution(entry)
+                    .context("a backward entry has a contribution")?;
+                let mine = match own(&contributed) {
+                    Some((dims, dtype)) => {
+                        let piled = match &ports[port] {
+                            Some(port) => store.get(port)?.cloned(),
+                            None => None,
+                        };
+                        Some(match (piled, sent_back[port].take()) {
+                            (Some(piled), Some(sent)) => piled.add(&sent).await?,
+                            (Some(only), None) | (None, Some(only)) => only,
+                            // Nothing reached this coordinate's share, and a zero is not silence.
+                            (None, None) => zeros(&dims, dtype, seat).await?,
+                        })
+                    }
+                    None => None,
+                };
+                let total = transit::exchange(seat, entry, transition, &contributed, &declared, mine.as_ref()).await?;
+                if let Some(total) = total {
+                    store.accumulate(local(id)?, Some(&total)).await?;
+                }
+            }
+
+            let Some(step) = value.checked_sub(plan.inputs()) else {
+                continue;
+            };
+            let planned = &plan.steps()[step];
+            let OpClass::Transition(transition) = &planned.class else {
+                continue;
+            };
+            let Some(result) = &locals[value] else { continue };
+            let Some(cotangent) = store.get(result)?.cloned() else {
+                continue;
+            };
+            let source = planned.operands[0];
+            let axis = transition.axis();
+            let index = seat.coord.index(axis);
+            match transition {
+                Transition::AllReduce { .. } => store.accumulate(local(source)?, Some(&cotangent)).await?,
+                Transition::BroadcastFrom { root, .. } => {
+                    if index == *root {
+                        store.accumulate(local(source)?, Some(&cotangent)).await?;
+                    }
+                }
+                Transition::AllGather { .. } => {
+                    let from = &plan.values()[source.0 as usize].label;
+                    let Some(Spread::Shard { tensor_axis, pieces }) = from.layout.spread(axis) else {
+                        anyhow::bail!("step {step} gathers a value that is not sharded along its axis");
+                    };
+                    let held = transit::take(&cotangent, *tensor_axis, &pieces.held_by(index)).await?;
+                    store.accumulate(local(source)?, Some(&held)).await?;
+                }
+                Transition::TakeShard { .. } | Transition::ReduceScatter { .. } => {
+                    let used = Use {
+                        step: step as u32,
+                        operand: 0,
+                    };
+                    // A result no output depends on sends nothing back.
+                    if let Some(entry) = plan.backward_entry(used) {
+                        let slot = &mut sent_back[entry as usize - forward];
+                        *slot = Some(match slot.take() {
+                            Some(sum) => sum.add(&cotangent).await?,
+                            None => cotangent,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(I);
+        for input in 0..I {
+            let id = ValueId(input as u32);
+            let label = plan.cotangent(id);
+            results.push(match label.as_ref().and_then(own) {
+                Some((dims, dtype)) => Some(match store.get(local(id)?)?.cloned() {
+                    Some(cotangent) => cotangent,
+                    None => zeros(&dims, dtype, seat).await?,
+                }),
+                None => None,
+            });
+        }
+        let mut results = results.into_iter();
+        Ok(core::array::from_fn(|_| results.next().flatten()))
+    }
+}
+
+async fn zeros(dims: &[usize], dtype: crate::DType, seat: &Seat) -> Result<Tensor> {
+    let bytes = vec![0; StorageFormat::Dense(dtype).bytes_for_shape(dims)?];
+    from_le_bytes(&bytes, dtype, dims, &seat.device).await
+}

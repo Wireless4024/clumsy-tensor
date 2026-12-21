@@ -66,6 +66,7 @@
 - [Measuring transform cost](tensors/transform-cost.md)
 - [Backward coverage](tensors/backward-coverage.md)
 - [Reusing tensor allocations](tensors/pools.md)
+- [Values spread over a mesh](tensors/mesh.md)
 
 # Models and weights
 

@@ -1,8 +1,79 @@
+use crate::execution::family;
+use crate::operation::record::{
+    SingleRule,
+    record_single,
+};
+use crate::operation::{
+    Contribution,
+    GradientSink,
+};
 use crate::{
     DType,
     Result,
     Tensor,
 };
+
+/// Sum of squares over the contracted axes, in the input's element type.
+///
+/// The value is [`sum_to_shape`](super::sum_to_shape) of the squared input, with that sum's
+/// element types, empty identity and reduction order. The derivative is a rule of its own, `2·x`
+/// spread over the contracted axes, so a tracked result keeps the input and no squared copy of
+/// it. The rule serves reverse mode, graph-building reverse mode and forward mode. Under forward
+/// capture the operation is the recorded `sqr` and sum, which replay with their own rules.
+pub async fn sum_squares_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
+    if crate::capture::is_active() {
+        // A captured detach replays as a detach and would cut the input off from its gradient.
+        return super::sum_to_shape(&input.sqr().await?, dims).await;
+    }
+    let tracked = family::track_values(&[input], "sum_squares_to_shape")?;
+    let output = super::sum_to_shape(&input.detach().sqr().await?, dims).await?;
+    if !tracked {
+        return Ok(output);
+    }
+    let gradient = family::float_gradient(output.dtype(), "sum_squares_to_shape")?;
+    record_single(output, [input.clone()], SumSquares, gradient)
+}
+
+#[derive(Debug)]
+struct SumSquares;
+impl SingleRule<1> for SumSquares {
+    fn key(&self) -> &'static str {
+        "sum of squares"
+    }
+    fn names(&self) -> &'static [&'static str] {
+        &["input"]
+    }
+    fn graph(&self) -> bool {
+        true
+    }
+    fn supports_jvp(&self, _: bool) -> bool {
+        true
+    }
+    async fn tangent(
+        &self,
+        [input]: &[Tensor; 1],
+        output: &Tensor,
+        [tangent]: &[Option<&Tensor>; 1],
+    ) -> Result<Option<Tensor>> {
+        let Some(tangent) = tangent else {
+            return Ok(None);
+        };
+        let shape: Vec<_> = output.layout().dims().collect();
+        let half = super::sum_to_shape(&input.mul(tangent).await?, &shape).await?;
+        Ok(Some(half.add(&half).await?))
+    }
+    async fn backward(
+        &self,
+        [input]: &[Tensor; 1],
+        _: &Tensor,
+        grad: &Tensor,
+        sink: &mut GradientSink<'_>,
+    ) -> Result<()> {
+        // The cotangent has the contracted shape: double it there, then broadcast over the input.
+        let value = grad.add(grad).await?.mul(input).await?;
+        sink.contribute(0, Contribution::Value(value)).await
+    }
+}
 
 /// Sum of squares after widening each input to F64, on the input's owner.
 /// This has the value and differentiation semantics of

@@ -1,0 +1,348 @@
+//! Regions: one member function, recorded as a plan row and then run by following that row.
+
+use core::cell::{
+    Cell,
+    RefCell,
+};
+use core::sync::atomic::{
+    AtomicU64,
+    Ordering,
+};
+use std::rc::Rc;
+
+use anyhow::Context as _;
+
+use super::plan::PlanBuilder;
+use super::refusal::{
+    Cause,
+    DrawFault,
+    InputFault,
+    Refusal,
+    RefusedAt,
+};
+use super::rules::{
+    compose,
+    shards_fit,
+};
+use super::tape::Tape;
+use super::value::Handle;
+use super::{
+    Exchange,
+    MeshAxis,
+    MeshCoord,
+    MeshShape,
+    MeshValue,
+    OpClass,
+    OpKey,
+    PlannedValue,
+    RegionOutput,
+    Run,
+    SemanticPlan,
+    Spread,
+    Step,
+    ValueId,
+    ValueLabel,
+};
+use crate::{
+    Device,
+    Tensor,
+};
+
+clumsy_runtime::task_local! { static SCOPE: Scope; }
+
+static NEXT_SCOPE: AtomicU64 = AtomicU64::new(0);
+
+/// The region the current task is in.
+struct Scope {
+    id: u64,
+    mode: Mode,
+}
+
+enum Mode {
+    /// A dry run: each step is checked against the rulebook and recorded.
+    Record(RefCell<PlanBuilder>),
+    /// A run: each step is checked against the row, then computed.
+    Follow { seat: Seat, next: Cell<u32> },
+}
+
+/// One coordinate's place in one run of a plan.
+#[derive(Clone)]
+pub(super) struct Seat {
+    pub(super) plan: Rc<SemanticPlan>,
+    pub(super) coord: MeshCoord,
+    pub(super) pass: u64,
+    pub(super) device: Device,
+    pub(super) exchange: Rc<dyn Exchange>,
+    pub(super) tape: Rc<RefCell<Tape>>,
+}
+
+/// A step that passed its check.
+pub(super) struct Recorded {
+    pub(super) handle: Handle,
+    /// In a run, where it runs and which step of the row it is.
+    pub(super) run: Option<(Seat, u32)>,
+}
+
+/// An input of a region as its author declares it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declared {
+    pub label: ValueLabel,
+    /// Whether a cotangent flows back to it.
+    pub tracked: bool,
+}
+
+/// Derive the plan row of `region` from the labels of its inputs. Nothing is computed: each
+/// operation checks the rulebook and records its step.
+///
+/// The row depends on no coordinate. Every coordinate of the mesh derives the same one, also
+/// for a value it does not hold, so the sender and the receiver of an exchange agree on its
+/// entry. A step is tracked when recording is on and one of its operands is tracked, so a
+/// region under [`no_grad`](crate::no_grad) owes no backward exchange.
+///
+/// A region takes its steps one at a time: it awaits each before it starts the next. The row
+/// lists them in that order, and a run that starts two at once may meet them in another one and
+/// be refused.
+pub async fn dry_run<const I: usize, const O: usize>(
+    mesh: MeshShape,
+    inputs: [Declared; I],
+    region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
+) -> crate::Result<SemanticPlan> {
+    let mut values = Vec::with_capacity(I);
+    for (input, Declared { label, tracked }) in inputs.into_iter().enumerate() {
+        let fault = if label.layout.mesh() != mesh {
+            Some(InputFault::OtherMesh)
+        } else if !shards_fit(&label) {
+            Some(InputFault::Shape)
+        } else if label.layout.partial_kind().is_some() {
+            Some(InputFault::Partial)
+        } else if tracked && label.cotangent().is_none() {
+            Some(InputFault::Cotangent)
+        } else {
+            None
+        };
+        if let Some(fault) = fault {
+            let input = input as u32;
+            return Err(Refusal::from(Cause::Input { input, fault }).into());
+        }
+        values.push(PlannedValue { label, tracked });
+    }
+    let id = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
+    let scope = Scope {
+        id,
+        mode: Mode::Record(RefCell::new(PlanBuilder::new(mesh, values))),
+    };
+    let handles = core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), None));
+    SCOPE
+        .scope(scope, async move {
+            let outputs = region(handles).await?;
+            SCOPE.with(|scope| scope.close(&outputs)?.context("a dry run closes with its row"))
+        })
+        .await
+}
+
+/// Run `region` at `coord` by following `plan`, the row a dry run of the same region gave.
+///
+/// `inputs` are this coordinate's local tensors on `device`: a replica whole, a shard as the
+/// pieces the coordinate holds, and `None` for a value that does not live here. Each step is
+/// checked against the row before it computes, and a run that leaves the row is refused. The
+/// outputs of the [`Run`] are local tensors in the same sense.
+///
+/// Every coordinate of the mesh runs the same region with the same `pass` and an `exchange`
+/// that reaches the others. A transition hands data over under keys made of `pass`, its entry
+/// in the row and the two coordinates, so `pass` belongs to one run among those in flight on
+/// the exchange. What a coordinate receives is decoded on `device`.
+///
+/// What is tracked is the row's to say. The history of every input ends at the run, the
+/// recording mode around the call is not read, and a step records exactly when its row tracks
+/// its result. [`Run::backward`] is the way back to the inputs.
+pub async fn follow<const I: usize, const O: usize>(
+    plan: &Rc<SemanticPlan>,
+    coord: MeshCoord,
+    pass: u64,
+    device: &Device,
+    exchange: Rc<dyn Exchange>,
+    inputs: [Option<Tensor>; I],
+    region: impl AsyncFnOnce([MeshValue; I]) -> crate::Result<[RegionOutput; O]>,
+) -> crate::Result<Run<I, O>> {
+    let mesh = plan.mesh();
+    mesh.check(coord)?;
+    for (value, planned) in plan.values().iter().enumerate() {
+        for axis in MeshAxis::ALL {
+            let Some(Spread::Shard { pieces, .. }) = planned.label.layout.spread(axis) else {
+                continue;
+            };
+            if (0..mesh.extent(axis)).any(|holder| pieces.held_by(holder).is_empty()) {
+                let value = value as u32;
+                return Err(Refusal::from(Cause::EmptyShard { value, axis }).into());
+            }
+        }
+    }
+    let refuse = |input: usize, fault| {
+        let input = input as u32;
+        Refusal::from(Cause::Input { input, fault })
+    };
+    if plan.inputs() != I {
+        return Err(refuse(plan.inputs().min(I), InputFault::Count).into());
+    }
+    for (input, local) in inputs.iter().enumerate() {
+        let label = &plan.values()[input].label;
+        let fits = match (label.local_dims(coord), local) {
+            (None, None) => true,
+            (Some(dims), Some(local)) => {
+                local.device() == device.as_ref() && *local.shape() == *dims && local.format() == label.format
+            }
+            _ => false,
+        };
+        if !fits {
+            return Err(refuse(input, InputFault::Payload).into());
+        }
+        // A caller's leaf takes its cotangent back in the element type it declared.
+        let declared = local.as_ref().and_then(Tensor::gradient_spec);
+        let given = plan.cotangent(ValueId(input as u32));
+        if let (Some(declared), Some(given)) = (declared, given)
+            && declared.dtype() != given.format.value_dtype()
+        {
+            return Err(refuse(input, InputFault::Cotangent).into());
+        }
+    }
+    let id = NEXT_SCOPE.fetch_add(1, Ordering::Relaxed);
+    let seat = Seat {
+        plan: plan.clone(),
+        coord,
+        pass,
+        device: device.clone(),
+        exchange,
+        tape: Tape::new(plan),
+    };
+    let mut locals = Vec::with_capacity(I);
+    for (input, local) in inputs.iter().enumerate() {
+        locals.push(match local {
+            Some(local) => Some(seat.cut(ValueId(input as u32), local)?),
+            None => None,
+        });
+    }
+    let mut locals = locals.into_iter();
+    let handles = core::array::from_fn(|input| MeshValue::input(id, ValueId(input as u32), locals.next().flatten()));
+    let scope = Scope {
+        id,
+        mode: Mode::Follow {
+            seat: seat.clone(),
+            next: Cell::new(0),
+        },
+    };
+    let mut outputs = SCOPE
+        .scope(scope, async move {
+            let outputs = region(handles).await?;
+            SCOPE.with(|scope| scope.close(&outputs))?;
+            Ok::<_, anyhow::Error>(outputs.map(RegionOutput::into_local))
+        })
+        .await?;
+    for (output, local) in outputs.iter_mut().enumerate() {
+        if let Some(tensor) = local {
+            *tensor = seat.hand_out(plan.outputs()[output], tensor)?;
+        }
+    }
+    Ok(Run { seat, outputs })
+}
+
+/// Check one operation of the current region and record it as the next step. `partial` is the
+/// outcome the caller's return type states.
+pub(super) fn record(op: OpKey, class: OpClass, operands: &[Handle], partial: bool) -> Result<Recorded, Refusal> {
+    SCOPE
+        .try_with(|scope| scope.record(op, class, operands, partial))
+        .unwrap_or_else(|| Err(Cause::NoPlan.into()))
+}
+
+impl Scope {
+    fn own(&self, handle: Handle) -> Result<ValueId, Refusal> {
+        if handle.scope == self.id {
+            Ok(handle.id)
+        } else {
+            Err(Cause::ForeignValue.into())
+        }
+    }
+
+    fn record(&self, op: OpKey, class: OpClass, operands: &[Handle], partial: bool) -> Result<Recorded, Refusal> {
+        let step = match &self.mode {
+            Mode::Record(plan) => plan.borrow().next_step(),
+            Mode::Follow { next, .. } => next.get(),
+        };
+        let at = Some(RefusedAt { step, op });
+        let refuse = |refusal: Refusal| Refusal { at, ..refusal };
+        let operands = operands
+            .iter()
+            .map(|&operand| self.own(operand))
+            .collect::<Result<Box<[_]>, _>>()
+            .map_err(refuse)?;
+        let wrong_outcome = Cause::WrongOutcome {
+            expected_partial: partial,
+        };
+        match &self.mode {
+            Mode::Record(plan) => {
+                let mut plan = plan.borrow_mut();
+                if let OpClass::Draw { site, label, .. } = &class {
+                    let fault = if label.layout.mesh() != plan.mesh() {
+                        Some(DrawFault::OtherMesh)
+                    } else if plan.draws(*site) {
+                        Some(DrawFault::Site)
+                    } else {
+                        None
+                    };
+                    if let Some(fault) = fault {
+                        return Err(refuse(Cause::Draw(fault).into()));
+                    }
+                }
+                let labels: Vec<&ValueLabel> = operands.iter().map(|&operand| &plan.value(operand).label).collect();
+                let label = compose(&class, &labels).map_err(refuse)?;
+                if label.layout.partial_kind().is_some() != partial {
+                    return Err(refuse(wrong_outcome.into()));
+                }
+                // A step is on the tape when recording is on and a cotangent can reach an
+                // operand.
+                let tracked =
+                    crate::recording::enabled() && operands.iter().any(|&operand| plan.value(operand).tracked);
+                let id = plan.push(Step { op, class, operands }, PlannedValue { label, tracked });
+                Ok(Recorded {
+                    handle: Handle { scope: self.id, id },
+                    run: None,
+                })
+            }
+            Mode::Follow { seat, next } => {
+                let plan = &seat.plan;
+                if plan.steps().get(step as usize) != Some(&Step { op, class, operands }) {
+                    return Err(refuse(Cause::Strayed.into()));
+                }
+                let id = ValueId(plan.inputs() as u32 + step);
+                let planned = plan
+                    .value(id)
+                    .is_some_and(|value| value.label.layout.partial_kind().is_some());
+                if planned != partial {
+                    return Err(refuse(wrong_outcome.into()));
+                }
+                next.set(step + 1);
+                Ok(Recorded {
+                    handle: Handle { scope: self.id, id },
+                    run: Some((seat.clone(), step)),
+                })
+            }
+        }
+    }
+
+    /// End the region. A dry run gives its row. A run must have taken every step of its row and
+    /// hand back the row's outputs.
+    fn close(&self, outputs: &[RegionOutput]) -> Result<Option<SemanticPlan>, Refusal> {
+        let outputs = outputs
+            .iter()
+            .map(|output| self.own(output.handle()))
+            .collect::<Result<Box<[_]>, _>>()?;
+        match &self.mode {
+            Mode::Record(plan) => Ok(Some(plan.borrow().finish(outputs)?)),
+            Mode::Follow { seat, next } => {
+                if next.get() as usize != seat.plan.steps().len() || *outputs != *seat.plan.outputs() {
+                    return Err(Cause::Strayed.into());
+                }
+                Ok(None)
+            }
+        }
+    }
+}

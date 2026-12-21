@@ -45,8 +45,8 @@ pub mod linalg {
 }
 pub mod loss;
 pub mod pointwise;
-/// Reductions to a right-aligned target shape, widened sum of squares and
-/// explicit extremum selection. For axis reductions use [`crate::Tensor::sum`],
+/// Reductions to a right-aligned target shape, sums of squares, weighted sums that
+/// carry their weight, and explicit extremum selection. For axis reductions use [`crate::Tensor::sum`],
 /// [`crate::Tensor::mean`], [`crate::Tensor::min`] and [`crate::Tensor::max`].
 pub mod reduction {
     pub use crate::reduce::{
@@ -54,10 +54,14 @@ pub mod reduction {
         extreme_index,
         extreme_index_on_owner,
         max_to_shape,
+        max_with_index,
         mean_to_shape,
         min_to_shape,
         sum_squares_f64,
+        sum_squares_to_shape,
         sum_to_shape,
+        weighted_mean_to_shape,
+        weighted_sum_to_shape,
     };
 }
 pub mod shape;

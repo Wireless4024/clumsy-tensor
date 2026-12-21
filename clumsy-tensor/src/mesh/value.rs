@@ -1,0 +1,340 @@
+//! The values of a region. A partial is a type of its own with only the linear operations.
+//!
+//! Every method checks its operands and records its step before its first suspension point, so
+//! a step the rulebook or the row turns down is refused before any arithmetic. In a dry run
+//! nothing else happens. In a run the step is then computed on this coordinate's local tensors,
+//! when its result lives here, and a result that is not what the row says is refused after it.
+
+use std::sync::Arc;
+
+use clumsy_compute::ops::{
+    Add,
+    Mul,
+    Silu,
+};
+
+use super::scope::{
+    Recorded,
+    Seat,
+    record,
+};
+use super::{
+    MeshAxis,
+    OpClass,
+    OpKey,
+    PieceMap,
+    Transition,
+    ValueId,
+    transit,
+};
+use crate::{
+    Result,
+    Tensor,
+};
+
+const ADD: OpKey = OpKey::of::<Add>();
+const MUL: OpKey = OpKey::of::<Mul>();
+const LINEAR: OpKey = OpKey {
+    key: "clumsy.mesh.linear",
+    version: 1,
+};
+const LINEAR_CLASS: OpClass = OpClass::MatMul { rhs_transposed: true };
+
+/// A value of one region.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Handle {
+    pub(super) scope: u64,
+    pub(super) id: ValueId,
+}
+
+/// A value and, in a run, this coordinate's local tensor of it.
+#[derive(Clone, Debug)]
+struct Held {
+    handle: Handle,
+    local: Option<Tensor>,
+}
+
+/// A whole distributed value inside a region: along every mesh axis it is a replica, a shard,
+/// or lives at one index.
+#[derive(Clone, Debug)]
+pub struct MeshValue(Held);
+
+/// Contributions to a sum that has not happened yet.
+///
+/// The operations a sum cannot pass through are not methods of this type, so a region that
+/// applies one to contributions does not compile. An activation:
+///
+/// ```compile_fail,E0599
+/// # use clumsy_tensor::mesh::MeshPartial;
+/// async fn nonlinear(partial: &MeshPartial) -> clumsy_tensor::Result<()> {
+///     partial.silu().await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// A bias added to every contribution:
+///
+/// ```compile_fail,E0308
+/// # use clumsy_tensor::mesh::{MeshPartial, MeshValue};
+/// async fn bias(partial: &MeshPartial, bias: &MeshValue) -> clumsy_tensor::Result<()> {
+///     partial.add(bias).await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// A product of two partials:
+///
+/// ```compile_fail,E0308
+/// # use clumsy_tensor::mesh::MeshPartial;
+/// async fn product(lhs: &MeshPartial, rhs: &MeshPartial) -> clumsy_tensor::Result<()> {
+///     lhs.mul(rhs).await?;
+///     Ok(())
+/// }
+/// ```
+///
+/// Reducing first makes each of them legal:
+///
+/// ```
+/// # use clumsy_tensor::mesh::{MeshAxis, MeshPartial, MeshValue};
+/// async fn reduced(lhs: &MeshPartial, rhs: &MeshPartial, bias: &MeshValue) -> clumsy_tensor::Result<MeshValue> {
+///     let lhs = lhs.all_reduce(MeshAxis::Slice).await?;
+///     let rhs = rhs.all_reduce(MeshAxis::Slice).await?;
+///     lhs.mul(&rhs).await?.silu().await?.add(bias).await
+/// }
+/// ```
+#[derive(Clone, Debug)]
+pub struct MeshPartial(Held);
+
+/// What a region hands back.
+#[derive(Clone, Debug)]
+pub enum RegionOutput {
+    Value(MeshValue),
+    Partial(MeshPartial),
+}
+
+impl RegionOutput {
+    pub(super) fn handle(&self) -> Handle {
+        match self {
+            Self::Value(MeshValue(held)) | Self::Partial(MeshPartial(held)) => held.handle,
+        }
+    }
+
+    pub(super) fn into_local(self) -> Option<Tensor> {
+        match self {
+            Self::Value(MeshValue(held)) | Self::Partial(MeshPartial(held)) => held.local,
+        }
+    }
+}
+
+impl From<MeshValue> for RegionOutput {
+    fn from(value: MeshValue) -> Self {
+        Self::Value(value)
+    }
+}
+
+impl From<MeshPartial> for RegionOutput {
+    fn from(partial: MeshPartial) -> Self {
+        Self::Partial(partial)
+    }
+}
+
+/// Where and as which step a recorded step computes, when its result lives at this coordinate.
+fn computing(recorded: &Recorded) -> Option<(&Seat, u32)> {
+    let (seat, step) = recorded.run.as_ref()?;
+    let result = seat.plan.inputs() + *step as usize;
+    let lives = seat.plan.values()[result].label.layout.holds(seat.coord);
+    lives.then_some((seat, *step))
+}
+
+fn local(operand: &Held) -> Result<&Tensor> {
+    match &operand.local {
+        Some(local) => Ok(local),
+        None => anyhow::bail!("an operand of a step that runs here has no local tensor"),
+    }
+}
+
+/// A step without operands: `make` gives its result where the result lives.
+pub(super) async fn source(
+    op: OpKey,
+    class: OpClass,
+    make: impl AsyncFnOnce(&Seat, u32) -> Result<Tensor>,
+) -> Result<MeshValue> {
+    let recorded = record(op, class, &[], false)?;
+    let local = match computing(&recorded) {
+        Some((seat, step)) => Some(seat.compute(step, make(seat, step)).await?),
+        None => None,
+    };
+    Ok(MeshValue(Held {
+        handle: recorded.handle,
+        local,
+    }))
+}
+
+async fn unary(
+    op: OpKey,
+    class: OpClass,
+    partial: bool,
+    source: &Held,
+    compute: impl AsyncFnOnce(&Tensor) -> Result<Tensor>,
+) -> Result<Held> {
+    let recorded = record(op, class, &[source.handle], partial)?;
+    let local = match computing(&recorded) {
+        Some((seat, step)) => {
+            let source = seat.operand(step, 0, local(source)?)?;
+            Some(seat.compute(step, compute(&source)).await?)
+        }
+        None => None,
+    };
+    Ok(Held {
+        handle: recorded.handle,
+        local,
+    })
+}
+
+async fn binary(
+    op: OpKey,
+    class: OpClass,
+    partial: bool,
+    [lhs, rhs]: [&Held; 2],
+    compute: impl AsyncFnOnce(&Tensor, &Tensor) -> Result<Tensor>,
+) -> Result<Held> {
+    let recorded = record(op, class, &[lhs.handle, rhs.handle], partial)?;
+    let local = match computing(&recorded) {
+        Some((seat, step)) => {
+            let lhs = seat.operand(step, 0, local(lhs)?)?;
+            let rhs = seat.operand(step, 1, local(rhs)?)?;
+            Some(seat.compute(step, compute(&lhs, &rhs)).await?)
+        }
+        None => None,
+    };
+    Ok(Held {
+        handle: recorded.handle,
+        local,
+    })
+}
+
+async fn add(partial: bool, operands: [&Held; 2]) -> Result<Held> {
+    binary(ADD, OpClass::Add, partial, operands, async |lhs, rhs| {
+        lhs.add(rhs).await
+    })
+    .await
+}
+
+async fn mul(partial: bool, operands: [&Held; 2]) -> Result<Held> {
+    binary(MUL, OpClass::Mul, partial, operands, async |lhs, rhs| {
+        lhs.mul(rhs).await
+    })
+    .await
+}
+
+/// The matrix product of the left operand with the transpose of the right one.
+async fn linear(partial: bool, operands: [&Held; 2]) -> Result<Held> {
+    let product = async |input: &Tensor, weight: &Tensor| input.matmul(&weight.transpose(-2, -1)?, None).await;
+    binary(LINEAR, LINEAR_CLASS, partial, operands, product).await
+}
+
+async fn transition(transition: Transition, source: &Held) -> Result<Held> {
+    let op = OpKey::transition(transition.kind());
+    let recorded = record(op, OpClass::Transition(transition), &[source.handle], false)?;
+    let local = match &recorded.run {
+        Some((seat, step)) => match transit::run(seat, *step, source.local.as_ref()).await? {
+            Some(result) => Some(seat.arrived(*step, &result)?),
+            None => None,
+        },
+        None => None,
+    };
+    Ok(Held {
+        handle: recorded.handle,
+        local,
+    })
+}
+
+impl MeshValue {
+    pub(super) fn input(scope: u64, id: ValueId, local: Option<Tensor>) -> Self {
+        Self(Held {
+            handle: Handle { scope, id },
+            local,
+        })
+    }
+
+    /// `x * sigmoid(x)`, element by element.
+    pub async fn silu(&self) -> Result<Self> {
+        let silu = async |input: &Tensor| input.silu().await;
+        Ok(Self(
+            unary(OpKey::of::<Silu>(), OpClass::Elementwise, false, &self.0, silu).await?,
+        ))
+    }
+
+    pub async fn add(&self, other: &Self) -> Result<Self> {
+        Ok(Self(add(false, [&self.0, &other.0]).await?))
+    }
+
+    pub async fn mul(&self, other: &Self) -> Result<Self> {
+        Ok(Self(mul(false, [&self.0, &other.0]).await?))
+    }
+
+    /// The matrix product of `self` with the transpose of `weight`, whose shape is
+    /// `[out, in]`. It is refused when the result is a partial: [`Self::linear_partial`]
+    /// states that outcome.
+    pub async fn linear(&self, weight: &Self) -> Result<Self> {
+        Ok(Self(linear(false, [&self.0, &weight.0]).await?))
+    }
+
+    /// The same product where both operands hold the same pieces of the contracted axis, so
+    /// each coordinate computes one term of the sum. It is refused when the result is whole.
+    pub async fn linear_partial(&self, weight: &Self) -> Result<MeshPartial> {
+        Ok(MeshPartial(linear(true, [&self.0, &weight.0]).await?))
+    }
+
+    /// Shard to replica along `axis`.
+    pub async fn all_gather(&self, axis: MeshAxis) -> Result<Self> {
+        Ok(Self(transition(Transition::AllGather { axis }, &self.0).await?))
+    }
+
+    /// Replica to shard along `axis`: each coordinate keeps its pieces of `tensor_axis`.
+    pub async fn take_shard(&self, axis: MeshAxis, tensor_axis: usize, pieces: Arc<PieceMap>) -> Result<Self> {
+        let take = Transition::TakeShard {
+            axis,
+            tensor_axis,
+            pieces,
+        };
+        Ok(Self(transition(take, &self.0).await?))
+    }
+
+    /// A value that lives at index `root` of `axis` to a replica along it.
+    pub async fn broadcast_from(&self, axis: MeshAxis, root: u32) -> Result<Self> {
+        Ok(Self(
+            transition(Transition::BroadcastFrom { axis, root }, &self.0).await?,
+        ))
+    }
+}
+
+impl MeshPartial {
+    pub async fn add(&self, other: &Self) -> Result<Self> {
+        Ok(Self(add(true, [&self.0, &other.0]).await?))
+    }
+
+    pub async fn mul(&self, whole: &MeshValue) -> Result<Self> {
+        Ok(Self(mul(true, [&self.0, &whole.0]).await?))
+    }
+
+    /// The matrix product of every contribution with the transpose of `weight`.
+    pub async fn linear(&self, weight: &MeshValue) -> Result<Self> {
+        Ok(Self(linear(true, [&self.0, &weight.0]).await?))
+    }
+
+    /// Partial to replica along `axis`: every coordinate ends with the sum.
+    pub async fn all_reduce(&self, axis: MeshAxis) -> Result<MeshValue> {
+        Ok(MeshValue(transition(Transition::AllReduce { axis }, &self.0).await?))
+    }
+
+    /// Partial to shard along `axis`: each coordinate ends with its pieces of the sum.
+    pub async fn reduce_scatter(&self, axis: MeshAxis, tensor_axis: usize, pieces: Arc<PieceMap>) -> Result<MeshValue> {
+        let scatter = Transition::ReduceScatter {
+            axis,
+            tensor_axis,
+            pieces,
+        };
+        Ok(MeshValue(transition(scatter, &self.0).await?))
+    }
+}

@@ -1,0 +1,126 @@
+//! Distributed values: what each coordinate's local tensor means for one logical value.
+//!
+//! A mesh names the logical axes of a World: replica, stage and slice. A value lives on part of
+//! that mesh. Along each axis it is spread over, its [`MeshLayout`] says whether the local
+//! tensors are shards, replicas or partial contributions to a reduction. A [`PieceMap`] cuts one
+//! tensor axis into logical pieces and records who holds each piece, and an [`ExchangeKey`]
+//! names one hand-off between two coordinates.
+//!
+//! In a World of one ([`MeshShape::ONE`]) there is a single coordinate and it holds every value
+//! whole: [`MeshLayout::world_of_one`] and [`PieceMap::whole`] describe that case.
+//!
+//! The rulebook works on labels alone. [`compose`] gives the label of an operation's result or
+//! the [`Refusal`] that names the missing step, and [`adjoint`] says how the cotangents it
+//! sends back are spread. A region is one member function over [`MeshValue`] and
+//! [`MeshPartial`]. [`dry_run`] records it as a [`SemanticPlan`]: its steps, the exchanges its
+//! transitions perform, and the exchanges its backward pass owes. [`follow`] then runs the same
+//! region at one coordinate on its local tensors: every step is checked against the row, and a
+//! transition hands its payloads to the other coordinates through an [`Exchange`]. The [`Run`]
+//! it returns takes cotangents of the outputs back to the inputs, through the backward
+//! exchanges of the row. A region gets its random values from [`uniform`] and [`normal`]: each
+//! element is addressed by a [`DrawKey`] and its place in the global shape, so every coordinate
+//! draws the elements it holds whatever the others do.
+//!
+//! Labels and plans are plain data. They name no tensor or device, only a storage format, so
+//! they can be built, compared and sent to another thread without touching a payload.
+
+mod draw;
+mod error;
+mod exchange;
+mod handoff;
+mod identity;
+mod layout;
+mod pieces;
+mod plan;
+mod refusal;
+mod rules;
+mod scope;
+mod tape;
+mod transit;
+mod value;
+
+pub use draw::{
+    Distribution,
+    DrawKey,
+    normal,
+    uniform,
+};
+pub use error::MeshError;
+pub use exchange::ExchangeKey;
+pub use handoff::{
+    Exchange,
+    LocalExchange,
+};
+pub use identity::{
+    MeshAxis,
+    MeshCoord,
+    MeshShape,
+};
+pub use layout::{
+    MeshLayout,
+    ReduceKind,
+    Spread,
+};
+pub use pieces::{
+    PieceMap,
+    PieceSet,
+};
+pub use plan::{
+    ExchangeEntry,
+    OpKey,
+    PlannedValue,
+    SemanticPlan,
+    Step,
+    Use,
+    ValueId,
+};
+pub use refusal::{
+    Algorithm,
+    Cause,
+    DrawFault,
+    InputFault,
+    Lowering,
+    Refusal,
+    RefusedAt,
+    Rule,
+};
+pub use rules::{
+    OpClass,
+    Transition,
+    TransitionKind,
+    ValueLabel,
+    adjoint,
+    compose,
+    declared_cotangent,
+};
+pub use scope::{
+    Declared,
+    dry_run,
+    follow,
+};
+pub use tape::Run;
+pub use value::{
+    MeshPartial,
+    MeshValue,
+    RegionOutput,
+};
+
+// Labels, refusals and plans are plain data that another thread may read.
+const _: () = {
+    const fn crosses_threads<T: Send + Sync>() {}
+    crosses_threads::<MeshError>();
+    crosses_threads::<ExchangeKey>();
+    crosses_threads::<MeshAxis>();
+    crosses_threads::<MeshCoord>();
+    crosses_threads::<MeshShape>();
+    crosses_threads::<MeshLayout>();
+    crosses_threads::<ReduceKind>();
+    crosses_threads::<Spread>();
+    crosses_threads::<PieceMap>();
+    crosses_threads::<PieceSet>();
+    crosses_threads::<ValueLabel>();
+    crosses_threads::<OpClass>();
+    crosses_threads::<DrawKey>();
+    crosses_threads::<Refusal>();
+    crosses_threads::<SemanticPlan>();
+};

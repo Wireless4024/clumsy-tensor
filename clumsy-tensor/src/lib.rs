@@ -84,6 +84,7 @@ pub use clumsy_kernels::data::row_sort::{
 mod dims;
 pub mod dynamics;
 mod layout;
+pub mod mesh;
 pub mod optim;
 pub use dims::{
     D,
