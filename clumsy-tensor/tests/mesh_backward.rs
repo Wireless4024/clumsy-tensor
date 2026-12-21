@@ -25,7 +25,10 @@ use clumsy_tensor::mesh::{
     dry_run,
     follow,
 };
-use clumsy_tensor::operation::reduction::sum_squares_to_shape;
+use clumsy_tensor::operation::reduction::{
+    sum_squares_to_shape,
+    weighted_mean_to_shape,
+};
 use clumsy_tensor::operation::shape::cat;
 use clumsy_tensor::{
     DType,
@@ -524,6 +527,123 @@ async fn a_sum_of_squares_adds_its_terms_and_sends_twice_the_value_back() -> Res
     for (slice, [share]) in [(0, cotangents.0), (1, cotangents.1)] {
         let expected = held(&cotangent, 1, &pieces, slice).await?;
         assert_eq!(values(&share.unwrap()).await?, values(&expected).await?);
+    }
+    assert_eq!(exchange.pending(), 0);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn a_weighted_mean_divides_what_its_owners_add_up() -> Result<()> {
+    // The first slice holds two pieces that are not adjacent, and four of the seven columns.
+    let pieces = Arc::new(PieceMap::new(7, 1, &[1, 4], &[0, 1, 0], 2).unwrap());
+    let rows = Arc::new(PieceMap::new(3, 1, &[1], &[1, 0], 2).unwrap());
+    let shard = || Spread::Shard {
+        tensor_axis: 1,
+        pieces: pieces.clone(),
+    };
+    // Every value is a short binary fraction and the weights of a row add up to a power of
+    // two, so no step rounds, in whichever order the shares are added.
+    let input = ramp(&[3, 7], 0.5);
+    let row = [1., 1., 1., 1., 1., 1., 2.];
+    let weights: Vec<f64> = [1., 2., 0.5]
+        .iter()
+        .flat_map(|scale| row.map(|weight| scale * weight))
+        .collect();
+    let weights = Tensor::from_slice(&weights, &[3, 7])?;
+    let (to_whole, to_rows) = (ramp(&[3, 1], 1.), ramp(&[3, 1], 0.25));
+
+    let (leaf, weight_leaf) = (input.with_grad()?, weights.with_grad()?);
+    let reference = weighted_mean_to_shape(&leaf, &weight_leaf, &[3, 1]).await?;
+    let seed = to_whole.add(&to_rows).await?;
+    let grads = backward(&reference, Some(&seed), BackwardMode::Detached).await?;
+    let input_reference = grads.get(&leaf)?.expect("an input cotangent").clone();
+    let weight_reference = grads.get(&weight_leaf)?.expect("a weight cotangent").clone();
+
+    let region = async |[input, weights]: [MeshValue; 2]| {
+        let mean = input.weighted_mean(&weights, &[1]).await?;
+        let whole = mean.all_reduce(SLICE).await?;
+        let scattered = mean.reduce_scatter(SLICE, 0, rows.clone()).await?;
+        Ok([RegionOutput::from(whole), scattered.into()])
+    };
+    let inputs = [tracked(&[3, 7], shard()), tracked(&[3, 7], shard())];
+    let plan = Rc::new(dry_run(two(), inputs, region).await?);
+    // One exchange for each reduction, and one to gather what the scattered mean sends back.
+    assert_eq!(plan.forward_entries().len(), 2);
+    assert_eq!(plan.backward_entries().len(), 1);
+    let exchange = Rc::new(LocalExchange::new());
+    let local = async |slice| {
+        let input = held(&input, 1, &pieces, slice).await?;
+        let weights = held(&weights, 1, &pieces, slice).await?;
+        Ok::<_, Error>([Some(input), Some(weights)])
+    };
+    let run = |slice, inputs| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region);
+    let (first, second) = try_join(run(0, local(0).await?), run(1, local(1).await?)).await?;
+    for (slice, run) in [(0, &first), (1, &second)] {
+        let [whole, scattered] = run.outputs();
+        assert_eq!(values(whole.as_ref().unwrap()).await?, values(&reference).await?);
+        let expected = held(&reference, 0, &rows, slice).await?;
+        assert_eq!(values(scattered.as_ref().unwrap()).await?, values(&expected).await?);
+    }
+    let seeds = async |slice| {
+        let scattered = held(&to_rows, 0, &rows, slice).await?;
+        Ok::<_, Error>([Some(to_whole.clone()), Some(scattered)])
+    };
+    let cotangents = try_join(first.backward(seeds(0).await?), second.backward(seeds(1).await?)).await?;
+    for (slice, [input, weight]) in [(0, cotangents.0), (1, cotangents.1)] {
+        let expected = held(&input_reference, 1, &pieces, slice).await?;
+        assert_eq!(values(&input.unwrap()).await?, values(&expected).await?);
+        let expected = held(&weight_reference, 1, &pieces, slice).await?;
+        assert_eq!(values(&weight.unwrap()).await?, values(&expected).await?);
+    }
+    assert_eq!(exchange.pending(), 0);
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+async fn weights_that_are_not_tracked_get_nothing_back() -> Result<()> {
+    let pieces = Arc::new(PieceMap::new(4, 1, &[1], &[0, 1], 2).unwrap());
+    let shard = || Spread::Shard {
+        tensor_axis: 0,
+        pieces: pieces.clone(),
+    };
+    // Four rows that count for one, three, two and two samples: eight in all, so the mean is
+    // exact.
+    let input = ramp(&[4, 2], 0.5);
+    let counts = Tensor::from_slice(&[1., 1., 3., 3., 2., 2., 2., 2.], &[4, 2])?;
+    let seed = ramp(&[1, 2], 1.);
+
+    let leaf = input.with_grad()?;
+    let reference = weighted_mean_to_shape(&leaf, &counts, &[1, 2]).await?;
+    let grads = backward(&reference, Some(&seed), BackwardMode::Detached).await?;
+    let cotangent = grads.get(&leaf)?.expect("an input cotangent").clone();
+
+    let region = async |[input, counts]: [MeshValue; 2]| {
+        let mean = input.weighted_mean(&counts, &[0]).await?;
+        Ok([RegionOutput::from(mean.all_reduce(SLICE).await?)])
+    };
+    let inputs = [tracked(&[4, 2], shard()), declared(over(shard()), &[4, 2], false)];
+    let plan = Rc::new(dry_run(two(), inputs, region).await?);
+    let exchange = Rc::new(LocalExchange::new());
+    let local = async |slice| {
+        let input = held(&input, 0, &pieces, slice).await?;
+        let counts = held(&counts, 0, &pieces, slice).await?;
+        Ok::<_, Error>([Some(input), Some(counts)])
+    };
+    let run = |slice, inputs| follow(&plan, at(slice), PASS, &Device::Cpu, exchange.clone(), inputs, region);
+    let (first, second) = try_join(run(0, local(0).await?), run(1, local(1).await?)).await?;
+    for run in [&first, &second] {
+        let [mean] = run.outputs();
+        assert_eq!(values(mean.as_ref().unwrap()).await?, values(&reference).await?);
+    }
+    let cotangents = try_join(
+        first.backward([Some(seed.clone())]),
+        second.backward([Some(seed.clone())]),
+    )
+    .await?;
+    for (slice, [input, counts]) in [(0, cotangents.0), (1, cotangents.1)] {
+        let expected = held(&cotangent, 0, &pieces, slice).await?;
+        assert_eq!(values(&input.unwrap()).await?, values(&expected).await?);
+        assert!(counts.is_none());
     }
     assert_eq!(exchange.pending(), 0);
     Ok(())

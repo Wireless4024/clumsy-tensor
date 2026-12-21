@@ -1,6 +1,7 @@
-//! The values of a region. A partial is a type of its own with only the linear operations.
+//! The values of a region. A partial is a type of its own with only the linear operations, and
+//! a weighted mean one with only its reductions.
 //!
-//! Every method checks its operands and records its step before its first suspension point, so
+//! Every method checks its operands and records its steps before its first suspension point, so
 //! a step the rulebook or the row turns down is refused before any arithmetic. In a dry run
 //! nothing else happens. In a run the step is then computed on this coordinate's local tensors,
 //! when its result lives here, and a result that is not what the row says is refused after it.
@@ -27,7 +28,11 @@ use super::{
     ValueId,
     transit,
 };
-use crate::reduce::sum_squares_to_shape;
+use crate::operation::shape::stack;
+use crate::reduce::{
+    sum_squares_to_shape,
+    weighted_sum_to_shape,
+};
 use crate::{
     Result,
     Tensor,
@@ -42,6 +47,14 @@ const LINEAR: OpKey = OpKey {
 const LINEAR_CLASS: OpClass = OpClass::MatMul { rhs_transposed: true };
 const SUM_SQUARES: OpKey = OpKey {
     key: "clumsy.mesh.sum_squares",
+    version: 1,
+};
+const WEIGHTED_SUM: OpKey = OpKey {
+    key: "clumsy.mesh.weighted_sum",
+    version: 1,
+};
+const PAIR_QUOTIENT: OpKey = OpKey {
+    key: "clumsy.mesh.pair_quotient",
     version: 1,
 };
 
@@ -109,6 +122,12 @@ pub struct MeshValue(Held);
 /// ```
 #[derive(Clone, Debug)]
 pub struct MeshPartial(Held);
+
+/// A weighted mean that has not happened yet: each coordinate holds its share of `Σ w·x` and of
+/// `Σ w` as a pair along a last axis of extent two. Its reductions are its only operations, and
+/// a region does not hand it back.
+#[derive(Clone, Debug)]
+pub struct MeshMean(Held);
 
 /// What a region hands back.
 #[derive(Clone, Debug)]
@@ -238,18 +257,52 @@ async fn linear(partial: bool, operands: [&Held; 2]) -> Result<Held> {
     binary(LINEAR, LINEAR_CLASS, partial, operands, product).await
 }
 
+/// Run the recorded transition on this coordinate's local tensor of its source.
+async fn carry(recorded: &Recorded, source: &Held) -> Result<Option<Tensor>> {
+    let Some((seat, step)) = &recorded.run else {
+        return Ok(None);
+    };
+    match transit::run(seat, *step, source.local.as_ref()).await? {
+        Some(result) => Ok(Some(seat.arrived(*step, &result)?)),
+        None => Ok(None),
+    }
+}
+
 async fn transition(transition: Transition, source: &Held) -> Result<Held> {
     let op = OpKey::transition(transition.kind());
     let recorded = record(op, OpClass::Transition(transition), &[source.handle], false)?;
-    let local = match &recorded.run {
-        Some((seat, step)) => match transit::run(seat, *step, source.local.as_ref()).await? {
-            Some(result) => Some(seat.arrived(*step, &result)?),
-            None => None,
-        },
+    let local = carry(&recorded, source).await?;
+    Ok(Held {
+        handle: recorded.handle,
+        local,
+    })
+}
+
+/// Reduce the pair of a weighted mean with `transition`, then divide the sum by the weight
+/// where the reduced pair lives. Both steps are recorded before the first suspension point,
+/// and the division is the local step whose rule sends a cotangent of the mean back to the
+/// pair.
+async fn mean(transition: Transition, pair: &Held) -> Result<Held> {
+    let op = OpKey::transition(transition.kind());
+    let reduction = record(op, OpClass::Transition(transition), &[pair.handle], false)?;
+    let quotient = record(PAIR_QUOTIENT, OpClass::PairQuotient, &[reduction.handle], false)?;
+    let reduced = Held {
+        handle: reduction.handle,
+        local: carry(&reduction, pair).await?,
+    };
+    let divide = async |pair: &Tensor| {
+        let half = |index| pair.narrow(-1, index, 1)?.squeeze(-1);
+        half(0)?.div(&half(1)?).await
+    };
+    let local = match computing(&quotient) {
+        Some((seat, step)) => {
+            let pair = seat.operand(step, 0, local(&reduced)?)?;
+            Some(seat.compute(step, divide(&pair)).await?)
+        }
         None => None,
     };
     Ok(Held {
-        handle: recorded.handle,
+        handle: quotient.handle,
         local,
     })
 }
@@ -307,6 +360,27 @@ impl MeshValue {
         Ok(MeshPartial(unary(SUM_SQUARES, class, true, &self.0, squares).await?))
     }
 
+    /// The weighted mean `Σ w·x / Σ w` over the tensor axes in `axes`, named in ascending order
+    /// and each kept with extent one, for F32 and F64. `weights` has the shape of `self` and is
+    /// cut into the same pieces, along one of those axes. Each coordinate weighs the pieces it
+    /// holds, and a reduction of the [`MeshMean`] adds the shares up and divides. A total
+    /// weight of zero divides by zero, as it does for one owner.
+    pub async fn weighted_mean(&self, weights: &Self, axes: &[usize]) -> Result<MeshMean> {
+        let class = OpClass::WeightedSum { axes: axes.into() };
+        let pair = async |input: &Tensor, weights: &Tensor| {
+            let mut target = input.shape();
+            for &axis in axes {
+                target[axis] = 1;
+            }
+            let (sum, weight) = weighted_sum_to_shape(input, weights, &target[..]).await?;
+            let last = sum.rank();
+            stack(&[sum, weight][..], last).await
+        };
+        Ok(MeshMean(
+            binary(WEIGHTED_SUM, class, true, [&self.0, &weights.0], pair).await?,
+        ))
+    }
+
     /// Shard to replica along `axis`.
     pub async fn all_gather(&self, axis: MeshAxis) -> Result<Self> {
         Ok(Self(transition(Transition::AllGather { axis }, &self.0).await?))
@@ -357,5 +431,22 @@ impl MeshPartial {
             pieces,
         };
         Ok(MeshValue(transition(scatter, &self.0).await?))
+    }
+}
+
+impl MeshMean {
+    /// Along `axis`, every coordinate ends with the mean.
+    pub async fn all_reduce(&self, axis: MeshAxis) -> Result<MeshValue> {
+        Ok(MeshValue(mean(Transition::AllReduce { axis }, &self.0).await?))
+    }
+
+    /// Along `axis`, each coordinate ends with its pieces of the mean.
+    pub async fn reduce_scatter(&self, axis: MeshAxis, tensor_axis: usize, pieces: Arc<PieceMap>) -> Result<MeshValue> {
+        let scatter = Transition::ReduceScatter {
+            axis,
+            tensor_axis,
+            pieces,
+        };
+        Ok(MeshValue(mean(scatter, &self.0).await?))
     }
 }

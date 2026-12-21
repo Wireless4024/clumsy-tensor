@@ -104,6 +104,15 @@ pub enum OpClass {
     SumSquares {
         axes: Box<[usize]>,
     },
+    /// Two operands of one shape, a value and its weights: the pair of `Σ w·x` and `Σ w` over
+    /// the tensor axes in `axes`, in ascending order and each kept with extent one. The pair
+    /// lies along a new last axis of extent two, so its halves are reduced together.
+    WeightedSum {
+        axes: Box<[usize]>,
+    },
+    /// One operand whose last axis is such a pair, reduced: the sum divided by the weight,
+    /// without that axis.
+    PairQuotient,
     Transition(Transition),
 }
 
@@ -331,8 +340,8 @@ fn before(operand: usize, transition: TransitionKind) -> Lowering {
 fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box<[MeshLayout]>), Cause> {
     let expected = match class {
         OpClass::Draw { .. } => 0,
-        OpClass::Elementwise | OpClass::SumSquares { .. } | OpClass::Transition(_) => 1,
-        OpClass::Add | OpClass::Mul | OpClass::MatMul { .. } => 2,
+        OpClass::Elementwise | OpClass::SumSquares { .. } | OpClass::PairQuotient | OpClass::Transition(_) => 1,
+        OpClass::Add | OpClass::Mul | OpClass::MatMul { .. } | OpClass::WeightedSum { .. } => 2,
     };
     if operands.len() != expected {
         return Err(Cause::Operands {
@@ -361,23 +370,43 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
                 Slot::Shard { tensor_axis, pieces } if !fits(&operand.dims, tensor_axis, pieces) => {
                     return Err(Cause::Shape { operand: operand_index });
                 }
-                Slot::Partial(kind @ (ReduceKind::WeightedMean | ReduceKind::MaxWithIndex)) => {
+                Slot::Partial(kind @ ReduceKind::MaxWithIndex) => {
                     let missing = Lowering::Missing(Algorithm::KindRules(kind));
                     return Err(illegal(Rule::KindWithoutRules(kind), index, axis, missing));
+                }
+                // The halves of a pair are sums, and their quotient is not: nothing but its
+                // reduction takes a mean that has not happened yet.
+                Slot::Partial(ReduceKind::WeightedMean) if !matches!(class, OpClass::Transition(_)) => {
+                    let reduce = before(index, TransitionKind::AllReduce);
+                    return Err(illegal(Rule::KindPassesNothing, index, axis, reduce));
                 }
                 _ => {}
             }
         }
     }
-    if matches!(class, OpClass::SumSquares { .. })
-        && !matches!(first.format, StorageFormat::Dense(DType::F32 | DType::F64))
-    {
+    let reduces = matches!(
+        class,
+        OpClass::SumSquares { .. } | OpClass::WeightedSum { .. } | OpClass::PairQuotient
+    );
+    if reduces && !matches!(first.format, StorageFormat::Dense(DType::F32 | DType::F64)) {
         return Err(Cause::Format { operand: 0 });
     }
     let dims = match class {
         OpClass::Draw { label, .. } => label.dims.clone(),
         OpClass::Elementwise | OpClass::Transition(_) => first.dims.clone(),
         OpClass::SumSquares { axes } => contracted(axes, &first.dims)?,
+        OpClass::WeightedSum { axes } => {
+            if operands[1].dims != first.dims {
+                return Err(Cause::Shape { operand: 1 });
+            }
+            let mut pair = contracted(axes, &first.dims)?.into_vec();
+            pair.push(2);
+            pair.into()
+        }
+        OpClass::PairQuotient => match first.dims.split_last() {
+            Some((2, reduced)) => reduced.into(),
+            _ => return Err(Cause::Shape { operand: 0 }),
+        },
         OpClass::Add | OpClass::Mul => broadcast(&first.dims, &operands[1].dims)
             .ok_or(Cause::Shape { operand: 1 })?
             .into(),
@@ -394,6 +423,12 @@ fn resolve(class: &OpClass, operands: &[&ValueLabel]) -> Result<(ValueLabel, Box
                 let summed = output.iter().any(|out| matches!(out, Out::Across(Spread::Partial(_))));
                 squares(axes, slot(&first.layout, axis), summed, axis)?
             }
+            OpClass::WeightedSum { axes } => {
+                let summed = output.iter().any(|out| matches!(out, Out::Across(Spread::Partial(_))));
+                let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
+                weighted(axes, slots, summed, axis)?
+            }
+            OpClass::PairQuotient => quotient(slot(&first.layout, axis), first.dims.len(), axis)?,
             OpClass::Add | OpClass::Mul => {
                 let slots = [slot(&first.layout, axis), slot(&operands[1].layout, axis)];
                 pointwise(matches!(class, OpClass::Add), slots, operands, dims.len(), axis)?
@@ -501,6 +536,63 @@ fn squares(axes: &[usize], slot: Slot<'_>, summed: bool, axis: MeshAxis) -> Resu
                 return Err(illegal(Rule::SpreadsDisagree, 0, axis, gather));
             }
             Ok(AxisRule::unary(partial_of(ReduceKind::SumOfSquares), Out::Like(0)))
+        }
+        _ => Ok(AxisRule::unary(Out::Like(0), Out::Like(0))),
+    }
+}
+
+/// The pair of a weighted sum and its total weight over `axes`. Value and weights are cut
+/// alike, so a coordinate weighs the pieces it holds and no others. `summed` is as for
+/// [`squares`].
+fn weighted(axes: &[usize], slots: [Slot<'_>; 2], summed: bool, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    let disagree = |operand, lowering| Err(illegal(Rule::SpreadsDisagree, operand, axis, lowering));
+    let partial = |operand| {
+        let reduce = before(operand, TransitionKind::AllReduce);
+        Err(illegal(Rule::NonlinearOnPartial, operand, axis, reduce))
+    };
+    Ok(match slots {
+        [Slot::Replica, Slot::Replica] => AxisRule::alike(),
+        [
+            Slot::Shard { tensor_axis, pieces },
+            Slot::Shard {
+                tensor_axis: weight_axis,
+                pieces: weight,
+            },
+        ] => {
+            if tensor_axis != weight_axis || !pieces.same_pieces(weight) {
+                return disagree(1, Lowering::Missing(Algorithm::Reshard));
+            }
+            if !axes.contains(&tensor_axis) {
+                return Ok(AxisRule::alike());
+            }
+            if summed {
+                return disagree(0, before(0, TransitionKind::AllGather));
+            }
+            AxisRule {
+                output: partial_of(ReduceKind::WeightedMean),
+                cotangents: [Out::Like(0), Out::Like(1)],
+            }
+        }
+        [Slot::Shard { .. }, Slot::Replica] => return disagree(1, before(1, TransitionKind::TakeShard)),
+        [Slot::Replica, Slot::Shard { .. }] => return disagree(0, before(0, TransitionKind::TakeShard)),
+        [Slot::Partial(_), _] => return partial(0),
+        [_, Slot::Partial(_)] => return partial(1),
+        [Slot::At(_), _] => pinned_with(slots, 0, axis)?,
+        [_, Slot::At(_)] => pinned_with(slots, 1, axis)?,
+    })
+}
+
+/// The quotient of a reduced pair, whose axis is the last of `rank`. A coordinate needs both
+/// halves, so the pair axis is not cut.
+fn quotient(slot: Slot<'_>, rank: usize, axis: MeshAxis) -> Result<AxisRule, Cause> {
+    match slot {
+        Slot::Partial(_) => {
+            let reduce = before(0, TransitionKind::AllReduce);
+            Err(illegal(Rule::NonlinearOnPartial, 0, axis, reduce))
+        }
+        Slot::Shard { tensor_axis, .. } if tensor_axis + 1 == rank => {
+            let gather = before(0, TransitionKind::AllGather);
+            Err(illegal(Rule::SpreadsDisagree, 0, axis, gather))
         }
         _ => Ok(AxisRule::unary(Out::Like(0), Out::Like(0))),
     }
@@ -734,7 +826,9 @@ fn transit(transition: &Transition, slot: Slot<'_>, operand: &ValueLabel, axis: 
             },
             Slot::Replica,
         ) => {
-            if !fits(&operand.dims, *tensor_axis, pieces) {
+            // The pair axis of a weighted mean is not one of the mean's own.
+            let pair = matches!(slot, Slot::Partial(ReduceKind::WeightedMean)) && tensor_axis + 1 == operand.dims.len();
+            if pair || !fits(&operand.dims, *tensor_axis, pieces) {
                 return Err(Cause::Shape { operand: 0 });
             }
             AxisRule::unary(shard(*tensor_axis, pieces), shard(*tensor_axis, pieces))
@@ -818,6 +912,11 @@ impl Canon for OpClass {
                 out.u8(6);
                 out.put(&axes[..]);
             }
+            Self::WeightedSum { axes } => {
+                out.u8(7);
+                out.put(&axes[..]);
+            }
+            Self::PairQuotient => out.u8(8),
         }
     }
 }

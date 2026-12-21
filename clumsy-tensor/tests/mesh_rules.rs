@@ -636,3 +636,98 @@ fn a_partial_keeps_its_kind_and_adds_to_its_own() {
         illegal(Rule::KindsDisagree, 1, before(0, TransitionKind::AllReduce)),
     );
 }
+
+fn weighted(axes: &[usize]) -> OpClass {
+    OpClass::WeightedSum { axes: axes.into() }
+}
+
+fn mean() -> Spread {
+    Spread::Partial(ReduceKind::WeightedMean)
+}
+
+#[test]
+fn a_weighted_mean_is_a_pair_until_its_reduction_divides() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    let pair = compose(&weighted(&[1]), &[&sharded, &sharded]).unwrap();
+    assert_eq!(&pair.dims[..], [4, 1, 2]);
+    let (result, back) = slice_spreads(&weighted(&[1]), &[&sharded, &sharded]);
+    assert_eq!(result, mean());
+    assert_eq!(back, [shard(1, &columns), shard(1, &columns)]);
+    // A shard of an axis the mean keeps stays one.
+    let (result, _) = slice_spreads(&weighted(&[0]), &[&sharded, &sharded]);
+    assert_eq!(result, shard(1, &columns));
+
+    // The reduction keeps the pair, and the quotient takes its axis away.
+    let all_reduce = OpClass::Transition(Transition::AllReduce { axis: SLICE });
+    let reduced = compose(&all_reduce, &[&pair]).unwrap();
+    assert_eq!(reduced, replica(&[4, 1, 2]));
+    assert_eq!(compose(&OpClass::PairQuotient, &[&reduced]).unwrap(), replica(&[4, 1]));
+    let rows = halves(4);
+    let scatter = |tensor_axis| {
+        OpClass::Transition(Transition::ReduceScatter {
+            axis: SLICE,
+            tensor_axis,
+            pieces: if tensor_axis == 0 { rows.clone() } else { halves(2) },
+        })
+    };
+    let scattered = compose(&scatter(0), &[&pair]).unwrap();
+    assert_eq!(scattered, spread(&[4, 1, 2], shard(0, &rows)));
+    assert_eq!(
+        compose(&OpClass::PairQuotient, &[&scattered]).unwrap(),
+        spread(&[4, 1], shard(0, &rows))
+    );
+    // The pair axis is not one of the mean's own.
+    assert_eq!(refused(&scatter(2), &[&pair]), Cause::Shape { operand: 0 });
+}
+
+#[test]
+fn a_weighted_mean_refuses_what_it_cannot_weigh() {
+    let columns = halves(8);
+    let sharded = spread(&[4, 8], shard(1, &columns));
+    let whole = replica(&[4, 8]);
+    // A coordinate weighs the pieces it holds, so the weights are cut like the value.
+    assert_eq!(
+        refused(&weighted(&[1]), &[&sharded, &whole]),
+        illegal(Rule::SpreadsDisagree, 1, before(1, TransitionKind::TakeShard)),
+    );
+    assert_eq!(
+        refused(&weighted(&[1]), &[&whole, &sharded]),
+        illegal(Rule::SpreadsDisagree, 0, before(0, TransitionKind::TakeShard)),
+    );
+    let narrow = spread(&[4, 1], Spread::Replica);
+    assert_eq!(
+        refused(&weighted(&[1]), &[&sharded, &narrow]),
+        Cause::Shape { operand: 1 }
+    );
+    let half = ValueLabel {
+        format: StorageFormat::Dense(DType::BF16),
+        ..sharded.clone()
+    };
+    assert_eq!(refused(&weighted(&[1]), &[&half, &half]), Cause::Format { operand: 0 });
+
+    // Nothing but its reduction takes a mean that has not happened yet.
+    let pair = spread(&[4, 1, 2], mean());
+    let reduce = |operand| {
+        illegal(
+            Rule::KindPassesNothing,
+            operand,
+            before(operand, TransitionKind::AllReduce),
+        )
+    };
+    assert_eq!(refused(&OpClass::Add, &[&pair, &pair]), reduce(0));
+    assert_eq!(refused(&OpClass::Mul, &[&replica(&[4, 1, 2]), &pair]), reduce(1));
+    assert_eq!(refused(&LINEAR, &[&pair, &replica(&[3, 2])]), reduce(0));
+    assert_eq!(refused(&OpClass::PairQuotient, &[&pair]), reduce(0));
+
+    // A quotient needs both halves of a pair where it divides.
+    assert_eq!(
+        refused(&OpClass::PairQuotient, &[&replica(&[4, 3])]),
+        Cause::Shape { operand: 0 }
+    );
+    let cut = spread(&[4, 2], shard(1, &halves(2)));
+    assert_eq!(
+        refused(&OpClass::PairQuotient, &[&cut]),
+        illegal(Rule::SpreadsDisagree, 0, before(0, TransitionKind::AllGather)),
+    );
+}
