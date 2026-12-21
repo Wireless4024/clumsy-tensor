@@ -574,6 +574,16 @@ fn weighted(axes: &[usize], slots: [Slot<'_>; 2], summed: bool, axis: MeshAxis) 
                 cotangents: [Out::Like(0), Out::Like(1)],
             }
         }
+        // Where the sum already happens along another mesh axis, the operand still cut here is
+        // gathered as the other one was: cutting that one again would only come back to this.
+        [Slot::Shard { tensor_axis, .. }, Slot::Replica] if summed && axes.contains(&tensor_axis) => {
+            let gather = before(0, TransitionKind::AllGather);
+            return Err(illegal(Rule::UnsupportedCut, 0, axis, gather));
+        }
+        [Slot::Replica, Slot::Shard { tensor_axis, .. }] if summed && axes.contains(&tensor_axis) => {
+            let gather = before(1, TransitionKind::AllGather);
+            return Err(illegal(Rule::UnsupportedCut, 1, axis, gather));
+        }
         [Slot::Shard { .. }, Slot::Replica] => return disagree(1, before(1, TransitionKind::TakeShard)),
         [Slot::Replica, Slot::Shard { .. }] => return disagree(0, before(0, TransitionKind::TakeShard)),
         [Slot::Partial(_), _] => return partial(0),

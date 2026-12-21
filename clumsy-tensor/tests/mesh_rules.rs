@@ -706,6 +706,29 @@ fn a_weighted_mean_refuses_what_it_cannot_weigh() {
     };
     assert_eq!(refused(&weighted(&[1]), &[&half, &half]), Cause::Format { operand: 0 });
 
+    // One reduction sums along one mesh axis. Gathering the value and then its weights along
+    // the second leaves the mean to the first.
+    let mesh = MeshShape::new(2, 1, 2).unwrap();
+    let rows = Arc::new(PieceMap::new(4, 1, &[2], &[0, 1], 2).unwrap());
+    let on = |slice: Spread| {
+        let layout = MeshLayout::at(mesh, MeshCoord::ORIGIN).unwrap();
+        let layout = layout.across(MeshAxis::Replica, shard(0, &rows)).unwrap();
+        label(layout.across(SLICE, slice).unwrap(), &[4, 8])
+    };
+    let (both, gathered) = (on(shard(1, &columns)), on(Spread::Replica));
+    let gather = |operand| {
+        illegal(
+            Rule::UnsupportedCut,
+            operand,
+            before(operand, TransitionKind::AllGather),
+        )
+    };
+    assert_eq!(refused(&weighted(&[0, 1]), &[&both, &both]), gather(0));
+    assert_eq!(refused(&weighted(&[0, 1]), &[&gathered, &both]), gather(1));
+    let pair = compose(&weighted(&[0, 1]), &[&gathered, &gathered]).unwrap();
+    assert_eq!(pair.layout.spread(MeshAxis::Replica), Some(&mean()));
+    assert_eq!(pair.layout.spread(SLICE), Some(&Spread::Replica));
+
     // Nothing but its reduction takes a mean that has not happened yet.
     let pair = spread(&[4, 1, 2], mean());
     let reduce = |operand| {

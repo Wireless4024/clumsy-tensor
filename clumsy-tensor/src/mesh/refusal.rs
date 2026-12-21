@@ -131,7 +131,7 @@ pub enum Rule {
     SpreadsDisagree,
     /// The operation does not take an operand cut this way along the axis: a reduction whose
     /// contracted tensor axes are already cut along another mesh axis, or a quotient whose pair
-    /// is split between coordinates.
+    /// axis is cut.
     UnsupportedCut,
     /// The operands live at different indices of the axis.
     SubmeshesDiffer,
