@@ -388,7 +388,8 @@ impl Route {
     }
 
     /// Run one exchange with the peer. Its failure, or its future dropped before it ends,
-    /// ends the attempt: the session is then part-way through and carries nothing more.
+    /// ends what the route answers to: the session is then part-way through and carries
+    /// nothing more.
     async fn guarded<T>(&self, doing: &'static str, exchange: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         struct Underway<'a>(&'a Route, &'static str, bool);
         impl Drop for Underway<'_> {
@@ -420,7 +421,7 @@ impl Route {
         })
     }
 
-    /// Bound a wait on the peer by the deadline of a pass.
+    /// Bound a wait on the peer by the deadline of what the route answers to, when it has one.
     async fn within<T>(&self, what: &str, wait: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let started = Instant::now();
         let Some(deadline) = self.scope.deadline() else {
@@ -466,7 +467,7 @@ impl Drop for Route {
 }
 
 /// Take the passes the peer announces until its goodbye. A session that ends without one ends
-/// the attempt, whether or not anything waits on it at the time.
+/// what the route answers to, whether or not anything waits on it at the time.
 async fn watch(endpoint: Rc<TaggedEndpoint>, scope: Rc<dyn Scope>, peer: u32, heard: oneshot::Sender<()>) {
     let cause = loop {
         let space = Vec::with_capacity(BEGIN.len() + 8 + NOTE_MAX);
