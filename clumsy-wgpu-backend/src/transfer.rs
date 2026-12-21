@@ -41,13 +41,13 @@ pub(crate) async unsafe fn write(
     }
     if offset % 4 == 0 && bytes.len() % 4 == 0 {
         // WGPU copies borrowed bytes into its owned upload staging immediately.
-        device.queue.write_buffer(&buffer.raw, offset as u64, &bytes);
+        device.write_buffer(&buffer.raw, offset as u64, &bytes)?;
         device.submit([]);
     } else if offset == 0 && bytes.len() == buffer.spec.bytes() {
         // Padding belongs to the provider, outside the exact exposed byte range.
         // A full upload may initialize it without touching any other logical view.
         bytes.resize(buffer.padded as usize, 0);
-        device.queue.write_buffer(&buffer.raw, 0, &bytes);
+        device.write_buffer(&buffer.raw, 0, &bytes)?;
         device.submit([]);
     } else {
         // No host read/modify/write: separate byte writes may share a physical
@@ -60,10 +60,8 @@ pub(crate) async unsafe fn write(
         let dispatch = byte_copy(&device, &staging.raw, &buffer.raw, len, 0, offset).await?;
         // Finish all fallible async preparation before staging any queue work;
         // cancellation must not leave an upload waiting for a later submission.
-        device.queue.write_buffer(&staging.raw, 0, &bytes);
-        dispatch
-            .enqueue(&device)?
-            .context("nonempty upload produced no dispatch")?;
+        device.write_buffer(&staging.raw, 0, &bytes)?;
+        dispatch.enqueue(&device)?;
     }
     device.complete().await
 }

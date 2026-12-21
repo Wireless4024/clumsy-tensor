@@ -326,14 +326,29 @@ pub async fn drain_gpu() -> GpuTraceStats {
     }
 }
 
+/// Process-local identities shared by all timing records from one device queue.
 #[derive(Clone, Copy)]
-struct Metadata {
+pub struct GpuTraceQueue {
     backend: &'static str,
     device: usize,
     owner: u64,
     stream: u64,
 }
-struct Sample {
+impl GpuTraceQueue {
+    /// Assign a new execution owner and its single stream to a provider queue.
+    pub fn new(backend: &'static str, device: usize) -> Self {
+        Self {
+            backend,
+            device,
+            owner: next_id(),
+            stream: next_id(),
+        }
+    }
+}
+
+/// An owned completion span for a provider that collects its own device timestamps.
+/// Unlike driver events, these samples are not polled by [`probe_gpu`].
+pub struct GpuSample {
     span: TraceSpan,
     kind: &'static str,
     operation: &'static str,
@@ -345,8 +360,24 @@ struct Transfer {
     direction: &'static str,
     bytes: usize,
 }
-impl Sample {
-    fn finish(self, metadata: Metadata, elapsed: Result<u64>) {
+impl GpuSample {
+    /// Capture the sampled parent at enqueue, respecting [`suppress_gpu`].
+    pub fn kernel(operation: &'static str) -> Option<Self> {
+        enabled().then(|| Self::new("kernel", operation, None))
+    }
+
+    fn new(kind: &'static str, operation: &'static str, transfer: Option<Transfer>) -> Self {
+        Self {
+            span: TraceSpan::enter_with_local_parent("gpu.completion"),
+            kind,
+            operation,
+            failed: false,
+            transfer,
+        }
+    }
+
+    /// Report the device interval in nanoseconds, or its error, on the original span.
+    pub fn finish(self, metadata: GpuTraceQueue, elapsed: Result<u64>) {
         let Self {
             span,
             kind,
@@ -393,12 +424,12 @@ enum Phase {
 struct Slot<E> {
     // Partial allocation is retained as well, so even failed cleanup has an owner.
     events: [Option<E>; 2],
-    sample: Option<Sample>,
+    sample: Option<GpuSample>,
     phase: Phase,
 }
 
 pub(crate) struct GpuState<E: Copy> {
-    metadata: Metadata,
+    metadata: GpuTraceQueue,
     slots: Vec<Slot<E>>,
     free: Vec<usize>,
     pending: VecDeque<usize>,
@@ -406,7 +437,7 @@ pub(crate) struct GpuState<E: Copy> {
 impl<E: Copy> GpuState<E> {
     pub(crate) fn new(backend: &'static str, device: usize, owner: u64) -> Self {
         Self {
-            metadata: Metadata {
+            metadata: GpuTraceQueue {
                 backend,
                 device,
                 owner,
@@ -443,13 +474,7 @@ impl<E: Copy> GpuState<E> {
             self.slots.len() - 1
         };
         let slot = &mut self.slots[index];
-        slot.sample = Some(Sample {
-            span: TraceSpan::enter_with_local_parent("gpu.completion"),
-            kind,
-            operation,
-            failed: false,
-            transfer,
-        });
+        slot.sample = Some(GpuSample::new(kind, operation, transfer));
         let started = (|| {
             for event in &mut slot.events {
                 if event.is_none() {

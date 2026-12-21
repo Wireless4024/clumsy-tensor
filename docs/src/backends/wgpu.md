@@ -134,7 +134,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Tensor indexing | [Selection, gather and updates](../features/clumsy-tensor.md#sorting-indexing-and-loss), including dense `clumsy-nn` embedding lookup with its `wgpu` feature. Use same-owner inputs with fewer than 2^31 logical elements per tensor and per axis. Bounds checking reads back one U64 status per 1,024 IDs, not the table or the IDs. Updates preserve source order. |
 | Rotary and attention | The cached [`rotary_split_half`](../features/clumsy-tensor.md#split-half-rotary) kernel supports BF16 forward and F32 input gradients with frozen factors. [Dense and paged attention](../features/clumsy-tensor.md#paged-attention) supports forward execution with grouped heads and KV append; BF16 streaming needs SPIR-V. |
 | Kernel entries | An embedded family entry with a shader form and an `admit` predicate, through `Operation::Kernel`, with the packet Tensor's `Kernel` binding callback builds. Tensor refuses an entry without them before binding its packet. Each device extracts the module's archive once and compiles only the entries it uses. Later launches reuse the pipelines. |
-| Prepared kernel work | Retained typed pipeline, bindings and resources; replay submits without provider, module or resource rediscovery. |
+| Prepared kernel work | Retained typed pipeline, bindings and resources; replay enqueues without provider, module or resource rediscovery. |
 | Unsupported operations | Capability errors for semantic operations, of which the provider implements none, a binary operation without a published entry for its dtypes, a selection, FMA or cast without a published entry for its dtypes, a dequantize of another format or reconstruction than the listed ones or of a view past six axes, 32-bit extents and strides or a value index of 2^31 or more in its storage, a unary operation without a published entry, fills and copies without a matching data entry, packing or copying outside shader addressing limits, a sum outside the index limits above, softmax of an otherwise valid Tensor dtype declined above or of 2^31 or more F32 values, a LayerNorm or RMSNorm declined above, a matrix product outside the [matmul routes](../features/clumsy-tensor.md#matmul-routes) and packet limits above, and tracked `sdpa` attention. A declined operation without a tracked input is the CPU's to compute when [implicit transfers are permitted](../runtime/transfers.md#automatic-input-transfers), which lists the operations that take that last resort and those that keep the refusal. An F64 sum is refused by Tensor as an unsupported backend, which is not a capability error, and a decimal one as a capability error; the other dtypes have no sum on any owner. Other reduction shaders may be published without a corresponding Tensor route. The provider answers a kernel launch from its module's embedded entry table, without loading or compiling the module, so Tensor refuses an entry the module does not publish where it [asks the provider](dynamic.md#semantic-operations-and-kernel-entries). Ordinary launches report incompatible entries at preparation. Tracked matmul checks the required backward entries against device limits before recording, including the 512-invocation workgroup required for a full sum. |
 
 Check each [shader record](spirv.md#entry-records) against the device's
@@ -247,7 +247,7 @@ the entry can rebuild the packet. A kernel's accesses inside its resources are
 the caller's contract.
 
 Device opening remains synchronous. Allocation, loading and preparation are
-awaited through the SDK; prepared replay still submits synchronously.
+awaited through the SDK; prepared replay enqueues synchronously.
 Opening uses `clumsy_runtime::block_on_bare`, which preserves enclosing runtime
 context without setting up another scheduler or I/O driver.
 Native adapter creation and pipeline compilation remain synchronous WGPU calls
@@ -255,11 +255,19 @@ on the execution thread, and shared GPU
 admission in `wait` mode uses a blocking file lock. An async signature does not
 preempt these cold operations.
 
+Ordinary kernels each get a compute pass. The device submits up to four passes
+together, preserving order across prepared dispatches. On Vulkan 1.2+ RADV it
+keeps one pass per submission to avoid slower prefill. A transfer, explicit
+timing, synchronization or teardown submits earlier work first. Use
+`device.synchronize().await` to finish an otherwise short chain; `run()` alone
+does not imply that the GPU has started. Submission errors can surface at that
+later boundary.
+
 Readback and synchronization return owned local futures. They poll WGPU without
 blocking on the execution thread and cooperatively reschedule while pending. Tensor
 continues to hold its normal Storage guards while awaiting transfers; prepared
-kernel work retains input read and output write guards until dropped. A submitted
-dispatch retains its device resources through native queue completion.
+kernel work retains input read and output write guards until dropped. Encoded
+work retains its device resources through native queue completion.
 
 The runtime [teardown registry](../runtime/resources.md#runtime-owned-teardown)
 retains native completion ownership independently of cancelled futures. Normal
@@ -276,7 +284,9 @@ Warm up a prepared kernel with `run()` before calling `time(n)`. This synchronou
 call returns a `DeviceTiming` for `n` dispatches in **one compute pass**;
 `mean_us()` divides that interval by `n`. The GPU timestamps include pass
 overhead and ordering between dispatches, not host submission, query resolution
-or readback. Ordinary `run()` submits once without queries.
+or readback. Ordinary `run()` needs no timestamp queries unless sampled by
+[`fastrace`](../development/profiling.md#wgpu-passes), which defers collection
+until a queue completion boundary instead of waiting after every pass.
 
 With the default `features=all`, the provider requests `TIMESTAMP_QUERY` if
 offered, independently of shader support. Without it, including `features=none`,

@@ -188,9 +188,11 @@ WGPU checks binding types and access against the layout, nothing more.
 ## Completion and ownership
 
 Consumer resources remain local `Rc` owners. Prepare performs resource recovery,
-codec checks, module loading, and binding once. Repeated dispatch encodes and
-submits the retained pipeline/bind group/grid without provider or catalogue
-lookup, resource downcasting, metadata encoding/upload, or completion allocation.
+codec checks, module loading, and binding once. Repeated dispatch enqueues the
+retained pipeline/bind group/grid without provider or catalogue lookup, resource
+downcasting or metadata encoding/upload. [Ordinary passes can share a submission](../docs/src/backends/wgpu.md#addressing-access-and-completion).
+Enable [`fastrace`](../docs/src/development/profiling.md#wgpu-passes) to separate
+host encoding and submission time from GPU pass durations.
 Runtime registration is coalesced once per device per invocation, including the
 first reuse of a device returned from a previous invocation.
 
@@ -209,7 +211,7 @@ Dropping a transfer releases or cancels its staging map, while WGPU retains
 submitted command resources.
 
 The runtime's [teardown registry](../clumsy-runtime/src/teardown.rs) retains the
-native device and admission reservation independently of awaiting tasks. It
+pending commands, native device and admission reservation independently of awaiting tasks. It
 retires abandoned owners during execution and drains registered work at the end
 of each invocation. Normal `nested(...).await` completion polls cooperatively;
 `block_on` exit and dropped nested sessions provide a synchronous safety drain.

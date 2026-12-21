@@ -554,6 +554,16 @@ For HIP, follow the [image and host build setup](../backends/hip.md), select
 `hip,built-in,fastrace` and set `CLUMSY_DEVICE='hip(0)'`. Native library/device
 availability and compatible operation images remain prerequisites.
 
+For WGPU, select the [adapter and its shared lock](../getting-started/environment.md#share-a-vulkan-card-with-cuda-or-hip-tests)
+and point `CLUMSY_KERNEL_BUNDLE` at a [SPIR-V store](../backends/spirv.md) with
+`unary` and `binary`. Use a fresh filename:
+
+```sh
+CLUMSY_DEVICE='wgpu(adapter=0)' CLUMSY_DEVICE_LOCK=wait CLUMSY_AUTO_TRANSFER=0 \
+  CLUMSY_TRACE_FILE=./wgpu.jsonl cargo run --locked -p clumsy-tensor \
+  --no-default-features --features wgpu,fastrace --example trace_probe
+```
+
 For individual raw span records, the smaller
 [tensor_api.rs](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-tensor/src/bin/tensor_api.rs)
 binary installs `ConsoleReporter` when built with tracing:
@@ -597,10 +607,10 @@ its root finishes, so a never-ending service loop can accumulate records before
 they reach the bounded probe or file reporter. Services should use the runtime
 entrypoints with separate request or batch roots, as inference does.
 
-The automatic probe never waits for pending GPU durations. A live returned
-owner can therefore retain intervals for later collection. To request a complete
-finite device report, explicitly drain inside the async block, while its devices
-and runtime are alive:
+The automatic CUDA/HIP probe never waits for pending GPU durations. A live returned
+owner can therefore retain intervals for later collection. For a complete finite
+CUDA/HIP report, explicitly drain inside the async block, while its devices and
+runtime are alive. [WGPU](#wgpu-passes) uses queue completion instead:
 
 ```rust,ignore
 let result = clumsy_tensor::block_on(async {
@@ -755,7 +765,7 @@ Likewise, summed GPU event durations cannot establish copy/compute overlap.
 | --- | --- |
 | Ordinary fastrace span duration | Inclusive host lifetime, including preparation, enqueueing and any ordinary suspension/waits |
 | `gpu.completion` span duration | Host time from enqueue to observing/reaping the completion; observation may be delayed |
-| `gpu.elapsed_ns` property | Native start/end GPU event interval, converted to nanoseconds |
+| `gpu.elapsed_ns` property | Native GPU event or WGPU pass timestamp interval, converted to nanoseconds |
 
 GPU events surround the actual CUDA/HIP submission, after module loading,
 planning and argument preparation. They cover typed kernels, supported native
@@ -782,6 +792,24 @@ Nested host rows overlap, and independent GPU streams may overlap. Do not add
 host totals to GPU totals or treat summed GPU intervals as end-to-end wall time.
 Use native tools above for a GPU activity timeline, hardware counters and memory
 transfer analysis. The example validates reporting, not kernel performance.
+
+### WGPU passes
+
+`wgpu.prepare`, `wgpu.allocate`, `wgpu.encode`, `wgpu.submit`, `wgpu.write`,
+`wgpu.read` and `wgpu.synchronize` are host spans. On a sampled trace, a device
+with [pass timestamps](../backends/wgpu.md#prepared-kernel-timing) also emits
+`gpu.completion` for ordinary kernel passes, keyed by shader entry, adapter
+ordinal, owner and queue. Without timestamps (including `features=none`) only
+host spans are recorded. Transfers, tuning trials and explicit `time(n)` calls
+do not generate additional pass samples.
+
+Await a device synchronization or readback before flushing a live trace. WGPU
+resolves up to 1,024 sampled passes per queue between completion boundaries;
+additional passes run untimed until the next boundary. `wgpu.trace.resolve` is
+the host work to schedule this readback, not a wait per kernel. Uploads and
+runtime teardown also drain earlier passes. `probe_gpu()`, `drain_gpu()` and
+their event counters cover CUDA/HIP streams, not WGPU callbacks. Use the same
+`TraceProbe` summaries and JSONL records for all three.
 
 ### Storage I/O and GPU copies
 
@@ -890,7 +918,7 @@ change its numerical contract. See [scaled FP8](../tensors/scaled-fp8.md).
 
 ### Poll, drain, flush, then inspect
 
-GPU event pairs belong to their local stream. The collector's background thread
+CUDA/HIP event pairs belong to their local stream. The collector's background thread
 receives only completed, owned fastrace records; it never reads native handles,
 Tensor owners or `Rc` state. Each stream retains at most **256 event pairs**.
 Ready pairs are reused, and a full pool drops a timing sample and proceeds with

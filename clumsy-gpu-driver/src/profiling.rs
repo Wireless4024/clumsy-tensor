@@ -16,8 +16,10 @@ pub(crate) mod transfer;
 pub(crate) static TEST_REPORTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(feature = "fastrace")]
 pub use gpu::{
+    GpuSample,
     GpuSpan,
     GpuSuppression,
+    GpuTraceQueue,
     GpuTraceStats,
     drain_gpu,
     gpu_span,

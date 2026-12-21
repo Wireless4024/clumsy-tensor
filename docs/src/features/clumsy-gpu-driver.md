@@ -8,9 +8,10 @@ available since **0.1**. The page is written by hand.
 
 A host crate. `Device`, `Stream`, `Buffer`, `Event`, `Module` and the graph
 types are generic over a sealed backend trait with two implementations, `Cuda`
-and `Hip`. There is no CPU or WGPU backend here. Other providers share only the
-device lock (`DeviceReservation`) and the discovery types (`DeviceInfo`,
-`DeviceListing`).
+and `Hip`. There is no CPU or WGPU backend here. Other providers can share the
+device lock (`DeviceReservation`), discovery types (`DeviceInfo`, `DeviceListing`)
+and [`fastrace` sampling and completion records](../development/profiling.md#wgpu-passes)
+(`GpuTraceQueue`, `GpuSample`) without using native driver events.
 
 The crate binds the vendors' C interfaces and owns the resources created
 through them. Handles are reference-counted and stay on the host thread that

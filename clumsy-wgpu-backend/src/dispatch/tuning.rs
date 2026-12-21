@@ -143,7 +143,7 @@ impl AutotunableImpl for RowGrid {
     }
     unsafe fn run(&self, (device, dispatch): &mut Self::Runtime<'_>, grid: &mut u32) -> Result<()> {
         dispatch.workgroups = *grid;
-        dispatch.run(device)
+        dispatch.enqueue(device)
     }
 }
 

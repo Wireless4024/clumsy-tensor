@@ -91,8 +91,8 @@ pub const SHADER_PASSTHROUGH: wgpu::Features = wgpu::Features::PASSTHROUGH_SHADE
 /// it has no such record.
 pub const OPTIONAL_SHADER_FEATURES: wgpu::Features = artifact::OPTIONAL_SHADER_FEATURES;
 
-/// Optional pass timestamps for explicit timing and measured BF16 RMSNorm
-/// grid selection on SPIR-V. Not a shader requirement.
+/// Optional pass timestamps for explicit timing, sampled fastrace durations
+/// and measured BF16 RMSNorm grid selection on SPIR-V. Not a shader requirement.
 pub const TIMESTAMP_QUERY: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY;
 
 /// Features enabled by this owner: at most [`SHADER_PASSTHROUGH`],
@@ -140,6 +140,8 @@ unsafe impl Backend for Wgpu {
         Ok(None)
     }
     async fn allocate(device: Rc<Self::Device>, spec: BufferSpec) -> Result<Self::Buffer> {
+        #[cfg(feature = "fastrace")]
+        let _span = clumsy_kernels::profiling::fastrace::Span::enter_with_local_parent("wgpu.allocate");
         device.allocate(spec).await
     }
     fn buffer_spec(buffer: &Self::Buffer) -> BufferSpec {
@@ -151,14 +153,20 @@ unsafe impl Backend for Wgpu {
         offset: usize,
         bytes: Vec<u8>,
     ) -> Result<()> {
+        #[cfg(feature = "fastrace")]
+        let _span = clumsy_kernels::profiling::fastrace::Span::enter_with_local_parent("wgpu.write");
         // SAFETY: Adapter checked this range and caller holds its write grant.
         unsafe { transfer::write(device, buffer, offset, bytes).await }
     }
     async unsafe fn read(device: Rc<Self::Device>, buffer: Rc<Self::Buffer>, range: Range<usize>) -> Result<Vec<u8>> {
+        #[cfg(feature = "fastrace")]
+        let _span = clumsy_kernels::profiling::fastrace::Span::enter_with_local_parent("wgpu.read");
         // SAFETY: Adapter checked this range and caller holds its initialized read grant.
         unsafe { transfer::read(device, buffer, range).await }
     }
     async fn synchronize(device: Rc<Self::Device>) -> Result<()> {
+        #[cfg(feature = "fastrace")]
+        let _span = clumsy_kernels::profiling::fastrace::Span::enter_with_local_parent("wgpu.synchronize");
         device.check_error()?;
         device.submit([]);
         device.complete().await
@@ -183,6 +191,8 @@ unsafe impl Backend for Wgpu {
         module: Option<&Rc<Self::Module>>,
         options: PrepareOptions,
     ) -> Result<Self::Dispatch> {
+        #[cfg(feature = "fastrace")]
+        let _span = clumsy_kernels::profiling::fastrace::Span::enter_with_local_parent("wgpu.prepare");
         // SAFETY: the caller retains grants through preparation and each replay.
         unsafe { dispatch::prepare(device, operation, resources, module, options).await }
     }
