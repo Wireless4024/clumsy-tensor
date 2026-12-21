@@ -37,7 +37,8 @@ use super::{
 
 /// The version of the canonical bytes of a row. It changes with the layout of the bytes: a
 /// tag, the order of fields, the magic or what is derived beside the row. A rulebook or an
-/// operation that changes moves the digest through the row's own content instead.
+/// operation that changes moves the digest through the content of the row or of what is
+/// derived from it instead.
 const ENCODING: u32 = 1;
 
 /// The identity of an operation: its key and the version of its numerical contract.

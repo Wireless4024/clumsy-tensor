@@ -4,8 +4,8 @@
 //! the row alone. An integer is little-endian in a fixed width, a sequence follows its length,
 //! and a variant follows a number its type assigns. Each mesh type writes itself where it is
 //! defined and names every field, so a field added later cannot be left out unnoticed. A
-//! storage format belongs to another module and is written here in the form its owner
-//! serialises it in.
+//! storage format belongs to another module and is written here: a tag, then its element type
+//! or encoding in the form that one's own crate serialises it in.
 
 use crate::StorageFormat;
 
