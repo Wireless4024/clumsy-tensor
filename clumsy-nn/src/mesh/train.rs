@@ -1486,9 +1486,11 @@ mod tests {
         let set = std::env::var("CLUMSY_CONFIG_SET").unwrap_or_default();
         let asked = (set.split(',').filter_map(|setting| setting.trim().split_once('=')))
             .find(|(key, _)| key.trim() == "clumsy.mesh.checkpoint.read")
-            .map(|(_, choice)| choice.trim().to_owned());
+            .map(|(_, choice)| choice.trim().trim_matches(['"', '\'']).to_owned());
         let built = format!("{:?}", CheckpointRead::default());
-        match asked {
+        // The test reads the environment it runs in, which is the one its crate was built in
+        // when Cargo runs it. A choice of null is no choice.
+        match asked.as_deref().filter(|asked| *asked != "null") {
             Some(asked) => assert_eq!(built, asked, "CLUMSY_CONFIG_SET must rebuild how a checkpoint is read"),
             // A file may choose as well. Without one the source says.
             None if std::env::var_os("CLUMSY_CONFIG").is_none() => assert_eq!(built, "Idle"),

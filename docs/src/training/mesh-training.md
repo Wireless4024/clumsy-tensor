@@ -123,7 +123,9 @@ the last step is one every process calls.
    copies of the same values and write nothing: each says a hash of what it
    holds. A process is idle to its launcher while it reads, hashes and writes
    its stores, so its launcher does not hold this step to the
-   [pass deadline](../runtime/gangs.md#options). A replica above 0 has that
+   [pass deadline](../runtime/gangs.md#options), unless
+   [the build](../kernels/build-configuration.md#how-a-checkpoint-is-read)
+   has it judge the read. A replica above 0 has that
    deadline to say its hash once the process of replica 0 in its slot has
    written its part, and the publication of the next step is held to it too.
 2. The process that decides the window reads what was written, sees that it
