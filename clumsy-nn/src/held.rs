@@ -86,7 +86,7 @@ impl Held {
         kept.retain(|(axis, joined)| {
             let entire = whole
                 .get(*axis)
-                .is_some_and(|extent| *extent == 0 || *joined == [[0, *extent]]);
+                .is_some_and(|extent| (*extent == 0 && joined.is_empty()) || *joined == [[0, *extent]]);
             !entire
         });
         kept.sort_by_key(|(axis, _)| *axis);
@@ -207,6 +207,8 @@ mod tests {
         assert_eq!(none.dims(), [0, 4]);
         // An axis without elements is held from end to end by whoever holds the value.
         assert_eq!(Held::new(&[0, 4], [(0, 0..0)]).unwrap(), Held::entire(&[0, 4]));
+        // A range outside it is refused as one outside any other axis is.
+        assert!(Held::new(&[0, 4], [(0, 3..7)]).is_err());
     }
 
     #[test]

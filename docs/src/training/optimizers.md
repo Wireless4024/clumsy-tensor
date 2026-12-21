@@ -196,10 +196,10 @@ still follows the backend's own error contract.
 
 ## Values held in parts
 
-A process of a [mesh program](../tensors/mesh.md) may hold a part of a value:
-some rows of a weight, or a copy of a value whose other holders have parts of
-other values. Tell the store what each of its tensors holds, and AdamW trains
-the part as one owner would train those elements of the whole:
+A process of a [mesh program](../tensors/mesh.md) may hold a part of a value,
+some rows of a weight say, beside values it holds whole. Tell the store what
+each of its tensors holds, and AdamW trains the part as one owner would train
+those elements of the whole:
 
 ```rust,ignore
 use clumsy_nn::{AdamW, VarStore};
@@ -236,11 +236,12 @@ elements, given the same cotangents. Hand on what `Run::backward` returns as it
 is, zeros included, since a cotangent that is left out skips the step for that
 value in one process only. Every process must take the same steps.
 
-Three things are not offered for a value that is cut. `clip_grad_norm` reads a
-`GradStore` and would see one process's part of the norm. A value that lives
-at one index of a mesh axis longer than one has no description: its holders
-and the processes without it would write different records. And BNB8 moments
-do not follow a value from one cut to another.
+Three things are not offered. `clip_grad_norm` reads a `GradStore` and would
+see one process's part of the norm of a value that is cut.
+`clumsy_nn::mesh::held` describes no value that lives at one index of a mesh
+axis longer than one: its holders and the processes without it would write
+different records. And BNB8 moments do not follow a value from one cut to
+another, so no described value has them.
 
 ## Named state and strict resume
 
