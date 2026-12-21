@@ -348,6 +348,9 @@ impl Route {
     async fn within<T>(&self, what: &str, wait: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let started = Instant::now();
         let deadline = self.shared.pass_deadline;
+        // A member that begins a wait has come out of what it computed before it, so the wait
+        // is counted apart from that: each has the deadline of its own.
+        self.shared.moved();
         let mut wait = pin!(wait);
         if let Ok(outcome) = timeout(deadline, wait.as_mut()).await {
             // A wait on the peer that ends well is a sign that this member is not stuck.

@@ -4,9 +4,9 @@
 //! A member opens one connection to its launcher before it meets the others, says who it is
 //! and then beats at a steady pace from a thread of its own, so a member whose owner thread
 //! is busy or stuck still beats. A beat carries the member's [`Stage`] and a count of what it
-//! has moved. The launcher sends nothing. The connection closes when either process ends, and
-//! that is how a member learns that nobody stands by any more: it leaves at once, without
-//! waiting on its owner thread.
+//! has moved. The launcher sends nothing. A member that finds the connection closed before it
+//! has finished knows that nobody stands by it any more: it leaves at once, without waiting
+//! on its owner thread.
 
 use super::{
     Bootstrap,
@@ -47,6 +47,8 @@ const INTRODUCTION: usize = OPENING.len() + 8 + 4 + 4;
 const BEAT_BYTES: usize = 1 + 8;
 /// How often a member beats.
 const BEAT: Duration = Duration::from_millis(100);
+/// How long a launcher may go without a look before what it knows of its members is stale.
+const AWAY: Duration = Duration::from_secs(1);
 
 /// Where a member is in its attempt.
 #[repr(u8)]
@@ -166,6 +168,7 @@ pub(super) struct Lifelines {
     strangers: Vec<(TcpStream, Vec<u8>)>,
     /// By slot.
     members: Box<[Option<Heard>]>,
+    looked_at: Instant,
 }
 
 impl Lifelines {
@@ -179,6 +182,7 @@ impl Lifelines {
             gang,
             strangers: Vec::new(),
             members,
+            looked_at: Instant::now(),
         })
     }
 
@@ -201,6 +205,13 @@ impl Lifelines {
             }
         }
         let now = Instant::now();
+        // A launcher that did not look for a while was stopped or starved itself, and so
+        // were its members if they were stopped with it. They are judged from now on.
+        if now.duration_since(core::mem::replace(&mut self.looked_at, now)) > AWAY {
+            for heard in self.members.iter_mut().flatten() {
+                (heard.heard_at, heard.moved_at) = (now, now);
+            }
+        }
         for (mut stranger, mut said) in core::mem::take(&mut self.strangers) {
             let open = arrived(&mut stranger, &mut said);
             match self.introduced(&said) {
@@ -262,17 +273,17 @@ impl Lifelines {
     }
 
     /// The first member that does not show it is alive and moving, and in what way: one that
-    /// has been silent for `silence`, or one that runs and has moved nothing for `still`. A
-    /// member that has not opened its lifeline is not judged here.
-    pub fn stuck(&self, silence: Duration, still: Duration) -> Option<String> {
+    /// has been silent for `silence`, or one that runs and has neither begun nor ended a wait
+    /// on a peer for `still`. A member that has not opened its lifeline is not judged here.
+    pub fn stuck(&self, silence: Duration, still: Option<Duration>) -> Option<String> {
         let now = Instant::now();
         (0..).zip(&*self.members).find_map(|(slot, heard): (u32, _)| {
             let heard = heard.as_ref().filter(|heard| heard.stage != Stage::Finished as u8)?;
             if now.duration_since(heard.heard_at) > silence {
                 return Some(format!("slot {slot} has been silent for {silence:?}"));
             }
-            let running = heard.stage == Stage::Running as u8;
-            (running && now.duration_since(heard.moved_at) > still)
+            let still = still.filter(|_| heard.stage == Stage::Running as u8)?;
+            (now.duration_since(heard.moved_at) > still)
                 .then(|| format!("slot {slot} runs and has moved nothing for {still:?}"))
         })
     }

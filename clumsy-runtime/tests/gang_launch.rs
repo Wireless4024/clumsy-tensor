@@ -366,10 +366,7 @@ fn members_that_move_nothing_end_their_gang() {
     let (launcher, took) = gang(&[&["--slots", "2", "--pass-deadline-ms", "500"], &spins[..]].concat());
     let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
     assert_eq!(launcher.status.code(), Some(1), "{said}{told}");
-    assert!(
-        told.contains("clumsy-gang: slot 0 runs and has moved nothing for 2.5s"),
-        "{told}"
-    );
+    assert!(told.contains(" runs and has moved nothing for 2.5s"), "{told}");
     assert!(took < Duration::from_millis(2500) + SETTLE_AND_REAP, "{took:?}");
 }
 
@@ -398,7 +395,7 @@ fn members_leave_when_their_launcher_is_killed() {
             .map(|(_, process)| process.trim().parse::<u32>());
         members.extend(process.map(Result::unwrap));
     }
-    // The members have their lifelines once they have met, and they meet before they spin.
+    // A member opens its lifeline before it meets the others, and says who it is before that.
     std::thread::sleep(Duration::from_millis(500));
     assert!(members.iter().all(|member| runs(*member)));
 

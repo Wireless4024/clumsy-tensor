@@ -195,9 +195,11 @@ fn attempt(job: &Job, gang: &Identity, program: &mut Command) -> io::Result<End>
         if members.0.iter().all(|member| member.left.is_some()) {
             break None;
         }
-        // A member that waits on a peer ends at the pass deadline by itself. One that is
-        // still there a while after it and has moved nothing is stuck outside a wait.
-        if let Some(stuck) = lifelines.stuck(SILENCE, job.pass_deadline + SILENCE) {
+        // A wait on a peer ends at the pass deadline by itself, and a member counts when it
+        // begins one. One that has done neither for a while longer is stuck outside a wait. A
+        // gang of one has no peer to wait on and is not judged by it.
+        let still = (gang.slots > 1).then_some(job.pass_deadline + SILENCE);
+        if let Some(stuck) = lifelines.stuck(SILENCE, still) {
             break Some(Some(stuck));
         }
     };

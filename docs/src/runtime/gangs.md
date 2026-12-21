@@ -77,7 +77,7 @@ A gang ends as a whole. `clumsy-gang` leaves with one of three statuses:
 | 0 | started, and every member left well | nothing |
 | 78 | had a member that was refused: another mesh, another build, another row, a setting that differs. Another attempt would be refused the same | ends the others and names the lowest refused slot |
 | 1 | did not start within the rendezvous deadline, or a member left badly or before the gang started | ends the others and names every member that left badly on its own |
-| 1 | had a member that sent no sign of life for two seconds, or that ran and moved nothing for the pass deadline and two seconds more | ends them all and names the member |
+| 1 | had a member that sent no sign of life for two seconds, or that ran and neither began nor ended a wait on a peer for the pass deadline and two seconds more | ends them all and names the member |
 
 With `--restarts N` a gang that ended with status 1 is started again, up to
 *N* times, and the last attempt gives the status. Each restart is one line on
@@ -90,8 +90,9 @@ with a member of it. A refused gang is not started again.
 Each member keeps a *lifeline* to its launcher and sends a sign of life over
 it ten times a second, from a thread of its own, so a member stopped as a whole
 is told apart from one whose owner thread is busy. The sign carries a count of
-what the member has moved over its routes: that is how a member stuck outside
-a hand-off is seen. A member whose launcher is gone leaves at once.
+the waits on a peer the member has begun and ended: that is how a member
+stuck outside a hand-off is seen. A gang of one has no peer and is not judged
+by it. Until it has finished, a member whose launcher is gone leaves at once.
 
 How long a fault takes to end a gang is its *failure budget*: the time to see
 the fault, two seconds for the others to end on their own, and five for a
@@ -101,7 +102,7 @@ killed member to be gone.
 | --- | --- |
 | A member is killed, or leaves badly | at once |
 | A member is stopped | two seconds |
-| A member runs and moves nothing | the pass deadline and two seconds |
+| A member runs and neither begins nor ends a wait | the pass deadline and two seconds |
 | The launcher is killed | a tenth of a second, by each member |
 
 A member that fails closes its sessions, so its peers end at once instead of
@@ -125,7 +126,7 @@ no such line. Its cause is what its program writes when it leaves.
 | `--setting NAME=VALUE` | none | A setting every member is handed alike. Repeatable |
 | `--member SLOT:NAME=VALUE` | none | A setting of one member, published to the others. Repeatable |
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
-| `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass, and how long a running member may move nothing |
+| `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
 | `--restarts N` | 0 | How many times a gang that failed is started again |
 | `-h`, `--help` | | Print the usage and start nothing |
 
@@ -146,8 +147,9 @@ and the sessions and routes between members.
 
 - **One host.** The meeting point listens on the loopback address, and the
   members are processes of the host the launcher runs on.
-- **A pass moves something within the pass deadline.** A member that
-  computes for longer than that between two hand-offs is taken for stuck.
+- **A pass reaches a hand-off within the pass deadline.** A member that
+  computes for two seconds longer than that between two waits on a peer is
+  taken for stuck, and its gang ends.
 - **A restart starts from nothing.** The launcher starts the same program
   again and keeps nothing of the failed attempt.
 - **Every member uses every core.** The launcher gives the members no CPU

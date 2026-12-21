@@ -599,9 +599,16 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
         let settings = Entries::new([("dies", dies)]).unwrap();
         let job = Job {
             settings,
-            restarts: 1,
             ..job.clone()
         };
+        let End::Failed(reason) = launch(&job, &mut program).unwrap() else {
+            panic!("a gang outlived its member at slot {dies}");
+        };
+        assert!(
+            reason.contains(&format!("slot {dies} left with signal: 9 (SIGKILL)")),
+            "{reason}"
+        );
+        let job = Job { restarts: 1, ..job };
         assert_eq!(
             launch(&job, &mut program).unwrap(),
             End::Finished,
