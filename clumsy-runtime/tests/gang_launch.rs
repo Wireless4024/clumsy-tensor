@@ -571,6 +571,13 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
         if part == "hub-dies-once" && first {
             signal_self(libc::SIGKILL);
         }
+        // A hub that completes a window of the epoch a setting names, and dies there.
+        #[cfg(unix)]
+        if part == "hub-marks-and-dies" && bootstrap.job.get("dies") == Some(&*gang.epoch.to_string()) {
+            let lineage = bootstrap.lineage.as_deref().expect("a job that marks keeps a lineage");
+            Ledger::open(std::path::Path::new(lineage))?.mark(gang.epoch, 6, "kept")?;
+            signal_self(libc::SIGKILL);
+        }
         if part == "hub-fails-once" && first {
             // An error of its own: the member closes its sessions and is still there for a
             // while, so the other gangs are seen to fall before the hub is.
@@ -897,6 +904,49 @@ fn a_job_with_a_lineage_takes_its_epochs_from_the_ledger() {
     });
     assert_eq!(ledger.latest().unwrap(), Some((4, named)));
 
+    // The named window is the base of the first epoch of its launch alone: an epoch after it
+    // resumes from what the one before it marked.
+    let dies = [
+        "--lineage",
+        path,
+        "--base",
+        "2-4",
+        "--restarts",
+        "1",
+        "--setting",
+        "dies=5",
+    ];
+    let (launcher, _) = gang(&job("cohort=hub-marks-and-dies", &dies));
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    assert!(
+        told.contains("epoch 5 of job gang resumes from window 4 of epoch 2 in the lineage at "),
+        "{told}"
+    );
+    assert!(
+        told.contains("epoch 6 of job gang resumes from window 6 of epoch 5 in the lineage at "),
+        "{told}"
+    );
+    assert_eq!(
+        holders(&launcher, "of epoch 6 holds 6 as Commit"),
+        6,
+        "{}",
+        written(&launcher.stdout)
+    );
+    let kept = Some(Base {
+        epoch: 5,
+        window: 6,
+        token: "kept".into(),
+    });
+    assert_eq!(
+        ledger.started(6).unwrap(),
+        Some(Started {
+            epoch: 6,
+            base: kept.clone()
+        })
+    );
+    assert_eq!(ledger.latest().unwrap(), Some((6, kept)));
+
     // A named window that is not complete is refused, and starts nothing.
     let (launcher, _) = gang(&job("cohort=window", &["--lineage", path, "--base", "2-5"]));
     let told = written(&launcher.stderr);
@@ -906,7 +956,7 @@ fn a_job_with_a_lineage_takes_its_epochs_from_the_ledger() {
         "{told}"
     );
     assert!(launcher.stdout.is_empty(), "{}", written(&launcher.stdout));
-    assert_eq!(ledger.started(5).unwrap(), None);
+    assert_eq!(ledger.started(7).unwrap(), None);
 
     // So is a window named to a job that keeps no lineage, by the command line.
     let (launcher, _) = gang(&job("cohort=window", &["--base", "2-4"]));

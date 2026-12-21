@@ -43,9 +43,10 @@ failed in any other way, and with 2 when this command line does not read.
                                with every other gang [0]
   --lineage DIRECTORY          where the job keeps what it resumes from, made
                                when it is not there. A job started again on
-                               it goes on from its newest complete window
-  --base EPOCH-WINDOW          the complete window of the lineage to resume
-                               from in place of the newest
+                               it resumes from the last window its last
+                               epoch marked, or from what that epoch did
+  --base EPOCH-WINDOW          the marked window of the lineage that the first
+                               epoch of this launch resumes from instead
   -h, --help                   print this text
 ";
 

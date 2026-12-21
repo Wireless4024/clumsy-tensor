@@ -360,7 +360,7 @@ has the rules for names and for what counts as newest.
 | `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
 | `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang |
 | `--lineage DIRECTORY` | none | Where the job keeps what it [resumes from](#keep-a-lineage), made when it is not there. Without one a job numbers its epochs from 1 and keeps nothing |
-| `--base EPOCH-WINDOW` | the newest | The marked window of the lineage that the first epoch of this launch resumes from |
+| `--base EPOCH-WINDOW` | the last epoch's last mark, or else its base | The marked window of the lineage that the first epoch of this launch resumes from |
 | `-h`, `--help` | | Print the usage and start nothing |
 
 A name holds no `=` or comma and a value no comma. A `World` publishes
@@ -390,9 +390,14 @@ and the sessions and routes between members.
   epoch resumes from. Writing and reading what a mark stands for is the
   program's, through `clumsy_runtime::gang::Ledger`: nothing else in Clumsy
   marks a window or reads a base.
-- **Two launchers on one lineage are not kept apart when they start.** Each
-  begins an epoch. The one whose epoch is no longer the newest ends its job
-  when it would begin its next one, and until then both jobs run.
+- **A second launcher on a lineage is not turned away.** It begins an epoch
+  of its own, and both jobs run until the launcher whose epoch is no longer
+  the newest would begin its next one: it ends its job there. Two launchers
+  that begin the same epoch at once are told apart at once, and the one that
+  lost ends with an error before it starts a member.
+- **A lineage is on a filesystem with hard links that every member sees.**
+  A record or a mark is a file linked under its name, and a filesystem that
+  cannot link fails the launch with the error of the link.
 - **Nothing is removed from a lineage.** Records, marks and what the program
   wrote stay until someone deletes the directory.
 - **A gang that starts again alone does not join its cohort again.** A

@@ -85,7 +85,8 @@ pub struct Job {
     /// 1 and keeps nothing.
     pub lineage: Option<Box<Path>>,
     /// The epoch and the window of the lineage that the first epoch of this launch resumes
-    /// from, in place of the newest complete window. A later epoch resumes from the newest.
+    /// from, in place of what its ledger [says](Ledger::latest) an epoch after the last
+    /// resumes from. A later epoch of the launch resumes from what the ledger says.
     pub base: Option<(u64, u64)>,
 }
 
@@ -135,9 +136,12 @@ pub enum End {
 /// the epoch resumes from, which is also one line on standard error. A [base](Job::base) with
 /// no mark in the lineage is [refused](super::Refusal) before anything starts.
 ///
-/// An error is the launcher's own. It could not listen, start every member, kill one or see
-/// a killed member gone, and says nothing about how the job would have ended. It ends the
-/// job: a launcher that does not know what it left behind starts nothing more.
+/// An error is the launcher's own. It could not listen, start every member, kill one, see a
+/// killed member gone, or read or write the ledger of its lineage, and says nothing about how
+/// the job would have ended. It ends the job: a launcher that does not know what it left
+/// behind starts nothing more. An error that is a [refusal](super::refusal) is of what the job
+/// was given, before any member started: a lineage whose path is not UTF-8, or a base that the
+/// lineage holds no mark of or that came without a lineage.
 pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     let slots = u32::try_from(job.members.len()).ok().filter(|slots| *slots > 0);
     let slots =
@@ -150,14 +154,18 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     match &job.lineage {
         Some(path) => {
             // The members are handed the path as text, and need not start where the launcher did.
-            let path = std::path::absolute(path)?;
+            let at = |error: io::Error| {
+                let told = format!("the lineage at {}: {error}", path.display());
+                io::Error::new(error.kind(), told)
+            };
+            let path = std::path::absolute(path).map_err(at)?;
             if path.to_str().is_none() {
                 return Err(refuse(format!(
                     "the path of the lineage {} is not UTF-8",
                     path.display()
                 )));
             }
-            fs::create_dir_all(&path)?;
+            fs::create_dir_all(&path).map_err(at)?;
             ledger = Some(Ledger::open(&path)?);
             placed.lineage = Some(path.into());
         }

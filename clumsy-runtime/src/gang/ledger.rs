@@ -13,6 +13,10 @@
 //! but the pending file it linked a name from. A number in a name counts in canonical decimal
 //! form only: `start-07` is not a record. What is newest is computed from the names each time
 //! it is asked for, so nothing points at a window that is not there.
+//!
+//! The directory is on a filesystem that links a file under a second name. Where this says a
+//! name is durable, the root was synced after the name was linked. That is so on Unix. Elsewhere
+//! a directory cannot be opened to be synced, and a name is as durable as the filesystem makes it.
 
 use std::{
     fs::{
@@ -74,7 +78,10 @@ pub struct Ledger {
 impl Ledger {
     /// The ledger of the lineage in the directory `root`.
     pub fn open(root: &Path) -> io::Result<Self> {
-        match fs::metadata(root)?.is_dir() {
+        let found = fs::metadata(root);
+        let found = found
+            .map_err(|error| io::Error::new(error.kind(), format!("the lineage at {}: {error}", root.display())))?;
+        match found.is_dir() {
             true => Ok(Self {
                 root: root.into(),
                 minted: None,
@@ -97,7 +104,7 @@ impl Ledger {
         let Some(entries) = self.line(&name)? else {
             return Ok(None);
         };
-        let number = |field: &str| entries.get(field).and_then(|text| canonical(text).ok().flatten());
+        let number = |field: &str| entries.get(field).and_then(|text| canonical(text)?.ok());
         if entries.get("format") != Some(FORMAT) || number("epoch") != Some(epoch) {
             return Err(self.damaged(&name));
         }
@@ -208,12 +215,17 @@ impl Ledger {
 
     /// Mark `window` of `epoch` complete, with `token`.
     ///
-    /// The caller has made durable everything the token names: once the mark is linked, an
-    /// epoch may be based on the window. A window is marked once. The mark and the root are
-    /// durable when this returns, and an error after the mark was linked leaves it in place.
+    /// A token is one or more visible ASCII characters with no comma among them: it is one
+    /// value of the one line a mark holds. The caller has made durable everything the token
+    /// names: once the mark is linked, an epoch may be based on the window. A window is marked
+    /// once. The mark is durable when this returns, and an error after the mark was linked
+    /// leaves it in place.
     pub fn mark(&self, epoch: u64, window: u64, token: &str) -> io::Result<()> {
-        if token.is_empty() {
-            return Err(io::Error::other("the mark of a window holds a token"));
+        let reads = !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic() && byte != b',');
+        if !reads {
+            return Err(io::Error::other(format!(
+                "{token:?} is no token of a mark: visible ASCII characters, at least one, and no comma"
+            )));
         }
         if self.started(epoch)?.is_none() {
             return Err(io::Error::other(format!(
@@ -228,15 +240,20 @@ impl Ledger {
     fn names(&self) -> io::Result<(Vec<u64>, Vec<(u64, u64)>)> {
         let mut starts = Vec::new();
         let mut marks = Vec::new();
-        for entry in fs::read_dir(&self.root)? {
-            let name = entry?.file_name();
+        let listed = |error| self.failed("list the names", error);
+        for entry in fs::read_dir(&self.root).map_err(listed)? {
+            let name = entry.map_err(listed)?.file_name();
             let Some(name) = name.to_str() else {
                 continue;
             };
             if let Some(epoch) = name.strip_prefix("start-") {
-                starts.extend(canonical(epoch)?);
+                starts.extend(canonical(epoch).transpose()?);
             } else if let Some((epoch, window)) = name.strip_prefix("done-").and_then(|rest| rest.split_once('-')) {
-                marks.extend(canonical(epoch)?.zip(canonical(window)?));
+                // A name counts when both of its numbers are in form, and only then is a
+                // number that is too large an error.
+                if let (Some(epoch), Some(window)) = (canonical(epoch), canonical(window)) {
+                    marks.push((epoch?, window?));
+                }
             }
         }
         Ok((starts, marks))
@@ -247,7 +264,7 @@ impl Ledger {
         let text = match fs::read_to_string(self.root.join(name)) {
             Ok(text) => text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+            Err(error) => return Err(self.failed(&format!("read {name}"), error)),
         };
         let line = text.strip_suffix('\n').filter(|line| !line.contains('\n'));
         let entries = line.and_then(|line| Entries::parse(line).ok());
@@ -263,10 +280,11 @@ impl Ledger {
                 Ok(file) => break (path, file),
                 // What a process of this number left behind when it died.
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err(self.failed("make a pending file", error)),
             }
         };
         let written = writeln!(file, "{line}").and_then(|()| file.sync_all());
+        let written = written.map_err(|error| self.failed("write a pending file", error));
         let target = self.root.join(name);
         let linked = written.and_then(|()| match fs::hard_link(&pending, &target) {
             // A link that says its name is taken may be this one, landed: the file tells.
@@ -277,7 +295,7 @@ impl Ledger {
                     format!("{name} is already in the lineage at {}", self.root.display()),
                 )),
             },
-            linked => linked,
+            linked => linked.map_err(|error| self.failed(&format!("link {name}"), error)),
         });
         // A pending file that stays is a name the ledger does not count.
         drop(fs::remove_file(&pending));
@@ -289,9 +307,20 @@ impl Ledger {
     /// synced, and its names are as durable as the filesystem makes them.
     fn sync(&self) -> io::Result<()> {
         match cfg!(unix) {
-            true => File::open(&self.root)?.sync_all(),
+            true => {
+                let synced = File::open(&self.root).and_then(|root| root.sync_all());
+                synced.map_err(|error| self.failed("sync the names", error))
+            }
             false => Ok(()),
         }
+    }
+
+    /// `error`, which stopped `what`, with where it happened.
+    fn failed(&self, what: &str, error: io::Error) -> io::Error {
+        io::Error::new(
+            error.kind(),
+            format!("{what} in the lineage at {}: {error}", self.root.display()),
+        )
     }
 
     fn damaged(&self, name: &str) -> io::Error {
@@ -319,15 +348,13 @@ fn one_file(_: &File, _: &Path) -> io::Result<bool> {
 
 /// The number `text` names in canonical decimal form. Nothing when it is not in that form,
 /// and an error when it is and no epoch or window has that number.
-fn canonical(text: &str) -> io::Result<Option<u64>> {
+fn canonical(text: &str) -> Option<io::Result<u64>> {
     let digits = !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     if !digits || (text.len() > 1 && text.starts_with('0')) {
-        return Ok(None);
+        return None;
     }
     let number = text.parse();
-    number
-        .map(Some)
-        .map_err(|_| io::Error::other(format!("{text} in a lineage is more than a number of it can be")))
+    Some(number.map_err(|_| io::Error::other(format!("{text} in a lineage is more than a number of it can be"))))
 }
 
 #[cfg(test)]
@@ -428,7 +455,12 @@ mod tests {
         );
         assert_eq!(ledger.marked(1, 5).unwrap().as_deref(), Some("aa"));
         assert!(ledger.mark(2, 1, "aa").is_err());
-        assert!(ledger.mark(1, 6, "").is_err());
+        // A token that would not read back as the one value of one line is no token.
+        for token in ["", "a,b", "a\nb", "a\r", "a b", "\u{e9}"] {
+            assert!(ledger.mark(1, 6, token).is_err(), "{token:?}");
+        }
+        assert_eq!(ledger.marked(1, 6).unwrap(), None);
+        assert_eq!(ledger.latest().unwrap(), Some((1, base(1, 5, "aa"))));
         let left: Vec<_> = fs::read_dir(&root)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
@@ -464,10 +496,17 @@ mod tests {
             "done-1-09",
             "done-1-",
             "done-01-9",
+            "done-99999999999999999999999-x",
             "pending-1-1",
         ] {
             fs::write(root.join(name), "format=clumsy.lineage.v1,epoch=7\n").unwrap();
         }
+        assert_eq!(ledger.latest().unwrap(), Some((1, base(1, 2, "aa"))));
+        // A number in form that no epoch or window can have is not passed over.
+        let large = root.join("done-1-99999999999999999999999");
+        fs::write(&large, "token=aa\n").unwrap();
+        assert!(ledger.latest().is_err());
+        fs::remove_file(&large).unwrap();
         assert_eq!(ledger.latest().unwrap(), Some((1, base(1, 2, "aa"))));
         fs::write(root.join("start-99999999999999999999999"), "").unwrap();
         assert!(ledger.latest().is_err());
@@ -496,7 +535,8 @@ mod tests {
             ledger.mark(1, 2, "aa").unwrap();
             fs::write(root.join("start-5"), text).unwrap();
             assert!(ledger.latest().is_err(), "{text:?}");
-            assert!(ledger.mint(None).is_err(), "{text:?}");
+            // A ledger that began no epoch has nothing else to refuse the next one for.
+            assert!(Ledger::open(&root).unwrap().mint(None).is_err(), "{text:?}");
             assert!(!root.join("start-6").exists(), "{text:?}");
             fs::remove_dir_all(&root).unwrap();
         }
@@ -506,6 +546,42 @@ mod tests {
         fs::write(root.join("done-1-8"), "token=aa,more=1\n").unwrap();
         assert!(ledger.latest().is_err());
         assert!(ledger.mint(None).is_err());
+        assert!(!root.join("start-2").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_mark_counts_for_the_last_epoch_and_a_reader_links_nothing() {
+        let root = lineage("late");
+        let mut ledger = Ledger::open(&root).unwrap();
+        ledger.mint(None).unwrap();
+        ledger.mint(None).unwrap();
+        // A window of an epoch that another has followed is complete, and nobody resumes from it
+        // unless it is named.
+        ledger.mark(1, 5, "aa").unwrap();
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&root)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = names();
+        assert_eq!(before, ["done-1-5", "start-1", "start-2"]);
+        assert_eq!(ledger.latest().unwrap(), Some((2, None)));
+        assert_eq!(ledger.started(2).unwrap(), Some(Started { epoch: 2, base: None }));
+        assert_eq!(ledger.marked(1, 5).unwrap().as_deref(), Some("aa"));
+        assert_eq!(Ledger::open(&root).unwrap().latest().unwrap(), Some((2, None)));
+        assert_eq!(names(), before);
+        assert_eq!(ledger.mint(None).unwrap(), Started { epoch: 3, base: None });
+        assert_eq!(
+            ledger.mint(Some((1, 5))).unwrap(),
+            Started {
+                epoch: 4,
+                base: base(1, 5, "aa")
+            }
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 }
