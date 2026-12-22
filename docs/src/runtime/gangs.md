@@ -671,7 +671,7 @@ namespace as it goes is handed to the machine's first network namespace,
 which is out of reach of a command that runs in a container. Under
 `host` it may be a launcher or a member it had stopped, which nothing looks
 for afterwards. `containers` keeps its image, `clumsy-gang-fault-root`,
-which holds directories and four links: `docker image rm` removes it.
+which holds directories and links and no file: `docker image rm` removes it.
 
 ## Limits
 
@@ -690,6 +690,10 @@ which holds directories and four links: `docker image rm` removes it.
   the machine as the only way from one member to the other.
   Each of those places ends as this page says under every
   [fault of the harness](#hurt-a-gang-on-purpose).
+  Two such containers have also run
+  [the example of this page](#write-a-program-for-a-gang) as one gang with a
+  card each, an NVIDIA card that only the first could see and an AMD card
+  that only the second could, over a virtual pair.
   A batch system and separate machines are not qualified yet.
 - **Unix hosts.** The launcher and the members have run on Linux. On a host
   that is no unix host the launcher starts nothing and a program that was
@@ -712,7 +716,10 @@ which holds directories and four links: `docker image rm` removes it.
   an address translation would publish an address nobody else can call.
 - **A pass reaches a hand-off within the pass deadline.** A member that
   computes for two seconds longer than that between two waits on a peer is
-  taken for stuck, and its gang ends.
+  taken for stuck, and its gang ends. A CUDA card that a user runs on for
+  the first time is such a member: its driver compiles the kernels and keeps
+  them under that user's home, which took more than the default minute in a
+  new container. Give the first run there a longer `--pass-deadline-ms`.
 - **A restart keeps what the program marked in its lineage, and nothing
   else.** The launcher starts the same program again and keeps nothing of the
   failed attempt, a request it was answering included. With

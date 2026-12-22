@@ -86,6 +86,8 @@ const ADDRESSES: [&str; 2] = ["10.80.0.1", "10.80.0.2"];
 const OWN: &str = "gangfault-";
 /// The two ends of the virtual pair, one in each namespace.
 const PAIR: [&str; 2] = ["fault0", "fault1"];
+/// The type of the filesystem a namespace is mounted from, as `stat` writes it in hex.
+const NSFS: &str = "6e736673";
 /// How long each end of a link has to see a carrier: a port takes a few seconds to agree
 /// with the other end of its cable.
 const CARRIER: Duration = Duration::from_secs(15);
@@ -685,12 +687,25 @@ fn remove(name: &str) -> Result<()> {
     for device in PAIR {
         let _ = sudo(&["ip", "-n", name, "link", "delete", device]);
     }
-    if !Path::new("/var/run/netns").join(name).exists() {
+    let path = format!("/var/run/netns/{name}");
+    if !Path::new(&path).exists() {
+        return Ok(());
+    }
+    // A name is a file with a namespace mounted on it. Where the harness runs in a container
+    // that was started again, the file may be all that is left, and nothing is in a file.
+    let mounted = sudo(&["stat", "--file-system", "--format", "%t", &path]);
+    if mounted.is_ok_and(|kind| kind.trim() != NSFS) {
+        let _ = sudo(&["ip", "netns", "del", name]);
         return Ok(());
     }
     // The first namespace of the machine is one a harness that runs in a container is not
     // in: a port that went there is out of its reach.
-    let kept = || format!("the namespace {name} is kept, for a port of this machine may be in it");
+    let kept = || {
+        format!(
+            "the namespace {name} is kept, for a port of this machine may be in it: `sudo ip -n {name} link set dev \
+             PORT netns $$` brings one back to the shell that says it"
+        )
+    };
     let links = sudo(&["ip", "-n", name, "-json", "-details", "link", "show"]).with_context(kept)?;
     let links: Vec<serde_json::Value> = serde_json::from_str(&links).with_context(kept)?;
     let own = std::process::id().to_string();
@@ -970,7 +985,8 @@ impl Job {
     fn left(&mut self, but: &[u32]) -> Vec<Process> {
         // A process that came since the job was looked at is one of its own too.
         for process in self.now().unwrap_or_default() {
-            if !self.tree.contains(&process) {
+            let same = |known: &Process| known.id == process.id && known.started == process.started;
+            if !self.tree.iter().any(same) {
                 self.tree.push(process);
             }
         }
