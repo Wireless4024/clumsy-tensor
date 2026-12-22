@@ -301,9 +301,11 @@ impl World {
 
     /// The gangs of the job that ask to be taken back into this World, in the order of their
     /// numbers. A gang that was lost and that its launcher started again calls gang 0 when
-    /// its World [starts](Self::start), as the gang before it did. It holds the rows this
-    /// World agreed on and waits for a window, and it is part of none until the process that
-    /// [opens the windows](Self::opens) [takes it back](Self::admit).
+    /// its World [starts](Self::start), as the gang before it did. When the process that
+    /// [opens the windows](Self::opens) has gathered the gangs by then, the gang holds the
+    /// rows this World agreed on and waits for a window, and it is part of none until that
+    /// process [takes it back](Self::admit). A gang that calls while that process still
+    /// gathers is gathered with the others, and asks nothing.
     ///
     /// This is what that process holds of each gang: the member in its own slot. Nothing in
     /// any other process, for a process alone and in a World of one gang.

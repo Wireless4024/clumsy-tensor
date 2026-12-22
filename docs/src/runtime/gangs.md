@@ -252,13 +252,15 @@ A gang that was lost and [started again](#what-ends-a-gang) calls
 the hub as the first incarnation did, and every member of the hub that still
 stands answers the member in its slot. The hub's session with the earlier
 incarnation ends there. A member of the hub that still gathers seats the
-caller where the earlier incarnation sat, or would have: to that member the
-gang was never lost. A member that has gathered holds the caller to what the
-cohort agreed before, and from then on the gang *asks* there: it is part of
-no window, and waits as a spoke waits for its hub. The members of the hub
-gather each on their own, so a gang lost while the publisher has gathered
-and another member has not is seated in that slot and asks in the
-publisher's. Taking it back is the publisher's program's call:
+caller where the earlier incarnation sat, or would have, and one that has
+gathered holds the caller to what the cohort agreed before. The members of
+the hub gather each on their own, and what becomes of the gang is the
+publisher's to say, since the publisher seals the windows. A gang the
+publisher seats while it still gathers is one of the cohort, and the first
+window is sealed with it, whatever another member of the hub made of its
+caller. A gang the publisher holds *asks*: it is part of no window, and
+waits as a spoke waits for its hub, also in a slot whose member still
+gathered and seated it. Taking it back is the publisher's program's call:
 
 ```rust,ignore
 for member in hub.asking() {
@@ -323,8 +325,9 @@ A job of several gangs has one count of restarts for all of them. It ends as
 soon as one of its gangs is refused, or fails with no restart left: every
 other gang is ended with it, and the status and the cause are that gang's. A
 gang other than the hub starts again alone, two seconds after its members are
-gone, and the other gangs go on. It calls the hub that stands, and waits
-there until the hub's program
+gone, and the other gangs go on. It calls the hub that stands. A publisher
+that still gathers seats it with the others, and one that has gathered has
+it wait until the hub's program
 [takes it back](#run-several-gangs-as-one-job). Once the hub gang has
 finished there is no cohort to come back to: a gang that is due to start
 again then is not started and costs no restart, and the job ends with status
@@ -450,7 +453,7 @@ has the rules for names and for what counts as newest.
 | `--record` | off | Say on standard error [who the members of each gang were](#read-the-record) once it has ended |
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
 | `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
-| `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang. Another gang starts again alone and [waits at the hub](#limits) until the program takes it back |
+| `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang. Another gang starts again alone and, once the hub's publisher has gathered, [waits at the hub](#limits) until the program takes it back |
 | `--lineage DIRECTORY` | none | Where the job keeps what it [resumes from](#keep-a-lineage), made when it is not there. Without one a job numbers its epochs from 1 and keeps nothing |
 | `--base EPOCH-WINDOW` | the last epoch's last mark, or else its base | The marked window of the lineage that the first epoch of this launch resumes from |
 | `--hold [SLOT:]POINT[=MS]` | none | Have every member, or the member in one slot, [hold at a point](#hold-a-member-at-a-point) when it reaches it. It goes on after `MS`, or without one when the launcher gets `SIGUSR1`. Repeatable |
@@ -650,7 +653,7 @@ The runtime has these of its own. The last one holds the launcher itself:
 
 | Point | Who passes it | Where |
 | --- | --- | --- |
-| `cohort.call.before` | a member of a gang other than the hub | Before it calls the hub's member in its slot. A member of the hub gathers for as long as a caller of its slot holds here |
+| `cohort.call.before` | a member of a gang other than the hub | Before it calls the hub's member in its slot, which waits for the call while it gathers, up to the rendezvous deadline |
 | `window.share.before` | the same member, in a [window](#run-several-gangs-as-one-job) | Before it sends its share of an entry |
 | `window.result.after` | the same member | Once it holds what the hub reduced the shares of that entry to |
 | `window.outcome.after` | the same member | Once it has the decision on the window |
@@ -860,7 +863,7 @@ which holds directories and links and no file: `docker image rm` removes it.
 - **Nothing is removed from a lineage.** Records, marks and what the program
   wrote stay until someone deletes the directory.
 - **A gang that starts again alone is taken back only by the hub's
-  program,** once the hub has gathered. The hub answers it and holds it, and
+  program,** once the publisher has gathered. The hub answers it and holds it, and
   nothing of its state is carried over or checked by the cohort. A window a gang was lost in stays
   void for the gangs that are left.
 - **A gang that is not taken back waits for the rest of the job.** Its

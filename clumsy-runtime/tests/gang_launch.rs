@@ -1067,7 +1067,11 @@ async fn windows(bootstrap: &Bootstrap, takes: bool, dies: bool) -> io::Result<(
         let hub = Publisher::gather(&attempt).await?;
         for number in 0..2 {
             if number == 1 {
+                let waited = Instant::now();
                 while hub.asking().is_empty() {
+                    if waited.elapsed() > Duration::from_secs(30) {
+                        return Err(io::Error::other("no gang asked to be taken back"));
+                    }
                     attempt.idle(sleep(Duration::from_millis(20))).await?;
                 }
                 // A job that asks for it holds the publisher here, with a gang that asks.
@@ -1079,6 +1083,11 @@ async fn windows(bootstrap: &Bootstrap, takes: bool, dies: bool) -> io::Result<(
                 }
             }
             let window = hub.open(0, b"").await?;
+            if number == 0 {
+                // A job that asks for it holds the publisher here, with its first window
+                // sealed with every gang it gathered.
+                attempt.point("the.sealed").await?;
+            }
             let add = async |shares: Vec<(u32, Vec<u8>)>| Ok(total(&share, &shares));
             let sum = hub.reduce(&window, 0, share.len(), add).await?;
             let outcome = hub
@@ -1787,13 +1796,20 @@ fn a_gang_lost_before_its_hub_has_gathered_starts_again_and_is_gathered() {
 #[cfg(unix)]
 #[test]
 fn a_gang_lost_while_one_slot_of_its_hub_gathers_is_taken_back() {
-    let options = job(
-        "cohort=takes-back",
-        &["--restarts", "1", "--hold", "1:cohort.call.before"],
-    );
-    let (mut launcher, trace) = tracing("half-gathered", &options);
+    let more = [
+        "--restarts",
+        "1",
+        "--hold",
+        "1:cohort.call.before",
+        "--hold",
+        "0:the.sealed",
+    ];
+    let (mut launcher, trace) = tracing("half-gathered", &job("cohort=takes-back", &more));
     let holds = " holds at cohort.call.before";
     let (launcher, mut told, mut rest) = told_until(&mut launcher, holds, 2);
+    // The publisher has gathered and holds with its first window open, which it sealed with
+    // every gang, while the other member of the hub waits for its callers.
+    hear(&mut rest, &mut told, " holds at the.sealed", 1);
     signal(seated(&trace, 1, 1), libc::SIGKILL);
     hear(&mut rest, &mut told, holds, 3);
     signal(launcher.id(), libc::SIGUSR1);
@@ -1873,7 +1889,9 @@ fn a_spoke_that_holds_other_bytes_is_refused_though_its_hub_hung_up_before_it_lo
         told.contains(" slot 0 lost gang 1: gang 1 slot 0 holds another plan than gang 0 slot 0"),
         "{told}"
     );
-    // Time for the end of the session to reach the member that is stopped.
+    // Time for the end of the session to reach the member that is stopped. Nothing shows
+    // that it has: were this too short, the member would look before the end is there, as a
+    // member that was never stopped does, and be refused all the same.
     std::thread::sleep(Duration::from_millis(50));
     signal(spoke, libc::SIGCONT);
     let (status, said, told) = ended(launcher, rest, told);
