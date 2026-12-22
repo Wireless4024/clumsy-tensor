@@ -230,7 +230,8 @@ pub struct Job {
     /// that fails and over what, the hang-up, and a member that is not seen gone. What the
     /// launcher's thread of the lifelines saw has the time it saw it and is written when the
     /// launcher next looks at that gang, which is seconds later while it ends another: the
-    /// lines are in order of time once they are sorted by it.
+    /// lines are in order of time once they are sorted by it. A launch that ends in an error
+    /// of the launcher's own says no end of its gangs.
     pub trace: Option<Box<Path>>,
 }
 
@@ -625,7 +626,7 @@ fn close(gangs: &mut [Option<Running>], ended: End) -> io::Result<End> {
     let mut failed = None;
     for mut running in gangs.iter_mut().filter_map(Option::take) {
         let cleared = running.clear();
-        running.trace.say(format_args!("ends with its job"));
+        running.trace.say(format_args!("ends with its epoch"));
         match cleared {
             Ok(Some(unseen)) => lost.push(format!("gang {}: {unseen}", running.gang.gang)),
             Ok(None) => {}
@@ -1109,7 +1110,7 @@ impl Running {
                 let on_its_own = || io::Error::other("the thread that keeps the lifelines of a gang ended on its own");
                 let error = watch.error.take();
                 drop(watch);
-                // The member that went last was seen gone since the gang was heeded.
+                // The member that went last may have been seen gone since the gang was heeded.
                 self.heed();
                 return match error {
                     Some(error) => Err(error),

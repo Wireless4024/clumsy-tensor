@@ -275,7 +275,8 @@ impl Lifeline {
         let mut said = vec![HOLD_TAG];
         said.extend(held.frame());
         // A launcher releases a member once for each time the member says it holds, so a
-        // release that comes from here on is of this hold.
+        // release that comes from here on is of this hold, as long as the member awaits one
+        // point at a time.
         self.0.released.store(false, Relaxed);
         self.0.line().launcher.write_all(&said)
     }
