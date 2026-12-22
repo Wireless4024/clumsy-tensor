@@ -505,6 +505,16 @@ impl World {
         }
     }
 
+    /// Pass the point `name`: a place between two steps of the program where a job that is
+    /// run to see how it takes a fault can [hold](gang::Attempt::point) a member. A member
+    /// that was not asked to hold there goes straight on, and so does a process alone.
+    pub async fn point(&self, name: &str) -> Result<()> {
+        match self.carrier.gang() {
+            None => Ok(()),
+            Some(gang) => gang.point(name).await,
+        }
+    }
+
     /// Announce the pass `pass` to the other processes of this process's gang, with a `note`
     /// on it whose meaning is the program's: what they must know of a request to run their
     /// part. The process that accepts a request does this for each pass the request takes, and

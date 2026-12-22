@@ -7,7 +7,14 @@ use std::process::{
 };
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{
+    AtomicBool,
+    Ordering,
+};
+use std::time::{
+    Duration,
+    Instant,
+};
 
 use clumsy_nn::mesh::{
     At,
@@ -26,10 +33,12 @@ use clumsy_runtime::gang::{
     End,
     Entries,
     Fabric,
+    Hold,
     Job,
     Ledger,
     arrive,
     launch,
+    release,
 };
 use clumsy_runtime::time::sleep;
 use clumsy_tensor::mesh::{
@@ -65,6 +74,10 @@ const UNTIL: Position = Position {
     cursor: 600,
 };
 
+/// How long a member waits for what its job is set up to bring: a mark, or a gang that asks
+/// to be taken back. A job that does not bring it fails its test and does not hang it.
+const AWAITED: Duration = Duration::from_secs(60);
+
 /// What a run is asked for beside training.
 #[derive(Clone, Default)]
 struct Asked {
@@ -97,9 +110,10 @@ struct Asked {
     /// Whether this process waits, before its first step, for a checkpoint of its lineage to
     /// be marked, and cuts the parts of that checkpoint short.
     spoils: bool,
-    /// How long this process waits before its first step, in milliseconds: as long as a
-    /// restore that is slow in one slot would keep it from the window that takes it back.
-    slow: Option<u64>,
+    /// Whether this process passes the point `the.restore` before its first step. A job
+    /// that holds it there keeps it from the window that takes its gang back, as a restore
+    /// that is slow in one slot would.
+    slow: bool,
     /// The version before whose checkpoint the next epoch of the lineage begins, as it does
     /// when another launcher is given the directory. The process that opens the windows
     /// begins it.
@@ -389,13 +403,15 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
     // What a driver reads of its lineage is read by here, before the processes wait on each
     // other.
     world.start().await?;
-    if let Some(slow) = asked.slow {
-        world.idle(sleep(Duration::from_millis(slow))).await?;
+    if asked.slow {
+        world.point("the.restore").await?;
     }
     if let (true, Some(lineage)) = (asked.spoils, world.lineage()) {
+        let began = Instant::now();
         let marked = loop {
             match Checkpoint::latest(lineage)? {
                 Some(marked) => break marked,
+                None if began.elapsed() > AWAITED => anyhow::bail!("the lineage has no mark after {AWAITED:?}"),
                 None => world.idle(sleep(Duration::from_millis(5))).await?,
             }
         };
@@ -450,7 +466,9 @@ async fn train(world: &World, asked: &Asked, until: Position, replay: Vec<Log<f6
                 let unnamed = ["spoils", "strays", "slow"];
                 let unnamed = unnamed.iter().any(|name| world.setting(name).is_some());
                 let lost = lost.max(usize::from(unnamed));
+                let began = Instant::now();
                 while world.asking().len() < lost {
+                    anyhow::ensure!(began.elapsed() < AWAITED, "no gang asked within {AWAITED:?}");
                     world.idle(sleep(Duration::from_millis(20))).await?;
                 }
             }
@@ -752,8 +770,7 @@ fn a_member_of_a_job_that_trains() {
             spoils: world.setting("spoils").is_some() && bootstrap.gang.incarnation == 4,
             followed: world.setting("followed").map(|version| numbers(version)[0]),
             // Only the last member of that incarnation is slow.
-            slow: (world.setting("slow").map(|slow| numbers(slow)[0]))
-                .filter(|_| bootstrap.gang.incarnation == 4 && bootstrap.slot == 1),
+            slow: world.setting("slow").is_some() && bootstrap.gang.incarnation == 4 && bootstrap.slot == 1,
             unrecorded: world.setting("unrecorded").is_some(),
             miscounts: strays || world.setting("counts").is_some_and(|counts| numbers(counts)[0] == gang),
             poison,
@@ -783,6 +800,81 @@ fn job(name: &str, settings: &[(&str, String)], restarts: u32) -> (End, PathBuf)
 
 /// A [`job`] whose waits on a peer have the deadline `pass_deadline`.
 fn job_within(name: &str, settings: &[(&str, String)], restarts: u32, pass_deadline: Duration) -> (End, PathBuf) {
+    job_traced(name, settings, restarts, pass_deadline, Box::default(), None)
+}
+
+/// A [`job`] whose member in slot 0 of each gang holds at `point` whenever it passes it. The
+/// member that holds there for the `kills`th time of the job is killed, and every other
+/// hold is released.
+fn job_holding(name: &str, settings: &[(&str, String)], restarts: u32, point: &str, kills: usize) -> (End, PathBuf) {
+    let trace = scratch(&format!("trace-{name}")).join("trace");
+    let holds = Hold {
+        point: point.into(),
+        slot: Some(0),
+        lasts: None,
+    };
+    let done = Arc::new(AtomicBool::new(false));
+    let watcher = std::thread::spawn({
+        let (trace, done, holds) = (trace.clone(), done.clone(), format!(": slot 0 holds at {point}"));
+        move || {
+            let mut answered = 0;
+            while !done.load(Ordering::SeqCst) {
+                // A line that is being written is left for the next look.
+                let lines = std::fs::read_to_string(&trace).unwrap_or_default();
+                let whole = &lines[..lines.rfind('\n').map_or(0, |end| end + 1)];
+                let held: Vec<usize> = (whole.lines().enumerate())
+                    .filter(|(_, line)| line.ends_with(&holds))
+                    .map(|(line, _)| line)
+                    .collect();
+                for line in &held[answered..] {
+                    answered += 1;
+                    if answered == kills {
+                        kill(seated(whole, *line));
+                    } else {
+                        release();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let pass_deadline = Duration::from_secs(60);
+    let ended = job_traced(name, settings, restarts, pass_deadline, [holds].into(), Some(&trace));
+    done.store(true, Ordering::SeqCst);
+    watcher.join().unwrap();
+    ended
+}
+
+/// The process of the member that line `held` of the trace `lines` says holds: the one its
+/// gang seated last in that slot before.
+fn seated(lines: &str, held: usize) -> u32 {
+    let lines: Vec<&str> = lines.lines().collect();
+    let (gang, slot) = lines[held].split_once(": slot ").unwrap();
+    let gang = &gang[gang.find(" gang ").unwrap()..gang.find(" incarnation ").unwrap()];
+    let slot = slot.split(' ').next().unwrap();
+    let seat = format!(": slot {slot} is seated, process ");
+    let seated =
+        (lines[..held].iter()).rfind(|line| line.contains(&format!("{gang} incarnation ")) && line.contains(&seat));
+    let seated = seated.unwrap_or_else(|| panic!("{lines:#?}"));
+    let process = seated.split(" process ").nth(1).unwrap().split(' ').next().unwrap();
+    process.parse().unwrap()
+}
+
+/// Kill `process`, a member of a job of this test's own.
+fn kill(process: u32) {
+    let killed = Command::new("kill").args(["-KILL", &process.to_string()]).status();
+    assert!(killed.expect("this host has a `kill`").success());
+}
+
+/// A [`job`] with the holds and the trace of [`Job`].
+fn job_traced(
+    name: &str,
+    settings: &[(&str, String)],
+    restarts: u32,
+    pass_deadline: Duration,
+    holds: Box<[Hold]>,
+    trace: Option<&std::path::Path>,
+) -> (End, PathBuf) {
     let seen = scratch(&format!("seen-{name}"));
     let mut all = vec![("seen", seen.to_str().unwrap().to_owned())];
     all.extend(settings.iter().cloned());
@@ -803,8 +895,8 @@ fn job_within(name: &str, settings: &[(&str, String)], restarts: u32, pass_deadl
             .filter(|_| settings.iter().all(|(name, _)| *name != "unkept"))
             .map(|(_, path)| std::path::Path::new(path).into()),
         base: None,
-        holds: Box::default(),
-        trace: None,
+        holds,
+        trace: trace.map(Into::into),
     };
     let mut program = Command::new(std::env::current_exe().unwrap());
     program
@@ -1162,15 +1254,21 @@ fn a_gang_that_comes_back_counting_other_samples_fails_and_is_not_refused() {
 fn a_gang_that_is_slow_in_one_slot_when_it_is_taken_back_is_lost_alone() {
     let logs = scratch("slow-log");
     // The last member of gang 1 is killed inside window 1. The last member of its next
-    // incarnation keeps away from window 3, which takes the gang back, for longer than the
-    // deadline of a pass, as a restore that is slow in one slot would.
+    // incarnation is held away from window 3, which takes the gang back, and nobody has it
+    // go on: it keeps away for longer than the deadline of a pass, as a restore that is slow
+    // in one slot would.
     let settings = [
         ("log", logs.to_str().unwrap().to_owned()),
         ("dies", "1:1:1".to_owned()),
         ("admits", "30000".to_owned()),
-        ("slow", "8000".to_owned()),
+        ("slow", String::new()),
     ];
-    let (ended, seen) = job_within("slow", &settings, 2, Duration::from_secs(3));
+    let holds = Hold {
+        point: "the.restore".into(),
+        slot: Some(1),
+        lasts: None,
+    };
+    let (ended, seen) = job_traced("slow", &settings, 2, Duration::from_secs(3), [holds].into(), None);
     assert_eq!(ended, End::Finished);
     // The window is void at the deadline, and the gang is all that is lost: the gangs that
     // stood go on under the same epoch, and the next incarnation comes back later.
@@ -1726,6 +1824,43 @@ fn an_epoch_starts_from_the_last_window_that_was_marked() {
             Some(4),
             "gang {gang}"
         );
+    }
+}
+
+#[test]
+fn a_decider_killed_between_a_manifest_and_its_mark_leaves_the_window_unmarked() {
+    let plain = alone(Asked::default(), UNTIL, Vec::new()).unwrap();
+    let kept = scratch("unmarked-manifest-kept");
+    let settings = [
+        ("log", kept.to_str().unwrap().to_owned()),
+        ("checkpoint", "1:2".to_owned()),
+    ];
+    // The process that decides the windows holds each time it has written a manifest. It
+    // goes on from the first hold and marks the window of version 1. At the second it is
+    // killed from outside: the window of version 2 has its manifest by then, and no mark.
+    let (ended, seen) = job_holding("unmarked-manifest", &settings, 2, "checkpoint.manifest.after", 2);
+    assert_eq!(ended, End::Finished);
+    let mut marks: Vec<_> = (std::fs::read_dir(&kept).unwrap())
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("done-1-"))
+        .collect();
+    marks.sort();
+    assert_eq!(marks, ["done-1-1"]);
+    // A checkpoint takes a window of its own: the steps took the windows 0 and 2, and the
+    // checkpoints 1 and 3.
+    assert!(kept.join("checkpoint-1-3").join("manifest.json").is_file());
+    // The next epoch starts from the mark, and every member ends with what a process alone
+    // that never stopped holds.
+    let header = Log::<f64>::read(&log_path(&kept, 2)).unwrap().header.unwrap();
+    let at = Position { version: 1, cursor: 6 };
+    assert_eq!(
+        (header.base.map(|base| (base.epoch, base.window)), header.start),
+        (Some((1, 1)), at)
+    );
+    for (gang, slot) in (0..3).flat_map(|gang| [(gang, 0), (gang, 1)]) {
+        let at = (gang * 2 + slot) as usize * 4;
+        let left = member(&seen, gang, slot);
+        assert_eq!(left.parameters, plain.parameters[at..][..4], "gang {gang} slot {slot}");
     }
 }
 

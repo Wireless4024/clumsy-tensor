@@ -906,7 +906,7 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
                 _ if decided.verdict() == gang::Verdict::Skip => {
                     Err("a process holds another version of the state than the window was opened on".into())
                 }
-                Ok(said) => lineage::publish(&identity, mesh, &said, own, world.pass_deadline()).await?,
+                Ok(said) => lineage::publish(world, &identity, mesh, &said, own, world.pass_deadline()).await?,
                 Err(cause) => Err(cause),
             };
             // The log says the whole cause, and the outcome what a note holds of it.

@@ -141,6 +141,11 @@ impl GangExchange {
         self.attempt.idle(wait).err_into()
     }
 
+    /// Pass the point `name`, as [`Attempt::point`] does.
+    pub fn point<'a>(&'a self, name: &'a str) -> impl Future<Output = Result<()>> + 'a {
+        self.attempt.point(name).err_into()
+    }
+
     /// Announce the pass `pass` to every other member, as [`Attempt::begin`] does.
     pub fn begin<'a>(&'a self, pass: u64, note: &'a [u8]) -> impl Future<Output = Result<()>> + 'a {
         self.attempt.begin(pass, note).err_into()

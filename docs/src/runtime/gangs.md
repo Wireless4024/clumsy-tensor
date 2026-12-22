@@ -661,6 +661,12 @@ The runtime has these of its own. The last one holds the launcher itself:
 | `window.outcome.after` | the same member | Once it has the decision on the window |
 | `mint.looked` | the launcher of a job with a [lineage](#keep-a-lineage) | Between its look at the epochs of the lineage and the link of the record of the next one. A second launcher that begins an epoch meanwhile takes the name, and the one that held begins nothing |
 
+A [mesh program](../tensors/mesh.md#replicas-in-gangs) passes a point with
+`World::point`, which a process alone goes straight through. The step driver
+of `clumsy-nn` has one point of its own, `checkpoint.manifest.after`, where
+[a checkpoint](../training/mesh-training.md#take-a-checkpoint) has its
+manifest and not yet its mark.
+
 A name that no member passes holds nobody. A program that launches a job
 itself gives the holds in `Job::holds` and releases them with
 `clumsy_runtime::gang::release`.
