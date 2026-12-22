@@ -716,10 +716,12 @@ which holds directories and links and no file: `docker image rm` removes it.
   an address translation would publish an address nobody else can call.
 - **A pass reaches a hand-off within the pass deadline.** A member that
   computes for two seconds longer than that between two waits on a peer is
-  taken for stuck, and its gang ends. A CUDA card that a user runs on for
-  the first time is such a member: its driver compiles the kernels and keeps
-  them under that user's home, which took more than the default minute in a
-  new container. Give the first run there a longer `--pass-deadline-ms`.
+  taken for stuck, and its gang ends. A peer that waits for it gives up at
+  the deadline itself. The first run on a CUDA card can take that long when
+  the build holds PTX: the driver
+  [compiles it](../backends/cuda.md#first-load-of-a-ptx-image) and keeps the
+  result under the user's home, which took more than the default minute in a
+  new container. Give that run a longer `--pass-deadline-ms`.
 - **A restart keeps what the program marked in its lineage, and nothing
   else.** The launcher starts the same program again and keeps nothing of the
   failed attempt, a request it was answering included. With
