@@ -1,6 +1,6 @@
 //! Shared writable role over the ordinary Tensor representation, not a new backend.
 use crate::storage::Allocation;
-#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))]
 mod accumulate;
 use crate::{
     DType,
@@ -166,9 +166,9 @@ impl TensorMut {
     }
 
     /// Add a matching BF16/F32/F64/Decimal128/Decimal512 contribution, preserving the destination storage
-    /// and layout. CPU, CUDA and HIP update initialized storage directly; dynamic
-    /// devices use a disjoint Add temporary followed by a shared data copy.
-    /// Neither path broadcasts or records a backward graph.
+    /// and layout. CPU, CUDA and HIP update storage directly. Dynamic devices
+    /// can do the same for disjoint flat or inline sources; otherwise they
+    /// copy back an independent Add result. Neither route broadcasts or records a graph.
     /// With auto-transfer enabled only the source moves, never the destination.
     pub async fn add_assign(&mut self, source: &Tensor) -> Result<()> {
         crate::capture::reject("TensorMut::add_assign mutation")?;
@@ -189,19 +189,9 @@ impl TensorMut {
         }
         let prepared = crate::transfer::prepare_input(source, self.device()).await?;
         let source = prepared.as_ref();
+        #[cfg(any(feature = "cuda", feature = "hip", feature = "dynamic"))]
         if !matches!(self.device(), crate::DeviceRef::Cpu) {
-            #[cfg(any(feature = "cuda", feature = "hip"))]
-            if match self.device() {
-                #[cfg(feature = "cuda")]
-                crate::DeviceRef::Cuda(_) => true,
-                #[cfg(feature = "hip")]
-                crate::DeviceRef::Hip(_) => true,
-                _ => false,
-            } {
-                return crate::no_grad(accumulate::add(self, source, shared)).await;
-            }
-            let updated = crate::no_grad(self.as_tensor().add(source)).await?;
-            return self.set(&updated).await;
+            return crate::no_grad(accumulate::add(self, source, shared)).await;
         }
         // Exact self-add is handled under ONE exclusive borrow, never by forming
         // an immutable input slice and mutable output slice to the same bytes.

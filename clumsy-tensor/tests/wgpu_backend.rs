@@ -2,6 +2,10 @@
 //! family entries (`cargo xtask spirv`).
 #![cfg(feature = "wgpu")]
 
+#[path = "wgpu_backend/coverage.rs"]
+mod coverage;
+#[path = "wgpu_backend/pointwise.rs"]
+mod pointwise;
 #[path = "wgpu_backend/timing.rs"]
 mod timing;
 #[path = "wgpu_backend/unary.rs"]

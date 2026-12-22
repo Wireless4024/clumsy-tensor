@@ -124,7 +124,7 @@ hold: its column says what runs on the device, not what the last resort adds.
 | Mixed operands | BF16 with F32 | `Add` of BF16 and F32, giving BF16 | `Add` of BF16 and F32, giving BF16 |
 | `where_cond` | Masks U8, U16, U32, I64. Values F32, F64, DECIMAL128, DECIMAL512, F16, BF16, U8, U16, U32, I64 | The same without the decimals | The same without the decimals |
 | `Fma` | F32, F64, F8E4M3FN, F8E5M2 | F32, F64 | F32, F64, F8E4M3FN, F8E5M2 |
-| `clamp` with tensor bounds | BF16, F16, F32, F64 | The same | No |
+| `clamp` with tensor bounds | BF16, F16, F32, F64 | The same | The same |
 
 On WGPU an entry runs where the device grants one of its [records](../backends/spirv.md#entry-records); one that computes in F64 needs 64-bit floats.
 
@@ -268,7 +268,7 @@ backward and accumulation.
 | `where_cond` | R, D, BF16. The mask is a constant | R, D | R, D | Yes | Rejects |
 | `clamp` with tensor bounds | R, BF16 | No | No | No | Rejects |
 | `apply(Clamp::new(min, max)?)` | R, F16, BF16 | R | No | Through `apply` | Records |
-| `Fma` | R. F8E4M3FN and F8E5M2 with F32 cotangents, on the CPU | R | R | No | Records |
+| `Fma` | R. F8E4M3FN and F8E5M2 with F32 cotangents on CPU and WGPU | R | R | No | Records |
 
 The piecewise operations use a zero gradient where they are flat, not a
 straight-through estimate. `maximum`, `minimum` and the `min` and `max`
@@ -449,6 +449,8 @@ caught by the aliased-mutation guard.
 | R unary | Yes | Yes, through native backward entries | First order for 34 F32 and 33 F64 rules, subject to [shader requirements](clumsy-kernels.md#additional-pointwise-shader-builds) |
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | 30 operations with BF16 or F32 gradients |
 | F16 and raw FP8 unary | Yes, with F32 cotangents | F32 cotangents for all 30 F16 and four raw FP8 operations per format | Same as CUDA and HIP |
+| Arithmetic, `maximum`, `minimum`, `where_cond`, tensor-bound `clamp` | R, BF16 (also decimals for operations listed above) | R, BF16 | First order for F32, F64 and BF16, including BF16 + F32. Broadcast adjoints require F32 reductions |
+| `Fma` | R, raw FP8 | R | First order for F32, F64 and raw FP8. FP8 gradients use F32 |
 | Decimals | Yes | No | No |
 | Tracked `matmul` | Yes | Yes | [Dense products with F32 or BF16 gradients](#matmul-routes) |
 | Convolution, pooling, resize, columns | R, plus F16 and BF16 for convolution and max pooling | The same | No |
@@ -457,7 +459,7 @@ Narrow unary entries write F32 gradients directly on CPU, CUDA, HIP and WGPU.
 BF16 values also support direct BF16 gradients; see
 [gradient storage](../tensors/autograd.md#graph-and-backward-apis).
 Equal-shape multiplication also writes first-order F32/F64 and BF16/F32
-cotangents directly into gradient destinations on CPU, CUDA and HIP. Each requested
+cotangents directly into gradient destinations on CPU, CUDA, HIP and WGPU. Each requested
 parent receives a separately rounded contribution, including repeated inputs;
 broadcast reductions and graph-producing derivatives keep their composed rules.
 Equal-shape division also writes its right-hand contribution directly on those
@@ -473,7 +475,7 @@ destination addition. Ties, unordered extrema, integer mask truth, requested
 parent order and graph-producing expressions keep their existing rules.
 
 Equal-shaped tensor-bound `clamp` fuses its predicates, selection and gradient
-publication on CPU/CUDA/HIP for F32/F64 and BF16 with BF16/F32 cotangents.
+publication on CPU, CUDA, HIP and WGPU for F32/F64 and BF16 with BF16/F32 cotangents.
 Each requested contribution converts before Add, and rejected branches publish
 positive zero. Broadcast reductions retain the composed rule. Tensor-bound
 clamp's retained-derivative, JVP, Taylor and capture restrictions are unchanged;
@@ -837,7 +839,7 @@ exact size and owner. The small header caches hold 512 slots per thread each.
 | Raw `view` | Not on a tracked tensor and not inside capture |
 | `as_slice`, `get` | CPU only. `as_slice` needs a contiguous tensor |
 | `Display`, `Debug` | Values on the CPU. Metadata only on a device, with no readback |
-| `TensorMut::add_assign` | BF16/F32/F64 update initialized storage directly on CPU/CUDA/HIP; DECIMAL128/DECIMAL512 on CPU. Dynamic devices retain Add plus copy. Exact self-add is supported |
+| `TensorMut::add_assign` | BF16/F32/F64 update initialized storage directly on CPU/CUDA/HIP and for disjoint flat or inline sources on WGPU. Otherwise dynamic devices use Add plus copy, including exact self-add. DECIMAL128/DECIMAL512 on CPU |
 | Overlapping source and destination | `AliasedMutation`, except exact self-assignment |
 | Version counters, copy on write | None |
 

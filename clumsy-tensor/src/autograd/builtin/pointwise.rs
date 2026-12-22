@@ -13,7 +13,6 @@ use crate::{
     TensorMut,
 };
 use clumsy_compute::{
-    element::packet::Axes,
     memory::Global,
     ops::Mul,
     raw_tensor::MapWork,
@@ -35,17 +34,17 @@ use clumsy_kernels::binary::{
 };
 
 pub(super) fn admitted(lhs: &Tensor, rhs: &Tensor, grad: &Tensor) -> bool {
-    let owner = match lhs.device() {
-        DeviceRef::Cpu => true,
-        #[cfg(feature = "cuda")]
-        DeviceRef::Cuda(_) => true,
-        #[cfg(feature = "hip")]
-        DeviceRef::Hip(_) => true,
-        #[cfg(feature = "dynamic")]
-        DeviceRef::Dynamic(_) => false,
-    };
-    owner
-        && matches!(lhs.dtype(), DType::BF16 | DType::F32 | DType::F64)
+    // Semantic providers can supply arithmetic without a kernel family. Keep
+    // their composition; shader launches still check the exact packet below.
+    #[cfg(feature = "dynamic")]
+    if let DeviceRef::Dynamic(device) = lhs.device()
+        && !clumsy_kernels::catalogue::with_variant(&clumsy_kernels::BINARY, device.erased().backend(), |_, variant| {
+            variant.and_then(clumsy_kernels::Variant::shaders).is_some()
+        })
+    {
+        return false;
+    }
+    matches!(lhs.dtype(), DType::BF16 | DType::F32 | DType::F64)
         && lhs.layout().dims().eq(grad.layout().dims())
         && rhs.layout().dims().eq(grad.layout().dims())
         && [(lhs, rhs), (rhs, lhs)].into_iter().all(|(input, other)| {
@@ -92,25 +91,14 @@ async fn division_write<S: TensorElement, G: TensorElement, D: TensorElement + D
     mode: WriteMode,
 ) -> Result<()> {
     let owner = grad.device().to_owned();
-    let rank = grad.layout().rank();
     let len = grad.numel();
-    let mut words = Vec::new();
-    let axes = if [grad, lhs, rhs].iter().all(|x| x.layout().is_contiguous()) {
-        Axes::<6>::flat()
-    } else {
-        words.extend(grad.layout().dims().map(|d| d as u64));
-        for input in [grad, lhs, rhs] {
-            words.extend((0..rank).map(|axis| input.layout().stride(axis) as u64));
-        }
-        Axes::<6>::try_prepared::<3>(&words, rank, len)
-            .unwrap_or_else(|| Axes::external(Global::new(core::ptr::null()), rank))
+    let mut values = [grad.clone(), lhs.clone(), rhs.clone()];
+    let (axes, metadata) = crate::execution::family::gradient_axes(&mut values).await?;
+    let [grad, lhs, rhs] = values.each_ref();
+    let sources: &[&Tensor] = match &metadata {
+        Some(table) => &[grad, lhs, rhs, table],
+        None => &[grad, lhs, rhs],
     };
-    let words = if axes.is_indirect() {
-        words.into_boxed_slice()
-    } else {
-        Box::default()
-    };
-    let metadata = Tensor::from_slice_on(&words, &[words.len()], &owner).await?;
     let descriptor = division::Args {
         seed: Global::new(core::ptr::null::<G>()),
         lhs: Global::new(core::ptr::null::<S>()),
@@ -130,7 +118,7 @@ async fn division_write<S: TensorElement, G: TensorElement, D: TensorElement + D
     unsafe {
         kernel
             .write_into(
-                &[grad, lhs, rhs, &metadata],
+                sources,
                 &mut [target],
                 &[],
                 &MapWork::scalar(len as u64),
@@ -140,7 +128,10 @@ async fn division_write<S: TensorElement, G: TensorElement, D: TensorElement + D
                         lhs: Global::new(inputs[1].dense::<S>()?),
                         rhs: Global::new(inputs[2].dense::<S>()?),
                         output: Global::new_mut(outputs[0].dense::<D>()?),
-                        axes: axes.with_metadata(Global::new(inputs[3].dense::<u64>()?)),
+                        axes: match inputs.get(3) {
+                            Some(table) => axes.with_metadata(Global::new(table.dense::<u64>()?)),
+                            None => axes,
+                        },
                         ..descriptor
                     })
                 },
@@ -150,7 +141,14 @@ async fn division_write<S: TensorElement, G: TensorElement, D: TensorElement + D
 }
 
 pub(super) async fn multiply(grad: &Tensor, other: &Tensor, target: &mut TensorMut, mode: WriteMode) -> Result<()> {
+    // Native homogeneous overwrites can use the forward planner. Shader writes
+    // use the backward packet for both modes, with no external axes binding.
+    #[cfg(feature = "dynamic")]
+    let native = !matches!(grad.device(), DeviceRef::Dynamic(_));
+    #[cfg(not(feature = "dynamic"))]
+    let native = true;
     if mode == WriteMode::Overwrite
+        && native
         && other.dtype() == grad.dtype()
         && target.dtype() == grad.dtype()
         && !transposed_layout(grad, other)
@@ -217,7 +215,23 @@ async fn write<
     }
     let owner = grad.device().to_owned();
     let prepared = prepare(grad.layout(), other.layout())?;
-    let axes = Tensor::from_slice_on(prepared.metadata(), &[prepared.metadata().len()], &owner).await?;
+    // Retain binary's normalized axes, including coalescing adjacent dimensions.
+    #[cfg(feature = "dynamic")]
+    let packed;
+    #[cfg(feature = "dynamic")]
+    let (grad, other, prepared) = if matches!(grad.device(), DeviceRef::Dynamic(_)) && !prepared.metadata().is_empty() {
+        packed = [crate::data::packed(grad).await?, crate::data::packed(other).await?];
+        (&packed[0], &packed[1], prepare(packed[0].layout(), packed[1].layout())?)
+    } else {
+        (grad, other, prepared)
+    };
+    let axes;
+    let sources: &[&Tensor] = if prepared.metadata().is_empty() {
+        &[grad, other]
+    } else {
+        axes = Tensor::from_slice_on(prepared.metadata(), &[prepared.metadata().len()], &owner).await?;
+        &[grad, other, &axes]
+    };
     let parameter = u32::from(mode == WriteMode::Add);
     let descriptor = prepared
         .bind::<G, S, D>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())
@@ -232,22 +246,19 @@ async fn write<
     // destination after the worker rounds the contribution to D.
     unsafe {
         kernel
-            .write_into(
-                &[grad, other, &axes],
-                &mut [target],
-                &[],
-                &work,
-                |inputs, outputs, _| {
-                    Ok(prepared
-                        .bind(
-                            inputs[0].dense::<G>()?,
-                            inputs[1].dense::<S>()?,
-                            outputs[0].dense::<D>()?,
-                        )
-                        .with_parameter(parameter)
-                        .with_metadata(inputs[2].dense::<u8>()?))
-                },
-            )
+            .write_into(sources, &mut [target], &[], &work, |inputs, outputs, _| {
+                let args = prepared
+                    .bind(
+                        inputs[0].dense::<G>()?,
+                        inputs[1].dense::<S>()?,
+                        outputs[0].dense::<D>()?,
+                    )
+                    .with_parameter(parameter);
+                Ok(match inputs.get(2) {
+                    Some(table) => args.with_metadata(table.dense::<u8>()?),
+                    None => args,
+                })
+            })
             .await
     }
 }

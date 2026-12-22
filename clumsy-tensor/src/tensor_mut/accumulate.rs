@@ -1,4 +1,4 @@
-//! Native updates keep the existing writable owner and its storage grants.
+//! Device updates keep the existing writable owner and its storage grants.
 use super::*;
 use crate::operation::kernel::Kernel;
 use clumsy_compute::{
@@ -34,7 +34,12 @@ async fn typed<T: TensorElement + AccumulateKernel + TransposeKernel>(
     source: &Tensor,
     shared: bool,
 ) -> Result<()> {
-    if !shared
+    #[cfg(feature = "dynamic")]
+    let shader = matches!(target.device(), crate::DeviceRef::Dynamic(_));
+    #[cfg(not(feature = "dynamic"))]
+    let shader = false;
+    if !shader
+        && !shared
         && source.layout().rank() == 2
         && source.layout().stride(0) == 1
         && transpose::admitted(
@@ -47,35 +52,52 @@ async fn typed<T: TensorElement + AccumulateKernel + TransposeKernel>(
     }
     let owner = target.device().to_owned();
     let prepared = prepare(target.layout(), source.layout())?;
-    let axes = Tensor::from_slice_on(prepared.metadata(), &[prepared.metadata().len()], &owner).await?;
+    // A shader cannot alias a writable binding as read-only or follow a
+    // native metadata pointer. Add into a temporary for these cases.
+    if shader && (shared || !prepared.metadata().is_empty()) {
+        return target.set(&target.as_tensor().add(source).await?).await;
+    }
     let descriptor = prepared.bind::<T, T, T>(core::ptr::null(), core::ptr::null(), core::ptr::null_mut());
     let entry = T::KERNELS[descriptor.entry() as usize];
     let kernel = Kernel::new(&owner, &clumsy_kernels::BINARY, &entry);
     let work = MapWork::scalar(target.numel() as u64);
     let mut writable = target.untracked_alias();
-    let inputs = [&axes, source];
-    let inputs = if shared { &inputs[..1] } else { &inputs[..] };
+    let axes;
+    let inputs: &[&Tensor] = if shared {
+        &[] // Exact self-add has the dense destination's layout.
+    } else if prepared.metadata().is_empty() {
+        &[source]
+    } else {
+        axes = Tensor::from_slice_on(prepared.metadata(), &[prepared.metadata().len()], &owner).await?;
+        &[source, &axes]
+    };
     // SAFETY: add_assign validated dtype/shape and rejected every nonidentity
     // overlap. The worker reads and updates only its own initialized destination.
     // Exact self-add omits an independent input grant and binds its source from
     // that same exclusive output grant; ordinary Global handles permit aliasing.
     // A distinct source and metadata stay guarded by write_into through submit.
-    unsafe {
+    // The unused lhs still needs a real shader binding: repeat the source.
+    let result = unsafe {
         kernel
             .write_into(inputs, &mut [&mut writable], &[], &work, |inputs, outputs, _| {
                 let output = outputs[0].dense::<T>()?;
                 let input = if shared {
                     output.cast_const()
                 } else {
-                    inputs[1].dense::<T>()?
+                    inputs[0].dense::<T>()?
                 };
-                Ok(prepared
-                    .bind::<T, T, T>(core::ptr::null(), input, output)
-                    .with_parameter(Add)
-                    .with_metadata(inputs[0].dense::<u8>()?))
+                let args = prepared.bind(input, input, output).with_parameter(Add);
+                Ok(match inputs.get(1) {
+                    Some(table) => args.with_metadata(table.dense::<u8>()?),
+                    None => args,
+                })
             })
             .await
+    };
+    if shader && result.as_ref().is_err_and(|error| kernel.unavailable(error)) {
+        return target.set(&target.as_tensor().add(source).await?).await;
     }
+    result
 }
 
 async fn transposed<T: TensorElement + TransposeKernel>(target: &mut TensorMut, source: &Tensor) -> Result<()> {

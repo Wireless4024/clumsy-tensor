@@ -142,8 +142,8 @@ async fn reduce<D: crate::Dims>(
 /// full sums, batched F32/F64 columns and F32 rows use specialized schedules.
 /// Decimal128/512 use 57/288-digit half-even accumulators and round to 28/144 digits.
 /// Empty sums produce positive zero; no numerical-zero shortcut is taken.
-/// On shader devices, nonempty F32 reductions that keep multiple outputs
-/// use an uploaded stride table. Backward broadcasts the incoming gradient.
+/// Shader devices support F32 reductions only; nonempty reductions that keep
+/// multiple outputs use an uploaded stride table. Backward broadcasts the incoming gradient.
 pub async fn sum_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
     let attempt = sum_to_shape_on_owner(input, dims).await;
     crate::execution::or_last_resort(input, attempt, [input], async |[input]| {
@@ -187,10 +187,13 @@ async fn sum_to_shape_on_owner(input: &Tensor, dims: impl crate::Axes) -> Result
     })?;
     let allocation = match input.dtype() {
         #[cfg(feature = "dynamic")]
-        DType::F32 if matches!(input.device(), crate::DeviceRef::Dynamic(_)) => {
+        DType::F32 | DType::F64 if matches!(input.device(), crate::DeviceRef::Dynamic(_)) => {
             let crate::DeviceRef::Dynamic(device) = input.device() else {
                 unreachable!("the guard matched a dynamic device")
             };
+            if input.dtype() == DType::F64 {
+                return Err(crate::execution::dynamic::unsupported(device, "F64 sum_to_shape"));
+            }
             crate::PooledAllocation::unpooled(sum_dynamic(device, input, &prepared).await?)
         }
         DType::F32 => execute::<f32>(input, &prepared)?,

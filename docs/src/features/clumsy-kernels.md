@@ -93,6 +93,14 @@ Flat unary backward packets reject external metadata. [Tensor](clumsy-tensor.md#
 packs non-contiguous inputs and seeds on WGPU. The grouped entries are alternatives
 for the native grouped planner, not extra Tensor operations.
 
+WGPU uses the flat and `GridStride1` entries for binary maps, `where_cond`
+and FMA. Tensor-bound clamp accepts flat and prepared axes in the same
+entry. [Accumulation](#initialized-accumulation), multiplication and right-hand
+division gradients, and clamp gradients use flat and prepared `Tiles2`
+entries. For these gradients, wide axes require packing the non-contiguous
+sources on the device instead of binding native metadata. Packet, transpose
+and other traversal choices remain alternatives for the native planners.
+
 Check the receipt for a record without optional capabilities: F64 arithmetic
 requires native Float64. Full F16 affine preserves its rounding contract with
 internal F64 arithmetic; it has no portable record or WGSL translation. Other
@@ -438,7 +446,9 @@ disjoint or have the exact identity mapping of the destination; arbitrary
 overlap is unsupported. Each element uses the configured Add operation and
 stores its result before another invocation. These entries are separate from
 ordinary binary mapping, whose output must be disjoint from both inputs.
-Rank-two transposed sources with two tile-sized axes use a shared-memory
+On WGPU the source must be disjoint; exact self-add uses Add and a copy
+because one buffer cannot be both a read-only and writable binding.
+On CUDA and HIP, rank-two transposed sources with two tile-sized axes use a shared-memory
 exchange to keep source reads and destination updates coalesced; partial
 edge tiles and padded source columns are supported.
 
@@ -487,7 +497,7 @@ read storage, but all must be disjoint from the dense writable destination.
 
 The ternary family's tensor-clamp backward entries read the seed and three
 saved operands, then publish one requested parent's contribution directly on
-CPU/CUDA/HIP. F32/F64 keep their working precision. BF16 operands compare in
+CPU, CUDA, HIP and WGPU. F32/F64 keep their working precision. BF16 operands compare in
 F32 and accept BF16 or F32 cotangents; the selected contribution converts to
 its declared destination dtype before Add. Rejected predicates publish positive
 zero, including when the seed is NaN. Add still performs the zero contribution;
