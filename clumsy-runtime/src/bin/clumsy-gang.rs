@@ -1,10 +1,12 @@
-//! Starts a program as the members of one job on this host, a gang or several, and leaves as
-//! the job ended.
+//! Runs the program that starts the members of one job, a gang or several, stands by them and
+//! leaves as the job ended.
 
 use clumsy_runtime::gang::{
+    EXIT_LOST,
     EXIT_REFUSED,
     End,
     Entries,
+    Fabric,
     Job,
     launch,
     refusal,
@@ -23,17 +25,30 @@ use std::{
 const USAGE: &str = "\
 usage: clumsy-gang --slots N [OPTION]... -- PROGRAM [ARGUMENT]...
 
-Starts PROGRAM once per slot of each gang on this host, each as one member of
-its gang. Leaves with 0 when every gang started and every member left well,
-with 78 when a member or the job itself was refused, with 1 when the job
-failed in any other way, and with 2 when this command line does not read.
+Runs PROGRAM for each gang with an invitation in its environment, and seats
+every process that takes the invitation as one member of the gang. PROGRAM
+is run once per slot on this host, or as often as --starts says when it
+starts the members itself, here or on other hosts: `--starts 1 -- srun -n 4
+member` is a gang of one batch step. A run of PROGRAM lasts as long as the
+members it started.
+
+Leaves with 0 when every gang started and every member left well, with 78
+when a member or the job itself was refused, with 75 when the job ended and
+a member was not seen gone, with 1 when the job failed in any other way, and
+with 2 when this command line does not read.
 
   --slots N                    the number of members of a gang
+  --starts N                   how many times PROGRAM is run for a gang, each
+                               run starting one member or several [--slots]
   --gangs N                    the number of gangs, each with the same
                                members. Gang 0 is the hub the others join [1]
   --job NAME                   the name the members know the job by [gang]
   --setting NAME=VALUE         a setting every member is handed alike
   --member SLOT:NAME=VALUE     a setting of one member, published to the others
+  --fabric NETWORK             the network the members reach each other and
+                               this launcher over, as ADDRESS/PREFIX. Every
+                               host of the job has one address inside it
+                               [127.0.0.0/8]
   --rendezvous-deadline-ms MS  how long the members have to meet, prepare and
                                start [60000]
   --pass-deadline-ms MS        how long a member waits on a peer inside a pass
@@ -82,6 +97,10 @@ fn main() -> ExitCode {
             eprintln!("clumsy-gang: {reason}");
             ExitCode::FAILURE
         }
+        Ok(End::Lost(reason)) => {
+            eprintln!("clumsy-gang: {reason}");
+            ExitCode::from(EXIT_LOST)
+        }
         Err(error) => {
             eprintln!("clumsy-gang: {error}");
             match refusal(&error) {
@@ -106,9 +125,11 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
 
     let mut slots: Option<u32> = None;
     let mut gangs = 1u32;
+    let mut starts: Option<u32> = None;
     let mut name = "gang".to_owned();
     let mut settings = Vec::new();
     let mut of_members = Vec::new();
+    let mut fabric = Fabric::LOOPBACK;
     let mut rendezvous_deadline = 60_000u64;
     let mut pass_deadline = 60_000u64;
     let mut restarts = 0u32;
@@ -126,7 +147,9 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         match &*option {
             "--slots" => slots = Some(number(&option, &value)?),
             "--gangs" => gangs = number(&option, &value)?,
+            "--starts" => starts = Some(number(&option, &value)?),
             "--job" => name = value,
+            "--fabric" => fabric = value.parse().map_err(|error| format!("{option} {value}: {error}"))?,
             "--setting" => {
                 let (name, value) = setting(&option, &value)?;
                 settings.push((name.to_owned(), value.to_owned()));
@@ -155,6 +178,9 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
     if gangs == 0 {
         return Err("--gangs 0: a job has at least one gang".to_owned());
     }
+    if starts == Some(0) {
+        return Err("--starts 0: a gang takes at least one run of its program to start".to_owned());
+    }
     if base.is_some() && lineage.is_none() {
         return Err("--base: a job resumes from a window of its --lineage, and none is given".to_owned());
     }
@@ -177,6 +203,8 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         settings: Entries::new(settings).map_err(|error| format!("--setting: {error}"))?,
         members: (0..slots).map(of_member).collect::<Result<_, _>>()?,
         gangs,
+        starts,
+        fabric,
         restarts,
         lineage: lineage.map(Into::into),
         base,

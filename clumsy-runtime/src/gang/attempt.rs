@@ -95,7 +95,7 @@ pub(super) struct Shared {
     poisoned: OnceCell<Box<str>>,
     /// Every session that ends with the attempt.
     sessions: RefCell<Vec<TcpStream>>,
-    /// The member's lifeline to its launcher, when one stands by.
+    /// The member's lifeline to its launcher, when it arrived at one.
     lifeline: Option<Lifeline>,
     /// The passes peers have announced and this member has not taken.
     announced: RefCell<VecDeque<Announced>>,
@@ -294,8 +294,8 @@ fn late(slot: u32, what: &str) -> io::Error {
 async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> io::Result<Attempt> {
     let Bootstrap { gang, slot, .. } = bootstrap;
     let slot = *slot;
-    // The launcher hears of this member before the gang does.
-    let lifeline = Lifeline::open(bootstrap)?;
+    // A member that arrived at a launcher reports to it from here on.
+    let lifeline = Lifeline::of(bootstrap);
     let meeting = TcpStream::connect(&*bootstrap.rendezvous).await?;
     meeting.set_nodelay(true)?;
     // Peers reach this member the way it reaches the meeting point.

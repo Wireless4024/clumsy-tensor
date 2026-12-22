@@ -14,7 +14,9 @@ use clumsy_runtime::{
         Spoke,
         Started,
         Verdict,
+        arrive,
         join,
+        leaving,
         refusal,
     },
     time::sleep,
@@ -212,10 +214,21 @@ fn runs(process: u32) -> bool {
 
 #[test]
 fn a_member_the_launcher_started() {
-    // Only the launcher hands this process a bootstrap. In a run of the tests it is alone and
-    // there is nothing to do.
-    let Some(bootstrap) = Bootstrap::from_env().unwrap() else {
-        return;
+    let bootstrap = match arrive() {
+        Ok(Some(bootstrap)) => bootstrap,
+        // Only the launcher invites this process. In a run of the tests it is alone and there
+        // is nothing to do.
+        Ok(None) => return,
+        // A program its launcher turned away has nobody to tell.
+        Err(error) => {
+            let line = format!("no member: {error}\n");
+            io::stderr().write_all(line.as_bytes()).unwrap();
+            exit(if refusal(&error).is_some() {
+                EXIT_REFUSED.into()
+            } else {
+                1
+            })
+        }
     };
     let role = bootstrap.member.get("role").unwrap_or("member");
     println!("slot {} is process {}", bootstrap.slot, std::process::id());
@@ -245,11 +258,10 @@ fn a_member_the_launcher_started() {
     // One write, so the lines of the members do not run into each other.
     let line = format!("slot {}: {error}\n", bootstrap.slot);
     io::stderr().write_all(line.as_bytes()).unwrap();
-    exit(if refusal(&error).is_some() {
-        EXIT_REFUSED.into()
-    } else {
-        1
-    })
+    // The launcher hears how this member leaves from the member, wherever it runs.
+    let refused = refusal(&error).is_some();
+    leaving(refused, &error.to_string());
+    exit(if refused { EXIT_REFUSED.into() } else { 1 })
 }
 
 #[test]
@@ -402,6 +414,81 @@ fn a_program_that_ignores_its_gang_is_no_gang() {
     // Whichever of the two the launcher saw leave first.
     assert!(told.contains("clumsy-gang: slot "), "{told}");
     assert!(told.contains(" left before the gang started"), "{told}");
+}
+
+#[test]
+fn a_program_that_never_arrives_is_no_gang() {
+    // The launcher sees its own runs of the program end, and nobody came of them.
+    for (starts, which) in [("2", "a"), ("1", "the")] {
+        let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+            .args(["--slots", "2", "--starts", starts, "--", "true"])
+            .output()
+            .unwrap();
+        let told = written(&launcher.stderr);
+        assert_eq!(launcher.status.code(), Some(1), "{told}");
+        let nobody = format!("clumsy-gang: {which} run of the program left with exit status: 0 and no member arrived");
+        assert!(told.contains(&nobody), "{told}");
+    }
+}
+
+/// Run `script` once under the launcher as what starts every member of a gang of `slots`: a
+/// shell that is handed this binary as a member in `"$@"`.
+fn started_by(slots: &str, options: &[&str], script: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+        .args(["--slots", slots, "--starts", "1"])
+        .args(options)
+        .args(["--", "sh", "-c", script, "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", MEMBER, "--nocapture"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn one_run_of_a_program_starts_every_member() {
+    // The members are no children of the launcher: it knows them by their arrival alone.
+    let devices = ["--member", "0:device=card0", "--member", "2:device=card2"];
+    let launcher = started_by("3", &devices, r#""$@" & "$@" & "$@" & wait"#);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    let processes = processes(&launcher);
+    assert_eq!(processes.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), [0, 1, 2]);
+    let mut distinct: Vec<u32> = processes.iter().map(|(_, process)| *process).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 3, "{said}");
+    // A setting of a slot reaches whichever process was seated there.
+    assert!(said.contains("slot 1 meets slot 0 on card0"), "{said}");
+    assert!(said.contains("slot 0 meets slot 2 on card2"), "{said}");
+}
+
+#[test]
+fn a_program_is_seated_in_the_slot_it_claims() {
+    // The first to arrive claims the higher slot, which arrival alone would not give it.
+    let script = r#"CLUMSY_SLOT=1 "$@" & echo "first is process $!"; sleep 0.3; CLUMSY_SLOT=0 "$@"; wait"#;
+    let launcher = started_by("2", &[], script);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    let first = said.lines().find_map(|line| line.strip_prefix("first is process "));
+    let first: u32 = first.expect("the shell said which").parse().unwrap();
+    assert!(processes(&launcher).contains(&(1, first)), "{said}");
+
+    // Two programs that claim one slot are no gang, and the launcher says who holds it.
+    let launcher = started_by("2", &[], r#"CLUMSY_SLOT=1 "$@" & CLUMSY_SLOT=1 "$@"; wait"#);
+    let told = written(&launcher.stderr);
+    assert_eq!(launcher.status.code(), Some(1), "{told}");
+    assert!(
+        told.contains(" arrived and was turned away: it claims slot 1, which process "),
+        "{told}"
+    );
+    // So is one more program than the gang has slots.
+    let launcher = started_by("2", &[], r#""$@" & "$@" & "$@" & wait"#);
+    let told = written(&launcher.stderr);
+    assert_eq!(launcher.status.code(), Some(1), "{told}");
+    assert!(
+        told.contains(" arrived and was turned away: every slot of the gang is taken"),
+        "{told}"
+    );
 }
 
 #[test]
@@ -559,6 +646,123 @@ fn members_leave_when_their_launcher_is_killed() {
     let mut told = String::new();
     launcher.stderr.take().unwrap().read_to_string(&mut told).unwrap();
     assert_eq!(told.matches(" lost its launcher and leaves").count(), 2, "{told}");
+}
+
+/// Start a launcher whose output is read as it comes, and read which process each of its
+/// `slots` members says it is, by slot. The members write to the pipe that comes back with
+/// them for as long as they run.
+#[cfg(target_os = "linux")]
+fn watched(launcher: &mut Command, slots: usize) -> (std::process::Child, Vec<u32>, impl std::io::Read) {
+    use std::io::{
+        BufRead as _,
+        BufReader,
+    };
+    use std::process::Stdio;
+    let mut launcher = launcher.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut said = BufReader::new(launcher.stdout.take().unwrap());
+    let mut members = vec![0; slots];
+    let mut seen = 0;
+    while seen < slots {
+        let mut line = String::new();
+        assert_ne!(said.read_line(&mut line).unwrap(), 0, "the members said who they are");
+        if let Some((slot, process)) = line.split_once(" is process ") {
+            let slot: usize = slot.rsplit(' ').next().unwrap().parse().unwrap();
+            members[slot] = process.trim().parse().unwrap();
+            seen += 1;
+        }
+    }
+    (launcher, members, said)
+}
+
+/// A launcher that is stopped alone stands by nobody: its members hear no echo, and leave by
+/// themselves before it runs again.
+#[cfg(target_os = "linux")]
+#[test]
+fn members_leave_when_their_launcher_stops_alone() {
+    use std::io::Read as _;
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    launcher.args(["--slots", "2", "--member", "0:role=spins", "--member", "1:role=spins"]);
+    launcher.arg("--").arg(std::env::current_exe().unwrap());
+    launcher.args(["--exact", MEMBER, "--nocapture"]);
+    let (mut launcher, members, _said) = watched(&mut launcher, 2);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(members.iter().all(|member| runs(*member)));
+
+    let stopped = libc::pid_t::try_from(launcher.id()).unwrap();
+    // SAFETY: signals to the launcher this test started, by numbers libc names.
+    assert_eq!(unsafe { libc::kill(stopped, libc::SIGSTOP) }, 0);
+    let gone = Instant::now() + Duration::from_secs(5);
+    while members.iter().any(|member| runs(*member)) && Instant::now() < gone {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let outlived = members.iter().any(|member| runs(*member));
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(stopped, libc::SIGCONT) }, 0);
+    assert!(!outlived, "a member outlived the launcher that stood by it");
+    assert_eq!(launcher.wait().unwrap().code(), Some(1));
+    let mut told = String::new();
+    launcher.stderr.take().unwrap().read_to_string(&mut told).unwrap();
+    assert_eq!(
+        told.matches(" has not heard its launcher for 2s and leaves").count(),
+        2,
+        "{told}"
+    );
+}
+
+/// A member that was stopped and that no kill of the launcher reaches is not seen gone: the
+/// job ends as lost and names it, and nothing is started again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_member_that_is_not_seen_gone_ends_its_job_as_lost() {
+    use std::io::Read as _;
+    let began = Instant::now();
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    launcher.args([
+        "--slots",
+        "2",
+        "--starts",
+        "1",
+        "--restarts",
+        "1",
+        "--pass-deadline-ms",
+        LONG,
+    ]);
+    launcher.args(["--member", "1:role=stops"]);
+    // The stopped member is a child of the shell, which is all the launcher can kill.
+    launcher.args([
+        "--",
+        "sh",
+        "-c",
+        r#"CLUMSY_SLOT=1 "$@" & CLUMSY_SLOT=0 "$@"; wait"#,
+        "sh",
+    ]);
+    launcher.arg(std::env::current_exe().unwrap());
+    launcher.args(["--exact", MEMBER, "--nocapture"]);
+    let (mut launcher, members, _said) = watched(&mut launcher, 2);
+    let status = launcher.wait().unwrap();
+    let took = began.elapsed();
+    // The member still holds the launcher's pipes: they read out once it is gone.
+    let lost = libc::pid_t::try_from(members[1]).unwrap();
+    let there = runs(members[1]);
+    // SAFETY: a signal to the member this test had started, by a number libc names.
+    unsafe { libc::kill(lost, libc::SIGKILL) };
+    let mut told = String::new();
+    launcher.stderr.take().unwrap().read_to_string(&mut told).unwrap();
+    assert!(there, "the stopped member was there when its launcher left: {told}");
+    assert_eq!(status.code(), Some(75), "{told}");
+    let named = format!("clumsy-gang: slot 1, process {} on ", members[1]);
+    assert!(told.contains(&named), "{told}");
+    assert!(told.contains(" not seen gone 5s after the launcher hung up"), "{told}");
+    assert!(
+        told.contains("the gang was ending over: slot 1 has been silent for 2s"),
+        "{told}"
+    );
+    assert!(!told.contains(" starts again"), "{told}");
+    assert!(!runs(members[0]));
+    assert!(
+        took < Duration::from_secs(2) + SETTLE_AND_REAP + Duration::from_secs(1),
+        "{took:?}"
+    );
 }
 
 /// What a member of the hub holds of an entry: the share of its own gang and those of the

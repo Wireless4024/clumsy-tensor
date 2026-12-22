@@ -5,9 +5,11 @@ use clumsy_runtime::{
         Bootstrap,
         Counterpart,
         Entries,
+        Fabric,
         Hello,
         HostLanding,
         Identity,
+        Invitation,
         MeetingPoint,
         Mismatch,
         NOTE_MAX,
@@ -67,7 +69,6 @@ fn bootstrap(gang: &Identity, slot: u32, rendezvous: &str) -> Bootstrap {
         rendezvous: rendezvous.into(),
         rendezvous_deadline: LONG,
         pass_deadline: LONG,
-        lifeline: None,
         lineage: None,
         job: Entries::parse("mesh=1x1x2").unwrap(),
         member: Entries::new([("device", format!("card{slot}"))]).unwrap(),
@@ -108,16 +109,21 @@ async fn received(attempt: &Attempt, peer: u32, label: &[u8], bytes: usize) -> i
 }
 
 #[test]
-fn a_bootstrap_is_whole_or_absent() {
-    assert!(Bootstrap::read(|_| None).unwrap().is_none());
-    let whole = Bootstrap {
-        lifeline: Some("127.0.0.1:9".into()),
-        lineage: Some("/runs/of a job".into()),
-        ..bootstrap(&identity(4), 2, "127.0.0.1:7")
+fn an_invitation_reads_whole_or_not_at_all() {
+    assert!(Invitation::read(|_| None).unwrap().is_none());
+    let whole = Invitation {
+        launcher: "[fd00::1]:4100".into(),
+        incarnation: 7,
+        credential: "let me in, please".into(),
+        slot: Some(2),
     };
     let variables = whole.variables();
+    assert_eq!(
+        variables[0],
+        ("CLUMSY_INVITATION", "[fd00::1]:4100,7,let me in, please".to_owned())
+    );
     let read = |hidden: &str, changed: Option<(&str, &str)>| {
-        Bootstrap::read(|name| {
+        Invitation::read(|name| {
             let given = variables.iter().find(|(known, _)| *known == name && name != hidden);
             let changed = changed.filter(|(known, _)| *known == name);
             changed
@@ -126,28 +132,21 @@ fn a_bootstrap_is_whole_or_absent() {
         })
     };
     assert_eq!(read("", None).unwrap(), Some(whole.clone()));
+    // A program that claims no slot is seated where its launcher has one.
+    assert_eq!(
+        read("CLUMSY_SLOT", None).unwrap(),
+        Some(Invitation { slot: None, ..whole })
+    );
 
-    // One variable alone is a bootstrap in part, not a process alone.
-    let alone = Bootstrap::read(|name| (name == "CLUMSY_SLOT").then(|| "0".to_owned())).unwrap_err();
-    assert!(refused(&alone).contains("CLUMSY_JOB, CLUMSY_JOB_EPOCH"), "{alone}");
-    let told = refused(&read("CLUMSY_CREDENTIAL", None).unwrap_err());
-    assert!(told.ends_with("in part: CLUMSY_CREDENTIAL not set"), "{told}");
-    let told = refused(&read("", Some(("CLUMSY_JOB_EPOCH", "soon"))).unwrap_err());
-    assert!(told.starts_with("CLUMSY_JOB_EPOCH=`soon`"), "{told}");
-    let told = refused(&read("", Some(("CLUMSY_SLOT", "4"))).unwrap_err());
-    assert!(told.starts_with("CLUMSY_SLOT=4 is no slot"), "{told}");
-
-    // A gang is one of its job's, and every gang but the hub is told where the hub listens.
-    let told = refused(&read("", Some(("CLUMSY_GANG", "2"))).unwrap_err());
-    assert_eq!(told, "CLUMSY_GANG=2 is no gang of a job of CLUMSY_GANGS=2");
-    let told = refused(&read("", Some(("CLUMSY_GANG", "0"))).unwrap_err());
-    assert_eq!(told, "CLUMSY_GANG=0 the hub itself is handed CLUMSY_HUB");
-    let told = refused(&read("CLUMSY_HUB_INCARNATION", None).unwrap_err());
-    assert!(told.ends_with("in part: CLUMSY_HUB_INCARNATION not set"), "{told}");
-    let told = refused(&read("CLUMSY_HUB", None).unwrap_err());
-    assert!(told.ends_with("in part: CLUMSY_HUB not set"), "{told}");
-    let told = refused(&read("", Some(("CLUMSY_JOB_SETTINGS", "mesh"))).unwrap_err());
-    assert!(told.starts_with("CLUMSY_JOB_SETTINGS does not read"), "{told}");
+    // A claim alone is an invitation in part, not a process alone.
+    let told = refused(&read("CLUMSY_INVITATION", None).unwrap_err());
+    assert_eq!(told, "CLUMSY_SLOT is set and CLUMSY_INVITATION is not");
+    let told = refused(&read("", Some(("CLUMSY_INVITATION", "127.0.0.1:9,7"))).unwrap_err());
+    assert!(told.ends_with("is not ADDRESS:PORT,INCARNATION,CREDENTIAL"), "{told}");
+    let told = refused(&read("", Some(("CLUMSY_INVITATION", "127.0.0.1:9,soon,word"))).unwrap_err());
+    assert!(told.starts_with("CLUMSY_INVITATION=`soon`"), "{told}");
+    let told = refused(&read("", Some(("CLUMSY_SLOT", "two"))).unwrap_err());
+    assert!(told.starts_with("CLUMSY_SLOT=`two`"), "{told}");
 }
 
 #[test]
@@ -328,6 +327,43 @@ fn the_meeting_point_names_what_it_refuses() {
     assert_eq!(point.bind(1).unwrap_err().to_string(), "slot 1 is bound twice");
     assert_eq!(point.unbound().collect::<Vec<_>>(), [0]);
     assert!(point.bind(0).unwrap());
+}
+
+#[test]
+fn a_meeting_point_within_a_fabric_refuses_a_member_that_listens_outside_it() {
+    let gang = identity(2);
+    let hello = |slot, session: &str, cohort: Option<&str>| Hello {
+        gang: gang.clone(),
+        slot,
+        seat: Seat {
+            session: session.into(),
+            job: Entries::default(),
+            member: Entries::default(),
+            cohort: cohort.map(Into::into),
+        },
+    };
+    let fabric: Fabric = "10.80.0.0/24".parse().unwrap();
+    let mut point = MeetingPoint::new(gang.clone()).within(fabric);
+    let refused = [
+        (hello(0, "127.0.0.1:7", None), "127.0.0.1:7"),
+        (hello(0, "10.80.0.1:7", Some("10.80.1.1:8")), "10.80.1.1:8"),
+        // A name is no address: nothing is resolved to seat a member.
+        (hello(0, "wire-a:7", None), "wire-a:7"),
+    ];
+    for (hello, listens) in refused {
+        assert_eq!(
+            point.arrive(hello).unwrap_err().to_string(),
+            format!("slot 0 listens at {listens}, outside the fabric 10.80.0.0/24")
+        );
+    }
+    // A refused arrival leaves its slot free.
+    assert!(
+        point
+            .arrive(hello(0, "10.80.0.1:7", Some("10.80.0.1:8")))
+            .unwrap()
+            .is_none()
+    );
+    assert!(point.arrive(hello(1, "10.80.0.2:7", None)).unwrap().is_some());
 }
 
 #[test]

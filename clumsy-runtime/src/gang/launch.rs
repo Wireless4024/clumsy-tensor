@@ -1,15 +1,22 @@
-//! A launcher's side of a gang: it starts every member as a process of this host, hosts their
-//! meeting point and stands by until they have left. A gang that fails is ended as a whole,
-//! and started again as a new incarnation as often as its job allows.
+//! A launcher's side of a gang: it runs the program that starts the members, seats each
+//! member that arrives, hosts their meeting point and stands by until they have left. A gang
+//! that fails is ended as a whole, and started again as a new incarnation as often as its job
+//! allows.
 
 use super::{
     Bootstrap,
     Counterpart,
-    EXIT_REFUSED,
     Entries,
+    Fabric,
     Identity,
+    Invitation,
     Ledger,
-    lifeline::Lifelines,
+    lifeline::{
+        self,
+        Known,
+        Lifelines,
+        SILENCE,
+    },
     meeting::{
         Meeting,
         Seat,
@@ -28,10 +35,7 @@ use std::{
         self,
         Write as _,
     },
-    net::{
-        Ipv4Addr,
-        TcpListener,
-    },
+    net::TcpListener,
     path::Path,
     process::{
         Child,
@@ -46,21 +50,24 @@ use std::{
     },
 };
 
-/// How often the launcher looks at its members.
+/// How often the launcher looks at its gangs.
 const TICK: Duration = Duration::from_millis(2);
 /// How long the members that are left may end on their own once the gang has failed, before
-/// they are killed. The member that knows why is not always the first to leave: its peers see
-/// their sessions close and may be gone before it, and the meeting point sees it go before it
-/// has put down what it holds and left. The wait ends as soon as every member has left.
+/// the launcher hangs up on them. The member that knows why is not always the first to leave:
+/// its peers see their sessions close and may be gone before it, and the meeting point sees it
+/// go before it has put down what it holds and left. It is also how long the runs of the
+/// program have to end once every member has left well. Either wait ends as soon as nobody is
+/// left.
 const SETTLE: Duration = Duration::from_secs(2);
-/// How long a killed member has to be gone.
+/// How long the members and the runs of the program have to be gone on their own once the
+/// launcher has hung up, before it asks the runs that are left to end.
+const LEAVE: Duration = Duration::from_millis(500);
+/// How long a run of the program that was asked to end has before it is killed.
+const TERM: Duration = Duration::from_secs(1);
+/// How long after the hang-up every member and every run of the program has to be gone.
 const REAP: Duration = Duration::from_secs(5);
-/// How long a member may send no beat before it is taken for stopped. A member beats ten
-/// times a second from a thread of its own, whatever its owner thread does.
-const SILENCE: Duration = Duration::from_secs(2);
 
-/// One job to start on this host: a gang, or several gangs with the same members that run
-/// side by side.
+/// One job to start: a gang, or several gangs with the same members that run side by side.
 #[derive(Clone, Debug)]
 pub struct Job {
     /// The name its members know the job by.
@@ -76,6 +83,15 @@ pub struct Job {
     pub members: Box<[Entries]>,
     /// How many gangs the job has. Gang 0 is the hub the others join.
     pub gangs: u32,
+    /// How many times the program is run for each gang incarnation. Without a number it is
+    /// run once per slot, which is a gang whose members are processes of this host. A program
+    /// that starts every member of a gang itself, a step of a batch system for one, is run
+    /// once.
+    pub starts: Option<u32>,
+    /// The network the members reach each other and the launcher over. The launcher listens
+    /// at the one address this host has inside it, and a member that listens for its sessions
+    /// outside it is [refused](super::Refusal).
+    pub fabric: Fabric,
     /// How many times a gang that failed is started again, over all the gangs of the job.
     pub restarts: u32,
     /// The directory of the lineage the job keeps what it resumes from in, made when it is
@@ -95,7 +111,7 @@ pub struct Job {
 pub enum End {
     /// Every gang started and every member left well.
     Finished,
-    /// A member was [refused](super::Refusal) and left with [`EXIT_REFUSED`]. Starting its
+    /// A member was [refused](super::Refusal) and [said so](super::leaving). Starting its
     /// gang again would end the same. The slot is the lowest of its gang that left so.
     Refused { gang: u32, slot: u32 },
     /// A gang did not start, a member left badly, or one stopped showing that it is alive
@@ -104,28 +120,54 @@ pub enum End {
     /// gang that left badly on its own: which of them was the first is not something a
     /// launcher sees.
     Failed(Box<str>),
+    /// The job ended, and a member of it was not seen gone: the launcher hung up on it and
+    /// its lifeline did not close in the five seconds after. It was stopped, or its host or
+    /// the way to it is gone, which do not look apart from here. The reason names each such
+    /// member by its slot, its process, its host and its address, and what the job was
+    /// ending over. Nothing is started again while a member is unaccounted for.
+    Lost(Box<str>),
 }
 
-/// Start `program` once per member of each gang of `job`, each with its [`Bootstrap`] in its
-/// environment, and stand by until the job has ended.
+/// Run `program` for each gang of `job`, with an [`Invitation`] in its environment, and stand
+/// by until the job has ended.
 ///
-/// The members inherit standard output and error, and read nothing from standard input. A
-/// gang fails as a whole. A member ends it that leaves badly or before the gang has started,
-/// that sends no beat for two seconds, or that runs a pass and neither begins nor ends a wait
-/// on a peer for the pass deadline and two seconds more; so does a gang that does not start
-/// within its rendezvous deadline. A member of a gang of one has no peer until it waits on a
-/// member of another gang, and a member that is idle between passes is expected to move
-/// nothing: neither is judged by its waits. The members that are left then get a short while to end on their own and
-/// are killed after it. None is left when this returns a job's end.
+/// The program is run [`starts`](Job::starts) times for each gang incarnation, as processes
+/// of this host that inherit standard output and error and read nothing from standard input.
+/// Whatever they start, on this host or on another inside the job's [fabric](Job::fabric),
+/// each process that takes the invitation [arrives](Invitation::arrive) at this launcher and
+/// is seated: in the slot it claims, or in the lowest that is free. A run of the program
+/// lasts as long as the members it started.
+///
+/// How a member left is what its lifeline says: a launcher sees the status of its own runs
+/// of the program and of nothing they started. A member that leaves badly
+/// [says so](super::leaving), and one whose lifeline closes before it has finished is taken
+/// to have left badly as well.
+///
+/// A gang fails as a whole. A member ends it that leaves badly or before the gang has
+/// started, that sends no beat for two seconds, or that runs a pass and neither begins nor
+/// ends a wait on a peer for the pass deadline and two seconds more; so does a program that
+/// arrives and cannot be seated, a run of the program that ends before the gang has started,
+/// and a gang that does not start within its rendezvous deadline. A member of a gang of one
+/// has no peer until it waits on a member of another gang, and a member that is idle between
+/// passes is expected to move nothing: neither is judged by its waits. The members that are
+/// left then get a short while to end on their own. After it the launcher hangs up on each,
+/// which ends a member that runs wherever it is, and then ends its own runs of the program
+/// that are left: it asks half a second after the hang-up and kills a second after that.
+///
+/// Once every member of a gang has finished and left, the runs of the program have two
+/// seconds to end, and one that left badly on its own fails the gang like a member that did.
+/// No run of the program is left when this returns a job's end. A member whose lifeline has
+/// not closed five seconds after the launcher hung up is not seen gone, and the job ends as
+/// [lost](End::Lost) over it.
 ///
 /// The hub gang is started first, and the other gangs once every member of the hub has said
 /// where it listens for them. Each member of another gang is handed the address of the hub's
 /// member in its slot.
 ///
 /// A gang that failed is started again while the job has [restarts](Job::restarts) left, as a new
-/// incarnation: every member is a new process, and what is left of the old incarnation can neither
-/// join nor reach it. A gang other than the hub starts again alone, two seconds after its members
-/// are gone, and calls the hub that stands, whose program may
+/// incarnation: the program is run again, and what is left of the old incarnation can neither
+/// arrive at, join nor reach the new one. A gang other than the hub starts again alone, two
+/// seconds after its members are gone, and calls the hub that stands, whose program may
 /// [take it back](super::Publisher::admit). A gang that is due to start again when the hub gang
 /// has finished is not started and costs no restart: there is no cohort to come back to, and the
 /// job [fails](End::Failed) over the first such gang once every other gang has ended. When the
@@ -133,7 +175,8 @@ pub enum End {
 /// was starting again alone among them. A gang that fell while the hub was failing, or within the
 /// two seconds before the hub was seen to, goes with the hub and costs no restart of its own.
 /// Each restart is one line on standard error. A job with a gang that was
-/// [refused](End::Refused) ends there. `program` keeps the bootstrap of the last member in its
+/// [refused](End::Refused) ends there, and what a refused member said is a line on standard
+/// error as well. `program` keeps the invitation of the last gang incarnation in its
 /// environment.
 ///
 /// A job with a [lineage](Job::lineage) has each of its epochs recorded in the [ledger](Ledger)
@@ -141,12 +184,13 @@ pub enum End {
 /// the epoch resumes from, which is also one line on standard error. A [base](Job::base) with
 /// no mark in the lineage is [refused](super::Refusal) before anything starts.
 ///
-/// An error is the launcher's own. It could not listen, start every member, kill one, see a
-/// killed member gone, or read or write the ledger of its lineage, and says nothing about how
-/// the job would have ended. It ends the job: a launcher that does not know what it left
-/// behind starts nothing more. An error that is a [refusal](super::refusal) is of what the job
-/// was given, before any member started: a lineage whose path is not UTF-8, or a base that the
-/// lineage holds no mark of or that came without a lineage.
+/// An error is the launcher's own. It could not listen, run the program, end a run of it or
+/// see one gone, or read or write the ledger of its lineage, and says nothing about how the
+/// job would have ended. It ends the job: a launcher that does not know what it left behind
+/// starts nothing more. An error that is a [refusal](super::refusal) is of what the job was
+/// given, before anything started: a [fabric](Job::fabric) this host has no one address in, a
+/// lineage whose path is not UTF-8, or a base that the lineage holds no mark of or that came
+/// without a lineage.
 pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     let slots = u32::try_from(job.members.len()).ok().filter(|slots| *slots > 0);
     let slots =
@@ -154,6 +198,13 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     if job.gangs == 0 {
         return Err(io::Error::other("a job has at least one gang"));
     }
+    if job.starts == Some(0) {
+        return Err(io::Error::other(
+            "a gang takes at least one run of its program to start",
+        ));
+    }
+    // A fabric this host has no one address in is refused before anything starts.
+    job.fabric.local()?;
     let mut ledger = None;
     let mut placed = job.clone();
     match &job.lineage {
@@ -250,19 +301,19 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
             let Some(ended) = running.tick(job)? else {
                 continue;
             };
-            let gang = gangs[number as usize].take().map(|running| running.gang);
+            let gang = gangs[number as usize].take().map(|running| running.gang.clone());
             let gang = gang.expect("the gang that ended");
             let reason = match ended {
                 End::Finished => {
                     finished[number as usize] = true;
                     continue;
                 }
-                End::Refused { .. } => return clear(&mut gangs).map(|()| Some(ended)),
+                End::Refused { .. } | End::Lost(_) => return close(&mut gangs, Some(ended)),
                 End::Failed(reason) => reason,
             };
             if number == 0 {
                 let ended = spend(job, restarts, &gang, &reason);
-                return clear(&mut gangs).map(|()| ended);
+                return close(&mut gangs, ended);
             }
             // The member that knows why is not always the first to leave: a hub member that
             // fails closes its sessions with the other gangs before its process is gone, so
@@ -284,7 +335,7 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
                 continue;
             }
             if let Some(ended) = spend(job, restarts, &gang, &reason) {
-                return clear(&mut gangs).map(|()| Some(ended));
+                return close(&mut gangs, Some(ended));
             }
             let addresses = counterparts.as_deref().expect("a gang that ran was handed its hub");
             let started = Running::start(job, next(number), Some((hub.incarnation, addresses)), program)?;
@@ -336,24 +387,44 @@ fn spend(job: &Job, restarts: &mut u32, gang: &Identity, reason: &str) -> Option
     None
 }
 
-/// End every gang that is still there, and see each of their members gone.
-fn clear(gangs: &mut [Option<Running>]) -> io::Result<()> {
-    let cleared: Vec<io::Result<()>> = gangs
-        .iter_mut()
-        .filter_map(Option::take)
-        .map(|mut running| running.members.clear())
-        .collect();
-    cleared.into_iter().collect()
+/// End every gang that is still there. The job ends as `ended`, and goes on to its next
+/// epoch when that is nothing, unless a member of one of those gangs is not seen gone: then it
+/// ends as [lost](End::Lost).
+fn close(gangs: &mut [Option<Running>], ended: Option<End>) -> io::Result<Option<End>> {
+    let mut lost = Vec::new();
+    let mut failed = None;
+    for mut running in gangs.iter_mut().filter_map(Option::take) {
+        match running.clear() {
+            Ok(Some(unseen)) => lost.push(format!("gang {}: {unseen}", running.gang.gang)),
+            Ok(None) => {}
+            Err(error) => failed = failed.or(Some(error)),
+        }
+    }
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    if lost.is_empty() {
+        return Ok(ended);
+    }
+    let lost = lost.join("; ");
+    let over = match ended {
+        Some(End::Lost(first)) => return Ok(Some(End::Lost(format!("{first}; {lost}").into()))),
+        Some(End::Failed(reason)) => reason.into(),
+        Some(End::Refused { gang, slot }) => format!("gang {gang} slot {slot} was refused"),
+        Some(End::Finished) => "nothing".to_owned(),
+        None => "a hub gang that was due to start again".to_owned(),
+    };
+    Ok(Some(End::Lost(
+        format!("{lost}; the job was ending over: {over}").into(),
+    )))
 }
 
-/// One incarnation of a gang, from the start of its members to its end.
+/// One incarnation of a gang, from the first run of its program to its end.
 struct Running {
     gang: Identity,
     /// The meeting point, until every member was told to go.
     meeting: Option<Meeting>,
-    members: Members,
-    // The lifelines outlast the members, which are declared before them: one that lost its
-    // lifeline would leave on its own, and how it left would say nothing about the gang.
+    starts: Starts,
     lifelines: Lifelines,
     started: bool,
     /// What the members published, once every one of them has arrived.
@@ -361,71 +432,99 @@ struct Running {
     /// Once the gang has failed: what ended it besides a member that left badly, if anything
     /// did, and until when the members that are left may end on their own.
     failing: Option<(Option<Box<str>>, Instant)>,
+    /// Once every member has left well: until when the runs of the program may end on their
+    /// own.
+    parting: Option<Instant>,
+    /// How many runs of the program had left when the lifelines were last asked to take in
+    /// everything that had come.
+    left: usize,
+    /// The gang has been [ended](Self::clear).
+    cleared: bool,
 }
 
 impl Running {
-    /// Start every member of `gang`, which is one incarnation of a gang of `job`. A gang
+    /// Run the program for `gang`, which is one incarnation of a gang of `job`. A gang
     /// other than the hub is handed `hub`: the hub's incarnation, and where its members
     /// listen for the other gangs, by slot.
     fn start(job: &Job, gang: Identity, hub: Option<(u64, &[Box<str>])>, program: &mut Command) -> io::Result<Self> {
-        // The members are processes of this host, so the meeting point listens to it alone.
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        // The meeting point and the lifelines listen where a member's sessions reach this host.
+        let address = job.fabric.local()?;
+        let listener = TcpListener::bind((address, 0))?;
         let rendezvous: Box<str> = listener.local_addr()?.to_string().into();
-        let meeting = Meeting::open(listener, gang.clone(), job.rendezvous_deadline)?;
-        let lifelines = Lifelines::open(gang.clone())?;
-        let lifeline = lifelines.address()?;
+        let meeting = Meeting::open(listener, gang.clone(), job.rendezvous_deadline)?.within(job.fabric);
+        let seat = |(slot, settings): (u32, &Entries)| Bootstrap {
+            gang: gang.clone(),
+            slot,
+            gangs: job.gangs,
+            hub: hub.map(|(incarnation, addresses)| Counterpart {
+                incarnation,
+                address: addresses[slot as usize].clone(),
+            }),
+            rendezvous: rendezvous.clone(),
+            rendezvous_deadline: job.rendezvous_deadline,
+            pass_deadline: job.pass_deadline,
+            // A launch hands on a path it has seen to be text.
+            lineage: job.lineage.as_deref().and_then(Path::to_str).map(Into::into),
+            job: job.settings.clone(),
+            member: settings.clone(),
+        };
+        let lifelines = Lifelines::open((0..).zip(&job.members).map(seat).collect(), address)?;
+        let invitation = Invitation {
+            launcher: lifelines.address().into(),
+            incarnation: gang.incarnation,
+            credential: gang.credential.clone(),
+            slot: None,
+        };
+        invitation.hand_to(program);
 
-        let mut members = Members(Vec::with_capacity(job.members.len()));
-        for (slot, settings) in (0..).zip(&job.members) {
-            let bootstrap = Bootstrap {
-                gang: gang.clone(),
-                slot,
-                gangs: job.gangs,
-                hub: hub.map(|(incarnation, addresses)| Counterpart {
-                    incarnation,
-                    address: addresses[slot as usize].clone(),
-                }),
-                rendezvous: rendezvous.clone(),
-                rendezvous_deadline: job.rendezvous_deadline,
-                pass_deadline: job.pass_deadline,
-                lifeline: Some(lifeline.clone()),
-                // A launch hands on a path it has seen to be text.
-                lineage: job.lineage.as_deref().and_then(Path::to_str).map(Into::into),
-                job: job.settings.clone(),
-                member: settings.clone(),
-            };
-            // A gang started in part is no gang: the members that did start go with the error.
-            bootstrap.hand_to(program);
+        let runs = job.starts.unwrap_or(gang.slots);
+        let mut starts = Starts {
+            host: lifeline::host(),
+            runs: Vec::with_capacity(runs as usize),
+            unkilled: Vec::new(),
+        };
+        for run in 0..runs {
+            // A gang started in part is no gang: the runs that did start go with the error.
             let child = program.stdin(Stdio::null()).spawn();
-            let child =
-                child.map_err(|error| io::Error::new(error.kind(), format!("slot {slot} did not start: {error}")))?;
-            members.0.push(Member {
-                slot,
+            let child = child.map_err(|error| {
+                io::Error::new(error.kind(), format!("run {run} of the program did not start: {error}"))
+            })?;
+            starts.runs.push(Start {
                 child,
                 left: None,
-                killed: false,
+                ended: false,
             });
         }
         Ok(Self {
             gang,
             meeting: Some(meeting),
+            starts,
             lifelines,
-            members,
             started: false,
             table: None,
             failing: None,
+            parting: None,
+            left: 0,
+            cleared: false,
         })
     }
 
     /// Look at the gang once, without waiting on it. The answer is how the gang ended, once
-    /// it has and none of its members is left.
+    /// it has and no run of its program is left.
     fn tick(&mut self, job: &Job) -> io::Result<Option<End>> {
+        self.starts.look()?;
         if let Some((_, settled)) = &self.failing {
-            self.members.look()?;
-            if self.members.0.iter().any(|member| member.left.is_none()) && Instant::now() < *settled {
+            let here = self.lifelines.watch().members.iter().flatten().any(Known::here);
+            if (here || self.starts.running()) && Instant::now() < *settled {
                 return Ok(None);
             }
             return self.failed().map(Some);
+        }
+        if let Some(parted) = self.parting {
+            if self.starts.running() && Instant::now() < parted {
+                return Ok(None);
+            }
+            return self.parted().map(Some);
         }
         if let Some(gathering) = &mut self.meeting {
             let gathered = gathering.step(Duration::ZERO);
@@ -442,28 +541,55 @@ impl Running {
                 Err(error) => return Ok(self.fail(Some(format!("the gang did not start: {error}")))),
             }
         }
-        self.members.look()?;
-        for member in self.members.0.iter().filter(|member| member.left.is_some()) {
-            self.lifelines.left(member.slot);
+        // A run of the program that has ended had members that arrived and left, or none:
+        // what they said last is taken in before the run is read as anything.
+        let ended = self.starts.runs.iter().find_map(|start| start.left);
+        let left = self.starts.runs.iter().filter(|start| start.left.is_some()).count();
+        if left != core::mem::replace(&mut self.left, left) {
+            self.lifelines.settle();
         }
-        self.lifelines.look()?;
-        if self.members.left_badly().next().is_some() {
-            return Ok(self.fail(None));
+        let mut watch = self.lifelines.watch();
+        if let Some(error) = watch.error.take() {
+            return Err(error);
         }
-        // No member can have run its part before the word to go.
-        let early = |member: &&Member| member.left.is_some() && !self.started;
-        if let Some(early) = self.members.0.iter().find(early) {
-            let early = format!("slot {} left before the gang started", early.slot);
-            return Ok(self.fail(Some(early)));
+        let mut fails = watch.turned_away.as_deref().map(|turned| Some(turned.to_owned()));
+        for (slot, known) in watch.members.iter().enumerate() {
+            let Some(known) = known.as_ref().filter(|known| known.left_badly()) else {
+                continue;
+            };
+            // No member can have run its part before the word to go.
+            let early = !self.started && known.word.is_none();
+            let early = early.then(|| format!("slot {slot} left before the gang started"));
+            fails = fails.or(Some(early));
         }
-        if self.members.0.iter().all(|member| member.left.is_some()) {
-            self.meeting = None;
-            return Ok(Some(End::Finished));
+        if fails.is_none() && !self.started {
+            // The runs of the program last as long as their members, so no more of them come
+            // once one has ended.
+            fails = ended.map(|status| {
+                let which = if self.starts.runs.len() == 1 { "the" } else { "a" };
+                let nobody = watch.members.iter().all(Option::is_none);
+                Some(if nobody {
+                    format!("{which} run of the program left with {status} and no member arrived")
+                } else {
+                    format!("{which} run of the program left with {status} before the gang started")
+                })
+            });
         }
+        let parted = self.started
+            && watch
+                .members
+                .iter()
+                .all(|known| known.as_ref().is_some_and(Known::left_well));
         // A wait on a peer ends at the pass deadline by itself, and a member counts when it
         // begins one. One that has done neither for a while longer is stuck outside a wait.
-        if let Some(stuck) = self.lifelines.stuck(SILENCE, job.pass_deadline + SILENCE) {
-            return Ok(self.fail(Some(stuck)));
+        let stuck = watch.stuck(SILENCE, job.pass_deadline + SILENCE);
+        drop(watch);
+        if let Some(cause) = fails.or(stuck.map(Some)) {
+            return Ok(self.fail(cause));
+        }
+        if parted {
+            self.meeting = None;
+            self.parting = Some(Instant::now() + SETTLE);
         }
         Ok(None)
     }
@@ -478,22 +604,136 @@ impl Running {
 
     /// End a gang that failed: see every member gone and say how it ended.
     fn failed(&mut self) -> io::Result<End> {
-        self.members.clear()?;
-        if let Some(slot) = self.members.refused() {
-            let gang = self.gang.gang;
-            return Ok(End::Refused { gang, slot });
+        let lost = self.clear()?;
+        let watch = self.lifelines.watch();
+        let mut refused = None;
+        let mut badly = Vec::new();
+        // The members that left before they had finished, with a status that says no more.
+        let mut early = Vec::new();
+        for (slot, known) in (0..).zip(&*watch.members) {
+            let Some(known) = known.as_ref().filter(|known| known.left_badly()) else {
+                continue;
+            };
+            let status = self.starts.status(known);
+            let left = match status.filter(|status| !status.success()) {
+                Some(status) => format!("slot {slot} left with {status}"),
+                None => format!("slot {slot} left"),
+            };
+            match &known.word {
+                Some((turned, why)) => {
+                    if *turned {
+                        // One write: the members share this standard error.
+                        let line = format!("clumsy gang: {} slot {slot} was refused: {why}\n", self.gang);
+                        let _ = io::stderr().write_all(line.as_bytes());
+                        refused = refused.or(Some(slot));
+                    }
+                    badly.push(format!("{left}: {why}"));
+                }
+                None if status.is_some_and(|status| !status.success()) => badly.push(left),
+                None if status.is_some() => early.push(format!("{left} before it had finished")),
+                None => {
+                    let Known { process, host, .. } = known;
+                    badly.push(format!("{left} without a word, process {process} on {host}"));
+                }
+            }
         }
-        let badly = self
-            .members
-            .left_badly()
-            .map(|(slot, status)| format!("slot {slot} left with {status}"));
-        let badly = badly.collect::<Vec<_>>().join(", ");
-        let reason = match self.failing.take().and_then(|(cause, _)| cause) {
+        drop(watch);
+        let cause = self.failing.take().and_then(|(cause, _)| cause);
+        if badly.is_empty() && cause.is_none() {
+            badly = early;
+        }
+        let badly = badly.join(", ");
+        let reason = match cause {
             Some(cause) if badly.is_empty() => cause.into(),
             Some(cause) => format!("{cause}; {badly}"),
             None => badly,
         };
+        if let Some(lost) = lost {
+            return Ok(End::Lost(format!("{lost}; the gang was ending over: {reason}").into()));
+        }
+        if let Some(slot) = refused {
+            let gang = self.gang.gang;
+            return Ok(End::Refused { gang, slot });
+        }
         Ok(End::Failed(reason.into()))
+    }
+
+    /// End a gang whose members have all left well: see the runs of its program gone, and
+    /// say how it ended.
+    fn parted(&mut self) -> io::Result<End> {
+        if let Some(lost) = self.clear()? {
+            return Ok(End::Lost(lost));
+        }
+        let watch = self.lifelines.watch();
+        let badly = self.starts.left_badly().map(|(start, status)| {
+            let own = |known: &Option<Known>| known.as_ref().is_some_and(|known| start.is(&self.starts.host, known));
+            match watch.members.iter().position(own) {
+                Some(slot) => format!("slot {slot} left with {status}"),
+                None => format!("a run of the program left with {status} once every member had finished"),
+            }
+        });
+        let badly = badly.collect::<Vec<_>>().join(", ");
+        if badly.is_empty() {
+            Ok(End::Finished)
+        } else {
+            Ok(End::Failed(badly.into()))
+        }
+    }
+
+    /// End the gang: hang up on every member that is there and see each of them gone, then
+    /// end the runs of the program that are left and see those gone. A run that cannot be
+    /// ended does not keep the others alive, and one that is still there at the end of the
+    /// wait is the error. The answer names the members that were not seen gone, if any.
+    fn clear(&mut self) -> io::Result<Option<Box<str>>> {
+        self.cleared = true;
+        self.meeting = None;
+        self.lifelines.dismiss();
+        let hung_up = Instant::now();
+        let (mut asked, mut killed) = (false, false);
+        loop {
+            self.starts.look()?;
+            let here = |(slot, known): (usize, &Option<Known>)| {
+                let Known {
+                    process, host, address, ..
+                } = known.as_ref().filter(|known| known.here())?;
+                Some(format!("slot {slot}, process {process} on {host} at {address},"))
+            };
+            let here: Vec<String> = self
+                .lifelines
+                .watch()
+                .members
+                .iter()
+                .enumerate()
+                .filter_map(here)
+                .collect();
+            if here.is_empty() && !self.starts.running() {
+                return Ok(None);
+            }
+            let waited = hung_up.elapsed();
+            if waited >= LEAVE && !asked {
+                asked = true;
+                self.starts.ask();
+            }
+            if waited >= LEAVE + TERM && !killed {
+                killed = true;
+                self.starts.kill();
+            }
+            if waited >= REAP {
+                self.starts.gone()?;
+                let unseen = format!("{} not seen gone {REAP:?} after the launcher hung up", here.join(" "));
+                return Ok((!here.is_empty()).then(|| unseen.into()));
+            }
+            thread::sleep(TICK);
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // The launcher is leaving over an error of its own if the gang is still here.
+        if !self.cleared {
+            let _ = self.clear();
+        }
     }
 }
 
@@ -510,99 +750,116 @@ fn credential() -> Box<str> {
     format!("{:016x}{:016x}", word(), word()).into()
 }
 
-struct Member {
-    slot: u32,
+/// One run of the program.
+struct Start {
     child: Child,
-    /// How the member left, once it has.
+    /// How the run left, once it has.
     left: Option<ExitStatus>,
-    /// The launcher ended it, so how it left says nothing about the gang.
-    killed: bool,
+    /// The launcher asked it to end or killed it before it was seen to have left: how it
+    /// left says nothing about the gang.
+    ended: bool,
 }
 
-/// The members the launcher has started. Whichever way the launcher leaves, it has killed
-/// each of them, and none outlives it that a kill ends within the wait for it.
-struct Members(Vec<Member>);
+impl Start {
+    /// Whether this run is itself the member `known`: the process the member said it is, on
+    /// this host, which is `host`.
+    fn is(&self, host: &str, known: &Known) -> bool {
+        *known.host == *host && known.process == self.child.id()
+    }
+}
 
-impl Members {
-    /// Note the members that have left since the last look.
+/// The runs of the program for one gang incarnation. Whichever way the launcher leaves, it
+/// has killed each of them, and none outlives it that a kill ends within the wait for it.
+struct Starts {
+    /// The name of this host.
+    host: Box<str>,
+    runs: Vec<Start>,
+    /// The kills that failed, by run.
+    unkilled: Vec<(usize, io::Error)>,
+}
+
+impl Starts {
+    /// Note the runs that have left since the last look.
     fn look(&mut self) -> io::Result<()> {
-        for member in self.0.iter_mut().filter(|member| member.left.is_none()) {
-            member.left = member.child.try_wait()?;
+        for start in self.runs.iter_mut().filter(|start| start.left.is_none()) {
+            start.left = start.child.try_wait()?;
         }
         Ok(())
     }
 
-    /// The slots that left badly on their own.
-    fn left_badly(&self) -> impl Iterator<Item = (u32, ExitStatus)> + '_ {
-        let badly = |member: &Member| {
-            let status = member.left.filter(|status| !status.success() && !member.killed)?;
-            Some((member.slot, status))
-        };
-        self.0.iter().filter_map(badly)
+    /// Whether a run has not left.
+    fn running(&self) -> bool {
+        self.runs.iter().any(|start| start.left.is_none())
     }
 
-    /// The lowest slot that left refused.
-    fn refused(&self) -> Option<u32> {
-        let refused = |member: &&Member| {
-            let code = member.left.and_then(|status| status.code());
-            !member.killed && code == Some(i32::from(EXIT_REFUSED))
-        };
-        self.0.iter().find(refused).map(|member| member.slot)
+    /// How the run left that is itself the member `known`, once it has left on its own.
+    fn status(&self, known: &Known) -> Option<ExitStatus> {
+        let own = self.runs.iter().find(|start| start.is(&self.host, known))?;
+        own.left.filter(|_| !own.ended)
     }
 
-    /// Kill every member that has not left and see each of them gone. A member that cannot
-    /// be killed does not keep the others alive. One that is still there at the end of the
-    /// wait is the error, and is left as it is: nothing more is tried on it.
-    fn clear(&mut self) -> io::Result<()> {
-        // The kills that failed.
-        let mut kills = Vec::new();
-        for member in self.0.iter_mut().filter(|member| member.left.is_none()) {
-            match member.child.kill() {
-                Ok(()) => member.killed = true,
-                Err(error) => kills.push((member.slot, error)),
+    /// The runs that left badly on their own.
+    fn left_badly(&self) -> impl Iterator<Item = (&Start, ExitStatus)> + '_ {
+        self.runs.iter().filter_map(|start| {
+            let status = start.left.filter(|status| !status.success() && !start.ended)?;
+            Some((start, status))
+        })
+    }
+
+    /// Ask every run that has not left to end.
+    fn ask(&mut self) {
+        for start in self.runs.iter_mut().filter(|start| start.left.is_none()) {
+            start.ended = true;
+            // SAFETY: a signal to a child of this process that it has not waited for, so the
+            // number still names that child.
+            unsafe { libc::kill(start.child.id() as libc::pid_t, libc::SIGTERM) };
+        }
+    }
+
+    /// Kill every run that has not left.
+    fn kill(&mut self) {
+        for (run, start) in self.runs.iter_mut().enumerate() {
+            if start.left.is_some() {
+                continue;
+            }
+            start.ended = true;
+            if let Err(error) = start.child.kill() {
+                self.unkilled.push((run, error));
             }
         }
-        let gone = Instant::now() + REAP;
-        loop {
-            self.look()?;
-            // A member that left just before the kill reached it, with a status or by a signal
-            // of its own, left on its own. One that a kill ended is taken for ended by this
-            // launcher: whose kill it was does not show.
-            #[cfg(unix)]
-            for member in self.0.iter_mut().filter(|member| member.killed) {
-                use std::os::unix::process::ExitStatusExt as _;
-                member.killed = member.left.is_none_or(|status| status.signal() == Some(libc::SIGKILL));
+    }
+
+    /// Every run has left, or the first that has not is the error: one that could not be
+    /// killed says more than one that was and lingers. Nothing more is tried on either.
+    fn gone(&mut self) -> io::Result<()> {
+        let mut here = (0..).zip(&self.runs).filter(|(_, start)| start.left.is_none());
+        let Some((lingers, _)) = here.next() else {
+            return Ok(());
+        };
+        let unkilled = |run: usize| self.unkilled.iter().find(|(of, _)| *of == run);
+        let error = match unkilled(lingers).or_else(|| here.find_map(|(run, _)| unkilled(run))) {
+            Some((run, error)) => io::Error::new(
+                error.kind(),
+                format!("run {run} of the program could not be killed: {error}"),
+            ),
+            None => {
+                let lingers = format!("run {lingers} of the program was killed and is not gone after {REAP:?}");
+                io::Error::new(io::ErrorKind::TimedOut, lingers)
             }
-            let mut here = self.0.iter().filter(|member| member.left.is_none());
-            // A kill that failed on a member that has left since cost nothing.
-            let Some(lingers) = here.next() else {
-                return Ok(());
-            };
-            if Instant::now() >= gone {
-                // A member that could not be killed says more than one that was and lingers.
-                let unkilled = |member: &Member| kills.iter().find(|(slot, _)| *slot == member.slot);
-                let error = match unkilled(lingers).or_else(|| here.find_map(unkilled)) {
-                    Some((slot, error)) => {
-                        io::Error::new(error.kind(), format!("slot {slot} could not be killed: {error}"))
-                    }
-                    None => {
-                        let slot = lingers.slot;
-                        let lingers = format!("slot {slot} was killed and is not gone after {REAP:?}");
-                        io::Error::new(io::ErrorKind::TimedOut, lingers)
-                    }
-                };
-                // Another wait would not end what this one did not.
-                self.0.clear();
-                return Err(error);
-            }
-            thread::sleep(TICK);
-        }
+        };
+        // Another wait would not end what this one did not.
+        self.runs.clear();
+        Err(error)
     }
 }
 
-impl Drop for Members {
+impl Drop for Starts {
     fn drop(&mut self) {
-        // The launcher is leaving over an error of its own if anyone is still here.
-        let _ = self.clear();
+        // The launcher is leaving over an error of its own if a run is still here.
+        self.kill();
+        let gone = Instant::now() + REAP;
+        while self.look().is_ok() && self.running() && Instant::now() < gone {
+            thread::sleep(TICK);
+        }
     }
 }

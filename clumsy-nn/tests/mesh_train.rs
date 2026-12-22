@@ -23,11 +23,12 @@ use clumsy_nn::mesh::{
 };
 use clumsy_nn::*;
 use clumsy_runtime::gang::{
-    Bootstrap,
     End,
     Entries,
+    Fabric,
     Job,
     Ledger,
+    arrive,
     launch,
 };
 use clumsy_runtime::time::sleep;
@@ -41,6 +42,7 @@ use clumsy_tensor::mesh::{
     dry_run,
     exit_status,
     follow,
+    leaving,
 };
 use futures_util::future::try_join_all;
 use serde::{
@@ -691,8 +693,8 @@ const MEMBER: &str = "a_member_of_a_job_that_trains";
 
 #[test]
 fn a_member_of_a_job_that_trains() {
-    // Only a launcher hands this process a bootstrap.
-    let Some(bootstrap) = Bootstrap::from_env().unwrap() else {
+    // Only a launcher invites this process.
+    let Some(bootstrap) = arrive().unwrap() else {
         return;
     };
     // A member says what it is left with, or why it left, where its launcher looks.
@@ -768,7 +770,7 @@ fn a_member_of_a_job_that_trains() {
         Ok(left) => say(serde_json::to_string(&left).unwrap()),
         Err(error) => {
             say(format!("{error:#}"));
-            std::process::exit(exit_status(&error).into());
+            std::process::exit(leaving(&error).into());
         }
     }
 }
@@ -791,6 +793,8 @@ fn job_within(name: &str, settings: &[(&str, String)], restarts: u32, pass_deadl
         settings: Entries::new(all).unwrap(),
         members: vec![Entries::default(); 2].into(),
         gangs: 3,
+        starts: None,
+        fabric: Fabric::LOOPBACK,
         restarts,
         // A job that keeps a log keeps it in its lineage, unless it is launched without one.
         lineage: (settings.iter())

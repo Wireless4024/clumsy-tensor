@@ -18,7 +18,6 @@ use std::time::Duration;
 use clumsy_runtime::gang::{
     self,
     Announced,
-    Bootstrap,
     EXIT_REFUSED,
     Entries,
     Finding,
@@ -133,7 +132,8 @@ fn extents(mesh: MeshShape) -> String {
 impl World {
     /// Enter the World of `mesh` this process was started into.
     ///
-    /// A process a launcher handed a [`Bootstrap`] is a member of its gang. It joins the gang
+    /// A process a launcher invited is a member of its gang: it [arrives](gang::arrive) at the
+    /// launcher, which answers with its [`Bootstrap`](gang::Bootstrap). It joins the gang
     /// and runs the coordinate of its slot, in the order of [`Seating::in_order`]. The mesh and
     /// the digest of the running executable are settings every member must hold alike, so a
     /// member started for another mesh or from another build is refused. They are published
@@ -146,7 +146,7 @@ impl World {
     /// refused. The gangs join each other when the World [starts](Self::start), and a gang
     /// that holds another mesh or another build than gang 0 is refused there.
     pub async fn enter(mesh: MeshShape) -> Result<Self> {
-        let Some(bootstrap) = Bootstrap::from_env()? else {
+        let Some(bootstrap) = gang::arrive()? else {
             return Ok(Self {
                 mesh,
                 carrier: Carrier::Alone(Rc::new(LocalExchange::new())),
@@ -560,19 +560,31 @@ fn build() -> Result<String> {
 }
 
 /// How a program leaves after `outcome`: well, or with the [status](exit_status) of its error,
-/// which goes to standard error first. The error is written in one piece, because the members
-/// of a gang share a standard error and their lines would run into each other.
+/// which goes to standard error first and, for a member of a gang, to its launcher: a
+/// launcher hears how a member left from the member, wherever the member runs. The error is
+/// written in one piece, because the members of a gang share a standard error and their lines
+/// would run into each other.
 pub fn leave(outcome: Result<()>) -> ExitCode {
     let Err(error) = outcome else {
         return ExitCode::SUCCESS;
     };
     let _ = io::stderr().write_all(format!("{error:#}\n").as_bytes());
-    ExitCode::from(exit_status(&error))
+    ExitCode::from(leaving(&error))
+}
+
+/// Tell the launcher that stands by this process that the process leaves over `error`, and
+/// give the [status](exit_status) it leaves with. A process no launcher stands by tells
+/// nobody. A program that does not leave through [`leave`] says so here before it exits.
+pub fn leaving(error: &Error) -> u8 {
+    let status = exit_status(error);
+    gang::leaving(status == EXIT_REFUSED, &format!("{error:#}"));
+    status
 }
 
 /// The exit status of a program that ends with `error`: [`EXIT_REFUSED`] when a region or a
-/// member was refused, which another attempt would be as well, and 1 for any other failure. A
-/// launcher tells by it whether starting the gang again can help.
+/// member was refused, which another attempt would be as well, and 1 for any other failure.
+/// Whoever started the program reads it. The program's launcher is [told](leaving) the same,
+/// and tells by it whether starting the gang again can help.
 pub fn exit_status(error: &Error) -> u8 {
     let refused = |cause: &(dyn core::error::Error + 'static)| {
         let wrapped = cause.downcast_ref::<io::Error>().and_then(gang::refusal);
