@@ -211,17 +211,31 @@ bounded by the checkpoint's own time under either value.
 ## What a late refusal answers
 
 A member of a [gang](../runtime/gangs.md#what-ends-a-gang) can find that it
-is refused after its attempt has ended for another cause: between hosts, the
-end of a peer's session can overtake what its hub said.
+is refused after its attempt has ended for another cause. That happens in two
+ways:
+
+- What its hub or a peer said had arrived, and the member looked at it after
+  it saw another session end: a member that was stopped or busy, for one.
+- A closure of the program's refused while a peer was lost, as the one that
+  [writes a window's outcome down](../tensors/mesh.md#replicas-in-gangs) does over a lineage
+  that another epoch has followed.
+
 `clumsy.gang.late_refusal` selects what the member then leaves with:
 
 | Value | Selection |
 | --- | --- |
-| `Refuses` (default) | The refusal. The job ends with status 78 and no restart is spent |
-| `Ended` | The cause the attempt ended over. The gang fails with status 1, a restart is spent when one is left, and the next attempt is refused where nothing overtakes it |
+| `Refuses` (default) | The refusal: another attempt would be refused too. The job ends with status 78 and no restart is spent |
+| `Ended` | The cause the attempt ended over. The gang fails with status 1, a restart is spent when one is left, and the next attempt is refused when it finds out in time |
 
-`clumsy-runtime` owns the choice. The cause an attempt ended over stays the
-one its peers and its launcher are told under either value.
+`clumsy-runtime` owns the choice, and the build of the program decides it:
+the launcher is told what the member leaves with and chooses nothing. The
+line a member writes to standard error as its attempt ends names the first
+cause under either value.
+
+A word that is still on its way when the attempt ends is found under neither
+value. The member shuts its sessions as its attempt ends, so nothing is
+compared, the gang fails with status 1, and the next attempt is refused if it
+finds out in time.
 
 ## Resolution and scopes
 

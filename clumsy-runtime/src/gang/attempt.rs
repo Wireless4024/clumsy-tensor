@@ -139,6 +139,31 @@ pub struct Announced {
 }
 
 impl Shared {
+    /// A member of a gang of one that no launcher stands by and that holds no session.
+    #[cfg(test)]
+    pub fn alone() -> Self {
+        Self {
+            gang: Identity {
+                job: "tests".into(),
+                epoch: 1,
+                gang: 1,
+                incarnation: 1,
+                slots: 1,
+                credential: "word".into(),
+            },
+            slot: 0,
+            pass_deadline: Duration::from_secs(1),
+            poisoned: OnceCell::new(),
+            sessions: RefCell::default(),
+            lifeline: None,
+            holds: Box::default(),
+            announced: RefCell::default(),
+            parting: Cell::new(false),
+            waiting: RefCell::default(),
+            waits: Cell::new(0),
+        }
+    }
+
     /// Count a wait on a peer that begins or ends well, for whoever watches that this member
     /// is not stuck.
     pub fn moved(&self) {
@@ -307,20 +332,26 @@ impl Shared {
 }
 
 /// What a member answers with when it is [refused](super::Refusal) after its attempt, or
-/// the session the refusal came over, has ended for another cause: the end of a peer's
-/// session can overtake what the peer at the other end said. `clumsy.gang.late_refusal`
-/// selects it when this crate is built.
+/// the session the refusal came over, has ended for another cause.
+/// `clumsy.gang.late_refusal` selects it when this crate is built.
+///
+/// A refusal is late in two ways. What a peer said had arrived, and the member looked at it
+/// after it saw another session end. Or a closure of the program's refused while a peer was
+/// lost, as the one that writes a window's outcome down does over a lineage that another
+/// epoch has followed. A word that is still on its way when the attempt ends is never
+/// found: the attempt shuts its sessions as it ends, nothing is compared, and neither
+/// choice is asked.
 ///
 /// The cause the attempt ended over stays the one it is poisoned with under either choice.
 #[clumsy_compute_macros::clumsy_config("clumsy.gang.late_refusal")]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum LateRefusal {
-    /// The refusal: it was found in bytes that arrived whole, and another attempt would be
-    /// refused too. The job ends with it, and no restart is spent.
+    /// The refusal: another attempt would be refused too. The job ends with it, and no
+    /// restart is spent.
     #[default]
     Refuses,
     /// The cause the attempt ended over. The gang fails as any other does, a restart is
-    /// spent when one is left, and the next attempt is refused where nothing overtakes it.
+    /// spent when one is left, and the next attempt is refused when it finds out in time.
     Ended,
 }
 
@@ -337,7 +368,10 @@ impl LateRefusal {
 
 #[cfg(test)]
 mod late {
-    use super::LateRefusal;
+    use super::{
+        LateRefusal,
+        Shared,
+    };
     use crate::gang::{
         Refusal,
         refusal,
@@ -362,6 +396,20 @@ mod late {
             None if std::env::var_os("CLUMSY_CONFIG").is_none() => assert_eq!(built, "Refuses"),
             None => {}
         }
+    }
+
+    #[test]
+    fn an_attempt_that_ended_answers_a_late_refusal_as_the_build_says() {
+        let own = Shared::alone();
+        own.poison("slot 1 left");
+        let answered = own.failed(io::Error::other(Refusal::new("another plan")));
+        assert_eq!(
+            refusal(&answered).is_some(),
+            LateRefusal::default() == LateRefusal::Refuses
+        );
+        // What the attempt ended over is still its cause.
+        let ended = own.check().unwrap_err().to_string();
+        assert!(ended.ends_with("slot 1 left"), "{ended}");
     }
 
     #[test]

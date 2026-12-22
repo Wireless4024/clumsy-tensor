@@ -1898,6 +1898,36 @@ impl Spoke {
 mod tests {
     use super::*;
 
+    /// A spoke's end of the session with its hub answers for the spoke's attempt as well.
+    #[test]
+    fn a_session_whose_attempt_ended_answers_a_late_refusal_as_the_build_says() {
+        let answered = crate::run(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?.to_string();
+            let (session, _hub) = try_join(TcpStream::connect(&*address), listener.accept()).await?;
+            let own = Rc::new(Shared::alone());
+            let end = End {
+                own: own.clone(),
+                session,
+                peer: Member {
+                    gang: 0,
+                    incarnation: 1,
+                },
+                slot: 0,
+                kind: Peer::Hub,
+                lost: OnceCell::new(),
+                said: RefCell::default(),
+                parted: Cell::new(false),
+                waiting: RefCell::default(),
+            };
+            // A peer of the member's own gang left, and what the hub said is looked at after.
+            own.poison("slot 1 left");
+            io::Result::Ok(end.failed(refuse("the hub holds another plan")))
+        });
+        let refuses = super::super::attempt::LateRefusal::default() == super::super::attempt::LateRefusal::Refuses;
+        assert_eq!(super::super::refusal(&answered.unwrap()).is_some(), refuses);
+    }
+
     #[test]
     fn an_outcome_is_taken_once() {
         let decided = Ledger::default();
