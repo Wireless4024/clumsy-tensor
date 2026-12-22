@@ -370,8 +370,8 @@ whole, its launcher with it, goes on, also when the stop is longer than the
 pass deadline and a member was waiting on a peer all the while. The members
 of a launcher that is stopped alone for more than two seconds leave, and a
 member that is stopped alone for as long ends its gang: each is a failure
-like any other, which a restart that is left is spent on. The time the
-members of one gang have to meet is counted as the clock has it: a job that
+like any other, and the table below says what the launcher makes of it. The
+time the members of one gang have to meet is counted as the clock has it: a job that
 is stopped before every member of a gang was told to go can run out of its
 rendezvous deadline.
 
@@ -539,8 +539,8 @@ exec clumsy-gang --slots 2 --fabric 10.80.0.0/24 --starts 1 --record -- \
     sh -c 'CLUMSY_SLOT=$SLURM_PROCID exec target/debug/examples/mesh_mlp'
 ```
 
-`srun` hands the environment of the batch step on to every task, the
-invitation with it. The `--fabric` is the network the nodes reach each other
+`srun` hands its own environment on to every task, which is the one the
+launcher gave it, the invitation with it. The `--fabric` is the network the nodes reach each other
 over, and the launcher listens on the first node's address in it.
 
 - **A member's rank is its slot only when the program says so.** Seats go by
@@ -566,7 +566,7 @@ over, and the launcher listens on the first node's address in it.
   silent. Slurm takes the node for down later, when the cluster's
   `SlurmdTimeout` has passed. A restart did not help where it was tried: the
   step of the next incarnation stayed pending in the allocation that was
-  left until the rendezvous deadline, also in a job that `--no-kill` kept
+  left until the rendezvous deadline, in a job that `--no-kill` kept
   alive. Submit the job again over its [lineage](#keep-a-lineage) instead.
 - **A stopped member is ended by its step.** The launcher asks its run of
   `srun` to end, and `srun` ends the tasks of its step with it, a stopped
@@ -795,8 +795,14 @@ daemons of Slurm and munge from this machine's `/usr`, which the containers
 are privileged for. On Ubuntu `apt-get install --no-install-recommends
 slurm-wlm munge` provides them. Those daemons are the place's and no part of
 the job: a row does not count them among the processes that have to be gone.
-A member's output reaches the launcher through `srun` there, so the rows
-that read a member's last line elsewhere do not look for it.
+A member's output reaches the launcher through `srun` there, so
+`kill-launcher` and `cut-link` do not look for a member's last line, which
+is lost with the `srun` or with the link: `cut-link` times the process of
+the member that was cut off instead. The launcher of a row runs in the first
+container and outside any job, around `srun`, which is not where
+[a batch script](#under-slurm) has it. Every row but `cut-link` and
+`kill-node`, which leave the controller a node it cannot reach, also waits
+until the controller has no job left.
 
 `--wire PORT,PORT` joins the two namespaces or containers by two ports of
 this machine in place of the virtual pair, one port in each, so that every
@@ -896,9 +902,11 @@ which holds directories and links and no file: `docker image rm` removes it.
   A [Slurm job](#under-slurm) has run a gang, and the feed-forward block of
   [the example](#write-a-program-for-a-gang) as one, over two nodes that are
   two containers of one machine, and its step ends as this page says under
-  every fault of the harness. Suspension, a lost node and a restart were
-  looked at by hand there, with Slurm 23.11. Gang time-slicing, a stop of
-  more than seconds, and separate machines are not qualified yet.
+  every fault of the harness, whose launcher runs around `srun` and in no
+  batch script. The batch script, suspension, a lost node and a restart
+  were looked at by hand there and are no test, with Slurm 23.11, and a
+  launcher outside a suspended job on one node only. Gang time-slicing, a
+  stop of more than seconds, and separate machines are not qualified yet.
 - **Unix hosts.** The launcher and the members have run on Linux. On a host
   that is no unix host the launcher starts nothing and a program that was
   invited joins nothing, and each says so. A program that was not invited runs

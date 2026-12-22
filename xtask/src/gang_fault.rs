@@ -112,6 +112,9 @@ const SLURM: [&str; 5] = [
 ];
 /// How long the two nodes of a cluster have to report to their controller.
 const NODES: Duration = Duration::from_secs(60);
+/// How long the controller of a cluster has to take a job off its queue once the `srun` that
+/// asked for it is gone.
+const QUEUED: Duration = Duration::from_secs(60);
 /// Makes a container that has this machine's `/usr` and nothing else of it a node of a
 /// cluster of two, and the first node its controller. Its words are the names of the two
 /// nodes, the key they share, which of them this one is, and their two addresses.
@@ -1419,6 +1422,14 @@ impl Harness {
                         .context("the fault takes two namespaces")?
                         .kill()?;
                 }
+                if fault == Fault::CutLink && batch {
+                    // Its line does not come over a link that is down: its process says when
+                    // it left.
+                    let lost = "the member that was cut off did not leave";
+                    let gone_at = job.gone(lost, &[hurt], SILENT + PATIENCE)?;
+                    let took = gone_at.duration_since(hurt_at);
+                    found.within("the member that was cut off was gone", took, SILENT);
+                }
                 let budget = seen + OTHERS + GONE;
                 // The launcher has left when its process is gone. Its status comes through
                 // what started it, which may hold it back.
@@ -1514,7 +1525,7 @@ impl Harness {
                 } else {
                     found.check(format!("every process is gone{but}"), others.is_empty());
                 }
-                if fault == Fault::KillNode {
+                if fault == Fault::KillNode && !batch {
                     // A member that was only cut off lives two seconds more and says so.
                     let said = job.said("slot 1 has not heard its launcher") == 0;
                     found.check("the member that was killed had no time for a line", said);
@@ -1582,6 +1593,24 @@ impl Harness {
                 }
                 found.check("every process is gone", job.left(&[]).is_empty());
             }
+        }
+        let reached = !matches!(fault, Fault::CutLink | Fault::KillNode);
+        if let Some(namespaces) = self.contained().filter(|_| batch && reached) {
+            // A step is the batch system's to end once its `srun` is gone, and the controller
+            // says when it has. One with a node it cannot reach keeps the job for as long as
+            // it waits for that node.
+            let from = Instant::now();
+            let queued = || call("docker", &["exec", &namespaces.names[0], "squeue", "--noheader"]);
+            let mut left = queued()?;
+            while !left.trim().is_empty() && from.elapsed() < QUEUED {
+                thread::sleep(Duration::from_millis(100));
+                left = queued()?;
+            }
+            let took = from.elapsed().as_secs_f64();
+            found.check(
+                format!("the controller has no job left, {took:.2} s after the row"),
+                left.trim().is_empty(),
+            );
         }
         let mut passed = self.report(&job, &found);
         drop(job);
