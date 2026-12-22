@@ -765,7 +765,7 @@ of them does.
 | `netns` | The launcher and slot 0 in one network namespace, slot 1 in a second, and a virtual pair between them. The command makes both and removes them, which takes `sudo` without a password and `ip` |
 | `containers` | The launcher and slot 0 in one container, slot 1 in a second, each with a host name and a count of processes of its own, and a virtual pair between them. The command makes both and removes them, which takes Docker on this machine and what `netns` takes |
 | `slurm` | The two containers as the two nodes of a Slurm cluster, the first its controller as well. The launcher runs in the first and starts both members as one step, with `srun`. Takes what `containers` takes, and Slurm with munge under this machine's `/usr` |
-| `guests` | The launcher and slot 0 in one guest under KVM, slot 1 in a second: two machines with a kernel and a clock each, and a link between their emulators that nothing of this machine is on. The command boots both from one image that it makes and removes. Takes `/dev/kvm`, `qemu-system-x86_64`, `busybox`, `mke2fs` and a kernel image named with `--kernel`, and no root |
+| `guests` | The launcher and slot 0 in one guest under KVM, slot 1 in a second: two machines with a kernel and a clock each, and a link between their emulators that nothing of this machine is on. The command boots both from one image that it makes and removes. Takes `/dev/kvm`, `qemu-system-x86_64`, `busybox`, `mke2fs`, `setpriv` and a kernel image named with `--kernel`, and no root |
 
 | Fault | What is done | How the job has to end |
 | --- | --- | --- |
@@ -809,12 +809,12 @@ container and outside any job, around `srun`, which is not where
 until the controller has no job left.
 
 In `guests` each member has a machine to itself. The command makes one image
-of a few megabytes, with `busybox` for a userland, the launcher, the member
+of some twenty megabytes, with `busybox` for a userland, the launcher, the member
 and the libraries they load, and boots two guests from it, read only, each
 with one processor. Their link joins the two emulators and nothing else. The
 first guest runs the launcher, whose shell hands the invitation to a
-listener in the second, `nc`, which starts slot 1 there and stays for as
-long as it: a remote shell once more. Nothing in a guest is a process of
+listener in the second, `nc`, which starts slot 1 there. The connection
+stays for as long as that member: a remote shell once more. Nothing in a guest is a process of
 this machine, so a row reads what the guests write on their serial lines:
 everything the launcher and the members wrote, the launcher's status, and
 when slot 1 was there and when it was gone. `cut-link` has the emulator take
@@ -824,14 +824,19 @@ between two instructions, and nothing closes its connections.
 
 The guests load no module, so the kernel image has to have virtio block,
 virtio net and ext4 built in, and the user that runs the command has to be
-able to read it. The image inside Ubuntu's kernel package is one, and comes
-out of the package without an installation:
+able to read it. A guest that does not come up ends its row with everything
+it wrote. The image inside Ubuntu's kernel package is such a kernel, and
+comes out of the package without an installation. The place ran with QEMU
+8.2 and the kernel 6.8 of Ubuntu 24.04:
 
 ```sh
 sudo apt-get install --no-install-recommends qemu-system-x86 busybox-static
-apt-get download linux-image-6.8.0-155-generic
-dpkg-deb --extract linux-image-6.8.0-155-generic_*.deb kernel
-cargo xtask gang-fault guests --kernel kernel/boot/vmlinuz-6.8.0-155-generic
+mkdir -p /var/tmp/gang-guests
+cd /var/tmp/gang-guests
+apt-get download "$(apt-cache depends linux-image-generic | awk '/Depends: linux-image-[0-9]/ { print $2 }')"
+dpkg-deb --extract linux-image-*.deb .
+cd -
+cargo xtask gang-fault guests --kernel /var/tmp/gang-guests/boot/vmlinuz-*-generic
 ```
 
 `--wire PORT,PORT` joins the two namespaces or containers by two ports of
@@ -895,9 +900,9 @@ no test waits out its thirty seconds.
 
 The command runs on Linux and on one machine. A run that is interrupted
 leaves what it had. Under `guests` that is its directory in the temporary
-directory, `gangfault-` with its process number and `-guests`, and an
-emulator that is still there, a process named `qemu-system-x86_64`: nothing
-looks for either afterwards. In `netns`, `containers` and `slurm` it is its two
+directory, `gangfault-` with its process number and `-guests`, which nothing
+removes afterwards. Its emulators end with the command, however it ends. In
+`netns`, `containers` and `slurm` it is its two
 namespaces, named `gangfault-` with its process number, and under
 `containers` and `slurm` two containers of the same names. The next run of
 any of those places removes the namespaces with whatever is in them, and the
@@ -928,14 +933,6 @@ which holds directories and links and no file: `docker image rm` removes it.
   the machine as the only way from one member to the other.
   Each of those places ends as this page says under every
   [fault of the harness](#hurt-a-gang-on-purpose).
-  Two guests under KVM, which share no kernel and no clock, end as it says
-  under the faults of a machine: a link that goes down, and a machine that
-  is gone. By hand, the example of this page has run as one gang with a CPU
-  member in each of two such guests, and both slices held the sum they hold
-  on one host. A guest that was frozen for three seconds and then went on,
-  tried once by hand, ended its gang inside the failure budget: the launcher
-  said that slot 1 had been silent for two seconds, and left with status 1
-  once the guest ran again and its member had left.
   Two such containers have also run
   [the example of this page](#write-a-program-for-a-gang) as one gang with a
   card each, an NVIDIA card that only the first could see and an AMD card
@@ -946,8 +943,18 @@ which holds directories and links and no file: `docker image rm` removes it.
   every fault of the harness, whose launcher runs around `srun` and in no
   batch script. The batch script, suspension, a lost node and a restart
   were looked at by hand there and are no test, with Slurm 23.11, and a
-  launcher outside a suspended job on one node only. Gang time-slicing, a
-  stop of more than seconds, and separate machines are not qualified yet.
+  launcher outside a suspended job on one node only.
+  Two guests under KVM, each with a kernel of its own and a clock that
+  starts at its boot, end as this page says under the faults of a machine: a
+  link that goes down, and a machine that is gone. By hand,
+  [the example](#write-a-program-for-a-gang) has run as one gang with a CPU
+  member in each of two guests under KVM, and both slices held the sum they
+  hold on one host. A guest that was frozen for three seconds and then went
+  on, tried once by hand, ended its gang inside the failure budget: the
+  launcher said that slot 1 had been silent for two seconds, and left with
+  status 1 once the guest ran again and its member had left.
+  Gang time-slicing, a stop of more than seconds, and separate machines are
+  not qualified yet.
 - **Unix hosts.** The launcher and the members have run on Linux. On a host
   that is no unix host the launcher starts nothing and a program that was
   invited joins nothing, and each says so. A program that was not invited runs
@@ -1047,8 +1054,6 @@ which holds directories and links and no file: `docker image rm` removes it.
   [device lock](../getting-started/environment.md#queue-gpu-jobs-across-checkouts)
   admits one process per card on its default path, so two members cannot
   share a card under it.
-
-Separate machines are not tested: every place above is one machine.
 
 ## Non-goals
 

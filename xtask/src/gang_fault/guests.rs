@@ -25,6 +25,7 @@ use super::{
     SILENT,
     WARM,
     call,
+    recorded,
     started,
 };
 use anyhow::{
@@ -77,6 +78,9 @@ const EMULATOR: &str = "qemu-system-x86_64";
 const BUSYBOX: &str = "busybox";
 /// What makes the guests' image from a directory, as the user the harness runs as.
 const MKE2FS: &str = "mke2fs";
+/// What ties an emulator to the life of the harness: a harness that is killed leaves no guest
+/// running.
+const SETPRIV: &str = "setpriv";
 /// What the guest's first process and the launcher's run call by name.
 const APPLETS: [&str; 4] = ["sh", "nc", "pidof", "sleep"];
 /// How long a guest has from the start of its emulator to its first line.
@@ -119,9 +123,10 @@ for word in $($b cat /proc/cmdline); do
     esac
 done
 $b hostname "guest-$side"
-$b ip link set lo up
-$b ip addr add "$own" dev eth0
-$b ip link set eth0 up
+if ! { $b ip link set lo up && $b ip addr add "$own" dev eth0 && $b ip link set eth0 up; }; then
+    echo "guest: its end of the link was not set up"
+    $b poweroff -f
+fi
 export PATH=/bin HOME=/tmp
 echo "guest: ready"
 if [ "$side" = 1 ]; then
@@ -151,7 +156,7 @@ $b poweroff -f
 
 /// Run every one of `faults` on two guests that boot `kernel`, and say which rows did not end
 /// as the guide says.
-pub(super) fn run(built: &str, kernel: &Path, faults: &[Fault], verbose: bool) -> Result<Vec<Fault>> {
+pub(super) fn run(built: &str, kernel: &Path, faults: &[Fault], verbose: bool) -> Result<Box<[Fault]>> {
     let guests = Guests::make(built, kernel)?;
     let mut failed = Vec::new();
     for fault in faults {
@@ -159,12 +164,13 @@ pub(super) fn run(built: &str, kernel: &Path, faults: &[Fault], verbose: bool) -
             failed.push(*fault);
         }
     }
-    Ok(failed)
+    Ok(failed.into())
 }
 
 /// What every guest of one harness boots, in a directory of the harness's own.
 struct Guests {
     own: PathBuf,
+    setpriv: PathBuf,
     emulator: PathBuf,
     kernel: PathBuf,
 }
@@ -178,11 +184,13 @@ impl Guests {
         );
         let kvm = fs::OpenOptions::new().read(true).write(true).open("/dev/kvm");
         kvm.context("this user cannot open /dev/kvm: the place guests runs its guests under KVM")?;
+        let setpriv = program(SETPRIV)?;
         let emulator = program(EMULATOR)?;
         let own = env::temp_dir().join(format!("{OWN}{}-guests", process::id()));
         fs::create_dir(&own).with_context(|| format!("{} was not made", own.display()))?;
         let made = Self {
             own,
+            setpriv,
             emulator,
             kernel: kernel.into(),
         };
@@ -332,7 +340,9 @@ impl Guests {
         } else {
             let cause = first.cause();
             let record = first.record();
-            let record = record.iter().map(|(slot, said)| format!("record: slot {slot} {said}"));
+            let record = record
+                .iter()
+                .map(|(slot, said)| format!("record: slot {slot} {said}").into());
             for line in (!cause.is_empty()).then_some(cause).into_iter().chain(record) {
                 println!("        {line}");
             }
@@ -397,21 +407,22 @@ impl Guest {
         );
         let monitor = place.own.join(format!("monitor-{side}"));
         let listens = if side == 0 { "on" } else { "off" };
-        let mut emulator = Command::new(&place.emulator);
+        let mut emulator = Command::new(&place.setpriv);
+        emulator.args(["--pdeathsig", "KILL"]).arg(&place.emulator);
         emulator.args(["-enable-kvm", "-cpu", "host", "-m", "256", "-smp", "1"]);
         emulator.args(["-display", "none", "-no-reboot", "-serial", "stdio"]);
         emulator.arg("-qmp");
-        emulator.arg(format!("unix:{},server=on,wait=off", text(&monitor)?));
+        emulator.arg(format!("unix:{},server=on,wait=off", value(&monitor)?));
         emulator.arg("-kernel").arg(&place.kernel).arg("-append").arg(said);
         emulator.arg("-drive");
         emulator.arg(format!(
             "file={},format=raw,if=virtio,readonly=on",
-            text(&place.image())?
+            value(&place.image())?
         ));
         emulator.arg("-netdev");
         emulator.arg(format!(
             "stream,id=link,server={listens},addr.type=unix,addr.path={}",
-            text(&place.own.join("link"))?
+            value(&place.own.join("link"))?
         ));
         emulator.arg("-device");
         emulator.arg(format!(
@@ -434,12 +445,13 @@ impl Guest {
             lines,
             monitor,
         };
-        guest.wait("it did not come up", BOOT, |line| line == READY)?;
+        let lost = "it did not come up, as with a kernel that has no virtio block, virtio net or ext4 built in";
+        guest.wait(lost, BOOT, |line| line == READY)?;
         Ok(guest)
     }
 
     /// Wait for a line that `is` the one waited for, and say when it came. A guest that is
-    /// gone writes no more: what it wrote last is said with what was `lost`.
+    /// gone writes no more: everything it wrote is said with what was `lost`.
     fn wait(&mut self, lost: &str, within: Duration, is: impl Fn(&str) -> bool) -> Result<Instant> {
         let until = Instant::now() + within;
         let came = |lines: &Lines| lines.all().iter().find(|(_, line)| is(line)).map(|(at, _)| *at);
@@ -457,9 +469,9 @@ impl Guest {
             }
             if gone || Instant::now() >= until {
                 let lines = self.lines.all();
-                let last: Vec<&str> = lines.iter().rev().take(8).rev().map(|(_, line)| &**line).collect();
+                let wrote: Vec<&str> = lines.iter().map(|(_, line)| &**line).collect();
                 let gone = if gone { ", and its emulator is gone" } else { "" };
-                bail!("guest {}: {lost}{gone}. It wrote last:\n{}", self.side, last.join("\n"));
+                bail!("guest {}: {lost}{gone}. It wrote:\n{}", self.side, wrote.join("\n"));
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -483,20 +495,17 @@ impl Guest {
     }
 
     /// The last thing the launcher said of how its job ended.
-    fn cause(&self) -> String {
+    fn cause(&self) -> Box<str> {
         let lines = self.lines.all();
         let said = lines.iter().rev().find(|(_, line)| line.starts_with("clumsy-gang: "));
-        said.map(|(_, line)| line.to_string()).unwrap_or_default()
+        said.map(|(_, line)| line.clone()).unwrap_or_default()
     }
 
     /// The launcher's record: what it says of each slot.
-    fn record(&self) -> Vec<(usize, Box<str>)> {
-        let of = |line: &str| {
-            let (_, of) = line.split_once("clumsy gang: record of ")?.1.split_once(": slot ")?;
-            let (slot, said) = of.split_once(' ')?;
-            Some((slot.parse().ok()?, said.into()))
-        };
-        self.lines.all().iter().filter_map(|(_, line)| of(line)).collect()
+    fn record(&self) -> Box<[(usize, Box<str>)]> {
+        let lines = self.lines.all();
+        let of = lines.iter().filter_map(|(_, line)| recorded(line));
+        of.map(|(slot, said)| (slot, said.into())).collect()
     }
 
     /// Take the guest's end of the link down, as a cable that is pulled: its kernel sees the
@@ -509,7 +518,8 @@ impl Guest {
         let mut ask = |mut to: &UnixStream, what: &str| -> Result<()> {
             to.write_all(what.as_bytes())?;
             loop {
-                let answer = answers.next().context("the guest's monitor hung up")??;
+                let answer = answers.next().context("the guest's monitor hung up")?;
+                let answer = answer.context("the guest's monitor did not answer")?;
                 ensure!(
                     !answer.contains("\"error\""),
                     "the guest's monitor refused {what}: {answer}"
@@ -556,6 +566,12 @@ fn program(name: &str) -> Result<PathBuf> {
 
 fn text(path: &Path) -> Result<&str> {
     path.to_str().with_context(|| format!("{} is not text", path.display()))
+}
+
+/// `path` as a value among an emulator's options, where one comma ends a value and two stand
+/// for one.
+fn value(path: &Path) -> Result<String> {
+    Ok(text(path)?.replace(',', ",,"))
 }
 
 /// The libraries `program` loads, by the paths its loader finds them at, and the loader. A

@@ -207,7 +207,8 @@ enum Place {
     Slurm,
     /// The launcher and one member in one guest under KVM, the other member in a second: two
     /// machines with a kernel and a clock each, and a link between their emulators. Takes
-    /// `/dev/kvm`, `qemu-system-x86_64`, `busybox`, `mke2fs` and `--kernel`, and no root.
+    /// `/dev/kvm`, `qemu-system-x86_64`, `busybox`, `mke2fs`, `setpriv` and `--kernel`, and no
+    /// root.
     Guests,
 }
 
@@ -294,6 +295,10 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         place == Place::Guests || kernel.is_none(),
         "only the place guests boots a kernel: --kernel takes it"
     );
+    ensure!(
+        place != Place::Guests || kernel.is_some(),
+        "the place guests takes --kernel: the kernel image its guests boot"
+    );
     let faults: Vec<Fault> = match fault {
         Some(fault) => {
             ensure!(
@@ -311,10 +316,9 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         }
     };
     let built = build(root)?;
-    if place == Place::Guests {
-        let kernel = kernel.context("the place guests takes --kernel: the kernel image its guests boot")?;
-        let failed = guests::run(&built, &kernel, &faults, verbose)?;
-        return ended(failed.into_iter().map(word).collect());
+    if let Some(kernel) = &kernel {
+        let failed = guests::run(&built, kernel, &faults, verbose)?;
+        return ended(failed.iter().copied().map(word).collect());
     }
     if place != Place::Host {
         // A port that a harness left in a namespace is back before the ports are looked at.
@@ -960,6 +964,13 @@ fn started(line: &str) -> Option<(usize, u32)> {
     Some((slot.parse().ok()?, process.parse().ok()?))
 }
 
+/// The slot a line of the launcher's record is of, and what it says of that slot.
+fn recorded(line: &str) -> Option<(usize, &str)> {
+    let (_, of) = line.split_once("clumsy gang: record of ")?.1.split_once(": slot ")?;
+    let (slot, said) = of.split_once(' ')?;
+    Some((slot.parse().ok()?, said))
+}
+
 /// What the launcher and the members write, line by line, as it comes.
 #[derive(Clone, Default)]
 struct Told(Arc<Mutex<Vec<(bool, String)>>>);
@@ -1190,12 +1201,8 @@ impl Job {
     /// The launcher's record: what it says of each slot.
     fn record(&self) -> Vec<(usize, String)> {
         let lines = self.told.lines(true);
-        let of = |line: &String| {
-            let (_, of) = line.split_once("clumsy gang: record of ")?.1.split_once(": slot ")?;
-            let (slot, said) = of.split_once(' ')?;
-            Some((slot.parse().ok()?, said.to_owned()))
-        };
-        lines.iter().filter_map(of).collect()
+        let of = lines.iter().filter_map(|line| recorded(line));
+        of.map(|(slot, said)| (slot, said.to_owned())).collect()
     }
 
     /// How many lines of the members' say `what`.
@@ -1762,6 +1769,16 @@ mod tests {
             }
         );
         assert!(Process::parse(1, "1 (cut").is_none());
+    }
+
+    #[test]
+    fn a_line_of_the_record_says_which_slot_it_is_of() {
+        let line = "clumsy gang: record of job gang epoch 1 gang 0 incarnation 1: slot 1 was process 7 on b at \
+                    10.80.0.2:5, listened at 10.80.0.2:6, sent 0 bytes, received 0 bytes and finished";
+        let (slot, said) = recorded(line).unwrap();
+        assert_eq!(slot, 1);
+        assert!(said.starts_with("was process 7 on b") && said.ends_with("and finished"));
+        assert_eq!(recorded("clumsy-gang: slot 1 has been silent for 2s"), None);
     }
 
     #[test]
