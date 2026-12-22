@@ -58,7 +58,8 @@ Normal workloads leave locking off.
 
 Initialization requests the largest one-dimensional workgroup within both the
 adapter's X and total-invocation limits and the shader build profile, up to 1024
-invocations. It requests the adapter's full workgroup storage limit.
+invocations. It requests the adapter's full workgroup storage and per-stage
+storage buffer limits. Count one binding for the packet as well as the views.
 Storage buffers can use the adapter's buffer and storage-binding limits up to
 2 GiB. A whole allocation including word padding must fit both limits, and
 each shader access must end below 2 GiB.
@@ -110,7 +111,7 @@ The copy and the contiguous operation both need runnable shader records.
 | Surface | Current contract |
 | --- | --- |
 | Device | Native Vulkan discrete or integrated adapter. On [Apple platforms](#apple-platforms), MoltenVK's Vulkan adapter when it reports Vulkan 1.2 or newer, otherwise the Metal one. Software, virtual and other adapter types are rejected. |
-| Arithmetic baseline | Baseline records use U32/F32 arithmetic and can [convert packed values in software](spirv.md#current-profile-and-numerical-policy), including BF16 RMSNorm and F16 or BF16 Add, Sub and Mul. Not every entry has a baseline record: for example, F64 softmax requires native Float64. The first record of those F16 entries, and of the data family's casts to or from F16, computes in 16-bit floats, where the device grants them and the float controls that define them. A build under the default [`--int64 software`](spirv.md#entry-records) policy computes 64-bit integers, index products included, as pairs of U32 words in every record. Under `--int64 native`, the first record of a strided unary entry, and of an `_inline_grid_stride1` entry of the binary and ternary families, divides its element indices through a 64-bit product, and may test its packet's axes tag as one 64-bit value, where the device grants 64-bit integers. Reduction entries including F32 sums, softmax and RMSNorm can use hardware shuffles within [logical subgroups](spirv.md#logical-and-hardware-subgroups) where each group of 32 consecutive invocations occupies 32 aligned hardware lanes in order. The first record of an entry that computes in 32-bit floats declares that they keep the sign of zero, NaNs and infinities, and runs where the driver honors that; a first record asks for all that applies to it at once. A Vulkan 1.2 or newer adapter is opened with shader passthrough and the optional shader features it offers (16 and 64-bit integers, 16 and 64-bit floats). `features=none` declines those and [pass timestamps](#prepared-kernel-timing). |
+| Arithmetic baseline | Baseline records use U32/F32 arithmetic and can [convert packed values in software](spirv.md#current-profile-and-numerical-policy), including BF16 RMSNorm and F16 or BF16 Add, Sub and Mul. Not every entry has a baseline record: for example, F64 softmax requires native Float64. The first record of those F16 entries, and of the data family's casts to or from F16, computes in 16-bit floats, where the device grants them and the float controls that define them. A build under the default [`--int64 software`](spirv.md#entry-records) policy computes 64-bit integers, index products included, as pairs of U32 words in every record. Under `--int64 native`, the first record of a strided unary entry, and of an `_inline_grid_stride1` entry of the binary and ternary families, divides its element indices through a 64-bit product, and may test its packet's axes tag as one 64-bit value, where the device grants 64-bit integers. Reduction entries including F32 sums, softmax and RMSNorm can use hardware shuffles within [logical subgroups](spirv.md#logical-and-hardware-subgroups) where each group of 32 consecutive invocations occupies 32 aligned hardware lanes in order. The first record of an entry that computes in 32-bit floats declares that they keep the sign of zero, NaNs and infinities, and runs where the driver honors that; a first record asks for all that applies to it at once. A Vulkan 1.2 or newer adapter is opened with shader passthrough and the optional shader features it offers (16 and 64-bit integers, 16 and 64-bit floats, and [BF16 cooperative matrices](spirv.md#bf16-cooperative-matrices) for matching devices). `features=none` declines those and [pass timestamps](#prepared-kernel-timing). |
 | Shader form | SPIR-V handed to a Vulkan 1.2 or newer driver as built: of each entry, the first [record](spirv.md#entry-records) whose declared requirements the device grants. Other adapters load the WGSL translation of each entry that has one; Apple targets always embed the translations and the `spirv-wgsl` feature adds them elsewhere. An entry the device's form cannot run is refused with the reason, with no fallback to the other form. |
 | Transfers | Owned exact-byte upload, write and readback, including odd physical extents and byte regions. |
 | Tensor binary | `add`, `sub`, `mul` and `div` of F16, BF16, F32 or F64; `maximum`, `minimum` and the comparisons `eq`, `ne`, `lt`, `le`, `gt`, `ge` (a U8 result) of F16, BF16, F32, F64, U8, U16, U32 or I64; U8 `bitand` and `bitor`; and BF16 `add` with an F32 right operand. Strided and broadcast operands use inline indexing for up to six normalized axes with 32-bit extents and strides and fewer than 2^31 elements, then device packing for external axes. Nonzero logical origins and read-only input aliases such as `x.add(&x)` are included. An entry whose record declares 64-bit floats loads only where the device grants them. On the adapters tested, F32 sums, differences, products, extrema and comparisons matched the CPU bit for bit for the tested values; F32 division was within 1 ULP. Only F32 has been compared with the CPU through Tensor here; F16 and BF16 `add`, `sub` and `mul` have been compared as contiguous kernel launches. |
@@ -205,6 +206,14 @@ Apple M4 with [MoltenVK](#apple-platforms) 1.4.2, the reply began “The capital
 of France is **Paris**.” Greedy selection uses strict
 on-device indices, including for the checkpoint's multi-token prediction head.
 Tokenization and reading back the chosen IDs are host work.
+
+With `clumsy.numerical.policy=Fast`, the `transformer` shaders can fuse
+DeltaNet query/key normalization, the single-token state update and gated
+output normalization. These [128-wide forward paths](../features/clumsy-kernels.md#attention-and-recurrent-shader-builds)
+require contiguous, untracked operands outside capture. Each falls back to
+ordinary operations if the device declines the entry. For example, eight
+storage bindings suffice for the norms but not the state update. The fused
+reductions can round differently from separate operations.
 
 To check a five-token prefill and three cached steps, run:
 
@@ -350,7 +359,7 @@ The
 records the commands and the archive layout. An external module packages its
 archives with the same `ModuleBuilder`. Attaching shaders to a variant is
 unsafe: the driver receives the SPIR-V unvalidated. The provider trusts each
-record's version, capabilities, extensions, execution modes and
+record's version, capabilities, extensions, execution modes, matrix shape and
 [workgroup storage requirement](spirv.md#workgroup-memory-and-barriers).
 The author must keep these accurate and uphold the module's validity, declared
 bindings, algorithm, byte bounds and initialization contract.
@@ -364,7 +373,15 @@ A record that declares an optional capability loads only on a device that
 grants the matching feature, and one that declares a float-controls execution
 mode only where the Vulkan driver reports that it honors the mode for that
 float width; the provider reads those properties from Vulkan, since WGPU keeps
-none. A record that declares subgroup operations computes in
+none. A [BF16 cooperative matrix](spirv.md#bf16-cooperative-matrices) needs
+WGPU's experimental cooperative matrix feature, `VK_KHR_cooperative_matrix`,
+the Vulkan memory model and `VK_KHR_shader_bfloat16` enabled on the same
+logical device. The provider checks the exact compute-stage subgroup tile,
+operand and result types, non-saturating accumulation and all other declared
+capabilities. Only such records may declare the corresponding three SPIR-V
+extensions. They use whole hardware subgroups and need no lane-order probe.
+
+A record using logical subgroup operations computes in
 [32-lane logical subgroups](spirv.md#logical-and-hardware-subgroups). The driver
 must report each declared operation for compute shaders and a minimum hardware
 subgroup size that is a positive multiple of 32. The provider checks subgroup

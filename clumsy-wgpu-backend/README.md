@@ -30,11 +30,12 @@ for the same physical GPU. Initialization [negotiates the buffer and compute-wor
 limits](../docs/src/backends/wgpu.md#device-limits) from the selected adapter. It
 requests `wgpu::Features::PASSTHROUGH_SHADERS` (exported as `SHADER_PASSTHROUGH`) only on a Vulkan 1.2 or newer
 adapter, and there also the optional shader features that adapter offers (`OPTIONAL_SHADER_FEATURES`: 16-bit and
-64-bit integers, 16-bit and 64-bit floats). Each [record](../docs/src/backends/spirv.md#entry-records) of a shader entry
+64-bit integers, 16-bit and 64-bit floats, and [BF16 cooperative matrices](../docs/src/backends/spirv.md#bf16-cooperative-matrices)
+where the Vulkan device supports the required tile). Each [record](../docs/src/backends/spirv.md#entry-records) of a shader entry
 lists what its SPIR-V declares. An entry runs the first record the device grants; one with no such record reports
 that it cannot run there instead of reaching the driver. The provider does not request WGPU's `SUBGROUP` feature,
 which needs more operations and stages than a record declares and lets every pipeline's subgroup size vary; a record
-that declares subgroup operations is granted from the driver's own properties and from a
+that uses logical subgroup operations is granted from the driver's own properties and from a
 [subgroup order check](../docs/src/backends/wgpu.md#shader-ownership-and-extension).
 `adapter_info` and `device_features` inspect the
 already initialized erased owner, without opening another device.
@@ -45,7 +46,7 @@ already initialized erased owner, without opening another device.
 | Host transfer | Owned upload, partial byte-range write, and exact byte-range readback |
 | Kernel launches | Any embedded family entry through `Operation::Kernel`, with the entry's own packet; `supports` answers from the named module's embedded entry table |
 | Retained dispatch | Pipeline, bind group, and grid retained through the public erased SDK |
-| Numerical behavior | Native shader F32 arithmetic; F16 and BF16 values [converted in software](../docs/src/backends/spirv.md#current-profile-and-numerical-policy), except that an F16 entry runs its [native record](../docs/src/backends/spirv.md#entry-records) in 16-bit floats where the device grants it |
+| Numerical behavior | Native shader F32 arithmetic; F16 and BF16 values [converted in software](../docs/src/backends/spirv.md#current-profile-and-numerical-policy), except for [BF16 matrix tiles](../docs/src/backends/spirv.md#bf16-cooperative-matrices) and F16 entries that run their [native record](../docs/src/backends/spirv.md#entry-records) in 16-bit floats where granted |
 | Timing | `Prepared::time(n)` uses one compute pass with `TIMESTAMP_QUERY` where available |
 | [Autotuning](../docs/src/backends/wgpu.md#bf16-rmsnorm-tuning) | BF16 RMSNorm on SPIR-V can compare two row grids during preparation. The default never times a launch. |
 
@@ -167,7 +168,7 @@ calls `clumsy_kernels_artifact::ModuleBuilder::shaders` on what
 variant is built by `unsafe Variant::with_shaders`, whose entry table gives
 each entry's one-dimensional workgroup width, one writable flag per view and,
 for each record, the SPIR-V version, capabilities, extensions, execution
-modes and `workgroup_bytes`. The latter must count all workgroup variables
+modes, optional `bf16_mma` dimensions and `workgroup_bytes`. The latter must count all workgroup variables
 in that record, rounding each up to 16 bytes before adding them.
 The provider builds the bind group layout from that table: the views numbered
 from zero, then a read-only packet. It skips records that exceed the device's
@@ -177,7 +178,8 @@ Its capabilities must fit the enabled features and the Vulkan driver must
 honor its float-controls execution modes. The provider reads those properties
 through `ash` because WGPU does not expose them.
 A record that declares subgroup operations also needs the driver to
-report them for compute shaders. Hardware subgroups must hold whole 32-lane
+report them for compute shaders. Except for whole-subgroup matrix tiles,
+hardware subgroups must hold whole 32-lane
 logical subgroups, and the device must pass the [order check](src/subgroup_order.rs)
 at the entry's workgroup size.
 Passthrough SPIR-V reaches the driver

@@ -456,13 +456,16 @@ layout and arithmetic reference, not a fast path.
 | --- | --- | --- | --- |
 | F16 to F32 | Native: `sm_80+` | Software ¹ | Software |
 | F16 to F16 | Native: `sm_80+` | Software | Software |
-| BF16 to F32 | Native: `sm_80+` | Native: `gfx1200`, `gfx1201` in wave32 | Software |
+| BF16 to F32 | Native: `sm_80+` | Native: `gfx1200`, `gfx1201` in wave32 | Software ² |
 | TF32 | Native: `sm_80+` | Software | Software |
 | FP8 to F32 | Native: `sm_89+` with PTX 8.4 | Native: `gfx1200`, `gfx1201` in wave32 | Software |
 | FP8 to F16 | Native: `sm_89+` with PTX 8.7. With PTX 8.4 to 8.6 the F32 instruction runs and the result is rounded to F16 | Software | Software |
 
 1. The HIP F16 dense product uses whole gfx12 matrix tiles instead of this
    atom.
+2. The [SPIR-V BF16 GEMM](../backends/spirv.md#bf16-cooperative-matrices) can
+   use KHR cooperative matrices instead. Its opaque subgroup accumulator
+   supports a whole-tile store, not `MatrixEngine`'s per-lane coordinates.
 
 The shared dense worker accepts incomplete activation-row tiles through
 `GemmConfig<Mma<STAGES, true>, ...>`. It zero-fills unavailable A rows and masks

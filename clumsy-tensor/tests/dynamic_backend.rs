@@ -1143,6 +1143,21 @@ async fn kernel_invocation_binds_regions_through_the_packet_every_owner_uses() -
         error.root_cause().to_string(),
         "example program loader rejected its artifact"
     );
+    assert!(!rejected_kernel.unavailable(&error));
+    let refusal = UnsupportedOperation {
+        backend: clumsy_kernels::catalogue::BackendKey::new("example-dynamic"),
+        operation: entry.name(),
+    };
+    assert!(kernel.unavailable(&anyhow::Error::new(refusal).context("entry exceeds device limits")));
+    assert!(
+        !kernel.unavailable(
+            &UnsupportedOperation {
+                operation: "other",
+                ..refusal
+            }
+            .into()
+        )
+    );
     assert_eq!(counts().runs, before);
     Ok(())
 }

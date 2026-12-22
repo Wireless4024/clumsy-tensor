@@ -56,6 +56,7 @@ use clumsy_kernels::{
             admit_inline,
             clumsy_gemv_bf16_f32_inline,
         },
+        matmul::cooperative::clumsy_matmul_bf16_f32_coop_inline,
     },
 };
 use futures_util::FutureExt;
@@ -967,7 +968,7 @@ async fn matmul_by_entry<T: TensorElement>(
     rhs: &Tensor,
     prepared: &PreparedMatmul,
     route: InlineEntry<T>,
-    cooperative: Option<InlineEntry<T>>,
+    cooperative: &[InlineEntry<T>],
 ) -> Result<Allocation> {
     use super::family::{
         Family,
@@ -994,10 +995,10 @@ async fn matmul_by_entry<T: TensorElement>(
                 // Only binding knows the actual alignment, including the
                 // storage region's origin as well as the Tensor's offset.
                 let mut entry = route;
-                if let Some(candidate) = cooperative
-                    && let Some(admit) = candidate.admission()
-                    && let Ok(work) = admit(&args)
-                {
+                for &candidate in cooperative {
+                    let Some(work) = candidate.admission().and_then(|admit| admit(&args).ok()) else {
+                        continue;
+                    };
                     // Provider queries take offsets relative to their resources,
                     // not the stand-in addresses used to check alignment.
                     use clumsy_compute::memory::Global;
@@ -1016,6 +1017,7 @@ async fn matmul_by_entry<T: TensorElement>(
                         .supports(&packet.requirement(&NN, candidate.name(), work, bytes))?
                     {
                         entry = candidate;
+                        break;
                     }
                 }
                 Ok(clumsy_compute::Passes::new((entry, args), None))
@@ -1043,16 +1045,22 @@ pub(crate) async fn matmul(lhs: &Tensor, rhs: &Tensor, prepared: &PreparedMatmul
             (lhs, rhs, prepared)
         };
         return match route {
-            FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
+            FamilyMatmul::F32(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, &[]).await,
             FamilyMatmul::BF16(entry) => {
-                // Cooperative reduction changes the order of the F32 additions.
-                let gemv = matches!(NumericalPolicy::default(), NumericalPolicy::Fast)
-                    .then_some(clumsy_gemv_bf16_f32_inline::TYPED);
-                matmul_by_entry(device, lhs, rhs, prepared, entry, gemv).await
+                // Both reductions change F32 addition order. Admission sees the
+                // folded row count and actual byte origins after binding.
+                let candidates: &[InlineEntry<BF16>] = match NumericalPolicy::default() {
+                    NumericalPolicy::Fast => &[
+                        clumsy_gemv_bf16_f32_inline::TYPED,
+                        clumsy_matmul_bf16_f32_coop_inline::TYPED,
+                    ],
+                    _ => &[],
+                };
+                matmul_by_entry(device, lhs, rhs, prepared, entry, candidates).await
             }
-            FamilyMatmul::F16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
-            FamilyMatmul::F8E4M3FN(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
-            FamilyMatmul::F8E5M2(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, None).await,
+            FamilyMatmul::F16(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, &[]).await,
+            FamilyMatmul::F8E4M3FN(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, &[]).await,
+            FamilyMatmul::F8E5M2(entry) => matmul_by_entry(device, lhs, rhs, prepared, entry, &[]).await,
         };
     }
     let left = lhs.storage().read_encoded()?;

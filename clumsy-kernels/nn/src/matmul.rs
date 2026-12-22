@@ -97,6 +97,8 @@ pub unsafe fn map<T: FloatConstants + FusedMulAdd + MemoryValue + Add<Output = T
 // Concrete kernel exports and launch plans. Full GEMM bodies live in compute.
 pub mod alu;
 pub mod bias;
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+pub mod cooperative;
 #[cfg(feature = "bigdecimal")]
 pub mod decimal;
 pub mod direct;

@@ -130,7 +130,7 @@ fn device() -> Result<Device> {
                 .contains(features),
             "unexpected WGPU device features: {features:?}"
         );
-        eprintln!("WGPU_TENSOR_ADAPTER {info:?}");
+        eprintln!("WGPU_TENSOR_ADAPTER {info:?} features={features:?}");
     }
     Ok(owner)
 }
@@ -3686,6 +3686,7 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
     // several tiles and panels, and an empty contraction, which is zeros.
     for (m, n, k) in [
         (64usize, 128usize, 16usize),
+        (48, 48, 64), // nine cooperative tiles: multiple K panels and a singleton tail
         (70, 131, 37),
         (3, 5, 7),
         (129, 257, 64),
@@ -3718,9 +3719,8 @@ async fn wgpu_bf16_products_run_the_nn_family_entry() -> Result<()> {
         if k == 0 {
             continue;
         }
-        // The transposed tile needs a full output tile. A single aligned
-        // row with a long contraction can instead use Fast BF16 GEMV. The
-        // dyadic products here sum exactly in either order.
+        // Fast can use cooperative matrices for whole tiles or GEMV for one
+        // aligned row. These dyadic products sum exactly in any order.
         let transposed: Vec<BF16> = (0..n * k).map(|at| b[at % k * n + at / k]).collect();
         let stored = Tensor::from_slice_on(&transposed, &[n, k], &owner).await?;
         let product = lhs.matmul(&stored.permute(&[1, 0])?, None).await?;

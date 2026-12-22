@@ -5,8 +5,10 @@
 //! retain their own differentiation and capture limits. Invalid inputs, corrupt
 //! images and execution failures are errors, not a reason to retry.
 use anyhow::ensure;
+use clumsy_compute::ops::NumericalPolicy;
 use clumsy_tensor::{
     DType,
+    DeviceRef,
     Result,
     StorageFormat,
     Tensor,
@@ -30,6 +32,13 @@ pub(crate) use norm::{
 };
 pub(crate) use qkv::split_qkv;
 pub(crate) use step::step;
+
+// The shader's fused trees can round differently from the composed reductions.
+// Only Fast opts into that change. Tracked GPU fusions still need a native plan.
+fn gpu_fusion(device: DeviceRef<'_>) -> bool {
+    device.native_gpu().is_some()
+        || (!matches!(device, DeviceRef::Cpu) && NumericalPolicy::default() == NumericalPolicy::Fast)
+}
 
 fn dimensions<const N: usize>(input: &Tensor) -> Result<[usize; N]> {
     ensure!(

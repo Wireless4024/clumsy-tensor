@@ -218,6 +218,11 @@ Bind every packet view, even an unused input such as the weights in QK.
 | `transformer` | Gated output RMS normalization: matching 128-wide BF16 input, gate and output rows, one F32 weight vector, epsilon and SiLU evaluator. | 32 |
 | `transformer` | Single-token F32 gated delta: key-major 128×128 state per head. Bind separate outputs for the new state and readout. Requires nine storage bindings including metadata. | 32 |
 
+For [WGPU inference](../backends/wgpu.md#qwen35-text-inference), host admission
+counts one 32-lane workgroup per 128-wide query/key or gated output row and
+sixteen per head for the recurrent step. The normalization backward entry
+remains a standalone shader.
+
 For split combine, select the smallest covering dimension bucket (32, 64,
 256 or 512) and round the split count **up** to a power of two for the
 entry name, not the packet. Supply initialized partials and natural-log LSE
@@ -288,6 +293,7 @@ decoding a shader packet does not replace the host algorithm's validation.
 | LayerNorm vector | F32, groups of four columns with 16-byte aligned input, weight, bias and output origins. Writes the output and both statistics; otherwise use [moments and affine](#reduction-shader-builds). | 128 |
 | Ordinary ALU matrix product | F32, including declared external batch metadata | 256 |
 | Inline ALU matrix product | F32, BF16, F16, E4M3FN or E5M2 storage and F32 accumulation, up to four simplified batch axes | 256 |
+| Inline [cooperative GEMM](../backends/spirv.md#bf16-cooperative-matrices) | `Fast`, aligned dense BF16 input and transposed weights, whole 16×16×16 tiles, subgroup BF16/F32 KHR matrix support; no WGSL | 64 |
 | Inline cooperative GEMV | BF16 storage, F32 reduction, one input row and dense transposed weights under the [GEMV conditions](../kernels/alu-gemm.md#cooperative-bf16-gemv) | 256 |
 | F64 ALU matrix product | F64 with native Float64; shader K8 panels, edges and both B orientations | 256 |
 | Direct-A ALU matrix product | F32; row-major or physically transposed B; full 64×128×16 tiles | 256 |
@@ -550,7 +556,7 @@ B[K,N] backed by dense B[N,K], with strides [1,K].
 | Other native dense packets with batch axes remaining | Reference | Qualify cooperative traversal for each remaining product/layout; manually bound packets retain their supplied metadata |
 | Padded or transposed A, or B outside supported dense orientations | Reference | Add stride-aware staging or explicit packing |
 | Q2_K with F32 activation and M5–7 under a cold heuristic | Can decode to dense even though packed recipes exist | Select an eligible existing packed recipe |
-| Dynamic/WGPU inline BT below M64 or N128 after simplification, or with distinct batches remaining | [Cooperative GEMV](../kernels/alu-gemm.md#cooperative-bf16-gemv) for an eligible single BF16 row under `Fast` if offered; otherwise reference | Extend shader staged coverage |
+| Dynamic/WGPU inline BT after batch simplification | Under `Fast`, prefer [cooperative GEMV](../kernels/alu-gemm.md#cooperative-bf16-gemv) for one eligible BF16 row or [cooperative GEMM](../backends/spirv.md#bf16-cooperative-matrices) for eligible BF16 tiles if offered | Otherwise use ordinary inline dispatch: reference below M64 or N128 or with distinct batches remaining |
 
 FP64 BT has the same M64/N128 staged-ALU threshold; capture retains its
 reference route. Empty output skips, while K0 requires only zero publication.

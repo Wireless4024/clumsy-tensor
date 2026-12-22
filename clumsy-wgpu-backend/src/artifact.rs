@@ -223,8 +223,8 @@ pub(crate) fn missing(name: &str) -> anyhow::Error {
     )
 }
 
-/// The optional features a shader record's SPIR-V can ask for.
-pub(crate) const OPTIONAL_SHADER_FEATURES: wgpu::Features = wgpu::Features::SHADER_F16
+/// Scalar features granted directly from the adapter, without a matrix probe.
+pub(crate) const SCALAR_FEATURES: wgpu::Features = wgpu::Features::SHADER_F16
     .union(wgpu::Features::SHADER_F64)
     .union(wgpu::Features::SHADER_INT64)
     .union(wgpu::Features::SHADER_I16);
@@ -270,6 +270,7 @@ pub(crate) struct Grants {
     pub workgroup_bytes: u32,
     pub float_controls: FloatControls,
     pub subgroups: Subgroups,
+    pub bf16_mma: Option<crate::device::matrix::Grant>,
 }
 
 /// What a Vulkan driver's subgroups offer a compute shader: its
@@ -328,14 +329,14 @@ fn feature(capability: u32) -> Option<wgpu::Features> {
     })
 }
 
-/// Whether `record` declares a hardware subgroup operation.
-/// Any one tells: each further operation's capability implies
-/// `GroupNonUniform`, and a module need not declare what another implies.
-fn uses_hardware_subgroups(record: &ShaderRecord) -> bool {
-    record
-        .capabilities
-        .iter()
-        .any(|capability| (capability.wrapping_sub(FIRST_SUBGROUP_OPERATION) as usize) < SUBGROUP_OPERATIONS.len())
+/// Logical 32-lane collectives require the invocation-order probe. A matrix
+/// kernel using only SubgroupId and NumSubgroups operates on entire hardware
+/// subgroups and does not assign work to individual lanes.
+fn needs_subgroup_order(record: &ShaderRecord) -> bool {
+    record.capabilities.iter().any(|&capability| {
+        (capability.wrapping_sub(FIRST_SUBGROUP_OPERATION) as usize) < SUBGROUP_OPERATIONS.len()
+            && (record.bf16_mma.is_none() || capability != FIRST_SUBGROUP_OPERATION)
+    })
 }
 
 /// Workgroup storage may differ across records: a software collective
@@ -360,8 +361,28 @@ fn refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
             record.version[0], record.version[1], NEWEST_SPIRV[0], NEWEST_SPIRV[1]
         ));
     }
+    let matrix = if let Some(shape) = record.bf16_mma {
+        let Some(grant) = grants.bf16_mma.filter(|grant| {
+            grant.shape == shape
+                && grants
+                    .features
+                    .contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+        }) else {
+            return Some(format!(
+                "no subgroup BF16/F32 cooperative matrix for M, N, K = {shape:?}"
+            ));
+        };
+        Some(grant)
+    } else {
+        None
+    };
     let controls = FIRST_FLOAT_CONTROL..FIRST_FLOAT_CONTROL + FLOAT_CONTROLS.len() as u32;
     for &capability in record.capabilities {
+        if let Some(grant) = matrix
+            && (matches!(capability, 5116 | 5118 | 5345 | 6022) || capability == 39 && grant.int8)
+        {
+            continue;
+        }
         // A float-controls capability is the device's where it honors that
         // mode for some width; each mode declared under it is judged below.
         if controls.contains(&(capability.wrapping_sub(5))) {
@@ -383,7 +404,7 @@ fn refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
                     "this device's compute shaders have no {name} subgroup operations"
                 ));
             }
-            if !grants.subgroups.hold_logical_subgroups() {
+            if needs_subgroup_order(record) && !grants.subgroups.hold_logical_subgroups() {
                 return Some(format!(
                     "a hardware subgroup of this device can hold {} invocations, which is no whole number of {}-lane logical subgroups",
                     grants.subgroups.smallest,
@@ -398,8 +419,15 @@ fn refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
             None => return Some(format!("SPIR-V capability {capability} has no WGPU feature")),
         }
     }
-    if let Some(extension) = record.extensions.first() {
-        return Some(format!("SPIR-V extension {extension} is not one this provider enables"));
+    for &extension in record.extensions {
+        if matrix.is_none()
+            || !matches!(
+                extension,
+                "SPV_KHR_cooperative_matrix" | "SPV_KHR_bfloat16" | "SPV_KHR_vulkan_memory_model"
+            )
+        {
+            return Some(format!("SPIR-V extension {extension} is not one this provider enables"));
+        }
     }
     for &[mode, width] in record.modes {
         let known = controls
@@ -454,11 +482,17 @@ fn refusal(record: &ShaderRecord, grants: &Grants) -> Option<String> {
     None
 }
 
-/// Select the first runnable record. Hardware subgroup operations also need
+/// Select the first runnable record. Logical subgroup operations also need
 /// [`crate::subgroup_order::ordered`] to confirm lane order for this workgroup size.
 pub(crate) fn granted(entry: &ShaderEntry, grants: &Grants, ordered: bool) -> Result<usize, String> {
     let disordered = |record: &ShaderRecord| {
-        (uses_hardware_subgroups(record) && !ordered).then(|| {
+        if record.bf16_mma.is_some()
+            && let Some(grant) = grants.bf16_mma
+            && (grant.subgroup_size == 0 || !entry.workgroup.is_multiple_of(grant.subgroup_size))
+        {
+            return Some("cooperative matrix workgroup must contain whole subgroups".into());
+        }
+        (needs_subgroup_order(record) && !ordered).then(|| {
             format!(
                 "this device was not seen to run a workgroup of {} invocations as whole {}-lane logical subgroups in \
                  invocation order",
@@ -489,7 +523,7 @@ pub(crate) async fn selected(device: &Rc<Device>, entry: &ShaderEntry) -> Result
     let ordered = entry
         .records
         .iter()
-        .any(|record| record.workgroup_bytes <= device.grants.workgroup_bytes && uses_hardware_subgroups(record))
+        .any(|record| record.workgroup_bytes <= device.grants.workgroup_bytes && needs_subgroup_order(record))
         && crate::subgroup_order::ordered(device, entry.workgroup).await?;
     Ok(granted(entry, &device.grants, ordered))
 }
@@ -758,6 +792,7 @@ mod tests {
                 version: [1, 4],
                 workgroup_bytes: 1024,
                 capabilities: &[],
+                bf16_mma: None,
                 extensions: &[],
                 modes: &[],
             }],
@@ -806,6 +841,7 @@ mod tests {
                 version: [1, 4],
                 workgroup_bytes: 0,
                 capabilities: &[],
+                bf16_mma: None,
                 extensions: &[],
                 modes: &[],
             }];
@@ -827,6 +863,7 @@ mod tests {
                 version: [1, 4],
                 workgroup_bytes: 0,
                 capabilities: &[61, 65],
+                bf16_mma: None,
                 extensions: &[],
                 modes: &[],
             }];
@@ -910,6 +947,7 @@ mod tests {
             workgroup_bytes: 0,
             capabilities,
             extensions,
+            bf16_mma: None,
             modes,
         }
     }
@@ -920,6 +958,7 @@ mod tests {
         version: [1, 4],
         workgroup_bytes: 0,
         capabilities: &[9, 22, 4464, 4466, 4467],
+        bf16_mma: None,
         extensions: &[],
         modes: &[[4459, 16], [4461, 16], [4462, 16]],
     };
@@ -960,6 +999,68 @@ mod tests {
         );
         let extended = record([1, 4], &[], &["SPV_KHR_16bit_storage"], &[]);
         assert!(refusal(&extended, &all).unwrap().contains("SPV_KHR_16bit_storage"));
+    }
+
+    #[test]
+    fn cooperative_matrix_needs_a_matching_logical_grant_and_whole_subgroups() {
+        const MATRIX: ShaderRecord = ShaderRecord {
+            version: [1, 4],
+            workgroup_bytes: 2048,
+            capabilities: &[39, 61, 5116, 5118, 5345, 6022],
+            extensions: &[
+                "SPV_KHR_bfloat16",
+                "SPV_KHR_cooperative_matrix",
+                "SPV_KHR_vulkan_memory_model",
+            ],
+            bf16_mma: Some([16, 16, 16]),
+            modes: &[],
+        };
+        let mut entry = ShaderEntry {
+            name: "matrix",
+            workgroup: 64,
+            writable: &[],
+            records: &[MATRIX],
+            wgsl: false,
+        };
+        let mut grants = Grants {
+            workgroup_bytes: 2048,
+            subgroups: Subgroups {
+                operations: 1,
+                smallest: 32,
+            },
+            features: wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX,
+            ..Default::default()
+        };
+        assert!(granted(&entry, &grants, true).is_err());
+        let grant = crate::device::matrix::Grant {
+            shape: [16, 16, 16],
+            subgroup_size: 64,
+            int8: true,
+        };
+        grants.bf16_mma = Some(crate::device::matrix::Grant {
+            shape: [16, 16, 8],
+            ..grant
+        });
+        assert!(granted(&entry, &grants, true).is_err());
+        grants.bf16_mma = Some(grant);
+        assert_eq!(granted(&entry, &grants, false), Ok(0));
+        entry.workgroup = 32;
+        assert!(granted(&entry, &grants, true).is_err());
+        grants.features = wgpu::Features::empty();
+        assert!(refusal(&MATRIX, &grants).is_some());
+        grants.features = wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+        assert!(
+            refusal(
+                &ShaderRecord {
+                    extensions: &["SPV_unknown"],
+                    ..MATRIX
+                },
+                &grants
+            )
+            .is_some()
+        );
+        grants.bf16_mma = Some(crate::device::matrix::Grant { int8: false, ..grant });
+        assert!(refusal(&MATRIX, &grants).unwrap().contains("capability 39"));
     }
 
     #[test]
@@ -1039,6 +1140,7 @@ mod tests {
             version: [1, 4],
             workgroup_bytes: 0,
             capabilities: &[],
+            bf16_mma: None,
             extensions: &[],
             modes: &[],
         };
@@ -1087,6 +1189,7 @@ mod tests {
             version: [1, 4],
             workgroup_bytes: 0,
             capabilities: &[61, 64, 65],
+            bf16_mma: None,
             extensions: &[],
             modes: &[],
         };

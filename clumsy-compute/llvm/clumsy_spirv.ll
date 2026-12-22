@@ -287,6 +287,56 @@ define void @__clumsy_spv_workgroup_barrier() convergent alwaysinline {
   ret void
 }
 
+; LLVM 23 exposes the KHR matrix types for shaders but recognizes the
+; operation builtins only for OpenCL. The shader encoder resolves these
+; typed imports before spirv-opt. byref keeps pointees as U32 words.
+%MA = type target("spirv.CooperativeMatrixKHR", bfloat, 3, 16, 16, 0)
+%MB = type target("spirv.CooperativeMatrixKHR", bfloat, 3, 16, 16, 1)
+%MC = type target("spirv.CooperativeMatrixKHR", float, 3, 16, 16, 2)
+declare %MC @__clumsy_matrix_splat(float) convergent
+declare %MA @__clumsy_matrix_load_a(ptr addrspace(11) byref(i32), i32, i32) convergent
+declare %MB @__clumsy_matrix_load_b(ptr addrspace(11) byref(i32), i32, i32) convergent
+declare %MC @__clumsy_matrix_multiply_add(%MA, %MB, %MC) convergent
+declare void @__clumsy_matrix_store(ptr addrspace(3) byref(i32), %MC, i32, i32) convergent
+
+; Row-major activations and column-major weights have the same physical
+; pitch, K/2 words. Keep the accumulator opaque across the entire reduction.
+define void @__clumsy_spv_bf16_tile_words(target("spirv.VulkanBuffer", [0 x i32], 12, 0) %lhs, i32 %a, target("spirv.VulkanBuffer", [0 x i32], 12, 0) %rhs, i32 %b, ptr addrspace(3) %scratch, i32 %dst, i32 %k) convergent alwaysinline {
+entry:
+  %pitch = lshr i32 %k, 1
+  ; LLVM 23 cannot translate a target-extension zeroinitializer on a phi edge.
+  %zero = call %MC @__clumsy_matrix_splat(float 0.0)
+  br label %panel
+panel:
+  %offset = phi i32 [0, %entry], [%next, %panel]
+  %sum = phi %MC [%zero, %entry], [%updated, %panel]
+  %i = add i32 %a, %offset
+  %j = add i32 %b, %offset
+  %pa = call ptr addrspace(11) @llvm.spv.resource.getpointer.p11.tspirv.VulkanBuffer_a0i32_12_0t.i32(target("spirv.VulkanBuffer", [0 x i32], 12, 0) %lhs, i32 %i)
+  %pb = call ptr addrspace(11) @llvm.spv.resource.getpointer.p11.tspirv.VulkanBuffer_a0i32_12_0t.i32(target("spirv.VulkanBuffer", [0 x i32], 12, 0) %rhs, i32 %j)
+  %x = call %MA @__clumsy_matrix_load_a(ptr addrspace(11) %pa, i32 0, i32 %pitch)
+  %y = call %MB @__clumsy_matrix_load_b(ptr addrspace(11) %pb, i32 1, i32 %pitch)
+  %updated = call %MC @__clumsy_matrix_multiply_add(%MA %x, %MB %y, %MC %sum)
+  %next = add i32 %offset, 8
+  %more = icmp ult i32 %next, %pitch
+  br i1 %more, label %panel, label %done
+done:
+  %out = getelementptr i32, ptr addrspace(3) %scratch, i32 %dst
+  call void @__clumsy_matrix_store(ptr addrspace(3) %out, %MC %updated, i32 0, i32 16)
+  ret void
+}
+
+declare i32 @llvm.spv.subgroup.id()
+declare i32 @llvm.spv.num.subgroups()
+define i32 @__clumsy_spv_subgroup_id() alwaysinline {
+  %v = call i32 @llvm.spv.subgroup.id()
+  ret i32 %v
+}
+define i32 @__clumsy_spv_num_subgroups() alwaysinline {
+  %v = call i32 @llvm.spv.num.subgroups()
+  ret i32 %v
+}
+
 ; Subgroup leaves of a record built for native subgroups. A lane addresses a
 ; peer by its hardware lane, and the ballot holds 32 lanes per word, so the
 ; Rust side selects the aligned segment that forms its logical subgroup.

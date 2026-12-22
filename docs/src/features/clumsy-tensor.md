@@ -561,6 +561,9 @@ matrix, bias and activation operations with their usual support limits.
 WGPU accepts four batch axes after simplification. Dense operands whose
 strides prevent merging can pack on the device without expanding broadcasts.
 Alternating broadcasts that still need more than four axes are unsupported.
+Under `Fast`, aligned BF16 products with transposed weights can use
+[Vulkan cooperative matrices](../backends/spirv.md#bf16-cooperative-matrices)
+instead of the inline ALU product. Accumulation order can differ.
 WGPU records dense products when the required casts, transposed
 products and batch reductions fit the device. Gradients default to F32.
 An explicit BF16 gradient rounds **after** the F32 product and batch reduction.

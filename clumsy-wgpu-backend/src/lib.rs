@@ -81,15 +81,14 @@ pub fn adapter_info(device: &dyn ErasedDevice) -> Option<wgpu::AdapterInfo> {
 /// Loading SPIR-V without WGPU's translation, which the provider requests on
 /// a Vulkan 1.2 or newer adapter.
 pub const SHADER_PASSTHROUGH: wgpu::Features = wgpu::Features::PASSTHROUGH_SHADERS;
-/// What a shader record's SPIR-V may ask of the device through WGPU features. A
-/// passthrough device opens with those its adapter offers, or with none under
-/// `features=none`. On such a device an entry runs its first record that needs
-/// no other feature, declares no SPIR-V extension and no version newer than
-/// 1.5, fits the device's workgroup storage, uses float controls the driver
-/// honors and, if it uses subgroup operations, uses ones the driver offers in
-/// whole 32-lane groups seen to run in invocation order. It does not load where
-/// it has no such record.
-pub const OPTIONAL_SHADER_FEATURES: wgpu::Features = artifact::OPTIONAL_SHADER_FEATURES;
+/// Optional shader features enabled on Vulkan passthrough devices unless
+/// `features=none`. Cooperative matrices additionally require Vulkan BF16
+/// and a matching subgroup BF16 × BF16 → F32 tile. A record must fit the
+/// enabled features, extensions, float controls and workgroup limits. Logical
+/// subgroup operations also require ordered groups of 32 lanes; whole hardware
+/// subgroup matrices do not depend on lane order.
+pub const OPTIONAL_SHADER_FEATURES: wgpu::Features =
+    artifact::SCALAR_FEATURES.union(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX);
 
 /// Optional pass timestamps for explicit timing, sampled fastrace durations
 /// and measured BF16 RMSNorm grid selection on SPIR-V. Not a shader requirement.

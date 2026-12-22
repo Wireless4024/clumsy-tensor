@@ -87,9 +87,9 @@ pub(crate) async fn step(
 async fn fused_step(inputs: [&Tensor; 6]) -> Result<Option<(Tensor, Tensor)>> {
     let state = inputs[0];
     let device = state.device();
-    let Some(gpu) = device.native_gpu() else {
+    if !super::gpu_fusion(device) {
         return Ok(None);
-    };
+    }
     let heads = state.layout().dim(1);
     let matrix = [1, heads, 128, 128];
     let readout = [1, heads, 1, 128];
@@ -97,20 +97,21 @@ async fn fused_step(inputs: [&Tensor; 6]) -> Result<Option<(Tensor, Tensor)>> {
         return Ok(None);
     }
     let tracked = inputs.iter().any(|t| t.requires_grad());
-    if tracked
-        && (inputs
+    if tracked {
+        let Some(gpu) = device.native_gpu() else {
+            return Ok(None);
+        };
+        if inputs
             .iter()
             .any(|t| t.gradient_spec().is_some_and(|g| g.dtype() != DType::F32))
-            || !gated_delta_reduction(heads, gpu)?)
-    {
-        return Ok(None);
+            || !gated_delta_reduction(heads, gpu)?
+        {
+            return Ok(None);
+        }
     }
-    let owner = state.device().to_owned();
+    let owner = device.to_owned();
     let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_gated_delta_step128_f32::TYPED);
-    if !kernel.native_available()? {
-        return Ok(None);
-    }
-    let [output, next] = clumsy_tensor::no_grad(async {
+    let result = clumsy_tensor::no_grad(async {
         // SAFETY: the checked contiguous extents cover each F32 access. Dense
         // binding applies view origins; the two fresh outputs never alias a
         // committed input state, and the entry initializes every element.
@@ -141,7 +142,11 @@ async fn fused_step(inputs: [&Tensor; 6]) -> Result<Option<(Tensor, Tensor)>> {
                 .await
         }
     })
-    .await?;
+    .await;
+    let [output, next] = match result {
+        Err(e) if kernel.unavailable(&e) => return Ok(None),
+        result => result?,
+    };
     if tracked {
         Ok(Some(derivatives::record(output, next, inputs)?))
     } else {

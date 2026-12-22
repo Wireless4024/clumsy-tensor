@@ -251,6 +251,7 @@ a downstream module.
 | --- | --- |
 | `Kernel::new(&device, &module, &entry)` | Select a descriptor; no image load or allocation. |
 | `kernel.native_available()?` | Resolve an optional CPU/CUDA/HIP entry without launching. Missing images or entries return `false`; other loader errors propagate. Dynamic providers use packet admission instead. |
+| `kernel.unavailable(&error)` | After `allocate` fails, recognize a missing native image or entry, or a dynamic provider's refusal of this entry. Propagate other errors rather than retrying. |
 | `unsafe { allocate(inputs, output_specs, scratch_bytes, work, bind).await }` | Allocate fresh final dense outputs and publish them after successful initialization. |
 | `unsafe { allocate_mut(inputs, output_specs, scratch_bytes, work, bind).await }` | Initialize fresh dense allocations and retain writable ownership for a following kernel stage. No existing Tensor is upgraded or copied. |
 | `unsafe { write_into(inputs, destinations, scratch_bytes, work, bind).await }` | Write into existing initialized, disjoint `TensorMut` destinations without replacing their handles. |

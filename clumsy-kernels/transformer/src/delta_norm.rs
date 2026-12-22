@@ -27,12 +27,20 @@ pub struct DeltaNormArgs {
 }
 
 #[clumsy_compute::kernel(plan)]
+fn admit(args: &DeltaNormArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    // One logical subgroup per token/head pair on the shader path.
+    (u64::from(args.tokens) * u64::from(args.heads))
+        .checked_mul(32)
+        .ok_or(clumsy_compute::launch::LaunchError::ArithmeticOverflow)
+}
+
+#[clumsy_compute::kernel(plan)]
 fn plan(
     args: &DeltaNormArgs,
     _: &(),
     context: &clumsy_compute::launch::LaunchContext<'_>,
 ) -> clumsy_compute::launch::PlanResult {
-    row::plan(u64::from(args.tokens) * u64::from(args.heads), context)
+    row::plan(admit(args)? / 32, context)
 }
 
 // The aligned F32 column sum and 128-wide RMSNorm both reduce four
@@ -55,7 +63,7 @@ unsafe fn row_squares(input: Global<BF16>, src: usize) -> (SubgroupValue<[f32; 4
 /// # Safety
 /// Input and disjoint output hold `tokens * heads * 128` contiguous elements,
 /// in token-major and head-major order respectively. Their sizes fit `usize`.
-#[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, shader_workgroup=[32,1,1])]
 pub unsafe fn clumsy_delta_norm128_bf16_f32(a: DeltaNormArgs) {
     let n = a.tokens as usize;
     if n == 0 {
@@ -91,12 +99,17 @@ pub struct DeltaGatedNormArgs {
 }
 
 #[clumsy_compute::kernel(plan)]
+fn gated_admit(args: &DeltaGatedNormArgs) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    Ok(u64::from(args.rows) * 32)
+}
+
+#[clumsy_compute::kernel(plan)]
 fn gated_plan(
     args: &DeltaGatedNormArgs,
     _: &(),
     context: &clumsy_compute::launch::LaunchContext<'_>,
 ) -> clumsy_compute::launch::PlanResult {
-    row::plan(u64::from(args.rows), context)
+    row::plan(gated_admit(args)? / 32, context)
 }
 
 /// Apply the output head's RMS normalization, affine scale and SiLU gate.
@@ -105,7 +118,7 @@ fn gated_plan(
 /// 128 initialized F32 values, and output covers `rows * 128` disjoint,
 /// exclusively writable BF16 values. Extents fit `usize`. Launch complete
 /// subgroups along X as required by `row::each_row`.
-#[clumsy_compute::kernel(launch=gated_plan, shader_workgroup=[32,1,1])]
+#[clumsy_compute::kernel(launch=gated_plan, admit=gated_admit, shader_workgroup=[32,1,1])]
 pub unsafe fn clumsy_delta_gated_norm128_bf16(a: DeltaGatedNormArgs) {
     row::each_row(a.rows as usize, 128, || {
         let weights = SubgroupValue::<[BF16; 4]>::from_fn(|lane| {

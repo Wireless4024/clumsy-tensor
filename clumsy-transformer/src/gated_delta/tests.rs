@@ -489,6 +489,56 @@ async fn check_gated_norm(device: &Device) -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
+#[ignore = "set CLUMSY_DEVICE to a shader provider with Fast transformer, reduce, data, binary and unary images"]
+async fn shader_delta_inference() -> Result<()> {
+    let device = Device::from_env()?;
+    assert!(device.as_ref().native_gpu().is_none() && super::gpu_fusion(device.as_ref()));
+
+    // Two distinct token-major rows per head. With one ±8 per row, adding
+    // epsilon to the square rounds back to 64. The normalized key and query
+    // therefore pick exact rows, independent of the provider's eager sum tree.
+    let heads = 16;
+    let mut data = vec![BF16::from_f32(0.); 1 + 2 * heads * W];
+    for h in 0..heads {
+        data[1 + h * W + h] = BF16::from_f32(8.);
+        data[1 + (heads + h) * W + h] = BF16::from_f32(-8.);
+    }
+    let input = Tensor::from_slice_on(&data, &[data.len()], &device)
+        .await?
+        .narrow(0, 1, data.len() - 1)?
+        .reshape(&[1, 2, heads, W])?;
+    let normalized = delta::normalize(&input).await?;
+    assert_eq!(normalized.shape(), [1, heads, 2, W]);
+    let column = async |token| {
+        normalized
+            .narrow(2, token, 1)?
+            .contiguous()
+            .await?
+            .reshape(&[1, heads, W, 1])
+    };
+    let key = column(0).await?;
+    let query = column(1).await?;
+    let len = heads * W * W;
+    let state = Tensor::from_slice_on(&vec![2f32; len + 1], &[len + 1], &device)
+        .await?
+        .narrow(0, 1, len)?
+        .reshape(&[1, heads, W, W])?;
+    let value = Tensor::from_slice_on(&vec![9f32; heads * W], &[1, heads, 1, W], &device).await?;
+    let decay = Tensor::from_slice_on(&[0.5f32; 16], &[1, heads, 1, 1], &device).await?;
+    let beta = Tensor::from_slice_on(&[0.25f32; 16], &[1, heads, 1, 1], &device).await?;
+    let (out, next) = delta::step(&state, &key, &query, &value, &decay, &beta).await?;
+    assert!(!next.shares_storage(&state) && !out.shares_storage(&next));
+    let next = next.to_device(&Device::Cpu).await?;
+    for (i, row) in next.as_slice::<f32>()?.chunks_exact(W).enumerate() {
+        let expected = if i % W == i / W { 3. } else { 1. };
+        assert_eq!(row, &[expected; W]);
+    }
+    let out = out.to_device(&Device::Cpu).await?;
+    assert!(out.as_slice::<f32>()?.iter().all(|&x| x == -3.));
+    check_gated_norm(&device).await
+}
+
+#[clumsy_compute_macros::test]
 async fn cpu_delta_gated_norm_matches_eager() -> Result<()> {
     check_gated_norm(&Device::Cpu).await?;
     let x = rows(&Device::Cpu, 2, 1).await?.reshape(&[2, W])?;

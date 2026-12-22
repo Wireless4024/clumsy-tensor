@@ -17,6 +17,21 @@ use crate::shader_arg::{
     ShaderArgSource,
 };
 
+/// Hardware subgroup ordinal and count, not the logical 32-lane partition.
+#[inline(always)]
+pub(crate) fn subgroups() -> (u32, u32) {
+    unsafe { (__clumsy_spv_subgroup_id(), __clumsy_spv_num_subgroups()) }
+}
+
+/// # Safety
+/// All subgroup invocations supply identical arguments. Read two 16-byte
+/// aligned 16×K BF16 storage regions (positive K divisible by 16) and write
+/// one disjoint 16×16 F32 workgroup tile. Synchronize before reading it.
+#[inline(always)]
+pub(crate) unsafe fn bf16_tile(lhs: *const crate::BF16, rhs: *const crate::BF16, dst: *mut f32, k: u32) {
+    unsafe { __clumsy_spv_bf16_tile(lhs.cast(), rhs.cast(), dst, k) }
+}
+
 unsafe extern "C" {
     fn __clumsy_spv_storage_ptr(binding: u32, byte_offset: u32, writable: u32) -> *mut u8;
     fn __clumsy_spv_is_aligned(pointer: *const u8, alignment: u32) -> bool;
@@ -29,6 +44,9 @@ unsafe extern "C" {
     fn __clumsy_spv_unsupported_workgroup();
     fn __clumsy_spv_unsupported_workers();
     fn __clumsy_spv_subgroup_lane() -> u32;
+    fn __clumsy_spv_subgroup_id() -> u32;
+    fn __clumsy_spv_num_subgroups() -> u32;
+    fn __clumsy_spv_bf16_tile(lhs: *const u16, rhs: *const u16, dst: *mut f32, k: u32);
     fn __clumsy_spv_subgroup_shuffle(value: u32, source: u32) -> u32;
     fn __clumsy_spv_subgroup_ballot(predicate: u32, word: u32) -> u32;
     fn __clumsy_spv_unsupported_atomic() -> !;
