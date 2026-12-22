@@ -173,6 +173,10 @@ pub(super) trait Scope {
     fn deadline(&self) -> Option<Duration>;
     /// A wait on the peer began or ended well.
     fn moved(&self);
+    /// A chunk of `bytes` of a transfer has left for the peer.
+    fn sent(&self, bytes: usize);
+    /// A chunk of `bytes` of a transfer has landed from the peer.
+    fn received(&self, bytes: usize);
     /// The peer has announced a pass.
     fn announce(&self, pass: Announced);
     /// The peer has said goodbye.
@@ -206,6 +210,14 @@ impl Scope for Shared {
 
     fn moved(&self) {
         Shared::moved(self);
+    }
+
+    fn sent(&self, bytes: usize) {
+        Shared::sent(self, bytes);
+    }
+
+    fn received(&self, bytes: usize) {
+        Shared::received(self, bytes);
     }
 
     fn announce(&self, pass: Announced) {
@@ -297,6 +309,7 @@ impl Route {
                     self.endpoint.send_tagged(DATA, slot).await.0
                 };
                 self.within("to hand over a chunk", chunk).await?;
+                self.scope.sent(length);
                 report.completed_bytes += length;
                 if report.completed_bytes >= total {
                     return Ok(());
@@ -332,6 +345,7 @@ impl Route {
                 asked.0?;
                 landed.result?;
                 landing.landed(landed.destination)?;
+                self.scope.received(length);
                 offset += length;
                 if offset >= bytes {
                     return Ok(());

@@ -450,6 +450,54 @@ fn a_program_that_ignores_its_gang_is_no_gang() {
     assert!(told.contains(" left before the gang started"), "{told}");
 }
 
+/// The lines of the launcher's record in what it wrote, by slot: what it says of each.
+fn recorded(told: &str) -> Vec<(u32, &str)> {
+    fn line(line: &str) -> Option<(u32, &str)> {
+        let (_, of) = line.split_once("clumsy gang: record of job gang epoch 1 gang 0 incarnation 1: slot ")?;
+        let (slot, says) = of.split_once(' ')?;
+        Some((slot.parse().ok()?, says))
+    }
+    told.lines().filter_map(line).collect()
+}
+
+#[test]
+fn a_launcher_says_who_the_members_of_a_gang_were() {
+    let (launcher, _) = gang(&["--slots", "2", "--record"]);
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert!(launcher.status.success(), "{said}{told}");
+    let record = recorded(&told);
+    assert_eq!(
+        record.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+        [0, 1],
+        "{told}"
+    );
+    // Each member is the process that said it is in that slot, and sent its peer the four
+    // bytes of its process number and received as many.
+    for ((slot, says), (_, process)) in record.iter().zip(processes(&launcher)) {
+        let was = format!("was process {process} on ");
+        assert!(says.starts_with(&was), "slot {slot}: {told}");
+        assert!(says.contains(" at 127.0.0.1:"), "{told}");
+        assert!(says.contains(", listened at 127.0.0.1:"), "{told}");
+        assert!(
+            says.ends_with(", sent 4 bytes, received 4 bytes and finished"),
+            "{told}"
+        );
+    }
+
+    // A gang that failed is on record too: who left without a word, and what the other said.
+    let (launcher, _) = gang(&["--slots", "2", "--record", "--member", "1:role=leaves"]);
+    let told = written(&launcher.stderr);
+    assert_eq!(launcher.status.code(), Some(1), "{told}");
+    let record = recorded(&told);
+    assert_eq!(record.len(), 2, "{told}");
+    assert!(record[0].1.contains(" bytes and failed: "), "{told}");
+    assert!(record[1].1.ends_with(" bytes and left without a word"), "{told}");
+
+    // Without the option the launcher says nothing of a gang that finished.
+    let (launcher, _) = gang(&["--slots", "2"]);
+    assert_eq!(written(&launcher.stderr), "");
+}
+
 #[test]
 fn a_program_that_never_arrives_is_no_gang() {
     // The launcher sees its own runs of the program end, and nobody came of them.

@@ -8,7 +8,8 @@
 //! is dealt when its member arrives. From then on the member beats at a steady pace from a
 //! thread of its own, so a member whose owner thread is busy or stuck still beats. A beat
 //! carries the member's [`Stage`], a count of the waits on a peer it has begun or ended well,
-//! and a number of its own, which the launcher sends back from a thread of its own.
+//! how many bytes its transfers have sent and received, and a number of its own, which the
+//! launcher sends back from a thread of its own.
 //!
 //! A member that finds the connection closed, or that has heard no echo of a beat it sent in
 //! the last two seconds it ran, knows that nobody stands by it any more: it leaves at once,
@@ -87,8 +88,8 @@ const SEATED: u8 = 1;
 /// What a member says is a beat or its last word, each behind its tag.
 const BEAT_TAG: u8 = 1;
 const WORD_TAG: u8 = 2;
-/// A tag, a stage, a count and the number of the beat.
-const BEAT_BYTES: usize = 1 + 1 + 8 + 8;
+/// A tag, a stage, a count, the bytes sent and received, and the number of the beat.
+const BEAT_BYTES: usize = 1 + 1 + 8 + 8 + 8 + 8;
 /// No arrival and no last word is longer.
 const SAID_MAX: usize = 1 << 16;
 /// How much of why it leaves a member says.
@@ -124,9 +125,10 @@ pub(super) enum Stage {
     /// It runs a pass. A member that neither begins nor ends a wait on a peer for long here
     /// is stuck.
     Running = 1,
-    /// It has parted from the gang, and stays so whatever it does next, which is its own: no
-    /// launcher takes it for stuck or silent any more, and a lifeline that closes from here
-    /// on says it left well.
+    /// It has parted from the gang, and stays so whatever it does next, which is its own. Its
+    /// silence does not fail its gang any more, and a lifeline that closes from here on says
+    /// it left well. Only when every member has finished is one that has been silent for
+    /// long, with its lifeline still open, hung up on.
     Finished = 2,
     /// It is at something that may take as long as it likes, and nobody expects it to move
     /// anything meanwhile: a request to come from outside its gang, a word of its cohort,
@@ -149,6 +151,9 @@ struct Pulse {
     slot: u32,
     stage: AtomicU8,
     moved: AtomicU64,
+    /// The bytes of the transfers this member has sent to its peers and received from them.
+    bytes_out: AtomicU64,
+    bytes_in: AtomicU64,
     /// Both threads say things to the launcher, one piece at a time.
     line: Mutex<Line>,
 }
@@ -166,7 +171,9 @@ impl Pulse {
         let mut beat = [BEAT_TAG; BEAT_BYTES];
         beat[1] = self.stage.load(Relaxed);
         beat[2..10].copy_from_slice(&self.moved.load(Relaxed).to_be_bytes());
-        beat[10..].copy_from_slice(&number.to_be_bytes());
+        beat[10..18].copy_from_slice(&self.bytes_out.load(Relaxed).to_be_bytes());
+        beat[18..26].copy_from_slice(&self.bytes_in.load(Relaxed).to_be_bytes());
+        beat[26..].copy_from_slice(&number.to_be_bytes());
         if line.sent.len() == UNECHOED {
             line.sent.pop_front();
         }
@@ -241,6 +248,16 @@ impl Lifeline {
     /// Count a wait on a peer that begins or ends well: a sign that this member is not stuck.
     pub fn moved(&self) {
         self.0.moved.fetch_add(1, Relaxed);
+    }
+
+    /// Count `bytes` of a transfer that have left for a peer.
+    pub fn sent(&self, bytes: usize) {
+        self.0.bytes_out.fetch_add(bytes as u64, Relaxed);
+    }
+
+    /// Count `bytes` of a transfer that have landed from a peer.
+    pub fn received(&self, bytes: usize) {
+        self.0.bytes_in.fetch_add(bytes as u64, Relaxed);
     }
 }
 
@@ -348,6 +365,8 @@ pub(super) fn arrive(invitation: &Invitation) -> io::Result<Bootstrap> {
         slot: bootstrap.slot,
         stage: AtomicU8::new(Stage::Preparing as u8),
         moved: AtomicU64::new(0),
+        bytes_out: AtomicU64::new(0),
+        bytes_in: AtomicU64::new(0),
         line: Mutex::new(Line {
             launcher,
             number: 0,
@@ -472,6 +491,10 @@ pub(super) struct Known {
     pub address: SocketAddr,
     stage: u8,
     moved: u64,
+    /// The bytes of its transfers the member has sent to its peers and received from them,
+    /// as its last beat said.
+    pub sent: u64,
+    pub received: u64,
     heard_at: Instant,
     moved_at: Instant,
     /// What the member said of its leaving: whether it was refused, and why.
@@ -484,7 +507,8 @@ pub(super) struct Known {
 }
 
 impl Known {
-    fn finished(&self) -> bool {
+    /// The member has parted from its gang.
+    pub fn finished(&self) -> bool {
         self.stage == Stage::Finished as u8
     }
 
@@ -933,6 +957,8 @@ impl Keeper {
             address: from,
             stage: Stage::Preparing as u8,
             moved: 0,
+            sent: 0,
+            received: 0,
             heard_at: now,
             moved_at: now,
             word: None,
@@ -990,7 +1016,9 @@ fn heard(known: &mut Known, lifeline: &TcpStream, said: &mut Vec<u8>, now: Insta
                     known.moved_at = now;
                 }
                 (known.stage, known.moved, known.heard_at) = (stage, moved, now);
-                newest = Some(&beat[10..]);
+                known.sent = u64::from_be_bytes(beat[10..18].try_into().expect("a count"));
+                known.received = u64::from_be_bytes(beat[18..26].try_into().expect("a count"));
+                newest = Some(&beat[26..]);
                 taken += BEAT_BYTES;
             }
             Some(&WORD_TAG) => {
@@ -1037,5 +1065,82 @@ fn arrived(from: &mut TcpStream, said: &mut Vec<u8>) -> bool {
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return error.kind() == ErrorKind::WouldBlock,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A member at `stage` that was last heard `silent` ago.
+    fn known(now: Instant, stage: Stage, silent: Duration) -> Known {
+        Known {
+            host: "a host".into(),
+            process: 1,
+            address: "127.0.0.1:1".parse().unwrap(),
+            stage: stage as u8,
+            moved: 0,
+            sent: 0,
+            received: 0,
+            heard_at: now - silent,
+            moved_at: now - silent,
+            word: None,
+            gone: false,
+            dismissed: false,
+        }
+    }
+
+    fn watch(now: Instant, members: impl IntoIterator<Item = Known>) -> Watch {
+        Watch {
+            members: members.into_iter().map(Some).collect(),
+            looked_at: now,
+            turned_away: None,
+            error: None,
+            dismiss: false,
+            close: false,
+            asked: 0,
+            taken: 0,
+        }
+    }
+
+    #[test]
+    fn a_member_that_has_finished_is_waited_for_until_it_is_silent_for_long() {
+        let (short, long) = (Duration::from_secs(3), Duration::from_secs(31));
+        let (silence, quiet) = (Duration::from_secs(2), Duration::from_secs(30));
+        // The instants below are in the past of a clock that has run for a while.
+        let now = Instant::now() + Duration::from_secs(60);
+        let finished = |silent| known(now, Stage::Finished, silent);
+        let gone = || Known {
+            gone: true,
+            ..finished(long)
+        };
+
+        // Silence fails a gang over a member that runs, and not over one that has finished.
+        let running = watch(now, [known(now, Stage::Running, short), gone()]);
+        assert!(
+            running
+                .stuck(silence, long)
+                .is_some_and(|cause| cause.contains("slot 0 has been silent"))
+        );
+        assert!(!running.quiet(quiet));
+        let parting = watch(now, [finished(short), gone()]);
+        assert_eq!(parting.stuck(silence, long), None);
+        // It is waited for while it beats or has not been silent for long.
+        assert!(!parting.quiet(quiet));
+        assert!(!watch(now, [finished(long), finished(Duration::ZERO)]).quiet(quiet));
+        // Every member finished, and each one that is there has been silent for long.
+        let quiet_now = watch(now, [finished(long), gone()]);
+        assert_eq!(quiet_now.stuck(silence, long), None);
+        assert!(quiet_now.quiet(quiet));
+        // A member that said it left badly is no part of a gang that finished.
+        let said = Known {
+            word: Some((false, "why".into())),
+            ..gone()
+        };
+        assert!(!watch(now, [finished(long), said]).quiet(quiet));
+        // Nor is a slot nobody arrived for.
+        let mut absent = watch(now, [finished(long), gone()]);
+        absent.members[1] = None;
+        assert!(!absent.quiet(quiet));
     }
 }

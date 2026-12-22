@@ -49,6 +49,10 @@ with 2 when this command line does not read.
                                this launcher over, as ADDRESS/PREFIX. Every
                                host of the job has one address inside it
                                [127.0.0.0/8]
+  --record                     say on standard error who the members of each
+                               gang were once it has ended, one line per
+                               slot: process, host, address, bytes sent and
+                               received, and how the member left
   --rendezvous-deadline-ms MS  how long the members have to meet, prepare and
                                start [60000]
   --pass-deadline-ms MS        how long a member waits on a peer inside a pass
@@ -130,6 +134,7 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
     let mut settings = Vec::new();
     let mut of_members = Vec::new();
     let mut fabric = Fabric::LOOPBACK;
+    let mut record = false;
     let mut rendezvous_deadline = 60_000u64;
     let mut pass_deadline = 60_000u64;
     let mut restarts = 0u32;
@@ -141,6 +146,10 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         if option == "--" {
             separated = true;
             break;
+        }
+        if option == "--record" {
+            record = true;
+            continue;
         }
         let value = arguments.next().and_then(|value| value.into_string().ok());
         let value = value.ok_or_else(|| format!("{option}: its value is missing or not text"))?;
@@ -205,6 +214,7 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         gangs,
         starts,
         fabric,
+        record,
         restarts,
         lineage: lineage.map(Into::into),
         base,

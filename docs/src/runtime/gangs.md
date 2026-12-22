@@ -435,6 +435,7 @@ has the rules for names and for what counts as newest.
 | `--job NAME` | `gang` | The name the members know the job by |
 | `--setting NAME=VALUE` | none | A setting every member is handed alike. Repeatable |
 | `--member SLOT:NAME=VALUE` | none | A setting of one member, published to the others. Repeatable |
+| `--record` | off | Say on standard error [who the members of each gang were](#read-the-record) once it has ended |
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
 | `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
 | `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang. Another gang starts again alone and [waits at the hub](#limits) until the program takes it back |
@@ -494,15 +495,53 @@ words instead, `env CLUMSY_INVITATION=... program`.
 - **The invitation is for the member alone.** A process a member starts
   inherits the member's environment, the invitation with it. If it enters a
   mesh itself it arrives as one program more and ends the gang, so a member
-  takes `CLUMSY_INVITATION` out of the environment of what it starts.
+  takes `CLUMSY_INVITATION` and `CLUMSY_SLOT` out of the environment of what
+  it starts.
+
+## Read the record
+
+A program that was started beside a gang without its invitation computes the
+same numbers alone, so a right answer does not show that a gang ran. The
+launcher's record does. With `--record` the launcher writes one line per slot
+to standard error when a gang incarnation has ended, however it ended:
+
+```console
+$ CLUMSY_DEVICE=cpu clumsy-gang --slots 2 --record -- target/debug/examples/mesh_mlp
+clumsy gang: record of job gang epoch 1 gang 0 incarnation 1: slot 0 was process 302424 on node-a at 127.0.0.1:49542, listened at 127.0.0.1:43163, sent 128 bytes, received 128 bytes and finished
+clumsy gang: record of job gang epoch 1 gang 0 incarnation 1: slot 1 was process 302425 on node-a at 127.0.0.1:49544, listened at 127.0.0.1:36797, sent 128 bytes, received 128 bytes and finished
+```
+
+The lines come after what the members print.
+
+A line says the process and the host the member said it is, the address its
+lifeline came from, where it listened for its sessions, the bytes its
+transfers sent and received, and how it left: `finished`, `was refused` or
+`failed` with what the member said, `left without a word`, `was hung up on`
+when the launcher ended it, or `was not seen gone`. A slot nobody arrived for
+`was not taken`.
+
+One gang ran when every slot is on a line once, each with a process of its
+own and `finished`, every member received bytes, and the bytes sent add up to
+the bytes received. A process that ran the program without arriving is on no
+line.
+
+The bytes are those of the transfers a member sent and received in full
+chunks, as its last sign of life said: a member that is killed may have
+moved a tenth of a second more than its line says. In a job of several gangs
+a member's bytes include what it exchanged with the other gangs, so the sums
+agree over the job and need not over one gang.
 
 ## Limits
 
 - **Members on several hosts are tested on one machine.** The launcher, the
   members and every listener between them stay inside the job's `--fabric`,
   and nothing in the gang depends on who started a member. What is checked so
-  far is members started by another process than the launcher on one host.
-  Containers, a batch system and separate machines are not qualified yet.
+  far is members started by another process than the launcher, and one gang
+  with a member in each of two network namespaces of one machine, which share
+  no loopback: the launcher's [record](#read-the-record) shows a member at
+  each address, and the same two processes started without the launcher show
+  none. Containers, a batch system and separate machines are not qualified
+  yet.
 - **Unix hosts.** The launcher and the members have run on Linux. On a host
   that is no unix host the launcher starts nothing and a program that was
   invited joins nothing, and each says so. A program that was not invited runs

@@ -140,6 +140,21 @@ impl Shared {
         }
     }
 
+    /// Count `bytes` of a transfer that have left for a peer, for the record a launcher keeps.
+    pub fn sent(&self, bytes: usize) {
+        if let Some(lifeline) = &self.lifeline {
+            lifeline.sent(bytes);
+        }
+    }
+
+    /// Count `bytes` of a transfer that have landed from a peer, for the record a launcher
+    /// keeps.
+    pub fn received(&self, bytes: usize) {
+        if let Some(lifeline) = &self.lifeline {
+            lifeline.received(bytes);
+        }
+    }
+
     /// A peer has announced `pass`.
     pub fn announce(&self, pass: Announced) {
         self.announced.borrow_mut().push_back(pass);

@@ -795,6 +795,7 @@ fn job_within(name: &str, settings: &[(&str, String)], restarts: u32, pass_deadl
         gangs: 3,
         starts: None,
         fabric: Fabric::LOOPBACK,
+        record: false,
         restarts,
         // A job that keeps a log keeps it in its lineage, unless it is launched without one.
         lineage: (settings.iter())

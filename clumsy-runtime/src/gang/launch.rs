@@ -98,6 +98,12 @@ pub struct Job {
     /// at the one address this host has inside it, and a member that listens for its sessions
     /// outside it is [refused](super::Refusal).
     pub fabric: Fabric,
+    /// Whether the launcher says on standard error who the members of each gang incarnation
+    /// were, once the incarnation has ended: one line per slot, with the process and the host
+    /// the member said it is, the address its lifeline came from, where it listened for its
+    /// sessions, the bytes its transfers sent and received as its last beat said, and how it
+    /// left. A process that ran the program without arriving is on no line.
+    pub record: bool,
     /// How many times a gang that failed is started again, over all the gangs of the job.
     pub restarts: u32,
     /// The directory of the lineage the job keeps what it resumes from in, made when it is
@@ -150,15 +156,21 @@ pub enum End {
 /// to have left badly as well.
 ///
 /// A gang fails as a whole. A member ends it that leaves badly or before the gang has
-/// started, that sends no beat for two seconds, or that runs a pass and neither begins nor
-/// ends a wait on a peer for the pass deadline and two seconds more; so does a program that
-/// arrives and cannot be seated, a run of the program that ends before the gang has started,
-/// and a gang that does not start within its rendezvous deadline. A member of a gang of one
-/// has no peer until it waits on a member of another gang, and a member that is idle between
-/// passes is expected to move nothing: neither is judged by its waits. The members that are
-/// left then get a short while to end on their own. After it the launcher hangs up on each,
-/// which ends a member that runs wherever it is, and then ends its own runs of the program
-/// that are left: it asks half a second after the hang-up and kills a second after that.
+/// started, that has not finished and sends no beat for two seconds, or that runs a pass and
+/// neither begins nor ends a wait on a peer for the pass deadline and two seconds more; so
+/// does a program that arrives and cannot be seated, a run of the program that ends before
+/// the gang has started, and a gang that does not start within its rendezvous deadline. A
+/// member of a gang of one has no peer until it waits on a member of another gang, and a
+/// member that is idle between passes is expected to move nothing: neither is judged by its
+/// waits. The members that are left then get a short while to end on their own. After it the
+/// launcher hangs up on each, which ends a member that runs wherever it is, and then ends its
+/// own runs of the program that are left: it asks half a second after the hang-up and kills
+/// a second after that.
+///
+/// A member that has finished stays finished and is not judged by its beats any more: its
+/// host takes the process apart between the last of them and the close of its lifeline. When
+/// every member has finished and one of them has been silent for thirty seconds with its
+/// lifeline still open, the launcher hangs up on it as on any member.
 ///
 /// Once every member of a gang has finished and left, the runs of the program have two
 /// seconds to end, and one that left badly on its own fails the gang like a member that did.
@@ -314,15 +326,21 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
                     finished[number as usize] = true;
                     continue;
                 }
-                End::Refused { .. } | End::Lost(_) => return close(&mut gangs, Some(ended)),
+                End::Refused { .. } | End::Lost(_) => return close(&mut gangs, ended).map(Some),
                 End::Failed(reason) => reason,
             };
             if number == 0 {
                 // A restart is spent and said once the other gangs are seen gone: a member of
                 // one that is not ends the job, and nothing starts again.
-                let last = (*restarts == 0).then(|| spend(job, restarts, &gang, &reason));
-                let ended = close(&mut gangs, last.flatten())?;
-                return Ok(ended.or_else(|| spend(job, restarts, &gang, &reason)));
+                let over = if job.gangs > 1 {
+                    format!("gang 0: {reason}").into()
+                } else {
+                    reason.clone()
+                };
+                return Ok(match close(&mut gangs, End::Failed(over))? {
+                    End::Failed(_) => spend(job, restarts, &gang, &reason),
+                    lost => Some(lost),
+                });
             }
             // The member that knows why is not always the first to leave: a hub member that
             // fails closes its sessions with the other gangs before its process is gone, so
@@ -344,7 +362,7 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
                 continue;
             }
             if let Some(ended) = spend(job, restarts, &gang, &reason) {
-                return close(&mut gangs, Some(ended));
+                return close(&mut gangs, ended).map(Some);
             }
             let addresses = counterparts.as_deref().expect("a gang that ran was handed its hub");
             let started = Running::start(job, next(number), Some((hub.incarnation, addresses)), program)?;
@@ -396,10 +414,10 @@ fn spend(job: &Job, restarts: &mut u32, gang: &Identity, reason: &str) -> Option
     None
 }
 
-/// End every gang that is still there. The job ends as `ended`, and goes on to its next
-/// epoch when that is nothing, unless a member of one of those gangs is not seen gone: then it
-/// ends as [lost](End::Lost).
-fn close(gangs: &mut [Option<Running>], ended: Option<End>) -> io::Result<Option<End>> {
+/// End every gang that is still there. The job ends as `ended`, unless a member of one of
+/// those gangs is not seen gone: then it ends as [lost](End::Lost), and the reason says what
+/// it was ending over.
+fn close(gangs: &mut [Option<Running>], ended: End) -> io::Result<End> {
     let mut lost = Vec::new();
     let mut failed = None;
     for mut running in gangs.iter_mut().filter_map(Option::take) {
@@ -417,15 +435,12 @@ fn close(gangs: &mut [Option<Running>], ended: Option<End>) -> io::Result<Option
     }
     let lost = lost.join("; ");
     let over = match ended {
-        Some(End::Lost(first)) => return Ok(Some(End::Lost(format!("{first}; {lost}").into()))),
-        Some(End::Failed(reason)) => reason.into(),
-        Some(End::Refused { gang, slot }) => format!("gang {gang} slot {slot} was refused"),
-        Some(End::Finished) => "nothing".to_owned(),
-        None => "a hub gang that was due to start again".to_owned(),
+        End::Lost(first) => return Ok(End::Lost(format!("{first}; {lost}").into())),
+        End::Failed(reason) => reason.into(),
+        End::Refused { gang, slot } => format!("gang {gang} slot {slot} was refused"),
+        End::Finished => "nothing".to_owned(),
     };
-    Ok(Some(End::Lost(
-        format!("{lost}; the job was ending over: {over}").into(),
-    )))
+    Ok(End::Lost(format!("{lost}; the job was ending over: {over}").into()))
 }
 
 /// One incarnation of a gang, from the first run of its program to its end.
@@ -449,6 +464,8 @@ struct Running {
     left: usize,
     /// The gang has been [ended](Self::clear).
     cleared: bool,
+    /// Whether the launcher [says](Job::record) who the members were once the gang has ended.
+    record: bool,
 }
 
 impl Running {
@@ -515,6 +532,7 @@ impl Running {
             parting: None,
             left: 0,
             cleared: false,
+            record: job.record,
         })
     }
 
@@ -690,9 +708,68 @@ impl Running {
     /// ended does not keep the others alive, and one that is still there at the end of the
     /// wait is the error. The answer names the members that were not seen gone, if any.
     fn clear(&mut self) -> io::Result<Option<Box<str>>> {
+        let unseen = self.hang_up();
+        if self.record {
+            self.say_record();
+        }
+        unseen
+    }
+
+    /// Say on standard error who the members of the gang were, as the lifelines have it: one
+    /// line per slot.
+    fn say_record(&self) {
+        let watch = self.lifelines.watch();
+        let seats = self.table.as_ref().map(Table::seats);
+        for (slot, known) in watch.members.iter().enumerate() {
+            let line = match known {
+                Some(known) => {
+                    let Known {
+                        process,
+                        host,
+                        address,
+                        sent,
+                        received,
+                        ..
+                    } = known;
+                    let listened = seats.and_then(|seats| seats.get(slot));
+                    let listened = listened.map(|seat| format!(", listened at {}", seat.session));
+                    let listened = listened.unwrap_or_default();
+                    // What a member said may run over several lines, and its line here is one.
+                    let said = |why: &str| why.replace(['\n', '\r'], " ");
+                    let left = match &known.word {
+                        _ if known.here() => "was not seen gone".to_owned(),
+                        Some((true, why)) => format!("was refused: {}", said(why)),
+                        Some((false, why)) => format!("failed: {}", said(why)),
+                        None if known.finished() => "finished".to_owned(),
+                        None if known.dismissed => "was hung up on".to_owned(),
+                        None => "left without a word".to_owned(),
+                    };
+                    format!(
+                        "was process {process} on {host} at {address}{listened}, sent {sent} bytes, received \
+                         {received} bytes and {left}"
+                    )
+                }
+                None => "was not taken".to_owned(),
+            };
+            // One write for each: the members share this standard error.
+            let line = format!("clumsy gang: record of {}: slot {slot} {line}\n", self.gang);
+            let _ = io::stderr().write_all(line.as_bytes());
+        }
+    }
+
+    /// Hang up on every member and end the runs of the program, as [`clear`](Self::clear)
+    /// says.
+    fn hang_up(&mut self) -> io::Result<Option<Box<str>>> {
         self.cleared = true;
         self.meeting = None;
         self.lifelines.dismiss();
+        // A member that was there is told to leave, and leaves with a status that is the
+        // launcher's doing, itself or through whatever started it.
+        let dismissed = |known: &Known| known.dismissed;
+        if self.lifelines.watch().members.iter().flatten().any(dismissed) {
+            self.starts.look()?;
+            self.starts.ending();
+        }
         let hung_up = Instant::now();
         let (mut asked, mut killed) = (false, false);
         loop {
@@ -710,7 +787,12 @@ impl Running {
             let mut watch = self.lifelines.watch();
             let here: Vec<String> = watch.members.iter().enumerate().filter_map(here).collect();
             if here.is_empty() && !self.starts.running() {
-                return watch.error.take().map_or(Ok(None), Err);
+                let on_its_own = || io::Error::other("the thread that keeps the lifelines of a gang ended on its own");
+                return match watch.error.take() {
+                    Some(error) => Err(error),
+                    None if blind => Err(on_its_own()),
+                    None => Ok(None),
+                };
             }
             drop(watch);
             let waited = hung_up.elapsed();
@@ -811,6 +893,14 @@ impl Starts {
             let status = start.left.filter(|status| !status.success() && !start.ended)?;
             Some((start, status))
         })
+    }
+
+    /// The launcher is ending the runs that have not left: how they leave from here on says
+    /// nothing about the gang.
+    fn ending(&mut self) {
+        for start in self.runs.iter_mut().filter(|start| start.left.is_none()) {
+            start.ended = true;
+        }
     }
 
     /// Ask every run that has not left to end.

@@ -8,7 +8,7 @@ on the tensors it holds, and the places where owners must hand data to each
 other are named steps of it.
 
 **Today the owners are tasks of one thread, the processes of one gang, or the
-gangs of one job, all on one host.** A program enters a `World` and runs the
+gangs of one job, and all of that has run on one machine.** A program enters a `World` and runs the
 coordinates it finds there. Started on its own, it runs every coordinate as a
 task of one thread, and `LocalExchange` hands bytes over in memory. Started by
 [`clumsy-gang`](../runtime/gangs.md), it is one member of a gang and runs one
@@ -298,7 +298,8 @@ value would find there, however the value is cut.
   are the hand-offs, and between the gangs of a job the sessions of their
   cohort. All carry little-endian bytes that the sender reads back from its
   device, and the receiver lands them on its own. A gang's members are
-  processes of [one host](../runtime/gangs.md#limits). Each opens the device
+  processes that reach each other over the job's network, and they have run
+  on [one machine](../runtime/gangs.md#limits). Each opens the device
   its program chooses, and a launcher's setting
   [can name one](../runtime/gangs.md#write-a-program-for-a-gang).
 - **Between gangs only the sum of an input's cotangent crosses**, inside a

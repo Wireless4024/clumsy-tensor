@@ -409,6 +409,14 @@ impl Scope for End {
         self.own.moved();
     }
 
+    fn sent(&self, bytes: usize) {
+        self.own.sent(bytes);
+    }
+
+    fn received(&self, bytes: usize) {
+        self.own.received(bytes);
+    }
+
     fn announce(&self, pass: Announced) {
         self.said.borrow_mut().push_back(pass);
         self.wake();
