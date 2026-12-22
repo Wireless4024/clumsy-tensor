@@ -29,6 +29,7 @@ mod cuda;
 mod dist;
 mod features;
 mod fixture;
+mod gang_fault;
 mod math_constants;
 use clumsy_kernels_artifact::nvptx_linker;
 mod release_test;
@@ -42,7 +43,7 @@ use toolchain::{
 #[derive(Parser, Debug)]
 #[command(
     name = "cargo xtask",
-    about = "GPU artifact builds, cross builds, fixture preparation, release tests and build cleanup"
+    about = "GPU artifact builds, cross builds, fixture preparation, release tests, gang fault checks and build cleanup"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -85,6 +86,8 @@ enum Task {
     Amdgpu(amdgpu::Options),
     /// Build the WGPU provider's shader entries (SPIR-V and WGSL) into the image store.
     Spirv(spirv::Options),
+    /// Hurt a gang from outside and time how it ends, beside what its guide says.
+    GangFault(gang_fault::Options),
 }
 
 include!("../../clumsy-kernels/families.rs");
@@ -145,6 +148,7 @@ fn main() -> Result<()> {
         Task::MathConstants(options) => math_constants::run(root, options),
         Task::Features(options) => features::run(root, options),
         Task::Cross(options) => cross::run(root, options),
+        Task::GangFault(options) => gang_fault::run(root, options),
         Task::Amdgpu(options) => amdgpu::build(root, options),
         Task::Spirv(options) => spirv::build(root, options),
         Task::Cuda(options) => cuda::build(root, options),

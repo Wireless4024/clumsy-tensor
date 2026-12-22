@@ -355,6 +355,13 @@ itself, so a job that a shell stops and continues as a whole, its launcher
 with it, goes on. A launcher that is stopped alone for more than two seconds
 ends its job.
 
+On Linux the host also kills every run of the launcher's own once the
+launcher is gone. A run that is no member, a shell or a batch step that waits
+for its turn, has no lifeline to find that out by, and a member that is
+stopped runs nothing, the thread of its lifeline included. A member the
+launcher started itself therefore goes with a launcher that is killed, and
+has no time for a line of its own.
+
 How long a fault takes to end a gang is its *failure budget*: the time to see
 the fault, two seconds for the others to end on their own, and five for every
 member to be gone once the launcher has hung up.
@@ -364,7 +371,7 @@ member to be gone once the launcher has hung up.
 | A member is killed, or leaves badly | at once |
 | A member is stopped | two seconds |
 | A member runs a pass and neither begins nor ends a wait | the pass deadline and two seconds |
-| The launcher is killed | a tenth of a second, by each member |
+| The launcher is killed | at once for the launcher's own runs on Linux, which the host kills, and a tenth of a second by every other member |
 | The launcher is stopped alone, or the way to it is cut | two seconds, by each member |
 | A member that has finished is silent and its lifeline stays open | thirty seconds of silence, once every member has finished |
 
@@ -539,6 +546,64 @@ may never have landed. In a job of several gangs a member's bytes include
 what it exchanged with the other gangs, so the sums are taken over every line
 of the job and need not agree over one gang.
 
+## Hurt a gang on purpose
+
+What this page says of a fault is checked by doing it. `cargo xtask
+gang-fault` runs a gang of two whose members exchange blocks for a minute,
+[`gang_paces`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/examples/gang_paces.rs),
+does one thing to it from outside, and holds how the job ends against the
+[statuses and the failure budget](#what-ends-a-gang): the launcher's status,
+the cause it names, its record, the time from the fault to the end, and
+whether a process is left.
+
+```console
+$ cargo xtask gang-fault host stop-member
+host stop-member: a gang of two, started by the launcher
+  ok    the launcher left with status 1 (exit status: 1)
+  ok    its cause says `slot 1 has been silent for 2s`
+  ok    the launcher left 5.49 s after the fault, and the guide gives it 9.0 s
+  ok    its record says slot 1 `was hung up on`
+  ok    every process is gone
+        clumsy-gang: slot 1 has been silent for 2s, process 390136 on node-a
+        record: slot 0 was process 390135 on node-a at 127.0.0.1:35540, listened at 127.0.0.1:44035, sent 5120 bytes, received 5120 bytes and was hung up on
+        record: slot 1 was process 390136 on node-a at 127.0.0.1:35548, listened at 127.0.0.1:45129, sent 5120 bytes, received 5120 bytes and was hung up on
+```
+
+The first word is the place, the second the fault. Without a fault the
+command runs every fault the place has, and it fails when one check of one
+of them does.
+
+| Place | The gang |
+| --- | --- |
+| `host` | Every process on this host, over its loopback |
+| `netns` | The launcher and slot 0 in one network namespace, slot 1 in a second, and a virtual pair between them. The command makes both and removes them, which takes `sudo` without a password and `ip` |
+
+| Fault | What is done | How the job has to end |
+| --- | --- | --- |
+| `none` | Nothing | Status 0, and the [record](#read-the-record) of one gang: both slots, two processes, the bytes of every round both ways, and in `netns` a member at each address. When a shell starts the members, a second gang follows in which it hands the invitation to slot 0 only: status 1, slot 1 `was not taken`, and the program that was not invited says it is alone |
+| `kill-member` | Slot 1 is killed | Status 1, and the cause names slot 1 |
+| `stop-member` | Slot 1 is stopped | Status 1 when the launcher started the member, which it kills. Status 75 when a shell did: the member is named, is still there, and leaves by itself when it is continued |
+| `kill-launcher` | The launcher is killed | Every process of the job is gone |
+| `stop-launcher` | The launcher is stopped until its members are gone | Both members are gone after two seconds, and the launcher leaves with status 1 once it is continued |
+| `cut-link` | `netns` only: the link of slot 1's namespace is taken down | Status 75. Slot 1 is named, and leaves by itself after two seconds |
+| `kill-node` | `netns` only: the link is taken down and every process in that namespace is killed | Status 75, and slot 1 is named |
+
+`--started-by run` has one shell start both members, as a batch step would,
+where the launcher runs the program once per slot otherwise. In `netns` a
+shell always does. `--verbose` prints everything the launcher and the members
+wrote.
+
+Who started a member shows under `stop-member`, and nowhere else: a launcher
+kills its own run and is done after five and a half seconds, and can only
+name a member that something else started, which takes the whole budget of
+nine. A cut link and a killed namespace take those nine seconds too, and look
+the same from the launcher: it cannot tell a host that is gone from one it
+cannot reach.
+
+The command runs on Linux and on one machine. An interrupted run leaves its
+two namespaces, named `gangfault-` with its process number, and the next run
+removes them.
+
 ## Limits
 
 - **Members on several hosts are tested on one machine.** The launcher, the
@@ -549,6 +614,8 @@ of the job and need not agree over one gang.
   no loopback: the launcher's [record](#read-the-record) shows a member at
   each address, and when the invitation is not handed on to the second
   namespace the launcher fails the gang and records that slot as not taken.
+  Both places end as this page says under every
+  [fault of the harness](#hurt-a-gang-on-purpose).
   Containers, a batch system and separate machines are not qualified yet.
 - **Unix hosts.** The launcher and the members have run on Linux. On a host
   that is no unix host the launcher starts nothing and a program that was
@@ -557,6 +624,11 @@ of the job and need not agree over one gang.
 - **A member the launcher cannot reach is named, not ended.** Hanging up ends
   a member that runs. One that is stopped on another host, or cut off, is
   left to whatever started it, and the job ends with status 75.
+- **Only Linux ends a killed launcher's runs for it.** On another unix host a
+  member that is stopped, and a run that is no member, outlive a launcher
+  that is killed. On Linux a run that changes its user on the way, as `sudo`
+  does, sheds the tie, and so does whatever a run starts: those leave by
+  their lifelines.
 - **The members and the launcher reach each other directly.** A member behind
   an address translation would publish an address nobody else can call.
 - **A pass reaches a hand-off within the pass deadline.** A member that

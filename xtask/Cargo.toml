@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "GPU artifact builds, cross builds, fixture preparation, release tests and build cleanup"
+description = "GPU artifact builds, cross builds, fixture preparation, release tests, gang fault checks and build cleanup"
 
 [dependencies]
 clumsy-rustflags.workspace = true

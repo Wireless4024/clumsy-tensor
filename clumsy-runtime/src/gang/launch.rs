@@ -197,6 +197,9 @@ pub enum End {
 /// error as well. `program` keeps the invitation of the last gang incarnation in its
 /// environment.
 ///
+/// On Linux the host kills a run of `program` that is still there when the thread that called
+/// is gone, as it is once the launcher was killed. `program` keeps that request as well.
+///
 /// A job with a [lineage](Job::lineage) has each of its epochs recorded in the [ledger](Ledger)
 /// of the lineage before a member of the epoch starts. The record names the complete window
 /// the epoch resumes from, which is also one line on standard error. A [base](Job::base) with
@@ -223,6 +226,8 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     }
     // A fabric this host has no one address in is refused before anything starts.
     job.fabric.local()?;
+    #[cfg(target_os = "linux")]
+    tie(program);
     let mut ledger = None;
     let mut placed = job.clone();
     match &job.lineage {
@@ -270,6 +275,31 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
         if let Some(ended) = epoch(job, &mut first, &mut restarts, program)? {
             return Ok(ended);
         }
+    }
+}
+
+/// Have the host kill each run of `program` once its launcher is gone. A run learns of that
+/// in no other way when it is no member, and neither does a member that is stopped: its
+/// lifeline is a thread of its own. The host ties a run to the thread that starts it, which
+/// is inside [`launch`] for as long as a run lasts. A program that changes its user on the
+/// way, as `sudo` does, sheds the tie, and so does whatever a run starts.
+#[cfg(target_os = "linux")]
+fn tie(program: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    let launcher = libc::pid_t::try_from(std::process::id()).ok();
+    // SAFETY: between the fork and the program this makes two system calls and allocates
+    // nothing.
+    unsafe {
+        program.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // A launcher that went before the tie was made is not told of by it.
+            if Some(libc::getppid()) != launcher {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
     }
 }
 

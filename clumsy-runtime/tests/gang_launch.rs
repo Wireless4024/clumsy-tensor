@@ -693,48 +693,81 @@ fn members_that_move_nothing_end_their_gang() {
     assert!(took < Duration::from_millis(2500) + SETTLE_AND_REAP, "{took:?}");
 }
 
+/// Kill `launcher`, and say whether one of `processes` is still there five seconds later.
+#[cfg(target_os = "linux")]
+fn outlive(launcher: &mut std::process::Child, processes: &[u32]) -> bool {
+    launcher.kill().unwrap();
+    launcher.wait().unwrap();
+    let gone = Instant::now() + Duration::from_secs(5);
+    while processes.iter().any(|process| runs(*process)) && Instant::now() < gone {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    processes.iter().any(|process| runs(*process))
+}
+
+/// A member that another program started finds its launcher gone by its lifeline, and says so.
 #[cfg(target_os = "linux")]
 #[test]
 fn members_leave_when_their_launcher_is_killed() {
-    use std::io::{
-        BufRead as _,
-        BufReader,
-        Read as _,
-    };
-    use std::process::Stdio;
-
+    use std::io::Read as _;
     let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
-    launcher.args(["--slots", "2", "--member", "0:role=spins", "--member", "1:role=spins"]);
-    launcher.arg("--").arg(std::env::current_exe().unwrap());
+    launcher.args(["--slots", "2", "--starts", "1"]);
+    launcher.args(["--member", "0:role=spins", "--member", "1:role=spins"]);
+    launcher.args(["--", "sh", "-c", r#""$@" & "$@"; wait"#, "sh"]);
+    launcher.arg(std::env::current_exe().unwrap());
     launcher.args(["--exact", MEMBER, "--nocapture"]);
-    let mut launcher = launcher.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    let mut said = BufReader::new(launcher.stdout.take().unwrap());
-    let mut members = Vec::new();
-    while members.len() < 2 {
-        let mut line = String::new();
-        assert_ne!(said.read_line(&mut line).unwrap(), 0, "the members said who they are");
-        let process = line
-            .split_once(" is process ")
-            .map(|(_, process)| process.trim().parse::<u32>());
-        members.extend(process.map(Result::unwrap));
-    }
+    let (mut launcher, members, _said) = watched(&mut launcher, 2);
     // A member opens its lifeline before it meets the others, and says who it is before that.
     std::thread::sleep(Duration::from_millis(500));
     assert!(members.iter().all(|member| runs(*member)));
 
-    launcher.kill().unwrap();
-    launcher.wait().unwrap();
-    let gone = Instant::now() + Duration::from_secs(5);
-    while members.iter().any(|member| runs(*member)) && Instant::now() < gone {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        !members.iter().any(|member| runs(*member)),
-        "a member outlived its launcher"
-    );
+    assert!(!outlive(&mut launcher, &members), "a member outlived its launcher");
     let mut told = String::new();
     launcher.stderr.take().unwrap().read_to_string(&mut told).unwrap();
     assert_eq!(told.matches(" lost its launcher and leaves").count(), 2, "{told}");
+}
+
+/// The host kills the runs of a launcher that is gone. A member that is one of them goes with
+/// it even when it is stopped and runs nothing, the thread of its lifeline included.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stopped_member_goes_with_a_launcher_that_is_killed() {
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    launcher.args(["--slots", "2", "--member", "0:role=spins", "--member", "1:role=spins"]);
+    launcher.arg("--").arg(std::env::current_exe().unwrap());
+    launcher.args(["--exact", MEMBER, "--nocapture"]);
+    let (mut launcher, members, _said) = watched(&mut launcher, 2);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(members.iter().all(|member| runs(*member)));
+
+    let stopped = libc::pid_t::try_from(members[1]).unwrap();
+    // SAFETY: signals to the member this test had started, by numbers libc names.
+    assert_eq!(unsafe { libc::kill(stopped, libc::SIGSTOP) }, 0);
+    let outlived = outlive(&mut launcher, &members);
+    if outlived {
+        // SAFETY: as above.
+        unsafe { libc::kill(stopped, libc::SIGKILL) };
+    }
+    assert!(!outlived, "a stopped member outlived its launcher");
+}
+
+/// A run that starts no member has no lifeline to find its launcher gone by: the host kills
+/// it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_that_is_no_member_goes_with_a_launcher_that_is_killed() {
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    launcher.args(["--slots", "1", "--starts", "1", "--"]);
+    launcher.args(["sh", "-c", r#"echo "slot 0 is process $$"; exec sleep 60"#]);
+    let (mut launcher, run, _said) = watched(&mut launcher, 1);
+    assert!(runs(run[0]));
+
+    let outlived = outlive(&mut launcher, &run);
+    if outlived {
+        // SAFETY: a signal to the run this test had started, by a number libc names.
+        unsafe { libc::kill(libc::pid_t::try_from(run[0]).unwrap(), libc::SIGKILL) };
+    }
+    assert!(!outlived, "a run outlived its launcher");
 }
 
 /// Start a launcher whose output is read as it comes, and read which process each of its

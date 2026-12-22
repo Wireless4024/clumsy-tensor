@@ -93,6 +93,24 @@ cargo check --locked -p clumsy-transformer -p clumsy-nn \
   --example wikitext_train --test multimodal --test qwen3_5 --test moe
 ```
 
+## Faults on a gang
+
+After a change to the launcher or the lifeline of a
+[gang](../runtime/gangs.md), hurt one from outside and hold each ending
+against the guide:
+
+```sh
+cargo xtask gang-fault host                   # every fault, members started by the launcher
+cargo xtask gang-fault host --started-by run  # the same, members started by one shell
+cargo xtask gang-fault netns                  # across two network namespaces: sudo and ip
+cargo xtask gang-fault netns cut-link         # one fault
+```
+
+Each table takes under a minute once the launcher is built. The
+[guide](../runtime/gangs.md#hurt-a-gang-on-purpose) says what every fault
+does and how its job has to end. It is a focused check on one Linux machine,
+and no case of the release suite.
+
 ## Pre-release checks and manual tagging
 
 Run the fixed release suite when a release candidate is selected for
