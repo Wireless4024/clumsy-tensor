@@ -607,12 +607,13 @@ A time may be half a second over its budget, for the signs of life that are a
 tenth of a second apart, and the row says so when it is. Two rows of the
 [budget table](#what-ends-a-gang) are not among the faults: a member that
 runs and moves nothing, and one that has finished and stays silent. The
-tests of the runtime cover those.
+tests of the runtime run the first. Of the second they check the rule alone:
+no test waits out its thirty seconds.
 
 The command runs on Linux and on one machine. A run that is interrupted
 leaves what it had. Under `netns` that is its two namespaces, named
 `gangfault-` with its process number, which the next run under `netns`
-removes with whatever is in them. Under either place it is a launcher or a
+removes with whatever is in them. Under `host` it may be a launcher or a
 member it had stopped, which nothing looks for afterwards.
 
 ## Limits
@@ -622,12 +623,12 @@ member it had stopped, which nothing looks for afterwards.
   and a member is seated and takes its part whoever started it. What a
   launcher can do about a member does depend on that: it kills a run of its
   own and reads how it left, and has only the lifeline of any other. What is
-  checked so
-  far is members started by another process than the launcher, and one gang
-  with a member in each of two network namespaces of one machine, which share
-  no loopback: the launcher's [record](#read-the-record) shows a member at
-  each address, and when the invitation is not handed on to the second
-  namespace the launcher fails the gang and records that slot as not taken.
+  checked so far is members started by another process than the launcher, and
+  one gang with a member in each of two network namespaces of one machine,
+  which share no loopback: the launcher's [record](#read-the-record) shows a
+  member at each address, and when the invitation is not handed on to the
+  second namespace the launcher fails the gang and records that slot as not
+  taken.
   Both places end as this page says under every
   [fault of the harness](#hurt-a-gang-on-purpose).
   Containers, a batch system and separate machines are not qualified yet.

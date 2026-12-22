@@ -120,7 +120,7 @@ enum Fault {
     KillMember,
     /// A member is stopped, and stays stopped.
     StopMember,
-    /// The launcher is killed.
+    /// The launcher is killed, after a member was stopped where the launcher started them.
     KillLauncher,
     /// The launcher is stopped alone, and continued once its members are gone.
     StopLauncher,
@@ -947,6 +947,8 @@ impl Harness {
                     let said = job.said(" lost its launcher and leaves");
                     found.check(format!("both members say they lost their launcher ({said})"), said == 2);
                 } else {
+                    // The guide gives the launcher's own runs no time at all. The stopped member
+                    // decides the row, and the time is held to what any member has.
                     found.within("every process, a stopped member among them, was gone", took, HUNG_UP);
                 }
             }
