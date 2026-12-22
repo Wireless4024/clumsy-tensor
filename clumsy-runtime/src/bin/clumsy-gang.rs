@@ -7,9 +7,11 @@ use clumsy_runtime::gang::{
     End,
     Entries,
     Fabric,
+    Hold,
     Job,
     launch,
     refusal,
+    release,
 };
 use std::{
     env,
@@ -66,6 +68,14 @@ with 2 when this command line does not read.
                                epoch marked, or from what that epoch did
   --base EPOCH-WINDOW          the marked window of the lineage that the first
                                epoch of this launch resumes from instead
+  --hold [SLOT:]POINT[=MS]     have every member, or the member in SLOT, hold
+                               at POINT when it reaches it, which is one line
+                               on standard error. It goes on after MS, or
+                               without MS when this launcher gets SIGUSR1,
+                               which releases everything that holds then
+  --trace FILE                 write what this launcher learns of the job to
+                               FILE as it learns it, one line each, with the
+                               seconds since the launcher began
   -h, --help                   print this text
 ";
 
@@ -86,6 +96,9 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    if !job.holds.is_empty() {
+        release_on_signal();
+    }
     match launch(&job, &mut program) {
         Ok(End::Finished) => ExitCode::SUCCESS,
         Ok(End::Refused { gang, slot }) => {
@@ -115,6 +128,52 @@ fn main() -> ExitCode {
     }
 }
 
+/// Have SIGUSR1 release everything that holds. A launcher that holds nothing leaves the
+/// signal as it found it.
+fn release_on_signal() {
+    #[cfg(unix)]
+    {
+        extern "C" fn released(_: libc::c_int) {
+            release();
+        }
+        // SAFETY: the handler adds to a count and does nothing else, and the action is all
+        // zeroes but for it and for the flag that has an interrupted system call go on.
+        unsafe {
+            let mut action: libc::sigaction = core::mem::zeroed();
+            action.sa_sigaction = released as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigaction(libc::SIGUSR1, &action, core::ptr::null_mut());
+        }
+    }
+    // A gang runs on unix hosts, and no other host has a signal to release one by.
+    #[cfg(not(unix))]
+    let _ = release;
+}
+
+/// A hold as `[SLOT:]POINT[=MS]` says it.
+fn hold(option: &str, value: &str) -> Result<Hold, String> {
+    let wrong = || format!("{option} {value}: not a [SLOT:]POINT[=MS] hold");
+    let (place, lasts) = match value.split_once('=') {
+        Some((place, lasts)) => (
+            place,
+            Some(lasts.parse().map(Duration::from_millis).map_err(|_| wrong())?),
+        ),
+        None => (value, None),
+    };
+    let (slot, point) = match place.split_once(':') {
+        Some((slot, point)) => (Some(slot.parse().map_err(|_| wrong())?), point),
+        None => (None, place),
+    };
+    if point.is_empty() || point.contains(char::is_whitespace) {
+        return Err(wrong());
+    }
+    Ok(Hold {
+        point: point.into(),
+        slot,
+        lasts,
+    })
+}
+
 fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, Command), String> {
     fn number<T: std::str::FromStr>(option: &str, value: &str) -> Result<T, String> {
         value
@@ -140,6 +199,8 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
     let mut restarts = 0u32;
     let mut lineage: Option<PathBuf> = None;
     let mut base: Option<(u64, u64)> = None;
+    let mut holds = Vec::new();
+    let mut trace: Option<PathBuf> = None;
     let mut separated = false;
     while let Some(option) = arguments.next() {
         let option = option.into_string().map_err(|_| "an option is not text".to_owned())?;
@@ -180,6 +241,8 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
                     .ok_or_else(|| format!("{option} {value}: not an EPOCH-WINDOW"))?;
                 base = Some((number(&option, epoch)?, number(&option, window)?));
             }
+            "--hold" => holds.push(hold(&option, &value)?),
+            "--trace" => trace = Some(value.into()),
             _ => return Err(format!("{option}: no such option")),
         }
     }
@@ -200,6 +263,9 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
     if let Some((slot, ..)) = of_members.iter().find(|(slot, ..)| *slot >= slots) {
         return Err(format!("--member {slot}: a gang of {slots} has no slot {slot}"));
     }
+    if let Some(slot) = holds.iter().filter_map(|hold| hold.slot).find(|slot| *slot >= slots) {
+        return Err(format!("--hold {slot}: a gang of {slots} has no slot {slot}"));
+    }
     let of_member = |slot: u32| {
         let own = of_members.iter().filter(move |(of, ..)| *of == slot);
         Entries::new(own.map(|(_, name, value)| (&**name, &**value)))
@@ -218,6 +284,8 @@ fn command_line(mut arguments: impl Iterator<Item = OsString>) -> Result<(Job, C
         restarts,
         lineage: lineage.map(Into::into),
         base,
+        holds: holds.into(),
+        trace: trace.map(Into::into),
     };
     Ok((job, program))
 }

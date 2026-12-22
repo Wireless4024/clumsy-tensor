@@ -448,6 +448,8 @@ has the rules for names and for what counts as newest.
 | `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang. Another gang starts again alone and [waits at the hub](#limits) until the program takes it back |
 | `--lineage DIRECTORY` | none | Where the job keeps what it [resumes from](#keep-a-lineage), made when it is not there. Without one a job numbers its epochs from 1 and keeps nothing |
 | `--base EPOCH-WINDOW` | the last epoch's last mark, or else its base | The marked window of the lineage that the first epoch of this launch resumes from |
+| `--hold [SLOT:]POINT[=MS]` | none | Have every member, or the member in one slot, [hold at a point](#hold-a-member-at-a-point) when it reaches it. It goes on after `MS`, or without one when the launcher gets `SIGUSR1`. Repeatable |
+| `--trace FILE` | none | Write [what the launcher learns of the job](#read-the-trace) to a file as it learns it |
 | `-h`, `--help` | | Print the usage and start nothing |
 
 A name holds no `=` or comma and a value no comma. A `World` publishes
@@ -546,6 +548,106 @@ may never have landed. In a job of several gangs a member's bytes include
 what it exchanged with the other gangs, so the sums are taken over every line
 of the job and need not agree over one gang.
 
+## Read the trace
+
+The record says who the members were once a gang has ended. With `--trace
+FILE` the launcher also writes what it learns while the job runs, one line
+for each thing, as it learns it:
+
+```console
+$ CLUMSY_DEVICE=cpu clumsy-gang --slots 2 --trace job.trace -- target/debug/examples/mesh_mlp
+$ cat job.trace
+0.000004 job gang: begins: gangs 1, slots 2
+0.000023 job gang: epoch 1 begins
+0.000135 job gang epoch 1 gang 0 incarnation 1: begins, its lifelines at 127.0.0.1:35429 and its meeting point at 127.0.0.1:39231
+0.000344 job gang epoch 1 gang 0 incarnation 1: run 0 of its program is process 831855
+0.002728 job gang epoch 1 gang 0 incarnation 1: run 1 of its program is process 831856
+0.003382 job gang epoch 1 gang 0 incarnation 1: slot 0 is seated, process 831855 on node-a at 127.0.0.1:38072
+0.003894 job gang epoch 1 gang 0 incarnation 1: slot 1 is seated, process 831856 on node-a at 127.0.0.1:38084
+2.242479 job gang epoch 1 gang 0 incarnation 1: every member is told to go
+2.243972 job gang epoch 1 gang 0 incarnation 1: slot 0 has finished
+2.243972 job gang epoch 1 gang 0 incarnation 1: slot 1 has finished
+2.244674 job gang epoch 1 gang 0 incarnation 1: slot 0 is gone: it finished
+2.244674 job gang epoch 1 gang 0 incarnation 1: slot 1 is gone: it finished
+2.246617 job gang epoch 1 gang 0 incarnation 1: run 0 of its program left with exit status: 0
+2.246630 job gang epoch 1 gang 0 incarnation 1: run 1 of its program left with exit status: 0
+2.246642 job gang epoch 1 gang 0 incarnation 1: every member has finished
+2.248704 job gang epoch 1 gang 0 incarnation 1: its members are hung up on
+2.248709 job gang epoch 1 gang 0 incarnation 1: ends: finished
+2.248745 job gang: ends: finished
+```
+
+A line is the seconds since the launcher began, then what the line is about,
+a job or one incarnation of a gang, then what happened to it. A gang that
+fails has a line with what it failed over, then the hang-up, each run of its
+program that was asked to end or killed, each member as it is gone with how
+it left in the words of the [record](#read-the-record), a member that was
+not seen gone, and the restart. A member that
+[holds at a point](#hold-a-member-at-a-point) has a line when it holds and
+one when it is released.
+
+The times are the launcher's own, counted on a clock that does not jump, and
+no time of another host is in the file. The launcher hears of a member over
+that member's lifeline, so a line about a member has the time the launcher
+heard it, which is later than when it happened by the way between them. What
+the launcher's thread of the lifelines saw is written when the launcher next
+looks, with the time it was seen: a line can be a few milliseconds older than
+the one before it. The file is made anew by each launch. A line that cannot
+be written is left out, and nothing the launcher decides reads the trace.
+
+The trace is the launcher's alone. A member writes none, and following one
+pass across the members of a gang is
+[separate work](https://github.com/Wireless4024/clumsy-tensor/issues/89).
+
+## Hold a member at a point
+
+Some faults only count when they land between two steps that follow each
+other in no time: after a launcher has looked at its lineage and before it
+has written to it, for one. A *point* is such a place with a name. The code
+passes it in one branch, and a job that is run to see how it takes a fault
+there asks for its members to hold at it:
+
+```console
+$ clumsy-gang --slots 2 --hold 1:the.point -- member &
+clumsy gang: job gang epoch 1 gang 0 incarnation 1 slot 1 holds at the.point
+$ kill -USR1 %1
+```
+
+`--hold POINT` holds every member that reaches the point, `--hold
+SLOT:POINT` the member in that slot of every gang, and `--hold POINT=MS` has
+a member go on by itself after that many milliseconds. A member that holds
+tells its launcher, which says so in one line on standard error. `SIGUSR1`
+to the launcher releases everything that holds at that moment: a member that
+comes to hold later, at the same point again for one, waits for the next
+signal. A launcher that was given no `--hold` leaves the signal alone, and
+it ends that launcher as it ends any program.
+
+A point does nothing but that. No member kills, stops or delays itself, and
+what happens to one that holds, a kill or a pulled cable, is done from
+outside, as [`cargo xtask gang-fault`](#hurt-a-gang-on-purpose) does it. A
+hold moves no deadline either. A member that holds is idle: its launcher
+does not take it for stuck, and a peer that waits on it gives up at the
+deadline of its pass. A member that no launcher stands by holds nowhere.
+
+A program names the points between its own pieces with `Attempt::point`:
+
+```rust,ignore
+attempt.point("checkpoint.written").await?;
+```
+
+The runtime has these of its own. The last one holds the launcher itself:
+
+| Point | Who passes it | Where |
+| --- | --- | --- |
+| `window.share.before` | a member of a gang other than the hub, in a [window](#run-several-gangs-as-one-job) | Before it sends its share of an entry |
+| `window.result.after` | the same member | Once it holds what the hub reduced the shares of that entry to |
+| `window.outcome.after` | the same member | Once it has the decision on the window |
+| `mint.looked` | the launcher of a job with a [lineage](#keep-a-lineage) | Between its look at the epochs of the lineage and the link of the record of the next one. A second launcher that begins an epoch meanwhile takes the name, and the one that held begins nothing |
+
+A name that no member passes holds nobody. A program that launches a job
+itself gives the holds in `Job::holds` and releases them with
+`clumsy_runtime::gang::release`.
+
 ## Hurt a gang on purpose
 
 Most of what this page says of a fault is checked by doing it. `cargo xtask
@@ -612,7 +714,9 @@ cargo xtask gang-fault containers --wire eno1,eno2
 Both ports have to be set down, without an address and in no bridge or bond.
 They come back to the network namespace the command runs in when a fault is
 done, as they were, and a row names the ports it ran over. The command waits
-for each port to see a carrier. That does not show that the two see each
+for each port to see a carrier, for a minute at most: a pair takes a few
+seconds to agree each time, and now and then several times that. A carrier
+does not show that the two see each
 other: two ports of one switch pass as well, and the gang then crosses the
 switch.
 

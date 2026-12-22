@@ -43,7 +43,10 @@ use crate::{
         TaggedEndpoint,
         Transport,
     },
-    time::timeout_at,
+    time::{
+        sleep,
+        timeout_at,
+    },
 };
 use futures_util::{
     StreamExt,
@@ -86,6 +89,8 @@ use std::{
 /// How many chunks may wait between their sources and the sessions at once.
 pub(super) const STAGING_SLOTS: usize = 2;
 const PREAMBLE: &str = "clumsy gang session 1";
+/// How often a member that holds at a point looks whether its launcher has released it.
+const HELD: Duration = Duration::from_millis(10);
 
 /// What the routes of one attempt share: its deadline and its end.
 pub(super) struct Shared {
@@ -97,6 +102,8 @@ pub(super) struct Shared {
     sessions: RefCell<Vec<TcpStream>>,
     /// The member's lifeline to its launcher, when it arrived at one.
     lifeline: Option<Lifeline>,
+    /// The points this member holds at, by name.
+    holds: Box<[Box<str>]>,
     /// The passes peers have announced and this member has not taken.
     announced: RefCell<VecDeque<Announced>>,
     /// A peer has said goodbye.
@@ -210,6 +217,43 @@ impl Shared {
     /// This member is idle from here. Whether it ran until now.
     fn idles(&self) -> bool {
         self.lifeline.as_ref().is_some_and(Lifeline::idles)
+    }
+
+    /// Wait for `wait` as [`Attempt::idle`] says.
+    pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
+        self.check()?;
+        let ran = self.idles();
+        let ended = self.until(|shared| shared.check().err());
+        match select(pin!(wait), pin!(ended)).await {
+            Either::Left((outcome, _)) => {
+                if ran {
+                    self.stage(Stage::Running);
+                }
+                Ok(outcome)
+            }
+            Either::Right((ended, _)) => Err(ended),
+        }
+    }
+
+    /// Pass the point `name` as [`Attempt::point`] says.
+    pub async fn point(&self, name: &str) -> io::Result<()> {
+        // Nobody asked this member to hold anywhere: every member of a job that is not run
+        // to see how it takes a fault.
+        if self.holds.is_empty() {
+            return Ok(());
+        }
+        let armed = self.holds.iter().any(|held| **held == *name);
+        let Some(lifeline) = self.lifeline.as_ref().filter(|_| armed) else {
+            return Ok(());
+        };
+        self.check()?;
+        lifeline.hold(name).map_err(|error| self.failed(error))?;
+        let released = async {
+            while !lifeline.released() {
+                sleep(HELD).await;
+            }
+        };
+        self.idle(released).await
     }
 
     /// End the attempt. The first cause is the one kept and reported, on standard error where
@@ -365,6 +409,7 @@ async fn gather(bootstrap: &Bootstrap, published: &Entries, until: Instant) -> i
         poisoned: OnceCell::new(),
         sessions: RefCell::new(sessions.iter().map(|(_, session)| session.clone()).collect()),
         lifeline,
+        holds: bootstrap.holds.clone(),
         announced: RefCell::default(),
         parting: Cell::new(false),
         waiting: RefCell::default(),
@@ -559,18 +604,24 @@ impl Attempt {
     /// runs. The wait is no wait on a peer and counts as none. An attempt that ends meanwhile
     /// ends the wait with its cause.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
-        self.shared.check()?;
-        let ran = self.shared.idles();
-        let ended = self.shared.until(|shared| shared.check().err());
-        match select(pin!(wait), pin!(ended)).await {
-            Either::Left((outcome, _)) => {
-                if ran {
-                    self.shared.stage(Stage::Running);
-                }
-                Ok(outcome)
-            }
-            Either::Right((ended, _)) => Err(ended),
-        }
+        self.shared.idle(wait).await
+    }
+
+    /// Pass the point `name`: a place where this member hands one piece of its work on to
+    /// the next, which whoever launches a job may [ask](super::Hold) its members to hold at.
+    /// The runtime names its own points, and a program names the ones between its own pieces.
+    ///
+    /// A member that was not asked to hold here goes straight on. One that was tells its
+    /// launcher that it holds at `name` and is [idle](Self::idle) until the launcher has it
+    /// go on: it runs nothing of its owner thread past the point, its launcher does not take
+    /// it for stuck, and a peer that waits on it meanwhile still gives up at the deadline of
+    /// its pass. An attempt that ends meanwhile ends the hold with its cause. A member that
+    /// no launcher stands by holds nowhere.
+    ///
+    /// A point does nothing else. What happens to a member that holds, a kill or a cable
+    /// pulled, is done to it from outside.
+    pub async fn point(&self, name: &str) -> io::Result<()> {
+        self.shared.point(name).await
     }
 
     /// Announce the pass `pass` to every peer, with a `note` on it whose meaning is the

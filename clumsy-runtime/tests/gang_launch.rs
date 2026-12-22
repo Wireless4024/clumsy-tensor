@@ -127,6 +127,8 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
             attempt.idle(sleep(Duration::from_millis(50))).await?;
             std::thread::sleep(REQUEST);
         }
+        // A point its job may hold it at, between the start and what it tells its peers.
+        "passes-a-point" => attempt.point("the.point").await?,
         _ => {}
     }
     let own = std::process::id().to_be_bytes();
@@ -603,6 +605,14 @@ fn a_command_line_that_does_not_read_starts_nothing() {
         launcher(&["--slots", "two", "--", "true"]).starts_with("clumsy-gang: --slots two: not a number it can hold")
     );
     assert!(launcher(&["--gang", "2", "--", "true"]).starts_with("clumsy-gang: --gang: no such option"));
+    assert!(
+        launcher(&["--slots", "2", "--hold", "2:the.point", "--", "true"])
+            .starts_with("clumsy-gang: --hold 2: a gang of 2 has no slot 2")
+    );
+    assert!(
+        launcher(&["--slots", "2", "--hold", "the.point=soon", "--", "true"])
+            .starts_with("clumsy-gang: --hold the.point=soon: not a [SLOT:]POINT[=MS] hold")
+    );
 
     // Asked for its usage anywhere among its options, the launcher prints it and starts
     // nothing. After `--` the word is the program's own.
@@ -1445,4 +1455,237 @@ fn a_job_with_a_lineage_takes_its_epochs_from_the_ledger() {
     assert_eq!(launcher.status.code(), Some(2), "{}", written(&launcher.stderr));
     assert!(launcher.stdout.is_empty(), "{}", written(&launcher.stdout));
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Start a launcher and read what it and its members say on standard error until `times`
+/// lines have `said` in them. What was read comes back with what is still to be read. What
+/// the members print stays in the launcher's pipe: a few lines.
+#[cfg(unix)]
+fn told_until(launcher: &mut Command, said: &str, times: usize) -> (std::process::Child, String, impl std::io::Read) {
+    use std::io::{
+        BufRead as _,
+        BufReader,
+    };
+    use std::process::Stdio;
+    let mut launcher = launcher.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut rest = BufReader::new(launcher.stderr.take().unwrap());
+    let mut told = String::new();
+    while told.lines().filter(|line| line.contains(said)).count() < times {
+        assert_ne!(
+            rest.read_line(&mut told).unwrap(),
+            0,
+            "nothing more said {said:?}: {told}"
+        );
+    }
+    (launcher, told, rest)
+}
+
+/// The seconds at which the line of `trace` that ends with `what` was written, and the
+/// number of the line.
+#[cfg(unix)]
+fn traced(trace: &str, what: &str) -> (f64, usize) {
+    let found = trace.lines().position(|line| line.ends_with(what));
+    let found = found.unwrap_or_else(|| panic!("no line ends with {what:?}: {trace}"));
+    let seconds = trace.lines().nth(found).unwrap().split(' ').next().unwrap();
+    (seconds.parse().unwrap(), found)
+}
+
+/// A member holds at a point its job names for its slot, which its launcher says, and goes
+/// on when the launcher is told to release what holds. The member in the other slot passes
+/// the point, and the trace of the launcher has the gang from its start to its end.
+#[cfg(unix)]
+#[test]
+fn a_member_holds_at_a_point_until_its_launcher_releases_it() {
+    use std::io::Read as _;
+    let trace = std::env::temp_dir().join(format!("clumsy-gang-trace-{}", std::process::id()));
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    launcher.args(["--slots", "2", "--pass-deadline-ms", "10000", "--hold", "1:the.point"]);
+    launcher.args(["--member", "0:role=passes-a-point", "--member", "1:role=passes-a-point"]);
+    launcher.arg("--trace").arg(&trace);
+    launcher.arg("--").arg(std::env::current_exe().unwrap());
+    launcher.args(["--exact", MEMBER, "--nocapture"]);
+    let (mut launcher, mut told, mut rest) = told_until(&mut launcher, " slot 1 holds at the.point", 1);
+    let held = Duration::from_millis(300);
+    std::thread::sleep(held);
+    // SAFETY: a signal to the launcher this test started, by a number libc names.
+    assert_eq!(
+        unsafe { libc::kill(libc::pid_t::try_from(launcher.id()).unwrap(), libc::SIGUSR1) },
+        0
+    );
+    rest.read_to_string(&mut told).unwrap();
+    assert!(launcher.wait().unwrap().success(), "{told}");
+    assert_eq!(told.matches(" holds at ").count(), 1, "{told}");
+
+    let lines = std::fs::read_to_string(&trace).unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    let gang = "job gang epoch 1 gang 0 incarnation 1";
+    let order = [
+        "job gang: begins: gangs 1, slots 2".to_owned(),
+        "job gang: epoch 1 begins".to_owned(),
+        format!("{gang}: every member is told to go"),
+        format!("{gang}: slot 1 holds at the.point"),
+        format!("{gang}: slot 1 is released from the.point"),
+        format!("{gang}: slot 1 has finished"),
+        format!("{gang}: slot 1 is gone: it finished"),
+        format!("{gang}: every member has finished"),
+        format!("{gang}: ends: finished"),
+        "job gang: ends: finished".to_owned(),
+    ];
+    let at: Vec<(f64, usize)> = order.iter().map(|what| traced(&lines, what)).collect();
+    assert!(at.is_sorted_by_key(|(_, line)| *line), "{lines}");
+    assert!(at.is_sorted_by(|(before, _), (after, _)| before <= after), "{lines}");
+    assert!(at[4].0 - at[3].0 >= held.as_secs_f64(), "{lines}");
+    // Each member was seated, and each run of the program left well.
+    for what in [
+        "is seated, process",
+        "of its program is process",
+        "left with exit status: 0",
+    ] {
+        assert_eq!(lines.matches(what).count(), 2, "{lines}");
+    }
+    assert!(!lines.contains("slot 0 holds"), "{lines}");
+}
+
+/// A hold with a time ends by itself. The members that hold are idle for longer than a
+/// member that runs may go without a wait on a peer, and their launcher does not take them
+/// for stuck.
+#[cfg(unix)]
+#[test]
+fn a_hold_lasts_as_long_as_it_is_asked_to() {
+    let trace = std::env::temp_dir().join(format!("clumsy-gang-trace-lasts-{}", std::process::id()));
+    let (launcher, took) = gang(&[
+        "--slots",
+        "2",
+        "--pass-deadline-ms",
+        "500",
+        "--hold",
+        "the.point=3000",
+        "--member",
+        "0:role=passes-a-point",
+        "--member",
+        "1:role=passes-a-point",
+        "--trace",
+        trace.to_str().unwrap(),
+    ]);
+    let told = written(&launcher.stderr);
+    assert!(launcher.status.success(), "{told}");
+    assert!(took >= Duration::from_secs(3), "{took:?}");
+    assert_eq!(told.matches(" holds at the.point").count(), 2, "{told}");
+    let lines = std::fs::read_to_string(&trace).unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    for slot in 0..2 {
+        let held = traced(&lines, &format!("slot {slot} holds at the.point")).0;
+        let released = traced(&lines, &format!("slot {slot} is released from the.point")).0;
+        assert!((3.0..4.0).contains(&(released - held)), "{lines}");
+    }
+}
+
+/// A launcher that holds at its own point, between its look at the epochs of a lineage and
+/// the link of its record, lets another launcher come between. The other begins the epoch
+/// and runs it, and the one that held begins nothing: the name of its record is taken.
+#[cfg(unix)]
+#[test]
+fn of_two_launchers_on_one_lineage_the_one_that_links_second_begins_nothing() {
+    use std::io::Read as _;
+    let root = std::env::temp_dir().join(format!("clumsy-gang-two-launchers-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    let path = root.to_str().unwrap();
+    let mut first = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    first.args(["--slots", "1", "--lineage", path, "--hold", "mint.looked"]);
+    first.arg("--").arg(std::env::current_exe().unwrap());
+    first.args(["--exact", MEMBER, "--nocapture"]);
+    let (mut first, mut told, mut rest) = told_until(&mut first, "the launcher of job gang holds at mint.looked", 1);
+    assert!(!root.join("start-1").exists());
+
+    let (second, _) = gang(&["--slots", "1", "--lineage", path]);
+    let began = written(&second.stderr);
+    assert!(second.status.success(), "{began}");
+    assert!(began.contains("epoch 1 of job gang starts from nothing"), "{began}");
+
+    // SAFETY: a signal to the launcher this test started, by a number libc names.
+    assert_eq!(
+        unsafe { libc::kill(libc::pid_t::try_from(first.id()).unwrap(), libc::SIGUSR1) },
+        0
+    );
+    rest.read_to_string(&mut told).unwrap();
+    assert_eq!(first.wait().unwrap().code(), Some(1), "{told}");
+    assert!(told.contains("start-1 is already in the lineage at "), "{told}");
+    assert!(!told.contains("epoch 1 of job gang"), "{told}");
+    assert!(!root.join("start-2").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Run a job of three gangs of two whose cohort runs one window, hold the four members of
+/// the spoke gangs at `point`, kill the one in slot 1 of gang 1 there and release the others.
+/// Gives what the members printed and what the launcher said.
+#[cfg(unix)]
+fn a_spoke_killed_at(point: &str) -> (String, String) {
+    use std::io::Read as _;
+    let trace = std::env::temp_dir().join(format!("clumsy-gang-trace-{point}-{}", std::process::id()));
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    launcher.args(job("cohort=window", &["--pass-deadline-ms", "10000", "--hold", point]));
+    launcher.arg("--trace").arg(&trace);
+    launcher.arg("--").arg(std::env::current_exe().unwrap());
+    launcher.args(["--exact", MEMBER, "--nocapture"]);
+    let holds = format!(" holds at {point}");
+    let (mut launcher, mut told, mut rest) = told_until(&mut launcher, &holds, 4);
+    // The launcher's trace says which process a member is, whichever gang it is of.
+    let lines = std::fs::read_to_string(&trace).unwrap();
+    let seated = |line: &&str| line.contains(" gang 1 incarnation ") && line.contains(": slot 1 is seated, process ");
+    let seated = lines.lines().find(seated).unwrap_or_else(|| panic!("{lines}"));
+    let process = seated.split(" process ").nth(1).unwrap().split(' ').next().unwrap();
+    let process: libc::pid_t = process.parse().unwrap();
+    // SAFETY: signals to a member and to the launcher this test started, by numbers libc
+    // names.
+    assert_eq!(unsafe { libc::kill(process, libc::SIGKILL) }, 0);
+    assert_eq!(
+        unsafe { libc::kill(libc::pid_t::try_from(launcher.id()).unwrap(), libc::SIGUSR1) },
+        0
+    );
+    rest.read_to_string(&mut told).unwrap();
+    let mut said = String::new();
+    launcher.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+    // The job ends over the gang that lost a member: its hub has finished by the time the
+    // launcher would start the gang again.
+    assert_eq!(launcher.wait().unwrap().code(), Some(1), "{said}{told}");
+    assert!(told.contains("clumsy-gang: gang 1: "), "{told}");
+    std::fs::remove_file(&trace).unwrap();
+    (said, told)
+}
+
+/// How many members of the gangs that stand, the hub and gang 2, said they hold `held`.
+#[cfg(unix)]
+fn stand(said: &str, held: &str) -> usize {
+    let stands = |line: &&str| !line.starts_with("gang 1 ") && line.ends_with(held);
+    said.lines().filter(stands).count()
+}
+
+/// A member killed before its gang has sent a share: the window runs to its end for the
+/// gangs that stand, with the lost term left out in both slots, and is void.
+#[cfg(unix)]
+#[test]
+fn a_spoke_killed_before_its_share_voids_the_window() {
+    let (said, told) = a_spoke_killed_at("window.share.before");
+    assert_eq!(stand(&said, " of epoch 1 holds 4 as Void"), 4, "{said}{told}");
+    assert_eq!(said.matches("Commit").count(), 0, "{said}{told}");
+}
+
+/// A member killed once it holds the result: every gang held the whole sum, and nobody
+/// applies it.
+#[cfg(unix)]
+#[test]
+fn a_spoke_killed_after_the_result_voids_the_window() {
+    let (said, told) = a_spoke_killed_at("window.result.after");
+    assert_eq!(stand(&said, " of epoch 1 holds 6 as Void"), 4, "{said}{told}");
+    assert_eq!(said.matches("Commit").count(), 0, "{said}{told}");
+}
+
+/// A member killed once it has the outcome: the window stays committed for the gangs that
+/// stand.
+#[cfg(unix)]
+#[test]
+fn a_spoke_killed_after_the_outcome_leaves_the_window_committed() {
+    let (said, told) = a_spoke_killed_at("window.outcome.after");
+    assert_eq!(stand(&said, " of epoch 1 holds 6 as Commit"), 4, "{said}{told}");
+    assert_eq!(said.matches("Void").count(), 0, "{said}{told}");
 }

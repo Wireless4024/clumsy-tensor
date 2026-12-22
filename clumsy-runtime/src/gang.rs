@@ -80,8 +80,10 @@ pub use cohort::{
 pub use fabric::Fabric;
 pub use launch::{
     End,
+    Hold,
     Job,
     launch,
+    release,
 };
 pub use ledger::{
     Base,

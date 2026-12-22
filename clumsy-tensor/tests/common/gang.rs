@@ -51,6 +51,7 @@ pub fn gang_of<T>(mesh: MeshShape, member: impl AsyncFn(Rc<GangExchange>) -> T) 
             lineage: None,
             job: Entries::default(),
             member: Entries::default(),
+            holds: Box::default(),
         };
         let attempt = Rc::new(join(&bootstrap, &Entries::default()).await.unwrap());
         let exchange = Rc::new(GangExchange::new(attempt.clone(), seating.clone()).unwrap());

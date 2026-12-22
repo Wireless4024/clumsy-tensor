@@ -108,7 +108,8 @@ cargo xtask gang-fault containers             # across two containers: Docker, s
 cargo xtask gang-fault containers --wire eno1,eno2  # the same, over the cable between two ports
 ```
 
-Each table takes about a minute once the launcher is built. The
+Each table takes about a minute once the launcher is built, and about two
+over a cable, whose ports take seconds to agree before each fault. The
 [guide](../runtime/gangs.md#hurt-a-gang-on-purpose) says what every fault
 does and how its job has to end. It is a focused check on one Linux machine,
 and no case of the release suite.

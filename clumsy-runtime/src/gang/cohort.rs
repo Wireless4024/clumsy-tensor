@@ -1795,13 +1795,18 @@ impl Spoke {
 
     /// Send `share` as this gang's part of the entry `entry` of `window`, and take what the
     /// hub reduced the shares to. Both ends reduce the entries of a window in the same order.
+    ///
+    /// The member passes the [point](Attempt::point) `window.share.before` before it sends,
+    /// and `window.result.after` once it holds what the hub reduced.
     pub async fn share(&self, window: &Window, entry: u32, share: &[u8]) -> io::Result<Vec<u8>> {
+        self.hub.own.point("window.share.before").await?;
         let mut landing = HostLanding::new(share.len());
         let (asked, given) = (label(TO_HUB, window, entry), label(FROM_HUB, window, entry));
         let route = &self.hub.link.route;
         let sent = route.send(&asked, &share);
         let taken = route.receive(&given, share.len(), &mut landing);
         self.hub.idle(try_join(sent, taken)).await?;
+        self.hub.own.point("window.result.after").await?;
         Ok(landing.into_bytes())
     }
 
@@ -1823,13 +1828,18 @@ impl Spoke {
 
     /// Wait for the decision on `window`, as long as that takes. A word of the hub's that is
     /// neither that nor one that changes nothing here ends this member's attempt.
+    ///
+    /// The member passes the [point](Attempt::point) `window.outcome.after` once it has the
+    /// decision.
     pub async fn outcome(&self, window: &Window) -> io::Result<Outcome> {
         let number = window.number;
-        match self.next().await? {
-            Some(Word::Outcome(decided)) if decided.window == number => Ok(decided),
-            Some(_) => Err(self.hub.out(format!("the hub did not decide window {number} next"))),
-            None => Err(self.hub.out(format!("the hub parted inside window {number}"))),
-        }
+        let decided = match self.next().await? {
+            Some(Word::Outcome(decided)) if decided.window == number => decided,
+            Some(_) => return Err(self.hub.out(format!("the hub did not decide window {number} next"))),
+            None => return Err(self.hub.out(format!("the hub parted inside window {number}"))),
+        };
+        self.hub.own.point("window.outcome.after").await?;
+        Ok(decided)
     }
 
     /// Say goodbye to the hub and wait for its own, as long as that takes.

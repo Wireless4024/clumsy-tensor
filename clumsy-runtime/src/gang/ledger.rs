@@ -178,8 +178,16 @@ impl Ledger {
     /// is made durable before the choice, so no epoch is based on a mark a crash could take
     /// back, and after the record is linked.
     pub fn mint(&mut self, base: Option<(u64, u64)>) -> io::Result<Started> {
+        self.mint_past(base, || {})
+    }
+
+    /// [Begin](Self::mint) the next epoch, and call `looked` between the look at the epochs
+    /// of the lineage and the link of the record: the two steps another launcher may come
+    /// between.
+    pub(super) fn mint_past(&mut self, base: Option<(u64, u64)>, looked: impl FnOnce()) -> io::Result<Started> {
         self.sync()?;
         let latest = self.latest()?;
+        looked();
         let last = latest.as_ref().map(|(epoch, _)| *epoch);
         if self.minted.is_some() && self.minted != last {
             return Err(io::Error::other(format!(

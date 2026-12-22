@@ -92,6 +92,7 @@ async fn seated(
         lineage: None,
         job: Entries::default(),
         member: Entries::default(),
+        holds: Box::default(),
     };
     let host = std::thread::spawn(move || serve(listener, identity, LONG));
     let attempt = join(&bootstrap, &Entries::default()).await.unwrap();
@@ -807,6 +808,7 @@ async fn pair_as(
         lineage: None,
         job: Entries::default(),
         member: Entries::default(),
+        holds: Box::default(),
     };
     let bootstraps: Vec<Bootstrap> = (0..SLOTS).map(bootstrap).collect();
     let host = std::thread::spawn(move || serve(listener, identity, LONG));

@@ -72,6 +72,7 @@ fn bootstrap(gang: &Identity, slot: u32, rendezvous: &str) -> Bootstrap {
         lineage: None,
         job: Entries::parse("mesh=1x1x2").unwrap(),
         member: Entries::new([("device", format!("card{slot}"))]).unwrap(),
+        holds: Box::default(),
     }
 }
 

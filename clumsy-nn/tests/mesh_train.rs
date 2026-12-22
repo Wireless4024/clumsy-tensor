@@ -803,6 +803,8 @@ fn job_within(name: &str, settings: &[(&str, String)], restarts: u32, pass_deadl
             .filter(|_| settings.iter().all(|(name, _)| *name != "unkept"))
             .map(|(_, path)| std::path::Path::new(path).into()),
         base: None,
+        holds: Box::default(),
+        trace: None,
     };
     let mut program = Command::new(std::env::current_exe().unwrap());
     program

@@ -138,6 +138,9 @@ pub struct Bootstrap {
     pub job: Entries,
     /// Settings of this member, published to the others and not compared.
     pub member: Entries,
+    /// The [points](super::Attempt::point) this member holds at when it reaches them, by
+    /// name. A member holds nowhere unless whoever launched its job asked for it.
+    pub holds: Box<[Box<str>]>,
 }
 
 impl Bootstrap {
@@ -153,6 +156,7 @@ impl Bootstrap {
             lineage,
             job,
             member,
+            holds,
         } = self;
         gang.write(out);
         out.u32(*slot);
@@ -171,6 +175,10 @@ impl Bootstrap {
         }
         job.write(out);
         member.write(out);
+        out.u32(holds.len() as u32);
+        for point in holds {
+            out.text(point);
+        }
     }
 
     /// A bootstrap as [written](Self::write). One that names a slot or a gang its job has
@@ -203,6 +211,7 @@ impl Bootstrap {
             lineage,
             job: Entries::read(from)?,
             member: Entries::read(from)?,
+            holds: (0..from.u32()?).map(|_| from.text()).collect::<io::Result<_>>()?,
         };
         if bootstrap.slot >= bootstrap.gang.slots || bootstrap.gang.gang >= bootstrap.gangs {
             return Err(malformed("a bootstrap names a slot or a gang its job does not have"));

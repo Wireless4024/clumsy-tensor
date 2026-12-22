@@ -16,6 +16,8 @@ use super::{
         Known,
         Lifelines,
         SILENCE,
+        Saw,
+        Seen,
     },
     meeting::{
         Meeting,
@@ -25,7 +27,11 @@ use super::{
     refuse,
 };
 use std::{
-    fs,
+    fmt,
+    fs::{
+        self,
+        File,
+    },
     hash::{
         BuildHasher,
         Hasher,
@@ -42,6 +48,11 @@ use std::{
         Command,
         ExitStatus,
         Stdio,
+    },
+    rc::Rc,
+    sync::atomic::{
+        AtomicU64,
+        Ordering::Relaxed,
     },
     thread,
     time::{
@@ -72,6 +83,96 @@ const LEAVE: Duration = Duration::from_millis(500);
 const TERM: Duration = Duration::from_secs(1);
 /// How long after the hang-up every member and every run of the program has to be gone.
 const REAP: Duration = Duration::from_secs(5);
+/// How many times this process was told to [release] what holds.
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+/// A [point](super::Attempt::point) the members of a job hold at when they reach it.
+///
+/// A job is given holds to see how it takes a fault at a place that is otherwise passed in
+/// no time: the member waits there for as long as whoever runs the job needs to do something
+/// to it. A hold changes no deadline. A member that holds is idle to its launcher, and a peer
+/// that waits on it gives up at the deadline of its pass like on any member that is slow.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Hold {
+    /// The name of the point. A name no member passes holds nobody.
+    pub point: Box<str>,
+    /// The one slot whose member holds there, in every gang. Without one every member does,
+    /// and so does the launcher at a point of its own.
+    pub slot: Option<u32>,
+    /// How long a member holds there before its launcher has it go on. Without a time it
+    /// holds until the launcher is told to [release] what holds.
+    pub lasts: Option<Duration>,
+}
+
+/// Have everything go on that [holds](Hold) in the jobs this process launches: each member
+/// that has said it holds at a point, and a launcher that holds at a point of its own. What
+/// comes to hold after this waits to be released again.
+///
+/// It adds to a count and does nothing else, so a signal handler may call it.
+pub fn release() {
+    RELEASES.fetch_add(1, Relaxed);
+}
+
+/// Where a launcher writes its trace.
+struct Sink {
+    /// When the launcher began: the times of the trace count from here.
+    began: Instant,
+    file: File,
+}
+
+/// One subject's lines in the [trace](Job::trace) of a launcher, which writes none when its
+/// job asked for no trace.
+#[derive(Clone)]
+struct Trace {
+    sink: Option<Rc<Sink>>,
+    subject: Rc<str>,
+}
+
+impl Trace {
+    /// The trace of `job`, which begins now.
+    fn open(job: &Job) -> io::Result<Self> {
+        let sink = match &job.trace {
+            Some(path) => {
+                let at = |error: io::Error| {
+                    let told = format!("the trace at {}: {error}", path.display());
+                    io::Error::new(error.kind(), told)
+                };
+                let file = File::create(path).map_err(at)?;
+                Some(Rc::new(Sink {
+                    began: Instant::now(),
+                    file,
+                }))
+            }
+            None => None,
+        };
+        let subject = format!("job {}", job.name).into();
+        Ok(Self { sink, subject })
+    }
+
+    /// The lines about `subject` in the same trace.
+    fn of(&self, subject: &dyn fmt::Display) -> Self {
+        Self {
+            sink: self.sink.clone(),
+            subject: subject.to_string().into(),
+        }
+    }
+
+    /// Write that `what` is so of the subject now.
+    fn say(&self, what: fmt::Arguments<'_>) {
+        self.at(Instant::now(), what);
+    }
+
+    /// Write that `what` was so of the subject at `at`: one line, with the seconds since the
+    /// launcher began. A line that cannot be written is left out: a trace decides nothing.
+    fn at(&self, at: Instant, what: fmt::Arguments<'_>) {
+        let Some(sink) = &self.sink else {
+            return;
+        };
+        let since = at.saturating_duration_since(sink.began).as_secs_f64();
+        let line = format!("{since:.6} {}: {what}\n", self.subject);
+        let _ = (&sink.file).write_all(line.as_bytes());
+    }
+}
 
 /// One job to start: a gang, or several gangs with the same members that run side by side.
 #[derive(Clone, Debug)]
@@ -116,6 +217,20 @@ pub struct Job {
     /// from, in place of what its ledger [says](Ledger::latest) an epoch after the last
     /// resumes from. A later epoch of the launch resumes from what the ledger says.
     pub base: Option<(u64, u64)>,
+    /// The points the members hold at. Each member that reaches one says so to the launcher,
+    /// which says it on standard error, one line for each, and has the member go on when the
+    /// hold has [lasted](Hold::lasts) or everything that holds is [released](release). Of
+    /// two holds at one point, the one that names the member's slot is the one it holds by.
+    pub holds: Box<[Hold]>,
+    /// A file the launcher writes what it learns of the job to, as it learns it, made anew
+    /// for each launch. A line is the seconds since the launcher began, on its own clock,
+    /// then what the line is about and what happened to it: an epoch or a gang that begins
+    /// or ends, a run of the program that starts or leaves, a member that is seated, told to
+    /// go, holds, is released, finishes or is gone, a gang that fails and over what, the
+    /// hang-up, and a member that is not seen gone. What the launcher's thread of the
+    /// lifelines saw has the time it saw it, so a line may be a moment older than the one
+    /// before it.
+    pub trace: Option<Box<Path>>,
 }
 
 /// How a job ended.
@@ -228,6 +343,32 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     }
     // A fabric this host has no one address in is refused before anything starts.
     job.fabric.local()?;
+    let trace = Trace::open(job)?;
+    trace.say(format_args!("begins: gangs {}, slots {slots}", job.gangs));
+    let ended = epochs(job, slots, &trace, program);
+    match &ended {
+        Ok(ended) => trace.say(format_args!("ends: {}", Told(ended))),
+        Err(error) => trace.say(format_args!("ends over an error of its launcher: {error}")),
+    }
+    ended
+}
+
+/// How a job or a gang ended, as a trace says it.
+struct Told<'a>(&'a End);
+
+impl fmt::Display for Told<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            End::Finished => f.write_str("finished"),
+            End::Refused { gang, slot } => write!(f, "gang {gang} slot {slot} was refused"),
+            End::Failed(reason) => write!(f, "failed: {reason}"),
+            End::Lost(reason) => write!(f, "lost: {reason}"),
+        }
+    }
+}
+
+/// Run the epochs of `job`, whose gangs have `slots` members, to the end of the job.
+fn epochs(job: &Job, slots: u32, trace: &Trace, program: &mut Command) -> io::Result<End> {
     #[cfg(target_os = "linux")]
     tie(program);
     let mut ledger = None;
@@ -271,13 +412,33 @@ pub fn launch(job: &Job, program: &mut Command) -> io::Result<End> {
     let mut restarts = job.restarts;
     loop {
         first.epoch = match &mut ledger {
-            Some(ledger) => begin(job, ledger, base.take())?,
+            Some(ledger) => begin(job, trace, ledger, base.take())?,
             None => first.epoch + 1,
         };
-        if let Some(ended) = epoch(job, &mut first, &mut restarts, program)? {
+        trace.say(format_args!("epoch {} begins", first.epoch));
+        if let Some(ended) = epoch(job, trace, &mut first, &mut restarts, program)? {
             return Ok(ended);
         }
     }
+}
+
+/// Hold the launcher of `job` at its own point `name`, when the job asks for that: say so
+/// on standard error, and go on when the hold has lasted or what holds is released.
+fn hold(job: &Job, trace: &Trace, name: &str) {
+    let own = |hold: &&Hold| *hold.point == *name && hold.slot.is_none();
+    let Some(hold) = job.holds.iter().find(own) else {
+        return;
+    };
+    let taken = RELEASES.load(Relaxed);
+    // One write: the members share this standard error.
+    let line = format!("clumsy gang: the launcher of job {} holds at {name}\n", job.name);
+    let _ = io::stderr().write_all(line.as_bytes());
+    trace.say(format_args!("its launcher holds at {name}"));
+    let until = hold.lasts.map(|lasts| Instant::now() + lasts);
+    while RELEASES.load(Relaxed) == taken && until.is_none_or(|until| Instant::now() < until) {
+        thread::sleep(TICK);
+    }
+    trace.say(format_args!("its launcher is released from {name}"));
 }
 
 /// Have the host kill each run of `program` once its launcher is gone. A run learns of that
@@ -307,8 +468,8 @@ fn tie(program: &mut Command) {
 
 /// Record the next epoch of `job` in the ledger of its lineage, and say on standard error what
 /// the epoch resumes from. The answer is the number of the epoch.
-fn begin(job: &Job, ledger: &mut Ledger, base: Option<(u64, u64)>) -> io::Result<u64> {
-    let started = ledger.mint(base)?;
+fn begin(job: &Job, trace: &Trace, ledger: &mut Ledger, base: Option<(u64, u64)>) -> io::Result<u64> {
+    let started = ledger.mint_past(base, || hold(job, trace, "mint.looked"))?;
     let from = match &started.base {
         Some(base) => format!("resumes from window {} of epoch {}", base.window, base.epoch),
         None => "starts from nothing".into(),
@@ -326,7 +487,13 @@ fn begin(job: &Job, ledger: &mut Ledger, base: Option<(u64, u64)>) -> io::Result
 /// Run one epoch of `job` to its end. Nothing when its hub failed and the job has started
 /// to spend a restart on the next epoch. `last` names the epoch and the incarnation that was
 /// handed out last: no two gangs of a job are of one incarnation.
-fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Command) -> io::Result<Option<End>> {
+fn epoch(
+    job: &Job,
+    trace: &Trace,
+    last: &mut Identity,
+    restarts: &mut u32,
+    program: &mut Command,
+) -> io::Result<Option<End>> {
     let mut next = |gang: u32| {
         last.incarnation += 1;
         Identity { gang, ..last.clone() }
@@ -340,7 +507,7 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
     // The first gang that failed once the hub gang had finished, and why.
     let mut left: Option<Box<str>> = None;
     let hub = next(0);
-    gangs[0] = Some(Running::start(job, hub.clone(), None, program)?);
+    gangs[0] = Some(Running::start(job, trace, hub.clone(), None, program)?);
     // Where the members of the hub listen for the other gangs, by slot, once all have said.
     let mut counterparts: Option<Box<[Box<str>]>> = (job.gangs == 1).then(Box::default);
     loop {
@@ -370,7 +537,7 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
                     reason.clone()
                 };
                 return Ok(match close(&mut gangs, End::Failed(over))? {
-                    End::Failed(_) => spend(job, restarts, &gang, &reason),
+                    End::Failed(_) => spend(job, trace, restarts, &gang, &reason),
                     lost => Some(lost),
                 });
             }
@@ -393,11 +560,12 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
                 left.get_or_insert_with(|| format!("gang {}: {reason}", gang.gang).into());
                 continue;
             }
-            if let Some(ended) = spend(job, restarts, &gang, &reason) {
+            if let Some(ended) = spend(job, trace, restarts, &gang, &reason) {
                 return close(&mut gangs, ended).map(Some);
             }
             let addresses = counterparts.as_deref().expect("a gang that ran was handed its hub");
-            let started = Running::start(job, next(number), Some((hub.incarnation, addresses)), program)?;
+            let hub = Some((hub.incarnation, addresses));
+            let started = Running::start(job, trace, next(number), hub, program)?;
             gangs[number as usize] = Some(started);
         }
         if counterparts.is_none() {
@@ -405,7 +573,8 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
             if let Some(table) = table {
                 let addresses: Box<[Box<str>]> = table.seats().iter().map(counterpart).collect::<io::Result<_>>()?;
                 for number in 1..job.gangs {
-                    let started = Running::start(job, next(number), Some((hub.incarnation, &addresses)), program)?;
+                    let hub = Some((hub.incarnation, &*addresses));
+                    let started = Running::start(job, trace, next(number), hub, program)?;
                     gangs[number as usize] = Some(started);
                 }
                 counterparts = Some(addresses);
@@ -424,7 +593,7 @@ fn epoch(job: &Job, last: &mut Identity, restarts: &mut u32, program: &mut Comma
 
 /// Spend a restart on `gang`, which failed over `reason`, and say so. The answer is how the job
 /// ends when none is left to spend.
-fn spend(job: &Job, restarts: &mut u32, gang: &Identity, reason: &str) -> Option<End> {
+fn spend(job: &Job, trace: &Trace, restarts: &mut u32, gang: &Identity, reason: &str) -> Option<End> {
     let several = job.gangs > 1;
     if *restarts == 0 {
         let reason = if several {
@@ -443,6 +612,7 @@ fn spend(job: &Job, restarts: &mut u32, gang: &Identity, reason: &str) -> Option
     // One write: the members share this standard error.
     let line = format!("clumsy gang: {gang} {again}: {reason}\n");
     let _ = io::stderr().write_all(line.as_bytes());
+    trace.say(format_args!("gang {} {again}", gang.gang));
     None
 }
 
@@ -498,13 +668,28 @@ struct Running {
     cleared: bool,
     /// Whether the launcher [says](Job::record) who the members were once the gang has ended.
     record: bool,
+    /// The points the job has its members [hold](Job::holds) at.
+    holds: Box<[Hold]>,
+    /// The members that hold: the slot, the point, and when the hold has lasted.
+    holding: Vec<(u32, Box<str>, Option<Instant>)>,
+    /// How many times this process had been told to [release] what holds when the gang last
+    /// looked.
+    released: u64,
+    trace: Trace,
 }
 
 impl Running {
     /// Run the program for `gang`, which is one incarnation of a gang of `job`. A gang
     /// other than the hub is handed `hub`: the hub's incarnation, and where its members
     /// listen for the other gangs, by slot.
-    fn start(job: &Job, gang: Identity, hub: Option<(u64, &[Box<str>])>, program: &mut Command) -> io::Result<Self> {
+    fn start(
+        job: &Job,
+        trace: &Trace,
+        gang: Identity,
+        hub: Option<(u64, &[Box<str>])>,
+        program: &mut Command,
+    ) -> io::Result<Self> {
+        let trace = trace.of(&gang);
         // The meeting point and the lifelines listen where a member's sessions reach this host.
         let address = job.fabric.local()?;
         let listener = TcpListener::bind((address, 0))?;
@@ -525,8 +710,18 @@ impl Running {
             lineage: job.lineage.as_deref().and_then(Path::to_str).map(Into::into),
             job: job.settings.clone(),
             member: settings.clone(),
+            holds: job
+                .holds
+                .iter()
+                .filter(|hold| hold.slot.is_none_or(|of| of == slot))
+                .map(|hold| hold.point.clone())
+                .collect(),
         };
         let lifelines = Lifelines::open((0..).zip(&job.members).map(seat).collect(), address)?;
+        trace.say(format_args!(
+            "begins, its lifelines at {} and its meeting point at {rendezvous}",
+            lifelines.address()
+        ));
         let invitation = Invitation {
             launcher: lifelines.address().into(),
             incarnation: gang.incarnation,
@@ -540,6 +735,7 @@ impl Running {
             host: lifeline::host(),
             runs: Vec::with_capacity(runs as usize),
             unkilled: Vec::new(),
+            trace: trace.clone(),
         };
         for run in 0..runs {
             // A gang started in part is no gang: the runs that did start go with the error.
@@ -547,6 +743,7 @@ impl Running {
             let child = child.map_err(|error| {
                 io::Error::new(error.kind(), format!("run {run} of the program did not start: {error}"))
             })?;
+            trace.say(format_args!("run {run} of its program is process {}", child.id()));
             starts.runs.push(Start {
                 child,
                 left: None,
@@ -565,12 +762,82 @@ impl Running {
             left: 0,
             cleared: false,
             record: job.record,
+            holds: job.holds.clone(),
+            holding: Vec::new(),
+            released: RELEASES.load(Relaxed),
+            trace,
         })
+    }
+
+    /// Have the members go on whose hold has lasted or was released, then take in what the
+    /// lifelines saw of the members since the last look. A release is of what holds when it
+    /// is taken: a member that says it holds from here on waits for the next.
+    fn heed(&mut self) {
+        let Self {
+            gang,
+            lifelines,
+            holds,
+            holding,
+            released,
+            trace,
+            ..
+        } = self;
+        let now = Instant::now();
+        let releases = RELEASES.load(Relaxed);
+        let all = releases != core::mem::replace(released, releases);
+        holding.retain(|(slot, point, until)| {
+            let due = all || until.is_some_and(|until| now >= until);
+            if due {
+                lifelines.release(*slot);
+                trace.at(now, format_args!("slot {slot} is released from {point}"));
+            }
+            !due
+        });
+        let mut watch = lifelines.watch();
+        for Seen { at, slot, what } in core::mem::take(&mut watch.seen) {
+            let known = watch.members[slot as usize].as_ref().expect("a member that was seen");
+            match what {
+                Saw::Seated => {
+                    let Known {
+                        process, host, address, ..
+                    } = known;
+                    trace.at(
+                        at,
+                        format_args!("slot {slot} is seated, process {process} on {host} at {address}"),
+                    );
+                }
+                Saw::Holds(point) => {
+                    // One write: the members share this standard error.
+                    let line = format!("clumsy gang: {gang} slot {slot} holds at {point}\n");
+                    let _ = io::stderr().write_all(line.as_bytes());
+                    trace.at(at, format_args!("slot {slot} holds at {point}"));
+                    // A hold of the one slot goes before a hold of every slot.
+                    let asked = |hold: &&Hold| *hold.point == *point && hold.slot.is_none_or(|of| of == slot);
+                    let asked = holds.iter().filter(asked).max_by_key(|hold| hold.slot.is_some());
+                    let until = asked.and_then(|hold| hold.lasts).map(|lasts| at + lasts);
+                    holding.push((slot, point, until));
+                }
+                Saw::Finished => trace.at(at, format_args!("slot {slot} has finished")),
+                Saw::Gone => {
+                    holding.retain(|(held, ..)| *held != slot);
+                    trace.at(at, format_args!("slot {slot} is gone: it {}", known.left()));
+                }
+            }
+        }
+    }
+
+    /// A gang that ended as `ended` says so in the trace.
+    fn ended(&self, ended: io::Result<End>) -> io::Result<Option<End>> {
+        if let Ok(ended) = &ended {
+            self.trace.say(format_args!("ends: {}", Told(ended)));
+        }
+        ended.map(Some)
     }
 
     /// Look at the gang once, without waiting on it. The answer is how the gang ended, once
     /// it has and no run of its program is left.
     fn tick(&mut self, job: &Job) -> io::Result<Option<End>> {
+        self.heed();
         self.starts.look()?;
         // The thread of the lifelines ended over an error of its own and let go of every
         // member: what the gang looks like from here on says nothing about it.
@@ -582,13 +849,15 @@ impl Running {
             if (here || self.starts.running()) && Instant::now() < *settled {
                 return Ok(None);
             }
-            return self.failed().map(Some);
+            let ended = self.failed();
+            return self.ended(ended);
         }
         if let Some(parted) = self.parting {
             if self.starts.running() && Instant::now() < parted {
                 return Ok(None);
             }
-            return self.parted().map(Some);
+            let ended = self.parted();
+            return self.ended(ended);
         }
         if let Some(gathering) = &mut self.meeting {
             let gathered = gathering.step(Duration::ZERO);
@@ -600,6 +869,7 @@ impl Running {
                 Ok(true) => {
                     self.started = true;
                     self.meeting = None;
+                    self.trace.say(format_args!("every member is told to go"));
                 }
                 Ok(false) => {}
                 Err(error) => return Ok(self.fail(Some(format!("the gang did not start: {error}")))),
@@ -646,6 +916,7 @@ impl Running {
         if parted {
             self.meeting = None;
             self.parting = Some(Instant::now() + SETTLE);
+            self.trace.say(format_args!("every member has finished"));
         }
         Ok(None)
     }
@@ -653,6 +924,8 @@ impl Running {
     /// The gang has failed over `cause`, or over a member that left badly when there is none.
     /// Its members get a short while to end on their own.
     fn fail(&mut self, cause: Option<String>) -> Option<End> {
+        let over = cause.as_deref().unwrap_or("a member left badly");
+        self.trace.say(format_args!("fails: {over}"));
         self.meeting = None;
         self.failing = Some((cause.map(Into::into), Instant::now() + SETTLE));
         None
@@ -766,21 +1039,7 @@ impl Running {
                     let listened = seats.and_then(|seats| seats.get(slot));
                     let listened = listened.map(|seat| format!(", listened at {}", seat.session));
                     let listened = listened.unwrap_or_default();
-                    // What a member said may run over several lines, and its line here is one.
-                    let said = |why: &str| why.replace(['\n', '\r'], " ");
-                    let how = match &known.word {
-                        Some((true, why)) => Some(format!("was refused: {}", said(why))),
-                        Some((false, why)) => Some(format!("failed: {}", said(why))),
-                        None => known.finished().then(|| "finished".to_owned()),
-                    };
-                    // What a member said or did before it stayed is kept.
-                    let left = match (how, known.here()) {
-                        (Some(how), false) => how,
-                        (Some(how), true) => format!("{how}, and was not seen gone"),
-                        (None, true) => "was not seen gone".to_owned(),
-                        (None, false) if known.dismissed => "was hung up on".to_owned(),
-                        (None, false) => "left without a word".to_owned(),
-                    };
+                    let left = known.left();
                     format!(
                         "was process {process} on {host} at {address}{listened}, sent {sent} bytes, received \
                          {received} bytes and {left}"
@@ -800,6 +1059,7 @@ impl Running {
         self.cleared = true;
         self.meeting = None;
         self.lifelines.dismiss();
+        self.trace.say(format_args!("its members are hung up on"));
         // A member that was there is told to leave, and leaves with a status that is the
         // launcher's doing, itself or through whatever started it.
         let dismissed = |known: &Known| known.dismissed;
@@ -810,6 +1070,7 @@ impl Running {
         let hung_up = Instant::now();
         let (mut asked, mut killed) = (false, false);
         loop {
+            self.heed();
             self.starts.look()?;
             // A thread of the lifelines that ended over an error of its own let go of every
             // member with it. They leave, nothing more is seen of them, and the error is
@@ -847,6 +1108,9 @@ impl Running {
                     return Err(error);
                 }
                 let unseen = format!("{} not seen gone {REAP:?} after the launcher hung up", here.join(" "));
+                if !here.is_empty() {
+                    self.trace.say(format_args!("{unseen}"));
+                }
                 return Ok((!here.is_empty()).then(|| unseen.into()));
             }
             thread::sleep(TICK);
@@ -902,13 +1166,22 @@ struct Starts {
     runs: Vec<Start>,
     /// The kills that failed, by run.
     unkilled: Vec<(usize, io::Error)>,
+    trace: Trace,
 }
 
 impl Starts {
     /// Note the runs that have left since the last look.
     fn look(&mut self) -> io::Result<()> {
-        for start in self.runs.iter_mut().filter(|start| start.left.is_none()) {
+        for (run, start) in (0..).zip(&mut self.runs) {
+            if start.left.is_some() {
+                continue;
+            }
             start.left = start.child.try_wait()?;
+            if let Some(status) = start.left {
+                let run: usize = run;
+                self.trace
+                    .say(format_args!("run {run} of its program left with {status}"));
+            }
         }
         Ok(())
     }
@@ -942,7 +1215,12 @@ impl Starts {
 
     /// Ask every run that has not left to end.
     fn ask(&mut self) {
-        for start in self.runs.iter_mut().filter(|start| start.left.is_none()) {
+        for (run, start) in (0..).zip(&mut self.runs) {
+            if start.left.is_some() {
+                continue;
+            }
+            let run: usize = run;
+            self.trace.say(format_args!("run {run} of its program is asked to end"));
             start.ended = true;
             // SAFETY: a signal to a child of this process that it has not waited for, so the
             // number still names that child.
@@ -959,6 +1237,7 @@ impl Starts {
             if start.left.is_some() {
                 continue;
             }
+            self.trace.say(format_args!("run {run} of its program is killed"));
             start.ended = true;
             if let Err(error) = start.child.kill() {
                 self.unkilled.push((run, error));

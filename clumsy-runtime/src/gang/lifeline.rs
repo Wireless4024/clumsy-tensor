@@ -66,6 +66,7 @@ use std::{
         OnceLock,
         PoisonError,
         atomic::{
+            AtomicBool,
             AtomicU8,
             AtomicU64,
             Ordering::Relaxed,
@@ -85,9 +86,10 @@ use std::{
 const OPENING: &str = "clumsy arrival 1";
 /// What a launcher answers an arrival it seats, before the bootstrap.
 const SEATED: u8 = 1;
-/// What a member says is a beat or its last word, each behind its tag.
+/// What a member says is a beat, its last word, or the point it holds at, each behind its tag.
 const BEAT_TAG: u8 = 1;
 const WORD_TAG: u8 = 2;
+const HOLD_TAG: u8 = 3;
 /// A tag, a stage, a count, the bytes sent and received, and the number of the beat.
 const BEAT_BYTES: usize = 1 + 1 + 8 + 8 + 8 + 8;
 /// No arrival and no last word is longer.
@@ -97,6 +99,9 @@ const WHY_MAX: usize = 4096;
 /// What a launcher sends in place of an echo before it hangs up on a member: the gang has
 /// ended, and the member leaves without a word of its own.
 const DISMISSED: u64 = u64::MAX;
+/// What a launcher sends in place of an echo to a member that holds at a point: the member
+/// goes on from there.
+const RELEASED: u64 = u64::MAX - 1;
 /// How often a member beats.
 const BEAT: Duration = Duration::from_millis(100);
 /// How many beats a member remembers the sending of while their echoes are out.
@@ -154,6 +159,8 @@ struct Pulse {
     /// The bytes of the transfers this member has sent to its peers and received from them.
     bytes_out: AtomicU64,
     bytes_in: AtomicU64,
+    /// The launcher has released this member since it last said that it holds at a point.
+    released: AtomicBool,
     /// Both threads say things to the launcher, one piece at a time.
     line: Mutex<Line>,
 }
@@ -258,6 +265,25 @@ impl Lifeline {
     /// Count `bytes` of a transfer that have landed from a peer.
     pub fn received(&self, bytes: usize) {
         self.0.bytes_in.fetch_add(bytes as u64, Relaxed);
+    }
+
+    /// Tell the launcher that this member holds at `point` until it is
+    /// [released](Self::released).
+    pub fn hold(&self, point: &str) -> io::Result<()> {
+        let mut held = Writer::default();
+        held.text(point);
+        let mut said = vec![HOLD_TAG];
+        said.extend(held.frame());
+        // A launcher releases a member once for each time the member says it holds, so a
+        // release that comes from here on is of this hold.
+        self.0.released.store(false, Relaxed);
+        self.0.line().launcher.write_all(&said)
+    }
+
+    /// Whether the launcher has released this member since it last said that it
+    /// [holds](Self::hold).
+    pub fn released(&self) -> bool {
+        self.0.released.load(Relaxed)
     }
 }
 
@@ -367,6 +393,7 @@ pub(super) fn arrive(invitation: &Invitation) -> io::Result<Bootstrap> {
         moved: AtomicU64::new(0),
         bytes_out: AtomicU64::new(0),
         bytes_in: AtomicU64::new(0),
+        released: AtomicBool::new(false),
         line: Mutex::new(Line {
             launcher,
             number: 0,
@@ -443,6 +470,10 @@ fn beat(mut launcher: TcpStream, pulse: &Pulse, mut echoed: Instant) -> ! {
                 if number == DISMISSED {
                     leave();
                 }
+                if number == RELEASED {
+                    pulse.released.store(true, Relaxed);
+                    continue;
+                }
                 if let Some(sent) = pulse.sent(number) {
                     echoed = echoed.max(sent);
                 }
@@ -504,6 +535,27 @@ pub(super) struct Known {
     /// The launcher hung up on the member before its end closed and before it said a word:
     /// how it left says nothing about the gang.
     pub dismissed: bool,
+    /// The point the member said it holds at, until the launcher releases it.
+    pub held: Option<Box<str>>,
+}
+
+/// Something the launcher's thread saw of the member in a slot, and when.
+pub(super) struct Seen {
+    pub at: Instant,
+    pub slot: u32,
+    pub what: Saw,
+}
+
+/// What the launcher's thread tells of a member as it happens.
+pub(super) enum Saw {
+    /// The member arrived and was seated.
+    Seated,
+    /// The member said it holds at this point.
+    Holds(Box<str>),
+    /// The member said it has parted from its gang.
+    Finished,
+    /// The member's end of the lifeline closed.
+    Gone,
 }
 
 impl Known {
@@ -527,6 +579,26 @@ impl Known {
     pub fn here(&self) -> bool {
         !self.gone
     }
+
+    /// How the member left, as far as its lifeline says, in the words that follow "it" or
+    /// its slot.
+    pub fn left(&self) -> String {
+        // What a member said may run over several lines, and this is part of one.
+        let said = |why: &str| why.replace(['\n', '\r'], " ");
+        let how = match &self.word {
+            Some((true, why)) => Some(format!("was refused: {}", said(why))),
+            Some((false, why)) => Some(format!("failed: {}", said(why))),
+            None => self.finished().then(|| "finished".to_owned()),
+        };
+        // What a member said or did before it stayed is kept.
+        match (how, self.here()) {
+            (Some(how), false) => how,
+            (Some(how), true) => format!("{how}, and was not seen gone"),
+            (None, true) => "was not seen gone".to_owned(),
+            (None, false) if self.dismissed => "was hung up on".to_owned(),
+            (None, false) => "left without a word".to_owned(),
+        }
+    }
 }
 
 /// What the launcher's thread knows of the members of one gang incarnation.
@@ -540,6 +612,10 @@ pub(super) struct Watch {
     pub turned_away: Option<Box<str>>,
     /// What ended the thread, when something did.
     pub error: Option<io::Error>,
+    /// What the thread saw of the members and the launcher has not taken, oldest first.
+    pub seen: Vec<Seen>,
+    /// The slots whose members the launcher has go on from the point they hold at.
+    release: Vec<u32>,
     /// The launcher has ended the gang: its members are told and hung up on.
     dismiss: bool,
     /// The launcher is done with the lifelines.
@@ -614,6 +690,8 @@ impl Lifelines {
             looked_at: Instant::now(),
             turned_away: None,
             error: None,
+            seen: Vec::new(),
+            release: Vec::new(),
             dismiss: false,
             close: false,
             asked: 0,
@@ -677,6 +755,13 @@ impl Lifelines {
                 .unwrap_or_else(PoisonError::into_inner);
             watch = waited;
         }
+    }
+
+    /// Have the member in `slot` go on from the point it holds at. A member that holds
+    /// nowhere is told nothing.
+    pub fn release(&self, slot: u32) {
+        self.watch().release.push(slot);
+        self.wake();
     }
 
     /// End the gang for its members: no program arrives any more, and each member that is
@@ -859,11 +944,40 @@ impl Keeper {
             };
             let known = watch.members[slot].as_mut().expect("a lifeline has its member");
             let open = arrived(lifeline, said);
-            if !heard(known, lifeline, said, now) || !open {
+            let was = (known.finished(), known.held.clone());
+            let whole = heard(known, lifeline, said, now);
+            let mut saw = |what| {
+                let slot = slot as u32;
+                watch.seen.push(Seen { at: now, slot, what });
+            };
+            if let Some(point) = known.held.clone().filter(|_| known.held != was.1) {
+                saw(Saw::Holds(point));
+            }
+            if known.finished() && !was.0 {
+                saw(Saw::Finished);
+            }
+            if !whole || !open {
                 known.gone = true;
                 *line = None;
+                saw(Saw::Gone);
             }
         }
+        let Watch { release, members, .. } = &mut *watch;
+        release.retain(|slot| {
+            let slot = *slot as usize;
+            let (Some(known), Some((lifeline, _))) = (&mut members[slot], &self.lines[slot]) else {
+                return false;
+            };
+            if known.held.is_none() {
+                return false;
+            }
+            // A member whose line takes no more is asked again at the next look.
+            let told = (&*lifeline).write(&RELEASED.to_be_bytes());
+            if told.is_ok_and(|told| told == RELEASED.to_be_bytes().len()) {
+                known.held = None;
+            }
+            known.held.is_some()
+        });
         if watch.dismiss && !self.dismissed {
             self.dismissed = true;
             self.listener = None;
@@ -964,6 +1078,12 @@ impl Keeper {
             word: None,
             gone: false,
             dismissed: false,
+            held: None,
+        });
+        watch.seen.push(Seen {
+            at: now,
+            slot: slot as u32,
+            what: Saw::Seated,
         });
         self.lines[slot] = Some((stranger, rest.to_vec()));
     }
@@ -996,9 +1116,9 @@ fn passing(error: &io::Error) -> bool {
     of_the_way || matches!(kind, Interrupted | ConnectionAborted)
 }
 
-/// Take the beats and the last word out of `said`, which the member `known` sent over
-/// `lifeline`, and echo the newest beat. False when the member says something that is
-/// neither: nothing more is read from it.
+/// Take the beats, the last word and the point the member holds at out of `said`, which the
+/// member `known` sent over `lifeline`, and echo the newest beat. False when the member says
+/// something that is none of them: nothing more is read from it.
 fn heard(known: &mut Known, lifeline: &TcpStream, said: &mut Vec<u8>, now: Instant) -> bool {
     let mut taken = 0;
     let mut newest = None;
@@ -1021,7 +1141,7 @@ fn heard(known: &mut Known, lifeline: &TcpStream, said: &mut Vec<u8>, now: Insta
                 newest = Some(&beat[26..]);
                 taken += BEAT_BYTES;
             }
-            Some(&WORD_TAG) => {
+            Some(&(WORD_TAG | HOLD_TAG)) => {
                 let Some(header) = rest.get(1..5) else {
                     break true;
                 };
@@ -1032,14 +1152,21 @@ fn heard(known: &mut Known, lifeline: &TcpStream, said: &mut Vec<u8>, now: Insta
                 let Some(fields) = rest.get(5..5 + length) else {
                     break true;
                 };
-                let mut word = Reader(fields);
-                let (Ok(refused), Ok(why)) = (word.u8(), word.text()) else {
-                    break false;
-                };
-                // What a member says once the launcher has hung up on it says nothing about
-                // the gang, and its first word is the one that counts.
-                if !known.dismissed && known.word.is_none() {
-                    known.word = Some((refused != 0, why));
+                let mut said = Reader(fields);
+                if rest[0] == HOLD_TAG {
+                    let Ok(point) = said.text() else {
+                        break false;
+                    };
+                    known.held = Some(point);
+                } else {
+                    let (Ok(refused), Ok(why)) = (said.u8(), said.text()) else {
+                        break false;
+                    };
+                    // What a member says once the launcher has hung up on it says nothing
+                    // about the gang, and its first word is the one that counts.
+                    if !known.dismissed && known.word.is_none() {
+                        known.word = Some((refused != 0, why));
+                    }
                 }
                 taken += 5 + length;
             }
@@ -1087,6 +1214,7 @@ mod tests {
             word: None,
             gone: false,
             dismissed: false,
+            held: None,
         }
     }
 
@@ -1096,6 +1224,8 @@ mod tests {
             looked_at: now,
             turned_away: None,
             error: None,
+            seen: Vec::new(),
+            release: Vec::new(),
             dismiss: false,
             close: false,
             asked: 0,
