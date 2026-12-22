@@ -251,9 +251,14 @@ end of the job too.
 A gang that was lost and [started again](#what-ends-a-gang) calls
 the hub as the first incarnation did, and every member of the hub that still
 stands answers the member in its slot. The hub's session with the earlier
-incarnation ends there, and the caller is held to what the cohort agreed
-before. From then on the gang *asks*: it is part of no window, and waits as a
-spoke waits for its hub. Taking it back is the publisher's program's call:
+incarnation ends there. A member of the hub that still gathers seats the
+caller where the earlier incarnation sat, or would have: to that member the
+gang was never lost. A member that has gathered holds the caller to what the
+cohort agreed before, and from then on the gang *asks* there: it is part of
+no window, and waits as a spoke waits for its hub. The members of the hub
+gather each on their own, so a gang lost while the publisher has gathered
+and another member has not is seated in that slot and asks in the
+publisher's. Taking it back is the publisher's program's call:
 
 ```rust,ignore
 for member in hub.asking() {
@@ -645,7 +650,8 @@ The runtime has these of its own. The last one holds the launcher itself:
 
 | Point | Who passes it | Where |
 | --- | --- | --- |
-| `window.share.before` | a member of a gang other than the hub, in a [window](#run-several-gangs-as-one-job) | Before it sends its share of an entry |
+| `cohort.call.before` | a member of a gang other than the hub | Before it calls the hub's member in its slot. A member of the hub gathers for as long as a caller of its slot holds here |
+| `window.share.before` | the same member, in a [window](#run-several-gangs-as-one-job) | Before it sends its share of an entry |
 | `window.result.after` | the same member | Once it holds what the hub reduced the shares of that entry to |
 | `window.outcome.after` | the same member | Once it has the decision on the window |
 | `mint.looked` | the launcher of a job with a [lineage](#keep-a-lineage) | Between its look at the epochs of the lineage and the link of the record of the next one. A second launcher that begins an epoch meanwhile takes the name, and the one that held begins nothing |
@@ -854,8 +860,8 @@ which holds directories and links and no file: `docker image rm` removes it.
 - **Nothing is removed from a lineage.** Records, marks and what the program
   wrote stay until someone deletes the directory.
 - **A gang that starts again alone is taken back only by the hub's
-  program.** The hub answers it and holds it, and nothing of its state is
-  carried over or checked by the cohort. A window a gang was lost in stays
+  program,** once the hub has gathered. The hub answers it and holds it, and
+  nothing of its state is carried over or checked by the cohort. A window a gang was lost in stays
   void for the gangs that are left.
 - **A gang that is not taken back waits for the rest of the job.** Its
   processes stay, idle, with whatever they loaded, and cost no further

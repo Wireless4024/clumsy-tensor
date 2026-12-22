@@ -733,8 +733,10 @@ fn a_caller_that_is_no_spoke_of_the_cohort_is_left_out() {
         // A gang of the cohort that means another incarnation of the hub.
         callers.push(started(identity(1), listens(4)).await);
         let first = started(identity(1), here.clone()).await;
-        // The gang that is seated calls again, as a later incarnation of it would.
+        // The gang that is seated calls again while its hub still gathers, as the incarnation
+        // a launcher starts in its place does, and then once more as the one that is over.
         let again = started(other(|stranger| stranger.incarnation = 60), here.clone()).await;
+        let stale = started(identity(1), here.clone()).await;
         let second = started(identity(2), here.clone()).await;
 
         let calls = async {
@@ -743,12 +745,20 @@ fn a_caller_that_is_no_spoke_of_the_cohort_is_left_out() {
                 assert!(caller.check().is_err());
             }
             let first = Spoke::call(&first).await?;
-            assert!(Spoke::call(&again).await.is_err());
+            // A later incarnation says that the earlier one is over: it is seated in its
+            // place, and the hub's session with the earlier one ends.
+            let again = Spoke::call(&again).await?;
+            assert!(first.opened().await.is_err());
+            assert!(Spoke::call(&stale).await.is_err());
             let second = Spoke::call(&second).await?;
-            io::Result::Ok((first, second))
+            io::Result::Ok((again, second))
         };
         let (gathered, (one, two)) = try_join(Publisher::gather(&hub), calls).await.unwrap();
-        assert_eq!(*gathered.standing(), [member(0), member(1), member(2)]);
+        let later = Member {
+            gang: 1,
+            incarnation: 60,
+        };
+        assert_eq!(*gathered.standing(), [member(0), later, member(2)]);
         // A hub gathers once, and a member that was handed no hub has none to call.
         assert!(
             Publisher::gather(&hub)

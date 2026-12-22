@@ -266,8 +266,8 @@ fn a_member_the_launcher_started() {
     // A job of several gangs says what its members do in a setting they all hold.
     let ran = match bootstrap.job.get("cohort") {
         #[cfg(unix)]
-        Some(part @ ("spoke-comes-back" | "spoke-stays-out")) => {
-            clumsy_runtime::run(windows(&bootstrap, part == "spoke-comes-back"))
+        Some(part @ ("spoke-comes-back" | "spoke-stays-out" | "takes-back")) => {
+            clumsy_runtime::run(windows(&bootstrap, part != "spoke-stays-out", part != "takes-back"))
         }
         Some(part) => clumsy_runtime::run(cohort(&bootstrap, part)),
         None => clumsy_runtime::run(member(&bootstrap, role)),
@@ -919,8 +919,28 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
     let last = attempt.slot() + 1 == gang.slots;
     let share = (u64::from(gang.gang) + 1).to_be_bytes();
     let add = async |shares: Vec<(u32, Vec<u8>)>| Ok(total(&share, &shares));
+    // In the part where the gangs agree before their window, one member of gang 1 holds
+    // other bytes than its hub.
+    let agrees = part == "spoke-disagrees";
+    let plan: &[u8] = if gang.gang == 1 && attempt.slot() == 0 {
+        b"two"
+    } else {
+        b"one"
+    };
     let (sum, outcome) = if gang.gang != 0 {
+        if gang.gang == 2 {
+            // A job that asks for it holds the last gang here, so that its hub has gathered
+            // the others and still gathers.
+            attempt.point("the.calling").await?;
+        }
         let spoke = Spoke::call(&attempt).await?;
+        if gang.gang == 1 {
+            // And the first gang here, once its hub has answered it.
+            attempt.point("the.called").await?;
+        }
+        if agrees {
+            spoke.agree("plan", plan).await?;
+        }
         let window = spoke
             .opened()
             .await?
@@ -964,6 +984,12 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
             // Longer than a member that runs may go without a wait on a peer.
             attempt.idle(sleep(REQUEST)).await?;
         }
+        if agrees {
+            // A job that asks for it holds the publisher here, while its spokes wait for what
+            // it holds.
+            attempt.point("the.agreeing").await?;
+            hub.agree("plan", plan).await?;
+        }
         let window = hub.open(0, b"").await?;
         #[cfg(unix)]
         match part {
@@ -979,6 +1005,9 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
         (sum, outcome)
     } else {
         let relay = Relay::gather(&attempt).await?;
+        if agrees {
+            relay.agree("plan", plan).await?;
+        }
         let window = relay
             .opened()
             .await?
@@ -1005,10 +1034,10 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
 }
 
 /// A member of a job of several gangs whose cohort runs two windows. Gang 1 dies inside the
-/// first. The hub opens the second once the gang the launcher started again has called: with
-/// that gang when it `takes` it back, and without it otherwise.
+/// first when it `dies` by itself. The hub opens the second once a gang the launcher started
+/// again has called: with that gang when it `takes` it back, and without it otherwise.
 #[cfg(unix)]
-async fn windows(bootstrap: &Bootstrap, takes: bool) -> io::Result<()> {
+async fn windows(bootstrap: &Bootstrap, takes: bool, dies: bool) -> io::Result<()> {
     let attempt = join(bootstrap, &Entries::default()).await?;
     attempt.start().await?;
     let gang = attempt.gang().clone();
@@ -1023,7 +1052,7 @@ async fn windows(bootstrap: &Bootstrap, takes: bool) -> io::Result<()> {
     };
     if gang.gang != 0 {
         // The gangs the launcher starts first are the first incarnations of the job.
-        let dies = gang.gang == 1 && slot + 1 == gang.slots && gang.incarnation <= u64::from(bootstrap.gangs);
+        let dies = dies && gang.gang == 1 && slot + 1 == gang.slots && gang.incarnation <= u64::from(bootstrap.gangs);
         let spoke = Spoke::call(&attempt).await?;
         while let Some(window) = spoke.opened().await? {
             if dies {
@@ -1041,6 +1070,8 @@ async fn windows(bootstrap: &Bootstrap, takes: bool) -> io::Result<()> {
                 while hub.asking().is_empty() {
                     attempt.idle(sleep(Duration::from_millis(20))).await?;
                 }
+                // A job that asks for it holds the publisher here, with a gang that asks.
+                attempt.point("the.taking").await?;
                 // The publisher holds the caller of its own slot, and a relay waits for the
                 // one of its own when the window opens before that one has called.
                 if takes {
@@ -1465,23 +1496,73 @@ fn told_until(
     launcher: &mut Command,
     said: &str,
     times: usize,
-) -> (std::process::Child, String, impl std::io::BufRead) {
-    use std::io::{
-        BufRead as _,
-        BufReader,
-    };
+) -> (std::process::Child, String, impl std::io::BufRead + use<>) {
+    use std::io::BufReader;
     use std::process::Stdio;
     let mut launcher = launcher.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let mut rest = BufReader::new(launcher.stderr.take().unwrap());
     let mut told = String::new();
-    while told.lines().filter(|line| line.contains(said)).count() < times {
-        assert_ne!(
-            rest.read_line(&mut told).unwrap(),
-            0,
-            "nothing more said {said:?}: {told}"
-        );
-    }
+    hear(&mut rest, &mut told, said, times);
     (launcher, told, rest)
+}
+
+/// Read what a launcher says from `rest` into `told` until `times` of its lines hold `said`.
+#[cfg(unix)]
+fn hear(rest: &mut impl std::io::BufRead, told: &mut String, said: &str, times: usize) {
+    while told.lines().filter(|line| line.contains(said)).count() < times {
+        assert_ne!(rest.read_line(told).unwrap(), 0, "nothing more said {said:?}: {told}");
+    }
+}
+
+/// The launcher of a job with `options` that writes a trace, and the file it writes it to,
+/// which `name` tells apart from the other tests'.
+#[cfg(unix)]
+fn tracing(name: &str, options: &[&str]) -> (Command, std::path::PathBuf) {
+    let trace = std::env::temp_dir().join(format!("clumsy-gang-trace-{name}-{}", std::process::id()));
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
+    launcher.args(options);
+    launcher.arg("--trace").arg(&trace);
+    launcher.arg("--").arg(std::env::current_exe().unwrap());
+    launcher.args(["--exact", MEMBER, "--nocapture"]);
+    (launcher, trace)
+}
+
+/// The process that `trace` says was seated last in `slot` of gang `gang`, whichever
+/// incarnation of the gang that is.
+#[cfg(unix)]
+fn seated(trace: &std::path::Path, gang: u32, slot: u32) -> libc::pid_t {
+    let lines = std::fs::read_to_string(trace).unwrap();
+    let (of, seat) = (
+        format!(" gang {gang} incarnation "),
+        format!(": slot {slot} is seated, process "),
+    );
+    let seated = lines.lines().rfind(|line| line.contains(&of) && line.contains(&seat));
+    let seated = seated.unwrap_or_else(|| panic!("{lines}"));
+    let process = seated.split(" process ").nth(1).unwrap().split(' ').next().unwrap();
+    process.parse().unwrap()
+}
+
+/// Send `signal` to `process`, which this test started or its launcher did.
+#[cfg(unix)]
+fn signal(process: impl TryInto<libc::pid_t>, signal: libc::c_int) {
+    let process = process.try_into().ok().expect("a process has a number libc can name");
+    // SAFETY: a signal libc names, to a process of this test's own job.
+    assert_eq!(unsafe { libc::kill(process, signal) }, 0);
+}
+
+/// Wait for `launcher` to end: its status, what its members wrote and all it said, after
+/// `told`.
+#[cfg(unix)]
+fn ended(
+    mut launcher: std::process::Child,
+    mut rest: impl std::io::Read,
+    mut told: String,
+) -> (Option<i32>, String, String) {
+    use std::io::Read as _;
+    rest.read_to_string(&mut told).unwrap();
+    let mut said = String::new();
+    launcher.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+    (launcher.wait().unwrap().code(), said, told)
 }
 
 /// The seconds at which the line of `trace` that ends with `what` was written, and the
@@ -1623,47 +1704,19 @@ fn of_two_launchers_on_one_lineage_the_one_that_links_second_begins_nothing() {
 /// Gives what the members printed and what the launcher said.
 #[cfg(unix)]
 fn a_spoke_killed_at(point: &str) -> (String, String) {
-    use std::io::{
-        BufRead as _,
-        Read as _,
-    };
-    let trace = std::env::temp_dir().join(format!("clumsy-gang-trace-{point}-{}", std::process::id()));
-    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
-    launcher.args(job("cohort=window", &["--pass-deadline-ms", "10000", "--hold", point]));
-    launcher.arg("--trace").arg(&trace);
-    launcher.arg("--").arg(std::env::current_exe().unwrap());
-    launcher.args(["--exact", MEMBER, "--nocapture"]);
-    let holds = format!(" holds at {point}");
-    let (mut launcher, mut told, mut rest) = told_until(&mut launcher, &holds, 4);
+    let options = job("cohort=window", &["--pass-deadline-ms", "10000", "--hold", point]);
+    let (mut launcher, trace) = tracing(point, &options);
+    let (launcher, mut told, mut rest) = told_until(&mut launcher, &format!(" holds at {point}"), 4);
     // The launcher's trace says which process a member is, whichever gang it is of.
-    let lines = std::fs::read_to_string(&trace).unwrap();
-    let seated = |line: &&str| line.contains(" gang 1 incarnation ") && line.contains(": slot 1 is seated, process ");
-    let seated = lines.lines().find(seated).unwrap_or_else(|| panic!("{lines}"));
-    let process = seated.split(" process ").nth(1).unwrap().split(' ').next().unwrap();
-    let process: libc::pid_t = process.parse().unwrap();
-    // SAFETY: signals to a member and to the launcher this test started, by numbers libc
-    // names.
-    assert_eq!(unsafe { libc::kill(process, libc::SIGKILL) }, 0);
+    signal(seated(&trace, 1, 1), libc::SIGKILL);
     // The member that holds beside it is released only once it has seen its peer gone: one
     // that went on first would still give its share.
-    let ended = " gang 1 incarnation 2 slot 0 ends its attempt";
-    while !told.contains(ended) {
-        assert_ne!(
-            rest.read_line(&mut told).unwrap(),
-            0,
-            "nothing more said {ended:?}: {told}"
-        );
-    }
-    assert_eq!(
-        unsafe { libc::kill(libc::pid_t::try_from(launcher.id()).unwrap(), libc::SIGUSR1) },
-        0
-    );
-    rest.read_to_string(&mut told).unwrap();
-    let mut said = String::new();
-    launcher.stdout.take().unwrap().read_to_string(&mut said).unwrap();
+    hear(&mut rest, &mut told, " gang 1 incarnation 2 slot 0 ends its attempt", 1);
+    signal(launcher.id(), libc::SIGUSR1);
+    let (status, said, told) = ended(launcher, rest, told);
     // The job ends over the gang that lost a member: its hub has finished by the time the
     // launcher would start the gang again.
-    assert_eq!(launcher.wait().unwrap().code(), Some(1), "{said}{told}");
+    assert_eq!(status, Some(1), "{said}{told}");
     assert!(told.contains("clumsy-gang: gang 1: "), "{told}");
     std::fs::remove_file(&trace).unwrap();
     (said, told)
@@ -1704,4 +1757,156 @@ fn a_spoke_killed_after_the_outcome_leaves_the_window_committed() {
     let (said, told) = a_spoke_killed_at("window.outcome.after");
     assert_eq!(stand(&said, " of epoch 1 holds 6 as Commit"), 4, "{said}{told}");
     assert_eq!(said.matches("Void").count(), 0, "{said}{told}");
+}
+
+/// A gang that loses a member before the hub has gathered its cohort starts again, and the
+/// hub gathers the gang that came in its place: the window holds every gang.
+#[cfg(unix)]
+#[test]
+fn a_gang_lost_before_its_hub_has_gathered_starts_again_and_is_gathered() {
+    let point = "cohort.call.before";
+    let options = job("cohort=window", &["--restarts", "1", "--hold", point]);
+    let (mut launcher, trace) = tracing("gathers", &options);
+    let holds = format!(" holds at {point}");
+    let (launcher, mut told, mut rest) = told_until(&mut launcher, &holds, 4);
+    signal(seated(&trace, 1, 1), libc::SIGKILL);
+    // The members of the gang that starts in its place hold where the first ones did.
+    hear(&mut rest, &mut told, &holds, 6);
+    signal(launcher.id(), libc::SIGUSR1);
+    let (status, said, told) = ended(launcher, rest, told);
+    assert_eq!(status, Some(0), "{said}{told}");
+    assert_eq!(told.matches(" failed and starts again: ").count(), 1, "{told}");
+    assert!(!told.contains("every gang of the job starts again"), "{told}");
+    let holds = |line: &&str| line.ends_with(" of epoch 1 holds 6 as Commit");
+    assert_eq!(said.lines().filter(holds).count(), 6, "{said}{told}");
+    std::fs::remove_file(&trace).unwrap();
+}
+
+/// A gang that loses a member while one slot of the hub still gathers, and the other has
+/// sealed a window with it.
+#[cfg(unix)]
+#[test]
+fn a_gang_lost_while_one_slot_of_its_hub_gathers_is_taken_back() {
+    let options = job(
+        "cohort=takes-back",
+        &["--restarts", "1", "--hold", "1:cohort.call.before"],
+    );
+    let (mut launcher, trace) = tracing("half-gathered", &options);
+    let holds = " holds at cohort.call.before";
+    let (launcher, mut told, mut rest) = told_until(&mut launcher, holds, 2);
+    signal(seated(&trace, 1, 1), libc::SIGKILL);
+    hear(&mut rest, &mut told, holds, 3);
+    signal(launcher.id(), libc::SIGUSR1);
+    let (status, said, told) = ended(launcher, rest, told);
+    assert_eq!(status, Some(0), "{said}{told}");
+    assert_eq!(told.matches(" failed and starts again: ").count(), 1, "{told}");
+    assert!(!told.contains("every gang of the job starts again"), "{told}");
+    // The slot that had gathered sealed the window with the gang that was lost: it is void
+    // for the hub and for the gang that stands.
+    assert_eq!(stand(&said, " of window 0 as Void"), 4, "{said}{told}");
+    // The slot that gathered late holds the gang that came in its place as one it gathered,
+    // and the other as one that asks. The next window holds the gang in both.
+    let holds = |line: &&str| line.ends_with(" holds 6 of window 1 as Commit");
+    assert_eq!(said.lines().filter(holds).count(), 6, "{said}{told}");
+    assert_eq!(said.matches("Commit").count(), 6, "{said}{told}");
+    std::fs::remove_file(&trace).unwrap();
+}
+
+/// A gang that asks to be taken back, with a member that is stopped and not dead: its
+/// session stands, so the hub takes the gang into its next window, and nothing comes from
+/// that member. The launcher ends the gang over its silence, which voids the window, and the
+/// job ends over that gang once its hub has finished.
+#[cfg(unix)]
+#[test]
+fn a_gang_stopped_while_it_is_taken_back_voids_the_window_it_is_taken_into() {
+    let options = job(
+        "cohort=spoke-comes-back",
+        &["--restarts", "2", "--hold", "0:the.taking"],
+    );
+    let (mut launcher, trace) = tracing("taken-back", &options);
+    // The publisher holds once the gang that started again asks: its member in the
+    // publisher's slot has called, and waits for a window.
+    let (launcher, told, rest) = told_until(&mut launcher, " holds at the.taking", 1);
+    signal(seated(&trace, 1, 0), libc::SIGSTOP);
+    signal(launcher.id(), libc::SIGUSR1);
+    let (status, said, told) = ended(launcher, rest, told);
+    assert_eq!(status, Some(1), "{said}{told}");
+    assert!(
+        told.contains("clumsy-gang: gang 1: slot 0 has been silent for 2s"),
+        "{told}"
+    );
+    // The window the gang died in and the one it was taken into are void for the hub and for
+    // the gang that stands.
+    assert_eq!(stand(&said, " of window 0 as Void"), 4, "{said}{told}");
+    assert_eq!(stand(&said, " of window 1 as Void"), 4, "{said}{told}");
+    assert_eq!(said.matches("Commit").count(), 0, "{said}{told}");
+    // The hub has finished by the time the launcher would start the gang a second time, and
+    // the restart that is left is not spent.
+    assert_eq!(told.matches(" failed and starts again: ").count(), 1, "{told}");
+    std::fs::remove_file(&trace).unwrap();
+}
+
+/// A member that holds other bytes than its hub is refused whenever it looks: also when the
+/// hub has compared and shut the session before the member ran again, so that what the hub
+/// holds and the end of the session are both there when it does.
+#[cfg(unix)]
+#[test]
+fn a_spoke_that_holds_other_bytes_is_refused_though_its_hub_hung_up_before_it_looked() {
+    let more = [
+        "--restarts",
+        "1",
+        "--pass-deadline-ms",
+        "5000",
+        "--hold",
+        "0:the.agreeing",
+    ];
+    let (mut launcher, trace) = tracing("disagrees", &job("cohort=spoke-disagrees", &more));
+    let (launcher, mut told, mut rest) = told_until(&mut launcher, " holds at the.agreeing", 1);
+    let spoke = seated(&trace, 1, 0);
+    // The publisher holds after it has gathered, so the spoke's call was answered, and what
+    // the spoke holds is on its way. The hub's words below say that it got there.
+    std::thread::sleep(Duration::from_millis(200));
+    signal(spoke, libc::SIGSTOP);
+    signal(launcher.id(), libc::SIGUSR1);
+    hear(&mut rest, &mut told, " lost gang 1: ", 1);
+    assert!(
+        told.contains(" slot 0 lost gang 1: gang 1 slot 0 holds another plan than gang 0 slot 0"),
+        "{told}"
+    );
+    // Time for the end of the session to reach the member that is stopped.
+    std::thread::sleep(Duration::from_millis(50));
+    signal(spoke, libc::SIGCONT);
+    let (status, said, told) = ended(launcher, rest, told);
+    assert_eq!(status, Some(EXIT_REFUSED.into()), "{said}{told}");
+    assert!(
+        told.contains("slot 0: gang 0 slot 0 holds another plan than gang 1 slot 0"),
+        "{told}"
+    );
+    // A refusal spends no restart.
+    assert!(!told.contains(" starts again"), "{told}");
+    std::fs::remove_file(&trace).unwrap();
+}
+
+/// A gang that members of the hub have seated while they still gather, and that is then
+/// lost: the gang the launcher starts in its place is answered by the same members, which
+/// seat it where the first one sat, and the window holds every gang.
+#[cfg(unix)]
+#[test]
+fn a_gang_lost_once_its_gathering_hub_has_seated_it_is_seated_again() {
+    let more = ["--restarts", "1", "--hold", "the.calling", "--hold", "the.called"];
+    let (mut launcher, trace) = tracing("seated", &job("cohort=window", &more));
+    // Gang 2 has yet to call, so both members of the hub still gather. Gang 1 was answered.
+    let (launcher, mut told, mut rest) = told_until(&mut launcher, " holds at the.calling", 2);
+    hear(&mut rest, &mut told, " holds at the.called", 2);
+    signal(seated(&trace, 1, 1), libc::SIGKILL);
+    hear(&mut rest, &mut told, " lost gang 1: ", 2);
+    // The members of the gang that starts in its place hold once the hub has answered them.
+    hear(&mut rest, &mut told, " holds at the.called", 4);
+    signal(launcher.id(), libc::SIGUSR1);
+    let (status, said, told) = ended(launcher, rest, told);
+    assert_eq!(status, Some(0), "{said}{told}");
+    assert_eq!(told.matches(" failed and starts again: ").count(), 1, "{told}");
+    let holds = |line: &&str| line.ends_with(" of epoch 1 holds 6 as Commit");
+    assert_eq!(said.lines().filter(holds).count(), 6, "{said}{told}");
+    std::fs::remove_file(&trace).unwrap();
 }
