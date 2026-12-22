@@ -417,7 +417,10 @@ fn a_spoke_that_moves_nothing_after_it_gave_up_its_wait_for_a_window_ends_its_ga
     let (launcher, took) = gang(&stuck);
     let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
     assert_eq!(launcher.status.code(), Some(1), "{said}{told}");
-    assert!(told.contains("slot 1 runs and has moved nothing for 2.5s"), "{told}");
+    assert!(
+        told.contains("gang 1: slot 1 runs and has moved nothing for 2.5s"),
+        "{told}"
+    );
     assert!(took < Duration::from_millis(2600) + SETTLE_AND_REAP, "{took:?}");
 }
 

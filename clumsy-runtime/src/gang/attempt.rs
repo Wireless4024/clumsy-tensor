@@ -247,7 +247,8 @@ impl Shared {
     }
 
     /// This member is idle for as long as what comes back lives, and runs after it whatever
-    /// it did until now: a wait of the runtime's own, which is followed by a part of a pass.
+    /// it did until now: a wait of the runtime's own, on a peer whose time is that peer's to
+    /// answer for.
     pub fn waiting(&self) -> Idling<'_> {
         self.stage(Stage::Idle);
         Idling { own: self, runs: true }
@@ -335,9 +336,10 @@ impl Shared {
     }
 }
 
-/// A wait a member is idle for. When it is over the member runs again: when the wait ended,
-/// and when whoever awaited it gave it up, so that a member is never left idle by a wait
-/// nobody is in any more. An attempt that has ended runs nothing more, and stays as it is.
+/// A wait a member is idle for. When it is over, a member that is to run after it runs:
+/// when the wait ended, and when whoever awaited it gave it up, so that no member is left
+/// idle by a wait nobody is in any more. One that did not run before a wait of its own
+/// stays idle, and an attempt that has ended runs nothing more and stays as it is.
 pub(super) struct Idling<'a> {
     own: &'a Shared,
     runs: bool,
