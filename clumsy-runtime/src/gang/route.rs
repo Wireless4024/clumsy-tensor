@@ -5,6 +5,7 @@ use super::{
     attempt::{
         Announced,
         Shared,
+        within,
     },
     refuse,
 };
@@ -18,7 +19,6 @@ use crate::{
         MessageDestination,
         TaggedEndpoint,
     },
-    time::timeout,
     transfer::{
         ByteSource,
         TransferReport,
@@ -173,6 +173,8 @@ pub(super) trait Scope {
     fn deadline(&self) -> Option<Duration>;
     /// A wait on the peer began or ended well.
     fn moved(&self);
+    /// How long this process has not run so far, which no wait on the peer counts.
+    fn away(&self) -> Duration;
     /// A chunk of `bytes` of a transfer has left for the peer.
     fn sent(&self, bytes: usize);
     /// A chunk of `bytes` of a transfer has landed from the peer.
@@ -210,6 +212,10 @@ impl Scope for Shared {
 
     fn moved(&self) {
         Shared::moved(self);
+    }
+
+    fn away(&self) -> Duration {
+        Shared::away(self)
     }
 
     fn sent(&self, bytes: usize) {
@@ -437,6 +443,8 @@ impl Route {
     }
 
     /// Bound a wait on the peer by the deadline of what the route answers to, when it has one.
+    /// The deadline counts the time this process runs, as every deadline of a pass
+    /// [does](within).
     pub(super) async fn within<T>(&self, what: &str, wait: impl Future<Output = io::Result<T>>) -> io::Result<T> {
         let started = Instant::now();
         let Some(deadline) = self.scope.deadline() else {
@@ -451,27 +459,33 @@ impl Route {
         // is counted apart from that: each has the deadline of its own.
         self.scope.moved();
         let mut wait = pin!(wait);
-        if let Ok(outcome) = timeout(deadline, wait.as_mut()).await {
-            // A wait on the peer that ends well is a sign that this member is not stuck.
-            if outcome.is_ok() {
-                self.scope.moved();
-            }
-            return outcome;
+        let away = || self.scope.away();
+        let before = away();
+        let mut outcome = within(away, deadline, wait.as_mut()).await;
+        if outcome.is_none() {
+            // The deadline also ran while this thread was busy elsewhere, in a kernel of its
+            // own for one. What it waits for may sit unread in the socket, so now that the
+            // thread is free the wait gets a short while more.
+            let grace = (deadline / 8).min(Duration::from_millis(250));
+            outcome = within(away, grace, wait).await;
         }
-        // The deadline also ran while this thread was busy elsewhere, in a kernel of its own
-        // for one. What it waits for may sit unread in the socket, so now that the thread is
-        // free the wait gets a short while more.
-        let grace = (deadline / 8).min(Duration::from_millis(250));
-        if let Ok(outcome) = timeout(grace, wait).await {
-            if outcome.is_ok() {
-                self.scope.moved();
-            }
-            return outcome;
+        let Some(outcome) = outcome else {
+            let stopped = away().saturating_sub(before);
+            let waited = started.elapsed().saturating_sub(stopped);
+            let stopped = match stopped {
+                Duration::ZERO => String::new(),
+                stopped => format!(", and did not run for {stopped:?} besides"),
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("it waited {waited:?} {what}{stopped}"),
+            ));
+        };
+        // A wait on the peer that ends well is a sign that this member is not stuck.
+        if outcome.is_ok() {
+            self.scope.moved();
         }
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("it waited {:?} {what}", started.elapsed()),
-        ))
+        outcome
     }
 }
 

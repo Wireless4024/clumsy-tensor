@@ -45,6 +45,7 @@ use crate::{
     },
     time::{
         sleep,
+        timeout,
         timeout_at,
     },
 };
@@ -74,7 +75,10 @@ use std::{
         Write as _,
     },
     net::Shutdown,
-    pin::pin,
+    pin::{
+        Pin,
+        pin,
+    },
     rc::Rc,
     task::{
         Poll,
@@ -170,6 +174,17 @@ impl Shared {
         if let Some(lifeline) = &self.lifeline {
             lifeline.moved();
         }
+    }
+
+    /// How long this process has not run since it arrived at its launcher: it was stopped as
+    /// a whole, or its host starved it. A process no launcher stands by does not know.
+    pub fn away(&self) -> Duration {
+        self.lifeline.as_ref().map_or(Duration::ZERO, Lifeline::away)
+    }
+
+    /// Wait for `wait`, for no longer than this process runs for `deadline`. See [`within`].
+    pub async fn within<T>(&self, deadline: Duration, wait: impl Future<Output = T>) -> Option<T> {
+        within(|| self.away(), deadline, pin!(wait)).await
     }
 
     /// Count `bytes` of a transfer that have left for a peer, for the record a launcher keeps.
@@ -357,6 +372,29 @@ impl Drop for Idling<'_> {
         if self.runs && self.own.poisoned.get().is_none() {
             self.own.stage(Stage::Running);
         }
+    }
+}
+
+/// Wait for `wait`, for no longer than this process runs for `deadline`. `away` says how long
+/// the process has not run so far, and what is added to that during the wait is not counted:
+/// a job that is stopped as a whole stops whoever the wait is on as well, and nothing came
+/// any nearer in that time. `None` once the deadline has passed.
+pub(super) async fn within<T>(
+    away: impl Fn() -> Duration,
+    deadline: Duration,
+    mut wait: Pin<&mut impl Future<Output = T>>,
+) -> Option<T> {
+    let (began, before) = (Instant::now(), away());
+    let mut left = deadline;
+    loop {
+        if let Ok(outcome) = timeout(left, wait.as_mut()).await {
+            return Some(outcome);
+        }
+        let ran = began.elapsed().saturating_sub(away().saturating_sub(before));
+        if ran >= deadline {
+            return None;
+        }
+        left = deadline - ran;
     }
 }
 
@@ -782,6 +820,14 @@ impl Attempt {
         self.shared.point(name).await
     }
 
+    /// Wait for `wait`, for no longer than this process runs for `deadline`: the bound of
+    /// work that the member's peers wait on. The time the process was stopped for is not
+    /// counted, as no wait on a peer counts it, so a job that is stopped as a whole and
+    /// continued does not run out of time by that. `None` once the deadline has passed.
+    pub async fn within<T>(&self, deadline: Duration, wait: impl Future<Output = T>) -> Option<T> {
+        self.shared.within(deadline, wait).await
+    }
+
     /// Announce the pass `pass` to every peer, with a `note` on it whose meaning is the
     /// program's: what a peer must know of a request to run its part, for one. It is no longer
     /// than [`NOTE_MAX`](super::NOTE_MAX). The member that accepts a request announces each
@@ -861,6 +907,37 @@ impl Drop for Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deadline counts the time its process ran: what the process was away for meanwhile
+    /// is waited out again, and a wait that ends in that time has ended in time.
+    #[test]
+    fn a_deadline_does_not_count_the_time_its_process_did_not_run() {
+        const DEADLINE: Duration = Duration::from_millis(60);
+        const AWAY: Duration = Duration::from_millis(100);
+        crate::run(async {
+            // A process that was never away waits for as long as the deadline says.
+            let began = Instant::now();
+            let never = pin!(std::future::pending::<()>());
+            assert!(within(|| Duration::ZERO, DEADLINE, never).await.is_none());
+            assert!(began.elapsed() < DEADLINE + AWAY, "{:?}", began.elapsed());
+
+            // One that was away while it waited is asked once the wait has begun.
+            let asked = Cell::new(0);
+            let away = || {
+                asked.set(asked.get() + 1);
+                if asked.get() == 1 { Duration::ZERO } else { AWAY }
+            };
+            let began = Instant::now();
+            let never = pin!(std::future::pending::<()>());
+            assert!(within(away, DEADLINE, never).await.is_none());
+            assert!(began.elapsed() >= DEADLINE + AWAY, "{:?}", began.elapsed());
+
+            // What comes in the time that is waited out again has come in time.
+            asked.set(0);
+            let late = pin!(sleep(DEADLINE + AWAY / 2));
+            assert!(within(away, DEADLINE, late).await.is_some());
+        });
+    }
 
     /// A caller that learned of this listener from a table of the incarnation before gets no
     /// session, and the caller of this incarnation still gets its own.

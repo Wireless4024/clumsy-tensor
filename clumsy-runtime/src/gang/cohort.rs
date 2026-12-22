@@ -84,7 +84,6 @@ use crate::{
         TaggedEndpoint,
         Transport,
     },
-    time::timeout,
 };
 use futures_util::{
     future::{
@@ -409,6 +408,10 @@ impl Scope for End {
 
     fn moved(&self) {
         self.own.moved();
+    }
+
+    fn away(&self) -> Duration {
+        self.own.away()
     }
 
     fn sent(&self, bytes: usize) {
@@ -780,7 +783,7 @@ async fn joined<T>(
     late: &str,
 ) -> io::Result<T> {
     let _idle = own.waiting();
-    let Ok(joined) = timeout(deadline, joining).await else {
+    let Some(joined) = own.within(deadline, joining).await else {
         let late = format!("gang {} slot {} {late}", own.gang.gang, own.slot);
         return Err(own.failed(io::Error::new(io::ErrorKind::TimedOut, late)));
     };
@@ -1043,7 +1046,7 @@ async fn hold(own: &Rc<Shared>, session: TcpStream, gangs: u32, seats: &Seats) {
         send_frame(&session, preamble(&own.gang, own.slot, hub)).await?;
         Link::open(own, session.clone(), caller, slot, Peer::Spoke).await
     };
-    let Ok(Ok(link)) = timeout(own.pass_deadline, opened).await else {
+    let Some(Ok(link)) = own.within(own.pass_deadline, opened).await else {
         return;
     };
     own.adopt(link.end.session.clone());
@@ -1124,9 +1127,9 @@ impl Column {
             (!waits).then_some(absent)
         };
         own.moved();
-        let absent = timeout(own.pass_deadline / 2, own.until(settled)).await;
+        let absent = own.within(own.pass_deadline / 2, own.until(settled)).await;
         own.moved();
-        absent.unwrap_or_else(|_| missing())
+        absent.unwrap_or_else(missing)
     }
 
     /// The gangs that are out of the cohort in this slot and not expelled yet: their session

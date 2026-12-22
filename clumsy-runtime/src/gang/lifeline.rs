@@ -161,13 +161,40 @@ struct Pulse {
     bytes_in: AtomicU64,
     /// The launcher has released this member since it last said that it holds at a point.
     released: AtomicBool,
+    /// When the beating thread last ran, and how long this process had not run by then.
+    awake: Mutex<Awake>,
     /// Both threads say things to the launcher, one piece at a time.
     line: Mutex<Line>,
+}
+
+/// What a member knows of the time it did not run. Its beating thread runs ten times a second
+/// whatever else the process does, so a longer gap between two of its turns is time that no
+/// thread of the process ran: it was stopped as a whole, or its host starved it.
+struct Awake {
+    /// When the beating thread last ran.
+    woke: Instant,
+    /// The gaps longer than [`AWAY`] that the beating thread has come back from.
+    away: Duration,
 }
 
 impl Pulse {
     fn line(&self) -> MutexGuard<'_, Line> {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn awake(&self) -> MutexGuard<'_, Awake> {
+        self.awake.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The beating thread runs at `now`. How long it had not run for, which counts as time
+    /// this process was away when it is longer than [`AWAY`].
+    fn wake(&self, now: Instant) -> Duration {
+        let mut awake = self.awake();
+        let gap = now.duration_since(core::mem::replace(&mut awake.woke, now));
+        if gap > AWAY {
+            awake.away += gap;
+        }
+        gap
     }
 
     /// Send one beat.
@@ -255,6 +282,15 @@ impl Lifeline {
     /// Count a wait on a peer that begins or ends well: a sign that this member is not stuck.
     pub fn moved(&self) {
         self.0.moved.fetch_add(1, Relaxed);
+    }
+
+    /// How long this process has not run since it arrived. A gap that the beating thread has
+    /// yet to come back from counts already, so whichever thread runs first after a stop
+    /// knows of it.
+    pub fn away(&self) -> Duration {
+        let awake = self.0.awake();
+        let gap = awake.woke.elapsed();
+        if gap > AWAY { awake.away + gap } else { awake.away }
     }
 
     /// Count `bytes` of a transfer that have left for a peer.
@@ -395,6 +431,10 @@ pub(super) fn arrive(invitation: &Invitation) -> io::Result<Bootstrap> {
         bytes_out: AtomicU64::new(0),
         bytes_in: AtomicU64::new(0),
         released: AtomicBool::new(false),
+        awake: Mutex::new(Awake {
+            woke: Instant::now(),
+            away: Duration::ZERO,
+        }),
         line: Mutex::new(Line {
             launcher,
             number: 0,
@@ -432,13 +472,12 @@ fn connect(address: &str) -> io::Result<TcpStream> {
 /// when the newest beat was sent that it has echoed.
 fn beat(mut launcher: TcpStream, pulse: &Pulse, mut echoed: Instant) -> ! {
     let mut echoes: Vec<u8> = Vec::new();
-    let mut woke = Instant::now();
     loop {
         let now = Instant::now();
         // A member that did not run for a while was stopped or starved, and so was its
         // launcher if it was stopped with it. The time it was away is not held against the
         // launcher, and what the launcher had been silent for before it is.
-        let away = now.duration_since(core::mem::replace(&mut woke, now));
+        let away = pulse.wake(now);
         if away > AWAY {
             echoed = (echoed + away).min(now);
         }

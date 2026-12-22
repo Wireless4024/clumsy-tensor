@@ -424,15 +424,15 @@ fn a_spoke_that_moves_nothing_after_it_gave_up_its_wait_for_a_window_ends_its_ga
     assert!(took < Duration::from_millis(2600) + SETTLE_AND_REAP, "{took:?}");
 }
 
-/// A shell stops a job as a whole, the launcher with its members. None of them moves anything
-/// meanwhile, and that is not held against a member that computes.
+/// A job of two members that a shell stops as a whole, the launcher with its members, once
+/// they have met, and continues three seconds later. The slots of `computing` compute for a
+/// second and a half that they run, and the others wait on them.
 #[cfg(unix)]
-#[test]
-fn a_gang_that_was_stopped_with_its_launcher_goes_on() {
+fn stopped_as_a_whole(computing: &[u32], pass_deadline: &str) -> Output {
     use std::os::unix::process::CommandExt as _;
-    let computes: Vec<String> = (0..2).map(|slot| format!("{slot}:role=computes")).collect();
+    let computes: Vec<String> = computing.iter().map(|slot| format!("{slot}:role=computes")).collect();
     let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
-        .args(["--slots", "2", "--pass-deadline-ms", "500"])
+        .args(["--slots", "2", "--pass-deadline-ms", pass_deadline])
         .args(computes.iter().flat_map(|member| ["--member", member]))
         .arg("--")
         .arg(std::env::current_exe().unwrap())
@@ -447,11 +447,29 @@ fn a_gang_that_was_stopped_with_its_launcher_goes_on() {
     std::thread::sleep(Duration::from_millis(700));
     // SAFETY: signals to the process group this test started, by numbers libc names.
     assert_eq!(unsafe { libc::kill(job, libc::SIGSTOP) }, 0);
-    // Longer than a member that runs may go without a wait on a peer, or without a sign.
     std::thread::sleep(Duration::from_secs(3));
     // SAFETY: as above.
     assert_eq!(unsafe { libc::kill(job, libc::SIGCONT) }, 0);
-    let launcher = launcher.wait_with_output().unwrap();
+    launcher.wait_with_output().unwrap()
+}
+
+/// A shell stops a job as a whole, the launcher with its members. None of them moves anything
+/// meanwhile, and that is not held against a member that computes: the stop is longer than
+/// one that runs may go without a wait on a peer, or without a sign.
+#[cfg(unix)]
+#[test]
+fn a_gang_that_was_stopped_with_its_launcher_goes_on() {
+    let launcher = stopped_as_a_whole(&[0, 1], "500");
+    assert!(launcher.status.success(), "{}", written(&launcher.stderr));
+}
+
+/// The same of a member that waits on a peer while the job is stopped, for longer than its
+/// wait may take: the peer it waits on was stopped as well, and the time neither ran is not
+/// counted against the wait.
+#[cfg(unix)]
+#[test]
+fn a_wait_on_a_peer_does_not_count_the_time_its_job_was_stopped() {
+    let launcher = stopped_as_a_whole(&[1], "2500");
     assert!(launcher.status.success(), "{}", written(&launcher.stderr));
 }
 

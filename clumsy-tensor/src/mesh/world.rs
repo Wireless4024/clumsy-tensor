@@ -25,6 +25,7 @@ use clumsy_runtime::gang::{
     Verdict,
     Window,
 };
+use clumsy_runtime::time::timeout;
 use sha2::{
     Digest,
     Sha256,
@@ -512,6 +513,18 @@ impl World {
         match self.carrier.gang() {
             None => Ok(()),
             Some(gang) => gang.point(name).await,
+        }
+    }
+
+    /// Wait for `wait`, for no longer than this process runs for `deadline`: how a program
+    /// bounds work that other processes wait on. A member of a gang does not
+    /// [count](gang::Attempt::within) the time it was stopped for, so a job that is stopped
+    /// as a whole and continued does not run out of time by that. `None` once the deadline
+    /// has passed.
+    pub async fn within<T>(&self, deadline: Duration, wait: impl Future<Output = T>) -> Option<T> {
+        match self.carrier.gang() {
+            None => timeout(deadline, wait).await.ok(),
+            Some(gang) => gang.within(deadline, wait).await,
         }
     }
 

@@ -361,9 +361,16 @@ its lifeline closed, or that has heard no answer to a sign it sent in the last
 two seconds it ran, leaves at once: nobody stands by it any more. That is
 also how the launcher ends a member, on whichever host the member runs: it
 hangs up. Neither side holds against the other the time it did not run
-itself, so a job that a shell stops and continues as a whole, its launcher
-with it, goes on. A launcher that is stopped alone for more than two seconds
-ends its job.
+itself. A process learns of that time from the thread of its lifeline, which
+has missed its turns once the process was stopped for more than a second,
+and a member counts none of it against a wait on a peer either: the peer was
+stopped as well if the job was. So a job that is stopped and continued as a
+whole, its launcher with it, goes on, also when the stop is longer than the
+pass deadline and a member was waiting on a peer all the while. A launcher
+that is stopped alone for more than two seconds ends its job, and so does a
+member that is. The time the members have to meet is counted as the clock
+has it: a job that is stopped before every member was told to go can run out
+of its rendezvous deadline.
 
 On Linux the host also kills every run of the launcher's own once the
 launcher is gone. A run that is no member, a shell or a batch step that waits
@@ -454,7 +461,7 @@ has the rules for names and for what counts as newest.
 | `--member SLOT:NAME=VALUE` | none | A setting of one member, published to the others. Repeatable |
 | `--record` | off | Say on standard error [who the members of each gang were](#read-the-record) once it has ended |
 | `--rendezvous-deadline-ms MS` | 60000 | How long the members have to meet, prepare and start |
-| `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass. A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
+| `--pass-deadline-ms MS` | 60000 | How long a member waits on a peer inside a pass, [of the time it runs](#what-ends-a-gang). A running member that computes for two seconds longer than this without reaching a wait is taken for stuck |
 | `--restarts N` | 0 | How many times a gang that failed is started again, over all the gangs of the job. The hub starts again with every other gang. Another gang starts again alone and, once the hub's publisher has gathered, [waits at the hub](#limits) until the program takes it back |
 | `--lineage DIRECTORY` | none | Where the job keeps what it [resumes from](#keep-a-lineage), made when it is not there. Without one a job numbers its epochs from 1 and keeps nothing |
 | `--base EPOCH-WINDOW` | the last epoch's last mark, or else its base | The marked window of the lineage that the first epoch of this launch resumes from |

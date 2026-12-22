@@ -43,7 +43,6 @@ use clumsy_runtime::gang::{
     self,
     Ledger,
 };
-use clumsy_runtime::time::timeout;
 use clumsy_tensor::mesh::{
     MeshAxis,
     MeshCoord,
@@ -389,10 +388,10 @@ pub(super) async fn put(
     }
     let directory = identity.directory();
     let written = clumsy_runtime::run_blocking(move || write(&directory, &files));
-    Ok(match world.idle(timeout(within, written)).await? {
-        Err(_) => Err(format!("a part was not written within {within:?}").into()),
-        Ok(Err(error)) | Ok(Ok(Err(error))) => Err(format!("a part was not written: {error}").into()),
-        Ok(Ok(Ok(()))) => Ok(()),
+    Ok(match world.idle(world.within(within, written)).await? {
+        None => Err(format!("a part was not written within {within:?}").into()),
+        Some(Err(error)) | Some(Ok(Err(error))) => Err(format!("a part was not written: {error}").into()),
+        Some(Ok(Ok(()))) => Ok(()),
     })
 }
 
@@ -514,9 +513,9 @@ pub(super) async fn publish(
     let published = published(world, identity, mesh, said, held, abandoned.clone());
     match within {
         None => published.await,
-        Some(within) => match timeout(within, published).await {
-            Ok(published) => published,
-            Err(_) => {
+        Some(within) => match world.within(within, published).await {
+            Some(published) => published,
+            None => {
                 abandoned.store(true, Ordering::SeqCst);
                 Ok(Err(format!("the checkpoint was not published within {within:?}").into()))
             }
