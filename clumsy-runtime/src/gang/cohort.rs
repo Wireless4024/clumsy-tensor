@@ -57,7 +57,6 @@ use super::{
         STAGING_SLOTS,
         Shared,
     },
-    lifeline::Stage,
     refuse,
     route::{
         CHUNK,
@@ -780,14 +779,12 @@ async fn joined<T>(
     joining: impl Future<Output = io::Result<T>>,
     late: &str,
 ) -> io::Result<T> {
-    own.stage(Stage::Idle);
+    let _idle = own.waiting();
     let Ok(joined) = timeout(deadline, joining).await else {
         let late = format!("gang {} slot {} {late}", own.gang.gang, own.slot);
         return Err(own.failed(io::Error::new(io::ErrorKind::TimedOut, late)));
     };
-    let joined = joined.map_err(|error| own.failed(error))?;
-    own.stage(Stage::Running);
-    Ok(joined)
+    joined.map_err(|error| own.failed(error))
 }
 
 /// Whom a member of the hub seats: what the caller is to it, its gang and its slot.
@@ -1486,9 +1483,10 @@ impl Publisher {
         notes.extend(heard.into_iter().map(|(gang, note)| (gang, 0, note)));
         // A relay hears its spokes first, each for the deadline of a pass. How long that takes
         // is the relay's to answer for, and nobody expects this member to move anything.
-        me.stage(Stage::Idle);
-        let columns = join_all(self.relays.iter().map(|relay| relay.column(window.number))).await;
-        me.stage(Stage::Running);
+        let columns = {
+            let _idle = me.waiting();
+            join_all(self.relays.iter().map(|relay| relay.column(window.number))).await
+        };
         let mut out = self.column.out();
         for (relay, column) in self.relays.iter().zip(columns) {
             let (found, gone, said) = column?;
@@ -1539,9 +1537,10 @@ impl Publisher {
         me.check()?;
         // A relay parts once it has taken the goodbye. How long that takes is the relay's to
         // answer for, and nobody expects this member to move anything.
-        me.stage(Stage::Idle);
-        both(self.column.part(), join_all(self.relays.iter().map(Link::part))).await;
-        me.stage(Stage::Running);
+        {
+            let _idle = me.waiting();
+            both(self.column.part(), join_all(self.relays.iter().map(Link::part))).await;
+        }
         me.check()
     }
 }
@@ -1558,10 +1557,8 @@ impl Follower {
     /// Wait on the other end. This member is idle meanwhile: how long the other end takes is
     /// that end's to answer for, and nobody expects this member to move anything.
     async fn idle<T>(&self, wait: impl Future<Output = io::Result<T>>) -> io::Result<T> {
-        self.own.stage(Stage::Idle);
-        let waited = wait.await?;
-        self.own.stage(Stage::Running);
-        Ok(waited)
+        let _idle = self.own.waiting();
+        wait.await
     }
 
     /// The next word that asks something of this member, as long as that takes, or nothing

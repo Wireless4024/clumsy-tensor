@@ -239,34 +239,28 @@ impl Shared {
         }
     }
 
-    /// This member is idle from here. Whether it ran until now.
-    fn idles(&self) -> bool {
-        self.lifeline.as_ref().is_some_and(Lifeline::idles)
+    /// This member is idle for as long as what comes back lives, and runs again after it if
+    /// it ran until now.
+    fn idling(&self) -> Idling<'_> {
+        let runs = self.lifeline.as_ref().is_some_and(Lifeline::idles);
+        Idling { own: self, runs }
+    }
+
+    /// This member is idle for as long as what comes back lives, and runs after it whatever
+    /// it did until now: a wait of the runtime's own, which is followed by a part of a pass.
+    pub fn waiting(&self) -> Idling<'_> {
+        self.stage(Stage::Idle);
+        Idling { own: self, runs: true }
     }
 
     /// Wait for `wait` as [`Attempt::idle`] says.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
-        /// Has a member that ran run again when its wait is over: one that ended, and one
-        /// that whoever awaited it gave up.
-        struct Idle<'a>(&'a Shared, bool);
-        impl Drop for Idle<'_> {
-            fn drop(&mut self) {
-                let Self(own, ran) = self;
-                if *ran {
-                    own.stage(Stage::Running);
-                }
-            }
-        }
         self.check()?;
-        let mut idle = Idle(self, self.idles());
+        let _idle = self.idling();
         let ended = self.until(|shared| shared.check().err());
         match select(pin!(wait), pin!(ended)).await {
             Either::Left((outcome, _)) => Ok(outcome),
-            Either::Right((ended, _)) => {
-                // An attempt that has ended runs nothing more.
-                idle.1 = false;
-                Err(ended)
-            }
+            Either::Right((ended, _)) => Err(ended),
         }
     }
 
@@ -338,6 +332,29 @@ impl Shared {
         }
         self.poison(&error.to_string());
         error
+    }
+}
+
+/// A wait a member is idle for. When it is over the member runs again: when the wait ended,
+/// and when whoever awaited it gave it up, so that a member is never left idle by a wait
+/// nobody is in any more. An attempt that has ended runs nothing more, and stays as it is.
+pub(super) struct Idling<'a> {
+    own: &'a Shared,
+    runs: bool,
+}
+
+impl Idling<'_> {
+    /// The member stays idle after this wait: nothing of a pass follows it.
+    pub fn stays(mut self) {
+        self.runs = false;
+    }
+}
+
+impl Drop for Idling<'_> {
+    fn drop(&mut self) {
+        if self.runs && self.own.poisoned.get().is_none() {
+            self.own.stage(Stage::Running);
+        }
     }
 }
 
@@ -783,11 +800,12 @@ impl Attempt {
 
     /// Wait for the next pass a peer announces, as long as that takes: until then this member
     /// is idle. From the announcement on it runs, and each of its waits on a peer has the
-    /// deadline of a pass. Nothing when a peer has said goodbye instead: the gang parts, and
-    /// what is left to this member is to [finish](Self::finish).
+    /// deadline of a pass. It runs as well when the wait is given up before a pass is
+    /// announced. Nothing when a peer has said goodbye instead: the gang parts, and what is
+    /// left to this member is to [finish](Self::finish).
     pub async fn announced(&self) -> io::Result<Option<Announced>> {
         self.shared.check()?;
-        self.shared.stage(Stage::Idle);
+        let idle = self.shared.waiting();
         let next = |shared: &Shared| {
             if let Err(ended) = shared.check() {
                 return Some(Err(ended));
@@ -797,8 +815,9 @@ impl Attempt {
             announced.map(Some).or(shared.parting.get().then_some(None)).map(Ok)
         };
         let announced = self.shared.until(next).await?;
-        if announced.is_some() {
-            self.shared.stage(Stage::Running);
+        if announced.is_none() {
+            // The gang parts: no pass follows.
+            idle.stays();
         }
         Ok(announced)
     }

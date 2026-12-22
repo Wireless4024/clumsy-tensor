@@ -128,6 +128,13 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
+        // The same of a wait for a pass that no peer announces.
+        "gives-up-an-announcement-and-spins" => {
+            assert!(timeout(Duration::from_millis(50), attempt.announced()).await.is_err());
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
         "serves" => return serves(&attempt).await,
         // An owner thread busy for a while that it spends running: time it is stopped for
         // does not count.
@@ -379,17 +386,38 @@ fn members_that_move_nothing_after_a_wait_outside_their_gang_end_it() {
 #[cfg(unix)]
 #[test]
 fn members_that_move_nothing_after_a_wait_they_gave_up_end_their_gang() {
-    // A wait that is dropped is over as one that ended is: the member runs again.
-    let spins = [
-        "--member",
-        "0:role=gives-up-a-wait-and-spins",
-        "--member",
-        "1:role=gives-up-a-wait-and-spins",
+    // A wait that is dropped is over as one that ended is: the member runs again. So it is
+    // with a wait of its own, and with a wait for a pass.
+    for role in ["gives-up-a-wait-and-spins", "gives-up-an-announcement-and-spins"] {
+        let (first, second) = (format!("0:role={role}"), format!("1:role={role}"));
+        let spins = ["--member", &first, "--member", &second];
+        let (launcher, took) = gang(&[&["--slots", "2", "--pass-deadline-ms", "500"], &spins[..]].concat());
+        let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+        assert_eq!(launcher.status.code(), Some(1), "{role}: {said}{told}");
+        assert!(told.contains(" runs and has moved nothing for 2.5s"), "{role}: {told}");
+        assert!(took < Duration::from_millis(2600) + SETTLE_AND_REAP, "{role}: {took:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_spoke_that_moves_nothing_after_it_gave_up_its_wait_for_a_window_ends_its_gang() {
+    // The hub makes its spokes wait for the window. One of them gives the wait up and is
+    // busy with something that does not end: it runs, and its launcher finds it.
+    let stuck = [
+        "--slots",
+        "2",
+        "--gangs",
+        "2",
+        "--pass-deadline-ms",
+        "500",
+        "--setting",
+        "cohort=spoke-gives-up",
     ];
-    let (launcher, took) = gang(&[&["--slots", "2", "--pass-deadline-ms", "500"], &spins[..]].concat());
+    let (launcher, took) = gang(&stuck);
     let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
     assert_eq!(launcher.status.code(), Some(1), "{said}{told}");
-    assert!(told.contains(" runs and has moved nothing for 2.5s"), "{told}");
+    assert!(told.contains("slot 1 runs and has moved nothing for 2.5s"), "{told}");
     assert!(took < Duration::from_millis(2600) + SETTLE_AND_REAP, "{took:?}");
 }
 
@@ -970,6 +998,12 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
         if agrees {
             spoke.agree("plan", plan).await?;
         }
+        if part == "spoke-gives-up" && last {
+            assert!(timeout(Duration::from_millis(50), spoke.opened()).await.is_err());
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
         let window = spoke
             .opened()
             .await?
@@ -1009,7 +1043,7 @@ async fn cohort(bootstrap: &Bootstrap, part: &str) -> io::Result<()> {
             std::thread::sleep(Duration::from_millis(300));
             return Err(io::Error::other("an error of its own"));
         }
-        if part == "slow-hub" {
+        if matches!(part, "slow-hub" | "spoke-gives-up") {
             // Longer than a member that runs may go without a wait on a peer.
             attempt.idle(sleep(REQUEST)).await?;
         }
