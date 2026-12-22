@@ -823,7 +823,9 @@ impl Attempt {
     /// Wait for `wait`, for no longer than this process runs for `deadline`: the bound of
     /// work that the member's peers wait on. The time the process was stopped for is not
     /// counted, as no wait on a peer counts it, so a job that is stopped as a whole and
-    /// continued does not run out of time by that. `None` once the deadline has passed.
+    /// continued does not run out of time by that. A stop of up to a second is counted, and
+    /// so is every stop of a member that no launcher stands by, which does not know of one.
+    /// `None` once the deadline has passed.
     pub async fn within<T>(&self, deadline: Duration, wait: impl Future<Output = T>) -> Option<T> {
         self.shared.within(deadline, wait).await
     }
@@ -915,14 +917,19 @@ mod tests {
         const DEADLINE: Duration = Duration::from_millis(60);
         const AWAY: Duration = Duration::from_millis(100);
         crate::run(async {
-            // A process that was never away waits for as long as the deadline says.
-            let began = Instant::now();
-            let never = pin!(std::future::pending::<()>());
-            assert!(within(|| Duration::ZERO, DEADLINE, never).await.is_none());
-            assert!(began.elapsed() < DEADLINE + AWAY, "{:?}", began.elapsed());
-
-            // One that was away while it waited is asked once the wait has begun.
+            // A process that was never away waits for as long as the deadline says, and is
+            // asked as its wait begins and as its deadline passes.
             let asked = Cell::new(0);
+            let never_away = || {
+                asked.set(asked.get() + 1);
+                Duration::ZERO
+            };
+            let never = pin!(std::future::pending::<()>());
+            assert!(within(never_away, DEADLINE, never).await.is_none());
+            assert_eq!(asked.get(), 2);
+
+            // One that was away while it waited waits that time out again.
+            asked.set(0);
             let away = || {
                 asked.set(asked.get() + 1);
                 if asked.get() == 1 { Duration::ZERO } else { AWAY }

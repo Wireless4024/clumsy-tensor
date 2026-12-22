@@ -106,7 +106,8 @@ const RELEASED: u64 = u64::MAX - 1;
 const BEAT: Duration = Duration::from_millis(100);
 /// How many beats a member remembers the sending of while their echoes are out.
 const UNECHOED: usize = 64;
-/// How long either end may go without running before what it knows of the other is stale.
+/// How long either end may go without running before what it knows of the other is stale,
+/// and before a member takes the time for one that no wait of its own counts.
 const AWAY: Duration = Duration::from_secs(1);
 /// How long a member may send no beat before its launcher takes it for stopped, and how long
 /// a member may hear no echo before it takes its launcher for gone. A member beats ten times
@@ -167,14 +168,35 @@ struct Pulse {
     line: Mutex<Line>,
 }
 
-/// What a member knows of the time it did not run. Its beating thread runs ten times a second
-/// whatever else the process does, so a longer gap between two of its turns is time that no
-/// thread of the process ran: it was stopped as a whole, or its host starved it.
+/// What a member knows of the time it did not run. Its beating thread takes a turn ten times
+/// a second whatever else the process does, so a longer gap between two of its turns is taken
+/// for time that no thread of the process ran: it was stopped as a whole, or its host starved
+/// it.
 struct Awake {
     /// When the beating thread last ran.
     woke: Instant,
     /// The gaps longer than [`AWAY`] that the beating thread has come back from.
     away: Duration,
+}
+
+impl Awake {
+    /// The beating thread runs at `now`. How long it had not run for, which counts as time
+    /// the process was away when it is longer than [`AWAY`].
+    fn wake(&mut self, now: Instant) -> Duration {
+        let gap = now.duration_since(core::mem::replace(&mut self.woke, now));
+        if gap > AWAY {
+            self.away += gap;
+        }
+        gap
+    }
+
+    /// How long the process has not run by `now`. A gap that the beating thread has yet to
+    /// come back from counts already, so whichever thread runs first after a stop knows of
+    /// it.
+    fn away(&self, now: Instant) -> Duration {
+        let gap = now.duration_since(self.woke);
+        if gap > AWAY { self.away + gap } else { self.away }
+    }
 }
 
 impl Pulse {
@@ -184,17 +206,6 @@ impl Pulse {
 
     fn awake(&self) -> MutexGuard<'_, Awake> {
         self.awake.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// The beating thread runs at `now`. How long it had not run for, which counts as time
-    /// this process was away when it is longer than [`AWAY`].
-    fn wake(&self, now: Instant) -> Duration {
-        let mut awake = self.awake();
-        let gap = now.duration_since(core::mem::replace(&mut awake.woke, now));
-        if gap > AWAY {
-            awake.away += gap;
-        }
-        gap
     }
 
     /// Send one beat.
@@ -284,13 +295,10 @@ impl Lifeline {
         self.0.moved.fetch_add(1, Relaxed);
     }
 
-    /// How long this process has not run since it arrived. A gap that the beating thread has
-    /// yet to come back from counts already, so whichever thread runs first after a stop
-    /// knows of it.
+    /// How long this process has not run since it arrived, in stops of more than [`AWAY`]
+    /// each.
     pub fn away(&self) -> Duration {
-        let awake = self.0.awake();
-        let gap = awake.woke.elapsed();
-        if gap > AWAY { awake.away + gap } else { awake.away }
+        self.0.awake().away(Instant::now())
     }
 
     /// Count `bytes` of a transfer that have left for a peer.
@@ -477,7 +485,7 @@ fn beat(mut launcher: TcpStream, pulse: &Pulse, mut echoed: Instant) -> ! {
         // A member that did not run for a while was stopped or starved, and so was its
         // launcher if it was stopped with it. The time it was away is not held against the
         // launcher, and what the launcher had been silent for before it is.
-        let away = pulse.wake(now);
+        let away = pulse.awake().wake(now);
         if away > AWAY {
             echoed = (echoed + away).min(now);
         }
@@ -1172,6 +1180,13 @@ fn heard(known: &mut Known, lifeline: &TcpStream, said: &mut Vec<u8>, now: Insta
                 };
                 let stage = beat[1];
                 let moved = u64::from_be_bytes(beat[2..10].try_into().expect("a count"));
+                // A member that sent no beat for a while did not run, and counts none of that
+                // time against a wait of its own: the wait ends that much later, and is not
+                // held against the member before it does.
+                let away = now.duration_since(known.heard_at);
+                if away > AWAY {
+                    known.moved_at = (known.moved_at + away).min(now);
+                }
                 if moved != known.moved || stage != known.stage {
                     known.moved_at = now;
                 }
@@ -1256,6 +1271,52 @@ mod tests {
             dismissed: false,
             held: None,
         }
+    }
+
+    /// A member counts a gap between two turns of its beating thread as time it was away
+    /// once the gap is longer than a moment, and knows of one that thread has yet to come
+    /// back from.
+    #[test]
+    fn a_member_knows_how_long_it_did_not_run() {
+        let began = Instant::now();
+        let mut awake = Awake {
+            woke: began,
+            away: Duration::ZERO,
+        };
+        let short = began + AWAY / 2;
+        assert_eq!(awake.away(short), Duration::ZERO);
+        assert_eq!(awake.wake(short), AWAY / 2);
+        assert_eq!(awake.away(short), Duration::ZERO);
+        // The owner thread runs first after a stop, and then the beating thread does.
+        let long = short + AWAY * 3;
+        assert_eq!(awake.away(long), AWAY * 3);
+        assert_eq!(awake.wake(long), AWAY * 3);
+        assert_eq!(awake.away(long), AWAY * 3);
+        assert_eq!(awake.away(long + AWAY / 2), AWAY * 3);
+    }
+
+    /// A beat that comes after a silence is of a member that did not run meanwhile: the
+    /// silence is not counted to the time the member has moved nothing for.
+    #[test]
+    fn a_member_that_was_away_is_not_stuck_for_that_time() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let lifeline = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let now = Instant::now();
+        let beat = |known: &mut Known| {
+            let mut said = vec![BEAT_TAG; BEAT_BYTES];
+            said[1] = known.stage;
+            said[2..10].copy_from_slice(&known.moved.to_be_bytes());
+            assert!(heard(known, &lifeline, &mut said, now));
+        };
+        let still = Duration::from_secs(10);
+        let mut member = known(now, Stage::Running, AWAY / 2);
+        member.moved_at = now - still;
+        beat(&mut member);
+        assert_eq!(now.duration_since(member.moved_at), still);
+        let mut member = known(now, Stage::Running, AWAY * 3 / 2);
+        member.moved_at = now - still;
+        beat(&mut member);
+        assert_eq!(now.duration_since(member.moved_at), still - AWAY * 3 / 2);
     }
 
     fn watch(now: Instant, members: impl IntoIterator<Item = Known>) -> Watch {

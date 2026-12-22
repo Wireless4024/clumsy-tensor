@@ -156,7 +156,8 @@ end of the cohort after `start`:
 | Another slot of gang 0 | `Relay::gather(&attempt)` | calls the publisher, takes one session from the member in its slot of every other gang, and passes on what the publisher says |
 | A member of another gang | `Spoke::call(&attempt)` | calls the hub's member in its slot, at the address the launcher handed it |
 
-Each has the rendezvous deadline, counted from the call. The publisher then
+Each has the rendezvous deadline, counted from the call, of the
+[time it runs](#what-ends-a-gang). The publisher then
 opens numbered *windows*, one round of the cohort each. In a window every
 spoke sends a share of each entry to the hub's member in its slot, which
 reduces the shares with its own and sends the result back. Every spoke
@@ -366,11 +367,13 @@ has missed its turns once the process was stopped for more than a second,
 and a member counts none of it against a wait on a peer either: the peer was
 stopped as well if the job was. So a job that is stopped and continued as a
 whole, its launcher with it, goes on, also when the stop is longer than the
-pass deadline and a member was waiting on a peer all the while. A launcher
-that is stopped alone for more than two seconds ends its job, and so does a
-member that is. The time the members have to meet is counted as the clock
-has it: a job that is stopped before every member was told to go can run out
-of its rendezvous deadline.
+pass deadline and a member was waiting on a peer all the while. The members
+of a launcher that is stopped alone for more than two seconds leave, and a
+member that is stopped alone for as long ends its gang: each is a failure
+like any other, which a restart that is left is spent on. The time the
+members of one gang have to meet is counted as the clock has it: a job that
+is stopped before every member of a gang was told to go can run out of its
+rendezvous deadline.
 
 On Linux the host also kills every run of the launcher's own once the
 launcher is gone. A run that is no member, a shell or a batch step that waits

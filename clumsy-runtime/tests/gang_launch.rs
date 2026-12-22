@@ -429,9 +429,14 @@ fn a_spoke_that_moves_nothing_after_it_gave_up_its_wait_for_a_window_ends_its_ga
 /// second and a half that they run, and the others wait on them.
 #[cfg(unix)]
 fn stopped_as_a_whole(computing: &[u32], pass_deadline: &str) -> Output {
+    use std::io::{
+        BufRead as _,
+        BufReader,
+        Read as _,
+    };
     use std::os::unix::process::CommandExt as _;
     let computes: Vec<String> = computing.iter().map(|slot| format!("{slot}:role=computes")).collect();
-    let launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"))
         .args(["--slots", "2", "--pass-deadline-ms", pass_deadline])
         .args(computes.iter().flat_map(|member| ["--member", member]))
         .arg("--")
@@ -443,14 +448,29 @@ fn stopped_as_a_whole(computing: &[u32], pass_deadline: &str) -> Output {
         .spawn()
         .unwrap();
     let job = -libc::pid_t::try_from(launcher.id()).unwrap();
-    // The members have met by now and compute.
-    std::thread::sleep(Duration::from_millis(700));
+    // Each member says that it meets the other, and a moment later it computes or waits.
+    let mut said = BufReader::new(launcher.stdout.take().unwrap());
+    let (mut met, mut line) = (0, String::new());
+    while met < 2 {
+        line.clear();
+        assert_ne!(
+            said.read_line(&mut line).unwrap(),
+            0,
+            "the gang ended before its members met"
+        );
+        met += usize::from(line.contains(" meets slot "));
+    }
+    std::thread::sleep(Duration::from_millis(300));
     // SAFETY: signals to the process group this test started, by numbers libc names.
     assert_eq!(unsafe { libc::kill(job, libc::SIGSTOP) }, 0);
     std::thread::sleep(Duration::from_secs(3));
     // SAFETY: as above.
     assert_eq!(unsafe { libc::kill(job, libc::SIGCONT) }, 0);
-    launcher.wait_with_output().unwrap()
+    // The members write there until they leave.
+    let rest = std::thread::spawn(move || said.read_to_end(&mut Vec::new()));
+    let launcher = launcher.wait_with_output().unwrap();
+    rest.join().unwrap().unwrap();
+    launcher
 }
 
 /// A shell stops a job as a whole, the launcher with its members. None of them moves anything
