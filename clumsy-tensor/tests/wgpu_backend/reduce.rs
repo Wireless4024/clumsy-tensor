@@ -161,7 +161,6 @@ fn inventory() -> Result<()> {
     coverage::verify(&clumsy_kernels::REDUCE, routes, &["clumsy_rmsnorm_bf16_q8_1"])
 }
 
-// Exercise both overwrite and accumulation with independently offset, stepped seeds.
 async fn check(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> Result<()> {
     let owner = gpu.device().to_owned();
     compare(
@@ -171,6 +170,12 @@ async fn check(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> 
         false,
     )
     .await?;
+    check_gradients(cpu, gpu, expected, actual).await
+}
+
+// Exercise both overwrite and accumulation with independently offset, stepped seeds.
+async fn check_gradients(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> Result<()> {
+    let owner = gpu.device().to_owned();
     let n = expected.numel();
     let data: Vec<_> = (0..2 * n + 2).map(|i| (i % 11) as f32 - 4.).collect();
     let seed = Tensor::from_slice(&data, &[data.len()])?
@@ -194,13 +199,22 @@ async fn check(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> 
 #[ignore = "requires Vulkan SPIR-V and 512 workgroup invocations"]
 async fn scans() -> Result<()> {
     let owner = vulkan(&["reduce", "binary", "data"])?;
-    for (rows, cols, axis) in [(33, 64, 1), (1, 2053, 1), (137, 5, 0), (3, 0, 1)] {
+    for (rows, cols, axis, offset) in [(33, 64, 1, 0), (1, 2053, 1, 1), (137, 5, 0, 1), (3, 0, 1, 1)] {
         let data: Vec<_> = (0..rows * cols + 1).map(|i| (i % 11) as f32 - 5.).collect();
         let source = Tensor::from_slice(&data, &[data.len()])?;
-        let leaf = |x: &Tensor| x.view(DynLayout::contiguous(&[rows, cols])?, 1)?.with_grad();
+        let leaf = |x: &Tensor| x.view(DynLayout::contiguous(&[rows, cols])?, offset)?.with_grad();
         let cpu = leaf(&source)?;
         let gpu = leaf(&source.to_device(&owner).await?)?;
-        check(&cpu, &gpu, cpu.cumsum(axis).await?, gpu.cumsum(axis).await?).await?;
+        let expected = cpu.cumsum(axis).await?;
+        let actual = gpu.cumsum(axis).await?;
+        assert!(actual.device().same_device(&owner.as_ref()));
+        assert_eq!(actual.shape(), expected.shape());
+        // Every prefix of these small integers is exactly representable in F32.
+        assert_eq!(
+            f32_values(&actual.contiguous().await?).await?,
+            f32_values(&expected.contiguous().await?).await?
+        );
+        check_gradients(&cpu, &gpu, expected, actual).await?;
     }
     owner.synchronize().await
 }
