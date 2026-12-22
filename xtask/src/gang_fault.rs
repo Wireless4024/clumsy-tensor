@@ -349,9 +349,12 @@ impl Namespaces {
         Ok(())
     }
 
-    /// Kill every process in the second namespace.
+    /// Kill every process in the second namespace, which has at least the member.
     fn kill(&self) -> Result<()> {
-        signal(true, "KILL", &inside(&self.names[HURT]))
+        let name = &self.names[HURT];
+        let processes = inside(name)?;
+        ensure!(!processes.is_empty(), "no process is in the namespace {name}");
+        signal(true, "KILL", &processes)
     }
 }
 
@@ -375,15 +378,15 @@ fn harness(id: u32) -> bool {
 }
 
 /// The processes in the namespace `name`.
-fn inside(name: &str) -> Vec<u32> {
-    let listed = sudo(&["ip", "netns", "pids", name]).unwrap_or_default();
-    listed.lines().filter_map(|line| line.trim().parse().ok()).collect()
+fn inside(name: &str) -> Result<Vec<u32>> {
+    let listed = sudo(&["ip", "netns", "pids", name])?;
+    Ok(listed.lines().filter_map(|line| line.trim().parse().ok()).collect())
 }
 
 /// Remove the namespace `name` with whatever is in it. A namespace that is gone already
 /// takes nothing with it.
 fn remove(name: &str) {
-    let _ = signal(true, "KILL", &inside(name));
+    let _ = signal(true, "KILL", &inside(name).unwrap_or_default());
     let _ = sudo(&["ip", "netns", "del", name]);
 }
 
@@ -512,17 +515,17 @@ struct Job {
 }
 
 impl Job {
-    /// Wait until `done`, looking again every few milliseconds, and say how long it took.
+    /// Wait until `done`, looking again every few milliseconds, and say when it was.
     fn wait<T>(
         &mut self,
         what: &str,
         within: Duration,
         mut done: impl FnMut(&mut Self) -> Result<Option<T>>,
-    ) -> Result<(T, Duration)> {
+    ) -> Result<(T, Instant)> {
         let from = Instant::now();
         loop {
             if let Some(done) = done(self)? {
-                return Ok((done, from.elapsed()));
+                return Ok((done, Instant::now()));
             }
             if from.elapsed() > within {
                 self.told.print();
@@ -583,15 +586,15 @@ impl Job {
         signal(self.as_root, name, processes)
     }
 
-    /// How the top of the job left, and how long that took from now.
-    fn ended(&mut self, within: Duration) -> Result<(ExitStatus, Duration)> {
+    /// How the top of the job left, and when it was seen to.
+    fn ended(&mut self, within: Duration) -> Result<(ExitStatus, Instant)> {
         let ended = self.wait("the launcher did not end", within, |job| Ok(job.root.try_wait()?))?;
         self.told.settle();
         Ok(ended)
     }
 
-    /// How long it takes from now until none of `processes` is there.
-    fn gone(&mut self, what: &str, processes: &[u32], within: Duration) -> Result<Duration> {
+    /// When none of `processes` is there any more.
+    fn gone(&mut self, what: &str, processes: &[u32], within: Duration) -> Result<Instant> {
         let gone = |job: &mut Self| {
             // The top of the job is reaped by whoever waits for it, which is the harness.
             job.root.try_wait()?;
@@ -656,7 +659,12 @@ impl Drop for Job {
     fn drop(&mut self) {
         // Whatever the row left is ended here, stopped or not, so no row leaves a process to
         // the next.
-        let mut all = below(self.root.id());
+        // A top that was waited for has given its number back, and the host may have handed
+        // it to another process since.
+        let mut all = match self.root.try_wait() {
+            Ok(None) => below(self.root.id()),
+            _ => Vec::new(),
+        };
         all.append(&mut self.tree);
         let here: Vec<u32> = all
             .iter()
@@ -684,12 +692,18 @@ impl Found {
 
     /// That `took` is within `budget`, which the guide gives for `what`.
     fn within(&mut self, what: &str, took: Duration, budget: Duration) {
+        let holds = took <= budget + SLACK;
+        // A time over its budget that still holds is said to be.
+        let over = match holds && took > budget {
+            true => format!(", which a row may be over by {:.1} s", SLACK.as_secs_f64()),
+            false => String::new(),
+        };
         let said = format!(
-            "{what} {:.2} s after the fault, and the guide gives it {:.1} s",
+            "{what} {:.2} s after the fault, and the guide gives it {:.1} s{over}",
             took.as_secs_f64(),
             budget.as_secs_f64()
         );
-        self.check(said, took <= budget + SLACK);
+        self.check(said, holds);
     }
 }
 
@@ -790,6 +804,11 @@ impl Harness {
         }
         job.look();
         let launcher = job.launcher()?;
+        let known = |member: &u32| job.tree.iter().any(|process| process.id == *member);
+        ensure!(
+            members.iter().all(known),
+            "a member said it is a process the job does not have"
+        );
         let run_started = self.starter == Starter::Run;
         match fault {
             Fault::Unhurt => {
@@ -829,6 +848,7 @@ impl Harness {
                         SILENT,
                     ),
                 };
+                let hurt_at = Instant::now();
                 match fault {
                     Fault::KillMember => job.signal("KILL", &[hurt])?,
                     Fault::StopMember => job.signal("STOP", &[hurt])?,
@@ -838,7 +858,6 @@ impl Harness {
                         .context("the fault takes two namespaces")?
                         .link(false)?,
                 }
-                let hurt_at = Instant::now();
                 if fault == Fault::KillNode {
                     self.namespaces
                         .as_ref()
@@ -846,8 +865,8 @@ impl Harness {
                         .kill()?;
                 }
                 let budget = seen + OTHERS + GONE;
-                let (left, _) = job.ended(budget + PATIENCE)?;
-                let took = hurt_at.elapsed();
+                let (left, ended_at) = job.ended(budget + PATIENCE)?;
+                let took = ended_at.duration_since(hurt_at);
                 found.check(
                     format!("the launcher left with status {status} ({left})"),
                     left.code() == Some(status),
@@ -865,9 +884,11 @@ impl Harness {
                     of_hurt.ends_with(recorded),
                 );
                 // A stopped member nobody could end is still there, with whatever stands
-                // between it and the shell. Continued, it finds its launcher gone.
+                // between it and the shell. The shell is the launcher's own run, the last of
+                // the chain, and has to be gone. Continued, the member finds its launcher gone.
                 let stays = fault == Fault::StopMember && run_started;
-                let stopped = if stays { job.chain(hurt) } else { Vec::new() };
+                let mut stopped = if stays { job.chain(hurt) } else { Vec::new() };
+                stopped.pop();
                 let left = job.left(&stopped);
                 let others = left.iter().filter(|process| !stopped.contains(&process.id));
                 let others: Vec<String> = others
@@ -884,10 +905,13 @@ impl Harness {
                     );
                     found.check(format!("nothing else is there{but}"), others.is_empty());
                     let stopped: Vec<u32> = left.iter().map(|process| process.id).collect();
+                    let continued_at = Instant::now();
                     job.signal("CONT", &stopped)?;
                     // The launcher told it to go before it hung up, so it goes without a line.
                     let after = job.gone("the continued member did not leave", &stopped, PATIENCE);
-                    let later = after.as_ref().map_or(f64::NAN, Duration::as_secs_f64);
+                    let later = after
+                        .as_ref()
+                        .map_or(f64::NAN, |gone_at| gone_at.duration_since(continued_at).as_secs_f64());
                     found.check(
                         format!("continued, it leaves on its own, {later:.2} s later"),
                         after.is_ok(),
@@ -895,39 +919,47 @@ impl Harness {
                 } else {
                     found.check(format!("every process is gone{but}"), others.is_empty());
                 }
+                if fault == Fault::KillNode {
+                    // A member that was only cut off lives two seconds more and says so.
+                    let said = job.said("slot 1 has not heard its launcher") == 0;
+                    found.check("the member that was killed had no time for a line", said);
+                }
                 if matches!(fault, Fault::CutLink) {
                     let said = job.said("slot 1 has not heard its launcher for 2s and leaves") == 1;
                     found.check("the member that was cut off left on its own and says so", said);
                 }
             }
             Fault::KillLauncher => {
-                job.signal("KILL", &[launcher])?;
+                // A member that runs leaves a launcher that is gone by its lifeline. One that
+                // is stopped runs nothing, and goes only when the host kills the launcher's
+                // own runs with it: the row shows that where the launcher started the members.
+                if !run_started {
+                    job.signal("STOP", &[hurt])?;
+                }
                 let hurt_at = Instant::now();
+                job.signal("KILL", &[launcher])?;
                 let all = job.all();
-                job.gone("the job did not go with its launcher", &all, PATIENCE)?;
-                let took = hurt_at.elapsed();
+                let gone_at = job.gone("the job did not go with its launcher", &all, PATIENCE)?;
+                let took = gone_at.duration_since(hurt_at);
                 job.told.settle();
-                // The host kills the launcher's own runs with it, and a member that is one has
-                // no time for a line. Every other member finds its lifeline closed.
                 if run_started {
                     found.within("every process was gone", took, HUNG_UP);
                     let said = job.said(" lost its launcher and leaves");
                     found.check(format!("both members say they lost their launcher ({said})"), said == 2);
                 } else {
-                    found.within("every process was gone", took, Duration::ZERO);
+                    found.within("every process, a stopped member among them, was gone", took, HUNG_UP);
                 }
             }
             Fault::StopLauncher => {
                 let above = job.chain(launcher);
-                job.signal("STOP", &[launcher])?;
                 let hurt_at = Instant::now();
-                job.gone(
+                job.signal("STOP", &[launcher])?;
+                let gone_at = job.gone(
                     "the members did not leave a stopped launcher",
                     &members,
                     SILENT + PATIENCE,
                 )?;
-                let took = hurt_at.elapsed();
-                found.within("both members were gone", took, SILENT);
+                found.within("both members were gone", gone_at.duration_since(hurt_at), SILENT);
                 job.told.settle();
                 let said = job.said(" has not heard its launcher for 2s and leaves");
                 // The first to leave closes its sessions, and its peer may end over that
@@ -936,11 +968,12 @@ impl Harness {
                     format!("a member says it has not heard its launcher ({said} of 2)"),
                     said >= 1,
                 );
+                let continued_at = Instant::now();
                 job.signal("CONT", &above)?;
-                let (status, after) = job.ended(OTHERS + GONE + PATIENCE)?;
+                let (status, ended_at) = job.ended(OTHERS + GONE + PATIENCE)?;
                 let continued = format!(
                     "continued, the launcher left with status 1 ({status}), {:.2} s later",
-                    after.as_secs_f64()
+                    ended_at.duration_since(continued_at).as_secs_f64()
                 );
                 found.check(continued, status.code() == Some(1));
                 let cause = job.cause();

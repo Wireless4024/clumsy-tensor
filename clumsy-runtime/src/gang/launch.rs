@@ -198,7 +198,9 @@ pub enum End {
 /// environment.
 ///
 /// On Linux the host kills a run of `program` that is still there when the thread that called
-/// is gone, as it is once the launcher was killed. `program` keeps that request as well.
+/// is gone, as it is once the launcher was killed. `program` keeps that request as well. It
+/// holds for the run alone: not for what the run starts, and not for a run that changes its
+/// user on the way, as `sudo` does.
 ///
 /// A job with a [lineage](Job::lineage) has each of its epochs recorded in the [ledger](Ledger)
 /// of the lineage before a member of the epoch starts. The record names the complete window

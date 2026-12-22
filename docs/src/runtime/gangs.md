@@ -548,7 +548,7 @@ of the job and need not agree over one gang.
 
 ## Hurt a gang on purpose
 
-What this page says of a fault is checked by doing it. `cargo xtask
+Most of what this page says of a fault is checked by doing it. `cargo xtask
 gang-fault` runs a gang of two whose members exchange blocks for a minute,
 [`gang_paces`](https://github.com/Wireless4024/clumsy-tensor/blob/main/clumsy-runtime/examples/gang_paces.rs),
 does one thing to it from outside, and holds how the job ends against the
@@ -583,7 +583,7 @@ of them does.
 | `none` | Nothing | Status 0, and the [record](#read-the-record) of one gang: both slots, two processes, the bytes of every round both ways, and in `netns` a member at each address. When a shell starts the members, a second gang follows in which it hands the invitation to slot 0 only: status 1, slot 1 `was not taken`, and the program that was not invited says it is alone |
 | `kill-member` | Slot 1 is killed | Status 1, and the cause names slot 1 |
 | `stop-member` | Slot 1 is stopped | Status 1 when the launcher started the member, which it kills. Status 75 when a shell did: the member is named, is still there, and leaves by itself when it is continued |
-| `kill-launcher` | The launcher is killed | Every process of the job is gone |
+| `kill-launcher` | The launcher is killed. Where the launcher started the members, slot 1 is stopped first | Every process of the job is gone, the stopped member with it |
 | `stop-launcher` | The launcher is stopped until its members are gone | Both members are gone after two seconds, and the launcher leaves with status 1 once it is continued |
 | `cut-link` | `netns` only: the link of slot 1's namespace is taken down | Status 75. Slot 1 is named, and leaves by itself after two seconds |
 | `kill-node` | `netns` only: the link is taken down and every process in that namespace is killed | Status 75, and slot 1 is named |
@@ -593,22 +593,36 @@ where the launcher runs the program once per slot otherwise. In `netns` a
 shell always does. `--verbose` prints everything the launcher and the members
 wrote.
 
-Who started a member shows under `stop-member`, and nowhere else: a launcher
+Who started a member decides the status under `stop-member` only: a launcher
 kills its own run and is done after five and a half seconds, and can only
 name a member that something else started, which takes the whole budget of
-nine. A cut link and a killed namespace take those nine seconds too, and look
-the same from the launcher: it cannot tell a host that is gone from one it
-cannot reach.
+nine. Under `kill-member` it shows in the cause, which has the status of a
+run of the launcher's own and `left without a word` for any other member.
+Under `kill-launcher` it shows in what ends a member: the host, or the member
+itself, which says so. A cut link and a killed namespace take those nine
+seconds too, and look the same from the launcher: it cannot tell a host that
+is gone from one it cannot reach.
 
-The command runs on Linux and on one machine. An interrupted run leaves its
-two namespaces, named `gangfault-` with its process number, and the next run
-removes them.
+A time may be half a second over its budget, for the signs of life that are a
+tenth of a second apart, and the row says so when it is. Two rows of the
+[budget table](#what-ends-a-gang) are not among the faults: a member that
+runs and moves nothing, and one that has finished and stays silent. The
+tests of the runtime cover those.
+
+The command runs on Linux and on one machine. A run that is interrupted
+leaves what it had. Under `netns` that is its two namespaces, named
+`gangfault-` with its process number, which the next run under `netns`
+removes with whatever is in them. Under either place it is a launcher or a
+member it had stopped, which nothing looks for afterwards.
 
 ## Limits
 
 - **Members on several hosts are tested on one machine.** The launcher, the
   members and every listener between them stay inside the job's `--fabric`,
-  and nothing in the gang depends on who started a member. What is checked so
+  and a member is seated and takes its part whoever started it. What a
+  launcher can do about a member does depend on that: it kills a run of its
+  own and reads how it left, and has only the lifeline of any other. What is
+  checked so
   far is members started by another process than the launcher, and one gang
   with a member in each of two network namespaces of one machine, which share
   no loopback: the launcher's [record](#read-the-record) shows a member at
@@ -627,8 +641,9 @@ removes them.
 - **Only Linux ends a killed launcher's runs for it.** On another unix host a
   member that is stopped, and a run that is no member, outlive a launcher
   that is killed. On Linux a run that changes its user on the way, as `sudo`
-  does, sheds the tie, and so does whatever a run starts: those leave by
-  their lifelines.
+  does, sheds the tie, and so does whatever a run starts. Of those, a member
+  that runs leaves by its lifeline. One that is stopped, and a process that
+  is no member, outlive the launcher there too.
 - **The members and the launcher reach each other directly.** A member behind
   an address translation would publish an address nobody else can call.
 - **A pass reaches a hand-off within the pass deadline.** A member that

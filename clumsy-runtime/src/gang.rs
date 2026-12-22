@@ -13,7 +13,7 @@
 //! job's [`Fabric`]: a member is known by its arrival, not by who started it. The launcher
 //! watches each member over a lifeline, ends a gang whose member left badly, stopped or moves
 //! nothing, and starts it again as often as its job allows. A member whose launcher is gone
-//! or silent ends itself.
+//! or silent ends itself, and on Linux the host kills the launcher's own runs with it.
 //!
 //! A gang that serves requests is idle between them. The member that accepts a request
 //! [announces](Attempt::begin) each pass it takes to its peers, which
