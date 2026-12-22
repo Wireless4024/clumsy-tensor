@@ -1461,7 +1461,11 @@ fn a_job_with_a_lineage_takes_its_epochs_from_the_ledger() {
 /// lines have `said` in them. What was read comes back with what is still to be read. What
 /// the members print stays in the launcher's pipe: a few lines.
 #[cfg(unix)]
-fn told_until(launcher: &mut Command, said: &str, times: usize) -> (std::process::Child, String, impl std::io::Read) {
+fn told_until(
+    launcher: &mut Command,
+    said: &str,
+    times: usize,
+) -> (std::process::Child, String, impl std::io::BufRead) {
     use std::io::{
         BufRead as _,
         BufReader,
@@ -1533,7 +1537,6 @@ fn a_member_holds_at_a_point_until_its_launcher_releases_it() {
     ];
     let at: Vec<(f64, usize)> = order.iter().map(|what| traced(&lines, what)).collect();
     assert!(at.is_sorted_by_key(|(_, line)| *line), "{lines}");
-    assert!(at.is_sorted_by(|(before, _), (after, _)| before <= after), "{lines}");
     assert!(at[4].0 - at[3].0 >= held.as_secs_f64(), "{lines}");
     // Each member was seated, and each run of the program left well.
     for what in [
@@ -1620,7 +1623,10 @@ fn of_two_launchers_on_one_lineage_the_one_that_links_second_begins_nothing() {
 /// Gives what the members printed and what the launcher said.
 #[cfg(unix)]
 fn a_spoke_killed_at(point: &str) -> (String, String) {
-    use std::io::Read as _;
+    use std::io::{
+        BufRead as _,
+        Read as _,
+    };
     let trace = std::env::temp_dir().join(format!("clumsy-gang-trace-{point}-{}", std::process::id()));
     let mut launcher = Command::new(env!("CARGO_BIN_EXE_clumsy-gang"));
     launcher.args(job("cohort=window", &["--pass-deadline-ms", "10000", "--hold", point]));
@@ -1638,6 +1644,16 @@ fn a_spoke_killed_at(point: &str) -> (String, String) {
     // SAFETY: signals to a member and to the launcher this test started, by numbers libc
     // names.
     assert_eq!(unsafe { libc::kill(process, libc::SIGKILL) }, 0);
+    // The member that holds beside it is released only once it has seen its peer gone: one
+    // that went on first would still give its share.
+    let ended = " gang 1 incarnation 2 slot 0 ends its attempt";
+    while !told.contains(ended) {
+        assert_ne!(
+            rest.read_line(&mut told).unwrap(),
+            0,
+            "nothing more said {ended:?}: {told}"
+        );
+    }
     assert_eq!(
         unsafe { libc::kill(libc::pid_t::try_from(launcher.id()).unwrap(), libc::SIGUSR1) },
         0

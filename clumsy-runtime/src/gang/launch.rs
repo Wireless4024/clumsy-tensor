@@ -224,12 +224,13 @@ pub struct Job {
     pub holds: Box<[Hold]>,
     /// A file the launcher writes what it learns of the job to, as it learns it, made anew
     /// for each launch. A line is the seconds since the launcher began, on its own clock,
-    /// then what the line is about and what happened to it: an epoch or a gang that begins
-    /// or ends, a run of the program that starts or leaves, a member that is seated, told to
-    /// go, holds, is released, finishes or is gone, a gang that fails and over what, the
-    /// hang-up, and a member that is not seen gone. What the launcher's thread of the
-    /// lifelines saw has the time it saw it, so a line may be a moment older than the one
-    /// before it.
+    /// then what the line is about and what happened to it: the job and each gang as it
+    /// begins and ends, an epoch that begins, a run of the program that starts or leaves, a
+    /// member that is seated, told to go, holds, is released, finishes or is gone, a gang
+    /// that fails and over what, the hang-up, and a member that is not seen gone. What the
+    /// launcher's thread of the lifelines saw has the time it saw it and is written when the
+    /// launcher next looks at that gang, which is seconds later while it ends another: the
+    /// lines are in order of time once they are sorted by it.
     pub trace: Option<Box<Path>>,
 }
 
@@ -434,7 +435,7 @@ fn hold(job: &Job, trace: &Trace, name: &str) {
     let line = format!("clumsy gang: the launcher of job {} holds at {name}\n", job.name);
     let _ = io::stderr().write_all(line.as_bytes());
     trace.say(format_args!("its launcher holds at {name}"));
-    let until = hold.lasts.map(|lasts| Instant::now() + lasts);
+    let until = hold.lasts.and_then(|lasts| Instant::now().checked_add(lasts));
     while RELEASES.load(Relaxed) == taken && until.is_none_or(|until| Instant::now() < until) {
         thread::sleep(TICK);
     }
@@ -623,7 +624,9 @@ fn close(gangs: &mut [Option<Running>], ended: End) -> io::Result<End> {
     let mut lost = Vec::new();
     let mut failed = None;
     for mut running in gangs.iter_mut().filter_map(Option::take) {
-        match running.clear() {
+        let cleared = running.clear();
+        running.trace.say(format_args!("ends with its job"));
+        match cleared {
             Ok(Some(unseen)) => lost.push(format!("gang {}: {unseen}", running.gang.gang)),
             Ok(None) => {}
             Err(error) => failed = failed.or(Some(error)),
@@ -793,19 +796,30 @@ impl Running {
             }
             !due
         });
-        let mut watch = lifelines.watch();
-        for Seen { at, slot, what } in core::mem::take(&mut watch.seen) {
-            let known = watch.members[slot as usize].as_ref().expect("a member that was seen");
+        // The thread of the lifelines echoes no beat while its watch is held, so what was
+        // seen is taken out under the lock and written once the lock is let go.
+        let seen: Vec<(Seen, String)> = {
+            let mut watch = lifelines.watch();
+            let seen = core::mem::take(&mut watch.seen);
+            let told = |seen: Seen| {
+                let known = watch.members[seen.slot as usize]
+                    .as_ref()
+                    .expect("a member that was seen");
+                let Known {
+                    process, host, address, ..
+                } = known;
+                let more = match seen.what {
+                    Saw::Seated => format!("process {process} on {host} at {address}"),
+                    Saw::Gone => known.left(),
+                    Saw::Holds(_) | Saw::Finished => String::new(),
+                };
+                (seen, more)
+            };
+            seen.into_iter().map(told).collect()
+        };
+        for (Seen { at, slot, what }, more) in seen {
             match what {
-                Saw::Seated => {
-                    let Known {
-                        process, host, address, ..
-                    } = known;
-                    trace.at(
-                        at,
-                        format_args!("slot {slot} is seated, process {process} on {host} at {address}"),
-                    );
-                }
+                Saw::Seated => trace.at(at, format_args!("slot {slot} is seated, {more}")),
                 Saw::Holds(point) => {
                     // One write: the members share this standard error.
                     let line = format!("clumsy gang: {gang} slot {slot} holds at {point}\n");
@@ -814,13 +828,16 @@ impl Running {
                     // A hold of the one slot goes before a hold of every slot.
                     let asked = |hold: &&Hold| *hold.point == *point && hold.slot.is_none_or(|of| of == slot);
                     let asked = holds.iter().filter(asked).max_by_key(|hold| hold.slot.is_some());
-                    let until = asked.and_then(|hold| hold.lasts).map(|lasts| at + lasts);
+                    // A time too long to count to is no time.
+                    let until = asked
+                        .and_then(|hold| hold.lasts)
+                        .and_then(|lasts| at.checked_add(lasts));
                     holding.push((slot, point, until));
                 }
                 Saw::Finished => trace.at(at, format_args!("slot {slot} has finished")),
                 Saw::Gone => {
                     holding.retain(|(held, ..)| *held != slot);
-                    trace.at(at, format_args!("slot {slot} is gone: it {}", known.left()));
+                    trace.at(at, format_args!("slot {slot} is gone: it {more}"));
                 }
             }
         }
@@ -910,6 +927,10 @@ impl Running {
         // begins one. One that has done neither for a while longer is stuck outside a wait.
         let stuck = watch.stuck(SILENCE, job.pass_deadline + SILENCE);
         drop(watch);
+        // What the gang was judged by just now is written before the verdict.
+        if fails.is_some() || stuck.is_some() || parted {
+            self.heed();
+        }
         if let Some(cause) = fails.or(stuck.map(Some)) {
             return Ok(self.fail(cause));
         }
@@ -1086,7 +1107,11 @@ impl Running {
             let here: Vec<String> = watch.members.iter().enumerate().filter_map(here).collect();
             if here.is_empty() && !self.starts.running() {
                 let on_its_own = || io::Error::other("the thread that keeps the lifelines of a gang ended on its own");
-                return match watch.error.take() {
+                let error = watch.error.take();
+                drop(watch);
+                // The member that went last was seen gone since the gang was heeded.
+                self.heed();
+                return match error {
                     Some(error) => Err(error),
                     None if blind => Err(on_its_own()),
                     None => Ok(None),
@@ -1103,6 +1128,7 @@ impl Running {
                 self.starts.kill();
             }
             if waited >= REAP {
+                self.heed();
                 self.starts.gone()?;
                 if let Some(error) = self.lifelines.watch().error.take() {
                     return Err(error);

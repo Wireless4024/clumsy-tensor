@@ -591,8 +591,10 @@ no time of another host is in the file. The launcher hears of a member over
 that member's lifeline, so a line about a member has the time the launcher
 heard it, which is later than when it happened by the way between them. What
 the launcher's thread of the lifelines saw is written when the launcher next
-looks, with the time it was seen: a line can be a few milliseconds older than
-the one before it. The file is made anew by each launch. A line that cannot
+looks at that gang, with the time it was seen. That is milliseconds later as
+a rule and seconds while the launcher ends another gang, so a line can be
+older than the one before it: sorted by their times, the lines are in order.
+The file is made anew by each launch. A line that cannot
 be written is left out, and nothing the launcher decides reads the trace.
 
 The trace is the launcher's alone. A member writes none, and following one
@@ -610,17 +612,21 @@ there asks for its members to hold at it:
 ```console
 $ clumsy-gang --slots 2 --hold 1:the.point -- member &
 clumsy gang: job gang epoch 1 gang 0 incarnation 1 slot 1 holds at the.point
-$ kill -USR1 %1
+$ kill -USR1 $!
 ```
 
 `--hold POINT` holds every member that reaches the point, `--hold
 SLOT:POINT` the member in that slot of every gang, and `--hold POINT=MS` has
 a member go on by itself after that many milliseconds. A member that holds
 tells its launcher, which says so in one line on standard error. `SIGUSR1`
-to the launcher releases everything that holds at that moment: a member that
-comes to hold later, at the same point again for one, waits for the next
-signal. A launcher that was given no `--hold` leaves the signal alone, and
-it ends that launcher as it ends any program.
+to the launcher releases everything it has said holds: a member that comes
+to hold later, at the same point again for one, waits for the next signal.
+The signal goes to the launcher alone, as `$!` names it here: one sent to
+its whole process group, which `%1` names in a shell that controls its jobs,
+reaches the members too and ends them. A release and a hold with a time both
+wait while the launcher ends another gang. A launcher that was given no
+`--hold` leaves the signal alone, and it ends that launcher as it ends any
+program.
 
 A point does nothing but that. No member kills, stops or delays itself, and
 what happens to one that holds, a kill or a pulled cable, is done from

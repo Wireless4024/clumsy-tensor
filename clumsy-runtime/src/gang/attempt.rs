@@ -613,10 +613,14 @@ impl Attempt {
     ///
     /// A member that was not asked to hold here goes straight on. One that was tells its
     /// launcher that it holds at `name` and is [idle](Self::idle) until the launcher has it
-    /// go on: it runs nothing of its owner thread past the point, its launcher does not take
-    /// it for stuck, and a peer that waits on it meanwhile still gives up at the deadline of
+    /// go on: what awaits the point goes no further, its launcher does not take the member
+    /// for stuck, and a peer that waits on it meanwhile still gives up at the deadline of
     /// its pass. An attempt that ends meanwhile ends the hold with its cause. A member that
     /// no launcher stands by holds nowhere.
+    ///
+    /// A member passes one point at a time and waits it out. The launcher releases a member
+    /// once for each hold it hears of, so a hold that is dropped before its release, or two
+    /// that are awaited at once, may take each other's release.
     ///
     /// A point does nothing else. What happens to a member that holds, a kill or a cable
     /// pulled, is done to it from outside.
