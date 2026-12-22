@@ -512,8 +512,7 @@ clumsy gang: record of job gang epoch 1 gang 0 incarnation 1: slot 1 was process
 ```
 
 The lines of a gang are written when that gang has ended: after everything
-its members print, unless one of them was not seen gone or other gangs of
-the job still run.
+its own members print, unless one of them was not seen gone.
 
 A line says the process and the host the member said it is, the address its
 lifeline came from, where it listened for its sessions, the bytes its
@@ -528,7 +527,8 @@ and the bytes sent add up to the bytes received. How many bytes a member
 moves is its program's: a member that only sends shows none received, and the
 one member of a gang of one shows none at all. A process that ran the program
 without arriving is on no line. Neither is one that arrived and was turned
-away, which the launcher names in the reason the gang failed.
+away. When it held the invitation of this incarnation the gang fails over it,
+and the launcher names it in the reason.
 
 The bytes are those of the transfers a member sent and received in full
 chunks, as its last sign of life said. The sums agree when every line says
