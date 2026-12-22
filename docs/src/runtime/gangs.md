@@ -527,6 +527,55 @@ words instead, `env CLUMSY_INVITATION=... program`.
   takes `CLUMSY_INVITATION` and `CLUMSY_SLOT` out of the environment of what
   it starts.
 
+### Under Slurm
+
+A batch script runs the launcher, and the launcher runs one step:
+
+```sh
+#!/bin/sh
+#SBATCH --nodes=2 --ntasks=2
+exec clumsy-gang --slots 2 --fabric 10.80.0.0/24 --starts 1 --record -- \
+    srun --nodes 2 --ntasks 2 \
+    sh -c 'CLUMSY_SLOT=$SLURM_PROCID exec target/debug/examples/mesh_mlp'
+```
+
+`srun` hands the environment of the batch step on to every task, the
+invitation with it. The `--fabric` is the network the nodes reach each other
+over, and the launcher listens on the first node's address in it.
+
+- **A member's rank is its slot only when the program says so.** Seats go by
+  arrival otherwise, and the task of the second node may be seated first.
+  `CLUMSY_SLOT=$SLURM_PROCID` deals them by rank.
+- **`srun -n 2 program` without the launcher is no gang.** It is two
+  programs alone, each running every coordinate and each with the right
+  answer. The launcher's [record](#read-the-record) is what tells the two
+  apart: two slots, a process on each node, and bytes that crossed.
+- **Run the launcher in the batch script.** `scontrol suspend` stops every
+  step of a job, the batch step with it, and a launcher that is stopped
+  with its members [goes on](#what-ends-a-gang) with them when the job is
+  resumed. A launcher outside the job, one that a login shell started around
+  `srun`, is not stopped: it finds its members silent after two seconds and
+  ends the gang with status 1. A job of two nodes has gone on after eight
+  seconds of suspension with a pass deadline of three.
+- **A member that fails costs a restart and no new allocation.** The next
+  incarnation is a new step of the same job.
+- **A node that is lost ends the job.** The launcher names the member and
+  its node inside the [failure budget](#what-ends-a-gang): with status 1
+  when the node's end closes its connections, `slot 1 left without a word,
+  process 131 on node-b`, and with status 75 when the node only falls
+  silent. Slurm takes the node for down later, when the cluster's
+  `SlurmdTimeout` has passed. A restart did not help where it was tried: the
+  step of the next incarnation stayed pending in the allocation that was
+  left until the rendezvous deadline, also in a job that `--no-kill` kept
+  alive. Submit the job again over its [lineage](#keep-a-lineage) instead.
+- **A stopped member is ended by its step.** The launcher asks its run of
+  `srun` to end, and `srun` ends the tasks of its step with it, a stopped
+  one included, where a member that a shell started on another host is
+  [only named](#limits).
+- **What a member writes comes through `srun`.** The last line of a member
+  is lost when `srun` goes with a launcher that was killed, and when the
+  node is cut off.
+
 ## Read the record
 
 A program that was started beside a gang without its invitation computes the
@@ -715,20 +764,21 @@ of them does.
 | `host` | Every process on this host, over its loopback |
 | `netns` | The launcher and slot 0 in one network namespace, slot 1 in a second, and a virtual pair between them. The command makes both and removes them, which takes `sudo` without a password and `ip` |
 | `containers` | The launcher and slot 0 in one container, slot 1 in a second, each with a host name and a count of processes of its own, and a virtual pair between them. The command makes both and removes them, which takes Docker on this machine and what `netns` takes |
+| `slurm` | The two containers as the two nodes of a Slurm cluster, the first its controller as well. The launcher runs in the first and starts both members as one step, with `srun`. Takes what `containers` takes, and Slurm with munge under this machine's `/usr` |
 
 | Fault | What is done | How the job has to end |
 | --- | --- | --- |
-| `none` | Nothing | Status 0, and the [record](#read-the-record) of one gang: both slots, two processes, the bytes of every round both ways, in `netns` and `containers` a member at each address, and in `containers` each on a host of its own. When a shell starts the members, a second gang follows in which it hands the invitation to slot 0 only: status 1, slot 1 `was not taken`, and the program that was not invited says it is alone |
+| `none` | Nothing | Status 0, and the [record](#read-the-record) of one gang: both slots, two processes, the bytes of every round both ways, in every place but `host` a member at each address, and in `containers` and `slurm` each on a host of its own. When a shell starts the members, a second gang follows in which it hands the invitation to slot 0 only: status 1, slot 1 `was not taken`, and the program that was not invited says it is alone |
 | `kill-member` | Slot 1 is killed | Status 1, and the cause names slot 1 |
-| `stop-member` | Slot 1 is stopped | Status 1 when the launcher started the member, which it kills. Status 75 when a shell did: the member is named and is still there. Continued, it leaves by itself. In `containers` its container is killed instead, which ends it |
+| `stop-member` | Slot 1 is stopped | Status 1 when the launcher started the member, which it kills. Status 75 when a shell did: the member is named and is still there. Continued, it leaves by itself. In `containers` its container is killed instead, which ends it. In `slurm` the step ends with the launcher's run of `srun`, the stopped member with it: status 1 |
 | `kill-launcher` | The launcher is killed. Where the launcher started the members, slot 1 is stopped first | Every process of the job is gone, the stopped member with it |
 | `stop-launcher` | The launcher is stopped until its members are gone | Both members are gone after two seconds, and the launcher leaves with status 1 once it is continued |
-| `cut-link` | `netns` and `containers`: the link of slot 1's namespace is taken down | Status 75. Slot 1 is named, and leaves by itself after two seconds |
-| `kill-node` | `netns` and `containers`: the link is taken down and every process in that namespace is killed, in `containers` by `docker kill` | Status 75, and slot 1 is named |
+| `cut-link` | Every place but `host`: the link of slot 1's namespace is taken down | Status 75. Slot 1 is named, and leaves by itself after two seconds |
+| `kill-node` | Every place but `host`: the link is taken down and every process in that namespace is killed, in `containers` and `slurm` by `docker kill` | Status 75, and slot 1 is named |
 
 `--started-by run` has one shell start both members, as a batch step would,
-where the launcher runs the program once per slot otherwise. In `netns` and
-`containers` a shell always does. `--verbose` prints everything the launcher
+where the launcher runs the program once per slot otherwise. In every place
+but `host` a shell always does. `--verbose` prints everything the launcher
 and the members wrote.
 
 In `containers` the shell starts slot 1 with `docker exec`, which is told to
@@ -737,6 +787,16 @@ member: the shape of a remote shell, and of a batch system's step. The
 containers run an image without a file of its own, on this machine's `/usr`
 and the launcher and member that were built here, so nothing is pulled. The
 first container has the Docker socket, for that one `docker exec`.
+
+In `slurm` the shell is `srun`, and a member's rank in the step is its slot.
+Each container is made a node first: it gets a key of the cluster, a
+configuration that names both nodes by their addresses on the link, and the
+daemons of Slurm and munge from this machine's `/usr`, which the containers
+are privileged for. On Ubuntu `apt-get install --no-install-recommends
+slurm-wlm munge` provides them. Those daemons are the place's and no part of
+the job: a row does not count them among the processes that have to be gone.
+A member's output reaches the launcher through `srun` there, so the rows
+that read a member's last line elsewhere do not look for it.
 
 `--wire PORT,PORT` joins the two namespaces or containers by two ports of
 this machine in place of the virtual pair, one port in each, so that every
@@ -798,18 +858,18 @@ tests of the runtime run the first. Of the second they check the rule alone:
 no test waits out its thirty seconds.
 
 The command runs on Linux and on one machine. A run that is interrupted
-leaves what it had. Under `netns` and `containers` that is its two
+leaves what it had. In every place but `host` that is its two
 namespaces, named `gangfault-` with its process number, and under
-`containers` two containers of the same names. The next run of either place
-removes the namespaces with whatever is in them, and the next run under
-`containers` the containers. A port of `--wire` that was left in one comes
+`containers` and `slurm` two containers of the same names. The next run of
+any of those places removes the namespaces with whatever is in them, and the
+next run under `containers` or `slurm` the containers. A port of `--wire` that was left in one comes
 back first, before the run looks for its ports, so the same command works
 again. A namespace whose port does not come back is kept, and the run ends
 with its name. Do not delete such a namespace by hand: a port that is in a
 namespace as it goes is handed to the machine's first network namespace,
 which is out of reach of a command that runs in a container. Under
 `host` it may be a launcher or a member it had stopped, which nothing looks
-for afterwards. `containers` keeps its image, `clumsy-gang-fault-root`,
+for afterwards. `containers` and `slurm` keep their image, `clumsy-gang-fault-root`,
 which holds directories and links and no file: `docker image rm` removes it.
 
 ## Limits
@@ -833,7 +893,12 @@ which holds directories and links and no file: `docker image rm` removes it.
   [the example of this page](#write-a-program-for-a-gang) as one gang with a
   card each, an NVIDIA card that only the first could see and an AMD card
   that only the second could, over a virtual pair.
-  A batch system and separate machines are not qualified yet.
+  A [Slurm job](#under-slurm) has run a gang, and the feed-forward block of
+  [the example](#write-a-program-for-a-gang) as one, over two nodes that are
+  two containers of one machine, and its step ends as this page says under
+  every fault of the harness. Suspension, a lost node and a restart were
+  looked at by hand there, with Slurm 23.11. Gang time-slicing, a stop of
+  more than seconds, and separate machines are not qualified yet.
 - **Unix hosts.** The launcher and the members have run on Linux. On a host
   that is no unix host the launcher starts nothing and a program that was
   invited joins nothing, and each says so. A program that was not invited runs
@@ -934,7 +999,7 @@ which holds directories and links and no file: `docker image rm` removes it.
   admits one process per card on its default path, so two members cannot
   share a card under it.
 
-A batch system and separate machines are
+Emulated nodes and separate machines are
 [separate work](https://github.com/Wireless4024/clumsy-tensor/issues/80).
 
 ## Non-goals

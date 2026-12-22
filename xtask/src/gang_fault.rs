@@ -102,6 +102,62 @@ const BUILT: &str = "/gang";
 /// The launcher and the member the harness hurts, under where they were built.
 const GANG: &str = "clumsy-gang";
 const MEMBER: &str = "examples/gang_paces";
+/// What the place slurm runs of Slurm and of munge, which signs what its daemons say.
+const SLURM: [&str; 5] = [
+    "/usr/sbin/munged",
+    "/usr/sbin/slurmctld",
+    "/usr/sbin/slurmd",
+    "/usr/bin/srun",
+    "/usr/bin/sinfo",
+];
+/// How long the two nodes of a cluster have to report to their controller.
+const NODES: Duration = Duration::from_secs(60);
+/// Makes a container that has this machine's `/usr` and nothing else of it a node of a
+/// cluster of two, and the first node its controller. Its words are the names of the two
+/// nodes, the key they share, which of them this one is, and their two addresses.
+///
+/// A daemon of Slurm is started by its plain name: the packages that install it under
+/// another name and link the plain one through `/etc/alternatives` are read by that name,
+/// and a node daemon started by the other takes no job. A step is counted in a control group
+/// under `system.slice`, which a container has to be given.
+const NODE: &str = r#"set -e
+umask 022
+mkdir -p /etc/alternatives /etc/slurm /etc/munge /var/lib/munge /var/log/munge /run/munge
+mkdir -p /var/log/slurm /var/spool/slurmd /var/spool/slurmctld /sys/fs/cgroup/system.slice
+chmod 755 /etc /run /var /var/log /var/lib /var/spool
+chmod 1777 /tmp
+for daemon in slurmd slurmctld slurmstepd; do
+    if [ -e "/usr/sbin/$daemon-wlm" ]; then ln -sf "/usr/sbin/$daemon-wlm" "/etc/alternatives/$daemon"; fi
+done
+printf 'root:x:0:0:root:/:/bin/sh\n' > /etc/passwd
+printf 'root:x:0:\n' > /etc/group
+printf '%s' "$3" > /etc/munge/munge.key
+chmod 400 /etc/munge/munge.key
+chmod 700 /etc/munge /var/lib/munge /var/log/munge
+cat > /etc/slurm/slurm.conf <<END
+ClusterName=gangfault
+SlurmctldHost=$1($5)
+SlurmUser=root
+AuthType=auth/munge
+StateSaveLocation=/var/spool/slurmctld
+SlurmdSpoolDir=/var/spool/slurmd
+SlurmctldLogFile=/var/log/slurm/slurmctld.log
+SlurmdLogFile=/var/log/slurm/slurmd.log
+ProctrackType=proctrack/linuxproc
+TaskPlugin=task/none
+SelectType=select/cons_tres
+MpiDefault=none
+ReturnToService=2
+NodeName=$1 NodeAddr=$5 CPUs=1
+NodeName=$2 NodeAddr=$6 CPUs=1
+PartitionName=gang Nodes=ALL Default=YES
+END
+printf 'CgroupPlugin=cgroup/v2\nIgnoreSystemd=yes\n' > /etc/slurm/cgroup.conf
+# The daemon runs as root here, which it takes for a mistake unless it is told otherwise.
+/usr/sbin/munged --force 2>/dev/null
+if [ "$4" = 0 ]; then /usr/sbin/slurmctld; fi
+/usr/sbin/slurmd
+"#;
 
 #[derive(Args, Debug)]
 pub struct Options {
@@ -111,10 +167,10 @@ pub struct Options {
     /// What is done to the gang. Without one, every fault the place has, in turn.
     #[arg(value_enum)]
     fault: Option<Fault>,
-    /// What starts the members [host: launcher, netns and containers: run].
+    /// What starts the members [host: launcher, every other place: run].
     #[arg(long, value_enum)]
     started_by: Option<Starter>,
-    /// Two ports of this machine that a cable joins: the link of netns and of containers, in
+    /// Two ports of this machine that a cable joins: the link of every place but host, in
     /// place of a virtual pair. Both have to be set down, without an address and in no bridge
     /// or bond, and are left so.
     #[arg(long, value_name = "PORT,PORT")]
@@ -136,6 +192,17 @@ enum Place {
     /// `docker exec` starts it in, and a virtual pair between them. Takes Docker on this
     /// machine, `sudo` without a password and `ip`.
     Containers,
+    /// The two containers as the nodes of a batch system: each runs a node daemon of Slurm,
+    /// the first the controller as well, and the launcher there starts both members as one
+    /// step, with `srun`. Takes what `containers` takes, and Slurm and munge under `/usr`.
+    Slurm,
+}
+
+impl Place {
+    /// Whether the members run in two containers.
+    fn contained(self) -> bool {
+        matches!(self, Self::Containers | Self::Slurm)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -192,22 +259,21 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
     } = options;
     let starter = started_by.unwrap_or(match place {
         Place::Host => Starter::Launcher,
-        Place::Netns | Place::Containers => Starter::Run,
+        Place::Netns | Place::Containers | Place::Slurm => Starter::Run,
     });
     ensure!(
         place == Place::Host || starter == Starter::Run,
-        "a launcher starts no process in another network namespace: the places netns and containers take \
-         --started-by run"
+        "a launcher starts no process in another network namespace: every place but host takes --started-by run"
     );
     ensure!(
         place != Place::Host || wire.is_none(),
-        "the place host has no link: --wire takes netns or containers"
+        "the place host has no link: --wire takes another place"
     );
     let faults: Vec<Fault> = match fault {
         Some(fault) => {
             ensure!(
                 fault.fits(place),
-                "{} takes two namespaces: the place netns or containers",
+                "{} takes two namespaces: a place other than host",
                 word(fault)
             );
             vec![fault]
@@ -220,7 +286,16 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
     let built = build(root)?;
     if place != Place::Host {
         // A port that a harness left in a namespace is back before the ports are looked at.
-        sweep(place == Place::Containers)?;
+        sweep(place.contained())?;
+    }
+    if place == Place::Slurm {
+        for program in SLURM {
+            ensure!(
+                Path::new(program).exists(),
+                "this machine has no {program}: the place slurm takes Slurm and munge under /usr, which its \
+                 containers see"
+            );
+        }
     }
     let wire = wire.as_deref().map(ports).transpose()?;
     let user = user()?;
@@ -229,8 +304,11 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         // Every fault gets namespaces of its own: none inherits what another did to them.
         let (namespaces, at) = match place {
             Place::Host => (None, built.as_str()),
-            Place::Netns => (Some(Namespaces::make(None, wire.as_ref())?), built.as_str()),
-            Place::Containers => (Some(Namespaces::make(Some(&built), wire.as_ref())?), BUILT),
+            Place::Netns => (Some(Namespaces::make(None, wire.as_ref(), false)?), built.as_str()),
+            Place::Containers | Place::Slurm => {
+                let slurm = place == Place::Slurm;
+                (Some(Namespaces::make(Some(&built), wire.as_ref(), slurm)?), BUILT)
+            }
         };
         let harness = Harness {
             gang: format!("{at}/{GANG}").into(),
@@ -360,12 +438,14 @@ struct Namespaces {
     containers: bool,
     /// Whether the devices are ports of this machine, and no virtual pair.
     wired: bool,
+    /// Whether the containers are the two nodes of a Slurm cluster.
+    slurm: bool,
 }
 
 impl Namespaces {
-    /// Make the two, as containers that have the directory `built` when there is one, and
-    /// joined by the ports of `wire` when there is one.
-    fn make(built: Option<&str>, wire: Option<&[Box<str>; 2]>) -> Result<Self> {
+    /// Make the two, as containers that have the directory `built` when there is one, joined
+    /// by the ports of `wire` when there is one, and as the nodes of a cluster when `slurm`.
+    fn make(built: Option<&str>, wire: Option<&[Box<str>; 2]>, slurm: bool) -> Result<Self> {
         let own = std::process::id();
         // What is made from here on is taken away again when this is dropped, also when
         // making it fails half way.
@@ -374,6 +454,7 @@ impl Namespaces {
             devices: wire.map_or_else(|| PAIR.map(Box::from), Clone::clone),
             containers: built.is_some(),
             wired: wire.is_some(),
+            slurm,
         };
         match built {
             Some(built) => made.contain(built)?,
@@ -384,7 +465,52 @@ impl Namespaces {
             }
         }
         made.join()?;
+        if slurm {
+            made.cluster()?;
+        }
         Ok(made)
+    }
+
+    /// Start the daemons of Slurm in the two containers and wait until both nodes have
+    /// reported to the controller, which is in the first.
+    fn cluster(&self) -> Result<()> {
+        let mut key = [0; 32];
+        let random = fs::File::open("/dev/urandom").and_then(|mut random| random.read_exact(&mut key));
+        random.context("/dev/urandom gave no key for the cluster")?;
+        let key: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        let [first, second] = &self.names;
+        for (side, name) in self.names.iter().enumerate() {
+            let words = [
+                first,
+                second,
+                key.as_str(),
+                &side.to_string(),
+                ADDRESSES[0],
+                ADDRESSES[1],
+            ];
+            let made = call(
+                "docker",
+                &[&["exec", name, "sh", "-c", NODE, "sh"][..], &words[..]].concat(),
+            );
+            made.with_context(|| format!("{name} was not made a node of the cluster"))?;
+        }
+        let from = Instant::now();
+        loop {
+            let nodes = call(
+                "docker",
+                &["exec", first, "sinfo", "--noheader", "--Node", "--format", "%T"],
+            );
+            let idle = |nodes: &String| nodes.lines().filter(|state| *state == "idle").count() == 2;
+            if nodes.as_ref().is_ok_and(idle) {
+                return Ok(());
+            }
+            ensure!(
+                from.elapsed() < NODES,
+                "the two nodes did not report to their controller within {NODES:?}: {}",
+                nodes.unwrap_or_else(|error| format!("{error:#}")).trim()
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
     }
 
     /// Start the two containers and give their network namespaces their names.
@@ -403,6 +529,10 @@ impl Namespaces {
                 name,
             ];
             run.extend(["--volume", "/usr:/usr:ro", "--volume", &has]);
+            if self.slurm {
+                // A node daemon makes a control group for each step it runs.
+                run.push("--privileged");
+            }
             if side == 0 {
                 // The first starts the member of the second, and asks the daemon to.
                 run.extend(["--volume", "/var/run/docker.sock:/var/run/docker.sock"]);
@@ -852,6 +982,9 @@ struct Job {
     /// The namespaces of the containers the job runs in, when it does. What runs in a
     /// container is under no process of this side.
     containers: Box<[Box<str>]>,
+    /// Whether the containers run the daemons of a batch system, which are the place's and
+    /// no part of the job: they outlive it, and so may the one that stands by a step.
+    batch: bool,
 }
 
 impl Job {
@@ -916,7 +1049,9 @@ impl Job {
         for name in &self.containers {
             // The process a container was made with is the place's, and no part of the job.
             let inside = inside(name)?.into_iter().filter(|id| counted(*id) != Some(1));
-            now.extend(inside.filter_map(|id| Some(Process::read(id)?.0)));
+            let daemon = |process: &Process| process.name.starts_with("slurm") || &*process.name == "munged";
+            let own = inside.filter_map(|id| Some(Process::read(id)?.0));
+            now.extend(own.filter(|process| !(self.batch && daemon(process))));
         }
         Ok(now)
     }
@@ -1100,6 +1235,15 @@ impl Harness {
             let quoted: Vec<String> = words.iter().map(|word| format!("'{word}'")).collect();
             quoted.join(" ")
         };
+        if self.place == Place::Slurm {
+            // One step is every member, and a member's rank in it is its slot: the first node
+            // has rank 0. The batch system hands on the environment of what asked for the step.
+            let seat = match invited {
+                true => "export CLUMSY_SLOT=$SLURM_PROCID",
+                false => "if [ $SLURM_PROCID = 1 ]; then unset CLUMSY_INVITATION; else export CLUMSY_SLOT=0; fi",
+            };
+            return format!("exec srun --nodes 2 --ntasks 2 sh -c '{seat}; exec \"$@\"' sh \"$@\"");
+        }
         let other = match (&self.namespaces, invited) {
             (None, true) => "CLUMSY_SLOT=1 \"$@\"".to_owned(),
             (None, false) => "(unset CLUMSY_INVITATION; \"$@\")".to_owned(),
@@ -1166,6 +1310,7 @@ impl Harness {
             tree,
             as_root: self.namespaces.is_some(),
             containers: contained.unwrap_or_default(),
+            batch: self.place == Place::Slurm,
         })
     }
 
@@ -1215,6 +1360,11 @@ impl Harness {
             "a member said it is a process the job does not have"
         );
         let run_started = self.starter == Starter::Run;
+        // A step of a batch system ends with the `srun` that asked for it, which is the
+        // launcher's run: the launcher ends a member there as it ends one it started itself.
+        // What a member writes comes through that `srun` as well, and is lost with it or
+        // with the way to it.
+        let batch = self.place == Place::Slurm;
         match fault {
             Fault::Unhurt => {
                 let (status, _) = job.ended(MEET + PATIENCE)?;
@@ -1242,7 +1392,7 @@ impl Harness {
                         Duration::ZERO,
                     ),
                     // The launcher ends a run of its own, and so a member that is one.
-                    Fault::StopMember if !run_started => {
+                    Fault::StopMember if !run_started || batch => {
                         (1, &["slot 1 has been silent for 2s"], "was hung up on", SILENT)
                     }
                     // A member it did not start, or cannot reach, it can only name.
@@ -1310,7 +1460,7 @@ impl Harness {
                 // A stopped member nobody could end is still there, with whatever stands
                 // between it and the shell. The shell is the launcher's own run and has to be
                 // gone.
-                let stays = fault == Fault::StopMember && run_started;
+                let stays = fault == Fault::StopMember && run_started && !batch;
                 let mut stopped = if stays { job.carried(hurt) } else { Vec::new() };
                 if stays && self.contained().is_some() {
                     // Nothing stands above a member in a container. What waits for it is the
@@ -1369,7 +1519,7 @@ impl Harness {
                     let said = job.said("slot 1 has not heard its launcher") == 0;
                     found.check("the member that was killed had no time for a line", said);
                 }
-                if matches!(fault, Fault::CutLink) {
+                if fault == Fault::CutLink && !batch {
                     let said = job.said("slot 1 has not heard its launcher for 2s and leaves") == 1;
                     found.check("the member that was cut off left on its own and says so", said);
                 }
@@ -1389,9 +1539,12 @@ impl Harness {
                 job.told.settle();
                 if run_started {
                     found.within("every process was gone", took, HUNG_UP);
+                }
+                if run_started && !batch {
                     let said = job.said(" lost its launcher and leaves");
                     found.check(format!("both members say they lost their launcher ({said})"), said == 2);
-                } else {
+                }
+                if !run_started {
                     // The guide gives the launcher's own runs no time at all. The stopped member
                     // decides the row, and the time is held to what any member has.
                     found.within("every process, a stopped member among them, was gone", took, HUNG_UP);
