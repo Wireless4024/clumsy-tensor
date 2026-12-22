@@ -33,7 +33,7 @@ impl Tensor {
     /// Wide Fast rows use two ordered passes over bounded device-sized partitions.
     /// Floating-point rounding follows the selected partition. Strided inputs are packed;
     /// first-order F32 cotangents use an inclusive sum in the reverse direction.
-    /// Dynamic providers use the unpartitioned forward entry for untracked inputs.
+    /// Dynamic providers must admit the unpartitioned reverse entry for tracked inputs.
     pub async fn cumsum(&self, dim: impl crate::Dim) -> Result<Self> {
         cumsum(self, dim).await
     }
@@ -74,11 +74,24 @@ impl TensorOperation<1, 1> for Cumsum {
         #[cfg(feature = "dynamic")]
         if let crate::Device::Dynamic(device) = &input.owner
             && gradient.is_some()
+            && !input.layout.is_empty()
         {
-            return Err(crate::execution::dynamic::unsupported(
+            // Check the packed reverse scan before accepting a tracked forward.
+            // Submission checks the actual seed offset and buffer ranges.
+            let cols = input.layout.dim(input.layout.rank() - 1);
+            crate::execution::dynamic::planned_kernel::<f32, _>(
                 device,
-                "cumsum of a tracked input",
-            ));
+                &REDUCE,
+                ScanDirection::Reverse.kernel(),
+                RowArgs {
+                    source: Global::new(core::ptr::null()),
+                    output: Global::new_mut(core::ptr::null_mut()),
+                    rows: (input.layout.numel() / cols) as u64,
+                    cols: cols as u64,
+                },
+                &[0, 1],
+                input.layout.numel(),
+            )?;
         }
         let dims = input.layout.dims().collect::<Vec<_>>();
         Ok([OutputSpec {
@@ -172,21 +185,6 @@ impl Vjp<1, 1> for Cumsum {
         let Some(grad) = grad else {
             return Ok([Contribution::Zero]);
         };
-        // Dynamic devices retain the existing composition and its fallback route.
-        #[cfg(feature = "dynamic")]
-        if matches!(grad.device(), crate::DeviceRef::Dynamic(_)) {
-            let cols = grad.layout().dim(grad.layout().rank() - 1);
-            let reverse = (0..cols).rev().map(|i| i as i64).collect::<Vec<_>>();
-            let reverse = Tensor::from_slice_on(&reverse, &[cols], &grad.device().to_owned()).await?;
-            let value = grad
-                .index_select(&reverse, crate::D::Minus1)
-                .await?
-                .cumsum(-1)
-                .await?
-                .index_select(&reverse, crate::D::Minus1)
-                .await?;
-            return Ok([Contribution::Value(value)]);
-        }
         // Pack strided and broadcast cotangents before traversing them backward.
         // The logical scan tree is unchanged; no rounded-total subtraction occurs.
         let value = scan_rows(grad, ScanDirection::Reverse).await?;

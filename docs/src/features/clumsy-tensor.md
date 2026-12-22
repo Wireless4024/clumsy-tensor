@@ -82,11 +82,9 @@ short ones. The integer unary subset is `abs`, `ceil`, `cube`, `floor`,
 `identity`, `neg`, `relu`, `round`, `sign` and `sqr`, with `affine` for U8,
 U16, U32 and I64.
 
-The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU copies take every
-dense scalar of 8, 16, 24, 32 or 64 bits, and fills those of 8, 16, 24 or 32 bits.
-A 64-bit fill runs there only when the value's upper 32 bits are zero, such as
-`0.0` or a non-negative integer below 2^32. A nonempty `FloatExpansion` or decimal
-tensor is not copied there. The 8, 16, 24 and 32-bit widths have been tested on WGPU.
+The Copy and Fill columns are for CPU, CUDA and HIP. On WGPU both take every
+dense scalar of 8, 16, 24, 32 or 64 bits, including both words of a 64-bit
+fill value. A nonempty `FloatExpansion` or decimal tensor is not copied there.
 
 Decimal tensors can be allocated on a GPU and moved to and from it. They
 cannot be computed there: no device image holds a decimal entry. The Tensor
@@ -137,17 +135,17 @@ Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
 
 | Operation | Element types on CPU, CUDA and HIP | WGPU |
 | --- | --- | --- |
-| `sum`, `mean`, `sum_to_shape`, `mean_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 full and axis reductions, including backward and reduction of broadcast gradients |
-| `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | No |
-| `sum_squares_to_shape` | Those of `sqr` followed by `sum_to_shape`, in the input's type | The forward, as the composition. Its derivative rule has not run there |
+| `sum`, `mean`, `sum_to_shape`, `mean_to_shape` | F32, F64. DECIMAL128 and DECIMAL512 on CPU | F32 and F64 full and axis reductions, including backward and reduction of broadcast gradients. F64 requires Float64 and the record's float controls |
+| `sum_squares_f64` | Scalar F64 from a supported cast to F64, square and full sum. CUDA/HIP fuse contiguous, nonempty, untracked F32/BF16 inputs outside capture; other cases use the composition | Cast, square and full sum, including first-order gradients for F32 and BF16 inputs |
+| `sum_squares_to_shape` | Those of `sqr` followed by `sum_to_shape`, in the input's type | F32 and F64, including backward |
 | `weighted_sum_to_shape`, `weighted_mean_to_shape` | Those of `mul`, `sum_to_shape` and `div`. The weights have the input's shape | As the composition |
-| `max_with_index` | F32, F64, BF16. The value is gathered at the strict index | No: it uses `extreme_index` |
-| `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64 | F32, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
-| `argmin`, `argmax`, `extreme_index_on_owner` | F32, F64, BF16 | F32 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
+| `max_with_index` | F32, F64, BF16. The value is gathered at the strict index | Same, including first-order value gradients; requires both `reduce` and `indexing` |
+| `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64 | F32 and F64, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
+| `argmin`, `argmax`, `extreme_index_on_owner` | F32, F64, BF16 | F32, F64 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
 | `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, including backward. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `layer_norm`, `rms_norm` | BF16, F32, F64 | F32 including backward for both; BF16 RMSNorm forward only. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `rms_norm_unit_offset` | Cast both operands to F32, apply `rms_norm` with `weight + 1`, then cast to the input dtype | Same composition. Contiguous, untracked BF16 operands can [fuse into one pass](../backends/wgpu.md#supported-execution) outside capture |
-| `cumsum` | F32 | F32 forward only; 512 invocations per workgroup |
+| `cumsum` | F32 | F32 forward and first-order backward; 512 invocations per workgroup |
 
 ### Sorting, indexing and loss
 
@@ -192,7 +190,7 @@ generated [convolution entries](https://github.com/Wireless4024/clumsy-tensor/bl
 | Operation | Element types | WGPU |
 | --- | --- | --- |
 | Copy | Every storable type except `BigInteger` and `UBigInteger` | Every dense scalar of 8, 16, 24, 32 or 64 bits. [External axes and pointwise packing](../backends/wgpu.md#supported-execution) for wide views |
-| Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24 or 32 bits. A 64-bit value only when its upper 32 bits are zero |
+| Fill | The registered types. Decimals on CPU only | Every dense scalar of 8, 16, 24, 32 or 64 bits |
 | `Rng::uniform`, `Rng::normal` | F32, F64, BF16 | [Random numbers](#random-numbers) |
 | Dropout | F32, F64, F16, BF16 | [Forward and replay](#random-numbers) |
 
@@ -449,7 +447,7 @@ caught by the aliased-mutation guard.
 | R unary | Yes | Yes, through native backward entries | First order for 34 F32 and 33 F64 rules, subject to [shader requirements](clumsy-kernels.md#additional-pointwise-shader-builds) |
 | BF16 unary | Yes | Yes, where a BF16 backward entry exists | 30 operations with BF16 or F32 gradients |
 | F16 and raw FP8 unary | Yes, with F32 cotangents | F32 cotangents for all 30 F16 and four raw FP8 operations per format | Same as CUDA and HIP |
-| Arithmetic, `maximum`, `minimum`, `where_cond`, tensor-bound `clamp` | R, BF16 (also decimals for operations listed above) | R, BF16 | First order for F32, F64 and BF16, including BF16 + F32. Broadcast adjoints require F32 reductions |
+| Arithmetic, `maximum`, `minimum`, `where_cond`, tensor-bound `clamp` | R, BF16 (also decimals for operations listed above) | R, BF16 | First order for F32, F64 and BF16, including BF16 + F32. Broadcast adjoints use F32 or F64 reductions |
 | `Fma` | R, raw FP8 | R | First order for F32, F64 and raw FP8. FP8 gradients use F32 |
 | Decimals | Yes | No | No |
 | Tracked `matmul` | Yes | Yes | [Dense products with F32 or BF16 gradients](#matmul-routes) |
@@ -486,8 +484,9 @@ Other tracked unary operations require a matching backward entry for the value a
 gradient types. Tensor packs strided saved inputs and upstream gradients on the
 device for that flat, first-order pass. `Log10` and `DerivativeSign` are forward
 only there, as is BF16 RMSNorm.
-F32 sums, means, extrema, softmax, LayerNorm and RMSNorm, `where_cond` and F32 `Fma`
-record there. F32 `narrow` restores its gradient by padding the sliced axis with zeros.
+F32/F64 sums, means and extrema record there, as do F32 `cumsum`, softmax,
+LayerNorm and RMSNorm, `where_cond` and F32 `Fma`. F32 `narrow` restores its
+gradient by padding the sliced axis with zeros.
 `backward` runs each gradient operation on the device, within the limits the
 [WGPU page](../backends/wgpu.md) gives for that operation. No tracked input
 takes the CPU last resort. The derivative code makes no difference between CUDA and HIP. Whether

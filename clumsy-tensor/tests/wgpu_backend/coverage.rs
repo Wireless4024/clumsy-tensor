@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 pub(super) type Routes = BTreeMap<&'static str, &'static str>;
 
-pub(super) fn verify(module: &clumsy_kernels::Module, mut routes: Routes) -> Result<()> {
+pub(super) fn verify(module: &clumsy_kernels::Module, mut routes: Routes, unavailable: &[&str]) -> Result<()> {
     use serde_json::Value;
     use sha2::{
         Digest,
@@ -35,21 +35,27 @@ pub(super) fn verify(module: &clumsy_kernels::Module, mut routes: Routes) -> Res
     let generated = inventory["entries"].as_array().unwrap();
     let published = receipt["entries"].as_array().unwrap();
     let mut totals = BTreeMap::new();
+    let mut missing = Vec::new();
+    let mut compiled = Vec::new();
     for entry in generated {
         let name = entry["entry"].as_str().unwrap();
-        assert_eq!(
-            entry["status"], "compiled",
-            "failed, excluded or missing packet: {entry}"
-        );
+        if entry["status"] == "unavailable-packet" {
+            assert_eq!(entry["reason"], "packet has no ShaderArg form", "{entry}");
+            missing.push(name);
+            continue;
+        }
+        assert_eq!(entry["status"], "compiled", "failed or excluded: {entry}");
+        compiled.push(entry);
         let route = routes
             .remove(name)
             .unwrap_or_else(|| panic!("unclassified or duplicate entry: {name}"));
         *totals.entry(route).or_insert(0) += 1;
     }
     assert!(routes.is_empty(), "missing generated entries: {routes:?}");
-    assert_eq!(generated.len(), published.len());
+    assert_eq!(missing, unavailable, "{family}: unavailable packets");
+    assert_eq!(compiled.len(), published.len());
     assert_eq!(published.len(), shaders.entries.len());
-    for ((source, row), embedded) in generated.iter().zip(published).zip(shaders.entries) {
+    for ((source, row), embedded) in compiled.iter().zip(published).zip(shaders.entries) {
         assert_eq!(source["entry"], embedded.name);
         assert_eq!(row["entry"], embedded.name);
         let records = &source["records"];
@@ -73,7 +79,10 @@ pub(super) fn verify(module: &clumsy_kernels::Module, mut routes: Routes) -> Res
             );
         }
     }
-    eprintln!("{family} spirv_sha256={sha} entries={} {totals:?}", generated.len());
+    eprintln!(
+        "{family} spirv_sha256={sha} compiled={} unavailable={missing:?} {totals:?}",
+        compiled.len()
+    );
     Ok(())
 }
 

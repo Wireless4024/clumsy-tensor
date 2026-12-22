@@ -2,6 +2,7 @@
 pub use clumsy_compute::TypedKernel as Kernel;
 use clumsy_compute::{
     Axes as AxisValues,
+    CastImpl,
     element::{
         MemoryAxes,
         packet::{
@@ -14,6 +15,12 @@ use clumsy_compute::{
         Memory,
         MemoryValue,
         ReadWrite,
+    },
+    shader_arg::{
+        ShaderArg,
+        ShaderArgSink,
+        ShaderArgSource,
+        decode_full_width_u64,
     },
 };
 use core::ffi::c_void;
@@ -64,12 +71,40 @@ impl CopyLayout for BoundAxes<2> {
     }
 }
 
+/// The stored word is data, not an extent. In particular the upper half of
+/// an F64 fill carries the sign and exponent. Keep the native word layout.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct FillValue<T>(pub T);
+
+impl<T: FillKernel + ShaderArg> ShaderArg for FillValue<T>
+where
+    u64: CastImpl<T>,
+{
+    const BINDINGS: u32 = T::BINDINGS;
+
+    #[inline(always)]
+    unsafe fn decode<S: ShaderArgSource>(source: &S, byte: u32, binding: u32) -> Option<Self> {
+        // SAFETY: the field covers a complete T. The sealed shader fill
+        // words are U8/U16/U32/U64; only U64 spans both packet words.
+        if size_of::<T>() == size_of::<u64>() {
+            Some(Self(unsafe { decode_full_width_u64(source, byte) }.cast_into()))
+        } else {
+            unsafe { T::decode(source, byte, binding) }.map(Self)
+        }
+    }
+
+    fn encode<K: ShaderArgSink + ?Sized>(&self, sink: &mut K, byte: u32) {
+        self.0.encode(sink, byte);
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, clumsy_compute::KernelArg, clumsy_compute::ShaderArg)]
 pub struct FillArgs<T> {
     pub output: Global<T, ReadWrite>,
     pub len: u64,
-    pub value: T,
+    pub value: FillValue<T>,
 }
 impl<W> FillArgs<W> {
     /// Fill `len` values of `T` with `value`, as the word of its width.
@@ -81,7 +116,7 @@ impl<W> FillArgs<W> {
             // SAFETY: a `StoredWord` is a plain scalar, checked above to be as
             // wide as its word. That word is the scalar itself or an unsigned
             // integer, every bit pattern of which is a value.
-            value: unsafe { core::mem::transmute_copy(&value) },
+            value: FillValue(unsafe { core::mem::transmute_copy(&value) }),
         }
     }
 }

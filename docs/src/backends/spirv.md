@@ -270,9 +270,9 @@ a sample of that kind, not its whole list.
 
 | Shader entry | Packet |
 | --- | --- |
-| `clumsy_copy_<W>` for the words `u8`, `u16`, `u32` | `CopyArgs<W>` |
+| `clumsy_copy_<W>` for the words `u8`, `u16`, `u32`, `u64` | `CopyArgs<W>` |
 | `clumsy_copy_<W>_inline` for the same words | `CopyArgs<W, Axes<2, 4>>` |
-| `clumsy_fill_<W>` for the same words | `FillArgs<W>` |
+| `clumsy_fill_<W>` for the same words | `FillArgs<W>`; the fill value keeps all storage bits, including both halves of a `u64`. The length and byte origin stay bounded. |
 | `clumsy_<op>_f32_contiguous` for `abs`, `affine`, `ceil`, `clamp`, `cos`, `cube`, `derivative_exp`, `derivative_sign`, `elu`, `erf`, `exp`, `floor`, `gelu`, `identity`, `log`, `log10`, `log1p`, `neg`, `normcdf`, `powf`, `powi`, `recip`, `relu`, `round`, `rsqrt`, `sigmoid`, `sign`, `silu`, `sin`, `sqr`, `sqrt`, `tanh`, `uadd`, `udiv`, `umul`, `usub` | `UnaryArgs<f32, P>`; `P` is the operation's parameter: the operation itself, a scalar or `()` |
 | `clumsy_<op>_f32_strided` for the same operations | The same `UnaryArgs<f32, P>` with flat or inline axes; external axes have no shader form |
 | `clumsy_<op>_bf16_contiguous` and `clumsy_<op>_bf16_strided` for the F32 list without `cos`, `derivative_exp`, `derivative_sign`, `log10`, `log1p` and `sin` | `UnaryArgs<BF16, P>`, flat for the first and with flat or inline axes for the second |

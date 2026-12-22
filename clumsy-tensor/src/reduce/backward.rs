@@ -80,67 +80,66 @@ impl SingleRule<1> for Extreme {
     }
 }
 async fn extreme_rows(input: &Tensor, saved: &Tensor, grad: &Tensor) -> Result<Option<Tensor>> {
-    #[cfg(any(feature = "cuda", feature = "hip"))]
+    use crate::operation::kernel::Kernel;
+    use clumsy_kernels::reduce::backward::extrema::{
+        Args,
+        clumsy_extreme_mask_rows_f32,
+    };
+    if matches!(input.device(), crate::DeviceRef::Cpu)
+        || input.dtype() != DType::F32
+        || saved.dtype() != DType::F32
+        || input.layout().rank() != 2
+        || input.numel() == 0
     {
-        use clumsy_kernels::reduce::backward::extrema::{
-            Args,
-            clumsy_extreme_mask_rows_f32,
-        };
-        if input.dtype() != DType::F32
-            || saved.dtype() != DType::F32
-            || input.layout().rank() != 2
-            || input.numel() == 0
-        {
+        return Ok(None);
+    }
+    let rows = input.layout().dim(0);
+    let cols = input.layout().dim(1);
+    if !saved.layout().dims().eq([rows, 1]) {
+        return Ok(None);
+    }
+    let owner = input.device().to_owned();
+    let kernel = Kernel::new(&owner, &clumsy_kernels::REDUCE, &clumsy_extreme_mask_rows_f32::TYPED);
+    // SAFETY: the original strides select initialized F32 inputs and one saved
+    // value per row. Each logical input initializes one fresh dense mask element.
+    let result = unsafe {
+        kernel
+            .allocate(
+                &[input, saved],
+                [crate::ValueSpec::dense::<f32>(&[rows, cols], owner.clone())?],
+                &[],
+                &(),
+                |inputs, outputs, _| {
+                    Ok(Args {
+                        source: Global::new(inputs[0].dense::<f32>()?),
+                        values: Global::new(inputs[1].dense::<f32>()?),
+                        output: Global::new_mut(outputs[0].dense::<f32>()?),
+                        rows: rows as u64,
+                        cols: cols as u64,
+                        source_row_stride: input.layout().stride(0) as u64,
+                        source_col_stride: input.layout().stride(1) as u64,
+                        value_row_stride: saved.layout().stride(0) as u64,
+                    })
+                },
+            )
+            .await
+    };
+    let mask = match result {
+        Ok([mask]) => mask,
+        #[cfg(feature = "dynamic")]
+        Err(error) if matches!(input.device(), crate::DeviceRef::Dynamic(_)) && kernel.unavailable(&error) => {
             return Ok(None);
         }
-        match input.device() {
-            #[cfg(feature = "cuda")]
-            crate::DeviceRef::Cuda(_) => {}
-            #[cfg(feature = "hip")]
-            crate::DeviceRef::Hip(_) => {}
-            _ => return Ok(None),
-        }
-        let rows = input.layout().dim(0);
-        let cols = input.layout().dim(1);
-        if !saved.layout().dims().eq([rows, 1]) {
-            return Ok(None);
-        }
-        let layout = crate::DynLayout::contiguous(&[rows, cols])?;
-        let allocation = family::launch(
-            family::Family::Reduce,
-            &[input, saved],
-            output_bytes(input.numel(), size_of::<f32>())?,
-            &[],
-            clumsy_extreme_mask_rows_f32::TYPED,
-            "extrema row mask",
-            |p, out, _| Args {
-                source: Global::new(p[0] as *const f32),
-                values: Global::new(p[1] as *const f32),
-                output: Global::new_mut(out as *mut f32),
-                rows: rows as u64,
-                cols: cols as u64,
-                source_row_stride: input.layout().stride(0) as u64,
-                source_col_stride: input.layout().stride(1) as u64,
-                value_row_stride: saved.layout().stride(0) as u64,
-            },
-        )?;
-        // SAFETY: the entry initializes every fresh dense logical mask element.
-        let mask = Tensor::from_storage(unsafe { Storage::initialized(DType::F32, allocation) }, layout, 0)?;
-        let count = crate::reduce::sum_to_shape(&mask, &[rows, 1]).await?;
-        // Keep the temporaries local: releasing them before the sink copies the
-        // result lets that copy reuse storage without an extra live mask plane.
-        Ok(Some(
-            grad.div_custom(&count, clumsy_compute::ops::Policy::Full)
-                .await?
-                .mul(&mask)
-                .await?,
-        ))
-    }
-    #[cfg(not(any(feature = "cuda", feature = "hip")))]
-    {
-        let _ = (input, saved, grad);
-        Ok(None)
-    }
+        Err(error) => return Err(error),
+    };
+    let count = crate::reduce::sum_to_shape(&mask, &[rows, 1]).await?;
+    // Release the mask before the sink copies the result.
+    Ok(Some(
+        grad.div_custom(&count, clumsy_compute::ops::Policy::Full)
+            .await?
+            .mul(&mask)
+            .await?,
+    ))
 }
 
 async fn extreme_parts(input: &Tensor, output: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {

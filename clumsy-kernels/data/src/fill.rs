@@ -26,5 +26,5 @@ pub unsafe fn map<T: MemoryValue>(args: &impl FillArgsView<T>) {
         return;
     }
     let output = clumsy_compute::RawTensor::new(args.output(), clumsy_compute::Contiguous::new(args.len() as usize));
-    output.fill(args.value());
+    output.fill(args.value().0);
 }

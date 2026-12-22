@@ -260,8 +260,8 @@ fn cases() -> Matrix {
 #[ignore = "requires unfiltered binary and ternary xtask spirv builds and their CLUMSY_KERNEL_BUNDLE"]
 fn inventory() -> Result<()> {
     let matrix = cases();
-    coverage::verify(&clumsy_kernels::BINARY, matrix.binary)?;
-    coverage::verify(&clumsy_kernels::TERNARY, matrix.ternary)
+    coverage::verify(&clumsy_kernels::BINARY, matrix.binary, &[])?;
+    coverage::verify(&clumsy_kernels::TERNARY, matrix.ternary, &[])
 }
 
 // Powers of two for divisors make the Full results and both division partials
@@ -351,20 +351,6 @@ async fn run(case: &Case, owner: &Device, layout: Layout, bf16_grads: [DType; 3]
         }
     }
     Ok(())
-}
-
-fn vulkan(families: &[&'static str]) -> Result<Device> {
-    let owner = device()?;
-    let Device::Dynamic(dynamic) = &owner else {
-        unreachable!()
-    };
-    assert!(
-        clumsy_wgpu_backend::device_features(dynamic.erased())
-            .unwrap()
-            .contains(clumsy_wgpu_backend::SHADER_PASSTHROUGH)
-    );
-    log_shaders(&owner, families);
-    Ok(owner)
 }
 
 // No ordinary Add to hide a missing accumulation launch; no direct VJPs
@@ -459,21 +445,11 @@ async fn boundaries() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
-#[ignore = "requires Vulkan SPIR-V, Float64 and F32 axis reductions"]
+#[ignore = "requires Vulkan SPIR-V and F32/F64 reductions"]
 async fn broadcast_and_packing() -> Result<()> {
-    let owner = vulkan(&["binary", "ternary"])?;
-    // The F64 forward entry does not supply an F64 broadcast reduction.
-    let wide = Tensor::from_slice_on(&[1f64, 2.], &[2], &owner).await?;
-    let scalar = wide.view(DynLayout::contiguous(&[1])?, 0)?.with_grad()?;
-    let output = wide.clamp(&scalar, &wide).await?;
-    let error = GradStore::new().accumulate(&output, Some(&wide)).await.unwrap_err();
-    assert_eq!(
-        error.downcast_ref::<UnsupportedOperation>().map(|e| e.operation),
-        Some("F64 sum_to_shape"),
-        "{error:#}"
-    );
+    let owner = vulkan(&["binary", "ternary", "reduce"])?;
     for case in cases().cases {
-        if case.differentiate && case.inputs[1] != DType::F64 {
+        if case.differentiate {
             run(&case, &owner, Layout::Broadcast, [DType::BF16; 3]).await?;
         }
         run(&case, &owner, Layout::Packed, [DType::BF16; 3]).await?;

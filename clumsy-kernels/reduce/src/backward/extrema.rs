@@ -30,12 +30,16 @@ pub struct Args {
     pub value_row_stride: u64,
 }
 #[clumsy_compute::kernel(plan)]
-pub fn plan(a: &Args, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+fn admit(a: &Args) -> Result<u64, LaunchError> {
     let len = a.rows.checked_mul(a.cols).ok_or(LaunchError::ArithmeticOverflow)?;
     if len > (isize::MAX as usize / size_of::<f32>()) as u64 {
         return Err(LaunchError::InvalidWork("invalid extrema mask extent"));
     }
-    LaunchPlan::linear(len, 256, 4, context)
+    Ok(len)
+}
+#[clumsy_compute::kernel(plan)]
+pub fn plan(a: &Args, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    LaunchPlan::linear(admit(a)?, 256, 4, context)
 }
 /// # Safety
 /// The source and saved values cover the strided logical extents. Output owns
@@ -61,7 +65,7 @@ pub unsafe fn map(a: &Args) {
         },
     );
 }
-#[clumsy_compute::kernel(launch = plan)]
+#[clumsy_compute::kernel(launch = plan, admit = admit)]
 /// # Safety
 /// See map's strided-input and dense-output contract.
 pub unsafe fn clumsy_extreme_mask_rows_f32(a: Args) {

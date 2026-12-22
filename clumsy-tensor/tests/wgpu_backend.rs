@@ -6,6 +6,8 @@
 mod coverage;
 #[path = "wgpu_backend/pointwise.rs"]
 mod pointwise;
+#[path = "wgpu_backend/reduce.rs"]
+mod reduce;
 #[path = "wgpu_backend/timing.rs"]
 mod timing;
 #[path = "wgpu_backend/unary.rs"]
@@ -117,6 +119,20 @@ use std::{
 };
 
 const LENGTHS: [usize; 5] = [0, 1, 17, 73, 257];
+
+fn vulkan(families: &[&'static str]) -> Result<Device> {
+    let owner = device()?;
+    let Device::Dynamic(dynamic) = &owner else {
+        unreachable!()
+    };
+    assert!(
+        clumsy_wgpu_backend::device_features(dynamic.erased())
+            .unwrap()
+            .contains(clumsy_wgpu_backend::SHADER_PASSTHROUGH)
+    );
+    log_shaders(&owner, families);
+    Ok(owner)
+}
 
 fn device() -> Result<Device> {
     let owner = Device::from_env()?;
@@ -1371,6 +1387,8 @@ async fn wgpu_fill_and_copy_cover_every_word_width() -> Result<()> {
     fill_and_copy_match(&owner, &shorts, same).await?;
     let words: Vec<i32> = (0..73).map(|at| at * 29_000_001 - 1_000_000_000).collect();
     fill_and_copy_match(&owner, &words, same).await?;
+    let doubles: Vec<_> = (0..73).map(|at| f64::from_bits(0xfff8_1234_5678_0000 + at)).collect();
+    fill_and_copy_match(&owner, &doubles, f64::to_bits).await?;
     let halves: Vec<F16> = (0..73).map(|at| F16::from_bits(0x3c00 + at * 257)).collect();
     fill_and_copy_match(&owner, &halves, F16::to_bits).await?;
     let brains: Vec<BF16> = (0..73).map(|at| BF16::from_bits(0x3c00 + at * 257)).collect();
@@ -2476,24 +2494,12 @@ async fn wgpu_grouped_causal_conv1d_preserves_bf16_views() -> Result<()> {
 
 #[clumsy_compute_macros::test]
 #[ignore = "requires a hardware WGPU adapter and CLUMSY_DEVICE=wgpu"]
-async fn wgpu_scan_and_unit_lower_solve_on_owner() -> Result<()> {
+async fn wgpu_unit_lower_solve_on_owner() -> Result<()> {
     use clumsy_tensor::operation::linalg::solve_lower_unit;
 
     let owner = device()?;
-    log_shaders(&owner, &["reduce", "nn"]);
+    log_shaders(&owner, &["nn"]);
     let rows = (0..33 * 64).map(|i| (i % 11) as f32 - 5.).collect::<Vec<_>>();
-    let input = Tensor::from_slice(&rows, &[33, 64])?;
-    let gpu = input.to_device(&owner).await?;
-    let sums = gpu.cumsum(-1).await?;
-    assert!(sums.device().same_device(&owner.as_ref()));
-    assert_eq!(f32_values(&sums).await?, f32_values(&input.cumsum(-1).await?).await?);
-    assert!(
-        gpu.with_grad()?
-            .cumsum(-1)
-            .await
-            .unwrap_err()
-            .is::<UnsupportedOperation>()
-    );
 
     // Cross the fine band's eight-column boundary and the local row limit.
     for (n, k) in [(64, 11), (257, 2)] {

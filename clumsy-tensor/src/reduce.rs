@@ -142,7 +142,7 @@ async fn reduce<D: crate::Dims>(
 /// full sums, batched F32/F64 columns and F32 rows use specialized schedules.
 /// Decimal128/512 use 57/288-digit half-even accumulators and round to 28/144 digits.
 /// Empty sums produce positive zero; no numerical-zero shortcut is taken.
-/// Shader devices support F32 reductions only; nonempty reductions that keep
+/// Shader devices support F32 and, with Float64, F64. Nonempty reductions that keep
 /// multiple outputs use an uploaded stride table. Backward broadcasts the incoming gradient.
 pub async fn sum_to_shape(input: &Tensor, dims: impl crate::Axes) -> Result<Tensor> {
     let attempt = sum_to_shape_on_owner(input, dims).await;
@@ -191,10 +191,11 @@ async fn sum_to_shape_on_owner(input: &Tensor, dims: impl crate::Axes) -> Result
             let crate::DeviceRef::Dynamic(device) = input.device() else {
                 unreachable!("the guard matched a dynamic device")
             };
-            if input.dtype() == DType::F64 {
-                return Err(crate::execution::dynamic::unsupported(device, "F64 sum_to_shape"));
-            }
-            crate::PooledAllocation::unpooled(sum_dynamic(device, input, &prepared).await?)
+            crate::PooledAllocation::unpooled(if input.dtype() == DType::F64 {
+                sum_dynamic::<f64>(device, input, &prepared).await?
+            } else {
+                sum_dynamic::<f32>(device, input, &prepared).await?
+            })
         }
         DType::F32 => execute::<f32>(input, &prepared)?,
         DType::F64 => execute::<f64>(input, &prepared)?,
@@ -317,7 +318,11 @@ enum DynamicSum {
 }
 
 #[cfg(feature = "dynamic")]
-fn sum_plan(device: &crate::DynamicDevice, source: &crate::DynLayout, prepared: &PreparedReduce) -> Result<DynamicSum> {
+fn sum_plan<T: ReduceKernel>(
+    device: &crate::DynamicDevice,
+    source: &crate::DynLayout,
+    prepared: &PreparedReduce,
+) -> Result<DynamicSum> {
     use crate::execution::dynamic::unsupported;
 
     if prepared.reduced_len() == 0 {
@@ -333,7 +338,7 @@ fn sum_plan(device: &crate::DynamicDevice, source: &crate::DynLayout, prepared: 
         }
         return Ok(DynamicSum::Indexed);
     }
-    let entry = <f32 as ReduceKernel>::FULL_SUM_INLINE;
+    let entry = T::FULL_SUM_INLINE;
     // The shader fixes the workgroup size; the sum packet can use a smaller prefix.
     let shaders =
         clumsy_kernels::catalogue::with_variant(&clumsy_kernels::REDUCE, device.erased().backend(), |_, variant| {
@@ -367,7 +372,7 @@ pub(crate) fn sum_to_offered(
         return Ok(());
     }
     let prepared = PreparedReduce::new(source, target)?;
-    match sum_plan(device, source, &prepared)? {
+    match sum_plan::<f32>(device, source, &prepared)? {
         DynamicSum::Fill => {
             let args = clumsy_kernels::data::arguments::FillArgs::new(null_mut(), target.numel(), 0f32);
             // Even an empty batch can expand a scalar view into a large, dense dW.
@@ -397,10 +402,13 @@ pub(crate) fn sum_to_offered(
 }
 
 #[cfg(feature = "dynamic")]
-async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &PreparedReduce) -> Result<Allocation> {
+async fn sum_dynamic<T>(device: &crate::DynamicDevice, source: &Tensor, prepared: &PreparedReduce) -> Result<Allocation>
+where
+    T: TensorElement + ReduceKernel + clumsy_compute::FloatConstants + clumsy_kernels::data::arguments::StoredWord,
+{
     let output = prepared.output_layout();
-    let plan = match sum_plan(device, source.layout(), prepared)? {
-        DynamicSum::Fill => return crate::data::filled_dynamic(device, output, 0f32).await,
+    let plan = match sum_plan::<T>(device, source.layout(), prepared)? {
+        DynamicSum::Fill => return crate::data::filled_dynamic(device, output, T::ZERO).await,
         DynamicSum::Indexed => {
             // SAFETY: PreparedReduce derives the ranks, extents and strides from
             // this validated source. Each retained coordinate owns one output.
@@ -410,7 +418,7 @@ async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &
                     source,
                     output,
                     prepared.metadata(),
-                    <f32 as ReduceKernel>::KERNEL,
+                    T::KERNEL,
                     "sum_to_shape",
                     |input, out, axes| prepared.bind(input, out).with_metadata(axes),
                 )
@@ -419,7 +427,7 @@ async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &
         }
         DynamicSum::Full(plan) => plan,
     };
-    let entry = <f32 as ReduceKernel>::FULL_SUM_INLINE;
+    let entry = T::FULL_SUM_INLINE;
     let first = if plan.partials() == 0 {
         output.clone()
     } else {
@@ -443,7 +451,7 @@ async fn sum_dynamic(device: &crate::DynamicDevice, source: &Tensor, prepared: &
         return Ok(written);
     }
     // SAFETY: the first pass initialized every partial.
-    let partials = Tensor::from_storage(unsafe { Storage::initialized(DType::F32, written) }, first, 0)?;
+    let partials = Tensor::from_storage(unsafe { Storage::initialized(T::DTYPE, written) }, first, 0)?;
     // SAFETY: the second pass folds exactly those partials into one value.
     unsafe {
         family::launch_dense(
@@ -679,6 +687,10 @@ async fn extreme_on_owner(input: &Tensor, dims: impl crate::Axes, maximum: bool)
         DType::F32 if matches!(input.device(), crate::DeviceRef::Dynamic(_)) => {
             dynamic_extreme::<f32>(input, &prepared, maximum, false, clumsy_compute::math::STRICT_MATH).await?
         }
+        #[cfg(feature = "dynamic")]
+        DType::F64 if matches!(input.device(), crate::DeviceRef::Dynamic(_)) => {
+            dynamic_extreme::<f64>(input, &prepared, maximum, false, clumsy_compute::math::STRICT_MATH).await?
+        }
         DType::F32 => launch_extreme::<f32>(input, &prepared, maximum, false, true, operation)?,
         DType::F64 => launch_extreme::<f64>(input, &prepared, maximum, false, true, operation)?,
         _ => unreachable!(),
@@ -745,12 +757,15 @@ pub async fn extreme_index_on_owner(
     strict: bool,
 ) -> Result<Tensor> {
     #[cfg(feature = "dynamic")]
-    if matches!(input.device(), crate::DeviceRef::Dynamic(_)) && matches!(input.dtype(), DType::F32 | DType::BF16) {
+    if matches!(input.device(), crate::DeviceRef::Dynamic(_))
+        && matches!(input.dtype(), DType::F32 | DType::F64 | DType::BF16)
+    {
         let axis = axis.to_index(input.layout(), which.operation())?;
         let prepared = index_plan(input, axis, which.operation())?;
         let maximum = which == Extremum::Max;
         let allocation = match input.dtype() {
             DType::F32 => dynamic_extreme::<f32>(input, &prepared, maximum, true, strict).await?,
+            DType::F64 => dynamic_extreme::<f64>(input, &prepared, maximum, true, strict).await?,
             DType::BF16 => dynamic_extreme::<crate::BF16>(input, &prepared, maximum, true, strict).await?,
             _ => unreachable!(),
         };
@@ -928,13 +943,16 @@ fn rows_and_cols(dense: &Tensor) -> (usize, usize) {
 
 #[cfg(feature = "dynamic")]
 #[allow(clippy::await_holding_refcell_ref)] // Protect the source during table upload and submission.
-async fn dynamic_extreme<T: TensorElement + ExtremeKernel>(
+async fn dynamic_extreme<T>(
     source: &Tensor,
     prepared: &PreparedReduce,
     maximum: bool,
     index: bool,
     strict: bool,
-) -> Result<Allocation> {
+) -> Result<Allocation>
+where
+    T: TensorElement + ExtremeKernel + clumsy_compute::IeeeFloat + clumsy_kernels::data::arguments::StoredWord,
+{
     use crate::execution::dynamic::unsupported;
     use crate::operation::kernel::{
         Input,
@@ -958,7 +976,7 @@ async fn dynamic_extreme<T: TensorElement + ExtremeKernel>(
         return if index {
             crate::data::filled_dynamic(device, output, 0u32).await
         } else {
-            let identity = if maximum { f32::NEG_INFINITY } else { f32::INFINITY };
+            let identity = if maximum { T::NEG_INFINITY } else { T::INFINITY };
             crate::data::filled_dynamic(device, output, identity).await
         };
     }
