@@ -104,9 +104,11 @@ cargo xtask gang-fault host                   # every fault, members started by 
 cargo xtask gang-fault host --started-by run  # the same, members started by one shell
 cargo xtask gang-fault netns                  # across two network namespaces: sudo and ip
 cargo xtask gang-fault netns cut-link         # one fault
+cargo xtask gang-fault containers             # across two containers: Docker, sudo and ip
+cargo xtask gang-fault containers --wire eno1,eno2  # the same, over the cable between two ports
 ```
 
-Each table takes under a minute once the launcher is built. The
+Each table takes about a minute once the launcher is built. The
 [guide](../runtime/gangs.md#hurt-a-gang-on-purpose) says what every fault
 does and how its job has to end. It is a focused check on one Linux machine,
 and no case of the release suite.

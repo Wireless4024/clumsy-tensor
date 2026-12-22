@@ -577,21 +577,65 @@ of them does.
 | --- | --- |
 | `host` | Every process on this host, over its loopback |
 | `netns` | The launcher and slot 0 in one network namespace, slot 1 in a second, and a virtual pair between them. The command makes both and removes them, which takes `sudo` without a password and `ip` |
+| `containers` | The launcher and slot 0 in one container, slot 1 in a second, each with a host name and a count of processes of its own, and a virtual pair between them. The command makes both and removes them, which takes Docker on this machine and what `netns` takes |
 
 | Fault | What is done | How the job has to end |
 | --- | --- | --- |
-| `none` | Nothing | Status 0, and the [record](#read-the-record) of one gang: both slots, two processes, the bytes of every round both ways, and in `netns` a member at each address. When a shell starts the members, a second gang follows in which it hands the invitation to slot 0 only: status 1, slot 1 `was not taken`, and the program that was not invited says it is alone |
+| `none` | Nothing | Status 0, and the [record](#read-the-record) of one gang: both slots, two processes, the bytes of every round both ways, in `netns` and `containers` a member at each address, and in `containers` each on a host of its own. When a shell starts the members, a second gang follows in which it hands the invitation to slot 0 only: status 1, slot 1 `was not taken`, and the program that was not invited says it is alone |
 | `kill-member` | Slot 1 is killed | Status 1, and the cause names slot 1 |
-| `stop-member` | Slot 1 is stopped | Status 1 when the launcher started the member, which it kills. Status 75 when a shell did: the member is named, is still there, and leaves by itself when it is continued |
+| `stop-member` | Slot 1 is stopped | Status 1 when the launcher started the member, which it kills. Status 75 when a shell did: the member is named and is still there. Continued, it leaves by itself. In `containers` its container is killed instead, which ends it |
 | `kill-launcher` | The launcher is killed. Where the launcher started the members, slot 1 is stopped first | Every process of the job is gone, the stopped member with it |
 | `stop-launcher` | The launcher is stopped until its members are gone | Both members are gone after two seconds, and the launcher leaves with status 1 once it is continued |
-| `cut-link` | `netns` only: the link of slot 1's namespace is taken down | Status 75. Slot 1 is named, and leaves by itself after two seconds |
-| `kill-node` | `netns` only: the link is taken down and every process in that namespace is killed | Status 75, and slot 1 is named |
+| `cut-link` | `netns` and `containers`: the link of slot 1's namespace is taken down | Status 75. Slot 1 is named, and leaves by itself after two seconds |
+| `kill-node` | `netns` and `containers`: the link is taken down and every process in that namespace is killed, in `containers` by `docker kill` | Status 75, and slot 1 is named |
 
 `--started-by run` has one shell start both members, as a batch step would,
-where the launcher runs the program once per slot otherwise. In `netns` a
-shell always does. `--verbose` prints everything the launcher and the members
-wrote.
+where the launcher runs the program once per slot otherwise. In `netns` and
+`containers` a shell always does. `--verbose` prints everything the launcher
+and the members wrote.
+
+In `containers` the shell starts slot 1 with `docker exec`, which is told to
+hand on `CLUMSY_INVITATION` and `CLUMSY_SLOT` and stays for as long as that
+member: the shape of a remote shell, and of a batch system's step. The
+containers run an image without a file of its own, on this machine's `/usr`
+and the launcher and member that were built here, so nothing is pulled. The
+first container has the Docker socket, for that one `docker exec`.
+
+`--wire PORT,PORT` joins the two namespaces or containers by two ports of
+this machine in place of the virtual pair, one port in each, so that every
+byte between the members crosses the cable between them:
+
+```sh
+cargo xtask gang-fault containers --wire eno1,eno2
+```
+
+Both ports have to be down and without an address. They come back to the
+network namespace the command runs in when a fault is done, down as they
+were.
+
+A container shows two things the other places do not:
+
+```console
+$ cargo xtask gang-fault containers stop-member
+containers stop-member: a gang of two, started by one run of a shell
+  ok    the launcher left with status 75 (exit status: 75)
+  ok    its cause says `slot 1 has been silent for 2s`
+  ok    its cause says `not seen gone`
+  ok    the launcher left 9.05 s after the fault, and the guide gives it 9.0 s, which a row may be over by 0.5 s
+  note  its status came 2.00 s after it, through what started the launcher
+  ok    its record says slot 1 `was not seen gone`
+  ok    the stopped member is still there
+  ok    nothing else is there
+  ok    its container killed, it is gone, 0.09 s later
+```
+
+The launcher is gone within its budget, and `docker exec` hands its status
+on two seconds later: the `docker exec` that waits for the stopped member
+still holds the launcher's output, and Docker waits that long for it. A row
+times the launcher by its process, and notes a status that came more than
+half a second after it. The stopped member is then ended by the kill its
+place has, `docker kill` of its container, where the launcher could only
+name it.
 
 Who started a member decides the status under `stop-member` only: a launcher
 kills its own run and is done after five and a half seconds, and can only
@@ -611,10 +655,17 @@ tests of the runtime run the first. Of the second they check the rule alone:
 no test waits out its thirty seconds.
 
 The command runs on Linux and on one machine. A run that is interrupted
-leaves what it had. Under `netns` that is its two namespaces, named
-`gangfault-` with its process number, which the next run under `netns`
-removes with whatever is in them. Under `host` it may be a launcher or a
-member it had stopped, which nothing looks for afterwards.
+leaves what it had. Under `netns` and `containers` that is its two
+namespaces, named `gangfault-` with its process number, and under
+`containers` two containers of the same names. The next run of either place
+removes the namespaces with whatever is in them, and the next run under
+`containers` the containers. A port of `--wire` that was left in one comes
+back first. Do not delete such a namespace by hand: a port that is in a
+namespace as it goes is handed to the machine's first network namespace,
+which is out of reach of a command that runs in a container. Under
+`host` it may be a launcher or a member it had stopped, which nothing looks
+for afterwards. `containers` keeps its image, `clumsy-gang-fault-root`,
+which holds directories and four links: `docker image rm` removes it.
 
 ## Limits
 
@@ -628,10 +679,12 @@ member it had stopped, which nothing looks for afterwards.
   which share no loopback: the launcher's [record](#read-the-record) shows a
   member at each address, and when the invitation is not handed on to the
   second namespace the launcher fails the gang and records that slot as not
-  taken.
-  Both places end as this page says under every
+  taken. The same holds with a member in each of two containers, which
+  `docker exec` starts the second of, and with a cable between two ports of
+  the machine as the only way from one member to the other.
+  Each of those places ends as this page says under every
   [fault of the harness](#hurt-a-gang-on-purpose).
-  Containers, a batch system and separate machines are not qualified yet.
+  A batch system and separate machines are not qualified yet.
 - **Unix hosts.** The launcher and the members have run on Linux. On a host
   that is no unix host the launcher starts nothing and a program that was
   invited joins nothing, and each says so. A program that was not invited runs
@@ -639,6 +692,10 @@ member it had stopped, which nothing looks for afterwards.
 - **A member the launcher cannot reach is named, not ended.** Hanging up ends
   a member that runs. One that is stopped on another host, or cut off, is
   left to whatever started it, and the job ends with status 75.
+- **A launcher's status passes through what started it.** `docker exec` hands
+  it on up to two seconds after the launcher has left, for as long as a
+  process the job left behind holds the launcher's output. What waits for a
+  stopped member does.
 - **Only Linux ends a killed launcher's runs for it.** On another unix host a
   member that is stopped, and a run that is no member, outlive a launcher
   that is killed. On Linux a run that changes its user on the way, as `sudo`
