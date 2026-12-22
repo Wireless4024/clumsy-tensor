@@ -75,18 +75,23 @@ async fn clamp_on_owner(value: &Tensor, min: &Tensor, max: &Tensor) -> Result<Te
             {
                 return clamp(&moved[0], &moved[1], &moved[2]).boxed_local().await;
             }
-            let allocation =
-                family::map_ternary(&inputs, &layout, &axes, bytes, kernel, "clamp", |p, out, len, axes| {
-                    ClampArgs {
-                        input: Global::new(p[0] as *const $t),
-                        min: Global::new(p[1] as *const $t),
-                        max: Global::new(p[2] as *const $t),
-                        output: Global::new_mut(out as *mut $t),
-                        axes,
-                        len: len as u64,
-                    }
-                })
-                .await?;
+            let allocation = family::map_ternary(
+                &inputs,
+                &layout,
+                &axes,
+                bytes,
+                kernel,
+                family::Ternary::Clamp,
+                |p, out, len, axes| ClampArgs {
+                    input: Global::new(p[0] as *const $t),
+                    min: Global::new(p[1] as *const $t),
+                    max: Global::new(p[2] as *const $t),
+                    output: Global::new_mut(out as *mut $t),
+                    axes,
+                    len: len as u64,
+                },
+            )
+            .await?;
             // SAFETY: the ternary kernel initializes every element of the fresh dense allocation.
             let storage = unsafe { Storage::initialized(value.dtype(), allocation) };
             Tensor::from_storage(storage, layout, 0)?

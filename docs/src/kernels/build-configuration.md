@@ -184,15 +184,25 @@ export format or change scaled FP8 or GGML `Q8_0` encoding.
 
 ## CPU fork threshold
 
-`clumsy.cpu.parallel.min_elements` is the output element count from which
-eligible unary, binary and ternary CPU arithmetic is
-[forked across Rayon](../design/async-execution.md#forked-cpu-arithmetic)
-instead of mapped inline. Smaller work never pays for a submission or a wake.
-The default is 262144. The count ignores both the width and the cost of one
-element: an expensive element function profits from a much lower value, and
-one-byte elements from a higher one. A value no tensor reaches keeps every
-mapping inline. Each share of a forked mapping stands for at least half the
-threshold; [the owner][cpu-fork] defines both.
+Set `clumsy.cpu.parallel.min_elements` to a count of at least 2 to fix the
+[CPU fork threshold](../design/async-execution.md#forked-cpu-arithmetic).
+Eligible mappings fork at that many output elements, with a grain of half
+the count rounded down. `262144` explicitly selects the fixed default; an
+unreachable count keeps all mappings inline. Neither setting runs probes.
+
+Leave the setting absent or null to let [Tensor][cpu-fork] measure the
+crossover for selected flat maps larger than 4,096 elements. These are
+F32/F64 `Abs`, `Neg`, `Relu`, `Sqr`, `Exp`, `Log`, `Add`, `Sub`, `Mul` and
+`Powf`; U8 `Add`, `Sub` and `Mul` without overflow checks; and the flat
+`where_cond`, tensor `clamp` and `Fma` forwards. Binary operands must have
+the same dtype and shape. Other mappings, including custom callbacks and
+strided inputs, keep the fixed 262144 threshold where eligible.
+
+The first call pays for sampling and can be slower, especially for one-off
+work. The per-thread estimate uses the first 4,096 values and may not
+represent later data or cache conditions. Fork overhead is measured separately
+for each multi-worker domain or the global pool. Inline, single-worker and
+already-on-worker calls use the fixed rule.
 
 ## How a checkpoint is read
 

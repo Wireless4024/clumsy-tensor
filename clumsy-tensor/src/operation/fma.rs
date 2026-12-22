@@ -165,7 +165,7 @@ async fn execute<T: TensorElement + FmaKernel>(
         axes,
         bytes,
         T::KERNEL,
-        "FMA",
+        family::Ternary::Fma(parameter.0),
         move |p, out, len, axes| {
             let mut args = FmaArgs::new(
                 p[0] as *const T,

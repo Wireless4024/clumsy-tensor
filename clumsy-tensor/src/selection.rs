@@ -243,7 +243,7 @@ async fn select<I: TensorElement + WhereKernel<T>, T: TensorElement>(
         axes,
         bytes,
         I::KERNEL,
-        "where_cond",
+        family::Ternary::Where,
         |p, out, len, axes| {
             let mut args = WhereArgs::new(p[0] as *const I, p[1] as *const T, p[2] as *const T, out as *mut T, len);
             args.axes = axes;

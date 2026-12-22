@@ -137,9 +137,8 @@ releasing storage guards.
 
 ## Forked CPU arithmetic
 
-Tensor forks eligible CPU mappings with at least
-[`clumsy.cpu.parallel.min_elements`](../kernels/build-configuration.md#cpu-fork-threshold)
-output elements (262,144 by default):
+Tensor applies a [measured or fixed fork threshold](../kernels/build-configuration.md#cpu-fork-threshold)
+to these CPU mappings:
 
 - Unary operations on contiguous inputs.
 - Binary operations on contiguous inputs or views whose strides and broadcast
@@ -150,7 +149,15 @@ output elements (262,144 by default):
   of the same shape. Broadcast and strided calls stay inline.
 
 Unary and binary operations must be `Copy + Send + Sync + 'static` so workers
-can share them. Smaller or ineligible mappings run inline.
+can share them. A custom callback is never replayed for timing.
+
+For a calibrated mapping, the first call on a thread maps a prefix to
+disposable output once to warm it, then twice to measure it. Tensor compares
+the estimated inline time for the **whole** mapping with twice the time to
+fork and join two empty shares. The first call on a pool can therefore
+suspend with input grants held even if the real mapping runs inline. Half
+the crossover count sets the grain; this estimates when two shares pay off,
+not the best number of workers.
 
 [`fork_rayon`](../runtime/index.md#cpu-preparation-on-rayon) runs the same
 traversal for every [worker share](../kernels/raw-tensors.md#cpu-launches).
@@ -160,10 +167,10 @@ The executor can serve other tasks until every share has finished.
 Which worker maps which block follows the machine's caches. The fork hands the
 shares out [by cache domain](../runtime/index.md#cpu-preparation-on-rayon), and
 a share is a fixed block of the elements, so the workers of one last-level
-cache map the same stretch of every tensor of that length. A fresh output is
-written first by the cores that will read it in the next forked operation of
-that length, which on a machine with several memory nodes and the default
-memory policy also decides where untouched pages live. Tensor
+cache can map the same stretch on launches with the same partition. The
+cores that first write a fresh output can read it again on the next such
+launch. With the default memory policy on a machine with several memory
+nodes, this first touch also decides where untouched pages live. Tensor
 pins no thread: where the process may run stays with the operator's `taskset`,
 cpuset or NUMA daemon, and under a placement inside one domain every block goes
 to that domain's cores. A view that starts at an offset, an allocator that

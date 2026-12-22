@@ -109,6 +109,7 @@ pub use rayon_fork::{
     RayonFork,
     fork_rayon,
     fork_rayon_on,
+    rayon_fork_overhead,
 };
 pub use rayon_task::{
     RayonError,

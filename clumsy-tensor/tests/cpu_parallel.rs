@@ -1,5 +1,4 @@
-//! Eligible CPU mappings at or above the configured element count run on
-//! Rayon while the local executor stays free; other calls stay inline.
+//! Calibrated built-ins and fixed-threshold callbacks share the same fork barrier.
 use clumsy_compute::{
     execution::{
         Share,
@@ -199,6 +198,31 @@ impl UnaryOp<u32> for Count {
         self.calls.fetch_add(1, Ordering::Relaxed);
         u64::from(x) * 3
     }
+}
+
+#[test]
+fn advertising_add_does_not_grant_permission_to_replay() -> Result<()> {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    #[derive(Clone, Copy)]
+    struct CountAdd;
+    impl BinaryOp<f32> for CountAdd {
+        type Output = f32;
+        const OP: Option<clumsy_compute::ops::Binary> = Some(clumsy_compute::ops::Binary::Add);
+        fn scalar(&self, x: f32, y: f32) -> f32 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            x + y
+        }
+    }
+    clumsy_runtime::run(async {
+        let len = 8193;
+        let x = Tensor::from_vec(vec![3f32; len], &[len])?;
+        for _ in 0..2 {
+            let sum = x.map_binary(&x, &CountAdd).await?;
+            assert_eq!(CALLS.swap(0, Ordering::Relaxed), len);
+            assert!(sum.as_slice::<f32>()?.iter().all(|&value| value == 6.0));
+        }
+        Ok(())
+    })
 }
 
 #[test]

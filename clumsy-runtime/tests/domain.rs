@@ -329,6 +329,29 @@ fn a_bound_submission_runs_in_its_own_pool_whoever_sends_it() {
 }
 
 #[test]
+fn fork_overhead_follows_the_selected_pool() {
+    use clumsy_runtime::rayon_fork_overhead;
+
+    let _turn = turn();
+    if usable_cores().len() < 2 {
+        return;
+    }
+    let mut runtime = managed(cores(0, 2));
+    let bound = PoolSelector::Bound(runtime.domain().unwrap().clone());
+    runtime.block_on(async {
+        let cost = rayon_fork_overhead().await.expect("two-worker domain");
+        assert_eq!(PoolSelector::Inline.scope(rayon_fork_overhead()).await, None);
+        assert_eq!(bound.clone().scope(rayon_fork_overhead()).await, Some(cost));
+    });
+    drop(runtime);
+
+    managed(cores(0, 1)).block_on(async {
+        assert_eq!(rayon_fork_overhead().await, None);
+        assert_eq!(bound.scope(rayon_fork_overhead()).await, None);
+    });
+}
+
+#[test]
 fn inherit_walks_from_a_scope_to_the_runtime_to_ambient_rayon() {
     let _turn = turn();
     let cpus = cores(0, 1);

@@ -19,6 +19,7 @@ use futures_util::future::{
     Either,
     LocalBoxFuture,
 };
+use std::time::Duration;
 
 // Only forked CPU work and dynamic launches need an erased future.
 type UnaryOutput<'a> = Either<Tensor, LocalBoxFuture<'a, Result<Tensor>>>;
@@ -41,9 +42,14 @@ pub(crate) async fn map_unary<Op: 'static>(op: Op, input: &Tensor) -> Result<Ten
 #[allow(clippy::await_holding_refcell_ref)]
 async fn apply_unary<Op: 'static>(op: Op, input: &Tensor) -> Result<Tensor> {
     let allocation = input.storage().read()?;
+    let overhead = if matches!(&*allocation, Allocation::Cpu(_)) {
+        super::calibration::overhead::<Op>(input, None).await
+    } else {
+        None
+    };
     macro_rules! dispatch {
         ($($dtype:pat=>$ty:ty),+ $(,)?) => {
-            match input.dtype() {$($dtype=><Op as Unary<$ty>>::apply(op,input,&allocation),)+
+            match input.dtype() {$($dtype=><Op as Unary<$ty>>::apply(op,input,&allocation,overhead),)+
                 dtype=>Err(TensorError::UnsupportedOperation {operation:core::any::type_name::<Op>(),dtype}.into()),
             }
         };
@@ -57,10 +63,15 @@ async fn apply_unary<Op: 'static>(op: Op, input: &Tensor) -> Result<Tensor> {
     }
 }
 trait Unary<T: TensorElement>: Sized {
-    fn apply<'a>(self, input: &'a Tensor, allocation: &'a Allocation) -> Result<UnaryOutput<'a>>;
+    fn apply<'a>(
+        self,
+        input: &'a Tensor,
+        allocation: &'a Allocation,
+        overhead: Option<Duration>,
+    ) -> Result<UnaryOutput<'a>>;
 }
 impl<T: TensorElement, Op: 'static> Unary<T> for Op {
-    default fn apply<'a>(self, _: &'a Tensor, _: &'a Allocation) -> Result<UnaryOutput<'a>> {
+    default fn apply<'a>(self, _: &'a Tensor, _: &'a Allocation, _: Option<Duration>) -> Result<UnaryOutput<'a>> {
         Err(TensorError::UnsupportedOperation {
             operation: core::any::type_name::<Op>(),
             dtype: T::DTYPE,
@@ -74,7 +85,12 @@ where
     Op: UnaryOp<T> + 'static,
     Op::Output: TensorElement,
 {
-    fn apply<'a>(self, input: &'a Tensor, allocation: &'a Allocation) -> Result<UnaryOutput<'a>> {
+    fn apply<'a>(
+        self,
+        input: &'a Tensor,
+        allocation: &'a Allocation,
+        overhead: Option<Duration>,
+    ) -> Result<UnaryOutput<'a>> {
         <Self as UnaryOp<T>>::validate_config(&self).map_err(anyhow::Error::msg)?;
         let backward = crate::autograd::unary_rule::<T, Op>(input)?;
         let prepared = unary::prepare(input.layout()).map_err(TensorError::from)?;
@@ -112,10 +128,10 @@ where
                     .wrapping_add(input.start_offset())
                     .cast_const();
                 let destination = output.cpu_mut()?.as_mut_ptr().cast::<Op::Output>();
-                if len >= super::parallel::MIN_ELEMENTS && input.layout().is_contiguous() {
+                if (overhead.is_some() || len >= super::parallel::MIN_ELEMENTS) && input.layout().is_contiguous() {
                     // SAFETY: the inline spans below are flat here. apply_unary holds
                     // the read grant until the fork joins, including on cancellation.
-                    match unsafe { super::parallel::fork_unary(&self, input, source, destination, output) } {
+                    match unsafe { super::parallel::fork_unary(&self, input, source, destination, output, overhead) } {
                         Ok(forked) => {
                             return Ok(Either::Right(
                                 async move { finish(self, forked.join().await?, prepared) }.boxed_local(),
