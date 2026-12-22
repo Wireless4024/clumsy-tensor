@@ -6,10 +6,14 @@ use std::process::{
     Stdio,
 };
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool,
     Ordering,
+};
+use std::sync::{
+    Arc,
+    Mutex,
+    PoisonError,
 };
 use std::time::{
     Duration,
@@ -813,6 +817,13 @@ fn job_holding(name: &str, settings: &[(&str, String)], restarts: u32, point: &s
         slot: Some(0),
         lasts: None,
     };
+    /// Ends the watcher when the launch is over, however it ended.
+    struct Done(Arc<AtomicBool>);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
     let done = Arc::new(AtomicBool::new(false));
     let watcher = std::thread::spawn({
         let (trace, done, holds) = (trace.clone(), done.clone(), format!(": slot 0 holds at {point}"));
@@ -826,7 +837,7 @@ fn job_holding(name: &str, settings: &[(&str, String)], restarts: u32, point: &s
                     .filter(|(_, line)| line.ends_with(&holds))
                     .map(|(line, _)| line)
                     .collect();
-                for line in &held[answered..] {
+                for line in held.iter().skip(answered) {
                     answered += 1;
                     if answered == kills {
                         kill(seated(whole, *line));
@@ -839,8 +850,10 @@ fn job_holding(name: &str, settings: &[(&str, String)], restarts: u32, point: &s
         }
     });
     let pass_deadline = Duration::from_secs(60);
-    let ended = job_traced(name, settings, restarts, pass_deadline, [holds].into(), Some(&trace));
-    done.store(true, Ordering::SeqCst);
+    let ended = {
+        let _done = Done(done);
+        job_traced(name, settings, restarts, pass_deadline, [holds].into(), Some(&trace))
+    };
     watcher.join().unwrap();
     ended
 }
@@ -865,6 +878,10 @@ fn kill(process: u32) {
     let killed = Command::new("kill").args(["-KILL", &process.to_string()]).status();
     assert!(killed.expect("this host has a `kill`").success());
 }
+
+/// One job that holds at a time: a [`release`] reaches every launcher of this process, and
+/// the tests of this binary launch their jobs side by side.
+static HOLDING: Mutex<()> = Mutex::new(());
 
 /// A [`job`] with the holds and the trace of [`Job`].
 fn job_traced(
@@ -903,6 +920,8 @@ fn job_traced(
         .args(["--exact", MEMBER, "--nocapture"])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // A test that failed while it held the lock has launched all it will.
+    let _alone = (!job.holds.is_empty()).then(|| HOLDING.lock().unwrap_or_else(PoisonError::into_inner));
     (launch(&job, &mut program).unwrap(), seen)
 }
 

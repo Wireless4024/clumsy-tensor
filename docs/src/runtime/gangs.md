@@ -642,8 +642,10 @@ A point does nothing but that. No member kills, stops or delays itself, and
 what happens to one that holds, a kill or a pulled cable, is done from
 outside, as [`cargo xtask gang-fault`](#hurt-a-gang-on-purpose) does it. A
 hold moves no deadline either. A member that holds is idle: its launcher
-does not take it for stuck, and a peer that waits on it gives up at the
-deadline of its pass. A member that no launcher stands by holds nowhere.
+does not take it for stuck, and a peer whose wait on it has a deadline gives
+up at that deadline. A member of the hub waits for a spoke that long, and a
+spoke waits for its hub as long as their session stands. A member that no
+launcher stands by holds nowhere.
 
 A program names the points between its own pieces with `Attempt::point`:
 

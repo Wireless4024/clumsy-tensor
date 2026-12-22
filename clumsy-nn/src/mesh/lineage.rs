@@ -497,7 +497,8 @@ async fn part(directory: &Path, kind: Kind, at: [u32; 2]) -> Result<(SourceArchi
 /// [point](World::point) `checkpoint.manifest.after`. A hold there is a part of the
 /// publication, and counts to `within` as the rest does.
 ///
-/// An error is one after which nobody knows whether the window has its mark, or the
+/// An error is one after which nobody knows whether the window has its mark, one that came
+/// before the mark was begun, after which the window has none, or the
 /// [refusal](gang::Refusal) of an epoch that another has followed, which marks nothing.
 pub(super) async fn publish(
     world: &World,

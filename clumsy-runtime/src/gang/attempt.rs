@@ -246,17 +246,27 @@ impl Shared {
 
     /// Wait for `wait` as [`Attempt::idle`] says.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
+        /// Has a member that ran run again when its wait is over: one that ended, and one
+        /// that whoever awaited it gave up.
+        struct Idle<'a>(&'a Shared, bool);
+        impl Drop for Idle<'_> {
+            fn drop(&mut self) {
+                let Self(own, ran) = self;
+                if *ran {
+                    own.stage(Stage::Running);
+                }
+            }
+        }
         self.check()?;
-        let ran = self.idles();
+        let mut idle = Idle(self, self.idles());
         let ended = self.until(|shared| shared.check().err());
         match select(pin!(wait), pin!(ended)).await {
-            Either::Left((outcome, _)) => {
-                if ran {
-                    self.stage(Stage::Running);
-                }
-                Ok(outcome)
+            Either::Left((outcome, _)) => Ok(outcome),
+            Either::Right((ended, _)) => {
+                // An attempt that has ended runs nothing more.
+                idle.1 = false;
+                Err(ended)
             }
-            Either::Right((ended, _)) => Err(ended),
         }
     }
 
@@ -725,9 +735,9 @@ impl Attempt {
     /// as the wait takes, and nobody expects it to move anything meanwhile. Its launcher does
     /// not take a member that is idle for stuck, so one that stalls in the wait is found only
     /// by a peer that waits on it within a deadline. A member that ran before the wait runs
-    /// again when the wait ends, and its launcher judges it as it judges any member that
-    /// runs. The wait is no wait on a peer and counts as none. An attempt that ends meanwhile
-    /// ends the wait with its cause.
+    /// again when the wait ends or is given up, and its launcher judges it as it judges any
+    /// member that runs. The wait is no wait on a peer and counts as none. An attempt that
+    /// ends meanwhile ends the wait with its cause.
     pub async fn idle<T>(&self, wait: impl Future<Output = T>) -> io::Result<T> {
         self.shared.idle(wait).await
     }
@@ -739,8 +749,8 @@ impl Attempt {
     /// A member that was not asked to hold here goes straight on. One that was tells its
     /// launcher that it holds at `name` and is [idle](Self::idle) until the launcher has it
     /// go on: what awaits the point goes no further, its launcher does not take the member
-    /// for stuck, and a peer that waits on it meanwhile still gives up at the deadline of
-    /// its pass. An attempt that ends meanwhile ends the hold with its cause. A member that
+    /// for stuck, and a peer whose wait on it has a deadline still gives up at that
+    /// deadline. An attempt that ends meanwhile ends the hold with its cause. A member that
     /// no launcher stands by holds nowhere.
     ///
     /// A member passes one point at a time and waits it out. The launcher releases a member

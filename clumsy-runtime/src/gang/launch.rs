@@ -91,7 +91,8 @@ static RELEASES: AtomicU64 = AtomicU64::new(0);
 /// A job is given holds to see how it takes a fault at a place that is otherwise passed in
 /// no time: the member waits there for as long as whoever runs the job needs to do something
 /// to it. A hold changes no deadline. A member that holds is idle to its launcher, and a peer
-/// that waits on it gives up at the deadline of its pass like on any member that is slow.
+/// whose wait on it has a deadline gives up at that deadline, like on any member that is
+/// slow.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hold {
     /// The name of the point. A name no member passes holds nobody.

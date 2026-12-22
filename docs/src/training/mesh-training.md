@@ -135,8 +135,7 @@ the last step is one every process calls.
 3. Every process that asked is told the token, or why the window has no mark,
    in `Saved::kept`. The run goes on either way.
 
-A window is taken once it has its mark, and not before. Between the manifest
-and the mark the deciding process passes the
+Between the manifest and the mark the deciding process passes the
 [point](../runtime/gangs.md#hold-a-member-at-a-point)
 `checkpoint.manifest.after`. A process that is lost there leaves the parts
 and the manifest of a window that no run resumes from: the next epoch starts

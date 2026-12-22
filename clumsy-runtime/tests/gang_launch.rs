@@ -19,7 +19,10 @@ use clumsy_runtime::{
         leaving,
         refusal,
     },
-    time::sleep,
+    time::{
+        sleep,
+        timeout,
+    },
 };
 use futures_util::future::{
     try_join,
@@ -112,6 +115,15 @@ async fn member(bootstrap: &Bootstrap, role: &str) -> io::Result<()> {
         // something that does not end.
         "waits-and-spins" => {
             attempt.idle(sleep(Duration::from_millis(50))).await?;
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+        // An owner thread that gives up a wait for something outside its gang, and is then
+        // busy with something that does not end.
+        "gives-up-a-wait-and-spins" => {
+            let wait = attempt.idle(std::future::pending::<()>());
+            assert!(timeout(Duration::from_millis(50), wait).await.is_err());
             loop {
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -356,6 +368,23 @@ fn members_that_move_nothing_after_a_wait_outside_their_gang_end_it() {
         "0:role=waits-and-spins",
         "--member",
         "1:role=waits-and-spins",
+    ];
+    let (launcher, took) = gang(&[&["--slots", "2", "--pass-deadline-ms", "500"], &spins[..]].concat());
+    let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
+    assert_eq!(launcher.status.code(), Some(1), "{said}{told}");
+    assert!(told.contains(" runs and has moved nothing for 2.5s"), "{told}");
+    assert!(took < Duration::from_millis(2600) + SETTLE_AND_REAP, "{took:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn members_that_move_nothing_after_a_wait_they_gave_up_end_their_gang() {
+    // A wait that is dropped is over as one that ended is: the member runs again.
+    let spins = [
+        "--member",
+        "0:role=gives-up-a-wait-and-spins",
+        "--member",
+        "1:role=gives-up-a-wait-and-spins",
     ];
     let (launcher, took) = gang(&[&["--slots", "2", "--pass-deadline-ms", "500"], &spins[..]].concat());
     let (said, told) = (written(&launcher.stdout), written(&launcher.stderr));
