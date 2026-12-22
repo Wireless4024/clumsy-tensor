@@ -1,5 +1,13 @@
 //! Host selection and launch boundaries for the unfused GGML b12556 products.
 //! A stage packet is usable for preflight: planning never reads operand memory.
+#[cfg(clumsy_host)]
+use clumsy_compute::launch::{
+    LaunchConfig,
+    LaunchContext,
+    LaunchDecision,
+    LaunchPlan,
+    PlanResult,
+};
 use clumsy_compute::nn::quantized::QuantizedMatmulArgs;
 use clumsy_compute::{
     DType,
@@ -34,12 +42,7 @@ use clumsy_compute::{
     launch::{
         Gpu,
         Lanes,
-        LaunchConfig,
-        LaunchContext,
-        LaunchDecision,
         LaunchError,
-        LaunchPlan,
-        PlanResult,
     },
 };
 
@@ -219,7 +222,7 @@ fn plan_tiled<const ROWS: u32, const TOKENS: u32, const SPLIT: bool>(
     }))
 }
 
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 fn admit_stream<const ROWS: u32, const TOKENS: u32, const K: u32>(a: &ProductArgs) -> Result<u64, LaunchError> {
     Matmul32Bounds::new(ROWS, TOKENS, a.len, a.m, a.n, a.k)
         .filter(|s| {
@@ -809,6 +812,7 @@ matrix_pack!(clumsy_ggml_pack_d4, D4);
 matrix_pack!(clumsy_ggml_pack_ds4, Ds4);
 matrix_pack!(clumsy_ggml_pack_d2s6, D2s6);
 
+#[cfg(any(not(clumsy_hip), clumsy_amdgpu_wave = "32"))]
 macro_rules! tiled_product {
     ($entry:ident, $weight:ty, $rows:literal, $tokens:literal, $pack:ident, $split:literal, $stream_k:literal, $plan:path) => {
         #[clumsy_compute::kernel(launch = $plan, max_threads = ggml::MMQ_WORKGROUP_SIZE, min_blocks = 2,
@@ -839,6 +843,7 @@ macro_rules! tiled_product {
 }
 // Each geometry names real entry points, so host availability is checked
 // against the image rather than inferred from a format or GPU model.
+#[cfg(any(not(clumsy_hip), clumsy_amdgpu_wave = "32"))]
 macro_rules! geometry_products {
     ($weight:ident, $pack:ident, $rows:literal, $tokens:literal, $tag:tt) => {
         paste::paste! {

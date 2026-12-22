@@ -1,11 +1,11 @@
 //! Workgroup RMSNorm with vectorized loading and a subgroup sum reduction.
 //! Adapted from PyTorch cf30153 Reduce.cuh; see ../../THIRD_PARTY_NOTICES.md.
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 use crate::arguments::{
     NormArgs,
     RmsNormArgs,
 };
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 use clumsy_compute::launch::{
     LaunchConfig,
     LaunchContext,

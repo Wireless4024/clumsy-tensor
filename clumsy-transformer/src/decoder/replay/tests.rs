@@ -251,7 +251,7 @@ async fn speculative(model: &Model, replay: bool) -> Result<Vec<Vec<u8>>> {
             ensure!(block.hidden.len() == layers.len(), "missing layer output");
             results.push(to_le_bytes(&block.logits).await?);
             for hidden in &block.hidden {
-                results.push(to_le_bytes(&hidden).await?);
+                results.push(to_le_bytes(hidden).await?);
             }
             if kept < tokens.len() {
                 cache.keep_rows(&block, kept).await?;

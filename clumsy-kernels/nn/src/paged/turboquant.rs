@@ -1,7 +1,7 @@
 //! TurboQuant-MSE append and basis transforms. The shared FA2 body stages
 //! centroid*norm operands directly from these pages; it never decodes a global
 //! KV history. Independent implementation of Algorithm 1, arXiv:2504.19874v1.
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 use clumsy_compute::launch::{
     Backend,
     Gpu,
@@ -15,7 +15,6 @@ use clumsy_compute::{
     BF16,
     Cast,
     CastImpl,
-    encoding::turboquant,
     execution,
     memory::{
         Global,
@@ -23,6 +22,10 @@ use clumsy_compute::{
         MemoryValue,
         ReadWrite,
     },
+};
+#[cfg(not(clumsy_spirv))]
+use clumsy_compute::{
+    encoding::turboquant,
     ops::{
         Policy,
         Sqrt,
@@ -32,9 +35,10 @@ use clumsy_compute::{
     subgroup::DEFAULT_LANES,
 };
 
+#[cfg(not(clumsy_spirv))]
 mod rotation;
 
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 fn native_transform(gpu: &Gpu) -> bool {
     gpu.backend == Backend::Cuda && gpu.subgroup_size == 32 && gpu.compute_capability.0 >= 8
 }
@@ -42,7 +46,7 @@ fn native_transform(gpu: &Gpu) -> bool {
 /// Prefer tiled TF32 when Fast permits rounding, a full output tile exists,
 /// and total tile jobs cover the SMs. Small workloads keep the scalar entry's lower
 /// register demand and finer output-coordinate parallelism.
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 pub fn prefer_tiled_transform(len: u64, dim: u32, gpu: &Gpu) -> bool {
     use clumsy_compute::ops::NumericalPolicy;
     if !matches!(NumericalPolicy::default(), NumericalPolicy::Fast)

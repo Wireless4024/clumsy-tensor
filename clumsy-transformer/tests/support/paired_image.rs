@@ -2,12 +2,14 @@ use anyhow::{
     Context,
     Result,
 };
+#[cfg(feature = "ggml")]
 use clumsy_tensor::autograd::{
     BackwardMode,
     backward,
 };
 #[cfg(feature = "ggml")]
 use clumsy_tensor::bytes::to_le_bytes;
+#[cfg(feature = "ggml")]
 use clumsy_tensor::operation::loss::{
     Reduction,
     cross_entropy,

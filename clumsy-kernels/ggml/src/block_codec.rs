@@ -1,8 +1,10 @@
 //! GGML weight format encoders and decoders.
 /// Codec registrations exported by this device image.
 pub struct Codecs;
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 use clumsy_compute::encoding::codec;
+#[cfg(not(clumsy_spirv))]
+use clumsy_compute::encoding::ggml;
 use clumsy_compute::{
     BF16,
     encoding::{
@@ -11,7 +13,6 @@ use clumsy_compute::{
         Q5_K,
         Q6_K,
         codec::EncodeArgs,
-        ggml,
     },
 };
 #[cfg(clumsy_host)]

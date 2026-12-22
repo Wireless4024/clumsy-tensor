@@ -17,7 +17,7 @@ use crate::row_execution::phased::{
     each_strided_workgroup,
     with_scratch,
 };
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 use clumsy_compute::launch::{
     LaunchConfig,
     LaunchContext,

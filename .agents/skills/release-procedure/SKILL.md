@@ -20,7 +20,10 @@ description: >
    Use the [testing guide](../../../docs/src/development/testing.md#pre-release-checks-and-manual-tagging)
    for each case's fixtures, hardware and SDK prerequisites, including how to
    use `--prefetch-vendor` when a managed SDK is not cached.
-2. Run `cargo xtask test` on a runner with all prerequisites. If the backends
+2. Run `cargo xtask test` on a runner with all prerequisites. Its first case is the
+   [Clippy matrix](../../../docs/src/development/testing.md#cross-architecture-clippy).
+   Reproduce a lint finding with `cargo xtask clippy --case <name>`; a focused
+   lint rerun does not qualify the matrix. If the backends
    need different runners, use `cargo xtask test --case <case>` on the matching
    machines. A single case passing is not a suite pass. `spirv-artifacts` needs
    the shader toolchain but no GPU. `wgpu-pipelines` needs that toolchain and a

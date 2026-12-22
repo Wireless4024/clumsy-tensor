@@ -406,6 +406,7 @@ impl<B: GpuBackend, T: 'static> Completion<B, T> {
     /// Keep additional owned permissions/resources through the completion proof.
     /// Successful delivery releases them before returning the result; failed
     /// cleanup retains them with the submitted payload.
+    #[cfg(any(feature = "cuda", feature = "hip"))]
     pub(crate) fn keep_alive<R: 'static>(mut self, value: R) -> Self {
         self.state.retained = Some(Box::new((self.state.retained.take(), value)));
         self

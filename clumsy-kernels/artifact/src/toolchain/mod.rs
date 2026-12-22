@@ -1,5 +1,9 @@
 //! LLVM SDK mechanics; each backend keeps its own compatibility and linking policy.
 mod command;
+pub use crate::image_build::{
+    compile_targets,
+    worker_limit,
+};
 use anyhow::{
     Context,
     Result,

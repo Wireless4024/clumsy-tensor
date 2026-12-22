@@ -46,6 +46,8 @@ pub struct Options {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Case {
+    /// Strict host and device lint matrix; use `cargo xtask clippy --list` for individual cases.
+    Clippy,
     /// Default Transformer -> NN -> Tensor model forward on CPU.
     CpuDefault,
     /// CPU GGML matmul and fastrace span assertions.
@@ -243,7 +245,8 @@ impl Runner<'_> {
         let backend = match case {
             Case::CudaCublaslt | Case::CudaFamilies | Case::CudaMath => Some(Backend::Cuda),
             Case::HipHipblaslt | Case::HipFamilies | Case::HipMath => Some(Backend::Hip),
-            Case::CpuDefault
+            Case::Clippy
+            | Case::CpuDefault
             | Case::CpuGgmlTrace
             | Case::SpirvArtifacts
             | Case::WgpuPipelines
@@ -291,6 +294,7 @@ impl Runner<'_> {
             }
         }
         match case {
+            Case::Clippy => super::clippy::run(self.root, Default::default())?,
             Case::CpuDefault => test(
                 command.env("CLUMSY_DEVICE", "cpu"),
                 &["-p", "clumsy-transformer", "--test", "auto"],
@@ -796,6 +800,20 @@ fn ran_in_each(output: &[u8], targets: usize) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_full_suite_starts_with_the_standalone_lint_matrix() {
+        use clap::Parser;
+        assert!(matches!(Case::value_variants().first(), Some(Case::Clippy)));
+        let cli = crate::Cli::try_parse_from(["xtask", "test", "--case", "clippy"]).unwrap();
+        assert!(matches!(
+            cli.task,
+            Some(crate::Task::Test(Options {
+                case: Some(Case::Clippy),
+                ..
+            }))
+        ));
+    }
 
     fn device(line: &str) -> Card {
         card(line.strip_prefix("DEVICE ").unwrap()).unwrap()

@@ -1167,6 +1167,41 @@ fn llvm(directory: &Path) -> Result<Llvm> {
     })
 }
 
+const DONOR_FLAGS: &[&str] = &[
+    "--cfg=clumsy_spirv",
+    "--check-cfg=cfg(clumsy_spirv)",
+    "-Copt-level=3",
+    "-Ccodegen-units=1",
+    "-Cpanic=immediate-abort",
+    "-Zunstable-options",
+    "-Cno-prepopulate-passes",
+    "-Cembed-bitcode=yes",
+    // Family manifests may also request cdylibs. Their incidental WASM
+    // links must not consume shader bitcode: the final LLVM link owns it.
+    "-Zlink-native-libraries=no",
+    // These unused cdylibs may import shader markers. The selected shader's
+    // final verifier rejects every unresolved nonintrinsic declaration.
+    "-Clink-arg=--allow-undefined",
+    "-Zmerge-functions=disabled",
+    "-Zmir-enable-passes=-JumpThreading",
+    "-Coverflow-checks=off",
+    "-Cdebug-assertions=off",
+];
+
+/// Select the same Rust target, cfgs and core for shader compilation and linting.
+pub fn configure_donor(cargo: &mut Command) {
+    cargo
+        .args([
+            "--target",
+            DONOR,
+            "-Zbuild-std=core",
+            "-Zbuild-std-features=compiler-builtins-mem",
+        ])
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS")
+        .env("CARGO_ENCODED_RUSTFLAGS", DONOR_FLAGS.join("\x1f"));
+}
+
 /// Compile the donor once, discover its generated wrappers, then lower and
 /// validate every eligible entry (or the explicit diagnostic selection).
 pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
@@ -1274,43 +1309,13 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
     );
     let llvm = llvm(&directory)?;
     let bitcode = directory.join("rust.bc");
-    let flags = [
-        "--cfg=clumsy_spirv",
-        "--check-cfg=cfg(clumsy_spirv)",
-        "-Copt-level=3",
-        "-Ccodegen-units=1",
-        "-Cpanic=immediate-abort",
-        "-Zunstable-options",
-        "-Cno-prepopulate-passes",
-        "-Cembed-bitcode=yes",
-        // Family manifests may also request cdylibs. Their incidental WASM
-        // links must not consume shader bitcode: the final LLVM link below owns it.
-        "-Zlink-native-libraries=no",
-        // These unused cdylibs may import shader markers. The selected shader's
-        // final verifier rejects every unresolved nonintrinsic declaration.
-        "-Clink-arg=--allow-undefined",
-        "-Zmerge-functions=disabled",
-        "-Zmir-enable-passes=-JumpThreading",
-        "-Coverflow-checks=off",
-        "-Cdebug-assertions=off",
-    ];
     let mut cargo = options.cargo(root);
     cargo
         .args(["rustc", "--message-format=json-render-diagnostics", "--manifest-path"])
         .arg(&manifest)
-        .args([
-            "-p",
-            package,
-            "--lib",
-            "--release",
-            "--no-default-features",
-            "--target",
-            DONOR,
-            "-Zbuild-std=core",
-            "-Zbuild-std-features=compiler-builtins-mem",
-            "--target-dir",
-        ])
-        .arg(directory.join("cargo"));
+        .args(["-p", package, "--lib", "--release", "--no-default-features"]);
+    configure_donor(&mut cargo);
+    cargo.arg("--target-dir").arg(directory.join("cargo"));
     options.resolution(&mut cargo);
     for feature in &options.features {
         cargo.arg("--features").arg(feature);
@@ -1322,10 +1327,7 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
         // Incremental rustc changes MIR inlining even with one codegen unit,
         // leaving wide arithmetic and byte arrays the passes cannot legalize.
         // Reuse happens at the selective LLVM link below.
-        .env("CARGO_INCREMENTAL", "0")
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS")
-        .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\x1f"));
+        .env("CARGO_INCREMENTAL", "0");
     let cargo_output = capture(&mut cargo, &directory, "cargo")?;
     ensure!(bitcode.is_file(), "rustc did not produce the requested bitcode");
     let libraries = device_libraries(&cargo_output.stdout, compute_id)?;
@@ -1397,7 +1399,7 @@ pub fn build(options: &BuildSpirv) -> Result<Vec<BuiltSpirv>> {
             "max_workgroups_per_dimension":MAX_WORKGROUPS_PER_DIMENSION,
             "profile":crate::SHADER_PROFILE,"math":"native-shader",
             "donor":DONOR,"donor_layout":layout,"target":SHADER,"rustc":rustc,
-            "llvm":llvm.version,"rustflags":flags,"root_rustflags":["-Clto=fat"],"features":options.features,
+            "llvm":llvm.version,"rustflags":DONOR_FLAGS,"root_rustflags":["-Clto=fat"],"features":options.features,
             "device_libraries":libraries,"int64":options.int64,
             "preferred_native":options.int64.preferred()}),
         inputs: inputs

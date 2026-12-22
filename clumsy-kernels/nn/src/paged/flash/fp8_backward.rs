@@ -3,14 +3,16 @@
 //! metadata is stop-gradient; dK/dV collect logical-value gradients by atomic add.
 //! Reuses the parent FA2 traversal. Copyright (c) 2024, Tri Dao. BSD-3-Clause;
 //! see LICENSE-FLASH-ATTENTION and THIRD_PARTY_NOTICES.md.
+use super::fp8::Args as ForwardArgs;
+#[cfg(not(clumsy_spirv))]
 use super::fp8::{
-    Args as ForwardArgs,
     quantize_rows,
     stage_bytes,
 };
 use super::*;
+use clumsy_compute::F8E4M3FN as Fp8;
+#[cfg(not(clumsy_spirv))]
 use clumsy_compute::{
-    F8E4M3FN as Fp8,
     matrix::Fp8E4M3Engine as E,
     memory::{
         AtomicOp,
@@ -31,6 +33,7 @@ pub struct Args {
     pub dv: Global<f32, ReadWrite>,
 }
 const N: usize = 32;
+#[cfg(not(clumsy_spirv))]
 const NR: usize = N / E::N;
 const fn v_bytes(dim: usize) -> usize {
     let workspace = (10 * tile_rows(dim) + 8) * N;
@@ -40,6 +43,7 @@ const fn v_bytes(dim: usize) -> usize {
 pub const fn shared_bytes(dim: usize, stages: usize) -> usize {
     2 * tile_rows(dim) * dim + stages * (N * dim + v_bytes(dim))
 }
+#[cfg(not(clumsy_spirv))]
 struct State<const DR: usize> {
     scores: <E as MatrixEngine>::Acc<NR>,
     dp: <E as MatrixEngine>::Acc<NR>,
@@ -48,6 +52,7 @@ struct State<const DR: usize> {
 
 /// Transpose an F32 intermediate into explicitly scaled FP8 matrix rows. The
 /// workspace is disjoint from the input and retains one decode scale per key.
+#[cfg(not(clumsy_spirv))]
 #[cfg_attr(any(clumsy_cuda, clumsy_hip), inline(always))]
 unsafe fn transpose(source: Scratch<f32>, target: Scratch<u8>, scales: Scratch<f32>, m: u32) {
     let mut subgroups = WorkgroupValue::<_, W>::from_fn(
@@ -111,6 +116,7 @@ unsafe fn transpose(source: Scratch<f32>, target: Scratch<u8>, scales: Scratch<f
         },
     );
 }
+#[cfg(not(clumsy_spirv))]
 #[cfg_attr(any(clumsy_cuda, clumsy_hip), inline(always))]
 unsafe fn run<const D: usize, const DR: usize, const DKR: usize, const SW: u32, const STAGES: usize>(
     packet: Args,

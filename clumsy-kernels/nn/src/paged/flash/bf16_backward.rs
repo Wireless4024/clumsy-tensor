@@ -6,24 +6,28 @@
 //! dK/dV in registers, shares BF16 P/dS through transpose views, and publishes
 //! unscaled dQ directly from registers. Conversion restores logical dQ and
 //! applies its scale once. Saved tiles adapt dense ownership to arbitrary pages.
+#[cfg(not(clumsy_spirv))]
 use super::layout::{
     ColumnGroups,
     SharedTile,
     Transposed,
 };
 use super::*;
+#[cfg(not(clumsy_spirv))]
 use crate::paged::backward::BackwardArgs;
+use clumsy_compute::ops::NumericalPolicy;
+#[cfg(not(clumsy_spirv))]
 use clumsy_compute::{
     matrix::Bf16Engine as E,
     memory::{
         AtomicOp,
         Scope,
     },
-    ops::NumericalPolicy,
     subgroup::DEFAULT_LANES,
 };
 
 const M: usize = 64;
+#[cfg(not(clumsy_spirv))]
 const W: usize = 256 / DEFAULT_LANES;
 
 #[inline(always)]
@@ -38,6 +42,7 @@ pub(crate) fn padded_dimension(dim: u32) -> Option<usize> {
 /// shape and shared storage, the row delta and a cleared accumulator. A caller
 /// that prepared none of it leaves `delta` and `dq_accum` null, as a host built
 /// with another numerical policy does, and gets the scalar path.
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 pub(crate) fn dimension(a: &BackwardArgs) -> Option<usize> {
     if a.tokens != 0
@@ -63,10 +68,12 @@ pub(crate) const fn shared_bytes(dim: usize, schedule: u32) -> usize {
     let ps = 4 * M * n;
     q + kv + if kv > ps { kv } else { ps }
 }
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 fn publication_offset<const D: usize>(row: usize, col: usize) -> usize {
     row * D + (col ^ (row & 1) ^ ((row & 6) << 2))
 }
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 fn accumulator_offset<const D: usize, const MR: usize>(subgroup: usize, mr: usize, coordinate: [usize; 2]) -> usize {
     let [lane, slot] = E::accumulator_slot(coordinate);
@@ -98,6 +105,7 @@ pub(crate) fn plan(a: &BackwardArgs, dim: usize, context: &LaunchContext<'_>) ->
     )
 }
 
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 pub(crate) unsafe fn launch<const ROUND_PROBABILITY: bool>(a: BackwardArgs, dim: usize) {
     #[cfg(any(clumsy_cuda, clumsy_hip))]
@@ -139,12 +147,14 @@ pub(crate) unsafe fn launch<const ROUND_PROBABILITY: bool>(a: BackwardArgs, dim:
     }
 }
 
+#[cfg(not(clumsy_spirv))]
 struct State<const DR: usize, const MR: usize, const SR: usize, const DK: usize> {
     dk: [<E as MatrixEngine>::Acc<DR>; MR],
     dv: [<E as MatrixEngine>::Acc<DR>; MR],
     v: [<E as MatrixEngine>::B<SR>; DK],
 }
 
+#[cfg(not(clumsy_spirv))]
 struct ScoreTile<'a, const N: usize> {
     packet: &'a BackwardArgs,
     tile: &'a Tile,
@@ -155,6 +165,7 @@ struct ScoreTile<'a, const N: usize> {
     probability: Scratch<u8>,
     adjoint: Scratch<u8>,
 }
+#[cfg(not(clumsy_spirv))]
 impl<const N: usize> ScoreTile<'_, N> {
     #[inline(always)]
     fn full(&self) -> bool {
@@ -279,8 +290,10 @@ impl<const N: usize> ScoreTile<'_, N> {
     }
 }
 
+#[cfg(not(clumsy_spirv))]
 #[derive(Default)]
 struct TouchedRows(u32, u32, u32, u32);
+#[cfg(not(clumsy_spirv))]
 impl TouchedRows {
     #[inline(always)]
     fn include<const N: usize>(&mut self, panel: u32, start: u32, end: u32) {
@@ -310,6 +323,7 @@ impl TouchedRows {
 }
 
 #[inline(always)]
+#[cfg(not(clumsy_spirv))]
 unsafe fn query_tile(a: &BackwardArgs, index: usize, head: u32) -> Tile {
     let parts = a.tile_rows as usize / M;
     let first = (index % parts * M) as u32;
@@ -329,6 +343,7 @@ unsafe fn query_tile(a: &BackwardArgs, index: usize, head: u32) -> Tile {
     }
 }
 #[inline(always)]
+#[cfg(not(clumsy_spirv))]
 unsafe fn previous_tile<const N: usize>(
     a: &BackwardArgs,
     first: usize,
@@ -353,6 +368,7 @@ unsafe fn previous_tile<const N: usize>(
 }
 
 #[inline(always)]
+#[cfg(not(clumsy_spirv))]
 unsafe fn stage_query<const D: usize>(a: &BackwardArgs, tile: &Tile, target: Scratch<u8>, gradient: bool) {
     let width = if D >= 64 { 64 } else { 32 };
     let copy = const {
@@ -389,6 +405,7 @@ unsafe fn stage_query<const D: usize>(a: &BackwardArgs, tile: &Tile, target: Scr
     }
 }
 #[inline(always)]
+#[cfg(not(clumsy_spirv))]
 unsafe fn stage_kv<const D: usize, const N: usize>(
     a: &FlashArgs<BF16>,
     tile: &Tile,
@@ -426,6 +443,7 @@ unsafe fn stage_kv<const D: usize, const N: usize>(
     }
 }
 
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 unsafe fn run<
     const D: usize,
@@ -853,6 +871,7 @@ pub unsafe fn clumsy_attention_backward_convert(a: ConvertArgs) {
         }
     }
 }
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 unsafe fn convert<const D: usize, const QA: usize, const MR: usize, const QR: usize>(
     a: ConvertArgs,

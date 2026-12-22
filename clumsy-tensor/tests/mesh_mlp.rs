@@ -720,6 +720,7 @@ fn a_gang_on_two_kinds_of_card_computes_what_the_slices_of_one_thread_do() {
         pass_deadline: Duration::from_secs(60),
         settings: Entries::default(),
         members: [on("cuda"), on("hip")].into(),
+        gangs: 1,
         restarts: 0,
         lineage: None,
         base: None,

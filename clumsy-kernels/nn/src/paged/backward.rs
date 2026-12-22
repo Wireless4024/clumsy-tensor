@@ -8,20 +8,25 @@ pub use super::flash::bf16_backward::{
     ConvertArgs,
     clumsy_attention_backward_convert,
 };
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 use clumsy_compute::launch::{
     LaunchContext,
     PlanResult,
 };
 use clumsy_compute::{
     BF16,
+    memory::{
+        Global,
+        ReadWrite,
+    },
+};
+#[cfg(not(clumsy_spirv))]
+use clumsy_compute::{
     FusedMulAdd,
     math::exp2_f32_approx as exp2,
     memory::{
         AtomicOp,
-        Global,
         Memory,
-        ReadWrite,
         Scope,
     },
     row::{
@@ -150,6 +155,7 @@ pub unsafe fn clumsy_masked_backward_bf16(a: BackwardArgs) {
     unsafe { backward::<true>(a) }
 }
 
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 unsafe fn backward<const ROUND_PROBABILITY: bool>(a: BackwardArgs) {
     if let Some(dim) = bf16_backward::dimension(&a) {

@@ -7,7 +7,7 @@ use anyhow::{
 use std::process::Command;
 
 /// Each stage can use the available CPUs or a smaller Cargo job limit.
-pub(crate) fn worker_limit() -> Result<usize> {
+pub fn worker_limit() -> Result<usize> {
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
     let Some(value) = std::env::var_os("CARGO_BUILD_JOBS") else {
         return Ok(cpus);
@@ -30,7 +30,7 @@ pub(crate) fn worker_limit() -> Result<usize> {
 /// Cargo counts its first job as implicit. Reserve that slot for the lifetime
 /// of the target, including setup, and give its Cargo commands the same server
 /// for additional jobs. Completion order must not change archive member order.
-pub(crate) fn compile_targets<T: Sync, R: Send>(
+pub fn compile_targets<T: Sync, R: Send>(
     jobs: usize,
     targets: &[T],
     build: impl Fn(&T, &jobserver::Client) -> Result<R> + Sync,

@@ -89,6 +89,7 @@ where
         generate(args, (len, dims, strides), zero);
     }
 }
+#[cfg(not(clumsy_spirv))]
 macro_rules! entries {
     ($($s:ident : $S:ty => [$($d:ident : $D:ty),+ $(,)?]);+ $(;)?) => { paste::paste! { $($(
         #[clumsy_compute::kernel(launch = crate::checked_cast::plan)]

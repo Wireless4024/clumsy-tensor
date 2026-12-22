@@ -22,28 +22,14 @@ use clumsy_compute::{
     Cast,
     CastImpl,
     FusedMulAdd,
-    Simd128,
-    VectorElement,
     execution,
-    layout::{
-        Layout,
-        Mapping,
-        XorSwizzle,
-    },
-    math::{
-        exp2_f32_approx as exp2,
-        log_f32_approx as log,
-    },
     matrix::{
         Bf16Engine,
         MatrixEngine,
-        RowTile,
     },
     memory::{
-        CpAsync,
         Global,
         Memory,
-        MemoryInfo,
         MemoryValue,
         ReadWrite,
         TiledCopy,
@@ -55,6 +41,25 @@ use clumsy_compute::{
     },
     subgroup::SubgroupValue,
     workgroup::WorkgroupValue,
+};
+#[cfg(not(clumsy_spirv))]
+use clumsy_compute::{
+    Simd128,
+    VectorElement,
+    layout::{
+        Layout,
+        Mapping,
+        XorSwizzle,
+    },
+    math::{
+        exp2_f32_approx as exp2,
+        log_f32_approx as log,
+    },
+    matrix::RowTile,
+    memory::{
+        CpAsync,
+        MemoryInfo,
+    },
 };
 
 #[cfg(any(clumsy_cuda, clumsy_hip))]
@@ -71,6 +76,7 @@ const W: usize = 4;
 /// # Safety
 /// The native launch plan runs four full subgroups along X. Expose that
 /// bound to the compiler while the D64/D128 tile coordinates and fragments are live.
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 unsafe fn bound_tile_work_items<const D: usize>() {
     if D == 64 || D == 128 {
@@ -87,8 +93,12 @@ pub const fn tile_rows(dim: usize) -> usize {
     if dim > 256 { 32 } else { 64 }
 }
 
+// The shader inventory needs the excluded entry declarations too. Only the
+// matrix traversal helpers are native-only; prepare, combine and finalize run on shaders.
 pub(super) mod bf16_backward;
+#[cfg(not(clumsy_spirv))]
 mod layout;
+#[cfg(not(clumsy_spirv))]
 use layout::{
     SharedTile,
     Transposed,
@@ -213,6 +223,7 @@ pub struct FlashArgs<T = f32, S = Global<BF16>, Q = T> {
     /// Number of visible positions including the query; zero means unbounded.
     pub window: u32,
 }
+#[cfg(not(clumsy_spirv))]
 impl<T, S, Q> FlashArgs<T, S, Q> {
     #[inline(always)]
     fn work_heads(&self, rows: u32) -> u32 {
@@ -339,6 +350,7 @@ pub fn num_splits(jobs: usize, slots: usize, n_blocks: usize) -> usize {
     1
 }
 
+#[cfg(not(clumsy_spirv))]
 struct Tile {
     token: u32,
     rows: u32,
@@ -352,6 +364,7 @@ struct Tile {
 }
 /// Tile widths are powers of two >= 2. Even the last padded tile ends at
 /// most at key `u32::MAX` (inclusive); its exclusive end needn't fit `u32`.
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 fn split_blocks(start: u32, end: u32, n: u32, max_len: u32, split: u32, splits: u32) -> (u32, u32) {
     debug_assert!(n >= 2 && n.is_power_of_two() && split < splits);
@@ -362,17 +375,20 @@ fn split_blocks(start: u32, end: u32, n: u32, max_len: u32, split: u32, splits: 
     )
 }
 
+#[cfg(not(clumsy_spirv))]
 #[derive(Clone, Copy)]
 struct Slot {
     page: u32,
     row: u32,
 }
+#[cfg(not(clumsy_spirv))]
 impl Slot {
     #[inline(always)]
     fn linear(self, block_size: u32) -> usize {
         self.page as usize * block_size as usize + self.row as usize
     }
 }
+#[cfg(not(clumsy_spirv))]
 impl Tile {
     #[inline(always)]
     fn token(&self, row: u32) -> u32 {
@@ -426,11 +442,13 @@ impl Tile {
     }
 }
 
+#[cfg(not(clumsy_spirv))]
 struct Online<E: MatrixEngine, const DR: usize> {
     output: E::Acc<DR>,
     max: E::Rows,
     sum: E::Rows,
 }
+#[cfg(not(clumsy_spirv))]
 impl<E: MatrixEngine, const DR: usize> Online<E, DR> {
     #[inline(always)]
     fn softmax<const NR: usize>(&mut self, scores: &mut E::Acc<NR>, first: bool, scale: f32) {
@@ -532,6 +550,7 @@ impl<E: MatrixEngine, const DR: usize> Online<E, DR> {
     }
 }
 
+#[cfg(not(clumsy_spirv))]
 #[cfg_attr(any(not(feature = "fast-cpu-compile"), clumsy_cuda, clumsy_hip), inline(always))]
 #[cfg_attr(all(feature = "fast-cpu-compile", not(any(clumsy_cuda, clumsy_hip))), optimize(none))]
 unsafe fn run<
@@ -890,6 +909,7 @@ unsafe fn run<
 
 /// Redistribute matrix-owned values into aligned global packets. The complete
 /// padded shared tile has been initialized and synchronized by the caller.
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 unsafe fn copy_output<T: MemoryValue + VectorElement<16>, U, S, Q, const M: usize, const D: usize>(
     args: &FlashArgs<U, S, Q>,
@@ -945,11 +965,13 @@ unsafe fn copy_output<T: MemoryValue + VectorElement<16>, U, S, Q, const M: usiz
 struct EntryShape<const D: usize, const M: usize, const N: usize>;
 impl<const D: usize, const M: usize, const N: usize> EntryShape<D, M, N> {
     const NR: usize = N / Bf16Engine::N;
+    #[cfg(not(clumsy_spirv))]
     const NK: usize = N / Bf16Engine::K;
     const ROW_SUBGROUPS: usize = if M / Bf16Engine::M < W { M / Bf16Engine::M } else { W };
     const MR: usize = M / (Self::ROW_SUBGROUPS * Bf16Engine::M);
     // D512 uses two column groups, each covering 256 columns.
     const DR: usize = D / (Bf16Engine::N * (W / Self::ROW_SUBGROUPS));
+    #[cfg(not(clumsy_spirv))]
     const SHARED_BYTES: usize = (M + 2 * N) * D * 2;
     const VALID: () = {
         assert!(matches!(D, 32 | 64 | 128 | 256 | 512));
@@ -1117,6 +1139,7 @@ pub struct CombineArgs<T = f32> {
     pub dim: u32,
     pub splits: u32,
 }
+#[cfg(not(clumsy_spirv))]
 fn combine_rows(dim: u32) -> usize {
     if dim <= 32 {
         16

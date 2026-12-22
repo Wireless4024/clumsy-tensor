@@ -1,6 +1,7 @@
 //! Real Qwen execution with no model-specific sparse binding. Projection M is
 //! the concatenated query count; a last-logit head instead receives M = lanes.
 #![cfg(all(feature = "ggml", feature = "fastrace", any(feature = "cuda", feature = "hip")))]
+#![recursion_limit = "256"]
 
 #[path = "../examples/support/shared_token_model.rs"]
 mod fixture;

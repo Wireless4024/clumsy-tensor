@@ -6,12 +6,13 @@ use clumsy_compute::launch::{
     LaunchPlan,
     PlanResult,
 };
+#[cfg(not(clumsy_spirv))]
+use clumsy_compute::memory::LaunchShared;
 #[cfg(clumsy_host)]
 use clumsy_compute::spectral::WORKGROUP_SIZE;
 use clumsy_compute::{
     memory::{
         Global,
-        LaunchShared,
         ReadWrite,
     },
     spectral::{

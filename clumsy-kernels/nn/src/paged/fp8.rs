@@ -1,24 +1,26 @@
 //! Fixed-header E4M3FN page append. One subgroup owns a page/operand, fitting the
 //! incoming range once and requantizing the valid prefix only when its scale grows.
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 use clumsy_compute::launch::{
     LaunchContext,
     PlanResult,
 };
+use clumsy_compute::memory::{
+    Global,
+    ReadWrite,
+};
+#[cfg(not(clumsy_spirv))]
 use clumsy_compute::{
     BF16,
     F8E4M3FN,
     F8E5M2,
-    memory::{
-        Global,
-        Memory,
-        ReadWrite,
-    },
+    memory::Memory,
     row,
 };
 
 /// Fit an E4M3 scale. An empty range needs no page growth, but needs a unit
 /// scale when the result is used as a divisor.
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 pub(super) fn scale_from_peak(peak: f32, zero_scale: f32) -> f32 {
     if peak == 0. {
@@ -38,6 +40,7 @@ pub struct Input {
     pub strides: [u64; 3],
     pub kind: u32,
 }
+#[cfg(not(clumsy_spirv))]
 impl Input {
     #[inline(always)]
     unsafe fn raw(self, token: usize, head: usize, col: usize) -> Global<u8> {

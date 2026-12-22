@@ -3,10 +3,9 @@
 //! BSD-3-Clause; see LICENSE-FLASH-ATTENTION and THIRD_PARTY_NOTICES.md.
 //! Raw FP8 operands remain bytes through global/shared transport and MMA loads.
 use super::*;
-use clumsy_compute::{
-    F8E4M3FN as Fp8,
-    matrix::Fp8E4M3Engine as E,
-};
+use clumsy_compute::F8E4M3FN as Fp8;
+#[cfg(not(clumsy_spirv))]
+use clumsy_compute::matrix::Fp8E4M3Engine as E;
 
 /// A single scaled tensor (page_bytes=0), or aligned fixed-header physical pages.
 #[repr(C)]
@@ -32,6 +31,7 @@ impl Source {
     pub unsafe fn scale(self, page: u32) -> f32 {
         unsafe { self.header(page).cast::<f32>().load::<f32>() }
     }
+    #[cfg(not(clumsy_spirv))]
     #[cfg_attr(any(clumsy_cuda, clumsy_hip), inline(always))]
     pub(super) unsafe fn stage(
         self,
@@ -58,6 +58,7 @@ impl Source {
         }
     }
 }
+#[cfg(not(clumsy_spirv))]
 #[cfg_attr(any(clumsy_cuda, clumsy_hip), inline(always))]
 pub(super) unsafe fn stage_bytes(source: Global<u8>, stride: usize, col: u32, dim: u32, target: Scratch<u8>) {
     if stride == 1 && col + 16 <= dim && (source.as_ptr() as usize).is_multiple_of(16) {
@@ -97,6 +98,7 @@ pub const fn shared_bytes(dim: usize, stages: usize) -> usize {
     (tile_rows(dim) + 2 * stages * columns(dim)) * dim
 }
 
+#[cfg(not(clumsy_spirv))]
 #[cfg_attr(any(clumsy_cuda, clumsy_hip), inline(always))]
 pub(super) unsafe fn quantize_rows<const NR: usize>(
     values: &mut <E as MatrixEngine>::Acc<NR>,
@@ -128,6 +130,7 @@ pub(super) unsafe fn quantize_rows<const NR: usize>(
     scale
 }
 
+#[cfg(not(clumsy_spirv))]
 #[cfg_attr(any(clumsy_cuda, clumsy_hip), inline(always))]
 unsafe fn run<const D: usize, const NR: usize, const DR: usize, const SW: u32, const STAGES: usize>(
     packet: Args,

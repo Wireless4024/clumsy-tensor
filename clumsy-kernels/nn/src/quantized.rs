@@ -8,7 +8,7 @@ use clumsy_compute::launch::{
     LaunchPlan,
     PlanResult,
 };
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 use clumsy_compute::memory::Global;
 pub use clumsy_compute::nn::quantized::QuantizedMatmulArgs;
 use clumsy_compute::nn::quantized::QuantizedMatmulArgsView;

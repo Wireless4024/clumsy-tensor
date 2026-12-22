@@ -1,7 +1,7 @@
 //! Direct block-table KV access. CPU/CUDA/HIP execute the same indexed dot and
 //! value-reduction bodies; only logical-subgroup execution differs. Softmax is owned
 //! by the existing reduction family. No dense copy of KV history is constructed.
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 use clumsy_compute::launch::{
     LaunchContext,
     PlanResult,

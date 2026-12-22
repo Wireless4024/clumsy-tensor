@@ -140,6 +140,7 @@ fn plan<T, const V: usize>(args: &ExtremeArgs<T>, context: &LaunchContext<'_>, a
     }))
 }
 
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 fn shared_len<T>(args: &ExtremeArgs<T>, subgroup_size: usize) -> usize {
     if args.reduce_y == 0 && (args.reduce_x == 0 || args.workgroup_size_x as usize <= subgroup_size) {

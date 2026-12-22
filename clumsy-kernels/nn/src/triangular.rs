@@ -1,10 +1,11 @@
 //! Unit-lower F32 triangular systems with workgroup-local RHS state.
+#[cfg(not(clumsy_spirv))]
+use clumsy_compute::memory::LaunchShared;
 use clumsy_compute::{
     FusedMulAdd,
     execution,
     memory::{
         Global,
-        LaunchShared,
         Memory,
         ReadWrite,
     },

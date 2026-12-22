@@ -9,6 +9,15 @@ use crate::row_execution::phased::{
     each_grid_workgroup,
     reduce,
 };
+#[cfg(clumsy_host)]
+use clumsy_compute::launch::{
+    LaunchConfig,
+    LaunchContext,
+    LaunchDecision,
+    LaunchError,
+    LaunchPlan,
+    PlanResult,
+};
 use clumsy_compute::memory::{
     Memory,
     MemoryInfo,
@@ -17,15 +26,7 @@ use clumsy_compute::memory::{
 use clumsy_compute::{
     Passes,
     TypedKernel,
-    launch::{
-        Gpu,
-        LaunchConfig,
-        LaunchContext,
-        LaunchDecision,
-        LaunchError,
-        LaunchPlan,
-        PlanResult,
-    },
+    launch::Gpu,
     memory::Global,
     ops::NumericalPolicy,
 };

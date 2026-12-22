@@ -23,6 +23,7 @@ use std::path::{
 
 mod amdgpu;
 mod clean;
+mod clippy;
 mod cross;
 mod cuda;
 mod dist;
@@ -63,6 +64,8 @@ enum Task {
     },
     /// Prepare reusable per-crate fixtures once; tests never generate them.
     Fixture,
+    /// Lint the host feature sets and cross-compiled kernels, or one named case.
+    Clippy(clippy::Options),
     /// Run the fixed pre-release suite, or a single named case.
     Test(release_test::Options),
     /// Build and smoke-test a source-backed binary release archive.
@@ -135,6 +138,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Task::Fixture => fixture::run(root),
+        Task::Clippy(options) => clippy::run(root, options),
         Task::Test(options) => release_test::run(root, options),
         Task::Dist(options) => dist::run(root, options),
         Task::Clean(options) => clean::run(root, options),

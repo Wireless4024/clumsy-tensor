@@ -35,6 +35,34 @@ across checks where possible. Don't enumerate feature combinations, wrap Cargo,
 or schedule rustc: Cargo already owns that work, and each added feature
 combination can leave another build graph on disk.
 
+## Cross-architecture Clippy
+
+For an integration check without running the GPU suites, use the fixed lint
+matrix. `--all-targets` alone checks a package's build targets (including tests
+and examples), not every CPU or GPU architecture.
+
+```sh
+cargo xtask clippy --list
+cargo xtask clippy
+cargo xtask clippy --case clippy-amdgcn-wave32
+```
+
+Each case uses `cargo clippy --locked --keep-going` with `-D warnings`. The host
+checks cover the workspace's default members, then the driver through Transformer
+with no backend, CUDA, HIP and combined features. The combined case also enables
+WGPU, GGML, tracing and driver profiling. Cross checks select `clumsy-compute`
+and every kernel family as libraries, not host tests: generic AArch64 Linux,
+the workspace NVPTX target, AMD wave32 and wave64, and the Rust SPIR-V donor.
+Linting the donor does not verify lowered shaders or run kernels.
+
+Use the [pinned toolchain](../getting-started/installation.md#rust-toolchain)
+with Clippy, `rust-src` and the NVPTX target. No GPU is needed. Independent
+architectures share the CPU budget (`CARGO_BUILD_JOBS` can lower it) and use
+separate directories under `target/clippy/`. All selected cases report before
+the command exits. `CLIPPY_FAIL` includes the case and its diagnostics;
+`CLIPPY_UNVERIFIED` identifies an unavailable target prerequisite. Either makes
+the command fail. Use the name in the report with `--case` for a focused rerun.
+
 ## Async forwarders
 
 The workspace denies `clippy::redundant_async_block` for redundant async
@@ -74,9 +102,14 @@ behavior. No tag or clean worktree is needed to diagnose a release failure.
 
 ```sh
 cargo xtask test --list
-cargo xtask test                    # all cases, serially; stops at the first failure
+cargo xtask test                    # lint matrix first, then the runtime and SDK cases
 cargo xtask test --case cpu-default # one case on its runner, or a focused rerun
 ```
+
+The first case runs the same [Clippy matrix](#cross-architecture-clippy) as
+`cargo xtask clippy`. A failed or incomplete matrix stops the suite before
+expensive builds. The remaining cases run in order and stop at the first
+failure. `--case` runs only the named case, not the preceding checks.
 
 The two `cpu-ggml-trace` targets share one Cargo invocation so Cargo can compile
 them in parallel. Cargo still runs the two test binaries in sequence, and
@@ -139,6 +172,7 @@ create, move or push tags.
 
 | Case | Scope and prerequisites |
 | --- | --- |
+| `clippy` | All [host and cross-architecture lint cases](#cross-architecture-clippy). |
 | `cpu-default` | Default Transformer → NN → Tensor model loading and forward on CPU. Prepare the small model fixtures with `cargo xtask fixture` first. |
 | `cpu-ggml-trace` | CPU GGML decode/matmul against the tracked reference and `fastrace` span assertions. No model fixture setup required. |
 | `spirv-artifacts` | [Post-build validation](../backends/spirv.md#verify-the-published-spir-v) of all published SPIR-V records. Requires the [shader toolchain](../backends/spirv.md#prerequisites), not a GPU. |

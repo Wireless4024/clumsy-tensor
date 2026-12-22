@@ -78,7 +78,7 @@ pub(crate) mod phased {
             body(execution::workgroup_id_x() as usize);
         }
         #[cfg(clumsy_spirv)]
-        each_shader_workgroup(rows, body);
+        each_shader_workgroup(rows, &mut body);
         #[cfg(clumsy_host)]
         for row in 0..rows {
             body(row);
@@ -106,7 +106,7 @@ pub(crate) mod phased {
             }
         }
         #[cfg(clumsy_spirv)]
-        each_shader_workgroup(rows, body);
+        each_shader_workgroup(rows, &mut body);
         #[cfg(clumsy_host)]
         for workgroup_id in 0..rows {
             body(workgroup_id);

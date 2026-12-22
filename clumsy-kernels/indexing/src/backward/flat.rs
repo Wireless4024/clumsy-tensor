@@ -23,6 +23,8 @@ use clumsy_compute::{
     subgroup::{
         DEFAULT_LANES,
         SubgroupValue,
+        SubgroupWidth,
+        Width,
     },
     workgroup,
 };
@@ -210,7 +212,7 @@ where
                             values
                                 .map(|value| value as u32 == selected)
                                 .ballot(SubgroupValue::full_mask())
-                                .map(|mask| mask as u64)
+                                .map(Width::<DEFAULT_LANES>::mask_bits)
                         },
                         #[inline(always)]
                         |worker, mask| worker.mask = mask,

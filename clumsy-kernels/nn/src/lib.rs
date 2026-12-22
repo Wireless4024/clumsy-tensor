@@ -10,7 +10,7 @@
 clumsy_compute::device_runtime!(capabilities = matmul::mma::IMAGE_CAPABILITIES);
 
 // Caller-owned CPU arrays retain the packet alignment of GPU shared storage.
-#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+#[cfg(clumsy_host)]
 #[repr(C, align(16))]
 pub(crate) struct Aligned<T>(pub T);
 

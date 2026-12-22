@@ -61,6 +61,11 @@ Tensor check needs `--no-default-features --features wgpu`, not CUDA and HIP.
 Use `--locked`; add `--offline` only when dependencies are already cached.
 Do not enumerate feature combinations, wrap Cargo or schedule rustc.
 
+For a requested cross-architecture lint sweep, use
+[`cargo xtask clippy`](../../../docs/src/development/testing.md#cross-architecture-clippy).
+Use `--list` to see configurations and `--case <name>` to reproduce a failure.
+Keep focused package checks for ordinary edits. A lint pass is not GPU execution.
+
 Use `cargo xtask <command>` for its built-in tasks. Its automatic release
 selection needs no recorded reason. Direct Cargo checks of `-p xtask` require
 release and therefore a [recorded reason](../../../AGENTS.md#explicit-release-commands).

@@ -1,8 +1,11 @@
 //! GGML block codecs, packed products, and their launch planners.
 #![no_std]
 #![cfg_attr(feature = "ggml", feature(stmt_expr_attributes))]
-#![cfg_attr(all(feature = "ggml", not(clumsy_cuda)), feature(adt_const_params))]
-#![cfg_attr(feature = "ggml", allow(incomplete_features))]
+#![cfg_attr(
+    all(feature = "ggml", clumsy_host),
+    feature(adt_const_params),
+    allow(incomplete_features)
+)]
 #![cfg_attr(all(feature = "ggml", clumsy_cuda), feature(abi_ptx, asm_experimental_arch))]
 #![cfg_attr(all(feature = "ggml", clumsy_hip), feature(abi_gpu_kernel, asm_experimental_arch))]
 #![cfg_attr(clumsy_hip, allow(improper_gpu_kernel_arg))]

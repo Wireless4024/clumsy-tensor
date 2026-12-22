@@ -1,13 +1,16 @@
 //! Scalar/grid-scaled FP8 operands, shared matrix execution and dense output.
 use crate::arguments::WideMatmulArgs;
+#[cfg(not(clumsy_spirv))]
 use clumsy_compute::{
     CastImpl,
-    encoding::QuantizedFormat,
     matrix::{
         Fp8E4M3Engine,
         Fp8E5M2Engine,
         MatrixEngine,
     },
+};
+use clumsy_compute::{
+    encoding::QuantizedFormat,
     memory::{
         Global,
         MemoryValue,
@@ -194,6 +197,7 @@ pub fn plan<T>(
 /// # Safety
 /// The packet and scratch satisfy clumsy_compute::nn::fp8::run's extent,
 /// initialization, encoded-format and convergent-launch requirements.
+#[cfg(not(clumsy_spirv))]
 #[inline(always)]
 unsafe fn map<E: MatrixEngine, T: MemoryValue>(args: &impl Fp8MatmulArgsView<T>)
 where
