@@ -5,6 +5,10 @@ use crate::operation::creation;
 use crate::operation::{
     Contribution,
     GradientSink,
+    kernel::{
+        Input,
+        Kernel,
+    },
     record::{
         SingleRule,
         record_single,
@@ -19,6 +23,8 @@ use clumsy_kernels::reduce::backward::{
 };
 mod bf16;
 mod graph;
+#[cfg(feature = "dynamic")]
+pub(super) use bf16::admit_rms_bf16;
 pub(super) use bf16::{
     bf16_softmax_rows,
     rms_bf16,
@@ -80,7 +86,6 @@ impl SingleRule<1> for Extreme {
     }
 }
 async fn extreme_rows(input: &Tensor, saved: &Tensor, grad: &Tensor) -> Result<Option<Tensor>> {
-    use crate::operation::kernel::Kernel;
     use clumsy_kernels::reduce::backward::extrema::{
         Args,
         clumsy_extreme_mask_rows_f32,
@@ -223,13 +228,17 @@ pub(super) async fn normalise(
     input_needed: bool,
     weight_needed: bool,
 ) -> Result<(Option<Tensor>, Option<Tensor>)> {
-    let composed = crate::autograd::recording();
-    #[cfg(feature = "dynamic")]
-    let composed = composed || matches!(input.device(), crate::DeviceRef::Dynamic(_));
-    if composed {
-        graph::normalise(input, weight, grad, statistics, eps, layer, input_needed, weight_needed).await
-    } else {
-        normalise_backward(input, weight, grad, statistics, eps, layer, input_needed, weight_needed).await
+    if crate::autograd::recording() {
+        return graph::normalise(input, weight, grad, statistics, eps, layer, input_needed, weight_needed).await;
+    }
+    match input.dtype() {
+        DType::F32 => {
+            normalise_backward::<f32>(input, weight, grad, statistics, eps, layer, input_needed, weight_needed).await
+        }
+        DType::F64 => {
+            normalise_backward::<f64>(input, weight, grad, statistics, eps, layer, input_needed, weight_needed).await
+        }
+        _ => unreachable!(),
     }
 }
 pub(super) async fn normalise_tangent<const N: usize>(
@@ -242,90 +251,92 @@ pub(super) async fn normalise_tangent<const N: usize>(
     graph::normalise_tangent(input, weight, tangents, statistics, eps).await
 }
 
+/// # Safety
+/// Bind initialized dense operands of the entry's declared extents and a
+/// disjoint output which the entry fully initializes with `shape` values.
+async unsafe fn row_output<T: TensorElement, A>(
+    inputs: &[&Tensor],
+    shape: &[usize],
+    entry: TypedKernel<A>,
+    bind: impl FnOnce(&[Input<'_>], *mut T) -> Result<A>,
+) -> Result<Tensor> {
+    let owner = inputs[0].device().to_owned();
+    let output = crate::ValueSpec::dense::<T>(shape, owner.clone())?;
+    let kernel = Kernel::new(&owner, &clumsy_kernels::REDUCE, &entry);
+    // SAFETY: the caller supplies the packet and full-write guarantees above.
+    let [result] = unsafe {
+        kernel
+            .allocate(inputs, [output], &[], &(), |i, o, _| bind(i, o[0].dense::<T>()?))
+            .await?
+    };
+    Ok(result)
+}
+
+// A filtered shader bundle can still run the original composed VJP. Never
+// retry a submission error or silently replace a missing native image.
+#[cfg(feature = "dynamic")]
+fn declined<A>(source: &Tensor, entry: TypedKernel<A>, error: &anyhow::Error) -> bool {
+    let owner = source.device().to_owned();
+    matches!(owner, crate::Device::Dynamic(_))
+        && Kernel::new(&owner, &clumsy_kernels::REDUCE, &entry).unavailable(error)
+}
+
 pub(crate) async fn softmax_vjp(output: &Tensor, grad: &Tensor) -> Result<Tensor> {
     let composed = crate::autograd::recording() || matches!(output.dtype(), DType::DECIMAL128 | DType::DECIMAL512);
-    #[cfg(feature = "dynamic")]
-    let composed = composed || matches!(output.device(), crate::DeviceRef::Dynamic(_));
     if composed {
-        graph::softmax(output, grad).await
-    } else {
-        softmax_backward(output, grad).await
-    }
-}
-async fn softmax_backward(output: &Tensor, grad: &Tensor) -> Result<Tensor> {
-    let grad = grad.contiguous().await?;
-    let (rows, cols) = rows_and_cols(output);
-    fn run<T: TensorElement + RowBackwardKernel>(
-        output: &Tensor,
-        grad: &Tensor,
-        rows: usize,
-        cols: usize,
-    ) -> Result<Tensor> {
-        let allocation = family::launch(
-            family::Family::Reduce,
-            &[output, grad],
-            output_bytes(output.numel(), size_of::<T>())?,
-            &[],
-            T::SOFTMAX_BACKWARD,
-            "softmax backward",
-            |p, out, _| SoftmaxGradArgs {
-                values: Global::new(p[0] as *const T),
-                grad: Global::new(p[1] as *const T),
-                output: Global::new_mut(out as *mut T),
-                rows: rows as u64,
-                cols: cols as u64,
-            },
-        )?;
-        Tensor::from_storage(
-            // SAFETY: family::launch returns a fresh allocation of output numel = rows*cols T values; the
-            // softmax VJP entry writes every column of every row, inline on CPU or enqueued on the owner stream.
-            unsafe { Storage::initialized(T::DTYPE, allocation) },
-            output.layout().clone(),
-            0,
-        )
+        return graph::softmax(output, grad).await;
     }
     match output.dtype() {
-        DType::F32 => run::<f32>(output, &grad, rows, cols),
-        DType::F64 => run::<f64>(output, &grad, rows, cols),
+        DType::F32 => softmax_backward::<f32>(output, grad).await,
+        DType::F64 => softmax_backward::<f64>(output, grad).await,
         _ => unreachable!(),
     }
 }
-fn rms_statistics<T: NormElement + RowBackwardKernel>(
+async fn softmax_backward<T: TensorElement + RowBackwardKernel>(output: &Tensor, grad: &Tensor) -> Result<Tensor> {
+    let grad = grad.contiguous().await?;
+    let (rows, cols) = rows_and_cols(output);
+    // SAFETY: packed probabilities and seed cover all rows*cols, as does dx.
+    let result = unsafe {
+        row_output::<T, _>(&[output, &grad], &output.shape(), T::SOFTMAX_BACKWARD, |i, out| {
+            Ok(SoftmaxGradArgs {
+                values: Global::new(i[0].dense::<T>()?),
+                grad: Global::new(i[1].dense::<T>()?),
+                output: Global::new_mut(out),
+                rows: rows as u64,
+                cols: cols as u64,
+            })
+        })
+        .await
+    };
+    #[cfg(feature = "dynamic")]
+    if let Err(error) = &result
+        && declined(output, T::SOFTMAX_BACKWARD, error)
+    {
+        return graph::softmax(output, &grad).await;
+    }
+    result
+}
+async fn rms_statistics<T: TensorElement, S: TensorElement>(
     input: &Tensor,
-    rows: usize,
-    cols: usize,
     eps: T,
+    entry: TypedKernel<NormStatsArgs<T, S>>,
 ) -> Result<Tensor> {
-    let layout = crate::DynLayout::contiguous(&[rows, 2])?;
-    let allocation = family::launch(
-        family::Family::Reduce,
-        &[input],
-        output_bytes(layout.numel(), size_of::<T>())?,
-        &[],
-        T::RMS_STATS,
-        "RMSNorm statistics",
-        |p, out, _| NormStatsArgs {
-            source: Global::new(p[0] as *const T),
-            output: Global::new_mut(out as *mut T),
-            rows: rows as u64,
-            cols: cols as u64,
-            eps,
-        },
-    )?;
-    // SAFETY: the allocation holds the [rows, 2] statistics and the stats entry writes both values
-    // of every row, inline on CPU or enqueued on the input owner's stream.
-    Tensor::from_storage(unsafe { Storage::initialized(T::DTYPE, allocation) }, layout, 0)
-}
-async fn rmsnorm_statistics(input: &Tensor, eps: f64) -> Result<Tensor> {
-    let input = input.contiguous().await?;
-    let (rows, cols) = rows_and_cols(&input);
-    match input.dtype() {
-        DType::F32 => rms_statistics::<f32>(&input, rows, cols, eps as f32),
-        DType::F64 => rms_statistics::<f64>(&input, rows, cols, eps),
-        _ => unreachable!(),
+    let (rows, cols) = rows_and_cols(input);
+    // SAFETY: each packed row writes exactly one (mean, inverse) pair.
+    unsafe {
+        row_output::<T, _>(&[input], &[rows, 2], entry, |i, out| {
+            Ok(NormStatsArgs {
+                source: Global::new(i[0].dense::<S>()?),
+                output: Global::new_mut(out),
+                rows: rows as u64,
+                cols: cols as u64,
+                eps,
+            })
+        })
+        .await
     }
 }
-async fn normalise_backward(
+async fn normalise_backward<T: NormElement + RowBackwardKernel>(
     input: &Tensor,
     weight: &Tensor,
     grad: &Tensor,
@@ -334,7 +345,10 @@ async fn normalise_backward(
     layer: bool,
     input_needed: bool,
     weight_needed: bool,
-) -> Result<(Option<Tensor>, Option<Tensor>)> {
+) -> Result<(Option<Tensor>, Option<Tensor>)>
+where
+    f64: CastImpl<T>,
+{
     if !input_needed && !weight_needed {
         return Ok((None, None));
     }
@@ -363,93 +377,61 @@ async fn normalise_backward(
             .contiguous()
             .await?
     } else {
-        rmsnorm_statistics(&input, eps).await?
+        match rms_statistics::<T, T>(&input, eps.conv(), T::RMS_STATS).await {
+            #[cfg(feature = "dynamic")]
+            Err(error) if declined(&input, T::RMS_STATS, &error) => {
+                return graph::normalise(&input, &weight, &grad, saved, eps, layer, input_needed, weight_needed).await;
+            }
+            result => result?,
+        }
     };
-    fn run<T: NormElement + RowBackwardKernel>(
-        input: &Tensor,
-        weight: &Tensor,
-        grad: &Tensor,
-        stats: &Tensor,
-        layer: bool,
-        rows: usize,
-        cols: usize,
-        input_needed: bool,
-        weight_needed: bool,
-    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
-        let launch = |kernel: TypedKernel<NormGradArgs<T>>, count, name, parameter: bool| {
-            let _ = parameter;
-            family::launch(
-                family::Family::Reduce,
-                &[input, weight, grad, stats],
-                output_bytes(count, size_of::<T>())?,
-                &[],
-                kernel,
-                name,
-                |p, out, _| NormGradArgs {
-                    source: Global::new(p[0] as *const T),
-                    weight: Global::new(p[1] as *const T),
-                    grad: Global::new(p[2] as *const T),
-                    stats: Global::new(p[3] as *const T),
-                    output: Global::new_mut(out as *mut T),
+    let launch = async |entry: TypedKernel<NormGradArgs<T>>, shape: &[usize]| {
+        // SAFETY: dense x and seed, cols weights and two statistics per row.
+        // The input entry writes rows*cols values, the weight entry writes cols.
+        let result = unsafe {
+            row_output::<T, _>(&[&input, &weight, &grad, &stats], shape, entry, |i, out| {
+                Ok(NormGradArgs {
+                    source: Global::new(i[0].dense::<T>()?),
+                    weight: Global::new(i[1].dense::<T>()?),
+                    grad: Global::new(i[2].dense::<T>()?),
+                    stats: Global::new(i[3].dense::<T>()?),
+                    output: Global::new_mut(out),
                     rows: rows as u64,
                     cols: cols as u64,
-                },
-            )
+                })
+            })
+            .await
         };
-        let dx = if input_needed {
-            let a = launch(
-                if layer { T::LAYER_INPUT } else { T::RMS_INPUT },
-                input.numel(),
-                "normalization input backward",
-                false,
-            )?;
-            Some(Tensor::from_storage(
-                // SAFETY: `launch` returns a fresh allocation of input.numel() = rows*cols T values; the input
-                // gradient entry writes every element, inline on CPU or enqueued on the owner stream.
-                unsafe { Storage::initialized(T::DTYPE, a) },
-                input.layout().clone(),
-                0,
-            )?)
-        } else {
-            None
-        };
-        let dw = if weight_needed {
-            let a = launch(T::NORM_WEIGHT, cols, "normalization weight backward", true)?;
-            Some(Tensor::from_storage(
-                // SAFETY: `launch` returns a fresh allocation of cols T values; the weight gradient entry writes
-                // every column (+0 when there are no rows), inline on CPU or enqueued on the owner stream.
-                unsafe { Storage::initialized(T::DTYPE, a) },
-                weight.layout().clone(),
-                0,
-            )?)
-        } else {
-            None
-        };
-        Ok((dx, dw))
-    }
-    match input.dtype() {
-        DType::F32 => run::<f32>(
+        match result {
+            #[cfg(feature = "dynamic")]
+            Err(error) if declined(&input, entry, &error) => Ok(None),
+            result => result.map(Some),
+        }
+    };
+    let dx = if input_needed {
+        launch(if layer { T::LAYER_INPUT } else { T::RMS_INPUT }, &input.shape()).await?
+    } else {
+        None
+    };
+    let dw = if weight_needed {
+        launch(T::NORM_WEIGHT, &[cols]).await?
+    } else {
+        None
+    };
+    #[cfg(feature = "dynamic")]
+    if (input_needed && dx.is_none()) || (weight_needed && dw.is_none()) {
+        let (x, w) = graph::normalise(
             &input,
             &weight,
             &grad,
-            &stats,
+            saved,
+            eps,
             layer,
-            rows,
-            cols,
-            input_needed,
-            weight_needed,
-        ),
-        DType::F64 => run::<f64>(
-            &input,
-            &weight,
-            &grad,
-            &stats,
-            layer,
-            rows,
-            cols,
-            input_needed,
-            weight_needed,
-        ),
-        _ => unreachable!(),
+            input_needed && dx.is_none(),
+            weight_needed && dw.is_none(),
+        )
+        .await?;
+        return Ok((dx.or(x), dw.or(w)));
     }
+    Ok((dx, dw))
 }

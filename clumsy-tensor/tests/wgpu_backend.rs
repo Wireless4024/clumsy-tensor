@@ -1723,19 +1723,9 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
         .view(DynLayout::strided(&[2; 7], &[8192, 2048, 512, 128, 32, 8, 2])?, 0)?;
     for error in [
         mask.where_cond(&scalar, &scalar).await.unwrap_err(),
-        // Full sums still carry at most six axes inline. Tensor doesn't
-        // dispatch F64 softmax even on adapters with optional F64 support.
+        // Full sums still carry at most six axes inline.
         stepped.sum(.., false).await.unwrap_err(),
-        Tensor::from_slice_on(&[BF16::from_f32(1.); 4], &[4], &owner)
-            .await?
-            .softmax(-1)
-            .await
-            .unwrap_err(),
-        Tensor::from_slice_on(&[1f64; 4], &[4], &owner)
-            .await?
-            .softmax(-1)
-            .await
-            .unwrap_err(),
+        scalar.broadcast_as(&[4])?.softmax(-1).await.unwrap_err(),
     ] {
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     }
@@ -1780,7 +1770,9 @@ async fn unsupported_wgpu_traversals_and_operations_return_capability_errors() -
         .with_grad()?;
     {
         let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
-        let error = narrow.softmax(0).await.unwrap_err();
+        // No implicit transfer of a tracked operand, even when its shader
+        // extent is too large. Refuse before packing this broadcast.
+        let error = narrow.broadcast_as(&[1 << 30, 2])?.softmax(-1).await.unwrap_err();
         assert!(error.downcast_ref::<UnsupportedOperation>().is_some(), "{error:#}");
     }
     assert_eq!(f32_values(&dense).await?, [1., 2., 3., 4., 5., 6.]);
@@ -2928,17 +2920,12 @@ async fn wgpu_layer_norm_binds_independent_statistics_and_packs_views() -> Resul
             );
         }
     }
+    // With only the bias tracked, no statistics save is required.
     let narrow = Tensor::from_slice_on(&[BF16::from_f32(1.); 4], &[4], &owner).await?;
-    let wide = Tensor::from_slice_on(&[1f64; 4], &[4], &owner).await?;
-    for refusal in [
-        layer_norm(&narrow, &narrow, &narrow.with_grad()?, 1e-6)
-            .await
-            .unwrap_err(),
-        layer_norm(&narrow, &narrow, &narrow, 1e-6).await.unwrap_err(),
-        layer_norm(&wide, &wide, &wide, 1e-6).await.unwrap_err(),
-    ] {
-        assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
-    }
+    let bias = narrow.with_grad()?;
+    let result = layer_norm(&narrow, &narrow, &bias, 1e-6).await?;
+    let gradients = backward(&result, None, BackwardMode::Detached).await?;
+    assert_eq!(f32_values(gradients.get(&bias)?.unwrap()).await?, [1.; 4]);
     Ok(())
 }
 
@@ -3237,9 +3224,7 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
             );
         }
     }
-    // Rows below the workgroup entry's minimum width and a tracked BF16 input have no entry:
-    // the device declines them, and the CPU computes the short rows where
-    // transfers are permitted.
+    // Short rows use the regular entry. Unit-offset stays in F32 until the final cast.
     let short = narrow((0..3 * 127).map(|at| (at as f32 * 0.11).cos()).collect(), &[3, 127]).await?;
     let scale = narrow(vec![1.25; 127], &[127]).await?;
     let wide = Tensor::from_slice(&[0.5f32; 254], &[2, 127])?;
@@ -3272,14 +3257,21 @@ async fn wgpu_rms_norm_runs_the_reduce_family_entries() -> Result<()> {
             .iter()
             .any(|n| n.operation.kind == "clumsy.function.rms_norm")
     );
-    for refusal in [
-        rms_norm(&moved[0], &moved[1], 1e-6).await.unwrap_err(),
-        rms_norm_unit_offset(&moved[0], &moved[1], 1e-6).await.unwrap_err(),
-        rms_norm(&moved[2], &moved[3], 1e-6).await.unwrap_err(),
-        rms_norm(&tracked, &weight, 1e-6).await.unwrap_err(),
-    ] {
-        assert!(refusal.downcast_ref::<UnsupportedOperation>().is_some(), "{refusal:#}");
-    }
+    assert!(rms_norm(&tracked, &weight, 1e-6).await?.requires_grad());
+    coverage::compare(
+        &rms_norm(&moved[2], &moved[3], 1e-6).await?,
+        &rms_norm(&wide, &ones, 1e-6).await?,
+        &owner,
+        false,
+    )
+    .await?;
+    coverage::compare(
+        &rms_norm_unit_offset(&moved[0], &moved[1], 1e-6).await?,
+        &rms_norm_unit_offset(&short, &scale, 1e-6).await?,
+        &owner,
+        false,
+    )
+    .await?;
     let computed = {
         let _scope = clumsy_tensor::transfer::auto_transfer_scope(true);
         rms_norm(&moved[0], &moved[1], 1e-6).await?

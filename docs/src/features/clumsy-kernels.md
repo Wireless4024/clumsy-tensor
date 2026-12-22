@@ -169,8 +169,11 @@ Use the workgroup `[X, 1, 1]` declared by each entry and dispatch along X.
 Check device limits first: even a record without optional capabilities can
 require 1,024 invocations. F64 arithmetic requires native Float64 and the
 record's float controls, not native Int64. Sum-to-shape, inline full sum, tiled extrema,
-the row extrema mask, softmax, both unpartitioned row scans and forward LayerNorm report shader invocation counts through
-`TypedKernel::admission`. For extrema this admits a single pass over fewer
+the row extrema mask, both unpartitioned row scans, softmax and normalization
+report shader invocation counts through `TypedKernel::admission`. Regular row
+adjoints use 32 invocations per row (per column for weight gradients). BF16
+RMSNorm terms and input gradients and the BF16 softmax F32 finalizer use one
+logical invocation per element. For extrema this admits a single pass over fewer
 than 2^31 nonempty input values. Use `PreparedReduce::shader_extreme_plan`
 for scalar-width tiles and keep the unused partials binding distinct.
 For the subset exposed through Tensor, see

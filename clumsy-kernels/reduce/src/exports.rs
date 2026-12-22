@@ -53,7 +53,7 @@ macro_rules! entries {
         /// # Safety
         /// Arguments satisfy rows::softmax's dense-row and alias contract.
         pub unsafe fn [<clumsy_softmax_ $symbol>](args: RowArgs<$ty>) { rows::softmax(&args); }
-        #[clumsy_compute::kernel(launch = rows::rms::rms_plan, shader_workgroup = [32, 1, 1])]
+        #[clumsy_compute::kernel(launch = rows::rms::rms_plan, admit = rows::rms::admit_rows, shader_workgroup = [32, 1, 1])]
         /// # Safety
         /// Arguments satisfy rows::rmsnorm's dense-row, parameter and alias contract.
         pub unsafe fn [<clumsy_rmsnorm_ $symbol>](args: NormArgs<$ty>) { rows::rmsnorm(&args); }
@@ -90,7 +90,7 @@ macro_rules! square_sum_entries {
     )+}};
 }
 square_sum_entries!(f32 => f32, bf16 => clumsy_compute::BF16);
-#[clumsy_compute::kernel(launch = rows::rms::rms_plan, shader_workgroup = [32, 1, 1])]
+#[clumsy_compute::kernel(launch = rows::rms::rms_plan, admit = rows::rms::admit_rows, shader_workgroup = [32, 1, 1])]
 /// # Safety
 /// Arguments satisfy rows::rmsnorm's dense-row, parameter and alias contract.
 pub unsafe fn clumsy_rmsnorm_bf16(args: NormArgs<clumsy_compute::BF16, f32>) {

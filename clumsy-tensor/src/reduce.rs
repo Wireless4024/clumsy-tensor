@@ -103,9 +103,8 @@ impl Tensor {
     /// BF16 uses F32 forward arithmetic and a first-order VJP using the stored
     /// BF16 probabilities, with products rounded to the cotangent dtype before summation.
     ///
-    /// Shader execution supports F32 inputs whose rows can be packed on the
-    /// device and whose selected workgroup fits the adapter. Backward uses
-    /// the stored probabilities and device reductions.
+    /// Shader execution supports F32, BF16 and device-enabled F64 when the rows
+    /// can be packed on-device and the selected workgroup fits the adapter.
     pub async fn softmax(&self, dim: impl crate::Dim) -> Result<Self> {
         softmax(self, dim).await
     }
@@ -856,11 +855,11 @@ async fn softmax_rows(input: &Tensor) -> Result<Tensor> {
     // Check the original operand before packing rows or widening BF16.
     #[cfg(feature = "dynamic")]
     if let crate::DeviceRef::Dynamic(device) = input.device()
-        && (input.dtype() != DType::F32 || input.numel() > i32::MAX as usize)
+        && (!matches!(input.dtype(), DType::F32 | DType::F64 | DType::BF16) || input.numel() > i32::MAX as usize)
     {
         return Err(crate::execution::dynamic::unsupported(
             device,
-            "shader softmax requires F32 and fewer than 2^31 values",
+            "shader softmax requires F32, F64 or BF16 and fewer than 2^31 values",
         ));
     }
     if input.dtype() == DType::BF16 {
@@ -1175,83 +1174,101 @@ async fn decimal_softmax(source: &Tensor, rows: usize, cols: usize) -> Result<Te
         .div(&crate::reduce::sum_to_shape(&exponentials, &shape).await?)
         .await
 }
-/// RMSNorm of dense rows on a dynamic device through the type's workgroup
-/// entry. Its metadata predicate rejects unsupported rows before allocation.
-macro_rules! rms_norm_dynamic {
-    ($name:ident, $ty:ty, $accum:ty, $dtype:expr, $entry:ident) => {
-        #[cfg(feature = "dynamic")]
-        pub(crate) async fn $name(
-            device: &crate::DynamicDevice,
-            source: &Tensor,
-            weight: &Tensor,
-            output_layout: &crate::DynLayout,
-            rows: usize,
-            cols: usize,
-            eps: $accum,
-        ) -> Result<Allocation> {
-            use clumsy_kernels::reduce::arguments::RmsNormArgs;
-            let entry = clumsy_kernels::reduce::exports::$entry::TYPED;
-            let packet = |source: *const $ty, weight: *const $ty, output: *mut $ty| RmsNormArgs {
-                source: Global::new(source),
-                weight: Global::new(weight),
-                output: Global::new_mut(output),
-                rows: rows as u64,
-                cols: cols as u64,
-                eps,
-            };
-            let admitted = entry.admission().is_some_and(|admit| {
-                admit(&packet(
-                    core::ptr::null(),
-                    core::ptr::null(),
-                    core::ptr::null_mut(),
-                ))
-                .is_ok()
-            });
-            if !admitted {
-                return Err(crate::execution::dynamic::unsupported(
-                    device,
-                    "RMSNorm of no values, of rows under 128 values or of 2^31 values or more",
-                ));
-            }
-            // SAFETY: dense rows and one weight per column; the entry writes
-            // every value of every row into the fresh output.
-            let ([output], _) = unsafe {
-                family::launch_dynamic(
-                    family::Family::Reduce,
-                    device,
-                    &[source, weight],
-                    [($dtype, output_layout)],
-                    (DType::U8, &[]),
-                    |inputs, outputs, _| {
-                        let args = packet(
-                            inputs[0].dense::<$ty>()?,
-                            inputs[1].dense::<$ty>()?,
-                            outputs[0].dense::<$ty>()?,
-                        );
-                        Ok(clumsy_compute::Passes::new((entry, args), None))
-                    },
-                )
-                .await?
-            };
-            Ok(output)
-        }
+
+#[cfg(feature = "dynamic")]
+async fn rms_workgroup<T: TensorElement, A: Copy>(
+    device: &crate::DynamicDevice,
+    source: &Tensor,
+    weight: &Tensor,
+    layout: &crate::DynLayout,
+    eps: A,
+    entry: TypedKernel<clumsy_kernels::reduce::arguments::RmsNormArgs<T, A>>,
+) -> Result<Option<Allocation>> {
+    let (rows, cols) = rows_and_cols(source);
+    let packet = |source, weight, output| clumsy_kernels::reduce::arguments::RmsNormArgs {
+        source: Global::new(source),
+        weight: Global::new(weight),
+        output: Global::new_mut(output),
+        rows: rows as u64,
+        cols: cols as u64,
+        eps,
     };
+    if !entry
+        .admission()
+        .is_some_and(|admit| admit(&packet(core::ptr::null(), core::ptr::null(), core::ptr::null_mut())).is_ok())
+    {
+        return Ok(None);
+    }
+    // SAFETY: packed rows and one weight per column; the workgroup writes
+    // every value of every row into the fresh output.
+    let result = unsafe {
+        family::launch_dynamic(
+            family::Family::Reduce,
+            device,
+            &[source, weight],
+            [(T::DTYPE, layout)],
+            (DType::U8, &[]),
+            |i, o, _| {
+                let args = packet(i[0].dense::<T>()?, i[1].dense::<T>()?, o[0].dense::<T>()?);
+                Ok(clumsy_compute::Passes::new((entry, args), None))
+            },
+        )
+        .await
+    };
+    let owner = source.device().to_owned();
+    match result {
+        Ok(([output], _)) => Ok(Some(output)),
+        Err(error)
+            if crate::operation::kernel::Kernel::new(&owner, &clumsy_kernels::REDUCE, &entry).unavailable(&error) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
-rms_norm_dynamic!(
-    rms_norm_dynamic_bf16,
-    clumsy_compute::BF16,
-    f32,
-    DType::BF16,
-    clumsy_rmsnorm_bf16_workgroup
-);
-rms_norm_dynamic!(
-    rms_norm_dynamic_unit_offset_bf16,
-    clumsy_compute::BF16,
-    f32,
-    DType::BF16,
-    clumsy_rmsnorm_unit_offset_bf16_workgroup
-);
-rms_norm_dynamic!(rms_norm_dynamic_f32, f32, f32, DType::F32, clumsy_rmsnorm_f32_workgroup);
+
+#[cfg(feature = "dynamic")]
+async fn rms_rows<T: TensorElement, A: Copy>(
+    device: &crate::DynamicDevice,
+    source: &Tensor,
+    weight: &Tensor,
+    layout: &crate::DynLayout,
+    eps: A,
+    entry: TypedKernel<NormArgs<T, A>>,
+    wide: Option<TypedKernel<clumsy_kernels::reduce::arguments::RmsNormArgs<T, A>>>,
+) -> Result<Allocation> {
+    if let Some(wide) = wide
+        && let Some(output) = rms_workgroup(device, source, weight, layout, eps, wide).await?
+    {
+        return Ok(output);
+    }
+    let (rows, cols) = rows_and_cols(source);
+    // SAFETY: the regular entry covers all packed rows. Its unused bias slot
+    // names the same initialized, read-only column vector as the weight.
+    let ([output], _) = unsafe {
+        family::launch_dynamic(
+            family::Family::Reduce,
+            device,
+            &[source, weight],
+            [(T::DTYPE, layout)],
+            (DType::U8, &[]),
+            |i, o, _| {
+                let args = NormArgs {
+                    source: Global::new(i[0].dense::<T>()?),
+                    weight: Global::new(i[1].dense::<T>()?),
+                    bias: Global::new(i[1].dense::<T>()?),
+                    output: Global::new_mut(o[0].dense::<T>()?),
+                    rows: rows as u64,
+                    cols: cols as u64,
+                    eps,
+                };
+                Ok(clumsy_compute::Passes::new((entry, args), None))
+            },
+        )
+        .await?
+    };
+    Ok(output)
+}
 trait NormElement: TensorElement {}
 impl NormElement for f32 {}
 impl NormElement for f64 {}

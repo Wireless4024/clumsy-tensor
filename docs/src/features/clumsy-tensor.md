@@ -61,8 +61,8 @@ Unary and binary dispatch match those 18 and nothing else.
 | Element type | Registered | Store, view, move | Copy | Fill | Compute on CPU | Compute on CUDA and HIP | Compute on WGPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Yes | Yes | Yes | Yes | Every operation | The widest set | The widest shader set |
-| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Unary operations without `log1p` and `log10`, arithmetic, comparisons, `max`, `min`, `where` values, `Fma`, casts, indexing, [random fills and dropout](#random-numbers). An entry that computes in F64 needs a device that grants 64-bit floats |
-| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, indexing, `argmin`, `argmax`, matmul, RMS norm, `conv1d`, [random fills and dropout](#random-numbers), and as a decode target |
+| F64 | Yes | Yes | Yes | Yes | Every operation | As F32, without `log1p` and `log10` | Unary operations without `log1p` and `log10`, arithmetic, comparisons, `max`, `min`, `where` values, `Fma`, casts, indexing, [reductions and normalization](#reductions-and-normalization), [random fills and dropout](#random-numbers). An entry that computes in F64 needs a device that grants 64-bit floats |
+| BF16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations, arithmetic, comparisons, and `Add` with an F32 operand | 30 unary operations, arithmetic, comparisons, `max`, `min`, `Add` with an F32 operand, casts, `where` values, indexing, `argmin`, `argmax`, matmul, [softmax and normalization](#reductions-and-normalization), `conv1d`, [random fills and dropout](#random-numbers), and as a decode target |
 | F16 | Yes | Yes | Yes | Yes | Every operation | 30 unary operations with F32 gradients; forward arithmetic and comparisons | 30 unary operations, arithmetic, comparisons, `max`, `min`, casts, `where` values, indexing, [dropout](#random-numbers) and [matmul with F32 accumulation](#matmul-routes) |
 | F8E4M3FN, F8E5M2 | Yes | Yes | Yes | Yes | Every operation | `sqr`, `cube`, `powf`, `powi`, matmul inputs and casts | `sqr`, `cube`, `powf`, `powi`, `Fma`, casts and [dense matmul with F32 accumulation](#matmul-routes) |
 | F8E8M0FNU, F4E2M1FN | Yes | Yes | Yes | Yes | `identity` and the comparisons | Casts only | Casts only |
@@ -142,8 +142,8 @@ Target-shape reductions, sums of squares, weighted sums, `extreme_index`,
 | `max_with_index` | F32, F64, BF16. The value is gathered at the strict index | Same, including first-order value gradients; requires both `reduce` and `indexing` |
 | `min`, `max`, `min_to_shape`, `max_to_shape` | F32, F64 | F32 and F64, including backward. See [shader limits](../backends/wgpu.md#supported-execution) |
 | `argmin`, `argmax`, `extreme_index_on_owner` | F32, F64, BF16 | F32, F64 and BF16 to U32. The explicit async operation takes a strictness flag. Synchronous `extreme_index` is unavailable |
-| `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, including backward. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
-| `layer_norm`, `rms_norm` | BF16, F32, F64 | F32 including backward for both; BF16 RMSNorm forward only. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
+| `softmax` | F32, F64, and BF16 computed in F32. Decimals on CPU | F32, F64 and BF16 including backward from stored probabilities. Non-last axes require a supported dense copy; see [layout and workgroup limits](../backends/wgpu.md#supported-execution) |
+| `layer_norm`, `rms_norm` | BF16, F32, F64 | BF16, F32 and F64 including input and parameter gradients. See [row and workgroup limits](../backends/wgpu.md#supported-execution) |
 | `rms_norm_unit_offset` | Cast both operands to F32, apply `rms_norm` with `weight + 1`, then cast to the input dtype | Same composition. Contiguous, untracked BF16 operands can [fuse into one pass](../backends/wgpu.md#supported-execution) outside capture |
 | `cumsum` | F32 | F32 forward and first-order backward; 512 invocations per workgroup |
 
@@ -483,9 +483,10 @@ On WGPU, F32 `neg`, `div_scalar` and `rsqrt` retain their composed derivatives.
 Other tracked unary operations require a matching backward entry for the value and
 gradient types. Tensor packs strided saved inputs and upstream gradients on the
 device for that flat, first-order pass. `Log10` and `DerivativeSign` are forward
-only there, as is BF16 RMSNorm.
-F32/F64 sums, means and extrema record there, as do F32 `cumsum`, softmax,
-LayerNorm and RMSNorm, `where_cond` and F32 `Fma`. F32 `narrow` restores its
+only there. F32/F64 sums, means and extrema record there, as do F32 `cumsum`,
+`where_cond`, F32 `Fma` and F32/F64/BF16 softmax, LayerNorm and RMSNorm.
+These BF16 row operations accept BF16 or F32 first-order cotangents and
+return each gradient in the dtype its leaf requested. F32 `narrow` restores its
 gradient by padding the sliced axis with zeros.
 `backward` runs each gradient operation on the device, within the limits the
 [WGPU page](../backends/wgpu.md) gives for that operation. No tracked input

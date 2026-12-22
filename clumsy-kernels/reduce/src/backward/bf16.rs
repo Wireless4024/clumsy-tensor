@@ -37,7 +37,7 @@ use clumsy_compute::{
     },
 };
 
-#[clumsy_compute::kernel(launch=stats_plan, shader_workgroup=[32,1,1])]
+#[clumsy_compute::kernel(launch=stats_plan, admit=super::admit_stats, shader_workgroup=[32,1,1])]
 /// # Safety
 /// See stats's disjoint row-statistics contract, with BF16 source and F32 output.
 pub unsafe fn clumsy_rmsnorm_stats_bf16(a: NormStatsArgs<f32, BF16>) {
@@ -76,12 +76,16 @@ fn weight_term<G: Scalar>(x: f32, grad: f32, inverse: f32) -> f32 {
     }
 }
 #[clumsy_compute::kernel(plan)]
-pub fn plan<G, O>(a: &Args<G, O>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+fn admit<G, O>(a: &Args<G, O>) -> Result<u64, LaunchError> {
     let len = a.rows.checked_mul(a.cols).ok_or(LaunchError::ArithmeticOverflow)?;
     if len > (isize::MAX as usize / size_of::<O>()) as u64 || (a.rows != 0 && a.cols == 0) {
         return Err(LaunchError::InvalidWork("invalid BF16 RMSNorm gradient extent"));
     }
-    LaunchPlan::linear(len, 256, 4, context)
+    Ok(len)
+}
+#[clumsy_compute::kernel(plan)]
+pub fn plan<G, O>(a: &Args<G, O>, _: &(), context: &LaunchContext<'_>) -> PlanResult {
+    LaunchPlan::linear(admit(a)?, 256, 4, context)
 }
 /// # Safety
 /// Source/grad/output cover rows*cols elements, weight covers cols and stats
@@ -131,19 +135,19 @@ where
     );
 }
 macro_rules! exports {($($name:ident=>$G:ty),+) => {paste::paste! {$(
-    #[clumsy_compute::kernel(launch=plan)]
+    #[clumsy_compute::kernel(launch=plan, admit=admit)]
     /// # Safety
     /// See map's dense term contract.
     pub unsafe fn [<clumsy_rmsnorm_weight_terms_ $name>](a:Args<$G>) {map::<$G,f32,0>(&a);}
-    #[clumsy_compute::kernel(launch=plan)]
+    #[clumsy_compute::kernel(launch=plan, admit=admit)]
     /// # Safety
     /// See map's dense term contract.
     pub unsafe fn [<clumsy_rmsnorm_projection_terms_ $name>](a:Args<$G>) {map::<$G,f32,1>(&a);}
-    #[clumsy_compute::kernel(launch=plan)]
+    #[clumsy_compute::kernel(launch=plan, admit=admit)]
     /// # Safety
     /// See map's dense finalization contract.
     pub unsafe fn [<clumsy_rmsnorm_input_ $name _bf16>](a:Args<$G,BF16>) {map::<$G,BF16,2>(&a);}
-    #[clumsy_compute::kernel(launch=plan)]
+    #[clumsy_compute::kernel(launch=plan, admit=admit)]
     /// # Safety
     /// See map's dense finalization contract.
     pub unsafe fn [<clumsy_rmsnorm_input_ $name _f32>](a:Args<$G>) {map::<$G,f32,2>(&a);}

@@ -25,6 +25,10 @@ use clumsy_kernels::reduce::{
     },
 };
 use clumsy_tensor::GradStore;
+use clumsy_tensor::operation::normalization::{
+    layer_norm,
+    rms_norm,
+};
 use coverage::{
     Routes,
     compare,
@@ -59,8 +63,6 @@ fn extrema<T: TensorElement + ExtremeKernel>(routes: &mut Routes) {
     }
 }
 
-// Keep the later operation groups explicit, without crediting them as tested.
-const ROWS: &str = "pending #106: softmax and normalization";
 const LOSS: &str = "pending #106: class validation and cross-entropy";
 
 fn floating<T: ReduceKernel + RowKernel + RowBackwardKernel>(routes: &mut Routes, subgroup: usize, registers: usize) {
@@ -71,32 +73,42 @@ fn floating<T: ReduceKernel + RowKernel + RowBackwardKernel>(routes: &mut Routes
     assert_eq!(T::SOFTMAX_SUBGROUP.len(), subgroup);
     assert_eq!(T::SOFTMAX_REG.len(), registers);
     for entry in T::SOFTMAX_SUBGROUP.iter().chain(T::SOFTMAX_REG) {
-        routes.insert(entry.name(), ROWS);
+        routes.insert(entry.name(), "softmax: persistent and register widths");
     }
+    routes.insert(T::SOFTMAX.name(), "softmax: streaming rows");
+    routes.insert(T::SOFTMAX_BACKWARD.name(), "softmax VJP from stored probabilities");
     for name in [
-        T::SOFTMAX.name(),
-        T::SOFTMAX_BACKWARD.name(),
         T::LAYERNORM_MOMENTS.name(),
         T::LAYERNORM_AFFINE.name(),
         T::RMSNORM.name(),
+    ] {
+        routes.insert(name, "LayerNorm statistics and affine or regular RMSNorm");
+    }
+    for name in [
         T::RMS_STATS.name(),
         T::RMS_INPUT.name(),
         T::LAYER_INPUT.name(),
         T::NORM_WEIGHT.name(),
     ] {
-        routes.insert(name, ROWS);
+        routes.insert(name, "RMSNorm statistics and normalization VJPs");
     }
 }
 
 fn narrow<T: bf16::BackwardKernel>(routes: &mut Routes) {
-    for name in [
-        T::WEIGHT_TERMS.name(),
+    routes.insert(
         T::WEIGHT_SUM.name(),
-        T::PROJECTION_TERMS.name(),
-        T::INPUT_BF16.name(),
+        "native ColumnSumPlan: fused BF16 RMSNorm weight VJP",
+    );
+    routes.insert(
         T::INPUT_F32.name(),
-    ] {
-        routes.insert(name, ROWS);
+        if T::DTYPE == DType::BF16 {
+            "blocked: requesting F32 dx selects an F32 seed, never BF16"
+        } else {
+            "BF16 RMSNorm VJP: F32 seed and input gradient"
+        },
+    );
+    for name in [T::WEIGHT_TERMS.name(), T::PROJECTION_TERMS.name(), T::INPUT_BF16.name()] {
+        routes.insert(name, "BF16 RMSNorm VJP: terms and BF16 input gradient");
     }
 }
 
@@ -141,17 +153,23 @@ fn inventory() -> Result<()> {
     }
     narrow::<f32>(&mut routes);
     narrow::<BF16>(&mut routes);
+    routes.insert(f32::LAYERNORM_VECTOR.unwrap().name(), "LayerNorm aligned vector rows");
+    routes.insert(
+        bf16::rows::clumsy_softmax_backward_bf16::TYPED.name(),
+        "native ColumnSumPlan: subgroup BF16 softmax VJP",
+    );
+    routes.insert(
+        bf16::softmax_output::clumsy_softmax_backward_bf16_f32_output::TYPED.name(),
+        "BF16 softmax VJP: F32 seed finalization",
+    );
     for name in [
-        f32::LAYERNORM_VECTOR.unwrap().name(),
         exports::clumsy_rmsnorm_bf16::TYPED.name(),
         exports::clumsy_rmsnorm_bf16_workgroup::TYPED.name(),
         exports::clumsy_rmsnorm_unit_offset_bf16_workgroup::TYPED.name(),
         exports::clumsy_rmsnorm_f32_workgroup::TYPED.name(),
         bf16::clumsy_rmsnorm_stats_bf16::TYPED.name(),
-        bf16::rows::clumsy_softmax_backward_bf16::TYPED.name(),
-        bf16::softmax_output::clumsy_softmax_backward_bf16_f32_output::TYPED.name(),
     ] {
-        routes.insert(name, ROWS);
+        routes.insert(name, "RMSNorm, unit-offset scaling and BF16 VJP statistics");
     }
     classes::<u8>(&mut routes);
     classes::<u16>(&mut routes);
@@ -174,25 +192,163 @@ async fn check(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> 
 }
 
 // Exercise both overwrite and accumulation with independently offset, stepped seeds.
-async fn check_gradients(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> Result<()> {
-    let owner = gpu.device().to_owned();
+async fn stepped_seeds(expected: &Tensor, owner: &Device) -> Result<[(Tensor, Tensor); 2]> {
     let n = expected.numel();
     let data: Vec<_> = (0..2 * n + 2).map(|i| (i % 11) as f32 - 4.).collect();
     let seed = Tensor::from_slice(&data, &[data.len()])?
         .to_dtype(expected.gradient_spec().unwrap().dtype())
         .await?;
-    let moved = seed.to_device(&owner).await?;
+    let moved = seed.to_device(owner).await?;
     let shape = expected.shape();
     let strides: Vec<_> = DynLayout::contiguous(&shape)?.strides().map(|s| s * 2).collect();
     let layout = DynLayout::strided(&shape, &strides)?;
+    let pair = |offset| -> Result<_> { Ok((seed.view(layout.clone(), offset)?, moved.view(layout.clone(), offset)?)) };
+    Ok([pair(1)?, pair(2)?])
+}
+
+async fn check_gradients(cpu: &Tensor, gpu: &Tensor, expected: Tensor, actual: Tensor) -> Result<()> {
+    let owner = gpu.device().to_owned();
     let (mut reference, mut gradients) = (GradStore::new(), GradStore::new());
-    for offset in [1, 2] {
-        let view = |x: &Tensor| x.view(layout.clone(), offset);
-        reference.accumulate(&expected, Some(&view(&seed)?)).await?;
-        gradients.accumulate(&actual, Some(&view(&moved)?)).await?;
+    for (seed, moved) in stepped_seeds(&expected, &owner).await? {
+        reference.accumulate(&expected, Some(&seed)).await?;
+        gradients.accumulate(&actual, Some(&moved)).await?;
         compare(gradients.get(gpu)?.unwrap(), reference.get(cpu)?.unwrap(), &owner, true).await?;
     }
     Ok(())
+}
+
+// Use the owning softmax, normalization and portable row VJP test tolerances.
+async fn row_close(actual: &Tensor, expected: &Tensor, owner: &Device, softmax: bool, gradient: bool) -> Result<()> {
+    let actual = actual.detach().contiguous().await?;
+    let expected = expected.detach().contiguous().await?;
+    if expected.dtype() == DType::BF16 {
+        return compare(&actual, &expected, owner, gradient).await;
+    }
+    assert!(actual.device().same_device(&owner.as_ref()));
+    assert_eq!(actual.dtype(), expected.dtype());
+    assert_eq!(actual.shape(), expected.shape());
+    let (atol, rtol) = match actual.dtype() {
+        DType::F64 if gradient => (1e-11, 1e-12),
+        DType::F64 => (1e-12, 1e-12),
+        DType::F32 if softmax && !gradient => (1e-7, 1e-5),
+        DType::F32 => (1e-6, 1e-5),
+        _ => unreachable!(),
+    };
+    let a = actual.to_device(&Device::Cpu).await?.to_dtype(DType::F64).await?;
+    let b = expected.to_dtype(DType::F64).await?;
+    for (i, (&x, &y)) in a.as_slice::<f64>()?.iter().zip(b.as_slice::<f64>()?.iter()).enumerate() {
+        assert!(
+            (x - y).abs() <= atol + rtol * y.abs(),
+            "{:?} gradient={gradient} [{i}] {x} vs CPU {y}",
+            actual.shape()
+        );
+    }
+    Ok(())
+}
+
+async fn check_rows(leaves: &[(&Tensor, &Tensor)], expected: Tensor, actual: Tensor) -> Result<()> {
+    let owner = leaves[0].1.device().to_owned();
+    let softmax = leaves.len() == 1;
+    row_close(&actual, &expected, &owner, softmax, false).await?;
+    assert_eq!(
+        actual.gradient_spec().unwrap().dtype(),
+        expected.gradient_spec().unwrap().dtype()
+    );
+    let (mut reference, mut gradients) = (GradStore::new(), GradStore::new());
+    for (seed, moved) in stepped_seeds(&expected, &owner).await? {
+        reference.accumulate(&expected, Some(&seed)).await?;
+        gradients.accumulate(&actual, Some(&moved)).await?;
+        for &(cpu, gpu) in leaves {
+            row_close(
+                gradients.get(gpu)?.unwrap(),
+                reference.get(cpu)?.unwrap(),
+                &owner,
+                softmax,
+                true,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V, Float64 and 1024 workgroup invocations"]
+async fn softmax_rows() -> Result<()> {
+    let owner = vulkan(&["reduce", "data", "binary"])?;
+    for (dtype, levels) in [(DType::F32, 12), (DType::F64, 11)] {
+        // One width for every persistent and register specialization, then streaming.
+        for cols in (0..levels)
+            .map(|i| 1 << i)
+            .chain(((1 << (levels - 1))..=9216).step_by(1024).map(|n| n + 1))
+        {
+            let data: Vec<_> = (0..3 * cols + 1).map(|i| (i % 31) as f64 / 8. - 2.).collect();
+            let x = Tensor::from_slice(&data, &[data.len()])?.to_dtype(dtype).await?;
+            let leaf = |x: &Tensor| x.view(DynLayout::contiguous(&[3, cols])?, 1)?.with_grad();
+            let cpu = leaf(&x)?;
+            let gpu = leaf(&x.to_device(&owner).await?)?;
+            check_rows(&[(&cpu, &gpu)], cpu.softmax(-1).await?, gpu.softmax(-1).await?).await?;
+        }
+    }
+    for grad in [DType::BF16, DType::F32] {
+        let data: Vec<_> = (0..2 * 133 + 1).map(|i| BF16::from_f32((i % 13) as f32 / 4.)).collect();
+        let x = Tensor::from_slice(&data, &[data.len()])?;
+        let leaf = |x: &Tensor| {
+            x.view(DynLayout::strided(&[19, 7], &[14, 2])?, 1)?
+                .with_grad_dtype(grad)
+        };
+        let cpu = leaf(&x)?;
+        let gpu = leaf(&x.to_device(&owner).await?)?;
+        check_rows(&[(&cpu, &gpu)], cpu.softmax(0).await?, gpu.softmax(0).await?).await?;
+    }
+    owner.synchronize().await
+}
+
+#[clumsy_compute_macros::test]
+#[ignore = "requires Vulkan SPIR-V, Float64 and 512 workgroup invocations"]
+async fn normalization_rows() -> Result<()> {
+    use DType::{
+        BF16,
+        F32,
+        F64,
+    };
+    let owner = vulkan(&["reduce", "data", "binary"])?;
+    for (dtype, dx, dw, cols) in [
+        (F32, F32, F32, 7),
+        (F32, F32, F32, 133),
+        (F64, F64, F64, 7),
+        (F64, F64, F64, 133),
+        (F64, F64, F64, 8193),
+        (BF16, BF16, BF16, 7),
+        (BF16, F32, F32, 133),
+        (BF16, BF16, F32, 13),
+        (BF16, F32, BF16, 33),
+        (BF16, BF16, BF16, 0),
+    ] {
+        eprintln!("normalization {dtype:?} dx={dx:?} dw={dw:?} cols={cols}");
+        let pair = async |count, layout: DynLayout, grad| -> Result<_> {
+            let data: Vec<_> = (0..count * 2 + 1).map(|i| (i % 29) as f32 / 16. - 0.75).collect();
+            let source = Tensor::from_slice(&data, &[data.len()])?.to_dtype(dtype).await?;
+            let view = |x: &Tensor| x.view(layout.clone(), 1)?.with_grad_dtype(grad);
+            Ok((view(&source)?, view(&source.to_device(&owner).await?)?))
+        };
+        let (x, gx) = pair(5 * cols, DynLayout::strided(&[5, cols], &[cols * 2, 2])?, dx).await?;
+        let (w, gw) = pair(cols, DynLayout::strided(&[cols], &[2])?, dw).await?;
+        let (b, gb) = pair(cols, DynLayout::contiguous(&[cols])?, dx).await?;
+        check_rows(
+            &[(&x, &gx), (&w, &gw)],
+            rms_norm(&x, &w, 1e-6).await?,
+            rms_norm(&gx, &gw, 1e-6).await?,
+        )
+        .await?;
+        check_rows(
+            &[(&x, &gx), (&w, &gw), (&b, &gb)],
+            layer_norm(&x, &w, &b, 1e-6).await?,
+            layer_norm(&gx, &gw, &gb, 1e-6).await?,
+        )
+        .await?;
+    }
+    owner.synchronize().await
 }
 
 #[clumsy_compute_macros::test]
@@ -331,6 +487,65 @@ async fn selected_maximum() -> Result<()> {
 }
 
 #[clumsy_compute_macros::test]
+#[ignore = "requires filtered row entries without Sub, wide RMSNorm or the BF16 RMSNorm dx finalizer"]
+async fn filtered_rows() -> Result<()> {
+    let owner = vulkan(&["reduce", "binary", "data"])?;
+    let binary = clumsy_kernels::catalogue::with_variant(&clumsy_kernels::BINARY, clumsy_wgpu_backend::KEY, |_, v| {
+        v.and_then(clumsy_kernels::Variant::shaders)
+    })
+    .unwrap();
+    // No composed subtraction can cover up a missing input adjoint or finalizer.
+    assert!(!binary.entries.iter().any(|e| e.name.starts_with("clumsy_sub_")));
+    let data: Vec<_> = (0..21).map(|i| (i % 13) as f32 / 8. - 0.5).collect();
+    let pair = async |x: Tensor| -> Result<_> { Ok((x.with_grad()?, x.to_device(&owner).await?.with_grad()?)) };
+    let (x, gx) = pair(Tensor::from_slice(&data, &[3, 7])?).await?;
+    let (w, gw) = pair(Tensor::from_slice(&data[..7], &[7])?).await?;
+    let b = w.detach();
+    let gb = gw.detach();
+    check_rows(&[(&x, &gx)], x.softmax(-1).await?, gx.softmax(-1).await?).await?;
+    check_rows(
+        &[(&x, &gx), (&w, &gw)],
+        layer_norm(&x, &w, &b, 1e-6).await?,
+        layer_norm(&gx, &gw, &gb, 1e-6).await?,
+    )
+    .await?;
+    check_rows(
+        &[(&x, &gx), (&w, &gw)],
+        rms_norm(&x, &w, 1e-6).await?,
+        rms_norm(&gx, &gw, 1e-6).await?,
+    )
+    .await?;
+    let (x, gx) = pair(x.detach().to_dtype(DType::BF16).await?).await?;
+    let (w, gw) = pair(w.detach().to_dtype(DType::BF16).await?).await?;
+    check_rows(&[(&x, &gx)], x.softmax(-1).await?, gx.softmax(-1).await?).await?;
+    // The absent input gradient must not block a weight-only derivative.
+    check(
+        &w,
+        &gw,
+        rms_norm(&x.detach(), &w, 1e-6).await?,
+        rms_norm(&gx.detach(), &gw, 1e-6).await?,
+    )
+    .await?;
+    let error = rms_norm(&gx, &gw, 1e-6).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<UnsupportedOperation>().unwrap().operation,
+        <f32 as bf16::BackwardKernel>::INPUT_F32.name()
+    );
+    // Wide-row specialization is optional: use the ordinary RMSNorm entry.
+    let wide = Tensor::from_slice(&[0.75f32; 129], &[129])?;
+    let moved = wide.to_device(&owner).await?;
+    row_close(
+        &rms_norm(&moved, &moved, 1e-6).await?,
+        &rms_norm(&wide, &wide, 1e-6).await?,
+        &owner,
+        false,
+        false,
+    )
+    .await?;
+    owner.synchronize().await
+}
+
+#[clumsy_compute_macros::test]
 #[ignore = "requires the filtered scan and mask bundle, without reverse scan or Equal"]
 async fn filtered_scan_and_mask() -> Result<()> {
     let owner = vulkan(&["reduce", "binary", "data"])?;
@@ -361,7 +576,11 @@ async fn filtered_scan_and_mask() -> Result<()> {
 async fn no_float64() -> Result<()> {
     let owner = vulkan(&["reduce"])?;
     let input = Tensor::from_slice_on(&[1f64; 6], &[2, 3], &owner).await?;
+    let weight = Tensor::from_slice_on(&[1f64; 3], &[3], &owner).await?;
     for result in [
+        input.softmax(-1).await,
+        rms_norm(&input, &weight, 1e-6).await,
+        layer_norm(&input, &weight, &weight, 1e-6).await,
         input.sum(.., false).await,
         input.mean(1, true).await,
         input.max(.., false).await,

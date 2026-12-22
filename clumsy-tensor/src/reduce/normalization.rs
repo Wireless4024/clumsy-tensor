@@ -49,8 +49,8 @@ pub mod epsilon {
 /// then round once to BF16. BF16 supports first-order reverse differentiation
 /// with BF16 or F32 cotangents.
 /// Empty inputs preserve shape and dtype and retain no normalization statistics.
-/// Dynamic devices support F32 forward and backward. The device must
-/// support the selected row and gradient operations' workgroup sizes.
+/// Shader execution supports F32, BF16 and device-enabled F64 for fewer than
+/// 2^31 values. The selected row and gradient workgroups must fit the device.
 pub async fn layer_norm(input: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
     let attempt = async {
         let inputs = prepare_inputs([input, weight, bias], "layer_norm").await?;
@@ -65,8 +65,7 @@ pub async fn layer_norm(input: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64
 /// RMS normalization: `x * rsqrt(mean(x * x) + eps) * weight` over the last dimension.
 /// BF16 uses F32 working values and rounds to BF16 before the weight multiply.
 /// Its first-order VJP retains that rounding boundary and the declared BF16/F32 cotangents.
-/// Dynamic devices support F32 backward and BF16 forward only, for nonempty rows
-/// of at least 128 columns and fewer than 2^31 values in total.
+/// Shader execution supports F32, BF16 and device-enabled F64 for fewer than 2^31 values.
 pub async fn rms_norm(input: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     let attempt = async {
         let inputs = prepare_inputs([input, weight], "rms_norm").await?;
@@ -93,16 +92,12 @@ pub async fn rms_norm_unit_offset(input: &Tensor, weight: &Tensor, eps: f64) -> 
         })
     {
         validate(&[input, weight].map(ValueSpec::of))?;
-        let (rows, cols) = rows_and_cols(input);
         let layout = crate::DynLayout::contiguous(input.layout())?;
-        match rms_norm_dynamic_unit_offset_bf16(device, input, weight, &layout, rows, cols, eps as f32).await {
-            Ok(allocation) => {
-                // SAFETY: the admitted workgroup writes every element of this fresh dense output.
-                let storage = unsafe { Storage::initialized(DType::BF16, allocation) };
-                return Tensor::from_storage(storage, layout, 0);
-            }
-            Err(error) if error.is::<clumsy_kernels::backend::UnsupportedOperation>() => {}
-            Err(error) => return Err(error),
+        let entry = clumsy_kernels::reduce::exports::clumsy_rmsnorm_unit_offset_bf16_workgroup::TYPED;
+        if let Some(allocation) = rms_workgroup(device, input, weight, &layout, eps as f32, entry).await? {
+            // SAFETY: the admitted workgroup writes every element of this fresh dense output.
+            let storage = unsafe { Storage::initialized(DType::BF16, allocation) };
+            return Tensor::from_storage(storage, layout, 0);
         }
     }
     let scale = weight.to_dtype(DType::F32).await?.add_scalar(1f32).await?;
@@ -222,21 +217,14 @@ fn resolve<const N: usize>(inputs: &[ValueSpec; N], gradients: &[Option<Gradient
             "normalization requires matching cotangents or BF16 values with F32 cotangents"
         );
     }
-    // Reject unsupported derivative signatures before packing or widening.
     #[cfg(feature = "dynamic")]
-    if let crate::Device::Dynamic(device) = &input.owner {
-        if gradients.iter().any(Option::is_some) && input.dtype != DType::F32 {
-            return Err(crate::execution::dynamic::unsupported(
-                device,
-                "normalization of a tracked input",
-            ));
-        }
-        if N == 3 && (input.dtype != DType::F32 || input.layout.numel() > i32::MAX as usize) {
-            return Err(crate::execution::dynamic::unsupported(
-                device,
-                "shader LayerNorm requires F32 and fewer than 2^31 values",
-            ));
-        }
+    if let crate::Device::Dynamic(device) = &input.owner
+        && input.layout.numel() > i32::MAX as usize
+    {
+        return Err(crate::execution::dynamic::unsupported(
+            device,
+            "shader normalization requires fewer than 2^31 values",
+        ));
     }
     if input.dtype == DType::BF16 {
         let gradient = if gradients.iter().flatten().any(|g| g.dtype() == DType::F32) {
@@ -244,6 +232,19 @@ fn resolve<const N: usize>(inputs: &[ValueSpec; N], gradients: &[Option<Gradient
         } else {
             GradientSpec::dense::<crate::BF16>(&dims, input.owner.clone())?
         };
+        #[cfg(feature = "dynamic")]
+        if N == 2
+            && let crate::Device::Dynamic(device) = &input.owner
+            && !input.layout.is_empty()
+            && gradients.iter().any(Option::is_some)
+        {
+            let admit = if gradient.dtype() == DType::F32 {
+                backward::admit_rms_bf16::<f32>
+            } else {
+                backward::admit_rms_bf16::<crate::BF16>
+            };
+            admit(device, &input.layout, gradients[0].as_ref(), gradients[1].is_some())?;
+        }
         return Ok([OutputSpec {
             value: ValueSpec::dense::<clumsy_compute::BF16>(&dims, input.owner.clone())?,
             cotangent: Some(gradient),
@@ -265,6 +266,70 @@ fn resolve<const N: usize>(inputs: &[ValueSpec; N], gradients: &[Option<Gradient
         cotangent: Some(gradient),
     }])
 }
+#[cfg(feature = "dynamic")]
+async fn layer_dynamic<T: TensorElement + RowKernel>(
+    device: &crate::DynamicDevice,
+    inputs: &[&Tensor],
+    layout: &crate::DynLayout,
+    eps: T,
+    save_statistics: bool,
+) -> Result<(Allocation, Option<Allocation>)> {
+    let source = inputs[0];
+    let (rows, cols) = rows_and_cols(source);
+    let plan = clumsy_kernels::reduce::LayerNormPlan::new(rows, cols)?;
+    let bytes = output_bytes(rows, size_of::<T>())?;
+    // SAFETY: validation and packing provide rows*cols source and
+    // output values and cols affine parameters. Each statistic has
+    // its own rows-element storage. The vector pass writes all three
+    // arrays, or moments initializes both statistics before affine.
+    let ([output], planes) = unsafe {
+        family::launch_dynamic(
+            family::Family::Reduce,
+            device,
+            inputs,
+            [(T::DTYPE, layout)],
+            (T::DTYPE, &[bytes, bytes]),
+            |i, o, s| {
+                Ok(plan.bind_statistics(
+                    i[0].dense::<T>()?,
+                    i[1].dense()?,
+                    i[2].dense()?,
+                    o[0].dense()?,
+                    [s[0].pointer()?, s[1].pointer()?],
+                    eps,
+                ))
+            },
+        )
+        .await?
+    };
+    // The shaders need disjoint writable roots. Only after submission
+    // can we pack their exact Welford values into the shared [2, rows] save.
+    let statistics = if save_statistics && rows != 0 {
+        let planes: [Allocation; 2] = planes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("expected two LayerNorm statistics planes"))?;
+        let mut packed = Allocation::new_format(
+            output_bytes(plan.scratch_len(), size_of::<T>())?,
+            StorageFormat::Dense(T::DTYPE),
+            source.device(),
+        )
+        .await?;
+        for (i, plane) in planes.into_iter().enumerate() {
+            let value = Tensor::from_storage(
+                // SAFETY: both schedules initialized every row of each plane.
+                unsafe { Storage::initialized(T::DTYPE, plane) },
+                crate::DynLayout::contiguous(&[rows])?,
+                0,
+            )?;
+            crate::data::copy_into(&value, &mut packed, i * rows).await?;
+        }
+        Some(packed)
+    } else {
+        None
+    };
+    Ok((output, statistics))
+}
+
 async fn forward<const N: usize>(
     inputs: &[Tensor; N],
     eps: f64,
@@ -295,65 +360,42 @@ async fn forward<const N: usize>(
     let (allocation, statistics) = match (source.device(), source.dtype()) {
         #[cfg(feature = "dynamic")]
         (crate::DeviceRef::Dynamic(device), DType::F32) if N == 3 => {
-            let plan = clumsy_kernels::reduce::LayerNormPlan::new(rows, cols)?;
-            let bytes = output_bytes(rows, size_of::<f32>())?;
-            // SAFETY: validation and packing provide rows*cols source and
-            // output values and cols affine parameters. Each statistic has
-            // its own rows-element storage. The vector pass writes all three
-            // arrays, or moments initializes both statistics before affine.
-            let ([output], planes) = unsafe {
-                family::launch_dynamic(
-                    family::Family::Reduce,
-                    device,
-                    &inputs,
-                    [(DType::F32, &output_layout)],
-                    (DType::F32, &[bytes, bytes]),
-                    |i, o, s| {
-                        Ok(plan.bind_statistics(
-                            i[0].dense::<f32>()?,
-                            i[1].dense()?,
-                            i[2].dense()?,
-                            o[0].dense()?,
-                            [s[0].pointer()?, s[1].pointer()?],
-                            eps as f32,
-                        ))
-                    },
-                )
-                .await?
-            };
-            // The shaders need disjoint writable roots. Only after submission
-            // can we pack their exact Welford values into the shared [2, rows] save.
-            let statistics = if save_statistics && rows != 0 {
-                let planes: [Allocation; 2] = planes
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("expected two LayerNorm statistics planes"))?;
-                let mut packed = Allocation::new_format(
-                    output_bytes(plan.scratch_len(), size_of::<f32>())?,
-                    StorageFormat::Dense(DType::F32),
-                    source.device(),
-                )
-                .await?;
-                for (i, plane) in planes.into_iter().enumerate() {
-                    let value = Tensor::from_storage(
-                        // SAFETY: both schedules initialized every row of each F32 plane.
-                        unsafe { Storage::initialized(DType::F32, plane) },
-                        crate::DynLayout::contiguous(&[rows])?,
-                        0,
-                    )?;
-                    crate::data::copy_into(&value, &mut packed, i * rows).await?;
-                }
-                Some(packed)
-            } else {
-                None
-            };
-            (output, statistics)
+            layer_dynamic(device, &inputs, &output_layout, eps as f32, save_statistics).await?
         }
         #[cfg(feature = "dynamic")]
-        (crate::DeviceRef::Dynamic(device), dtype @ (DType::F32 | DType::BF16)) if N == 2 => {
-            let allocation = if dtype == DType::F32 {
-                rms_norm_dynamic_f32(device, &source, &weight, &output_layout, rows, cols, eps as f32).await?
-            } else {
-                rms_norm_dynamic_bf16(device, &source, &weight, &output_layout, rows, cols, eps as f32).await?
+        (crate::DeviceRef::Dynamic(device), DType::F64) if N == 3 => {
+            layer_dynamic(device, &inputs, &output_layout, eps, save_statistics).await?
+        }
+        #[cfg(feature = "dynamic")]
+        (crate::DeviceRef::Dynamic(device), dtype) if N == 2 => {
+            use clumsy_kernels::reduce::exports;
+            let allocation = match dtype {
+                DType::F32 => {
+                    rms_rows(
+                        device,
+                        &source,
+                        &weight,
+                        &output_layout,
+                        eps as f32,
+                        f32::RMSNORM,
+                        Some(exports::clumsy_rmsnorm_f32_workgroup::TYPED),
+                    )
+                    .await?
+                }
+                DType::BF16 => {
+                    rms_rows(
+                        device,
+                        &source,
+                        &weight,
+                        &output_layout,
+                        eps as f32,
+                        exports::clumsy_rmsnorm_bf16::TYPED,
+                        Some(exports::clumsy_rmsnorm_bf16_workgroup::TYPED),
+                    )
+                    .await?
+                }
+                DType::F64 => rms_rows(device, &source, &weight, &output_layout, eps, f64::RMSNORM, None).await?,
+                _ => unreachable!(),
             };
             (allocation, None)
         }
