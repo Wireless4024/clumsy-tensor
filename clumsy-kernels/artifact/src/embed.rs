@@ -56,6 +56,7 @@ struct RecordRow {
     workgroup_bytes: u32,
     capabilities: Vec<u64>,
     extensions: Vec<String>,
+    bf16_mma: Option<[u32; 3]>,
     modes: Vec<[u64; 2]>,
 }
 impl ModuleBuilder {
@@ -364,6 +365,7 @@ impl ModuleBuilder {
                     version: [major, minor],
                     workgroup_bytes: needs["workgroup_bytes"].as_u64()?.try_into().ok()?,
                     capabilities: numbers(&needs["capabilities"])?,
+                    bf16_mma: serde_json::from_value(needs["bf16_mma"].clone()).ok()?,
                     extensions: needs["extensions"]
                         .as_array()?
                         .iter()
@@ -451,8 +453,8 @@ impl ModuleBuilder {
                     .iter()
                     .map(|record| {
                         format!(
-                            "ShaderRecord {{ version: {:?}, workgroup_bytes: {}, capabilities: &{:?}, extensions: &{:?}, modes: &{:?} }}",
-                            record.version, record.workgroup_bytes, record.capabilities, record.extensions, record.modes
+                            "ShaderRecord {{ version: {:?}, workgroup_bytes: {}, capabilities: &{:?}, extensions: &{:?}, bf16_mma: {:?}, modes: &{:?} }}",
+                            record.version, record.workgroup_bytes, record.capabilities, record.extensions, record.bf16_mma, record.modes
                         )
                     })
                     .collect();
@@ -650,7 +652,7 @@ mod tests {
                 {{"group":0,"binding":0,"access":"read"}},{{"group":0,"binding":1,"access":"read_write"}},
                 {{"group":0,"binding":2,"access":"read"}}],"wgsl_sha256":null,"records":[
                 {{"requirements":{{"version":[1,4],"capabilities":[9,4467],"extensions":["SPV_KHR_16bit_storage"],
-                "modes":[[4462,16]],"workgroup_bytes":24576}}}},
+                "bf16_mma":[16,16,16],"modes":[[4462,16]],"workgroup_bytes":24576}}}},
                 {{"requirements":{{"version":[1,4],"workgroup_bytes":25600,"capabilities":[],"extensions":[],"modes":[]}}}}]}}]}}"#,
                 hash(spirv),
                 hash(b"wgsl archive")
@@ -668,8 +670,8 @@ mod tests {
             "spirv: include_bytes!(\"external.portable-u32-f32.spv.tar.zst\")",
             "wgsl: Some(include_bytes!(\"external.portable-u32-f32.wgsl.tar.zst\"))",
             "ShaderEntry { name: \"probe\", workgroup: 64, writable: &[false, true], records: &[ShaderRecord { \
-             version: [1, 4], workgroup_bytes: 24576, capabilities: &[9, 4467], extensions: &[\"SPV_KHR_16bit_storage\"], modes: &[[4462, \
-             16]] }, ShaderRecord { version: [1, 4], workgroup_bytes: 25600, capabilities: &[], extensions: &[], modes: &[] }], wgsl: false }",
+             version: [1, 4], workgroup_bytes: 24576, capabilities: &[9, 4467], extensions: &[\"SPV_KHR_16bit_storage\"], bf16_mma: Some([16, 16, 16]), modes: &[[4462, \
+             16]] }, ShaderRecord { version: [1, 4], workgroup_bytes: 25600, capabilities: &[], extensions: &[], bf16_mma: None, modes: &[] }], wgsl: false }",
             "unsafe { Variant::new(BackendKey::WGPU).with_shaders(&SHADERS) }",
         ] {
             assert!(source.contains(part), "{part}\n{source}");

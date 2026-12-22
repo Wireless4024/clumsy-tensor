@@ -204,6 +204,72 @@ fn inline<T>(m: u32, n: u32, k: u32, lhs: [u32; 2], rhs: [u32; 2]) -> InlineMatm
 }
 
 #[test]
+fn inline_bf16_cooperative_covers_odd_tile_counts_and_refuses_partial_tiles() {
+    use clumsy_kernels_nn::matmul::cooperative::{
+        admit,
+        clumsy_matmul_bf16_f32_coop_inline,
+    };
+    const M: usize = 48;
+    const N: usize = 48;
+    const K: usize = 32;
+    let packet = inline::<BF16>(48, 48, 32, [32, 1], [1, 32]);
+    for other in [
+        InlineMatmulArgs { batches: 2, ..packet },
+        InlineMatmulArgs { m: 1, ..packet },
+        InlineMatmulArgs { n: 47, ..packet },
+        inline(48, 48, 31, [31, 1], [1, 31]),
+        inline(48, 48, 32, [32, 1], [48, 1]),
+        inline(48, 48, 32, [33, 1], [1, 32]),
+    ] {
+        assert!(admit(&other).is_err());
+    }
+    #[repr(align(16))]
+    struct Aligned<const LEN: usize>([BF16; LEN]);
+    let a = Aligned::<{ M * K }>(std::array::from_fn(|i| BF16::from_f32((i % 13) as f32 - 6.)));
+    let b = Aligned::<{ N * K }>(std::array::from_fn(|i| BF16::from_f32((i % 17) as f32 - 8.)));
+    let guard = BF16::from_f32(-999.);
+    let mut out = Aligned([guard; M * N + 4]);
+    let args = InlineMatmulArgs {
+        lhs: Global::new(a.0.as_ptr()),
+        rhs: Global::new(b.0.as_ptr()),
+        output: Global::new_mut(out.0[2..].as_mut_ptr()),
+        ..packet
+    };
+    assert_eq!(admit(&args), Ok(5 * 64));
+    assert!(
+        admit(&InlineMatmulArgs {
+            lhs: Global::new(a.0[1..].as_ptr()),
+            ..args
+        })
+        .is_err()
+    );
+    assert!(
+        admit(&InlineMatmulArgs {
+            rhs: Global::new(b.0[2..].as_ptr()),
+            ..args
+        })
+        .is_err()
+    );
+    assert!(
+        admit(&InlineMatmulArgs {
+            output: Global::new_mut(out.0[1..].as_mut_ptr()),
+            ..args
+        })
+        .is_err()
+    );
+    // SAFETY: aligned dense operands and disjoint guarded output pass admission.
+    unsafe { clumsy_matmul_bf16_f32_coop_inline::TYPED.dispatch(args) };
+    assert_eq!(&out.0[..2], &[guard; 2]);
+    assert_eq!(&out.0[2 + M * N..], &[guard; 2]);
+    for (r, x) in a.0.as_chunks::<K>().0.iter().enumerate() {
+        for (c, y) in b.0.as_chunks::<K>().0.iter().enumerate() {
+            let sum = x.iter().zip(y).map(|(x, y)| x.to_f32() * y.to_f32()).sum();
+            assert_eq!(out.0[2 + r * N + c], BF16::from_f32(sum));
+        }
+    }
+}
+
+#[test]
 fn inline_bf16_gemv_requires_one_aligned_row_and_covers_the_packet_tail() {
     const K: usize = 1028;
     const N: usize = 3;

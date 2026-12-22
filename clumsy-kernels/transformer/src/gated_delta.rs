@@ -29,16 +29,20 @@ pub struct GatedDelta128Args {
 }
 
 #[clumsy_compute::kernel(plan)]
+fn admit(args: &GatedDelta128Args) -> Result<u64, clumsy_compute::launch::LaunchError> {
+    // Sixteen logical subgroups of 32 lanes cover a head, eight columns each.
+    args.heads
+        .checked_mul(16 * 32)
+        .ok_or(clumsy_compute::launch::LaunchError::ArithmeticOverflow)
+}
+
+#[clumsy_compute::kernel(plan)]
 fn plan(
     args: &GatedDelta128Args,
     _: &(),
     context: &clumsy_compute::launch::LaunchContext<'_>,
 ) -> clumsy_compute::launch::PlanResult {
-    let groups = args
-        .heads
-        .checked_mul(16)
-        .ok_or(clumsy_compute::launch::LaunchError::ArithmeticOverflow)?;
-    clumsy_compute::row::plan(groups, context)
+    clumsy_compute::row::plan(admit(args)? / 32, context)
 }
 
 // The dense F32 column reduction has logical height four. Each Y member folds
@@ -71,7 +75,7 @@ unsafe fn combine(parts: SubgroupValue<f32>) -> SubgroupValue<f32> {
 /// query and value `[heads,128]`, decay and beta `[heads]`. The two outputs
 /// cover `[heads,128,128]` and `[heads,128]` and are exclusive and disjoint
 /// from the inputs. All extents fit usize and the launch uses complete subgroups.
-#[clumsy_compute::kernel(launch=plan, shader_workgroup=[32,1,1])]
+#[clumsy_compute::kernel(launch=plan, admit=admit, shader_workgroup=[32,1,1])]
 pub unsafe fn clumsy_gated_delta_step128_f32(args: GatedDelta128Args) {
     unsafe { step(args) }
 }

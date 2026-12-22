@@ -358,6 +358,7 @@ the LLVM 23 development SDK and a C++ compiler. The SDK must include SPIR-V
 code generation, and `spirv-opt` /
 `spirv-val` must be installed. `LLVM_CONFIG`, `CXX`, `SPIRV_OPT` and `SPIRV_VAL`
 select these tools. No GPU is used during compilation.
+For the NN family's cooperative matrix entry use [tools with BF16 support](../../docs/src/backends/spirv.md#prerequisites).
 
 Without `--entry`, the builder discovers source-eligible wrappers. The diagnostic
 `--entry` filter accepts repeated or comma-separated unmangled zero-argument exports;

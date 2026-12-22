@@ -27,6 +27,8 @@ with `rust-src` and `llvm-tools`, and the
 with a C++ compiler. The SDK needs `llvm-link`, `opt` and `llc` with the SPIR-V
 backend. Rustc and the SDK must both use LLVM major 23. Install SPIR-V Tools
 providing `spirv-opt` and `spirv-val` as well.
+For the NN family's BF16 cooperative matrix entry both tools must understand
+`SPV_KHR_bfloat16` (tested with v2026.1; v2025.1 rejects the capability).
 
 `LLVM_CONFIG` selects the SDK configuration tool, defaulting to `llvm-config-23`;
 `CXX` defaults to `clang++`. `SPIRV_OPT` and `SPIRV_VAL` can select the corresponding
@@ -162,8 +164,9 @@ again and attempt WGSL translation for eligible records.
 An entry is published as an ordered list of records, most native first. Each
 record is one SPIR-V module with its own `requirements`: the SPIR-V version,
 [workgroup storage](#workgroup-memory-and-barriers), the capabilities and
-extensions the module declares, and its execution modes
-other than the workgroup size. Every record of an entry computes the same
+extensions the module declares, its execution modes other than the workgroup
+size and, for a [BF16 cooperative matrix](#bf16-cooperative-matrices), its
+`bf16_mma` dimensions `[M, N, K]`. Every record of an entry computes the same
 function over the same bindings, and the
 [WGPU provider](wgpu.md#shader-ownership-and-extension) runs the first one
 whose requirements its device grants. On a device that meets the
@@ -184,6 +187,8 @@ lowering follows as the last record, `<entry>.1.spv`, for a device that
 refuses the first. Either form may be missing: `SPIRV_BUILD_NO_PORTABLE` names
 why an entry runs only where its preferred record is granted, and
 `SPIRV_BUILD_NO_PREFERRED` why an entry kept the portable record alone.
+The BF16 matrix entry deliberately emits only a preferred record. Its
+fallback is a separate inline GEMM entry with a different workgroup size.
 
 Receipts record the Int64 policy, preferred capability mask and each record's
 `lowering` profile (`preferred` or `portable`) separately from the requirements
@@ -906,6 +911,25 @@ Tensor first reconstructs the weight with a GGML or scaled FP8 decoder.
 When the reconstruction and activation dtypes differ, the product widens
 both to F32, then converts the result to the activation dtype. This path
 does not multiply the packed codes.
+
+### BF16 cooperative matrices
+
+Under `Fast`, `clumsy_matmul_bf16_f32_coop_inline` can take one nonempty
+dense `[M,K]` activation matrix and transposed weights stored as `[N,K]`
+after batch simplification. All three dimensions must be multiples of 16,
+both inputs 16-byte aligned and the output 4-byte aligned. A 64-invocation
+workgroup computes up to two 16×16 tiles using whole hardware subgroups.
+Each subgroup holds its F32 accumulator across the K panels. The workgroup
+rounds the results to BF16 once, using 2 KiB of scratch. The device chooses
+the order of accumulation, so the result can differ from the ALU product.
+
+The builder reflects one non-saturating subgroup BF16 × BF16 + F32 → F32
+operation from the validated SPIR-V, including its dimensions; `#[kernel]`
+needs no feature list. This record has no WGSL translation. Without a
+[matching Vulkan device](wgpu.md#shader-ownership-and-extension), or when
+the packet does not fit, Tensor keeps the ordinary inline route.
+
+### RMSNorm workgroups
 
 Among the [reduction entries](../features/clumsy-kernels.md#reduction-shader-builds),
 `clumsy_rmsnorm_bf16_workgroup` and

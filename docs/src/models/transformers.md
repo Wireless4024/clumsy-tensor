@@ -204,8 +204,9 @@ owner outside Auto as well.
 
 For resident Qwen3.5-0.8B BF16 text generation on Vulkan, use the
 [WGPU example and cached-state check](../backends/wgpu.md#qwen35-text-inference).
-Select individual weights and BF16 KV; the native CUDA/HIP shortcuts below
-are not prerequisites for that path.
+Select individual weights and BF16 KV. Under `Fast`, WGPU can use the untracked
+DeltaNet normalization, recurrent step and gated output kernels below. It
+does not need native CUDA/HIP replay or gradient support.
 
 On CUDA or HIP, Qwen3.5 single-token decode can rotate and assemble each BF16 query
 or key in one launch for 256-channel heads with a 64-channel rotary prefix

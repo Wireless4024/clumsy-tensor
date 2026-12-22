@@ -65,6 +65,8 @@ pub use dispatch::{
 pub mod alu;
 pub mod arithmetic;
 pub mod bias;
+#[cfg(not(any(clumsy_cuda, clumsy_hip)))]
+pub mod cooperative;
 pub mod decimal;
 pub mod direct;
 pub mod fallback;

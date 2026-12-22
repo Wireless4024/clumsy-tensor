@@ -294,6 +294,11 @@ std::optional<Address> address(Value *Pointer, IRBuilder<InstSimplifyFolder> &B,
   return Address{Resource, displacement(O, B, DL, At)};
 }
 
+bool calls(const Instruction &I, StringRef Name) {
+  auto *Call = dyn_cast<CallInst>(&I);
+  return Call && Call->getCalledFunction() && Call->getCalledFunction()->getName() == Name;
+}
+
 // Bytes is the displacement from the first word of the variable.
 struct WorkgroupAddress {
   GlobalVariable *Storage;
@@ -1030,11 +1035,43 @@ struct Accesses : PassInfoMixin<Accesses> {
     SmallVector<Instruction *, 16> Work;
     for (Instruction &I : instructions(F))
       if (isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(I) ||
-          atomicForm(I, ""))
+          atomicForm(I, "") || calls(I, "__clumsy_spv_bf16_tile"))
         Work.push_back(&I);
     bool Changed = false;
     for (unsigned Next = 0; Next < Work.size(); ++Next) {
       Instruction *I = Work[Next];
+      if (calls(*I, "__clumsy_spv_bf16_tile")) {
+        auto *Call = cast<CallInst>(I);
+        if (!has(Native, NativeSubgroup) || Call->arg_size() != 4 ||
+            !Call->getType()->isVoidTy() || !Call->getArgOperand(3)->getType()->isIntegerTy(32))
+          fail(*I, "BF16 matrix tiles require the native subgroup profile and a K extent");
+        IRBuilder<InstSimplifyFolder> B(F.getContext(), InstSimplifyFolder(DL));
+        B.SetInsertPoint(I);
+        // Keep the two storage roots distinct. Stride and pointer indices in
+        // OpCooperativeMatrixLoadKHR count pointee words, not BF16 elements.
+        SmallVector<Value *, 7> Args;
+        for (unsigned Index : {0u, 1u}) {
+          auto A = address(Call->getArgOperand(Index), B, DL, *I, true);
+          if (!A || A->Resource->getArgOperand(0)->getType() != bufferType(F.getContext(), false))
+            fail(*I, "BF16 matrix load requires a read-only storage binding");
+          Args.push_back(A->Resource->getArgOperand(0));
+          Args.push_back(storageWord(B, A->Resource->getArgOperand(1), A->Bytes));
+        }
+        auto C = workgroupAddress(Call->getArgOperand(2), B, DL, *I, true);
+        if (!C) fail(*I, "BF16 matrix store requires a workgroup array");
+        checkWorkgroupExtent(*C->Storage, C->Bytes, 16 * 16 * 4, DL, *I);
+        C->Storage->setAlignment(Align(16));
+        Args.push_back(C->Storage);
+        Args.push_back(B.CreateLShr(C->Bytes, B.getInt32(2)));
+        Args.push_back(Call->getArgOperand(3));
+        SmallVector<Type *, 7> Types;
+        for (Value *Arg : Args) Types.push_back(Arg->getType());
+        B.CreateCall(F.getParent()->getOrInsertFunction(
+            "__clumsy_spv_bf16_tile_words", FunctionType::get(B.getVoidTy(), Types, false)), Args);
+        Call->eraseFromParent();
+        Changed = true;
+        continue;
+      }
       if (atomicForm(*I, "")) {
         // The marker takes a generic pointer, so its argument is a cast of the
         // resource pointer. The call that replaces it names the resource and
@@ -1389,6 +1426,7 @@ struct WordArrays : PassInfoMixin<WordArrays> {
       if (isa<LoadInst>(I)) Operand = LoadInst::getPointerOperandIndex();
       else if (isa<StoreInst>(I)) Operand = StoreInst::getPointerOperandIndex();
       else if (isa<AtomicRMWInst>(I)) Operand = AtomicRMWInst::getPointerOperandIndex();
+      else if (calls(I, "__clumsy_matrix_store")) Operand = 0;
       else continue;
       Value *Pointer = I.getOperand(Operand);
       unsigned Space = Pointer->getType()->getPointerAddressSpace();
@@ -3485,6 +3523,15 @@ struct FloatControls : PassInfoMixin<FloatControls> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
     Function *Main = M.getFunction("main");
     if (!Main) return PreservedAnalyses::all();
+    // Cooperative matrices require Logical Vulkan, not the shader backend's
+    // default GLSL450. Select it only when this entry actually uses the leaf.
+    bool Matrix = M.getFunction("__clumsy_matrix_multiply_add") != nullptr;
+    if (Matrix) {
+      IRBuilder<> B(M.getContext());
+      M.getOrInsertNamedMetadata("spirv.MemoryModel")->addOperand(MDNode::get(
+          M.getContext(), {ConstantAsMetadata::get(B.getInt32(0)),
+                           ConstantAsMetadata::get(B.getInt32(3))}));
+    }
     auto IsHalf = [](const Value *V) { return V->getType()->isHalfTy(); };
     auto IsFloat = [](const Value *V) { return V->getType()->isFloatTy(); };
     auto IsDouble = [](const Value *V) { return V->getType()->isDoubleTy(); };
@@ -3497,7 +3544,8 @@ struct FloatControls : PassInfoMixin<FloatControls> {
       }
     Float &= Native != 0;
     Double &= has(Native, NativeFloat64);
-    if (!Half && !Float && !Double) return PreservedAnalyses::all();
+    if (!Half && !Float && !Double)
+      return Matrix ? PreservedAnalyses::none() : PreservedAnalyses::all();
     LLVMContext &C = M.getContext();
     NamedMDNode *Modes = M.getOrInsertNamedMetadata("spirv.ExecutionMode");
     auto Declare = [&](unsigned Mode, unsigned Width) {
@@ -3529,7 +3577,9 @@ bool recordType(Type *Ty, uint32_t Native) {
     return Ty->getPointerAddressSpace() == 0 ||
            Ty->getPointerAddressSpace() == StorageAddressSpace ||
            Ty->getPointerAddressSpace() == WorkgroupAddressSpace;
-  if (isa<TargetExtType>(Ty)) return isBufferType(Ty);
+  if (auto *Ext = dyn_cast<TargetExtType>(Ty))
+    return isBufferType(Ty) ||
+           (has(Native, NativeSubgroup) && Ext->getName() == "spirv.CooperativeMatrixKHR");
   if (Ty->isIntegerTy() || Ty->isFloatingPointTy()) return false;
   if (auto *V = dyn_cast<VectorType>(Ty); V && V->getElementCount().isScalable())
     return false;
@@ -3822,6 +3872,8 @@ struct Verify : PassInfoMixin<Verify> {
             Word = isWorkgroupWord(S->getPointerOperand());
           if (R && !R->isVolatile() && R->getType()->isIntegerTy(32))
             Word = isWorkgroupWord(R->getPointerOperand());
+          if (calls(I, "__clumsy_matrix_store"))
+            Word = isWorkgroupWord(I.getOperand(0));
           if (!Word)
             fail(I, "workgroup pointer use is not a U32 word access of a "
                     "shared-memory declaration; run clumsy-spirv-word-arrays "
@@ -3840,7 +3892,8 @@ struct Verify : PassInfoMixin<Verify> {
             fail(I, "workgroup size must cover all active workers");
           if (Callee->getName().starts_with("__clumsy_spv_unsupported_"))
             fail(I, "requested an unsupported cooperative or atomic operation");
-          if (!Callee->isIntrinsic() && Callee->isDeclaration())
+          if (!Callee->isIntrinsic() && Callee->isDeclaration() &&
+              !(has(Native, NativeSubgroup) && Callee->getName().starts_with("__clumsy_matrix_")))
             fail(I, "unresolved shader function: " + Callee->getName());
           if (auto *II = dyn_cast<IntrinsicInst>(Call)) {
             if (II->getIntrinsicID() == Intrinsic::trap ||

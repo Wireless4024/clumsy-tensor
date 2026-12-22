@@ -204,6 +204,9 @@ pub struct ShaderRequirements {
     pub capabilities: Vec<u32>,
     /// `OpExtension` names, ascending.
     pub extensions: Vec<String>,
+    /// Non-saturating subgroup BF16 × BF16 + F32 → F32, in M, N, K order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bf16_mma: Option<[u32; 3]>,
     /// `OpExecutionMode` declarations other than the workgroup size,
     /// ascending: the mode, then its first operand, or zero when it has none.
     pub modes: Vec<[u32; 2]>,
@@ -269,6 +272,9 @@ fn reflect(bytes: &[u8]) -> Result<(ShaderRequirements, Vec<ShaderBinding>)> {
     let (mut read_only, mut read_only_members) = (BTreeSet::new(), BTreeMap::<u32, BTreeSet<u32>>::new());
     let (mut members, mut pointees, mut variables) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
     let (mut words32, mut lengths, mut arrays) = (BTreeSet::new(), BTreeMap::new(), BTreeMap::new());
+    let (mut bf16, mut f32) = (None, None);
+    let mut matrices = [None; 3];
+    let mut multiply = false;
     let mut at = 5;
     while at < words.len() {
         let count = (word(at) >> 16) as usize;
@@ -298,6 +304,38 @@ fn reflect(bytes: &[u8]) -> Result<(ShaderRequirements, Vec<ShaderBinding>)> {
             // OpTypeInt, OpConstant and OpTypeArray precede their uses.
             (21, 4) if word(at + 2) == 32 => drop(words32.insert(word(at + 1))),
             (43, 4) if words32.contains(&word(at + 1)) => drop(lengths.insert(word(at + 2), word(at + 3))),
+            // OpTypeFloat and OpTypeCooperativeMatrixKHR. Admit one fixed
+            // subgroup operation per module, never a spec-dependent tuple.
+            (22, 4) if word(at + 2) == 16 && word(at + 3) == 0 => bf16 = Some(word(at + 1)),
+            (22, 3) if word(at + 2) == 32 => f32 = Some(word(at + 1)),
+            (4456, 7) => {
+                let constant = |i: usize| {
+                    lengths
+                        .get(&word(at + i))
+                        .copied()
+                        .context("matrix operand is not constant")
+                };
+                ensure!(constant(3)? == 3, "matrix scope is not Subgroup");
+                let usage = constant(6)? as usize;
+                let shape = [constant(4)?, constant(5)?];
+                let component = if usage == 2 { f32 } else { bf16 };
+                ensure!(
+                    component == Some(word(at + 2)),
+                    "expected BF16 operands and F32 accumulator"
+                );
+                let slot = matrices.get_mut(usage).context("unknown cooperative matrix use")?;
+                ensure!(slot.is_none_or(|previous| previous == shape), "mixed matrix shapes");
+                *slot = Some(shape);
+            }
+            // OpCooperativeMatrixMulAddKHR. Validation ties its three roles
+            // and result to the declared types; reject all optional flags.
+            (4459, _) => {
+                ensure!(
+                    count == 6 || count == 7 && word(at + 6) == 0,
+                    "unsupported matrix operands"
+                );
+                multiply = true;
+            }
             (28, 4) if words32.contains(&word(at + 2)) => {
                 if let Some(&len) = lengths.get(&word(at + 3)) {
                     arrays.insert(word(at + 1), len);
@@ -317,6 +355,16 @@ fn reflect(bytes: &[u8]) -> Result<(ShaderRequirements, Vec<ShaderBinding>)> {
             _ => {}
         }
         at += count;
+    }
+    if multiply || matrices.iter().any(Option::is_some) {
+        let [Some([m, k]), Some([inner, n]), Some(output)] = matrices else {
+            anyhow::bail!("incomplete cooperative matrix operation");
+        };
+        ensure!(
+            multiply && inner == k && output == [m, n],
+            "inconsistent cooperative matrix operation"
+        );
+        requirements.bf16_mma = Some([m, n, k]);
     }
     requirements.capabilities.sort_unstable();
     requirements.capabilities.dedup();
@@ -628,11 +676,71 @@ fn without_unused_int8(bytes: &[u8]) -> Result<Vec<u8>> {
     })
 }
 
-/// Complete LLVM's shader float controls before SPIRV-Tools optimizes the module.
+/// LLVM 23's shader target emits the KHR types but leaves the operations
+/// as imports (the builtins are OpenCL-only). Replace just Compute's typed
+/// imports with their SPIR-V opcodes *before* optimization and validation.
+/// All result IDs, operand IDs, control flow and types come from LLVM.
+fn encode_matrix(bytes: &[u8]) -> Result<Vec<u8>> {
+    let words: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    let mut out = words[..5].to_vec();
+    let mut imports = std::collections::BTreeMap::new();
+    let mut declaration = false;
+    let mut at = 5;
+    while at < words.len() {
+        // prepare_shader already checked the instruction boundaries.
+        let end = at + (words[at] >> 16) as usize;
+        let inst = &words[at..end];
+        match (inst[0] & 0xffff, &inst[1..]) {
+            (17, [5]) => {} // OpCapability Linkage
+            (5, [id, ..]) => {
+                let name = bytes[(at + 2) * 4..end * 4].split(|&b| b == 0).next().unwrap();
+                let opcode = match name {
+                    b"__clumsy_matrix_splat" => Some(80), // OpCompositeConstruct
+                    b"__clumsy_matrix_load_a" | b"__clumsy_matrix_load_b" => Some(4457),
+                    b"__clumsy_matrix_store" => Some(4458),
+                    b"__clumsy_matrix_multiply_add" => Some(4459),
+                    _ => None,
+                };
+                if let Some(opcode) = opcode {
+                    imports.insert(*id, opcode);
+                } else {
+                    out.extend_from_slice(inst);
+                }
+            }
+            (71, [id, 41, ..]) if imports.contains_key(id) => {} // LinkageAttributes
+            (54, [_, id, ..]) if imports.contains_key(id) => declaration = true,
+            (55, _) if declaration => {} // OpFunctionParameter
+            (56, _) if declaration => declaration = false,
+            (57, [ty, result, function, args @ ..]) if imports.contains_key(function) => {
+                let opcode = imports[function];
+                if opcode == 4458 {
+                    ensure!(args.len() == 4, "invalid matrix store");
+                    out.push((5 << 16) | opcode);
+                } else {
+                    let count = if opcode == 80 { 1 } else { 3 };
+                    ensure!(args.len() == count, "invalid matrix instruction operands");
+                    out.extend([((count as u32 + 3) << 16) | opcode, *ty, *result]);
+                }
+                out.extend_from_slice(args);
+            }
+            _ => out.extend_from_slice(inst),
+        }
+        at = end;
+    }
+    ensure!(imports.len() == 5 && !declaration, "incomplete KHR matrix imports");
+    Ok(out.into_iter().flat_map(u32::to_le_bytes).collect())
+}
+
+/// Complete LLVM's shader encoding before SPIRV-Tools optimizes the module.
 /// LLVM 23 omits mode capabilities and permits a driver to fuse an ordinary
 /// product into a following sum or difference. Preserve both operations'
 /// rounding when emitted separately; explicit fused instructions stay fused.
-fn with_float_controls(bytes: &[u8]) -> Result<Vec<u8>> {
+fn prepare_shader(bytes: &[u8]) -> Result<(Vec<u8>, bool)> {
     use std::collections::BTreeSet;
     const EXECUTION_MODE: u32 = 16;
     const CAPABILITY: u32 = 17;
@@ -655,6 +763,9 @@ fn with_float_controls(bytes: &[u8]) -> Result<Vec<u8>> {
     let (mut products, mut decorated) = (BTreeSet::new(), BTreeSet::new());
     let mut sums = Vec::new();
     let mut types = words.len();
+    let mut functions = words.len();
+    let mut class_masks = std::collections::BTreeMap::new();
+    let mut relaxed = Vec::new();
     // Capabilities open the module; the missing ones follow the last of them.
     let (mut at, mut end) = (5, 5);
     while at < words.len() {
@@ -678,6 +789,23 @@ fn with_float_controls(bytes: &[u8]) -> Result<Vec<u8>> {
                 products.insert(word(at + 2));
             }
             F_ADD | F_SUB if count == 5 => sums.push((word(at + 2), [word(at + 3), word(at + 4)])),
+            // LLVM 23 includes UniformMemory or WorkgroupMemory even on
+            // monotonic atomics. Vulkan forbids those bits without an ordering
+            // (VUID-StandaloneSpirv-MemorySemantics-10871). Only rewrite the
+            // semantics operand, never its potentially shared OpConstant.
+            43 if count == 4 && matches!(word(at + 3), 0x40 | 0x100) => {
+                class_masks.insert(word(at + 2), word(at + 1));
+            }
+            54 => functions = functions.min(at), // OpFunction
+            opcode @ (227..=229 | 232..=242) => {
+                // OpAtomicStore has no result type or result ID. The other
+                // supported atomics are load, exchange and integer RMWs.
+                let operand = if opcode == 228 { 3 } else { 5 };
+                ensure!(count > operand, "truncated SPIR-V atomic");
+                if let Some(&ty) = class_masks.get(&word(at + operand)) {
+                    relaxed.push((at + operand, ty));
+                }
+            }
             _ => {}
         }
         at += count;
@@ -705,16 +833,31 @@ fn with_float_controls(bytes: &[u8]) -> Result<Vec<u8>> {
             }
         }
     }
-    module.extend(&bytes[types * 4..]);
-    Ok(module)
+    ensure!(types <= functions, "generated SPIR-V function before its types");
+    module.extend(&bytes[types * 4..functions * 4]);
+    if let Some(&(_, ty)) = relaxed.first() {
+        // A fresh zero of the semantics type, before the first function.
+        let zero = word(3);
+        module[12..16].copy_from_slice(&zero.checked_add(1).context("SPIR-V ID overflow")?.to_le_bytes());
+        module.extend([0x0004_002b, ty, zero, 0].into_iter().flat_map(u32::to_le_bytes));
+    }
+    let start = module.len();
+    module.extend(&bytes[functions * 4..]);
+    for (index, _) in relaxed {
+        ensure!(index >= functions, "SPIR-V atomic outside a function");
+        let at = start + (index - functions) * 4;
+        module[at..at + 4].copy_from_slice(&word(3).to_le_bytes());
+    }
+    let matrix = declared.contains(&6022); // CooperativeMatrixKHR
+    Ok((if matrix { encode_matrix(&module)? } else { module }, matrix))
 }
 
 #[cfg(test)]
 mod capability_tests {
     use super::{
         BindingAccess,
+        prepare_shader,
         reflect,
-        with_float_controls,
         without_unused_int8,
     };
 
@@ -754,6 +897,12 @@ mod capability_tests {
         assert!(without_unused_int8(&unused[..unused.len() - 4]).is_err());
     }
 
+    fn instruction(opcode: u32, operands: &[u32]) -> Vec<u32> {
+        let mut words = vec![(operands.len() as u32 + 1) << 16 | opcode];
+        words.extend(operands);
+        words
+    }
+
     #[test]
     fn reflection_reads_requirements_and_binding_access_from_the_module() {
         let (requirements, bindings) = reflect(&module(8)).unwrap();
@@ -762,11 +911,6 @@ mod capability_tests {
         assert!(requirements.extensions.is_empty() && requirements.modes.is_empty() && bindings.is_empty());
         assert!(requirements.optional());
 
-        let instruction = |opcode: u32, operands: &[u32]| {
-            let mut words = vec![(operands.len() as u32 + 1) << 16 | opcode];
-            words.extend(operands);
-            words
-        };
         // Variables 10 and 11 are storage buffers of blocks 2 and 3; block 2
         // is wholly NonWritable. Variable 12 has no binding. Two 12-byte
         // workgroup arrays of the same type must each count as 16 bytes.
@@ -814,6 +958,58 @@ mod capability_tests {
     }
 
     #[test]
+    fn cooperative_matrix_reflection_requires_one_exact_bf16_f32_operation() {
+        let reflect_tile = |scope, component, flags| {
+            let words = [
+                vec![0x0723_0203, 0x0001_0400, 0, 20, 0],
+                instruction(21, &[1, 32, 0]),
+                instruction(22, &[2, 16, 0]), // BFloat16KHR
+                instruction(22, &[3, 32]),
+                instruction(43, &[1, 4, scope]),
+                instruction(43, &[1, 5, 8]),
+                instruction(43, &[1, 6, 16]),
+                instruction(43, &[1, 7, 32]),
+                instruction(43, &[1, 8, 0]),
+                instruction(43, &[1, 9, 1]),
+                instruction(43, &[1, 10, 2]),
+                instruction(4456, &[11, component, 4, 5, 7, 8]),
+                instruction(4456, &[12, 2, 4, 7, 6, 9]),
+                instruction(4456, &[13, 3, 4, 5, 6, 10]),
+                instruction(4459, &[13, 14, 15, 16, 17, flags]),
+            ];
+            let bytes: Vec<_> = words.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
+            reflect(&bytes).map(|(requirements, _)| requirements.bf16_mma)
+        };
+        assert_eq!(reflect_tile(3, 2, 0).unwrap(), Some([8, 16, 32]));
+        assert!(reflect_tile(2, 2, 0).is_err()); // Workgroup
+        assert!(reflect_tile(3, 3, 0).is_err()); // F32 input
+        assert!(reflect_tile(3, 2, 16).is_err()); // SaturatingAccumulation
+    }
+
+    #[test]
+    fn relaxed_atomics_drop_only_the_storage_class_operand() {
+        let module = |bound, zero| {
+            let mut words = vec![0x0723_0203, 0x0001_0400, 0, bound, 0];
+            words.extend(instruction(21, &[1, 32, 0]));
+            words.extend(instruction(43, &[1, 2, 64]));
+            words.extend(instruction(43, &[1, 3, 256]));
+            words.extend(instruction(43, &[1, 4, 66])); // Acquire | UniformMemory
+            if let Some(id) = zero {
+                words.extend(instruction(43, &[1, id, 0]));
+            }
+            words.extend(instruction(54, &[5, 6, 0, 7]));
+            words.extend(instruction(227, &[1, 8, 9, 10, zero.unwrap_or(2)]));
+            words.extend(instruction(228, &[9, 10, zero.unwrap_or(3), 3]));
+            words.extend(instruction(240, &[1, 11, 9, 10, zero.unwrap_or(2), 2]));
+            words.extend(instruction(227, &[1, 12, 9, 10, 4]));
+            words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()
+        };
+        let fixed = prepare_shader(&module(13, None)).unwrap().0;
+        assert_eq!(fixed, module(14, Some(13)));
+        assert_eq!(prepare_shader(&fixed).unwrap().0, fixed);
+    }
+
+    #[test]
     fn float_control_modes_get_the_capabilities_they_need() {
         let words = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|word| word.to_le_bytes()).collect() };
         let header = [0x0723_0203, 0x0001_0400, 0, 2, 0];
@@ -835,7 +1031,7 @@ mod capability_tests {
             16,
         ];
         let module = words(&[&header[..], &capabilities, &modes].concat());
-        let declared = with_float_controls(&module).unwrap();
+        let (declared, _) = prepare_shader(&module).unwrap();
         assert_eq!(
             declared,
             words(
@@ -848,15 +1044,15 @@ mod capability_tests {
                 .concat()
             )
         );
-        assert_eq!(with_float_controls(&declared).unwrap(), declared);
+        assert_eq!(prepare_shader(&declared).unwrap().0, declared);
         let (requirements, _) = reflect(&declared).unwrap();
         assert_eq!(requirements.capabilities, [4464, 4466, 4467]);
         assert_eq!(requirements.modes, [[4459, 16], [4461, 16], [4462, 16]]);
         // A module without such a mode is left as it is.
         let plain = words(&[&header[..], &capabilities[..2]].concat());
-        assert_eq!(with_float_controls(&plain).unwrap(), plain);
+        assert_eq!(prepare_shader(&plain).unwrap().0, plain);
         assert!(!reflect(&plain).unwrap().0.optional());
-        assert!(with_float_controls(&module[..module.len() - 4]).is_err());
+        assert!(prepare_shader(&module[..module.len() - 4]).is_err());
     }
 
     #[test]
@@ -874,7 +1070,7 @@ mod capability_tests {
         ] {
             bytes.extend(instruction.into_iter().flat_map(u32::to_le_bytes));
         }
-        let controlled = with_float_controls(&bytes).unwrap();
+        let (controlled, _) = prepare_shader(&bytes).unwrap();
         let before_types = 9 * 4;
         let decorations = [4, 6, 5, 7]
             .into_iter()
@@ -882,7 +1078,7 @@ mod capability_tests {
             .flat_map(u32::to_le_bytes);
         bytes.splice(before_types..before_types, decorations);
         assert_eq!(controlled, bytes);
-        assert_eq!(with_float_controls(&controlled).unwrap(), controlled);
+        assert_eq!(prepare_shader(&controlled).unwrap().0, controlled);
     }
 
     fn u32s(text: &[u8]) -> Vec<u32> {
@@ -1750,6 +1946,7 @@ impl Family<'_> {
         capture(
             llvm.command("llc")
                 .args(["-O0", "-filetype=obj"])
+                .arg("--spirv-ext=+SPV_KHR_vulkan_memory_model,+SPV_KHR_bfloat16,+SPV_KHR_cooperative_matrix")
                 .arg(format!("-mtriple={SHADER}"))
                 .arg(&lowered)
                 .arg("-o")
@@ -1757,11 +1954,15 @@ impl Family<'_> {
             stage,
             "codegen",
         )?;
-        fs::write(&raw, with_float_controls(&fs::read(&raw)?)?)?;
+        let (bytes, matrix) = prepare_shader(&fs::read(&raw)?)?;
+        fs::write(&raw, bytes)?;
         let clean = stage.join("shader.spv");
+        // SPIRV-Tools 2026.1 trims SPV_KHR_vulkan_memory_model even for
+        // SPIR-V 1.4, where VulkanMemoryModel still needs that extension.
         capture(
             Command::new(tool("SPIRV_OPT", "spirv-opt"))
-                .args(["-O", "--trim-capabilities"])
+                .arg("-O")
+                .args((!matrix).then_some("--trim-capabilities"))
                 .arg(&raw)
                 .arg("-o")
                 .arg(&clean),
@@ -1798,10 +1999,13 @@ fn select_records(
         bytes: bytes.into_boxed_slice(),
         profile: LoweringProfile::Preferred,
     });
-    if let Ok(record) = &preferred
-        && !reflect(&record.bytes)?.0.optional()
-    {
-        return Ok(vec![preferred?]);
+    if let Ok(record) = &preferred {
+        let requirements = reflect(&record.bytes)?.0;
+        // A matrix entry has no software lowering. Its caller retains the
+        // distinct ALU entry, with its own launch geometry.
+        if !requirements.optional() || requirements.bf16_mma.is_some() {
+            return Ok(vec![preferred?]);
+        }
     }
     let portable = portable().map(|bytes| LoweredRecord {
         bytes: bytes.into_boxed_slice(),

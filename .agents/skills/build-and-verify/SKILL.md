@@ -85,6 +85,8 @@ pre-release qualification or manual tag handoff.
   [published SPIR-V](../../../docs/src/backends/spirv.md#verify-the-published-spir-v),
   including cached records, without a GPU. Build the host consumer against that
   store for native checks. Static validation is not driver or numerical evidence.
+  The NN family's [BF16 matrix entry](../../../docs/src/backends/spirv.md#bf16-cooperative-matrices)
+  requires [BF16-aware SPIR-V Tools](../../../docs/src/backends/spirv.md#prerequisites).
 
 The current pointwise families are `unary`, `binary` and `ternary`.
 Operation/dtype selection and whole-family selectors are documented in

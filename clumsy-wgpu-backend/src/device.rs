@@ -246,6 +246,7 @@ const BACKENDS: wgpu::Backends = if cfg!(target_vendor = "apple") {
     wgpu::Backends::VULKAN
 };
 
+pub(crate) mod matrix;
 #[cfg(feature = "fastrace")]
 mod trace;
 
@@ -424,6 +425,8 @@ fn requested_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
     wgpu::Limits {
         max_buffer_size: buffer_size,
         max_storage_buffer_binding_size: adapter.max_storage_buffer_binding_size.min(buffer_size),
+        // The packet itself takes a binding in addition to the tensor views.
+        max_storage_buffers_per_shader_stage: adapter.max_storage_buffers_per_shader_stage,
         max_compute_workgroup_size_x: width,
         max_compute_invocations_per_workgroup: width,
         max_compute_workgroup_storage_size: adapter.max_compute_workgroup_storage_size,
@@ -497,7 +500,7 @@ impl Device {
         // with the grant.
         let (mut features, float_controls, subgroups) = if passthrough && optional {
             (
-                adapter.features() & crate::artifact::OPTIONAL_SHADER_FEATURES,
+                adapter.features() & crate::artifact::SCALAR_FEATURES,
                 float_controls(&adapter),
                 subgroups(&adapter),
             )
@@ -511,14 +514,24 @@ impl Device {
         if optional {
             features |= adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
         }
-        let (raw, queue) = clumsy_runtime::block_on_bare(adapter.request_device(&wgpu::DeviceDescriptor {
+        let desc = wgpu::DeviceDescriptor {
             label: Some("clumsy-wgpu"),
             required_limits: requested_limits(&adapter.limits()),
             required_features: features,
             ..Default::default()
-        }))
-        .context("open WGPU device")?;
+        };
+        let (raw, queue, bf16_mma) = if passthrough
+            && optional
+            && let Some((raw, queue, grant)) = matrix::try_open(&adapter, desc.clone())?
+        {
+            (raw, queue, Some(grant))
+        } else {
+            let (raw, queue) =
+                clumsy_runtime::block_on_bare(adapter.request_device(&desc)).context("open WGPU device")?;
+            (raw, queue, None)
+        };
         let grants = Grants {
+            bf16_mma,
             features: raw.features(),
             workgroup_bytes: raw.limits().max_compute_workgroup_storage_size,
             float_controls,
@@ -813,10 +826,12 @@ pub(crate) mod tests {
         let adapter = wgpu::Limits {
             max_buffer_size: 1 << 30,
             max_storage_buffer_binding_size: 512 << 20,
+            max_storage_buffers_per_shader_stage: 9,
             ..Default::default()
         };
         let limits = requested_limits(&adapter);
         assert!(limits.check_limits(&adapter));
+        assert_eq!(limits.max_storage_buffers_per_shader_stage, 9);
         assert_eq!(storage_size(485 << 20, &limits).unwrap(), 485 << 20);
         assert!(storage_size((512 << 20) + 1, &limits).is_err());
     }
@@ -1163,6 +1178,7 @@ pub(crate) mod tests {
                     workgroup_bytes: grants.workgroup_bytes,
                     float_controls: FloatControls::default(),
                     subgroups: Subgroups::default(),
+                    bf16_mma: None,
                 }
             );
             assert!(records.iter().any(|(_, _, count)| *count > 1), "{records:?}");
@@ -1171,6 +1187,18 @@ pub(crate) mod tests {
                 "{records:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a reserved Vulkan adapter with subgroup BF16/F32 16×16×16 support"]
+    fn bf16_matrix_device_compiles_the_khr_record() -> Result<()> {
+        let name = "clumsy_matmul_bf16_f32_coop_inline";
+        let (grants, records) = compiled(crate::nn_module(), &selected("features=all")?, &[name])?;
+        let grant = grants.bf16_mma.context("no logical BF16 matrix grant")?;
+        eprintln!("WGPU_BF16_MATRIX {grant:?}");
+        assert_eq!(grant.shape, [16, 16, 16]);
+        assert_eq!(records, [(name, 0, 1)]);
         Ok(())
     }
 

@@ -379,6 +379,25 @@ impl<'a, A, W> Kernel<'a, A, W> {
             Some(SymbolError::Missing { module, name })
             if *module == self.module.name() && *name == self.entry.name())
     }
+    /// Whether this entry was unavailable to [`Self::allocate`]: a missing
+    /// native image or symbol, or a dynamic provider declining this exact
+    /// operation. Invalid images, allocation and execution errors are not refusals.
+    pub fn unavailable(&self, error: &anyhow::Error) -> bool {
+        #[cfg(feature = "dynamic")]
+        if let Device::Dynamic(device) = self.owner {
+            return error
+                .downcast_ref::<clumsy_kernels::backend::UnsupportedOperation>()
+                .is_some_and(|e| e.backend == device.erased().backend() && e.operation == self.entry.name());
+        }
+        #[cfg(any(feature = "cuda", feature = "hip"))]
+        if error
+            .downcast_ref::<clumsy_kernels::MissingImage>()
+            .is_some_and(|m| m.0 == self.module.name())
+        {
+            return true;
+        }
+        self.entry_missing(error)
+    }
     /// Resolve an optional CPU/CUDA/HIP entry without allocating or launching.
     /// CPU entries are linked. A missing native image or exact entry returns
     /// `false`; invalid images and other loader failures propagate. Dynamic
@@ -391,14 +410,7 @@ impl<'a, A, W> Kernel<'a, A, W> {
         }
         match self.resolve_native() {
             Ok(()) => Ok(true),
-            Err(e) if self.entry_missing(&e) => Ok(false),
-            #[cfg(any(feature = "cuda", feature = "hip"))]
-            Err(e)
-                if e.downcast_ref::<clumsy_kernels::MissingImage>()
-                    .is_some_and(|m| m.0 == self.module.name()) =>
-            {
-                Ok(false)
-            }
+            Err(e) if self.unavailable(&e) => Ok(false),
             Err(e) => Err(e),
         }
     }

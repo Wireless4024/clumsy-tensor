@@ -33,6 +33,7 @@ use clumsy_tensor::operation::creation;
 use clumsy_tensor::operation::reduction;
 use clumsy_tensor::{
     DType,
+    DeviceRef,
     DynLayout,
     GradientSpec,
     OutputSpec,
@@ -82,9 +83,9 @@ pub(crate) async fn normalize(input: &Tensor) -> Result<Tensor> {
 
 async fn fused_norm(input: &Tensor) -> Result<Option<Tensor>> {
     let device = input.device();
-    let Some(gpu) = device.native_gpu() else {
+    if !super::gpu_fusion(device) {
         return Ok(None);
-    };
+    }
     let (Ok(tokens), Ok(heads)) = (
         u32::try_from(input.layout().dim(1)),
         u32::try_from(input.layout().dim(2)),
@@ -101,17 +102,18 @@ async fn fused_norm(input: &Tensor) -> Result<Option<Tensor>> {
     {
         return Ok(None);
     }
-    if input.requires_grad()
-        && (input.gradient_spec().is_none_or(|g| g.dtype() != DType::F32) || !delta_norm_reduction(n * h, gpu)?)
-    {
-        return Ok(None);
-    }
-    let owner = input.device().to_owned();
+    let owner = device.to_owned();
     let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_delta_norm128_bf16_f32::TYPED);
-    if !kernel.native_available()? {
-        return Ok(None);
-    }
     let output = if input.requires_grad() {
+        let Some(gpu) = device.native_gpu() else {
+            return Ok(None);
+        };
+        if input.gradient_spec().is_none_or(|g| g.dtype() != DType::F32)
+            || !delta_norm_reduction(n * h, gpu)?
+            || !kernel.native_available()?
+        {
+            return Ok(None);
+        }
         // Resolve the adjoint before publishing a tracked result. An older
         // forward-only image can still serve inference.
         let entry = &clumsy_delta_norm128_bf16_f32_backward::TYPED;
@@ -134,7 +136,10 @@ async fn fused_norm(input: &Tensor) -> Result<Option<Tensor>> {
         )?;
         invoke(DeltaNorm128 { tokens, heads }, core::array::from_ref(input)).await?
     } else {
-        delta_norm_forward(input, tokens, heads).await?
+        match delta_norm_forward(input, tokens, heads).await {
+            Err(e) if kernel.unavailable(&e) => return Ok(None),
+            result => result?,
+        }
     };
     Ok(Some(output))
 }
@@ -175,7 +180,8 @@ pub(crate) async fn gated_norm(input: &Tensor, weight: &Tensor, gate: &Tensor, e
 }
 
 async fn fused_gated_norm(input: &Tensor, weight: &Tensor, gate: &Tensor, epsilon: f32) -> Result<Option<Tensor>> {
-    if input.layout().dim(1) != 128 {
+    let device = input.device();
+    if input.layout().dim(1) != 128 || (!matches!(device, DeviceRef::Cpu) && !super::gpu_fusion(device)) {
         return Ok(None);
     }
     let Ok(rows) = u32::try_from(input.layout().dim(0)) else {
@@ -189,15 +195,12 @@ async fn fused_gated_norm(input: &Tensor, weight: &Tensor, gate: &Tensor, epsilo
     {
         return Ok(None);
     }
-    let owner = input.device().to_owned();
+    let owner = device.to_owned();
     let kernel = Kernel::new(&owner, &TRANSFORMER, &clumsy_delta_gated_norm128_bf16::TYPED);
-    if !kernel.native_available()? {
-        return Ok(None);
-    }
     // SAFETY: dense bindings include the view origins. Each subgroup reads
     // one full row and the shared weight vector, and initializes a disjoint
     // row of the fresh output, including when inputs alias each other.
-    let [output] = unsafe {
+    let result = unsafe {
         kernel
             .allocate(
                 &inputs,
@@ -217,8 +220,12 @@ async fn fused_gated_norm(input: &Tensor, weight: &Tensor, gate: &Tensor, epsilo
                 },
             )
             .await
-    }?;
-    Ok(Some(output))
+    };
+    match result {
+        Ok([output]) => Ok(Some(output)),
+        Err(e) if kernel.unavailable(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn delta_norm_reduction(rows: usize, gpu: &clumsy_compute::launch::Gpu) -> Result<bool> {

@@ -187,6 +187,9 @@ pub struct ShaderRecord {
     pub capabilities: &'static [u32],
     /// `OpExtension` names, ascending.
     pub extensions: &'static [&'static str],
+    /// M, N and K of a non-saturating subgroup BF16 × BF16 + F32 → F32
+    /// cooperative matrix operation, if this record uses one.
+    pub bf16_mma: Option<[u32; 3]>,
     /// `OpExecutionMode` declarations other than the workgroup size,
     /// ascending: the mode, then its first operand, or zero when it has none.
     pub modes: &'static [[u32; 2]],
@@ -365,10 +368,10 @@ impl Variant {
     /// packet as `clumsy_compute::shader_arg` documents and writes only the
     /// views flagged writable. The archive holds a member for each record of
     /// each entry. Each record must match its module's `version`, `capabilities`,
-    /// `extensions` and `modes`. Its `workgroup_bytes` must count all workgroup
-    /// variables, rounding each up to 16 bytes before adding them. The provider
-    /// trusts these requirements when selecting a record and passes the SPIR-V
-    /// to the driver without validating it. A WGSL archive,
+    /// `extensions`, `modes` and optional `bf16_mma` shape. Its `workgroup_bytes`
+    /// must count all workgroup variables, rounding each up to 16 bytes before
+    /// adding them. The provider trusts these requirements when selecting a
+    /// record and passes the SPIR-V to the driver without validating it. A WGSL archive,
     /// when attached, holds a member exactly for the entries whose `wgsl` is
     /// set, and each is that builder's translation of the entry's last
     /// record.
