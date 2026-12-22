@@ -736,13 +736,18 @@ impl Running {
                     let listened = listened.unwrap_or_default();
                     // What a member said may run over several lines, and its line here is one.
                     let said = |why: &str| why.replace(['\n', '\r'], " ");
-                    let left = match &known.word {
-                        _ if known.here() => "was not seen gone".to_owned(),
-                        Some((true, why)) => format!("was refused: {}", said(why)),
-                        Some((false, why)) => format!("failed: {}", said(why)),
-                        None if known.finished() => "finished".to_owned(),
-                        None if known.dismissed => "was hung up on".to_owned(),
-                        None => "left without a word".to_owned(),
+                    let how = match &known.word {
+                        Some((true, why)) => Some(format!("was refused: {}", said(why))),
+                        Some((false, why)) => Some(format!("failed: {}", said(why))),
+                        None => known.finished().then(|| "finished".to_owned()),
+                    };
+                    // What a member said or did before it stayed is kept.
+                    let left = match (how, known.here()) {
+                        (Some(how), false) => how,
+                        (Some(how), true) => format!("{how}, and was not seen gone"),
+                        (None, true) => "was not seen gone".to_owned(),
+                        (None, false) if known.dismissed => "was hung up on".to_owned(),
+                        (None, false) => "left without a word".to_owned(),
                     };
                     format!(
                         "was process {process} on {host} at {address}{listened}, sent {sent} bytes, received \

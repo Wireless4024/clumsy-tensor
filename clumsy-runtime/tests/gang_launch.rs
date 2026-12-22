@@ -473,7 +473,13 @@ fn a_launcher_says_who_the_members_of_a_gang_were() {
     );
     // Each member is the process that said it is in that slot, and sent its peer the four
     // bytes of its process number and received as many.
-    for ((slot, says), (_, process)) in record.iter().zip(processes(&launcher)) {
+    let processes = processes(&launcher);
+    assert_eq!(
+        processes.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(),
+        [0, 1],
+        "{said}"
+    );
+    for ((slot, says), (_, process)) in record.iter().zip(processes) {
         let was = format!("was process {process} on ");
         assert!(says.starts_with(&was), "slot {slot}: {told}");
         assert!(says.contains(" at 127.0.0.1:"), "{told}");

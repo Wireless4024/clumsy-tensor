@@ -511,25 +511,33 @@ clumsy gang: record of job gang epoch 1 gang 0 incarnation 1: slot 0 was process
 clumsy gang: record of job gang epoch 1 gang 0 incarnation 1: slot 1 was process 302425 on node-a at 127.0.0.1:49544, listened at 127.0.0.1:36797, sent 128 bytes, received 128 bytes and finished
 ```
 
-The lines come after what the members print.
+The lines of a gang are written when that gang has ended: after everything
+its members print, unless one of them was not seen gone or other gangs of
+the job still run.
 
 A line says the process and the host the member said it is, the address its
 lifeline came from, where it listened for its sessions, the bytes its
 transfers sent and received, and how it left: `finished`, `was refused` or
 `failed` with what the member said, `left without a word`, `was hung up on`
-when the launcher ended it, or `was not seen gone`. A slot nobody arrived for
-`was not taken`.
+when the launcher ended it, or `was not seen gone`, which also follows what a
+member said before it stayed. A slot nobody arrived for `was not taken`.
 
-One gang ran when every slot is on a line once, each with a process of its
-own and `finished`, every member received bytes, and the bytes sent add up to
-the bytes received. A process that ran the program without arriving is on no
-line.
+The record is the evidence that one gang ran, and not as many programs alone:
+every slot is on a line once, each with a process of its own and `finished`,
+and the bytes sent add up to the bytes received. How many bytes a member
+moves is its program's: a member that only sends shows none received, and the
+one member of a gang of one shows none at all. A process that ran the program
+without arriving is on no line. Neither is one that arrived and was turned
+away, which the launcher names in the reason the gang failed.
 
 The bytes are those of the transfers a member sent and received in full
-chunks, as its last sign of life said: a member that is killed may have
-moved a tenth of a second more than its line says. In a job of several gangs
-a member's bytes include what it exchanged with the other gangs, so the sums
-agree over the job and need not over one gang.
+chunks, as its last sign of life said. The sums agree when every line says
+`finished`, because a member finishes only once each of its peers has said
+goodbye. They need not when a member was lost: it may have moved a tenth of a
+second more than its line says, and what one member counts as sent its peer
+may never have landed. In a job of several gangs a member's bytes include
+what it exchanged with the other gangs, so the sums are taken over every line
+of the job and need not agree over one gang.
 
 ## Limits
 
@@ -539,9 +547,9 @@ agree over the job and need not over one gang.
   far is members started by another process than the launcher, and one gang
   with a member in each of two network namespaces of one machine, which share
   no loopback: the launcher's [record](#read-the-record) shows a member at
-  each address, and the same two processes started without the launcher show
-  none. Containers, a batch system and separate machines are not qualified
-  yet.
+  each address, and when the invitation is not handed on to the second
+  namespace the launcher fails the gang and records that slot as not taken.
+  Containers, a batch system and separate machines are not qualified yet.
 - **Unix hosts.** The launcher and the members have run on Linux. On a host
   that is no unix host the launcher starts nothing and a program that was
   invited joins nothing, and each says so. A program that was not invited runs
