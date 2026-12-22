@@ -206,7 +206,9 @@ too. A member of the hub hands it the shares of the other gangs in the order
 of their numbers, it adds the hub's own, and what it gives back is as long as
 a share. Either end can also check that the other holds the same bytes under
 a name with `agree`, as the members of one gang do with a plan: a spoke that
-holds other bytes than its hub is refused.
+holds other bytes than its hub is refused, also when its attempt has ended
+for another cause by the time it finds out, unless the build
+[says otherwise](../kernels/build-configuration.md#what-a-late-refusal-answers).
 
 A note is said in one word of at most 4096 bytes together with the cohort's
 own fields, so each kind has its bound: `window_note_max(gangs)` bytes for a

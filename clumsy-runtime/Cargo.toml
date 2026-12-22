@@ -13,6 +13,7 @@ default = []
 fastrace = ["dep:fastrace"]
 
 [dependencies]
+clumsy-compute-macros.workspace = true
 fastrace = { workspace = true, optional = true }
 futures-util = { workspace = true, features = ["std"] }
 futures-channel = { workspace = true, features = ["std"] }

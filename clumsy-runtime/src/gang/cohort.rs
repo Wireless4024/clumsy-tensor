@@ -398,7 +398,7 @@ impl Scope for End {
 
     fn failed(&self, error: io::Error) -> io::Error {
         if let Err(ended) = self.standing() {
-            return ended;
+            return super::attempt::LateRefusal::default().answer(ended, error);
         }
         self.lose(&error.to_string());
         error

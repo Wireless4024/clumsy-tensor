@@ -296,13 +296,86 @@ impl Shared {
 
     /// End the attempt over `error`. The error comes back unless the attempt had ended
     /// before: then `error` is what the closed sessions look like, and the first cause is the
-    /// answer.
+    /// answer, but for a [refusal](super::Refusal) the build [lets through](LateRefusal).
     pub fn failed(&self, error: io::Error) -> io::Error {
         if let Err(ended) = self.check() {
-            return ended;
+            return LateRefusal::default().answer(ended, error);
         }
         self.poison(&error.to_string());
         error
+    }
+}
+
+/// What a member answers with when it is [refused](super::Refusal) after its attempt, or
+/// the session the refusal came over, has ended for another cause: the end of a peer's
+/// session can overtake what the peer at the other end said. `clumsy.gang.late_refusal`
+/// selects it when this crate is built.
+///
+/// The cause the attempt ended over stays the one it is poisoned with under either choice.
+#[clumsy_compute_macros::clumsy_config("clumsy.gang.late_refusal")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum LateRefusal {
+    /// The refusal: it was found in bytes that arrived whole, and another attempt would be
+    /// refused too. The job ends with it, and no restart is spent.
+    #[default]
+    Refuses,
+    /// The cause the attempt ended over. The gang fails as any other does, a restart is
+    /// spent when one is left, and the next attempt is refused where nothing overtakes it.
+    Ended,
+}
+
+impl LateRefusal {
+    /// What comes back of `ended`, the cause an attempt or a session ended over before, and
+    /// `error`, what was found after it.
+    pub(super) fn answer(self, ended: io::Error, error: io::Error) -> io::Error {
+        match self {
+            Self::Refuses if super::refusal(&error).is_some() => error,
+            _ => ended,
+        }
+    }
+}
+
+#[cfg(test)]
+mod late {
+    use super::LateRefusal;
+    use crate::gang::{
+        Refusal,
+        refusal,
+    };
+    use std::io;
+
+    #[test]
+    fn the_build_says_what_a_late_refusal_answers() {
+        let set = std::env::var("CLUMSY_CONFIG_SET").unwrap_or_default();
+        let asked = (set.split(',').filter_map(|setting| setting.trim().split_once('=')))
+            .find(|(key, _)| key.trim() == "clumsy.gang.late_refusal")
+            .map(|(_, choice)| choice.trim().trim_matches(['"', '\'']).to_owned());
+        let built = format!("{:?}", LateRefusal::default());
+        // The test reads the environment it runs in, which is the one its crate was built in
+        // when Cargo runs it. A choice of null is no choice.
+        match asked.as_deref().filter(|asked| *asked != "null") {
+            Some(asked) => assert_eq!(
+                built, asked,
+                "CLUMSY_CONFIG_SET must rebuild what a late refusal answers"
+            ),
+            // A file may choose as well. Without one the source says.
+            None if std::env::var_os("CLUMSY_CONFIG").is_none() => assert_eq!(built, "Refuses"),
+            None => {}
+        }
+    }
+
+    #[test]
+    fn each_choice_answers_a_late_refusal_its_own_way() {
+        let ended = || io::Error::other("the attempt carries nothing any more");
+        let refused = || io::Error::other(Refusal::new("another plan"));
+        assert!(refusal(&LateRefusal::Refuses.answer(ended(), refused())).is_some());
+        assert!(refusal(&LateRefusal::Ended.answer(ended(), refused())).is_none());
+        // Anything else that comes late is what the closed sessions look like.
+        let other = io::Error::other("unexpected end of file");
+        assert_eq!(
+            LateRefusal::Refuses.answer(ended(), other).to_string(),
+            ended().to_string()
+        );
     }
 }
 

@@ -208,6 +208,21 @@ counts to its launcher while it reads and hashes its stores for a checkpoint:
 The driver in `clumsy-nn` owns the choice. Writing the stores is idle and
 bounded by the checkpoint's own time under either value.
 
+## What a late refusal answers
+
+A member of a [gang](../runtime/gangs.md#what-ends-a-gang) can find that it
+is refused after its attempt has ended for another cause: between hosts, the
+end of a peer's session can overtake what its hub said.
+`clumsy.gang.late_refusal` selects what the member then leaves with:
+
+| Value | Selection |
+| --- | --- |
+| `Refuses` (default) | The refusal. The job ends with status 78 and no restart is spent |
+| `Ended` | The cause the attempt ended over. The gang fails with status 1, a restart is spent when one is left, and the next attempt is refused where nothing overtakes it |
+
+`clumsy-runtime` owns the choice. The cause an attempt ended over stays the
+one its peers and its launcher are told under either value.
+
 ## Resolution and scopes
 
 A consumer declares its own ordered fallback paths. The first present,
