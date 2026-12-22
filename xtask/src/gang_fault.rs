@@ -45,6 +45,8 @@ use std::{
     },
 };
 
+mod guests;
+
 /// The member that is hurt. In two namespaces it is the one that shares none with the
 /// launcher.
 const HURT: usize = 1;
@@ -178,6 +180,10 @@ pub struct Options {
     /// or bond, and are left so.
     #[arg(long, value_name = "PORT,PORT")]
     wire: Option<String>,
+    /// The kernel image the guests of the place guests boot. It has to have virtio block,
+    /// virtio net and ext4 built in: the guests load no module.
+    #[arg(long, value_name = "FILE")]
+    kernel: Option<PathBuf>,
     /// Print what the launcher and the members wrote for every row, not only for one that
     /// failed.
     #[arg(long)]
@@ -199,6 +205,10 @@ enum Place {
     /// the first the controller as well, and the launcher there starts both members as one
     /// step, with `srun`. Takes what `containers` takes, and Slurm and munge under `/usr`.
     Slurm,
+    /// The launcher and one member in one guest under KVM, the other member in a second: two
+    /// machines with a kernel and a clock each, and a link between their emulators. Takes
+    /// `/dev/kvm`, `qemu-system-x86_64`, `busybox`, `mke2fs` and `--kernel`, and no root.
+    Guests,
 }
 
 impl Place {
@@ -221,16 +231,23 @@ enum Fault {
     KillLauncher,
     /// The launcher is stopped alone, and continued once its members are gone.
     StopLauncher,
-    /// The link of the second namespace is taken down.
+    /// The link of the second namespace or guest is taken down.
     CutLink,
-    /// The link of the second namespace is taken down and every process in it is killed.
+    /// The link of the second namespace is taken down and every process in it is killed. A
+    /// guest is gone at once, as a machine that loses its power.
     KillNode,
 }
 
 impl Fault {
     /// Whether the fault can be done in `place`.
     fn fits(self, place: Place) -> bool {
-        place != Place::Host || !matches!(self, Self::CutLink | Self::KillNode)
+        match place {
+            Place::Host => !matches!(self, Self::CutLink | Self::KillNode),
+            // A guest shows this machine no process to hurt: what is done to it is done to
+            // the machine.
+            Place::Guests => matches!(self, Self::Unhurt | Self::CutLink | Self::KillNode),
+            Place::Netns | Place::Containers | Place::Slurm => true,
+        }
     }
 }
 
@@ -258,26 +275,33 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         fault,
         started_by,
         wire,
+        kernel,
         verbose,
     } = options;
     let starter = started_by.unwrap_or(match place {
         Place::Host => Starter::Launcher,
-        Place::Netns | Place::Containers | Place::Slurm => Starter::Run,
+        Place::Netns | Place::Containers | Place::Slurm | Place::Guests => Starter::Run,
     });
     ensure!(
         place == Place::Host || starter == Starter::Run,
         "a launcher starts no process in another network namespace: every place but host takes --started-by run"
     );
     ensure!(
-        place != Place::Host || wire.is_none(),
-        "the place host has no link: --wire takes another place"
+        !matches!(place, Place::Host | Place::Guests) || wire.is_none(),
+        "the place host has no link, and the link of guests is their emulators': --wire takes another place"
+    );
+    ensure!(
+        place == Place::Guests || kernel.is_none(),
+        "only the place guests boots a kernel: --kernel takes it"
     );
     let faults: Vec<Fault> = match fault {
         Some(fault) => {
             ensure!(
                 fault.fits(place),
-                "{} takes two namespaces: a place other than host",
-                word(fault)
+                "{} is not done in the place {}: host has no link to cut and no node to kill, and a guest shows \
+                 this machine no process to hurt",
+                word(fault),
+                word(place)
             );
             vec![fault]
         }
@@ -287,6 +311,11 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         }
     };
     let built = build(root)?;
+    if place == Place::Guests {
+        let kernel = kernel.context("the place guests takes --kernel: the kernel image its guests boot")?;
+        let failed = guests::run(&built, &kernel, &faults, verbose)?;
+        return ended(failed.into_iter().map(word).collect());
+    }
     if place != Place::Host {
         // A port that a harness left in a namespace is back before the ports are looked at.
         sweep(place.contained())?;
@@ -307,6 +336,7 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
         // Every fault gets namespaces of its own: none inherits what another did to them.
         let (namespaces, at) = match place {
             Place::Host => (None, built.as_str()),
+            Place::Guests => bail!("the place guests has rows of its own"),
             Place::Netns => (Some(Namespaces::make(None, wire.as_ref(), false)?), built.as_str()),
             Place::Containers | Place::Slurm => {
                 let slurm = place == Place::Slurm;
@@ -326,6 +356,12 @@ pub fn run(root: &Path, options: Options) -> Result<()> {
             failed.push(word(fault));
         }
     }
+    ended(failed)
+}
+
+/// Whether every row ended as the guide says: `failed` names the faults of the rows that did
+/// not.
+fn ended(failed: Vec<String>) -> Result<()> {
     ensure!(
         failed.is_empty(),
         "the gang did not end as the guide says it does under: {}",

@@ -107,6 +107,7 @@ cargo xtask gang-fault netns cut-link         # one fault
 cargo xtask gang-fault containers             # across two containers: Docker, sudo and ip
 cargo xtask gang-fault containers --wire eno1,eno2  # the same, over the cable between two ports
 cargo xtask gang-fault slurm                  # as one Slurm step over two nodes: Slurm and munge under /usr
+cargo xtask gang-fault guests --kernel FILE   # across two guests under KVM: QEMU, busybox, mke2fs and a kernel image
 ```
 
 Each table takes about a minute once the launcher is built, and about two
