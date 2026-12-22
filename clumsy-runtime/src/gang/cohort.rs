@@ -29,9 +29,12 @@
 //! A gang that was lost can come back as a later incarnation. Every member of the hub goes on
 //! answering where it listened, and holds the member in its slot of a later incarnation of a
 //! gang of the job that calls: its session with the earlier incarnation ends there, and the
-//! caller is held to everything the cohort [agreed](Publisher::agree). A gang held this way
-//! [asks](Publisher::asking), and is no part of any window until the publisher's program
-//! [takes it back](Publisher::admit). The next window is then sealed with it under a
+//! caller is held to everything the cohort [agreed](Publisher::agree). A member that still
+//! gathers seats the caller instead, in the place of the earlier incarnation. A gang the
+//! publisher holds this way [asks](Publisher::asking), and is no part of any window until
+//! the publisher's program [takes it back](Publisher::admit); one the publisher seats is in
+//! its first window, whatever another member made of its caller. The next window is then
+//! sealed with a gang that was taken back under a
 //! generation of its own, and each member of the hub makes the caller it holds a session of
 //! that window. A member whose caller has yet to come waits for it, up to half the deadline of
 //! a pass, and then says that it holds none, which voids the window and puts the gang out
@@ -795,7 +798,7 @@ type Place = (Peer, u32, u32);
 struct Seated {
     /// Each place a caller has, and the incarnation that called for it last.
     taken: Vec<(Place, u64)>,
-    /// The sessions that stand: no more than one for a place, and that one of the
+    /// The sessions that were opened: no more than one for a place, and that one of the
     /// incarnation the place is taken by.
     links: Vec<Link>,
 }
@@ -1821,9 +1824,9 @@ impl Spoke {
     /// Wait for the hub to open a window, as long as that takes. Nothing once the hub has
     /// said goodbye. A window sealed without this gang ends its attempt, and so does a word
     /// of the hub's that does not read. A gang that asks to be taken back hears of no window
-    /// until one is sealed with it. When the hub finishes first, its member in a slot that
-    /// held the gang loses its hub, and its member in a slot that had seated the gang hears
-    /// the goodbye.
+    /// until one is sealed with it. When the hub finishes first, the gang's member in a slot
+    /// where the hub's member held it loses its hub. Where the hub's member had seated it, the
+    /// gang's member hears the goodbye, unless the end of its own gang reaches it first.
     pub async fn opened(&self) -> io::Result<Option<Window>> {
         match self.next().await? {
             None => Ok(None),

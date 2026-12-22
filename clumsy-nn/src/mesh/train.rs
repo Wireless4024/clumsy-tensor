@@ -613,7 +613,8 @@ impl<'w, T: OptimizerElement + Serialize + DeserializeOwned> Trainer<'w, T> {
     /// started again. Every process of a program says so alike, with the same `within`.
     ///
     /// Such a gang [asks](World::asking) once its processes have built their drivers and
-    /// started their World, and waits. When a gang asks as a [step](Self::step) is about to
+    /// started their World, and waits, unless the process that opens the windows was still
+    /// gathering the gangs: then it is gathered with them and asks nothing. When a gang asks as a [step](Self::step) is about to
     /// open its window, the process that opens the windows first takes a
     /// [checkpoint](Self::checkpoint) with `within`, and when that window is marked the step's
     /// window takes the gangs that ask back: its note names them and the checkpoint. A
